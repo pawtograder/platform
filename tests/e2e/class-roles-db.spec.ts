@@ -44,6 +44,9 @@
  * 20261207120200_regrades_by_capability.sql: handle_regrades is also on the default grader role, so a
  * new custom role copies it (DEFAULT_GRADER_CAPABILITIES).
  *
+ * 20261122150200_extensions_by_capability.sql: grant_extensions is also on the default grader role,
+ * so a new custom role copies it (DEFAULT_GRADER_CAPABILITIES).
+ *
  * Default per-PR lane; lives at tests/e2e/ root so it isn't testIgnore'd.
  */
 import { addDays } from "date-fns";
@@ -60,6 +63,7 @@ import {
 
 const SEEDED_CAPABILITIES = [
   "grade_submissions",
+  "grant_extensions",
   "handle_regrades",
   "manage_assignments",
   "manage_flashcards",
