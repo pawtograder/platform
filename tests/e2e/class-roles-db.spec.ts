@@ -101,7 +101,9 @@ test.beforeAll(async () => {
   const { data, error } = await supabase.from("capabilities").select("name").in("name", DEFAULT_GRADER_SEED_LIST);
   expect(error).toBeNull();
   DEFAULT_GRADER_CAPABILITIES = (data ?? []).map((c) => c.name).sort();
-  expect(DEFAULT_GRADER_CAPABILITIES, "this branch's grader capability").toContain("grade_submissions");
+  expect(DEFAULT_GRADER_CAPABILITIES, "this branch's grader capabilities").toEqual(
+    expect.arrayContaining(["grade_submissions", "handle_regrades"])
+  );
 
   const { data: catalog, error: catalogError } = await supabase.from("capabilities").select("name");
   expect(catalogError).toBeNull();
