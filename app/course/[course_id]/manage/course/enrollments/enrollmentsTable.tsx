@@ -78,6 +78,8 @@ import AddSingleCourseMember from "./addSingleCourseMember";
 import StudentSummaryTrigger from "@/components/ui/student-summary";
 import GitHubDiagnosticsModal from "@/app/course/[course_id]/manage/course/enrollments/githubDiagnosticsModal";
 import { selectionKey, setRowChecked } from "./rosterSelection";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 type EditProfileModalData = string; // userId
 type EditUserRoleModalData = {
@@ -170,12 +172,14 @@ function forgejoUsernameLabel(row: EnrollmentTableRow, logins: ForgejoLogins): s
 }
 
 export default function EnrollmentsTable() {
+  const errorRole = useStaffErrorRole();
   const { course_id } = useParams();
   const { user: currentUser } = useAuthState();
   const supabase = createClient();
   const labSections = useLabSections();
   const classSections = useClassSections();
   const course = useCourse();
+  const hasGitHubOrg = Boolean(course?.github_org?.trim());
   const controller = useCourseController();
   const classRoles = useTableControllerTableValues(controller.classRoles);
   const staffRoleName = useCallback(
@@ -293,7 +297,7 @@ export default function EnrollmentsTable() {
       } catch (error) {
         toaster.create({
           title: "Error Removing User",
-          description: `Failed to remove user: ${error instanceof Error ? error.message : "Unknown error"}`,
+          description: `Failed to remove user: ${getUserFacingErrorMessage(error, { role: errorRole })}`,
           type: "error"
         });
         closeRemoveStudentModal();
@@ -301,7 +305,7 @@ export default function EnrollmentsTable() {
         setIsDeletingUserRole(false);
       }
     },
-    [disableUserRole, removingStudentData?.userName, closeRemoveStudentModal]
+    [errorRole, disableUserRole, removingStudentData?.userName, closeRemoveStudentModal]
   );
 
   const checkedBoxesRef = useRef(new Set<EnrollmentTableRow>());
@@ -345,11 +349,11 @@ export default function EnrollmentsTable() {
     } catch (error) {
       toaster.create({
         title: "Error fetching invitations",
-        description: error instanceof Error ? error.message : "Unknown error",
+        description: getUserFacingErrorMessage(error, { role: errorRole }),
         type: "error"
       });
     }
-  }, [course_id, supabase]);
+  }, [errorRole, course_id, supabase]);
 
   // Cancel invitation
   const cancelInvitation = useCallback(
@@ -375,12 +379,12 @@ export default function EnrollmentsTable() {
       } catch (error) {
         toaster.create({
           title: "Error cancelling invitation",
-          description: error instanceof Error ? error.message : "Unknown error",
+          description: getUserFacingErrorMessage(error, { role: errorRole }),
           type: "error"
         });
       }
     },
-    [supabase, fetchInvitations]
+    [errorRole, supabase, fetchInvitations]
   );
 
   // Load invitations on mount
@@ -863,7 +867,7 @@ export default function EnrollmentsTable() {
                   } catch (error) {
                     toaster.create({
                       title: "Failed to update SIS sync override",
-                      description: error instanceof Error ? error.message : "Unknown error",
+                      description: getUserFacingErrorMessage(error, { role: errorRole }),
                       type: "error"
                     });
                   }
@@ -968,7 +972,7 @@ export default function EnrollmentsTable() {
           const userRoleEntry = row.original;
           const isCurrentUserRow = currentUser?.id === userRoleEntry.user_id;
           const isTargetInstructor = userRoleEntry.role === "instructor";
-          const canDiagnoseGitHub = userRoleEntry.role === "student";
+          const canDiagnoseGitHub = hasGitHubOrg && userRoleEntry.role === "student";
 
           const canEditThisUserRole = !isCurrentUserRow && !isTargetInstructor;
           let editRoleTooltipContent = "Edit user role";
@@ -1065,6 +1069,7 @@ export default function EnrollmentsTable() {
       }
     ],
     [
+      errorRole,
       currentUser,
       course_id,
       openEditProfileModal,
@@ -1078,6 +1083,7 @@ export default function EnrollmentsTable() {
       classSections,
       labSections,
       setSisSyncOptOut,
+      hasGitHubOrg,
       canManageRole,
       isInstructor,
       canManageRoster,
@@ -1729,7 +1735,7 @@ export default function EnrollmentsTable() {
                       } catch (error) {
                         toaster.error({
                           title: "Error adding tag(s)",
-                          description: error instanceof Error ? error.message : "Unknown error"
+                          description: getUserFacingErrorMessage(error, { role: errorRole })
                         });
                       }
                     }}
@@ -1815,7 +1821,7 @@ export default function EnrollmentsTable() {
                         .catch((error: unknown) => {
                           toaster.error({
                             title: "Error removing tags",
-                            description: error instanceof Error ? error.message : "Unknown error"
+                            description: getUserFacingErrorMessage(error, { role: errorRole })
                           });
                         });
                     }}
