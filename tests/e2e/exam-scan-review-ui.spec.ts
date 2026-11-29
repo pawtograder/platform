@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { PDFDocument } from "pdf-lib";
 import { batchStatus, processToReview, runExamWorker, seedUploadedBatch } from "./examScanFixture";
 import { createAuthenticatedClient, createClass, createUserInClass, loginAsUser, supabase } from "./TestingUtils";
 
@@ -31,6 +32,11 @@ async function expectRosterSelection(page: Page, n: number, name: string) {
     .getByRole("cell")
     .filter({ has: page.getByLabel(`Student for exam #${n}`) });
   await expect(cell, `exam #${n}'s picker shows ${name} from the roster`).toContainText(name);
+}
+
+// The e2e fixture hides the toaster (data-visual-test="removed"), so a toast is counted, not seen.
+function toast(page: Page, title: string) {
+  return page.locator('[data-scope="toast"][data-part="root"]').filter({ hasText: title });
 }
 
 /** Counts full page loads from here on, so a test can show the page updated without a reload. */
@@ -388,11 +394,130 @@ test.describe("Match review after an error (#1270)", () => {
   });
 });
 
+test.describe("An upload that fails part-way (#1270)", () => {
+  const GUIDANCE = "Some pages of this scan were not uploaded. Upload the PDF again as a new batch.";
+  const isBatchList = (url: string, method: string) => method === "GET" && url.includes("/rest/v1/exam_scan_batches");
+
+  /** An exam whose only batch is uploaded and idle (nothing polls), open on the Scans page with the list loaded. */
+  async function idleScansPage(page: Page, label: string) {
+    const seeded = await seedUploadedBatch(label);
+    await loginAsUser(page, seeded.instructor, seeded.course);
+    await page.goto(`/course/${seeded.course.id}/manage/assignments/${seeded.assignment.id}/exam/scans`);
+    await expect(page.getByRole("heading", { name: `Batch #${seeded.batchId}`, exact: true })).toBeVisible();
+    // A two-page scan; the real upload helper rasterizes it in the browser.
+    const pdf = await PDFDocument.create();
+    pdf.addPage([612, 792]);
+    pdf.addPage([612, 792]);
+    await page
+      .locator('input[type="file"]')
+      .filter({ visible: true })
+      .setInputFiles({ name: "scan.pdf", mimeType: "application/pdf", buffer: Buffer.from(await pdf.save()) });
+    return seeded;
+  }
+
+  /** Fails the second page's storage upload, so the batch exists before the upload throws. */
+  async function failSecondPage(page: Page) {
+    const failed: string[] = [];
+    await page.route("**/storage/v1/object/exam-scans/**/page-1.png", async (route) => {
+      failed.push(route.request().url());
+      await route.fulfill({ status: 500, contentType: "application/json", body: '{"message":"injected failure"}' });
+    });
+    return failed;
+  }
+
+  /** The batch the failed upload created, as the database has it. */
+  async function failedBatch(examId: number, seededBatchId: number) {
+    let id = 0;
+    await expect
+      .poll(async () => {
+        const { data } = await supabase
+          .from("exam_scan_batches")
+          .select("id, status, error")
+          .eq("exam_id", examId)
+          .neq("id", seededBatchId);
+        id = data?.length === 1 ? data[0].id : 0;
+        return data?.map((b) => ({ status: b.status, incomplete: (b.error ?? "").startsWith("incomplete upload") }));
+      })
+      .toEqual([{ status: "error", incomplete: true }]);
+    return id;
+  }
+
+  /** Batch #id's card with the re-upload guidance: the innermost element holding both. The other batch
+   * on the page is uploaded, not errored, so no other card has the guidance. */
+  const guidanceCard = (page: Page, id: number) =>
+    page
+      .locator("div")
+      .filter({ has: page.getByRole("heading", { name: `Batch #${id}`, exact: true }) })
+      .filter({ hasText: GUIDANCE })
+      .last();
+
+  test("an upload that fails after creating its batch shows that batch and says to upload again, without a reload", async ({
+    page
+  }) => {
+    const { examId, batchId } = await idleScansPage(page, "upload fails");
+    const failed = await failSecondPage(page);
+    const listBodies: Promise<{ id: number }[]>[] = [];
+    page.on("response", (r) => {
+      if (isBatchList(r.url(), r.request().method())) listBodies.push(r.json());
+    });
+    const loads = countLoads(page);
+
+    await page.getByRole("button", { name: "Upload scans" }).click();
+    await expect.poll(() => failed.length, "the second page's upload was intercepted").toBe(1);
+    // Counted before the database check: the toast closes on its own after a few seconds.
+    await expect(toast(page, "Upload failed")).toHaveCount(1);
+    const newId = await failedBatch(examId, batchId);
+
+    await expect(guidanceCard(page, newId)).toBeVisible();
+    // The batch came from a list request after the upload, not from a reload.
+    const bodies = await Promise.all(listBodies);
+    expect(bodies.some((rows) => Array.isArray(rows) && rows.some((b) => b.id === newId))).toBe(true);
+    expect(loads.n).toBe(0);
+  });
+
+  test("if the list can't be refreshed after a failed upload, the upload error stays and the batch appears later", async ({
+    page
+  }) => {
+    test.setTimeout(90_000);
+    const { examId, batchId } = await idleScansPage(page, "upload fails refresh fails");
+    const failed = await failSecondPage(page);
+    // Fail the first list request after the upload. Later ones (the page's polling) wait until the banner
+    // has been seen, so a fast poll cannot clear it first, then go through.
+    let failedLists = 0;
+    let releaseLists = () => {};
+    const listsReleased = new Promise<void>((resolve) => (releaseLists = resolve));
+    await page.route("**/rest/v1/exam_scan_batches*", async (route) => {
+      if (!isBatchList(route.request().url(), route.request().method())) return route.fallback();
+      if (failedLists > 0) {
+        await listsReleased;
+        return route.fallback();
+      }
+      failedLists++;
+      await route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: '{"message":"injected list failure"}'
+      });
+    });
+    const loads = countLoads(page);
+
+    await page.getByRole("button", { name: "Upload scans" }).click();
+    await expect.poll(() => failed.length, "the second page's upload was intercepted").toBe(1);
+    // Counted before the database check: the toast closes on its own after a few seconds.
+    await expect(toast(page, "Upload failed")).toHaveCount(1);
+    const newId = await failedBatch(examId, batchId);
+    await expect(page.getByText(/Couldn.t refresh the batches/)).toBeVisible();
+    expect(failedLists).toBe(1);
+    releaseLists();
+
+    await expect(guidanceCard(page, newId)).toBeVisible();
+    await expect(page.getByText(/Couldn.t refresh the batches/)).toHaveCount(0);
+    expect(loads.n).toBe(0);
+  });
+});
+
 test.describe("A Confirm from a screen that is out of date (#1270)", () => {
   const CONFLICT = "This exam's match changed. Check it again before confirming.";
-  // The e2e fixture hides the toaster (data-visual-test="removed"), so a toast is counted, not seen.
-  const toast = (page: Page, title: string) =>
-    page.locator('[data-scope="toast"][data-part="root"]').filter({ hasText: title });
   const isConfirmWrite = (url: string, method: string) =>
     method === "PATCH" && url.includes("/rest/v1/exam_scanned_submissions");
 

@@ -156,6 +156,8 @@ function ExamScansPageContent() {
       await loadBatches(examId);
     } catch (e) {
       toaster.error({ title: "Upload failed", description: getUserFacingErrorMessage(e, { role: errorRole }) });
+      // The upload may have created its batch before failing; examClient marks it as an incomplete upload.
+      await loadBatches(examId);
     } finally {
       setUploading(false);
     }
