@@ -7,6 +7,7 @@ import {
 import { Assignment, Course, RubricCheck, RubricPart } from "@/utils/supabase/DatabaseTypes";
 import { Database } from "@/utils/supabase/SupabaseTypes";
 import { COLUMNS } from "@/lib/bugReport/privacy";
+import { ALL_WHATS_NEW_IDS, type WhatsNewId } from "@/lib/whatsNew/ids";
 import { TZDate } from "@date-fns/tz";
 import { expect, Page } from "@playwright/test";
 import { createClient } from "@supabase/supabase-js";
@@ -661,6 +662,37 @@ export async function ensureTimeZonePreferenceInitialized(
   );
 }
 
+/**
+ * A "What's new" walkthrough opens once per person on its page, and its dialog blocks every click
+ * behind it. Record every registered walkthrough (lib/whatsNew/ids.ts) as seen for this user in
+ * public.user_whats_new_seen before the app loads, except the ones in `except`. A test of a
+ * walkthrough logs in with `showWhatsNew`, which leaves it unseen instead.
+ */
+export async function markWhatsNewSeen(
+  testingUser: Pick<TestingUser, "user_id">,
+  { except = [] }: { except?: readonly WhatsNewId[] } = {}
+) {
+  const rows = ALL_WHATS_NEW_IDS.filter((item) => !except.includes(item)).map((item) => ({
+    user_id: testingUser.user_id,
+    item
+  }));
+  if (rows.length === 0) return;
+  const { error } = await supabase
+    .from("user_whats_new_seen")
+    .upsert(rows, { onConflict: "user_id,item", ignoreDuplicates: true });
+  if (error) throw new Error(`markWhatsNewSeen: ${error.message}`);
+}
+
+/** Removes the records of these walkthroughs so they open on the user's next visit, as on a first visit. */
+export async function clearWhatsNewSeen(testingUser: Pick<TestingUser, "user_id">, items: readonly WhatsNewId[]) {
+  const { error } = await supabase
+    .from("user_whats_new_seen")
+    .delete()
+    .eq("user_id", testingUser.user_id)
+    .in("item", [...items]);
+  if (error) throw new Error(`clearWhatsNewSeen: ${error.message}`);
+}
+
 export async function dismissTimeZonePreferenceModal(page: Page, timeoutMs = 10000): Promise<boolean> {
   const timezoneDialog = page.getByRole("dialog", { name: TIMEZONE_DIALOG_TITLE });
   const isVisible = await timezoneDialog.isVisible({ timeout: timeoutMs }).catch(() => false);
@@ -821,10 +853,27 @@ export async function logMagicLink(users: (TestingUser | undefined)[]) {
   }
 }
 
-export async function loginAsUser(page: Page, testingUser: TestingUser, course?: Course, dismissTimezoneDialog = true) {
+export async function loginAsUser(
+  page: Page,
+  testingUser: TestingUser,
+  course?: Course,
+  dismissTimezoneDialog = true,
+  {
+    showWhatsNew = false
+  }: {
+    /**
+     * Which "What's new" walkthroughs stay unseen: true for all of them, or a list of ids from
+     * WHATS_NEW_IDS. By default every one is marked seen, so none blocks the test.
+     */
+    showWhatsNew?: boolean | readonly WhatsNewId[];
+  } = {}
+) {
   if (dismissTimezoneDialog) {
     await ensureTimeZonePreferenceInitialized(page);
   }
+  const unseen = showWhatsNew === true ? ALL_WHATS_NEW_IDS : showWhatsNew === false ? [] : showWhatsNew;
+  await markWhatsNewSeen(testingUser, { except: unseen });
+  if (unseen.length > 0) await clearWhatsNewSeen(testingUser, unseen);
 
   await page.goto("/");
   await signInWithMagicLinkAndRetry(page, testingUser);
