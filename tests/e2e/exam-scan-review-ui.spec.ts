@@ -24,6 +24,15 @@ async function pickStudent(page: Page, n: number, name: string) {
   await page.keyboard.press("Enter");
 }
 
+/** Waits until exam #n's picker shows `name` from the roster. Rows load before the roster, and until
+ * it arrives the picker reads "Student not on the roster" and Confirm asks for an acknowledgment. */
+async function expectRosterSelection(page: Page, n: number, name: string) {
+  const cell = examRow(page, n)
+    .getByRole("cell")
+    .filter({ has: page.getByLabel(`Student for exam #${n}`) });
+  await expect(cell, `exam #${n}'s picker shows ${name} from the roster`).toContainText(name);
+}
+
 /** Counts full page loads from here on, so a test can show the page updated without a reload. */
 function countLoads(page: Page) {
   const loads = { n: 0 };
@@ -408,6 +417,7 @@ test.describe("A Confirm from a screen that is out of date (#1270)", () => {
     await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
     const row = examRow(page, 1);
     await expect(row.getByText("suggested")).toBeVisible();
+    await expectRosterSelection(page, 1, "Alice Smith");
 
     // A second grader skips it, the way Skip writes: only over the exam as that grader saw it.
     const { data: skipped, error: skipErr } = await graderClient
@@ -435,6 +445,8 @@ test.describe("A Confirm from a screen that is out of date (#1270)", () => {
     // Refreshed and seeing the Skip, the grader confirms Alice deliberately.
     await page.reload();
     await expect(examRow(page, 1).getByText("skipped", { exact: true })).toBeVisible();
+    // The reload loads the roster again.
+    await expectRosterSelection(page, 1, "Alice Smith");
     const deliberate = page.waitForResponse((r) => isConfirmWrite(r.url(), r.request().method()));
     await examRow(page, 1).getByRole("button", { name: "Confirm" }).click();
     expect(await (await deliberate).json()).toHaveLength(1);
@@ -455,6 +467,7 @@ test.describe("A Confirm from a screen that is out of date (#1270)", () => {
     await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
     const row = examRow(page, 1);
     await expect(row.getByText("suggested")).toBeVisible();
+    await expectRosterSelection(page, 1, "Alice Smith");
 
     // The first write reaches the database and commits, but its response is held, so the page has
     // not reloaded and a second click still acts on the row as shown (suggested).
