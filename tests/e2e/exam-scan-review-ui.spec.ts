@@ -374,3 +374,129 @@ test.describe("Match review after an error (#1270)", () => {
     await expect(page.getByLabel("Student for exam #2").filter({ visible: true })).toBeEnabled();
   });
 });
+
+test.describe("A Confirm from a screen that is out of date (#1270)", () => {
+  const CONFLICT = "This exam's match changed. Check it again before confirming.";
+  // The e2e fixture hides the toaster (data-visual-test="removed"), so a toast is counted, not seen.
+  const toast = (page: Page, title: string) =>
+    page.locator('[data-scope="toast"][data-part="root"]').filter({ hasText: title });
+  const isConfirmWrite = (url: string, method: string) =>
+    method === "PATCH" && url.includes("/rest/v1/exam_scanned_submissions");
+
+  /** One sheet the worker matches to Alice by name and SIS id, so Confirm needs no acknowledgment. */
+  async function suggestedAlice(label: string) {
+    const seeded = await seedUploadedBatch(label, { sheets: [{ sis: "alice", name: "Alice_Smith" }] });
+    await processToReview(seeded.batchId);
+    expect(await scannedRow(seeded.batchId, 0)).toMatchObject({
+      matched_profile_id: seeded.alice.private_profile_id,
+      match_status: "suggested"
+    });
+    return seeded;
+  }
+
+  test("a Confirm sent after another grader's Skip changes nothing and says so; after a refresh it confirms", async ({
+    page
+  }) => {
+    test.setTimeout(150_000);
+    const { course, instructor, alice, assignment, batchId } = await suggestedAlice("stale confirm");
+    const grader = await createUserInClass({ role: "grader", class_id: course.id });
+    const graderClient = await createAuthenticatedClient(grader);
+    const { id } = await scannedRow(batchId, 0);
+
+    // The first grader's screen: exam #1 suggested for Alice.
+    await loginAsUser(page, instructor, course);
+    await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
+    const row = examRow(page, 1);
+    await expect(row.getByText("suggested")).toBeVisible();
+
+    // A second grader skips it, the way Skip writes: only over the exam as that grader saw it.
+    const { data: skipped, error: skipErr } = await graderClient
+      .from("exam_scanned_submissions")
+      .update({ match_status: "skipped" })
+      .eq("id", id)
+      .eq("match_status", "suggested")
+      .eq("matched_profile_id", alice.private_profile_id!)
+      .select("id");
+    expect(skipErr).toBeNull();
+    expect(skipped).toHaveLength(1);
+
+    // The first grader confirms from the screen that still says suggested.
+    const write = page.waitForResponse((r) => isConfirmWrite(r.url(), r.request().method()));
+    await row.getByRole("button", { name: "Confirm" }).click();
+    await write;
+    expect(await scannedRow(batchId, 0), "the second grader's Skip stands").toMatchObject({
+      matched_profile_id: alice.private_profile_id,
+      match_status: "skipped"
+    });
+    await expect(toast(page, CONFLICT)).toHaveCount(1);
+    // The table reloads on its own and shows the Skip.
+    await expect(row.getByText("skipped", { exact: true })).toBeVisible();
+
+    // Refreshed and seeing the Skip, the grader confirms Alice deliberately.
+    await page.reload();
+    await expect(examRow(page, 1).getByText("skipped", { exact: true })).toBeVisible();
+    const deliberate = page.waitForResponse((r) => isConfirmWrite(r.url(), r.request().method()));
+    await examRow(page, 1).getByRole("button", { name: "Confirm" }).click();
+    expect(await (await deliberate).json()).toHaveLength(1);
+    await expect(examRow(page, 1).getByText("confirmed", { exact: true })).toBeVisible();
+    expect(await scannedRow(batchId, 0)).toMatchObject({
+      matched_profile_id: alice.private_profile_id,
+      match_status: "confirmed"
+    });
+    await expect(toast(page, CONFLICT)).toHaveCount(0);
+  });
+
+  test("a second Confirm from the same screen, sent after the first committed, is not reported as a conflict", async ({
+    page
+  }) => {
+    test.setTimeout(150_000);
+    const { course, instructor, alice, assignment, batchId } = await suggestedAlice("double confirm");
+    await loginAsUser(page, instructor, course);
+    await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
+    const row = examRow(page, 1);
+    await expect(row.getByText("suggested")).toBeVisible();
+
+    // The first write reaches the database and commits, but its response is held, so the page has
+    // not reloaded and a second click still acts on the row as shown (suggested).
+    let firstCommitted!: () => void;
+    const committed = new Promise<void>((r) => (firstCommitted = r));
+    let releaseFirst!: () => void;
+    const released = new Promise<void>((r) => (releaseFirst = r));
+    const writes: { url: string; status: number; rows: number }[] = [];
+    await page.route("**/rest/v1/exam_scanned_submissions*", async (route) => {
+      if (!isConfirmWrite(route.request().url(), route.request().method())) return route.fallback();
+      const n = writes.length + 1;
+      const response = await route.fetch();
+      const body = await response.json();
+      writes.push({ url: route.request().url(), status: response.status(), rows: body.length });
+      if (n === 1) {
+        firstCommitted();
+        await released;
+      } else releaseFirst();
+      await route.fulfill({ response, json: body });
+    });
+
+    await row.getByRole("button", { name: "Confirm" }).click();
+    await committed;
+    expect((await scannedRow(batchId, 0)).match_status).toBe("confirmed");
+    // Same screen: the first response has not arrived, so the button and the row it reads are unchanged.
+    await row.getByRole("button", { name: "Confirm" }).click();
+
+    await expect.poll(() => writes.length).toBe(2);
+    // Both writes carry the status as shown: the second click did not see the first one's result.
+    for (const w of writes)
+      expect(w.url, "each write is conditioned on the shown status").toMatch(/match_status=[^&]*suggested/);
+    expect(writes.map((w) => [w.status, w.rows])).toEqual([
+      [200, 1],
+      [200, 1]
+    ]);
+    await expect(row.getByText("confirmed", { exact: true })).toBeVisible();
+    expect(await scannedRow(batchId, 0)).toMatchObject({
+      matched_profile_id: alice.private_profile_id,
+      match_status: "confirmed"
+    });
+    // Both settled and the table reloaded; neither reported a conflict.
+    await page.waitForTimeout(500);
+    await expect(toast(page, CONFLICT)).toHaveCount(0);
+  });
+});

@@ -29,8 +29,9 @@ type Scanned = {
 };
 type RosterStudent = { profile_id: string; name: string | null; sortable_name: string | null; email: string | null };
 type StudentOption = { value: string; label: string };
-// Search the student's name only. react-select's default also searches the option's value, which
-// here is the profile UUID, so "ed" would match every student whose id contains "ed".
+// Search the option's label, not its value. react-select's default also searches the value, which
+// here is the profile UUID, so "ed" would match every student whose id contains "ed". The label is
+// the name, plus the email for students who share a name, so those rows also match on the email.
 const filterByName = createFilter<StudentOption>({ stringify: (option) => option.label });
 
 const POLL_MS = 4000;
@@ -278,10 +279,14 @@ export default function MatchReview({
       // Confirm only what the instructor saw: the student, and the name and SIS id read from the
       // paper, which decided whether the acknowledgment was needed. The worker can rewrite those
       // on an unconfirmed row (a redelivered or late match); if any changed meanwhile, nothing matches.
+      // Also the status shown: another grader's newer Skip keeps the exam skipped instead of being
+      // confirmed from an older screen (#1270). Already confirmed is accepted too, so a second click
+      // sent before the first one's reload is a no-op, not a reported conflict.
       let update = supabase
         .from("exam_scanned_submissions")
         .update({ match_status: "confirmed" })
         .eq("id", id)
+        .in("match_status", [row.match_status, "confirmed"])
         .eq("matched_profile_id", row.matched_profile_id);
       update = asShown(update, "detected_name", row.detected_name);
       update = asShown(update, "detected_sis_id", row.detected_sis_id);

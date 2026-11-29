@@ -19,7 +19,7 @@ let mockRows: Record<string, unknown>[] = [];
 function mockChain(table: string) {
   const ops: Op[] = [];
   const chain: Record<string, unknown> = {};
-  for (const method of ["select", "eq", "is", "order", "not", "maybeSingle", "update", "single", "limit"])
+  for (const method of ["select", "eq", "in", "is", "order", "not", "maybeSingle", "update", "single", "limit"])
     chain[method] = (...args: unknown[]) => {
       ops.push([method, ...args]);
       return chain;
@@ -92,6 +92,7 @@ test("Confirm anyway is conditional on the student, name and SIS id that were sh
     expect.arrayContaining([
       ["update", { match_status: "confirmed" }],
       ["eq", "id", 1],
+      ["in", "match_status", ["suggested", "confirmed"]],
       ["eq", "matched_profile_id", "p1"],
       ["eq", "detected_name", "ALPHA TESTER"],
       ["eq", "detected_sis_id", "001234"]
@@ -110,6 +111,7 @@ test("a one-click confirm also requires the shown name; a name that changed unde
   await waitFor(() => expect(mockWrites).toHaveLength(1));
   expect(mockWrites[0]).toEqual(
     expect.arrayContaining([
+      ["in", "match_status", ["suggested", "confirmed"]],
       ["eq", "detected_name", "Tester, Alpha"],
       ["is", "detected_sis_id", null]
     ])
@@ -119,6 +121,24 @@ test("a one-click confirm also requires the shown name; a name that changed unde
       title: "This exam's match changed. Check it again before confirming."
     })
   );
+});
+
+test("a skipped exam can be confirmed, but only while it is still skipped", async () => {
+  // Another grader's newer Skip makes a Confirm from an older screen match nothing (#1270); a grader who
+  // sees the Skip can still confirm deliberately. Equivalent names, so one click writes.
+  mockRows = [row(1, { matched_profile_id: "p3", match_status: "skipped", detected_name: "Alpha Tester" })];
+  review();
+  await screen.findByText("skipped");
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Confirm" })));
+  await waitFor(() => expect(mockWrites).toHaveLength(1));
+  expect(mockWrites[0]).toEqual(
+    expect.arrayContaining([
+      ["update", { match_status: "confirmed" }],
+      ["in", "match_status", ["skipped", "confirmed"]],
+      ["eq", "matched_profile_id", "p3"]
+    ])
+  );
+  expect(mockToastError).not.toHaveBeenCalled();
 });
 
 test("picking a student and skipping apply only to the exam as shown, and a miss is reported", async () => {
