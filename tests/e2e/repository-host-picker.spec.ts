@@ -9,7 +9,6 @@ import type { Page } from "@playwright/test";
 import { expect, test } from "../global-setup";
 import { TZDate } from "@date-fns/tz";
 import { addDays } from "date-fns";
-import { FORGEJO_AUTOGRADER_REQUIRED_REASON } from "@/lib/gitProviderOptions";
 import {
   createClass,
   createUserInClass,
@@ -187,10 +186,17 @@ test.describe("Repository host picker and GitHub prompts", () => {
     await expect(repoMode.locator('option[value="template_with_student_forks"]')).toBeDisabled();
     await expect(repoMode.locator('option[value="fork_from_prior_assignment"]')).toBeDisabled();
     await expect(repoMode.locator('option[value="template_only_staff"]')).toBeEnabled();
-    // On Forgejo a push only becomes a submission through a grading run, so the autograder is held on.
-    await expect(page.getByRole("checkbox", { name: /Enable autograder/i })).toBeDisabled();
-    await expect(page.getByRole("checkbox", { name: /Enable autograder/i })).toBeChecked();
-    await expect(page.getByText(FORGEJO_AUTOGRADER_REQUIRED_REASON)).toBeVisible();
+    // The autograder is the instructor's choice on Forgejo: with it off, each push becomes a submission (#1430).
+    const autograder = page.getByRole("checkbox", { name: /Enable autograder/i });
+    await expect(autograder).toBeEnabled();
+    await expect(autograder).toBeChecked();
+    await autograder.click();
+    await expect(autograder).not.toBeChecked();
+    await expect(
+      page.getByText(/Each push to the default branch of a student repository creates a submission/)
+    ).toBeVisible();
+    await autograder.click();
+    await expect(autograder).toBeChecked();
     await expect(page.getByRole("checkbox", { name: /Block force-push to default branch/i })).toBeDisabled();
     await expect(page.getByRole("checkbox", { name: /Block force-push to default branch/i })).not.toBeChecked();
     await expect(page.getByText("Branch protection is only applied to GitHub repositories.")).toBeVisible();

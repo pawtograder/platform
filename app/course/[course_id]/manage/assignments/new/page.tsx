@@ -229,10 +229,9 @@ export default function NewAssignmentPage() {
               // grader_results, which is why the backfill migration excludes them too. Otherwise
               // it's the instructor's choice: unchecking it gives a "repo only" assignment (#895),
               // where the handout is created without grade.yml so no Actions ever run. Instructors
-              // can still toggle this later on the autograder config page.
-              // A Forgejo assignment always has one: without push-direct submissions on Forgejo, a
-              // push only becomes a submission through a grading run (FORGEJO_AUTOGRADER_REQUIRED_REASON).
-              has_autograder: !isNoRepo && !isPr && (isForgejo || getValues("has_autograder") !== false),
+              // can still toggle this later on the autograder config page. The same holds on Forgejo,
+              // where forgejo-repo-webhook turns each push into a submission when it is off (#1430).
+              has_autograder: !isNoRepo && !isPr && getValues("has_autograder") !== false,
               has_handgrader: true,
               class_id: Number.parseInt(course_id as string),
               // Pinned to individual for quiz/exam/survey, for the same reason repo_mode is

@@ -23,15 +23,6 @@ export type ForgejoWorkflowChange = {
   headSha: string | null;
 };
 
-/**
- * Why a Forgejo assignment can't turn its autograder off. handleForgejoPush records check rows only,
- * so a push becomes a submission through a grading run and nothing else. Lift this once push-direct
- * submissions exist on Forgejo.
- */
-export const FORGEJO_AUTOGRADER_REQUIRED_MESSAGE =
-  "The autograder can't be turned off on a Forgejo assignment yet. On Forgejo a push only becomes a " +
-  "submission through a grading run, so students would have no way to submit.";
-
 const ENABLE_COMMIT_MESSAGE = "Enable autograder workflow: this assignment has an autograder";
 const DISABLE_COMMIT_MESSAGE = "Disable autograder workflow: this assignment has no autograder";
 
@@ -106,8 +97,8 @@ export type ForgejoSyncAssignment = {
 };
 
 export type ForgejoSyncResult = {
-  action: "added" | "unchanged";
-  has_autograder: true;
+  action: "added" | "removed" | "unchanged";
+  has_autograder: boolean;
   template_repo: string;
   existing_repositories_unchanged: number;
   /** The handout already holds the workflow, but recording its hash or revision failed; a re-sync repairs it. */
@@ -115,8 +106,10 @@ export type ForgejoSyncResult = {
 };
 
 /**
- * Turns the autograder on for a Forgejo handout. Turning it off is refused (FORGEJO_AUTOGRADER_REQUIRED_MESSAGE).
- * The handout must be in the class's org: the admin credential can write any repo on the instance.
+ * Brings a Forgejo handout's grade.yml in line with `hasAutograder`: on restores or adds it, off parks
+ * it as grade.yml.disabled. With the autograder off, forgejo-repo-webhook turns each push into a
+ * submission directly (#1430). The handout must be in the class's org: the admin credential can
+ * write any repo on the instance.
  */
 export async function syncForgejoAssignmentWorkflow(
   supabase: SupabaseClient<Database>,
@@ -126,7 +119,6 @@ export async function syncForgejoAssignmentWorkflow(
   gradingServer: string,
   ops?: ForgejoWorkflowOps
 ): Promise<ForgejoSyncResult> {
-  if (!hasAutograder) throw new UserVisibleError(FORGEJO_AUTOGRADER_REQUIRED_MESSAGE, 409);
   const org = classForgejoOrg({ forgejo_org: assignment.forgejo_org, slug: assignment.class_slug });
   const owner = assignment.template_repo.split("/")[0]?.toLowerCase();
   if (owner !== org) {
@@ -148,7 +140,7 @@ export async function syncForgejoAssignmentWorkflow(
     a.repo_mode !== "none" &&
     a.repo_mode !== "no_submission" &&
     a.has_autograder !== false;
-  const disagreeing = sharers.filter((a) => !effective(a));
+  const disagreeing = sharers.filter((a) => effective(a) !== hasAutograder);
   if (disagreeing.length > 0) {
     throw new UserVisibleError(
       `The handout ${assignment.template_repo} is also used by ${disagreeing.length} other assignment` +
@@ -167,39 +159,41 @@ export async function syncForgejoAssignmentWorkflow(
     .eq("git_provider", "forgejo");
   if (repoCountError) throw repoCountError;
 
-  const attempt = () => syncForgejoGradeWorkflow(config, assignment.template_repo, true, gradingServer, ops);
+  const attempt = () => syncForgejoGradeWorkflow(config, assignment.template_repo, hasAutograder, gradingServer, ops);
   let change: ForgejoWorkflowChange;
   try {
     change = await attempt();
   } catch (first) {
-    // Two enables can both read grade.yml as absent, and Forgejo rejects the second commit. Reading
-    // again lets the loser find the winner's file instead of failing, which the caller would answer
-    // by putting the flag back to off while grade.yml is live.
+    // Two enables can both read grade.yml as absent (or two disables both read it as live), and
+    // Forgejo rejects the second commit. Reading again lets the loser find the winner's change
+    // instead of failing, which the caller would answer by restoring the old flag over it.
     try {
       change = await attempt();
     } catch {
       const msg = first instanceof Error ? first.message : String(first);
       throw new UserVisibleError(
-        `Could not add ${FORGEJO_GRADE_WORKFLOW_PATH} to ${assignment.template_repo}. Please try again: ${msg}`,
+        `Could not ${hasAutograder ? "add" : "disable"} ${FORGEJO_GRADE_WORKFLOW_PATH} in ${assignment.template_repo}. ` +
+          `Please try again: ${msg}`,
         502
       );
     }
   }
 
-  // Past this point the handout holds the workflow, so a failed write is returned rather than
-  // thrown: a thrown error would make the caller restore the old flag.
+  // Past this point the handout holds the requested state, so a failed write is returned rather
+  // than thrown: a thrown error would make the caller restore the old flag.
   const wrote = change.commitSha !== null;
   let hashRepaired = false;
   let recordError: string | undefined;
   try {
-    // A concurrent disable request saves false before it is refused. Setting the flag back here,
-    // after the commit, means the saved flag can't end up off while grade.yml is live.
+    // A concurrent request for the opposite setting saves its flag before its own sync runs.
+    // Writing the flag again here, after the commit, means the saved flag can't end up on while
+    // grade.yml is parked, or off while it is live.
     const { error: flagError } = await supabase
       .from("assignments")
-      .update({ has_autograder: true })
+      .update({ has_autograder: hasAutograder })
       .in("id", ids)
       .eq("git_provider", "forgejo")
-      .eq("has_autograder", false);
+      .eq("has_autograder", !hasAutograder);
     if (flagError) throw flagError;
     if (change.liveWorkflow !== null) {
       // Grading checks grade.yml against workflow_sha. Compared with the live file rather than
@@ -230,8 +224,8 @@ export async function syncForgejoAssignmentWorkflow(
   }
 
   return {
-    action: wrote ? "added" : "unchanged",
-    has_autograder: true,
+    action: wrote ? (hasAutograder ? "added" : "removed") : "unchanged",
+    has_autograder: hasAutograder,
     template_repo: assignment.template_repo,
     // A repaired hash means an earlier attempt committed the workflow, so the same repos lack it.
     existing_repositories_unchanged: wrote || hashRepaired ? (existingRepos ?? 0) : 0,

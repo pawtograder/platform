@@ -230,15 +230,50 @@ Deno.test("sync: enabling writes the workflow, keeps the flag on, sets the hash,
   ]);
 });
 
-Deno.test("sync: disabling is refused before anything is read or written", async () => {
-  const { client, writes, reads } = fakeSupabase([]);
+Deno.test(
+  "sync: disabling parks the workflow, keeps the flag off, leaves the hash, then pins the new head",
+  async () => {
+    const { client, writes } = fakeSupabase([sharer({ has_autograder: false })], 3);
+    const { ops, changes } = stubRepo({ [LIVE]: "custom" });
+    const result = await syncForgejoAssignmentWorkflow(client, config, assignment, false, server, ops);
+    assertEquals(result, {
+      action: "removed",
+      has_autograder: false,
+      template_repo: repo,
+      existing_repositories_unchanged: 3
+    });
+    assertEquals(changes.length, 1);
+    assertEquals(changes[0].changes[0].path, PARKED);
+    assertEquals(writes, [
+      {
+        table: "assignments",
+        values: { has_autograder: false },
+        filters: [ids([7, 8]), "eq git_provider forgejo", "eq has_autograder true"]
+      },
+      pinWrite("c0ffee", [7, 8])
+    ]);
+  }
+);
+
+Deno.test("sync: disabling a handout already without grade.yml commits nothing", async () => {
+  const { client } = fakeSupabase([], 2);
+  const { ops, changes } = stubRepo({ [PARKED]: "custom" });
+  const result = await syncForgejoAssignmentWorkflow(client, config, assignment, false, server, ops);
+  assertEquals(result.action, "unchanged");
+  assertEquals(result.has_autograder, false);
+  assertEquals(result.existing_repositories_unchanged, 0);
+  assertEquals(changes, []);
+});
+
+Deno.test("sync: another assignment on the handout with the autograder on refuses a disable", async () => {
+  const { client, writes } = fakeSupabase([sharer({ repo_mode: "template_only_staff" })]);
   const { ops, changes } = stubRepo({ [LIVE]: "custom" });
   await assertRejects(
     () => syncForgejoAssignmentWorkflow(client, config, assignment, false, server, ops),
     UserVisibleError,
-    "can't be turned off on a Forgejo assignment"
+    "1 other assignment with a different autograder setting"
   );
-  assertEquals([writes, reads, changes], [[], [], []]);
+  assertEquals([writes, changes], [[], []]);
 });
 
 Deno.test("sync: the handout's other assignments are looked up on Forgejo only, case-insensitively", async () => {
