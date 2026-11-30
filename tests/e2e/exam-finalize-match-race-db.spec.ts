@@ -366,3 +366,44 @@ test.describe("finalize cannot split a scanned exam between two students (#1270)
     expect(bobSub).toHaveLength(1);
   });
 });
+
+test.describe("Create can't cut off a Retry that is running (#1270)", () => {
+  test("Create sent while Retry is committing waits for it, then is refused with nothing queued", async () => {
+    const { instructor, rowId } = await seedConfirmedRow();
+    const { data: row } = await supabase.from("exam_scanned_submissions").select("batch_id").eq("id", rowId).single();
+    const batchId = row!.batch_id;
+    expect((await supabase.from("exam_scan_batches").update({ status: "error" }).eq("id", batchId)).error).toBeNull();
+    const retry = await privilegedClient();
+    const create = await privilegedClient();
+    const monitor = await privilegedClient();
+    try {
+      const [retryPid, createPid] = [await backendPid(retry), await backendPid(create)];
+      // What enqueue_exam_process_batch does before it queues any work: lock the batch, set 'ocr'.
+      // Done by hand because this batch has no scan pages, so the real RPC would refuse it.
+      await retry.query("BEGIN");
+      await retry.query("SELECT status FROM public.exam_scan_batches WHERE id = $1 FOR UPDATE", [batchId]);
+      await retry.query("UPDATE public.exam_scan_batches SET status = 'ocr', error = NULL WHERE id = $1", [batchId]);
+      // Grader A's Create, from a screen that still shows the error.
+      await beginAsUser(create, instructor.user_id);
+      const pending = create.query("SELECT public.enqueue_exam_finalize($1) AS queued", [batchId]).then(
+        () => "queued",
+        (e: Error) => e.message
+      );
+      const blocked = await waitUntilBlocked(monitor, createPid, retryPid, 5000);
+      expect(blocked.observed).toBe(true);
+      await retry.query("COMMIT");
+      expect(await pending).toMatch(/is still being processed \(status ocr\)/);
+      await create.query("ROLLBACK");
+
+      const { rows } = await monitor.query<{ status: string; queued: number }>(
+        `SELECT b.status, (SELECT count(*)::int FROM pgmq.q_exam_processing q
+                            WHERE q.message->>'method' = 'finalize' AND q.message->>'batch_id' = b.id::text) AS queued
+           FROM public.exam_scan_batches b WHERE b.id = $1`,
+        [batchId]
+      );
+      expect(rows[0]).toEqual({ status: "ocr", queued: 0 });
+    } finally {
+      await Promise.all([retry.end(), create.end(), monitor.end()]);
+    }
+  });
+});

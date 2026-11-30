@@ -173,7 +173,7 @@ test.describe("Scan & Match progress and refresh (#1262)", () => {
 async function scannedRow(batchId: number, examIndex: number) {
   const { data } = await supabase
     .from("exam_scanned_submissions")
-    .select("id, matched_profile_id, match_status, match_confidence")
+    .select("id, matched_profile_id, match_status, match_confidence, finalized_at")
     .eq("batch_id", batchId)
     .eq("exam_index", examIndex)
     .single();
@@ -391,6 +391,39 @@ test.describe("Match review after an error (#1270)", () => {
     expect((await scannedRow(batchId, 1)).matched_profile_id).toBe(bob.private_profile_id);
     // Back in review, the rows can be worked on again.
     await expect(page.getByLabel("Student for exam #2").filter({ visible: true })).toBeEnabled();
+  });
+
+  test("Create from an out-of-date errored screen is refused while another grader's Retry is running", async ({
+    page
+  }) => {
+    test.setTimeout(180_000);
+    const { course, instructor, alice, assignment, batchId } = await erroredBatch("stale create", "alice");
+    await loginAsUser(page, instructor, course);
+    await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
+    const create = page.getByRole("button", { name: "Create 1 submission(s)" });
+    await expect(create).toBeEnabled();
+
+    // Another grader clicked Retry processing and the batch is reading pages again. Set by hand, so
+    // the state holds still instead of racing the worker. This page doesn't poll an errored batch,
+    // so it still offers Create.
+    expect((await supabase.from("exam_scan_batches").update({ status: "ocr" }).eq("id", batchId)).error).toBeNull();
+    await create.click();
+
+    // Accepting it moved the batch to finalizing, so Retry's match job did nothing and the batch
+    // completed with Bob still undecided, where no one could match him any more.
+    await expect(toast(page, "Finalize failed")).toHaveCount(1);
+    await runExamWorker();
+    expect(await batchStatus(batchId)).toBe("ocr");
+    expect(await scannedRow(batchId, 0)).toMatchObject({ match_status: "confirmed", finalized_at: null });
+    // The refusal reloads the page, which now shows the batch reading pages.
+    await expect(page.getByText(/^Reading pages:/).filter({ visible: true })).toBeVisible();
+
+    // When Retry's match job finishes, the batch is back in review and Bob can still be decided.
+    expect((await supabase.from("exam_scan_batches").update({ status: "review" }).eq("id", batchId)).error).toBeNull();
+    await expectRosterSelection(page, 2, "Bob Jones");
+    await examRow(page, 2).getByRole("button", { name: "Confirm" }).click();
+    await expect.poll(async () => (await scannedRow(batchId, 1)).match_status).toBe("confirmed");
+    expect(await scannedRow(batchId, 0)).toMatchObject({ matched_profile_id: alice.private_profile_id });
   });
 });
 

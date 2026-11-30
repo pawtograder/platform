@@ -374,6 +374,10 @@ export default function MatchReview({
       await onBatchChanged();
     } catch (e) {
       toaster.error({ title: "Finalize failed", description: getUserFacingErrorMessage(e, { role: errorRole }) });
+      // A refusal usually means this screen is out of date, for example another grader's Retry
+      // processing is running. Reload so the page shows the batch as it is now.
+      await load();
+      await onBatchChanged();
     } finally {
       setBusy(false);
     }

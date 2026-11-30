@@ -277,7 +277,7 @@ function ExamScansPageContent() {
                 <Text fontSize="sm" mb={2}>
                   {isIncompleteUpload(b)
                     ? "Some pages of this scan were not uploaded. Upload the PDF again as a new batch."
-                    : "Retry processing reads any pages that were not read, matches names again and returns the batch to review. Confirmed matches are kept; picks you have not confirmed may change. If exams below are confirmed but not finished, Create submissions finishes them without retrying."}
+                    : "Retry processing reads any pages that were not read, matches names again and returns the batch to review. Confirmed matches are kept; picks you have not confirmed may change. If exams below are confirmed but not finished, Create submissions finishes them without retrying; once the batch is complete, exams that are not confirmed can no longer be matched."}
                 </Text>
               )}
               {/* An errored batch keeps its matches visible, read-only (#1270). */}
