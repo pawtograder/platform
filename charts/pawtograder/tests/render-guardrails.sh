@@ -3353,6 +3353,30 @@ elif ! grep -qF "key: apps/pawtograder/coder-external-auth-staging" "$OUTFILE" \
   || ! grep -qF 'CODER_EXTERNAL_AUTH_0_TYPE: "github"' "$OUTFILE"; then
   echo "FAIL [$label]: missing the ExternalSecret path or the github provider"; FAILED=1
 else echo "ok   [$label]"; fi
+CA_ES=("${SSO_ES[@]}" --set forgejoCoderSecrets.externalSecret.coderApiPath=apps/t/coder-api)
+apps_has "coder api: the edge functions' token Secret syncs from coderApiPath" yes "key: apps/t/coder-api" \
+  "${CA_ES[@]}" "${SSO_ONLY[@]}"
+apps_has "coder api: the Secret carries CODER_API_TOKEN" yes "secretKey: CODER_API_TOKEN" \
+  "${CA_ES[@]}" "${SSO_ONLY[@]}"
+apps_has "coder api: it is named for edgeFunctions.envFromSecrets" yes "name: pawtograder-coder-api" \
+  "${CA_ES[@]}" "${SSO_ONLY[@]}"
+apps_has "coder api: without coderApiPath the Secret stays hand-made" no "pawtograder-coder-api" \
+  "${SSO_ES[@]}" "${SSO_ONLY[@]}"
+apps_has "coder api: with coder off, no token ExternalSecret" no "pawtograder-coder-api" \
+  "${CA_ES[@]}" --set coder.enabled=false "${SSO_ONLY[@]}"
+for k in forgejoPath coderPath forgejoOAuthPath coderOIDCPath coderExternalAuthPath; do
+  p="$(printf '%s\n' "${SSO_ES[@]}" | sed -n "s|^forgejoCoderSecrets.externalSecret.$k=||p")"
+  apps_refused "coder api: coderApiPath equal to $k is refused" "coderApiPath is \"/$p/\", the same path as $k" \
+    "${SSO_ES[@]}" --set "forgejoCoderSecrets.externalSecret.coderApiPath=/$p/"
+done
+label="coder api: staging syncs the edge functions' Coder token from its own OpenBao path"
+if ! helm template pawtograder "$CHART" -n pawtograder-staging -f "$CHART/examples/values-staging.yaml" \
+  >"$OUTFILE" 2>"$ERRFILE"; then
+  echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+elif ! grep -qF "key: apps/pawtograder/coder-api-staging" "$OUTFILE" \
+  || ! grep -qF "name: pawtograder-coder-api" "$OUTFILE"; then
+  echo "FAIL [$label]: missing the pawtograder-coder-api ExternalSecret"; FAILED=1
+else echo "ok   [$label]"; fi
 label="sso: staging syncs both clients from OpenBao and turns on Coder's OIDC"
 if ! helm template pawtograder "$CHART" -n pawtograder-staging -f "$CHART/examples/values-staging.yaml" \
   >"$OUTFILE" 2>"$ERRFILE"; then

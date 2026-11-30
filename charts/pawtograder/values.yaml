@@ -3085,6 +3085,11 @@ forgejoCoderSecrets:
     # forgejoRunner.actions.tokenSecret (key token). Empty: create those Secrets by hand.
     runnerPath: ""
     coderExternalAuthPath: ""
+    # With coder on: the path holding CODER_API_TOKEN, a Coder owner's API token, written by
+    # scripts/setup-openbao-edge-functions.sh --bundle coder-api. Syncs <release>-coder-api, which
+    # the edge functions read through edgeFunctions.envFromSecrets. workspace-open and
+    # workspace-status answer 503 without the token. Empty: create that Secret by hand.
+    coderApiPath: ""
     storeName: openbao
     storeKind: ClusterSecretStore
     refreshInterval: 1h

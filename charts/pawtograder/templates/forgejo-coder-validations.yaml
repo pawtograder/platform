@@ -12,7 +12,7 @@
 {{- /* The setup scripts' kv put replaces the whole secret, so a shared path wipes another's keys. */}}
 {{- $clientKeys := list "forgejoOAuthPath" "coderOIDCPath" "coderExternalAuthPath" }}
 {{- $norm := dict }}
-{{- range $key := concat (list "forgejoPath" "coderPath" "runnerPath") $clientKeys }}
+{{- range $key := concat (list "forgejoPath" "coderPath" "runnerPath" "coderApiPath") $clientKeys }}
 {{- $_ := set $norm $key (trimAll "/" (toString (index $es $key | default ""))) }}
 {{- end }}
 {{- $appPaths := compact (list $norm.forgejoPath $norm.coderPath) }}
@@ -32,6 +32,14 @@
 {{- range $key := concat (list "forgejoPath" "coderPath") $clientKeys }}
 {{- if eq $norm.runnerPath (index $norm $key) }}
 {{- fail (printf "forgejoCoderSecrets.externalSecret.runnerPath is %q, the same path as %s; give the runner tokens their own path" (index $es "runnerPath") $key) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- /* setup-openbao-edge-functions.sh --bundle coder-api's kv put replaces its whole path too. */}}
+{{- if $norm.coderApiPath }}
+{{- range $key := concat (list "forgejoPath" "coderPath" "runnerPath") $clientKeys }}
+{{- if eq $norm.coderApiPath (index $norm $key) }}
+{{- fail (printf "forgejoCoderSecrets.externalSecret.coderApiPath is %q, the same path as %s; give the Coder API token its own path" (index $es "coderApiPath") $key) }}
 {{- end }}
 {{- end }}
 {{- end }}

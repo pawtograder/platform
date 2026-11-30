@@ -38,7 +38,10 @@
 #                                        (a Coder owner's API token for workspace-open, which
 #                                        creates students' Coder users and workspaces and reads
 #                                        their OIDC link. CODER_URL is not here: the chart sets
-#                                        it from CODER_ACCESS_URL. Not coder-<env>, which holds
+#                                        it from CODER_ACCESS_URL. The chart syncs it into
+#                                        pawtograder-coder-api when
+#                                        forgejoCoderSecrets.externalSecret.coderApiPath
+#                                        names this path. Not coder-<env>, which holds
 #                                        Coder's own admin and database passwords:
 #                                        scripts/setup-openbao-forgejo-coder.sh.)
 #   apps/pawtograder/aws-chime-<env>     AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,

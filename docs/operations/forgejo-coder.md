@@ -89,12 +89,20 @@ workspace functions answer 503. For a Forgejo repository, the staff file tools
 Test Assignment's "Create my test repo" answer 503 `Forgejo is not set up on
 this deployment` without the Forgejo values.
 
+Without `CODER_API_TOKEN`, students see `Could not reach your workspace: Coder
+workspaces are not set up on this deployment`, even with Coder itself up.
+
 To supply the two edge Secrets, write OpenBao with
 `scripts/setup-openbao-edge-functions.sh --env staging --bundle forgejo-webhook --from-file <file>`
 (key `FORGEJO_WEBHOOK_SECRET` at `kv/apps/pawtograder/forgejo-webhook-staging`)
 or `--bundle coder-api` (key `CODER_API_TOKEN` at
-`kv/apps/pawtograder/coder-api-staging`). Add ExternalSecrets
-`pawtograder-forgejo-webhook` and `pawtograder-coder-api` outside the chart.
+`kv/apps/pawtograder/coder-api-staging`). For `CODER_API_TOKEN`, create a
+token as a Coder owner (`coder tokens create --name pawtograder-edge-functions
+--lifetime <duration>`, run while logged in as the owner in
+`pawtograder-coder-admin`). The chart renders the `pawtograder-coder-api`
+ExternalSecret from `forgejoCoderSecrets.externalSecret.coderApiPath`, which
+staging sets. Until the OpenBao path exists, that ExternalSecret reports a sync
+error. Add the `pawtograder-forgejo-webhook` ExternalSecret outside the chart.
 Once `kubectl -n "$NS" get externalsecret` shows them synced, restart both
 functions Deployments and wait for each:
 
