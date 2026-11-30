@@ -199,7 +199,8 @@ export const PartCard = memo(function PartCard({
                     <VStack align="start" gap={0}>
                       <Text>Standard</Text>
                       <Text fontSize="xs" color="fg.muted">
-                        Graded once per submission by one assigned grader.
+                        The part is graded once for the whole submission. On a group submission, every member of the
+                        group receives the same score for it. Most parts use this mode.
                       </Text>
                     </VStack>
                   </Radio>
