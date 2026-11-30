@@ -1,0 +1,182 @@
+/**
+ * Pure helpers for showing one grade target's slice of a grading review, mirroring the per-student
+ * branch of `_submission_review_recompute_scores` (see
+ * supabase/migrations/20260811120000_restore_per_student_tweaks_in_recompute.sql):
+ *   - shared parts (neither individual-grading nor assign-to-student) count every comment for everyone;
+ *   - individual-grading parts count only comments targeted at that student;
+ *   - assign-to-student parts count every comment on the part, for the assigned student only.
+ * These helpers decide what to show; the authoritative numbers stay in the DB.
+ */
+
+export type RubricPartMode = {
+  id: number;
+  is_individual_grading?: boolean | null;
+  is_assign_to_student?: boolean | null;
+};
+
+/** How a criterion's comments relate to the student being viewed. */
+export type CriterionScope =
+  /** The criterion belongs to another student (assign-to-student part). Not shown, not counted. */
+  | { kind: "excluded" }
+  /** Every comment on the criterion counts (shared part, own assigned part, or aggregate view). */
+  | { kind: "all_comments" }
+  /** Only comments targeted at `target` count (individual-grading part). */
+  | { kind: "targeted_comments"; target: string };
+
+/**
+ * Which student's slice the hand-grading panel shows, or null for the aggregate (whole-review) view.
+ * A student sees their own slice. Staff see the submitter's slice on a non-group submission, and the
+ * aggregate on a group submission, matching the "Overall Score" (`total_score`) the submission
+ * layout shows staff when there is no single student to pick.
+ */
+export function resolveHandGradingTarget(input: {
+  isStaffViewer: boolean;
+  viewerProfileId: string | null | undefined;
+  submissionProfileId: string | null | undefined;
+  isGroupSubmission: boolean;
+}): string | null {
+  if (!input.isStaffViewer) return input.viewerProfileId ?? null;
+  if (!input.isGroupSubmission) return input.submissionProfileId ?? null;
+  return null;
+}
+
+/**
+ * The student an assign-to-student part belongs to. An unassigned part on a non-group submission
+ * belongs to the submitter; on a group submission it belongs to nobody.
+ */
+export function assignToStudentPartOwner(
+  partId: number,
+  assignments: unknown,
+  isGroupSubmission: boolean,
+  submissionProfileId: string | null | undefined
+): string | null {
+  if (assignments && typeof assignments === "object" && !Array.isArray(assignments)) {
+    const v = (assignments as Record<string, unknown>)[String(partId)];
+    if (typeof v === "string" && v !== "") return v;
+  }
+  return isGroupSubmission ? null : (submissionProfileId ?? null);
+}
+
+export function criterionScopeForTarget(input: {
+  part: RubricPartMode | null | undefined;
+  target: string | null;
+  assignments: unknown;
+  isGroupSubmission: boolean;
+  submissionProfileId: string | null | undefined;
+}): CriterionScope {
+  const { part, target } = input;
+  if (!part || target == null) return { kind: "all_comments" };
+  if (part.is_individual_grading) return { kind: "targeted_comments", target };
+  if (part.is_assign_to_student) {
+    const owner = assignToStudentPartOwner(
+      part.id,
+      input.assignments,
+      input.isGroupSubmission,
+      input.submissionProfileId
+    );
+    return owner === target ? { kind: "all_comments" } : { kind: "excluded" };
+  }
+  return { kind: "all_comments" };
+}
+
+/**
+ * Whether a comment shows under a criterion scope. On a non-group submission an untargeted comment
+ * on an individual-grading part can only be about the submitter, so it is shown too (comments made
+ * before such parts were targeted at the submitter carry a null target).
+ */
+export function commentInScope(
+  comment: { target_student_profile_id?: string | null },
+  scope: CriterionScope,
+  isGroupSubmission: boolean
+): boolean {
+  switch (scope.kind) {
+    case "excluded":
+      return false;
+    case "all_comments":
+      return true;
+    case "targeted_comments":
+      return (
+        comment.target_student_profile_id === scope.target ||
+        (!isGroupSubmission && comment.target_student_profile_id == null)
+      );
+  }
+}
+
+function finiteNumber(raw: unknown): number | null {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string" && raw.trim() !== "") {
+    const n = Number(raw);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+function numberMap(value: unknown): Record<string, number> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const n = finiteNumber(v);
+    if (n !== null) out[k] = n;
+  }
+  return out;
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+export type HandGradingReviewFields = {
+  total_score: number | null;
+  total_autograde_score?: number | null;
+  tweak?: number | null;
+  per_student_tweaks?: unknown;
+  per_student_grading_totals?: unknown;
+  individual_scores?: unknown;
+};
+
+/**
+ * The hand-grading share of the DB total for `target` (null = aggregate): the displayed total minus
+ * the autograder score, the shared tweak, and the per-student tweak(s) folded into that total. Uses
+ * the same source order as getDisplayedGradingTotalForStudent. Because the DB total is capped and
+ * floored, so is this; it is the number that makes the grade ledger add up.
+ */
+export function handGradingContributionFromReview(
+  review: HandGradingReviewFields | null | undefined,
+  target: string | null
+): number | null {
+  if (!review) return null;
+  const auto = finiteNumber(review.total_autograde_score) ?? 0;
+  const tweak = finiteNumber(review.tweak) ?? 0;
+  const perStudentTweaks = numberMap(review.per_student_tweaks);
+  if (target != null) {
+    const line = numberMap(review.per_student_grading_totals)[target];
+    if (line !== undefined) return round2(line - auto - tweak - (perStudentTweaks[target] ?? 0));
+    // individual_scores is already a hand-only slice (no autograde or tweaks).
+    const individual = numberMap(review.individual_scores)[target];
+    if (individual !== undefined) return round2(individual);
+  }
+  const total = finiteNumber(review.total_score);
+  if (total === null) return null;
+  const sumPerStudent = Object.values(perStudentTweaks).reduce((a, b) => a + b, 0);
+  return round2(total - auto - tweak - sumPerStudent);
+}
+
+/**
+ * Whether a per-student line was reduced by the assignment cap: only when the rubric caps, the line
+ * sits at the assignment total, and its uncapped components (shared base + individual slice +
+ * per-student tweak) exceed it. A negative tweak or the 0 floor also make the line smaller than its
+ * parts, so "line < parts" alone is not evidence of capping.
+ */
+export function isPerStudentLineCapped(input: {
+  capsToAssignmentPoints: boolean | null | undefined;
+  line: number;
+  maxPoints: number | null | undefined;
+  sharedBase: number | null | undefined;
+  individual: number;
+  perStudentTweak: number;
+}): boolean {
+  const { capsToAssignmentPoints, line, maxPoints, sharedBase } = input;
+  if (!capsToAssignmentPoints || maxPoints == null || sharedBase == null) return false;
+  if (Math.abs(line - maxPoints) > 1e-6) return false;
+  return sharedBase + input.individual + input.perStudentTweak > maxPoints + 1e-6;
+}

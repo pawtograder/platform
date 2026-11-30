@@ -1,5 +1,6 @@
 "use client";
 
+import { Alert } from "@/components/ui/alert";
 import { Field } from "@/components/ui/field";
 import { Radio, RadioGroup } from "@/components/ui/radio";
 import { HydratedRubric, HydratedRubricCriteria, HydratedRubricPart } from "@/utils/supabase/DatabaseTypes";
@@ -12,6 +13,7 @@ import { CriterionCard } from "@/components/rubric-editor/CriterionCard";
 import { SortableList } from "@/components/rubric-editor/SortableList";
 import { CRITERIA_TEMPLATES, CriteriaTemplateKey } from "@/components/rubric-editor/templates";
 import { ValidationError, ValidationWarning } from "@/components/rubric-editor/validation";
+import { rubricPartModeLabel } from "@/lib/rubric/partModeWarnings";
 
 type PartMode = "standard" | "is_individual_grading" | "is_assign_to_student";
 
@@ -48,6 +50,9 @@ type PartCardProps = {
   pathPrefix: string;
   currentRubricReviewRound?: HydratedRubric["review_round"];
   referenceContext?: ReferenceEditorContext;
+  // False when the assignment can't have group submissions (group_config "individual"); the
+  // group grading modes then have no effect and the card says so. Defaults to true.
+  isGroupAssignment?: boolean;
 };
 
 const TEMPLATE_LABELS: Record<CriteriaTemplateKey, string> = {
@@ -69,7 +74,8 @@ export const PartCard = memo(function PartCard({
   validationWarnings = [],
   pathPrefix,
   currentRubricReviewRound,
-  referenceContext
+  referenceContext,
+  isGroupAssignment = true
 }: PartCardProps) {
   const [expanded, setExpanded] = useState(true);
   const partRef = useRef(part);
@@ -216,6 +222,18 @@ export const PartCard = memo(function PartCard({
               </Stack>
             </RadioGroup>
           </Field>
+          {mode !== "standard" && !isGroupAssignment && (
+            <Alert
+              status="warning"
+              variant="surface"
+              size="sm"
+              title={`${rubricPartModeLabel(mode)} has no effect on this assignment`}
+            >
+              This isn&apos;t a group assignment, so each submission has one student, who gets all of this part&apos;s
+              points exactly as with Standard. Switch to Standard, or change the assignment&apos;s group settings if it
+              is meant to be a group assignment.
+            </Alert>
+          )}
 
           <Box>
             <HStack justify="space-between" mb={2}>

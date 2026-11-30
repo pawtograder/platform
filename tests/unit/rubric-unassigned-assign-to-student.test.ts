@@ -1,0 +1,165 @@
+/**
+ * @jest-environment node
+ */
+import {
+  computeRubricGradingCompletion,
+  unassignedAssignToStudentMessage,
+  unassignedAssignToStudentParts
+} from "@/lib/rubricGradingCompletion";
+import type { RubricChecks, RubricCriteria, RubricPart } from "@/utils/supabase/DatabaseTypes";
+
+function part(overrides: Partial<RubricPart> = {}): RubricPart {
+  return {
+    id: 1,
+    name: "Part",
+    ordinal: 0,
+    is_individual_grading: false,
+    is_assign_to_student: false,
+    ...overrides
+  } as RubricPart;
+}
+
+const shared = part({ id: 10, name: "Shared design", ordinal: 0 });
+const presentation = part({ id: 20, name: "Presentation", ordinal: 2, is_assign_to_student: true });
+const demo = part({ id: 30, name: "Demo", ordinal: 1, is_assign_to_student: true });
+const parts = [shared, presentation, demo];
+
+describe("unassignedAssignToStudentParts", () => {
+  it("blocks an unassigned assign-to-student part on a group submission", () => {
+    expect(
+      unassignedAssignToStudentParts({
+        rubricParts: [shared, presentation],
+        rubricPartStudentAssignments: {},
+        isGroupSubmission: true,
+        rubricPartIdsInScope: null
+      }).map((p) => p.id)
+    ).toEqual([20]);
+  });
+
+  it("treats a missing map, a missing key, null and '' as unassigned", () => {
+    const maps: (Record<string, string | null> | null | undefined)[] = [
+      null,
+      undefined,
+      {},
+      { "20": null },
+      { "20": "" }
+    ];
+    for (const assignments of maps) {
+      expect(
+        unassignedAssignToStudentParts({
+          rubricParts: [presentation],
+          rubricPartStudentAssignments: assignments,
+          isGroupSubmission: true,
+          rubricPartIdsInScope: null
+        })
+      ).toHaveLength(1);
+    }
+  });
+
+  it("does not block once a group member is assigned", () => {
+    expect(
+      unassignedAssignToStudentParts({
+        rubricParts: parts,
+        rubricPartStudentAssignments: { "20": "student-a", "30": "student-b" },
+        isGroupSubmission: true,
+        rubricPartIdsInScope: null
+      })
+    ).toEqual([]);
+  });
+
+  it("never blocks a non-group submission: the part belongs to the sole submitter", () => {
+    expect(
+      unassignedAssignToStudentParts({
+        rubricParts: parts,
+        rubricPartStudentAssignments: {},
+        isGroupSubmission: false,
+        rubricPartIdsInScope: null
+      })
+    ).toEqual([]);
+  });
+
+  it("only considers parts in the review assignment's scope", () => {
+    expect(
+      unassignedAssignToStudentParts({
+        rubricParts: parts,
+        rubricPartStudentAssignments: {},
+        isGroupSubmission: true,
+        rubricPartIdsInScope: [10, 30]
+      }).map((p) => p.id)
+    ).toEqual([30]);
+    expect(
+      unassignedAssignToStudentParts({
+        rubricParts: parts,
+        rubricPartStudentAssignments: {},
+        isGroupSubmission: true,
+        rubricPartIdsInScope: [10]
+      })
+    ).toEqual([]);
+  });
+
+  it("returns parts in rubric order", () => {
+    expect(
+      unassignedAssignToStudentParts({
+        rubricParts: parts,
+        rubricPartStudentAssignments: {},
+        isGroupSubmission: true,
+        rubricPartIdsInScope: null
+      }).map((p) => p.name)
+    ).toEqual(["Demo", "Presentation"]);
+  });
+});
+
+describe("unassignedAssignToStudentMessage", () => {
+  it("names a single part", () => {
+    expect(unassignedAssignToStudentMessage([presentation])).toMatch(
+      /^Assign part "Presentation" to a group member before completing\./
+    );
+  });
+
+  it("names several parts and falls back to the id for an unnamed part", () => {
+    expect(unassignedAssignToStudentMessage([demo, part({ id: 99, name: " " })])).toMatch(
+      /^Assign parts "Demo", "Part #99" to a group member before completing\./
+    );
+  });
+});
+
+describe("computeRubricGradingCompletion with an unassigned assign-to-student part", () => {
+  const criteria = {
+    id: 200,
+    rubric_part_id: 20,
+    min_checks_per_submission: 1,
+    max_checks_per_submission: null
+  } as RubricCriteria;
+  const check = { id: 2000, rubric_criteria_id: 200, is_required: true, name: "Spoke clearly" } as RubricChecks;
+  const run = (isGroupSubmission: boolean, comments: { rubric_check_id: number }[]) =>
+    computeRubricGradingCompletion({
+      rubricChecks: [check],
+      allCriteria: [criteria],
+      rubricParts: [presentation],
+      comments,
+      rubricPartStudentAssignments: {},
+      isGroupSubmission,
+      gradeTargets: isGroupSubmission ? ["a", "b"] : ["solo"],
+      rubricPartIdsInScope: null
+    });
+
+  // Group: the grader must pick the student first; unassignedAssignToStudentParts reports that.
+  it("group: does not list the part's required check or criterion as missing", () => {
+    const result = run(true, []);
+    expect(result.missing_required_checks).toEqual([]);
+    expect(result.missing_required_criteria).toEqual([]);
+  });
+
+  // Solo: the submitter owns the part, so it is graded like an assigned one (server does the same).
+  it("solo: lists the required check and min criterion as missing when no comment exists", () => {
+    const result = run(false, []);
+    expect(result.missing_required_checks.map((c) => c.id)).toEqual([2000]);
+    expect(result.missing_required_criteria.map((c) => c.criteria.id)).toEqual([200]);
+  });
+
+  it("solo: is complete once the check is applied", () => {
+    const result = run(false, [{ rubric_check_id: 2000 }]);
+    expect(result.missing_required_checks).toEqual([]);
+    expect(result.missing_required_criteria).toEqual([]);
+  });
+});
