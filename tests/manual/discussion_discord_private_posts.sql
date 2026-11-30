@@ -1,4 +1,4 @@
--- Proof harness for sections 9 and 13 of 20261124150500_discussion_by_capability.sql: a private
+-- Proof harness for sections 9 and 13 of 20261128120000_discussion_by_capability.sql: a private
 -- (instructors_only) discussion post is never queued for Discord, a thread made private has its
 -- Discord message deleted, an edit to a posted
 -- thread updates its message in the channel it is in, and a thread made public is posted.
@@ -14,8 +14,8 @@
 -- edited (an update is queued), a never-posted one is edited (nothing is queued), and the posted one
 -- is made private (a delete is queued; its tracking row stays until the worker deletes the message,
 -- and the hourly sweep queues the delete again while it does). Then a posted thread moves to
--- another topic and is edited (the update names the old channel), and private threads are made
--- public (each is posted).
+-- another topic and is edited (the update names the old channel), private threads are made public
+-- (each is posted), and an edit after the topic is unlinked from Discord still updates the message.
 
 BEGIN;
 
@@ -181,6 +181,24 @@ BEGIN
   -- Its first post was one "New" send; being made public again queues a second.
   IF n <> 2 THEN RAISE EXCEPTION 'FAIL public: a thread made public again queued % new-post sends, expected 2', n; END IF;
   RAISE NOTICE 'PASS a thread made public is posted';
+
+  -- 8. The moved thread's topic is unlinked from Discord, then the thread is edited: its message is
+  -- still updated, in its own channel. A thread with no message in that topic isn't posted.
+  UPDATE public.discussion_topics SET discord_channel_id = NULL WHERE id = v_topic2;
+  UPDATE public.discussion_threads SET body = 'Edited after the unlink' WHERE id = v_moved;
+  SELECT count(*), (array_agg(message -> 'args' ORDER BY msg_id DESC))[1] INTO n, v_args FROM pgmq.q_discord_async_calls
+  WHERE message ->> 'resource_type' = 'discussion_thread' AND (message ->> 'resource_id')::bigint = v_moved
+    AND message ->> 'method' = 'update_message';
+  IF n <> 2 THEN RAISE EXCEPTION 'FAIL unlinked: queued % updates in all, expected 2', n; END IF;
+  IF v_args ->> 'channel_id' <> 'test-channel' OR v_args ->> 'message_id' <> 'moved-message' THEN
+    RAISE EXCEPTION 'FAIL unlinked: the update names %, expected moved-message in test-channel', v_args;
+  END IF;
+  INSERT INTO public.discussion_threads (class_id, topic_id, author, subject, body, is_question, instructors_only, draft)
+  VALUES (v_class, v_topic2, v_author, 'Unlinked post', 'Body', true, false, false) RETURNING id INTO v_private;
+  SELECT count(*) INTO n FROM pgmq.q_discord_async_calls
+  WHERE message ->> 'resource_type' = 'discussion_thread' AND (message ->> 'resource_id')::bigint = v_private;
+  IF n <> 0 THEN RAISE EXCEPTION 'FAIL unlinked: a new post in an unlinked topic queued % messages', n; END IF;
+  RAISE NOTICE 'PASS an edit after the topic is unlinked still updates the message';
 
   RAISE NOTICE 'ALL PASS';
 END $$;

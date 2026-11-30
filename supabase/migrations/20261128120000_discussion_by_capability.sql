@@ -44,9 +44,9 @@
 --      root must be that post's thread, so nobody posts into a thread they can't read.
 --  11. A reply in a private thread is always private, and only set_discussion_thread_visibility on
 --      a root changes a post's visibility. A post only moves to another thread through Mark
---      Duplicate. Existing public replies in private threads become private. Making a thread private
---      marks the replies it hides (hidden_with_thread), and making it public again shows only those,
---      so a reply that was private before stays private.
+--      Duplicate. Existing replies in private threads become private (see 11). Making a thread
+--      private marks the replies it hides (hidden_with_thread), and making it public again shows only
+--      those, so a reply that was private before stays private.
 --  12. Reading private posts: a private post is readable by staff, its own author and, when the
 --      thread's question is private, the question's author. Anyone else with a post in the thread
 --      could read it before. Realtime, reply notifications, unread marks and the email digest follow
@@ -617,6 +617,14 @@ BEGIN
     WHERE root = p_thread_id
       AND id != p_thread_id
       AND hidden_with_thread;
+    -- Its posts are new again to everyone in the class who hadn't read them. Hiding the thread kept
+    -- the read marks, so a post someone read stays read.
+    INSERT INTO public.discussion_thread_read_status (user_id, discussion_thread_id, discussion_thread_root_id)
+    SELECT ur.user_id, t.id, p_thread_id
+    FROM public.discussion_threads t
+    JOIN public.user_roles ur ON ur.class_id = t.class_id
+    WHERE t.root = p_thread_id AND NOT t.instructors_only
+    ON CONFLICT (user_id, discussion_thread_id) DO NOTHING;
   END IF;
 
 END;
@@ -638,10 +646,10 @@ GRANT EXECUTE ON FUNCTION public.set_discussion_thread_visibility(bigint, boolea
 -- The author rule above lets an author update their own post's columns that signed-in users may
 -- write (section 6: not its thread, class or visibility). This keeps pinning and topic changes to
 -- moderators, and marking an answer to the question's author and moderators, with the answer a reply
--- in the same thread. A new post can start pinned only if its author is a moderator, and can never
--- start with an answer (it has no replies yet). The author can only switch between the same person's
--- named and anonymous profile. Writes with no signed-in user (service role, migrations) aren't
--- checked.
+-- in the same thread that the question's readers can all read. A new post can start pinned only if its
+-- author is a moderator, and can never start with an answer (it has no replies yet). The author can
+-- only switch between the same person's named and anonymous profile. Writes with no signed-in user
+-- (service role, migrations) aren't checked.
 CREATE OR REPLACE FUNCTION public.discussion_threads_guard_moderation()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -750,8 +758,11 @@ BEGIN
       WHERE r.id = NEW.answer
         AND r.root = OLD.id
         AND r.id <> OLD.id
+        -- Everyone who reads the question reads the answer: a public reply, or one private only
+        -- because its thread is. A reply's visibility changes only with its thread's, so this holds.
+        AND (NOT r.instructors_only OR r.hidden_with_thread)
     ) THEN
-      RAISE EXCEPTION 'An answer must be a reply in the same thread'
+      RAISE EXCEPTION 'An answer must be a reply in the same thread that everyone who can read the question can read'
         USING ERRCODE = 'check_violation';
     END IF;
   END IF;
@@ -1069,7 +1080,8 @@ $function$;
 -- A private (instructors_only) question was posted to the class's Discord channel when created,
 -- published from a draft or answered. This skips private posts on all three paths, since they all
 -- call this function. Re-created from the live body (20260105120000_discord_discussion_integration.sql);
--- only the instructors_only filter is new.
+-- new are the instructors_only filter, the tracked message's channel and queued_at, and that a message
+-- already posted is updated even after its topic is unlinked from Discord.
 CREATE OR REPLACE FUNCTION public.enqueue_discord_discussion_thread_message(p_thread_id bigint, p_action text DEFAULT 'created'::text)
  RETURNS void
  LANGUAGE plpgsql
@@ -1124,11 +1136,6 @@ BEGIN
   FROM public.discussion_topics dtp
   WHERE dtp.id = v_thread.topic_id;
 
-  IF NOT FOUND OR v_topic.discord_channel_id IS NULL THEN
-    -- Topic not linked to Discord channel
-    RETURN;
-  END IF;
-
   -- Get class Discord info
   SELECT c.discord_server_id, c.slug, c.name
   INTO v_class
@@ -1137,6 +1144,21 @@ BEGIN
 
   -- Skip if no Discord server configured
   IF v_class.discord_server_id IS NULL THEN
+    RETURN;
+  END IF;
+
+  -- Check if message already exists (for updates)
+  -- With its channel (#1010): after a topic move, the message is still in the old topic's channel.
+  SELECT dm.discord_message_id, dm.discord_channel_id
+  INTO v_existing_message_id, v_existing_channel_id
+  FROM public.discord_messages dm
+  WHERE dm.class_id = v_thread.class_id
+    AND dm.resource_type::text = 'discussion_thread'
+    AND dm.resource_id = p_thread_id;
+
+  -- A new message needs the topic's channel. A message already posted is still updated after its
+  -- topic is unlinked from Discord (#1010).
+  IF v_existing_message_id IS NULL AND v_topic.discord_channel_id IS NULL THEN
     RETURN;
   END IF;
 
@@ -1228,15 +1250,6 @@ BEGIN
     )
   );
 
-  -- Check if message already exists (for updates)
-  -- With its channel (#1010): after a topic move, the message is still in the old topic's channel.
-  SELECT dm.discord_message_id, dm.discord_channel_id
-  INTO v_existing_message_id, v_existing_channel_id
-  FROM public.discord_messages dm
-  WHERE dm.class_id = v_thread.class_id
-    AND dm.resource_type::text = 'discussion_thread'
-    AND dm.resource_id = p_thread_id;
-
   IF v_existing_message_id IS NOT NULL THEN
     -- Update existing message
     PERFORM pgmq_public.send(
@@ -1293,11 +1306,11 @@ GRANT EXECUTE ON FUNCTION public.enqueue_discord_discussion_thread_message(bigin
 --   - a new question (no parent) can't name another thread as its root;
 --   - a reply's parent and its thread must be posts the user can see, in the same class as the reply,
 --     and its root must be the parent's thread;
---   - a reply in a private thread is always private.
+--   - a reply in a private thread, or under a post that is private on its own, is private.
 -- This function is SECURITY INVOKER on purpose: it runs as the signed-in user, so reading the parent
 -- follows discussion_threads' own SELECT policy, with no copy of its rules here. Writes with no
--- signed-in user (service role, seeding) aren't checked, but a reply they write in a private thread
--- is still made private with it.
+-- signed-in user (service role, seeding) aren't checked, but their replies' visibility is set the
+-- same way.
 CREATE OR REPLACE FUNCTION public.discussion_threads_guard_reply_target()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -1310,6 +1323,7 @@ DECLARE
   v_parent_root bigint;
   v_root_private boolean;
   v_root_class_id bigint;
+  v_parent_private_alone boolean;
 BEGIN
   IF NEW.parent IS NULL THEN
     IF v_signed_in AND NEW.root IS NOT NULL AND NEW.root IS DISTINCT FROM NEW.id THEN
@@ -1346,16 +1360,17 @@ BEGIN
       USING ERRCODE = 'insufficient_privilege';
   END IF;
 
-  -- A reply in a private thread is always private (rule A), whatever the client sent, for every
-  -- writer: private with the thread (hidden_with_thread, so its question's author reads it and it is
-  -- shown again if the thread is made public), unless it answers a post that is private on its own.
-  IF v_root_private THEN
-    NEW.instructors_only := true;
-    NEW.hidden_with_thread := NOT EXISTS (
-      SELECT 1 FROM public.discussion_threads p
-      WHERE p.id = NEW.parent AND p.id <> NEW.root AND p.instructors_only AND NOT p.hidden_with_thread
-    );
-  END IF;
+  -- What a reply inherits is decided here, when it is saved, for every writer: the client only says
+  -- whether it asks to be private (the composer sends nothing, so a visibility it loaded earlier
+  -- can't leak in). A reply in a private thread is private with the thread (rule A: hidden_with_thread,
+  -- so its question's author reads it and it is shown again if the thread is made public), unless it
+  -- answers a post that is private on its own; then, as when its author asks, it is private on its own.
+  v_parent_private_alone := EXISTS (
+    SELECT 1 FROM public.discussion_threads p
+    WHERE p.id = NEW.parent AND p.id <> NEW.root AND p.instructors_only AND NOT p.hidden_with_thread
+  );
+  NEW.instructors_only := v_root_private IS TRUE OR v_parent_private_alone OR NEW.instructors_only;
+  NEW.hidden_with_thread := v_root_private IS TRUE AND NOT v_parent_private_alone;
 
   RETURN NEW;
 END;
@@ -1372,37 +1387,34 @@ CREATE TRIGGER discussion_threads_guard_reply_target
 -- 11. Existing replies in private threads become private
 -- ---------------------------------------------------------------------------
 
--- Rule A for rows written before it: a public reply in a private thread becomes private. Only this
--- direction: a private reply in a public thread is never made public. Every reply in a private thread
--- is marked hidden_with_thread, because until now making a thread public made all its replies public,
--- and that stays true for these threads. Runs with no signed-in user, so the guard doesn't check it.
-DO $$
-DECLARE
-  v_made_private bigint;
-  v_marked bigint;
-BEGIN
-  UPDATE public.discussion_threads r
-  SET instructors_only = true,
-      hidden_with_thread = true
-  FROM public.discussion_threads t
-  WHERE t.id = r.root
-    AND r.id <> r.root
-    AND t.instructors_only
-    AND NOT r.instructors_only;
-  GET DIAGNOSTICS v_made_private = ROW_COUNT;
-
-  UPDATE public.discussion_threads r
-  SET hidden_with_thread = true
-  FROM public.discussion_threads t
-  WHERE t.id = r.root
-    AND r.id <> r.root
-    AND t.instructors_only
-    AND NOT r.hidden_with_thread;
-  GET DIAGNOSTICS v_marked = ROW_COUNT;
-
-  RAISE NOTICE 'discussion_by_capability: % public replies in private threads made private; % private replies marked as private with their thread',
-    v_made_private, v_marked;
-END $$;
+-- Rule A for rows written before it: a reply in a private thread becomes private and is marked
+-- hidden_with_thread, so the question's author can read it and reopening the thread brings it back.
+-- The old reply box saved every reply in a private thread as private, so a reply that was already
+-- private has no record of why. It is marked too when every private reply in its thread is from
+-- staff or the question's author, so the asker keeps the answers they could read before. In a thread
+-- where someone else wrote a private reply, the private replies stay private on their own. A private
+-- reply in a public thread is never made public. Runs with no signed-in user, so the guard doesn't
+-- check it.
+UPDATE public.discussion_threads r
+SET instructors_only = true,
+    hidden_with_thread = true
+FROM public.discussion_threads t
+WHERE t.id = r.root
+  AND r.id <> r.root
+  AND t.instructors_only
+  AND (
+    NOT r.instructors_only
+    OR NOT EXISTS (
+      SELECT 1 FROM public.discussion_threads o
+      WHERE o.root = t.id AND o.id <> t.id AND o.instructors_only AND o.author <> t.author
+        AND NOT EXISTS (
+          SELECT 1 FROM public.user_roles ur
+          WHERE ur.class_id = t.class_id
+            AND o.author IN (ur.private_profile_id, ur.public_profile_id)
+            AND (ur.role IN ('instructor', 'grader') OR t.author IN (ur.private_profile_id, ur.public_profile_id))
+        )
+    )
+  );
 
 -- ---------------------------------------------------------------------------
 -- 12. Reading private posts, and realtime
@@ -1808,7 +1820,8 @@ DROP TABLE IF EXISTS public.discussion_thread_ordinal_counters;
 -- Error-pin matches showed the subject of the pinned thread to the student whose submission matched,
 -- even when the thread was private (#1010). A private thread's pin is now left out for students;
 -- staff, who can read private threads, still get it. Re-created from the live body
--- (20260122100000_global_error_pins.sql); only the two instructors_only filters are new.
+-- (20260122100000_global_error_pins.sql); new are the two instructors_only filters, and that the
+-- post must be in the submission's class (a pin made before the write rule below may point elsewhere).
 CREATE OR REPLACE FUNCTION public.get_error_pin_matches_for_submission(p_submission_id bigint)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -1867,6 +1880,7 @@ BEGIN
         JOIN discussion_threads dt ON dt.id = ep.discussion_thread_id
         WHERE epm.submission_id = p_submission_id
           AND ep.enabled = true
+          AND dt.class_id = v_class_id -- #1010: an older pin may point at another class's post
           AND (NOT dt.instructors_only OR authorizeforclassgrader(v_class_id)); -- #1010: a private thread only for staff
         
         RETURN COALESCE(v_result, '[]'::jsonb);
@@ -2028,6 +2042,7 @@ BEGIN
     JOIN discussion_threads dt ON dt.id = ep.discussion_thread_id
     WHERE epm.submission_id = p_submission_id
       AND ep.enabled = true
+      AND dt.class_id = v_class_id -- #1010: an older pin may point at another class's post
       AND (NOT dt.instructors_only OR authorizeforclassgrader(v_class_id)); -- #1010: a private thread only for staff
     
     RETURN COALESCE(v_result, '[]'::jsonb);
@@ -2184,9 +2199,10 @@ UPDATE public.discussion_threads SET children_count = 0 WHERE root IS NOT NULL A
 
 -- Unread marks follow the read rule too. They are made only for the people who can read a post
 -- (section 8), but a thread made private leaves marks for people who can't read it now, and marks
--- made before this migration exist for private posts their owners can't read. Those go, so "N new"
--- counts only posts the reader can read. The app counts a thread's unread marks rather than
--- subtracting its read ones from the reply count.
+-- made before this migration exist for private posts their owners can't read. The unread ones go, so
+-- "N new" counts only posts the reader can read: the app counts a thread's unread marks rather than
+-- subtracting its read ones from the reply count. Read marks stay, so reopening the thread (section 4)
+-- makes a post new again only for the people who hadn't read it.
 CREATE OR REPLACE FUNCTION public.prune_discussion_thread_read_status(p_root bigint)
  RETURNS void
  LANGUAGE sql
@@ -2201,6 +2217,7 @@ AS $function$
   ) p
   WHERE rs.discussion_thread_root_id = p_root
     AND rs.discussion_thread_id = p.id
+    AND rs.read_at IS NULL
     AND rs.user_id <> ALL (p.readers);
 $function$;
 
@@ -2216,4 +2233,4 @@ FROM (SELECT DISTINCT t.root FROM public.discussion_threads t WHERE t.instructor
 ALTER TABLE public.discussion_digest_items ADD COLUMN IF NOT EXISTS comment_id bigint;
 
 COMMENT ON COLUMN public.discussion_digest_items.comment_id IS
-  'The post the item is about (the notification''s new_comment_id). NULL for items stored before #1010; the digest then checks the thread.';
+  'The post the item is about (the notification''s new_comment_id). NULL for items stored before #1010, which the digest sends to staff only.';

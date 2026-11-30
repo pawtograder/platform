@@ -68,7 +68,8 @@ export function DiscussionThreadReply({
         parent: thread.id,
         root: thread.root || thread.id,
         topic_id: thread.topic_id,
-        instructors_only: thread.instructors_only,
+        // No instructors_only: the database works out what a reply inherits from its thread when it is
+        // saved (#1010); sending this thread's loaded value could make the reply private after a reopen.
         class_id: thread.class_id,
         author: profile_id,
         body: message

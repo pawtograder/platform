@@ -1,4 +1,4 @@
--- Proof harness for section 12 of 20261124150500_discussion_by_capability.sql: a private discussion
+-- Proof harness for section 12 of 20261128120000_discussion_by_capability.sql: a private discussion
 -- row goes to the thread's realtime channel as its id only, staff still get it in full, and a
 -- question made private sends its id to the students' channel so their lists drop it.
 --

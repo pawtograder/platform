@@ -1,4 +1,4 @@
--- Proof harness for the locks in 20261124150500_discussion_by_capability.sql (sections 4 and 5): a
+-- Proof harness for the locks in 20261128120000_discussion_by_capability.sql (sections 4 and 5): a
 -- reply posted while its thread is being made private, or merged, waits for that change and then
 -- follows it. This is the order the old code got wrong: the reply read the thread before the change
 -- committed, so it stayed public, or landed in the merged duplicate's old thread.

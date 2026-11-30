@@ -1,6 +1,6 @@
 # Capabilities and class roles
 
-Status: **In progress** (#1010) · Migrations: `20261027120000_class_roles_and_capabilities.sql`, `20261030120000_protect_class_roles.sql`, `20261106120000_role_capabilities_broadcast.sql`, `20261106140000_assignments_save_by_capability.sql`, `20261108120000_review_assignments_by_capability.sql`, `20261119120000_custom_roles_copy_grader_role.sql`, `20261121160200_repository_status_by_capability.sql`, `20261122110000_gradebook_by_capability.sql`, `20261122110100_gradebook_view_by_capability.sql`, `20261122210300_roster_by_capability.sql`, `20261122210400_class_sections_rename_by_capability.sql`, `20261122210500_enrollments_by_capability.sql`, `20261122210600_groups_by_capability.sql`, `20261123150300_rubrics_by_capability.sql`, `20261123160000_announcements_by_capability.sql`, `20261124130000_flashcards_manage_by_capability.sql`, `20261124130100_surveys_polls_by_capability.sql`, `20261124150500_discussion_by_capability.sql`
+Status: **In progress** (#1010) · Migrations: `20261027120000_class_roles_and_capabilities.sql`, `20261030120000_protect_class_roles.sql`, `20261106120000_role_capabilities_broadcast.sql`, `20261106140000_assignments_save_by_capability.sql`, `20261108120000_review_assignments_by_capability.sql`, `20261119120000_custom_roles_copy_grader_role.sql`, `20261121160200_repository_status_by_capability.sql`, `20261122110000_gradebook_by_capability.sql`, `20261122110100_gradebook_view_by_capability.sql`, `20261122210300_roster_by_capability.sql`, `20261122210400_class_sections_rename_by_capability.sql`, `20261122210500_enrollments_by_capability.sql`, `20261122210600_groups_by_capability.sql`, `20261123150300_rubrics_by_capability.sql`, `20261123160000_announcements_by_capability.sql`, `20261124130000_flashcards_manage_by_capability.sql`, `20261124130100_surveys_polls_by_capability.sql`, `20261128120000_discussion_by_capability.sql`
 
 A **capability** is one action, such as `manage_review_assignments`. A **class role** is a bundle
 of capabilities in one class. Every class has four default roles (instructor, grader, student,
@@ -301,7 +301,8 @@ it off a role.
 - The trigger `discussion_threads_guard_moderation` covers what the author rule would otherwise
   allow: only a moderator can pin or unpin, change a post's topic, or create a pinned post; no new
   post can start with an answer; only the question's author or a moderator marks an answer, which
-  must be a reply in the same thread. For everyone signed in, a post's topic must be in its class,
+  must be a reply in the same thread that everyone who reads the question can read (public, or
+  private only with its thread). For everyone signed in, a post's topic must be in its class,
   and its author can only switch between the same person's named and anonymous profile.
 - Moving and visibility, for everyone signed in, moderators included. Signed-in users have no UPDATE
   privilege on `root`, `parent`, `class_id`, `instructors_only` or `draft`; only the database's own
@@ -309,9 +310,11 @@ it off a role.
   - a post moves to another thread only through `mark_discussion_thread_duplicate`, which merges only
     public threads, and never to another class;
   - a post's visibility changes only through `set_discussion_thread_visibility` on its thread's root.
-    A reply's visibility is set when it is posted, and a reply in a private thread is always private.
-    Making a thread private hides its public replies and marks them `hidden_with_thread`; making it
-    public again shows only those, so a reply that was private before stays private.
+    The database works out what a reply inherits when it is saved, not the client: private with a
+    private thread, or private on its own under a post that is private on its own or when its author
+    asks (the composer doesn't send a visibility). Making a thread private hides its public replies
+    and marks them `hidden_with_thread`; making it public again shows only those, so a reply that was
+    private before stays private.
   - Locks: a new reply, a visibility change, a merge and a topic move each lock the thread's question
     row first (a merge locks both questions, in id order), so they run one after the other. A reply
     can't land while its thread is being made private and stay public, and two clicks on the
@@ -329,9 +332,10 @@ it off a role.
 - Counts: `children_count` counts the replies every reader of the question can read (public ones, or
   in a private thread the ones private with it), so it tells nobody about replies they can't read;
   staff see private replies on the thread page. One recount per statement keeps it
-  (`recount_discussion_thread_children()`). "N new" counts the viewer's unread marks, and marks of
+  (`recount_discussion_thread_children()`). "N new" counts the viewer's unread marks, and unread marks of
   people who can't read a post are removed (`prune_discussion_thread_read_status()`), including the
-  ones made before this migration.
+  ones made before this migration. Read marks stay, so making the thread public again marks its posts
+  new only for the people who hadn't read them.
 - The same migration closes older gaps on discussion posts, which aren't capability checks:
   - Mark Duplicate merges only public threads (its list offers only those), keeps a private reply
     private, and has the reply-count trigger recount only the two threads it changed;
@@ -344,31 +348,33 @@ it off a role.
     watchers enrolled in the class, and a private reply only to the watchers who can read it;
     new-post notifications skip disabled enrollments; a private post's unread rows go only to the
     people who can read it, and the email digest checks each item's post
-    (`discussion_digest_items.comment_id`);
+    (`discussion_digest_items.comment_id`; an item stored before has none and goes to staff only).
+    A digest due with nothing else queued is sent on the next poll;
   - Discord: a private post isn't queued for the class's channel, the hourly stats update skips
     private threads, and the Discord worker re-reads the thread before sending or updating a
-    message and drops it unless the thread is still a public question. When a thread that was
+    message and drops it unless the thread is still a public question; if it can't read the thread, it
+    retries. When a thread that was
     posted is made private, its Discord message is deleted (`delete_message`, queued by
     `queue_discussion_discord_deletes()`). The tracking row stays until the worker has deleted the
     message, and the hourly stats job calls the same function, so a delete that failed or was
-    dead-lettered is queued again; a delete keeps the message if it is still the thread's own and the
-    thread is public again. When a thread is made public it is posted; when its subject, text or shown author changes, the message is updated in
-    the channel it is in (a topic move doesn't move it). After a send, the worker
-    (`settleDiscussionThreadSend`) deletes its message if another send for the thread got there
-    first, deletes it if the thread was made private meanwhile or the message couldn't be recorded
-    (then queues the thread again, which posts it only if it is public), queues a delete if it can't,
-    and queues an update if the thread was edited after the message was first queued (`queued_at`). Messages of threads that were already
-    private when this deployed are deleted once, 15 minutes later, so workers that don't know
-    `delete_message` are replaced first;
+    dead-lettered is queued again. When a thread is made public it is posted; when its subject, text
+    or shown author changes, its message is updated where it is (also after a topic move or unlink).
+    A delete, and the check right after a send, keep a message only if it is the thread's recorded one
+    and the thread is public, then queue the thread again (an update, or a post if it is public with
+    no message). A failed check is retried as a `delete_message`, never as a second send. Messages
+    of threads that were already private when this deployed are deleted once, 15 minutes later, so
+    workers that don't know `delete_message` are replaced first;
   - a new reply's parent and thread must be posts the user can see in the reply's class, and its
     root must be the parent's thread (`discussion_threads_guard_reply_target`, which runs as the
     user so the read follows the SELECT policy);
-  - error-pin matches leave out private threads, and an error pin's thread must be in the pin's
-    class;
+  - error-pin matches leave out private threads and posts of another class, and an error pin's
+    thread must be in the pin's class;
   - a discussion topic can't move to another class;
   - `discussion_thread_watcher_cache` (which showed who watches each thread) and
     `discussion_thread_ordinal_counters` (unused, writable by anyone) are dropped;
-  - existing public replies in private threads were made private.
+  - existing replies in private threads were made private and `hidden_with_thread`, so the
+    question's author can read them. In a thread where someone other than staff or the question's
+    author wrote a private reply, the replies that were already private stay private on their own.
 - Not part of it: discussion topics' other rules (instructors only), error pins' other rules and AI
   Help (staff tools), posting and follows.
 

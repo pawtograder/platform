@@ -1,6 +1,6 @@
 /**
  * #1010: moderating discussions follows moderate_discussion
- * (20261124150500_discussion_by_capability.sql).
+ * (20261128120000_discussion_by_capability.sql).
  *
  * Moderation: pinning, editing someone else's post, marking an answer (discussion_threads UPDATE),
  * and the RPCs set_discussion_thread_topic, mark_discussion_thread_duplicate,
@@ -1036,6 +1036,53 @@ test.describe("Discussion moderation follows moderate_discussion (#1010)", () =>
     expect((await thread(ownPrivateReply)).instructors_only, "private before, so it stays private").toBe(true);
   });
 
+  test("a reply sent without a visibility takes its thread's when it is saved", async () => {
+    // The composer sends no visibility (#1010): one it loaded while the question was private would
+    // make the reply private after the question is made public.
+    const studentClient = await createAuthenticatedClient(student);
+    const root = await newRoot(classA.id, student);
+    const setVisibility = (p_instructors_only: boolean) =>
+      studentClient.rpc("set_discussion_thread_visibility", { p_thread_id: root, p_instructors_only });
+    expect((await setVisibility(true)).error).toBeNull();
+    expect(await thread(await replyAs(student, root))).toMatchObject({ instructors_only: true });
+    expect((await setVisibility(false)).error).toBeNull();
+    expect(await thread(await replyAs(student, root)), "public once the question is").toMatchObject({
+      instructors_only: false
+    });
+
+    // Asking for a private reply still works, and a reply under it is private on its own too.
+    const asked = await replyAs(otherStudent, root, { instructors_only: true });
+    const under = await replyAs(plainGrader, root, { parent: asked });
+    for (const id of [asked, under]) {
+      const { data } = await supabase
+        .from("discussion_threads")
+        .select("instructors_only, hidden_with_thread")
+        .eq("id", id)
+        .single();
+      expect(data).toEqual({ instructors_only: true, hidden_with_thread: false });
+    }
+  });
+
+  test("an answer must be a reply everyone who reads the question can read", async () => {
+    const moderatorClient = await createAuthenticatedClient(plainGrader);
+    const markAnswer = (root: number, answer: number) =>
+      moderatorClient.from("discussion_threads").update({ answer }).eq("id", root).select("id");
+
+    // A public question: a reply private on its own can't be its answer; a public one can.
+    const publicRoot = await newRoot(classA.id, student);
+    const privateAlone = await replyAs(plainGrader, publicRoot, { instructors_only: true });
+    const { error } = await markAnswer(publicRoot, privateAlone);
+    expect(error?.code, "a private reply as a public question's answer").toBe("23514");
+    expect((await thread(publicRoot)).answer).toBeNull();
+    const publicReply = await replyAs(plainGrader, publicRoot);
+    expect((await markAnswer(publicRoot, publicReply)).data).toHaveLength(1);
+
+    // A private question: a reply private with the thread can, since its question's author reads it.
+    const privateRootId = await privateRoot(classA.id, student);
+    const withThread = await replyAs(plainGrader, privateRootId);
+    expect((await markAnswer(privateRootId, withThread)).data).toHaveLength(1);
+  });
+
   test("a private post is readable only by staff, its author, and a private thread's question author", async () => {
     const third = await createUserInClass({ role: "student", class_id: classA.id });
 
@@ -1127,6 +1174,16 @@ test.describe("Discussion moderation follows moderate_discussion (#1010)", () =>
   }
 
   /** The users with an unread mark row for post `postId`. */
+  async function unreadFor(postId: number) {
+    const { data, error } = await supabase
+      .from("discussion_thread_read_status")
+      .select("user_id")
+      .eq("discussion_thread_id", postId)
+      .is("read_at", null);
+    expect(error).toBeNull();
+    return data!.map((r) => r.user_id);
+  }
+
   async function markedFor(postId: number) {
     const { data, error } = await supabase
       .from("discussion_thread_read_status")
@@ -1185,9 +1242,20 @@ test.describe("Discussion moderation follows moderate_discussion (#1010)", () =>
 
   test("the reply count and unread marks show only replies every reader of the question can read", async () => {
     const third = await createUserInClass({ role: "student", class_id: classA.id });
+    const reader = await createUserInClass({ role: "student", class_id: classA.id });
     const root = await newRoot(classA.id, student);
     const publicReply = await newReply(classA.id, root, otherStudent);
     const thirdPrivate = await replyAs(third, root, { instructors_only: true });
+    expect(
+      (
+        await supabase
+          .from("discussion_thread_read_status")
+          .update({ read_at: new Date().toISOString() })
+          .eq("user_id", reader.user_id)
+          .eq("discussion_thread_id", publicReply)
+          .select("id")
+      ).data
+    ).toHaveLength(1);
     // Read as a student, the way every list and realtime row carries it.
     const count = async () => {
       const { data, error } = await (await createAuthenticatedClient(otherStudent))
@@ -1235,14 +1303,25 @@ test.describe("Discussion moderation follows moderate_discussion (#1010)", () =>
     expect(await markedFor(publicReply), "its author keeps theirs").toContain(otherStudent.user_id);
     expect(await markedFor(thirdPrivate)).toContain(third.user_id);
 
+    // `reader` read the public reply before the thread was hidden: that read mark stays.
+    expect(await unreadFor(publicReply)).not.toContain(reader.user_id);
+    expect(await markedFor(publicReply)).toContain(reader.user_id);
+
     // A staff reply while hidden counts; showing the thread again keeps the count.
-    await replyAs(plainGrader, root);
+    const staffReply = await replyAs(plainGrader, root);
     expect(await asStaff()).toBe(2);
     expect(
       (await studentClient.rpc("set_discussion_thread_visibility", { p_thread_id: root, p_instructors_only: false }))
         .error
     ).toBeNull();
     expect(await count()).toBe(2);
+
+    // Shown again: its posts are new to the people who hadn't read them, including the reply posted
+    // while it was hidden, and stay read for `reader`.
+    for (const id of [root, publicReply, staffReply]) expect(await unreadFor(id)).toContain(third.user_id);
+    expect(await unreadFor(root)).toContain(reader.user_id);
+    expect(await unreadFor(publicReply), "read before, still read").not.toContain(reader.user_id);
+    expect(await unreadFor(thirdPrivate), "still private, so no new marks").not.toContain(otherStudent.user_id);
   });
 
   test("a merge recounts only the original's thread", async () => {
@@ -1415,7 +1494,7 @@ test.describe("Discussion moderation follows moderate_discussion (#1010)", () =>
     expect((await pin(threadA)).error, "a pin on its own class's thread").toBeNull();
   });
 
-  test("error-pin matches leave out private threads", async () => {
+  test("error-pin matches leave out private threads and another class's posts", async () => {
     const assignment = await insertAssignment({
       class_id: classA.id,
       due_date: new Date(Date.now() + 7 * 86_400_000).toISOString(),
@@ -1428,7 +1507,9 @@ test.describe("Discussion moderation follows moderate_discussion (#1010)", () =>
     });
     const publicThread = await newRoot(classA.id, otherStudent);
     const privateThread = await privateRoot(classA.id, otherStudent);
-    for (const discussion_thread_id of [publicThread, privateThread]) {
+    // A pin made before its write rule could point at another class's public post.
+    const otherClassThread = await newRoot(classB.id, studentB);
+    for (const discussion_thread_id of [publicThread, privateThread, otherClassThread]) {
       const { data: pin, error } = await supabase
         .from("error_pins")
         .insert({
