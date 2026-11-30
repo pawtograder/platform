@@ -331,13 +331,7 @@ edgeFunctions:
     # roll the edge-function Deployments once the Secret first exists. Not forgejo-staging, which
     # holds Forgejo's own passwords.
     - pawtograder-forgejo-webhook
-    # CODER_API_TOKEN, a Coder owner's token, for workspace-open and workspace-status, which answer
-    # 503 without it (CODER_URL comes from coder.coder.env). Synced by the chart's pawtograder-coder-api
-    # ExternalSecret (forgejoCoderSecrets.externalSecret.coderApiPath) from
-    # kv/apps/pawtograder/coder-api-staging, written by scripts/setup-openbao-edge-functions.sh
-    # --bundle coder-api. Until that path holds the token this entry is skipped, like any absent
-    # envFromSecrets name. envFrom is read at container start, so roll the edge-function Deployments
-    # once the Secret first exists. Not coder-staging, which holds Coder's own passwords.
+    # CODER_API_TOKEN, synced via forgejoCoderSecrets.externalSecret.coderApiPath; roll edge functions after its first sync.
     - pawtograder-coder-api
   email:
     # Explicit, so missing SMTP config is a reported failure rather than a silent deferral.
@@ -531,7 +525,6 @@ forgejoCoderSecrets:
     runnerPath: apps/pawtograder/forgejo-runner-staging
     # The Pawtograder GitHub App's client id and secret, for Coder's external auth provider.
     coderExternalAuthPath: apps/pawtograder/coder-external-auth-staging
-    # CODER_API_TOKEN for workspace-open and workspace-status; scripts/setup-openbao-edge-functions.sh --bundle coder-api.
     coderApiPath: apps/pawtograder/coder-api-staging
 
 # Ripley's Cilium ignores plain NetworkPolicies; only its egressDeny is enforced.

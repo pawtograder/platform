@@ -35,7 +35,6 @@
 {{- end }}
 {{- end }}
 {{- end }}
-{{- /* setup-openbao-edge-functions.sh --bundle coder-api's kv put replaces its whole path too. */}}
 {{- if $norm.coderApiPath }}
 {{- range $key := concat (list "forgejoPath" "coderPath" "runnerPath") $clientKeys }}
 {{- if eq $norm.coderApiPath (index $norm $key) }}
