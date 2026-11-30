@@ -375,6 +375,7 @@ it off a role.
   - existing replies in private threads were made private and `hidden_with_thread`, so the
     question's author can read them. In a thread where someone other than staff or the question's
     author wrote a private reply, the replies that were already private stay private on their own.
+    An existing answer that some of its question's readers can't read was cleared.
 - Not part of it: discussion topics' other rules (instructors only), error pins' other rules and AI
   Help (staff tools), posting and follows.
 

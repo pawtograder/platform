@@ -106,7 +106,7 @@ test.describe("Discussion moderation follows moderate_discussion (#1010)", () =>
   async function thread(id: number) {
     const { data, error } = await supabase
       .from("discussion_threads")
-      .select("pinned, body, answer, topic_id, author, instructors_only, root")
+      .select("pinned, body, answer, topic_id, author, instructors_only, hidden_with_thread, root")
       .eq("id", id)
       .single();
     expect(error).toBeNull();
@@ -1008,7 +1008,8 @@ test.describe("Discussion moderation follows moderate_discussion (#1010)", () =>
         class_id: classA.id,
         parent: values.parent ?? root,
         root,
-        instructors_only: values.instructors_only ?? false
+        // Left out when not given, like the composer: undefined isn't sent.
+        instructors_only: values.instructors_only
       })
       .select("id")
       .single();
@@ -1044,8 +1045,13 @@ test.describe("Discussion moderation follows moderate_discussion (#1010)", () =>
     const setVisibility = (p_instructors_only: boolean) =>
       studentClient.rpc("set_discussion_thread_visibility", { p_thread_id: root, p_instructors_only });
     expect((await setVisibility(true)).error).toBeNull();
-    expect(await thread(await replyAs(student, root))).toMatchObject({ instructors_only: true });
+    const inherited = await replyAs(student, root);
+    const askedWhilePrivate = await replyAs(plainGrader, root, { instructors_only: true });
+    expect(await thread(inherited)).toMatchObject({ instructors_only: true, hidden_with_thread: true });
+    expect(await thread(askedWhilePrivate)).toMatchObject({ instructors_only: true, hidden_with_thread: false });
     expect((await setVisibility(false)).error).toBeNull();
+    expect((await thread(inherited)).instructors_only, "shown again with the question").toBe(false);
+    expect((await thread(askedWhilePrivate)).instructors_only, "asked to be private, so it stays private").toBe(true);
     expect(await thread(await replyAs(student, root)), "public once the question is").toMatchObject({
       instructors_only: false
     });
@@ -1054,12 +1060,7 @@ test.describe("Discussion moderation follows moderate_discussion (#1010)", () =>
     const asked = await replyAs(otherStudent, root, { instructors_only: true });
     const under = await replyAs(plainGrader, root, { parent: asked });
     for (const id of [asked, under]) {
-      const { data } = await supabase
-        .from("discussion_threads")
-        .select("instructors_only, hidden_with_thread")
-        .eq("id", id)
-        .single();
-      expect(data).toEqual({ instructors_only: true, hidden_with_thread: false });
+      expect(await thread(id)).toMatchObject({ instructors_only: true, hidden_with_thread: false });
     }
   });
 

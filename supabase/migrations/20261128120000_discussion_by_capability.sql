@@ -46,7 +46,8 @@
 --      a root changes a post's visibility. A post only moves to another thread through Mark
 --      Duplicate. Existing replies in private threads become private (see 11). Making a thread
 --      private marks the replies it hides (hidden_with_thread), and making it public again shows only
---      those, so a reply that was private before stays private.
+--      those, so a reply that was private before stays private. An existing answer that some of
+--      its question's readers can't read is cleared.
 --  12. Reading private posts: a private post is readable by staff, its own author and, when the
 --      thread's question is private, the question's author. Anyone else with a post in the thread
 --      could read it before. Realtime, reply notifications, unread marks and the email digest follow
@@ -643,6 +644,24 @@ GRANT EXECUTE ON FUNCTION public.set_discussion_thread_visibility(bigint, boolea
 -- 5. Pinning, answers, topics and threads
 -- ---------------------------------------------------------------------------
 
+-- The answer rule, used by the guard below and by the cleanup in section 11: an answer is a reply in
+-- the question's thread that everyone who reads the question reads, so a public reply or one private
+-- only because its thread is. A reply's visibility changes only with its thread's, so this holds.
+CREATE OR REPLACE FUNCTION public.discussion_reply_can_answer(p_question bigint, p_reply bigint)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SET search_path = ''
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.discussion_threads r
+    WHERE r.id = p_reply AND r.root = p_question AND r.id <> p_question
+      AND (NOT r.instructors_only OR r.hidden_with_thread)
+  );
+$$;
+
+REVOKE ALL ON FUNCTION public.discussion_reply_can_answer(bigint, bigint) FROM PUBLIC, anon, authenticated;
+
 -- The author rule above lets an author update their own post's columns that signed-in users may
 -- write (section 6: not its thread, class or visibility). This keeps pinning and topic changes to
 -- moderators, and marking an answer to the question's author and moderators, with the answer a reply
@@ -752,16 +771,7 @@ BEGIN
       RAISE EXCEPTION 'Only the question''s author or a discussion moderator can mark an answer'
         USING ERRCODE = 'insufficient_privilege';
     END IF;
-    IF NEW.answer IS NOT NULL AND NOT EXISTS (
-      SELECT 1
-      FROM public.discussion_threads r
-      WHERE r.id = NEW.answer
-        AND r.root = OLD.id
-        AND r.id <> OLD.id
-        -- Everyone who reads the question reads the answer: a public reply, or one private only
-        -- because its thread is. A reply's visibility changes only with its thread's, so this holds.
-        AND (NOT r.instructors_only OR r.hidden_with_thread)
-    ) THEN
+    IF NEW.answer IS NOT NULL AND NOT public.discussion_reply_can_answer(OLD.id, NEW.answer) THEN
       RAISE EXCEPTION 'An answer must be a reply in the same thread that everyone who can read the question can read'
         USING ERRCODE = 'check_violation';
     END IF;
@@ -1363,14 +1373,15 @@ BEGIN
   -- What a reply inherits is decided here, when it is saved, for every writer: the client only says
   -- whether it asks to be private (the composer sends nothing, so a visibility it loaded earlier
   -- can't leak in). A reply in a private thread is private with the thread (rule A: hidden_with_thread,
-  -- so its question's author reads it and it is shown again if the thread is made public), unless it
-  -- answers a post that is private on its own; then, as when its author asks, it is private on its own.
+  -- so its question's author reads it and it is shown again if the thread is made public), unless its
+  -- author asks for a private reply or it answers a post that is private on its own; then it is private
+  -- on its own.
   v_parent_private_alone := EXISTS (
     SELECT 1 FROM public.discussion_threads p
     WHERE p.id = NEW.parent AND p.id <> NEW.root AND p.instructors_only AND NOT p.hidden_with_thread
   );
+  NEW.hidden_with_thread := v_root_private IS TRUE AND NOT v_parent_private_alone AND NOT NEW.instructors_only;
   NEW.instructors_only := v_root_private IS TRUE OR v_parent_private_alone OR NEW.instructors_only;
-  NEW.hidden_with_thread := v_root_private IS TRUE AND NOT v_parent_private_alone;
 
   RETURN NEW;
 END;
@@ -1384,7 +1395,7 @@ CREATE TRIGGER discussion_threads_guard_reply_target
   FOR EACH ROW EXECUTE FUNCTION public.discussion_threads_guard_reply_target();
 
 -- ---------------------------------------------------------------------------
--- 11. Existing replies in private threads become private
+-- 11. Existing replies in private threads become private, and answers are checked
 -- ---------------------------------------------------------------------------
 
 -- Rule A for rows written before it: a reply in a private thread becomes private and is marked
@@ -1415,6 +1426,13 @@ WHERE t.id = r.root
         )
     )
   );
+
+-- An answer marked before the rule in section 5 may be a reply private on its own, which the
+-- question's other readers can't read. Those marks are cleared once; the guard keeps new ones valid.
+UPDATE public.discussion_threads q
+SET answer = NULL
+WHERE q.answer IS NOT NULL
+  AND NOT public.discussion_reply_can_answer(q.id, q.answer);
 
 -- ---------------------------------------------------------------------------
 -- 12. Reading private posts, and realtime
