@@ -36,14 +36,8 @@ describe("unassignedAssignToStudentParts", () => {
     ).toEqual([20]);
   });
 
-  it("treats a missing map, a missing key, null and '' as unassigned", () => {
-    const maps: (Record<string, string | null> | null | undefined)[] = [
-      null,
-      undefined,
-      {},
-      { "20": null },
-      { "20": "" }
-    ];
+  it("treats a missing map, a missing key and '' as not chosen", () => {
+    const maps: (Record<string, string | null> | null | undefined)[] = [null, undefined, {}, { "20": "" }];
     for (const assignments of maps) {
       expect(
         unassignedAssignToStudentParts({
@@ -54,6 +48,17 @@ describe("unassignedAssignToStudentParts", () => {
         })
       ).toHaveLength(1);
     }
+  });
+
+  it("does not block an explicit Skip (key present, value null)", () => {
+    expect(
+      unassignedAssignToStudentParts({
+        rubricParts: [presentation],
+        rubricPartStudentAssignments: { "20": null },
+        isGroupSubmission: true,
+        rubricPartIdsInScope: null
+      })
+    ).toEqual([]);
   });
 
   it("does not block once a group member is assigned", () => {
@@ -112,13 +117,13 @@ describe("unassignedAssignToStudentParts", () => {
 describe("unassignedAssignToStudentMessage", () => {
   it("names a single part", () => {
     expect(unassignedAssignToStudentMessage([presentation])).toMatch(
-      /^Assign part "Presentation" to a group member before completing\./
+      /^Choose a group member for part "Presentation", or choose "Skip" if it applies to no one/
     );
   });
 
   it("names several parts and falls back to the id for an unnamed part", () => {
     expect(unassignedAssignToStudentMessage([demo, part({ id: 99, name: " " })])).toMatch(
-      /^Assign parts "Demo", "Part #99" to a group member before completing\./
+      /^Choose a group member for parts "Demo", "Part #99", or choose "Skip" if they apply to no one/
     );
   });
 });

@@ -426,3 +426,106 @@ test.describe("exam rubric sync recomputes graded reviews when it changes a crit
     expect(afterSync - beforeSync).toBe(1);
   });
 });
+
+test.describe("completing a group review needs a decision on every assign-to-student part", () => {
+  test.describe.configure({ mode: "serial" });
+
+  let course: Course;
+  let instructor: TestingUser;
+  let reviewId: number;
+  let partId: number;
+  let members: TestingUser[];
+
+  async function tryComplete(): Promise<string | null> {
+    const { error } = await supabase
+      .from("submission_reviews")
+      .update({ completed_at: new Date().toISOString(), completed_by: instructor.private_profile_id })
+      .eq("id", reviewId);
+    return error?.message ?? null;
+  }
+
+  async function reopen() {
+    const { error } = await supabase
+      .from("submission_reviews")
+      .update({ completed_at: null, completed_by: null })
+      .eq("id", reviewId);
+    if (error) throw new Error(`reopen failed: ${error.message}`);
+  }
+
+  async function choose(studentProfileId: string | null) {
+    const { error } = await supabase.rpc("patch_submission_review_rubric_part_assignment", {
+      p_submission_review_id: reviewId,
+      p_rubric_part_id: partId,
+      p_student_profile_id: studentProfileId as string
+    });
+    if (error) throw new Error(`patch failed: ${error.message}`);
+  }
+
+  test("setup: a group submission whose rubric has an assign-to-student part", async () => {
+    course = await createClass();
+    const users = await createUsersInClass([
+      { class_id: course.id, role: "student", useMagicLink: false },
+      { class_id: course.id, role: "student", useMagicLink: false },
+      { class_id: course.id, role: "instructor", useMagicLink: false }
+    ]);
+    members = users.slice(0, 2);
+    instructor = users[2];
+    const assignment = await insertAssignment({
+      due_date: addDays(new Date(), 7).toUTCString(),
+      class_id: course.id,
+      name: "Assign-to-student completion",
+      group_config: "groups"
+    });
+    ({ partId } = await addDeductPart(assignment, {
+      name: "Presentation",
+      mode: "is_assign_to_student",
+      total: 5,
+      checkPoints: 1
+    }));
+    const { data: group, error: groupError } = await supabase
+      .from("assignment_groups")
+      .insert({ class_id: course.id, assignment_id: assignment.id, name: `ats${Date.now().toString(36)}` })
+      .select("id")
+      .single();
+    expect(groupError).toBeNull();
+    const { error: membersError } = await supabase.from("assignment_groups_members").insert(
+      members.map((m) => ({
+        class_id: course.id,
+        assignment_id: assignment.id,
+        assignment_group_id: group!.id,
+        profile_id: m.private_profile_id,
+        added_by: instructor.private_profile_id
+      }))
+    );
+    expect(membersError).toBeNull();
+    const submission = await insertPreBakedSubmission({
+      assignment_group_id: group!.id,
+      assignment_id: assignment.id,
+      class_id: course.id
+    });
+    reviewId = submission.grading_review_id;
+  });
+
+  test("with no decision on the part, completion is refused", async () => {
+    expect(await tryComplete()).toMatch(/Choose a group member, or Skip, for: Presentation/);
+  });
+
+  test("an explicit Skip is a decision: the review completes and the part awards no one", async () => {
+    await choose(null);
+    expect(await tryComplete()).toBeNull();
+    const review = await readReview(reviewId);
+    // Deduct-from-total part worth 5 with no student: it is in total_score but in nobody's line.
+    for (const m of members) {
+      expect(review.per_student_grading_totals?.[m.private_profile_id]).toBe((review.total_score ?? 0) - 5);
+    }
+    await reopen();
+  });
+
+  test("choosing a student is a decision, and that student gets the part", async () => {
+    await choose(members[1].private_profile_id);
+    expect(await tryComplete()).toBeNull();
+    const review = await readReview(reviewId);
+    expect(review.per_student_grading_totals?.[members[1].private_profile_id]).toBe(review.total_score);
+    expect(review.per_student_grading_totals?.[members[0].private_profile_id]).toBe((review.total_score ?? 0) - 5);
+  });
+});

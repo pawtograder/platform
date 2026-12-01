@@ -1,4 +1,5 @@
--- Group grading: an assign-to-student rubric part must name its student before the review completes.
+-- Group grading: an assign-to-student rubric part needs a decision (a student, or Skip) before the
+-- review completes.
 --
 -- An `is_assign_to_student` rubric part is graded for one student, chosen per review in
 -- `submission_reviews.rubric_part_student_assignments` ({part_id: profile_id}). The completion
@@ -8,7 +9,16 @@
 -- released group grade silently drops a part for every member.
 --
 -- Product decision: on a GROUP submission (`submissions.assignment_group_id IS NOT NULL`) a grading
--- review is not completable while any assign-to-student part in scope has no assignee. On a
+-- review is not completable while any assign-to-student part in scope has no decision. The grading
+-- sidebar's dropdown offers the group members and "Skip"; the patch RPC stores Skip as the part's key
+-- with a JSON null value. So:
+--   key missing, or ''   not decided yet          blocks completion
+--   key present, null    Skip: applies to no one  allowed; the part awards nobody, checks not required
+--   key present, uuid    that student             allowed
+-- Before this, the dropdown displayed "Skip" when the key was missing, so a grader who meant to skip
+-- often never touched it. Prod (2026-11-30): 110 completed group reviews have a missing key, all from
+-- April-May 2026 and none with comments on the part; they are left as they are (the block applies
+-- only when a review moves to completed). 5 open reviews on active submissions will need a choice. On a
 -- non-group submission the part belongs to the sole submitter (`submissions.profile_id`; the
 -- per-student score SQL attributes it to them), so nothing is blocked, and the part is no longer
 -- skipped: its required checks and min/max criteria are enforced exactly as for an assigned part.
@@ -33,10 +43,9 @@
 --
 -- The three redefined functions are copied verbatim from
 -- 20260811130100_per_student_completion_fails_closed.sql (still their current definitions) with
--- only the additions above. Production had no completed group reviews with an unassigned
--- assign-to-student part when this was written, so no data repair is needed. Behavior for rubrics
--- without assign-to-student parts, and for group submissions whose assign-to-student parts are all
--- assigned, is unchanged.
+-- only the additions above. No data repair is needed (see the prod counts above). Behavior for
+-- rubrics without assign-to-student parts, and for group submissions whose assign-to-student parts
+-- all have a student or Skip, is unchanged.
 
 -- Names of the assign-to-student parts that block completion. Empty unless the submission is a
 -- group submission. p_part_ids NULL or empty = every part of the rubric is in scope.
@@ -68,11 +77,15 @@ AS $$
       OR COALESCE(array_length(p_part_ids, 1), 0) = 0
       OR rp.id = ANY (p_part_ids)
     )
-    AND COALESCE(COALESCE(p_assignments, '{}'::jsonb) ->> rp.id::text, '') = '';
+    -- Not decided: key missing, or ''. A JSON null value is an explicit Skip.
+    AND (
+      NOT (COALESCE(p_assignments, '{}'::jsonb) ? rp.id::text)
+      OR COALESCE(p_assignments, '{}'::jsonb) ->> rp.id::text = ''
+    );
 $$;
 
 COMMENT ON FUNCTION public._unassigned_assign_to_student_parts(bigint, bigint, jsonb, bigint[]) IS
-  'Names of is_assign_to_student rubric parts with no student in the given rubric_part_student_assignments map, for a group submission only (empty otherwise). p_part_ids NULL/empty = all parts of the rubric.';
+  'Names of is_assign_to_student rubric parts with no decision in the given rubric_part_student_assignments map (key missing or empty string; a JSON null value is an explicit Skip and does not count), for a group submission only (empty otherwise). p_part_ids NULL/empty = all parts of the rubric.';
 
 REVOKE ALL ON FUNCTION public._unassigned_assign_to_student_parts(bigint, bigint, jsonb, bigint[]) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public._unassigned_assign_to_student_parts(bigint, bigint, jsonb, bigint[]) TO service_role;
@@ -84,10 +97,9 @@ LANGUAGE sql
 IMMUTABLE
 SET search_path TO ''
 AS $$
-  SELECT 'Assign a group member to: ' || array_to_string(p_part_names, ', ') ||
-    '. These rubric parts are graded for one student, and this is a group submission, so their ' ||
-    'points go to no one until a student is chosen. Choose the student for each part, then ' ||
-    'complete the review.';
+  SELECT 'Choose a group member, or Skip, for: ' || array_to_string(p_part_names, ', ') ||
+    '. These rubric parts are graded for one student. Pick the student who earns each part, or ' ||
+    'choose Skip if it applies to no one, then complete the review.';
 $$;
 
 REVOKE ALL ON FUNCTION public._unassigned_assign_to_student_message(text[]) FROM PUBLIC, anon, authenticated;
@@ -420,7 +432,7 @@ END;
 $$;
 
 COMMENT ON FUNCTION public.validate_review_assignment_completion() IS
-  'Validates review assignment completion: required checks/criteria; per-student rules for is_individual_grading. On a group submission, an is_assign_to_student part in scope with no student in rubric_part_student_assignments blocks completion (first section of the exception); on a non-group submission such a part belongs to the submitter and its requirements are enforced. Fails closed when an is_individual_grading part has no students to grade (empty assignment group): per-student requirements are unsatisfiable and the exception names them and the empty group.';
+  'Validates review assignment completion: required checks/criteria; per-student rules for is_individual_grading. On a group submission, an is_assign_to_student part in scope with no decision in rubric_part_student_assignments (neither a student nor Skip) blocks completion (first section of the exception); on a non-group submission such a part belongs to the submitter and its requirements are enforced. Fails closed when an is_individual_grading part has no students to grade (empty assignment group): per-student requirements are unsatisfiable and the exception names them and the empty group.';
 
 CREATE OR REPLACE FUNCTION public._submission_review_is_completable(p_submission_review_id bigint)
 RETURNS boolean
@@ -874,7 +886,7 @@ END;
 $$;
 
 COMMENT ON FUNCTION public.check_and_complete_submission_review() IS
-  'On review_assignment completion: sibling completion, then submission_review if all assignments done and uncovered parts are non-blocking (individual/assign-to-student aware). Fails closed on an is_individual_grading part with no students to grade (empty assignment group), and on a group submission with an is_assign_to_student part that has no student assigned: the submission_review is left incomplete and a warning names the cause.';
+  'On review_assignment completion: sibling completion, then submission_review if all assignments done and uncovered parts are non-blocking (individual/assign-to-student aware). Fails closed on an is_individual_grading part with no students to grade (empty assignment group), and on a group submission with an is_assign_to_student part that has no decision (neither a student nor Skip): the submission_review is left incomplete and a warning names the cause.';
 
 -- Direct completion of a submission review (no review assignment involved, e.g. the toolbar's
 -- "Complete Review" button). check_and_complete_submission_review never reaches this raise: it only
@@ -905,7 +917,7 @@ END;
 $$;
 
 COMMENT ON FUNCTION public.validate_submission_review_assign_to_student_completion() IS
-  'BEFORE UPDATE on submission_reviews when completed_at goes NULL -> set: refuses the completion of a group submission review while an is_assign_to_student part has no student assigned.';
+  'BEFORE UPDATE on submission_reviews when completed_at goes NULL -> set: refuses the completion of a group submission review while an is_assign_to_student part has no decision (neither a student nor Skip).';
 
 REVOKE ALL ON FUNCTION public.validate_submission_review_assign_to_student_completion() FROM PUBLIC, anon, authenticated;
 

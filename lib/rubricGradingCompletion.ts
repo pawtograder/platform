@@ -6,7 +6,11 @@ export type RubricGradingComment = {
   target_student_profile_id?: string | null;
 };
 
-function partAssignToStudentSkipped(
+/**
+ * No student gets this part's points: the grader chose "Skip" (key present, value null) or has not
+ * chosen yet (key missing, or ''). Either way its checks are not required.
+ */
+function partHasNoAssignedStudent(
   partId: number,
   assignments: Record<string, string | null> | null | undefined
 ): boolean {
@@ -15,9 +19,26 @@ function partAssignToStudentSkipped(
 }
 
 /**
+ * The grader has not made a choice for this part yet: the key is missing (or ''). An explicit
+ * "Skip" is stored as the key with a null value and is a choice. Mirrors
+ * `_unassigned_assign_to_student_parts` on the server.
+ */
+export function partAssignToStudentUnchosen(
+  partId: number,
+  assignments: Record<string, string | null> | null | undefined
+): boolean {
+  const key = String(partId);
+  if (!assignments || !Object.prototype.hasOwnProperty.call(assignments, key)) {
+    return true;
+  }
+  return assignments[key] === "";
+}
+
+/**
  * Assign-to-student parts that block completion: on a GROUP submission, every `is_assign_to_student`
- * part in scope that has no student in `rubric_part_student_assignments` (missing key or ''). Its
- * points would otherwise reach no group member's per-student total. On a non-group submission the
+ * part in scope where the grader has neither chosen a student nor chosen "Skip" (missing key or '').
+ * An unnoticed part would otherwise silently award its points to no one; an explicit Skip says the
+ * part applies to no one, so it does not block. On a non-group submission the
  * part belongs to the sole submitter, so nothing blocks. Mirrors `_unassigned_assign_to_student_parts`
  * on the server, which `validate_review_assignment_completion`, `_submission_review_is_completable`,
  * the auto-complete trigger and the submission_reviews completion trigger all consult.
@@ -41,7 +62,7 @@ export function unassignedAssignToStudentParts(input: {
       (p) =>
         p.is_assign_to_student &&
         (scope === null || scope.has(p.id)) &&
-        partAssignToStudentSkipped(p.id, input.rubricPartStudentAssignments)
+        partAssignToStudentUnchosen(p.id, input.rubricPartStudentAssignments)
     )
     .sort((a, b) => a.ordinal - b.ordinal || a.id - b.id);
 }
@@ -50,9 +71,9 @@ export function unassignedAssignToStudentParts(input: {
 export function unassignedAssignToStudentMessage(parts: Pick<RubricPart, "id" | "name">[]): string {
   const names = parts.map((p) => (p.name?.trim() ? p.name.trim() : `Part #${p.id}`));
   const subject = names.length === 1 ? `part "${names[0]}"` : `parts ${names.map((n) => `"${n}"`).join(", ")}`;
-  return `Assign ${subject} to a group member before completing. ${
-    names.length === 1 ? "It is" : "They are"
-  } graded for one student, and this is a group submission, so the points go to no one until a student is chosen.`;
+  return `Choose a group member for ${subject}, or choose "Skip" if ${
+    names.length === 1 ? "it applies" : "they apply"
+  } to no one, before completing.`;
 }
 
 function partForCriteria(criteria: RubricCriteria, parts: RubricPart[]): RubricPart | undefined {
@@ -88,8 +109,8 @@ function checkHasCommentForMode(
     return comments.some((c) => c.rubric_check_id === checkId);
   }
   if (part.is_assign_to_student) {
-    // Unassigned on a group submission: nothing to check until a member is chosen, and completion
-    // is blocked by unassignedAssignToStudentParts. On a solo submission the part is the
+    // No student on a group submission (skipped, or not chosen yet): nothing to check. A part not
+    // chosen yet blocks completion through unassignedAssignToStudentParts. On a solo submission the part is the
     // submitter's, so isSkipped is false and its checks apply (as on the server).
     if (isSkipped(part)) {
       return true;
@@ -175,7 +196,7 @@ export function computeRubricGradingCompletion(input: {
 
   // Mirrors the server's `is_assign_to_student AND v_is_group AND <unassigned>` skip.
   const isSkipped = (part: RubricPart) =>
-    isGroupSubmission && part.is_assign_to_student && partAssignToStudentSkipped(part.id, rubricPartStudentAssignments);
+    isGroupSubmission && part.is_assign_to_student && partHasNoAssignedStudent(part.id, rubricPartStudentAssignments);
 
   const scope: Set<number> | null = rubricPartIdsInScope === null ? null : new Set(rubricPartIdsInScope);
 
@@ -283,11 +304,11 @@ export function perStudentEvaluationBlocked(input: {
 }): boolean {
   // `is_individual_grading` always needs targets — there is no per-part opt-out for it.
   // `is_assign_to_student` only needs them when somebody is actually assigned (an absent or empty
-  // assignment is what `partAssignToStudentSkipped` detects); see the note on the map above.
+  // assignment is what `partHasNoAssignedStudent` detects); see the note on the map above.
   const hasPerStudentParts = input.rubricParts.some(
     (p) =>
       p.is_individual_grading ||
-      (p.is_assign_to_student && !partAssignToStudentSkipped(p.id, input.rubricPartStudentAssignments))
+      (p.is_assign_to_student && !partHasNoAssignedStudent(p.id, input.rubricPartStudentAssignments))
   );
   if (!hasPerStudentParts) {
     return false;
