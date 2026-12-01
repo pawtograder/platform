@@ -1,0 +1,189 @@
+/**
+ * One Auto-extract run per exam, and no exam locked out by a run that died (#1445).
+ *
+ * Auto-extract moved off the HTTP request onto the exam_processing queue, because Kong cut the
+ * request off at 60s and the instructor got a bare 504. Two rules decide whether that is safe to
+ * leave in staff hands, and both live in the database rather than the UI, so a double-click, a
+ * second tab or a direct RPC call all hit them:
+ *
+ *   - a second request while one is running joins the run instead of starting another, because
+ *     every extra run is another paid Gemini call;
+ *   - a job whose worker died does not hold the exam forever.
+ *
+ * These are database-level tests, like exam-finalize-match-race-db.spec.ts: no browser, no worker.
+ * Each runs in a transaction that is rolled back, so the suite leaves no rows behind.
+ */
+import { test, expect } from "@playwright/test";
+import type { Client } from "pg";
+import { withPrivileged } from "./courseGeminiKeyDb";
+
+const CLASS_ID = 990_001;
+const ASSIGNMENT_ID = 990_001;
+const EXAM_ID = 990_001;
+
+/** A class, an assignment and an exam with two template pages. */
+async function seedExam(db: Client, opts: { pages: number }) {
+  await db.query(`insert into public.classes (id, name, slug) values ($1, 'T1445', 't1445')`, [CLASS_ID]);
+  await db.query(`insert into public.assignment_self_review_settings (id, class_id, enabled) values ($1, $1, false)`, [
+    ASSIGNMENT_ID
+  ]);
+  await db.query(
+    `insert into public.assignments
+       (id, class_id, title, slug, release_date, due_date, total_points, max_late_tokens,
+        group_config, allow_student_formed_groups, self_review_setting_id)
+     values ($1, $2, 'T1445 exam', 't1445-exam', now(), now() + interval '7 days', 100, 0,
+             'individual', false, $1)`,
+    [ASSIGNMENT_ID, CLASS_ID]
+  );
+  await db.query(`insert into public.exams (id, class_id, assignment_id, num_pages) values ($1, $2, $3, $4)`, [
+    EXAM_ID,
+    CLASS_ID,
+    ASSIGNMENT_ID,
+    opts.pages
+  ]);
+  for (let p = 1; p <= opts.pages; p++) {
+    await db.query(
+      `insert into public.exam_template_pages (exam_id, class_id, page_number, image_path, width, height)
+       values ($1, $2, $3, $4, 1224, 1584)`,
+      [EXAM_ID, CLASS_ID, p, `classes/${CLASS_ID}/exams/${EXAM_ID}/template/p${p}.png`]
+    );
+  }
+}
+
+async function enqueue(db: Client, examId = EXAM_ID): Promise<number> {
+  const { rows } = await db.query<{ id: string }>(`select public.enqueue_exam_template_extraction($1) as id`, [examId]);
+  return Number(rows[0].id);
+}
+
+async function liveJobCount(db: Client): Promise<number> {
+  const { rows } = await db.query<{ n: string }>(
+    `select count(*) as n from public.exam_template_extraction_jobs
+      where exam_id = $1 and status in ('queued','running')`,
+    [EXAM_ID]
+  );
+  return Number(rows[0].n);
+}
+
+/** Runs the body inside a transaction that is always rolled back. */
+async function inRolledBackTx(fn: (db: Client) => Promise<void>) {
+  await withPrivileged(async (db) => {
+    await db.query("begin");
+    try {
+      await fn(db);
+    } finally {
+      await db.query("rollback");
+    }
+  });
+}
+
+test.describe("Auto-extract runs one at a time per exam (#1445)", () => {
+  test("a second request joins the run instead of paying for another", async () => {
+    await inRolledBackTx(async (db) => {
+      await seedExam(db, { pages: 4 });
+
+      const first = await enqueue(db);
+      const second = await enqueue(db);
+
+      expect(second).toBe(first);
+      expect(await liveJobCount(db)).toBe(1);
+
+      // One queue message, not two. This is the cost the rule exists to protect: each message is
+      // a full set of Gemini calls over the template.
+      const { rows } = await db.query<{ n: string }>(
+        `select count(*) as n from pgmq.q_exam_processing
+          where message->>'method' = 'extract_template'
+            and (message->'args'->>'job_id')::bigint = $1`,
+        [first]
+      );
+      expect(Number(rows[0].n)).toBe(1);
+    });
+  });
+
+  test("the database refuses a second live job even when the RPC is bypassed", async () => {
+    // The RPC checks before inserting, but a check and an insert in separate statements can be
+    // raced by a concurrent transaction. The partial unique index is what actually holds.
+    await inRolledBackTx(async (db) => {
+      await seedExam(db, { pages: 2 });
+      await enqueue(db);
+
+      await expect(
+        db.query(`insert into public.exam_template_extraction_jobs (exam_id, class_id) values ($1, $2)`, [
+          EXAM_ID,
+          CLASS_ID
+        ])
+      ).rejects.toThrow(/duplicate key|unique/i);
+    });
+  });
+
+  test("a finished run does not block the next one", async () => {
+    await inRolledBackTx(async (db) => {
+      await seedExam(db, { pages: 2 });
+      const first = await enqueue(db);
+      await db.query(
+        `update public.exam_template_extraction_jobs set status='succeeded', finished_at=now() where id=$1`,
+        [first]
+      );
+
+      const second = await enqueue(db);
+      expect(second).not.toBe(first);
+      expect(await liveJobCount(db)).toBe(1);
+    });
+  });
+});
+
+test.describe("A dead extraction does not lock the exam (#1445)", () => {
+  test("a job past the stale window is failed and a new run starts", async () => {
+    // What a crashed worker or a dead-lettered message leaves behind: a row stuck in 'running'
+    // that nothing will ever finish. Without the reclaim, Auto-extract on this exam is over.
+    await inRolledBackTx(async (db) => {
+      await seedExam(db, { pages: 2 });
+      const dead = await enqueue(db);
+      await db.query(
+        `update public.exam_template_extraction_jobs
+            set status='running', created_at = now() - interval '11 minutes' where id=$1`,
+        [dead]
+      );
+
+      const fresh = await enqueue(db);
+      expect(fresh).not.toBe(dead);
+
+      const { rows } = await db.query<{ status: string; error: string | null }>(
+        `select status, error from public.exam_template_extraction_jobs where id=$1`,
+        [dead]
+      );
+      expect(rows[0].status).toBe("failed");
+      // The instructor has to be told why the run they were watching stopped.
+      expect(rows[0].error).toBeTruthy();
+    });
+  });
+
+  test("a run still inside the window is joined, not killed", async () => {
+    // The worst legitimate case is the dispatcher's retry budget (310s) plus the work itself, so
+    // a few minutes of silence is normal and must not cancel a run that is still going.
+    await inRolledBackTx(async (db) => {
+      await seedExam(db, { pages: 2 });
+      const running = await enqueue(db);
+      await db.query(
+        `update public.exam_template_extraction_jobs
+            set status='running', created_at = now() - interval '2 minutes' where id=$1`,
+        [running]
+      );
+
+      expect(await enqueue(db)).toBe(running);
+      const { rows } = await db.query<{ status: string }>(
+        `select status from public.exam_template_extraction_jobs where id=$1`,
+        [running]
+      );
+      expect(rows[0].status).toBe("running");
+    });
+  });
+});
+
+test("an exam with no template pages is refused before anything is queued (#1445)", async () => {
+  // Caught in the RPC rather than the worker, so the instructor is told now instead of after a
+  // round trip through the queue.
+  await inRolledBackTx(async (db) => {
+    await seedExam(db, { pages: 0 });
+    await expect(enqueue(db)).rejects.toThrow(/no template pages/i);
+  });
+});

@@ -3,12 +3,20 @@ import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
 import type { Json } from "../_shared/SupabaseTypes.d.ts";
-import type { ExamAsyncEnvelope, FinalizeArgs, MatchArgs, ProcessPageArgs } from "../_shared/ExamAsyncTypes.ts";
+import type {
+  ExamAsyncEnvelope,
+  ExtractTemplateArgs,
+  FinalizeArgs,
+  MatchArgs,
+  ProcessPageArgs
+} from "../_shared/ExamAsyncTypes.ts";
 import { FINALIZE_ANSWER_REGION_SELECT } from "./finalizeQueries.ts";
 import {
   getExamVisionProvider,
   ProviderRateLimitError,
   ProviderTransientError,
+  TemplateExtractError,
+  templateExtractGroupCount,
   wordsInRegion,
   type NormRect,
   type PageImage
@@ -816,6 +824,122 @@ async function finalize(admin: Admin, classId: number, batchId: number, args: Fi
 // ---------------------------------------------------------------------------
 // Dispatch one message
 // ---------------------------------------------------------------------------
+const EXTRACTION_JOBS = "exam_template_extraction_jobs";
+
+/**
+ * Auto-extract, moved off the HTTP request (#1445). exam-extract-template ran Gemini inside the
+ * request and Kong cut it off at 60s, so the instructor saw a bare 504 instead of the function's
+ * own message. The work now lands here, where the dispatcher's retry budget and the dead-letter
+ * path already exist, and the result is stored so a closed tab does not lose it.
+ */
+async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise<void> {
+  const jobId = args.job_id;
+
+  // Claim the job atomically. A single extract_template message can outlast the queue's 120s
+  // visibility window -- one Gemini call alone may take GEMINI_TIMEOUT_MS, and a read of 5
+  // messages is handled one after another -- so the same job WILL be delivered twice under load.
+  // Without this the second delivery would start another paid Gemini run over a job already in
+  // flight. `eq("status", "queued")` is the whole guard: only one update can move the row out of
+  // 'queued', and the loser gets no row back.
+  const { data: claimed, error: claimErr } = await admin
+    .from(EXTRACTION_JOBS)
+    .update({ status: "running", started_at: new Date().toISOString() })
+    .eq("id", jobId)
+    .eq("status", "queued")
+    .select("id, exam_id, class_id")
+    .maybeSingle();
+  if (claimErr) throw new Error(`claim extraction job ${jobId} failed: ${claimErr.message}`);
+  if (!claimed) {
+    // Already running, already finished, or gone. Nothing to do, and nothing to retry: archiving
+    // this delivery is correct in every one of those cases.
+    log(`extract_template job=${jobId} already claimed or finished; skipping`);
+    return;
+  }
+
+  const finish = async (fields: Record<string, unknown>) => {
+    const { error } = await admin
+      .from(EXTRACTION_JOBS)
+      .update({ ...fields, finished_at: new Date().toISOString() })
+      .eq("id", jobId);
+    if (error) throw new Error(`update extraction job ${jobId} failed: ${error.message}`);
+  };
+
+  // Put the job back where a retry can claim it. Used only for transient failures, where the
+  // dispatcher is about to requeue; without it the requeued message would find 'running' and the
+  // claim above would make it a no-op, so the retry budget would silently buy nothing.
+  const release = async () => {
+    await admin.from(EXTRACTION_JOBS).update({ status: "queued", started_at: null }).eq("id", jobId);
+  };
+
+  const { data: pages, error: pagesErr } = await admin
+    .from("exam_template_pages")
+    .select("page_number, image_path, width, height")
+    .eq("exam_id", claimed.exam_id)
+    .order("page_number", { ascending: true });
+  if (pagesErr) {
+    await release();
+    throw new Error(`load template pages for exam ${claimed.exam_id} failed: ${pagesErr.message}`);
+  }
+  if (!pages || pages.length === 0) {
+    // enqueue_exam_template_extraction refuses this, so it means the pages were deleted after the
+    // job was queued. Terminal: a retry would read the same empty list.
+    await finish({ status: "failed", error: "This exam has no template pages. Upload a template, then try again." });
+    return;
+  }
+
+  const { error: totalErr } = await admin
+    .from(EXTRACTION_JOBS)
+    .update({ groups_total: templateExtractGroupCount(pages.length), groups_done: 0 })
+    .eq("id", jobId);
+  if (totalErr) log(`extract_template job=${jobId} could not record groups_total: ${totalErr.message}`);
+
+  const images: PageImage[] = [];
+  for (const p of pages) {
+    const { data, error: dlErr } = await admin.storage.from("exam-templates").download(p.image_path);
+    // Fail loudly, as the HTTP function did: skipping a page silently would feed the extractor a
+    // partial template and drop that page's questions and regions.
+    if (dlErr || !data) {
+      await release();
+      throw new Error(`download template page ${p.image_path} failed: ${dlErr?.message ?? "no data"}`);
+    }
+    images.push({
+      name: p.image_path,
+      bytes: new Uint8Array(await data.arrayBuffer()),
+      width: p.width ?? 0,
+      height: p.height ?? 0
+    });
+  }
+
+  const provider = getExamVisionProvider();
+  try {
+    const tree = await provider.extractTemplate(images, async (progress) => {
+      await admin
+        .from(EXTRACTION_JOBS)
+        .update({ groups_done: progress.groupsDone, groups_total: progress.groupsTotal })
+        .eq("id", jobId);
+    });
+    await finish({ status: "succeeded", result: tree as unknown as Json, error: null });
+    log(`extract_template job=${jobId} succeeded (${pages.length} page(s))`);
+  } catch (err) {
+    if (err instanceof TemplateExtractError) {
+      // extractTemplate wraps whatever failed a group, so the provider's own error is the cause
+      // rather than the throw. A rate limit or a transient provider failure is worth the
+      // dispatcher's budget; anything else (Gemini answered, but not with a question tree) fails
+      // the same way on every retry and each retry is paid for.
+      const cause = (err as { cause?: unknown }).cause;
+      if (cause instanceof ProviderRateLimitError || cause instanceof ProviderTransientError) {
+        await release();
+        throw cause;
+      }
+      await finish({ status: "failed", error: err.message });
+      log(`extract_template job=${jobId} failed: ${err.message}`);
+      return;
+    }
+    await release();
+    throw err;
+  }
+}
+
 async function processMessage(admin: Admin, msg: QueueMessage, scope: Sentry.Scope): Promise<void> {
   const env = msg.message;
   scope.setTag("exam_method", env.method);
@@ -844,6 +968,8 @@ async function processMessage(admin: Admin, msg: QueueMessage, scope: Sentry.Sco
       await doMatch(admin, env, env.args);
     } else if (env.method === "finalize") {
       await finalize(admin, env.class_id, env.batch_id, env.args);
+    } else if (env.method === "extract_template") {
+      await extractTemplate(admin, env.args);
     } else {
       throw new Error(`unknown method ${(env as { method: string }).method}`);
     }

@@ -771,6 +771,14 @@
       }
     ]
   },
+  "exam_template_extraction_jobs": {
+    "kind": "table",
+    "fks": [
+      { "name": "exam_template_extraction_jobs_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      { "name": "exam_template_extraction_jobs_created_by_fkey", "columns": ["created_by"], "ref": "users" },
+      { "name": "exam_template_extraction_jobs_exam_id_fkey", "columns": ["exam_id"], "ref": "exams" }
+    ]
+  },
   "exam_template_pages": {
     "kind": "table",
     "fks": [
