@@ -190,13 +190,17 @@ test.describe("Repository host picker and GitHub prompts", () => {
     const autograder = page.getByRole("checkbox", { name: /Enable autograder/i });
     await expect(autograder).toBeEnabled();
     await expect(autograder).toBeChecked();
-    await autograder.click();
+    // Chakra draws its control over the hidden input, so the input is toggled directly, as elsewhere.
+    await autograder.uncheck({ force: true });
     await expect(autograder).not.toBeChecked();
     await expect(
       page.getByText(/Each push to the default branch of a student repository creates a submission/)
     ).toBeVisible();
-    await autograder.click();
+    await autograder.check({ force: true });
     await expect(autograder).toBeChecked();
+    // Saved off below, since that is the Forgejo save path that used to force it on; the next test saves it on.
+    await autograder.uncheck({ force: true });
+    await expect(autograder).not.toBeChecked();
     await expect(page.getByRole("checkbox", { name: /Block force-push to default branch/i })).toBeDisabled();
     await expect(page.getByRole("checkbox", { name: /Block force-push to default branch/i })).not.toBeChecked();
     await expect(page.getByText("Branch protection is only applied to GitHub repositories.")).toBeVisible();
@@ -205,7 +209,7 @@ test.describe("Repository host picker and GitHub prompts", () => {
       .filter({ has: page.getByLabel("Repository host") })
       .screenshot({ path: test.info().outputPath("create-form-forgejo.png") });
 
-    // Fill the rest and save: the row is Forgejo, with the autograder on and the disabled settings off.
+    // Fill the rest and save: the row is Forgejo, with the autograder off and the disabled settings off.
     const slug = `fjnew${suffix}`.slice(0, 15);
     await fillRequiredFields(page, `Forgejo Created ${suffix}`, slug);
     await page.getByRole("button", { name: "Save" }).click();
@@ -222,7 +226,7 @@ test.describe("Repository host picker and GitHub prompts", () => {
     expect(error).toBeNull();
     expect(created).toEqual({
       git_provider: "forgejo",
-      has_autograder: true,
+      has_autograder: false,
       protect_block_force_push: false,
       enable_repo_analytics: false,
       template_repo: null
@@ -254,11 +258,12 @@ test.describe("Repository host picker and GitHub prompts", () => {
     await expect(notSetUpToast(page)).toHaveCount(1, { timeout: 60_000 });
     const saved = await supabase
       .from("assignments")
-      .select("git_provider, repo_mode")
+      .select("git_provider, repo_mode, has_autograder")
       .eq("class_id", flagOn.id)
       .eq("slug", slug)
       .single();
-    expect(saved.data).toEqual({ git_provider: "forgejo", repo_mode: "template_only_staff" });
+    // Left at its default, the autograder is saved on.
+    expect(saved.data).toEqual({ git_provider: "forgejo", repo_mode: "template_only_staff", has_autograder: true });
   });
 
   test("the host is locked on an assignment that has repositories", async ({ page }) => {
