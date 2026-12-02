@@ -85,6 +85,47 @@ export function toastAutograderSyncFailed(detail: string, target: SyncTarget): v
 }
 
 /**
+ * Why a flag rollback after a failed sync did not apply. `marker-unavailable`: the save's own
+ * write marker (`updated_at`) was not returned, so the rollback could not prove the row still held
+ * this save's write. `superseded`: the conditional restore matched no row, because another write
+ * changed the assignment after this save.
+ */
+export type AutograderRollbackSkipReason = "marker-unavailable" | "superseded";
+
+/**
+ * A sync failed and the flag rollback did not apply. The handout's grade.yml kept its previous
+ * state, but the saved flag may still hold this save's value or another save's, so the two can
+ * disagree. Says so, instead of claiming the setting was restored, and offers the re-sync, which
+ * brings the handout in line with whatever flag is saved now.
+ */
+export function toastAutograderRollbackUnconfirmed(
+  params: {
+    detail: string;
+    requestedHasAutograder: boolean;
+    reason: AutograderRollbackSkipReason;
+    /** One sentence about the rest of the save, which differs between the two pages. */
+    otherChanges: string;
+  },
+  target: SyncTarget
+): void {
+  const why =
+    params.reason === "superseded"
+      ? "another save changed the assignment after this one"
+      : "this save's write could not be identified";
+  toaster.create({
+    title: "Autograder setting not confirmed",
+    description:
+      `${params.otherChanges} The autograder was not turned ${params.requestedHasAutograder ? "on" : "off"} ` +
+      `(${params.detail}), and the previous setting was not restored because ${why}. The saved setting and ` +
+      "the handout's grade.yml may disagree. Retry the sync to bring the handout in line with the setting " +
+      "saved now.",
+    type: "warning",
+    duration: Infinity,
+    action: retryAction(target)
+  });
+}
+
+/**
  * The builder subset of a Supabase client the rollback needs. Kept structural (rather than the
  * full `SupabaseClient`) so the guard can be unit-tested against a mock without rendering a page.
  *
@@ -110,9 +151,10 @@ export type AutograderFlagRollbackClient = {
  * Matching on the flag's value alone is not enough. Two saves of the same setting write the same
  * value, so a rollback from a FAILED save would restore the flag over a CONCURRENT save that
  * already synced — re-enabling the autograder while grade.yml is parked (or the reverse). To
- * identify *this* save rather than just its value, the caller captures `assignments.updated_at`
- * (bumped by the trigger on every write) after the flag write and before the sync, and passes it
- * here. The restore is then also conditional on that timestamp still holding, so it fires only if
+ * identify *this* save rather than just its value, the caller takes `assignments.updated_at`
+ * (bumped by the trigger on every write) from the response of the flag write itself, and passes it
+ * here. Reading it in a separate query afterwards would leave a gap in which another save could
+ * write the same value, and this save would then capture that save's marker. The restore is then also conditional on that timestamp still holding, so it fires only if
  * no other write has happened since this save.
  *
  * Returns whether the restore actually applied (false when a concurrent save bumped updated_at, or

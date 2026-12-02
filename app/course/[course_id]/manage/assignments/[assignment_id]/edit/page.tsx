@@ -4,8 +4,10 @@ import { toaster } from "@/components/ui/toaster";
 import {
   restoreAutograderFlag,
   toastAutograderNotRecorded,
+  toastAutograderRollbackUnconfirmed,
   toastAutograderSyncFailed,
-  toastForgejoRepositoriesUnchanged
+  toastForgejoRepositoriesUnchanged,
+  type AutograderRollbackSkipReason
 } from "@/lib/autograderSyncRetry";
 import { assignmentSyncAutograderWorkflow, githubRepoConfigureWebhook } from "@/lib/edgeFunctions";
 import { FORGEJO_DETACH_REASON } from "@/lib/gitProviderOptions";
@@ -322,8 +324,16 @@ export default function EditAssignment() {
             );
           }
         }
+        // The row's write marker from THIS save's own write, which also sets has_autograder. The
+        // Forgejo flag rollback below uses it to tell "this save's write is still current" from "a
+        // later save bumped the row". Reading it in a separate query after the write would leave a
+        // gap in which another save of the same value could land, so this save would capture that
+        // save's marker and roll back over it. Null (no row in the response) makes the rollback
+        // decline.
+        let savedRowUpdatedAt: string | null = null;
         try {
-          await form.refineCore.onFinish(values);
+          const saveResult = await form.refineCore.onFinish(values);
+          savedRowUpdatedAt = saveResult?.data?.updated_at ?? null;
         } catch (saveError) {
           // Compensate the pre-detach cleanup, which is the one step already committed to GitHub
           // by the time this row write runs. Without this the outer catch reports "Failed to
@@ -653,20 +663,10 @@ export default function EditAssignment() {
             supabase
           };
           let forgejoSyncResult: Awaited<ReturnType<typeof assignmentSyncAutograderWorkflow>>;
-          // Capture the row's write marker after the save committed (onFinish above) and before the
-          // sync, so the rollback can tell "this save's write is still current" from "a concurrent
-          // save bumped the row since". A read failure leaves it null, and the rollback declines.
-          let rowUpdatedAt: string | null = null;
-          try {
-            const { data: markerRow } = await supabase
-              .from("assignments")
-              .select("updated_at")
-              .eq("id", syncTarget.assignmentId)
-              .maybeSingle();
-            rowUpdatedAt = markerRow?.updated_at ?? null;
-          } catch {
-            rowUpdatedAt = null;
-          }
+          // Taken from the save's own write (onFinish above). Nothing else writes the assignment
+          // row between that write and this sync on a Forgejo assignment: the webhook reconfigure
+          // above runs only for GitHub.
+          const rowUpdatedAt = savedRowUpdatedAt;
           try {
             forgejoSyncResult = await assignmentSyncAutograderWorkflow(
               { assignment_id: syncTarget.assignmentId, class_id: syncTarget.classId },
@@ -680,6 +680,9 @@ export default function EditAssignment() {
             // value and already synced, re-enabling the autograder while grade.yml is parked (or the
             // reverse). The captured updated_at identifies this save's write, not just its value.
             let rollbackError: { message: string } | null = null;
+            // Set only when the restore did not apply, so the toast below does not claim the
+            // setting was left unchanged when the row may still hold this save's value.
+            let rollbackSkipped: AutograderRollbackSkipReason | null = null;
             if (rowUpdatedAt !== null) {
               const { rolledBack, error } = await restoreAutograderFlag(supabase, {
                 assignmentId: syncTarget.assignmentId,
@@ -689,6 +692,7 @@ export default function EditAssignment() {
               });
               rollbackError = error;
               if (!rolledBack && !rollbackError) {
+                rollbackSkipped = "superseded";
                 console.warn(
                   "Not rolling back has_autograder: the assignment changed since this save, so another " +
                     "save has superseded it."
@@ -697,8 +701,9 @@ export default function EditAssignment() {
             } else {
               // No marker means we can't prove no concurrent write happened; leaving the row to the
               // last save that wrote it is safer than restoring over it.
+              rollbackSkipped = "marker-unavailable";
               console.warn(
-                "Not rolling back has_autograder: the row's updated_at marker could not be read, so it " +
+                "Not rolling back has_autograder: this save's updated_at marker is unknown, so it " +
                   "can't be proven safe to restore."
               );
             }
@@ -706,6 +711,16 @@ export default function EditAssignment() {
             const detail = getUserFacingErrorMessage(syncError, { role: errorRole });
             if (rollbackError) {
               toastAutograderSyncFailed(detail, syncTarget);
+            } else if (rollbackSkipped) {
+              toastAutograderRollbackUnconfirmed(
+                {
+                  detail,
+                  requestedHasAutograder: values.has_autograder,
+                  reason: rollbackSkipped,
+                  otherChanges: "Your other changes were saved."
+                },
+                syncTarget
+              );
             } else {
               toaster.create({
                 title: "Autograder setting not changed",

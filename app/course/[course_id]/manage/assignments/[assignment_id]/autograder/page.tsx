@@ -9,7 +9,10 @@ import { toaster } from "@/components/ui/toaster";
 import {
   restoreAutograderFlag,
   toastAutograderNotRecorded,
-  toastForgejoRepositoriesUnchanged
+  toastAutograderRollbackUnconfirmed,
+  toastAutograderSyncFailed,
+  toastForgejoRepositoriesUnchanged,
+  type AutograderRollbackSkipReason
 } from "@/lib/autograderSyncRetry";
 import { assignmentSyncAutograderWorkflow, githubRepoConfigureWebhook } from "@/lib/edgeFunctions";
 import { FORGEJO_GRADER_SETUP_REASON } from "@/lib/gitProviderOptions";
@@ -181,10 +184,12 @@ export default function AutograderPage() {
       // matches on those values, which is only a valid identity for the row when the write landed
       // — see the two cases spelled out there.
       let autograderRowWriteLanded = false;
-      // Captured after the flag write and before the sync, so the rollback below can tell "this
-      // save's write is still current" apart from "a concurrent save bumped the row since". null
-      // means the marker could not be read, in which case the rollback declines to restore.
+      // Taken from the flag write's own response, so the rollback below can tell "this save's
+      // write is still current" apart from "a concurrent save bumped the row since". null means
+      // the write returned no row, in which case the rollback declines to restore.
       let rowUpdatedAt: string | null = null;
+      // Whether the has_autograder write returned. Before that there is no flag to restore.
+      let flagWriteLanded = false;
       try {
         // Inside the try, like the flag write below and for the same reason: when the
         // autograder stays enabled, githubRepoConfigureWebhook above has ALREADY parsed the
@@ -194,21 +199,15 @@ export default function AutograderPage() {
         // limits — exactly the mismatch priorAutograderRow.config exists to undo.
         await refineCore.onFinish(nextAutograderRow);
         autograderRowWriteLanded = true;
-        await mutateAssignment({ values: { has_autograder: nextHasAutograder } });
+        // The marker comes from this write's own response. A separate read afterwards would leave
+        // a gap in which another save of the same value could land, so this save would capture
+        // that save's marker and roll back over it.
+        const { data: flagRow } = await mutateAssignment({ values: { has_autograder: nextHasAutograder } });
+        flagWriteLanded = true;
+        rowUpdatedAt = flagRow?.updated_at ?? null;
         if (!autograderFlagChanged) {
           savedHasAutograder.current = nextHasAutograder;
           return;
-        }
-        try {
-          const { data: markerRow } = await supabase
-            .from("assignments")
-            .select("updated_at")
-            .eq("id", Number.parseInt(assignment_id as string))
-            .maybeSingle();
-          rowUpdatedAt = markerRow?.updated_at ?? null;
-        } catch {
-          // Without the marker the rollback can't prove it is safe, so it declines to restore.
-          rowUpdatedAt = null;
         }
         const syncResult = await assignmentSyncAutograderWorkflow(
           {
@@ -299,6 +298,11 @@ export default function AutograderPage() {
         // is individually guarded: an unguarded rejection here would replace the original
         // error (so the instructor never learns what actually failed) and skip the
         // remaining rollback.
+        // Set only when the flag restore did not apply. The row may then still hold this save's
+        // flag (or another save's) while the handout kept its previous grade.yml, so this save
+        // must not be reported as "Changes not saved".
+        let flagRollbackSkipped: AutograderRollbackSkipReason | null = null;
+        let flagRollbackFailed = false;
         if (priorHasAutograder !== undefined && priorHasAutograder !== nextHasAutograder) {
           try {
             // Only restore while the row still holds what THIS save wrote. Matching on the flag's
@@ -315,20 +319,23 @@ export default function AutograderPage() {
               });
               if (rollbackDbError) throw rollbackDbError;
               if (!rolledBack) {
+                flagRollbackSkipped = "superseded";
                 console.warn(
                   "Not rolling back has_autograder: the assignment changed since this save, so another " +
                     "save has superseded it."
                 );
               }
-            } else {
-              // No marker means we can't prove no concurrent write happened; leaving the row to
-              // whatever save last wrote it is safer than restoring over it.
+            } else if (flagWriteLanded) {
+              // The write returned no marker, so we can't prove no concurrent write happened;
+              // leaving the row to whatever save last wrote it is safer than restoring over it.
+              flagRollbackSkipped = "marker-unavailable";
               console.warn(
-                "Not rolling back has_autograder: the row's updated_at marker could not be read, so it " +
+                "Not rolling back has_autograder: this save's updated_at marker is unknown, so it " +
                   "can't be proven safe to restore."
               );
             }
           } catch (rollbackError) {
+            flagRollbackFailed = true;
             console.error("Failed to roll back has_autograder after a sync failure", rollbackError);
           }
         }
@@ -398,6 +405,32 @@ export default function AutograderPage() {
             // row now holds values the instructor was told did not save.
             console.error("Failed to roll back the autograder row after a sync failure", rollbackError);
           }
+        }
+        if (flagRollbackFailed || flagRollbackSkipped) {
+          // The flag was not restored, so "Changes not saved" would be wrong about it. The saved
+          // flag is no longer known here, so drop the baseline: the next save then treats the
+          // flag as changed and runs the sync, instead of skipping it on a stale comparison.
+          savedHasAutograder.current = undefined;
+          const detail = syncError instanceof Error && syncError.message ? syncError.message : String(syncError);
+          const syncTarget = {
+            assignmentId: Number.parseInt(assignment_id as string),
+            classId: Number.parseInt(course_id as string),
+            supabase
+          };
+          if (flagRollbackFailed) {
+            toastAutograderSyncFailed(detail, syncTarget);
+          } else if (flagRollbackSkipped) {
+            toastAutograderRollbackUnconfirmed(
+              {
+                detail,
+                requestedHasAutograder: nextHasAutograder,
+                reason: flagRollbackSkipped,
+                otherChanges: "Other changes on this page were not saved."
+              },
+              syncTarget
+            );
+          }
+          return;
         }
         throw syncError;
       }
