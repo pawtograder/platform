@@ -2,6 +2,7 @@
 
 import { toaster } from "@/components/ui/toaster";
 import {
+  restoreAutograderFlag,
   toastAutograderNotRecorded,
   toastAutograderSyncFailed,
   toastForgejoRepositoriesUnchanged
@@ -652,6 +653,20 @@ export default function EditAssignment() {
             supabase
           };
           let forgejoSyncResult: Awaited<ReturnType<typeof assignmentSyncAutograderWorkflow>>;
+          // Capture the row's write marker after the save committed (onFinish above) and before the
+          // sync, so the rollback can tell "this save's write is still current" from "a concurrent
+          // save bumped the row since". A read failure leaves it null, and the rollback declines.
+          let rowUpdatedAt: string | null = null;
+          try {
+            const { data: markerRow } = await supabase
+              .from("assignments")
+              .select("updated_at")
+              .eq("id", syncTarget.assignmentId)
+              .maybeSingle();
+            rowUpdatedAt = markerRow?.updated_at ?? null;
+          } catch {
+            rowUpdatedAt = null;
+          }
           try {
             forgejoSyncResult = await assignmentSyncAutograderWorkflow(
               { assignment_id: syncTarget.assignmentId, class_id: syncTarget.classId },
@@ -660,12 +675,33 @@ export default function EditAssignment() {
           } catch (syncError) {
             // A thrown sync left the handout unchanged (failures after a commit, or a commit whose
             // outcome is unknown, are returned as forgejo_workflow_record_failed), so the saved flag
-            // is rolled back to match it.
-            const { error: rollbackError } = await supabase
-              .from("assignments")
-              .update({ has_autograder: queryData.has_autograder })
-              .eq("id", syncTarget.assignmentId)
-              .eq("has_autograder", values.has_autograder);
+            // is rolled back to match it — but only while the row still holds THIS save's write.
+            // Matching the flag's value alone would fire over a CONCURRENT save that wrote the same
+            // value and already synced, re-enabling the autograder while grade.yml is parked (or the
+            // reverse). The captured updated_at identifies this save's write, not just its value.
+            let rollbackError: { message: string } | null = null;
+            if (rowUpdatedAt !== null) {
+              const { rolledBack, error } = await restoreAutograderFlag(supabase, {
+                assignmentId: syncTarget.assignmentId,
+                restoreHasAutograder: queryData.has_autograder,
+                expectHasAutograder: values.has_autograder,
+                expectRowUpdatedAt: rowUpdatedAt
+              });
+              rollbackError = error;
+              if (!rolledBack && !rollbackError) {
+                console.warn(
+                  "Not rolling back has_autograder: the assignment changed since this save, so another " +
+                    "save has superseded it."
+                );
+              }
+            } else {
+              // No marker means we can't prove no concurrent write happened; leaving the row to the
+              // last save that wrote it is safer than restoring over it.
+              console.warn(
+                "Not rolling back has_autograder: the row's updated_at marker could not be read, so it " +
+                  "can't be proven safe to restore."
+              );
+            }
             if (rollbackError) console.error("Failed to roll back has_autograder after a sync failure", rollbackError);
             const detail = getUserFacingErrorMessage(syncError, { role: errorRole });
             if (rollbackError) {

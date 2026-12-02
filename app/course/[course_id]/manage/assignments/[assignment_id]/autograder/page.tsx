@@ -6,7 +6,11 @@ import RepoFileEditor from "@/components/github/RepoFileEditor";
 import { Field } from "@/components/ui/field";
 import { Radio } from "@/components/ui/radio";
 import { toaster } from "@/components/ui/toaster";
-import { toastAutograderNotRecorded, toastForgejoRepositoriesUnchanged } from "@/lib/autograderSyncRetry";
+import {
+  restoreAutograderFlag,
+  toastAutograderNotRecorded,
+  toastForgejoRepositoriesUnchanged
+} from "@/lib/autograderSyncRetry";
 import { assignmentSyncAutograderWorkflow, githubRepoConfigureWebhook } from "@/lib/edgeFunctions";
 import { FORGEJO_GRADER_SETUP_REASON } from "@/lib/gitProviderOptions";
 import { Assignment, AutograderWithAssignment } from "@/utils/supabase/DatabaseTypes";
@@ -177,6 +181,10 @@ export default function AutograderPage() {
       // matches on those values, which is only a valid identity for the row when the write landed
       // — see the two cases spelled out there.
       let autograderRowWriteLanded = false;
+      // Captured after the flag write and before the sync, so the rollback below can tell "this
+      // save's write is still current" apart from "a concurrent save bumped the row since". null
+      // means the marker could not be read, in which case the rollback declines to restore.
+      let rowUpdatedAt: string | null = null;
       try {
         // Inside the try, like the flag write below and for the same reason: when the
         // autograder stays enabled, githubRepoConfigureWebhook above has ALREADY parsed the
@@ -190,6 +198,17 @@ export default function AutograderPage() {
         if (!autograderFlagChanged) {
           savedHasAutograder.current = nextHasAutograder;
           return;
+        }
+        try {
+          const { data: markerRow } = await supabase
+            .from("assignments")
+            .select("updated_at")
+            .eq("id", Number.parseInt(assignment_id as string))
+            .maybeSingle();
+          rowUpdatedAt = markerRow?.updated_at ?? null;
+        } catch {
+          // Without the marker the rollback can't prove it is safe, so it declines to restore.
+          rowUpdatedAt = null;
         }
         const syncResult = await assignmentSyncAutograderWorkflow(
           {
@@ -282,22 +301,31 @@ export default function AutograderPage() {
         // remaining rollback.
         if (priorHasAutograder !== undefined && priorHasAutograder !== nextHasAutograder) {
           try {
-            // CONDITIONAL, like the autograder-row rollback below. I guarded that one and left this
-            // one unconditional, which is worse than leaving both: restoring the flag over a second
-            // instructor's successful save puts it back into disagreement with the workflow state
-            // THEY established — the exact mismatch this rollback exists to prevent, caused by the
-            // rollback itself. Only restore while the row still holds what this save wrote.
-            const { data: rolledBack, error: rollbackDbError } = await supabase
-              .from("assignments")
-              .update({ has_autograder: priorHasAutograder })
-              .eq("id", Number.parseInt(assignment_id as string))
-              .eq("has_autograder", nextHasAutograder)
-              .select("id");
-            if (rollbackDbError) throw rollbackDbError;
-            if ((rolledBack ?? []).length === 0) {
+            // Only restore while the row still holds what THIS save wrote. Matching on the flag's
+            // value alone would let this rollback fire over a CONCURRENT save that wrote the same
+            // value and already synced — re-enabling the autograder while grade.yml is parked, or
+            // the reverse. The captured updated_at identifies this save's write, not just its
+            // value: a concurrent save bumps it, which invalidates the stale rollback.
+            if (rowUpdatedAt !== null) {
+              const { rolledBack, error: rollbackDbError } = await restoreAutograderFlag(supabase, {
+                assignmentId: Number.parseInt(assignment_id as string),
+                restoreHasAutograder: priorHasAutograder,
+                expectHasAutograder: nextHasAutograder,
+                expectRowUpdatedAt: rowUpdatedAt
+              });
+              if (rollbackDbError) throw rollbackDbError;
+              if (!rolledBack) {
+                console.warn(
+                  "Not rolling back has_autograder: the assignment changed since this save, so another " +
+                    "save has superseded it."
+                );
+              }
+            } else {
+              // No marker means we can't prove no concurrent write happened; leaving the row to
+              // whatever save last wrote it is safer than restoring over it.
               console.warn(
-                "Not rolling back has_autograder: the assignment no longer holds the value this save wrote, so " +
-                  "another save has superseded it."
+                "Not rolling back has_autograder: the row's updated_at marker could not be read, so it " +
+                  "can't be proven safe to restore."
               );
             }
           } catch (rollbackError) {
