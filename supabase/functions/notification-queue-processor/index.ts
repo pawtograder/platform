@@ -751,6 +751,12 @@ async function sendEmail(params: {
  * 3. Archives completed messages
  * 4. Returns whether work was processed for polling decisions
  */
+// A digest that failed (its readers couldn't be checked, or the email didn't send) waits this long
+// before the next try, instead of being retried on every poll (#1010). Kept per worker; a restart
+// just tries sooner.
+const DIGEST_RETRY_DELAY_MS = 5 * 60 * 1000;
+const digestRetryAt = new Map<string, number>();
+
 export async function processBatch(adminSupabase: ReturnType<typeof createClient<Database>>, scope: Sentry.Scope) {
   // BEFORE the read, deliberately. `read` sets vt = now() + 3600s on everything it returns, so a
   // transport check placed after it buries 100 messages per attempt for an hour: the loop retries
@@ -903,10 +909,53 @@ export async function processBatch(adminSupabase: ReturnType<typeof createClient
     return pendingNotifications.length > 0;
   }
 
-  if (result.data && result.data.length > 0) {
-    //Fetch all context: emails and course names
-    const notifications = result.data as QueueMessage<Notification>[];
-    console.log(`Processing these NOTIFICATION IDs: ${notifications.map((msg) => msg.message.id).join(", ")}`);
+  const notifications = (result.data ?? []) as QueueMessage<Notification>[];
+
+  // Pending digests are checked on every poll, not only when the queue has messages: a digest item's
+  // queue message is archived when the item is stored, so a digest that is the only work left would
+  // otherwise wait for an unrelated notification. A user/class pair is due when it has items, was
+  // never sent or last sent over an hour ago, and isn't waiting after a failure.
+  const { data: digestItemCombos, error: digestCombosError } = await adminSupabase
+    .schema("public")
+    .from("discussion_digest_items")
+    .select("user_id, class_id");
+  if (digestCombosError) {
+    scope.setContext("digest_combos_fetch_error", { error: digestCombosError.message });
+    Sentry.captureException(digestCombosError, scope);
+    console.error(`Error fetching digest item combos: ${digestCombosError.message}`);
+  }
+  const dueDigests = new Map<string, { user_id: string; class_id: number }>();
+  if (digestItemCombos?.length) {
+    const { data: digestSendTimes, error: sendTimesError } = await adminSupabase
+      .schema("public")
+      .from("discussion_digest_send_times")
+      .select("user_id, class_id, last_sent_at")
+      .in("class_id", [...new Set(digestItemCombos.map((c) => c.class_id))]);
+    if (sendTimesError) {
+      // Without the send times no digest is known to be due; they wait for the next poll.
+      Sentry.captureException(sendTimesError, scope);
+      console.error(`Error fetching digest send times: ${sendTimesError.message}`);
+    } else {
+      const lastSentAt = new Map(
+        (digestSendTimes ?? []).map((row) => [`${row.user_id}|${row.class_id}`, Date.parse(row.last_sent_at)])
+      );
+      const now = Date.now();
+      for (const { user_id, class_id } of digestItemCombos) {
+        const key = `${user_id}|${class_id}`;
+        if ((digestRetryAt.get(key) ?? 0) > now) continue;
+        digestRetryAt.delete(key);
+        if ((lastSentAt.get(key) ?? 0) < now - 60 * 60 * 1000) dueDigests.set(key, { user_id, class_id });
+      }
+    }
+  }
+  const digestUserIds = new Set([...dueDigests.values()].map((d) => d.user_id));
+  const digestClassIds = new Set([...dueDigests.values()].map((d) => d.class_id));
+
+  if (notifications.length > 0 || dueDigests.size > 0) {
+    //Fetch all context: emails and course names, for the queued messages and the due digests
+    if (notifications.length > 0) {
+      console.log(`Processing these NOTIFICATION IDs: ${notifications.map((msg) => msg.message.id).join(", ")}`);
+    }
     const uniqueEmails = new Set<string>();
     notifications.forEach((notification) => {
       uniqueEmails.add(notification.message.user_id);
@@ -915,32 +964,6 @@ export async function processBatch(adminSupabase: ReturnType<typeof createClient
     notifications.forEach((notification) => {
       uniqueCourseIds.add(notification.message.class_id);
     });
-
-    // CRITICAL: Also fetch user/class combos from discussion_digest_items to ensure
-    // we have active user status for classes that may not be in the current queue
-    // This prevents incorrectly deleting digest items for users who are active in other classes
-    const { data: digestItemCombos, error: digestCombosError } = await adminSupabase
-      .schema("public")
-      .from("discussion_digest_items")
-      .select("user_id, class_id");
-
-    // Handle error gracefully - if we can't fetch digest combos, continue with queue-only processing
-    if (digestCombosError) {
-      scope.setContext("digest_combos_fetch_error", { error: digestCombosError.message });
-      Sentry.captureException(digestCombosError, scope);
-      console.error(`Error fetching digest item combos: ${digestCombosError.message}`);
-      // Continue processing - will use queue classes only
-    }
-
-    // Merge digest item user/class combos into unique sets
-    const digestUserIds = new Set<string>();
-    const digestClassIds = new Set<number>();
-    if (digestItemCombos) {
-      for (const combo of digestItemCombos) {
-        digestUserIds.add(combo.user_id);
-        digestClassIds.add(combo.class_id);
-      }
-    }
 
     // Merge queue user IDs with digest user IDs
     const allUserIds = new Set([...uniqueEmails, ...digestUserIds]);
@@ -1348,6 +1371,8 @@ export async function processBatch(adminSupabase: ReturnType<typeof createClient
           user_id: n.message.user_id as string,
           class_id: n.message.class_id as number,
           thread_id: body.root_thread_id,
+          // The post the item is about, so the digest can check that its reader may read it (#1010)
+          comment_id: body.new_comment_id ?? null,
           thread_name: body.thread_name || "Untitled",
           author_name: body.reply_author_name || "Unknown",
           teaser: body.teaser,
@@ -1382,214 +1407,163 @@ export async function processBatch(adminSupabase: ReturnType<typeof createClient
       await archiveMessage(adminSupabase, n.msg_id, emailScope);
     }
 
-    // Check for digest items ready to send (hourly)
-    // Find user/class combinations where:
-    // 1. There are digest items, AND
-    // 2. Either no previous send time exists, OR last send was more than 1 hour ago
-    const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    // Send the digests that were due when this poll started
+    const retryDigestLater = (user_id: string, class_id: number) =>
+      digestRetryAt.set(`${user_id}|${class_id}`, Date.now() + DIGEST_RETRY_DELAY_MS);
+    for (const { user_id, class_id } of dueDigests.values()) {
+      // Fetch all digest items for this user/class
+      const { data: digestItems, error: itemsError } = await adminSupabase
+        .schema("public")
+        .from("discussion_digest_items")
+        .select("*")
+        .eq("user_id", user_id)
+        .eq("class_id", class_id)
+        .order("created_at", { ascending: true });
 
-    // Get distinct user/class combinations that have digest items
-    const { data: allDigestItems, error: digestQueryError } = await adminSupabase
-      .schema("public")
-      .from("discussion_digest_items")
-      .select("user_id, class_id");
-
-    // Get unique user/class combinations
-    const uniqueCombos = new Map<string, { user_id: string; class_id: number }>();
-    if (allDigestItems) {
-      for (const item of allDigestItems) {
-        const key = `${item.user_id}|${item.class_id}`;
-        if (!uniqueCombos.has(key)) {
-          uniqueCombos.set(key, { user_id: item.user_id, class_id: item.class_id });
+      if (itemsError || !digestItems || digestItems.length === 0) {
+        if (itemsError) {
+          scope.setContext("digest_items_fetch_error", {
+            user_id,
+            class_id,
+            error: itemsError.message
+          });
+          Sentry.captureException(itemsError, scope);
+          retryDigestLater(user_id, class_id);
         }
+        continue;
       }
-    }
-    const readyDigests = Array.from(uniqueCombos.values());
 
-    if (digestQueryError) {
-      scope.setContext("digest_query_error", { error: digestQueryError.message });
-      Sentry.captureException(digestQueryError, scope);
-      console.error(`Error querying digest items: ${digestQueryError.message}`);
-    } else if (readyDigests && readyDigests.length > 0) {
-      // Check each user/class combination to see if it's time to send
-      for (const { user_id, class_id } of readyDigests) {
-        // Get last send time for this user/class
-        const { data: lastSend } = await adminSupabase
-          .schema("public")
-          .from("discussion_digest_send_times")
-          .select("last_sent_at")
-          .eq("user_id", user_id)
-          .eq("class_id", class_id)
-          .single();
-
-        const shouldSend = !lastSend || new Date(lastSend.last_sent_at) < new Date(oneHourAgo);
-
-        if (shouldSend) {
-          // Fetch all digest items for this user/class
-          const { data: digestItems, error: itemsError } = await adminSupabase
-            .schema("public")
-            .from("discussion_digest_items")
-            .select("*")
-            .eq("user_id", user_id)
-            .eq("class_id", class_id)
-            .order("created_at", { ascending: true });
-
-          if (itemsError || !digestItems || digestItems.length === 0) {
-            if (itemsError) {
-              scope.setContext("digest_items_fetch_error", {
-                user_id,
-                class_id,
-                error: itemsError.message
-              });
-              Sentry.captureException(itemsError, scope);
-            }
-            continue;
-          }
-
-          // Defense in depth: filter out digest items for instructors_only threads when recipient is not staff
-          // Mirror DB trigger allowlist: only instructor and grader may see instructors_only threads
-          const recipientRole = userRoleMap.get(`${user_id}|${class_id}`);
-          let filteredDigestItems = digestItems;
-          if (!["instructor", "grader"].includes(recipientRole ?? "") && digestItems.length > 0) {
-            const threadIds = [...new Set(digestItems.map((it) => it.thread_id))];
-            const { data: threads } = await adminSupabase
-              .schema("public")
-              .from("discussion_threads")
-              .select("id, instructors_only")
-              .in("id", threadIds);
-            const instructorsOnlyThreadIds = new Set(
-              (threads ?? []).filter((t) => t.instructors_only).map((t) => t.id)
-            );
-            filteredDigestItems = digestItems.filter((it) => !instructorsOnlyThreadIds.has(it.thread_id));
-          }
-          if (filteredDigestItems.length === 0) {
-            await adminSupabase
-              .schema("public")
-              .from("discussion_digest_items")
-              .delete()
-              .eq("user_id", user_id)
-              .eq("class_id", class_id);
-            continue;
-          }
-
-          // Send the digest
-          const recipient = recipientByUserId(user_id, class_id);
-          const course = courses?.find((c) => c.id === class_id);
-          type MaybeClonableScope = { clone?: () => Sentry.Scope };
-          const baseScope = scope as unknown as MaybeClonableScope;
-          const emailScope: Sentry.Scope =
-            typeof baseScope.clone === "function" ? baseScope.clone!() : new Sentry.Scope();
-          emailScope.setTag("digest", "discussion_thread");
-          emailScope.setContext("digest_meta", { user_id, class_id, count: filteredDigestItems.length });
-
-          if (!recipient || !recipient.email) {
-            // Check if we have explicit evidence the user is disabled in this class
-            // Since we fetch user roles for all digest item classes, if user/class combo is not in
-            // activeUserClassSet, it means they're disabled or don't have a role (explicit evidence)
-            const userClassKey = `${user_id}|${class_id}`;
-            if (!activeUserClassSet.has(userClassKey)) {
-              // User is disabled or doesn't have a role in this class - safe to delete items
-              await adminSupabase
-                .schema("public")
-                .from("discussion_digest_items")
-                .delete()
-                .eq("user_id", user_id)
-                .eq("class_id", class_id);
-            }
-            // If user IS in activeUserClassSet but recipient is null, it means they don't have an email
-            // In that case, we also delete the items since we can't send emails
-            // If user is not in activeUserClassSet, we've already deleted above
-            continue;
-          }
-
-          if (isInternalTestEmail(recipient.email) && !isInbucketEmail) {
-            // Skip internal test emails - delete items
-            await adminSupabase
-              .schema("public")
-              .from("discussion_digest_items")
-              .delete()
-              .eq("user_id", user_id)
-              .eq("class_id", class_id);
-            continue;
-          }
-
-          const subject = `${course?.name || "Course"} - Discussion digest (${filteredDigestItems.length})`;
-          const lines: string[] = [];
-          lines.push(`You have ${filteredDigestItems.length} new discussion notification(s) from the past hour.`);
-          lines.push("");
-
-          // Group by notification reason
-          const topicFollows = filteredDigestItems.filter((it) => it.notification_reason === "topic_follow");
-          const threadWatches = filteredDigestItems.filter((it) => it.notification_reason === "thread_watch");
-
-          if (topicFollows.length > 0) {
-            lines.push(`New posts in topics you follow (${topicFollows.length}):`);
-            for (const it of topicFollows) {
-              const bodyContent = it.body || it.teaser || "";
-              const bodyLine = bodyContent ? `\n  ${bodyContent}` : "";
-              const urlLine = it.thread_url ? `\n  ${it.thread_url}` : "";
-              lines.push(`- ${it.thread_name} by ${it.author_name}${bodyLine}${urlLine}`);
-            }
-            lines.push("");
-          }
-
-          if (threadWatches.length > 0) {
-            lines.push(`Replies to posts you follow (${threadWatches.length}):`);
-            for (const it of threadWatches) {
-              const bodyContent = it.body || it.teaser || "";
-              const bodyLine = bodyContent ? `\n  ${bodyContent}` : "";
-              const urlLine = it.thread_url ? `\n  ${it.thread_url}` : "";
-              lines.push(`- ${it.thread_name} by ${it.author_name}${bodyLine}${urlLine}`);
-            }
-            lines.push("");
-          }
-
-          // Add footer with unsubscribe links
-          const appUrl = Deno.env.get("APP_URL");
-          const courseUrl = `https://${appUrl}/course/${class_id}`;
-          lines.push("---");
-          lines.push("You received this hourly digest because you have discussion notifications set to 'digest' mode.");
-          lines.push(`Change notification settings: ${courseUrl}`);
-          lines.push(`View all discussions: ${courseUrl}/discussion`);
-
-          const bodyText = lines.join("\n");
-
-          const sent = await sendEmailViaTransporter(
-            transporter,
-            recipient.email,
-            subject,
-            bodyText,
-            [],
-            undefined,
-            emailScope
-          );
-
-          if (sent) {
-            // Update last send time
-            await adminSupabase.schema("public").from("discussion_digest_send_times").upsert({
-              user_id,
-              class_id,
-              last_sent_at: new Date().toISOString()
-            });
-
-            // Delete sent items
-            await adminSupabase
-              .schema("public")
-              .from("discussion_digest_items")
-              .delete()
-              .eq("user_id", user_id)
-              .eq("class_id", class_id);
-          } else {
-            emailScope.setContext("email_not_sent", {
-              reason: "smtp_send_failed",
-              user_id,
-              class_id,
-              count: digestItems.length
-            });
-            Sentry.captureMessage("Discussion digest email not sent", emailScope);
-            // Don't delete items on failure - will retry next batch
-          }
+      // Defense in depth: a recipient who isn't staff gets only the items they may read now. The
+      // database's own read rule decides (discussion_threads_readable_by, #1010): it lets a private
+      // question's author read the answers in their thread, which a "no private threads" filter
+      // dropped. An item is checked against the post it is about; one stored before #1010 has no
+      // comment_id, so it can't be checked and goes to staff only.
+      const recipientRole = userRoleMap.get(`${user_id}|${class_id}`);
+      let filteredDigestItems = digestItems;
+      if (!["instructor", "grader"].includes(recipientRole ?? "")) {
+        const postIds = [...new Set(digestItems.flatMap((it) => it.comment_id ?? []))];
+        const { data: readable, error: readableError } = await adminSupabase.rpc("discussion_threads_readable_by", {
+          p_user_id: user_id,
+          p_thread_ids: postIds
+        });
+        if (readableError) {
+          // Send nothing rather than something the reader may not read; the items wait for a retry.
+          console.error("Error checking which digest items are readable:", readableError);
+          Sentry.captureException(readableError, scope);
+          retryDigestLater(user_id, class_id);
+          continue;
         }
+        const readableIds = new Set((readable ?? []) as number[]);
+        filteredDigestItems = digestItems.filter((it) => it.comment_id !== null && readableIds.has(it.comment_id));
+      }
+
+      // Claim the fetched items by deleting them before sending (#1010). Two workers poll at once, and
+      // only the one whose delete removes the items sends them, so a digest goes out once; items
+      // stored after the fetch aren't touched. Items left out above go with them.
+      const { data: claimed, error: claimError } = await adminSupabase
+        .schema("public")
+        .from("discussion_digest_items")
+        .delete()
+        .in(
+          "id",
+          digestItems.map((it) => it.id)
+        )
+        .select("id");
+      if (claimError) {
+        Sentry.captureException(claimError, scope);
+        retryDigestLater(user_id, class_id);
+        continue;
+      }
+      const claimedIds = new Set(claimed.map((c) => c.id));
+      filteredDigestItems = filteredDigestItems.filter((it) => claimedIds.has(it.id));
+      if (filteredDigestItems.length === 0) continue;
+
+      // Send the digest
+      const recipient = recipientByUserId(user_id, class_id);
+      const course = courses?.find((c) => c.id === class_id);
+      type MaybeClonableScope = { clone?: () => Sentry.Scope };
+      const baseScope = scope as unknown as MaybeClonableScope;
+      const emailScope: Sentry.Scope = typeof baseScope.clone === "function" ? baseScope.clone!() : new Sentry.Scope();
+      emailScope.setTag("digest", "discussion_thread");
+      emailScope.setContext("digest_meta", { user_id, class_id, count: filteredDigestItems.length });
+
+      // No active enrollment in the class, no email, or an internal test address: the items can't be
+      // sent, so they stay deleted (the old comment said so for a missing email, but the code kept them).
+      if (!recipient?.email || (isInternalTestEmail(recipient.email) && !isInbucketEmail)) continue;
+
+      const subject = `${course?.name || "Course"} - Discussion digest (${filteredDigestItems.length})`;
+      const lines: string[] = [];
+      lines.push(`You have ${filteredDigestItems.length} new discussion notification(s) from the past hour.`);
+      lines.push("");
+
+      // Group by notification reason
+      const topicFollows = filteredDigestItems.filter((it) => it.notification_reason === "topic_follow");
+      const threadWatches = filteredDigestItems.filter((it) => it.notification_reason === "thread_watch");
+
+      if (topicFollows.length > 0) {
+        lines.push(`New posts in topics you follow (${topicFollows.length}):`);
+        for (const it of topicFollows) {
+          const bodyContent = it.body || it.teaser || "";
+          const bodyLine = bodyContent ? `\n  ${bodyContent}` : "";
+          const urlLine = it.thread_url ? `\n  ${it.thread_url}` : "";
+          lines.push(`- ${it.thread_name} by ${it.author_name}${bodyLine}${urlLine}`);
+        }
+        lines.push("");
+      }
+
+      if (threadWatches.length > 0) {
+        lines.push(`Replies to posts you follow (${threadWatches.length}):`);
+        for (const it of threadWatches) {
+          const bodyContent = it.body || it.teaser || "";
+          const bodyLine = bodyContent ? `\n  ${bodyContent}` : "";
+          const urlLine = it.thread_url ? `\n  ${it.thread_url}` : "";
+          lines.push(`- ${it.thread_name} by ${it.author_name}${bodyLine}${urlLine}`);
+        }
+        lines.push("");
+      }
+
+      // Add footer with unsubscribe links
+      const appUrl = Deno.env.get("APP_URL");
+      const courseUrl = `https://${appUrl}/course/${class_id}`;
+      lines.push("---");
+      lines.push("You received this hourly digest because you have discussion notifications set to 'digest' mode.");
+      lines.push(`Change notification settings: ${courseUrl}`);
+      lines.push(`View all discussions: ${courseUrl}/discussion`);
+
+      const bodyText = lines.join("\n");
+
+      const sent = await sendEmailViaTransporter(
+        transporter,
+        recipient.email,
+        subject,
+        bodyText,
+        [],
+        undefined,
+        emailScope
+      );
+
+      if (sent) {
+        // Update last send time
+        await adminSupabase.schema("public").from("discussion_digest_send_times").upsert({
+          user_id,
+          class_id,
+          last_sent_at: new Date().toISOString()
+        });
+      } else {
+        emailScope.setContext("email_not_sent", {
+          reason: "smtp_send_failed",
+          user_id,
+          class_id,
+          count: digestItems.length
+        });
+        Sentry.captureMessage("Discussion digest email not sent", emailScope);
+        // The claimed items go back for a retry.
+        const { error: restoreError } = await adminSupabase
+          .schema("public")
+          .from("discussion_digest_items")
+          .insert(digestItems.filter((it) => claimedIds.has(it.id)).map(({ id: _id, ...item }) => item));
+        if (restoreError) Sentry.captureException(restoreError, emailScope);
+        retryDigestLater(user_id, class_id);
       }
     }
 
@@ -1614,9 +1588,10 @@ export async function processBatch(adminSupabase: ReturnType<typeof createClient
       })
     );
 
-    return true; // Work was processed
+    // A poll that only sent digests reports no work, so the loop still sleeps between polls.
+    return notifications.length > 0;
   } else {
-    // No messages in queue
+    // No messages in queue and no digest due
     return false;
   }
 }
