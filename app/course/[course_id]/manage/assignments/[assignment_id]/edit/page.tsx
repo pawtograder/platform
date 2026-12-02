@@ -695,7 +695,8 @@ export default function EditAssignment() {
           }
           toastForgejoRepositoriesUnchanged(
             forgejoSyncResult?.forgejo_existing_repositories_unchanged,
-            values.has_autograder
+            // The handout's setting, which a superseding save can make differ from the request.
+            forgejoSyncResult?.has_autograder ?? values.has_autograder
           );
         }
         toaster.create({

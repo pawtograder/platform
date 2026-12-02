@@ -249,7 +249,7 @@ export default function AutograderPage() {
             supabase
           });
         }
-        toastForgejoRepositoriesUnchanged(syncResult?.forgejo_existing_repositories_unchanged, nextHasAutograder);
+        toastForgejoRepositoriesUnchanged(syncResult?.forgejo_existing_repositories_unchanged, persistedHasAutograder);
         if ((syncResult?.unsynced_other_class_count ?? 0) > 0) {
           // Count only: naming assignments in another class would disclose them to an
           // instructor who is not authorized for it.

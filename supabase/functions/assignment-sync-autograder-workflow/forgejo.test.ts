@@ -548,3 +548,31 @@ Deno.test("sync: a handout that keeps moving while it is recorded is reported fo
   assertEquals(result.has_autograder, true);
   assertEquals(result.record_error, `the handout ${repo} kept changing while its autograder state was recorded`);
 });
+
+Deno.test("sync: a head that can't be read back after recording is reported for a re-sync", async () => {
+  const { client } = fakeSupabase([]);
+  const { ops } = stubRepo({ [LIVE]: "custom" });
+  const head = ops.head;
+  let lookups = 0;
+  ops.head = (...args) =>
+    lookups++ === 0 ? head(...args) : Promise.reject(new Error("Forgejo commit lookup failed: 503"));
+  const result = await syncForgejoAssignmentWorkflow(client, config, assignment, false, server, ops);
+  assertEquals(result.action, "removed");
+  assertEquals(result.record_error, `the head of ${repo} could not be read back to confirm what was recorded`);
+});
+
+Deno.test("sync: a disable whose commit response was lost still warns about existing repositories", async () => {
+  const { client } = fakeSupabase([], 5);
+  const files: Record<string, string> = { [LIVE]: "custom" };
+  const { ops, state } = stubRepo(files);
+  ops.change = (_cfg, _repo, list) => {
+    applyChanges(files, list);
+    state.head = "landed";
+    return Promise.reject(new Error("Forgejo file change failed: 504 gateway timeout"));
+  };
+  const result = await syncForgejoAssignmentWorkflow(client, config, assignment, false, server, ops);
+  assertEquals(result.action, "unchanged");
+  assertEquals(result.has_autograder, false);
+  assertEquals(result.record_error, undefined);
+  assertEquals(result.existing_repositories_unchanged, 5);
+});

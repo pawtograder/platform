@@ -239,6 +239,9 @@ export async function syncForgejoAssignmentWorkflow(
   // Past this point the handout holds the requested state, so a failed write is returned rather
   // than thrown: a thrown error would make the caller restore the old flag.
   const wrote = change.commitSha !== null;
+  // A sent commit whose response was lost lands with the retry seeing nothing to change, so it
+  // still counts as a write for the existing-repository warning.
+  const mayHaveWritten = wrote || commitSent;
   let hashRepaired = false;
   let recordError: string | undefined;
   // Pinned whenever it differs from the head, so a retry repairs a pin that failed even after
@@ -291,7 +294,12 @@ export async function syncForgejoAssignmentWorkflow(
       await record(recorded);
       if (recorded.headSha === null) break;
       const now = await readForgejoHandoutState(config, assignment.template_repo, ops);
-      if (now.headSha === null || now.headSha === recorded.headSha) break;
+      if (now.headSha === null) {
+        // Without the head, a change that landed meanwhile can't be told apart from this one.
+        recordError = `the head of ${assignment.template_repo} could not be read back to confirm what was recorded`;
+        break;
+      }
+      if (now.headSha === recorded.headSha) break;
       if (pass >= MAX_RECORD_PASSES) {
         recordError = `the handout ${assignment.template_repo} kept changing while its autograder state was recorded`;
         break;
@@ -308,7 +316,7 @@ export async function syncForgejoAssignmentWorkflow(
     has_autograder: recordedOn,
     template_repo: assignment.template_repo,
     // A repaired hash means an earlier attempt committed the workflow, so the same repos lack it.
-    existing_repositories_unchanged: wrote || hashRepaired ? (existingRepos ?? 0) : 0,
+    existing_repositories_unchanged: mayHaveWritten || hashRepaired ? (existingRepos ?? 0) : 0,
     ...(recordError !== undefined ? { record_error: recordError } : {}),
     ...(recordedOn !== hasAutograder ? { superseded: true } : {})
   };
