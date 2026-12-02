@@ -229,8 +229,7 @@ export default function NewAssignmentPage() {
               // grader_results, which is why the backfill migration excludes them too. Otherwise
               // it's the instructor's choice: unchecking it gives a "repo only" assignment (#895),
               // where the handout is created without grade.yml so no Actions ever run. Instructors
-              // can still toggle this later on the autograder config page. The same holds on Forgejo,
-              // where forgejo-repo-webhook turns each push into a submission when it is off (#1430).
+              // can still toggle this later on the autograder config page.
               has_autograder: !isNoRepo && !isPr && getValues("has_autograder") !== false,
               has_handgrader: true,
               class_id: Number.parseInt(course_id as string),

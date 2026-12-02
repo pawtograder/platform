@@ -17,7 +17,6 @@ const server = "https://api.example.edu";
 function stubRepo(files: Record<string, string>, head = "head1", headMessage = "an instructor's commit") {
   const changes: { changes: ForgejoFileChange[]; message: string }[] = [];
   const readRefs: (string | undefined)[] = [];
-  // A commit applies its changes and moves the head, as Forgejo does, so a read after it sees both.
   const state = { head };
   const ops: ForgejoWorkflowOps = {
     head: (_cfg, repository, ref) => {
@@ -450,7 +449,6 @@ Deno.test("sync: a disable that records after a later enable's commit records th
   const { client, writes, hooks } = fakeSupabase([]);
   const files: Record<string, string> = { [LIVE]: "custom" };
   const { ops, state } = stubRepo(files);
-  // The enable lands between this disable's commit and its first recording write.
   hooks.onWrite = () => {
     hooks.onWrite = undefined;
     applyChanges(files, [{ operation: "update", path: LIVE, fromPath: PARKED, sha: "x", content: "custom" }]);
@@ -479,7 +477,6 @@ Deno.test("sync: a commit whose outcome cannot be confirmed is returned, so the 
   const { ops } = stubRepo(files);
   let readsWork = true;
   ops.change = (_cfg, _repo, list) => {
-    // Forgejo applies the rename, then the response is lost; later reads fail too.
     applyChanges(files, list);
     readsWork = false;
     return Promise.reject(new Error("Forgejo file change failed: 504 gateway timeout"));
@@ -508,7 +505,6 @@ Deno.test("sync: a failed commit that did land is recorded rather than thrown", 
     return Promise.reject(new Error("Forgejo file change failed: 504 gateway timeout"));
   };
   const read = ops.read;
-  // Only the retry's read fails; the check after it reads the handout fine.
   ops.read = (...args) => {
     if (failRead) {
       failRead = false;

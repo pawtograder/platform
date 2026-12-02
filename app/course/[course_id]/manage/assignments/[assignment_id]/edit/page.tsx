@@ -324,12 +324,7 @@ export default function EditAssignment() {
             );
           }
         }
-        // The row's write marker from THIS save's own write, which also sets has_autograder. The
-        // Forgejo flag rollback below uses it to tell "this save's write is still current" from "a
-        // later save bumped the row". Reading it in a separate query after the write would leave a
-        // gap in which another save of the same value could land, so this save would capture that
-        // save's marker and roll back over it. Null (no row in the response) makes the rollback
-        // decline.
+        // Marker from this write's response: a separate read could capture a concurrent save's marker.
         let savedRowUpdatedAt: string | null = null;
         try {
           const saveResult = await form.refineCore.onFinish(values);
@@ -663,9 +658,7 @@ export default function EditAssignment() {
             supabase
           };
           let forgejoSyncResult: Awaited<ReturnType<typeof assignmentSyncAutograderWorkflow>>;
-          // Taken from the save's own write (onFinish above). Nothing else writes the assignment
-          // row between that write and this sync on a Forgejo assignment: the webhook reconfigure
-          // above runs only for GitHub.
+          // Valid only while nothing writes the row between onFinish and this sync (webhook reconfigure is GitHub-only).
           const rowUpdatedAt = savedRowUpdatedAt;
           try {
             forgejoSyncResult = await assignmentSyncAutograderWorkflow(
@@ -673,15 +666,8 @@ export default function EditAssignment() {
               supabase
             );
           } catch (syncError) {
-            // A thrown sync left the handout unchanged (failures after a commit, or a commit whose
-            // outcome is unknown, are returned as forgejo_workflow_record_failed), so the saved flag
-            // is rolled back to match it — but only while the row still holds THIS save's write.
-            // Matching the flag's value alone would fire over a CONCURRENT save that wrote the same
-            // value and already synced, re-enabling the autograder while grade.yml is parked (or the
-            // reverse). The captured updated_at identifies this save's write, not just its value.
+            // A thrown sync left the handout unchanged (post-commit failures return forgejo_workflow_record_failed).
             let rollbackError: { message: string } | null = null;
-            // Set only when the restore did not apply, so the toast below does not claim the
-            // setting was left unchanged when the row may still hold this save's value.
             let rollbackSkipped: AutograderRollbackSkipReason | null = null;
             if (rowUpdatedAt !== null) {
               const { rolledBack, error } = await restoreAutograderFlag(supabase, {
@@ -699,8 +685,6 @@ export default function EditAssignment() {
                 );
               }
             } else {
-              // No marker means we can't prove no concurrent write happened; leaving the row to the
-              // last save that wrote it is safer than restoring over it.
               rollbackSkipped = "marker-unavailable";
               console.warn(
                 "Not rolling back has_autograder: this save's updated_at marker is unknown, so it " +
@@ -746,7 +730,6 @@ export default function EditAssignment() {
           }
           toastForgejoRepositoriesUnchanged(
             forgejoSyncResult?.forgejo_existing_repositories_unchanged,
-            // The handout's setting, which a superseding save can make differ from the request.
             forgejoSyncResult?.has_autograder ?? values.has_autograder
           );
         }

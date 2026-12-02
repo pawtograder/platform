@@ -186,12 +186,10 @@ test.describe("Repository host picker and GitHub prompts", () => {
     await expect(repoMode.locator('option[value="template_with_student_forks"]')).toBeDisabled();
     await expect(repoMode.locator('option[value="fork_from_prior_assignment"]')).toBeDisabled();
     await expect(repoMode.locator('option[value="template_only_staff"]')).toBeEnabled();
-    // The autograder is the instructor's choice on Forgejo: with it off, each push becomes a submission (#1430).
     const autograder = page.getByRole("checkbox", { name: /Enable autograder/i });
     await expect(autograder).toBeEnabled();
     await expect(autograder).toBeChecked();
-    // Chakra draws its control over the hidden input, and WebKit ignores a forced click on that input,
-    // so the visible label is clicked instead, as in assignment-repo-config-form.test.tsx.
+    // WebKit ignores a forced click on Chakra's hidden input, so click the visible label.
     const autograderLabel = page.getByText("Enable autograder", { exact: true });
     await autograderLabel.click();
     await expect(autograder).not.toBeChecked();
@@ -200,7 +198,6 @@ test.describe("Repository host picker and GitHub prompts", () => {
     ).toBeVisible();
     await autograderLabel.click();
     await expect(autograder).toBeChecked();
-    // Saved off below, since that is the Forgejo save path that used to force it on; the next test saves it on.
     await autograderLabel.click();
     await expect(autograder).not.toBeChecked();
     await expect(page.getByRole("checkbox", { name: /Block force-push to default branch/i })).toBeDisabled();
@@ -264,7 +261,6 @@ test.describe("Repository host picker and GitHub prompts", () => {
       .eq("class_id", flagOn.id)
       .eq("slug", slug)
       .single();
-    // Left at its default, the autograder is saved on.
     expect(saved.data).toEqual({ git_provider: "forgejo", repo_mode: "template_only_staff", has_autograder: true });
   });
 

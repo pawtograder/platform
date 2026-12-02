@@ -84,26 +84,13 @@ export function toastAutograderSyncFailed(detail: string, target: SyncTarget): v
   });
 }
 
-/**
- * Why a flag rollback after a failed sync did not apply. `marker-unavailable`: the save's own
- * write marker (`updated_at`) was not returned, so the rollback could not prove the row still held
- * this save's write. `superseded`: the conditional restore matched no row, because another write
- * changed the assignment after this save.
- */
 export type AutograderRollbackSkipReason = "marker-unavailable" | "superseded";
 
-/**
- * A sync failed and the flag rollback did not apply. The handout's grade.yml kept its previous
- * state, but the saved flag may still hold this save's value or another save's, so the two can
- * disagree. Says so, instead of claiming the setting was restored, and offers the re-sync, which
- * brings the handout in line with whatever flag is saved now.
- */
 export function toastAutograderRollbackUnconfirmed(
   params: {
     detail: string;
     requestedHasAutograder: boolean;
     reason: AutograderRollbackSkipReason;
-    /** One sentence about the rest of the save, which differs between the two pages. */
     otherChanges: string;
   },
   target: SyncTarget
@@ -125,15 +112,7 @@ export function toastAutograderRollbackUnconfirmed(
   });
 }
 
-/**
- * The builder subset of a Supabase client the rollback needs. Kept structural (rather than the
- * full `SupabaseClient`) so the guard can be unit-tested against a mock without rendering a page.
- *
- * `restoreAutograderFlag` accepts this alongside the real `SupabaseClient<Database>`: a purely
- * structural parameter makes the type checker deeply instantiate the client's generic `from`
- * ("Type instantiation is excessively deep", TS2589) at the first call site in the program, so
- * production pages pass through the real-client branch and tests use this one.
- */
+// Test-only structural client; restoreAutograderFlag also takes SupabaseClient<Database> because a purely structural param hits TS2589.
 export type AutograderFlagRollbackBuilder = {
   eq: (column: string, value: unknown) => AutograderFlagRollbackBuilder;
   select: (columns: string) => PromiseLike<{ data: Array<{ id: number }> | null; error: { message: string } | null }>;
@@ -144,24 +123,7 @@ export type AutograderFlagRollbackClient = {
   };
 };
 
-/**
- * Restores `assignments.has_autograder` to a prior value after a failed Forgejo sync — but only
- * while the row still holds exactly what this save wrote.
- *
- * Matching on the flag's value alone is not enough. Two saves of the same setting write the same
- * value, so a rollback from a FAILED save would restore the flag over a CONCURRENT save that
- * already synced — re-enabling the autograder while grade.yml is parked (or the reverse). To
- * identify *this* save rather than just its value, the caller takes `assignments.updated_at`
- * (bumped by the trigger on every write) from the response of the flag write itself, and passes it
- * here. Reading it in a separate query afterwards would leave a gap in which another save could
- * write the same value, and this save would then capture that save's marker. The restore is then also conditional on that timestamp still holding, so it fires only if
- * no other write has happened since this save.
- *
- * Returns whether the restore actually applied (false when a concurrent save bumped updated_at, or
- * when nothing matched) and any database error from the conditional update. Callers decide how to
- * report each; an error-free, non-applied rollback means the row is now owned by another save and
- * must be left alone.
- */
+// Matches updated_at too: matching the flag value alone would overwrite a concurrent save of the same value.
 export async function restoreAutograderFlag(
   supabase: SupabaseClient<Database> | AutograderFlagRollbackClient,
   params: {

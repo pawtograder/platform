@@ -87,7 +87,6 @@ export async function syncForgejoGradeWorkflow(
   return { commitSha, liveWorkflow: null, headSha: commitSha };
 }
 
-/** The handout's head and the grade.yml live at it, read together so both describe one revision. */
 export type ForgejoHandoutState = { headSha: string | null; liveWorkflow: string | null };
 
 export async function readForgejoHandoutState(
@@ -105,7 +104,6 @@ export async function readForgejoHandoutState(
   return { headSha, liveWorkflow: live?.content ?? null };
 }
 
-/** Passes before a handout that keeps changing under the recording step is reported instead. */
 const MAX_RECORD_PASSES = 3;
 
 export type ForgejoSyncAssignment = {
@@ -122,24 +120,12 @@ export type ForgejoSyncResult = {
   has_autograder: boolean;
   template_repo: string;
   existing_repositories_unchanged: number;
-  /**
-   * The handout's state was not fully recorded: a hash or revision write failed, or a commit's
-   * outcome could not be confirmed. The saved flag must stay as it is; a re-sync repairs both.
-   */
+  /** A hash or revision write failed, or a commit's outcome is unconfirmed; the flag stays and a re-sync repairs it. */
   record_error?: string;
-  /**
-   * A later sync for the opposite setting changed the handout while this one was recording, so the
-   * rows now follow that later change and `has_autograder` is its value, not the one requested.
-   */
   superseded?: boolean;
 };
 
-/**
- * Brings a Forgejo handout's grade.yml in line with `hasAutograder`: on restores or adds it, off parks
- * it as grade.yml.disabled. With the autograder off, forgejo-repo-webhook turns each push into a
- * submission directly (#1430). The handout must be in the class's org: the admin credential can
- * write any repo on the instance.
- */
+/** The handout must be in the class's org: the admin credential can write any repo on the instance. */
 export async function syncForgejoAssignmentWorkflow(
   supabase: SupabaseClient<Database>,
   config: ForgejoConfig,
@@ -188,8 +174,6 @@ export async function syncForgejoAssignmentWorkflow(
     .eq("git_provider", "forgejo");
   if (repoCountError) throw repoCountError;
 
-  // Whether a commit was sent. A failure before that is known to have left the handout as it was,
-  // so the caller may restore the old flag; a failed commit may still have landed.
   let commitSent = false;
   const tracked: ForgejoWorkflowOps = {
     ...ops,
@@ -204,9 +188,7 @@ export async function syncForgejoAssignmentWorkflow(
   try {
     change = await attempt();
   } catch (first) {
-    // Two enables can both read grade.yml as absent (or two disables both read it as live), and
-    // Forgejo rejects the second commit. Reading again lets the loser find the winner's change
-    // instead of failing, which the caller would answer by restoring the old flag over it.
+    // Concurrent syncs can read the same grade.yml state and Forgejo rejects the second commit; a reread finds the winner's change.
     try {
       change = await attempt();
     } catch {
@@ -217,8 +199,7 @@ export async function syncForgejoAssignmentWorkflow(
         502
       );
       if (!commitSent) throw failure;
-      // A commit was sent, and an error after Forgejo applied it looks the same as one before.
-      // Thrown, the caller restores the old flag, so only throw once the handout is seen unchanged.
+      // A failed commit may still have landed; throw (so the caller restores the flag) only if the handout is unchanged.
       let now: ForgejoHandoutState;
       try {
         now = await readForgejoHandoutState(config, assignment.template_repo, ops);
@@ -236,22 +217,16 @@ export async function syncForgejoAssignmentWorkflow(
     }
   }
 
-  // Past this point the handout holds the requested state, so a failed write is returned rather
-  // than thrown: a thrown error would make the caller restore the old flag.
+  // Handout now holds the requested state: return write failures, since a throw makes the caller restore the old flag.
   const wrote = change.commitSha !== null;
-  // A sent commit whose response was lost lands with the retry seeing nothing to change, so it
-  // still counts as a write for the existing-repository warning.
+  // A commit whose response was lost leaves the retry nothing to change, but it still wrote.
   const mayHaveWritten = wrote || commitSent;
   let hashRepaired = false;
   let recordError: string | undefined;
-  // Pinned whenever it differs from the head, so a retry repairs a pin that failed even after
-  // other commits landed on the handout. After a commit the head is new, so it is always pinned.
   let pinned = wrote ? null : assignment.latest_template_sha;
   const record = async (state: ForgejoHandoutState) => {
     const on = state.liveWorkflow !== null;
-    // The flag follows the handout: a concurrent request for the opposite setting saves its flag
-    // before its own sync runs, so writing it here means the saved flag can't end up on while
-    // grade.yml is parked, or off while it is live.
+    // The flag follows the handout: an opposite-setting request saves its flag before its own sync runs.
     const { error: flagError } = await supabase
       .from("assignments")
       .update({ has_autograder: on })
@@ -286,16 +261,12 @@ export async function syncForgejoAssignmentWorkflow(
 
   let recorded: ForgejoHandoutState = { headSha: change.headSha, liveWorkflow: change.liveWorkflow };
   try {
-    // Nothing orders concurrent syncs of one handout, so a sync that paused after its commit can
-    // record over a later sync's rows. Each sync therefore reads the head back after recording and
-    // records again while it has moved: the last sync to finish leaves the rows matching the
-    // handout as it last saw it, whichever order the commits and the writes landed in.
+    // Concurrent syncs are unordered, so re-record while the head moves; the last to finish leaves rows matching the handout.
     for (let pass = 1; ; pass++) {
       await record(recorded);
       if (recorded.headSha === null) break;
       const now = await readForgejoHandoutState(config, assignment.template_repo, ops);
       if (now.headSha === null) {
-        // Without the head, a change that landed meanwhile can't be told apart from this one.
         recordError = `the head of ${assignment.template_repo} could not be read back to confirm what was recorded`;
         break;
       }

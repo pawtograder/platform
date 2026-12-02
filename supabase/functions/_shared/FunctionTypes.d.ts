@@ -576,10 +576,7 @@ export type AssignmentSyncAutograderWorkflowResponse = {
    * which repairs both.
    */
   forgejo_workflow_record_failed?: string;
-  /**
-   * Forgejo only: another save for the opposite setting changed the handout while this sync was
-   * recording, so `has_autograder` is that save's value. Callers should show it, not the request.
-   */
+  /** Forgejo only: a concurrent save of the opposite setting won, so `has_autograder` is its value, not the request's. */
   forgejo_superseded?: boolean;
 };
 
