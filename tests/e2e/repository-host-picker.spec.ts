@@ -190,16 +190,18 @@ test.describe("Repository host picker and GitHub prompts", () => {
     const autograder = page.getByRole("checkbox", { name: /Enable autograder/i });
     await expect(autograder).toBeEnabled();
     await expect(autograder).toBeChecked();
-    // Chakra draws its control over the hidden input, so the input is toggled directly, as elsewhere.
-    await autograder.uncheck({ force: true });
+    // Chakra draws its control over the hidden input, and WebKit ignores a forced click on that input,
+    // so the visible label is clicked instead, as in assignment-repo-config-form.test.tsx.
+    const autograderLabel = page.getByText("Enable autograder", { exact: true });
+    await autograderLabel.click();
     await expect(autograder).not.toBeChecked();
     await expect(
       page.getByText(/Each push to the default branch of a student repository creates a submission/)
     ).toBeVisible();
-    await autograder.check({ force: true });
+    await autograderLabel.click();
     await expect(autograder).toBeChecked();
     // Saved off below, since that is the Forgejo save path that used to force it on; the next test saves it on.
-    await autograder.uncheck({ force: true });
+    await autograderLabel.click();
     await expect(autograder).not.toBeChecked();
     await expect(page.getByRole("checkbox", { name: /Block force-push to default branch/i })).toBeDisabled();
     await expect(page.getByRole("checkbox", { name: /Block force-push to default branch/i })).not.toBeChecked();
