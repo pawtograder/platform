@@ -63,7 +63,7 @@ export function toastAutograderNotRecorded(detail: string, target: SyncTarget): 
   toaster.create({
     title: "Autograder setting saved, but not fully recorded",
     description:
-      `The handout's grade.yml was updated, but its workflow hash or revision could not be saved (${detail}). ` +
+      `The autograder setting is saved, but the handout's grade.yml state was not fully recorded (${detail}). ` +
       "Submissions may be rejected for a workflow mismatch until the sync is retried.",
     type: "warning",
     duration: Infinity,

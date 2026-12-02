@@ -17,11 +17,13 @@ const server = "https://api.example.edu";
 function stubRepo(files: Record<string, string>, head = "head1", headMessage = "an instructor's commit") {
   const changes: { changes: ForgejoFileChange[]; message: string }[] = [];
   const readRefs: (string | undefined)[] = [];
+  // A commit applies its changes and moves the head, as Forgejo does, so a read after it sees both.
+  const state = { head };
   const ops: ForgejoWorkflowOps = {
     head: (_cfg, repository, ref) => {
       assertEquals(repository, repo);
       assertEquals(ref, "main");
-      return Promise.resolve({ sha: head, commit: { message: headMessage } });
+      return Promise.resolve({ sha: state.head, commit: { message: headMessage } });
     },
     read: (_cfg, repository, path, ref) => {
       assertEquals(repository, repo);
@@ -31,10 +33,23 @@ function stubRepo(files: Record<string, string>, head = "head1", headMessage = "
     change: (_cfg, repository, list, message) => {
       assertEquals(repository, repo);
       changes.push({ changes: list, message });
+      applyChanges(files, list);
+      state.head = "c0ffee";
       return Promise.resolve("c0ffee");
     }
   };
-  return { ops, changes, readRefs };
+  return { ops, changes, readRefs, state };
+}
+
+function applyChanges(files: Record<string, string>, list: ForgejoFileChange[]) {
+  for (const change of list) {
+    if (change.operation === "delete") {
+      delete files[change.path];
+      continue;
+    }
+    if (change.operation === "update" && change.fromPath) delete files[change.fromPath];
+    files[change.path] = change.content;
+  }
 }
 
 Deno.test("enable: a live grade.yml is kept and nothing is committed", async () => {
@@ -127,6 +142,7 @@ function fakeSupabase(
   hashes: Record<number, string | null> = {}
 ) {
   const writes: { table: string; values: Record<string, unknown>; filters: string[] }[] = [];
+  const hooks: { onWrite?: (table: string, values: Record<string, unknown>) => void } = {};
   const reads: string[] = [];
   const client = {
     from(table: string) {
@@ -151,6 +167,7 @@ function fakeSupabase(
         update(values: Record<string, unknown>) {
           const entry = { table, values, filters: [] as string[] };
           writes.push(entry);
+          hooks.onWrite?.(table, values);
           let ids: unknown[] = [];
           const chain = {
             in: (column: string, list: unknown[]) => (
@@ -172,7 +189,7 @@ function fakeSupabase(
       };
     }
   } as unknown as Parameters<typeof syncForgejoAssignmentWorkflow>[0];
-  return { client, writes, reads };
+  return { client, writes, reads, hooks };
 }
 
 const assignment = {
@@ -428,3 +445,106 @@ for (const table of ["autograder", "assignments"]) {
     assertEquals(result.existing_repositories_unchanged, 2);
   });
 }
+
+Deno.test("sync: a disable that records after a later enable's commit records the enable instead", async () => {
+  const { client, writes, hooks } = fakeSupabase([]);
+  const files: Record<string, string> = { [LIVE]: "custom" };
+  const { ops, state } = stubRepo(files);
+  // The enable lands between this disable's commit and its first recording write.
+  hooks.onWrite = () => {
+    hooks.onWrite = undefined;
+    applyChanges(files, [{ operation: "update", path: LIVE, fromPath: PARKED, sha: "x", content: "custom" }]);
+    state.head = "enable-head";
+  };
+  const result = await syncForgejoAssignmentWorkflow(client, config, assignment, false, server, ops);
+  assertEquals(result.has_autograder, true);
+  assertEquals(result.superseded, true);
+  assertEquals(result.record_error, undefined);
+  assertEquals(writes, [
+    {
+      table: "assignments",
+      values: { has_autograder: false },
+      filters: [ids([7]), "eq git_provider forgejo", "eq has_autograder true"]
+    },
+    pinWrite("c0ffee", [7]),
+    flagWrite([7]),
+    await hashWrite("custom", [7]),
+    pinWrite("enable-head", [7])
+  ]);
+});
+
+Deno.test("sync: a commit whose outcome cannot be confirmed is returned, so the saved flag is kept", async () => {
+  const { client, writes } = fakeSupabase([], 3);
+  const files: Record<string, string> = { [LIVE]: "custom" };
+  const { ops } = stubRepo(files);
+  let readsWork = true;
+  ops.change = (_cfg, _repo, list) => {
+    // Forgejo applies the rename, then the response is lost; later reads fail too.
+    applyChanges(files, list);
+    readsWork = false;
+    return Promise.reject(new Error("Forgejo file change failed: 504 gateway timeout"));
+  };
+  const read = ops.read;
+  ops.read = (...args) => (readsWork ? read(...args) : Promise.reject(new Error("Forgejo read failed: 503")));
+  const result = await syncForgejoAssignmentWorkflow(client, config, assignment, false, server, ops);
+  assertEquals(result.action, "unchanged");
+  assertEquals(result.has_autograder, false);
+  assertEquals(
+    result.record_error,
+    "the Forgejo commit's outcome could not be confirmed (Forgejo file change failed: 504 gateway timeout)"
+  );
+  assertEquals(writes, []);
+});
+
+Deno.test("sync: a failed commit that did land is recorded rather than thrown", async () => {
+  const { client, writes } = fakeSupabase([], 3);
+  const files: Record<string, string> = { [LIVE]: "custom" };
+  const { ops, state } = stubRepo(files);
+  let failRead = false;
+  ops.change = (_cfg, _repo, list) => {
+    applyChanges(files, list);
+    state.head = "landed";
+    failRead = true;
+    return Promise.reject(new Error("Forgejo file change failed: 504 gateway timeout"));
+  };
+  const read = ops.read;
+  // Only the retry's read fails; the check after it reads the handout fine.
+  ops.read = (...args) => {
+    if (failRead) {
+      failRead = false;
+      return Promise.reject(new Error("Forgejo read failed: 503"));
+    }
+    return read(...args);
+  };
+  const result = await syncForgejoAssignmentWorkflow(client, config, assignment, false, server, ops);
+  assertEquals(result.action, "removed");
+  assertEquals(result.has_autograder, false);
+  assertEquals(result.record_error, undefined);
+  assertEquals(result.existing_repositories_unchanged, 3);
+  assertEquals(writes.at(-1), pinWrite("landed", [7]));
+});
+
+Deno.test("sync: a failure before any commit is sent is thrown, so the caller restores the flag", async () => {
+  const { client, writes } = fakeSupabase([]);
+  const { ops } = stubRepo({ [LIVE]: "custom" });
+  let commits = 0;
+  ops.read = () => Promise.reject(new Error("Forgejo read failed: 503"));
+  ops.change = () => (commits++, Promise.resolve("c0ffee"));
+  await assertRejects(
+    () => syncForgejoAssignmentWorkflow(client, config, assignment, false, server, ops),
+    UserVisibleError,
+    "503"
+  );
+  assertEquals([commits, writes], [0, []]);
+});
+
+Deno.test("sync: a handout that keeps moving while it is recorded is reported for a re-sync", async () => {
+  const { client } = fakeSupabase([]);
+  const { ops, state } = stubRepo({ [LIVE]: "custom" });
+  let n = 0;
+  const head = ops.head;
+  ops.head = (...args) => ((state.head = `push-${n++}`), head(...args));
+  const result = await syncForgejoAssignmentWorkflow(client, config, assignment, true, server, ops);
+  assertEquals(result.has_autograder, true);
+  assertEquals(result.record_error, `the handout ${repo} kept changing while its autograder state was recorded`);
+});

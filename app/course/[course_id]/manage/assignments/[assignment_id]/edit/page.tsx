@@ -658,8 +658,9 @@ export default function EditAssignment() {
               supabase
             );
           } catch (syncError) {
-            // A thrown sync left the handout unchanged (failures after its commit are returned as
-            // forgejo_workflow_record_failed), so the saved flag is rolled back to match it.
+            // A thrown sync left the handout unchanged (failures after a commit, or a commit whose
+            // outcome is unknown, are returned as forgejo_workflow_record_failed), so the saved flag
+            // is rolled back to match it.
             const { error: rollbackError } = await supabase
               .from("assignments")
               .update({ has_autograder: queryData.has_autograder })
@@ -682,6 +683,15 @@ export default function EditAssignment() {
           }
           if (forgejoSyncResult?.forgejo_workflow_record_failed) {
             toastAutograderNotRecorded(forgejoSyncResult.forgejo_workflow_record_failed, syncTarget);
+          }
+          if (forgejoSyncResult?.forgejo_superseded) {
+            toaster.create({
+              title: `Autograder left ${forgejoSyncResult.has_autograder ? "on" : "off"}`,
+              description:
+                "Another save turned the autograder " +
+                `${forgejoSyncResult.has_autograder ? "on" : "off"} while this one was being applied, so that setting was kept.`,
+              type: "info"
+            });
           }
           toastForgejoRepositoriesUnchanged(
             forgejoSyncResult?.forgejo_existing_repositories_unchanged,

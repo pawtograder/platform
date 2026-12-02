@@ -87,6 +87,27 @@ export async function syncForgejoGradeWorkflow(
   return { commitSha, liveWorkflow: null, headSha: commitSha };
 }
 
+/** The handout's head and the grade.yml live at it, read together so both describe one revision. */
+export type ForgejoHandoutState = { headSha: string | null; liveWorkflow: string | null };
+
+export async function readForgejoHandoutState(
+  config: ForgejoConfig,
+  templateRepo: string,
+  ops: ForgejoWorkflowOps
+): Promise<ForgejoHandoutState> {
+  let headSha: string | null = null;
+  try {
+    headSha = (await ops.head(config, templateRepo, "main")).sha;
+  } catch {
+    // Empty handout or failed lookup: read at the default branch, with no revision to compare.
+  }
+  const live = await ops.read(config, templateRepo, FORGEJO_GRADE_WORKFLOW_PATH, headSha ?? undefined);
+  return { headSha, liveWorkflow: live?.content ?? null };
+}
+
+/** Passes before a handout that keeps changing under the recording step is reported instead. */
+const MAX_RECORD_PASSES = 3;
+
 export type ForgejoSyncAssignment = {
   id: number;
   class_id: number;
@@ -101,8 +122,16 @@ export type ForgejoSyncResult = {
   has_autograder: boolean;
   template_repo: string;
   existing_repositories_unchanged: number;
-  /** The handout already holds the workflow, but recording its hash or revision failed; a re-sync repairs it. */
+  /**
+   * The handout's state was not fully recorded: a hash or revision write failed, or a commit's
+   * outcome could not be confirmed. The saved flag must stay as it is; a re-sync repairs both.
+   */
   record_error?: string;
+  /**
+   * A later sync for the opposite setting changed the handout while this one was recording, so the
+   * rows now follow that later change and `has_autograder` is its value, not the one requested.
+   */
+  superseded?: boolean;
 };
 
 /**
@@ -117,7 +146,7 @@ export async function syncForgejoAssignmentWorkflow(
   assignment: ForgejoSyncAssignment,
   hasAutograder: boolean,
   gradingServer: string,
-  ops?: ForgejoWorkflowOps
+  ops: ForgejoWorkflowOps = { read: readFileEntry, change: changeFiles, head: getCommit }
 ): Promise<ForgejoSyncResult> {
   const org = classForgejoOrg({ forgejo_org: assignment.forgejo_org, slug: assignment.class_slug });
   const owner = assignment.template_repo.split("/")[0]?.toLowerCase();
@@ -159,7 +188,18 @@ export async function syncForgejoAssignmentWorkflow(
     .eq("git_provider", "forgejo");
   if (repoCountError) throw repoCountError;
 
-  const attempt = () => syncForgejoGradeWorkflow(config, assignment.template_repo, hasAutograder, gradingServer, ops);
+  // Whether a commit was sent. A failure before that is known to have left the handout as it was,
+  // so the caller may restore the old flag; a failed commit may still have landed.
+  let commitSent = false;
+  const tracked: ForgejoWorkflowOps = {
+    ...ops,
+    change: (...args) => {
+      commitSent = true;
+      return ops.change(...args);
+    }
+  };
+  const attempt = () =>
+    syncForgejoGradeWorkflow(config, assignment.template_repo, hasAutograder, gradingServer, tracked);
   let change: ForgejoWorkflowChange;
   try {
     change = await attempt();
@@ -171,11 +211,28 @@ export async function syncForgejoAssignmentWorkflow(
       change = await attempt();
     } catch {
       const msg = first instanceof Error ? first.message : String(first);
-      throw new UserVisibleError(
+      const failure = new UserVisibleError(
         `Could not ${hasAutograder ? "add" : "disable"} ${FORGEJO_GRADE_WORKFLOW_PATH} in ${assignment.template_repo}. ` +
           `Please try again: ${msg}`,
         502
       );
+      if (!commitSent) throw failure;
+      // A commit was sent, and an error after Forgejo applied it looks the same as one before.
+      // Thrown, the caller restores the old flag, so only throw once the handout is seen unchanged.
+      let now: ForgejoHandoutState;
+      try {
+        now = await readForgejoHandoutState(config, assignment.template_repo, ops);
+      } catch {
+        return {
+          action: "unchanged",
+          has_autograder: hasAutograder,
+          template_repo: assignment.template_repo,
+          existing_repositories_unchanged: 0,
+          record_error: `the Forgejo commit's outcome could not be confirmed (${msg})`
+        };
+      }
+      if ((now.liveWorkflow !== null) !== hasAutograder) throw failure;
+      change = { commitSha: now.headSha, liveWorkflow: now.liveWorkflow, headSha: now.headSha };
     }
   }
 
@@ -184,22 +241,26 @@ export async function syncForgejoAssignmentWorkflow(
   const wrote = change.commitSha !== null;
   let hashRepaired = false;
   let recordError: string | undefined;
-  try {
-    // A concurrent request for the opposite setting saves its flag before its own sync runs.
-    // Writing the flag again here, after the commit, means the saved flag can't end up on while
+  // Pinned whenever it differs from the head, so a retry repairs a pin that failed even after
+  // other commits landed on the handout. After a commit the head is new, so it is always pinned.
+  let pinned = wrote ? null : assignment.latest_template_sha;
+  const record = async (state: ForgejoHandoutState) => {
+    const on = state.liveWorkflow !== null;
+    // The flag follows the handout: a concurrent request for the opposite setting saves its flag
+    // before its own sync runs, so writing it here means the saved flag can't end up on while
     // grade.yml is parked, or off while it is live.
     const { error: flagError } = await supabase
       .from("assignments")
-      .update({ has_autograder: hasAutograder })
+      .update({ has_autograder: on })
       .in("id", ids)
       .eq("git_provider", "forgejo")
-      .eq("has_autograder", !hasAutograder);
+      .eq("has_autograder", !on);
     if (flagError) throw flagError;
-    if (change.liveWorkflow !== null) {
+    if (state.liveWorkflow !== null) {
       // Grading checks grade.yml against workflow_sha. Compared with the live file rather than
       // inferred from the head commit: a hash write that failed after an earlier commit, or a
       // parked copy edited while parked, leaves it stale however many commits land on top.
-      const workflowSha = await gradeWorkflowSha(change.liveWorkflow);
+      const workflowSha = await gradeWorkflowSha(state.liveWorkflow);
       const { data: repaired, error } = await supabase
         .from("autograder")
         .update({ workflow_sha: workflowSha })
@@ -207,28 +268,48 @@ export async function syncForgejoAssignmentWorkflow(
         .or(`workflow_sha.is.null,workflow_sha.neq.${workflowSha}`)
         .select("id");
       if (error) throw error;
-      hashRepaired = (repaired ?? []).length > 0;
+      hashRepaired ||= (repaired ?? []).length > 0;
     }
-    // Pinned last and whenever it differs from the head, so a retry repairs a pin that failed
-    // even after other commits landed on the handout.
-    if (change.headSha !== null && (wrote || assignment.latest_template_sha !== change.headSha)) {
+    if (state.headSha !== null && state.headSha !== pinned) {
       const { error } = await supabase
         .from("assignments")
-        .update({ latest_template_sha: change.headSha })
+        .update({ latest_template_sha: state.headSha })
         .in("id", ids)
         .eq("git_provider", "forgejo");
       if (error) throw error;
+      pinned = state.headSha;
+    }
+  };
+
+  let recorded: ForgejoHandoutState = { headSha: change.headSha, liveWorkflow: change.liveWorkflow };
+  try {
+    // Nothing orders concurrent syncs of one handout, so a sync that paused after its commit can
+    // record over a later sync's rows. Each sync therefore reads the head back after recording and
+    // records again while it has moved: the last sync to finish leaves the rows matching the
+    // handout as it last saw it, whichever order the commits and the writes landed in.
+    for (let pass = 1; ; pass++) {
+      await record(recorded);
+      if (recorded.headSha === null) break;
+      const now = await readForgejoHandoutState(config, assignment.template_repo, ops);
+      if (now.headSha === null || now.headSha === recorded.headSha) break;
+      if (pass >= MAX_RECORD_PASSES) {
+        recordError = `the handout ${assignment.template_repo} kept changing while its autograder state was recorded`;
+        break;
+      }
+      recorded = now;
     }
   } catch (e) {
     recordError = e instanceof Error ? e.message : ((e as { message?: string })?.message ?? String(e));
   }
 
+  const recordedOn = recorded.liveWorkflow !== null;
   return {
     action: wrote ? (hasAutograder ? "added" : "removed") : "unchanged",
-    has_autograder: hasAutograder,
+    has_autograder: recordedOn,
     template_repo: assignment.template_repo,
     // A repaired hash means an earlier attempt committed the workflow, so the same repos lack it.
     existing_repositories_unchanged: wrote || hashRepaired ? (existingRepos ?? 0) : 0,
-    ...(recordError !== undefined ? { record_error: recordError } : {})
+    ...(recordError !== undefined ? { record_error: recordError } : {}),
+    ...(recordedOn !== hasAutograder ? { superseded: true } : {})
   };
 }

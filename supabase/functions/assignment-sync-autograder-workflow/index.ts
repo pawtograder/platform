@@ -241,7 +241,12 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
       hasAutograder,
       publicSupabaseUrl()
     );
-    const { existing_repositories_unchanged: unchanged, record_error: recordError, ...rest } = forgejoResult;
+    const {
+      existing_repositories_unchanged: unchanged,
+      record_error: recordError,
+      superseded,
+      ...rest
+    } = forgejoResult;
     if (unchanged > 0) {
       scope.setTag("forgejo_existing_repositories_unchanged", String(unchanged));
     }
@@ -252,7 +257,8 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
     return {
       ...rest,
       ...(unchanged > 0 ? { forgejo_existing_repositories_unchanged: unchanged } : {}),
-      ...(recordError !== undefined ? { forgejo_workflow_record_failed: recordError } : {})
+      ...(recordError !== undefined ? { forgejo_workflow_record_failed: recordError } : {}),
+      ...(superseded ? { forgejo_superseded: true } : {})
     };
   }
   if (assignment.git_provider !== "github") {
