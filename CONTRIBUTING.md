@@ -15,7 +15,7 @@ A claim is **checked** when you can show the command you or an agent ran, or the
 
 ### 2. Look outside your own PR
 
-- Before you pick a migration version, check the newest one on `staging` and the migrations in every open PR. `AGENTS.md` has a command that lists collisions.
+- Before you pick a migration version, check the newest one on `staging` and the migrations in every open PR. [`supabase/migrations/AGENTS.md`](./supabase/migrations/AGENTS.md) has a command that lists collisions.
 - If your PR touches a migration, a table, an RLS policy or a shared file that another open PR also touches, comment on that PR and link yours.
 - Merge `staging` into your branch and keep CI green. A red build isn't something your reviewer should have to work around.
 
@@ -30,7 +30,7 @@ A claim is **checked** when you can show the command you or an agent ran, or the
 
 ### 4. Size it for a person
 
-- A reviewer should be able to read your PR in one sitting, about 20 minutes. If it's bigger than that, split it into a stack of smaller PRs.
+- A reviewer should be able to read your PR in one sitting, about 20 minutes. If it's bigger than that, split it into a stack of smaller PRs, or say in the description why it should stay one PR.
 - If your PR is stacked, say which PR it sits on and which commits are new. Or base it on that PR's branch, so the diff shows only yours.
 - Include documentation that explains the overall shape of the change and the architectural decisions it makes, so the reviewer doesn't have to work them out from the diff.
 - Draft means not ready. Mark the PR ready when you want a review, and don't leave a draft sitting for weeks.
