@@ -2,6 +2,7 @@
 
 import { EXAM_ANSWER_TYPES, normalizeAnswerType } from "@/lib/exam/answerTypes";
 import {
+  discoveredJobPlan,
   fetchExtractionJob,
   isLive,
   isStale,
@@ -548,8 +549,10 @@ export default function RegionEditor({
   // the poll below keeps reading it, so without this the instructor's edits would be wiped by a
   // re-import on every tick.
   const importedJobs = useRef(new Set<number>());
-  // A run that had already succeeded when this editor opened. Offered, never applied: see the
-  // mount effect below for why an automatic import would cost the instructor their answer keys.
+  // Runs this editor found rather than started. Their results are offered, never applied on their
+  // own, however they finish: see discoveredJobPlan for what that costs if it is got wrong.
+  const discoveredJobs = useRef(new Set<number>());
+  // A run that this editor found already succeeded, or watched succeed. Offered, never applied.
   const [recoveredJob, setRecoveredJob] = useState<ExtractionJob | null>(null);
 
   // Pick up a run that is already going, or one that finished while this tab was closed (#1445).
@@ -561,18 +564,19 @@ export default function RegionEditor({
       try {
         const job = await latestExtractionJob(createClient(), examId);
         if (cancelled || !job) return;
-        // A run that finished before this editor opened is NOT imported on its own, however it
-        // finished. importProposal replaces the whole tree with proposed questions carrying
-        // correct_answer: null, and the save path writes every column, so an automatic import here
-        // would quietly discard answer keys the instructor saved after the run. importedJobs is a
-        // ref, so it is empty on every mount and cannot stop that; the guard has to be here.
+        // A run this editor did not start is NOT imported on its own, whether it had already
+        // finished or is still going and will finish under the poll below. importProposal replaces
+        // the whole tree with proposed questions carrying correct_answer: null, and the save path
+        // writes every column, so an automatic import here would quietly discard answer keys the
+        // instructor saved after the run started. importedJobs is a ref, so it is empty on every
+        // mount and cannot stop that; the guard has to be here.
         // Worse, the saved structure loads in its own effect, so whichever read lands last wins:
         // the instructor could be looking at an import that the save path will not write, or at
         // saved questions after being told a proposal was imported.
-        if (!isLive(job)) {
-          importedJobs.current.add(job.id);
-          if (job.status === "succeeded" && job.result) setRecoveredJob(job);
-        }
+        const plan = discoveredJobPlan(job);
+        discoveredJobs.current.add(job.id);
+        if (plan.suppressAutoImport) importedJobs.current.add(job.id);
+        if (plan.offerNow) setRecoveredJob(job);
         // A lookup that started before the instructor pressed Auto-extract can land after it. The
         // job they just started is the one to follow.
         setExtractJob((prev) => prev ?? job);
@@ -615,7 +619,17 @@ export default function RegionEditor({
     importProposal(extractJob.result);
   }, [extractJob, importProposal]);
 
-  // Import a run that finished before this editor opened. Separate from the effect above so it
+  // A discovered run that finishes while the editor is open is offered, not applied. The effect
+  // above already skips it, because the mount lookup recorded it in importedJobs; this is what
+  // turns that silence into the same alert and the same confirmation a finished run gets. Without
+  // it, reopening mid-run would show a run that completes and then does nothing visible.
+  useEffect(() => {
+    if (!extractJob || extractJob.status !== "succeeded" || !extractJob.result) return;
+    if (!discoveredJobs.current.has(extractJob.id)) return;
+    setRecoveredJob((prev) => prev ?? extractJob);
+  }, [extractJob]);
+
+  // Import a run the editor found rather than started. Separate from the import effect above so it
   // goes through confirmReplacesAnswerKey, exactly as pressing Auto-extract does.
   const importRecoveredJob = useCallback(() => {
     if (!recoveredJob?.result) return;
@@ -631,6 +645,11 @@ export default function RegionEditor({
     try {
       const supabase = createClient();
       const jobId = await startTemplateExtraction(supabase, examId);
+      // The instructor has just confirmed, so this run may apply itself even if the mount lookup
+      // had already found it. The RPC hands back a live run rather than starting a second one, so
+      // pressing the button on a stale-looking run returns the id this editor is already watching.
+      discoveredJobs.current.delete(jobId);
+      importedJobs.current.delete(jobId);
       const job = await fetchExtractionJob(supabase, jobId);
       if (job) {
         // A job that already succeeded (the RPC handed back a finished run from another tab) is
@@ -698,8 +717,8 @@ export default function RegionEditor({
       </HStack>
       {extractJob && isLive(extractJob) && !isStale(extractJob) && (
         <Alert status="info" role="status" title="Auto-extract is running">
-          {progressLabel(extractJob)} This keeps going if you close the page. When you come back, the finished result is
-          offered here rather than imported, so it cannot overwrite anything you have saved since.
+          {progressLabel(extractJob)} This keeps going if you close the page. Unless you started this run here, the
+          finished result is offered rather than imported, so it cannot overwrite anything you have saved since.
         </Alert>
       )}
       {extractJob && isStale(extractJob) && (
@@ -709,11 +728,11 @@ export default function RegionEditor({
         </Alert>
       )}
       {recoveredJob && (
-        <Alert status="info" role="status" title="An earlier Auto-extract run finished">
+        <Alert status="info" role="status" title="An Auto-extract run finished">
           <VStack align="start" gap={2}>
             <Text>
-              It finished while this page was closed, and was not imported. Importing replaces the question structure on
-              screen, including any answer keys, so it is your call.
+              This page did not start that run, so its result was not imported. Importing replaces the question
+              structure on screen, including any answer keys, so it is your call.
             </Text>
             <Button size="xs" variant="outline" onClick={importRecoveredJob}>
               Import proposed structure

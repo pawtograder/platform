@@ -51,6 +51,37 @@ export function isStale(job: Pick<ExtractionJob, "status" | "created_at" | "star
 }
 
 /**
+ * What the editor may do with a run it *found* rather than started.
+ *
+ * Only a run started from the Auto-extract button may apply itself. That click has already passed
+ * `confirmReplacesAnswerKey`, so the instructor has agreed to lose whatever is in the tree.
+ * A run the editor merely reopened onto carries no such agreement, and importing a proposal
+ * replaces every question with one carrying `correct_answer: null` and `grading_tolerance: null`.
+ * The save path writes every column, so an unasked import discards answer keys the instructor
+ * saved after that run started, with no warning and nothing to undo it.
+ *
+ * `suppressAutoImport` is true for **every** discovered run, live ones included. That is the
+ * whole point of this function. A run still going when the editor reopens finishes under the
+ * editor's poll a moment later, and at that moment it is indistinguishable from one started here
+ * unless it was recorded on the way in. Keying the decision off `isLive` at discovery time, as
+ * this code first did, left exactly that hole: reopen mid-run, let it finish, and the proposal
+ * lands unasked.
+ *
+ * `offerNow` is for a run that had already succeeded when the editor opened. One that succeeds
+ * later is offered by the editor when its poll sees the status change, through the same
+ * confirmation.
+ */
+export function discoveredJobPlan(job: Pick<ExtractionJob, "status" | "result">): {
+  suppressAutoImport: boolean;
+  offerNow: boolean;
+} {
+  return {
+    suppressAutoImport: true,
+    offerNow: job.status === "succeeded" && !!job.result
+  };
+}
+
+/**
  * What to show while a run is going. Page numbers rather than group numbers, because "pages 1-2 of
  * 4 read" is what the instructor is looking at; the grouping is an implementation detail of how
  * many pages go in one Gemini request.

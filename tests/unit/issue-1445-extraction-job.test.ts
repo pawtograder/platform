@@ -10,7 +10,14 @@
  * The states that matter are the ones a long run passes through, including the gap at the start
  * where the worker has claimed the job but not yet counted the pages.
  */
-import { isLive, isStale, progressLabel, STALE_JOB_MS, type ExtractionJob } from "@/lib/exam/examExtraction";
+import {
+  discoveredJobPlan,
+  isLive,
+  isStale,
+  progressLabel,
+  STALE_JOB_MS,
+  type ExtractionJob
+} from "@/lib/exam/examExtraction";
 
 function job(over: Partial<ExtractionJob>): ExtractionJob {
   return {
@@ -112,5 +119,45 @@ describe("isStale", () => {
   it("treats an unparseable timestamp as not stale", () => {
     // Guessing "dead" on a value we cannot read would hand the instructor a second paid run.
     expect(isStale(job({ status: "running", started_at: "not a date" }), NOW)).toBe(false);
+  });
+});
+
+// The shape the worker stores on a succeeded job. Contents do not matter here: these tests are
+// about whether the editor is allowed to apply it at all, not about what it applies.
+const RESULT = { questions: [], regions: [] };
+
+describe("a run the editor found rather than started (#1445)", () => {
+  // The hole this closes: the mount lookup used to record only *finished* runs as already
+  // imported. A run still going when the editor reopened was left eligible, so when the poll saw
+  // it succeed the import effect applied it with no confirmation. importProposal rebuilds the
+  // tree with correct_answer: null and grading_tolerance: null, and the save path writes every
+  // column, so the next save wrote those NULLs over answer keys the instructor had saved after
+  // the run started. Same data loss as the reopen-after-finish case, reached mid-run instead.
+  it("never lets a discovered run import itself, in any state", () => {
+    for (const status of ["queued", "running", "succeeded", "failed"] as const) {
+      expect(discoveredJobPlan({ status, result: RESULT }).suppressAutoImport).toBe(true);
+    }
+  });
+
+  it("suppresses the automatic import for a run that is still going", () => {
+    // The one that fails if the decision is keyed off isLive again. A live run is precisely the
+    // case the editor cannot tell apart later: it finishes under the poll looking exactly like a
+    // run started from the button, which has already passed confirmReplacesAnswerKey.
+    expect(discoveredJobPlan({ status: "running", result: null }).suppressAutoImport).toBe(true);
+    expect(discoveredJobPlan({ status: "queued", result: null }).suppressAutoImport).toBe(true);
+  });
+
+  it("offers a run that had already succeeded when the editor opened", () => {
+    expect(discoveredJobPlan({ status: "succeeded", result: RESULT }).offerNow).toBe(true);
+  });
+
+  it("offers nothing for a run that has not produced a result", () => {
+    // A live run has nothing to offer yet; the editor offers it when the poll sees it succeed.
+    // A failed run has nothing to offer at all, and a succeeded row with no result is a worker
+    // that wrote a terminal status without its payload: importing undefined would empty the tree.
+    expect(discoveredJobPlan({ status: "running", result: null }).offerNow).toBe(false);
+    expect(discoveredJobPlan({ status: "queued", result: null }).offerNow).toBe(false);
+    expect(discoveredJobPlan({ status: "failed", result: null }).offerNow).toBe(false);
+    expect(discoveredJobPlan({ status: "succeeded", result: null }).offerNow).toBe(false);
   });
 });
