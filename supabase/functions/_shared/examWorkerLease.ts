@@ -3,7 +3,7 @@
  *
  * The bodies are the worker's own, moved here so a test can drive them with a fake client: the
  * SQL side (pgmq_public.set_vt_if_claimed refuses a stale read_ct) is covered against a real
- * database in tests/e2e/exam-worker-batch-status-db.spec.ts, and examWorkerLease.test.ts pins
+ * database in tests/e2e/exam-worker-claim-db.spec.ts, and examWorkerLease.test.ts pins
  * that the worker calls that function, with its read_ct, on the schedule described below.
  */
 

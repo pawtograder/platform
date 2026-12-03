@@ -242,7 +242,12 @@ async function giveUp(admin: Admin, claim: Claim, env: ExamAsyncEnvelope, error:
   // As setBatchError and deadLetter do: throwing leaves the message to come back and give up again.
   if (rpcErr) throw new Error(`give up msg ${claim.msgId} failed: ${rpcErr.message}`);
   if (data === "not_owner") log(`give-up of msg ${claim.msgId}: another reader holds it now; leaving it to them`);
-  else if (typeof data === "string" && data !== "given_up") console.error(`exam-async-worker give-up: ${data}`);
+  else if (typeof data === "string" && data !== "given_up") {
+    // One of the two dead-letter records failed (the other was written). Reported as deadLetter
+    // reports it: a log line and a Sentry event.
+    console.error(`exam-async-worker give-up for msg ${claim.msgId}: ${data}`);
+    Sentry.captureException(new Error(`dead-letter record failed for msg ${claim.msgId}: ${data}`));
+  }
 }
 
 // Match's batch status writes ('matching', 'review'), only from MATCHABLE_STATUSES as before.

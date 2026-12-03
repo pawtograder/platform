@@ -3,7 +3,7 @@
  *
  * What the database does with these calls (a stale read_ct gets false and leaves vt alone; a
  * second reader takes over after the lease) is tested against Postgres in
- * tests/e2e/exam-worker-batch-status-db.spec.ts. These pin the worker's side: it calls
+ * tests/e2e/exam-worker-claim-db.spec.ts. These pin the worker's side: it calls
  * pgmq_public.set_vt_if_claimed with the read_ct it claimed, every LEASE_RENEW_MS, one call at a
  * time, stops when the message is no longer its own, and keeps trying through errors.
  *
