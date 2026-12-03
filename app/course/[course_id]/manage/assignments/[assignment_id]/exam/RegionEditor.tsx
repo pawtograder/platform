@@ -1,7 +1,16 @@
 "use client";
 
-import { examExtractTemplate } from "@/lib/edgeFunctions";
 import { EXAM_ANSWER_TYPES, normalizeAnswerType } from "@/lib/exam/answerTypes";
+import {
+  discoveredJobPlan,
+  fetchExtractionJob,
+  isLive,
+  isStale,
+  latestExtractionJob,
+  progressLabel,
+  startTemplateExtraction,
+  type ExtractionJob
+} from "@/lib/exam/examExtraction";
 import { rubricBuildErrorMessage, saveExamStructure } from "@/lib/exam/examClient";
 import { parentPointsMismatches, preorder, spreadParentPoints } from "@/lib/exam/questionTree";
 import { padRegions } from "@/lib/exam/regionMath";
@@ -458,7 +467,11 @@ export default function RegionEditor({
     }
   }, [examId, gradingRubricId, questions, regions, errorRole]);
 
-  const autoExtract = useCallback(async () => {
+  // Confirming the clear is separate from importing, because the two no longer happen in one
+  // click: the instructor confirms when they start the run, and the import lands minutes later
+  // (#1445). Asking again at import time would leave a finished, paid-for proposal waiting on a
+  // dialog nobody is looking at.
+  const confirmReplacesAnswerKey = useCallback(() => {
     // Auto-extraction replaces the whole tree with proposed questions carrying id: null and no
     // answer key, and the next save sends those NULLs through the all-column upsert -- so on an
     // exam that already has an answer key this silently discards it. The proposal's client_ids
@@ -468,72 +481,193 @@ export default function RegionEditor({
     const withAnswerKey = questions.filter(
       (q) => q.id !== null && (q.correct_answer !== null || q.grading_tolerance !== null)
     ).length;
-    if (withAnswerKey > 0) {
-      const ok = window.confirm(
-        `Auto-extraction replaces the current question structure. ${withAnswerKey} saved ` +
-          `question${withAnswerKey === 1 ? "" : "s"} ` +
-          `${withAnswerKey === 1 ? "has" : "have"} an answer key or grading tolerance, and ` +
-          `${withAnswerKey === 1 ? "it" : "they"} will be cleared when you save. Continue?`
-      );
-      if (!ok) return;
+    if (withAnswerKey === 0) return true;
+    return window.confirm(
+      `Auto-extraction replaces the current question structure. ${withAnswerKey} saved ` +
+        `question${withAnswerKey === 1 ? "" : "s"} ` +
+        `${withAnswerKey === 1 ? "has" : "have"} an answer key or grading tolerance, and ` +
+        `${withAnswerKey === 1 ? "it" : "they"} will be cleared when you save. Continue?`
+    );
+  }, [questions]);
+
+  const importProposal = useCallback((proposal: NonNullable<ExtractionJob["result"]>) => {
+    if (!proposal.questions?.length && !proposal.regions?.length) {
+      toaster.info({ title: "No structure proposed", description: "Draw regions manually." });
+      return;
     }
+    // #1370: points Gemini put on a question rather than its parts would count for nothing.
+    const importedQuestions = spreadParentPoints(
+      proposal.questions.map((q) => {
+        const rawChoices = q.choices as unknown;
+        return {
+          id: null,
+          client_id: q.client_id,
+          parent_client_id: q.parent_client_id ?? null,
+          level: q.level,
+          ordinal: q.ordinal,
+          label: q.label ?? "",
+          // Extraction can return types the database rejects, and parents hide the type selector.
+          answer_type: normalizeAnswerType(q.answer_type),
+          points: q.points ?? 0,
+          prompt: q.prompt ?? "",
+          choices: Array.isArray(rawChoices) ? rawChoices.map((c) => String(c)) : [],
+          correct_answer: null,
+          grading_tolerance: null
+        };
+      })
+    );
+    setQuestions(importedQuestions);
+    // #1371: Gemini boxes what's printed, so widen each region to where the student writes.
+    // Choice answers are circled, not written above a line. Name and student ID regions have no
+    // question, and grow like a line answer since they're written on a line too.
+    const circled = new Set(
+      importedQuestions
+        .filter((q) => q.answer_type === "true_false" || q.answer_type === "multiple_choice")
+        .map((q) => q.client_id)
+    );
+    setRegions(
+      padRegions(
+        proposal.regions.map((r) => ({
+          client_id: uid(),
+          question_client_id: r.question_client_id ?? null,
+          kind: r.kind,
+          page_number: r.page_number,
+          x: r.x,
+          y: r.y,
+          width: r.width,
+          height: r.height
+        })),
+        (r) => r.question_client_id === null || !circled.has(r.question_client_id)
+      )
+    );
+    toaster.success({ title: "Imported proposed structure — review and save" });
+  }, []);
+
+  const [extractJob, setExtractJob] = useState<ExtractionJob | null>(null);
+  const [extractStarting, setExtractStarting] = useState(false);
+  // Jobs whose result this editor has already put on screen. A succeeded job stays succeeded, and
+  // the poll below keeps reading it, so without this the instructor's edits would be wiped by a
+  // re-import on every tick.
+  const importedJobs = useRef(new Set<number>());
+  // Runs this editor found rather than started. Their results are offered, never applied on their
+  // own, however they finish: see discoveredJobPlan for what that costs if it is got wrong.
+  const discoveredJobs = useRef(new Set<number>());
+  // A run that this editor found already succeeded, or watched succeed. Offered, never applied.
+  const [recoveredJob, setRecoveredJob] = useState<ExtractionJob | null>(null);
+
+  // Pick up a run that is already going, or one that finished while this tab was closed (#1445).
+  // Reopening the editor mid-run has to show the run, not an idle button that would start a
+  // second one.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const job = await latestExtractionJob(createClient(), examId);
+        if (cancelled || !job) return;
+        // A run this editor did not start is NOT imported on its own, whether it had already
+        // finished or is still going and will finish under the poll below. importProposal replaces
+        // the whole tree with proposed questions carrying correct_answer: null, and the save path
+        // writes every column, so an automatic import here would quietly discard answer keys the
+        // instructor saved after the run started. importedJobs is a ref, so it is empty on every
+        // mount and cannot stop that; the guard has to be here.
+        // Worse, the saved structure loads in its own effect, so whichever read lands last wins:
+        // the instructor could be looking at an import that the save path will not write, or at
+        // saved questions after being told a proposal was imported.
+        const plan = discoveredJobPlan(job);
+        discoveredJobs.current.add(job.id);
+        if (plan.suppressAutoImport) importedJobs.current.add(job.id);
+        if (plan.offerNow) setRecoveredJob(job);
+        // A lookup that started before the instructor pressed Auto-extract can land after it. The
+        // job they just started is the one to follow.
+        setExtractJob((prev) => prev ?? job);
+      } catch {
+        // An editor that cannot read the job list still works by hand; don't block it on this.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [examId]);
+
+  // Poll while a job is live. Polling rather than realtime: this table is staff-only and a run is
+  // minutes long, so a 2s poll costs little and has none of the reconnect edge cases.
+  useEffect(() => {
+    if (!extractJob || !isLive(extractJob)) return;
+    const jobId = extractJob.id;
+    let stopped = false;
+    const timer = setInterval(() => {
+      void (async () => {
+        try {
+          const fresh = await fetchExtractionJob(createClient(), jobId);
+          if (!stopped && fresh) setExtractJob(fresh);
+        } catch {
+          // A failed poll is not a failed job. Keep the interval and try again.
+        }
+      })();
+    }, 2000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [extractJob]);
+
+  // Import once, when a job turns succeeded.
+  useEffect(() => {
+    if (!extractJob || extractJob.status !== "succeeded" || !extractJob.result) return;
+    if (importedJobs.current.has(extractJob.id)) return;
+    importedJobs.current.add(extractJob.id);
+    importProposal(extractJob.result);
+  }, [extractJob, importProposal]);
+
+  // A discovered run that finishes while the editor is open is offered, not applied. The effect
+  // above already skips it, because the mount lookup recorded it in importedJobs; this is what
+  // turns that silence into the same alert and the same confirmation a finished run gets. Without
+  // it, reopening mid-run would show a run that completes and then does nothing visible.
+  useEffect(() => {
+    if (!extractJob || extractJob.status !== "succeeded" || !extractJob.result) return;
+    if (!discoveredJobs.current.has(extractJob.id)) return;
+    setRecoveredJob((prev) => prev ?? extractJob);
+  }, [extractJob]);
+
+  // Import a run the editor found rather than started. Separate from the import effect above so it
+  // goes through confirmReplacesAnswerKey, exactly as pressing Auto-extract does.
+  const importRecoveredJob = useCallback(() => {
+    if (!recoveredJob?.result) return;
+    if (!confirmReplacesAnswerKey()) return;
+    importProposal(recoveredJob.result);
+    setRecoveredJob(null);
+  }, [recoveredJob, confirmReplacesAnswerKey, importProposal]);
+
+  const autoExtract = useCallback(async () => {
+    if (!confirmReplacesAnswerKey()) return;
+    setRecoveredJob(null);
+    setExtractStarting(true);
     try {
       const supabase = createClient();
-      const proposal = await examExtractTemplate({ exam_id: examId }, supabase);
-      if (!proposal.questions?.length && !proposal.regions?.length) {
-        toaster.info({ title: "No structure proposed", description: "Draw regions manually." });
-        return;
+      const jobId = await startTemplateExtraction(supabase, examId);
+      // The instructor has just confirmed, so this run may apply itself even if the mount lookup
+      // had already found it. The RPC hands back a live run rather than starting a second one, so
+      // pressing the button on a stale-looking run returns the id this editor is already watching.
+      discoveredJobs.current.delete(jobId);
+      importedJobs.current.delete(jobId);
+      const job = await fetchExtractionJob(supabase, jobId);
+      if (job) {
+        // A job that already succeeded (the RPC handed back a finished run from another tab) is
+        // imported by the effect above, which is why this only sets state.
+        setExtractJob(job);
+        if (isLive(job)) {
+          toaster.info({
+            title: "Auto-extract started",
+            description: "Reading the template. You can leave this page; the result is kept."
+          });
+        }
       }
-      // #1370: points Gemini put on a question rather than its parts would count for nothing.
-      const importedQuestions = spreadParentPoints(
-        proposal.questions.map((q) => {
-          const rawChoices = q.choices as unknown;
-          return {
-            id: null,
-            client_id: q.client_id,
-            parent_client_id: q.parent_client_id ?? null,
-            level: q.level,
-            ordinal: q.ordinal,
-            label: q.label ?? "",
-            // Extraction can return types the database rejects, and parents hide the type selector.
-            answer_type: normalizeAnswerType(q.answer_type),
-            points: q.points ?? 0,
-            prompt: q.prompt ?? "",
-            choices: Array.isArray(rawChoices) ? rawChoices.map((c) => String(c)) : [],
-            correct_answer: null,
-            grading_tolerance: null
-          };
-        })
-      );
-      setQuestions(importedQuestions);
-      // #1371: Gemini boxes what's printed, so widen each region to where the student writes.
-      // Choice answers are circled, not written above a line. Name and student ID regions have no
-      // question, and grow like a line answer since they're written on a line too.
-      const circled = new Set(
-        importedQuestions
-          .filter((q) => q.answer_type === "true_false" || q.answer_type === "multiple_choice")
-          .map((q) => q.client_id)
-      );
-      setRegions(
-        padRegions(
-          proposal.regions.map((r) => ({
-            client_id: uid(),
-            question_client_id: r.question_client_id ?? null,
-            kind: r.kind,
-            page_number: r.page_number,
-            x: r.x,
-            y: r.y,
-            width: r.width,
-            height: r.height
-          })),
-          (r) => r.question_client_id === null || !circled.has(r.question_client_id)
-        )
-      );
-      toaster.success({ title: "Imported proposed structure — review and save" });
     } catch (e) {
       toaster.error({ title: "Auto-extract failed", description: getUserFacingErrorMessage(e, { role: errorRole }) });
+    } finally {
+      setExtractStarting(false);
     }
-  }, [examId, questions, errorRole]);
+  }, [examId, confirmReplacesAnswerKey, errorRole]);
 
   const buildRubric = useCallback(async () => {
     if (!gradingRubricId) {
@@ -568,13 +702,49 @@ export default function RegionEditor({
         <Button size="sm" colorPalette="green" onClick={save} loading={saving}>
           Save structure
         </Button>
-        <Button size="sm" variant="outline" onClick={autoExtract}>
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={autoExtract}
+          loading={extractStarting}
+          disabled={!!extractJob && isLive(extractJob) && !isStale(extractJob)}
+        >
           Auto-extract (Gemini)
         </Button>
         <Button size="sm" variant="outline" onClick={buildRubric}>
           Build rubric from exam
         </Button>
       </HStack>
+      {extractJob && isLive(extractJob) && !isStale(extractJob) && (
+        <Alert status="info" role="status" title="Auto-extract is running">
+          {progressLabel(extractJob)} This keeps going if you close the page. Unless you started this run here, the
+          finished result is offered rather than imported, so it cannot overwrite anything you have saved since.
+        </Alert>
+      )}
+      {extractJob && isStale(extractJob) && (
+        <Alert status="warning" role="status" title="Auto-extract stopped responding">
+          The run has shown no progress for ten minutes, so nothing is working on it any more. Press Auto-extract to
+          close it out and start again.
+        </Alert>
+      )}
+      {recoveredJob && (
+        <Alert status="info" role="status" title="An Auto-extract run finished">
+          <VStack align="start" gap={2}>
+            <Text>
+              This page did not start that run, so its result was not imported. Importing replaces the question
+              structure on screen, including any answer keys, so it is your call.
+            </Text>
+            <Button size="xs" variant="outline" onClick={importRecoveredJob}>
+              Import proposed structure
+            </Button>
+          </VStack>
+        </Alert>
+      )}
+      {extractJob?.status === "failed" && (
+        <Alert status="error" role="alert" title="Auto-extract failed">
+          {extractJob.error ?? "Nothing was imported. Try again, or draw the regions by hand."}
+        </Alert>
+      )}
       {rubricOutOfDate && (
         <Alert status="warning" role="status" title="The rubric doesn't match the saved questions">
           Some question points changed, or questions were added, since the rubric was built. Click &quot;Build rubric

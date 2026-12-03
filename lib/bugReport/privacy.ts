@@ -814,6 +814,28 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "exam_scanned_submissions.matched_profile_id": "none",
   // DRAFT: new entry, review and remove this comment
   "exam_scanned_submissions.submission_id": "none",
+  // Reviewed (#1445). Ids, counters and timestamps about one Auto-extract run; no student data.
+  "exam_template_extraction_jobs.class_id": "none",
+  "exam_template_extraction_jobs.created_at": "none",
+  // The staff member who pressed Auto-extract, as a profile uuid. Matches every other created_by.
+  "exam_template_extraction_jobs.created_by": "none",
+  // TemplateExtractError's message. It is built from page ranges and never carries Gemini response
+  // or transport text (see examVision.ts), so today it holds nothing personal. free_text anyway:
+  // this is the column a future failure path would widen, and the brand is what would catch it.
+  "exam_template_extraction_jobs.error": "free_text",
+  "exam_template_extraction_jobs.exam_id": "none",
+  "exam_template_extraction_jobs.finished_at": "none",
+  // Page groups settled / page groups in the run.
+  "exam_template_extraction_jobs.groups_done": "none",
+  "exam_template_extraction_jobs.groups_total": "none",
+  "exam_template_extraction_jobs.id": "none",
+  // The proposed question tree Gemini read off the blank template: prompts, labels and choices,
+  // the same text as exam_questions.prompt and .choices, which are both free_text. A blank template
+  // has no student work on it, so this is exam content rather than anyone's answers.
+  "exam_template_extraction_jobs.result": "free_text",
+  "exam_template_extraction_jobs.started_at": "none",
+  // queued | running | succeeded | failed.
+  "exam_template_extraction_jobs.status": "none",
   // DRAFT: new entry, review and remove this comment
   "exam_template_pages.class_id": "none",
   // DRAFT: new entry, review and remove this comment
@@ -2545,6 +2567,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   enqueue_exam_finalize: "none",
   // DRAFT: new entry, review and remove this comment
   enqueue_exam_process_batch: "none",
+  // Returns the extraction job's id (#1445). A bigint, nothing more.
+  enqueue_exam_template_extraction: "none",
   enqueue_github_archive_repo: "none",
   enqueue_github_create_repo: "none",
   enqueue_github_org_reinvite: "none",
@@ -2563,6 +2587,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   exam_create_submission: "none",
   // Reviewed: service-role only (the exam worker); returns [{exam_index, scanned_submission_id, match_status}].
   exam_link_scan_groups: "none",
+  // Returns how many dead jobs were marked failed (#1445). A count.
+  exam_reclaim_stale_extraction_jobs: "none",
   // DRAFT: new entry, review and remove this comment
   exam_sync_rubric_from_questions: "none",
   // DRAFT: new entry, review and remove this comment
@@ -2596,18 +2622,12 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].class_id": "none",
     "$[*].logins": "handle",
     "$[*].owner": "none",
-    // The repo name ends in the group's name, which students choose.
     "$[*].name": "free_text",
     "$[*].template_repo": "none"
   },
   // void: clears is_github_ready on the groups' Forgejo repos so the reconciler re-grants them.
   forgejo_groups_need_grants: "none",
-  forgejo_repo_archives_due: {
-    "$[*].id": "none",
-    "$[*].class_id": "none",
-    // A student repo name ends in a Forgejo login; a group repo name in a name students choose.
-    "$[*].repository": "free_text"
-  },
+  forgejo_repo_archives_due: { "$[*].id": "none", "$[*].class_id": "none", "$[*].repository": "free_text" },
   forgejo_repo_token_revocable: "none",
   forgejo_repo_tokens_to_revoke: {
     "$[*].id": "none",
@@ -2621,7 +2641,6 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].profile_id": "none",
     "$[*].login": "handle",
     "$[*].owner": "none",
-    // The repo name ends in the student's Forgejo login.
     "$[*].name": "handle",
     "$[*].template_repo": "none"
   },
@@ -2630,7 +2649,6 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].org": "none",
     "$[*].team": "none",
     "$[*].logins": "handle",
-    // Student repo names end in a Forgejo login, and group repo names in a name students choose.
     "$[*].repositories": "free_text"
   },
   generate_anon_name: "name",
