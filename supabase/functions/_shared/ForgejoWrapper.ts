@@ -956,15 +956,20 @@ export async function archiveRepo(
   return destination;
 }
 
+/** A commit and the tree it records. `tree` is null only if Forgejo leaves it out. */
+export type CommitSummary = { sha: string; tree: string | null };
+
 /**
- * SHAs of the newest commits on the default branch, newest first: one page, at most `limit` (Forgejo may cap it
- * lower at [api].MAX_RESPONSE_ITEMS). Null when the repo is gone, and empty when it has no commits yet (409).
+ * The newest commits on the default branch, newest first: one page, at most `limit` (Forgejo may cap it lower at
+ * [api].MAX_RESPONSE_ITEMS). Null when the repo is gone, and empty when it has no commits yet (409). Each carries
+ * its tree, because a repo Forgejo generates from a template starts with a new commit of its own that has the
+ * template's tree, so its sha appears nowhere in the template's history.
  */
-export async function listRecentCommitShas(
+export async function listRecentCommits(
   config: ForgejoConfig,
   repository: string,
   limit = 100
-): Promise<string[] | null> {
+): Promise<CommitSummary[] | null> {
   const res = await forgejo(
     config,
     "GET",
@@ -975,7 +980,10 @@ export async function listRecentCommitShas(
     return res.status === 404 ? null : [];
   }
   if (!res.ok) throw await failure(res, "commits read");
-  return ((await res.json()) as { sha: string }[]).map((c) => c.sha);
+  return ((await res.json()) as { sha: string; commit?: { tree?: { sha?: string } } }[]).map((c) => ({
+    sha: c.sha,
+    tree: c.commit?.tree?.sha ?? null
+  }));
 }
 
 /** Deletes the repo. False when it was already gone. */
