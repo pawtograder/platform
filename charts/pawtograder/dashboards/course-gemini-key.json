@@ -1,0 +1,239 @@
+{
+  "uid": "pawtograder-course-gemini-key",
+  "title": "Pawtograder · Course Gemini Key Failures",
+  "description": "Unexpected course Gemini API key (#1126) failure log lines and Postgres log availability. Not an overall health view. Auto-refresh is off by default until the query cost at production log volume is known.",
+  "tags": [
+    "pawtograder",
+    "byok",
+    "loki"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "graphTooltip": 1,
+  "annotations": {
+    "list": []
+  },
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "refresh": "",
+  "templating": {
+    "list": [
+      {
+        "name": "loki",
+        "label": "Loki",
+        "type": "datasource",
+        "query": "loki",
+        "current": {},
+        "hide": 0,
+        "refresh": 1,
+        "regex": ""
+      },
+      {
+        "name": "namespace",
+        "label": "Namespace",
+        "type": "query",
+        "datasource": {
+          "type": "loki",
+          "uid": "${loki}"
+        },
+        "query": "label_values({component=\"postgres\"}, namespace)",
+        "regex": "pawtograder.*",
+        "refresh": 2,
+        "includeAll": false,
+        "multi": false,
+        "sort": 1,
+        "current": {},
+        "description": "One namespace at a time: summing staging, previews and production would mix environments."
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "text",
+      "title": "How to read this",
+      "gridPos": {
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "Counts one log line: `set_course_gemini_key` / `remove_course_gemini_key failed for class N: sqlstate X`, written when a save or remove fails in the catch-all handler.\n\n- **Red number**: recorded failures. Triage by SQLSTATE in the log lines below and the playbook.\n- **Green 0**: Postgres logs were observed in the range and none was this failure. It does **not** mean BYOK works; run the smoke test for that.\n- **No telemetry** (orange) or a missing point in the timeline: no Postgres logs were observed then (a quiet period or a collection problem), so failures there are unknown.\n\nNot counted: failures outside the catch-all handler, timeouts, and anything before the database. Auto-refresh is off. Playbook: `docs/operations/course-gemini-api-key.md`."
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Unexpected BYOK failures (selected range)",
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "description": "Catch-all failure lines in the range. The `or (0 * all Postgres lines)` term makes it 0 only when Postgres logs were observed in the range; with none it shows No telemetry. Colours: green only for a counted 0, red for any failure, orange for No telemetry.",
+      "gridPos": {
+        "h": 7,
+        "w": 8,
+        "x": 0,
+        "y": 6
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "editorMode": "code",
+          "queryType": "instant",
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", component=\"postgres\"} |= \"course_gemini_key failed for class\" [$__range])) or (0 * sum(count_over_time({namespace=~\"$namespace\", component=\"postgres\"} [$__range])))",
+          "legendFormat": "failures"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No telemetry",
+          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "orange",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "green",
+                  "index": 0
+                }
+              }
+            },
+            {
+              "type": "range",
+              "options": {
+                "from": 1,
+                "to": 1000000000,
+                "result": {
+                  "color": "red",
+                  "index": 1
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Unexpected BYOK failures over time",
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "description": "One point per interval: a point above 0 is recorded failures; a point at 0 means Postgres logs were observed and no failure line was; no point means no Postgres logs were observed in that interval.",
+      "gridPos": {
+        "h": 7,
+        "w": 16,
+        "x": 8,
+        "y": 6
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "editorMode": "code",
+          "queryType": "range",
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", component=\"postgres\"} |= \"course_gemini_key failed for class\" [$__interval])) or (0 * sum(count_over_time({namespace=~\"$namespace\", component=\"postgres\"} [$__interval])))",
+          "legendFormat": "failures"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "red"
+          },
+          "custom": {
+            "drawStyle": "points",
+            "fillOpacity": 80,
+            "spanNulls": false,
+            "pointSize": 6,
+            "axisSoftMax": 1,
+            "showPoints": "always"
+          },
+          "min": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 7,
+      "type": "logs",
+      "title": "Failure log lines",
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "description": "Only lines containing the failure message. Do not widen this filter: slow set_course_gemini_key calls can log the submitted key nearby.",
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 13
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "editorMode": "code",
+          "queryType": "range",
+          "expr": "{namespace=~\"$namespace\", component=\"postgres\"} |= \"course_gemini_key failed for class\""
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": false,
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "sortOrder": "Descending"
+      }
+    }
+  ]
+}
