@@ -156,33 +156,31 @@ test.describe("set_vt_if_claimed: a renewal applies only for the caller's claim 
     const client = await privilegedClient();
     try {
       const claim = await queueAndClaim(client, batchId);
+      // Bracketed by database clock readings, so the check does not depend on how long the client
+      // takes between statements (R12).
+      const dbNow = "SELECT extract(epoch FROM clock_timestamp())::float";
+      const vtOf = "SELECT extract(epoch FROM vt)::float FROM pgmq.q_exam_processing WHERE msg_id = $1";
+      const before = await scalar<number>(client, dbNow, []);
       expect(
         await scalar<boolean>(client, "SELECT pgmq_public.set_vt_if_claimed('exam_processing', $1, $2, 30)", [
           claim.msgId,
           claim.readCt
         ])
       ).toBe(true);
-      const secs = await scalar<number>(
-        client,
-        "SELECT extract(epoch FROM vt - clock_timestamp())::float FROM pgmq.q_exam_processing WHERE msg_id = $1",
-        [claim.msgId]
-      );
-      expect(secs).toBeGreaterThan(25);
-      expect(secs).toBeLessThanOrEqual(30);
+      const afterRenewal = await scalar<number>(client, dbNow, []);
+      const renewedVt = await scalar<number>(client, vtOf, [claim.msgId]);
+      expect(renewedVt).toBeGreaterThanOrEqual(before + 30);
+      expect(renewedVt).toBeLessThanOrEqual(afterRenewal + 30);
 
       const newer = await takeOver(client, claim);
+      const newerVt = await scalar<number>(client, vtOf, [newer.msgId]);
       expect(
         await scalar<boolean>(client, "SELECT pgmq_public.set_vt_if_claimed('exam_processing', $1, $2, 1)", [
           claim.msgId,
           claim.readCt
         ])
       ).toBe(false);
-      const after = await scalar<number>(
-        client,
-        "SELECT extract(epoch FROM vt - clock_timestamp())::float FROM pgmq.q_exam_processing WHERE msg_id = $1",
-        [newer.msgId]
-      );
-      expect(after, "the newer reader's 120 s window is untouched").toBeGreaterThan(100);
+      expect(await scalar<number>(client, vtOf, [newer.msgId]), "the newer reader's window is untouched").toBe(newerVt);
     } finally {
       await client.end();
     }
