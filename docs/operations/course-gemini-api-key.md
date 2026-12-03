@@ -1,7 +1,7 @@
 # Course Gemini API Key Operations
 
-What to check after deploying or promoting course Gemini API keys (#1126), and how to investigate, diagnose and
-remediate a failed save or remove. The feature, its storage and its accepted limitations are described in
+This troubleshooting guide covers what to check after deploying or promoting course Gemini API keys (#1126), and how
+to investigate and fix a failed save or remove. The feature, its storage and its accepted limitations are described in
 [Course Gemini API key](../course-gemini-api-key.md).
 
 "Configured" here means stored. Nothing on this page checks a key with Google, and storing a key does not turn on
@@ -17,8 +17,8 @@ AI grading. Nothing reads the stored keys yet.
 3. **Smoke test.** Someone with an instructor account runs the [smoke test](#smoke-test) in a test course, on
    production right after promotion and on staging after any deploy that touches the feature.
 4. **Dashboard.** Someone with Grafana access opens the [dashboard](#dashboard) for the smoke-test window and expects
-   a green **0** for recorded catch-all failures. Orange **No telemetry** means no Postgres logs were observed; the dashboard
-   check is inconclusive. Neither result replaces the smoke test.
+   **Recorded failures** to show 0. **No telemetry** means no Postgres logs were observed, so the check is inconclusive.
+   Neither result replaces the smoke test.
 
 ### Production flag state
 
@@ -39,7 +39,7 @@ Use made-up values such as `smoke-test-not-a-real-key-1` and `smoke-test-not-a-r
 Gemini key, and don't paste the value into tickets or screenshots. Note the time (UTC) when you start.
 
 1. Open the test course, then **Course Settings → Gemini API Key**. Expect Setup **Disabled** and Key **Not
-   configured**. If it says "Configuration status is unavailable", stop: the page could not establish the configuration status.
+   configured**. If it says "Configuration status is unavailable", stop: the page could not load the status.
 2. Open **Course Settings → Feature flags**, turn on "Gemini API key setup", and go back to the Gemini API Key page.
    Expect **Enabled** and **Not configured**.
 3. Enter the first made-up key and click **Save key**. Expect "Key saved. It has not been checked with Google…"
@@ -51,8 +51,8 @@ Gemini key, and don't paste the value into tickets or screenshots. Note the time
 
 If a step does not produce the expected result, record the step, message and time. If a synthetic key may have been
 stored, refresh the status and use **Remove key** in the test course; removal works even with setup disabled.
-Confirm **Not configured** and restore the flag to off. If cleanup or status verification fails, report the course
-id and possible residual synthetic key to the operator for follow-up; do not mark the test passed. Then
+Confirm **Not configured** and restore the flag to off. If cleanup fails or the status can't be confirmed, give the operator
+the course id and say a made-up key may still be stored; don't mark the test passed. Then
 [investigate](#investigating-a-reported-failure). When all six pass, leave the flag off. An operator can also run the
 [per-course query](#per-course-query) for the test course: `configured` false, `mapping_rows` 0,
 `secrets_named_for_course` 0.
@@ -62,11 +62,11 @@ id and possible residual synthetic key to the operator for follow-up; do not mar
 Start here when an instructor reports "The change could not be completed", or a smoke-test step fails.
 
 1. Get the course id and the time of the attempt.
-2. Open the [dashboard](#dashboard) for that namespace and a range around the time. A red count lists the failure
-   lines below it, each with class id and SQLSTATE: go to [Diagnosis](#diagnosis). Orange **No telemetry**, or no
-   timeline point at that time, means no Postgres logs were observed then, so the failure log cannot answer; continue
-   with step 4.
-3. A green **0** means no catch-all failure line was observed. Search the same stream for
+2. Open the [dashboard](#dashboard) for that namespace and a range around the time. If **Recorded failures** is above 0, **Error logs**
+   lists each failure with its class id and SQLSTATE: go to [Diagnosis](#diagnosis). **No telemetry**, or no point in
+   **Failures over time** at that time, means no Postgres logs were observed then, so the logs can't answer; go to
+   step 4.
+3. If it shows 0, no catch-all failure line was observed. Search the same stream for
    `canceling statement due to statement timeout` (see [Failure log](#failure-log)).
 4. Run the [per-course query](#per-course-query) for the course, then the [global query](#global-query).
 
@@ -76,7 +76,7 @@ were collected. An HTTP 500 alone does not mean a failure, because PostgREST als
 
 The page's other messages are expected refusals, not failures: no permission, a blank or over-long key, setup
 disabled, or "Another change to this course was in progress" (retry). "We couldn't confirm whether the change was
-applied" means the response was missing or unrecognized; the page attempts to refresh status. A successful refresh shows
+applied" means the response was missing or unrecognized; the page tries to refresh the status. A successful refresh shows
 whether a key is currently configured, not whether an uncertain replacement succeeded. Check the status before
 retrying; if the intended value must be established, repeat the replacement and verify its success response.
 
@@ -115,14 +115,15 @@ reads existing Postgres logs from Loki. It is not deployed by the chart. Import 
 New → Import, pick the Loki datasource, then choose the namespace. Auto-refresh is off until the query cost at
 production log volume is known; refresh by hand.
 
-| Panel                              | Shows                                                                                                                         |
-| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| Unexpected BYOK failures (range)   | Red count of failure lines; green **0** only when Postgres logs were observed in the range; orange **No telemetry** otherwise |
-| Unexpected BYOK failures over time | A point per interval: above 0 for failures, 0 where logs were observed without failures, no point where no logs were observed |
-| Failure log lines                  | The matching lines, with class id and SQLSTATE                                                                                |
+| Panel              | Shows                                                                                                                                   |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
+| Recorded failures  | Failure lines in the range, in red. 0 (neutral) only when Postgres logs were observed in the range; **No telemetry** (orange) otherwise |
+| Failures over time | One point per interval: above 0 for failures, 0 where logs were observed without failures, no point where no logs were observed         |
+| Error logs         | The matching log lines, each with the operation, class id and SQLSTATE                                                                  |
 
-A green 0 does not mean BYOK works; only the smoke test exercises the workflow. A missing point means no Postgres logs were observed in that point’s query lookback window. This can be a quiet
-period or a collection problem; a point near the selected range boundary can include logs from before that range.
+0 does not mean BYOK works; only the smoke test exercises the workflow. A missing point means no Postgres logs were
+observed in that point's lookback window, which can be a quiet period or a collection problem. A point near the edge
+of the range can include logs from just before it.
 
 ### Failure log
 
@@ -133,8 +134,9 @@ change could not be completed". The transaction rolls back, so no table records 
 LOG:  set_course_gemini_key failed for class 1234: sqlstate 23505
 ```
 
-The chart configures Postgres logging to stderr and the expected Loki stream uses the pod's `component` label.
-Confirm the deployed labels and log availability before relying on the dashboard. Without the dashboard, run these in Grafana Explore with the Loki datasource. Both counts use the
+Postgres logs to stderr under the chart's configuration, and the dashboard expects the Loki stream to carry the pod's
+`component` label. Confirm the deployed labels and that logs arrive before relying on the dashboard. Without the
+dashboard, run these in Grafana Explore with the Loki datasource. Both counts use the
 same window; change both together:
 
 ```logql
@@ -144,7 +146,7 @@ sum(count_over_time({namespace="$NS", component="postgres"} [1d]))
 ```
 
 The last query is a control. Empty means no Postgres logs were observed in the window, so an empty failure result
-is inconclusive. Widen the window and check the labels; absence alone does not establish a collection failure. Non-empty means some
+is inconclusive. Widen the window and check the labels; no logs alone doesn't mean collection failed. Non-empty means some
 logs arrived, not that none were lost. Without Grafana,
 `kubectl -n $NS logs <release>-postgres-0 -c postgres --since=24h | grep 'course_gemini_key failed for class'` reads
 the current container only, so it misses anything before a restart.

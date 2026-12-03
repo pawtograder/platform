@@ -23,8 +23,8 @@ All three RPCs check active instructor membership via `authorizeforclassinstruct
 
 ## Operations and rollback
 
-The production flag state, the post-promotion smoke test, the failure dashboard and the storage queries are in
-[Course Gemini API Key Operations](operations/course-gemini-api-key.md).
+The troubleshooting guide, [Course Gemini API Key Operations](operations/course-gemini-api-key.md), covers the
+production flag state, the smoke test after promotion, the failure dashboard and the storage queries.
 
 Pawtograder's migrations are forward-only. An app rollback leaves this additive schema in place; see [Rollback](operations/rollback.md#b-app-only-rollback-schema-stays-forward-additive-migration). Reverting the PR does not remove stored credentials or undo the migration.
 

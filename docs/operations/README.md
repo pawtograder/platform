@@ -26,8 +26,9 @@ bootstrap in [`../../DEPLOYMENT.md`](../../DEPLOYMENT.md) and the chart docs in
 - [Office Hours Queue Health](./office-hours-queue-health.md): the queue-health
   gauges, what normal looks like in and out of a session, and how to triage a
   queue that stays red.
-- [Course Gemini API Key Operations](./course-gemini-api-key.md): production flag state, the smoke
-  test after promotion, the failure dashboard, and the read-only queries for stored keys.
+- [Course Gemini API Key Operations](./course-gemini-api-key.md): the troubleshooting guide for course
+  Gemini API keys, with the production flag state, the smoke test after promotion, the failure dashboard
+  and the read-only queries for stored keys.
 - [User-Facing Errors](./error-surfacing.md): what users see when RLS or a database
   function refuses a request, which errors reach Sentry and how they are tagged, and
   how to trace a given message back to its cause (#983).
