@@ -44,7 +44,7 @@ export type CodeWalkExportCell = {
 
 /**
  * in_progress means a grader has applied at least one rubric comment but not completed the review.
- * not_started means the review exists with no comments yet.
+ * not_started means the review exists with no rubric comments yet.
  */
 export function codeWalkStatus(
   submission_id: number | null | undefined,
@@ -88,15 +88,21 @@ const PAGE_SIZE = 1000;
 // Review ids go in the query string; keep each request well under the ingress header limit.
 const ID_CHUNK_SIZE = 150;
 
-async function fetchAllPages<T>(
-  page: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: unknown }>
+/**
+ * Keyset pagination on id: each page asks for ids above the last one seen, so rows deleted or
+ * inserted between requests cannot shift later rows past the cursor the way offsets would.
+ * `page` must order by id ascending and limit to PAGE_SIZE.
+ */
+async function fetchAllById<T extends { id: number }>(
+  page: (afterId: number) => PromiseLike<{ data: T[] | null; error: unknown }>
 ): Promise<T[]> {
   const rows: T[] = [];
-  for (let from = 0; ; from += PAGE_SIZE) {
-    const { data, error } = await page(from, from + PAGE_SIZE - 1);
+  for (let afterId = 0; ; ) {
+    const { data, error } = await page(afterId);
     if (error) throw error;
     rows.push(...(data ?? []));
     if (!data || data.length < PAGE_SIZE) return rows;
+    afterId = data[data.length - 1].id;
   }
 }
 
@@ -135,7 +141,7 @@ export async function fetchCodeWalkReviewStates({
   const profileNames = new Map<string, string>();
   if (rubrics.length === 0) return { rubrics, reviews, profileNames };
 
-  const reviewRows = await fetchAllPages((from, to) =>
+  const reviewRows = await fetchAllById((afterId) =>
     supabase
       .from("submission_reviews")
       .select("id, rubric_id, submission_id, completed_at, completed_by, released, total_score, tweak")
@@ -143,8 +149,9 @@ export async function fetchCodeWalkReviewStates({
         "rubric_id",
         rubrics.map((r) => r.id)
       )
+      .gt("id", afterId)
       .order("id")
-      .range(from, to)
+      .limit(PAGE_SIZE)
   );
   const byId = new Map<number, CodeWalkReviewState>();
   for (const r of reviewRows) {
@@ -167,14 +174,18 @@ export async function fetchCodeWalkReviewStates({
   const tables = ["submission_comments", "submission_file_comments", "submission_artifact_comments"] as const;
   for (const ids of chunk([...byId.keys()], ID_CHUNK_SIZE)) {
     for (const table of tables) {
-      const comments = await fetchAllPages((from, to) =>
+      // Only rubric comments count as grading: an annotation without a rubric check does not move a
+      // review out of not_started, and its author is not listed.
+      const comments = await fetchAllById((afterId) =>
         supabase
           .from(table)
           .select("id, submission_review_id, author")
           .in("submission_review_id", ids)
           .is("deleted_at", null)
+          .not("rubric_check_id", "is", null)
+          .gt("id", afterId)
           .order("id")
-          .range(from, to)
+          .limit(PAGE_SIZE)
       );
       for (const c of comments) {
         const state = c.submission_review_id === null ? undefined : byId.get(c.submission_review_id);
