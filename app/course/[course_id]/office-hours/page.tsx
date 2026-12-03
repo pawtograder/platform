@@ -1,5 +1,6 @@
 "use client";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import * as Sentry from "@sentry/nextjs";
 
 import { QueueCard } from "@/components/help-queue/queue-card";
 import { RequestRow } from "@/components/help-queue/request-row";
@@ -8,9 +9,10 @@ import {
   useHelpQueueAssignments,
   useHelpQueues,
   useStudentVisibleHelpRequests,
-  useHelpRequestStudents
+  useHelpRequestStudents,
+  useOfficeHoursController
 } from "@/hooks/useOfficeHoursRealtime";
-import { useClassProfiles } from "@/hooks/useClassProfiles";
+import { useClassProfiles, useIsStudent } from "@/hooks/useClassProfiles";
 import { Box, Button, Flex, Heading, HStack, Icon, Link, Stack, Text, VStack } from "@chakra-ui/react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -29,6 +31,44 @@ import {
   DialogCloseTrigger
 } from "@/components/ui/dialog";
 import { compareHelpRequestQueueOrder } from "@/lib/helpRequestEscalation";
+import { useOnboardingCompleted, useOnboardingDataLoaded, useOnboardingHint } from "@/hooks/useOfficeHoursOnboarding";
+import { countTextQueues, queueListShown, wantsQueueDescriptionHint } from "@/lib/officeHoursOnboarding";
+import { OnboardingPopover } from "@/components/help-queue/onboarding-popover";
+import { useFeatureEnabled } from "@/hooks/useCourseFeatures";
+import { COURSE_FEATURES } from "@/lib/courseFeatures";
+
+type OfficeHoursDataState = "loading" | "ready" | "error";
+
+/**
+ * Tracks the HTTP fetch of the tables this page reads, not the realtime channels.
+ * The page has to work when the WebSocket can't connect (#1065); the layout warns
+ * that live updates are unavailable.
+ */
+function useOfficeHoursDataState(): OfficeHoursDataState {
+  const { helpQueues, helpQueueAssignments, helpRequests, helpRequestStudents } = useOfficeHoursController();
+  const [state, setState] = useState<OfficeHoursDataState>(() =>
+    [helpQueues, helpQueueAssignments, helpRequests, helpRequestStudents].every((table) => table.ready)
+      ? "ready"
+      : "loading"
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([helpQueues, helpQueueAssignments, helpRequests, helpRequestStudents].map((t) => t.readyPromise))
+      .then(() => {
+        if (!cancelled) setState("ready");
+      })
+      .catch((error) => {
+        Sentry.captureException(error);
+        if (!cancelled) setState("error");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [helpQueues, helpQueueAssignments, helpRequests, helpRequestStudents]);
+
+  return state;
+}
 
 export default function OfficeHoursPage() {
   const { course_id } = useParams();
@@ -54,7 +94,9 @@ export default function OfficeHoursPage() {
   const allHelpRequests = useStudentVisibleHelpRequests();
   const helpRequestStudents = useHelpRequestStudents();
   const officeHoursEvents = useOfficeHoursSchedule();
-  const { connectionStatus, connectionError, isLoading } = useConnectionStatus();
+  const { connectionError } = useConnectionStatus();
+  const dataState = useOfficeHoursDataState();
+  const isLoading = dataState !== "ready";
 
   // Get current user profile IDs (needed for My Requests view)
   const { private_profile_id, public_profile_id } = useClassProfiles();
@@ -163,6 +205,40 @@ export default function OfficeHoursPage() {
     return availableQueues.find((q) => q.id === selectedQueueId);
   }, [selectedQueueId, availableQueues]);
 
+  // Onboarding hint on the queue list (see lib/officeHoursOnboarding.ts). It points at the list, not
+  // at the selected queue's description, because the selected queue can be an in-person or video
+  // queue while the hint is about picking between text queues.
+  //
+  // Ask for it only while the browse view is showing the list. queueListShown mirrors the early
+  // returns below, where the loading message and the connection error replace the list. The
+  // header holds the New Request hint back on the queue list until the student closes this one,
+  // including while this page is still loading (see queueDescriptionHintPending and the comment
+  // in office-hours-header.tsx).
+  const onboardingOn = useFeatureEnabled(COURSE_FEATURES.OFFICE_HOURS_STUDENT_ONBOARDING);
+  const isStudent = useIsStudent();
+  const onboardingActive = onboardingOn && isStudent;
+  const onboardingCompleted = useOnboardingCompleted(onboardingActive, private_profile_id);
+  const onboardingDataLoaded = useOnboardingDataLoaded();
+  const textQueueCount = countTextQueues(availableQueues);
+  const showsQueueList =
+    onboardingDataLoaded &&
+    queueListShown({
+      browseView: view === "browse",
+      loading: isLoading,
+      connectionError: !!connectionError
+    });
+  const queueDescriptionOnboarding = useOnboardingHint(
+    showsQueueList &&
+      wantsQueueDescriptionHint({
+        featureEnabled: onboardingOn,
+        isStudent,
+        completed: onboardingCompleted,
+        textQueueCount
+      })
+      ? "read-queue-description"
+      : null
+  );
+
   // Get upcoming schedule for selected queue
   const upcomingSchedule = useMemo(() => {
     if (!selectedQueueId || !selectedQueue) return [];
@@ -230,6 +306,14 @@ export default function OfficeHoursPage() {
     }
   }, [view, selectedQueueId, helpQueues, searchParams, router, course_id, soleQueueId, isLoading, connectionError]);
 
+  if (dataState === "error") {
+    return (
+      <Box textAlign="center" py={8}>
+        <Text color="red.500">Couldn&apos;t load the help queues. Reload the page to try again.</Text>
+      </Box>
+    );
+  }
+
   if (isLoading) {
     return (
       <Box textAlign="center" py={8}>
@@ -238,10 +322,10 @@ export default function OfficeHoursPage() {
     );
   }
 
-  if (connectionError || connectionStatus?.overall === "disconnected") {
+  if (connectionError) {
     return (
       <Box textAlign="center" py={8}>
-        <Text color="red.500">{connectionError || "Connection error. Please try refreshing the page."}</Text>
+        <Text color="red.500">{connectionError}</Text>
       </Box>
     );
   }
@@ -266,27 +350,38 @@ export default function OfficeHoursPage() {
       <Box height={{ base: "auto", lg: "100%" }} minH={0} overflow={{ base: "visible", lg: "hidden" }}>
         <Flex direction={{ base: "column", lg: "row" }} gap={{ base: 4, lg: 6 }} align="stretch" height="100%" minH={0}>
           <Box flex={{ lg: 4 }} minW={0} overflowY={{ base: "visible", lg: "auto" }} minH={0}>
-            <Stack spaceY={1}>
-              {availableQueues.map((queue) => {
-                const queueAssignments = activeAssignmentsByQueue[queue.id] || [];
-                const openRequestCount = activeHelpRequests.filter((r) => r.help_queue === queue.id).length;
-                return (
-                  <QueueCard
-                    key={queue.id}
-                    queue={queue}
-                    selected={queue.id === selectedQueueId}
-                    onClickAction={() => {
-                      const next = new URLSearchParams(searchParams.toString());
-                      next.set("view", "browse");
-                      next.set("queue", queue.id.toString());
-                      router.replace(`/course/${course_id}/office-hours?${next.toString()}`, { scroll: false });
-                    }}
-                    openRequestCount={openRequestCount}
-                    activeAssignments={queueAssignments}
-                  />
-                );
-              })}
-            </Stack>
+            <OnboardingPopover
+              active={onboardingActive}
+              open={queueDescriptionOnboarding.open}
+              onDismiss={queueDescriptionOnboarding.dismiss}
+              message="This course has more than one text queue, and the purpose of each text queue is decided by the course staff. You can click each queue to read its description. Then choose the one that matches your question."
+              // To the right of the list on wide screens. On narrow screens the list takes the full
+              // width, so the hint goes below it instead.
+              placement="right-start"
+              fallbackPlacements={["bottom-start"]}
+            >
+              <Stack spaceY={1}>
+                {availableQueues.map((queue) => {
+                  const queueAssignments = activeAssignmentsByQueue[queue.id] || [];
+                  const openRequestCount = activeHelpRequests.filter((r) => r.help_queue === queue.id).length;
+                  return (
+                    <QueueCard
+                      key={queue.id}
+                      queue={queue}
+                      selected={queue.id === selectedQueueId}
+                      onClickAction={() => {
+                        const next = new URLSearchParams(searchParams.toString());
+                        next.set("view", "browse");
+                        next.set("queue", queue.id.toString());
+                        router.replace(`/course/${course_id}/office-hours?${next.toString()}`, { scroll: false });
+                      }}
+                      openRequestCount={openRequestCount}
+                      activeAssignments={queueAssignments}
+                    />
+                  );
+                })}
+              </Stack>
+            </OnboardingPopover>
           </Box>
 
           <Box flex={{ lg: 8 }} minW={0} minH={0} display="flex" flexDirection="column">

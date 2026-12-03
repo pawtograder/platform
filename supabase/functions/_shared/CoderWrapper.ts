@@ -3,14 +3,18 @@
 // CODER_API_TOKEN belongs to a Coder owner. workspace-open creates users and workspaces on students'
 // behalf and reads their OIDC link, and only owners may read a link (GET /debug/{user}/debug-link).
 
-export type CoderConfig = { url: string; token: string; fetch?: typeof fetch };
+import { UserVisibleError } from "./HandlerUtils.ts";
+import { redactSecret } from "./SentryScrub.ts";
+
+// ownerToken is CODER_API_TOKEN. It survives `{ ...config, token: studentKey }`, so a call knows whose token it sent.
+export type CoderConfig = { url: string; token: string; ownerToken?: string; fetch?: typeof fetch };
 
 /** Null until the deployment sets both. */
 export function coderConfig(env: { get(name: string): string | undefined } = Deno.env): CoderConfig | null {
   const url = env.get("CODER_URL")?.replace(/\/+$/, "");
   const token = env.get("CODER_API_TOKEN");
   if (!url || !token) return null;
-  return { url, token };
+  return { url, token, ownerToken: token };
 }
 
 export class CoderApiError extends Error {
@@ -69,6 +73,7 @@ export type CoderWorkspace = {
   name: string;
   owner_id: string;
   owner_name: string;
+  template_active_version_id: string;
   latest_build: {
     status: string;
     transition: string;
@@ -109,6 +114,19 @@ async function coder<T>(
     parsed = null;
   }
   if (res.ok) return { status: res.status, data: parsed as T, error: null };
+  // A 401 on the owner's token means Coder rejected CODER_API_TOKEN itself. The common cause is
+  // expiry: Coder caps an admin-minted token at CODER_MAX_ADMIN_TOKEN_LIFETIME (168h by default), so a token minted
+  // without a longer lifetime stops working after a week, and every call here 401s with "API key
+  // expired". Left as a CoderApiError it reached the student as a generic 500, and nothing in the
+  // message told an operator to re-mint the token. Named so the logs and the student's error both
+  // point at it.
+  if (res.status === 401 && config.token === config.ownerToken) {
+    const detail = (parsed as CoderResponse | null)?.message ?? text.slice(0, 200);
+    throw new UserVisibleError(
+      `Coder rejected Pawtograder's API token (CODER_API_TOKEN: ${detail}). An administrator needs to mint a new one with "coder tokens create --lifetime".`,
+      502
+    );
+  }
   return {
     status: res.status,
     data: null,
@@ -258,18 +276,23 @@ export async function createWorkspace(
   return { workspace: data, error };
 }
 
-/** Starts or stops a workspace. 409 means another build is already active, which the caller decides about. */
+/**
+ * Starts or stops a workspace. 409 means another build is already active, which the caller decides about.
+ * Without `templateVersionId`, Coder builds on the last build's template version, so a start that
+ * should pick up template changes passes the template's active version.
+ */
 export async function postBuild(
   config: CoderConfig,
   workspaceId: string,
-  transition: "start" | "stop"
+  transition: "start" | "stop",
+  templateVersionId?: string
 ): Promise<CoderApiError | null> {
   const { error } = await coder(
     config,
     `workspace ${transition}`,
     "POST",
     `/workspaces/${encodeURIComponent(workspaceId)}/builds`,
-    { transition }
+    templateVersionId ? { transition, template_version_id: templateVersionId } : { transition }
   );
   return error;
 }
@@ -281,4 +304,83 @@ export async function getAgentLogs(config: CoderConfig, agentId: string): Promis
 /** The wildcard host for subdomain apps, such as `*.coder.example.com`, or "" when none is set. */
 export async function getAppHost(config: CoderConfig): Promise<string> {
   return (await get<{ host: string }>(config, "app host lookup", "/applications/host")).host;
+}
+
+export type CoderApiKey = { id: string; token_name: string; expires_at: string };
+
+/** Scope "all": v2.37.3 accepts narrower scopes, then 404s the secret write. */
+export async function mintUserKey(
+  config: CoderConfig,
+  userId: string,
+  tokenName: string,
+  lifetimeMs: number
+): Promise<string> {
+  const { data, error } = await coder<{ key?: unknown }>(
+    config,
+    "API key create",
+    "POST",
+    `/users/${encodeURIComponent(userId)}/keys/tokens`,
+    { token_name: tokenName, lifetime: lifetimeMs * 1_000_000, scope: "all" }
+  );
+  if (error) throw error;
+  const key = data?.key;
+  if (typeof key !== "string" || key.length <= 10)
+    throw new Error("Coder API key create failed: no key in the response");
+  redactSecret(key);
+  return key;
+}
+
+/** The create response has no id: it is the key's first 10 characters. */
+export function apiKeyId(key: string): string {
+  return key.slice(0, 10);
+}
+
+/** Expired keys too: v2.37.3 leaves them out unless asked, and they still hold their names. */
+export async function listUserKeys(config: CoderConfig, userId: string): Promise<CoderApiKey[]> {
+  return await get<CoderApiKey[]>(
+    config,
+    "API key list",
+    `/users/${encodeURIComponent(userId)}/keys/tokens?include_expired=true`
+  );
+}
+
+export async function deleteUserKey(config: CoderConfig, userId: string, keyId: string): Promise<void> {
+  const { status, error } = await coder(
+    config,
+    "API key delete",
+    "DELETE",
+    `/users/${encodeURIComponent(userId)}/keys/${encodeURIComponent(keyId)}`
+  );
+  if (error && status !== 404) throw error;
+}
+
+export type CoderSecret = { name: string; updated_at: string };
+
+export async function listOwnSecrets(config: CoderConfig): Promise<CoderSecret[]> {
+  return await get<CoderSecret[]>(config, "secret list", "/users/me/secrets");
+}
+
+export async function deleteOwnSecret(config: CoderConfig, name: string): Promise<void> {
+  const { status, error } = await coder(
+    config,
+    "secret delete",
+    "DELETE",
+    `/users/me/secrets/${encodeURIComponent(name)}`
+  );
+  if (error && status !== 404) throw error;
+}
+
+export async function writeOwnSecret(
+  config: CoderConfig,
+  secret: { name: string; value: string; file_path: string }
+): Promise<void> {
+  const path = `/users/me/secrets/${encodeURIComponent(secret.name)}`;
+  const patch = () =>
+    coder(config, "secret update", "PATCH", path, { value: secret.value, file_path: secret.file_path });
+  let res = await patch();
+  if (res.status === 404) {
+    res = await coder(config, "secret create", "POST", "/users/me/secrets", secret);
+    if (res.status === 409) res = await patch();
+  }
+  if (res.error) throw res.error;
 }

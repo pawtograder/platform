@@ -227,6 +227,8 @@ export type ListFilesRequest = {
   courseId: number;
   orgName: string;
   repoName: string;
+  /** The repository's host. Omitted means GitHub. A Forgejo `orgName` must be the class's Forgejo org. */
+  gitProvider?: "github" | "forgejo";
 };
 export type FileListing = {
   name: string;
@@ -246,6 +248,8 @@ export type GetFileRequest = {
    * spinning for 15-30s. Callers racing fresh repo creation should leave it unset.
    */
   skipRetryOnNotFound?: boolean;
+  /** The repository's host. Omitted means GitHub. A Forgejo `orgName` must be the class's Forgejo org. */
+  gitProvider?: "github" | "forgejo";
 };
 export type WriteFileRequest = {
   courseId: number;
@@ -256,6 +260,8 @@ export type WriteFileRequest = {
   message: string;
   /** Blob sha of the file being replaced. Omit to create a new file. */
   sha?: string;
+  /** The repository's host. Omitted means GitHub. A Forgejo `orgName` must be the class's Forgejo org. */
+  gitProvider?: "github" | "forgejo";
 };
 export type WriteFileResponse = {
   commit_sha?: string;
@@ -384,8 +390,21 @@ export type WorkspaceOpenResponse = {
    * being stopped; a status read starts it once the stop finishes, and it reads `starting` from then
    * on. Keep polling workspace-status while it reads `restarting`. `account_conflict`: the student's
    * Coder account can't be signed in to and staff have to remove it; `message` says so.
+   * `credentials_unavailable`: the workspace couldn't be given a token for the repository or the commit email, so it wasn't started; `message` says whether to wait or retry.
+   * `needs_org_invite`: the student hasn't accepted the course's GitHub organization invitation,
+   * so GitHub wouldn't let them read their own repository; nothing was started.
    */
-  status: "not_started" | "starting" | "restarting" | "ready" | "failed" | "needs_linking" | "account_conflict";
+  status:
+    | "not_started"
+    | "starting"
+    | "restarting"
+    | "ready"
+    | "failed"
+    | "needs_linking"
+    | "unavailable"
+    | "account_conflict"
+    | "credentials_unavailable"
+    | "needs_org_invite";
   step?: WorkspaceStep;
   message?: string;
   /** ready: VS Code. starting and failed: the workspace's Coder page. needs_linking: authenticate_url. */
@@ -433,6 +452,9 @@ export type CheckRunStatus = {
   requested_at?: string;
   workflow_triggered_at?: string;
   check_run_marked_in_progress_at?: string;
+  workflow_run_id?: number;
+  workflow_run_url?: string;
+  workflow_run_stopped_at?: string;
   /**
    * Records which workflow run was allowed through the "dispatched before the autograder
    * was disabled" exception in autograder-create-submission. The exception is a property of
@@ -547,6 +569,16 @@ export type AssignmentSyncAutograderWorkflowResponse = {
    * assignment's forks keep a workflow that reports failing checks.
    */
   reconcile_blocked_by?: { id: number; title: string }[];
+  /** Forgejo only: existing student repos that keep their old grade.yml; callers must warn the instructor. */
+  forgejo_existing_repositories_unchanged?: number;
+  /**
+   * Forgejo only: `has_autograder` must stay as saved, but the handout's workflow hash or revision
+   * was not recorded, or a commit's outcome could not be confirmed. Callers must offer a re-sync,
+   * which repairs both.
+   */
+  forgejo_workflow_record_failed?: string;
+  /** Forgejo only: a concurrent save of the opposite setting won, so `has_autograder` is its value, not the request's. */
+  forgejo_superseded?: boolean;
 };
 
 export type AutograderCreateReposForStudentRequest = {

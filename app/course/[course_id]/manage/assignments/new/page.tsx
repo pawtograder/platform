@@ -1,19 +1,28 @@
 "use client";
 import { toaster } from "@/components/ui/toaster";
+import { useCourse } from "@/hooks/useCourseController";
 import { assignmentCreateHandoutRepo, assignmentCreateSolutionRepo } from "@/lib/edgeFunctions";
+import { cloudWorkspacesEnabled, defaultGitProviderForCourse } from "@/lib/gitProviderOptions";
 import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
 import { createClient } from "@/utils/supabase/client";
-import { Assignment } from "@/utils/supabase/DatabaseTypes";
+import { Assignment, CourseWithFeatures } from "@/utils/supabase/DatabaseTypes";
 import { useCreate } from "@refinedev/core";
 import { useForm } from "@refinedev/react-hook-form";
 import { useParams } from "next/navigation";
 import { useCallback } from "react";
 import type { FieldValues } from "react-hook-form";
 import CreateAssignment from "./form";
+import { useSelectedGitProvider, useSyncCourseDefaultGitProvider } from "./repositoryHostPicker";
 import { Box, Heading, Text } from "@chakra-ui/react";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 export default function NewAssignmentPage() {
+  const errorRole = useStaffErrorRole();
   const { course_id } = useParams();
+  const course = useCourse() as CourseWithFeatures;
+  const cloudWorkspacesOn = cloudWorkspacesEnabled(course?.features);
+  const courseDefaultProvider = defaultGitProviderForCourse(course);
   const form = useForm<Assignment>({
     refineCoreProps: { resource: "assignments", action: "create" },
     defaultValues: {
@@ -26,12 +35,14 @@ export default function NewAssignmentPage() {
       // app treats an unset value (`allow_student_formed_groups !== true`).
       allow_student_formed_groups: false,
       repo_mode: "template_only_staff",
+      git_provider: courseDefaultProvider,
       has_autograder: true,
       protect_block_force_push: true,
       protect_require_pull_request: false,
       protect_required_reviewers: 0
     }
   });
+  useSyncCourseDefaultGitProvider(form, courseDefaultProvider);
   const revalidateServerCaches = useRevalidateServerCaches(Number.parseInt(course_id as string, 10));
   const { getValues } = form;
 
@@ -58,6 +69,9 @@ export default function NewAssignmentPage() {
         const repoMode = isCode ? getValues("repo_mode") || "template_only_staff" : "none";
         const isNoRepo = repoMode === "none" || repoMode === "no_submission";
         const isPr = isCode && getValues("submission_mode") === "pr";
+        // The Repository host picker only sets this in a course with Cloud workspaces on. Without
+        // it the insert leaves git_provider to its database default, as before #1091.
+        const isForgejo = isCode && cloudWorkspacesOn && getValues("git_provider") === "forgejo";
         const willCreateRepos = !isNoRepo;
 
         // Validate the fork/source autograder agreement BEFORE inserting anything.
@@ -119,7 +133,9 @@ export default function NewAssignmentPage() {
         const loadingToast = toaster.create({
           title: "Creating Assignment",
           description: willCreateRepos
-            ? "Creating GitHub repositories for handout and grader... This may take a few moments."
+            ? isForgejo
+              ? "Creating the handout repository on Forgejo... This may take a few moments."
+              : "Creating GitHub repositories for handout and grader... This may take a few moments."
             : "Setting up assignment...",
           type: "loading"
         });
@@ -229,7 +245,7 @@ export default function NewAssignmentPage() {
               min_group_size: isCode ? getValues("min_group_size") || null : null,
               max_group_size: isCode ? getValues("max_group_size") || null : null,
               allow_student_formed_groups: isCode ? getValues("allow_student_formed_groups") : false,
-              enable_repo_analytics: getValues("enable_repo_analytics") || false,
+              enable_repo_analytics: !isForgejo && (getValues("enable_repo_analytics") || false),
               grader_pseudonymous_mode: getValues("grader_pseudonymous_mode") || false,
               show_leaderboard: getValues("show_leaderboard") || false,
               minutes_due_after_lab:
@@ -246,9 +262,12 @@ export default function NewAssignmentPage() {
               // DB constraint `assignments_no_protection_when_no_repo` rejects non-default
               // protect_* when repo_mode is none/no_submission, so coerce here rather than
               // surfacing a constraint error from the disabled-but-still-set checkboxes.
-              protect_block_force_push: isNoRepo ? false : getValues("protect_block_force_push") !== false,
-              protect_require_pull_request: isNoRepo ? false : getValues("protect_require_pull_request") === true,
-              protect_required_reviewers: isNoRepo ? 0 : Number(getValues("protect_required_reviewers") || 0),
+              // Forgejo shows these off and disabled, so write what it shows.
+              protect_block_force_push: isNoRepo || isForgejo ? false : getValues("protect_block_force_push") !== false,
+              protect_require_pull_request:
+                isNoRepo || isForgejo ? false : getValues("protect_require_pull_request") === true,
+              protect_required_reviewers:
+                isNoRepo || isForgejo ? 0 : Number(getValues("protect_required_reviewers") || 0),
               // Submission-mode axis. Only persist the upstream/PR config when the
               // instructor actually selected PR mode; otherwise leave the columns at
               // their push-mode defaults.
@@ -261,7 +280,8 @@ export default function NewAssignmentPage() {
               upstream_base_branch: isPr ? getValues("upstream_base_branch") || "main" : "main",
               pr_identification: prIdentification,
               pr_branch_convention: prBranchConvention,
-              require_pr_open: isPr ? getValues("require_pr_open") === true : false
+              require_pr_open: isPr ? getValues("require_pr_open") === true : false,
+              ...(isForgejo ? { git_provider: "forgejo" } : {})
             })
             .select("id")
             .single();
@@ -277,15 +297,19 @@ export default function NewAssignmentPage() {
               description: error?.message ?? "The assignment was not created. Please try again."
             });
           } else {
-            if (!isNoRepo) {
+            if (willCreateRepos) {
               await assignmentCreateHandoutRepo(
                 { assignment_id: data.id, class_id: Number.parseInt(course_id as string) },
                 supabase
               );
-              await assignmentCreateSolutionRepo(
-                { assignment_id: data.id, class_id: Number.parseInt(course_id as string) },
-                supabase
-              );
+              // assignment-create-solution-repo refuses Forgejo; the instructor picks a GitHub grader repo on the
+              // Autograder page, where this form now lands.
+              if (!isForgejo) {
+                await assignmentCreateSolutionRepo(
+                  { assignment_id: data.id, class_id: Number.parseInt(course_id as string) },
+                  supabase
+                );
+              }
             }
 
             // Clear the timer and dismiss the loading toast
@@ -294,7 +318,9 @@ export default function NewAssignmentPage() {
             toaster.create({
               title: "Assignment Created Successfully",
               description: willCreateRepos
-                ? "GitHub repositories have been created and the assignment is ready."
+                ? isForgejo
+                  ? "The handout repository has been created on Forgejo. Student repositories are created on release."
+                  : "GitHub repositories have been created and the assignment is ready."
                 : isCode
                   ? "The assignment is ready."
                   : "The assignment is ready to configure.",
@@ -325,22 +351,25 @@ export default function NewAssignmentPage() {
           toaster.dismiss(loadingToast);
           toaster.error({
             title: "Error creating assignment",
-            description: error instanceof Error ? error.message : "An unexpected error occurred"
+            description: getUserFacingErrorMessage(error, { role: errorRole })
           });
         }
       }
       await create();
     },
-    [course_id, getValues, mutateAsync, revalidateServerCaches]
+    [cloudWorkspacesOn, errorRole, course_id, getValues, mutateAsync, revalidateServerCaches]
   );
+  const selectedGitProvider = useSelectedGitProvider(form);
+  const isForgejoSelected = cloudWorkspacesOn && selectedGitProvider === "forgejo";
   return (
     <Box p={4}>
       <Heading size="lg">Create New Assignment</Heading>
       <Text fontSize="sm" color="fg.muted" maxW="4xl">
-        Create a new programming assignment for your course. Each student will automatically have a GitHub repository
-        created for them to submit their work, and a new gradebook column will be created to track grades. After
-        creating the assignment, you will be able to customize the grading configuration further and edit the handout
-        and grader repositories.
+        Create a new programming assignment for your course. Each student will automatically have a{" "}
+        {isForgejoSelected ? "Forgejo" : "GitHub"} repository created for them to submit their work, and a new gradebook
+        column will be created to track grades. After creating the assignment, you will be able to customize the grading
+        configuration further and edit the handout and grader repositories.
+        {isForgejoSelected && " The grader repository stays on GitHub, and you choose it on the Autograder page."}
       </Text>
       <CreateAssignment form={form} onSubmit={onSubmit} />
     </Box>

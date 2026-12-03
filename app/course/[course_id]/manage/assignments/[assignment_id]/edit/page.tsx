@@ -1,7 +1,16 @@
 "use client";
 
 import { toaster } from "@/components/ui/toaster";
+import {
+  restoreAutograderFlag,
+  toastAutograderNotRecorded,
+  toastAutograderRollbackUnconfirmed,
+  toastAutograderSyncFailed,
+  toastForgejoRepositoriesUnchanged,
+  type AutograderRollbackSkipReason
+} from "@/lib/autograderSyncRetry";
 import { assignmentSyncAutograderWorkflow, githubRepoConfigureWebhook } from "@/lib/edgeFunctions";
+import { FORGEJO_DETACH_REASON } from "@/lib/gitProviderOptions";
 import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
 import { createClient } from "@/utils/supabase/client";
 import { Assignment, SelfReviewSettings } from "@/utils/supabase/DatabaseTypes";
@@ -12,8 +21,11 @@ import { useParams } from "next/navigation";
 import { useCallback, useEffect } from "react";
 import { FieldValues } from "react-hook-form";
 import AssignmentForm from "../../new/form";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 export default function EditAssignment() {
+  const errorRole = useStaffErrorRole();
   const { course_id, assignment_id } = useParams();
   const form = useForm<Assignment>({
     refineCoreProps: { resource: "assignments", action: "edit", id: Number.parseInt(assignment_id as string) }
@@ -125,6 +137,18 @@ export default function EditAssignment() {
         if (values.repo_mode !== "fork_from_prior_assignment") {
           values.source_assignment_id = null;
         }
+        // Every GitHub edge function below (handout webhook, workflow sync, grader validation)
+        // rejects Forgejo assignments, so a Forgejo save skips them (#1091).
+        const isForgejo = (values.git_provider ?? queryData?.git_provider) === "forgejo";
+        // Moving to Forgejo (#1091) writes the settings the form shows off and disabled for it. An
+        // assignment already saved on Forgejo keeps its stored values. The host can only change
+        // while no repositories exist, so no GitHub cleanup is needed here.
+        if (values.git_provider === "forgejo" && queryData?.git_provider !== "forgejo") {
+          values.protect_block_force_push = false;
+          values.protect_require_pull_request = false;
+          values.protect_required_reviewers = 0;
+          values.enable_repo_analytics = false;
+        }
         // Switching an assignment that HAS a handout to a no-repo mode has to clean up the handout
         // BEFORE the pointer to it is discarded.
         //
@@ -150,6 +174,10 @@ export default function EditAssignment() {
         // Set once the pre-detach cleanup below has actually taken effect in GitHub, so the row
         // write further down knows it has something to undo if IT fails.
         let preDetachCleanupApplied = false;
+        // The cleanup below is GitHub's. The form doesn't offer this switch for a Forgejo handout.
+        if (isForgejo && isNoRepo && queryData?.template_repo) {
+          throw new Error(FORGEJO_DETACH_REASON);
+        }
         if (isNoRepo && queryData?.template_repo) {
           const { data: sharers, error: sharersError } = await supabase
             .from("assignments")
@@ -253,6 +281,8 @@ export default function EditAssignment() {
         // value"), so an instructor who ticks the box and then switches to PR or a no-repo mode
         // still submits `true`. Running the guard first refused that whole save — dates, title,
         // the mode change and all — over a flag those very coercions were about to clear.
+        //
+        // Forgejo too: its grader repo stays on GitHub (D6), so the same validation reads it.
         if (values.has_autograder === true && queryData?.has_autograder === false) {
           const { data: graderRow } = await supabase
             .from("autograder")
@@ -279,8 +309,7 @@ export default function EditAssignment() {
                 supabase
               );
             } catch (graderValidationError) {
-              const detail =
-                graderValidationError instanceof Error ? graderValidationError.message : String(graderValidationError);
+              const detail = getUserFacingErrorMessage(graderValidationError, { role: errorRole });
               throw new Error(
                 `The autograder could not be enabled: its grader repository ${graderRow.grader_repo} could not be ` +
                   `read (${detail}). Check that the repository still exists and contains a valid pawtograder.yml, ` +
@@ -295,8 +324,11 @@ export default function EditAssignment() {
             );
           }
         }
+        // Marker from this write's response: a separate read could capture a concurrent save's marker.
+        let savedRowUpdatedAt: string | null = null;
         try {
-          await form.refineCore.onFinish(values);
+          const saveResult = await form.refineCore.onFinish(values);
+          savedRowUpdatedAt = saveResult?.data?.updated_at ?? null;
         } catch (saveError) {
           // Compensate the pre-detach cleanup, which is the one step already committed to GitHub
           // by the time this row write runs. Without this the outer catch reports "Failed to
@@ -348,7 +380,7 @@ export default function EditAssignment() {
         // 200 with `{ message: "Repository not found" }`, and `invokeEdgeFunction` only throws on a
         // transport error or an `error` key. So check the returned message too.
         let webhookError: string | null = null;
-        if (values.template_repo) {
+        if (values.template_repo && !isForgejo) {
           // Both GitHub-touching calls sit in ONE rollback scope. The row is already
           // saved by this point, so anything that throws here would otherwise leave
           // has_autograder at its new value with the handout untouched — and the
@@ -613,6 +645,94 @@ export default function EditAssignment() {
             throw syncError;
           }
         }
+        if (
+          values.template_repo &&
+          isForgejo &&
+          typeof values.has_autograder === "boolean" &&
+          queryData?.has_autograder !== undefined &&
+          queryData.has_autograder !== values.has_autograder
+        ) {
+          const syncTarget = {
+            assignmentId: Number.parseInt(assignment_id as string),
+            classId: Number.parseInt(course_id as string),
+            supabase
+          };
+          let forgejoSyncResult: Awaited<ReturnType<typeof assignmentSyncAutograderWorkflow>>;
+          // Valid only while nothing writes the row between onFinish and this sync (webhook reconfigure is GitHub-only).
+          const rowUpdatedAt = savedRowUpdatedAt;
+          try {
+            forgejoSyncResult = await assignmentSyncAutograderWorkflow(
+              { assignment_id: syncTarget.assignmentId, class_id: syncTarget.classId },
+              supabase
+            );
+          } catch (syncError) {
+            // A thrown sync left the handout unchanged (post-commit failures return forgejo_workflow_record_failed).
+            let rollbackError: { message: string } | null = null;
+            let rollbackSkipped: AutograderRollbackSkipReason | null = null;
+            if (rowUpdatedAt !== null) {
+              const { rolledBack, error } = await restoreAutograderFlag(supabase, {
+                assignmentId: syncTarget.assignmentId,
+                restoreHasAutograder: queryData.has_autograder,
+                expectHasAutograder: values.has_autograder,
+                expectRowUpdatedAt: rowUpdatedAt
+              });
+              rollbackError = error;
+              if (!rolledBack && !rollbackError) {
+                rollbackSkipped = "superseded";
+                console.warn(
+                  "Not rolling back has_autograder: the assignment changed since this save, so another " +
+                    "save has superseded it."
+                );
+              }
+            } else {
+              rollbackSkipped = "marker-unavailable";
+              console.warn(
+                "Not rolling back has_autograder: this save's updated_at marker is unknown, so it " +
+                  "can't be proven safe to restore."
+              );
+            }
+            if (rollbackError) console.error("Failed to roll back has_autograder after a sync failure", rollbackError);
+            const detail = getUserFacingErrorMessage(syncError, { role: errorRole });
+            if (rollbackError) {
+              toastAutograderSyncFailed(detail, syncTarget);
+            } else if (rollbackSkipped) {
+              toastAutograderRollbackUnconfirmed(
+                {
+                  detail,
+                  requestedHasAutograder: values.has_autograder,
+                  reason: rollbackSkipped,
+                  otherChanges: "Your other changes were saved."
+                },
+                syncTarget
+              );
+            } else {
+              toaster.create({
+                title: "Autograder setting not changed",
+                description: `Your other changes were saved, but the autograder was not turned ${
+                  values.has_autograder ? "on" : "off"
+                }: ${detail}`,
+                type: "error"
+              });
+            }
+            return;
+          }
+          if (forgejoSyncResult?.forgejo_workflow_record_failed) {
+            toastAutograderNotRecorded(forgejoSyncResult.forgejo_workflow_record_failed, syncTarget);
+          }
+          if (forgejoSyncResult?.forgejo_superseded) {
+            toaster.create({
+              title: `Autograder left ${forgejoSyncResult.has_autograder ? "on" : "off"}`,
+              description:
+                "Another save turned the autograder " +
+                `${forgejoSyncResult.has_autograder ? "on" : "off"} while this one was being applied, so that setting was kept.`,
+              type: "info"
+            });
+          }
+          toastForgejoRepositoriesUnchanged(
+            forgejoSyncResult?.forgejo_existing_repositories_unchanged,
+            forgejoSyncResult?.has_autograder ?? values.has_autograder
+          );
+        }
         toaster.create({
           title: "Assignment Updated",
           description: "The assignment has been successfully updated.",
@@ -642,7 +762,9 @@ export default function EditAssignment() {
       update,
       updateAsync,
       queryData?.has_autograder,
-      revalidateServerCaches
+      queryData?.git_provider,
+      revalidateServerCaches,
+      errorRole
     ]
   );
 
