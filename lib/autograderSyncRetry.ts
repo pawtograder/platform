@@ -63,7 +63,7 @@ export function toastAutograderNotRecorded(detail: string, target: SyncTarget): 
   toaster.create({
     title: "Autograder setting saved, but not fully recorded",
     description:
-      `The handout's grade.yml was updated, but its workflow hash or revision could not be saved (${detail}). ` +
+      `The autograder setting is saved, but the handout's grade.yml state was not fully recorded (${detail}). ` +
       "Submissions may be rejected for a workflow mismatch until the sync is retried.",
     type: "warning",
     duration: Infinity,
@@ -82,4 +82,63 @@ export function toastAutograderSyncFailed(detail: string, target: SyncTarget): v
     duration: Infinity,
     action: retryAction(target)
   });
+}
+
+export type AutograderRollbackSkipReason = "marker-unavailable" | "superseded";
+
+export function toastAutograderRollbackUnconfirmed(
+  params: {
+    detail: string;
+    requestedHasAutograder: boolean;
+    reason: AutograderRollbackSkipReason;
+    otherChanges: string;
+  },
+  target: SyncTarget
+): void {
+  const why =
+    params.reason === "superseded"
+      ? "another save changed the assignment after this one"
+      : "this save's write could not be identified";
+  toaster.create({
+    title: "Autograder setting not confirmed",
+    description:
+      `${params.otherChanges} The autograder was not turned ${params.requestedHasAutograder ? "on" : "off"} ` +
+      `(${params.detail}), and the previous setting was not restored because ${why}. The saved setting and ` +
+      "the handout's grade.yml may disagree. Retry the sync to bring the handout in line with the setting " +
+      "saved now.",
+    type: "warning",
+    duration: Infinity,
+    action: retryAction(target)
+  });
+}
+
+// Test-only structural client; restoreAutograderFlag also takes SupabaseClient<Database> because a purely structural param hits TS2589.
+export type AutograderFlagRollbackBuilder = {
+  eq: (column: string, value: unknown) => AutograderFlagRollbackBuilder;
+  select: (columns: string) => PromiseLike<{ data: Array<{ id: number }> | null; error: { message: string } | null }>;
+};
+export type AutograderFlagRollbackClient = {
+  from: (table: string) => {
+    update: (values: { has_autograder: boolean }) => AutograderFlagRollbackBuilder;
+  };
+};
+
+// Matches updated_at too: matching the flag value alone would overwrite a concurrent save of the same value.
+export async function restoreAutograderFlag(
+  supabase: SupabaseClient<Database> | AutograderFlagRollbackClient,
+  params: {
+    assignmentId: number;
+    restoreHasAutograder: boolean;
+    expectHasAutograder: boolean;
+    expectRowUpdatedAt: string;
+  }
+): Promise<{ rolledBack: boolean; error: { message: string } | null }> {
+  const { data, error } = await supabase
+    .from("assignments")
+    .update({ has_autograder: params.restoreHasAutograder })
+    .eq("id", params.assignmentId)
+    .eq("has_autograder", params.expectHasAutograder)
+    .eq("updated_at", params.expectRowUpdatedAt)
+    .select("id");
+  return { rolledBack: (data ?? []).length > 0, error };
 }

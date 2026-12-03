@@ -572,11 +572,13 @@ export type AssignmentSyncAutograderWorkflowResponse = {
   /** Forgejo only: existing student repos that keep their old grade.yml; callers must warn the instructor. */
   forgejo_existing_repositories_unchanged?: number;
   /**
-   * Forgejo only: the handout holds the requested workflow state, so `has_autograder` must stay as
-   * saved, but its workflow hash or revision was not recorded. Callers must offer a re-sync, which
-   * repairs both.
+   * Forgejo only: `has_autograder` must stay as saved, but the handout's workflow hash or revision
+   * was not recorded, or a commit's outcome could not be confirmed. Callers must offer a re-sync,
+   * which repairs both.
    */
   forgejo_workflow_record_failed?: string;
+  /** Forgejo only: a concurrent save of the opposite setting won, so `has_autograder` is its value, not the request's. */
+  forgejo_superseded?: boolean;
 };
 
 export type AutograderCreateReposForStudentRequest = {

@@ -6,13 +6,16 @@ import RepoFileEditor from "@/components/github/RepoFileEditor";
 import { Field } from "@/components/ui/field";
 import { Radio } from "@/components/ui/radio";
 import { toaster } from "@/components/ui/toaster";
-import { toastAutograderNotRecorded, toastForgejoRepositoriesUnchanged } from "@/lib/autograderSyncRetry";
-import { assignmentSyncAutograderWorkflow, githubRepoConfigureWebhook } from "@/lib/edgeFunctions";
 import {
-  FORGEJO_AUTOGRADER_REQUIRED_REASON,
-  FORGEJO_GRADER_SETUP_REASON,
-  forgejoAutograderLockedOn
-} from "@/lib/gitProviderOptions";
+  restoreAutograderFlag,
+  toastAutograderNotRecorded,
+  toastAutograderRollbackUnconfirmed,
+  toastAutograderSyncFailed,
+  toastForgejoRepositoriesUnchanged,
+  type AutograderRollbackSkipReason
+} from "@/lib/autograderSyncRetry";
+import { assignmentSyncAutograderWorkflow, githubRepoConfigureWebhook } from "@/lib/edgeFunctions";
+import { FORGEJO_GRADER_SETUP_REASON } from "@/lib/gitProviderOptions";
 import { Assignment, AutograderWithAssignment } from "@/utils/supabase/DatabaseTypes";
 import { createClient } from "@/utils/supabase/client";
 import {
@@ -181,6 +184,8 @@ export default function AutograderPage() {
       // matches on those values, which is only a valid identity for the row when the write landed
       // — see the two cases spelled out there.
       let autograderRowWriteLanded = false;
+      let rowUpdatedAt: string | null = null;
+      let flagWriteLanded = false;
       try {
         // Inside the try, like the flag write below and for the same reason: when the
         // autograder stays enabled, githubRepoConfigureWebhook above has ALREADY parsed the
@@ -190,7 +195,10 @@ export default function AutograderPage() {
         // limits — exactly the mismatch priorAutograderRow.config exists to undo.
         await refineCore.onFinish(nextAutograderRow);
         autograderRowWriteLanded = true;
-        await mutateAssignment({ values: { has_autograder: nextHasAutograder } });
+        // Marker from this write's response: a separate read could capture a concurrent save's marker.
+        const { data: flagRow } = await mutateAssignment({ values: { has_autograder: nextHasAutograder } });
+        flagWriteLanded = true;
+        rowUpdatedAt = flagRow?.updated_at ?? null;
         if (!autograderFlagChanged) {
           savedHasAutograder.current = nextHasAutograder;
           return;
@@ -215,7 +223,15 @@ export default function AutograderPage() {
         // Updating only the ref left the radio showing the opposite of what was just
         // persisted, and the next save wrote that stale value back.
         setValue("assignments.has_autograder", persistedHasAutograder);
-        if (persistedHasAutograder !== nextHasAutograder) {
+        if (syncResult?.forgejo_superseded) {
+          toaster.create({
+            title: `Autograder left ${persistedHasAutograder ? "enabled" : "disabled"}`,
+            description:
+              "Another save turned the autograder " +
+              `${persistedHasAutograder ? "on" : "off"} while this one was being applied, so that setting was kept.`,
+            type: "info"
+          });
+        } else if (persistedHasAutograder !== nextHasAutograder) {
           toaster.create({
             title: "Autograder left disabled",
             description:
@@ -245,7 +261,7 @@ export default function AutograderPage() {
             supabase
           });
         }
-        toastForgejoRepositoriesUnchanged(syncResult?.forgejo_existing_repositories_unchanged, nextHasAutograder);
+        toastForgejoRepositoriesUnchanged(syncResult?.forgejo_existing_repositories_unchanged, persistedHasAutograder);
         if ((syncResult?.unsynced_other_class_count ?? 0) > 0) {
           // Count only: naming assignments in another class would disclose them to an
           // instructor who is not authorized for it.
@@ -276,27 +292,34 @@ export default function AutograderPage() {
         // is individually guarded: an unguarded rejection here would replace the original
         // error (so the instructor never learns what actually failed) and skip the
         // remaining rollback.
+        let flagRollbackSkipped: AutograderRollbackSkipReason | null = null;
+        let flagRollbackFailed = false;
         if (priorHasAutograder !== undefined && priorHasAutograder !== nextHasAutograder) {
           try {
-            // CONDITIONAL, like the autograder-row rollback below. I guarded that one and left this
-            // one unconditional, which is worse than leaving both: restoring the flag over a second
-            // instructor's successful save puts it back into disagreement with the workflow state
-            // THEY established — the exact mismatch this rollback exists to prevent, caused by the
-            // rollback itself. Only restore while the row still holds what this save wrote.
-            const { data: rolledBack, error: rollbackDbError } = await supabase
-              .from("assignments")
-              .update({ has_autograder: priorHasAutograder })
-              .eq("id", Number.parseInt(assignment_id as string))
-              .eq("has_autograder", nextHasAutograder)
-              .select("id");
-            if (rollbackDbError) throw rollbackDbError;
-            if ((rolledBack ?? []).length === 0) {
+            if (rowUpdatedAt !== null) {
+              const { rolledBack, error: rollbackDbError } = await restoreAutograderFlag(supabase, {
+                assignmentId: Number.parseInt(assignment_id as string),
+                restoreHasAutograder: priorHasAutograder,
+                expectHasAutograder: nextHasAutograder,
+                expectRowUpdatedAt: rowUpdatedAt
+              });
+              if (rollbackDbError) throw rollbackDbError;
+              if (!rolledBack) {
+                flagRollbackSkipped = "superseded";
+                console.warn(
+                  "Not rolling back has_autograder: the assignment changed since this save, so another " +
+                    "save has superseded it."
+                );
+              }
+            } else if (flagWriteLanded) {
+              flagRollbackSkipped = "marker-unavailable";
               console.warn(
-                "Not rolling back has_autograder: the assignment no longer holds the value this save wrote, so " +
-                  "another save has superseded it."
+                "Not rolling back has_autograder: this save's updated_at marker is unknown, so it " +
+                  "can't be proven safe to restore."
               );
             }
           } catch (rollbackError) {
+            flagRollbackFailed = true;
             console.error("Failed to roll back has_autograder after a sync failure", rollbackError);
           }
         }
@@ -367,6 +390,29 @@ export default function AutograderPage() {
             console.error("Failed to roll back the autograder row after a sync failure", rollbackError);
           }
         }
+        if (flagRollbackFailed || flagRollbackSkipped) {
+          savedHasAutograder.current = undefined;
+          const detail = syncError instanceof Error && syncError.message ? syncError.message : String(syncError);
+          const syncTarget = {
+            assignmentId: Number.parseInt(assignment_id as string),
+            classId: Number.parseInt(course_id as string),
+            supabase
+          };
+          if (flagRollbackFailed) {
+            toastAutograderSyncFailed(detail, syncTarget);
+          } else if (flagRollbackSkipped) {
+            toastAutograderRollbackUnconfirmed(
+              {
+                detail,
+                requestedHasAutograder: nextHasAutograder,
+                reason: flagRollbackSkipped,
+                otherChanges: "Other changes on this page were not saved."
+              },
+              syncTarget
+            );
+          }
+          return;
+        }
         throw syncError;
       }
     },
@@ -374,11 +420,6 @@ export default function AutograderPage() {
   );
   const currentGraderRepo = watch("grader_repo");
   const currentAssignment = watch("assignments");
-  // Judged on the saved flag, so a Forgejo assignment saved with the autograder off can still turn it on.
-  const autograderLockedOn = forgejoAutograderLockedOn(currentAssignment?.git_provider ?? "github", {
-    git_provider: currentAssignment?.git_provider,
-    has_autograder: savedHasAutograder.current
-  });
 
   // grader_repo is "owner/repo". Parse into exactly two segments so a malformed value
   // (extra slashes) is rejected here rather than silently producing a slash-containing
@@ -431,13 +472,7 @@ export default function AutograderPage() {
               label="Autograder configuration for this assignment"
               helperText={
                 currentAssignment?.git_provider === "forgejo"
-                  ? autograderLockedOn
-                    ? FORGEJO_AUTOGRADER_REQUIRED_REASON
-                    : `This assignment was saved with the autograder off${
-                        currentAssignment?.submission_mode === "push"
-                          ? ", so each push to the default branch creates a submission for you to grade by hand. Enable it to restore the grading workflow in the handout"
-                          : ""
-                      }. Student repositories that already exist keep their own copy of the handout: Forgejo cannot sync handout changes into them yet.`
+                  ? "Disabling the autograder removes the grading workflow from the handout repository, and each push to the default branch creates a submission for you to grade by hand. Student repositories created after that start no grading runs. Student repositories that already exist keep their own copy of grade.yml, because Forgejo cannot sync handout changes into them yet: their pushes still start a grading run, which Pawtograder ignores but students see fail in Forgejo Actions."
                   : "Disabling the autograder removes the grading workflow from the handout repository, so no grading runs start and every push creates a submission for you to grade by hand. Student repositories that already exist keep their copy of the workflow until they are next synced with the handout."
               }
               errorText={errors.enabled?.message?.toString()}
@@ -453,9 +488,7 @@ export default function AutograderPage() {
                     onValueChange={(details) => field.onChange(details.value === "true")}
                   >
                     <Radio value="true">Enabled</Radio>
-                    <Radio value="false" disabled={autograderLockedOn}>
-                      Disabled
-                    </Radio>
+                    <Radio value="false">Disabled</Radio>
                   </RadioGroup.Root>
                 )}
               />
