@@ -77,14 +77,11 @@ export function codeWalkExportCell(
 }
 
 /**
- * Column-name prefix: plain "code_walk" for the usual single rubric; otherwise the rubric name, plus
- * the rubric id when another code-walk rubric on the assignment has the same name, so every rubric
- * keeps its own CSV columns.
+ * Column-name prefix: plain "code_walk" for the usual single rubric; otherwise the rubric name and
+ * id. Rubric names are not unique, so the id keeps every rubric's CSV columns separate.
  */
-export function codeWalkColumnPrefix(rubric: CodeWalkRubric, rubrics: CodeWalkRubric[]): string {
-  if (rubrics.length === 1) return "code_walk";
-  const nameIsShared = rubrics.some((r) => r.id !== rubric.id && r.name === rubric.name);
-  return nameIsShared ? `code_walk (${rubric.name} #${rubric.id})` : `code_walk (${rubric.name})`;
+export function codeWalkColumnPrefix(rubric: CodeWalkRubric, rubricCount: number): string {
+  return rubricCount === 1 ? "code_walk" : `code_walk (${rubric.name} #${rubric.id})`;
 }
 
 const PAGE_SIZE = 1000;

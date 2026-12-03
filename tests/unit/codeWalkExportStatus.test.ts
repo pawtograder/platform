@@ -88,20 +88,18 @@ describe("codeWalkExportCell", () => {
 });
 
 describe("codeWalkColumnPrefix", () => {
-  const a = { id: 1, name: "Code Walk A5" };
-
   it("uses a plain prefix for a single rubric", () => {
-    expect(codeWalkColumnPrefix(a, [a])).toBe("code_walk");
+    expect(codeWalkColumnPrefix({ id: 1, name: "A" }, 1)).toBe("code_walk");
   });
 
-  it("uses the rubric name when there are several", () => {
-    const b = { id: 2, name: "Code Walk A5 Part 2" };
-    expect(codeWalkColumnPrefix(a, [a, b])).toBe("code_walk (Code Walk A5)");
-  });
-
-  it("adds the rubric id when two code-walk rubrics share a name", () => {
-    const twin = { id: 2, name: "Code Walk A5" };
-    expect(codeWalkColumnPrefix(a, [a, twin])).toBe("code_walk (Code Walk A5 #1)");
-    expect(codeWalkColumnPrefix(twin, [a, twin])).toBe("code_walk (Code Walk A5 #2)");
+  it("gives every rubric a distinct prefix when there are several, whatever their names", () => {
+    const rubrics = [
+      { id: 1, name: "A" },
+      { id: 2, name: "A" },
+      { id: 3, name: "A #1" }
+    ];
+    const prefixes = rubrics.map((r) => codeWalkColumnPrefix(r, rubrics.length));
+    expect(prefixes).toEqual(["code_walk (A #1)", "code_walk (A #2)", "code_walk (A #1 #3)"]);
+    expect(new Set(prefixes).size).toBe(rubrics.length);
   });
 });
