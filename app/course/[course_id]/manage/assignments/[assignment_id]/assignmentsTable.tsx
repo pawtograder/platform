@@ -1993,7 +1993,7 @@ async function exportGrades({
         : [],
       code_walks: codeWalks?.rubrics.map((rubric) => ({
         rubric_name: rubric.name,
-        column_prefix: codeWalkColumnPrefix(rubric, codeWalks.rubrics.length),
+        column_prefix: codeWalkColumnPrefix(rubric, codeWalks.rubrics),
         cell: codeWalkExportCell(
           submission.activesubmissionid,
           submission.activesubmissionid

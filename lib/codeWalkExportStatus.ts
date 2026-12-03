@@ -76,9 +76,15 @@ export function codeWalkExportCell(
   };
 }
 
-/** Column-name prefix: plain "code_walk" for the usual single rubric; the rubric name when there are several. */
-export function codeWalkColumnPrefix(rubric: CodeWalkRubric, rubricCount: number): string {
-  return rubricCount === 1 ? "code_walk" : `code_walk (${rubric.name})`;
+/**
+ * Column-name prefix: plain "code_walk" for the usual single rubric; otherwise the rubric name, plus
+ * the rubric id when another code-walk rubric on the assignment has the same name, so every rubric
+ * keeps its own CSV columns.
+ */
+export function codeWalkColumnPrefix(rubric: CodeWalkRubric, rubrics: CodeWalkRubric[]): string {
+  if (rubrics.length === 1) return "code_walk";
+  const nameIsShared = rubrics.some((r) => r.id !== rubric.id && r.name === rubric.name);
+  return nameIsShared ? `code_walk (${rubric.name} #${rubric.id})` : `code_walk (${rubric.name})`;
 }
 
 const PAGE_SIZE = 1000;
@@ -190,7 +196,7 @@ export async function fetchCodeWalkReviewStates({
   for (const ids of chunk([...profileIds], ID_CHUNK_SIZE)) {
     const { data, error } = await supabase.from("profiles").select("id, name").in("id", ids);
     if (error) throw error;
-    for (const p of data ?? []) profileNames.set(p.id, p.name ?? "");
+    for (const p of data ?? []) profileNames.set(p.id, p.name || p.id);
   }
   return { rubrics, reviews, profileNames };
 }
