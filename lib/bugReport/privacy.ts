@@ -2567,6 +2567,14 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   exam_sync_rubric_from_questions: "none",
   // DRAFT: new entry, review and remove this comment
   exam_upsert_questions_and_regions: "none",
+  // #1158: exam-async-worker's claim-checked writes (service role only). give_up, set_batch_status and
+  // set_match_suggestion return an outcome word (given_up, applied, state_changed, not_owner);
+  // link_scan_groups returns exam_link_scan_groups' own rows (exam index, scanned-exam id, match
+  // status), as exam_link_scan_groups above.
+  exam_worker_give_up: "none",
+  exam_worker_link_scan_groups: "none",
+  exam_worker_set_batch_status: "none",
+  exam_worker_set_match_suggestion: "none",
   finalize_submission_early: "none",
   // void: removes the queued row, or marks the repo for re-granting when the student rejoined.
   finish_forgejo_group_repo_revocation: "none",
