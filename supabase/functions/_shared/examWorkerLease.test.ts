@@ -207,6 +207,36 @@ Deno.test("release() waits for a renewal in flight, and no call is open when it 
 
 const MISSING: Result = { data: null, error: { code: "PGRST202", message: "Could not find the function" } };
 
+Deno.test(
+  "release(seconds) reports a restore that failed or did not run, and not one that found the message gone",
+  async () => {
+    const cases: [string, Reply, number][] = [
+      ["error", { data: null, error: { code: "57014", message: "canceling statement" } }, 1],
+      ["missing", MISSING, 1],
+      ["released", { data: false, error: null }, 0]
+    ];
+    for (const [what, reply, expected] of cases) {
+      const time = new FakeTime();
+      const fake = fakeClient([HELD, reply]);
+      const quiet = silenceWarnings();
+      try {
+        const { release } = await holdLease(fake.client, "exam_processing", msg);
+        await release(120);
+        assertEquals(fake.calls.length, 2, what);
+        assertEquals(fake.calls[1].args.vt, 120, what);
+        const restoreWarnings = quiet.warnings.filter((w) => w.includes("back to 120s"));
+        assertEquals(restoreWarnings.length, expected, `${what}: ${JSON.stringify(quiet.warnings)}`);
+        if (expected) assert(restoreWarnings[0].includes("msg 41"), restoreWarnings[0]);
+        await advance(time, 10);
+        assertEquals(fake.calls.length, 2, `${what}: no call after release`);
+      } finally {
+        quiet.restore();
+        time.restore();
+      }
+    }
+  }
+);
+
 Deno.test("a first call that did not run (PGRST202) makes the claim legacy and ends the chain", async () => {
   const time = new FakeTime();
   const log = silenceWarnings();

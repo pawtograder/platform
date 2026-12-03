@@ -10,7 +10,8 @@ type Admin = SupabaseClient<Database>;
  * OCR and match pass it: they hold their message on a lease that renews while the worker is alive,
  * so a download that never returns would otherwise keep the message until the isolate dies, where
  * the read's own window used to hand it back after 120 s. The throw takes the worker's normal retry
- * path. The request itself is not cancelled; its result, if it ever comes, is ignored.
+ * path. The request is then aborted, so it does not stay open beside the retry; its late result or
+ * abort error is ignored. Without `timeoutMs` the call is exactly the one made before.
  */
 export async function downloadImage(
   admin: Admin,
@@ -18,18 +19,23 @@ export async function downloadImage(
   path: string,
   timeoutMs?: number
 ): Promise<Uint8Array> {
+  const controller = timeoutMs === undefined ? undefined : new AbortController();
   const download = (async () => {
-    const { data, error } = await admin.storage.from(bucket).download(path);
+    const bucketApi = admin.storage.from(bucket);
+    const { data, error } = await (controller
+      ? bucketApi.download(path, undefined, { signal: controller.signal })
+      : bucketApi.download(path));
     if (error || !data) throw new Error(`download ${bucket}/${path} failed: ${error?.message}`);
     return new Uint8Array(await data.arrayBuffer());
   })();
   if (timeoutMs === undefined) return await download;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(new Error(`download ${bucket}/${path} did not finish within ${timeoutMs}ms`)),
-      timeoutMs
-    );
+    timer = setTimeout(() => {
+      // Reject first, so the race settles with this error, not with the abort's.
+      reject(new Error(`download ${bucket}/${path} did not finish within ${timeoutMs}ms`));
+      controller!.abort();
+    }, timeoutMs);
   });
   try {
     return await Promise.race([download, timeout]);

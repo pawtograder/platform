@@ -109,8 +109,9 @@ export type Lease = {
 // that timed out may have committed a lease that then needs renewing. "released" is not logged:
 // after our own archive it is expected. release() stops the chain and waits for any call in
 // flight (at most LEASE_RPC_TIMEOUT_MS) before it resolves; with a number of seconds it then sets
-// the lease once more, to that, best effort (an abandoned call can still commit later and leave
-// the shorter lease). `renewMs` is for tests; the worker uses LEASE_RENEW_MS.
+// the lease once more, to that, best effort: a failure is logged, not retried (an abandoned call
+// can still commit later and leave the shorter lease). `renewMs` is for tests; the worker uses
+// LEASE_RENEW_MS.
 export async function holdLease(
   client: LeaseClient,
   queue: string,
@@ -155,7 +156,17 @@ export async function holdLease(
       // test. Bounded by LEASE_RPC_TIMEOUT_MS, and setLease never throws.
       await inFlight;
       if (seconds === undefined) return;
-      await setLease(client, queue, msg, seconds);
+      let reason = "";
+      const result = await setLease(client, queue, msg, seconds, (r) => (reason = r));
+      // "released" stays quiet: the row is gone or another reader holds it. A failure here means the
+      // message may come back sooner than `seconds`, once its last lease ends; a call that timed out
+      // may still have committed, so nothing more definite can be said.
+      if (result === "failed" || result === "missing") {
+        console.warn(
+          `exam-async-worker lease: could not set msg ${msg.msg_id} back to ${seconds}s (${reason}); ` +
+            `it may come back sooner, once its last lease ends`
+        );
+      }
     }
   };
 }
