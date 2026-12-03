@@ -5,9 +5,9 @@
 -- the functions' owners still hold the Vault privileges they need, and
 -- whether every course key mapping and its Vault secret agree (three drift counts, each expect 0).
 -- Does NOT show: whether the settings page works, whether any save has failed (see the
--- playbook's failure log), whether stored keys still decrypt (e.g., after a restore onto another Vault
--- root key; the playbook's smoke test checks that), whether a key works with Google, or anything
--- about AI grading.
+-- playbook's failure log), whether keys stored before a restore onto another Vault root key still
+-- decrypt (the playbook's smoke test checks only keys it writes itself), whether a key works with
+-- Google, or anything about AI grading.
 --
 -- Read-only and metadata-only: never reads vault.decrypted_secrets or the secret, nonce or key_id
 -- columns. The mapping table has RLS with no policies, so a role that can SELECT it without

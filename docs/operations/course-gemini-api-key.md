@@ -62,12 +62,14 @@ the course id and say a made-up key may still be stored; don't mark the test pas
 Start here when an instructor reports "The change could not be completed", or a smoke-test step fails.
 
 1. Get the course id and the time of the attempt.
-2. Open the [dashboard](#dashboard) for that namespace and a range around the time. If **Recorded failures** is above 0, **Error logs**
-   lists each failure with its class id and SQLSTATE: go to [Diagnosis](#diagnosis). **No telemetry**, or no point in
-   **Failures over time** at that time, means no Postgres logs were observed then, so the logs can't answer; go to
-   step 4.
-3. If it shows 0, no catch-all failure line was observed. Search the same stream for
-   `canceling statement due to statement timeout` (see [Failure log](#failure-log)).
+2. Open the [dashboard](#dashboard) for that namespace and a range around the time. **Recorded failures** counts every
+   course in the namespace, so look in **Error logs** for a line with the reported course's class id near the time of
+   the attempt. If there is one, go to [Diagnosis](#diagnosis). A failure for another course, or one at another time,
+   is not this report's cause. **No telemetry**, or no point in **Failures over time** at that time, means no Postgres
+   logs were observed then, so a missing line proves nothing.
+3. Whatever the count shows, and even with no telemetry, search the same stream around the time of the attempt for
+   `canceling statement due to statement timeout` (see [Failure log](#failure-log)). A timeout line names the function,
+   not the course, so a match near that time fits the report but does not show which course timed out.
 4. Run the [per-course query](#per-course-query) for the course, then the [global query](#global-query).
 
 If neither a failure line nor a timeout is found, the cause is not established. The failure may have happened before
@@ -136,7 +138,8 @@ LOG:  set_course_gemini_key failed for class 1234: sqlstate 23505
 
 Postgres logs to stderr under the chart's configuration, and the dashboard expects the Loki stream to carry the pod's
 `component` label. Confirm the deployed labels and that logs arrive before relying on the dashboard. Without the
-dashboard, run these in Grafana Explore with the Loki datasource. Both counts use the
+dashboard, run these in Grafana Explore with the Loki datasource. Replace `$NS` with the namespace here and in the
+`kubectl` commands below; it is a placeholder, not a Grafana variable. Both counts use the
 same window; change both together:
 
 ```logql
