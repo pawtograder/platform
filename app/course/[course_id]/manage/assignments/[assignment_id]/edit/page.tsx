@@ -2,12 +2,15 @@
 
 import { toaster } from "@/components/ui/toaster";
 import {
+  restoreAutograderFlag,
   toastAutograderNotRecorded,
+  toastAutograderRollbackUnconfirmed,
   toastAutograderSyncFailed,
-  toastForgejoRepositoriesUnchanged
+  toastForgejoRepositoriesUnchanged,
+  type AutograderRollbackSkipReason
 } from "@/lib/autograderSyncRetry";
 import { assignmentSyncAutograderWorkflow, githubRepoConfigureWebhook } from "@/lib/edgeFunctions";
-import { FORGEJO_DETACH_REASON, forgejoAutograderLockedOn } from "@/lib/gitProviderOptions";
+import { FORGEJO_DETACH_REASON } from "@/lib/gitProviderOptions";
 import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
 import { createClient } from "@/utils/supabase/client";
 import { Assignment, SelfReviewSettings } from "@/utils/supabase/DatabaseTypes";
@@ -266,16 +269,6 @@ export default function EditAssignment() {
           values.pr_branch_convention = null;
           values.require_pr_open = false;
         }
-        // The form holds a Forgejo assignment's autograder on (forgejoAutograderLockedOn), and the
-        // sync refuses turning it off, so write what the form shows.
-        if (
-          isForgejo &&
-          !isNoRepo &&
-          values.submission_mode !== "pr" &&
-          forgejoAutograderLockedOn("forgejo", queryData ?? undefined)
-        ) {
-          values.has_autograder = true;
-        }
         // Enabling the autograder from THIS form skips the grader-repo setup the
         // autograder page performs, so without a configured grader repo we would
         // happily restore grade.yml to the handout and leave has_autograder true —
@@ -331,8 +324,11 @@ export default function EditAssignment() {
             );
           }
         }
+        // Marker from this write's response: a separate read could capture a concurrent save's marker.
+        let savedRowUpdatedAt: string | null = null;
         try {
-          await form.refineCore.onFinish(values);
+          const saveResult = await form.refineCore.onFinish(values);
+          savedRowUpdatedAt = saveResult?.data?.updated_at ?? null;
         } catch (saveError) {
           // Compensate the pre-detach cleanup, which is the one step already committed to GitHub
           // by the time this row write runs. Without this the outer catch reports "Failed to
@@ -662,23 +658,53 @@ export default function EditAssignment() {
             supabase
           };
           let forgejoSyncResult: Awaited<ReturnType<typeof assignmentSyncAutograderWorkflow>>;
+          // Valid only while nothing writes the row between onFinish and this sync (webhook reconfigure is GitHub-only).
+          const rowUpdatedAt = savedRowUpdatedAt;
           try {
             forgejoSyncResult = await assignmentSyncAutograderWorkflow(
               { assignment_id: syncTarget.assignmentId, class_id: syncTarget.classId },
               supabase
             );
           } catch (syncError) {
-            // A thrown sync left the handout unchanged (failures after its commit are returned as
-            // forgejo_workflow_record_failed), so the saved flag is rolled back to match it.
-            const { error: rollbackError } = await supabase
-              .from("assignments")
-              .update({ has_autograder: queryData.has_autograder })
-              .eq("id", syncTarget.assignmentId)
-              .eq("has_autograder", values.has_autograder);
+            // A thrown sync left the handout unchanged (post-commit failures return forgejo_workflow_record_failed).
+            let rollbackError: { message: string } | null = null;
+            let rollbackSkipped: AutograderRollbackSkipReason | null = null;
+            if (rowUpdatedAt !== null) {
+              const { rolledBack, error } = await restoreAutograderFlag(supabase, {
+                assignmentId: syncTarget.assignmentId,
+                restoreHasAutograder: queryData.has_autograder,
+                expectHasAutograder: values.has_autograder,
+                expectRowUpdatedAt: rowUpdatedAt
+              });
+              rollbackError = error;
+              if (!rolledBack && !rollbackError) {
+                rollbackSkipped = "superseded";
+                console.warn(
+                  "Not rolling back has_autograder: the assignment changed since this save, so another " +
+                    "save has superseded it."
+                );
+              }
+            } else {
+              rollbackSkipped = "marker-unavailable";
+              console.warn(
+                "Not rolling back has_autograder: this save's updated_at marker is unknown, so it " +
+                  "can't be proven safe to restore."
+              );
+            }
             if (rollbackError) console.error("Failed to roll back has_autograder after a sync failure", rollbackError);
             const detail = getUserFacingErrorMessage(syncError, { role: errorRole });
             if (rollbackError) {
               toastAutograderSyncFailed(detail, syncTarget);
+            } else if (rollbackSkipped) {
+              toastAutograderRollbackUnconfirmed(
+                {
+                  detail,
+                  requestedHasAutograder: values.has_autograder,
+                  reason: rollbackSkipped,
+                  otherChanges: "Your other changes were saved."
+                },
+                syncTarget
+              );
             } else {
               toaster.create({
                 title: "Autograder setting not changed",
@@ -693,9 +719,18 @@ export default function EditAssignment() {
           if (forgejoSyncResult?.forgejo_workflow_record_failed) {
             toastAutograderNotRecorded(forgejoSyncResult.forgejo_workflow_record_failed, syncTarget);
           }
+          if (forgejoSyncResult?.forgejo_superseded) {
+            toaster.create({
+              title: `Autograder left ${forgejoSyncResult.has_autograder ? "on" : "off"}`,
+              description:
+                "Another save turned the autograder " +
+                `${forgejoSyncResult.has_autograder ? "on" : "off"} while this one was being applied, so that setting was kept.`,
+              type: "info"
+            });
+          }
           toastForgejoRepositoriesUnchanged(
             forgejoSyncResult?.forgejo_existing_repositories_unchanged,
-            values.has_autograder
+            forgejoSyncResult?.has_autograder ?? values.has_autograder
           );
         }
         toaster.create({
