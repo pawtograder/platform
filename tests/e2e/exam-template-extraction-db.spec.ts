@@ -157,6 +157,57 @@ test.describe("A dead extraction does not lock the exam (#1445)", () => {
     });
   });
 
+  test("a job queued long ago but claimed recently is not killed", async () => {
+    // The reclaim used to time from created_at. A job can sit queued behind other messages for
+    // much longer than the stale window and only then be claimed, so created_at measured the
+    // backlog rather than the silence. Failing a live job is the worse error of the two: the
+    // partial unique index stops covering a failed row, so the next enqueue inserts a second job
+    // and the exam gets two paid Gemini runs at once.
+    await inRolledBackTx(async (db) => {
+      await seedExam(db, { pages: 2 });
+      const working = await enqueue(db);
+      await db.query(
+        `update public.exam_template_extraction_jobs
+            set status='running',
+                created_at = now() - interval '55 minutes',
+                started_at = now() - interval '30 seconds'
+          where id=$1`,
+        [working]
+      );
+
+      expect(await enqueue(db)).toBe(working);
+      const { rows } = await db.query<{ status: string }>(
+        `select status from public.exam_template_extraction_jobs where id=$1`,
+        [working]
+      );
+      expect(rows[0].status).toBe("running");
+      expect(await liveJobCount(db)).toBe(1);
+    });
+  });
+
+  test("a claimed job that goes quiet for the window is still reclaimed", async () => {
+    // The other half: timing from started_at must not make a dead worker unreclaimable.
+    await inRolledBackTx(async (db) => {
+      await seedExam(db, { pages: 2 });
+      const dead = await enqueue(db);
+      await db.query(
+        `update public.exam_template_extraction_jobs
+            set status='running',
+                created_at = now() - interval '20 minutes',
+                started_at = now() - interval '11 minutes'
+          where id=$1`,
+        [dead]
+      );
+
+      expect(await enqueue(db)).not.toBe(dead);
+      const { rows } = await db.query<{ status: string }>(
+        `select status from public.exam_template_extraction_jobs where id=$1`,
+        [dead]
+      );
+      expect(rows[0].status).toBe("failed");
+    });
+  });
+
   test("a run still inside the window is joined, not killed", async () => {
     // The worst legitimate case is the dispatcher's retry budget (310s) plus the work itself, so
     // a few minutes of silence is normal and must not cancel a run that is still going.

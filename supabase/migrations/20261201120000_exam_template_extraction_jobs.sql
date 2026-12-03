@@ -70,13 +70,21 @@ drop policy if exists exam_template_extraction_jobs_srv on public.exam_template_
 create policy exam_template_extraction_jobs_srv
   on public.exam_template_extraction_jobs for all to service_role using (true) with check (true);
 
--- How long a job may sit in queued/running before it is treated as dead.
+-- How long a job may go without progress before it is treated as dead.
 --
 -- The worst case a live job can legitimately take is the dispatcher's transient-error budget:
 -- five retries at min(300, 10 * 2^n) seconds (10+20+40+80+160 = 310s) plus the work itself, and a
 -- message is redelivered while that runs. Ten minutes clears a crashed worker or a dead-lettered
 -- message without cutting off a run that is still going. Without this a job that died would hold
 -- the partial unique index and lock Auto-extract for that exam forever.
+--
+-- The clock runs from the last sign of life, not from created_at. A job can sit queued behind
+-- other messages for a long time before a worker claims it, and timing from created_at would
+-- fail it while its worker was still calling Gemini. Failing a live job is worse than leaving a
+-- dead one: the partial unique index stops covering a failed row, so the next enqueue inserts a
+-- second job and the exam gets two paid extractions at once, which is the one thing this table
+-- exists to prevent. started_at is set when the worker claims the job, so
+-- coalesce(started_at, created_at) measures the silence rather than the age of the row.
 create or replace function public.exam_reclaim_stale_extraction_jobs(p_exam_id bigint)
 returns integer
 language plpgsql
@@ -92,7 +100,7 @@ begin
          finished_at = now()
    where exam_id = p_exam_id
      and status in ('queued', 'running')
-     and created_at < now() - interval '10 minutes';
+     and coalesce(started_at, created_at) < now() - interval '10 minutes';
   get diagnostics v_count = row_count;
   return v_count;
 end;

@@ -856,11 +856,17 @@ async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise
     return;
   }
 
+  // Every write from here on is fenced on the job still being 'running'. A reclaim can decide this
+  // worker is dead while it is in fact still inside a Gemini call, and once the row is 'failed' the
+  // partial unique index stops covering it, so a second job for this exam may already exist. This
+  // worker lost; its writes must not land. Without the fence a late success here would flip a
+  // reclaimed row back to 'succeeded' and the exam would hold two live jobs at once.
   const finish = async (fields: Record<string, unknown>) => {
     const { error } = await admin
       .from(EXTRACTION_JOBS)
       .update({ ...fields, finished_at: new Date().toISOString() })
-      .eq("id", jobId);
+      .eq("id", jobId)
+      .eq("status", "running");
     if (error) throw new Error(`update extraction job ${jobId} failed: ${error.message}`);
   };
 
@@ -868,7 +874,15 @@ async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise
   // dispatcher is about to requeue; without it the requeued message would find 'running' and the
   // claim above would make it a no-op, so the retry budget would silently buy nothing.
   const release = async () => {
-    await admin.from(EXTRACTION_JOBS).update({ status: "queued", started_at: null }).eq("id", jobId);
+    const { error } = await admin
+      .from(EXTRACTION_JOBS)
+      .update({ status: "queued", started_at: null })
+      .eq("id", jobId)
+      .eq("status", "running");
+    // Nothing useful to throw at: the caller is already on its way out with the real error, and a
+    // retry would find 'running' and skip the job either way. Say so loudly, and let the stale
+    // reclaim pick the row up. started_at is already set, so the 10-minute clock is running.
+    if (error) log(`extract_template job=${jobId} could not be released: ${error.message}`);
   };
 
   const { data: pages, error: pagesErr } = await admin
@@ -883,14 +897,22 @@ async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise
   if (!pages || pages.length === 0) {
     // enqueue_exam_template_extraction refuses this, so it means the pages were deleted after the
     // job was queued. Terminal: a retry would read the same empty list.
-    await finish({ status: "failed", error: "This exam has no template pages. Upload a template, then try again." });
+    try {
+      await finish({ status: "failed", error: "This exam has no template pages. Upload a template, then try again." });
+    } catch (err) {
+      // The terminal write is the only thing left to do, so a claim held past it helps nobody.
+      // Hand the job back and let the redelivery write the same message.
+      await release();
+      throw err;
+    }
     return;
   }
 
   const { error: totalErr } = await admin
     .from(EXTRACTION_JOBS)
     .update({ groups_total: templateExtractGroupCount(pages.length), groups_done: 0 })
-    .eq("id", jobId);
+    .eq("id", jobId)
+    .eq("status", "running");
   if (totalErr) log(`extract_template job=${jobId} could not record groups_total: ${totalErr.message}`);
 
   const images: PageImage[] = [];
@@ -916,7 +938,8 @@ async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise
       await admin
         .from(EXTRACTION_JOBS)
         .update({ groups_done: progress.groupsDone, groups_total: progress.groupsTotal })
-        .eq("id", jobId);
+        .eq("id", jobId)
+        .eq("status", "running");
     });
     await finish({ status: "succeeded", result: tree as unknown as Json, error: null });
     log(`extract_template job=${jobId} succeeded (${pages.length} page(s))`);

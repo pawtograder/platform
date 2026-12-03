@@ -10,7 +10,7 @@
  * The states that matter are the ones a long run passes through, including the gap at the start
  * where the worker has claimed the job but not yet counted the pages.
  */
-import { isLive, progressLabel, type ExtractionJob } from "@/lib/exam/examExtraction";
+import { isLive, isStale, progressLabel, STALE_JOB_MS, type ExtractionJob } from "@/lib/exam/examExtraction";
 
 function job(over: Partial<ExtractionJob>): ExtractionJob {
   return {
@@ -22,9 +22,13 @@ function job(over: Partial<ExtractionJob>): ExtractionJob {
     result: null,
     error: null,
     created_at: "2026-12-01T00:00:00Z",
+    started_at: null,
     ...over
   };
 }
+
+const NOW = Date.parse("2026-12-01T12:00:00Z");
+const ago = (ms: number) => new Date(NOW - ms).toISOString();
 
 describe("isLive", () => {
   it("treats queued and running as live", () => {
@@ -64,5 +68,49 @@ describe("progressLabel", () => {
     // A finished job is reported by the import toast or the failure alert, not by this line.
     expect(progressLabel(job({ status: "succeeded", groups_total: 2, groups_done: 2 }))).toBe("");
     expect(progressLabel(job({ status: "failed", groups_total: 2, groups_done: 2 }))).toBe("");
+  });
+});
+
+describe("isStale", () => {
+  // The editor disables Auto-extract while a job is live. If a worker dies after claiming one,
+  // that row stays live forever, and the only code that clears it -- the reclaim inside
+  // enqueue_exam_template_extraction -- is reached by pressing the button that is now disabled.
+  // isStale is what breaks that deadlock, so it has to agree with the SQL exactly.
+  it("measures from when a worker claimed the job, not from when it was queued", () => {
+    // The bug this replaced: a job queued during a backlog and claimed much later was called dead
+    // on created_at while its worker was still calling Gemini. Failing a live job is the worse
+    // error, because the partial unique index stops covering a failed row and the next enqueue
+    // starts a second paid extraction for the same exam.
+    const claimedJustNow = job({
+      status: "running",
+      created_at: ago(55 * 60 * 1000),
+      started_at: ago(30 * 1000)
+    });
+    expect(isStale(claimedJustNow, NOW)).toBe(false);
+  });
+
+  it("calls a claimed job dead once it goes quiet for the whole window", () => {
+    expect(isStale(job({ status: "running", started_at: ago(STALE_JOB_MS + 1000) }), NOW)).toBe(true);
+    expect(isStale(job({ status: "running", started_at: ago(STALE_JOB_MS - 1000) }), NOW)).toBe(false);
+  });
+
+  it("falls back to created_at while nothing has claimed the job", () => {
+    // A queued job no worker ever picked up: a dead-lettered message, or a worker that never ran.
+    // started_at is still null, so the only clock available is when it was queued.
+    expect(isStale(job({ status: "queued", created_at: ago(STALE_JOB_MS + 1000) }), NOW)).toBe(true);
+    expect(isStale(job({ status: "queued", created_at: ago(60 * 1000) }), NOW)).toBe(false);
+  });
+
+  it("never calls a finished job stale", () => {
+    // succeeded and failed are terminal. Nothing is waiting on them, so there is nothing to break
+    // out of, and reporting them as stale would put a "stopped responding" warning on a good run.
+    for (const status of ["succeeded", "failed"] as const) {
+      expect(isStale(job({ status, started_at: ago(STALE_JOB_MS * 10) }), NOW)).toBe(false);
+    }
+  });
+
+  it("treats an unparseable timestamp as not stale", () => {
+    // Guessing "dead" on a value we cannot read would hand the instructor a second paid run.
+    expect(isStale(job({ status: "running", started_at: "not a date" }), NOW)).toBe(false);
   });
 });

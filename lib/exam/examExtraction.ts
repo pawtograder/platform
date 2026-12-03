@@ -19,13 +19,35 @@ export type ExtractionJob = {
   result: ExamExtractTemplateResponse | null;
   error: string | null;
   created_at: string;
+  started_at: string | null;
 };
 
-const JOB_COLUMNS = "id, exam_id, status, groups_total, groups_done, result, error, created_at";
+const JOB_COLUMNS = "id, exam_id, status, groups_total, groups_done, result, error, created_at, started_at";
 
 /** A job that has not finished. `succeeded` and `failed` are the only terminal states. */
 export function isLive(job: Pick<ExtractionJob, "status">): boolean {
   return job.status === "queued" || job.status === "running";
+}
+
+/**
+ * Matches `exam_reclaim_stale_extraction_jobs`: ten minutes with no sign of life, measured from
+ * when a worker claimed the job, or from when it was queued if nothing ever claimed it.
+ */
+export const STALE_JOB_MS = 10 * 60 * 1000;
+
+/**
+ * A live job that nothing is working on any more. The database reclaims these, but only inside
+ * `enqueue_exam_template_extraction`, so it is the instructor pressing Auto-extract again that
+ * clears them. That means the editor must not disable the button on `isLive` alone: a worker that
+ * died after claiming the job would leave the row live forever, the button disabled forever, and
+ * the one call that would fix it unreachable. Letting the click through is safe either way, since
+ * a job that is merely slow is returned by the RPC rather than duplicated.
+ */
+export function isStale(job: Pick<ExtractionJob, "status" | "created_at" | "started_at">, now = Date.now()): boolean {
+  if (!isLive(job)) return false;
+  const since = Date.parse(job.started_at ?? job.created_at);
+  if (Number.isNaN(since)) return false;
+  return now - since >= STALE_JOB_MS;
 }
 
 /**
