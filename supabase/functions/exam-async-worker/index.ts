@@ -190,15 +190,18 @@ async function setBatchError(admin: Admin, batchId: number, message: string): Pr
 
 // The dispositions, claim-checked when the claim is (pgmq_public.exam_worker_ack / _requeue,
 // public.exam_worker_give_up), else the calls the worker always made.
+//
+// ack is for a checked claim only; an unchecked one archives as before (processMessage). A failed
+// ack throws, as replace and giveUp do, and processMessage calls it after the handler's try, so the
+// failure reaches runBatch rather than the retry path: runBatch restores the read's window, so the
+// message is redelivered at the read window's pace, not after the last 30 s lease, and read_ct is
+// not spent faster than before. If the ack did commit, the restore finds the message gone.
 async function ack(admin: Admin, claim: Claim): Promise<void> {
-  if (!claim.checked) return await archive(admin, claim.msgId);
   const { data, error } = await admin
     .schema("pgmq_public")
     .rpc("exam_worker_ack", { p_msg_id: claim.msgId, p_read_ct: claim.readCt });
-  // Ignored like archive()'s error: the message comes back and the handler, which tolerates a
-  // repeat, runs again.
-  if (error) log(`ack of msg ${claim.msgId} failed (${error.message}); it will be redelivered`);
-  else if (data === "not_owner") log(`ack of msg ${claim.msgId}: another reader holds it now`);
+  if (error) throw new Error(`ack of msg ${claim.msgId} failed: ${error.message}`);
+  if (data === "not_owner") log(`ack of msg ${claim.msgId}: another reader holds it now`);
 }
 
 // Replace this message with `next`, visible after `delaySeconds`.
@@ -978,7 +981,9 @@ async function processMessage(admin: Admin, msg: QueueMessage, scope: Sentry.Sco
     } else {
       throw new Error(`unknown method ${(env as { method: string }).method}`);
     }
-    await ack(admin, claim);
+    // Unchecked (finalize, other methods, legacy mode): archived here, inside the try, exactly as
+    // before #1158. A checked claim is acked after the catch below.
+    if (!claim.checked) await archive(admin, msg.msg_id);
   } catch (error) {
     if (error instanceof NotOwnerError) {
       // Another reader holds this message now (#1158); it disposes of it. Writes this reader made
@@ -1037,7 +1042,10 @@ async function processMessage(admin: Admin, msg: QueueMessage, scope: Sentry.Sco
         `${error instanceof Error ? error.message : String(error)}`
     );
     await retry(admin, claim, env, delay);
+    return;
   }
+  // Only a handler that succeeded gets here: every branch of the catch above returns or throws.
+  if (claim.checked) await ack(admin, claim);
 }
 
 async function runBatch(): Promise<number> {

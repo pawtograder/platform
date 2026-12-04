@@ -63,12 +63,41 @@ describe("exam-async-worker claim wiring (#1158)", () => {
 
   test("dispositions go through the claim-aware helpers", () => {
     const dispatch = body("async function processMessage(");
-    expect(dispatch).not.toMatch(/\barchive\(admin/);
+    // The one unchecked archive: inside the handler's try, as before #1158.
+    expect(dispatch.match(/\barchive\(admin/g)).toHaveLength(1);
+    expect(dispatch).toMatch(/if \(!claim\.checked\) await archive\(admin, msg\.msg_id\);/);
     expect(dispatch).not.toMatch(/\bsendEnvelope\(/);
     expect(dispatch).not.toMatch(/\bsetBatchError\(/);
     expect(dispatch).not.toMatch(/\bdeadLetter\(/);
     expect(dispatch).toMatch(/=== "replaced"\) return;/);
-    expect(dispatch).toMatch(/await ack\(admin, claim\);/);
+    expect(dispatch).toMatch(/if \(claim\.checked\) await ack\(admin, claim\);/);
+  });
+
+  test("a failed ack reaches runBatch (window restored), not the retry path; not_owner is a normal stop", () => {
+    const ack = body("async function ack(");
+    expect(ack).toMatch(/if \(error\) throw new Error\(`ack of msg/);
+    expect(ack).toMatch(/if \(data === "not_owner"\) log\(/);
+    const dispatch = body("async function processMessage(");
+    const tryStart = dispatch.indexOf("\n  try {\n");
+    const catchStart = dispatch.indexOf("\n  } catch (error) {\n");
+    const ackAt = dispatch.indexOf("if (claim.checked) await ack(admin, claim);");
+    expect(tryStart).toBeGreaterThan(-1);
+    expect(catchStart).toBeGreaterThan(tryStart);
+    // Not inside the try, where a throw would be retried as a handler failure; after the catch.
+    expect(dispatch.slice(tryStart, catchStart)).not.toMatch(/\back\(/);
+    expect(ackAt).toBeGreaterThan(catchStart);
+    // An unchecked claim keeps staging's flow: archived inside the try, so a throw there is handled
+    // as it was before #1158.
+    expect(dispatch.slice(tryStart, catchStart)).toMatch(/if \(!claim\.checked\) await archive\(admin, msg\.msg_id\);/);
+    // Every disposition in the catch ends its branch, so only a handler that succeeded is acked.
+    const handlerCatch = dispatch.slice(catchStart, ackAt);
+    const dispositions = handlerCatch.match(/await (retry|giveUp)\(admin, claim, env, [^;]*\);(\s*return;)?/g) ?? [];
+    expect(dispositions.length).toBeGreaterThanOrEqual(5);
+    for (const d of dispositions) expect(d).toMatch(/return;$/);
+    // And runBatch restores the read's window when processMessage throws.
+    expect(body("async function runBatch(")).toMatch(
+      /await processMessage\(admin, msg, scope\.clone\(\), claim\);\s*\} catch \(error\) \{[\s\S]*?await lease\?\.release\(READ_VISIBILITY_SECONDS\);[\s\S]*?throw error;/
+    );
   });
 
   test("a refused write stops the handler before any retry or give-up", () => {
@@ -80,7 +109,7 @@ describe("exam-async-worker claim wiring (#1158)", () => {
   });
 
   test("the unchecked calls are used only when the claim is not checked", () => {
-    expect(body("async function ack(")).toMatch(/if \(!claim\.checked\) return await archive\(admin, claim\.msgId\);/);
+    expect(body("async function ack(")).not.toMatch(/archive\(/);
     expect(body("async function replace(")).toMatch(/if \(!claim\.checked\) \{\s*await sendEnvelope/);
     expect(body("async function giveUp(")).toMatch(
       /if \(!claim\.checked\) \{\s*if \(env\.batch_id\) await setBatchError/
