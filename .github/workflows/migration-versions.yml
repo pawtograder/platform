@@ -104,6 +104,12 @@ jobs:
             // conflict, which git will say so about, and not this problem.
             const INTRODUCES = new Set(['added', 'renamed', 'copied']);
 
+            // pulls.listFiles stops at 3000 files, pagination included, and says nothing when it does.
+            // Treating a truncated list as complete is the one failure this check must not have: it would
+            // report "no collisions" from a list that never held the colliding file. So count what came
+            // back and tell the caller whether the list is whole.
+            const FILE_LIST_CAP = 3000;
+
             // version -> [{ name, sha }]. `sha` is the blob SHA at the PR head,
             // which is what lets a stacked branch be told from a real collision.
             async function introducedVersions(number) {
@@ -119,10 +125,21 @@ jobs:
                 if (found.has(v)) found.get(v).push(entry);
                 else found.set(v, [entry]);
               }
-              return found;
+              return { versions: found, complete: files.length < FILE_LIST_CAP };
             }
 
-            const mine = await introducedVersions(self.number);
+            const own = await introducedVersions(self.number);
+            // A truncated list of our OWN files means we cannot know which versions this PR claims, so no
+            // comparison below is worth reporting. Fail rather than pass on a partial read of ourselves.
+            if (!own.complete) {
+              core.setFailed(
+                `This pull request changes at least ${FILE_LIST_CAP} files, which is where the API stops listing ` +
+                `them, so the migrations it adds cannot be read in full and cannot be checked against the other ` +
+                `open pull requests. Split the pull request, or compare the versions by hand.`
+              );
+              return;
+            }
+            const mine = own.versions;
             if (mine.size === 0) {
               core.info('This PR introduces no migration files.');
               return;
@@ -154,6 +171,8 @@ jobs:
             core.info(`Comparing against ${others.length} other open pull requests.`);
 
             const unreadable = [];
+            const incomplete = [];
+            let compared = 0;
             for (const other of others) {
               let theirs;
               try {
@@ -165,8 +184,13 @@ jobs:
                 unreadable.push(`#${other.number} (${err.message})`);
                 continue;
               }
+              // Same reasoning for a list the API truncated: record the gap, but do not fail this PR for the
+              // size of somebody else's. Whatever we did read is still compared below, so a collision we CAN
+              // see is still reported.
+              if (theirs.complete) compared += 1;
+              else incomplete.push(`#${other.number}`);
 
-              for (const [version, theirFiles] of theirs) {
+              for (const [version, theirFiles] of theirs.versions) {
                 const myFiles = mine.get(version);
                 if (!myFiles) continue;
 
@@ -201,18 +225,29 @@ jobs:
               }
             }
 
-            if (unreadable.length > 0) {
-              core.warning(`Could not read the files of: ${unreadable.join(', ')}`);
+            // Anything we could not read fully is a hole in the comparison, so it is named rather than
+            // folded into the count. "No collisions among the ones I could read" is a different claim from
+            // "no collisions", and only one of them is true here.
+            const gaps = [];
+            if (unreadable.length > 0) gaps.push(`could not be read (${unreadable.join(', ')})`);
+            if (incomplete.length > 0) gaps.push(`change too many files to list in full (${incomplete.join(', ')})`);
+            if (gaps.length > 0) {
+              core.warning(
+                `Incomplete comparison: ${others.length - compared} of ${others.length} other open pull ` +
+                `requests ${gaps.join(', and ')}.`
+              );
             }
 
             if (problems.length === 0) {
-              core.info('No migration version collisions.');
+              const coverage =
+                gaps.length === 0
+                  ? `Compared ${mine.size} version(s) against all ${others.length} other open pull requests.`
+                  : `Compared ${mine.size} version(s) against ${compared} of ${others.length} other open pull ` +
+                    `requests. The rest ${gaps.join(', and ')}, so they are not covered by this result.`;
+              core.info(`No migration version collisions. ${coverage}`);
               await core.summary
                 .addHeading('Migration versions', 3)
-                .addRaw(
-                  `No collisions. Checked ${mine.size} version(s) against ` +
-                  `${others.length} other open pull requests.`
-                )
+                .addRaw(`No collisions found. ${coverage}`)
                 .write();
               return;
             }
