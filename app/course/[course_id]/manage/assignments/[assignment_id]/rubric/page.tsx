@@ -73,6 +73,7 @@ import { FaCheck } from "react-icons/fa6";
 import * as Sentry from "@sentry/nextjs";
 import * as YAML from "yaml";
 import { configureMonacoWorkers } from "@/lib/monacoWorkers";
+import { findIneffectivePartModes, isGroupAssignment, rubricPartModeLabel } from "@/lib/rubric/partModeWarnings";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
@@ -476,6 +477,14 @@ function InnerRubricPage() {
     (isCapped
       ? Math.max(autograderPoints, gradingRubricPoints) <= assignmentMaxPoints
       : assignmentMaxPoints === autograderPoints + gradingRubricPoints);
+
+  // Group grading modes on an assignment that can't have groups. Computed from the live
+  // rubric so it tracks both the GUI and the source editor.
+  const assignmentIsGroup = isGroupAssignment(assignmentDetails?.group_config);
+  const ineffectivePartModes = useMemo(
+    () => findIneffectivePartModes(rubricForSidebar, assignmentDetails?.group_config),
+    [rubricForSidebar, assignmentDetails?.group_config]
+  );
 
   const allHydratedRubrics = useAllHydratedRubrics();
   const [unsavedStatusPerTab, setUnsavedStatusPerTab] = useState<Record<string, boolean>>(
@@ -2140,6 +2149,7 @@ function InnerRubricPage() {
                       assignmentMaxPoints={assignmentMaxPoints}
                       autograderPoints={autograderPoints}
                       referenceContext={guiReferenceContext}
+                      isGroupAssignment={assignmentIsGroup}
                     />
                   </Box>
                   {isSaving && (
@@ -2264,6 +2274,29 @@ function InnerRubricPage() {
                     <Text fontSize="sm" color="fg.muted">
                       The preview on this page shows these values as positive. Your source is unchanged — that
                       difference is why the save is refused.
+                    </Text>
+                  </VStack>
+                </Alert>
+              )}
+
+              {ineffectivePartModes.length > 0 && (
+                <Alert
+                  status="warning"
+                  variant="surface"
+                  title="Group grading modes on an individual assignment"
+                  mt={2}
+                >
+                  <VStack gap={1} align="stretch">
+                    {ineffectivePartModes.map((p) => (
+                      <Text key={p.index} fontSize="sm">
+                        This assignment isn&apos;t a group assignment, so {rubricPartModeLabel(p.mode)} has no effect on
+                        part &ldquo;{p.name || `Part ${p.index + 1}`}&rdquo;: each submission has one student, who gets
+                        all of the part&apos;s points exactly as with Standard.
+                      </Text>
+                    ))}
+                    <Text fontSize="sm" color="fg.muted">
+                      Switch {ineffectivePartModes.length === 1 ? "the part" : "these parts"} to Standard, or change the
+                      assignment&apos;s group settings if it is meant to be a group assignment.
                     </Text>
                   </VStack>
                 </Alert>
