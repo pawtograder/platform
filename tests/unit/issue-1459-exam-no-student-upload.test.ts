@@ -5,15 +5,14 @@
 // repo_mode, so the upload became the active submission and the staff-created scan, with its
 // grade, was set inactive.
 import { addDays } from "date-fns";
-import {
-  createAuthenticatedClient,
-  createClass,
-  createUserInClass,
-  insertAssignment,
-  supabase
-} from "@/tests/e2e/TestingUtils";
 import type { TestingUser } from "@/tests/e2e/TestingUtils";
 import type { Database } from "@/utils/supabase/SupabaseTypes";
+
+// Loaded in beforeAll, not imported: TestingUtils builds a Supabase admin client when it's
+// evaluated and throws without SUPABASE_URL, so a static import would fail a plain `npx jest`
+// instead of skipping this file.
+type TestingUtils = typeof import("@/tests/e2e/TestingUtils");
+let tu: TestingUtils;
 
 try {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -35,15 +34,17 @@ describeIntegration("#1459: students can only upload to code assignments", () =>
   let student: TestingUser;
 
   beforeAll(async () => {
-    const course = await createClass({ name: "No student uploads on exams #1459" });
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    tu = require("@/tests/e2e/TestingUtils");
+    const course = await tu.createClass({ name: "No student uploads on exams #1459" });
     classId = course.id;
-    student = await createUserInClass({ role: "student", class_id: classId });
+    student = await tu.createUserInClass({ role: "student", class_id: classId });
   });
 
   // Released yesterday, due next week, upload-mode: everything create_no_repo_submission
   // checked before #1459, so the only thing left to refuse it is the assignment type.
   async function releasedUploadAssignment(assignmentType: AssignmentType) {
-    return insertAssignment({
+    return tu.insertAssignment({
       class_id: classId,
       name: `${assignmentType} #1459`,
       assignment_type: assignmentType,
@@ -54,12 +55,12 @@ describeIntegration("#1459: students can only upload to code assignments", () =>
   }
 
   async function studentUpload(assignmentId: number) {
-    const client = await createAuthenticatedClient(student);
+    const client = await tu.createAuthenticatedClient(student);
     return client.rpc("create_no_repo_submission", { p_assignment_id: assignmentId, p_files: [] });
   }
 
   async function activeSubmissionIds(assignmentId: number): Promise<number[]> {
-    const { data, error } = await supabase
+    const { data, error } = await tu.supabase
       .from("submissions")
       .select("id")
       .eq("assignment_id", assignmentId)
@@ -72,7 +73,7 @@ describeIntegration("#1459: students can only upload to code assignments", () =>
   test("an upload on a paper exam is refused and the graded scan stays active", async () => {
     const exam = await releasedUploadAssignment("exam");
     // The row exam_create_submission writes for a confirmed scan.
-    const { data: scan, error: scanErr } = await supabase
+    const { data: scan, error: scanErr } = await tu.supabase
       .from("submissions")
       .insert({
         assignment_id: exam.id,
