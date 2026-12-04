@@ -1,11 +1,13 @@
 import { assertEquals, assertRejects } from "jsr:@std/assert@^1";
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
-import { deleteRepo, type ForgejoConfig, listRecentCommitShas } from "../_shared/ForgejoWrapper.ts";
+import { deleteRepo, type ForgejoConfig, listRecentCommits } from "../_shared/ForgejoWrapper.ts";
 import { UserVisibleError } from "../_shared/HandlerUtils.ts";
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
 import {
   assertForgejoRepositoriesHaveOnlyTemplateCommits,
-  deleteForgejoRepositoriesSynchronously
+  deleteForgejoRepositoriesSynchronously,
+  forgejoUntouchedRecheck,
+  handoutBaseline
 } from "./forgejoCleanup.ts";
 import type { GitHubRepoTarget } from "./repositoryCleanup.ts";
 
@@ -21,19 +23,22 @@ function forgejoAnswering(status: number, body: string, calls: string[] = []): F
   };
 }
 
-Deno.test("listRecentCommitShas: newest first, null for a missing repo, empty for an empty one", async () => {
+Deno.test("listRecentCommits: newest first with trees, null for a missing repo, empty for an empty one", async () => {
   const calls: string[] = [];
-  assertEquals(await listRecentCommitShas(forgejoAnswering(200, '[{"sha":"b"},{"sha":"a"}]', calls), "org/r"), [
-    "b",
-    "a"
-  ]);
-  assertEquals(calls, ["GET /repos/org/r/commits?limit=100&stat=false&verification=false&files=false"]);
-  assertEquals(await listRecentCommitShas(forgejoAnswering(404, "{}"), "org/r"), null);
   assertEquals(
-    await listRecentCommitShas(forgejoAnswering(409, '{"message":"Git Repository is empty."}'), "org/r"),
-    []
+    await listRecentCommits(
+      forgejoAnswering(200, '[{"sha":"b","commit":{"tree":{"sha":"tb"}}},{"sha":"a"}]', calls),
+      "org/r"
+    ),
+    [
+      { sha: "b", tree: "tb" },
+      { sha: "a", tree: null }
+    ]
   );
-  await assertRejects(() => listRecentCommitShas(forgejoAnswering(500, "{}"), "org/r"));
+  assertEquals(calls, ["GET /repos/org/r/commits?limit=100&stat=false&verification=false&files=false"]);
+  assertEquals(await listRecentCommits(forgejoAnswering(404, "{}"), "org/r"), null);
+  assertEquals(await listRecentCommits(forgejoAnswering(409, '{"message":"Git Repository is empty."}'), "org/r"), []);
+  await assertRejects(() => listRecentCommits(forgejoAnswering(500, "{}"), "org/r"));
 });
 
 Deno.test("deleteRepo: true when deleted, false when already gone, and other failures throw", async () => {
@@ -51,11 +56,18 @@ Deno.test("deleteRepo: true when deleted, false when already gone, and other fai
 });
 
 const config = forgejoAnswering(500, "{}");
+/** "sha" or "sha:tree" per commit, newest first. A commit given without a tree gets a tree of its own. */
+function summaries(list: string[]) {
+  return list.map((entry) => {
+    const [sha, tree] = entry.split(":");
+    return { sha, tree: tree ?? `tree-of-${sha}` };
+  });
+}
 function commits(map: Record<string, string[] | null | Error>) {
   return (_config: ForgejoConfig, repository: string) => {
     const value = map[repository];
     if (value instanceof Error) return Promise.reject(value);
-    return Promise.resolve(value === undefined ? null : value);
+    return Promise.resolve(value == null ? null : summaries(value));
   };
 }
 
@@ -80,6 +92,47 @@ Deno.test("Forgejo safety check: only a known commit, or history from the handou
     "org/handout",
     list
   );
+});
+
+Deno.test("Forgejo safety check: a repo generated from the handout passes even though its commit is new", async () => {
+  // Forgejo's generate-from-template writes one new commit with the handout's tree; nothing records its sha.
+  const list = commits({
+    "org/handout": ["h2:t2", "h1:t1"],
+    "org/generated": ["g1:t2"],
+    "org/generated-earlier": ["g2:t1"],
+    "org/group-generated": ["g3:t2"]
+  });
+  const baseline = await assertForgejoRepositoriesHaveOnlyTemplateCommits(
+    config,
+    [
+      { repository: "org/generated", synced_handout_sha: null },
+      { repository: "org/generated-earlier", synced_handout_sha: null },
+      { repository: "org/group-generated", synced_handout_sha: null }
+    ],
+    "org/handout",
+    list
+  );
+  assertEquals(baseline?.oldest, "h1");
+});
+
+Deno.test("Forgejo safety check: a push on top of the generated commit refuses the delete", async () => {
+  for (const pushed of [
+    ["student:t9", "g1:t2"],
+    ["empty-commit:t2", "g1:t2"]
+  ]) {
+    const list = commits({ "org/handout": ["h1:t2"], "org/worked": pushed });
+    await assertRejects(
+      () =>
+        assertForgejoRepositoriesHaveOnlyTemplateCommits(
+          config,
+          [{ repository: "org/worked", synced_handout_sha: null }],
+          "org/handout",
+          list
+        ),
+      UserVisibleError,
+      "org/worked has been modified beyond the template"
+    );
+  }
 });
 
 Deno.test("Forgejo safety check: a student commit refuses the delete", async () => {
@@ -191,6 +244,8 @@ function fakeSupabase(pending: Pending[], opts: { unclaimable?: number[]; saveEr
   return { client: client as unknown as SupabaseClient<Database>, log };
 }
 
+const untouched = () => Promise.resolve(true);
+
 const target = (fullName: string, kind: GitHubRepoTarget["kind"] = "student"): GitHubRepoTarget => {
   const [org, repo] = fullName.split("/");
   return { kind, org, repo, fullName };
@@ -206,6 +261,7 @@ Deno.test("small batch: each queued repo is claimed, deleted, then marked done",
     client,
     config,
     [target("org/A"), target("org/handout", "template")],
+    untouched,
     (_c, name) => {
       deleted.push(name);
       return Promise.resolve(name !== "org/handout");
@@ -236,6 +292,7 @@ Deno.test(
       client,
       config,
       [target("org/a"), target("org/b")],
+      untouched,
       remove
     );
     // org/a is held by a live claim, so it stays queued; org/b has no pending entry, so it was already archived.
@@ -248,10 +305,16 @@ Deno.test(
 Deno.test("small batch: a repo with a recorded archive destination is left to the reconciler", async () => {
   const { client, log } = fakeSupabase([{ id: 1, repository: "org/a", archived_as: "archived-a" }]);
   const removed: string[] = [];
-  const counts = await deleteForgejoRepositoriesSynchronously(client, config, [target("org/a")], (_config, name) => {
-    removed.push(name);
-    return Promise.resolve(false);
-  });
+  const counts = await deleteForgejoRepositoriesSynchronously(
+    client,
+    config,
+    [target("org/a")],
+    untouched,
+    (_config, name) => {
+      removed.push(name);
+      return Promise.resolve(false);
+    }
+  );
   assertEquals(removed, []);
   assertEquals(counts, { deleted: 0, queued: 1, skipped: 0 });
   assertEquals(log, ["find org/a"]);
@@ -259,24 +322,24 @@ Deno.test("small batch: a repo with a recorded archive destination is left to th
 
 Deno.test("small batch: a failed delete stays queued and never throws", async () => {
   const { client, log } = fakeSupabase([{ id: 1, repository: "org/a" }]);
-  const counts = await deleteForgejoRepositoriesSynchronously(client, config, [target("org/a")], () =>
+  const counts = await deleteForgejoRepositoriesSynchronously(client, config, [target("org/a")], untouched, () =>
     Promise.reject(new Error("Forgejo 500"))
   );
   assertEquals(counts, { deleted: 0, queued: 1, skipped: 0 });
   assertEquals(log, ["find org/a", "claim 1"]);
-  const unconfigured = await deleteForgejoRepositoriesSynchronously(client, null, [target("org/a")]);
+  const unconfigured = await deleteForgejoRepositoriesSynchronously(client, null, [target("org/a")], untouched);
   assertEquals(unconfigured, { deleted: 0, queued: 1, skipped: 0 });
 });
 
 Deno.test("small batch: failing to mark a deleted repo done still counts it deleted", async () => {
   const { client } = fakeSupabase([{ id: 1, repository: "org/a" }], { saveError: true });
-  const counts = await deleteForgejoRepositoriesSynchronously(client, config, [target("org/a")], () =>
+  const counts = await deleteForgejoRepositoriesSynchronously(client, config, [target("org/a")], untouched, () =>
     Promise.resolve(true)
   );
   assertEquals(counts, { deleted: 1, queued: 0, skipped: 0 });
 });
 
-Deno.test("Forgejo safety check: unknown single commit fails closed", async () => {
+Deno.test("Forgejo safety check: a single commit with files that aren't the handout's fails closed", async () => {
   await assertRejects(
     () =>
       assertForgejoRepositoriesHaveOnlyTemplateCommits(
@@ -298,15 +361,50 @@ Deno.test("Forgejo safety check: preflight runs concurrently with a five-request
     Array.from({ length: 13 }, (_, i) => ({ repository: `org/r${i}`, synced_handout_sha: null })),
     "org/handout",
     async (_config, name) => {
-      if (name === "org/handout") return ["h1"];
+      if (name === "org/handout") return summaries(["h1"]);
       active++;
       peak = Math.max(peak, active);
       await new Promise((resolve) => setTimeout(resolve, 1));
       active--;
       checked++;
-      return ["h1"];
+      return summaries(["h1"]);
     }
   );
   assertEquals(peak, 5);
   assertEquals(checked, 13);
+});
+
+Deno.test("small batch: a repo pushed to since the preflight is released for archiving, not deleted", async () => {
+  for (const recheck of [() => Promise.resolve(false), () => Promise.reject(new Error("Forgejo 500"))]) {
+    const { client, log } = fakeSupabase([{ id: 1, repository: "org/a" }]);
+    const removed: string[] = [];
+    const counts = await deleteForgejoRepositoriesSynchronously(client, config, [target("org/a")], recheck, (_c, n) => {
+      removed.push(n);
+      return Promise.resolve(true);
+    });
+    assertEquals(removed, []);
+    assertEquals(counts, { deleted: 0, queued: 1, skipped: 0 });
+    // The claim is cleared (filtered on its own token) so the reconciler's next pass archives the repo.
+    assertEquals(log, ["find org/a", "claim 1", "done 1 claimed_at if claim claim-1 pending true"]);
+  }
+});
+
+Deno.test("recheck: student repos are compared with the preflight's baseline again; the handout is not", async () => {
+  const baseline = handoutBaseline(summaries(["h2:t2", "h1:t1"]));
+  const repos = [
+    { repository: "org/Generated", synced_handout_sha: null },
+    { repository: "org/pushed", synced_handout_sha: null },
+    { repository: "org/gone", synced_handout_sha: null }
+  ];
+  const list = commits({ "org/generated": ["g1:t2"], "org/pushed": ["s1:t9", "g1:t2"], "org/handout": new Error("x") });
+  const recheck = forgejoUntouchedRecheck(config, baseline, repos, list);
+  assertEquals(await recheck(target("org/generated")), true);
+  assertEquals(await recheck(target("org/gone")), true);
+  assertEquals(await recheck(target("org/pushed")), false);
+  assertEquals(await recheck(target("org/handout", "template")), true);
+  // A student repo the preflight never checked is never deleted outright.
+  assertEquals(await recheck(target("org/unchecked")), false);
+  // Nor is anything when the preflight had no baseline, or Forgejo isn't configured.
+  assertEquals(await forgejoUntouchedRecheck(config, null, repos, list)(target("org/generated")), false);
+  assertEquals(await forgejoUntouchedRecheck(null, baseline, repos, list)(target("org/generated")), false);
 });
