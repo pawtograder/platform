@@ -1,0 +1,233 @@
+name: Migration versions
+
+# Catches two migration files that share a version prefix BEFORE both are in the
+# same tree.
+#
+# THE GAP THIS FILLS
+# ------------------
+# charts/pawtograder/images/migrations/migrate.sh already refuses to run when two
+# files in MIGRATIONS_DIR share a version prefix, and that guard is the one that
+# matters: a version is applied once, so the second file is silently skipped and
+# resurfaces a release later as unexplained drift.
+#
+# But that guard reads ONE tree. Two open PRs that each add 20261204120000_*.sql
+# each contain exactly one file with that prefix, so the guard passes on both,
+# and on every CI run either of them ever does. The collision does not exist in
+# any tree until the second PR merges, at which point the branch that created it
+# is already gone and the check that would have caught it runs at deploy time.
+# No per-PR check can see this, because the evidence is not in the PR.
+#
+# So this one looks across PRs instead of across files. It asks GitHub which
+# migration versions every OTHER open pull request adds, and fails if this PR
+# claims one of them.
+#
+# STACKED BRANCHES ARE NOT COLLISIONS
+# -----------------------------------
+# A PR opened on top of another PR's branch contains that PR's commits, so both
+# "add" the same migration. That is one file arriving by two routes, and merging
+# both yields one file, not two. Comparing version prefixes alone reports it,
+# and a check that cries wolf over every stacked series is a check people turn
+# off. So a pair is dismissed when the filename AND the blob SHA both match:
+# then it is provably the same bytes at the same path. Anything else, including
+# the same path with different contents, is reported.
+#
+# Measured on the 33 pull requests open when this was written: version prefixes
+# alone flag four clusters, of which #1410/#1409/#1408 and #1185/#1180 are
+# stacked series with identical blob SHAs. The blob check leaves the two real
+# ones, #1454 vs #1451 and #961 vs #815, each a different migration wearing the
+# same version.
+#
+# WHICH PR GOES RED
+# -----------------
+# The one that runs most recently. If PR A opens with a version and PR B then
+# claims the same one, B fails and A stays green: A's checks ran before B
+# existed and nothing re-runs them. That is the behaviour we want, since the
+# second author is the one who still has to pick a number, but it does mean a
+# green tick on A is not a promise that A is unique forever. Pushing to A
+# re-runs this and will then fail it too.
+#
+# WHY IT NEEDS NO TRUST GATE
+# --------------------------
+# Unlike every job in lint.yml, this never checks out or executes PR code. It
+# reads file names and blob SHAs out of the pull request API with a read-only
+# token, so a fork PR is no more dangerous here than a link to one. That is why
+# it runs on ubuntu-latest with no _trust-gate.yml call, no
+# allow-unsafe-pr-checkout, and no actions/checkout at all.
+#
+# It is still pull_request_target rather than pull_request, for the reason the
+# rest of this directory is: under pull_request the workflow file comes from the
+# PR head, so a branch could delete its own check in the commit that needs it.
+# The usual cost applies. Edits to THIS file do not take effect until they merge
+# to staging.
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+    paths:
+      - "supabase/migrations/**"
+
+# Only the newest run on a PR is worth having, so a push supersedes the last.
+concurrency:
+  group: migration-versions-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  no-version-collisions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const self = context.payload.pull_request;
+            const DIR = 'supabase/migrations/';
+
+            // supabase names these <version>_<name>.sql and migrate.sh takes the
+            // version to be everything before the first underscore, so take it the
+            // same way rather than assuming 14 digits. Nested paths and non-.sql
+            // files are not migrations and are ignored, exactly as the directory
+            // scan in migrate.sh ignores them.
+            const versionOf = (path) => {
+              if (!path.startsWith(DIR)) return null;
+              const base = path.slice(DIR.length);
+              if (base.includes('/') || !base.endsWith('.sql')) return null;
+              const m = /^([^_]+)_/.exec(base);
+              return m ? m[1] : null;
+            };
+
+            // Only files the PR INTRODUCES. A `modified` migration already has its
+            // version on the base branch, so two PRs touching it are a merge
+            // conflict, which git will say so about, and not this problem.
+            const INTRODUCES = new Set(['added', 'renamed', 'copied']);
+
+            // version -> [{ name, sha }]. `sha` is the blob SHA at the PR head,
+            // which is what lets a stacked branch be told from a real collision.
+            async function introducedVersions(number) {
+              const files = await github.paginate(github.rest.pulls.listFiles, {
+                owner, repo, pull_number: number, per_page: 100,
+              });
+              const found = new Map();
+              for (const f of files) {
+                if (!INTRODUCES.has(f.status)) continue;
+                const v = versionOf(f.filename);
+                if (!v) continue;
+                const entry = { name: f.filename, sha: f.sha };
+                if (found.has(v)) found.get(v).push(entry);
+                else found.set(v, [entry]);
+              }
+              return found;
+            }
+
+            const mine = await introducedVersions(self.number);
+            if (mine.size === 0) {
+              core.info('This PR introduces no migration files.');
+              return;
+            }
+            core.info(`This PR introduces: ${[...mine.keys()].sort().join(', ')}`);
+
+            const problems = [];
+
+            // Cheap and worth having even though migrate.sh would catch it: two
+            // files in THIS PR sharing a prefix is the same bug one tree earlier,
+            // and the author is right here.
+            for (const [version, files] of mine) {
+              if (files.length > 1) {
+                problems.push(
+                  `Version ${version} is used by ${files.length} files in this pull request:\n` +
+                  files.map((f) => `    ${f.name}`).join('\n')
+                );
+              }
+            }
+
+            // Every open PR, not just the ones targeting this PR's base. Migrations
+            // land on staging and staging merges to main, so two branches with
+            // different bases still end up in one tree; filtering by base would
+            // trade a rare false positive for a real miss.
+            const open = await github.paginate(github.rest.pulls.list, {
+              owner, repo, state: 'open', per_page: 100,
+            });
+            const others = open.filter((p) => p.number !== self.number);
+            core.info(`Comparing against ${others.length} other open pull requests.`);
+
+            const unreadable = [];
+            for (const other of others) {
+              let theirs;
+              try {
+                theirs = await introducedVersions(other.number);
+              } catch (err) {
+                // A deleted fork or a permission edge case. Warn rather than fail:
+                // a check that goes red because somebody else's branch vanished
+                // teaches people to ignore it.
+                unreadable.push(`#${other.number} (${err.message})`);
+                continue;
+              }
+
+              for (const [version, theirFiles] of theirs) {
+                const myFiles = mine.get(version);
+                if (!myFiles) continue;
+
+                // Same path and same bytes is one file reaching the tree by two
+                // routes, which is what a stacked branch looks like. See the
+                // header. Everything else is a genuine clash.
+                const clashes = [];
+                for (const m of myFiles) {
+                  for (const t of theirFiles) {
+                    if (m.name === t.name && m.sha === t.sha) continue;
+                    clashes.push([m, t]);
+                  }
+                }
+                if (clashes.length === 0) {
+                  core.info(
+                    `Version ${version} also appears in #${other.number}, as the same file. ` +
+                    `Treating that as a stacked branch, not a collision.`
+                  );
+                  continue;
+                }
+
+                problems.push(
+                  `Version ${version} is already claimed by #${other.number} (${other.title}):\n` +
+                  clashes
+                    .map(([m, t]) =>
+                      `    this PR:\n      ${m.name}\n` +
+                      `    #${other.number}:\n      ${t.name}`
+                    )
+                    .join('\n') +
+                  `\n    ${other.html_url}`
+                );
+              }
+            }
+
+            if (unreadable.length > 0) {
+              core.warning(`Could not read the files of: ${unreadable.join(', ')}`);
+            }
+
+            if (problems.length === 0) {
+              core.info('No migration version collisions.');
+              await core.summary
+                .addHeading('Migration versions', 3)
+                .addRaw(
+                  `No collisions. Checked ${mine.size} version(s) against ` +
+                  `${others.length} other open pull requests.`
+                )
+                .write();
+              return;
+            }
+
+            const advice =
+              'Rename the file in THIS pull request to a fresh version, past the ' +
+              'newest one on staging and unused by any other open pull request. ' +
+              'Two files that share a version are one migration to migrate.sh: it ' +
+              'applies the first, skips the second in silence, and the skip surfaces ' +
+              'as a refused deploy a release later.';
+
+            await core.summary
+              .addHeading('Migration version collision', 3)
+              .addRaw(problems.map((p) => `<pre>${p}</pre>`).join(''))
+              .addRaw(advice)
+              .write();
+
+            core.setFailed(`${problems.join('\n\n')}\n\n${advice}`);
