@@ -86,17 +86,31 @@ jobs:
             const self = context.payload.pull_request;
             const DIR = 'supabase/migrations/';
 
-            // supabase names these <version>_<name>.sql and migrate.sh takes the
-            // version to be everything before the first underscore, so take it the
-            // same way rather than assuming 14 digits. Nested paths and non-.sql
-            // files are not migrations and are ignored, exactly as the directory
-            // scan in migrate.sh ignores them.
+            // Derived exactly as migrate.sh derives it, because a version this disagrees with is a
+            // collision this cannot see:
+            //
+            //     base="$(basename "$f" .sql)"   ->  drop the .sql
+            //     echo "${base%%_*}"             ->  everything before the FIRST underscore,
+            //                                        or the whole name when there is no underscore
+            //
+            // That last clause is the one worth spelling out. `20261204120000.sql` has no underscore and
+            // is still version 20261204120000 to migrate.sh, so it collides with
+            // `20261204120000_add_table.sql`. An earlier version of this required an underscore and
+            // silently ignored such a file, which is the one outcome this check exists to prevent.
+            //
+            // Nested paths and non-.sql files are not migrations and are ignored, exactly as the
+            // directory scan in migrate.sh ignores them.
             const versionOf = (path) => {
               if (!path.startsWith(DIR)) return null;
               const base = path.slice(DIR.length);
               if (base.includes('/') || !base.endsWith('.sql')) return null;
-              const m = /^([^_]+)_/.exec(base);
-              return m ? m[1] : null;
+              const stem = base.slice(0, -'.sql'.length);
+              const underscore = stem.indexOf('_');
+              const version = underscore === -1 ? stem : stem.slice(0, underscore);
+              // A leading underscore leaves this empty. migrate.sh would call that a version too, but an
+              // empty one cannot be renamed to anything useful, so say nothing rather than report a
+              // collision whose advice would be meaningless.
+              return version || null;
             };
 
             // Only files the PR INTRODUCES. A `modified` migration already has its
