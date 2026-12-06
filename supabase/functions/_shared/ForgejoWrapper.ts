@@ -986,6 +986,32 @@ export async function listRecentCommits(
   }));
 }
 
+/** A branch or tag (`refs/heads/x`, `refs/tags/x`) and the commit it points at. */
+export type RefTip = { ref: string; sha: string };
+
+/**
+ * Every branch and tag of the repo, all pages, each with the commit it points at (an annotated tag is given by
+ * its commit, not the tag object). listRecentCommits reads only the default branch, and deleting a repo deletes
+ * every ref, so this is how work on another branch or a tag is seen. Null when the repo is gone.
+ */
+export async function listRefTips(config: ForgejoConfig, repository: string): Promise<RefTip[] | null> {
+  const path = `/repos/${repoPath(repository)}`;
+  const branches = await listPages<{ name: string; commit?: { id?: string } }>(
+    config,
+    `${path}/branches`,
+    "branches read",
+    true
+  );
+  if (branches === null) return null;
+  const tags = await listPages<{ name: string; commit?: { sha?: string } }>(config, `${path}/tags`, "tags read", true);
+  if (tags === null) return null;
+  // A tip Forgejo leaves without a commit gets an empty sha, which matches no commit and so is never trusted.
+  return [
+    ...branches.map((b) => ({ ref: `refs/heads/${b.name}`, sha: b.commit?.id ?? "" })),
+    ...tags.map((t) => ({ ref: `refs/tags/${t.name}`, sha: t.commit?.sha ?? "" }))
+  ];
+}
+
 /** Deletes the repo. False when it was already gone. */
 export async function deleteRepo(config: ForgejoConfig, repository: string): Promise<boolean> {
   const res = await forgejo(config, "DELETE", `/repos/${repoPath(repository)}`);
@@ -1024,13 +1050,23 @@ type ForgejoTeam = {
 /**
  * Every item of a list endpoint. A short page doesn't end the list: Forgejo caps `limit` at
  * [api].MAX_RESPONSE_ITEMS, which an operator may set below 50. So the list ends at X-Total-Count, or at an
- * empty page when Forgejo doesn't send the count.
+ * empty page when Forgejo doesn't send the count. When `goneIsNull`, a 404 (the repo or org is gone) is null;
+ * otherwise it throws.
  */
-async function listAll<T>(config: ForgejoConfig, path: string, what: string): Promise<T[]> {
+async function listPages<T>(
+  config: ForgejoConfig,
+  path: string,
+  what: string,
+  goneIsNull: boolean
+): Promise<T[] | null> {
   const items: T[] = [];
   const separator = path.includes("?") ? "&" : "?";
   for (let page = 1; page <= 1000; page++) {
     const res = await forgejo(config, "GET", `${path}${separator}page=${page}&limit=50`);
+    if (goneIsNull && res.status === 404) {
+      await res.body?.cancel();
+      return null;
+    }
     if (!res.ok) throw await failure(res, what);
     const total = res.headers.get("X-Total-Count");
     const batch = (await res.json()) as T[];
@@ -1038,6 +1074,10 @@ async function listAll<T>(config: ForgejoConfig, path: string, what: string): Pr
     if (batch.length === 0 || (total !== null && items.length >= Number(total))) return items;
   }
   throw new Error(`Forgejo ${what} failed: the list didn't end`);
+}
+
+async function listAll<T>(config: ForgejoConfig, path: string, what: string): Promise<T[]> {
+  return (await listPages<T>(config, path, what, false)) as T[];
 }
 
 /**

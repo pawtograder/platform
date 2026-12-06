@@ -1,11 +1,18 @@
 import { assertEquals, assertRejects } from "jsr:@std/assert@^1";
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
-import { deleteRepo, type ForgejoConfig, listRecentCommits } from "../_shared/ForgejoWrapper.ts";
+import {
+  deleteRepo,
+  type ForgejoConfig,
+  listRecentCommits,
+  listRefTips,
+  type RefTip
+} from "../_shared/ForgejoWrapper.ts";
 import { UserVisibleError } from "../_shared/HandlerUtils.ts";
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
 import {
   assertForgejoRepositoriesHaveOnlyTemplateCommits,
   deleteForgejoRepositoriesSynchronously,
+  forgejoRefsHaveOnlyCheckedCommits,
   forgejoUntouchedRecheck,
   handoutBaseline
 } from "./forgejoCleanup.ts";
@@ -70,6 +77,15 @@ function commits(map: Record<string, string[] | null | Error>) {
     return Promise.resolve(value == null ? null : summaries(value));
   };
 }
+/** A repo's branches and tags: main at its newest commit (as `list` gives it), plus `extra`. Gone is null. */
+function tips(list: typeof listRecentCommits, extra: Record<string, RefTip[]> = {}) {
+  return async (c: ForgejoConfig, repository: string) => {
+    const found = await list(c, repository);
+    if (found === null) return null;
+    const main = found.length > 0 ? [{ ref: "refs/heads/main", sha: found[0].sha }] : [];
+    return [...main, ...(extra[repository] ?? [])];
+  };
+}
 
 Deno.test("Forgejo safety check: only a known commit, or history from the handout, passes", async () => {
   const list = commits({
@@ -90,7 +106,8 @@ Deno.test("Forgejo safety check: only a known commit, or history from the handou
       { repository: null, synced_handout_sha: null }
     ],
     "org/handout",
-    list
+    list,
+    tips(list)
   );
 });
 
@@ -110,7 +127,8 @@ Deno.test("Forgejo safety check: a repo generated from the handout passes even t
       { repository: "org/group-generated", synced_handout_sha: null }
     ],
     "org/handout",
-    list
+    list,
+    tips(list)
   );
   assertEquals(baseline?.oldest, "h1");
 });
@@ -127,7 +145,8 @@ Deno.test("Forgejo safety check: a push on top of the generated commit refuses t
           config,
           [{ repository: "org/worked", synced_handout_sha: null }],
           "org/handout",
-          list
+          list,
+          tips(list)
         ),
       UserVisibleError,
       "org/worked has been modified beyond the template"
@@ -143,7 +162,8 @@ Deno.test("Forgejo safety check: a student commit refuses the delete", async () 
         config,
         [{ repository: "org/worked", synced_handout_sha: null }],
         "org/handout",
-        list
+        list,
+        tips(list)
       ),
     UserVisibleError
   );
@@ -159,7 +179,8 @@ Deno.test("Forgejo safety check: a repo or handout it can't read refuses rather 
           config,
           [{ repository: "org/student", synced_handout_sha: null }],
           "org/handout",
-          list
+          list,
+          tips(list)
         ),
       UserVisibleError,
       "couldn't"
@@ -368,7 +389,8 @@ Deno.test("Forgejo safety check: preflight runs concurrently with a five-request
       active--;
       checked++;
       return summaries(["h1"]);
-    }
+    },
+    () => Promise.resolve([{ ref: "refs/heads/main", sha: "h1" }])
   );
   assertEquals(peak, 5);
   assertEquals(checked, 13);
@@ -397,7 +419,7 @@ Deno.test("recheck: student repos are compared with the preflight's baseline aga
     { repository: "org/gone", synced_handout_sha: null }
   ];
   const list = commits({ "org/generated": ["g1:t2"], "org/pushed": ["s1:t9", "g1:t2"], "org/handout": new Error("x") });
-  const recheck = forgejoUntouchedRecheck(config, baseline, repos, list);
+  const recheck = forgejoUntouchedRecheck(config, baseline, repos, list, tips(list));
   assertEquals(await recheck(target("org/generated")), true);
   assertEquals(await recheck(target("org/gone")), true);
   assertEquals(await recheck(target("org/pushed")), false);
@@ -407,4 +429,98 @@ Deno.test("recheck: student repos are compared with the preflight's baseline aga
   // Nor is anything when the preflight had no baseline, or Forgejo isn't configured.
   assertEquals(await forgejoUntouchedRecheck(config, null, repos, list)(target("org/generated")), false);
   assertEquals(await forgejoUntouchedRecheck(null, baseline, repos, list)(target("org/generated")), false);
+});
+
+Deno.test("listRefTips: every branch and tag with the commit it points at, null for a missing repo", async () => {
+  const calls: string[] = [];
+  const answers: Record<string, () => Response> = {
+    "/repos/org/r/branches?page=1&limit=50": () =>
+      new Response('[{"name":"main","commit":{"id":"g1"}},{"name":"wip"}]', { headers: { "X-Total-Count": "2" } }),
+    "/repos/org/r/tags?page=1&limit=50": () =>
+      new Response('[{"name":"v1","id":"tagobj","commit":{"sha":"c1"}}]', { headers: { "X-Total-Count": "1" } })
+  };
+  const answering: ForgejoConfig = {
+    ...config,
+    fetch: (url) => {
+      const path = String(url).replace(`${config.url}/api/v1`, "");
+      calls.push(path);
+      return Promise.resolve(answers[path]?.() ?? new Response("{}", { status: 404 }));
+    }
+  };
+  assertEquals(await listRefTips(answering, "org/r"), [
+    { ref: "refs/heads/main", sha: "g1" },
+    // A tip Forgejo gives without a commit is kept with an empty sha, which never passes the check.
+    { ref: "refs/heads/wip", sha: "" },
+    // An annotated tag is given by its commit, not the tag object.
+    { ref: "refs/tags/v1", sha: "c1" }
+  ]);
+  assertEquals(calls, ["/repos/org/r/branches?page=1&limit=50", "/repos/org/r/tags?page=1&limit=50"]);
+  assertEquals(await listRefTips(forgejoAnswering(404, "{}"), "org/r"), null);
+  await assertRejects(() => listRefTips(forgejoAnswering(500, "{}"), "org/r"));
+});
+
+Deno.test(
+  "Forgejo refs rule: each branch and tag must point at a checked default-branch, handout or synced commit",
+  () => {
+    const baseline = handoutBaseline(summaries(["h2:t2", "h1:t1"]));
+    const main = summaries(["g1:t2"]);
+    const at = (sha: string, ref = "refs/heads/other") => [
+      { ref: "refs/heads/main", sha: "g1" },
+      { ref, sha }
+    ];
+    assertEquals(forgejoRefsHaveOnlyCheckedCommits(null, main, baseline, null), true);
+    assertEquals(forgejoRefsHaveOnlyCheckedCommits(at("g1"), main, baseline, null), true);
+    assertEquals(forgejoRefsHaveOnlyCheckedCommits(at("h1", "refs/tags/v1"), main, baseline, null), true);
+    assertEquals(forgejoRefsHaveOnlyCheckedCommits(at("synced"), main, baseline, "synced"), true);
+    assertEquals(forgejoRefsHaveOnlyCheckedCommits(at("student"), main, baseline, null), false);
+    assertEquals(forgejoRefsHaveOnlyCheckedCommits(at("student", "refs/tags/v1"), main, baseline, null), false);
+    assertEquals(forgejoRefsHaveOnlyCheckedCommits(at(""), main, baseline, null), false);
+  }
+);
+
+Deno.test(
+  "Forgejo safety check: a generated repo with work on another branch or a tag refuses the delete",
+  async () => {
+    // The default branch holds only the generated commit, so it alone would pass; deleting the repo would lose s1.
+    for (const ref of ["refs/heads/feature", "refs/tags/submitted"]) {
+      const list = commits({ "org/handout": ["h1:t1"], "org/generated": ["g1:t1"] });
+      await assertRejects(
+        () =>
+          assertForgejoRepositoriesHaveOnlyTemplateCommits(
+            config,
+            [{ repository: "org/generated", synced_handout_sha: null }],
+            "org/handout",
+            list,
+            tips(list, { "org/generated": [{ ref, sha: "s1" }] })
+          ),
+        UserVisibleError,
+        "org/generated has been modified beyond the template"
+      );
+    }
+  }
+);
+
+Deno.test("Forgejo safety check: refs it can't read refuse rather than pass", async () => {
+  const list = commits({ "org/handout": ["h1:t1"], "org/generated": ["g1:t1"] });
+  await assertRejects(
+    () =>
+      assertForgejoRepositoriesHaveOnlyTemplateCommits(
+        config,
+        [{ repository: "org/generated", synced_handout_sha: null }],
+        "org/handout",
+        list,
+        () => Promise.reject(new Error("500"))
+      ),
+    UserVisibleError,
+    "couldn't check org/generated"
+  );
+});
+
+Deno.test("recheck: a branch pushed since the preflight keeps a generated repo from being deleted", async () => {
+  const baseline = handoutBaseline(summaries(["h1:t1"]));
+  const repos = [{ repository: "org/generated", synced_handout_sha: null }];
+  const list = commits({ "org/generated": ["g1:t1"] });
+  assertEquals(await forgejoUntouchedRecheck(config, baseline, repos, list, tips(list))(target("org/generated")), true);
+  const pushed = tips(list, { "org/generated": [{ ref: "refs/heads/feature", sha: "s1" }] });
+  assertEquals(await forgejoUntouchedRecheck(config, baseline, repos, list, pushed)(target("org/generated")), false);
 });

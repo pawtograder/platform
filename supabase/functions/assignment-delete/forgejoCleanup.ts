@@ -4,6 +4,8 @@ import {
   deleteRepo,
   type ForgejoConfig,
   listRecentCommits,
+  listRefTips,
+  type RefTip,
   STALE_CLAIM_MINUTES
 } from "../_shared/ForgejoWrapper.ts";
 import { UserVisibleError } from "../_shared/HandlerUtils.ts";
@@ -55,6 +57,44 @@ export function forgejoRepoHasOnlyHandoutCommits(
 }
 
 /**
+ * True when every branch and tag of the repo points at a commit already known to hold no student work: a commit on
+ * the default branch that forgejoRepoHasOnlyHandoutCommits just passed, a handout commit, or the handout commit last
+ * synced into it. Any other tip is refused, however its files look, because deleting the repo deletes every ref and
+ * listRecentCommits reads only the default branch. Gone (null) passes.
+ */
+export function forgejoRefsHaveOnlyCheckedCommits(
+  tips: RefTip[] | null,
+  defaultBranch: CommitSummary[],
+  baseline: HandoutBaseline,
+  syncedHandoutSha: string | null
+): boolean {
+  if (!tips) return true;
+  const known = new Set(defaultBranch.map((c) => c.sha));
+  return tips.every(
+    (tip) => tip.sha !== "" && (known.has(tip.sha) || baseline.shas.has(tip.sha) || tip.sha === syncedHandoutSha)
+  );
+}
+
+/**
+ * The whole check of one student repo, for the preflight and the recheck before a delete: its default branch holds
+ * only the handout (forgejoRepoHasOnlyHandoutCommits), and so do its other branches and its tags
+ * (forgejoRefsHaveOnlyCheckedCommits). An empty or gone repo has no refs to read.
+ */
+export async function forgejoRepoIsUntouched(
+  config: ForgejoConfig,
+  repository: string,
+  baseline: HandoutBaseline,
+  syncedHandoutSha: string | null,
+  list: typeof listRecentCommits = listRecentCommits,
+  refs: typeof listRefTips = listRefTips
+): Promise<boolean> {
+  const commits = await list(config, repository);
+  if (!forgejoRepoHasOnlyHandoutCommits(commits, baseline, syncedHandoutSha)) return false;
+  if (!commits || commits.length === 0) return true;
+  return forgejoRefsHaveOnlyCheckedCommits(await refs(config, repository), commits, baseline, syncedHandoutSha);
+}
+
+/**
  * Forgejo preflight. Returns the handout baseline it checked against (null when there was nothing to check), for
  * the recheck right before a repo is deleted outright.
  *
@@ -65,7 +105,8 @@ export async function assertForgejoRepositoriesHaveOnlyTemplateCommits(
   config: ForgejoConfig,
   repositories: ForgejoRepositoryRow[],
   templateRepo: string | null,
-  list: typeof listRecentCommits = listRecentCommits
+  list: typeof listRecentCommits = listRecentCommits,
+  refs: typeof listRefTips = listRefTips
 ): Promise<HandoutBaseline | null> {
   if (!repositories.some((repo) => repo.repository)) return null;
   if (!templateRepo) {
@@ -87,17 +128,17 @@ export async function assertForgejoRepositoriesHaveOnlyTemplateCommits(
   // Bound host load while avoiding one network round trip per student in sequence.
   const check = async (repo: ForgejoRepositoryRow) => {
     if (!repo.repository) return;
-    let commits: CommitSummary[] | null;
+    let untouched: boolean;
     try {
-      commits = await list(config, repo.repository);
+      untouched = await forgejoRepoIsUntouched(config, repo.repository, baseline, repo.synced_handout_sha, list, refs);
     } catch (error) {
-      console.error(`Error reading the commits of ${repo.repository}:`, error);
+      console.error(`Error reading the commits or refs of ${repo.repository}:`, error);
       throw new UserVisibleError(
         `Cannot delete assignment: couldn't check ${repo.repository} on Forgejo for student work. Try again later.`,
         503
       );
     }
-    if (!forgejoRepoHasOnlyHandoutCommits(commits, baseline, repo.synced_handout_sha)) {
+    if (!untouched) {
       throw new UserVisibleError(modifiedRepositoryMessage(repo.repository), 400);
     }
   };
@@ -110,14 +151,16 @@ export async function assertForgejoRepositoriesHaveOnlyTemplateCommits(
 /**
  * The check deleteForgejoRepositoriesSynchronously runs on a student repo just before deleting it, against the
  * preflight's baseline: a push that landed since the preflight keeps the repo (it gets archived instead). A
- * student repo the preflight never saw, or any repo when there was no baseline, is never deleted outright. The
- * handout is not rechecked: it is staff's, and the preflight compared students against it.
+ * student repo the preflight never saw, or any repo when there was no baseline, is never deleted outright. Its
+ * other branches and tags are checked again too (forgejoRepoIsUntouched). The handout is not rechecked: it is
+ * staff's, and the preflight compared students against it.
  */
 export function forgejoUntouchedRecheck(
   config: ForgejoConfig | null,
   baseline: HandoutBaseline | null,
   repositories: ForgejoRepositoryRow[],
-  list: typeof listRecentCommits = listRecentCommits
+  list: typeof listRecentCommits = listRecentCommits,
+  refs: typeof listRefTips = listRefTips
 ): (target: GitHubRepoTarget) => Promise<boolean> {
   const synced = new Map<string, string | null>();
   for (const repo of repositories) {
@@ -127,7 +170,7 @@ export function forgejoUntouchedRecheck(
     if (target.kind !== "student") return true;
     const name = target.fullName.toLowerCase();
     if (!config || !baseline || !synced.has(name)) return false;
-    return forgejoRepoHasOnlyHandoutCommits(await list(config, name), baseline, synced.get(name) ?? null);
+    return await forgejoRepoIsUntouched(config, name, baseline, synced.get(name) ?? null, list, refs);
   };
 }
 
