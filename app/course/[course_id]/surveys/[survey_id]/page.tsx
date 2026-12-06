@@ -246,6 +246,10 @@ export default function SurveyTakingPage() {
   // latest press whose request was sent. A check must not overrule a later Complete that was sent.
   const submitCheckGenerationRef = useRef(0);
   const lastSentSubmitGenerationRef = useRef(0);
+  // The last Complete was sent and failed, and its alert is up. Learning meanwhile that the row is
+  // submitted (by an earlier Complete whose reply was lost) must not clear that alert, report a
+  // submit or replace the answers typed for the failed one: see noteSubmittedResponse.
+  const sentCompleteFailedRef = useRef(false);
   const checkSubmitOnReconnectRef = useRef<() => Promise<void>>(async () => {});
   // Counts Complete presses, so a reconnect read started before a later Complete can tell its
   // answer is out of date.
@@ -583,6 +587,14 @@ export default function SurveyTakingPage() {
     [allowResponseEditing]
   );
 
+  // The row turned out to be submitted. Normally say so. While the alert for a later Complete that
+  // was sent and failed is up, only record it, so drafts aren't sent as drafts over it: the failed
+  // Complete's alert and answers stay, and the student isn't told it was submitted.
+  const noteSubmittedResponse = (row: SurveyResponse) => {
+    if (sentCompleteFailedRef.current) responseStateRef.current = "submitted";
+    else showSubmittedResponse(row);
+  };
+
   const handleSurveyComplete = useCallback(
     async (surveyModel: Model, options?: CompleteEvent) => {
       if (!private_profile_id || !surveyId) {
@@ -595,6 +607,7 @@ export default function SurveyTakingPage() {
 
       setIsSubmitting(true);
       setSubmitError(null);
+      sentCompleteFailedRef.current = false;
       submitGenerationRef.current += 1;
       isSubmittingRef.current = true;
       // SurveyJS has already switched to its completed page. Say the answers are on their way
@@ -656,6 +669,7 @@ export default function SurveyTakingPage() {
         router.push(`/course/${course_id}/surveys`);
       } catch (error) {
         console.error("Error submitting survey:", error);
+        if (sentOnline && outcome === "failed") sentCompleteFailedRef.current = true;
         // Back to the form, on the same page and with the answers, so the student can see them
         // and press Complete again. clear(false, false) keeps the data and the current page.
         options?.clearSaveMessages();
@@ -719,12 +733,8 @@ export default function SurveyTakingPage() {
     // A later Complete pressed offline sent nothing, so the earlier one still decides.
     const laterCompleteRan = lastSentSubmitGenerationRef.current > submitCheckGenerationRef.current;
     if (holdsSubmission(row, sentData)) {
-      if (laterCompleteRan) {
-        responseStateRef.current = "submitted";
-        setSubmittedSinceLoad(true);
-      } else {
-        showSubmittedResponse(row);
-      }
+      if (laterCompleteRan) responseStateRef.current = "submitted";
+      else noteSubmittedResponse(row);
     } else if (!laterCompleteRan) {
       setSubmitError(
         row === undefined
@@ -799,10 +809,13 @@ export default function SurveyTakingPage() {
       // can only be refused again.
       const row = await readStoredResponse(attempt.signal);
       if (attempt.signal.aborted || !row?.is_submitted) throw error;
-      showSubmittedResponse(row);
+      noteSubmittedResponse(row);
       // A survey that allows editing still takes the edit, now as a change to the submitted
       // response. responseStateRef now says submitted, so a refusal of that ends above.
       if (canAutosaveRef.current()) await saveDraft(responseData, attempt);
+      // The answers on screen stayed (a failed Complete's alert is up) but can't be saved: say so
+      // rather than report them saved.
+      else if (sentCompleteFailedRef.current) throw new SaveRefusedError(error);
     }
   };
   saveDraftRef.current = saveDraft;

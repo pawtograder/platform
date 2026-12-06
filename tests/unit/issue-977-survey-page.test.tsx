@@ -336,6 +336,54 @@ test("a check for an earlier Complete doesn't clear the failure of a later one t
   expect(screen.getByRole("alert")).toHaveTextContent("Internal error");
 });
 
+test("a refused recovery draft doesn't clear a later sent Complete's failure on a survey without editing", async () => {
+  mockSurveyRow.allow_response_editing = false;
+  loadedRow = row("Draft", false);
+  render(<SurveyTakingPage />);
+  await settle();
+  // Complete A is sent, then the connection drops before the reply. A did land.
+  const submitA = deferred<{ error: unknown }>();
+  mockWrite.mockReturnValueOnce(submitA.promise);
+  completeWith("A");
+  await settle();
+  setOnline(false);
+  submitA.resolve({ error: new TypeError("Failed to fetch") });
+  await settle();
+  // Back online: the check for A starts reading, and its reply is held.
+  const staleRead = deferred<{ data: unknown; error: unknown }>();
+  mockRead.mockReturnValueOnce(staleRead.promise);
+  setOnline(true);
+  act(() => window.dispatchEvent(new Event("online")));
+  await settle();
+  // Complete B is sent and the server rejects it outright. Its recovery draft is then refused,
+  // because A's submission is stored, and the read after the refusal finds A's submitted row.
+  mockWrite
+    .mockResolvedValueOnce({ data: null, error: { code: "XX000", message: "Internal error" } })
+    .mockResolvedValueOnce({ data: null, error: refused });
+  mockRead.mockResolvedValueOnce({ data: row("A"), error: null });
+  const b = model("B");
+  act(() => {
+    props().onComplete!(b, {
+      showSaveInProgress: jest.fn(),
+      clearSaveMessages: jest.fn(),
+      showSaveSuccess: jest.fn()
+    } as unknown as CompleteEvent);
+  });
+  await settle();
+  expect(mockWriteData.at(-1)).toMatchObject({ response: { q1: "B" }, is_submitted: false });
+  // B's failure stands: the alert stays, no success toast, and the status doesn't claim "Saved".
+  expect(screen.getByRole("alert")).toHaveTextContent("Internal error");
+  expect(mockToast).not.toHaveBeenCalled();
+  expect(screen.queryByText("Saved")).toBeNull();
+  expect(screen.getByText(/no longer accepts changes/)).toBeTruthy();
+  // A's stale read lands too, and still doesn't override B.
+  mockRead.mockResolvedValue({ data: row("A"), error: null });
+  staleRead.resolve({ data: row("A"), error: null });
+  await settle();
+  expect(mockToast).not.toHaveBeenCalled();
+  expect(screen.getByRole("alert")).toHaveTextContent("Internal error");
+});
+
 test("a reconnect check that loses the network again stays pending for the next reconnect", async () => {
   render(<SurveyTakingPage />);
   await settle();
