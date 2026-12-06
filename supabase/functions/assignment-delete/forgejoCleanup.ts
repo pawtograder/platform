@@ -14,7 +14,6 @@ import { type GitHubRepoTarget, hasOnlyHandoutCommits, modifiedRepositoryMessage
 
 export type ForgejoRepositoryRow = { repository: string | null; synced_handout_sha: string | null };
 
-/** What a student repo is compared with: the handout's recent commits and the trees they record. */
 export type HandoutBaseline = { shas: Set<string>; trees: Set<string>; oldest: string | undefined };
 
 export function handoutBaseline(commits: CommitSummary[] | null): HandoutBaseline {
@@ -26,15 +25,7 @@ export function handoutBaseline(commits: CommitSummary[] | null): HandoutBaselin
   };
 }
 
-/**
- * True when a Forgejo student repo holds nothing but the handout. forgejo-reconciler makes student and group repos
- * with Forgejo's generate-from-template, which writes one new commit with the handout's tree: its sha is in no
- * handout history and nothing records it. So a repo with a single commit passes when that commit is a handout
- * commit, the handout commit last synced into it, or has the same tree as a handout commit (the files are exactly
- * the handout's, however the commit was made). A single commit with any other content is not trusted: a student
- * can replace the history. More than one commit is judged by the rule GitHub uses, so a commit on top of the
- * generated one is student work. Gone (null) and empty repos pass.
- */
+/** Generate-from-template writes one unrecorded commit with the handout's tree, so a lone commit may match by tree. */
 export function forgejoRepoHasOnlyHandoutCommits(
   commits: CommitSummary[] | null,
   baseline: HandoutBaseline,
@@ -56,12 +47,7 @@ export function forgejoRepoHasOnlyHandoutCommits(
   );
 }
 
-/**
- * True when every branch and tag of the repo points at a commit already known to hold no student work: a commit on
- * the default branch that forgejoRepoHasOnlyHandoutCommits just passed, a handout commit, or the handout commit last
- * synced into it. Any other tip is refused, however its files look, because deleting the repo deletes every ref and
- * listRecentCommits reads only the default branch. Gone (null) passes.
- */
+/** Deleting a repo deletes every ref, and listRecentCommits reads only the default branch. */
 export function forgejoRefsHaveOnlyCheckedCommits(
   tips: RefTip[] | null,
   defaultBranch: CommitSummary[],
@@ -75,11 +61,6 @@ export function forgejoRefsHaveOnlyCheckedCommits(
   );
 }
 
-/**
- * The whole check of one student repo, for the preflight and the recheck before a delete: its default branch holds
- * only the handout (forgejoRepoHasOnlyHandoutCommits), and so do its other branches and its tags
- * (forgejoRefsHaveOnlyCheckedCommits). An empty or gone repo has no refs to read.
- */
 export async function forgejoRepoIsUntouched(
   config: ForgejoConfig,
   repository: string,
@@ -95,8 +76,7 @@ export async function forgejoRepoIsUntouched(
 }
 
 /**
- * Forgejo preflight. Returns the handout baseline it checked against (null when there was nothing to check), for
- * the recheck right before a repo is deleted outright.
+ * Forgejo preflight.
  *
  * One difference: GitHub lets the delete go ahead when it can't read a repo. Here only a repo that is gone
  * (or still empty) passes; any other failure refuses, because the repos are deleted next and nothing was checked.
@@ -148,13 +128,7 @@ export async function assertForgejoRepositoriesHaveOnlyTemplateCommits(
   return baseline;
 }
 
-/**
- * The check deleteForgejoRepositoriesSynchronously runs on a student repo just before deleting it, against the
- * preflight's baseline: a push that landed since the preflight keeps the repo (it gets archived instead). A
- * student repo the preflight never saw, or any repo when there was no baseline, is never deleted outright. Its
- * other branches and tags are checked again too (forgejoRepoIsUntouched). The handout is not rechecked: it is
- * staff's, and the preflight compared students against it.
- */
+/** Catches pushes since the preflight; the handout is staff's, so it isn't rechecked. */
 export function forgejoUntouchedRecheck(
   config: ForgejoConfig | null,
   baseline: HandoutBaseline | null,
@@ -180,10 +154,8 @@ export type ForgejoCleanupCounts = { deleted: number; queued: number; skipped: n
  * Deletes a small batch outright, as deleteGitHubRepositoriesSynchronously does. Runs after the database delete
  * has committed, so it never throws. delete_assignment_with_all_data has already queued every target in
  * forgejo_repo_archives; each one is claimed the way forgejo-reconciler claims it, so a repo the reconciler is
- * archiving (and may already have renamed, freeing its name for a new repo) is never deleted here. Once claimed,
- * `untouched` (see forgejoUntouchedRecheck) looks at the repo again, and one a student pushed to since the
- * preflight is released to the reconciler to archive rather than deleted. Anything not deleted here stays queued,
- * and the reconciler archives it.
+ * archiving (and may already have renamed, freeing its name for a new repo) is never deleted here. Anything not
+ * deleted here stays queued, and the reconciler archives it.
  */
 export async function deleteForgejoRepositoriesSynchronously(
   supabase: SupabaseClient<Database>,

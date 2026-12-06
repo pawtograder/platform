@@ -63,7 +63,6 @@ Deno.test("deleteRepo: true when deleted, false when already gone, and other fai
 });
 
 const config = forgejoAnswering(500, "{}");
-/** "sha" or "sha:tree" per commit, newest first. A commit given without a tree gets a tree of its own. */
 function summaries(list: string[]) {
   return list.map((entry) => {
     const [sha, tree] = entry.split(":");
@@ -77,7 +76,6 @@ function commits(map: Record<string, string[] | null | Error>) {
     return Promise.resolve(value == null ? null : summaries(value));
   };
 }
-/** A repo's branches and tags: main at its newest commit (as `list` gives it), plus `extra`. Gone is null. */
 function tips(list: typeof listRecentCommits, extra: Record<string, RefTip[]> = {}) {
   return async (c: ForgejoConfig, repository: string) => {
     const found = await list(c, repository);
@@ -112,7 +110,6 @@ Deno.test("Forgejo safety check: only a known commit, or history from the handou
 });
 
 Deno.test("Forgejo safety check: a repo generated from the handout passes even though its commit is new", async () => {
-  // Forgejo's generate-from-template writes one new commit with the handout's tree; nothing records its sha.
   const list = commits({
     "org/handout": ["h2:t2", "h1:t1"],
     "org/generated": ["g1:t2"],
@@ -406,7 +403,6 @@ Deno.test("small batch: a repo pushed to since the preflight is released for arc
     });
     assertEquals(removed, []);
     assertEquals(counts, { deleted: 0, queued: 1, skipped: 0 });
-    // The claim is cleared (filtered on its own token) so the reconciler's next pass archives the repo.
     assertEquals(log, ["find org/a", "claim 1", "done 1 claimed_at if claim claim-1 pending true"]);
   }
 });
@@ -424,9 +420,7 @@ Deno.test("recheck: student repos are compared with the preflight's baseline aga
   assertEquals(await recheck(target("org/gone")), true);
   assertEquals(await recheck(target("org/pushed")), false);
   assertEquals(await recheck(target("org/handout", "template")), true);
-  // A student repo the preflight never checked is never deleted outright.
   assertEquals(await recheck(target("org/unchecked")), false);
-  // Nor is anything when the preflight had no baseline, or Forgejo isn't configured.
   assertEquals(await forgejoUntouchedRecheck(config, null, repos, list)(target("org/generated")), false);
   assertEquals(await forgejoUntouchedRecheck(null, baseline, repos, list)(target("org/generated")), false);
 });
@@ -449,9 +443,7 @@ Deno.test("listRefTips: every branch and tag with the commit it points at, null 
   };
   assertEquals(await listRefTips(answering, "org/r"), [
     { ref: "refs/heads/main", sha: "g1" },
-    // A tip Forgejo gives without a commit is kept with an empty sha, which never passes the check.
     { ref: "refs/heads/wip", sha: "" },
-    // An annotated tag is given by its commit, not the tag object.
     { ref: "refs/tags/v1", sha: "c1" }
   ]);
   assertEquals(calls, ["/repos/org/r/branches?page=1&limit=50", "/repos/org/r/tags?page=1&limit=50"]);
@@ -481,7 +473,6 @@ Deno.test(
 Deno.test(
   "Forgejo safety check: a generated repo with work on another branch or a tag refuses the delete",
   async () => {
-    // The default branch holds only the generated commit, so it alone would pass; deleting the repo would lose s1.
     for (const ref of ["refs/heads/feature", "refs/tags/submitted"]) {
       const list = commits({ "org/handout": ["h1:t1"], "org/generated": ["g1:t1"] });
       await assertRejects(

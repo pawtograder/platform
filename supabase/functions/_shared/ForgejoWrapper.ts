@@ -956,15 +956,9 @@ export async function archiveRepo(
   return destination;
 }
 
-/** A commit and the tree it records. `tree` is null only if Forgejo leaves it out. */
 export type CommitSummary = { sha: string; tree: string | null };
 
-/**
- * The newest commits on the default branch, newest first: one page, at most `limit` (Forgejo may cap it lower at
- * [api].MAX_RESPONSE_ITEMS). Null when the repo is gone, and empty when it has no commits yet (409). Each carries
- * its tree, because a repo Forgejo generates from a template starts with a new commit of its own that has the
- * template's tree, so its sha appears nowhere in the template's history.
- */
+/** Trees are needed: a template-generated repo starts with a new commit whose sha is in no handout history. */
 export async function listRecentCommits(
   config: ForgejoConfig,
   repository: string,
@@ -986,14 +980,9 @@ export async function listRecentCommits(
   }));
 }
 
-/** A branch or tag (`refs/heads/x`, `refs/tags/x`) and the commit it points at. */
 export type RefTip = { ref: string; sha: string };
 
-/**
- * Every branch and tag of the repo, all pages, each with the commit it points at (an annotated tag is given by
- * its commit, not the tag object). listRecentCommits reads only the default branch, and deleting a repo deletes
- * every ref, so this is how work on another branch or a tag is seen. Null when the repo is gone.
- */
+/** Forgejo gives an annotated tag's commit sha, not the tag object's. */
 export async function listRefTips(config: ForgejoConfig, repository: string): Promise<RefTip[] | null> {
   const path = `/repos/${repoPath(repository)}`;
   const branches = await listPages<{ name: string; commit?: { id?: string } }>(
@@ -1005,7 +994,6 @@ export async function listRefTips(config: ForgejoConfig, repository: string): Pr
   if (branches === null) return null;
   const tags = await listPages<{ name: string; commit?: { sha?: string } }>(config, `${path}/tags`, "tags read", true);
   if (tags === null) return null;
-  // A tip Forgejo leaves without a commit gets an empty sha, which matches no commit and so is never trusted.
   return [
     ...branches.map((b) => ({ ref: `refs/heads/${b.name}`, sha: b.commit?.id ?? "" })),
     ...tags.map((t) => ({ ref: `refs/tags/${t.name}`, sha: t.commit?.sha ?? "" }))
@@ -1050,8 +1038,7 @@ type ForgejoTeam = {
 /**
  * Every item of a list endpoint. A short page doesn't end the list: Forgejo caps `limit` at
  * [api].MAX_RESPONSE_ITEMS, which an operator may set below 50. So the list ends at X-Total-Count, or at an
- * empty page when Forgejo doesn't send the count. When `goneIsNull`, a 404 (the repo or org is gone) is null;
- * otherwise it throws.
+ * empty page when Forgejo doesn't send the count.
  */
 async function listPages<T>(
   config: ForgejoConfig,
