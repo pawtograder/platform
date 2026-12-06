@@ -292,6 +292,82 @@ test("a reconnect read that started before a later Complete doesn't decide that 
   expect(mockToast).toHaveBeenCalledTimes(1);
 });
 
+function completeWith(answer: string) {
+  act(() => {
+    props().onComplete!(model(answer), {
+      showSaveInProgress: jest.fn(),
+      clearSaveMessages: jest.fn(),
+      showSaveSuccess: jest.fn()
+    } as unknown as CompleteEvent);
+  });
+}
+const setOnline = (online: boolean) =>
+  Object.defineProperty(navigator, "onLine", { configurable: true, value: online });
+
+test("a check for an earlier Complete doesn't clear the failure of a later one that was sent", async () => {
+  render(<SurveyTakingPage />);
+  await settle();
+  // Complete A is sent, then the connection drops before the reply.
+  const submitA = deferred<{ error: unknown }>();
+  mockWrite.mockReturnValueOnce(submitA.promise);
+  completeWith("A");
+  await settle();
+  setOnline(false);
+  submitA.resolve({ error: new TypeError("Failed to fetch") });
+  await settle();
+  // Back online: the check for A starts reading, and its reply is held.
+  const staleRead = deferred<{ data: unknown; error: unknown }>();
+  mockRead.mockReturnValueOnce(staleRead.promise);
+  setOnline(true);
+  act(() => window.dispatchEvent(new Event("online")));
+  await settle();
+  // Complete B is sent online and the server rejects it outright.
+  mockWrite.mockResolvedValueOnce({ data: null, error: { code: "XX000", message: "Internal error" } });
+  completeWith("B");
+  await settle();
+  expect(screen.getByRole("alert")).toHaveTextContent("Internal error");
+  // A's read lands (holding A), and the check for A runs again and finds A submitted.
+  mockRead.mockResolvedValueOnce({ data: row("A"), error: null });
+  staleRead.resolve({ data: row("A"), error: null });
+  await settle();
+  expect(mockRead).toHaveBeenCalledTimes(2);
+  // B's failure stands: no success toast, the alert stays, and B's answers aren't replaced.
+  expect(mockToast).not.toHaveBeenCalled();
+  expect(screen.getByRole("alert")).toHaveTextContent("Internal error");
+});
+
+test("a reconnect check that loses the network again stays pending for the next reconnect", async () => {
+  render(<SurveyTakingPage />);
+  await settle();
+  const submit = deferred<{ error: unknown }>();
+  mockWrite.mockReturnValueOnce(submit.promise);
+  completeWith("New");
+  await settle();
+  setOnline(false);
+  submit.resolve({ error: new TypeError("Failed to fetch") });
+  await settle();
+  // Back online, but the connection drops again during the read.
+  const read = deferred<{ data: unknown; error: unknown }>();
+  mockRead.mockReturnValueOnce(read.promise);
+  setOnline(true);
+  act(() => window.dispatchEvent(new Event("online")));
+  await settle();
+  setOnline(false);
+  read.resolve({ data: null, error: new TypeError("Failed to fetch") });
+  await settle();
+  expect(screen.getByRole("alert")).toHaveTextContent("may not have been submitted");
+  // No draft went out meanwhile: the queue is still paused for the check.
+  expect(mockWrite).toHaveBeenCalledTimes(1);
+  // The next reconnect checks again and decides.
+  mockRead.mockResolvedValueOnce({ data: row("New"), error: null });
+  setOnline(true);
+  act(() => window.dispatchEvent(new Event("online")));
+  await settle();
+  expect(mockRead).toHaveBeenCalledTimes(2);
+  expect(mockToast).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
 /** A Supabase access token (a JWT) that expires `secondsFromNow` from the faked clock's now. */
 function accessToken(secondsFromNow: number): string {
   const encode = (value: object) =>

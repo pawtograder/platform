@@ -31,10 +31,17 @@ function deferred(): Deferred {
 
 /** A fake transport: each request waits until the test settles it. */
 function fakeServer() {
-  const writes: { value: string; signal: AbortSignal; keepalive: boolean; version: number; done: Deferred }[] = [];
-  const save = jest.fn((value: string, { signal, keepalive, version }: SaveAttempt) => {
+  const writes: {
+    value: string;
+    signal: AbortSignal;
+    keepalive: boolean;
+    version: number;
+    sentWithoutKeepalive: () => void;
+    done: Deferred;
+  }[] = [];
+  const save = jest.fn((value: string, { signal, keepalive, version, sentWithoutKeepalive }: SaveAttempt) => {
     const done = deferred();
-    writes.push({ value, signal, keepalive, version, done });
+    writes.push({ value, signal, keepalive, version, sentWithoutKeepalive, done });
     return done.promise;
   });
   return { writes, save };
@@ -254,6 +261,24 @@ describe("SurveyAutosaveQueue", () => {
     queue.schedule("back on the page");
     jest.advanceTimersByTime(1_000);
     expect(server.writes[3]).toMatchObject({ value: "back on the page", keepalive: false });
+  });
+
+  test("a leave sends its own keepalive request when the one in flight went out without keepalive", () => {
+    const server = fakeServer();
+    const queue = makeQueue(server.save);
+
+    queue.schedule("typed");
+    queue.flush({ keepalive: true });
+    // The page had no usable token, so that request went out as an ordinary one.
+    server.writes[0].sentWithoutKeepalive();
+    queue.flush({ keepalive: true });
+    expect(server.writes.map((write) => [write.value, write.keepalive])).toEqual([
+      ["typed", true],
+      ["typed", true]
+    ]);
+    // Once a request has really gone out with keepalive, another leave trusts it.
+    queue.flush({ keepalive: true });
+    expect(server.writes).toHaveLength(2);
   });
 
   test("a second flush on leave does not resend what a keepalive request already carries", () => {
@@ -535,5 +560,25 @@ describe("SurveyAutosaveQueue", () => {
     await settle();
     jest.advanceTimersByTime(60_000);
     expect(server.writes).toHaveLength(1);
+  });
+
+  test("once disposed, a snapshot typed during a failed save still goes out once", async () => {
+    const server = fakeServer();
+    const queue = makeQueue(server.save);
+    queue.schedule("A");
+    jest.advanceTimersByTime(1_000);
+    // B waits for its debounce while A is on the wire; then the student clicks Back.
+    queue.schedule("B");
+    queue.flush();
+    queue.dispose();
+    expect(server.writes.map((write) => write.value)).toEqual(["A"]);
+    server.writes[0].done.reject(new Error("HTTP 503"));
+    await settle();
+    expect(server.writes.map((write) => write.value)).toEqual(["A", "B"]);
+    // Nothing is retried after dispose.
+    server.writes[1].done.reject(new Error("HTTP 503"));
+    await settle();
+    jest.advanceTimersByTime(60_000);
+    expect(server.writes).toHaveLength(2);
   });
 });

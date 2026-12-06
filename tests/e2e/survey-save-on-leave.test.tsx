@@ -107,10 +107,12 @@ test.describe("Survey answers survive leaving the page and losing the network", 
       "newest, sent on leave"
     );
     expect(await storedResponse(survey.id)).toEqual({ q1: "newest, sent on leave", is_submitted: false });
-    // The same snapshot sent again, and a newer one, are written.
-    expect(await write("newest, sent on leave", { draft_session: pageSession, draft_seq: 2 })).toBe(
-      "newest, sent on leave"
+    // A write at the same count is written (the trigger compares with <, not <=). A distinct
+    // answer shows it was written, not dropped.
+    expect(await write("same count, written", { draft_session: pageSession, draft_seq: 2 })).toBe(
+      "same count, written"
     );
+    expect(await storedResponse(survey.id)).toEqual({ q1: "same count, written", is_submitted: false });
     expect(await write("edited after returning", { draft_session: pageSession, draft_seq: 3 })).toBe(
       "edited after returning"
     );
@@ -118,6 +120,18 @@ test.describe("Survey answers survive leaving the page and losing the network", 
     expect(await write("from another tab", { draft_session: otherSession, draft_seq: 1 })).toBe("from another tab");
     expect(await write("untagged", {})).toBe("untagged");
   });
+
+  // Every value left in localStorage and sessionStorage. The write recorder only sees setItem calls,
+  // so this also catches a value stored by property assignment (localStorage.key = answer).
+  const storedInBrowser = async (page: Page) =>
+    page.evaluate(() =>
+      [localStorage, sessionStorage].flatMap((storage) =>
+        Array.from({ length: storage.length }, (_, index) => {
+          const key = storage.key(index) ?? "";
+          return `${key}=${storage.getItem(key) ?? ""}`;
+        })
+      )
+    );
 
   // Records every write the page makes to localStorage, sessionStorage, IndexedDB, the Cache API
   // and document.cookie, across reloads, so a test can check that no answer was kept in the browser.
@@ -261,6 +275,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
     await expect(page.getByRole("textbox", { name: "Question 1" })).toHaveValue("Typed right before reload");
     await drainStorageWrites();
     expect(storageWrites.filter((write) => write.includes("Typed right before reload"))).toEqual([]);
+    expect((await storedInBrowser(page)).filter((entry) => entry.includes("Typed right before reload"))).toEqual([]);
   });
 
   test("an answer given offline is saved after reconnecting, and the page says which", async ({ page }) => {
@@ -292,6 +307,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
     expect(sameDocument).toBe(true);
     await drainStorageWrites();
     expect(storageWrites.filter((write) => write.includes("Answered while offline"))).toEqual([]);
+    expect((await storedInBrowser(page)).filter((entry) => entry.includes("Answered while offline"))).toEqual([]);
   });
 
   test("a Complete that fails offline keeps the form, and succeeds once back online", async ({ page }) => {

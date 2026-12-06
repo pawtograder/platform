@@ -81,11 +81,14 @@ export async function upsertSurveyResponseWithKeepalive(args: {
   accessToken: string;
   row: SurveyResponseUpsert;
   signal?: AbortSignal;
+  /** Called before sending when the body is over the keepalive budget, so it goes out as an ordinary request. */
+  onSentWithoutKeepalive?: () => void;
 }): Promise<void> {
   const body = JSON.stringify(args.row);
   const bodyBytes = new TextEncoder().encode(body).length;
   const keepalive = keepaliveBytesInFlight + bodyBytes <= KEEPALIVE_BODY_LIMIT_BYTES;
   if (keepalive) keepaliveBytesInFlight += bodyBytes;
+  else args.onSentWithoutKeepalive?.();
   try {
     const response = await fetch(`${args.supabaseUrl}/rest/v1/survey_responses?on_conflict=survey_id,profile_id`, {
       method: "POST",

@@ -242,6 +242,10 @@ export default function SurveyTakingPage() {
   // paused until the row has been read, once the browser is back online: a draft sent first would
   // only be refused. Keep the sent answers so an earlier submission cannot satisfy this check.
   const submitCheckPendingRef = useRef<ResponseData | null>(null);
+  // The Complete press (submitGenerationRef) whose answers submitCheckPendingRef holds, and the
+  // latest press whose request was sent. A check must not overrule a later Complete that was sent.
+  const submitCheckGenerationRef = useRef(0);
+  const lastSentSubmitGenerationRef = useRef(0);
   const checkSubmitOnReconnectRef = useRef<() => Promise<void>>(async () => {});
   // Counts Complete presses, so a reconnect read started before a later Complete can tell its
   // answer is out of date.
@@ -608,6 +612,7 @@ export default function SurveyTakingPage() {
       try {
         await autosaveQueue?.whenIdle();
         sentOnline = navigator.onLine;
+        if (sentOnline) lastSentSubmitGenerationRef.current = submitGenerationRef.current;
         // Ordered after every draft of the answers it carries, so a draft sent on leave that lands
         // late can't overwrite the submission.
         const submitSeq = autosaveQueue?.reserveVersion();
@@ -670,7 +675,10 @@ export default function SurveyTakingPage() {
         if (outcome === "unknown-until-online") {
           // The queue stays paused until checkSubmitOnReconnect has read the row.
           // A Complete pressed offline sent nothing, so an earlier sent one stays the one to check.
-          submitCheckPendingRef.current = sentOnline ? surveyData : (submitCheckPendingRef.current ?? surveyData);
+          if (sentOnline || !submitCheckPendingRef.current) {
+            submitCheckPendingRef.current = surveyData;
+            submitCheckGenerationRef.current = submitGenerationRef.current;
+          }
           if (navigator.onLine) void checkSubmitOnReconnectRef.current();
         } else {
           autosaveQueue?.resume();
@@ -701,10 +709,23 @@ export default function SurveyTakingPage() {
       if (!isSubmittingRef.current && navigator.onLine) void checkSubmitOnReconnectRef.current();
       return;
     }
+    // The network dropped again during the read: keep the check pending and the queue paused, so
+    // the next reconnect checks again before any draft goes out.
+    if (row === undefined && !navigator.onLine) return;
     submitCheckPendingRef.current = null;
+    // A later Complete was sent and has ended since the one being checked. Its own outcome stands:
+    // this check must not clear its alert, report it as submitted or replace the answers typed for
+    // it. It only records whether the earlier answers landed, so later drafts don't downgrade them.
+    // A later Complete pressed offline sent nothing, so the earlier one still decides.
+    const laterCompleteRan = lastSentSubmitGenerationRef.current > submitCheckGenerationRef.current;
     if (holdsSubmission(row, sentData)) {
-      showSubmittedResponse(row);
-    } else {
+      if (laterCompleteRan) {
+        responseStateRef.current = "submitted";
+        setSubmittedSinceLoad(true);
+      } else {
+        showSubmittedResponse(row);
+      }
+    } else if (!laterCompleteRan) {
       setSubmitError(
         row === undefined
           ? { title: MAYBE_SUBMITTED_TITLE, message: COULD_NOT_CHECK, focus: false }
@@ -732,7 +753,10 @@ export default function SurveyTakingPage() {
     [allowResponseEditing]
   );
   canAutosaveRef.current = canAutosave;
-  const sendDraft = async (responseData: ResponseData, { signal, keepalive, version }: SaveAttempt) => {
+  const sendDraft = async (
+    responseData: ResponseData,
+    { signal, keepalive, version, sentWithoutKeepalive }: SaveAttempt
+  ) => {
     const accessToken = accessTokenRef.current;
     // An expired token would only be refused, losing the answers. The Supabase client refreshes it
     // before sending, so use that instead: the request may not outlive the page, but one sent with
@@ -747,10 +771,13 @@ export default function SurveyTakingPage() {
         anonKey: project.anonKey,
         accessToken,
         row,
-        signal
+        signal,
+        // Over the keepalive budget it goes out as an ordinary request.
+        onSentWithoutKeepalive: sentWithoutKeepalive
       });
       return;
     }
+    if (keepalive) sentWithoutKeepalive();
     await saveResponseToDb(responseData, false, version, signal);
   };
   const saveDraft = async (responseData: ResponseData, attempt: SaveAttempt): Promise<void> => {

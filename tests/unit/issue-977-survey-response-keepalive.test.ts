@@ -84,8 +84,14 @@ test("does not ask for keepalive when the keepalive requests still in flight wou
   fetchMock.mockResolvedValue({ ok: true, status: 201 });
 
   // The first request is still waiting for the server when the second goes out.
-  const first = send({ row: rowOfTwoThirds() });
-  await send({ row: rowOfTwoThirds() });
+  const firstFellBack = jest.fn();
+  const secondFellBack = jest.fn();
+  const first = send({ row: rowOfTwoThirds(), onSentWithoutKeepalive: firstFellBack });
+  const second = send({ row: rowOfTwoThirds(), onSentWithoutKeepalive: secondFellBack });
+  // Reported before the reply, while the request is still in flight.
+  expect(secondFellBack).toHaveBeenCalledTimes(1);
+  await second;
+  expect(firstFellBack).not.toHaveBeenCalled();
   expect(fetchMock.mock.calls[0][1].keepalive).toBe(true);
   expect(fetchMock.mock.calls[1][1].keepalive).toBe(false);
 

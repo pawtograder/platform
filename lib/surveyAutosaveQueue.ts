@@ -32,6 +32,12 @@ export type SaveAttempt = {
    * that arrives after one carrying a higher count: requests sent on leave may land in either order.
    */
   version: number;
+  /**
+   * The request went out without keepalive although {@link keepalive} asked for it (the page had
+   * no usable token, or the body was over the keepalive budget). A later leave must then send its
+   * own keepalive request instead of trusting this one to outlive the page.
+   */
+  sentWithoutKeepalive: () => void;
 };
 
 /**
@@ -143,6 +149,8 @@ export class SurveyAutosaveQueue<T> {
   private failures = 0;
   /** A save failed and none has succeeded since. Keeps the warning up across new edits. */
   private unresolvedFailure = false;
+  /** Version of the snapshot whose save failed last. After dispose only an untried snapshot goes out. */
+  private failedVersion: number | null = null;
   /**
    * Version of a snapshot the server refused. Blocks auto-retry and {@link retryNow} until a new
    * edit or a leave flush clears it; the snapshot stays in {@link latest} for that leave flush.
@@ -308,24 +316,30 @@ export class SurveyAutosaveQueue<T> {
     const snapshot = this.latest;
     if (this.paused || !snapshot) return;
     if (this.inFlight?.keepalive && this.inFlight.version >= snapshot.version) return;
-    if (this.leavePending.some((request) => request.version >= snapshot.version)) return;
+    if (this.leavePending.some((request) => request.keepalive && request.version >= snapshot.version)) return;
     if (!this.options.canSave()) return;
+    // Pushed before the save starts, so the save can mark it as sent without keepalive.
+    const request: SaveRequest = { version: snapshot.version, keepalive: true, done: Promise.resolve() };
+    this.leavePending.push(request);
     const done = runWithTimeout(
-      (signal) => this.options.save(snapshot.value, { signal, keepalive: true, version: snapshot.version }),
+      (signal) =>
+        this.options.save(snapshot.value, {
+          signal,
+          keepalive: true,
+          version: snapshot.version,
+          sentWithoutKeepalive: () => {
+            request.keepalive = false;
+          }
+        }),
       this.options.timeoutMs
     ).then(
       () => {},
       (error) => this.options.onError?.(error)
     );
-    const request: SaveRequest = {
-      version: snapshot.version,
-      keepalive: true,
-      done: done.finally(() => {
-        this.leavePending = this.leavePending.filter((pending) => pending !== request);
-        this.afterWrite();
-      })
-    };
-    this.leavePending.push(request);
+    request.done = done.finally(() => {
+      this.leavePending = this.leavePending.filter((pending) => pending !== request);
+      this.afterWrite();
+    });
   }
 
   private run(): void {
@@ -344,21 +358,28 @@ export class SurveyAutosaveQueue<T> {
     const keepalive = this.keepaliveRequested;
     this.keepaliveRequested = false;
     this.setStatus(this.pendingStatus());
+    // Set before the save starts, so the save can mark it as sent without keepalive.
+    const request: SaveRequest = { version: snapshot.version, keepalive, done: Promise.resolve() };
+    this.inFlight = request;
     const write = runWithTimeout(
-      (signal) => this.options.save(snapshot.value, { signal, keepalive, version: snapshot.version }),
+      (signal) =>
+        this.options.save(snapshot.value, {
+          signal,
+          keepalive,
+          version: snapshot.version,
+          sentWithoutKeepalive: () => {
+            request.keepalive = false;
+          }
+        }),
       this.options.timeoutMs
     ).then(
       () => this.succeeded(snapshot.version),
       (error) => this.failed(error, snapshot.version)
     );
-    this.inFlight = {
-      version: snapshot.version,
-      keepalive,
-      done: write.finally(() => {
-        this.inFlight = null;
-        this.afterWrite();
-      })
-    };
+    request.done = write.finally(() => {
+      if (this.inFlight === request) this.inFlight = null;
+      this.afterWrite();
+    });
   }
 
   private succeeded(version: number): void {
@@ -391,6 +412,7 @@ export class SurveyAutosaveQueue<T> {
       return;
     }
     // The snapshot stays in `latest` (or a newer one has replaced it), so a retry sends the newest.
+    this.failedVersion = version;
     this.failures += 1;
     this.unresolvedFailure = true;
     this.setStatus(this.failureStatus());
@@ -399,9 +421,14 @@ export class SurveyAutosaveQueue<T> {
   private afterWrite(): void {
     // Called as each request finishes. Nothing new starts until ordinary and leave slots are free.
     if (this.inFlight || this.leavePending.length > 0) return;
-    if (this.paused || (this.disposed && this.unresolvedFailure)) return;
-    if (!this.latest || this.debounceTimer) return;
+    if (this.paused || !this.latest || this.debounceTimer) return;
     if (this.refusedVersion !== null && this.latest.version === this.refusedVersion) return;
+    if (this.disposed) {
+      // The page is gone: nothing is retried, but a snapshot that never had a request of its own
+      // (typed while an older save was in flight) still goes out once, as dispose() promises.
+      if (!this.unresolvedFailure || this.latest.version !== this.failedVersion) this.run();
+      return;
+    }
     if (!this.unresolvedFailure) {
       // A newer snapshot arrived while this request was on the wire: it goes next.
       this.run();
