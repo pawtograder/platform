@@ -14,6 +14,8 @@
 --      reconciler; a student's edit doesn't
 --   4. a recorded team keeps its name after the class slug changes, and a forgejo_org change adds a team in
 --      the new org while the old one stays listed (20261122140500)
+--   5. p_class_id lists that class's teams alone, both of them after the org change in 4, and the same rows
+--      the unfiltered call lists for it (20261206130000, #1441)
 \set ON_ERROR_STOP on
 \timing off
 begin;
@@ -121,6 +123,18 @@ update public.classes set forgejo_org = 'Other-Org' where id = pg_temp.cls();
 select pg_temp.check('4b after a forgejo_org change the old team stays and the new org gets one',
   (select array_agg(org order by org) from public.forgejo_staff_teams('https://git.test', NULL)
     where class_id = pg_temp.cls()) = array['other-org', 'stf-org']);
+
+-- 5
+select pg_temp.check('5a p_class_id lists only that class, with the same rows as the unfiltered call',
+  (select array_agg(org || ' ' || team || ' ' || logins::text || ' ' || repositories::text order by org)
+     from public.forgejo_staff_teams('https://git.test', NULL, pg_temp.cls()))
+  = (select array_agg(org || ' ' || team || ' ' || logins::text || ' ' || repositories::text order by org)
+       from public.forgejo_staff_teams('https://git.test', NULL) where class_id = pg_temp.cls())
+  and not exists (select 1 from public.forgejo_staff_teams('https://git.test', NULL, pg_temp.cls())
+                  where class_id <> pg_temp.cls()),
+  (select string_agg(class_id || ' ' || org, ', ') from public.forgejo_staff_teams('https://git.test', NULL, pg_temp.cls())));
+select pg_temp.check('5b p_class_id for a class with no Forgejo repos lists nothing',
+  not exists (select 1 from public.forgejo_staff_teams('https://git.test', NULL, pg_temp.cls('empty'))));
 
 select case when ok then 'PASS' else 'FAIL' end as result, name, coalesce(detail, '') as detail from t_result order by name;
 select count(*) filter (where not ok) as failures, count(*) as checks from t_result;

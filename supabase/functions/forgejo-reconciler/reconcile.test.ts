@@ -29,7 +29,8 @@ import {
   revokeDroppedTokens,
   type StaffTeamOps,
   revokeGroupLeavers,
-  STALE_CLAIM_MINUTES
+  STALE_CLAIM_MINUTES,
+  syncForgejoStaffTeamsForClass
 } from "./reconcile.ts";
 
 const config: ForgejoConfig = { url: "https://git.example.edu", authorization: "Basic eA==", authSourceId: 3 };
@@ -1807,6 +1808,53 @@ Deno.test("staff teams: a class that fails doesn't stop the others, and its repo
 Deno.test("staff teams: a failed backlog query is an error", async () => {
   const { client } = fakeStaffSupabase([], new Error("permission denied"));
   await assertRejects(() => reconcileForgejoStaffTeams(client, config, stubStaffOps().ops), Error, "permission denied");
+});
+
+Deno.test("one class's staff teams: asks for that class only and syncs each team like a pass", async () => {
+  const { client, rpcCalls } = fakeStaffSupabase([
+    { ...staffClass(1, "cs4535"), team: "oldslug-staff" },
+    { ...staffClass(1, "cs3500"), team: "newslug-staff" }
+  ]);
+  const { ops, calls } = stubStaffOps();
+  assertEquals(await syncForgejoStaffTeamsForClass(client, config, 1, ops), 2);
+  assertEquals(rpcCalls[0], {
+    name: "forgejo_staff_teams",
+    args: { p_instance_url: config.url, p_limit: MAX_STAFF_TEAMS_PER_PASS, p_class_id: 1 }
+  });
+  assertEquals(
+    rpcCalls.slice(1).map((c) => [c.name, c.args.p_team]),
+    [
+      ["record_forgejo_staff_team", "oldslug-staff"],
+      ["record_forgejo_staff_team", "newslug-staff"]
+    ]
+  );
+  assertEquals(calls, [
+    "team cs4535/oldslug-staff",
+    "members 7 prof,ta",
+    "repos 7 cs4535 cs4535/cs4535-hw1-handout,cs4535/cs4535-hw1-alex",
+    "team cs3500/newslug-staff",
+    "members 8 prof,ta",
+    "repos 8 cs3500 cs3500/cs3500-hw1-handout,cs3500/cs3500-hw1-alex"
+  ]);
+});
+
+Deno.test("one class's staff teams: a failing team doesn't stop the next, and the failure is thrown", async () => {
+  const { client } = fakeStaffSupabase([staffClass(1, "cs4535"), staffClass(1, "cs3500")]);
+  const { ops, calls } = stubStaffOps({
+    ensureStaffTeam: (_cfg, org) =>
+      org === "cs4535" ? Promise.reject(new Error("Forgejo staff team create failed: 403")) : Promise.resolve(8)
+  });
+  await assertRejects(() => syncForgejoStaffTeamsForClass(client, config, 1, ops), Error, "403");
+  assertEquals(calls, ["members 8 prof,ta", "repos 8 cs3500 cs3500/cs3500-hw1-handout,cs3500/cs3500-hw1-alex"]);
+});
+
+Deno.test("one class's staff teams: a class with no team listed is an error, so the caller reports it", async () => {
+  const { client } = fakeStaffSupabase([]);
+  await assertRejects(
+    () => syncForgejoStaffTeamsForClass(client, config, 1, stubStaffOps().ops),
+    Error,
+    "listed no staff team"
+  );
 });
 
 Deno.test("pass: a failed staff-team sync still runs the group revocation, and fails the pass", async () => {
