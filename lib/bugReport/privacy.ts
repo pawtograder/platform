@@ -2632,12 +2632,18 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].class_id": "none",
     "$[*].logins": "handle",
     "$[*].owner": "none",
+    // The repo name ends in the group's name, which students choose.
     "$[*].name": "free_text",
     "$[*].template_repo": "none"
   },
   // void: clears is_github_ready on the groups' Forgejo repos so the reconciler re-grants them.
   forgejo_groups_need_grants: "none",
-  forgejo_repo_archives_due: { "$[*].id": "none", "$[*].class_id": "none", "$[*].repository": "free_text" },
+  forgejo_repo_archives_due: {
+    "$[*].id": "none",
+    "$[*].class_id": "none",
+    // A student repo name ends in a Forgejo login; a group repo name in a name students choose.
+    "$[*].repository": "free_text"
+  },
   forgejo_repo_token_revocable: "none",
   forgejo_repo_tokens_to_revoke: {
     "$[*].id": "none",
@@ -2651,6 +2657,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].profile_id": "none",
     "$[*].login": "handle",
     "$[*].owner": "none",
+    // The repo name ends in the student's Forgejo login.
     "$[*].name": "handle",
     "$[*].template_repo": "none"
   },
@@ -2659,6 +2666,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].org": "none",
     "$[*].team": "none",
     "$[*].logins": "handle",
+    // Student repo names end in a Forgejo login, and group repo names in a name students choose.
     "$[*].repositories": "free_text"
   },
   generate_anon_name: "name",

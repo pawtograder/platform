@@ -26,6 +26,7 @@ import { mapRectToScan, wordsToTemplate } from "../_shared/examRegistration.ts";
 import { alignBatch, loadTemplates, ocrWords, requireAligned, toOcrData } from "./pageAlignment.ts";
 import { downloadImage, downloadImageCached } from "./storage.ts";
 import { holdLease, type Lease } from "../_shared/examWorkerLease.ts";
+import { EXTRACTION_JOBS, failExtractionJobOnGiveUp } from "./extractionJobFailure.ts";
 
 declare const EdgeRuntime: { waitUntil(promise: Promise<unknown>): void };
 
@@ -232,6 +233,8 @@ async function replace(admin: Admin, claim: Claim, next: ExamAsyncEnvelope, dela
 
 async function giveUp(admin: Admin, claim: Claim, env: ExamAsyncEnvelope, error: unknown): Promise<void> {
   const message = error instanceof Error ? error.message : String(error);
+  // Before either disposal path, so a failure that cannot be recorded does not lose the message.
+  await failExtractionJobOnGiveUp(admin, env, message);
   if (!claim.checked) {
     if (env.batch_id) await setBatchError(admin, env.batch_id, message);
     await deadLetter(admin, env, claim.msgId, error);
@@ -960,7 +963,6 @@ async function finalize(admin: Admin, classId: number, batchId: number, args: Fi
 // ---------------------------------------------------------------------------
 // Dispatch one message
 // ---------------------------------------------------------------------------
-const EXTRACTION_JOBS = "exam_template_extraction_jobs";
 
 /**
  * Auto-extract, moved off the HTTP request (#1445). exam-extract-template ran Gemini inside the
