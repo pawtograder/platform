@@ -15,9 +15,11 @@
  */
 import { assertEquals } from "jsr:@std/assert@^1";
 import {
+  CompositeExamVisionProvider,
   FakeExamVisionProvider,
   templateExtractGroupCount,
   type PageImage,
+  type ProposedTree,
   type TemplateExtractProgress
 } from "./examVision.ts";
 
@@ -98,4 +100,37 @@ Deno.test("extraction runs with no progress sink at all", async () => {
   // The CLI and any other caller pass no callback.
   const tree = await new FakeExamVisionProvider().extractTemplate(pages(3));
   assertEquals(tree, { questions: [], regions: [] });
+});
+
+Deno.test("the composite provider forwards the progress callback to Gemini", async () => {
+  // Every deployed environment gets CompositeExamVisionProvider; only tests and the local stack
+  // get the fake. The composite used to declare extractTemplate(pages) and call
+  // this.gemini.extractTemplate(pages), dropping the callback. That type-checks, because an
+  // implementation may take fewer parameters than its interface, and every test above still
+  // passed, because the fake invokes the callback itself. Against real Gemini the job row stayed
+  // at groups_done 0 for the whole run, so the editor showed no progress and then jumped to done:
+  // the one thing the job row exists to show.
+  let reached: ((p: TemplateExtractProgress) => void | Promise<void>) | undefined;
+  const gemini = {
+    extractTemplate(_pages: PageImage[], onProgress?: (p: TemplateExtractProgress) => void | Promise<void>) {
+      reached = onProgress;
+      return Promise.resolve({ questions: [], regions: [] } as ProposedTree);
+    }
+  } as unknown as ConstructorParameters<typeof CompositeExamVisionProvider>[1];
+
+  const seen: TemplateExtractProgress[] = [];
+  const provider = new CompositeExamVisionProvider(
+    {} as unknown as ConstructorParameters<typeof CompositeExamVisionProvider>[0],
+    gemini
+  );
+  await provider.extractTemplate(pages(4), (p) => {
+    seen.push(p);
+  });
+
+  // The caller's callback has to be the one Gemini received, not undefined and not a wrapper that
+  // never fires.
+  assertEquals(typeof reached, "function");
+  await reached?.({ groupsTotal: 2, groupsDone: 1, firstPage: 1, lastPage: 2, ok: true });
+  assertEquals(seen.length, 1);
+  assertEquals(seen[0].groupsDone, 1);
 });

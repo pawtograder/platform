@@ -1075,7 +1075,12 @@ async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise
         .from(EXTRACTION_JOBS)
         .update({ groups_done: progress.groupsDone, groups_total: progress.groupsTotal })
         .eq("id", jobId)
-        .eq("status", "running");
+        .eq("status", "running")
+        // Groups settle under Promise.allSettled, so two reports can be in flight at once. The
+        // counter they carry only goes up, but the writes can land in either order, and without
+        // this a slower "1 of 3" arriving after "2 of 3" would walk the instructor's progress
+        // backwards. Only a write that raises the count lands.
+        .lt("groups_done", progress.groupsDone);
     });
     await finish({ status: "succeeded", result: tree as unknown as Json, error: null });
     log(`extract_template job=${jobId} succeeded (${pages.length} page(s))`);

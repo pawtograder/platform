@@ -627,12 +627,21 @@ export default function RegionEditor({
   }, [extractJob]);
 
   // Import once, when a job turns succeeded.
+  //
+  // Gated on the load in flight as well, which the button gates alone did not cover: this is the
+  // one import that runs without a click. Start Auto-extract on a ready editor, then save a label
+  // change; the save bumps reloadKey and the load goes back to "loading". If the run finishes in
+  // that window this effect would import the proposal, the load would land straight afterwards
+  // and call setQuestions with the saved tree, and the proposal would vanish under a toast that
+  // said it had been imported. The id is recorded only when the import actually runs, so the
+  // effect comes back to it once the load lands rather than marking it done and dropping it.
   useEffect(() => {
     if (!extractJob || extractJob.status !== "succeeded" || !extractJob.result) return;
+    if (!structureReady) return;
     if (importedJobs.current.has(extractJob.id)) return;
     importedJobs.current.add(extractJob.id);
     importProposal(extractJob.result);
-  }, [extractJob, importProposal]);
+  }, [extractJob, structureReady, importProposal]);
 
   // A discovered run that finishes while the editor is open is offered, not applied. The effect
   // above already skips it, because the mount lookup recorded it in importedJobs; this is what

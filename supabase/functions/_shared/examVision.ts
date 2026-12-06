@@ -680,7 +680,12 @@ class GeminiVision {
 }
 
 /** External OCR (Vision) for ocrImage + Gemini for the vision/structuring tasks. */
-class CompositeExamVisionProvider implements ExamVisionProvider {
+/**
+ * The provider every deployed environment actually gets: Google Vision for OCR, Gemini for
+ * everything else. Exported for tests, like FakeExamVisionProvider above, because a method that
+ * quietly drops an argument type-checks fine and only the real path shows it.
+ */
+export class CompositeExamVisionProvider implements ExamVisionProvider {
   constructor(
     private ocr: GoogleVisionOcr,
     private gemini: GeminiVision
@@ -688,8 +693,13 @@ class CompositeExamVisionProvider implements ExamVisionProvider {
   ocrImage(page: PageImage) {
     return this.ocr.ocrImage(page);
   }
-  extractTemplate(pages: PageImage[]) {
-    return this.gemini.extractTemplate(pages);
+  // onProgress MUST be forwarded. Dropping it compiles, because an implementation may take fewer
+  // parameters than its interface, and it passes every test that uses FakeExamVisionProvider,
+  // because the fake calls the callback itself. What it breaks is only visible against real
+  // Gemini: the job row never advances past groups_done 0, so a multi-minute run shows no
+  // progress at all and then jumps to done, which is the display #1445 exists to provide.
+  extractTemplate(pages: PageImage[], onProgress?: (progress: TemplateExtractProgress) => void | Promise<void>) {
+    return this.gemini.extractTemplate(pages, onProgress);
   }
   readIdentity(page: PageImage, region: NormRect | null) {
     return this.gemini.readIdentity(page, region);
