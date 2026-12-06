@@ -124,6 +124,11 @@ function holdsSubmission(row: SurveyResponse | null | undefined, sentData: Respo
 const NOT_SUBMITTED_TITLE = "Your survey wasn't submitted";
 const MAYBE_SUBMITTED_TITLE = "Your survey may not have been submitted";
 const PRESS_COMPLETE_AGAIN = "Your answers are still here. Press Complete to try again.";
+// The response was submitted earlier with answers other than the ones on screen (a Complete whose
+// reply was lost, or another tab), and the survey doesn't allow changes.
+const EARLIER_SUBMISSION_TITLE = "Your survey was already submitted with earlier answers";
+const EARLIER_SUBMISSION_MESSAGE =
+  "This survey doesn't allow changes, so your later answers weren't submitted. The form now shows the answers that were.";
 
 type SubmitAlert = {
   title: string;
@@ -246,10 +251,9 @@ export default function SurveyTakingPage() {
   // latest press whose request was sent. A check must not overrule a later Complete that was sent.
   const submitCheckGenerationRef = useRef(0);
   const lastSentSubmitGenerationRef = useRef(0);
-  // The last Complete was sent and failed, and its alert is up. Learning meanwhile that the row is
-  // submitted (by an earlier Complete whose reply was lost) must not clear that alert, report a
-  // submit or replace the answers typed for the failed one: see noteSubmittedResponse.
-  const sentCompleteFailedRef = useRef(false);
+  // The answers of the submission showSubmittedResponse last told the student about, so a second
+  // discovery of the same row (a late reconnect read) neither repeats nor clears what it said.
+  const announcedSubmissionRef = useRef<unknown>(undefined);
   const checkSubmitOnReconnectRef = useRef<() => Promise<void>>(async () => {});
   // Counts Complete presses, so a reconnect read started before a later Complete can tell its
   // answer is out of date.
@@ -567,33 +571,42 @@ export default function SurveyTakingPage() {
   const showSubmittedResponse = useCallback(
     (row: SurveyResponse) => {
       responseStateRef.current = "submitted";
-      setSubmitError(null);
       setSubmittedSinceLoad(true);
+      if (
+        announcedSubmissionRef.current !== undefined &&
+        isSameResponseData(row.response, announcedSubmissionRef.current)
+      )
+        return;
+      announcedSubmissionRef.current = row.response;
+      setSubmitError(null);
       // Restore from this freshly fetched row only when it is submitted and this student can no
       // longer edit. Set the live model here: becoming read-only must not re-apply initialData
       // (that also runs while Complete is in flight and would wipe newer typed answers). With
       // editing still allowed, keep the local answers; submittedSinceLoad marks it submitted.
+      //
+      // Only a submission holding the answers on screen is reported as "Survey Submitted". One with
+      // other answers (the student changed them after a Complete whose reply was lost, or another
+      // tab submitted) must not claim the later answers were submitted. Without editing, the form
+      // shows what was submitted, and the alert says the later answers weren't. With editing, the
+      // answers on screen stay and autosave saves them into the submission.
+      const model = surveyModelRef.current;
+      const holdsOnScreenAnswers = !model || isSameResponseData(row.response, model.data);
       if (row.is_submitted && !allowResponseEditing) {
         setExistingResponse(row);
-        const model = surveyModelRef.current;
         if (model) model.data = (row.response as ResponseData) ?? {};
       }
-      toaster.create({
-        title: "Survey Submitted",
-        description: "Your survey has been submitted.",
-        type: "success"
-      });
+      if (holdsOnScreenAnswers) {
+        toaster.create({
+          title: "Survey Submitted",
+          description: "Your survey has been submitted.",
+          type: "success"
+        });
+      } else if (!allowResponseEditing) {
+        setSubmitError({ title: EARLIER_SUBMISSION_TITLE, message: EARLIER_SUBMISSION_MESSAGE, focus: false });
+      }
     },
     [allowResponseEditing]
   );
-
-  // The row turned out to be submitted. Normally say so. While the alert for a later Complete that
-  // was sent and failed is up, only record it, so drafts aren't sent as drafts over it: the failed
-  // Complete's alert and answers stay, and the student isn't told it was submitted.
-  const noteSubmittedResponse = (row: SurveyResponse) => {
-    if (sentCompleteFailedRef.current) responseStateRef.current = "submitted";
-    else showSubmittedResponse(row);
-  };
 
   const handleSurveyComplete = useCallback(
     async (surveyModel: Model, options?: CompleteEvent) => {
@@ -607,7 +620,7 @@ export default function SurveyTakingPage() {
 
       setIsSubmitting(true);
       setSubmitError(null);
-      sentCompleteFailedRef.current = false;
+      announcedSubmissionRef.current = undefined;
       submitGenerationRef.current += 1;
       isSubmittingRef.current = true;
       // SurveyJS has already switched to its completed page. Say the answers are on their way
@@ -669,7 +682,6 @@ export default function SurveyTakingPage() {
         router.push(`/course/${course_id}/surveys`);
       } catch (error) {
         console.error("Error submitting survey:", error);
-        if (sentOnline && outcome === "failed") sentCompleteFailedRef.current = true;
         // Back to the form, on the same page and with the answers, so the student can see them
         // and press Complete again. clear(false, false) keeps the data and the current page.
         options?.clearSaveMessages();
@@ -727,14 +739,13 @@ export default function SurveyTakingPage() {
     // the next reconnect checks again before any draft goes out.
     if (row === undefined && !navigator.onLine) return;
     submitCheckPendingRef.current = null;
-    // A later Complete was sent and has ended since the one being checked. Its own outcome stands:
-    // this check must not clear its alert, report it as submitted or replace the answers typed for
-    // it. It only records whether the earlier answers landed, so later drafts don't downgrade them.
-    // A later Complete pressed offline sent nothing, so the earlier one still decides.
+    // If the earlier answers landed, showSubmittedResponse decides what to say: "Survey Submitted"
+    // only when they are the answers on screen. If they didn't, and a later Complete was sent and
+    // has ended since, that Complete's own alert stands. A later Complete pressed offline sent
+    // nothing, so this check still decides.
     const laterCompleteRan = lastSentSubmitGenerationRef.current > submitCheckGenerationRef.current;
     if (holdsSubmission(row, sentData)) {
-      if (laterCompleteRan) responseStateRef.current = "submitted";
-      else noteSubmittedResponse(row);
+      showSubmittedResponse(row);
     } else if (!laterCompleteRan) {
       setSubmitError(
         row === undefined
@@ -809,13 +820,10 @@ export default function SurveyTakingPage() {
       // can only be refused again.
       const row = await readStoredResponse(attempt.signal);
       if (attempt.signal.aborted || !row?.is_submitted) throw error;
-      noteSubmittedResponse(row);
+      showSubmittedResponse(row);
       // A survey that allows editing still takes the edit, now as a change to the submitted
       // response. responseStateRef now says submitted, so a refusal of that ends above.
       if (canAutosaveRef.current()) await saveDraft(responseData, attempt);
-      // The answers on screen stayed (a failed Complete's alert is up) but can't be saved: say so
-      // rather than report them saved.
-      else if (sentCompleteFailedRef.current) throw new SaveRefusedError(error);
     }
   };
   saveDraftRef.current = saveDraft;

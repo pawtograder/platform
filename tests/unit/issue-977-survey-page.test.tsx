@@ -304,84 +304,93 @@ function completeWith(answer: string) {
 const setOnline = (online: boolean) =>
   Object.defineProperty(navigator, "onLine", { configurable: true, value: online });
 
-test("a check for an earlier Complete doesn't clear the failure of a later one that was sent", async () => {
-  render(<SurveyTakingPage />);
-  await settle();
-  // Complete A is sent, then the connection drops before the reply.
-  const submitA = deferred<{ error: unknown }>();
-  mockWrite.mockReturnValueOnce(submitA.promise);
-  completeWith("A");
-  await settle();
-  setOnline(false);
-  submitA.resolve({ error: new TypeError("Failed to fetch") });
-  await settle();
-  // Back online: the check for A starts reading, and its reply is held.
-  const staleRead = deferred<{ data: unknown; error: unknown }>();
-  mockRead.mockReturnValueOnce(staleRead.promise);
-  setOnline(true);
-  act(() => window.dispatchEvent(new Event("online")));
-  await settle();
-  // Complete B is sent online and the server rejects it outright.
-  mockWrite.mockResolvedValueOnce({ data: null, error: { code: "XX000", message: "Internal error" } });
-  completeWith("B");
-  await settle();
-  expect(screen.getByRole("alert")).toHaveTextContent("Internal error");
-  // A's read lands (holding A), and the check for A runs again and finds A submitted.
-  mockRead.mockResolvedValueOnce({ data: row("A"), error: null });
-  staleRead.resolve({ data: row("A"), error: null });
-  await settle();
-  expect(mockRead).toHaveBeenCalledTimes(2);
-  // B's failure stands: no success toast, the alert stays, and B's answers aren't replaced.
-  expect(mockToast).not.toHaveBeenCalled();
-  expect(screen.getByRole("alert")).toHaveTextContent("Internal error");
-});
-
-test("a refused recovery draft doesn't clear a later sent Complete's failure on a survey without editing", async () => {
-  mockSurveyRow.allow_response_editing = false;
-  loadedRow = row("Draft", false);
-  render(<SurveyTakingPage />);
-  await settle();
-  // Complete A is sent, then the connection drops before the reply. A did land.
-  const submitA = deferred<{ error: unknown }>();
-  mockWrite.mockReturnValueOnce(submitA.promise);
-  completeWith("A");
-  await settle();
-  setOnline(false);
-  submitA.resolve({ error: new TypeError("Failed to fetch") });
-  await settle();
-  // Back online: the check for A starts reading, and its reply is held.
-  const staleRead = deferred<{ data: unknown; error: unknown }>();
-  mockRead.mockReturnValueOnce(staleRead.promise);
-  setOnline(true);
-  act(() => window.dispatchEvent(new Event("online")));
-  await settle();
-  // Complete B is sent and the server rejects it outright. Its recovery draft is then refused,
-  // because A's submission is stored, and the read after the refusal finds A's submitted row.
-  mockWrite
-    .mockResolvedValueOnce({ data: null, error: { code: "XX000", message: "Internal error" } })
-    .mockResolvedValueOnce({ data: null, error: refused });
-  mockRead.mockResolvedValueOnce({ data: row("A"), error: null });
-  const b = model("B");
+/** Presses Complete with `answer` and makes that model the live one, as SurveyComponent would. */
+function completeOnScreen(answer: string) {
+  const live = model(answer);
+  const ref = props().surveyModelRef;
+  if (ref) ref.current = live;
   act(() => {
-    props().onComplete!(b, {
+    props().onComplete!(live, {
       showSaveInProgress: jest.fn(),
       clearSaveMessages: jest.fn(),
       showSaveSuccess: jest.fn()
     } as unknown as CompleteEvent);
   });
+  return live;
+}
+
+/** Complete A lands but its reply is lost; the reconnect check for A is left reading (held). */
+async function completeALostThenReconnect() {
+  const submitA = deferred<{ error: unknown }>();
+  mockWrite.mockReturnValueOnce(submitA.promise);
+  completeOnScreen("A");
   await settle();
-  expect(mockWriteData.at(-1)).toMatchObject({ response: { q1: "B" }, is_submitted: false });
-  // B's failure stands: the alert stays, no success toast, and the status doesn't claim "Saved".
+  setOnline(false);
+  submitA.resolve({ error: new TypeError("Failed to fetch") });
+  await settle();
+  const staleRead = deferred<{ data: unknown; error: unknown }>();
+  mockRead.mockReturnValueOnce(staleRead.promise);
+  setOnline(true);
+  act(() => window.dispatchEvent(new Event("online")));
+  await settle();
+  return staleRead;
+}
+
+test("an earlier submission with other answers isn't reported as submitting the later ones (editing allowed)", async () => {
+  render(<SurveyTakingPage />);
+  await settle();
+  const staleRead = await completeALostThenReconnect();
+  // Complete B is sent with changed answers, and the server rejects it outright.
+  mockWrite.mockResolvedValueOnce({ data: null, error: { code: "XX000", message: "Internal error" } });
+  const b = completeOnScreen("B");
+  await settle();
   expect(screen.getByRole("alert")).toHaveTextContent("Internal error");
-  expect(mockToast).not.toHaveBeenCalled();
-  expect(screen.queryByText("Saved")).toBeNull();
-  expect(screen.getByText(/no longer accepts changes/)).toBeTruthy();
-  // A's stale read lands too, and still doesn't override B.
+  // A's read lands and the check finds A submitted. B's answers are on screen, so no success.
   mockRead.mockResolvedValue({ data: row("A"), error: null });
   staleRead.resolve({ data: row("A"), error: null });
   await settle();
   expect(mockToast).not.toHaveBeenCalled();
-  expect(screen.getByRole("alert")).toHaveTextContent("Internal error");
+  expect(b.data).toEqual({ q1: "B" });
+  // With editing allowed, B's answers are saved into the submission.
+  await advance(1000);
+  expect(mockWriteData.at(-1)).toMatchObject({ response: { q1: "B" }, is_submitted: true });
+});
+
+test("without editing, an earlier submission found by a refused draft shows what was submitted and says so", async () => {
+  mockSurveyRow.allow_response_editing = false;
+  loadedRow = row("Draft", false);
+  render(<SurveyTakingPage />);
+  await settle();
+  const staleRead = await completeALostThenReconnect();
+  // Complete B is sent and rejected. Its recovery draft is refused because A's submission is
+  // stored, and the read after the refusal finds A.
+  mockWrite
+    .mockResolvedValueOnce({ data: null, error: { code: "XX000", message: "Internal error" } })
+    .mockResolvedValueOnce({ data: null, error: refused });
+  mockRead.mockResolvedValue({ data: row("A"), error: null });
+  const b = completeOnScreen("B");
+  await settle();
+  expect(mockWriteData.at(-1)).toMatchObject({ response: { q1: "B" }, is_submitted: false });
+  // No "Survey Submitted": the form shows A, the submitted answers, and the alert says B wasn't.
+  expect(mockToast).not.toHaveBeenCalled();
+  expect(b.data).toEqual({ q1: "A" });
+  expect(screen.getByRole("alert")).toHaveTextContent("already submitted with earlier answers");
+  expect(screen.getByRole("alert")).toHaveTextContent("your later answers weren't submitted");
+  // A's stale read lands too, and says nothing more.
+  staleRead.resolve({ data: row("A"), error: null });
+  await settle();
+  expect(mockToast).not.toHaveBeenCalled();
+});
+
+test("a submission found holding the answers on screen is reported as submitted", async () => {
+  mockSurveyRow.allow_response_editing = false;
+  render(<SurveyTakingPage />);
+  await settle();
+  const staleRead = await completeALostThenReconnect();
+  staleRead.resolve({ data: row("A"), error: null });
+  await settle();
+  expect(mockToast).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 test("a reconnect check that loses the network again stays pending for the next reconnect", async () => {

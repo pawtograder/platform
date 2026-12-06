@@ -562,6 +562,24 @@ describe("SurveyAutosaveQueue", () => {
     expect(server.writes).toHaveLength(1);
   });
 
+  test("once disposed, a snapshot already sent on leave is not sent again", async () => {
+    const server = fakeServer();
+    const queue = makeQueue(server.save);
+    queue.schedule("A");
+    jest.advanceTimersByTime(1_000);
+    queue.schedule("B");
+    // The page is hidden while A is on the wire: B goes out with keepalive. Then Back to Surveys.
+    queue.flush({ keepalive: true });
+    queue.flush();
+    queue.dispose();
+    expect(server.writes.map((write) => write.value)).toEqual(["A", "B"]);
+    server.writes[1].done.resolve();
+    server.writes[0].done.resolve();
+    await settle();
+    // Resending B could overwrite what another tab saved after it.
+    expect(server.writes).toHaveLength(2);
+  });
+
   test("once disposed, a snapshot typed during a failed save still goes out once", async () => {
     const server = fakeServer();
     const queue = makeQueue(server.save);

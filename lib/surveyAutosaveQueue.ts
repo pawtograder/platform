@@ -149,8 +149,11 @@ export class SurveyAutosaveQueue<T> {
   private failures = 0;
   /** A save failed and none has succeeded since. Keeps the warning up across new edits. */
   private unresolvedFailure = false;
-  /** Version of the snapshot whose save failed last. After dispose only an untried snapshot goes out. */
-  private failedVersion: number | null = null;
+  /**
+   * Highest version any request has carried, ordinary or sent on leave. After dispose only a newer
+   * snapshot goes out: resending one already sent could overwrite what another tab saved since.
+   */
+  private highestSentVersion = 0;
   /**
    * Version of a snapshot the server refused. Blocks auto-retry and {@link retryNow} until a new
    * edit or a leave flush clears it; the snapshot stays in {@link latest} for that leave flush.
@@ -320,6 +323,7 @@ export class SurveyAutosaveQueue<T> {
     if (!this.options.canSave()) return;
     // Pushed before the save starts, so the save can mark it as sent without keepalive.
     const request: SaveRequest = { version: snapshot.version, keepalive: true, done: Promise.resolve() };
+    this.highestSentVersion = Math.max(this.highestSentVersion, snapshot.version);
     this.leavePending.push(request);
     const done = runWithTimeout(
       (signal) =>
@@ -360,6 +364,7 @@ export class SurveyAutosaveQueue<T> {
     this.setStatus(this.pendingStatus());
     // Set before the save starts, so the save can mark it as sent without keepalive.
     const request: SaveRequest = { version: snapshot.version, keepalive, done: Promise.resolve() };
+    this.highestSentVersion = Math.max(this.highestSentVersion, snapshot.version);
     this.inFlight = request;
     const write = runWithTimeout(
       (signal) =>
@@ -412,7 +417,6 @@ export class SurveyAutosaveQueue<T> {
       return;
     }
     // The snapshot stays in `latest` (or a newer one has replaced it), so a retry sends the newest.
-    this.failedVersion = version;
     this.failures += 1;
     this.unresolvedFailure = true;
     this.setStatus(this.failureStatus());
@@ -424,9 +428,9 @@ export class SurveyAutosaveQueue<T> {
     if (this.paused || !this.latest || this.debounceTimer) return;
     if (this.refusedVersion !== null && this.latest.version === this.refusedVersion) return;
     if (this.disposed) {
-      // The page is gone: nothing is retried, but a snapshot that never had a request of its own
-      // (typed while an older save was in flight) still goes out once, as dispose() promises.
-      if (!this.unresolvedFailure || this.latest.version !== this.failedVersion) this.run();
+      // The page is gone: nothing is retried or resent, but a snapshot that never had a request of
+      // its own (typed while an older save was in flight) still goes out once, as dispose() promises.
+      if (this.latest.version > this.highestSentVersion) this.run();
       return;
     }
     if (!this.unresolvedFailure) {
