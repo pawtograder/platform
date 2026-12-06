@@ -15,6 +15,13 @@ import {
   pickPreferredGradebookValue,
   pushMissingDependenciesToContext
 } from "./shared.ts";
+import {
+  assignmentDependencyValues,
+  assignmentRoundValue,
+  type AssignmentReviewsByRoundRow,
+  gradebookColumnDependencyValue,
+  selectDependencyValue
+} from "./rowEvaluation.ts";
 
 export type PrivateProfileId = string;
 
@@ -173,34 +180,7 @@ abstract class DependencySourceBase implements DependencySource {
     class_id: number;
     args?: unknown[];
   }): unknown {
-    if (typeof key === "object") {
-      const matchPrivate = (k: string) =>
-        this.valuesMap.get(context.student_id)?.find((value) => {
-          if (value.key !== k || value.class_id !== class_id) return false;
-          if (value.instructor_only) {
-            return value.is_private === true;
-          }
-          return value.is_private === context.is_private_calculation;
-        })?.value;
-      if (Array.isArray(key)) {
-        const ret = key.map((k) => matchPrivate(k as string));
-        return ret;
-      }
-      if (isDenseMatrix(key)) {
-        const ret = (key as Matrix<string>).toArray().map((k) => matchPrivate(k as string));
-        return ret;
-      }
-      throw new Error(`Unsupported key type: ${typeof key}`);
-    }
-    const studentValues = this.valuesMap.get(context.student_id);
-    const matchingValue = studentValues?.find((value) => {
-      if (value.key !== key || value.class_id !== class_id) return false;
-      if (value.instructor_only) {
-        return value.is_private === true;
-      }
-      return value.is_private === context.is_private_calculation;
-    });
-    return matchingValue?.value;
+    return selectDependencyValue(this.valuesMap.get(context.student_id), key, class_id, context.is_private_calculation);
   }
 }
 
@@ -229,17 +209,7 @@ class AssignmentsDependencySource extends DependencySourceBase {
     class_id: number;
     args?: unknown[];
   }): unknown {
-    const requestedRound = (args && typeof args[0] === "string" ? (args[0] as string) : "grading-review") as string;
-    const coerceRoundValue = (val: unknown): number | undefined => {
-      if (val === null || val === undefined) return undefined;
-      if (typeof val === "number") return val;
-      if (typeof val === "object" && val !== null && requestedRound in (val as Record<string, unknown>)) {
-        const v = (val as Record<string, unknown>)[requestedRound];
-        return v === undefined || v === null ? undefined : (v as number);
-      }
-      // Back-compat: if stored as a single number
-      return undefined;
-    };
+    const coerceRoundValue = (val: unknown): number | undefined => assignmentRoundValue(val, args);
     const raw = super.execute({ function_name: "assignments", context, key, class_id });
     if (Array.isArray(raw)) {
       return raw.map((v) => coerceRoundValue(v));
@@ -275,16 +245,7 @@ class AssignmentsDependencySource extends DependencySourceBase {
     // Gather target students in this batch
     const students = new Set<string>(keys.map((key) => key.student_id));
 
-    type ReviewsByRoundRow = {
-      assignment_id: number;
-      class_id: number;
-      student_private_profile_id: string;
-      assignment_slug: string | null;
-      scores_by_round_private: Record<string, number | null> | null;
-      scores_by_round_public: Record<string, number | null> | null;
-      individual_scores: Partial<Record<string, number>> | null;
-      per_student_grading_totals: Partial<Record<string, number>> | null;
-    };
+    type ReviewsByRoundRow = AssignmentReviewsByRoundRow;
 
     const allRows: ReviewsByRoundRow[] = [];
     const classIds = Array.from(new Set(keys.map((k) => k.class_id)));
@@ -320,55 +281,7 @@ class AssignmentsDependencySource extends DependencySourceBase {
     const results: ResolvedExprDependencyInstance[] = [];
     for (const row of allRows) {
       if (!students.has(row.student_private_profile_id)) continue;
-      const slug = row.assignment_slug ?? this.assignmentMap.get(row.assignment_id)?.slug ?? "";
-      const privateByRound: Record<string, number | undefined> = {};
-      const publicByRound: Record<string, number | undefined> = {};
-      if (row.scores_by_round_private) {
-        for (const [round, score] of Object.entries(row.scores_by_round_private)) {
-          privateByRound[round] = score === null ? undefined : (score as number);
-        }
-      }
-      if (row.scores_by_round_public) {
-        for (const [round, score] of Object.entries(row.scores_by_round_public)) {
-          publicByRound[round] = score === null ? undefined : (score as number);
-        }
-      }
-      // Prefer per_student_grading_totals (shared hand + autograde + tweak + individual slice).
-      // Else fall back to individual_scores (legacy slice only) when present.
-      const profileId = row.student_private_profile_id;
-      const combined = row.per_student_grading_totals?.[profileId];
-      if (combined !== undefined && combined !== null) {
-        const studentScore = Number(combined);
-        if (!Number.isNaN(studentScore)) {
-          privateByRound["grading-review"] = studentScore;
-          if (publicByRound["grading-review"] !== undefined) {
-            publicByRound["grading-review"] = studentScore;
-          }
-        }
-      } else if (row.individual_scores && profileId in row.individual_scores) {
-        const raw = row.individual_scores[profileId];
-        const studentScore = raw !== undefined && raw !== null ? Number(raw) : NaN;
-        if (!Number.isNaN(studentScore)) {
-          privateByRound["grading-review"] = studentScore;
-          if (publicByRound["grading-review"] !== undefined) {
-            publicByRound["grading-review"] = studentScore;
-          }
-        }
-      }
-      results.push({
-        key: slug,
-        student_id: row.student_private_profile_id,
-        value: privateByRound,
-        class_id: row.class_id,
-        is_private: true
-      });
-      results.push({
-        key: slug,
-        student_id: row.student_private_profile_id,
-        value: publicByRound,
-        class_id: row.class_id,
-        is_private: false
-      });
+      results.push(...assignmentDependencyValues(row, this.assignmentMap.get(row.assignment_id)?.slug));
     }
 
     return results;
@@ -543,12 +456,7 @@ class GradebookColumnsDependencySource extends DependencySourceBase {
         return {
           key: col?.slug ?? "unknown",
           student_id: studentRecord.student_id!,
-          value: {
-            ...studentRecord,
-            score: studentRecord.score_override ?? studentRecord.score ?? null,
-            max_score: col?.max_score ?? 0,
-            column_slug: col?.slug ?? "unknown"
-          },
+          value: gradebookColumnDependencyValue(studentRecord, col),
           display: studentRecord.score?.toString() ?? "",
           class_id: studentRecord.class_id,
           is_private: studentRecord.is_private,

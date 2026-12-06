@@ -115,6 +115,59 @@ describe("gradebook CLI helpers", () => {
     });
   });
 
+  describe("planCsvImport input edge cases", () => {
+    const threeCols: ExistingColumnMeta[] = [
+      { id: 20, slug: "quiz", name: "Quiz", max_score: 10, is_calculated: false },
+      { id: 21, slug: "exam", name: "Exam", max_score: 100, is_calculated: false }
+    ];
+
+    it("skips fields absent from a short row, even with --clear-blanks", () => {
+      const csv = ["Email,Quiz,Exam", "alice@example.edu,8", "bob@example.edu,7,"].join("\n");
+      const plan = planCsvImport(csv, roster, threeCols, { skipBlank: false });
+      expect(plan.parseErrors).toEqual([]);
+      expect(plan.updates).toEqual([
+        // Alice's row stops after Quiz: her Exam is left alone.
+        { gradebook_column_id: 20, student_id: roster[0]!.student_id, score: 8, auto_route_score: true },
+        { gradebook_column_id: 20, student_id: roster[1]!.student_id, score: 7, auto_route_score: true },
+        // Bob's Exam field is present and empty, so --clear-blanks clears it.
+        { gradebook_column_id: 21, student_id: roster[1]!.student_id, score: null, auto_route_score: true }
+      ]);
+    });
+
+    it("requires --map when a header is one column's slug and another column's name", () => {
+      const clash: ExistingColumnMeta[] = [
+        { id: 30, slug: "quiz", name: "Weekly quizzes", max_score: 10, is_calculated: false },
+        { id: 31, slug: "pop-quiz", name: "quiz", max_score: 10, is_calculated: false }
+      ];
+      const csv = ["Email,quiz", "alice@example.edu,9"].join("\n");
+      const plan = planCsvImport(csv, roster, clash);
+      expect(plan.updates).toEqual([]);
+      expect(plan.parseErrors).toHaveLength(1);
+      expect(plan.parseErrors[0]).toMatch(/slug of column "quiz" and the name of column "pop-quiz".*--map/);
+
+      const mapped = planCsvImport(csv, roster, clash, { columnMappings: parseColumnMappings(["quiz=pop-quiz"]) });
+      expect(mapped.parseErrors).toEqual([]);
+      expect(mapped.updates).toEqual([
+        { gradebook_column_id: 31, student_id: roster[0]!.student_id, score: 9, auto_route_score: true }
+      ]);
+    });
+
+    it("keeps unambiguous slug and name matches automatic", () => {
+      // "quiz" is both the slug and (case-insensitively) the name of the same column.
+      const csv = ["Email,quiz,Exam", "alice@example.edu,9,88"].join("\n");
+      const plan = planCsvImport(csv, roster, threeCols);
+      expect(plan.parseErrors).toEqual([]);
+      expect(plan.updates.map((u) => u.gradebook_column_id)).toEqual([20, 21]);
+    });
+
+    it("reports a row with grades but no identifier, and still skips fully empty rows", () => {
+      const csv = ["Email,Quiz", "alice@example.edu,8", ",9", ",", " , "].join("\n");
+      const plan = planCsvImport(csv, roster, threeCols);
+      expect(plan.unmatchedStudents).toEqual(["row 3 (no student identifier)"]);
+      expect(plan.updates).toHaveLength(1);
+    });
+  });
+
   describe("planStructuredImport", () => {
     it("supports full cell attributes (override, note, excused, missing, droppable, released)", () => {
       const plan = planStructuredImport(

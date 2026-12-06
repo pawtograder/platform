@@ -1,0 +1,308 @@
+-- Disposable-database fixture for cli_gradebook_schema_apply
+-- (supabase/migrations/20261206140000_cli_gradebook_schema_apply.sql).
+--
+-- Run against a fully migrated, disposable Supabase database, never production:
+--   psql "$DISPOSABLE_DB_URL" -v ON_ERROR_STOP=1 -f tests/sql/cli-gradebook-schema-apply.sql
+-- Everything runs in one transaction that is rolled back at the end. Each block raises on failure.
+\set QUIET on
+SET client_min_messages = error;
+BEGIN;
+
+-- The RPC is service_role only; the CLI Edge Function calls it with the service-role key.
+SELECT set_config('request.jwt.claims', '{"role":"service_role"}', true);
+
+CREATE TEMP TABLE fx (k text PRIMARY KEY, v bigint) ON COMMIT DROP;
+
+CREATE FUNCTION pg_temp.col(p_slug text) RETURNS public.gradebook_columns
+LANGUAGE sql AS $$
+  SELECT gc.* FROM public.gradebook_columns gc
+  WHERE gc.gradebook_id = (SELECT v FROM fx WHERE k = 'gb') AND gc.slug = p_slug
+$$;
+CREATE FUNCTION pg_temp.fp() RETURNS text
+LANGUAGE sql AS $$
+  SELECT public.cli_gradebook_schema_fingerprint((SELECT v FROM fx WHERE k = 'class'), (SELECT v FROM fx WHERE k = 'gb'))
+$$;
+CREATE FUNCTION pg_temp.apply(p_plan jsonb, p_dry_run boolean DEFAULT false) RETURNS jsonb
+LANGUAGE sql AS $$
+  SELECT public.cli_gradebook_schema_apply(
+    (SELECT v FROM fx WHERE k = 'class'),
+    jsonb_build_object('gradebook_id', (SELECT v FROM fx WHERE k = 'gb')) || p_plan,
+    pg_temp.fp(),
+    p_dry_run)
+$$;
+
+-- ---------------------------------------------------------------------------------------------
+-- Setup: a class (its gradebook comes from the class insert trigger), manual columns, two groups,
+-- two topics.
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_class bigint;
+  v_gb bigint;
+  v_ga bigint;
+  v_gbb bigint;
+  v_ta bigint;
+  v_tb bigint;
+  s text;
+  i integer := 0;
+BEGIN
+  INSERT INTO public.classes (name, slug) VALUES ('Schema apply fixture', 'schema-apply-fixture-' || md5(random()::text))
+  RETURNING id INTO v_class;
+  SELECT id INTO v_gb FROM public.gradebooks WHERE class_id = v_class;
+  INSERT INTO fx VALUES ('class', v_class), ('gb', v_gb);
+
+  FOREACH s IN ARRAY ARRAY['a', 'x', 'b', 't1', 't2', 't3', 'z', 'io', 'io2'] LOOP
+    INSERT INTO public.gradebook_columns (class_id, gradebook_id, slug, name, max_score, sort_order)
+    VALUES (v_class, v_gb, s, upper(s), 10, i);
+    i := i + 1;
+  END LOOP;
+  UPDATE public.gradebook_columns SET instructor_only = true, released = false
+  WHERE gradebook_id = v_gb AND slug IN ('io', 'io2');
+
+  INSERT INTO public.gradebook_column_groups (class_id, gradebook_id, name) VALUES (v_class, v_gb, 'A') RETURNING id INTO v_ga;
+  INSERT INTO public.gradebook_column_groups (class_id, gradebook_id, name) VALUES (v_class, v_gb, 'B') RETURNING id INTO v_gbb;
+  UPDATE public.gradebook_columns SET group_id = v_ga WHERE gradebook_id = v_gb AND slug IN ('a', 'x');
+  UPDATE public.gradebook_columns SET group_id = v_gbb WHERE gradebook_id = v_gb AND slug = 'b';
+  INSERT INTO fx VALUES ('group_a', v_ga), ('group_b', v_gbb);
+
+  INSERT INTO public.gradebook_topics (class_id, gradebook_id, name) VALUES (v_class, v_gb, 'TA') RETURNING id INTO v_ta;
+  INSERT INTO public.gradebook_topics (class_id, gradebook_id, name) VALUES (v_class, v_gb, 'TB') RETURNING id INTO v_tb;
+  UPDATE public.gradebook_columns SET topic_id = v_ta, attempt_number = 1 WHERE gradebook_id = v_gb AND slug = 't1';
+  UPDATE public.gradebook_columns SET topic_id = v_ta, attempt_number = 2 WHERE gradebook_id = v_gb AND slug = 't2';
+  UPDATE public.gradebook_columns SET topic_id = v_tb, attempt_number = 1 WHERE gradebook_id = v_gb AND slug = 't3';
+  INSERT INTO fx VALUES ('topic_a', v_ta), ('topic_b', v_tb);
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- Browser roles cannot call either function.
+-- ---------------------------------------------------------------------------------------------
+DO $$
+BEGIN
+  IF has_function_privilege('authenticated', 'public.cli_gradebook_schema_apply(bigint, jsonb, text, boolean)', 'EXECUTE')
+     OR has_function_privilege('anon', 'public.cli_gradebook_schema_apply(bigint, jsonb, text, boolean)', 'EXECUTE')
+     OR has_function_privilege('authenticated', 'public.cli_gradebook_schema_fingerprint(bigint, bigint)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'browser roles can execute the schema apply RPCs';
+  END IF;
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- #7: moving x from group A to group B with B listed first ends with x in B (and A keeps a).
+-- ---------------------------------------------------------------------------------------------
+DO $$
+BEGIN
+  PERFORM pg_temp.apply(jsonb_build_object('groups', jsonb_build_object(
+    'desired', jsonb_build_array(
+      jsonb_build_object('id', (SELECT v FROM fx WHERE k = 'group_b'), 'name', 'B', 'columns', jsonb_build_array('b', 'x')),
+      jsonb_build_object('id', (SELECT v FROM fx WHERE k = 'group_a'), 'name', 'A', 'columns', jsonb_build_array('a'))),
+    'delete', '[]'::jsonb)));
+  IF (pg_temp.col('x')).group_id IS DISTINCT FROM (SELECT v FROM fx WHERE k = 'group_b') THEN
+    RAISE EXCEPTION '#7: x is in group %, expected B', (pg_temp.col('x')).group_id;
+  END IF;
+  IF (pg_temp.col('a')).group_id IS DISTINCT FROM (SELECT v FROM fx WHERE k = 'group_a') THEN
+    RAISE EXCEPTION '#7: a left group A';
+  END IF;
+  -- B's members are contiguous after compaction.
+  IF abs((pg_temp.col('x')).sort_order - (pg_temp.col('b')).sort_order) <> 1 THEN
+    RAISE EXCEPTION '#7: group B is torn (b at %, x at %)', (pg_temp.col('b')).sort_order, (pg_temp.col('x')).sort_order;
+  END IF;
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- #19: moving attempt t2 from topic TA to topic TB with TB listed first ends with t2 in TB as
+-- attempt 2; TA keeps t1.
+-- ---------------------------------------------------------------------------------------------
+DO $$
+BEGIN
+  PERFORM pg_temp.apply(jsonb_build_object('topics', jsonb_build_object(
+    'desired', jsonb_build_array(
+      jsonb_build_object('id', (SELECT v FROM fx WHERE k = 'topic_b'), 'name', 'TB', 'standing_column', NULL, 'standing_rule', NULL,
+        'attempts', jsonb_build_array(jsonb_build_object('column', 't3', 'attempt_number', 1),
+                                      jsonb_build_object('column', 't2', 'attempt_number', 2))),
+      jsonb_build_object('id', (SELECT v FROM fx WHERE k = 'topic_a'), 'name', 'TA', 'standing_column', NULL, 'standing_rule', NULL,
+        'attempts', jsonb_build_array(jsonb_build_object('column', 't1', 'attempt_number', 1)))),
+    'delete', '[]'::jsonb)));
+  IF (pg_temp.col('t2')).topic_id IS DISTINCT FROM (SELECT v FROM fx WHERE k = 'topic_b')
+     OR (pg_temp.col('t2')).attempt_number IS DISTINCT FROM 2 THEN
+    RAISE EXCEPTION '#19: t2 is (topic %, attempt %), expected TB attempt 2',
+      (pg_temp.col('t2')).topic_id, (pg_temp.col('t2')).attempt_number;
+  END IF;
+  IF (pg_temp.col('t1')).topic_id IS DISTINCT FROM (SELECT v FROM fx WHERE k = 'topic_a') THEN
+    RAISE EXCEPTION '#19: t1 left topic TA';
+  END IF;
+END $$;
+
+-- Swapping attempt numbers inside one topic does not trip UNIQUE (topic_id, attempt_number).
+DO $$
+BEGIN
+  PERFORM pg_temp.apply(jsonb_build_object('topics', jsonb_build_object(
+    'desired', jsonb_build_array(
+      jsonb_build_object('id', (SELECT v FROM fx WHERE k = 'topic_b'), 'name', 'TB', 'standing_column', NULL, 'standing_rule', NULL,
+        'attempts', jsonb_build_array(jsonb_build_object('column', 't3', 'attempt_number', 2),
+                                      jsonb_build_object('column', 't2', 'attempt_number', 1))),
+      jsonb_build_object('id', (SELECT v FROM fx WHERE k = 'topic_a'), 'name', 'TA', 'standing_column', NULL, 'standing_rule', NULL,
+        'attempts', jsonb_build_array(jsonb_build_object('column', 't1', 'attempt_number', 1)))),
+    'delete', '[]'::jsonb)));
+  IF (pg_temp.col('t3')).attempt_number <> 2 OR (pg_temp.col('t2')).attempt_number <> 1 THEN
+    RAISE EXCEPTION 'attempt swap did not apply';
+  END IF;
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- #18: clearing instructor_only on an unreleased column leaves it unreleased; a genuine release
+-- (both flags in one plan) releases it.
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_result jsonb;
+BEGIN
+  v_result := pg_temp.apply(jsonb_build_object('columns_update', jsonb_build_array(
+    jsonb_build_object('id', (pg_temp.col('io')).id, 'slug', 'io', 'set', '{}'::jsonb,
+                       'visibility', jsonb_build_object('released', false, 'instructor_only', false)),
+    jsonb_build_object('id', (pg_temp.col('io2')).id, 'slug', 'io2', 'set', '{}'::jsonb,
+                       'visibility', jsonb_build_object('released', true, 'instructor_only', false)))));
+  IF (pg_temp.col('io')).instructor_only OR (pg_temp.col('io')).released THEN
+    RAISE EXCEPTION '#18: io is (instructor_only %, released %), expected (false, false)',
+      (pg_temp.col('io')).instructor_only, (pg_temp.col('io')).released;
+  END IF;
+  IF (pg_temp.col('io2')).instructor_only OR NOT (pg_temp.col('io2')).released THEN
+    RAISE EXCEPTION '#18: io2 was not released';
+  END IF;
+  IF (v_result->>'columns_released')::integer <> 1 THEN
+    RAISE EXCEPTION '#18: expected exactly one release, got %', v_result->>'columns_released';
+  END IF;
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- A stale fingerprint aborts with PT409 before any write.
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_stale text := pg_temp.fp();
+  v_state text;
+BEGIN
+  UPDATE public.gradebook_columns SET description = 'edited after the plan' WHERE id = (pg_temp.col('b')).id;
+  BEGIN
+    PERFORM public.cli_gradebook_schema_apply(
+      (SELECT v FROM fx WHERE k = 'class'),
+      jsonb_build_object('gradebook_id', (SELECT v FROM fx WHERE k = 'gb'),
+        'columns_update', jsonb_build_array(jsonb_build_object('id', (pg_temp.col('a')).id, 'slug', 'a',
+                                                               'set', jsonb_build_object('name', 'Renamed'))),
+        'columns_delete', jsonb_build_array((pg_temp.col('z')).id)),
+      v_stale, false);
+    RAISE EXCEPTION 'stale fingerprint was accepted';
+  EXCEPTION WHEN SQLSTATE 'PT409' THEN
+    GET STACKED DIAGNOSTICS v_state = MESSAGE_TEXT;
+  END;
+  IF (pg_temp.col('a')).name <> 'A' OR (pg_temp.col('z')).id IS NULL THEN
+    RAISE EXCEPTION 'stale-fingerprint apply wrote something';
+  END IF;
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- A failure late in the plan rolls back everything before it.
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_ok boolean := false;
+BEGIN
+  BEGIN
+    PERFORM pg_temp.apply(jsonb_build_object(
+      'columns_delete', jsonb_build_array((pg_temp.col('z')).id),
+      'columns_create', jsonb_build_array(jsonb_build_object('slug', 'new-col', 'name', 'New', 'max_score', 5)),
+      'columns_update', jsonb_build_array(jsonb_build_object('id', (pg_temp.col('a')).id, 'slug', 'a',
+                                                             'set', jsonb_build_object('name', 'Renamed'))),
+      'groups', jsonb_build_object('desired', jsonb_build_array(
+        jsonb_build_object('name', 'Broken', 'columns', jsonb_build_array('no-such-column'))), 'delete', '[]'::jsonb)));
+  EXCEPTION WHEN invalid_parameter_value THEN
+    v_ok := true;
+  END;
+  IF NOT v_ok THEN
+    RAISE EXCEPTION 'plan with an unknown group member was accepted';
+  END IF;
+  IF (pg_temp.col('z')).id IS NULL OR (pg_temp.col('new-col')).id IS NOT NULL OR (pg_temp.col('a')).name <> 'A'
+     OR EXISTS (SELECT 1 FROM public.gradebook_column_groups WHERE name = 'Broken') THEN
+    RAISE EXCEPTION 'failed apply left partial writes';
+  END IF;
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- Dry run: returns the summary and writes nothing.
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_before text := pg_temp.fp();
+  v_result jsonb;
+BEGIN
+  v_result := pg_temp.apply(jsonb_build_object(
+    'columns_delete', jsonb_build_array((pg_temp.col('z')).id),
+    'columns_create', jsonb_build_array(jsonb_build_object('slug', 'dry', 'name', 'Dry', 'max_score', 5))), true);
+  IF (v_result->>'dry_run')::boolean IS NOT TRUE OR (v_result->>'columns_deleted')::integer <> 1
+     OR jsonb_array_length(v_result->'columns_created') <> 1 THEN
+    RAISE EXCEPTION 'dry run summary is wrong: %', v_result;
+  END IF;
+  IF pg_temp.fp() <> v_before OR (pg_temp.col('dry')).id IS NOT NULL OR (pg_temp.col('z')).id IS NULL THEN
+    RAISE EXCEPTION 'dry run wrote something';
+  END IF;
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- Prune + create (a new column depending on another new column) + reorder + final grade column,
+-- in one call.
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_result jsonb;
+  v_order text[];
+BEGIN
+  v_result := pg_temp.apply(jsonb_build_object(
+    'columns_delete', jsonb_build_array((pg_temp.col('z')).id),
+    'columns_create', jsonb_build_array(
+      jsonb_build_object('slug', 'bonus', 'name', 'Bonus', 'max_score', 5),
+      jsonb_build_object('slug', 'total', 'name', 'Total', 'max_score', 100,
+        'score_expression', 'gradebook_columns("a") + gradebook_columns("bonus")',
+        'dependencies', jsonb_build_object('gradebook_columns', jsonb_build_array('a', 'bonus')))),
+    'column_order', jsonb_build_array('total', 'bonus', 'a', 'b', 'x', 't1', 't2', 't3', 'io', 'io2'),
+    'gradebook', jsonb_build_object('final_grade_column', 'total', 'expression_prefix', 'scale = 1')));
+  IF (pg_temp.col('z')).id IS NOT NULL THEN
+    RAISE EXCEPTION 'prune did not delete z';
+  END IF;
+  IF (pg_temp.col('total')).dependencies IS DISTINCT FROM jsonb_build_object('gradebook_columns',
+       (SELECT jsonb_agg(id ORDER BY id) FROM public.gradebook_columns
+        WHERE gradebook_id = (SELECT v FROM fx WHERE k = 'gb') AND slug IN ('a', 'bonus'))) THEN
+    RAISE EXCEPTION 'total dependencies are %', (pg_temp.col('total')).dependencies;
+  END IF;
+  SELECT array_agg(slug ORDER BY sort_order) INTO v_order
+  FROM public.gradebook_columns WHERE gradebook_id = (SELECT v FROM fx WHERE k = 'gb');
+  -- Group A is {a}; group B is {b, x}: listing b, x after a keeps both contiguous.
+  IF v_order <> ARRAY['total', 'bonus', 'a', 'b', 'x', 't1', 't2', 't3', 'io', 'io2'] THEN
+    RAISE EXCEPTION 'order is %', v_order;
+  END IF;
+  IF (SELECT final_grade_column FROM public.gradebooks WHERE id = (SELECT v FROM fx WHERE k = 'gb'))
+     IS DISTINCT FROM (pg_temp.col('total')).id THEN
+    RAISE EXCEPTION 'final_grade_column does not point at the new column';
+  END IF;
+  IF (SELECT expression_prefix FROM public.gradebooks WHERE id = (SELECT v FROM fx WHERE k = 'gb')) <> 'scale = 1' THEN
+    RAISE EXCEPTION 'expression_prefix was not set';
+  END IF;
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- A no-op plan writes nothing (no new row version, so no update triggers or recalculation).
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_before tid := (SELECT ctid FROM public.gradebook_columns WHERE id = (pg_temp.col('a')).id);
+  v_result jsonb;
+BEGIN
+  v_result := pg_temp.apply(jsonb_build_object(
+    'columns_update', jsonb_build_array(jsonb_build_object('id', (pg_temp.col('a')).id, 'slug', 'a',
+      'set', jsonb_build_object('name', 'A', 'max_score', 10),
+      'visibility', jsonb_build_object('released', (pg_temp.col('a')).released, 'instructor_only', false)))));
+  IF (v_result->>'columns_updated')::integer <> 0
+     OR (SELECT ctid FROM public.gradebook_columns WHERE id = (pg_temp.col('a')).id) <> v_before THEN
+    RAISE EXCEPTION 'no-op plan wrote rows: %', v_result;
+  END IF;
+END $$;
+
+ROLLBACK;
+\echo 'cli-gradebook-schema-apply.sql: all checks passed'

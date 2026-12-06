@@ -10,7 +10,9 @@
  *   - Async recalculation waiter (`waitForRecalc`)
  */
 
+import { randomBytes, randomUUID } from "crypto";
 import * as fs from "fs";
+import * as path from "path";
 import type { Argv } from "yargs";
 import { parse as parseCsv } from "csv-parse/sync";
 import { apiCall } from "@/cli/utils/api";
@@ -116,6 +118,13 @@ export function formatCsvRow(fields: unknown[]): string {
   return fields.map(escapeCsvField).join(",");
 }
 
+/** A unique temporary path in the same directory as `outputPath`, so the final rename is atomic. */
+export function exportTempPath(outputPath: string): string {
+  const dir = path.dirname(outputPath);
+  const base = path.basename(outputPath);
+  return path.join(dir, `.${base}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
+}
+
 /**
  * Slugify a human column name when auto-creating missing columns during CSV import.
  */
@@ -161,6 +170,10 @@ export interface BulkCellUpdatePayload {
   is_excused?: boolean;
   is_droppable?: boolean;
   released?: boolean;
+  /** Values the planner saw; the server refuses the write (conflict) if any no longer match. */
+  expected?: BulkCellValues;
+  /** Write only if the cell is still flagged missing when the update runs. */
+  only_if_missing?: boolean;
 }
 
 export interface ParsedImportPlan {
@@ -385,11 +398,22 @@ export function planCsvImport(
     if (IGNORED_METADATA_HEADERS.has(header.toLowerCase())) continue;
 
     const bySlug = colBySlug.get(header);
+    const byName = colByLowerName.get(header.toLowerCase());
+    // Exports write display names, so a header can be one column's name and another
+    // column's slug. Neither reading is safe to pick silently.
+    const otherByName = bySlug ? (byName ?? []).filter((c) => c.id !== bySlug.id) : [];
+    if (bySlug && otherByName.length > 0) {
+      parseErrors.push(
+        `CSV header "${header}" is the slug of column "${bySlug.slug}" and the name of ${otherByName
+          .map((c) => `column "${c.slug}"`)
+          .join(", ")}; disambiguate with --map "${header}=<slug>".`
+      );
+      continue;
+    }
     if (bySlug) {
       headerTargets.set(i, { existing: bySlug, header });
       continue;
     }
-    const byName = colByLowerName.get(header.toLowerCase());
     if (byName && byName.length === 1) {
       headerTargets.set(i, { existing: byName[0]!, header });
       continue;
@@ -424,7 +448,13 @@ export function planCsvImport(
   for (let rowIdx = 1; rowIdx < rows.length; rowIdx++) {
     const row = rows[rowIdx]!;
     const rawId = (row[idColIdx] ?? "").trim();
-    if (!rawId) continue;
+    if (!rawId) {
+      // A row with grades but no identifier would otherwise vanish while the rest of the
+      // import reports success. Count it as unmatched; a fully blank row is still skipped.
+      const hasGrade = Array.from(headerTargets.keys()).some((colIdx) => (row[colIdx] ?? "").trim() !== "");
+      if (hasGrade) unmatchedStudentsSet.add(`row ${rowIdx + 1} (no student identifier)`);
+      continue;
+    }
 
     const student = lookup.resolve(rawId, idType);
     if (!student) {
@@ -433,6 +463,9 @@ export function planCsvImport(
     }
 
     for (const [colIdx, target] of headerTargets.entries()) {
+      // A short row (fewer fields than headers) says nothing about the trailing columns; only
+      // a field that is present and empty counts as blank (and clears under --clear-blanks).
+      if (colIdx >= row.length) continue;
       const rawVal = (row[colIdx] ?? "").trim();
       if (rawVal === "" && skipBlank) continue;
 
@@ -626,39 +659,200 @@ export function planStructuredImport(
   };
 }
 
+/** Cell fields a bulk update can write; also the fields `expected` may pin. */
+export const BULK_CELL_FIELDS = [
+  "score",
+  "score_override",
+  "score_override_note",
+  "is_missing",
+  "is_excused",
+  "is_droppable",
+  "released"
+] as const;
+export type BulkCellField = (typeof BULK_CELL_FIELDS)[number];
+export type BulkCellValues = Partial<Record<BulkCellField, number | string | boolean | null>>;
+
+export interface BulkConflictRow {
+  gradebook_column_id: number;
+  student_id: string;
+  /** The cell's values when the write was refused. */
+  current: BulkCellValues;
+}
+
+export interface BulkChunkFailure {
+  chunk: number;
+  cells: number;
+  /**
+   * `failed`: the server rejected the chunk and nothing in it was written.
+   * `uncertain`: the write may have committed, and recalculation may be pending.
+   */
+  status: "failed" | "uncertain";
+  request_id: string | null;
+  message: string;
+}
+
 export interface AggregatedBulkResult {
   total_input: number;
   matched: number;
   changed: number;
   unchanged: number;
   not_found: number;
+  /** Cells changed by someone else after this run read them; left unwritten. */
+  conflicts: number;
+  /** Cells skipped by only_if_missing because they were no longer missing at write time. */
+  skipped_not_missing: number;
   enqueued: number;
   chunks: number;
+  chunks_completed: number;
+  /** Chunks whose retry returned the stored result of an earlier attempt that had committed. */
+  replayed_chunks: number;
   preview: unknown[];
+  conflict_rows: BulkConflictRow[];
+  /** At most one entry: processing stops at the first chunk that fails. */
+  failures: BulkChunkFailure[];
 }
 
-/**
- * Send bulk cell updates in bounded chunks with transient retry and progress output.
- */
-export async function runChunkedBulkUpdate(
-  classIdentifier: string,
-  updates: BulkCellUpdatePayload[],
-  options: { chunkSize?: number; dryRun?: boolean; quiet?: boolean } = {}
-): Promise<AggregatedBulkResult> {
-  const chunkSize = Math.min(Math.max(options.chunkSize ?? DEFAULT_IMPORT_CHUNK_SIZE, 1), MAX_IMPORT_CHUNK_SIZE);
-  const dryRun = Boolean(options.dryRun);
-  const totalChunks = Math.ceil(updates.length / chunkSize);
-
-  const agg: AggregatedBulkResult = {
+export function emptyBulkResult(chunks = 0): AggregatedBulkResult {
+  return {
     total_input: 0,
     matched: 0,
     changed: 0,
     unchanged: 0,
     not_found: 0,
+    conflicts: 0,
+    skipped_not_missing: 0,
     enqueued: 0,
-    chunks: totalChunks,
-    preview: []
+    chunks,
+    chunks_completed: 0,
+    replayed_chunks: 0,
+    preview: [],
+    conflict_rows: [],
+    failures: []
   };
+}
+
+/** True when some requested cells were not written, or may not have been. */
+export function bulkResultIncomplete(r: AggregatedBulkResult): boolean {
+  return r.conflicts > 0 || r.failures.length > 0;
+}
+
+/**
+ * True when recalculation may be pending. An uncertain chunk may have enqueued work that its
+ * zero `enqueued` count does not show, so it counts as pending.
+ */
+export function bulkRecalcMayBePending(r: AggregatedBulkResult): boolean {
+  return r.enqueued > 0 || r.failures.some((f) => f.status === "uncertain");
+}
+
+/** Human-readable lines for conflicts and chunk failures (empty when the run was complete). */
+export function describeBulkProblems(
+  r: AggregatedBulkResult,
+  describeCell?: (row: BulkConflictRow) => string
+): string[] {
+  const lines: string[] = [];
+  if (r.conflicts > 0) {
+    lines.push(
+      `${r.conflicts} cell(s) were changed by someone else after this run read them and were NOT written. Re-run to apply your values over the new ones.`
+    );
+    for (const row of r.conflict_rows.slice(0, 10)) {
+      const label = describeCell ? describeCell(row) : `column ${row.gradebook_column_id} / student ${row.student_id}`;
+      const cur = row.current;
+      lines.push(`  - ${label}: now score=${cur.score ?? "null"}, override=${cur.score_override ?? "null"}`);
+    }
+    if (r.conflicts > 10) lines.push(`  ... and ${r.conflicts - 10} more (see --json output)`);
+  }
+  for (const f of r.failures) {
+    const notAttempted = r.chunks - f.chunk;
+    lines.push(
+      f.status === "uncertain"
+        ? `Chunk ${f.chunk}/${r.chunks} (${f.cells} cells): outcome uncertain; its writes may have committed and recalculation may be pending (${f.message})`
+        : `Chunk ${f.chunk}/${r.chunks} (${f.cells} cells) failed and was not written: ${f.message}`
+    );
+    if (notAttempted > 0) lines.push(`${notAttempted} later chunk(s) were not attempted.`);
+  }
+  return lines;
+}
+
+/** Targets that appear more than once; the server refuses them because the outcome would depend on chunking. */
+export function findDuplicateTargets(
+  updates: Array<Pick<BulkCellUpdatePayload, "gradebook_column_id" | "student_id">>
+): Array<{ gradebook_column_id: number; student_id: string; count: number }> {
+  const counts = new Map<string, { gradebook_column_id: number; student_id: string; count: number }>();
+  for (const u of updates) {
+    const key = `${u.gradebook_column_id}:${u.student_id.toLowerCase()}`;
+    const entry = counts.get(key);
+    if (entry) entry.count++;
+    else counts.set(key, { gradebook_column_id: u.gradebook_column_id, student_id: u.student_id, count: 1 });
+  }
+  return Array.from(counts.values()).filter((e) => e.count > 1);
+}
+
+/** Fields an update can change on a cell, and therefore the ones its `expected` pins. */
+export function fieldsTouchedByUpdate(u: BulkCellUpdatePayload): BulkCellField[] {
+  const fields = BULK_CELL_FIELDS.filter((f) => u[f] !== undefined);
+  // An auto-routed score lands in score_override on calculated columns.
+  if (u.auto_route_score && u.score !== undefined && !fields.includes("score_override")) {
+    fields.push("score_override");
+  }
+  return fields;
+}
+
+/** A 4xx answer: the server refused the request, so nothing in it was written. */
+function isDefiniteRejection(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /^(API error|Authentication failed|Permission denied):/.test(message);
+}
+
+type BulkApi = (command: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>;
+
+/**
+ * Send bulk cell updates in bounded chunks with transient retry and progress output.
+ *
+ * Live chunks are planned and written in two calls. A dry run with `include_current` reads the
+ * current values of the chunk's cells; the write then pins every field it changes to those values
+ * (`expected`), and the server reports a cell edited in between as a conflict instead of
+ * overwriting it. Each write carries a request id generated once per chunk and reused on retry, so
+ * a retry after a lost response gets the first attempt's stored result and writes nothing.
+ *
+ * Processing stops at the first chunk that fails; the failure is returned in `failures`, not
+ * thrown, so the caller can still report the chunks that committed.
+ */
+export async function runChunkedBulkUpdate(
+  classIdentifier: string,
+  updates: BulkCellUpdatePayload[],
+  options: { chunkSize?: number; dryRun?: boolean; quiet?: boolean; api?: BulkApi; retryBaseDelayMs?: number } = {}
+): Promise<AggregatedBulkResult> {
+  const chunkSize = Math.min(Math.max(options.chunkSize ?? DEFAULT_IMPORT_CHUNK_SIZE, 1), MAX_IMPORT_CHUNK_SIZE);
+  const dryRun = Boolean(options.dryRun);
+  const api: BulkApi = options.api ?? apiCall;
+  const totalChunks = Math.ceil(updates.length / chunkSize);
+
+  const duplicates = findDuplicateTargets(updates);
+  if (duplicates.length > 0) {
+    const sample = duplicates
+      .slice(0, 10)
+      .map((d) => `column ${d.gradebook_column_id} / student ${d.student_id} (${d.count}x)`)
+      .join("\n  - ");
+    throw new CLIError(
+      `${duplicates.length} cell(s) are targeted more than once in the input. Merge them into one record per cell:\n  - ${sample}`
+    );
+  }
+
+  const agg = emptyBulkResult(totalChunks);
+
+  const call = (chunkIdx: number, params: Record<string, unknown>, onTransient?: () => void) =>
+    withTransientRetry(() => api("gradebook.cells.bulk_update", { class: classIdentifier, ...params }), {
+      attempts: 3,
+      baseDelayMs: options.retryBaseDelayMs ?? 500,
+      onRetry: (attempt, err, delayMs) => {
+        onTransient?.();
+        if (!options.quiet) {
+          logger.warning(
+            `Chunk ${chunkIdx}/${totalChunks} transient error (${err instanceof Error ? err.message : String(err)}); retrying in ${delayMs}ms (attempt ${attempt}/3)`
+          );
+        }
+      }
+    });
 
   for (let i = 0; i < updates.length; i += chunkSize) {
     const chunkIdx = Math.floor(i / chunkSize) + 1;
@@ -669,35 +863,71 @@ export async function runChunkedBulkUpdate(
       );
     }
 
-    const res = await withTransientRetry(
-      () =>
-        apiCall("gradebook.cells.bulk_update", {
-          class: classIdentifier,
-          updates: chunk,
-          dry_run: dryRun
-        }),
-      {
-        attempts: 3,
-        baseDelayMs: 500,
-        onRetry: (attempt, err, delayMs) => {
-          if (!options.quiet) {
-            logger.warning(
-              `Chunk ${chunkIdx}/${totalChunks} transient error (${err instanceof Error ? err.message : String(err)}); retrying in ${delayMs}ms (attempt ${attempt}/3)`
-            );
-          }
-        }
+    let r: Record<string, unknown>;
+    if (dryRun) {
+      const res = await call(chunkIdx, { updates: chunk, dry_run: true });
+      r = (res.result ?? {}) as Record<string, unknown>;
+    } else {
+      // 1. Read the chunk's current values (no writes).
+      let current: Array<{ gradebook_column_id: number; student_id: string; values: BulkCellValues }>;
+      try {
+        const planned = await call(chunkIdx, { updates: chunk, dry_run: true, include_current: true });
+        const pr = (planned.result ?? {}) as Record<string, unknown>;
+        current = (pr.current ?? []) as typeof current;
+      } catch (err) {
+        agg.failures.push({
+          chunk: chunkIdx,
+          cells: chunk.length,
+          status: "failed",
+          request_id: null,
+          message: err instanceof Error ? err.message : String(err)
+        });
+        break;
       }
-    );
+      const currentByTarget = new Map(current.map((c) => [`${c.gradebook_column_id}:${c.student_id}`, c.values]));
+      const withExpected = chunk.map((u) => {
+        const values = currentByTarget.get(`${u.gradebook_column_id}:${u.student_id}`);
+        if (!values) return u;
+        const expected: BulkCellValues = {};
+        for (const f of fieldsTouchedByUpdate(u)) expected[f] = values[f] ?? null;
+        return { ...u, expected };
+      });
 
-    const r = (res.result ?? {}) as Record<string, unknown>;
+      // 2. Write, reusing one request id across retries.
+      const requestId = randomUUID();
+      let sawTransient = false;
+      try {
+        const res = await call(chunkIdx, { updates: withExpected, dry_run: false, request_id: requestId }, () => {
+          sawTransient = true;
+        });
+        r = (res.result ?? {}) as Record<string, unknown>;
+      } catch (err) {
+        agg.failures.push({
+          chunk: chunkIdx,
+          cells: chunk.length,
+          status: !sawTransient && isDefiniteRejection(err) ? "failed" : "uncertain",
+          request_id: requestId,
+          message: err instanceof Error ? err.message : String(err)
+        });
+        break;
+      }
+    }
+
+    agg.chunks_completed++;
+    if (r.replayed === true) agg.replayed_chunks++;
     agg.total_input += Number(r.total_input ?? 0);
     agg.matched += Number(r.matched ?? 0);
     agg.changed += Number(r.changed ?? 0);
     agg.unchanged += Number(r.unchanged ?? 0);
     agg.not_found += Number(r.not_found ?? 0);
+    agg.conflicts += Number(r.conflicts ?? 0);
+    agg.skipped_not_missing += Number(r.skipped_not_missing ?? 0);
     agg.enqueued += Number(r.enqueued ?? 0);
     if (Array.isArray(r.preview) && agg.preview.length < 50) {
       agg.preview.push(...r.preview.slice(0, 50 - agg.preview.length));
+    }
+    if (Array.isArray(r.conflict_rows) && agg.conflict_rows.length < 200) {
+      agg.conflict_rows.push(...(r.conflict_rows as BulkConflictRow[]).slice(0, 200 - agg.conflict_rows.length));
     }
   }
 
@@ -708,13 +938,54 @@ export async function runChunkedBulkUpdate(
   return agg;
 }
 
+/** What `waitForRecalc` saw. `timed_out` is true exactly when `settled` is false. */
+export interface RecalcWaitOutcome {
+  settled: boolean;
+  timed_out: boolean;
+  elapsed_ms: number;
+  status: Record<string, unknown>;
+}
+
 /**
  * Poll `gradebook.recalc.status` until pending recalculation rows reach 0 or timeout expires.
+ *
+ * On timeout the waiter itself reports the outcome, so every mutation command that offers
+ * `--wait` gets the same behavior without per-caller code: it prints to stderr that the
+ * changes were written but recalculation did not settle, and sets `process.exitCode = 1`.
+ * The caller keeps printing its normal result (and its JSON, with `wait.timed_out: true`).
+ * Pass `reportTimeout: false` when the caller handles a timeout itself (`recalc wait`).
  */
 export async function waitForRecalc(
   classIdentifier: string,
-  options: { students?: string[]; timeoutSeconds?: number; intervalMs?: number; quiet?: boolean } = {}
-): Promise<{ settled: boolean; elapsed_ms: number; status: Record<string, unknown> }> {
+  options: {
+    students?: string[];
+    timeoutSeconds?: number;
+    intervalMs?: number;
+    quiet?: boolean;
+    reportTimeout?: boolean;
+  } = {}
+): Promise<RecalcWaitOutcome> {
+  const outcome = await pollRecalcStatus(classIdentifier, options);
+  if (!outcome.settled && options.reportTimeout !== false) {
+    reportRecalcTimeout(outcome);
+  }
+  return outcome;
+}
+
+/** Print the timeout notice to stderr (never pollutes `--json` stdout) and fail the exit status. */
+export function reportRecalcTimeout(outcome: RecalcWaitOutcome): void {
+  const pending = outcome.status.pending_count ?? "unknown";
+  logger.error(
+    `Changes were written, but recalculation did not settle within ${(outcome.elapsed_ms / 1000).toFixed(1)}s ` +
+      `(${String(pending)} row(s) still pending). Check with \`pawtograder gradebook recalc status\`.`
+  );
+  process.exitCode = 1;
+}
+
+async function pollRecalcStatus(
+  classIdentifier: string,
+  options: { students?: string[]; timeoutSeconds?: number; intervalMs?: number; quiet?: boolean }
+): Promise<RecalcWaitOutcome> {
   const timeoutMs = Math.max(1, (options.timeoutSeconds ?? 180) * 1000);
   const baseIntervalMs = Math.max(250, options.intervalMs ?? 1000);
   const startedAt = Date.now();
@@ -736,14 +1007,14 @@ export async function waitForRecalc(
       if (!options.quiet && attempt > 0) {
         process.stderr.write("\n");
       }
-      return { settled: true, elapsed_ms: elapsedMs, status: lastStatus };
+      return { settled: true, timed_out: false, elapsed_ms: elapsedMs, status: lastStatus };
     }
 
     if (elapsedMs >= timeoutMs) {
       if (!options.quiet && attempt > 0) {
         process.stderr.write("\n");
       }
-      return { settled: false, elapsed_ms: elapsedMs, status: lastStatus };
+      return { settled: false, timed_out: true, elapsed_ms: elapsedMs, status: lastStatus };
     }
 
     attempt++;

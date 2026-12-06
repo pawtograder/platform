@@ -186,25 +186,122 @@ describe("gradebookExpressions", () => {
     ];
 
     it("respects score_override, excludes excused cells, and tracks missing dependencies", () => {
-      // hw-1 = 80, hw-2 = 90 (override), hw-3 = missing (0 in mean), hw-4 = excused (excluded)
+      // Production mean: hw-1 = 80, hw-2 = 90 (override), hw-3 = missing (0/100), hw-4 = excused (excluded).
       const res = evaluateScoreExpressionForStudent('mean(gradebook_columns("hw-*"))', studentCells);
       expect(res.error).toBeNull();
-      expect(res.score).toBeCloseTo((80 + 90 + 0) / 3, 5);
-      expect(res.missing_columns).toEqual(["hw-3"]);
+      expect(res.score).toBeCloseTo((100 * (80 + 90 + 0)) / 300, 5);
+      // Production reports every missing dependency, excused or not, in incomplete_values.
+      expect(res.missing_columns).toEqual(["hw-3", "hw-4"]);
     });
 
-    it("supports drop_lowest and max across attempts", () => {
-      // Drop lowest of [80, 90, 0] -> drops hw-3 (0), mean of [80, 90] = 85
+    it("supports drop_lowest and max across attempts with production eligibility", () => {
+      // Production drop_lowest ignores cells with no score (hw-3, hw-4), so of [80, 90] it drops 80.
       const dropped = evaluateScoreExpressionForStudent(
         'mean(drop_lowest(gradebook_columns("hw-*"), 1))',
         studentCells
       );
       expect(dropped.error).toBeNull();
-      expect(dropped.score).toBeCloseTo(85, 5);
+      expect(dropped.score).toBeCloseTo(90, 5);
 
       const best = evaluateScoreExpressionForStudent('max(gradebook_columns("hw-*"))', studentCells);
       expect(best.error).toBeNull();
       expect(best.score).toBe(90);
+    });
+
+    const cell = (slug: string, score: number, max_score: number): StudentCellForEval => ({
+      column_id: 0,
+      column_slug: slug,
+      max_score,
+      score,
+      score_override: null,
+      is_missing: false,
+      is_excused: false,
+      is_droppable: true,
+      is_private: true
+    });
+    const unequal = [cell("q-1", 8, 10), cell("q-2", 50, 100), cell("q-3", 90, 100)];
+
+    it("weights mean by each cell's own max_score", () => {
+      const res = evaluateScoreExpressionForStudent('mean(gradebook_columns("q-*"))', unequal.slice(0, 2));
+      expect(res.error).toBeNull();
+      expect(res.score).toBeCloseTo((100 * 58) / 110, 5); // ~52.73, not (8 + 50) / 2 = 29
+    });
+
+    it("drop_lowest drops by score ratio, not raw points", () => {
+      // 50/100 (50%) is lower than 8/10 (80%): keep 8/10 and 90/100 -> 100 * 98 / 110.
+      const res = evaluateScoreExpressionForStudent('mean(drop_lowest(gradebook_columns("q-*"), 1))', unequal);
+      expect(res.error).toBeNull();
+      expect(res.score).toBeCloseTo((100 * 98) / 110, 5);
+    });
+
+    it("evaluates assignments() from per-round review scores", () => {
+      const row = (slug: string, id: number, score: number | null, extra = {}) => ({
+        assignment_id: id,
+        class_id: 7,
+        student_private_profile_id: "s1",
+        assignment_slug: slug,
+        scores_by_round_private: { "grading-review": score, "self-review": 3 },
+        scores_by_round_public: { "grading-review": score },
+        individual_scores: null,
+        per_student_grading_totals: null,
+        ...extra
+      });
+      const options = {
+        class_id: 7,
+        student_id: "s1",
+        assignments: [
+          { id: 10, slug: "lab-1" },
+          { id: 11, slug: "lab-2" }
+        ],
+        assignmentRows: [row("lab-1", 10, 40), row("lab-2", 11, 20, { per_student_grading_totals: { s1: 25 } })]
+      };
+      const single = evaluateScoreExpressionForStudent('assignments("lab-1")', [], null, options);
+      expect(single).toEqual({ score: 40, missing_columns: [], error: null });
+
+      const round = evaluateScoreExpressionForStudent('assignments("lab-1", "self-review")', [], null, options);
+      expect(round.score).toBe(3);
+
+      // Glob expands over the assignments; lab-2 prefers per_student_grading_totals.
+      const total = evaluateScoreExpressionForStudent('sum(assignments("lab-*"))', [], null, options);
+      expect(total.error).toBeNull();
+      expect(total.score).toBe(65);
+    });
+
+    it("blocks evaluate() in previews", () => {
+      const res = evaluateScoreExpressionForStudent('evaluate("1+1")', []);
+      expect(res.score).toBeNull();
+      expect(res.error).toMatch(/not allowed/);
+    });
+  });
+
+  describe("dependency call arguments", () => {
+    it("rejects a non-literal gradebook_columns argument", () => {
+      const res = extractAndValidateDependencies(
+        "sum(gradebook_columns(target))",
+        -1,
+        columns,
+        assignments,
+        'target = "hw-1"'
+      );
+      expect(res.valid).toBe(false);
+      expect(res.dependencyErrors.join("\n")).toMatch(/gradebook_columns\(target\) must name its dependency/);
+    });
+
+    it("rejects a non-literal assignments argument", () => {
+      const res = extractAndValidateDependencies('assignments(concat("lab-", "1"))', -1, columns, assignments);
+      expect(res.valid).toBe(false);
+      expect(res.dependencyErrors[0]).toMatch(/assignments\(.*\) must name its dependency with a string literal/);
+    });
+
+    it("keeps literal slugs and globs working", () => {
+      const res = extractAndValidateDependencies(
+        'gradebook_columns("hw-1") + mean(gradebook_columns("hw-*")) + assignments("lab-*", "grading-review")',
+        -1,
+        columns,
+        assignments
+      );
+      expect(res.valid).toBe(true);
+      expect(res.dependencies).toEqual({ gradebook_columns: [1, 2, 4], assignments: [10, 11] });
     });
   });
 });

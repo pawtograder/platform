@@ -1,0 +1,199 @@
+/**
+ * @jest-environment node
+ */
+
+/**
+ * Exit status and file-safety contracts of `pawtograder gradebook` commands, driven through
+ * their yargs builders with the API mocked:
+ *   - `export -o` replaces the destination only after a complete stream (end record received).
+ *   - `columns validate-expression --json` fails the exit status when the expression is invalid.
+ *   - The shared `--wait` waiter reports a recalculation timeout and fails the exit status,
+ *     while the command keeps its result.
+ */
+
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import yargs from "yargs";
+
+jest.mock("@/cli/utils/api", () => ({ apiCall: jest.fn() }));
+jest.mock("@/cli/utils/streamApi", () => ({ streamApiCall: jest.fn() }));
+
+import { apiCall } from "@/cli/utils/api";
+import { streamApiCall } from "@/cli/utils/streamApi";
+import { builder as gradebookBuilder } from "../../cli/commands/gradebook/index";
+import { waitForRecalc } from "../../cli/commands/gradebook/helpers";
+
+const apiCallMock = apiCall as jest.MockedFunction<typeof apiCall>;
+const streamMock = streamApiCall as jest.MockedFunction<typeof streamApiCall>;
+
+class ExitCalled extends Error {
+  constructor(public code: number | undefined) {
+    super(`process.exit(${code})`);
+  }
+}
+
+async function runGradebook(argv: string[]): Promise<void> {
+  const y = yargs(argv).exitProcess(false).fail(false);
+  gradebookBuilder(y);
+  try {
+    await y.parseAsync();
+  } catch (err) {
+    if (!(err instanceof ExitCalled)) throw err;
+  }
+}
+
+describe("gradebook command outcomes", () => {
+  let dir: string;
+  let stdout: string[];
+  let stderr: string[];
+  let exitCode: number | undefined;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "gb-cli-"));
+    stdout = [];
+    stderr = [];
+    exitCode = undefined;
+    process.exitCode = undefined;
+    jest.spyOn(console, "log").mockImplementation((...a: unknown[]) => void stdout.push(a.join(" ")));
+    jest.spyOn(console, "error").mockImplementation((...a: unknown[]) => void stderr.push(a.join(" ")));
+    jest.spyOn(process.stderr, "write").mockImplementation(() => true);
+    jest.spyOn(process, "exit").mockImplementation(((code?: number) => {
+      exitCode = code;
+      throw new ExitCalled(code);
+    }) as never);
+    apiCallMock.mockReset();
+    streamMock.mockReset();
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    process.exitCode = undefined;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  function streamOf(records: Array<Record<string, unknown>>, failAfter = false) {
+    return async function* () {
+      for (const r of records) yield r;
+      if (failAfter) throw new Error("connection reset");
+    };
+  }
+
+  const metadata = { kind: "metadata", columns: [{ slug: "hw-1", name: "HW 1" }] };
+  const row = {
+    kind: "student_row",
+    student: { name: "Alice", email: "a@x.edu", sid: 1, class_section: null, lab_section: null, tags: [] },
+    cells: { "hw-1": 90 }
+  };
+
+  it("export -o keeps the previous file when the stream ends without an end record", async () => {
+    const out = path.join(dir, "grades.csv");
+    fs.writeFileSync(out, "previous complete export\n");
+    streamMock.mockImplementation(streamOf([metadata, row]));
+
+    await runGradebook(["export", "-c", "1", "-o", out]);
+
+    expect(exitCode).toBe(1);
+    expect(fs.readFileSync(out, "utf-8")).toBe("previous complete export\n");
+    expect(fs.readdirSync(dir)).toEqual(["grades.csv"]);
+  });
+
+  it("export -o keeps the previous file when the stream errors midway", async () => {
+    const out = path.join(dir, "grades.csv");
+    fs.writeFileSync(out, "previous complete export\n");
+    streamMock.mockImplementation(streamOf([metadata, row], true));
+
+    await runGradebook(["export", "-c", "1", "-o", out]);
+
+    expect(exitCode).toBe(1);
+    expect(fs.readFileSync(out, "utf-8")).toBe("previous complete export\n");
+    expect(fs.readdirSync(dir)).toEqual(["grades.csv"]);
+  });
+
+  it("export -o replaces the file after a complete stream", async () => {
+    const out = path.join(dir, "grades.csv");
+    fs.writeFileSync(out, "previous complete export\n");
+    streamMock.mockImplementation(
+      streamOf([metadata, row, { kind: "end", counts: { students: 1, columns: 1, cells: 1 } }])
+    );
+
+    await runGradebook(["export", "-c", "1", "-o", out]);
+
+    expect(exitCode).toBeUndefined();
+    const text = fs.readFileSync(out, "utf-8");
+    expect(text).toContain("HW 1");
+    expect(text).toContain("Alice,a@x.edu,1,,,,90");
+    expect(fs.readdirSync(dir)).toEqual(["grades.csv"]);
+  });
+
+  it("columns validate-expression --json exits nonzero for an invalid expression", async () => {
+    const invalid = {
+      valid: false,
+      score_expression: { valid: false, parseError: "Unexpected end", dependencyErrors: [] },
+      render_expression: { valid: true, error: null },
+      evaluations: []
+    };
+    apiCallMock.mockResolvedValue(invalid);
+
+    await runGradebook(["columns", "validate-expression", "-c", "1", "--score-expression", "1 +", "--json"]);
+
+    expect(JSON.parse(stdout.join("\n"))).toEqual(invalid);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it("columns validate-expression --json exits zero for a valid expression", async () => {
+    apiCallMock.mockResolvedValue({
+      valid: true,
+      score_expression: { valid: true, parseError: null, dependencyErrors: [] },
+      render_expression: { valid: true, error: null },
+      evaluations: []
+    });
+
+    await runGradebook(["columns", "validate-expression", "-c", "1", "--score-expression", "1 + 1", "--json"]);
+
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  describe("waitForRecalc", () => {
+    it("reports a timeout on stderr and fails the exit status", async () => {
+      apiCallMock.mockResolvedValue({ status: { pending_count: 4 } });
+      const outcome = await waitForRecalc("1", { timeoutSeconds: 0.001, quiet: true });
+      expect(outcome).toMatchObject({ settled: false, timed_out: true, status: { pending_count: 4 } });
+      expect(process.exitCode).toBe(1);
+      expect(stderr.join("\n")).toMatch(
+        /Changes were written, but recalculation did not settle.*4 row\(s\) still pending/
+      );
+      expect(stdout).toEqual([]);
+    });
+
+    it("leaves the exit status alone when recalculation settles", async () => {
+      apiCallMock.mockResolvedValue({ status: { pending_count: 0 } });
+      const outcome = await waitForRecalc("1", { timeoutSeconds: 1, quiet: true });
+      expect(outcome).toMatchObject({ settled: true, timed_out: false });
+      expect(process.exitCode).toBeUndefined();
+    });
+
+    it("lets the caller own the timeout with reportTimeout: false", async () => {
+      apiCallMock.mockResolvedValue({ status: { pending_count: 2 } });
+      const outcome = await waitForRecalc("1", { timeoutSeconds: 0.001, quiet: true, reportTimeout: false });
+      expect(outcome.timed_out).toBe(true);
+      expect(process.exitCode).toBeUndefined();
+      expect(stderr).toEqual([]);
+    });
+
+    it("recalc trigger --wait --json keeps the result, marks the timeout, and fails the exit status", async () => {
+      apiCallMock.mockImplementation(async (command: string) =>
+        command === "gradebook.recalc.trigger"
+          ? { enqueued_rows: 3, students_count: 1 }
+          : { status: { pending_count: 3 } }
+      );
+
+      await runGradebook(["recalc", "trigger", "-c", "1", "--all", "--wait", "--wait-timeout", "0.001", "--json"]);
+
+      const payload = JSON.parse(stdout.join("\n"));
+      expect(payload.enqueued_rows).toBe(3);
+      expect(payload.wait).toMatchObject({ settled: false, timed_out: true });
+      expect(process.exitCode).toBe(1);
+    });
+  });
+});

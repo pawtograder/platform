@@ -1,16 +1,16 @@
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
-import { all, ConstantNode, create, EvalFunction, FunctionNode, MathNode } from "mathjs";
+import { all, create, EvalFunction } from "mathjs";
 
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
 import {
   addDependencySourceFunctions,
-  ContextFunctions,
   ExprDependencyInstance,
   ExpressionContext,
   setRowOverrideValues,
   clearRowOverrideValues
 } from "./expression/DependencySource.ts";
+import { instrumentScoreExpression } from "./expression/rowEvaluation.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 
 const DEBUG_LOG = Boolean(Deno.env.get("DEBUG_GRADEBOOK_CALCULATION")) || false;
@@ -436,46 +436,7 @@ export async function processGradebookRowCalculation(
     if (!c.score_expression) continue;
     const theScoreExpression = (c.gradebooks.expression_prefix ?? "") + "\n" + c.score_expression;
     const expr = math.parse(theScoreExpression);
-    const instrumented = expr.transform((node: MathNode) => {
-      if (node.type === "FunctionNode") {
-        const fn = node as FunctionNode;
-        if (ContextFunctions.includes(fn.fn.name)) {
-          const newArgs: MathNode[] = [];
-          newArgs.push(new math.SymbolNode("context"));
-          newArgs.push(...fn.args);
-          fn.args = newArgs;
-          return node;
-        }
-        if ((fn.fn.name === "assignments" || fn.fn.name === "gradebook_columns") && fn.args.length > 0) {
-          const argType = fn.args[0].type;
-          const newArgs: MathNode[] = [];
-          newArgs.push(new math.SymbolNode("context"));
-          if (argType === "ConstantNode") {
-            const argVal = (fn.args[0] as ConstantNode).value;
-            if (typeof argVal === "string" && (argVal as string).includes("*")) {
-              const batchDependencySourceMap = (math as unknown as Record<string, unknown>)
-                ._batchDependencySourceMap as Record<
-                string,
-                { expandKey: (params: { key: string; class_id: number }) => string[] }
-              >;
-              if (batchDependencySourceMap && batchDependencySourceMap[fn.fn.name]) {
-                const dependencySource = batchDependencySourceMap[fn.fn.name];
-                const expandedKeys = dependencySource.expandKey({ key: argVal, class_id });
-                newArgs.push(new math.ArrayNode(expandedKeys.map((key: string) => new math.ConstantNode(key))));
-              } else {
-                newArgs.push(...fn.args);
-              }
-            } else {
-              newArgs.push(...fn.args);
-            }
-          } else {
-            newArgs.push(...fn.args);
-          }
-          fn.args = newArgs;
-        }
-      }
-      return node;
-    });
+    const instrumented = instrumentScoreExpression(math, expr, class_id);
     compiledById.set(c.id, instrumented.compile());
   }
 
@@ -747,46 +708,7 @@ export async function processGradebookRowsCalculation(
     if (!c.score_expression) continue;
     const theScoreExpression = (c.gradebooks.expression_prefix ?? "") + "\n" + c.score_expression;
     const expr = math.parse(theScoreExpression);
-    const instrumented = expr.transform((node: MathNode) => {
-      if (node.type === "FunctionNode") {
-        const fn = node as FunctionNode;
-        if (ContextFunctions.includes(fn.fn.name)) {
-          const newArgs: MathNode[] = [];
-          newArgs.push(new math.SymbolNode("context"));
-          newArgs.push(...fn.args);
-          fn.args = newArgs;
-          return node;
-        }
-        if ((fn.fn.name === "assignments" || fn.fn.name === "gradebook_columns") && fn.args.length > 0) {
-          const argType = fn.args[0].type;
-          const newArgs: MathNode[] = [];
-          newArgs.push(new math.SymbolNode("context"));
-          if (argType === "ConstantNode") {
-            const argVal = (fn.args[0] as ConstantNode).value;
-            if (typeof argVal === "string" && (argVal as string).includes("*")) {
-              const batchDependencySourceMap = (math as unknown as Record<string, unknown>)
-                ._batchDependencySourceMap as Record<
-                string,
-                { expandKey: (params: { key: string; class_id: number }) => string[] }
-              >;
-              if (batchDependencySourceMap && batchDependencySourceMap[fn.fn.name]) {
-                const dependencySource = batchDependencySourceMap[fn.fn.name];
-                const expandedKeys = dependencySource.expandKey({ key: argVal, class_id });
-                newArgs.push(new math.ArrayNode(expandedKeys.map((key: string) => new math.ConstantNode(key))));
-              } else {
-                newArgs.push(...fn.args);
-              }
-            } else {
-              newArgs.push(...fn.args);
-            }
-          } else {
-            newArgs.push(...fn.args);
-          }
-          fn.args = newArgs;
-        }
-      }
-      return node;
-    });
+    const instrumented = instrumentScoreExpression(math, expr, class_id);
     if (DEBUG_LOG) {
       console.log(`Compiled expression for column ${c.id} ${c.slug} ${c.score_expression}: ${instrumented.toString()}`);
     }
@@ -1094,48 +1016,7 @@ async function processCellBatch(
       ? (column.gradebooks.expression_prefix ?? "") + "\n" + column.score_expression
       : "";
     const expr = math.parse(theScoreExpression);
-    const instrumented = expr.transform((node: MathNode) => {
-      if (node.type === "FunctionNode") {
-        const fn = node as FunctionNode;
-        if (ContextFunctions.includes(fn.fn.name)) {
-          const newArgs: MathNode[] = [];
-          newArgs.push(new math.SymbolNode("context"));
-          newArgs.push(...fn.args);
-          fn.args = newArgs;
-          return node;
-        }
-        // Check if this is a dependency function (assignments or gradebook_columns)
-        if ((fn.fn.name === "assignments" || fn.fn.name === "gradebook_columns") && fn.args.length > 0) {
-          const argType = fn.args[0].type;
-          const newArgs: MathNode[] = [];
-          newArgs.push(new math.SymbolNode("context"));
-          if (argType === "ConstantNode") {
-            const argVal = (fn.args[0] as ConstantNode).value;
-            if (typeof argVal === "string" && (argVal as string).includes("*")) {
-              // For wildcard patterns, expand them using the batch dependency sources
-              const batchDependencySourceMap = (math as unknown as Record<string, unknown>)
-                ._batchDependencySourceMap as Record<
-                string,
-                { expandKey: (params: { key: string; class_id: number }) => string[] }
-              >;
-              if (batchDependencySourceMap && batchDependencySourceMap[fn.fn.name]) {
-                const dependencySource = batchDependencySourceMap[fn.fn.name];
-                const expandedKeys = dependencySource.expandKey({ key: argVal, class_id: column.class_id });
-                newArgs.push(new math.ArrayNode(expandedKeys.map((key: string) => new math.ConstantNode(key))));
-              } else {
-                newArgs.push(...fn.args);
-              }
-            } else {
-              newArgs.push(...fn.args);
-            }
-          } else {
-            newArgs.push(...fn.args);
-          }
-          fn.args = newArgs;
-        }
-      }
-      return node;
-    });
+    const instrumented = instrumentScoreExpression(math, expr, column.class_id);
     // console.log(`Instrumented expression for column ${column.slug} ${column.id}, ${instrumented.toString()}`);
     const compiled = instrumented.compile();
     gradebookColumnToScoreExpression.set(column.id, compiled);

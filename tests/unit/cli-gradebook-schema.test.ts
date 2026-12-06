@@ -3,12 +3,20 @@
  */
 
 import {
+  buildGradebookSchemaRpcPlan,
   computeGradebookSchemaDiff,
   GRADEBOOK_SCHEMA_VERSION,
+  preflightGradebookSchemaPlan,
   validateGradebookSchema,
   type CurrentGradebookState,
   type GradebookSchemaDocument
 } from "../../supabase/functions/cli/utils/gradebookSchema";
+import {
+  extractAndValidateDependencies,
+  validateRenderExpression
+} from "../../supabase/functions/cli/utils/gradebookExpressions";
+
+const tools = { extractDependencies: extractAndValidateDependencies, validateRenderExpression };
 
 function makeCurrentState(): CurrentGradebookState {
   return {
@@ -256,6 +264,399 @@ describe("gradebookSchema", () => {
       expect(diff.columns_to_update).toHaveLength(1);
       expect(diff.columns_to_update[0]!.changed_fields).toEqual(["instructor_only"]);
       expect(diff.has_destructive_changes).toBe(true);
+    });
+  });
+
+  describe("validation semantics", () => {
+    it("#3: final_grade_column accepts a slug or explicit null and rejects other types", () => {
+      const base = { schema_version: 1, columns: [{ slug: "final", name: "Final", max_score: 100 }] };
+      expect(
+        validateGradebookSchema({ ...base, gradebook: { final_grade_column: "final" } }).schema?.gradebook
+      ).toEqual({ final_grade_column: "final" });
+      expect(validateGradebookSchema({ ...base, gradebook: { final_grade_column: null } }).schema?.gradebook).toEqual({
+        final_grade_column: null
+      });
+      expect(validateGradebookSchema({ ...base, gradebook: {} }).schema?.gradebook).toEqual({});
+      for (const bad of [false, true, 0, "", "   ", ["final"], { slug: "final" }]) {
+        const res = validateGradebookSchema({ ...base, gradebook: { final_grade_column: bad } });
+        expect(res.valid).toBe(false);
+        expect(res.errors).toEqual(["gradebook.final_grade_column must be a column slug or null"]);
+      }
+    });
+
+    it("#3: a boolean final_grade_column never plans clearing the stored pointer", () => {
+      const res = validateGradebookSchema({
+        schema_version: 1,
+        gradebook: { final_grade_column: false },
+        columns: [{ slug: "final", name: "Final" }]
+      });
+      expect(res.valid).toBe(false);
+      expect(res.schema).toBeNull();
+    });
+
+    it("#20: omitted max_score keeps the stored value; explicit null clears it", () => {
+      const current = makeCurrentState();
+      const omitted = validateGradebookSchema({
+        schema_version: 1,
+        columns: [{ slug: "final", name: "Final Grade" }]
+      });
+      expect(omitted.valid).toBe(true);
+      expect("max_score" in omitted.schema!.columns[0]!).toBe(false);
+      const keep = computeGradebookSchemaDiff(current, omitted.schema!);
+      expect(keep.columns_to_update).toEqual([]);
+
+      const cleared = validateGradebookSchema({
+        schema_version: 1,
+        columns: [{ slug: "final", name: "Final Grade", max_score: null }]
+      });
+      expect(cleared.schema!.columns[0]!.max_score).toBeNull();
+      const clear = computeGradebookSchemaDiff(current, cleared.schema!);
+      expect(clear.columns_to_update).toHaveLength(1);
+      expect(clear.columns_to_update[0]!.patch).toEqual({ max_score: null });
+
+      // The RPC plan carries the explicit null; an omitted field is absent from `set`.
+      const preflight = preflightGradebookSchemaPlan(current, cleared.schema!, clear, tools);
+      const rpc = buildGradebookSchemaRpcPlan(current, cleared.schema!, clear, preflight, 1);
+      expect(rpc.columns_update).toEqual([{ id: 4, slug: "final", set: { max_score: null } }]);
+    });
+
+    it("keeps omitted vs null distinct for other optional column fields and rejects wrong types", () => {
+      const res = validateGradebookSchema({
+        schema_version: 1,
+        columns: [
+          { slug: "a", name: "A", description: null, render_expression: null },
+          { slug: "b", name: "B" }
+        ]
+      });
+      expect(res.schema!.columns[0]).toEqual({ slug: "a", name: "A", description: null, render_expression: null });
+      expect(res.schema!.columns[1]).toEqual({ slug: "b", name: "B" });
+
+      const bad = validateGradebookSchema({
+        schema_version: 1,
+        columns: [{ slug: "a", name: "A", released: "yes", description: 5, score_expression: 3 }]
+      });
+      expect(bad.valid).toBe(false);
+      expect(bad.errors).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining("released must be true or false"),
+          expect.stringContaining("description must be a string or null"),
+          expect.stringContaining("score_expression must be a string or null")
+        ])
+      );
+    });
+
+    it("rejects a standing_rule without a listed standing column, and unknown or non-boolean features", () => {
+      const res = validateGradebookSchema({
+        schema_version: 1,
+        features: { "gradebook-topics": "yes", "gradebook-what-if": true },
+        columns: [{ slug: "q1", name: "Q1" }],
+        topics: [{ name: "T", standing_rule: "best", attempts: [{ column: "q1", attempt_number: 1 }] }]
+      });
+      expect(res.valid).toBe(false);
+      expect(res.errors).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining("needs a standing_column"),
+          expect.stringContaining('features."gradebook-topics" must be true or false'),
+          expect.stringContaining('features."gradebook-what-if" is not a schema-managed feature')
+        ])
+      );
+    });
+  });
+
+  describe("planning", () => {
+    function schemaFor(current: CurrentGradebookState): GradebookSchemaDocument {
+      return {
+        schema_version: 1,
+        columns: current.columns.map((c) => ({ slug: c.slug, name: c.name, max_score: c.max_score }))
+      };
+    }
+
+    it("#6: plans feature flag changes instead of reporting a no-op", () => {
+      const current = makeCurrentState();
+      current.features["gradebook-topics"] = false;
+      const desired = { ...schemaFor(current), features: { "gradebook-topics": true } };
+      const diff = computeGradebookSchemaDiff(current, desired);
+      expect(diff.feature_changes).toEqual([{ feature: "gradebook-topics", from: false, to: true }]);
+      expect(diff.total_operations).toBe(1);
+
+      const same = computeGradebookSchemaDiff(current, {
+        ...schemaFor(current),
+        features: { "gradebook-topics": false }
+      });
+      expect(same.feature_changes).toEqual([]);
+      expect(same.total_operations).toBe(0);
+    });
+
+    it("detects destructive operations with reasons, and nothing else", () => {
+      const current = makeCurrentState();
+      const desired = schemaFor(current);
+      desired.columns = desired.columns.filter((c) => c.slug !== "final");
+      const pruned = computeGradebookSchemaDiff(current, desired, { prune: true });
+      expect(pruned.has_destructive_changes).toBe(true);
+      expect(pruned.destructive_reasons).toEqual(["delete column(s): final"]);
+      // Deleting the final grade column clears the pointer, and the plan says so.
+      expect(pruned.gradebook_changes.final_grade_column).toEqual({ from: "final", to: null });
+
+      const kept = computeGradebookSchemaDiff(current, desired, { prune: false });
+      expect(kept.has_destructive_changes).toBe(false);
+      expect(kept.destructive_reasons).toEqual([]);
+
+      const groupsPruned = computeGradebookSchemaDiff(current, { ...schemaFor(current), groups: [] }, { prune: true });
+      expect(groupsPruned.destructive_reasons).toEqual(["delete group(s): Homeworks"]);
+
+      const released = schemaFor(current);
+      released.columns.find((c) => c.slug === "final")!.released = true;
+      expect(computeGradebookSchemaDiff(current, released).has_destructive_changes).toBe(false);
+    });
+
+    it("compares group membership as a set (order is the reorder step's job)", () => {
+      const current = makeCurrentState();
+      current.groups = [{ id: 10, name: "G", column_slugs: ["final", "assignment-hw1"] }];
+      const desired = { ...schemaFor(current), groups: [{ name: "G", columns: ["assignment-hw1", "final"] }] };
+      expect(computeGradebookSchemaDiff(current, desired).groups_changes).toEqual([]);
+    });
+
+    it("skips score_expression edits on a rule-managed standing column", () => {
+      const current = makeCurrentState();
+      const desired = schemaFor(current);
+      desired.columns.find((c) => c.slug === "topic-coupling")!.score_expression = "42";
+      const diff = computeGradebookSchemaDiff(current, desired);
+      expect(diff.columns_to_update).toEqual([]);
+      expect(diff.warnings.some((w) => w.includes("standing_rule"))).toBe(true);
+    });
+  });
+
+  describe("desired-state preflight", () => {
+    function calcState(): CurrentGradebookState {
+      const current = makeCurrentState();
+      current.topics = [];
+      current.columns = current.columns.map((c) => ({ ...c, topic_id: null, attempt_number: null }));
+      current.assignments = [{ id: 501, slug: "hw1" }];
+      // final -> assignment-hw1 ; topic-coupling -> quiz-1-coupling
+      current.columns.find((c) => c.slug === "final")!.dependencies = { gradebook_columns: [1] };
+      current.columns.find((c) => c.slug === "topic-coupling")!.dependencies = { gradebook_columns: [2] };
+      current.columns.find((c) => c.slug === "assignment-hw1")!.dependencies = { assignments: [501] };
+      return current;
+    }
+    const keepAll = (current: CurrentGradebookState): GradebookSchemaDocument => ({
+      schema_version: 1,
+      columns: current.columns.map((c) => ({ slug: c.slug, name: c.name }))
+    });
+    const run = (current: CurrentGradebookState, desired: GradebookSchemaDocument, prune = false) => {
+      const diff = computeGradebookSchemaDiff(current, desired, { prune });
+      return { diff, preflight: preflightGradebookSchemaPlan(current, desired, diff, tools) };
+    };
+
+    it("#8: refuses to prune a column a retained expression still needs", () => {
+      const current = calcState();
+      const desired = keepAll(current);
+      desired.columns = desired.columns.filter((c) => c.slug !== "quiz-1-coupling");
+      const { preflight } = run(current, desired, true);
+      expect(preflight.errors).toEqual([
+        expect.stringContaining('Column "topic-coupling" score_expression still uses "quiz-1-coupling"')
+      ]);
+    });
+
+    it("#8: allows pruning when no retained expression needs the column", () => {
+      const current = calcState();
+      const desired = keepAll(current);
+      desired.columns = desired.columns.filter((c) => c.slug !== "quiz-1-coupling" && c.slug !== "topic-coupling");
+      const { preflight } = run(current, desired, true);
+      expect(preflight.errors).toEqual([]);
+    });
+
+    it("#8: allows pruning when the retained expression is rewritten in the same apply", () => {
+      const current = calcState();
+      const desired = keepAll(current);
+      desired.columns = desired.columns.filter((c) => c.slug !== "quiz-1-coupling");
+      desired.columns.find((c) => c.slug === "topic-coupling")!.score_expression = "4";
+      const { preflight } = run(current, desired, true);
+      expect(preflight.errors).toEqual([]);
+      expect(preflight.dependencies["topic-coupling"]).toBeNull();
+    });
+
+    it("#8: refreshes stored dependencies when a glob still resolves after a prune", () => {
+      const current = calcState();
+      current.columns.push({
+        ...current.columns.find((c) => c.slug === "quiz-1-coupling")!,
+        id: 5,
+        slug: "quiz-2-coupling",
+        sort_order: 4
+      });
+      const topic = current.columns.find((c) => c.slug === "topic-coupling")!;
+      topic.score_expression = 'max(gradebook_columns("quiz-*"))';
+      topic.dependencies = { gradebook_columns: [2, 5] };
+      const desired = keepAll(current);
+      desired.columns = desired.columns.filter((c) => c.slug !== "quiz-1-coupling");
+      const { diff, preflight } = run(current, desired, true);
+      expect(preflight.errors).toEqual([]);
+      expect(preflight.dependency_refresh).toEqual(["topic-coupling"]);
+      const rpc = buildGradebookSchemaRpcPlan(current, desired, diff, preflight, 1);
+      expect(rpc.columns_update).toContainEqual({
+        id: 3,
+        slug: "topic-coupling",
+        set: {},
+        dependencies: { gradebook_columns: ["quiz-2-coupling"], assignments: [] }
+      });
+    });
+
+    it("#14: rejects a new column that references itself", () => {
+      const current = calcState();
+      const desired = keepAll(current);
+      desired.columns.push({ slug: "total", name: "Total", score_expression: 'gradebook_columns("total") + 1' });
+      const { preflight } = run(current, desired);
+      expect(preflight.errors).toEqual(["Dependency cycle: total -> total"]);
+    });
+
+    it("#14: rejects new columns that reference each other", () => {
+      const current = calcState();
+      const desired = keepAll(current);
+      desired.columns.push(
+        { slug: "a-new", name: "A", score_expression: 'gradebook_columns("b-new")' },
+        { slug: "b-new", name: "B", score_expression: 'gradebook_columns("a-new")' }
+      );
+      const { preflight } = run(current, desired);
+      expect(preflight.errors).toEqual(["Dependency cycle: a-new -> b-new -> a-new"]);
+    });
+
+    it("#14: accepts a rewrite where A->B replaces B->A", () => {
+      const current = calcState();
+      // Currently final depends on assignment-hw1... use topic-coupling (B) -> final (A) as the old edge.
+      const b = current.columns.find((c) => c.slug === "topic-coupling")!;
+      b.score_expression = 'gradebook_columns("final")';
+      b.dependencies = { gradebook_columns: [4] };
+      const desired = keepAll(current);
+      // New: final (A) -> topic-coupling (B); B no longer depends on A.
+      desired.columns.find((c) => c.slug === "final")!.score_expression = 'gradebook_columns("topic-coupling")';
+      desired.columns.find((c) => c.slug === "topic-coupling")!.score_expression =
+        'gradebook_columns("quiz-1-coupling")';
+      const { preflight } = run(current, desired);
+      expect(preflight.errors).toEqual([]);
+      expect(preflight.dependencies.final).toEqual({ gradebook_columns: ["topic-coupling"], assignments: [] });
+    });
+
+    it("#14: still rejects a rewrite that leaves a cycle through a retained column", () => {
+      const current = calcState();
+      const b = current.columns.find((c) => c.slug === "topic-coupling")!;
+      b.score_expression = 'gradebook_columns("final")';
+      b.dependencies = { gradebook_columns: [4] };
+      const desired = keepAll(current);
+      desired.columns.find((c) => c.slug === "final")!.score_expression = 'gradebook_columns("topic-coupling")';
+      const { preflight } = run(current, desired);
+      expect(preflight.errors).toEqual([
+        expect.stringMatching(
+          /^Dependency cycle: (final -> topic-coupling -> final|topic-coupling -> final -> topic-coupling)$/
+        )
+      ]);
+    });
+
+    it("#14: accepts a new column that depends on another new column, and creates it second", () => {
+      const current = calcState();
+      const desired = keepAll(current);
+      desired.columns.push(
+        { slug: "total", name: "Total", score_expression: 'gradebook_columns("bonus") + gradebook_columns("final")' },
+        { slug: "bonus", name: "Bonus", max_score: 5 }
+      );
+      const { diff, preflight } = run(current, desired);
+      expect(preflight.errors).toEqual([]);
+      expect(preflight.create_order).toEqual(["bonus", "total"]);
+      const rpc = buildGradebookSchemaRpcPlan(current, desired, diff, preflight, 9);
+      expect(rpc.columns_create.map((c) => c.slug)).toEqual(["bonus", "total"]);
+      expect(rpc.columns_create[1]!.dependencies).toEqual({ gradebook_columns: ["bonus", "final"], assignments: [] });
+      expect(rpc.columns_create[0]!.max_score).toBe(5);
+    });
+
+    it("#10: validates expression_prefix even when no column expression changes", () => {
+      const current = calcState();
+      const desired = { ...keepAll(current), gradebook: { expression_prefix: "scale = (" } };
+      const { diff, preflight } = run(current, desired);
+      expect(diff.columns_to_update).toEqual([]);
+      expect(preflight.errors).toEqual(
+        expect.arrayContaining([expect.stringContaining("Invalid expression_prefix syntax")])
+      );
+    });
+
+    it("#10: accepts a valid prefix change and re-checks retained expressions with it", () => {
+      const current = calcState();
+      const desired = { ...keepAll(current), gradebook: { expression_prefix: "scale = 2" } };
+      const { preflight } = run(current, desired);
+      expect(preflight.errors).toEqual([]);
+    });
+
+    it("reports a retained expression that was already broken as a warning, not a plan error", () => {
+      const current = calcState();
+      current.columns.find((c) => c.slug === "final")!.score_expression = 'gradebook_columns("gone")';
+      const { preflight } = run(current, keepAll(current));
+      expect(preflight.errors).toEqual([]);
+      expect(preflight.warnings).toEqual([expect.stringContaining('Column "final" score_expression does not resolve')]);
+    });
+  });
+
+  describe("RPC plan", () => {
+    it("sends complete desired groups and topics with existing ids and effective visibility", () => {
+      const current = makeCurrentState();
+      const desired: GradebookSchemaDocument = {
+        schema_version: 1,
+        columns: current.columns.map((c) => ({
+          slug: c.slug,
+          name: c.name,
+          ...(c.slug === "topic-coupling" ? { instructor_only: false } : {})
+        })),
+        groups: [
+          { name: "Calc", columns: ["final"] },
+          { name: "homeworks", columns: ["assignment-hw1"] }
+        ],
+        topics: [
+          {
+            name: "Coupling",
+            standing_column: "topic-coupling",
+            standing_rule: "best",
+            attempts: [{ column: "quiz-1-coupling", attempt_number: 1 }]
+          }
+        ]
+      };
+      const diff = computeGradebookSchemaDiff(current, desired);
+      const preflight = preflightGradebookSchemaPlan(current, desired, diff, tools);
+      const rpc = buildGradebookSchemaRpcPlan(current, desired, diff, preflight, 77);
+      expect(rpc.gradebook_id).toBe(77);
+      expect(rpc.groups).toEqual({
+        desired: [
+          { name: "Calc", columns: ["final"] },
+          { id: 10, name: "homeworks", columns: ["assignment-hw1"] }
+        ],
+        delete: []
+      });
+      expect(rpc.topics!.desired[0]).toEqual({
+        id: 20,
+        name: "Coupling",
+        standing_column: "topic-coupling",
+        standing_rule: "best",
+        attempts: [{ column: "quiz-1-coupling", attempt_number: 1 }]
+      });
+      // #18: clearing instructor_only on an unreleased column targets released=false explicitly.
+      expect(rpc.columns_update).toEqual([
+        { id: 3, slug: "topic-coupling", set: {}, visibility: { released: false, instructor_only: false } }
+      ]);
+    });
+
+    it("leaves groups and topics alone when the schema omits them", () => {
+      const current = makeCurrentState();
+      const desired: GradebookSchemaDocument = {
+        schema_version: 1,
+        columns: current.columns.map((c) => ({ slug: c.slug, name: c.name }))
+      };
+      const diff = computeGradebookSchemaDiff(current, desired);
+      const rpc = buildGradebookSchemaRpcPlan(
+        current,
+        desired,
+        diff,
+        preflightGradebookSchemaPlan(current, desired, diff, tools),
+        1
+      );
+      expect(rpc.groups).toBeNull();
+      expect(rpc.topics).toBeNull();
+      expect(rpc.column_order).toBeNull();
+      expect(rpc.gradebook).toBeNull();
     });
   });
 });

@@ -33,16 +33,22 @@ import {
   addClassOption,
   addWaitOptions,
   DEFAULT_IMPORT_CHUNK_SIZE,
+  exportTempPath,
   formatCsvRow,
   parseColumnMappings,
   parseListArg,
   planCsvImport,
   planStructuredImport,
   readInlineOrFile,
+  bulkRecalcMayBePending,
+  bulkResultIncomplete,
+  describeBulkProblems,
+  emptyBulkResult,
   runChunkedBulkUpdate,
   waitForRecalc,
   type BulkCellUpdatePayload,
   type ExistingColumnMeta,
+  type RecalcWaitOutcome,
   type RosterEntry
 } from "./helpers";
 
@@ -68,6 +74,20 @@ async function writeChunk(stream: Writable, chunk: string): Promise<void> {
       stream.on("error", onError);
     });
   }
+}
+
+/**
+ * Destroy a write stream and wait until its descriptor is closed. A file stream opens
+ * asynchronously, so removing its path right after `destroy()` can race the open and leave
+ * the file behind.
+ */
+async function discardStream(stream: fs.WriteStream): Promise<void> {
+  if (stream.closed) return;
+  await new Promise<void>((resolve) => {
+    stream.once("close", () => resolve());
+    stream.on("error", () => {});
+    stream.destroy();
+  });
 }
 
 async function closeStream(stream: fs.WriteStream): Promise<void> {
@@ -275,11 +295,16 @@ export const builder = (yargs: Argv) => {
           }),
       async (args) => {
         let fileStream: fs.WriteStream | null = null;
+        let tempPath: string | null = null;
         try {
           const format = args.format as "csv" | "json" | "ndjson";
           const outputPath = args.output as string | undefined;
-          const out: Writable = outputPath
-            ? (fileStream = fs.createWriteStream(outputPath, { encoding: "utf-8" }))
+          // Write -o exports to a temporary file beside the destination and rename it into place
+          // only once the server's end record has arrived and the file is flushed, so a failed or
+          // truncated export never replaces a previous complete one.
+          if (outputPath) tempPath = exportTempPath(outputPath);
+          const out: Writable = tempPath
+            ? (fileStream = fs.createWriteStream(tempPath, { encoding: "utf-8", flags: "wx" }))
             : process.stdout;
           const cols = parseListArg(args.columns);
           const students = parseListArg(args.student);
@@ -380,15 +405,24 @@ export const builder = (yargs: Argv) => {
             throw new CLIError("Gradebook export stream ended prematurely before completion.");
           }
 
-          if (fileStream) {
+          if (fileStream && tempPath && outputPath) {
             await closeStream(fileStream);
+            fs.renameSync(tempPath, outputPath);
+            tempPath = null;
             logger.success(
               `Exported ${endCounts.students ?? 0} student(s) × ${endCounts.columns ?? 0} column(s) (${endCounts.cells ?? 0} cells) to ${outputPath}`
             );
           }
         } catch (error) {
           if (fileStream) {
-            fileStream.destroy();
+            await discardStream(fileStream);
+          }
+          if (tempPath) {
+            try {
+              fs.rmSync(tempPath, { force: true });
+            } catch {
+              // Best effort: the destination is untouched either way.
+            }
           }
           handleError(error);
         }
@@ -574,19 +608,14 @@ export const builder = (yargs: Argv) => {
                   dryRun: Boolean(args.dryRun),
                   quiet: Boolean(args.json)
                 })
-              : {
-                  total_input: 0,
-                  matched: 0,
-                  changed: 0,
-                  unchanged: 0,
-                  not_found: 0,
-                  enqueued: 0,
-                  chunks: 0,
-                  preview: []
-                };
+              : emptyBulkResult();
+          // Conflicts or a failed/uncertain chunk mean some cells were not (or may not have been) written.
+          const bulkIncomplete = bulkResultIncomplete(bulkResult);
+          if (bulkIncomplete) process.exitCode = 1;
 
-          let waitResult: unknown;
-          if (!args.dryRun && args.wait && bulkResult.enqueued > 0) {
+          let waitResult: RecalcWaitOutcome | undefined;
+          // An uncertain chunk may have enqueued recalculation its zero count does not show.
+          if (!args.dryRun && args.wait && bulkRecalcMayBePending(bulkResult)) {
             waitResult = await waitForRecalc(args.class as string, {
               timeoutSeconds: args.waitTimeout as number,
               quiet: Boolean(args.json)
@@ -608,7 +637,15 @@ export const builder = (yargs: Argv) => {
 
           if (emitJson(args, outputPayload)) return;
 
-          logger.step(args.dryRun ? "Gradebook import dry run" : "Gradebook import complete");
+          logger.step(
+            args.dryRun
+              ? "Gradebook import dry run"
+              : bulkIncomplete
+                ? "Gradebook import incomplete: some cells were not written"
+                : waitResult && !waitResult.settled
+                  ? "Gradebook import wrote grades, but recalculation timed out"
+                  : "Gradebook import complete"
+          );
           logger.info(`Rows read: ${plan.rowsRead}  |  Chunks: ${bulkResult.chunks}`);
           if (plan.columnsToCreate.length > 0) {
             logger.info(
@@ -616,8 +653,25 @@ export const builder = (yargs: Argv) => {
             );
           }
           logger.success(
-            `Existing column cells: matched=${bulkResult.matched}, changed=${bulkResult.changed}, unchanged=${bulkResult.unchanged}, not_found=${bulkResult.not_found}, enqueued_students=${bulkResult.enqueued}`
+            `Existing column cells: matched=${bulkResult.matched}, changed=${bulkResult.changed}, unchanged=${bulkResult.unchanged}, not_found=${bulkResult.not_found}, conflicts=${bulkResult.conflicts}, enqueued_students=${bulkResult.enqueued}`
           );
+          if (bulkResult.replayed_chunks > 0) {
+            logger.info(
+              `${bulkResult.replayed_chunks} chunk(s) were retried after a lost response; their first attempt had committed and its result is reported.`
+            );
+          }
+          if (bulkIncomplete) {
+            const studentLabel = new Map(roster.map((s) => [s.student_id, s.email ?? s.name ?? s.student_id]));
+            const columnLabel = new Map<number, string>(existingCols.map((c) => [c.id, c.slug]));
+            for (const c of createdColumns) columnLabel.set(c.id, c.slug);
+            for (const line of describeBulkProblems(
+              bulkResult,
+              (row) =>
+                `${columnLabel.get(row.gradebook_column_id) ?? `column ${row.gradebook_column_id}`} / ${studentLabel.get(row.student_id) ?? row.student_id}`
+            )) {
+              logger.warning(line);
+            }
+          }
           if (args.dryRun && plan.pendingNewColumnCells.length > 0) {
             logger.info(`New column cells to write after creation: ${plan.pendingNewColumnCells.length}`);
           }

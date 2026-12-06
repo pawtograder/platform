@@ -35,16 +35,22 @@ import {
   extractAndValidateDependencies,
   normalizeExpression,
   validateRenderExpression,
-  type AssignmentDependencyCandidate,
-  type ColumnDependencyCandidate,
   type StudentCellForEval
 } from "../utils/gradebookExpressions.ts";
+import type { AssignmentReviewsByRoundRow } from "../../gradebook-column-recalculate/expression/rowEvaluation.ts";
 import {
+  buildGradebookSchemaRpcPlan,
   computeGradebookSchemaDiff,
   GRADEBOOK_SCHEMA_VERSION,
+  preflightGradebookSchemaPlan,
+  rpcPlanHasWork,
   validateGradebookSchema,
   type CurrentGradebookState,
+  type FeatureChangePlan,
+  type GradebookSchemaDiffPlan,
   type GradebookSchemaDocument,
+  type GradebookSchemaPreflight,
+  type GradebookSchemaRpcPlan,
   type StandingRule
 } from "../utils/gradebookSchema.ts";
 
@@ -426,21 +432,35 @@ function matchStudentIdentifiers(
 
   const matchedMap = new Map<string, RosterStudent>();
   const unmatched: string[] = [];
+  const ambiguous: string[] = [];
 
   for (const raw of identifiers) {
     const val = raw.trim();
     if (!val) continue;
     const lower = val.toLowerCase();
-    const hit =
-      (UUID_RE.test(val) ? byId.get(lower) : undefined) ??
-      byEmail.get(lower) ??
-      bySid.get(val) ??
-      roster.find((s) => s.name?.toLowerCase() === lower);
+    let hit = (UUID_RE.test(val) ? byId.get(lower) : undefined) ?? byEmail.get(lower) ?? bySid.get(val) ?? undefined;
+    if (!hit) {
+      // A name is only a convenience: when two students share it, picking one would write
+      // to whichever roster row happens to come first.
+      const byName = roster.filter((s) => s.name?.toLowerCase() === lower);
+      if (byName.length > 1) {
+        const who = byName.map((s) => s.email ?? s.sid ?? s.student_id).join(", ");
+        ambiguous.push(`"${val}" matches ${byName.length} students (${who})`);
+        continue;
+      }
+      hit = byName[0];
+    }
     if (hit) {
       matchedMap.set(hit.student_id, hit);
     } else {
       unmatched.push(raw);
     }
+  }
+  if (ambiguous.length > 0) {
+    throw new CLICommandError(
+      `Ambiguous student name(s): ${ambiguous.join("; ")}. Identify the student by email, SID, or private profile UUID.`,
+      400
+    );
   }
   return { matched: Array.from(matchedMap.values()), unmatched };
 }
@@ -536,7 +556,8 @@ async function buildCurrentGradebookState(
       group_id: c.group_id,
       topic_id: c.topic_id,
       attempt_number: c.attempt_number,
-      assignment_backed: assignmentBackedIds.has(c.id)
+      assignment_backed: assignmentBackedIds.has(c.id),
+      dependencies: c.dependencies as { gradebook_columns?: number[]; assignments?: number[] } | null
     })),
     groups: groups.map((g) => ({
       id: g.id,
@@ -552,7 +573,8 @@ async function buildCurrentGradebookState(
         .filter((c) => c.topic_id === t.id && c.attempt_number != null)
         .sort((a, b) => (a.attempt_number ?? 0) - (b.attempt_number ?? 0))
         .map((c) => ({ column: c.slug, attempt_number: c.attempt_number! }))
-    }))
+    })),
+    assignments: assignments.map((a) => ({ id: a.id, slug: a.slug }))
   };
 
   return { state, columns, groups, topics, assignments, assignmentBackedIds };
@@ -1088,10 +1110,71 @@ async function handleGradebookSchemaExport(ctx: MCPAuthContext, params: Record<s
   };
 }
 
+interface SchemaApplyPlanning {
+  fingerprint: string;
+  diff: GradebookSchemaDiffPlan;
+  preflight: GradebookSchemaPreflight;
+  rpcPlan: GradebookSchemaRpcPlan;
+}
+
+/**
+ * Plan a schema apply from live state: diff, desired-state preflight, and the RPC plan.
+ * The fingerprint is read before the state, so a change that lands after it makes the RPC's
+ * fingerprint check fail (PT409) instead of applying a plan computed from stale state.
+ */
+async function planGradebookSchemaApply(
+  supabase: AdminClient,
+  classId: number,
+  gradebookId: number,
+  desired: GradebookSchemaDocument,
+  prune: boolean
+): Promise<SchemaApplyPlanning> {
+  const { data: fingerprint, error: fpError } = await supabase.rpc("cli_gradebook_schema_fingerprint", {
+    p_class_id: classId,
+    p_gradebook_id: gradebookId
+  });
+  if (fpError || typeof fingerprint !== "string") {
+    throw new CLICommandError(`Failed to read gradebook state: ${fpError?.message ?? "no fingerprint returned"}`, 500);
+  }
+  const liveClass = await resolveClass(supabase, classId);
+  const { data: liveGradebook, error: gbError } = await supabase
+    .from("gradebooks")
+    .select("*")
+    .eq("id", gradebookId)
+    .eq("class_id", classId)
+    .single();
+  if (gbError) throw new CLICommandError(`Failed to load gradebook: ${gbError.message}`, 500);
+
+  const { state } = await buildCurrentGradebookState(supabase, liveClass, liveGradebook);
+  const diff = computeGradebookSchemaDiff(state, desired, { prune });
+  const preflight = preflightGradebookSchemaPlan(state, desired, diff, {
+    extractDependencies: extractAndValidateDependencies,
+    validateRenderExpression
+  });
+  diff.warnings.push(...preflight.warnings);
+  if (preflight.errors.length > 0) {
+    throw new CLICommandError(`Schema validation failed:\n  - ${preflight.errors.join("\n  - ")}`, 400);
+  }
+  return {
+    fingerprint,
+    diff,
+    preflight,
+    rpcPlan: buildGradebookSchemaRpcPlan(state, desired, diff, preflight, gradebookId)
+  };
+}
+
+/**
+ * `gradebook.schema.apply`. The plan is always recomputed here from live state; destructive plans
+ * need `confirm: true` on this request, checked against that live plan before any write. Feature
+ * flags go through the instructor-authorized feature path first (enabling groups or topics), then
+ * every structural change and gradebook setting is applied by `cli_gradebook_schema_apply` in one
+ * transaction that refuses to run if the gradebook changed since the plan was computed.
+ */
 async function handleGradebookSchemaApply(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
   const { supabase, classData, gradebook } = await loadGradebookContext(ctx, params);
   const dryRun = Boolean(params.dry_run);
   const prune = Boolean(params.prune);
+  const confirm = params.confirm === true;
 
   const validation = validateGradebookSchema(params.schema);
   if (!validation.valid || !validation.schema) {
@@ -1099,413 +1182,96 @@ async function handleGradebookSchemaApply(ctx: MCPAuthContext, params: Record<st
   }
   const desired = validation.schema;
 
-  const { state, columns, groups, topics, assignments } = await buildCurrentGradebookState(
-    supabase,
-    classData,
-    gradebook
-  );
-  const diff = computeGradebookSchemaDiff(state, desired, { prune });
+  let planning = await planGradebookSchemaApply(supabase, classData.id, gradebook.id, desired, prune);
+  const requested = planning.diff;
 
-  // Pre-validate every new/updated score_expression and render_expression against the post-create column universe!
-  const effectivePrefix =
-    desired.gradebook?.expression_prefix !== undefined
-      ? desired.gradebook.expression_prefix
-      : gradebook.expression_prefix;
-
-  const deletedIds = new Set(diff.columns_to_delete.map((d) => d.id));
-  let syntheticId = -1000;
-  const virtualColumns: ColumnDependencyCandidate[] = [
-    ...columns
-      .filter((c) => !deletedIds.has(c.id))
-      .map((c) => ({
-        id: c.id,
-        slug: c.slug,
-        dependencies: c.dependencies as { gradebook_columns?: number[]; assignments?: number[] } | null
-      })),
-    ...diff.columns_to_create.map((c) => ({
-      id: syntheticId--,
-      slug: c.slug,
-      dependencies: null
-    }))
-  ];
-  const assignmentCandidates: AssignmentDependencyCandidate[] = assignments.map((a) => ({ id: a.id, slug: a.slug }));
-  const exprErrors: string[] = [];
-
-  for (const col of diff.columns_to_create) {
-    if (col.score_expression) {
-      const res = extractAndValidateDependencies(
-        col.score_expression,
-        -1,
-        virtualColumns,
-        assignmentCandidates,
-        effectivePrefix
-      );
-      if (!res.valid) {
-        exprErrors.push(`Column "${col.slug}" score_expression: ${res.parseError ?? res.dependencyErrors.join("; ")}`);
-      }
-    }
-    if (col.render_expression) {
-      const res = validateRenderExpression(col.render_expression, effectivePrefix);
-      if (!res.valid) {
-        exprErrors.push(`Column "${col.slug}" render_expression: ${res.error}`);
-      }
-    }
-  }
-  for (const upd of diff.columns_to_update) {
-    if (upd.patch.score_expression) {
-      const res = extractAndValidateDependencies(
-        upd.patch.score_expression,
-        upd.id,
-        virtualColumns,
-        assignmentCandidates,
-        effectivePrefix
-      );
-      if (!res.valid) {
-        exprErrors.push(`Column "${upd.slug}" score_expression: ${res.parseError ?? res.dependencyErrors.join("; ")}`);
-      }
-    }
-    if (upd.patch.render_expression) {
-      const res = validateRenderExpression(upd.patch.render_expression, effectivePrefix);
-      if (!res.valid) {
-        exprErrors.push(`Column "${upd.slug}" render_expression: ${res.error}`);
-      }
-    }
-  }
-
-  if (exprErrors.length > 0) {
-    throw new CLICommandError(`Schema expression validation failed:\n  - ${exprErrors.join("\n  - ")}`, 400);
-  }
-
-  if (dryRun || diff.total_operations === 0) {
+  if (dryRun || requested.total_operations === 0) {
     return {
       success: true,
       data: {
         dry_run: dryRun,
         applied: false,
-        diff
+        confirmation_required: requested.has_destructive_changes,
+        diff: requested
       }
     };
   }
 
-  const userClient = await createAuthenticatedSupabaseClient(ctx.userId);
-
-  // Step A: Update gradebook expression_prefix/name/description first (final_grade_column waits until columns exist)
-  const gbPreUpdate: Partial<Database["public"]["Tables"]["gradebooks"]["Update"]> = {};
-  if (diff.gradebook_changes.name) gbPreUpdate.name = diff.gradebook_changes.name.to as string;
-  if (diff.gradebook_changes.description)
-    gbPreUpdate.description = diff.gradebook_changes.description.to as string | null;
-  if (diff.gradebook_changes.expression_prefix) {
-    gbPreUpdate.expression_prefix = diff.gradebook_changes.expression_prefix.to as string | null;
-  }
-  if (Object.keys(gbPreUpdate).length > 0) {
-    const { error } = await supabase.from("gradebooks").update(gbPreUpdate).eq("id", gradebook.id);
-    if (error) throw new CLICommandError(`Failed to update gradebook metadata: ${error.message}`, 500);
-  }
-
-  // Step B: Create new columns (initially without score_expression if it references other newly created columns,
-  // then populate expressions in Step C once all column IDs exist so dependencies JSONB resolves cleanly).
-  let nextSortOrder = columns.reduce((max, c) => Math.max(max, c.sort_order ?? -1), -1) + 1;
-  const createdColumnsWithExpr: Array<{ id: number; slug: string; score_expression: string }> = [];
-
-  for (const col of diff.columns_to_create) {
-    const hasExpr = Boolean(col.score_expression);
-    const { data: inserted, error } = await supabase
-      .from("gradebook_columns")
-      .insert({
-        class_id: classData.id,
-        gradebook_id: gradebook.id,
-        slug: col.slug,
-        name: col.name,
-        description: col.description ?? null,
-        max_score: col.max_score,
-        score_expression: null,
-        render_expression: col.render_expression ?? null,
-        released: col.released ?? false,
-        instructor_only: col.instructor_only ?? false,
-        show_max_score: col.show_max_score ?? true,
-        show_calculated_ranges: col.show_calculated_ranges ?? false,
-        dependencies: null,
-        sort_order: nextSortOrder++
-      })
-      .select("id, slug")
-      .single();
-    if (error) throw new CLICommandError(`Failed to create column "${col.slug}": ${error.message}`, 500);
-    if (hasExpr && col.score_expression) {
-      createdColumnsWithExpr.push({ id: inserted.id, slug: inserted.slug, score_expression: col.score_expression });
-    }
-  }
-
-  // Reload all columns so dependency resolution sees every real ID
-  let liveColumns = await fetchGradebookColumns(supabase, gradebook.id);
-  const liveCandidates = (): ColumnDependencyCandidate[] =>
-    liveColumns.map((c) => ({
-      id: c.id,
-      slug: c.slug,
-      dependencies: c.dependencies as { gradebook_columns?: number[]; assignments?: number[] } | null
-    }));
-
-  // Step C: Populate score_expression + dependencies on newly created calculated columns and updated columns
-  for (const item of createdColumnsWithExpr) {
-    const depCheck = extractAndValidateDependencies(
-      item.score_expression,
-      item.id,
-      liveCandidates(),
-      assignmentCandidates,
-      effectivePrefix
-    );
-    if (!depCheck.valid) {
+  const requireConfirmation = (diff: GradebookSchemaDiffPlan, note = "") => {
+    if (diff.has_destructive_changes && !confirm) {
       throw new CLICommandError(
-        `Failed to resolve dependencies for "${item.slug}": ${depCheck.parseError ?? depCheck.dependencyErrors.join("; ")}`,
-        400
+        `Refusing to apply destructive schema changes without confirmation:\n  - ${diff.destructive_reasons.join("\n  - ")}\n` +
+          `Preview with --dry-run, then pass --yes to proceed.${note}`,
+        409
       );
     }
-    const { error } = await supabase
-      .from("gradebook_columns")
-      .update({
-        score_expression: item.score_expression,
-        dependencies: depCheck.dependencies as Json
-      })
-      .eq("id", item.id);
-    if (error) throw new CLICommandError(`Failed to set expression on "${item.slug}": ${error.message}`, 500);
-    liveColumns = await fetchGradebookColumns(supabase, gradebook.id);
+  };
+  requireConfirmation(requested);
+
+  // Toggling course feature flags is instructor-only; check before writing anything.
+  if (requested.feature_changes.length > 0) {
+    await assertUserIsClassInstructor(supabase, ctx.userId, classData.id);
   }
 
-  for (const upd of diff.columns_to_update) {
-    const rowUpdate: Partial<Database["public"]["Tables"]["gradebook_columns"]["Update"]> = {};
-    if (upd.patch.name !== undefined) rowUpdate.name = upd.patch.name;
-    if (upd.patch.description !== undefined) rowUpdate.description = upd.patch.description;
-    if (upd.patch.max_score !== undefined) rowUpdate.max_score = upd.patch.max_score;
-    if (upd.patch.render_expression !== undefined) rowUpdate.render_expression = upd.patch.render_expression;
-    if (upd.patch.show_max_score !== undefined) rowUpdate.show_max_score = upd.patch.show_max_score;
-    if (upd.patch.show_calculated_ranges !== undefined)
-      rowUpdate.show_calculated_ranges = upd.patch.show_calculated_ranges;
+  const featuresApplied: FeatureChangePlan[] = [];
+  const partialNote = () =>
+    featuresApplied.length > 0
+      ? `\nFeature flag changes already applied: ${featuresApplied.map((f) => `${f.feature}=${f.to}`).join(", ")}.`
+      : "";
 
-    if (upd.expression_changed) {
-      const expr = upd.patch.score_expression ?? null;
-      const depCheck = extractAndValidateDependencies(
-        expr,
-        upd.id,
-        liveCandidates(),
-        assignmentCandidates,
-        effectivePrefix
-      );
-      if (!depCheck.valid) {
+  if (requested.feature_changes.length > 0) {
+    const userClient = await createAuthenticatedSupabaseClient(ctx.userId);
+    for (const change of requested.feature_changes) {
+      // Same path as `gradebook features set`. Turning groups on auto-groups a gradebook that has no
+      // groups yet, unless this schema lists its own groups (which the structural apply then sets).
+      const { error } =
+        change.feature === "gradebook-column-groups" && change.to && desired.groups === undefined
+          ? await userClient.rpc("gradebook_enable_column_groups", { p_class_id: classData.id })
+          : await userClient.rpc("merge_class_feature", {
+              p_class_id: classData.id,
+              p_name: change.feature,
+              p_enabled: change.to
+            });
+      if (error) {
         throw new CLICommandError(
-          `Failed to resolve dependencies for "${upd.slug}": ${depCheck.parseError ?? depCheck.dependencyErrors.join("; ")}`,
-          400
+          `Failed to set feature ${change.feature}=${change.to}: ${error.message}${partialNote()}`,
+          500
         );
       }
-      rowUpdate.score_expression = expr;
-      rowUpdate.dependencies = depCheck.dependencies as Json;
+      featuresApplied.push(change);
     }
 
-    // Handle instructor_only -> false + released -> true safely via RPC when releasing an instructor-only column
-    const existingCol = liveColumns.find((c) => c.id === upd.id);
-    const transitioningOutOfInstructorOnly =
-      existingCol?.instructor_only === true && upd.patch.instructor_only === false;
-
-    if (!transitioningOutOfInstructorOnly) {
-      if (upd.patch.released !== undefined) rowUpdate.released = upd.patch.released;
-      if (upd.patch.instructor_only !== undefined) rowUpdate.instructor_only = upd.patch.instructor_only;
+    // Enabling groups can create groups, so plan again from the state that now exists.
+    try {
+      planning = await planGradebookSchemaApply(supabase, classData.id, gradebook.id, desired, prune);
+    } catch (err) {
+      if (err instanceof CLICommandError) throw new CLICommandError(`${err.message}${partialNote()}`, err.status);
+      throw err;
     }
+    requireConfirmation(planning.diff, partialNote());
+  }
 
-    if (Object.keys(rowUpdate).length > 0) {
-      const { error } = await supabase.from("gradebook_columns").update(rowUpdate).eq("id", upd.id);
-      if (error) throw new CLICommandError(`Failed to update column "${upd.slug}": ${error.message}`, 500);
-    }
-
-    if (transitioningOutOfInstructorOnly) {
-      const { error } = await userClient.rpc("release_instructor_only_gradebook_column", { p_column_id: upd.id });
-      if (error)
-        throw new CLICommandError(`Failed to release instructor-only column "${upd.slug}": ${error.message}`, 500);
-      if (upd.patch.released === false) {
-        const { error: unrelErr } = await supabase
-          .from("gradebook_columns")
-          .update({ released: false })
-          .eq("id", upd.id);
-        if (unrelErr)
-          throw new CLICommandError(`Failed to update released state on "${upd.slug}": ${unrelErr.message}`, 500);
+  let result: Json | null = null;
+  if (rpcPlanHasWork(planning.diff, planning.preflight)) {
+    const { data, error } = await supabase.rpc("cli_gradebook_schema_apply", {
+      p_class_id: classData.id,
+      p_plan: planning.rpcPlan as unknown as Json,
+      p_expected_fingerprint: planning.fingerprint,
+      p_dry_run: false
+    });
+    if (error) {
+      if (error.code === "PT409") {
+        throw new CLICommandError(
+          `The gradebook changed while the schema was being applied; no structural change was written. Re-run the apply.${partialNote()}`,
+          409
+        );
       }
+      throw new CLICommandError(
+        `Failed to apply gradebook schema; no structural change was written: ${error.message}${partialNote()}`,
+        error.code === "22023" || error.code === "23505" ? 400 : 500
+      );
     }
-
-    if (upd.expression_changed) {
-      liveColumns = await fetchGradebookColumns(supabase, gradebook.id);
-    }
-  }
-
-  // Step D: Prune deleted topics/groups/columns (before final ordering)
-  for (const t of diff.topics_changes.filter((x) => x.action === "delete")) {
-    const { error } = await supabase.from("gradebook_topics").delete().eq("id", t.id!).eq("gradebook_id", gradebook.id);
-    if (error) throw new CLICommandError(`Failed to delete topic "${t.name}": ${error.message}`, 500);
-  }
-  for (const g of diff.groups_changes.filter((x) => x.action === "delete")) {
-    const { error } = await supabase
-      .from("gradebook_column_groups")
-      .delete()
-      .eq("id", g.id!)
-      .eq("gradebook_id", gradebook.id);
-    if (error) throw new CLICommandError(`Failed to delete group "${g.name}": ${error.message}`, 500);
-  }
-  if (diff.columns_to_delete.length > 0) {
-    // Clear final_grade_column first if we are deleting it
-    if (diff.columns_to_delete.some((c) => c.id === gradebook.final_grade_column)) {
-      await supabase.from("gradebooks").update({ final_grade_column: null }).eq("id", gradebook.id);
-    }
-    for (const del of diff.columns_to_delete) {
-      const { error } = await supabase
-        .from("gradebook_columns")
-        .delete()
-        .eq("id", del.id)
-        .eq("gradebook_id", gradebook.id);
-      if (error) throw new CLICommandError(`Failed to delete column "${del.slug}": ${error.message}`, 500);
-    }
-  }
-
-  liveColumns = await fetchGradebookColumns(supabase, gradebook.id);
-  const liveColBySlug = new Map(liveColumns.map((c) => [c.slug, c]));
-
-  // Step E: Apply groups (create/update membership)
-  if (diff.groups_changes.length > 0) {
-    const liveGroups = await fetchGradebookGroups(supabase, gradebook.id);
-    const liveGroupByLower = new Map(liveGroups.map((g) => [g.name.toLowerCase(), g]));
-
-    for (const change of diff.groups_changes) {
-      if (change.action === "delete") continue;
-      const memberIds = change.columns.map((slug) => {
-        const c = liveColBySlug.get(slug);
-        if (!c) throw new CLICommandError(`Column "${slug}" missing while applying group "${change.name}"`, 500);
-        return c.id;
-      });
-
-      if (change.action === "create") {
-        const { error } = await userClient.rpc("gradebook_column_group_create", {
-          p_gradebook_id: gradebook.id,
-          p_name: change.name,
-          p_column_ids: memberIds
-        });
-        if (error) throw new CLICommandError(`Failed to create group "${change.name}": ${error.message}`, 500);
-      } else if (change.action === "update") {
-        const existing = liveGroupByLower.get(change.name.toLowerCase());
-        if (!existing) continue;
-        if (existing.name !== change.name) {
-          const { error } = await supabase
-            .from("gradebook_column_groups")
-            .update({ name: change.name })
-            .eq("id", existing.id);
-          if (error) throw new CLICommandError(`Failed to rename group "${change.name}": ${error.message}`, 500);
-        }
-        // First add desired columns, then ungroup any columns that left this group
-        const { error: setErr } = await userClient.rpc("gradebook_columns_set_group", {
-          p_column_ids: memberIds,
-          p_group_id: existing.id
-        });
-        if (setErr)
-          throw new CLICommandError(`Failed to set columns for group "${change.name}": ${setErr.message}`, 500);
-
-        const memberIdSet = new Set(memberIds);
-        const removedIds = liveColumns
-          .filter((c) => c.group_id === existing.id && !memberIdSet.has(c.id))
-          .map((c) => c.id);
-        if (removedIds.length > 0) {
-          const { error: rmErr } = await userClient.rpc("gradebook_columns_set_group", {
-            p_column_ids: removedIds,
-            p_group_id: null as unknown as number
-          });
-          if (rmErr)
-            throw new CLICommandError(`Failed to ungroup columns from "${change.name}": ${rmErr.message}`, 500);
-        }
-      }
-    }
-  }
-
-  // Step F: Apply topics (create/update attempts and standing)
-  if (diff.topics_changes.length > 0) {
-    const liveTopics = await fetchGradebookTopics(supabase, gradebook.id);
-    const liveTopicByLower = new Map(liveTopics.map((t) => [t.name.toLowerCase(), t]));
-
-    for (const change of diff.topics_changes) {
-      if (change.action === "delete") continue;
-      let topicId: number;
-      if (change.action === "create") {
-        const { data, error } = await userClient.rpc("gradebook_topic_create", {
-          p_gradebook_id: gradebook.id,
-          p_name: change.name
-        });
-        if (error) throw new CLICommandError(`Failed to create topic "${change.name}": ${error.message}`, 500);
-        topicId = Number(data);
-      } else {
-        const existing = liveTopicByLower.get(change.name.toLowerCase());
-        if (!existing) continue;
-        topicId = existing.id;
-        if (existing.name !== change.name) {
-          const { error } = await supabase.from("gradebook_topics").update({ name: change.name }).eq("id", topicId);
-          if (error) throw new CLICommandError(`Failed to rename topic "${change.name}": ${error.message}`, 500);
-        }
-        // Clear old attempts no longer in this topic (or renumbered) to avoid unique attempt_number collisions
-        const existingAttempts = liveColumns.filter((c) => c.topic_id === topicId);
-        for (const oldAtt of existingAttempts) {
-          const { error } = await userClient.rpc("gradebook_columns_set_topic", {
-            p_column_id: oldAtt.id,
-            p_topic_id: null as unknown as number,
-            p_attempt_number: null as unknown as number
-          });
-          if (error)
-            throw new CLICommandError(`Failed to clear old attempt on topic "${change.name}": ${error.message}`, 500);
-        }
-      }
-
-      for (const att of change.attempts) {
-        const col = liveColBySlug.get(att.column);
-        if (!col) throw new CLICommandError(`Attempt column "${att.column}" missing for topic "${change.name}"`, 500);
-        const { error } = await userClient.rpc("gradebook_columns_set_topic", {
-          p_column_id: col.id,
-          p_topic_id: topicId,
-          p_attempt_number: att.attempt_number
-        });
-        if (error) {
-          throw new CLICommandError(
-            `Failed to assign attempt ${att.attempt_number} ("${att.column}") on topic "${change.name}": ${error.message}`,
-            500
-          );
-        }
-      }
-
-      const standingColId = change.standing_column ? (liveColBySlug.get(change.standing_column)?.id ?? null) : null;
-      const { error: standErr } = await userClient.rpc("gradebook_topic_set_standing", {
-        p_topic_id: topicId,
-        p_standing_column_id: standingColId as unknown as number,
-        p_rule: change.standing_rule as unknown as string
-      });
-      if (standErr)
-        throw new CLICommandError(`Failed to set standing for topic "${change.name}": ${standErr.message}`, 500);
-    }
-  }
-
-  // Step G: Apply final column ordering
-  if (diff.reorder_needed) {
-    const finalCols = await fetchGradebookColumns(supabase, gradebook.id);
-    const finalColBySlug = new Map(finalCols.map((c) => [c.slug, c]));
-    const orderedIds = diff.desired_column_order
-      .map((slug) => finalColBySlug.get(slug)?.id)
-      .filter((id): id is number => id !== undefined);
-    // Append any columns auto-created during topic standing setup
-    const seen = new Set(orderedIds);
-    for (const c of finalCols) {
-      if (!seen.has(c.id)) orderedIds.push(c.id);
-    }
-    if (orderedIds.length === finalCols.length && orderedIds.length > 0) {
-      const { error } = await userClient.rpc("gradebook_columns_reorder", { p_ordered_column_ids: orderedIds });
-      if (error) throw new CLICommandError(`Failed to reorder columns: ${error.message}`, 500);
-    }
-  }
-
-  // Step H: Set final_grade_column if changed
-  if (diff.gradebook_changes.final_grade_column) {
-    const targetSlug = diff.gradebook_changes.final_grade_column.to as string | null;
-    const finalCols = await fetchGradebookColumns(supabase, gradebook.id);
-    const targetId = targetSlug ? (finalCols.find((c) => c.slug === targetSlug)?.id ?? null) : null;
-    const { error } = await supabase.from("gradebooks").update({ final_grade_column: targetId }).eq("id", gradebook.id);
-    if (error) throw new CLICommandError(`Failed to update final_grade_column: ${error.message}`, 500);
+    result = data;
   }
 
   return {
@@ -1513,7 +1279,13 @@ async function handleGradebookSchemaApply(ctx: MCPAuthContext, params: Record<st
     data: {
       dry_run: false,
       applied: true,
-      diff
+      diff: {
+        ...planning.diff,
+        feature_changes: featuresApplied,
+        total_operations: planning.diff.total_operations - planning.diff.feature_changes.length + featuresApplied.length
+      },
+      features_applied: featuresApplied,
+      result
     }
   };
 }
@@ -1561,7 +1333,7 @@ async function handleColumnsList(ctx: MCPAuthContext, params: Record<string, unk
     filtered = resolveColumnSelectorsOrThrow(filtered, params.columns as Array<string | number>);
   }
 
-  let statsByColId = new Map<number, Record<string, unknown>>();
+  const statsByColId = new Map<number, Record<string, unknown>>();
   if (params.include_stats === true && filtered.length > 0) {
     const { data: statsData, error: statsErr } = await supabase.rpc("cli_gradebook_column_stats", {
       p_class_id: classData.id,
@@ -2410,6 +2182,29 @@ async function handleColumnsValidateExpression(
             )
           : [];
 
+      // assignments(...) dependencies read the same view the recalculation's assignment
+      // dependency source reads, through the same row conversion (rowEvaluation.ts).
+      const depAssignmentIds = depResult.dependencies?.assignments ?? [];
+      const assignmentRows = (depAssignmentIds.length > 0
+        ? await pageAll(
+            () =>
+              supabase
+                .from("submissions_with_reviews_by_round_for_assignment")
+                .select(
+                  "assignment_id, class_id, student_private_profile_id, assignment_slug, scores_by_round_private, scores_by_round_public, individual_scores, per_student_grading_totals"
+                )
+                .eq("class_id", classData.id)
+                .in("assignment_id", depAssignmentIds)
+                .in("student_private_profile_id", studentIds)
+                .order("assignment_id", { ascending: true })
+                .order("student_private_profile_id", { ascending: true }),
+            "Failed to load assignment scores for expression preview"
+          )
+        : []) as unknown as AssignmentReviewsByRoundRow[];
+      const depAssignments = assignments
+        .filter((a) => depAssignmentIds.includes(a.id))
+        .map((a) => ({ id: a.id, slug: a.slug }));
+
       const byStudent = new Map<string, StudentCellForEval[]>();
       for (const r of cellRows) {
         const col = colById.get(r.gradebook_column_id);
@@ -2418,7 +2213,9 @@ async function handleColumnsValidateExpression(
         list.push({
           column_id: col.id,
           column_slug: col.slug,
-          max_score: col.max_score ?? 100,
+          // Production reads a null max_score as 0 (mean/drop_lowest then skip the cell).
+          max_score: col.max_score ?? 0,
+          instructor_only: Boolean(col.instructor_only),
           score: r.score,
           score_override: r.score_override,
           is_missing: r.is_missing,
@@ -2433,7 +2230,13 @@ async function handleColumnsValidateExpression(
         const res = evaluateScoreExpressionForStudent(
           scoreExpr,
           byStudent.get(student.student_id) ?? [],
-          gradebook.expression_prefix
+          gradebook.expression_prefix,
+          {
+            class_id: classData.id,
+            student_id: student.student_id,
+            assignments: depAssignments,
+            assignmentRows: assignmentRows.filter((r) => r.student_private_profile_id === student.student_id)
+          }
         );
         evaluations.push({
           student_id: student.student_id,
@@ -2996,9 +2799,12 @@ async function handleCellsList(ctx: MCPAuthContext, params: Record<string, unkno
 
   const view = params.view === "public" ? "public" : "private";
   const isPrivate = view === "private";
-  const limit = Math.min(Math.max(Number(params.limit ?? 200) || 200, 1), PAGE_SIZE);
+  // The query asks for limit + 1 rows to detect a next page, and PostgREST silently caps a
+  // response at PAGE_SIZE rows, so the page itself must leave room for that lookahead row.
+  const limit = Math.min(Math.max(Number(params.limit ?? 200) || 200, 1), PAGE_SIZE - 1);
   const cursor =
     typeof params.cursor === "number" && Number.isInteger(params.cursor) && params.cursor > 0 ? params.cursor : 0;
+  const includeDropped = Boolean(params.include_dropped);
 
   const columns = await fetchGradebookColumns(supabase, gradebook.id);
   const colById = new Map(columns.map((c) => [c.id, c]));
@@ -3011,7 +2817,7 @@ async function handleCellsList(ctx: MCPAuthContext, params: Record<string, unkno
 
   let targetStudentIds: string[] | null = null;
   const roster = await fetchClassRoster(supabase, classData.id, {
-    includeDropped: Boolean(params.include_dropped),
+    includeDropped,
     includeSectionsAndTags: Boolean(params.section)
   });
   const studentById = new Map(roster.map((s) => [s.student_id, s]));
@@ -3051,11 +2857,18 @@ async function handleCellsList(ctx: MCPAuthContext, params: Record<string, unkno
     );
   }
 
+  // Dropped (disabled) students keep their cells. Without a student filter, exclude them in the
+  // database, through the student's role, so pages are not short or filled with nameless rows.
+  const activeOnly = !includeDropped && targetStudentIds === null;
+  const cellColumns =
+    "id, gradebook_column_id, student_id, score, score_override, score_override_note, is_missing, is_excused, is_droppable, released, is_recalculating, incomplete_values, updated_at";
+  const activeEmbed =
+    "profiles!gradebook_column_students_student_id_fkey!inner(user_roles!user_roles_private_profile_id_fkey!inner(disabled, role, class_id))";
   let query = supabase
     .from("gradebook_column_students")
-    .select(
-      "id, gradebook_column_id, student_id, score, score_override, score_override_note, is_missing, is_excused, is_droppable, released, is_recalculating, incomplete_values, updated_at"
-    )
+    // The select is chosen at runtime, which the typed select parser cannot follow; the
+    // cell columns are the same either way, so read rows with the plain select's type.
+    .select((activeOnly ? `${cellColumns}, ${activeEmbed}` : cellColumns) as typeof cellColumns)
     .eq("class_id", classData.id)
     .eq("gradebook_id", gradebook.id)
     .eq("is_private", isPrivate)
@@ -3065,6 +2878,12 @@ async function handleCellsList(ctx: MCPAuthContext, params: Record<string, unkno
 
   if (targetColumnIds) query = query.in("gradebook_column_id", targetColumnIds);
   if (targetStudentIds) query = query.in("student_id", targetStudentIds);
+  if (activeOnly) {
+    query = query
+      .eq("profiles.user_roles.disabled", false)
+      .eq("profiles.user_roles.role", "student")
+      .eq("profiles.user_roles.class_id", classData.id);
+  }
   if (params.missing === true) query = query.eq("is_missing", true);
   if (params.excused === true) query = query.eq("is_excused", true);
   if (params.overridden === true) query = query.not("score_override", "is", null);
@@ -3113,45 +2932,156 @@ async function handleCellsList(ctx: MCPAuthContext, params: Record<string, unkno
   };
 }
 
+/** Cell fields a bulk update may write. Identity (column, student, class) never comes from a patch. */
+const WRITABLE_CELL_FIELDS = [
+  "score",
+  "score_override",
+  "score_override_note",
+  "is_missing",
+  "is_excused",
+  "is_droppable",
+  "released"
+] as const;
+type WritableCellField = (typeof WRITABLE_CELL_FIELDS)[number];
+const WRITABLE_CELL_FIELD_SET = new Set<string>(WRITABLE_CELL_FIELDS);
+const PATCH_KEYS = new Set<string>([...WRITABLE_CELL_FIELDS, "auto_route_score"]);
+const UPDATE_KEYS = new Set<string>([
+  ...PATCH_KEYS,
+  "gradebook_column_id",
+  "student_id",
+  "expected",
+  "only_if_missing"
+]);
+const MAX_REPORTED_CONFLICT_ROWS = 200;
+
+type CellValues = Partial<Record<WritableCellField, number | string | boolean | null>>;
+
+/**
+ * Copies the writable cell fields of `source` into a fresh object after type-checking them.
+ * Throws on any key outside `allowed`, so a patch cannot carry identity or unknown columns.
+ */
+function pickCellFields(source: Record<string, unknown>, label: string, allowed: Set<string>): Record<string, unknown> {
+  const unknown = Object.keys(source).filter((k) => !allowed.has(k));
+  if (unknown.length > 0) {
+    throw new CLICommandError(`${label} has unsupported field(s): ${unknown.join(", ")}`, 400);
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (value === undefined) continue;
+    switch (key) {
+      case "score":
+      case "score_override":
+        if (value !== null && (typeof value !== "number" || !Number.isFinite(value))) {
+          throw new CLICommandError(`${label}.${key} must be a finite number or null`, 400);
+        }
+        break;
+      case "score_override_note":
+        if (value !== null && typeof value !== "string") {
+          throw new CLICommandError(`${label}.${key} must be a string or null`, 400);
+        }
+        break;
+      case "is_missing":
+      case "is_excused":
+      case "is_droppable":
+      case "released":
+        if (value !== null && typeof value !== "boolean") {
+          throw new CLICommandError(`${label}.${key} must be a boolean or null`, 400);
+        }
+        break;
+      case "auto_route_score":
+      case "only_if_missing":
+        if (typeof value !== "boolean") throw new CLICommandError(`${label}.${key} must be a boolean`, 400);
+        break;
+      default:
+        // Identity and `expected` are handled by the caller.
+        continue;
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+/** Fields a patch can change on a cell, and therefore the ones its `expected` must pin. */
+function fieldsTouchedByPatch(patch: Record<string, unknown>): WritableCellField[] {
+  const fields = WRITABLE_CELL_FIELDS.filter((f) => f in patch);
+  // An auto-routed score lands in score_override on calculated columns.
+  if (patch.auto_route_score === true && "score" in patch && !fields.includes("score_override")) {
+    fields.push("score_override");
+  }
+  return fields;
+}
+
+type BulkRpcResult = {
+  total_input?: number;
+  matched?: number;
+  changed?: number;
+  unchanged?: number;
+  not_found?: number;
+  conflicts?: number;
+  skipped_not_missing?: number;
+  enqueued?: number;
+  preview?: unknown[];
+  conflict_rows?: Array<{ gradebook_column_id: number; student_id: string; current: CellValues }>;
+};
+
 async function handleCellsBulkUpdate(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
   const { supabase, classData, gradebook } = await loadGradebookContext(ctx, params);
   const dryRun = Boolean(params.dry_run);
 
   // Mode A: explicit updates array (chunked by CLI for large CSV/JSON imports)
   if (Array.isArray(params.updates)) {
-    const rawUpdates = params.updates as Array<Record<string, unknown>>;
+    const rawUpdates = params.updates as unknown[];
     if (rawUpdates.length > MAX_BULK_CELL_UPDATES_PER_CALL) {
       throw new CLICommandError(
         `Too many updates in a single request (${rawUpdates.length} > ${MAX_BULK_CELL_UPDATES_PER_CALL}). Chunk requests client-side.`,
         400
       );
     }
+    let requestId: string | null = null;
+    if (params.request_id !== undefined && params.request_id !== null) {
+      if (typeof params.request_id !== "string" || !UUID_RE.test(params.request_id)) {
+        throw new CLICommandError("request_id must be a UUID", 400);
+      }
+      requestId = params.request_id;
+    }
 
-    // Validate UUIDs & finite numeric fields before hitting Postgres
-    for (let i = 0; i < rawUpdates.length; i++) {
-      const u = rawUpdates[i]!;
+    // Rebuild each update from allowlisted fields only; the RPC rejects duplicate targets.
+    const updates = rawUpdates.map((raw, i) => {
+      const label = `updates[${i}]`;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new CLICommandError(`${label} must be an object`, 400);
+      }
+      const u = raw as Record<string, unknown>;
       if (typeof u.gradebook_column_id !== "number" || !Number.isInteger(u.gradebook_column_id)) {
-        throw new CLICommandError(`updates[${i}].gradebook_column_id must be an integer`, 400);
+        throw new CLICommandError(`${label}.gradebook_column_id must be an integer`, 400);
       }
       if (typeof u.student_id !== "string" || !UUID_RE.test(u.student_id)) {
-        throw new CLICommandError(`updates[${i}].student_id must be a valid UUID`, 400);
+        throw new CLICommandError(`${label}.student_id must be a valid UUID`, 400);
       }
-      if (u.score !== undefined && u.score !== null && (typeof u.score !== "number" || !Number.isFinite(u.score))) {
-        throw new CLICommandError(`updates[${i}].score must be a finite number or null`, 400);
+      const update: Record<string, unknown> = {
+        gradebook_column_id: u.gradebook_column_id,
+        student_id: u.student_id,
+        ...pickCellFields(u, label, UPDATE_KEYS)
+      };
+      if (u.expected !== undefined) {
+        if (!u.expected || typeof u.expected !== "object" || Array.isArray(u.expected)) {
+          throw new CLICommandError(`${label}.expected must be an object`, 400);
+        }
+        update.expected = pickCellFields(
+          u.expected as Record<string, unknown>,
+          `${label}.expected`,
+          WRITABLE_CELL_FIELD_SET
+        );
       }
-      if (
-        u.score_override !== undefined &&
-        u.score_override !== null &&
-        (typeof u.score_override !== "number" || !Number.isFinite(u.score_override))
-      ) {
-        throw new CLICommandError(`updates[${i}].score_override must be a finite number or null`, 400);
-      }
-    }
+      return update;
+    });
 
     const { data, error } = await supabase.rpc("cli_bulk_update_gradebook_cells", {
       p_class_id: classData.id,
-      p_updates: rawUpdates as unknown as Json,
-      p_dry_run: dryRun
+      p_updates: updates as unknown as Json,
+      p_dry_run: dryRun,
+      p_request_id: requestId ?? undefined,
+      p_include_current: dryRun && params.include_current === true
     });
     if (error) throw new CLICommandError(`Bulk cell update failed: ${error.message}`, 400);
 
@@ -3162,8 +3092,12 @@ async function handleCellsBulkUpdate(ctx: MCPAuthContext, params: Record<string,
   if (params.column === undefined || params.column === null) {
     throw new CLICommandError("Either `updates` array or `column` + patch fields is required", 400);
   }
-  const patch = params.patch as Record<string, unknown> | undefined;
-  if (!patch || typeof patch !== "object" || Object.keys(patch).length === 0) {
+  const rawPatch = params.patch;
+  if (!rawPatch || typeof rawPatch !== "object" || Array.isArray(rawPatch)) {
+    throw new CLICommandError("At least one cell field to update is required", 400);
+  }
+  const patch = pickCellFields(rawPatch as Record<string, unknown>, "patch", PATCH_KEYS);
+  if (!WRITABLE_CELL_FIELDS.some((f) => f in patch)) {
     throw new CLICommandError("At least one cell field to update is required", 400);
   }
 
@@ -3187,57 +3121,89 @@ async function handleCellsBulkUpdate(ctx: MCPAuthContext, params: Record<string,
     if (unmatched.length > 0) throw new CLICommandError(`Unknown student(s): ${unmatched.join(", ")}`, 404);
     targetStudents = matched;
   }
+  const targetIds = new Set(targetStudents.map((s) => s.student_id));
 
-  // Optional `only_missing` filter (e.g., excuse all missing students in a column)
-  let targetStudentIds = targetStudents.map((s) => s.student_id);
-  if (params.only_missing === true) {
-    const missingRows = await pageAll<{ student_id: string }>(
-      () =>
-        supabase
-          .from("gradebook_column_students")
-          .select("student_id")
-          .eq("class_id", classData.id)
-          .eq("gradebook_column_id", col.id)
-          .eq("is_private", true)
-          .eq("is_missing", true)
-          .order("id", { ascending: true }),
-      "Failed to find missing cells"
-    );
-    const missingSet = new Set(missingRows.map((r) => r.student_id));
-    targetStudentIds = targetStudentIds.filter((id) => missingSet.has(id));
+  // Plan against the column's current private cells. Every update pins the fields it changes to
+  // the values read here (`expected`), so a cell edited after this read is reported as a conflict
+  // instead of being overwritten. `only_missing` is re-checked by the RPC on the locked row.
+  const touched = fieldsTouchedByPatch(patch);
+  const currentRows = await pageAll(
+    () =>
+      supabase
+        .from("gradebook_column_students")
+        .select(
+          "id, student_id, score, score_override, score_override_note, is_missing, is_excused, is_droppable, released"
+        )
+        .eq("class_id", classData.id)
+        .eq("gradebook_column_id", col.id)
+        .eq("is_private", true)
+        .order("id", { ascending: true }),
+    "Failed to read current cells"
+  );
+  const currentByStudent = new Map(
+    currentRows.filter((r) => targetIds.has(r.student_id)).map((r) => [r.student_id, r])
+  );
+
+  const onlyMissing = params.only_missing === true;
+  const plannedUpdates: Array<Record<string, unknown>> = [];
+  for (const student of targetStudents) {
+    const current = currentByStudent.get(student.student_id);
+    // Skip cells that are not missing at read time; the RPC skips any that stop being missing later.
+    if (onlyMissing && current?.is_missing !== true) continue;
+    const update: Record<string, unknown> = {
+      ...patch,
+      gradebook_column_id: col.id,
+      student_id: student.student_id
+    };
+    if (current) {
+      update.expected = Object.fromEntries(touched.map((f) => [f, (current as CellValues)[f] ?? null]));
+    }
+    plannedUpdates.push(update);
   }
 
+  const studentById = new Map(roster.map((s) => [s.student_id, s]));
   const aggregated = {
     total_input: 0,
     matched: 0,
     changed: 0,
     unchanged: 0,
     not_found: 0,
+    conflicts: 0,
+    skipped_not_missing: 0,
     enqueued: 0,
-    preview: [] as unknown[]
+    preview: [] as unknown[],
+    conflict_rows: [] as unknown[]
   };
 
-  for (const idBatch of chunkArray(targetStudentIds, MAX_BULK_CELL_UPDATES_PER_CALL)) {
-    const batchUpdates = idBatch.map((studentId) => ({
-      gradebook_column_id: col.id,
-      student_id: studentId,
-      ...patch
-    }));
+  for (const batch of chunkArray(plannedUpdates, MAX_BULK_CELL_UPDATES_PER_CALL)) {
     const { data, error } = await supabase.rpc("cli_bulk_update_gradebook_cells", {
       p_class_id: classData.id,
-      p_updates: batchUpdates as unknown as Json,
-      p_dry_run: dryRun
+      p_updates: batch as unknown as Json,
+      p_dry_run: dryRun,
+      p_only_if_missing: onlyMissing
     });
     if (error) throw new CLICommandError(`Cell update failed: ${error.message}`, 400);
-    const res = data as Record<string, unknown>;
+    const res = (data ?? {}) as BulkRpcResult;
     aggregated.total_input += Number(res.total_input ?? 0);
     aggregated.matched += Number(res.matched ?? 0);
     aggregated.changed += Number(res.changed ?? 0);
     aggregated.unchanged += Number(res.unchanged ?? 0);
     aggregated.not_found += Number(res.not_found ?? 0);
+    aggregated.conflicts += Number(res.conflicts ?? 0);
+    aggregated.skipped_not_missing += Number(res.skipped_not_missing ?? 0);
     aggregated.enqueued += Number(res.enqueued ?? 0);
     if (Array.isArray(res.preview) && aggregated.preview.length < 50) {
       aggregated.preview.push(...res.preview.slice(0, 50 - aggregated.preview.length));
+    }
+    for (const row of res.conflict_rows ?? []) {
+      if (aggregated.conflict_rows.length >= MAX_REPORTED_CONFLICT_ROWS) break;
+      const st = studentById.get(row.student_id);
+      aggregated.conflict_rows.push({
+        ...row,
+        column_slug: col.slug,
+        student_name: st?.name ?? null,
+        student_email: st?.email ?? null
+      });
     }
   }
 

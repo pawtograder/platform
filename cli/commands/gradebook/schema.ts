@@ -9,7 +9,7 @@ import type { Argv } from "yargs";
 import { apiCall } from "@/cli/utils/api";
 import { CLIError, handleError, logger } from "@/cli/utils/logger";
 import { addJsonOption, emitJson } from "@/cli/utils/output";
-import { addClassOption, addConfirmOption, addWaitOptions, requireConfirmation, waitForRecalc } from "./helpers";
+import { addClassOption, addConfirmOption, addWaitOptions, waitForRecalc } from "./helpers";
 
 function parseSchemaFile(filePath: string): unknown {
   if (!fs.existsSync(filePath)) {
@@ -88,32 +88,19 @@ export function buildSchemaCommands(yargs: Argv): Argv {
         try {
           const schema = parseSchemaFile(args.file as string);
 
-          // Always preview first when not dry-run so we can enforce --yes on destructive plans (deletions or exposing instructor-only columns).
-          if (!args.dryRun && !args.yes) {
-            const preview = await apiCall("gradebook.schema.apply", {
-              class: args.class as string,
-              schema,
-              prune: Boolean(args.prune),
-              dry_run: true
-            });
-            const diff = (preview.diff ?? {}) as Record<string, unknown>;
-            if (diff.has_destructive_changes) {
-              requireConfirmation(
-                args,
-                "apply destructive schema changes (column/group/topic deletions or exposing instructor-only columns)"
-              );
-            }
-          }
-
+          // The server recomputes the plan from live state and refuses a destructive one (deletions,
+          // exposing instructor-only columns) unless this request carries the confirmation.
           const data = await apiCall("gradebook.schema.apply", {
             class: args.class as string,
             schema,
             prune: Boolean(args.prune),
-            dry_run: Boolean(args.dryRun)
+            dry_run: Boolean(args.dryRun),
+            confirm: Boolean(args.yes)
           });
 
           const diff = (data.diff ?? {}) as {
             gradebook_changes?: Record<string, unknown>;
+            feature_changes?: Array<{ feature: string; from: boolean; to: boolean }>;
             columns_to_create?: Array<{ slug: string; name: string }>;
             columns_to_update?: Array<{ slug: string; changed_fields: string[] }>;
             columns_to_delete?: Array<{ slug: string; name: string }>;
@@ -121,6 +108,8 @@ export function buildSchemaCommands(yargs: Argv): Argv {
             topics_changes?: Array<{ action: string; name: string }>;
             reorder_needed?: boolean;
             warnings?: string[];
+            has_destructive_changes?: boolean;
+            destructive_reasons?: string[];
             total_operations?: number;
           };
 
@@ -144,6 +133,9 @@ export function buildSchemaCommands(yargs: Argv): Argv {
 
           const gbKeys = Object.keys(diff.gradebook_changes ?? {});
           if (gbKeys.length > 0) logger.info(`Gradebook settings: update ${gbKeys.join(", ")}`);
+          for (const f of diff.feature_changes ?? []) {
+            logger.info(`Feature ${f.feature}: ${f.from} -> ${f.to}`);
+          }
           if ((diff.columns_to_create?.length ?? 0) > 0) {
             logger.info(
               `Columns to create (${diff.columns_to_create!.length}): ${diff.columns_to_create!.map((c) => c.slug).join(", ")}`
@@ -179,6 +171,9 @@ export function buildSchemaCommands(yargs: Argv): Argv {
           }
           for (const w of diff.warnings ?? []) {
             logger.warning(w);
+          }
+          if (args.dryRun && diff.has_destructive_changes) {
+            logger.warning(`Applying this plan needs --yes: ${(diff.destructive_reasons ?? []).join("; ")}`);
           }
         } catch (error) {
           handleError(error);

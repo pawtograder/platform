@@ -9,15 +9,24 @@
  *      `hooks/useGradebook.tsx`'s `letter`, `customLabel`, `checkOrX`, `check`,
  *      and security guards).
  *   3. Single-student score expression dry-run evaluation for
- *      `gradebook columns validate-expression`.
+ *      `gradebook columns validate-expression`. This delegates to the
+ *      production recalculation evaluator (`gradebook-column-recalculate/
+ *      expression/rowEvaluation.ts`), so a preview uses the same `mean`
+ *      weighting, `drop_lowest` rules and dependency values as recalculation.
  *
- * Deliberately imports only `mathjs` and `minimatch` (both present in root
- * `package.json` and `supabase/functions/deno.json`) so Jest and Deno both
- * load it cleanly without relative `.ts` specifier issues.
+ * Imports only `mathjs`, `minimatch` and the pure expression modules, so Jest
+ * and Deno both load it.
  */
 
 import { all, create, isDenseMatrix, type ConstantNode, type FunctionNode, type MathNode, type Matrix } from "mathjs";
 import { minimatch } from "minimatch";
+import {
+  assignmentDependencyValues,
+  evaluateScoreExpressionForRow,
+  gradebookColumnDependencyValue,
+  type AssignmentReviewsByRoundRow,
+  type ResolvedDependencyValue
+} from "../../gradebook-column-recalculate/expression/rowEvaluation.ts";
 
 const SECURITY_FUNCTIONS = ["import", "createUnit", "evaluate", "parse", "simplify", "derivative", "resolve"] as const;
 
@@ -78,6 +87,7 @@ export interface RenderCellInput {
 export interface StudentCellForEval {
   column_id: number;
   column_slug: string;
+  /** The column's max_score; production reads a null max_score as 0. */
   max_score: number;
   score: number | null;
   score_override: number | null;
@@ -85,6 +95,7 @@ export interface StudentCellForEval {
   is_excused: boolean;
   is_droppable: boolean;
   is_private: boolean;
+  instructor_only?: boolean;
 }
 
 export interface ExpressionEvalResult {
@@ -92,6 +103,18 @@ export interface ExpressionEvalResult {
   missing_columns: string[];
   error: string | null;
 }
+
+export interface StudentEvalOptions {
+  class_id?: number;
+  student_id?: string;
+  /** Rows of `submissions_with_reviews_by_round_for_assignment` for this student. */
+  assignmentRows?: AssignmentReviewsByRoundRow[];
+  /** Assignments an `assignments("...*")` glob may expand to. */
+  assignments?: AssignmentDependencyCandidate[];
+}
+
+/** Functions blocked in previews on top of the production guards (import, createUnit, reviver, resolve). */
+const PREVIEW_BLOCKED_FUNCTIONS = ["evaluate", "parse", "simplify", "derivative"] as const;
 
 function createBaseMath() {
   return create(all, {});
@@ -207,10 +230,19 @@ export function extractAndValidateDependencies(
     const functionName = fnNode.fn?.name;
     if (functionName !== "gradebook_columns" && functionName !== "assignments") return;
 
+    // Dependencies are resolved statically from the first argument, so anything other than a
+    // string literal (a variable, a computed string, a number) would record no dependency and
+    // evaluate against nothing. Reject it rather than persist an expression without its deps.
     const firstArg = fnNode.args?.[0];
-    if (!firstArg || firstArg.type !== "ConstantNode") return;
-    const pattern = (firstArg as ConstantNode).value;
-    if (typeof pattern !== "string") return;
+    const literal = firstArg?.type === "ConstantNode" ? (firstArg as ConstantNode).value : undefined;
+    if (typeof literal !== "string") {
+      const shown = firstArg ? firstArg.toString() : "";
+      dependencyErrors.push(
+        `${functionName}(${shown}) must name its dependency with a string literal slug or glob, e.g. ${functionName}("hw-*")`
+      );
+      return;
+    }
+    const pattern = literal;
 
     if (functionName === "gradebook_columns") {
       const matching = columns.filter((c) => minimatch(c.slug, pattern));
@@ -357,168 +389,61 @@ export function compileRenderExpression(
 
 /**
  * Evaluate a score expression against one student's current cells for
- * `gradebook columns validate-expression` dry-run testing.
+ * `gradebook columns validate-expression` dry-run testing, using the
+ * production recalculation evaluator for a private (instructor-view) row.
  */
 export function evaluateScoreExpressionForStudent(
   expr: string,
   cells: StudentCellForEval[],
-  expressionPrefix?: string | null
+  expressionPrefix?: string | null,
+  options: StudentEvalOptions = {}
 ): ExpressionEvalResult {
   const normalized = normalizeExpression(expr);
   if (normalized === null) {
     return { score: null, missing_columns: [], error: null };
   }
+  const class_id = options.class_id ?? 0;
+  const student_id = options.student_id ?? "preview-student";
 
-  const math = createBaseMath();
-  const safeParse = math.parse.bind(math);
-  const missingColumns = new Set<string>();
+  const columnValues: ResolvedDependencyValue[] = cells.map((c) => ({
+    class_id,
+    student_id,
+    key: c.column_slug,
+    is_private: c.is_private,
+    instructor_only: c.instructor_only ?? false,
+    value: gradebookColumnDependencyValue(
+      {
+        score: c.score,
+        score_override: c.score_override,
+        is_missing: c.is_missing,
+        is_excused: c.is_excused,
+        is_droppable: c.is_droppable,
+        is_private: c.is_private
+      },
+      { slug: c.column_slug, max_score: c.max_score }
+    )
+  }));
+  const assignmentSlugById = new Map((options.assignments ?? []).map((a) => [a.id, a.slug]));
+  const assignmentValues = (options.assignmentRows ?? [])
+    .filter((r) => r.student_private_profile_id === student_id)
+    .flatMap((r) => assignmentDependencyValues({ ...r, class_id }, assignmentSlugById.get(r.assignment_id)));
 
-  type ExprVal = {
-    score: number | null;
-    score_override: number | null;
-    is_missing: boolean;
-    is_droppable: boolean;
-    is_excused: boolean;
-    max_score: number;
-    column_slug: string;
-    is_private: boolean;
-  };
-
-  const toExprVal = (c: StudentCellForEval): ExprVal => ({
-    score: c.score_override ?? c.score,
-    score_override: c.score_override,
-    is_missing: c.is_missing,
-    is_droppable: c.is_droppable,
-    is_excused: c.is_excused,
-    max_score: c.max_score,
-    column_slug: c.column_slug,
-    is_private: c.is_private
+  const res = evaluateScoreExpressionForRow({
+    expression: normalized,
+    expressionPrefix,
+    class_id,
+    student_id,
+    is_private_calculation: true,
+    columnValues,
+    assignmentValues,
+    columnsForExpansion: cells.map((c) => ({ slug: c.column_slug, class_id })),
+    assignmentsForExpansion: (options.assignments ?? []).map((a) => ({ slug: a.slug, class_id })),
+    blockedFunctions: PREVIEW_BLOCKED_FUNCTIONS
   });
-
-  const isExprVal = (v: unknown): v is ExprVal =>
-    typeof v === "object" && v !== null && "column_slug" in v && "is_droppable" in v;
-
-  const extractNumbers = (items: unknown[], treatMissingAsZero = false): number[] => {
-    const out: number[] = [];
-    for (const item of items) {
-      if (item === null || item === undefined) continue;
-      if (typeof item === "number") {
-        if (Number.isFinite(item)) out.push(item);
-      } else if (isExprVal(item)) {
-        if (item.is_excused) continue;
-        if (item.score !== null && item.score !== undefined) {
-          out.push(item.score);
-        } else if (treatMissingAsZero) {
-          out.push(0);
-        }
-      } else if (isDenseMatrix(item)) {
-        out.push(...extractNumbers(item.toArray(), treatMissingAsZero));
-      } else if (Array.isArray(item)) {
-        out.push(...extractNumbers(item, treatMissingAsZero));
-      }
-    }
-    return out;
+  const missing = res.incomplete_values?.missing?.gradebook_columns ?? [];
+  return {
+    score: res.score,
+    missing_columns: Array.from(new Set(missing)).sort(),
+    error: res.error
   };
-
-  const unwrapList = (val: unknown): unknown[] => {
-    if (isDenseMatrix(val)) return val.toArray();
-    if (Array.isArray(val)) return val;
-    return [val];
-  };
-
-  const imports: Record<string, (...args: never[]) => unknown> = {
-    gradebook_columns: ((pattern: string) => {
-      const matched = cells.filter((c) => minimatch(c.column_slug, pattern)).map(toExprVal);
-      for (const m of matched) {
-        if (!m.is_excused && (m.is_missing || m.score === null)) {
-          missingColumns.add(m.column_slug);
-        }
-      }
-      if (!pattern.includes("*") && !pattern.includes("?") && matched.length === 1) {
-        return matched[0];
-      }
-      return matched;
-    }) as (...args: never[]) => unknown,
-    mean: ((...args: unknown[]) => {
-      const vals = extractNumbers(args, true);
-      if (vals.length === 0) return 0;
-      return vals.reduce((a, b) => a + b, 0) / vals.length;
-    }) as (...args: never[]) => unknown,
-    sum: ((...args: unknown[]) => {
-      const vals = extractNumbers(args, true);
-      return vals.reduce((a, b) => a + b, 0);
-    }) as (...args: never[]) => unknown,
-    max: ((...args: unknown[]) => {
-      const vals = extractNumbers(args, false);
-      return vals.length === 0 ? undefined : Math.max(...vals);
-    }) as (...args: never[]) => unknown,
-    min: ((...args: unknown[]) => {
-      const vals = extractNumbers(args, false);
-      return vals.length === 0 ? undefined : Math.min(...vals);
-    }) as (...args: never[]) => unknown,
-    drop_lowest: ((values: unknown, count: number) => {
-      const list = unwrapList(values);
-      const droppable: { idx: number; score: number }[] = [];
-      list.forEach((item, idx) => {
-        if (isExprVal(item)) {
-          if (item.is_droppable && !item.is_excused) {
-            droppable.push({ idx, score: item.score ?? 0 });
-          }
-        } else if (typeof item === "number") {
-          droppable.push({ idx, score: item });
-        }
-      });
-      droppable.sort((a, b) => a.score - b.score);
-      const dropped = new Set(droppable.slice(0, Math.max(0, count)).map((d) => d.idx));
-      return list.filter((_, idx) => !dropped.has(idx));
-    }) as (...args: never[]) => unknown,
-    case_when: ((cases: unknown) => {
-      const rows = unwrapList(cases);
-      for (const row of rows) {
-        const pair = unwrapList(row);
-        if (pair.length >= 2 && Boolean(pair[0])) {
-          return pair[1];
-        }
-      }
-      return undefined;
-    }) as (...args: never[]) => unknown
-  };
-
-  for (const fnName of SECURITY_FUNCTIONS) {
-    imports[fnName] = () => {
-      throw new Error(`${fnName} is not allowed`);
-    };
-  }
-
-  math.import(imports, { override: true });
-
-  const fullExpr = expressionPrefix?.trim() ? `${expressionPrefix}\n${normalized}` : normalized;
-  try {
-    const raw = safeParse(fullExpr).compile().evaluate({});
-    let value: unknown = raw;
-    if (raw && typeof raw === "object" && "entries" in raw && Array.isArray((raw as { entries: unknown[] }).entries)) {
-      const entries = (raw as { entries: unknown[] }).entries;
-      value = entries[entries.length - 1];
-    }
-    if (isExprVal(value)) {
-      value = value.score;
-    }
-    if (value === undefined || value === null) {
-      return { score: null, missing_columns: Array.from(missingColumns).sort(), error: null };
-    }
-    if (typeof value === "number" && Number.isFinite(value)) {
-      return { score: value, missing_columns: Array.from(missingColumns).sort(), error: null };
-    }
-    return {
-      score: null,
-      missing_columns: Array.from(missingColumns).sort(),
-      error: `Expression evaluated to non-numeric value: ${String(value)}`
-    };
-  } catch (err) {
-    return {
-      score: null,
-      missing_columns: Array.from(missingColumns).sort(),
-      error: err instanceof Error ? err.message : String(err)
-    };
-  }
 }

@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# cli_bulk_update_gradebook_cells: ordering checks that need separate sessions and real commits.
+# Run against a disposable, fully migrated Supabase database (never production):
+#   DB_URL=postgresql://postgres:postgres@127.0.0.1:<port>/postgres tests/sql/cli-gradebook-bulk-rpcs-concurrency.sh
+# Commits a small fixture in class 990201 and deletes it on exit. The class row itself stays (its
+# default structures make it awkward to delete) and is reused by the next run.
+#
+#   1. A note-only patch that waits on a row lock keeps the score the other transaction committed.
+#   2. A patch whose `expected` score is stale when it acquires the lock is a conflict, not a write.
+#   3. commit -> concurrent edit -> replay of the same request id returns the stored result and
+#      writes nothing.
+set -euo pipefail
+: "${DB_URL:?set DB_URL to a disposable database}"
+
+PSQL=(psql "$DB_URL" -X -q -v ON_ERROR_STOP=1 -t -A)
+CLASS=990201
+STU='00000000-0000-4000-8000-000000990211'
+COL=990201
+REQ='33333333-3333-4333-8333-333333333333'
+SVC="SET client_min_messages = error; SELECT set_config('request.jwt.claims', '{\"role\":\"service_role\"}', false) \\g /dev/null"
+
+sql() { "${PSQL[@]}" -c "SET client_min_messages = error" -c "$1"; }
+svc() { "${PSQL[@]}" <<<"$SVC
+$1"; }
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+cleanup() {
+  sql "DELETE FROM public.cli_gradebook_bulk_requests WHERE class_id = $CLASS;
+       DELETE FROM public.gradebook_column_students WHERE class_id = $CLASS;
+       DELETE FROM public.gradebook_row_recalc_state WHERE class_id = $CLASS;
+       DELETE FROM public.gradebook_columns WHERE class_id = $CLASS;
+       DELETE FROM public.user_roles WHERE class_id = $CLASS;
+       DELETE FROM public.profiles WHERE class_id = $CLASS;
+       DELETE FROM auth.users WHERE id = '00000000-0000-4000-8000-000000990201';" >/dev/null 2>&1 || echo "warning: fixture cleanup incomplete" >&2
+}
+cleanup
+trap cleanup EXIT
+
+sql "
+INSERT INTO public.classes (id, name, slug) VALUES ($CLASS, 'Bulk RPC concurrency', 'bulk-rpc-conc-$CLASS') ON CONFLICT (id) DO NOTHING;
+INSERT INTO auth.users (id, email) VALUES ('00000000-0000-4000-8000-000000990201', 'bulk-conc@example.test');
+INSERT INTO public.profiles (id, class_id, is_private_profile, name) VALUES
+  ('$STU', $CLASS, true, 'priv'), ('00000000-0000-4000-8000-000000990221', $CLASS, false, 'pub');
+INSERT INTO public.user_roles (user_id, class_id, role, private_profile_id, public_profile_id) VALUES
+  ('00000000-0000-4000-8000-000000990201', $CLASS, 'student', '$STU', '00000000-0000-4000-8000-000000990221');
+INSERT INTO public.gradebook_columns (id, class_id, gradebook_id, name, slug, max_score)
+  SELECT $COL, $CLASS, gradebook_id, 'HW', 'bulk-conc-hw', 100 FROM public.classes WHERE id = $CLASS;
+" >/dev/null
+
+WHERE_CELL="WHERE gradebook_column_id = $COL AND student_id = '$STU' AND is_private"
+CELL="FROM public.gradebook_column_students $WHERE_CELL"
+set_score() { sql "UPDATE public.gradebook_column_students SET score = $1, score_override_note = NULL $WHERE_CELL" >/dev/null; }
+bulk() { svc "SELECT public.cli_bulk_update_gradebook_cells($CLASS, '$1'::jsonb, false, ${2:-NULL});"; }
+
+# Holds the cell's row lock for 2s, then commits score = 90.
+hold_and_set_90() {
+  "${PSQL[@]}" -c "BEGIN; UPDATE public.gradebook_column_students SET score = 90 $WHERE_CELL; SELECT pg_sleep(2); COMMIT;" >/dev/null
+}
+
+# 1. Lock wait + note-only patch.
+set_score 70
+hold_and_set_90 &
+sleep 0.5
+res=$(bulk "[{\"gradebook_column_id\":$COL,\"student_id\":\"$STU\",\"score_override_note\":\"late note\"}]")
+wait
+row=$(sql "SELECT score || '|' || coalesce(score_override_note, '') $CELL")
+[[ "$row" == "90|late note" ]] || fail "note-only patch after lock wait left '$row' (result $res)"
+echo "ok 1 - note-only patch kept the concurrently committed score ($row)"
+
+# 2. Lock wait + stale expected.
+set_score 70
+hold_and_set_90 &
+sleep 0.5
+res=$(bulk "[{\"gradebook_column_id\":$COL,\"student_id\":\"$STU\",\"score\":80,\"expected\":{\"score\":70}}]")
+wait
+score=$(sql "SELECT score $CELL")
+[[ "$score" == "90" ]] || fail "stale expected wrote score $score (result $res)"
+[[ $(jq -r .conflicts <<<"$res") == 1 && $(jq -r .changed <<<"$res") == 0 ]] || fail "stale expected result $res"
+echo "ok 2 - stale expected after lock wait reported as conflict, score stays $score"
+
+# 3. commit -> concurrent edit -> replay.
+set_score 70
+res1=$(bulk "[{\"gradebook_column_id\":$COL,\"student_id\":\"$STU\",\"score\":80}]" "'$REQ'")
+[[ $(jq -r .changed <<<"$res1") == 1 ]] || fail "first call result $res1"
+set_score 95
+res2=$(bulk "[{\"gradebook_column_id\":$COL,\"student_id\":\"$STU\",\"score\":80}]" "'$REQ'")
+score=$(sql "SELECT score $CELL")
+[[ "$score" == "95" ]] || fail "replay overwrote the newer edit: score $score"
+[[ $(jq -c 'del(.replayed)' <<<"$res2") == "$(jq -c 'del(.replayed)' <<<"$res1")" && $(jq -r .replayed <<<"$res2") == true ]] \
+  || fail "replay result differs: $res1 vs $res2"
+echo "ok 3 - replay returned the original result ($(jq -c '{changed,enqueued,replayed}' <<<"$res2")) and kept score $score"

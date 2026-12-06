@@ -206,11 +206,32 @@ export function buildCellsCommands(yargs: Argv): Argv {
             });
           }
 
+          // Cells edited by someone else between the server's read and its write are left alone.
+          const conflicts = Number(r.conflicts ?? 0);
+          if (conflicts > 0) process.exitCode = 1;
+
           if (emitJson(args, data)) return;
           const col = (data.column ?? {}) as Record<string, unknown>;
+          const skipped = Number(r.skipped_not_missing ?? 0);
           logger.success(
-            `${args.dryRun ? "Dry run" : "Updated"} "${col.slug}": matched=${r.matched ?? 0}, changed=${r.changed ?? 0}, unchanged=${r.unchanged ?? 0}, enqueued=${r.enqueued ?? 0}`
+            `${args.dryRun ? "Dry run" : "Updated"} "${col.slug}": matched=${r.matched ?? 0}, changed=${r.changed ?? 0}, unchanged=${r.unchanged ?? 0}, enqueued=${r.enqueued ?? 0}` +
+              (skipped > 0 ? `, skipped_not_missing=${skipped}` : "") +
+              (conflicts > 0 ? `, conflicts=${conflicts}` : "")
           );
+          if (skipped > 0) {
+            logger.info(`${skipped} cell(s) were no longer missing when written and were skipped (--only-missing).`);
+          }
+          if (conflicts > 0) {
+            logger.warning(
+              `${conflicts} cell(s) changed while this command ran and were NOT written. Re-run to apply over the new values:`
+            );
+            for (const row of ((r.conflict_rows ?? []) as Array<Record<string, unknown>>).slice(0, 10)) {
+              const cur = (row.current ?? {}) as Record<string, unknown>;
+              logger.warning(
+                `  - ${row.student_email ?? row.student_name ?? row.student_id}: now score=${cur.score ?? "null"}, override=${cur.score_override ?? "null"}`
+              );
+            }
+          }
         } catch (error) {
           handleError(error);
         }

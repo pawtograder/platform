@@ -1,24 +1,40 @@
 /**
- * Declarative gradebook schema format, validation, and diff planning.
+ * Declarative gradebook schema format, validation, diff planning, desired-state preflight, and the
+ * plan sent to the `cli_gradebook_schema_apply` RPC.
  *
  * Powers `pawtograder gradebook schema export` and `gradebook schema apply`,
  * allowing instructors to version-control a gradebook's structure (settings,
  * columns, groups, topics, and display order) in YAML/JSON and replicate or
  * reconcile it across classes with dry-run previews and no-op suppression.
  *
+ * Apply flow (see handleGradebookSchemaApply):
+ *   1. validateGradebookSchema: shape and type checks on the document.
+ *   2. computeGradebookSchemaDiff: what differs between the live state and the document.
+ *   3. preflightGradebookSchemaPlan: build the complete desired column set and dependency graph and
+ *      check every expression against it, plus cycles, before anything is written.
+ *   4. buildGradebookSchemaRpcPlan: the structural plan the RPC applies in one transaction.
+ *
  * Pure module (zero Deno/Node-specific imports) so both Edge Functions and
- * Jest unit tests share the exact same logic.
+ * Jest unit tests share the exact same logic. Expression parsing is injected
+ * (see PreflightTools) so this module stays free of mathjs.
  */
 
 export const GRADEBOOK_SCHEMA_VERSION = 1;
 
 export type StandingRule = "best" | "latest" | null;
 
+export const GRADEBOOK_SCHEMA_FEATURES = ["gradebook-column-groups", "gradebook-topics"] as const;
+export type GradebookSchemaFeature = (typeof GRADEBOOK_SCHEMA_FEATURES)[number];
+
+/**
+ * A column entry. For every optional field, omitting it means "keep the stored value" on an existing
+ * column (and the default on a new one); an explicit `null` clears it.
+ */
 export interface GradebookSchemaColumn {
   slug: string;
   name: string;
   description?: string | null;
-  max_score: number | null;
+  max_score?: number | null;
   score_expression?: string | null;
   render_expression?: string | null;
   released?: boolean;
@@ -52,15 +68,18 @@ export interface GradebookSchemaDocument {
     name?: string;
     description?: string | null;
     expression_prefix?: string | null;
+    /** A column slug, or null to clear. Omit to keep the stored value. */
     final_grade_column?: string | null;
   };
-  features?: {
-    "gradebook-column-groups"?: boolean;
-    "gradebook-topics"?: boolean;
-  };
+  features?: Partial<Record<GradebookSchemaFeature, boolean>>;
   columns: GradebookSchemaColumn[];
   groups?: GradebookSchemaGroup[];
   topics?: GradebookSchemaTopic[];
+}
+
+export interface StoredDependencies {
+  gradebook_columns?: number[];
+  assignments?: number[];
 }
 
 export interface CurrentGradebookState {
@@ -70,10 +89,7 @@ export interface CurrentGradebookState {
     expression_prefix: string | null;
     final_grade_column_slug: string | null;
   };
-  features: {
-    "gradebook-column-groups": boolean;
-    "gradebook-topics": boolean;
-  };
+  features: Record<GradebookSchemaFeature, boolean>;
   columns: Array<{
     id: number;
     slug: string;
@@ -91,6 +107,7 @@ export interface CurrentGradebookState {
     topic_id: number | null;
     attempt_number: number | null;
     assignment_backed: boolean;
+    dependencies?: StoredDependencies | null;
   }>;
   groups: Array<{
     id: number;
@@ -104,6 +121,8 @@ export interface CurrentGradebookState {
     standing_rule: StandingRule;
     attempts: GradebookSchemaTopicAttempt[];
   }>;
+  /** The class's assignments, for `assignments("...")` dependency resolution. */
+  assignments?: Array<{ id: number; slug: string | null }>;
 }
 
 export interface ColumnUpdatePlan {
@@ -130,8 +149,15 @@ export interface TopicChangePlan {
   attempts: GradebookSchemaTopicAttempt[];
 }
 
+export interface FeatureChangePlan {
+  feature: GradebookSchemaFeature;
+  from: boolean;
+  to: boolean;
+}
+
 export interface GradebookSchemaDiffPlan {
   gradebook_changes: Record<string, { from: unknown; to: unknown }>;
+  feature_changes: FeatureChangePlan[];
   columns_to_create: GradebookSchemaColumn[];
   columns_to_update: ColumnUpdatePlan[];
   columns_to_delete: Array<{ id: number; slug: string; name: string }>;
@@ -141,6 +167,8 @@ export interface GradebookSchemaDiffPlan {
   desired_column_order: string[];
   warnings: string[];
   has_destructive_changes: boolean;
+  /** Why the plan needs confirmation (deletions, exposing instructor-only columns). Empty when not destructive. */
+  destructive_reasons: string[];
   total_operations: number;
 }
 
@@ -149,9 +177,14 @@ function normalizeOptString(v: string | null | undefined): string | null {
   return v.trim().length === 0 ? null : v;
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === "object" && !Array.isArray(v);
+}
+
 /**
  * Validate a parsed schema document (YAML or JSON) before computing a diff.
- * Throws or returns structured errors.
+ * Returns structured errors. Optional fields keep the difference between "omitted" (undefined) and
+ * an explicit null; a value of the wrong type is an error, never silently dropped or coerced.
  */
 export function validateGradebookSchema(raw: unknown): {
   valid: boolean;
@@ -159,11 +192,11 @@ export function validateGradebookSchema(raw: unknown): {
   errors: string[];
 } {
   const errors: string[] = [];
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+  if (!isPlainObject(raw)) {
     return { valid: false, schema: null, errors: ["Schema must be a YAML/JSON object"] };
   }
 
-  const doc = raw as Record<string, unknown>;
+  const doc = raw;
   const version = doc.schema_version;
   if (version !== undefined && version !== GRADEBOOK_SCHEMA_VERSION) {
     errors.push(`Unsupported schema_version: ${String(version)} (expected ${GRADEBOOK_SCHEMA_VERSION})`);
@@ -179,11 +212,11 @@ export function validateGradebookSchema(raw: unknown): {
 
   for (let i = 0; i < doc.columns.length; i++) {
     const item = doc.columns[i];
-    if (!item || typeof item !== "object" || Array.isArray(item)) {
+    if (!isPlainObject(item)) {
       errors.push(`columns[${i}] must be an object`);
       continue;
     }
-    const c = item as Record<string, unknown>;
+    const c = item;
     const slug = typeof c.slug === "string" ? c.slug.trim() : "";
     const name = typeof c.name === "string" ? c.name.trim() : "";
     if (!slug) errors.push(`columns[${i}].slug must be a non-empty string`);
@@ -192,31 +225,59 @@ export function validateGradebookSchema(raw: unknown): {
       errors.push(`Duplicate column slug "${slug}"`);
     }
     if (slug) seenSlugs.add(slug);
+    const label = `columns[${i}] ("${slug || i}")`;
 
-    let maxScore: number | null = null;
-    if (c.max_score !== undefined && c.max_score !== null) {
+    const optString = (field: string): string | null | undefined => {
+      const v = c[field];
+      if (v === undefined || v === null) return v as undefined | null;
+      if (typeof v !== "string") {
+        errors.push(`${label}: ${field} must be a string or null`);
+        return undefined;
+      }
+      return v;
+    };
+    const optBool = (field: string): boolean | undefined => {
+      const v = c[field];
+      if (v === undefined) return undefined;
+      if (typeof v !== "boolean") {
+        errors.push(`${label}: ${field} must be true or false`);
+        return undefined;
+      }
+      return v;
+    };
+
+    // Omitted max_score keeps the stored value; explicit null clears it.
+    let maxScore: number | null | undefined = undefined;
+    if (c.max_score === null) {
+      maxScore = null;
+    } else if (c.max_score !== undefined) {
       if (typeof c.max_score !== "number" || !Number.isFinite(c.max_score)) {
-        errors.push(`columns[${i}] ("${slug || i}"): max_score must be a finite number or null`);
+        errors.push(`${label}: max_score must be a finite number or null`);
       } else {
         maxScore = c.max_score;
       }
     }
 
-    columns.push({
-      slug,
-      name,
-      description: c.description === undefined ? undefined : (c.description as string | null),
-      max_score: maxScore,
-      score_expression:
-        c.score_expression === undefined ? undefined : normalizeOptString(c.score_expression as string | null),
-      render_expression:
-        c.render_expression === undefined ? undefined : normalizeOptString(c.render_expression as string | null),
-      released: typeof c.released === "boolean" ? c.released : undefined,
-      instructor_only: typeof c.instructor_only === "boolean" ? c.instructor_only : undefined,
-      show_max_score: typeof c.show_max_score === "boolean" ? c.show_max_score : undefined,
-      show_calculated_ranges: typeof c.show_calculated_ranges === "boolean" ? c.show_calculated_ranges : undefined,
-      assignment_backed: typeof c.assignment_backed === "boolean" ? c.assignment_backed : undefined
-    });
+    const description = optString("description");
+    const scoreExpression = optString("score_expression");
+    const renderExpression = optString("render_expression");
+
+    const column: GradebookSchemaColumn = { slug, name };
+    if (description !== undefined) column.description = description;
+    if (maxScore !== undefined) column.max_score = maxScore;
+    if (scoreExpression !== undefined) column.score_expression = normalizeOptString(scoreExpression);
+    if (renderExpression !== undefined) column.render_expression = normalizeOptString(renderExpression);
+    for (const field of [
+      "released",
+      "instructor_only",
+      "show_max_score",
+      "show_calculated_ranges",
+      "assignment_backed"
+    ] as const) {
+      const v = optBool(field);
+      if (v !== undefined) column[field] = v;
+    }
+    columns.push(column);
   }
 
   // Validate groups
@@ -229,11 +290,11 @@ export function validateGradebookSchema(raw: unknown): {
       const claimedByGroup = new Map<string, string>();
       for (let i = 0; i < doc.groups.length; i++) {
         const item = doc.groups[i];
-        if (!item || typeof item !== "object" || Array.isArray(item)) {
+        if (!isPlainObject(item)) {
           errors.push(`groups[${i}] must be an object`);
           continue;
         }
-        const g = item as Record<string, unknown>;
+        const g = item;
         const name = typeof g.name === "string" ? g.name.trim() : "";
         if (!name) errors.push(`groups[${i}].name must be a non-empty string`);
         const lower = name.toLowerCase();
@@ -280,11 +341,11 @@ export function validateGradebookSchema(raw: unknown): {
 
       for (let i = 0; i < doc.topics.length; i++) {
         const item = doc.topics[i];
-        if (!item || typeof item !== "object" || Array.isArray(item)) {
+        if (!isPlainObject(item)) {
           errors.push(`topics[${i}] must be an object`);
           continue;
         }
-        const t = item as Record<string, unknown>;
+        const t = item;
         const name = typeof t.name === "string" ? t.name.trim() : "";
         if (!name) errors.push(`topics[${i}].name must be a non-empty string`);
         const lower = name.toLowerCase();
@@ -298,6 +359,9 @@ export function validateGradebookSchema(raw: unknown): {
           errors.push(`topics[${i}] ("${name}"): standing_rule must be "best", "latest", or null`);
         }
 
+        if (t.standing_column !== undefined && t.standing_column !== null && typeof t.standing_column !== "string") {
+          errors.push(`topics[${i}] ("${name}"): standing_column must be a column slug or null`);
+        }
         const standingCol =
           typeof t.standing_column === "string" && t.standing_column.trim() ? t.standing_column.trim() : null;
         if (standingCol) {
@@ -311,6 +375,12 @@ export function validateGradebookSchema(raw: unknown): {
           } else {
             claimedAsStanding.set(standingCol, name);
           }
+        } else if (standingRule === "best" || standingRule === "latest") {
+          // The UI creates a standing column on the fly; a schema must list it so the next apply
+          // (or --prune) does not treat it as an extra column.
+          errors.push(
+            `topics[${i}] ("${name}"): standing_rule "${standingRule}" needs a standing_column listed in schema columns`
+          );
         }
 
         const attempts: GradebookSchemaTopicAttempt[] = [];
@@ -320,11 +390,11 @@ export function validateGradebookSchema(raw: unknown): {
           } else {
             const seenAttemptNums = new Set<number>();
             for (const rawAtt of t.attempts) {
-              if (!rawAtt || typeof rawAtt !== "object" || Array.isArray(rawAtt)) {
+              if (!isPlainObject(rawAtt)) {
                 errors.push(`topics[${i}] ("${name}") has invalid attempt entry`);
                 continue;
               }
-              const a = rawAtt as Record<string, unknown>;
+              const a = rawAtt;
               const col = typeof a.column === "string" ? a.column.trim() : "";
               const num = a.attempt_number;
               if (!col || !seenSlugs.has(col)) {
@@ -372,26 +442,68 @@ export function validateGradebookSchema(raw: unknown): {
   // Validate gradebook metadata
   let gradebookMeta: GradebookSchemaDocument["gradebook"];
   if (doc.gradebook !== undefined) {
-    if (!doc.gradebook || typeof doc.gradebook !== "object" || Array.isArray(doc.gradebook)) {
+    if (!isPlainObject(doc.gradebook)) {
       errors.push("`gradebook` must be an object");
     } else {
-      const gb = doc.gradebook as Record<string, unknown>;
-      const finalCol =
-        gb.final_grade_column === undefined
-          ? undefined
-          : typeof gb.final_grade_column === "string" && gb.final_grade_column.trim()
-            ? gb.final_grade_column.trim()
-            : null;
-      if (finalCol && !seenSlugs.has(finalCol)) {
-        errors.push(`gradebook.final_grade_column "${finalCol}" is not in schema columns`);
+      const gb = doc.gradebook;
+      gradebookMeta = {};
+      if (gb.name !== undefined) {
+        if (typeof gb.name !== "string" || !gb.name.trim()) {
+          errors.push("gradebook.name must be a non-empty string");
+        } else {
+          gradebookMeta.name = gb.name.trim();
+        }
       }
-      gradebookMeta = {
-        name: typeof gb.name === "string" ? gb.name : undefined,
-        description: gb.description === undefined ? undefined : (gb.description as string | null),
-        expression_prefix:
-          gb.expression_prefix === undefined ? undefined : normalizeOptString(gb.expression_prefix as string | null),
-        final_grade_column: finalCol
-      };
+      if (gb.description !== undefined) {
+        if (gb.description !== null && typeof gb.description !== "string") {
+          errors.push("gradebook.description must be a string or null");
+        } else {
+          gradebookMeta.description = gb.description;
+        }
+      }
+      if (gb.expression_prefix !== undefined) {
+        if (gb.expression_prefix !== null && typeof gb.expression_prefix !== "string") {
+          errors.push("gradebook.expression_prefix must be a string or null");
+        } else {
+          gradebookMeta.expression_prefix = normalizeOptString(gb.expression_prefix);
+        }
+      }
+      // A slug sets the final grade column, explicit null clears it; anything else is an error
+      // (never read as "clear").
+      if (gb.final_grade_column !== undefined) {
+        if (gb.final_grade_column === null) {
+          gradebookMeta.final_grade_column = null;
+        } else if (typeof gb.final_grade_column === "string" && gb.final_grade_column.trim()) {
+          const finalCol = gb.final_grade_column.trim();
+          if (!seenSlugs.has(finalCol)) {
+            errors.push(`gradebook.final_grade_column "${finalCol}" is not in schema columns`);
+          }
+          gradebookMeta.final_grade_column = finalCol;
+        } else {
+          errors.push("gradebook.final_grade_column must be a column slug or null");
+        }
+      }
+    }
+  }
+
+  // Validate feature flags
+  let features: GradebookSchemaDocument["features"];
+  if (doc.features !== undefined) {
+    if (!isPlainObject(doc.features)) {
+      errors.push("`features` must be an object");
+    } else {
+      features = {};
+      for (const [key, value] of Object.entries(doc.features)) {
+        if (!(GRADEBOOK_SCHEMA_FEATURES as readonly string[]).includes(key)) {
+          errors.push(
+            `features."${key}" is not a schema-managed feature (valid: ${GRADEBOOK_SCHEMA_FEATURES.join(", ")})`
+          );
+        } else if (typeof value !== "boolean") {
+          errors.push(`features."${key}" must be true or false`);
+        } else {
+          features[key as GradebookSchemaFeature] = value;
+        }
+      }
     }
   }
 
@@ -404,7 +516,7 @@ export function validateGradebookSchema(raw: unknown): {
     schema: {
       schema_version: GRADEBOOK_SCHEMA_VERSION,
       gradebook: gradebookMeta,
-      features: doc.features as GradebookSchemaDocument["features"],
+      features,
       columns,
       groups: doc.groups === undefined ? undefined : groups,
       topics: doc.topics === undefined ? undefined : topics
@@ -412,6 +524,50 @@ export function validateGradebookSchema(raw: unknown): {
     errors: []
   };
 }
+
+/** Topics as they will stand after apply: the schema's when it lists topics, else the current ones. */
+function desiredTopicList(current: CurrentGradebookState, desired: GradebookSchemaDocument) {
+  if (desired.topics !== undefined) {
+    return desired.topics.map((t) => ({
+      name: t.name,
+      standing_column: t.standing_column ?? null,
+      standing_rule: t.standing_rule ?? null,
+      attempts: t.attempts
+    }));
+  }
+  return current.topics.map((t) => ({
+    name: t.name,
+    standing_column: t.standing_column_slug,
+    standing_rule: t.standing_rule,
+    attempts: t.attempts
+  }));
+}
+
+/**
+ * Standing columns whose expression the database generates from the topic's attempts (a non-null
+ * standing_rule), mapped to their attempt slugs. Their score_expression is not schema-managed.
+ */
+function ruleManagedStandingColumns(
+  current: CurrentGradebookState,
+  desired: GradebookSchemaDocument
+): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const t of desiredTopicList(current, desired)) {
+    if (t.standing_rule && t.standing_column) {
+      out.set(
+        t.standing_column,
+        t.attempts.map((a) => a.column)
+      );
+    }
+  }
+  return out;
+}
+
+const sameSet = (a: string[], b: string[]) => {
+  if (a.length !== b.length) return false;
+  const s = new Set(a);
+  return b.every((x) => s.has(x));
+};
 
 /**
  * Compute a deterministic, no-op-suppressing diff plan between the live
@@ -424,6 +580,7 @@ export function computeGradebookSchemaDiff(
 ): GradebookSchemaDiffPlan {
   const prune = Boolean(options.prune);
   const warnings: string[] = [];
+  const ruleManaged = ruleManagedStandingColumns(current, desired);
 
   // 1. Gradebook metadata diff
   const gradebookChanges: Record<string, { from: unknown; to: unknown }> = {};
@@ -449,16 +606,25 @@ export function computeGradebookSchemaDiff(
     }
     if (
       desired.gradebook.final_grade_column !== undefined &&
-      (desired.gradebook.final_grade_column ?? null) !== current.gradebook.final_grade_column_slug
+      desired.gradebook.final_grade_column !== current.gradebook.final_grade_column_slug
     ) {
       gradebookChanges.final_grade_column = {
         from: current.gradebook.final_grade_column_slug,
-        to: desired.gradebook.final_grade_column ?? null
+        to: desired.gradebook.final_grade_column
       };
     }
   }
 
-  // 2. Column diffs
+  // 2. Feature flags
+  const featureChanges: FeatureChangePlan[] = [];
+  for (const feature of GRADEBOOK_SCHEMA_FEATURES) {
+    const target = desired.features?.[feature];
+    if (target !== undefined && target !== current.features[feature]) {
+      featureChanges.push({ feature, from: current.features[feature], to: target });
+    }
+  }
+
+  // 3. Column diffs
   const currentBySlug = new Map(current.columns.map((c) => [c.slug, c]));
   const desiredSlugs = new Set(desired.columns.map((c) => c.slug));
   const columnsToCreate: GradebookSchemaColumn[] = [];
@@ -493,6 +659,7 @@ export function computeGradebookSchemaDiff(
       patch.description = target.description ?? null;
       changedFields.push("description");
     }
+    // Omitted max_score keeps the stored value; only an explicit number or null is a change.
     if (target.max_score !== undefined && target.max_score !== existing.max_score) {
       if (existing.assignment_backed) {
         warnings.push(
@@ -509,6 +676,10 @@ export function computeGradebookSchemaDiff(
       if (targetExpr !== currentExpr) {
         if (existing.assignment_backed) {
           warnings.push(`Skipping score_expression change on assignment-backed column "${target.slug}".`);
+        } else if (ruleManaged.has(target.slug)) {
+          warnings.push(
+            `Skipping score_expression change on "${target.slug}": it is a topic standing column with a standing_rule, so its expression is generated from the topic's attempts.`
+          );
         } else {
           patch.score_expression = targetExpr;
           changedFields.push("score_expression");
@@ -566,8 +737,19 @@ export function computeGradebookSchemaDiff(
       }
     }
   }
+  const deletedSlugs = new Set(columnsToDelete.map((c) => c.slug));
 
-  // 3. Groups diff (only if schema includes `groups`)
+  // Deleting the final grade column clears the pointer; say so in the plan.
+  if (
+    gradebookChanges.final_grade_column === undefined &&
+    current.gradebook.final_grade_column_slug !== null &&
+    deletedSlugs.has(current.gradebook.final_grade_column_slug)
+  ) {
+    gradebookChanges.final_grade_column = { from: current.gradebook.final_grade_column_slug, to: null };
+  }
+
+  // 4. Groups diff (only if schema includes `groups`). Order inside a group is display order,
+  //    handled by the reorder step, so membership compares as a set.
   const groupsChanges: GroupChangePlan[] = [];
   if (desired.groups !== undefined) {
     const currentGroupsByLower = new Map(current.groups.map((g) => [g.name.toLowerCase(), g]));
@@ -577,14 +759,8 @@ export function computeGradebookSchemaDiff(
       const existing = currentGroupsByLower.get(target.name.toLowerCase());
       if (!existing) {
         groupsChanges.push({ action: "create", name: target.name, columns: target.columns });
-      } else {
-        const sameMembers =
-          existing.column_slugs.length === target.columns.length &&
-          existing.column_slugs.every((s, idx) => s === target.columns[idx]) &&
-          existing.name === target.name;
-        if (!sameMembers) {
-          groupsChanges.push({ action: "update", id: existing.id, name: target.name, columns: target.columns });
-        }
+      } else if (existing.name !== target.name || !sameSet(existing.column_slugs, target.columns)) {
+        groupsChanges.push({ action: "update", id: existing.id, name: target.name, columns: target.columns });
       }
     }
 
@@ -602,7 +778,7 @@ export function computeGradebookSchemaDiff(
     }
   }
 
-  // 4. Topics diff (only if schema includes `topics`)
+  // 5. Topics diff (only if schema includes `topics`)
   const topicsChanges: TopicChangePlan[] = [];
   if (desired.topics !== undefined) {
     const currentTopicsByLower = new Map(current.topics.map((t) => [t.name.toLowerCase(), t]));
@@ -666,8 +842,7 @@ export function computeGradebookSchemaDiff(
     }
   }
 
-  // 5. Column order check: desired slugs first, followed by any retained (non-pruned) extra columns
-  const deletedSlugs = new Set(columnsToDelete.map((c) => c.slug));
+  // 6. Column order check: desired slugs first, followed by any retained (non-pruned) extra columns
   const currentOrderedSlugs = [...current.columns]
     .sort(
       (a, b) => (a.sort_order ?? Number.MAX_SAFE_INTEGER) - (b.sort_order ?? Number.MAX_SAFE_INTEGER) || a.id - b.id
@@ -681,14 +856,27 @@ export function computeGradebookSchemaDiff(
     currentOrderedSlugs.length !== desiredColumnOrder.length ||
     currentOrderedSlugs.some((s, idx) => s !== desiredColumnOrder[idx]);
 
-  const hasDestructiveChanges =
-    columnsToDelete.length > 0 ||
-    groupsChanges.some((g) => g.action === "delete") ||
-    topicsChanges.some((t) => t.action === "delete") ||
-    columnsToUpdate.some((u) => u.changed_fields.includes("instructor_only") && u.patch.instructor_only === false);
+  // 7. What needs confirmation (enforced server-side against this live plan).
+  const destructiveReasons: string[] = [];
+  if (columnsToDelete.length > 0) {
+    destructiveReasons.push(`delete column(s): ${columnsToDelete.map((c) => c.slug).join(", ")}`);
+  }
+  const groupDeletes = groupsChanges.filter((g) => g.action === "delete");
+  if (groupDeletes.length > 0) {
+    destructiveReasons.push(`delete group(s): ${groupDeletes.map((g) => g.name).join(", ")}`);
+  }
+  const topicDeletes = topicsChanges.filter((t) => t.action === "delete");
+  if (topicDeletes.length > 0) {
+    destructiveReasons.push(`delete topic(s): ${topicDeletes.map((t) => t.name).join(", ")}`);
+  }
+  const exposed = columnsToUpdate.filter((u) => u.patch.instructor_only === false);
+  if (exposed.length > 0) {
+    destructiveReasons.push(`expose instructor-only column(s) to students: ${exposed.map((u) => u.slug).join(", ")}`);
+  }
 
   const totalOperations =
     Object.keys(gradebookChanges).length +
+    featureChanges.length +
     columnsToCreate.length +
     columnsToUpdate.length +
     columnsToDelete.length +
@@ -698,6 +886,7 @@ export function computeGradebookSchemaDiff(
 
   return {
     gradebook_changes: gradebookChanges,
+    feature_changes: featureChanges,
     columns_to_create: columnsToCreate,
     columns_to_update: columnsToUpdate,
     columns_to_delete: columnsToDelete,
@@ -706,7 +895,464 @@ export function computeGradebookSchemaDiff(
     reorder_needed: reorderNeeded,
     desired_column_order: desiredColumnOrder,
     warnings,
-    has_destructive_changes: hasDestructiveChanges,
+    has_destructive_changes: destructiveReasons.length > 0,
+    destructive_reasons: destructiveReasons,
     total_operations: totalOperations
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Desired-state preflight
+// ---------------------------------------------------------------------------------------------
+
+/** Dependencies by slug, so columns created in the same apply can be referenced before they have ids. */
+export interface SlugDependencies {
+  gradebook_columns: string[];
+  assignments: number[];
+}
+
+/** Matches `extractAndValidateDependencies` in gradebookExpressions.ts. */
+export type DependencyExtractor = (
+  expr: string | null | undefined,
+  currentColumnId: number,
+  columns: Array<{ id: number; slug: string; dependencies?: StoredDependencies | null }>,
+  assignments: Array<{ id: number; slug: string | null }>,
+  expressionPrefix?: string | null
+) => {
+  valid: boolean;
+  dependencies: StoredDependencies | null;
+  parseError: string | null;
+  dependencyErrors: string[];
+};
+
+/** Matches `validateRenderExpression` in gradebookExpressions.ts. */
+export type RenderExpressionValidator = (
+  expr: string | null | undefined,
+  expressionPrefix?: string | null
+) => { valid: boolean; error: string | null };
+
+export interface PreflightTools {
+  extractDependencies: DependencyExtractor;
+  validateRenderExpression: RenderExpressionValidator;
+}
+
+export interface GradebookSchemaPreflight {
+  errors: string[];
+  warnings: string[];
+  /** Dependencies the RPC writes, by column slug: created columns, expression-patched columns, refreshed columns. */
+  dependencies: Record<string, SlugDependencies | null>;
+  /** Retained columns (expression unchanged) whose stored dependencies must be rewritten because a dependency is pruned. */
+  dependency_refresh: string[];
+  /** Created columns in dependency order: a new column's new dependencies come first. */
+  create_order: string[];
+}
+
+interface Resolution {
+  ok: boolean;
+  error: string | null;
+  deps: SlugDependencies | null;
+}
+
+/**
+ * Build the complete desired column set and dependency graph (existing columns after patches, new
+ * columns by slug, pruned columns removed) and validate it before any write:
+ *   - every score expression that will exist after apply resolves against the desired column set
+ *     (new, patched, and retained ones; pruning is refused while a retained expression needs the column);
+ *   - the desired dependency graph has no cycles (including new columns that reference themselves or
+ *     each other); the check is on the final graph, so a rewrite that replaces B->A with A->B passes;
+ *   - expression_prefix parses whenever the schema sets it, and render expressions parse with the
+ *     prefix that will be in effect.
+ * A retained expression that already fails to resolve before this apply is reported as a warning,
+ * not blamed on the plan.
+ */
+export function preflightGradebookSchemaPlan(
+  current: CurrentGradebookState,
+  desired: GradebookSchemaDocument,
+  plan: GradebookSchemaDiffPlan,
+  tools: PreflightTools
+): GradebookSchemaPreflight {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const assignments = current.assignments ?? [];
+
+  // Prefix in effect before and after.
+  const currentPrefix = normalizeOptString(current.gradebook.expression_prefix);
+  const prefixChange = plan.gradebook_changes.expression_prefix;
+  const effectivePrefix = prefixChange ? (prefixChange.to as string | null) : currentPrefix;
+  const schemaPrefix = desired.gradebook?.expression_prefix;
+  if (schemaPrefix !== undefined && schemaPrefix !== null) {
+    // Same check as `gradebook update --expression-prefix`.
+    const check = tools.validateRenderExpression("0", schemaPrefix);
+    if (!check.valid) errors.push(`Invalid expression_prefix syntax: ${check.error}`);
+  }
+
+  // Column universes. Existing columns keep their ids; new columns get synthetic negative ids.
+  const deletedIds = new Set(plan.columns_to_delete.map((c) => c.id));
+  const currentById = new Map(current.columns.map((c) => [c.id, c]));
+  const createdSlugs = new Set(plan.columns_to_create.map((c) => c.slug));
+  const updatesBySlug = new Map(plan.columns_to_update.map((u) => [u.slug, u]));
+  const currentUniverse = current.columns.map((c) => ({ id: c.id, slug: c.slug }));
+  let syntheticId = -1000;
+  const desiredUniverse = [
+    ...current.columns.filter((c) => !deletedIds.has(c.id)).map((c) => ({ id: c.id, slug: c.slug })),
+    ...plan.columns_to_create.map((c) => ({ id: syntheticId--, slug: c.slug }))
+  ];
+  const desiredSlugById = new Map(desiredUniverse.map((c) => [c.id, c.slug]));
+  const currentSlugById = new Map(currentUniverse.map((c) => [c.id, c.slug]));
+
+  const resolve = (
+    expr: string,
+    universe: Array<{ id: number; slug: string }>,
+    slugById: Map<number, string>,
+    prefix: string | null
+  ): Resolution => {
+    // currentColumnId -1: cycle detection happens below on the whole desired graph.
+    const res = tools.extractDependencies(expr, -1, universe, assignments, prefix);
+    if (!res.valid) {
+      return { ok: false, error: res.parseError ?? res.dependencyErrors.join("; "), deps: null };
+    }
+    const colSlugs = (res.dependencies?.gradebook_columns ?? [])
+      .map((id) => slugById.get(id))
+      .filter((s): s is string => s !== undefined);
+    const assignmentIds = res.dependencies?.assignments ?? [];
+    return {
+      ok: true,
+      error: null,
+      deps:
+        colSlugs.length === 0 && assignmentIds.length === 0
+          ? null
+          : { gradebook_columns: [...colSlugs].sort(), assignments: [...assignmentIds].sort((a, b) => a - b) }
+    };
+  };
+
+  const ruleManaged = ruleManagedStandingColumns(current, desired);
+  const dependencies: Record<string, SlugDependencies | null> = {};
+  const dependencyRefresh: string[] = [];
+  const edges = new Map<string, string[]>();
+
+  // Created columns.
+  for (const col of plan.columns_to_create) {
+    if (ruleManaged.has(col.slug)) {
+      edges.set(col.slug, ruleManaged.get(col.slug)!);
+      continue;
+    }
+    if (col.score_expression) {
+      const r = resolve(col.score_expression, desiredUniverse, desiredSlugById, effectivePrefix);
+      if (!r.ok) {
+        errors.push(`Column "${col.slug}" score_expression: ${r.error}`);
+      } else {
+        dependencies[col.slug] = r.deps;
+        edges.set(col.slug, r.deps?.gradebook_columns ?? []);
+      }
+    }
+    if (col.render_expression) {
+      const r = tools.validateRenderExpression(col.render_expression, effectivePrefix);
+      if (!r.valid) errors.push(`Column "${col.slug}" render_expression: ${r.error}`);
+    }
+  }
+
+  // Existing columns that remain.
+  for (const col of current.columns) {
+    if (deletedIds.has(col.id)) continue;
+    const upd = updatesBySlug.get(col.slug);
+
+    if (ruleManaged.has(col.slug)) {
+      edges.set(col.slug, ruleManaged.get(col.slug)!);
+    } else if (upd?.expression_changed) {
+      const expr = upd.patch.score_expression ?? null;
+      if (expr) {
+        const r = resolve(expr, desiredUniverse, desiredSlugById, effectivePrefix);
+        if (!r.ok) {
+          errors.push(`Column "${col.slug}" score_expression: ${r.error}`);
+        } else {
+          dependencies[col.slug] = r.deps;
+          edges.set(col.slug, r.deps?.gradebook_columns ?? []);
+        }
+      } else {
+        dependencies[col.slug] = null;
+      }
+    } else if (col.score_expression) {
+      // Retained expression: it must still resolve once pruned columns are gone and the new prefix
+      // is in effect.
+      const after = resolve(col.score_expression, desiredUniverse, desiredSlugById, effectivePrefix);
+      const storedIds = col.dependencies?.gradebook_columns ?? [];
+      const storedSlugs = storedIds.map((id) => desiredSlugById.get(id)).filter((s): s is string => s !== undefined);
+      const losesDependency = storedIds.some((id) => deletedIds.has(id));
+      if (after.ok) {
+        edges.set(col.slug, after.deps?.gradebook_columns ?? []);
+        if (losesDependency) {
+          // Still resolves (a glob matches other columns), but the stored ids name a deleted column.
+          dependencies[col.slug] = after.deps;
+          dependencyRefresh.push(col.slug);
+        }
+      } else {
+        const before = resolve(col.score_expression, currentUniverse, currentSlugById, currentPrefix);
+        if (before.ok) {
+          const prunedNeeded = storedIds
+            .filter((id) => deletedIds.has(id))
+            .map((id) => currentById.get(id)?.slug)
+            .filter(Boolean);
+          errors.push(
+            prunedNeeded.length > 0
+              ? `Column "${col.slug}" score_expression still uses ${prunedNeeded.map((s) => `"${s}"`).join(", ")}, which this apply would delete: ${after.error}`
+              : `Column "${col.slug}" score_expression would no longer resolve after this apply: ${after.error}`
+          );
+        } else {
+          warnings.push(
+            `Column "${col.slug}" score_expression does not resolve even before this apply: ${before.error}`
+          );
+        }
+        edges.set(col.slug, storedSlugs);
+      }
+    }
+
+    // Render expressions: the patched one, or every retained one when the prefix changes.
+    const patchedRender = upd?.patch.render_expression;
+    if (patchedRender) {
+      const r = tools.validateRenderExpression(patchedRender, effectivePrefix);
+      if (!r.valid) errors.push(`Column "${col.slug}" render_expression: ${r.error}`);
+    } else if (patchedRender === undefined && prefixChange && col.render_expression) {
+      const r = tools.validateRenderExpression(col.render_expression, effectivePrefix);
+      if (!r.valid && tools.validateRenderExpression(col.render_expression, currentPrefix).valid) {
+        errors.push(
+          `Column "${col.slug}" render_expression would not parse with the new expression_prefix: ${r.error}`
+        );
+      }
+    }
+  }
+
+  // Cycle detection on the desired graph.
+  const WHITE = 0,
+    GREY = 1,
+    BLACK = 2;
+  const color = new Map<string, number>();
+  const reportedCycles = new Set<string>();
+  const stack: string[] = [];
+  const visit = (node: string) => {
+    color.set(node, GREY);
+    stack.push(node);
+    for (const dep of edges.get(node) ?? []) {
+      const c = color.get(dep) ?? WHITE;
+      if (c === GREY) {
+        const cycle = [...stack.slice(stack.indexOf(dep)), dep];
+        const key = [...new Set(cycle)].sort().join(",");
+        if (!reportedCycles.has(key)) {
+          reportedCycles.add(key);
+          errors.push(`Dependency cycle: ${cycle.join(" -> ")}`);
+        }
+      } else if (c === WHITE) {
+        visit(dep);
+      }
+    }
+    stack.pop();
+    color.set(node, BLACK);
+  };
+  for (const node of [...edges.keys()].sort()) {
+    if ((color.get(node) ?? WHITE) === WHITE) visit(node);
+  }
+
+  // Created columns in dependency order (new dependencies first).
+  const createOrder: string[] = [];
+  const placed = new Set<string>();
+  const place = (slug: string, seen: Set<string>) => {
+    if (placed.has(slug) || seen.has(slug)) return;
+    seen.add(slug);
+    for (const dep of edges.get(slug) ?? []) {
+      if (createdSlugs.has(dep)) place(dep, seen);
+    }
+    placed.add(slug);
+    createOrder.push(slug);
+  };
+  for (const col of plan.columns_to_create) place(col.slug, new Set());
+
+  return {
+    errors,
+    warnings,
+    dependencies,
+    dependency_refresh: dependencyRefresh,
+    create_order: createOrder
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// RPC plan
+// ---------------------------------------------------------------------------------------------
+
+export interface GradebookSchemaRpcPlan {
+  gradebook_id: number;
+  gradebook: {
+    name?: string;
+    description?: string | null;
+    expression_prefix?: string | null;
+    final_grade_column?: string | null;
+  } | null;
+  columns_delete: number[];
+  columns_create: Array<{
+    slug: string;
+    name: string;
+    description: string | null;
+    max_score: number | null;
+    score_expression: string | null;
+    render_expression: string | null;
+    released: boolean;
+    instructor_only: boolean;
+    show_max_score: boolean;
+    show_calculated_ranges: boolean;
+    dependencies: SlugDependencies | null;
+  }>;
+  columns_update: Array<{
+    id: number;
+    slug: string;
+    set: Partial<
+      Pick<
+        GradebookSchemaColumn,
+        | "name"
+        | "description"
+        | "max_score"
+        | "score_expression"
+        | "render_expression"
+        | "show_max_score"
+        | "show_calculated_ranges"
+      >
+    >;
+    dependencies?: SlugDependencies | null;
+    visibility?: { released: boolean; instructor_only: boolean };
+  }>;
+  groups: {
+    desired: Array<{ id?: number; name: string; columns: string[] }>;
+    delete: number[];
+  } | null;
+  topics: {
+    desired: Array<{
+      id?: number;
+      name: string;
+      standing_column: string | null;
+      standing_rule: StandingRule;
+      attempts: GradebookSchemaTopicAttempt[];
+    }>;
+    delete: number[];
+  } | null;
+  column_order: string[] | null;
+}
+
+/** True when the RPC has structural work to do (everything except feature flags). */
+export function rpcPlanHasWork(plan: GradebookSchemaDiffPlan, preflight: GradebookSchemaPreflight): boolean {
+  return plan.total_operations - plan.feature_changes.length > 0 || preflight.dependency_refresh.length > 0;
+}
+
+/**
+ * The structural plan for `cli_gradebook_schema_apply`. Groups and topics are sent as the complete
+ * desired list (not deltas), so the RPC reconciles membership as desired state.
+ */
+export function buildGradebookSchemaRpcPlan(
+  current: CurrentGradebookState,
+  desired: GradebookSchemaDocument,
+  plan: GradebookSchemaDiffPlan,
+  preflight: GradebookSchemaPreflight,
+  gradebookId: number
+): GradebookSchemaRpcPlan {
+  const currentBySlug = new Map(current.columns.map((c) => [c.slug, c]));
+  const createdBySlug = new Map(plan.columns_to_create.map((c) => [c.slug, c]));
+
+  let gradebook: GradebookSchemaRpcPlan["gradebook"] = null;
+  const gbKeys = Object.keys(plan.gradebook_changes);
+  if (gbKeys.length > 0) {
+    gradebook = {};
+    for (const key of gbKeys) {
+      (gradebook as Record<string, unknown>)[key] = plan.gradebook_changes[key]!.to;
+    }
+  }
+
+  const columnsCreate = preflight.create_order.map((slug) => {
+    const c = createdBySlug.get(slug)!;
+    return {
+      slug: c.slug,
+      name: c.name,
+      description: c.description ?? null,
+      max_score: c.max_score ?? null,
+      score_expression: normalizeOptString(c.score_expression),
+      render_expression: normalizeOptString(c.render_expression),
+      released: c.released ?? false,
+      instructor_only: c.instructor_only ?? false,
+      show_max_score: c.show_max_score ?? true,
+      show_calculated_ranges: c.show_calculated_ranges ?? false,
+      dependencies: preflight.dependencies[c.slug] ?? null
+    };
+  });
+
+  const columnsUpdate: GradebookSchemaRpcPlan["columns_update"] = [];
+  for (const upd of plan.columns_to_update) {
+    const existing = currentBySlug.get(upd.slug)!;
+    const set: GradebookSchemaRpcPlan["columns_update"][number]["set"] = {};
+    for (const field of [
+      "name",
+      "description",
+      "max_score",
+      "render_expression",
+      "show_max_score",
+      "show_calculated_ranges"
+    ] as const) {
+      if (upd.patch[field] !== undefined) (set as Record<string, unknown>)[field] = upd.patch[field];
+    }
+    const entry: GradebookSchemaRpcPlan["columns_update"][number] = { id: upd.id, slug: upd.slug, set };
+    if (upd.expression_changed) {
+      set.score_expression = upd.patch.score_expression ?? null;
+      entry.dependencies = preflight.dependencies[upd.slug] ?? null;
+    }
+    if (upd.patch.released !== undefined || upd.patch.instructor_only !== undefined) {
+      // The effective target; the RPC applies both flags together.
+      entry.visibility = {
+        released: upd.patch.released ?? existing.released,
+        instructor_only: upd.patch.instructor_only ?? existing.instructor_only
+      };
+    }
+    columnsUpdate.push(entry);
+  }
+  for (const slug of preflight.dependency_refresh) {
+    const deps = preflight.dependencies[slug] ?? null;
+    const entry = columnsUpdate.find((u) => u.slug === slug);
+    if (entry) {
+      entry.dependencies = deps;
+    } else {
+      columnsUpdate.push({ id: currentBySlug.get(slug)!.id, slug, set: {}, dependencies: deps });
+    }
+  }
+
+  const groupIdByLower = new Map(current.groups.map((g) => [g.name.toLowerCase(), g.id]));
+  const topicIdByLower = new Map(current.topics.map((t) => [t.name.toLowerCase(), t.id]));
+
+  return {
+    gradebook_id: gradebookId,
+    gradebook,
+    columns_delete: plan.columns_to_delete.map((c) => c.id),
+    columns_create: columnsCreate,
+    columns_update: columnsUpdate,
+    groups:
+      desired.groups === undefined
+        ? null
+        : {
+            desired: desired.groups.map((g) => {
+              const id = groupIdByLower.get(g.name.toLowerCase());
+              return id === undefined ? { name: g.name, columns: g.columns } : { id, name: g.name, columns: g.columns };
+            }),
+            delete: plan.groups_changes.filter((g) => g.action === "delete").map((g) => g.id!)
+          },
+    topics:
+      desired.topics === undefined
+        ? null
+        : {
+            desired: desired.topics.map((t) => {
+              const base = {
+                name: t.name,
+                standing_column: t.standing_column ?? null,
+                standing_rule: t.standing_rule ?? null,
+                attempts: t.attempts
+              };
+              const id = topicIdByLower.get(t.name.toLowerCase());
+              return id === undefined ? base : { id, ...base };
+            }),
+            delete: plan.topics_changes.filter((t) => t.action === "delete").map((t) => t.id!)
+          },
+    column_order: plan.reorder_needed ? plan.desired_column_order : null
   };
 }

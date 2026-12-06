@@ -727,7 +727,11 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             students: students.length > 0 ? students : undefined,
             sample: args.sample
           });
-          if (emitJson(args, data)) return;
+          if (emitJson(args, data)) {
+            // Scripts check the exit status, so an invalid expression must fail in --json mode too.
+            if (!data.valid) process.exitCode = 1;
+            return;
+          }
 
           const scoreRes = data.score_expression as Record<string, unknown>;
           const renderRes = data.render_expression as Record<string, unknown>;
@@ -764,7 +768,7 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             );
           }
 
-          if (!data.valid) process.exit(1);
+          if (!data.valid) process.exitCode = 1;
         } catch (error) {
           handleError(error);
         }

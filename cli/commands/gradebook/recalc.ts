@@ -124,7 +124,9 @@ export function buildRecalcCommands(yargs: Argv): Argv {
             students: students.length > 0 ? students : undefined,
             timeoutSeconds: args.timeout as number,
             intervalMs: args.interval as number,
-            quiet: Boolean(args.json)
+            quiet: Boolean(args.json),
+            // This command is the wait itself: it reports a timeout as its own failure below.
+            reportTimeout: false
           });
           if (emitJson(args, result)) {
             if (!result.settled) process.exit(1);
