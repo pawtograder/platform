@@ -2619,16 +2619,21 @@ Deno.test("credentials: a status read that finishes a restart stores a token bef
   );
 });
 
-Deno.test("credentials: no Forgejo account yet: credentials_unavailable, and nothing is built", async () => {
-  const { coder, db, deps } = setup();
+Deno.test("credentials: no Forgejo account yet: credentials_unavailable, reported, and nothing is built", async () => {
+  const { coder, db, deps, reported } = setup();
   coder.noProviders = true;
   delete db.forgejoLogins[ALEX.userId];
   await openWorkspace(deps, ALEX, { assignment_id: 41 });
   coder.users.find((u) => u.email === coderEmail(ALEX.userId))!.subject = ALEX.userId;
+  const before = reported.length;
   const res = await openWorkspace(deps, ALEX, { assignment_id: 41 });
   assertEquals(res.status, "credentials_unavailable");
   assertEquals(coder.workspaces.length, 0);
   assertEquals(coder.keys.length, 0);
+  // A 200 never reaches the HTTP error metrics, so the report is the only signal.
+  assertEquals(reported.length, before + 1);
+  assert(!String(reported[before]).includes(ALEX.userId));
+  assert(!String(reported[before]).includes(ALEX.email));
 });
 
 Deno.test("credentials: a failed mint or secret write is reported, builds nothing, and leaves no key", async () => {
