@@ -144,10 +144,18 @@ export default function RegionEditor({
   const [rubricOutOfDate, setRubricOutOfDate] = useState(false);
   const drawing = useRef<{ page: number; startX: number; startY: number } | null>(null);
   const [preview, setPreview] = useState<(NormRect & { page: number }) | null>(null);
+  // Whether the structure load *in flight* has landed. `hydrated` only says that some load once
+  // finished, and saving starts another one through reloadKey, so it stays true while the next
+  // load is still running. Anything that replaces the whole tree has to wait for the load in
+  // flight, or that load lands afterwards and silently discards what it replaced. "failed" is
+  // separate from "loading" because a load that threw never lands, so waiting would hang the
+  // editor: the controls stay shut and the alert below says why.
+  const [structureLoad, setStructureLoad] = useState<"loading" | "ready" | "failed">("loading");
 
   // load template pages + existing questions/regions
   useEffect(() => {
     const supabase = createClient();
+    setStructureLoad("loading");
     async function load() {
       const { data: pageRows, error: pageErr } = await supabase
         .from("exam_template_pages")
@@ -221,8 +229,10 @@ export default function RegionEditor({
       setQuestions(qs);
       setRegions(rs);
       setSavedSnapshot(snapshotOf(qs, rs));
+      setStructureLoad("ready");
     }
     load().catch((e) => {
+      setStructureLoad("failed");
       toaster.error({
         title: "Failed to load exam structure",
         description: getUserFacingErrorMessage(e, { role: errorRole })
@@ -293,6 +303,11 @@ export default function RegionEditor({
   // that was structurally unable to fire.
   const hydrated = savedSnapshot !== null;
   const dirty = hydrated && currentSnapshot !== savedSnapshot;
+  // The gate for anything that replaces the whole question tree or writes it back: Auto-extract,
+  // importing a recovered run, and Save. Until the load in flight lands, `questions` is either
+  // empty or stale, so confirmReplacesAnswerKey would count zero saved answer keys and wave the
+  // instructor through a replacement that does lose them.
+  const structureReady = structureLoad === "ready";
   useEffect(() => {
     onDirtyChange?.(dirty);
   }, [dirty, onDirtyChange]);
@@ -633,12 +648,16 @@ export default function RegionEditor({
   // goes through confirmReplacesAnswerKey, exactly as pressing Auto-extract does.
   const importRecoveredJob = useCallback(() => {
     if (!recoveredJob?.result) return;
+    // The button is disabled until the load lands, but the guard is here too: this is the call
+    // that discards answer keys, and confirmReplacesAnswerKey cannot see them before the load.
+    if (!structureReady) return;
     if (!confirmReplacesAnswerKey()) return;
     importProposal(recoveredJob.result);
     setRecoveredJob(null);
-  }, [recoveredJob, confirmReplacesAnswerKey, importProposal]);
+  }, [recoveredJob, structureReady, confirmReplacesAnswerKey, importProposal]);
 
   const autoExtract = useCallback(async () => {
+    if (!structureReady) return;
     if (!confirmReplacesAnswerKey()) return;
     setRecoveredJob(null);
     setExtractStarting(true);
@@ -667,7 +686,7 @@ export default function RegionEditor({
     } finally {
       setExtractStarting(false);
     }
-  }, [examId, confirmReplacesAnswerKey, errorRole]);
+  }, [examId, structureReady, confirmReplacesAnswerKey, errorRole]);
 
   const buildRubric = useCallback(async () => {
     if (!gradingRubricId) {
@@ -699,7 +718,7 @@ export default function RegionEditor({
   return (
     <VStack align="stretch" gap={4}>
       <HStack>
-        <Button size="sm" colorPalette="green" onClick={save} loading={saving}>
+        <Button size="sm" colorPalette="green" onClick={save} loading={saving} disabled={!structureReady}>
           Save structure
         </Button>
         <Button
@@ -707,7 +726,7 @@ export default function RegionEditor({
           variant="outline"
           onClick={autoExtract}
           loading={extractStarting}
-          disabled={!!extractJob && isLive(extractJob) && !isStale(extractJob)}
+          disabled={!structureReady || (!!extractJob && isLive(extractJob) && !isStale(extractJob))}
         >
           Auto-extract (Gemini)
         </Button>
@@ -715,6 +734,12 @@ export default function RegionEditor({
           Build rubric from exam
         </Button>
       </HStack>
+      {structureLoad === "failed" && (
+        <Alert status="error" role="status" title="The saved structure did not load">
+          Save, Auto-extract and importing a finished run are off until it does, because none of them can tell what
+          answer keys they would replace. Reload the page to try again.
+        </Alert>
+      )}
       {extractJob && isLive(extractJob) && !isStale(extractJob) && (
         <Alert status="info" role="status" title="Auto-extract is running">
           {progressLabel(extractJob)} This keeps going if you close the page. Unless you started this run here, the
@@ -734,7 +759,7 @@ export default function RegionEditor({
               This page did not start that run, so its result was not imported. Importing replaces the question
               structure on screen, including any answer keys, so it is your call.
             </Text>
-            <Button size="xs" variant="outline" onClick={importRecoveredJob}>
+            <Button size="xs" variant="outline" onClick={importRecoveredJob} disabled={!structureReady}>
               Import proposed structure
             </Button>
           </VStack>
