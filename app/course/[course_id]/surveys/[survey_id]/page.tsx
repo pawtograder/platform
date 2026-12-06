@@ -46,7 +46,7 @@ const AUTOSAVE_RETRY: RetryPolicy = { baseDelayMs: 1000, maxDelayMs: 8000, maxRe
 const AUTOSAVE_STATUS_TEXT: Record<AutosaveStatus, string> = {
   idle: "",
   saving: "Saving…",
-  saved: "All changes saved",
+  saved: "Saved",
   retrying: "Not saved yet. Retrying…",
   offline: "You're offline. Keep this page open and your answers will save when you reconnect.",
   failed: "Your latest answers aren't saved.",
@@ -900,18 +900,52 @@ export default function SurveyTakingPage() {
       <VStack align="stretch" gap={6} w="100%">
         {/* Header */}
         <VStack align="stretch" gap={4}>
-          <Button
-            variant="outline"
-            size="sm"
-            bg="transparent"
-            borderColor="border.emphasized"
-            color="fg.muted"
-            _hover={{ bg: "gray.subtle" }}
-            onClick={handleBackToSurveys}
-            alignSelf="flex-start"
-          >
-            ← Back to Surveys
-          </Button>
+          {/* Back on the left, autosave status on the right, in one row, so the status takes no
+              space of its own and the page doesn't shift when it appears. The status is a polite
+              live region: its text changes when a save starts, lands or fails, not on every
+              keystroke. It stays in the DOM, even while empty, so a screen reader is already
+              watching it when the first message arrives. */}
+          <HStack justify="space-between" align="center" gap={3} wrap="wrap">
+            <Button
+              variant="outline"
+              size="sm"
+              bg="transparent"
+              borderColor="border.emphasized"
+              color="fg.muted"
+              _hover={{ bg: "gray.subtle" }}
+              onClick={handleBackToSurveys}
+            >
+              ← Back to Surveys
+            </Button>
+            {!isReadOnly && (
+              <HStack gap={3}>
+                <Text
+                  ref={saveStatusRef}
+                  tabIndex={-1}
+                  role="status"
+                  aria-live="polite"
+                  fontSize="sm"
+                  color={saveBlocked ? "fg.error" : AUTOSAVE_STATUS_COLOR[autosaveStatus]}
+                >
+                  {saveBlocked ? UNSAVABLE_STATUS_TEXT : AUTOSAVE_STATUS_TEXT[autosaveStatus]}
+                </Text>
+                {autosaveStatus === "failed" && (
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={() => {
+                      // Retrying changes the status, which removes this button. Without somewhere to
+                      // go, focus would fall to the body and a keyboard user back to the top of the page.
+                      saveStatusRef.current?.focus();
+                      autosaveQueueRef.current?.retryNow();
+                    }}
+                  >
+                    Try again
+                  </Button>
+                )}
+              </HStack>
+            )}
+          </HStack>
 
           {surveyAlreadySubmitted && (
             <Box
@@ -943,38 +977,6 @@ export default function SurveyTakingPage() {
             </Box>
           )}
         </VStack>
-
-        {/* Autosave status. A polite live region: its text changes when a save starts, lands or
-            fails, not on every keystroke. Kept in the DOM, even while empty, so a screen reader
-            is already watching it when the first message arrives. */}
-        {!isReadOnly && (
-          <HStack gap={3} minH={6} justify="flex-end">
-            <Text
-              ref={saveStatusRef}
-              tabIndex={-1}
-              role="status"
-              aria-live="polite"
-              fontSize="sm"
-              color={saveBlocked ? "fg.error" : AUTOSAVE_STATUS_COLOR[autosaveStatus]}
-            >
-              {saveBlocked ? UNSAVABLE_STATUS_TEXT : AUTOSAVE_STATUS_TEXT[autosaveStatus]}
-            </Text>
-            {autosaveStatus === "failed" && (
-              <Button
-                size="xs"
-                variant="outline"
-                onClick={() => {
-                  // Retrying changes the status, which removes this button. Without somewhere to
-                  // go, focus would fall to the body and a keyboard user back to the top of the page.
-                  saveStatusRef.current?.focus();
-                  autosaveQueueRef.current?.retryNow();
-                }}
-              >
-                Try again
-              </Button>
-            )}
-          </HStack>
-        )}
 
         {/* Shown from Complete until the server confirms or the submit fails. A submit can wait up
             to SAVE_TIMEOUT_MS plus a read-back, and closing the laptop or the tab meanwhile may

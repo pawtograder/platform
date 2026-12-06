@@ -187,7 +187,7 @@ test.describe("Survey Assignment Grading - E2E Screenshots", () => {
       .click();
 
     // The save status sits above the form. Without this wait the picture could catch either text.
-    await expect(page.getByRole("status").filter({ hasText: "All changes saved" })).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: /^Saved$/ })).toBeVisible();
     await visualScreenshot(page, "Student Survey - Page 1 Filled");
 
     // Navigate to page 2
@@ -202,7 +202,7 @@ test.describe("Survey Assignment Grading - E2E Screenshots", () => {
       .filter({ hasText: /^Strongly agree$/ })
       .first()
       .click();
-    await expect(page.getByRole("status").filter({ hasText: "All changes saved" })).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: /^Saved$/ })).toBeVisible();
     await visualScreenshot(page, "Student Survey - Page 2 Partially Filled");
 
     // Navigate to page 3

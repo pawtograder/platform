@@ -18,7 +18,10 @@ const ONE_QUESTION_JSON = {
 };
 
 const OFFLINE_STATUS = "You're offline. Keep this page open and your answers will save when you reconnect.";
-const SAVED_STATUS = "All changes saved";
+const SAVED_STATUS = "Saved";
+// Status texts overlap ("Saved" is inside "Your latest answers aren't saved."), and hasText with a
+// string matches any substring, ignoring case. Match the whole text instead.
+const exactly = (text: string) => new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
 const UNSAVABLE_STATUS = "Your saved answers didn't load, so changes can't be saved. Reload the page to try again.";
 const REFUSED_STATUS = "This survey no longer accepts changes, so your latest answers aren't saved.";
 
@@ -282,7 +285,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
     await expect
       .poll(() => storedResponse(survey.id), { timeout: 15_000 })
       .toEqual({ q1: "Answered while offline", is_submitted: false });
-    await expect(page.getByRole("status").filter({ hasText: SAVED_STATUS })).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: exactly(SAVED_STATUS) })).toBeVisible();
     await expect(page.getByText(OFFLINE_STATUS)).toHaveCount(0);
     // Saved without a reload: the marker set on this document is still there.
     const sameDocument = await page.evaluate(() => (window as unknown as { __sameDocument?: boolean }).__sameDocument);
@@ -664,7 +667,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
     await expect
       .poll(() => storedResponse(survey.id), { timeout: 15_000 })
       .toEqual({ q1: "Edited after the other tab submitted", is_submitted: true });
-    await expect(page.getByRole("status").filter({ hasText: SAVED_STATUS })).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: exactly(SAVED_STATUS) })).toBeVisible();
     await expect(page.getByText("You can edit your response since editing is allowed for this survey.")).toBeVisible();
     await expect(input).toBeEditable();
   });
@@ -762,7 +765,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
     await page.keyboard.press("Enter");
 
     // The button goes away as soon as the status changes, which must not send focus to the body.
-    await expect(page.getByRole("status").filter({ hasText: SAVED_STATUS })).toBeFocused();
+    await expect(page.getByRole("status").filter({ hasText: exactly(SAVED_STATUS) })).toBeFocused();
     await expect(tryAgain).toHaveCount(0);
     await expect.poll(() => storedResponse(survey.id)).toEqual({ q1: "Saved by Try again", is_submitted: false });
   });
@@ -840,7 +843,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
     );
 
     await input.pressSequentially("One key at a time", { delay: 40 });
-    await expect(page.getByRole("status").filter({ hasText: SAVED_STATUS })).toBeVisible();
+    await expect(page.getByRole("status").filter({ hasText: exactly(SAVED_STATUS) })).toBeVisible();
     const seen = await page.evaluate(() => (window as unknown as { __saveStatusTexts: string[] }).__saveStatusTexts);
     expect(seen).toEqual(["Saving…", SAVED_STATUS]);
   });
@@ -857,7 +860,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
       const input = page.getByRole("textbox", { name: "Question 1" });
 
       const expectReadable = async (text: string) => {
-        const status = page.getByRole("status").filter({ hasText: text });
+        const status = page.getByRole("status").filter({ hasText: exactly(text) });
         await expect(status).toBeVisible({ timeout: 30_000 });
         await status.evaluate((element) => element.setAttribute("data-save-status-under-test", ""));
         // @axe-core/playwright types against playwright-core's Page, as in axeStudentA11y.ts.
