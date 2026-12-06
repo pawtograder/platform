@@ -10,13 +10,21 @@ const mockToast = jest.fn();
 const mockPush = jest.fn();
 const mockRouter = { push: mockPush };
 const mockFrom = jest.fn();
+const mockGetSession = jest.fn();
+let mockAuthListener: ((event: string, session: { access_token: string } | null) => void) | null = null;
 const mockController = {
   courseId: 1,
   // The page waits on readyPromise to tell a failed survey load from a missing survey.
   surveys: { readyPromise: Promise.resolve() },
   client: {
     from: mockFrom,
-    auth: { onAuthStateChange: () => ({ data: { subscription: { unsubscribe: jest.fn() } } }) }
+    auth: {
+      onAuthStateChange: (listener: typeof mockAuthListener) => {
+        mockAuthListener = listener;
+        return { data: { subscription: { unsubscribe: jest.fn() } } };
+      },
+      getSession: () => mockGetSession()
+    }
   }
 };
 const mockSurveyRow = {
@@ -110,6 +118,8 @@ beforeEach(() => {
   Object.defineProperty(navigator, "onLine", { configurable: true, value: true });
   jest.spyOn(console, "error").mockImplementation(() => {});
   mockWrite.mockResolvedValue({ data: row("New"), error: null });
+  mockGetSession.mockResolvedValue({ data: { session: null }, error: null });
+  mockAuthListener = null;
   mockRead.mockResolvedValue({ data: row("New"), error: null });
   mockFrom.mockImplementation(() => {
     let writing = false;
@@ -280,4 +290,106 @@ test("a reconnect read that started before a later Complete doesn't decide that 
   await settle();
   expect(mockRead).toHaveBeenCalledTimes(2);
   expect(mockToast).toHaveBeenCalledTimes(1);
+});
+
+/** A Supabase access token (a JWT) that expires `secondsFromNow` from the faked clock's now. */
+function accessToken(secondsFromNow: number): string {
+  const encode = (value: object) =>
+    btoa(JSON.stringify(value)).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+  return `${encode({ alg: "HS256" })}.${encode({ exp: Math.floor(Date.now() / 1000) + secondsFromNow })}.sig`;
+}
+
+test("every write carries this page's draft session, and Complete orders after the drafts before it", async () => {
+  loadedRow = row("Draft", false);
+  render(<SurveyTakingPage />);
+  await settle();
+  act(() => props().onValueChanged!(model("First"), {} as ValueChangedEvent));
+  await advance(1000);
+  act(() => props().onValueChanged!(model("Second"), {} as ValueChangedEvent));
+  await advance(1000);
+  act(() => {
+    props().onComplete!(model("Second"), {
+      showSaveInProgress: jest.fn(),
+      clearSaveMessages: jest.fn(),
+      showSaveSuccess: jest.fn()
+    } as unknown as CompleteEvent);
+  });
+  await settle();
+  const writes = mockWriteData as { draft_session?: string; draft_seq?: number; is_submitted: boolean }[];
+  expect(writes).toHaveLength(3);
+  const session = writes[0].draft_session;
+  expect(session).toMatch(/^[0-9a-f-]{36}$/);
+  expect(writes.map((write) => write.draft_session)).toEqual([session, session, session]);
+  const [first, second, submit] = writes.map((write) => write.draft_seq!);
+  expect(first).toBeLessThan(second);
+  expect(second).toBeLessThan(submit);
+  expect(writes[2].is_submitted).toBe(true);
+});
+
+describe("the request sent on leave", () => {
+  const env = { ...process.env };
+  const mockFetch = jest.fn();
+  beforeEach(() => {
+    process.env.NEXT_PUBLIC_SUPABASE_URL = "https://supabase.test";
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = "anon";
+    mockFetch.mockReset().mockResolvedValue({ ok: true, json: async () => ({}) });
+    global.fetch = mockFetch as unknown as typeof fetch;
+  });
+  afterEach(() => {
+    process.env = { ...env };
+  });
+
+  test("goes out with keepalive while the access token is good", async () => {
+    loadedRow = row("Draft", false);
+    render(<SurveyTakingPage />);
+    await settle();
+    act(() => mockAuthListener!("INITIAL_SESSION", { access_token: accessToken(3600) }));
+    act(() => props().onValueChanged!(model("Typed"), {} as ValueChangedEvent));
+    act(() => window.dispatchEvent(new Event("pagehide")));
+    await settle();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+    expect(init.keepalive).toBe(true);
+    expect(JSON.parse(init.body as string)).toMatchObject({ response: { q1: "Typed" }, draft_seq: 1 });
+    expect(mockWriteData).toHaveLength(0);
+  });
+
+  test("goes through the Supabase client, which refreshes the token, once the token has expired", async () => {
+    loadedRow = row("Draft", false);
+    render(<SurveyTakingPage />);
+    await settle();
+    act(() => mockAuthListener!("INITIAL_SESSION", { access_token: accessToken(-60) }));
+    act(() => props().onValueChanged!(model("Typed offline"), {} as ValueChangedEvent));
+    act(() => window.dispatchEvent(new Event("pagehide")));
+    await settle();
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(mockWriteData).toEqual([expect.objectContaining({ response: { q1: "Typed offline" }, draft_seq: 1 })]);
+  });
+
+  test("an expired token is refreshed as soon as the browser is back online", async () => {
+    loadedRow = row("Draft", false);
+    render(<SurveyTakingPage />);
+    await settle();
+    act(() => mockAuthListener!("INITIAL_SESSION", { access_token: accessToken(-60) }));
+    const fresh = accessToken(3600);
+    mockGetSession.mockResolvedValueOnce({ data: { session: { access_token: fresh } }, error: null });
+    act(() => window.dispatchEvent(new Event("online")));
+    await settle();
+    expect(mockGetSession).toHaveBeenCalledTimes(1);
+    // The refreshed token is the one the next leave uses, even before onAuthStateChange reports it.
+    act(() => props().onValueChanged!(model("After reconnect"), {} as ValueChangedEvent));
+    act(() => window.dispatchEvent(new Event("pagehide")));
+    await settle();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect((mockFetch.mock.calls[0][1] as RequestInit).headers).toMatchObject({ Authorization: `Bearer ${fresh}` });
+  });
+
+  test("a good token is not refreshed when the browser comes back online", async () => {
+    render(<SurveyTakingPage />);
+    await settle();
+    act(() => mockAuthListener!("INITIAL_SESSION", { access_token: accessToken(3600) }));
+    act(() => window.dispatchEvent(new Event("online")));
+    await settle();
+    expect(mockGetSession).not.toHaveBeenCalled();
+  });
 });

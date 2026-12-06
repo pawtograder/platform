@@ -31,10 +31,10 @@ function deferred(): Deferred {
 
 /** A fake transport: each request waits until the test settles it. */
 function fakeServer() {
-  const writes: { value: string; signal: AbortSignal; keepalive: boolean; done: Deferred }[] = [];
-  const save = jest.fn((value: string, { signal, keepalive }: SaveAttempt) => {
+  const writes: { value: string; signal: AbortSignal; keepalive: boolean; version: number; done: Deferred }[] = [];
+  const save = jest.fn((value: string, { signal, keepalive, version }: SaveAttempt) => {
     const done = deferred();
-    writes.push({ value, signal, keepalive, done });
+    writes.push({ value, signal, keepalive, version, done });
     return done.promise;
   });
   return { writes, save };
@@ -268,7 +268,8 @@ describe("SurveyAutosaveQueue", () => {
   });
 
   // Resolves requests oldest-first and models no stored server value, so this does not prove an
-  // older request can commit last; that case needs a server-side ordering check.
+  // older request can't commit last. The edit counts below are what the server checks for that
+  // (migration 20261206120000_survey_response_draft_order.sql).
   test("a later leave sends a newer snapshot while an earlier leave request is still pending", async () => {
     const server = fakeServer();
     const queue = makeQueue(server.save);
@@ -291,6 +292,37 @@ describe("SurveyAutosaveQueue", () => {
     server.writes[1].done.resolve();
     await settle();
     expect(server.writes.map((write) => write.value)).toEqual(["first leave", "second leave", "second leave"]);
+    // A resend of the same snapshot carries the same count, so the server takes it.
+    expect(server.writes.map((write) => write.version)).toEqual([1, 2, 2]);
+  });
+
+  test("the request sent on leave carries a higher edit count than the older request still in flight", () => {
+    const server = fakeServer();
+    const queue = makeQueue(server.save);
+
+    queue.schedule("older");
+    jest.advanceTimersByTime(1_000);
+    queue.schedule("newer");
+    queue.flush({ keepalive: true });
+    expect(server.writes.map((write) => [write.value, write.version])).toEqual([
+      ["older", 1],
+      ["newer", 2]
+    ]);
+  });
+
+  test("reserveVersion orders a write made outside the queue after every snapshot before it", () => {
+    const server = fakeServer();
+    const queue = makeQueue(server.save);
+
+    queue.schedule("draft");
+    jest.advanceTimersByTime(1_000);
+    expect(queue.reserveVersion()).toBe(2);
+    queue.schedule("edited after");
+    jest.advanceTimersByTime(1_000);
+    server.writes[0].done.resolve();
+    return settle().then(() => {
+      expect(server.writes.map((write) => write.version)).toEqual([1, 3]);
+    });
   });
 
   test("whenIdle also waits for the request sent on leave", async () => {

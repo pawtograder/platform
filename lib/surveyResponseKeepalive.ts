@@ -12,8 +12,41 @@ import type { TablesInsert } from "@/utils/supabase/SupabaseTypes";
 
 export type SurveyResponseUpsert = Pick<
   TablesInsert<"survey_responses">,
-  "survey_id" | "profile_id" | "response" | "is_submitted" | "submitted_at"
+  "survey_id" | "profile_id" | "response" | "is_submitted" | "submitted_at" | "draft_session" | "draft_seq"
 >;
+
+/**
+ * How long before its expiry an access token stops being used for the keepalive request. The
+ * request may sit in the browser's queue for a moment, and the browser's clock may run a little
+ * ahead of the server's.
+ */
+export const ACCESS_TOKEN_EXPIRY_MARGIN_MS = 30_000;
+
+/**
+ * Whether `token` (a Supabase access token, a JWT) is still good for at least `marginMs`.
+ *
+ * The keepalive request goes out with the token the page holds, because the page may be gone
+ * before the Supabase client could refresh it. After a long time offline that token may have
+ * expired: auto-refresh can't run without a network, and after reconnecting it may not have run
+ * yet. PostgREST refuses an expired token, so a keepalive request sent with one loses the answers
+ * it carries. A token that can't be read counts as expired.
+ */
+export function isAccessTokenFresh(
+  token: string | null | undefined,
+  nowMs: number,
+  marginMs: number = ACCESS_TOKEN_EXPIRY_MARGIN_MS
+): token is string {
+  if (!token) return false;
+  const payload = token.split(".")[1];
+  if (!payload) return false;
+  try {
+    const base64 = payload.replace(/-/g, "+").replace(/_/g, "/");
+    const exp: unknown = JSON.parse(atob(base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), "="))).exp;
+    return typeof exp === "number" && exp * 1000 - marginMs > nowMs;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Browsers cap the bodies of all keepalive requests a page has in flight at 64 KiB together, and

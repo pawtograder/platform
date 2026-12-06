@@ -69,6 +69,53 @@ test.describe("Survey answers survive leaving the page and losing the network", 
     return data ? { q1: (data.response as { q1?: string }).q1, is_submitted: data.is_submitted } : null;
   };
 
+  // The page tags each write with its session and the snapshot's edit count. A request sent on leave
+  // can reach the database before an older request still in flight; the older one must not then
+  // overwrite it (migration 20261206120000_survey_response_draft_order.sql).
+  test("the database keeps a page's newest answers when its older write lands last", async () => {
+    const survey = await seedSurvey("Draft Order Survey");
+    const pageSession = "8f8f2a64-5b9c-4d61-9a3e-2f0b6f1d7c11";
+    const otherSession = "1c3d5e7f-9a1b-4c2d-8e3f-5a6b7c8d9e0f";
+    const write = async (answer: string, draft: { draft_session?: string; draft_seq?: number }) => {
+      const { data, error } = await supabase
+        .from("survey_responses")
+        .upsert(
+          {
+            survey_id: survey.id,
+            profile_id: student.private_profile_id,
+            response: { q1: answer },
+            is_submitted: false,
+            ...draft
+          },
+          { onConflict: "survey_id,profile_id" }
+        )
+        .select("response")
+        .single();
+      if (error) throw new Error(error.message);
+      return (data.response as { q1?: string }).q1;
+    };
+
+    // The leave request (count 2) commits first; the older autosave (count 1) lands after it.
+    expect(await write("newest, sent on leave", { draft_session: pageSession, draft_seq: 2 })).toBe(
+      "newest, sent on leave"
+    );
+    // The late write succeeds, but the row and the reply keep the newer answers.
+    expect(await write("older, landed late", { draft_session: pageSession, draft_seq: 1 })).toBe(
+      "newest, sent on leave"
+    );
+    expect(await storedResponse(survey.id)).toEqual({ q1: "newest, sent on leave", is_submitted: false });
+    // The same snapshot sent again, and a newer one, are written.
+    expect(await write("newest, sent on leave", { draft_session: pageSession, draft_seq: 2 })).toBe(
+      "newest, sent on leave"
+    );
+    expect(await write("edited after returning", { draft_session: pageSession, draft_seq: 3 })).toBe(
+      "edited after returning"
+    );
+    // Another session (a reload, another tab or device) is never compared, nor is an untagged write.
+    expect(await write("from another tab", { draft_session: otherSession, draft_seq: 1 })).toBe("from another tab");
+    expect(await write("untagged", {})).toBe("untagged");
+  });
+
   // Records every write the page makes to localStorage, sessionStorage, IndexedDB, the Cache API
   // and document.cookie, across reloads, so a test can check that no answer was kept in the browser.
   const recordBrowserStorageWrites = async (page: Page) => {

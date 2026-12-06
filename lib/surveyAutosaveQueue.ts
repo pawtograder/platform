@@ -7,7 +7,9 @@
  * them, and every request carries the newest snapshot, so an older snapshot is never sent after a
  * newer one. The exception is the page being hidden or unloaded while a request is in flight: the
  * newest snapshot then goes out at once, and again afterwards if the page is still there (see
- * `sendAheadOnLeave`).
+ * `sendAheadOnLeave`). Those two requests may reach the database in either order, so every request
+ * carries its snapshot's edit count ({@link SaveAttempt.version}) and the database drops a write
+ * older than the stored one.
  *
  * Every request has a time limit. A request that never settles used to hold up the whole chain, and
  * Complete waits for that chain, so one stuck request blocked every later save and the submission.
@@ -25,6 +27,11 @@ export type SaveAttempt = {
   signal: AbortSignal;
   /** The page is being hidden or unloaded: send the request so that it outlives the page. */
   keepalive: boolean;
+  /**
+   * The edit count of the snapshot being sent. Counts only grow, so the server can drop a write
+   * that arrives after one carrying a higher count: requests sent on leave may land in either order.
+   */
+  version: number;
 };
 
 /**
@@ -153,6 +160,15 @@ export class SurveyAutosaveQueue<T> {
 
   getStatus(): AutosaveStatus {
     return this.status;
+  }
+
+  /**
+   * Takes the next edit count for a write that bypasses the queue (Complete), so that it orders
+   * after every snapshot the queue has sent or will send for edits made before it.
+   */
+  reserveVersion(): number {
+    this.version += 1;
+    return this.version;
   }
 
   /** Records the newest answers and (re)starts the debounce. A new edit also restarts the retries. */
@@ -295,7 +311,7 @@ export class SurveyAutosaveQueue<T> {
     if (this.leavePending.some((request) => request.version >= snapshot.version)) return;
     if (!this.options.canSave()) return;
     const done = runWithTimeout(
-      (signal) => this.options.save(snapshot.value, { signal, keepalive: true }),
+      (signal) => this.options.save(snapshot.value, { signal, keepalive: true, version: snapshot.version }),
       this.options.timeoutMs
     ).then(
       () => {},
@@ -329,7 +345,7 @@ export class SurveyAutosaveQueue<T> {
     this.keepaliveRequested = false;
     this.setStatus(this.pendingStatus());
     const write = runWithTimeout(
-      (signal) => this.options.save(snapshot.value, { signal, keepalive }),
+      (signal) => this.options.save(snapshot.value, { signal, keepalive, version: snapshot.version }),
       this.options.timeoutMs
     ).then(
       () => this.succeeded(snapshot.version),

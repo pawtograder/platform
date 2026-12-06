@@ -4,6 +4,8 @@
  * must ask the browser to keep it alive past the page.
  */
 import {
+  ACCESS_TOKEN_EXPIRY_MARGIN_MS,
+  isAccessTokenFresh,
   KEEPALIVE_BODY_LIMIT_BYTES,
   SurveyResponseWriteError,
   upsertSurveyResponseWithKeepalive
@@ -115,4 +117,29 @@ test("rejects with the PostgREST error when the server refuses the upsert", asyn
 
   expect(error).toBeInstanceOf(SurveyResponseWriteError);
   expect(error).toMatchObject({ status: 403, code: "42501", message: "new row violates row-level security policy" });
+});
+
+describe("isAccessTokenFresh", () => {
+  const now = Date.UTC(2026, 11, 6, 12);
+  // base64url, so a payload whose base64 has "+" or "/" is read correctly.
+  const token = (payload: object) =>
+    `h.${btoa(JSON.stringify(payload)).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_")}.s`;
+  const expiringIn = (ms: number) => token({ exp: (now + ms) / 1000, sub: "~~~???>>>" });
+
+  test("a token good for longer than the margin is fresh", () => {
+    expect(isAccessTokenFresh(expiringIn(ACCESS_TOKEN_EXPIRY_MARGIN_MS + 1_000), now)).toBe(true);
+  });
+
+  test("a token inside the margin, or expired, is not", () => {
+    expect(isAccessTokenFresh(expiringIn(ACCESS_TOKEN_EXPIRY_MARGIN_MS - 1_000), now)).toBe(false);
+    expect(isAccessTokenFresh(expiringIn(-60_000), now)).toBe(false);
+  });
+
+  test("a missing or unreadable token is not", () => {
+    expect(isAccessTokenFresh(null, now)).toBe(false);
+    expect(isAccessTokenFresh("", now)).toBe(false);
+    expect(isAccessTokenFresh("not-a-jwt", now)).toBe(false);
+    expect(isAccessTokenFresh("h.!!!.s", now)).toBe(false);
+    expect(isAccessTokenFresh(token({ sub: "no exp" }), now)).toBe(false);
+  });
 });

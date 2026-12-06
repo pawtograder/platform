@@ -29,7 +29,11 @@ import {
   type RetryPolicy,
   type SaveAttempt
 } from "@/lib/surveyAutosaveQueue";
-import { upsertSurveyResponseWithKeepalive, type SurveyResponseUpsert } from "@/lib/surveyResponseKeepalive";
+import {
+  isAccessTokenFresh,
+  upsertSurveyResponseWithKeepalive,
+  type SurveyResponseUpsert
+} from "@/lib/surveyResponseKeepalive";
 
 const AUTOSAVE_DEBOUNCE_MS = 1000;
 // Upper bound on one save request, autosave or Complete. A survey upsert normally takes well under
@@ -68,9 +72,26 @@ const UNSAVED_STATUSES: ReadonlySet<AutosaveStatus> = new Set(["saving", "retryi
 const UNSAVABLE_STATUS_TEXT =
   "Your saved answers didn't load, so changes can't be saved. Reload the page to try again.";
 // The project the browser Supabase client talks to (utils/supabase/client.ts), for the keepalive
-// request sent while the page unloads.
-const SUPABASE_URL = process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL;
-const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY ?? process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+// request sent while the page unloads. Read when sending, not at import, so tests can set it.
+function supabaseProject(): { url: string; anonKey: string } | null {
+  const url = process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const anonKey = process.env.SUPABASE_ANON_KEY ?? process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  return url && anonKey ? { url, anonKey } : null;
+}
+
+/**
+ * A random id for this page session, sent with every write as `draft_session`. With `draft_seq` it
+ * lets the database drop a write from this page that arrives after a newer one (see the migration
+ * 20261206120000_survey_response_draft_order.sql). It only has to differ between sessions.
+ */
+function newDraftSession(): string {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 
 /** The Postgres error code PostgREST returned, or undefined when the error didn't come from the database. */
 function errorCode(error: unknown): string | undefined {
@@ -213,6 +234,10 @@ export default function SurveyTakingPage() {
   // The student's access token, kept current so the request sent while the page unloads does not
   // have to wait for the Supabase client to read it.
   const accessTokenRef = useRef<string | null>(null);
+  // Sent with every write, with the snapshot's edit count, so the database keeps this page's
+  // writes in order even when two of them race (see newDraftSession).
+  const draftSessionRef = useRef<string | null>(null);
+  if (draftSessionRef.current === null) draftSessionRef.current = newDraftSession();
   // A Complete failed offline after it may have reached the database. The autosave queue stays
   // paused until the row has been read, once the browser is back online: a draft sent first would
   // only be refused. Keep the sent answers so an earlier submission cannot satisfy this check.
@@ -280,7 +305,33 @@ export default function SurveyTakingPage() {
     } = controller.client.auth.onAuthStateChange((_event, session) => {
       accessTokenRef.current = session?.access_token ?? null;
     });
-    return () => subscription.unsubscribe();
+    // The request sent on leave uses accessTokenRef as it is (see isAccessTokenFresh). After a long
+    // time offline that token may have expired, and the client's auto-refresh may not run again
+    // for a while after the network comes back. Refresh it as soon as the network is back or the
+    // page is shown again, so a student who then leaves isn't left with an expired token.
+    const refreshExpiredToken = () => {
+      if (isAccessTokenFresh(accessTokenRef.current, Date.now())) return;
+      // getSession() refreshes an expired session and reports it through onAuthStateChange.
+      controller.client.auth.getSession().then(
+        ({ data }) => {
+          const token = data.session?.access_token;
+          if (isAccessTokenFresh(token, Date.now())) accessTokenRef.current = token;
+        },
+        () => {
+          // Still offline or the refresh failed: the ordinary saves refresh it themselves later.
+        }
+      );
+    };
+    const refreshWhenShown = () => {
+      if (document.visibilityState === "visible") refreshExpiredToken();
+    };
+    window.addEventListener("online", refreshExpiredToken);
+    document.addEventListener("visibilitychange", refreshWhenShown);
+    return () => {
+      subscription.unsubscribe();
+      window.removeEventListener("online", refreshExpiredToken);
+      document.removeEventListener("visibilitychange", refreshWhenShown);
+    };
   }, [controller.client]);
 
   // Derived from the survey row rather than the row object itself: the row comes
@@ -427,7 +478,7 @@ export default function SurveyTakingPage() {
   // submitted_at, so the upsert leaves the original submission time in place. An upsert against a
   // row we could not read is dropped.
   const buildResponseRow = useCallback(
-    (responseData: ResponseData, isSubmitted: boolean): SurveyResponseUpsert | null => {
+    (responseData: ResponseData, isSubmitted: boolean, draftSeq: number | undefined): SurveyResponseUpsert | null => {
       if (!surveyId || !private_profile_id) return null;
 
       const flags = resolveResponseWriteFlags({ isSubmitted, loadedState: responseStateRef.current });
@@ -440,6 +491,12 @@ export default function SurveyTakingPage() {
         is_submitted: flags.isSubmitted
       };
 
+      // Without an edit count the write isn't ordered, and the database never drops it.
+      if (draftSeq !== undefined && draftSessionRef.current) {
+        row.draft_session = draftSessionRef.current;
+        row.draft_seq = draftSeq;
+      }
+
       if (flags.stampSubmittedAt) {
         row.submitted_at = new Date().toISOString();
       }
@@ -451,8 +508,8 @@ export default function SurveyTakingPage() {
 
   // Save response helper using controller client
   const saveResponseToDb = useCallback(
-    async (responseData: ResponseData, isSubmitted: boolean, signal: AbortSignal) => {
-      const upsertData = buildResponseRow(responseData, isSubmitted);
+    async (responseData: ResponseData, isSubmitted: boolean, draftSeq: number | undefined, signal: AbortSignal) => {
+      const upsertData = buildResponseRow(responseData, isSubmitted, draftSeq);
       if (!upsertData) return;
 
       const { data, error } = await controller.client
@@ -551,8 +608,11 @@ export default function SurveyTakingPage() {
       try {
         await autosaveQueue?.whenIdle();
         sentOnline = navigator.onLine;
+        // Ordered after every draft of the answers it carries, so a draft sent on leave that lands
+        // late can't overwrite the submission.
+        const submitSeq = autosaveQueue?.reserveVersion();
         try {
-          await runWithTimeout((signal) => saveResponseToDb(surveyData, true, signal), SAVE_TIMEOUT_MS);
+          await runWithTimeout((signal) => saveResponseToDb(surveyData, true, submitSeq, signal), SAVE_TIMEOUT_MS);
         } catch (error) {
           // A failed request is not a failed submit: the upsert may have committed and only the
           // reply been lost. Reporting that as a failure would send the student back to a form
@@ -672,21 +732,26 @@ export default function SurveyTakingPage() {
     [allowResponseEditing]
   );
   canAutosaveRef.current = canAutosave;
-  const sendDraft = async (responseData: ResponseData, { signal, keepalive }: SaveAttempt) => {
+  const sendDraft = async (responseData: ResponseData, { signal, keepalive, version }: SaveAttempt) => {
     const accessToken = accessTokenRef.current;
-    if (keepalive && accessToken && SUPABASE_URL && SUPABASE_ANON_KEY) {
-      const row = buildResponseRow(responseData, false);
+    // An expired token would only be refused, losing the answers. The Supabase client refreshes it
+    // before sending, so use that instead: the request may not outlive the page, but one sent with
+    // an expired token is lost for certain. The queue keeps the answers until an ordinary save
+    // succeeds either way.
+    const project = supabaseProject();
+    if (keepalive && isAccessTokenFresh(accessToken, Date.now()) && project) {
+      const row = buildResponseRow(responseData, false, version);
       if (!row) return;
       await upsertSurveyResponseWithKeepalive({
-        supabaseUrl: SUPABASE_URL,
-        anonKey: SUPABASE_ANON_KEY,
+        supabaseUrl: project.url,
+        anonKey: project.anonKey,
         accessToken,
         row,
         signal
       });
       return;
     }
-    await saveResponseToDb(responseData, false, signal);
+    await saveResponseToDb(responseData, false, version, signal);
   };
   const saveDraft = async (responseData: ResponseData, attempt: SaveAttempt): Promise<void> => {
     // Whether these answers go out as a draft, or as a change to a response the page knows is

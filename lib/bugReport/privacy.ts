@@ -2032,6 +2032,8 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "survey_assignments.survey_id": "none",
   "survey_responses.created_at": "none",
   "survey_responses.deleted_at": "none",
+  "survey_responses.draft_seq": "none",
+  "survey_responses.draft_session": "none",
   "survey_responses.id": "none",
   "survey_responses.is_submitted": "none",
   "survey_responses.profile_id": "none",
