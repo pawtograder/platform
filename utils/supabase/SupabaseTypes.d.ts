@@ -13928,6 +13928,30 @@ export type Database = {
         };
         Returns: Json;
       };
+      cli_bulk_update_gradebook_cells: {
+        Args: {
+          p_class_id: number;
+          p_dry_run?: boolean;
+          p_updates: Json;
+        };
+        Returns: Json;
+      };
+      cli_gradebook_column_stats: {
+        Args: {
+          p_class_id: number;
+          p_column_ids?: number[];
+          p_gradebook_id: number;
+        };
+        Returns: Json;
+      };
+      cli_gradebook_recalc_status: {
+        Args: {
+          p_class_id: number;
+          p_gradebook_id: number;
+          p_student_ids?: string[];
+        };
+        Returns: Json;
+      };
       cli_import_submission_comments_batch: {
         Args: {
           p_artifact_comments: Json;

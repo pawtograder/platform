@@ -97,6 +97,21 @@
     "calledFromBrowser": true,
     "note": "{success, assignments_deleted, parts_deleted, message (counts)} or {success:false, error, error_code}."
   },
+  "cli_bulk_update_gradebook_cells": {
+    "kind": "none",
+    "calledFromBrowser": false,
+    "note": "jsonb {total_input, matched, changed, unchanged, not_found, enqueued, preview[] {gradebook_column_id, student_id (uuid), changed_fields[]}}; service_role only"
+  },
+  "cli_gradebook_column_stats": {
+    "kind": "none",
+    "calledFromBrowser": false,
+    "note": "jsonb[] of aggregate per-column counts and min/max/avg scores (no per-student data); service_role only"
+  },
+  "cli_gradebook_recalc_status": {
+    "kind": "none",
+    "calledFromBrowser": false,
+    "note": "jsonb {total_rows, dirty_count, recalculating_count, pending_count, private_pending_count, public_pending_count, oldest_pending_updated_at}; service_role only"
+  },
   "cli_import_submission_comments_batch": {
     "kind": "none",
     "calledFromBrowser": false,

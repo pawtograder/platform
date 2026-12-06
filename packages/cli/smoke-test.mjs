@@ -97,6 +97,7 @@ for (const group of [
   "assignments",
   "surveys",
   "flashcards",
+  "gradebook",
   "rubrics",
   "submissions",
   "help-requests",

@@ -47,20 +47,23 @@ The web host serves the application; the CLI talks to the `cli` Edge Function be
 
 ### Reading data
 
-| Command                                       | Purpose                                           |
-| --------------------------------------------- | ------------------------------------------------- |
-| `classes list` / `classes show <id>`          | Classes your token can see                        |
-| `assignments list` / `assignments show <id>`  | Assignments in a class                            |
-| `submissions list -c <class> -a <assignment>` | Roster with active submission and scores          |
-| `reviews list -c <class> -a <assignment>`     | Review assignments and completion state           |
-| `discussions list -c <class>`                 | Discussion topics with thread and question counts |
-| `help-requests list -c <class>`               | Office-hours help queue                           |
-| `rubrics list` / `rubrics export`             | Rubrics, and YAML export                          |
-| `flashcards list`                             | Flashcard decks                                   |
-| `repos list -c <class> -a <assignment>`       | Student repositories for an assignment            |
-| `exams list -c <class>`                       | Paper exams in a class                            |
-| `exams questions -c <class> -a <assignment>`  | Exam questions with their rubric check IDs        |
-| `exams scans status -c <class> --batch <id>`  | A scan batch's state and match counts             |
+| Command                                                      | Purpose                                                           |
+| ------------------------------------------------------------ | ----------------------------------------------------------------- |
+| `classes list` / `classes show <id>`                         | Classes your token can see                                        |
+| `assignments list` / `assignments show <id>`                 | Assignments in a class                                            |
+| `submissions list -c <class> -a <assignment>`                | Roster with active submission and scores                          |
+| `reviews list -c <class> -a <assignment>`                    | Review assignments and completion state                           |
+| `discussions list -c <class>`                                | Discussion topics with thread and question counts                 |
+| `help-requests list -c <class>`                              | Office-hours help queue                                           |
+| `rubrics list` / `rubrics export`                            | Rubrics, and YAML export                                          |
+| `flashcards list`                                            | Flashcard decks                                                   |
+| `repos list -c <class> -a <assignment>`                      | Student repositories for an assignment                            |
+| `exams list -c <class>`                                      | Paper exams in a class                                            |
+| `exams questions -c <class> -a <assignment>`                 | Exam questions with their rubric check IDs                        |
+| `exams scans status -c <class> --batch <id>`                 | A scan batch's state and match counts                             |
+| `gradebook info` / `columns` / `groups` / `topics` / `cells` | Inspect gradebook structure, expressions, stats, and cells        |
+| `gradebook export` / `schema export`                         | Stream-export grades (CSV/JSON/NDJSON) or declarative YAML schema |
+| `gradebook recalc status`                                    | Check pending background recalculation counts                     |
 
 Every `list` command accepts `--json`, so output can be piped into `jq`:
 
@@ -70,17 +73,21 @@ pawtograder submissions list -c cs3500-fall-2026 -a hw-1 --json | jq '.submissio
 
 ### Changing data
 
-| Command                                   | Purpose                                            |
-| ----------------------------------------- | -------------------------------------------------- |
-| `assignments copy` / `assignments delete` | Copy an assignment between classes; delete one     |
-| `reviews assign`                          | Create review assignments across graders           |
-| `help-requests close --id <id>`           | Close or resolve a help request (instructors only) |
-| `rubrics import`                          | Import a rubric from YAML                          |
-| `flashcards copy` / `surveys copy`        | Copy decks or surveys between classes              |
-| `submissions comments import` / `sync`    | Batch comment ingestion                            |
-| `submissions artifacts import`            | Import artifact blobs from a manifest              |
-| `exams scans upload` / `process`          | Upload a scanned PDF as a batch; start OCR         |
-| `exams scans finalize`                    | Create submissions for confirmed matches           |
+| Command                                   | Purpose                                                          |
+| ----------------------------------------- | ---------------------------------------------------------------- |
+| `assignments copy` / `assignments delete` | Copy an assignment between classes; delete one                   |
+| `reviews assign`                          | Create review assignments across graders                         |
+| `help-requests close --id <id>`           | Close or resolve a help request (instructors only)               |
+| `rubrics import`                          | Import a rubric from YAML                                        |
+| `flashcards copy` / `surveys copy`        | Copy decks or surveys between classes                            |
+| `submissions comments import` / `sync`    | Batch comment ingestion                                          |
+| `submissions artifacts import`            | Import artifact blobs from a manifest                            |
+| `exams scans upload` / `process`          | Upload a scanned PDF as a batch; start OCR                       |
+| `exams scans finalize`                    | Create submissions for confirmed matches                         |
+| `gradebook columns` / `groups` / `topics` | Create, edit, reorder, release, group, and topic-manage columns  |
+| `gradebook cells set` / `import`          | Single-cell edits and chunked bulk CSV/JSON/NDJSON score imports |
+| `gradebook schema apply`                  | Declarative YAML/JSON diff and sync of gradebook structure       |
+| `gradebook recalc trigger` / `wait`       | Enqueue recalculations and wait for them to settle               |
 
 Commands that write accept `--dry-run` where a preview is meaningful.
 
@@ -131,6 +138,30 @@ pawtograder exams scans finalize -c cs3500-fall-2026 --batch 42
 `upload` renders the PDF on your machine and refuses a `--pages-per-exam` that does not match the
 template before uploading anything. `exams questions` gives the `rubric_check_id` for each question,
 for use with `submissions comments import`.
+
+### Gradebook operations
+
+`pawtograder gradebook` requires the `manage_gradebook` capability in the target class (`gradebook features --enable/--disable` requires an instructor role). Destructive or irreversible actions (`columns delete`, `columns unrelease`, `columns convert-missing`, `columns release --release-instructor-only`, `groups delete`, `topics delete`, `cells set --all-students`, and destructive `schema apply` plans) require `--yes` / `--confirm` unless `--dry-run` is passed.
+
+```bash
+# Inspect gradebook, columns (with stats), groups, and topics
+pawtograder gradebook info -c cs2100-fall-2026
+pawtograder gradebook columns list -c cs2100-fall-2026 --stats
+pawtograder gradebook groups list -c cs2100-fall-2026
+pawtograder gradebook topics list -c cs2100-fall-2026
+
+# Declarative schema sync (YAML/JSON)
+pawtograder gradebook schema export -c cs2100-fall-2026 -o gradebook.yml
+pawtograder gradebook schema apply -c cs2100-spring-2027 -f gradebook.yml --dry-run
+pawtograder gradebook schema apply -c cs2100-spring-2027 -f gradebook.yml --wait
+
+# Streaming export (bounded memory for large classes; render expressions evaluated server-side)
+pawtograder gradebook export -c cs2100-fall-2026 --format csv --render-expressions -o grades.csv
+
+# Chunked bulk import with dry-run diffing and recalculation settling
+pawtograder gradebook import -c cs2100-fall-2026 -f midterm.csv --dry-run
+pawtograder gradebook import -c cs2100-fall-2026 -f midterm.csv --wait
+```
 
 ### Bulk export
 

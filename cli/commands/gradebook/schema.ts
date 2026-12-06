@@ -1,0 +1,189 @@
+/**
+ * `pawtograder gradebook schema export|apply` — declarative YAML/JSON sync for
+ * gradebook settings, columns, groups, topics, and display order.
+ */
+
+import * as fs from "fs";
+import * as YAML from "yaml";
+import type { Argv } from "yargs";
+import { apiCall } from "@/cli/utils/api";
+import { CLIError, handleError, logger } from "@/cli/utils/logger";
+import { addJsonOption, emitJson } from "@/cli/utils/output";
+import { addClassOption, addConfirmOption, addWaitOptions, requireConfirmation, waitForRecalc } from "./helpers";
+
+function parseSchemaFile(filePath: string): unknown {
+  if (!fs.existsSync(filePath)) {
+    throw new CLIError(`Schema file not found: ${filePath}`);
+  }
+  const content = fs.readFileSync(filePath, "utf-8");
+  if (filePath.toLowerCase().endsWith(".json")) {
+    return JSON.parse(content);
+  }
+  return YAML.parse(content);
+}
+
+export function buildSchemaCommands(yargs: Argv): Argv {
+  return yargs
+    .command(
+      "export",
+      "Export gradebook structure (settings, columns, groups, topics, order) as YAML or JSON",
+      (y) =>
+        addJsonOption(
+          addClassOption(y)
+            .option("output", { alias: "o", describe: "Write schema to file (defaults to stdout)", type: "string" })
+            .option("format", { describe: "Output format", choices: ["yaml", "json"] as const, default: "yaml" })
+        ),
+      async (args) => {
+        try {
+          const data = await apiCall("gradebook.schema.export", { class: args.class as string });
+          if (args.json) {
+            emitJson(args, data);
+            return;
+          }
+
+          const serialized =
+            args.format === "json"
+              ? JSON.stringify(data.schema, null, 2) + "\n"
+              : YAML.stringify(data.schema, { lineWidth: 120 });
+
+          if (args.output) {
+            fs.writeFileSync(args.output as string, serialized, "utf-8");
+            logger.success(`Exported gradebook schema for ${data.class.name} to ${args.output}`);
+          } else {
+            process.stdout.write(serialized);
+          }
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .command(
+      "apply",
+      "Apply a declarative gradebook schema YAML/JSON file with diffing and no-op suppression",
+      (y) =>
+        addJsonOption(
+          addWaitOptions(
+            addConfirmOption(
+              addClassOption(y)
+                .option("file", {
+                  alias: "f",
+                  describe: "Path to YAML or JSON schema file",
+                  type: "string",
+                  demandOption: true
+                })
+                .option("prune", {
+                  describe: "Delete extra non-assignment columns, groups, and topics not present in the schema",
+                  type: "boolean",
+                  default: false
+                })
+                .option("dry-run", {
+                  describe: "Compute and display the diff plan without writing",
+                  type: "boolean",
+                  default: false
+                })
+            )
+          )
+        ),
+      async (args) => {
+        try {
+          const schema = parseSchemaFile(args.file as string);
+
+          // Always preview first when not dry-run so we can enforce --yes on destructive plans (deletions or exposing instructor-only columns).
+          if (!args.dryRun && !args.yes) {
+            const preview = await apiCall("gradebook.schema.apply", {
+              class: args.class as string,
+              schema,
+              prune: Boolean(args.prune),
+              dry_run: true
+            });
+            const diff = (preview.diff ?? {}) as Record<string, unknown>;
+            if (diff.has_destructive_changes) {
+              requireConfirmation(
+                args,
+                "apply destructive schema changes (column/group/topic deletions or exposing instructor-only columns)"
+              );
+            }
+          }
+
+          const data = await apiCall("gradebook.schema.apply", {
+            class: args.class as string,
+            schema,
+            prune: Boolean(args.prune),
+            dry_run: Boolean(args.dryRun)
+          });
+
+          const diff = (data.diff ?? {}) as {
+            gradebook_changes?: Record<string, unknown>;
+            columns_to_create?: Array<{ slug: string; name: string }>;
+            columns_to_update?: Array<{ slug: string; changed_fields: string[] }>;
+            columns_to_delete?: Array<{ slug: string; name: string }>;
+            groups_changes?: Array<{ action: string; name: string; columns: string[] }>;
+            topics_changes?: Array<{ action: string; name: string }>;
+            reorder_needed?: boolean;
+            warnings?: string[];
+            total_operations?: number;
+          };
+
+          if (!args.dryRun && args.wait && data.applied) {
+            data.wait = await waitForRecalc(args.class as string, {
+              timeoutSeconds: args.waitTimeout as number,
+              quiet: Boolean(args.json)
+            });
+          }
+
+          if (emitJson(args, data)) return;
+
+          if ((diff.total_operations ?? 0) === 0) {
+            logger.success("Gradebook already matches schema (0 operations).");
+            return;
+          }
+
+          logger.step(
+            `${args.dryRun ? "Dry run schema plan" : "Applied gradebook schema"} (${diff.total_operations} operation(s))`
+          );
+
+          const gbKeys = Object.keys(diff.gradebook_changes ?? {});
+          if (gbKeys.length > 0) logger.info(`Gradebook settings: update ${gbKeys.join(", ")}`);
+          if ((diff.columns_to_create?.length ?? 0) > 0) {
+            logger.info(
+              `Columns to create (${diff.columns_to_create!.length}): ${diff.columns_to_create!.map((c) => c.slug).join(", ")}`
+            );
+          }
+          if ((diff.columns_to_update?.length ?? 0) > 0) {
+            logger.info(`Columns to update (${diff.columns_to_update!.length}):`);
+            for (const u of diff.columns_to_update!) {
+              logger.info(`  ~ ${u.slug}: ${u.changed_fields.join(", ")}`);
+            }
+          }
+          if ((diff.columns_to_delete?.length ?? 0) > 0) {
+            logger.warning(
+              `Columns to delete (${diff.columns_to_delete!.length}): ${diff.columns_to_delete!.map((c) => c.slug).join(", ")}`
+            );
+          }
+          if ((diff.groups_changes?.length ?? 0) > 0) {
+            logger.info(`Groups (${diff.groups_changes!.length}):`);
+            for (const g of diff.groups_changes!) {
+              logger.info(
+                `  ${g.action === "create" ? "+" : g.action === "delete" ? "-" : "~"} ${g.name} (${g.columns.length} cols)`
+              );
+            }
+          }
+          if ((diff.topics_changes?.length ?? 0) > 0) {
+            logger.info(`Topics (${diff.topics_changes!.length}):`);
+            for (const t of diff.topics_changes!) {
+              logger.info(`  ${t.action === "create" ? "+" : t.action === "delete" ? "-" : "~"} ${t.name}`);
+            }
+          }
+          if (diff.reorder_needed) {
+            logger.info("Column order: will reorder columns to match schema.");
+          }
+          for (const w of diff.warnings ?? []) {
+            logger.warning(w);
+          }
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .demandCommand(1, "Specify a schema action (export or apply)");
+}

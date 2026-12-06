@@ -1,0 +1,162 @@
+/**
+ * @jest-environment node
+ */
+
+import {
+  escapeCsvField,
+  formatCsvRow,
+  parseColumnMappings,
+  planCsvImport,
+  planStructuredImport,
+  requireConfirmation,
+  slugifyColumnName,
+  type ExistingColumnMeta,
+  type RosterEntry
+} from "../../cli/commands/gradebook/helpers";
+
+describe("gradebook CLI helpers", () => {
+  const roster: RosterEntry[] = [
+    {
+      student_id: "11111111-1111-1111-1111-111111111111",
+      name: "Alice Smith",
+      email: "alice@example.edu",
+      sid: 10001,
+      disabled: false
+    },
+    {
+      student_id: "22222222-2222-2222-2222-222222222222",
+      name: "Bob Jones",
+      email: "bob@example.edu",
+      sid: 10002,
+      disabled: false
+    }
+  ];
+
+  const columns: ExistingColumnMeta[] = [
+    { id: 10, slug: "hw-1", name: "Homework 1", max_score: 100, is_calculated: false },
+    { id: 11, slug: "midterm", name: "Midterm Exam", max_score: 100, is_calculated: true }
+  ];
+
+  describe("CSV escaping", () => {
+    it("escapes commas, quotes, and newlines per RFC 4180", () => {
+      expect(escapeCsvField("plain")).toBe("plain");
+      expect(escapeCsvField('a, "b"')).toBe('"a, ""b"""');
+      expect(escapeCsvField("line1\nline2")).toBe('"line1\nline2"');
+      expect(escapeCsvField(null)).toBe("");
+      expect(formatCsvRow(["Alice", 'Note, "1"', 95])).toBe('Alice,"Note, ""1""",95');
+    });
+  });
+
+  describe("requireConfirmation", () => {
+    it("blocks destructive operations unless --yes or --dry-run is set", () => {
+      expect(() => requireConfirmation({ dryRun: false, yes: false }, "delete columns")).toThrow(/--yes/);
+      expect(() => requireConfirmation({ dryRun: true, yes: false }, "delete columns")).not.toThrow();
+      expect(() => requireConfirmation({ dryRun: false, yes: true }, "delete columns")).not.toThrow();
+    });
+  });
+
+  describe("slugifyColumnName", () => {
+    it("generates unique lowercase slugs", () => {
+      const taken = new Set(["lab-1"]);
+      expect(slugifyColumnName("Lab 1", taken)).toBe("lab-1-2");
+      expect(slugifyColumnName("Lab 1", taken)).toBe("lab-1-3");
+      expect(slugifyColumnName("Participation (Bonus)!", taken)).toBe("participation-bonus");
+    });
+  });
+
+  describe("planCsvImport", () => {
+    it("strips UTF-8 BOM, auto-detects Email, ignores metadata headers, and maps columns", () => {
+      const csv = [
+        "\uFEFFName,Email,SID,Course Section,Homework 1,MT Score,Extra",
+        "Alice Smith,alice@example.edu,10001,Sec 1,92.5,88,ignoreme",
+        "Bob Jones,bob@example.edu,10002,Sec 1,,75,ignoreme"
+      ].join("\n");
+
+      const mappings = parseColumnMappings(["MT Score=midterm", "Extra=ignore"]);
+      const plan = planCsvImport(csv, roster, columns, { columnMappings: mappings });
+
+      expect(plan.parseErrors).toEqual([]);
+      expect(plan.unmappedColumns).toEqual([]);
+      expect(plan.unmatchedStudents).toEqual([]);
+      expect(plan.rowsRead).toBe(2);
+      // Bob's blank Homework 1 is skipped by default
+      expect(plan.updates).toEqual([
+        { gradebook_column_id: 10, student_id: roster[0]!.student_id, score: 92.5, auto_route_score: true },
+        { gradebook_column_id: 11, student_id: roster[0]!.student_id, score: 88, auto_route_score: true },
+        { gradebook_column_id: 11, student_id: roster[1]!.student_id, score: 75, auto_route_score: true }
+      ]);
+    });
+
+    it("supports --create-missing-columns and --clear-blanks", () => {
+      const csv = ["SID,Participation", "10001,10", "10002,"].join("\n");
+      const plan = planCsvImport(csv, roster, columns, {
+        createMissingColumns: true,
+        defaultMaxScore: 10,
+        skipBlank: false
+      });
+
+      expect(plan.parseErrors).toEqual([]);
+      expect(plan.columnsToCreate).toEqual([
+        { header: "Participation", slug: "participation", name: "Participation", max_score: 10 }
+      ]);
+      expect(plan.pendingNewColumnCells).toEqual([
+        { slug: "participation", student_id: roster[0]!.student_id, score: 10, auto_route_score: true },
+        { slug: "participation", student_id: roster[1]!.student_id, score: null, auto_route_score: true }
+      ]);
+    });
+
+    it("reports unmatched students, unmapped columns, and invalid numbers", () => {
+      const csv = ["Email,hw-1,UnknownCol", "alice@example.edu,not-a-num,5", "ghost@example.edu,90,5"].join("\n");
+      const plan = planCsvImport(csv, roster, columns);
+      expect(plan.unmappedColumns).toEqual(["UnknownCol"]);
+      expect(plan.unmatchedStudents).toEqual(["ghost@example.edu"]);
+      expect(plan.parseErrors).toHaveLength(1);
+      expect(plan.parseErrors[0]).toContain("not-a-num");
+    });
+  });
+
+  describe("planStructuredImport", () => {
+    it("supports full cell attributes (override, note, excused, missing, droppable, released)", () => {
+      const plan = planStructuredImport(
+        [
+          {
+            email: "alice@example.edu",
+            column: "midterm",
+            score_override: 98,
+            note: "Regrade approved",
+            is_excused: false,
+            is_droppable: false,
+            released: true
+          },
+          {
+            sid: 10002,
+            column_slug: "hw-1",
+            is_excused: true,
+            is_missing: false
+          }
+        ],
+        roster,
+        columns
+      );
+
+      expect(plan.parseErrors).toEqual([]);
+      expect(plan.updates).toEqual([
+        {
+          gradebook_column_id: 11,
+          student_id: roster[0]!.student_id,
+          score_override: 98,
+          score_override_note: "Regrade approved",
+          is_excused: false,
+          is_droppable: false,
+          released: true
+        },
+        {
+          gradebook_column_id: 10,
+          student_id: roster[1]!.student_id,
+          is_excused: true,
+          is_missing: false
+        }
+      ]);
+    });
+  });
+});
