@@ -51,6 +51,7 @@ import { classifyUnreadyRepoPush } from "../_shared/unreadyRepoPush.ts";
 import { sentryIdentity } from "../_shared/SentryContext.ts";
 import { serveWithSentryFlush } from "../_shared/SentryInit.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
+import { isSelfDeparture } from "../_shared/orgInviteWindow.ts";
 import {
   acceptStudentRepoPush,
   assignmentHasRepository,
@@ -1655,7 +1656,13 @@ eventHandler.on("membership", async ({ payload }: { payload: MembershipEvent }) 
  * membership reconciler otherwise.
  *
  * Only rows for classes IN THIS ORG are touched, and only live enrollments — a dropped student who
- * is removed from the org must stay removed. This is also the shape the instructor unlink flow
+ * is removed from the org must stay removed.
+ *
+ * A member who LEFT on their own (`sender` is the removed member) is un-confirmed but not re-invited.
+ * The RPC records the departure in `user_roles.github_org_left_at`, which keeps the hourly sweep and
+ * the stuck-membership alert away from the row until the user rejoins. Re-inviting someone who
+ * clicked "Leave organization" mails them an invitation they just declined, and it made the
+ * reconciler report the class as stuck to Sentry for a day every week until the term ended. This is also the shape the instructor unlink flow
  * produces (github-user-sync removes the member, then clears the link); clearing there is harmless
  * because every re-invite path requires a non-null github_username.
  */
@@ -1663,8 +1670,11 @@ async function handleOrgMemberRemoved(
   adminSupabase: SupabaseClient<Database>,
   organizationName: string,
   removedUser: { login: string; id?: number | null },
+  sender: { login?: string | null; id?: number | null } | null | undefined,
   scope: Sentry.Scope
 ) {
+  const selfDeparted = isSelfDeparture(removedUser, sender);
+  scope?.setTag("org_membership_self_departed", String(selfDeparted));
   // Resolve by GitHub ACCOUNT ID first, falling back to the login. A user who renames their GitHub
   // account and then leaves arrives here under the new login while `users.github_username` may
   // still hold the old one, so a login-only lookup finds nothing and the enrollment stays falsely
@@ -1709,13 +1719,15 @@ async function handleOrgMemberRemoved(
   // and the org's case-insensitive match live in SQL alongside the predicate they share.
   const { data: enqueued, error: repairError } = await adminSupabase.rpc("clear_org_membership_and_repair", {
     p_user_id: userData.user_id,
-    p_org: organizationName
+    p_org: organizationName,
+    p_self_departed: selfDeparted
   });
   if (repairError) throw repairError;
   scope?.setTag("org_membership_repairs_enqueued", String(enqueued ?? 0));
   scope?.setTag("org_membership_cleared", "true");
   console.log(
-    `[github-repo-webhook] ${removedUser.login} left ${organizationName}; cleared github_org_confirmed for their live enrollments, enqueued ${enqueued ?? 0} repair(s)`
+    `[github-repo-webhook] ${removedUser.login} ${selfDeparted ? "left" : "was removed from"} ${organizationName}; ` +
+      `cleared github_org_confirmed for their live enrollments, enqueued ${enqueued ?? 0} repair(s)`
   );
 }
 
@@ -1752,6 +1764,7 @@ eventHandler.on("organization", async ({ payload }: { payload: OrganizationEvent
           adminSupabase,
           organizationName,
           { login: removedUser.login, id: removedUser.id },
+          payload.sender,
           scope
         );
       }

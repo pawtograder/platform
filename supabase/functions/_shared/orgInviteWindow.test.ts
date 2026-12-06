@@ -16,6 +16,7 @@ import {
   isInvitationStale,
   isOrgInviteWindowKnownClosed,
   isOrgInviteWindowOpen,
+  isSelfDeparture,
   shouldSendOrgInvitation,
   siblingInviteTeamSlugs,
   type EnrollmentForInvite
@@ -218,4 +219,32 @@ Deno.test("siblingInviteTeamSlugs: duplicate roles in one class yield one team",
     siblingInviteTeamSlugs([enrollment({ role: "grader" }), enrollment({ role: "instructor" })], "org", 1, SIBLING_NOW),
     ["sibling-staff"]
   );
+});
+
+Deno.test("isSelfDeparture: the member leaving on their own counts, matched by account id", () => {
+  assertEquals(isSelfDeparture({ login: "Tetraslam", id: 73337228 }, { login: "Tetraslam", id: 73337228 }), true);
+  // A rename between the event and our lookup does not matter: the id is the identity.
+  assertEquals(isSelfDeparture({ login: "new-name", id: 42 }, { login: "old-name", id: 42 }), true);
+});
+
+Deno.test("isSelfDeparture: removal by an owner or by our App is not a departure", () => {
+  assertEquals(isSelfDeparture({ login: "student", id: 1 }, { login: "an-instructor", id: 2 }), false);
+  assertEquals(
+    isSelfDeparture({ login: "student", id: 1 }, { login: "khoury-pawtograder[bot]", id: 302219559 }),
+    false
+  );
+  // Same login but different ids: trust the ids.
+  assertEquals(isSelfDeparture({ login: "student", id: 1 }, { login: "student", id: 2 }), false);
+});
+
+Deno.test("isSelfDeparture: falls back to a case-insensitive login only when an id is missing", () => {
+  assertEquals(isSelfDeparture({ login: "Student" }, { login: "student", id: 2 }), true);
+  assertEquals(isSelfDeparture({ login: "student", id: 1 }, { login: "other" }), false);
+});
+
+Deno.test("isSelfDeparture: an unattributable removal is NOT a departure, so it is still repaired", () => {
+  assertEquals(isSelfDeparture({ login: "student", id: 1 }, undefined), false);
+  assertEquals(isSelfDeparture({ login: "student", id: 1 }, null), false);
+  assertEquals(isSelfDeparture(undefined, { login: "student", id: 1 }), false);
+  assertEquals(isSelfDeparture({ login: null }, { login: null }), false);
 });

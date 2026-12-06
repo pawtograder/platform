@@ -212,3 +212,26 @@ export function siblingInviteTeamSlugs(
   }
   return [...slugs];
 }
+
+/** A GitHub account as a webhook payload carries it: the removed member, or the event's `sender`. */
+export type GitHubActor = { login?: string | null; id?: number | null } | null | undefined;
+
+/**
+ * Did the member leave the org themselves, rather than being removed by someone else?
+ *
+ * GitHub sends the acting account as `sender` on `organization.member_removed`. When a member clicks
+ * "Leave organization", that is the member. When an owner removes them, or our own App does (the
+ * instructor unlink flow), it is the owner or the bot.
+ *
+ * Compared by account id when both sides have one, because the id survives a rename. Falls back to a
+ * case-insensitive login comparison only when an id is missing. Returns false when the sender is
+ * absent: re-inviting someone who left on purpose costs one email, while treating a removal we
+ * cannot attribute as a departure would leave a student without repository access with nothing
+ * left to repair it.
+ */
+export function isSelfDeparture(member: GitHubActor, sender: GitHubActor): boolean {
+  if (!member || !sender) return false;
+  if (typeof member.id === "number" && typeof sender.id === "number") return member.id === sender.id;
+  if (!member.login || !sender.login) return false;
+  return member.login.toLowerCase() === sender.login.toLowerCase();
+}

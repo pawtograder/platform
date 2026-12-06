@@ -11823,6 +11823,7 @@ export type Database = {
           class_section_id: number | null;
           disabled: boolean;
           github_org_confirmed: boolean | null;
+          github_org_left_at: string | null;
           id: number;
           invitation_date: string | null;
           invitation_id: number | null;
@@ -11841,6 +11842,7 @@ export type Database = {
           class_section_id?: number | null;
           disabled?: boolean;
           github_org_confirmed?: boolean | null;
+          github_org_left_at?: string | null;
           id?: number;
           invitation_date?: string | null;
           invitation_id?: number | null;
@@ -11859,6 +11861,7 @@ export type Database = {
           class_section_id?: number | null;
           disabled?: boolean;
           github_org_confirmed?: boolean | null;
+          github_org_left_at?: string | null;
           id?: number;
           invitation_date?: string | null;
           invitation_id?: number | null;
@@ -13907,7 +13910,7 @@ export type Database = {
         Returns: Json;
       };
       clear_org_membership_and_repair: {
-        Args: { p_org: string; p_user_id: string };
+        Args: { p_org: string; p_self_departed?: boolean; p_user_id: string };
         Returns: number;
       };
       clear_unfinished_review_assignments: {
