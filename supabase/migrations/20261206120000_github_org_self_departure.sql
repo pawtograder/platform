@@ -200,6 +200,10 @@ begin
       from candidates cand
       join public.user_roles ur on ur.id = cand.id
      where cand.rank_in_class <= p_max_per_class
+     -- Repeated outside the CTE on purpose. FOR UPDATE re-evaluates only the outer query against
+     -- the locked row version, so a departure committed after the CTE's snapshot would otherwise
+     -- slip through.
+     and ur.github_org_left_at is null
      order by cand.invitation_date asc nulls first, cand.id
      limit p_max
      for update of ur skip locked
