@@ -176,13 +176,16 @@ Two capabilities split grading from publishing it (`20261204150200_grading_and_r
 it, and `seed_default_class_roles()` puts it on the grader role of a new class. A Head TA who should
 fix released grades (#1353) needs `release_grades` turned on, which also gives them Release all.
 
-Both capabilities reach only reviews in the class where they are held. Every comment INSERT and
-UPDATE policy first checks that the comment belongs where it says it does: its review, if it has one,
-is a review of the comment's own submission in the comment's class, and a comment with no review is
-on a submission of the comment's class. So holding `release_grades` in one class doesn't let a TA
-comment on another class's grade, an assignee can't file a comment under another class, and one
-rubric check can't change one student's score while showing on another student's submission. A
-review can't move to another class either (see the triggers below).
+Both capabilities reach only reviews in the class where they are held. Every comment INSERT policy,
+and the WITH CHECK of every comment UPDATE policy, first checks that the comment belongs where it
+says it does: its review, if it has one, is a review of the comment's own submission in the
+comment's class, and a comment with no review is on a submission of the comment's class. So holding
+`release_grades` in one class doesn't let a TA comment on another class's grade, an assignee can't
+file a comment under another class, and one rubric check can't change one student's score while
+showing on another student's submission. The UPDATE policies leave the check out of USING: rows
+written before this change may not match, and whoever may edit such a row can still repair it, but
+only into one that matches. A review can't move to another class or submission either (see the
+triggers below). Moving a comment from one review to another recomputes both reviews' scores.
 
 The assignee rules don't need either capability: a student on a self-review, or anyone with a review
 assignment, can still write that review as before. One exception follows `isLockedByRelease`: a staff
@@ -211,12 +214,17 @@ that write from one that also changes the score. So `submission_reviews_score_ne
 refuses a change to the score of a released review (`total_score`, `total_autograde_score`,
 `individual_scores`, `per_student_grading_totals`, `per_student_grading_shared_base`) from a
 signed-in user without `release_grades`; completing it with the score unchanged still works. The
-recompute after a comment changes runs as SECURITY DEFINER, so it isn't affected. And
-`submission_reviews_class_id_is_fixed` refuses any change to a review's `class_id` from a signed-in
-user: the policy checks the old row and the new row each on its own, so a user with
-`grade_submissions` in one class and `release_grades` in another could otherwise move a review into
-the second class and release it. The release, tweak and score triggers check the class the review
-was in before the update.
+recompute after a comment changes runs as SECURITY DEFINER, so it isn't affected. For the same
+reason the trigger also refuses a change to `rubric_part_student_assignments` (which student each
+rubric part is graded for) on a released review: the recompute it starts rewrites the per-student
+totals, and the trigger can't see that write. So the rubric sidebar offers reassignment on a
+released review only to `release_grades` holders. And
+`submission_reviews_stay_with_their_submission` refuses any change to a review's `class_id` or
+`submission_id` from a signed-in user: the policy checks the old row and the new row each on its
+own, so a user with `grade_submissions` in one class and `release_grades` in another could
+otherwise move a review into the second class and release it, and the policy never looks at
+`submission_id`, which the comment policies trust to be in the review's class. The release, tweak
+and score triggers check the class the review was in before the update.
 
 Each comment also has its own `released` flag, and a student sees any released comment on their own
 submission. So `submission_comment_release_needs_capability`, a trigger on `submission_comments`,
@@ -228,12 +236,23 @@ affected. It runs as the caller, so its read of the review goes through RLS. Its
 `authorize_for_submission_review()`, which names its tables without a schema. With an empty path a
 student would get "relation does not exist" instead of the refusal.
 
+The INSERT policies read `released` from the statement's snapshot, so on their own they can't order
+a new comment against a release or unrelease of its review that runs at the same time. On an insert,
+the same trigger first locks the review row (`lock_submission_review_for_comment`, SECURITY DEFINER,
+for staff of the class and the review's assignees) and then reads the review again. A release or
+unrelease then waits for the insert to commit, so its cascade sees the comment, or the insert waits
+for it and is refused when the review is now released and the caller is staff without
+`release_grades`.
+
 On screen, `useGradingPermissions()` (in `hooks/useGradingPermissions.ts`) gives
 `canGradeSubmissions`, `canReleaseGrades` and `isLockedByRelease(released)`; the rubric sidebar, the
 annotation menus and popups, and the comment forms use it. `useWritableSubmissionReviews()` decides
 which reviews a staff member can write from the same two capabilities. The CLI's
 `submissions comments import` and `sync` need `grade_submissions`, and refuse submissions with a
-released review unless the caller holds `release_grades`.
+released review unless the caller holds `release_grades`. For a caller without it, each write goes
+through `cli_import_submission_comments_batch_unreleased`, which locks the reviews it touches and
+checks again in the write's transaction, so a release between the first check and the write is
+caught too.
 
 ## For the UI: useCapability
 

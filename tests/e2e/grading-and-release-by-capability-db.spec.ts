@@ -423,6 +423,28 @@ test.describe("grading and releasing grades follow grade_submissions and release
     );
     expect(await review(sub.grading_review_id)).toMatchObject({ completed_at: null, total_score: scoreBefore });
 
+    // The mapping of rubric parts to students is a score change too: the recompute it starts rewrites
+    // the per-student totals as SECURITY DEFINER, out of the score trigger's sight.
+    expectRefused(
+      await graderClient
+        .from("submission_reviews")
+        .update({
+          completed_at: completedAt,
+          completed_by: plainGrader.private_profile_id,
+          rubric_part_student_assignments: { "1": sub.student.private_profile_id }
+        })
+        .eq("id", sub.grading_review_id),
+      "a grader reassigning a released review's rubric parts while completing it"
+    );
+    const { data: mapping, error: mappingError } = await supabase
+      .from("submission_reviews")
+      .select("completed_at, rubric_part_student_assignments")
+      .eq("id", sub.grading_review_id)
+      .single();
+    expect(mappingError).toBeNull();
+    expect(mapping!.completed_at).toBeNull();
+    expect(mapping!.rubric_part_student_assignments ?? {}).not.toHaveProperty("1");
+
     // Completing it with the score unchanged still works.
     const { data, error } = await graderClient
       .from("submission_reviews")
@@ -440,16 +462,18 @@ test.describe("grading and releasing grades follow grade_submissions and release
     expect(new Date(completed.completed_at!).getTime()).toBe(new Date(completedAt).getTime());
 
     // A Head TA holds release_grades, so may change a released score.
+    const newScore = (scoreBefore ?? 0) + 7;
     const { data: rescored, error: rescoreError } = await headTaClient
       .from("submission_reviews")
-      .update({ total_score: 42 })
+      .update({ total_score: newScore })
       .eq("id", sub.grading_review_id)
       .select("id");
     expect(rescoreError).toBeNull();
     expect(rescored).toHaveLength(1);
+    expect((await review(sub.grading_review_id)).total_score, "the Head TA's score was saved").toBe(newScore);
   });
 
-  test("a review can't move to another class, even in the same write as a release", async () => {
+  test("a review can't move to another class or submission, even in the same write as a release", async () => {
     // Grader in class B, Head TA (release_grades) in class A.
     const { client } = await headTaWhoGradesInClassB();
     const subB = await newSubmission(classB.id, assignmentB.id);
@@ -476,10 +500,36 @@ test.describe("grading and releasing grades follow grade_submissions and release
     );
     expect(await review(subB.grading_review_id)).toMatchObject({ class_id: classB.id, released: false });
 
-    // Writing class_id without changing it still works.
+    // Before: the policy never looked at submission_id, so a grader could point a review of their
+    // class at another class's submission, or at another student's.
+    const subA = await newSubmission();
+    const otherA = await newSubmission();
+    expectRefused(
+      await graderClient
+        .from("submission_reviews")
+        .update({ submission_id: subB.submission_id })
+        .eq("id", subA.grading_review_id),
+      "a class A grader pointing a class A review at a class B submission"
+    );
+    expectRefused(
+      await headTaClient
+        .from("submission_reviews")
+        .update({ submission_id: otherA.submission_id })
+        .eq("id", subA.grading_review_id),
+      "a Head TA pointing a review at another student's submission"
+    );
+    const { data: kept, error: keptError } = await supabase
+      .from("submission_reviews")
+      .select("submission_id")
+      .eq("id", subA.grading_review_id)
+      .single();
+    expect(keptError).toBeNull();
+    expect(kept!.submission_id).toBe(subA.submission_id);
+
+    // Writing class_id and submission_id without changing them still works.
     const { data, error } = await client
       .from("submission_reviews")
-      .update({ class_id: classB.id })
+      .update({ class_id: classB.id, submission_id: subB.submission_id })
       .eq("id", subB.grading_review_id)
       .select("id");
     expect(error).toBeNull();
@@ -1229,6 +1279,80 @@ test.describe("grading and releasing grades follow grade_submissions and release
     expect(editError).toBeNull();
     expect(edited).toHaveLength(1);
     expect((await comment(headTaCheck)).comment).toBe("Edited by the Head TA");
+  });
+
+  /**
+   * A review's score with no comment on it yet. A new review stores total_score 0 until something
+   * recomputes it, which may not be what its rubric gives, so recompute it first.
+   */
+  async function computedScore(reviewId: number) {
+    expect(
+      (await supabase.rpc("_submission_review_recompute_scores", { p_submission_review_id: reviewId })).error
+    ).toBeNull();
+    return (await review(reviewId)).total_score;
+  }
+
+  test("a comment moved to another review comes off the first review's score", async () => {
+    const sub = await newSubmission();
+    const selfReviewId = await assignedSelfReview(sub);
+    const scoreBefore = await computedScore(sub.grading_review_id);
+    const check = await addCheckAsService(sub, headTa);
+    const scoreWithCheck = (await review(sub.grading_review_id)).total_score;
+    expect(scoreWithCheck, "the check counts on the grading review").not.toBe(scoreBefore);
+
+    // A Head TA (release_grades) moves it to the same submission's self-review. Before, the
+    // recompute ran only for the review it moved to, so the grading review kept its points.
+    const { data: moved, error: moveError } = await headTaClient
+      .from("submission_comments")
+      .update({ submission_review_id: selfReviewId })
+      .eq("id", check)
+      .select("id");
+    expect(moveError).toBeNull();
+    expect(moved).toHaveLength(1);
+    expect((await review(sub.grading_review_id)).total_score, "the grading review lost the check").toBe(scoreBefore);
+  });
+
+  test("a comment that already points at another submission's review can be repaired, but not kept that way", async () => {
+    const sub = await newSubmission();
+    const other = await newSubmission();
+    const otherScoreBefore = await computedScore(other.grading_review_id);
+    // The INSERT policies before #1010 allowed this: a check on `sub` counted on `other`'s review.
+    const { data: crossed, error: crossedError } = await supabase
+      .from("submission_comments")
+      .insert(
+        rubricCheckRow({ submission_id: sub.submission_id, grading_review_id: other.grading_review_id }, plainGrader)
+      )
+      .select("id")
+      .single();
+    expect(crossedError).toBeNull();
+    expect((await review(other.grading_review_id)).total_score).not.toBe(otherScoreBefore);
+
+    // An edit that leaves it crossed is refused.
+    expectRefused(
+      await graderClient.from("submission_comments").update({ comment: "Still crossed" }).eq("id", crossed!.id),
+      "the author editing a crossed comment without repairing it"
+    );
+    expect((await comment(crossed!.id)).comment).toBe("Applied check");
+
+    // Before, USING had the same check, so no one could reach the row to repair it. Now its author
+    // (grade_submissions, unreleased review) can point it at its own submission's review.
+    const { data: repaired, error: repairError } = await graderClient
+      .from("submission_comments")
+      .update({ submission_review_id: sub.grading_review_id })
+      .eq("id", crossed!.id)
+      .select("id");
+    expect(repairError).toBeNull();
+    expect(repaired).toHaveLength(1);
+    const { data: row, error: rowError } = await supabase
+      .from("submission_comments")
+      .select("submission_review_id")
+      .eq("id", crossed!.id)
+      .single();
+    expect(rowError).toBeNull();
+    expect(row!.submission_review_id).toBe(sub.grading_review_id);
+    expect((await review(other.grading_review_id)).total_score, "the other review lost the check").toBe(
+      otherScoreBefore
+    );
   });
 
   test("staff without grade_submissions edit their own comments only on a review they are assigned to", async () => {

@@ -35,11 +35,14 @@
 --      signed-in user without release_grades: the screens show the tweak editor only to
 --      release_grades holders, but the UPDATE policy lets grade_submissions holders and assignees
 --      write the row. A fourth refuses a change to the score of a released review (total_score and
---      the other score columns the recompute writes) by a signed-in user without release_grades:
---      the grade_submissions branch lets a grader complete a released, incomplete review (#843), and
---      the same statement could set its score. A fifth refuses any change to a review's class_id by
---      a signed-in user, and the release, tweak and score triggers check the class the review was
---      in before the update.
+--      the other score columns the recompute writes, and rubric_part_student_assignments, which
+--      makes the recompute rewrite the per-student totals) by a signed-in user without
+--      release_grades: the grade_submissions branch lets a grader complete a released, incomplete
+--      review (#843), and the same statement could change its score. A fifth refuses any change to
+--      a review's class_id or submission_id by a signed-in user, and the release, tweak and score
+--      triggers check the class the review was in before the update. The comment trigger also
+--      locks the review row before it reads it on an insert, so a comment can't slip past a
+--      release or unrelease running at the same time.
 --   4. Comment INSERT on submission_comments, submission_file_comments and
 --      submission_artifact_comments: every branch first requires the comment to belong where it
 --      says it does. Its review, if it has one, must be a review of the comment's submission in the
@@ -49,12 +52,16 @@
 --      without release_grades can no longer use it on a released review (isLockedByRelease in
 --      hooks/useGradingPermissions.ts). The non-review branch (authorize_for_submission) is
 --      otherwise copied unchanged from 20260417120000.
---   5. Comment UPDATE (edit, soft delete) on the same three tables: the same check comes first,
---      before and after the edit, and release_grades replaces the instructor check. The author
---      branch admits an author who holds grade_submissions, a staff member assigned to the review,
---      or a student while the review is incomplete, and only while the comment itself is
---      unreleased. The rest is copied unchanged from 20260520120000.
---   6. check_grading_completion_eligibility and complete_eligible_grading_reviews (Finalize
+--   5. Comment UPDATE (edit, soft delete) on the same three tables: the same check applies to the
+--      edited row, and release_grades replaces the instructor check. The author branch admits an
+--      author who holds grade_submissions, a staff member assigned to the review, or a student
+--      while the review is incomplete, and only while the comment itself is unreleased. The rest is
+--      copied unchanged from 20260520120000. submissionreviewrecompute() also recomputes the
+--      review a comment is moved off, not only the one it moves to.
+--   6. cli_import_submission_comments_batch_unreleased wraps the CLI's comment import and sync for
+--      a caller without release_grades: it locks the reviews the call touches and refuses if any
+--      is released, in the same transaction as the write.
+--   7. check_grading_completion_eligibility and complete_eligible_grading_reviews (Finalize
 --      Grading) check grade_submissions instead of authorizeforclassgrader. Each is the body from
 --      20260303140000 with only that check changed.
 --
@@ -65,8 +72,9 @@
 --     check to a released review (even one they are assigned to), can no longer mark one comment
 --     released before its review is, and can no longer change a score tweak. The screens already
 --     hid all four from graders. They also can't write the score of a released review directly,
---     which the screens never do, or edit their own comment once someone with release_grades has
---     released it ahead of its review.
+--     which the screens never do, reassign a released review's rubric parts to other students,
+--     or edit their own comment once someone with release_grades has released it ahead of its
+--     review.
 --   * A grader on a custom role with release_grades turned on can release and unrelease grades
 --     (including Release all and Unrelease all) and change a released grade the way an instructor
 --     can: edit any review and its tweaks, and add, edit or delete any comment or rubric check.
@@ -74,8 +82,9 @@
 --     another class's review is refused, and so is editing one to point there.
 --   * A custom role with grade_submissions turned off can't grade, except an unreleased review
 --     they are assigned to. That now holds for editing and deleting their own comments, too.
---   * Nobody signed in can move a review to another class, or write a comment whose class,
---     submission and review don't match.
+--   * Nobody signed in can move a review to another class or submission, or write a comment whose
+--     class, submission and review don't match. A comment that already doesn't match can still be
+--     edited by whoever could edit it before, but only into one that does.
 --   * Students can do what the screens let them do before: self-review and their own submission
 --     comments use the assignee and non-review branches, and the released-review lock on the
 --     assignee branch is for staff only.
@@ -208,7 +217,7 @@ WITH CHECK (
 );
 
 COMMENT ON POLICY "Release managers full; graders limited on released complete reviews" ON public.submission_reviews IS
-  'release_grades: any review in the class. grade_submissions: a review that is unreleased or incomplete (#843: a grader may complete a released, incomplete review). Assignee: while the review is incomplete. Changing released, the score tweak, or the score of a released review also needs release_grades (triggers submission_reviews_release_needs_capability, submission_reviews_tweak_needs_capability and submission_reviews_score_needs_capability), and class_id never changes (submission_reviews_class_id_is_fixed).';
+  'release_grades: any review in the class. grade_submissions: a review that is unreleased or incomplete (#843: a grader may complete a released, incomplete review). Assignee: while the review is incomplete. Changing released, the score tweak, or the score or student mapping of a released review also needs release_grades (triggers submission_reviews_release_needs_capability, submission_reviews_tweak_needs_capability and submission_reviews_score_needs_capability), and class_id and submission_id never change (submission_reviews_stay_with_their_submission).';
 
 -- ---------------------------------------------------------------------------
 -- 3. Changing `released` needs release_grades
@@ -271,7 +280,10 @@ FOR EACH ROW EXECUTE FUNCTION public.submission_reviews_tweak_needs_capability()
 -- can't tell that write from one that also changes the score. So a trigger refuses a change to the
 -- score columns of a released review by a signed-in user without release_grades. Completing the
 -- review with the score unchanged still works. The recompute after a comment changes runs as
--- SECURITY DEFINER (_submission_review_recompute_scores), so this doesn't reach it.
+-- SECURITY DEFINER (_submission_review_recompute_scores), so this doesn't reach it. That also
+-- means the guard can't see the per-student totals the recompute rewrites after a change to
+-- rubric_part_student_assignments (which student each rubric part is graded for), so the guard
+-- refuses a change to that mapping itself.
 CREATE OR REPLACE FUNCTION public.submission_reviews_score_needs_capability()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -281,9 +293,10 @@ BEGIN
   IF current_user = 'authenticated'
      AND OLD.released
      AND (NEW.total_score, NEW.total_autograde_score, NEW.individual_scores, NEW.per_student_grading_totals,
-          NEW.per_student_grading_shared_base)
+          NEW.per_student_grading_shared_base, NEW.rubric_part_student_assignments)
        IS DISTINCT FROM (OLD.total_score, OLD.total_autograde_score, OLD.individual_scores,
-          OLD.per_student_grading_totals, OLD.per_student_grading_shared_base)
+          OLD.per_student_grading_totals, OLD.per_student_grading_shared_base,
+          OLD.rubric_part_student_assignments)
      AND OLD.class_id NOT IN (SELECT public.user_class_ids_with_capability('release_grades')) THEN
     RAISE EXCEPTION 'Changing the score of a released review needs the release_grades capability in this class'
       USING ERRCODE = 'insufficient_privilege';
@@ -297,34 +310,45 @@ REVOKE ALL ON FUNCTION public.submission_reviews_score_needs_capability() FROM P
 DROP TRIGGER IF EXISTS submission_reviews_score_needs_capability ON public.submission_reviews;
 CREATE TRIGGER submission_reviews_score_needs_capability
 BEFORE UPDATE OF total_score, total_autograde_score, individual_scores, per_student_grading_totals,
-  per_student_grading_shared_base ON public.submission_reviews
+  per_student_grading_shared_base, rubric_part_student_assignments ON public.submission_reviews
 FOR EACH ROW EXECUTE FUNCTION public.submission_reviews_score_needs_capability();
 
--- A review stays in the class it was made in. The UPDATE policy checks the old row and the new row
--- each on its own, so without this a user with grade_submissions in one class and release_grades in
--- another could move a review into the second class and release it in the same statement, and the
--- review would still belong to a submission in the first class. The release, tweak and score
--- triggers above check OLD.class_id, the class the review was in before the update.
-CREATE OR REPLACE FUNCTION public.submission_reviews_class_id_is_fixed()
+-- A review stays with the submission, and in the class, it was made for. The UPDATE policy checks
+-- the old row and the new row each on its own, so without this a user with grade_submissions in
+-- one class and release_grades in another could move a review into the second class and release it
+-- in the same statement, and the review would still belong to a submission in the first class. And
+-- the policy never looks at submission_id, so a grader could point a review of their class at
+-- another class's submission. The comment policies trust a review's submission_id to be in the
+-- review's class. Signed-in users can't insert reviews (submission_reviews has no INSERT policy),
+-- so an update is the only way in. The release, tweak and score triggers above check OLD.class_id,
+-- the class the review was in before the update.
+--
+-- Earlier drafts of this migration named this trigger submission_reviews_class_id_is_fixed, and
+-- covered only class_id. Drop it where a local database still has it.
+DROP TRIGGER IF EXISTS submission_reviews_class_id_is_fixed ON public.submission_reviews;
+DROP FUNCTION IF EXISTS public.submission_reviews_class_id_is_fixed();
+
+CREATE OR REPLACE FUNCTION public.submission_reviews_stay_with_their_submission()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path TO ''
 AS $$
 BEGIN
-  IF current_user = 'authenticated' AND NEW.class_id IS DISTINCT FROM OLD.class_id THEN
-    RAISE EXCEPTION 'A review can''t move to another class'
+  IF current_user = 'authenticated'
+     AND (NEW.class_id, NEW.submission_id) IS DISTINCT FROM (OLD.class_id, OLD.submission_id) THEN
+    RAISE EXCEPTION 'A review can''t move to another class or submission'
       USING ERRCODE = 'insufficient_privilege';
   END IF;
   RETURN NEW;
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.submission_reviews_class_id_is_fixed() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.submission_reviews_stay_with_their_submission() FROM PUBLIC, anon, authenticated;
 
-DROP TRIGGER IF EXISTS submission_reviews_class_id_is_fixed ON public.submission_reviews;
-CREATE TRIGGER submission_reviews_class_id_is_fixed
-BEFORE UPDATE OF class_id ON public.submission_reviews
-FOR EACH ROW EXECUTE FUNCTION public.submission_reviews_class_id_is_fixed();
+DROP TRIGGER IF EXISTS submission_reviews_stay_with_their_submission ON public.submission_reviews;
+CREATE TRIGGER submission_reviews_stay_with_their_submission
+BEFORE UPDATE OF class_id, submission_id ON public.submission_reviews
+FOR EACH ROW EXECUTE FUNCTION public.submission_reviews_stay_with_their_submission();
 
 -- Each comment has its own `released` flag, and a student sees a released comment on their own
 -- submission whatever its review says. So a signed-in user without release_grades can't make a
@@ -339,6 +363,44 @@ FOR EACH ROW EXECUTE FUNCTION public.submission_reviews_class_id_is_fixed();
 -- that policy calls authorize_for_submission_review(), which has no search_path of its own and
 -- names its tables without a schema. With an empty path it would fail with "relation does not
 -- exist" instead of the refusal below.
+--
+-- On an insert it first locks the review row (lock_submission_review_for_comment). The INSERT
+-- policies read `released` from the statement's snapshot, and nothing else orders a new comment
+-- against a release or unrelease of its review running at the same time. Without the lock, a
+-- grader's check could commit just after a release (the recompute then adds its points to the
+-- published total), and a comment inserted released could commit just after an unrelease, whose
+-- cascade can't see it yet. With it, the release or unrelease waits for the insert to commit, or
+-- the insert waits for the release or unrelease and then reads the review as it left it: a staff
+-- member without release_grades is then refused on a released review, as the INSERT policies
+-- would refuse them, and a released comment on an unreleased review is refused below.
+-- Edits need no lock: the UPDATE policies also need the comment itself to be unreleased, and the
+-- release cascade updates every comment on the review, so an edit racing a release is either
+-- ordered before it or finds the comment released.
+CREATE OR REPLACE FUNCTION public.lock_submission_review_for_comment(p_submission_review_id bigint)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO ''
+AS $$
+BEGIN
+  -- FOR NO KEY UPDATE, not FOR SHARE: the insert's recompute then updates this row, and two
+  -- inserts holding share locks on one review would deadlock upgrading them. Only staff of the
+  -- review's class and its assignees, the callers an INSERT policy can admit with a review, may
+  -- take the lock.
+  PERFORM 1
+  FROM public.submission_reviews sr
+  WHERE sr.id = p_submission_review_id
+    AND (
+      public.authorizeforclassgrader(sr.class_id)
+      OR public.authorize_for_submission_review_comment_writable(sr.id)
+    )
+  FOR NO KEY UPDATE OF sr;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.lock_submission_review_for_comment(bigint) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.lock_submission_review_for_comment(bigint) TO authenticated;
+
 CREATE OR REPLACE FUNCTION public.submission_comment_release_needs_capability()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -348,7 +410,26 @@ DECLARE
   v_review_released boolean;
   v_review_class_id bigint;
 BEGIN
-  IF current_user <> 'authenticated' OR NOT NEW.released OR NEW.submission_review_id IS NULL THEN
+  IF current_user <> 'authenticated' OR NEW.submission_review_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'INSERT' THEN
+    PERFORM public.lock_submission_review_for_comment(NEW.submission_review_id);
+    -- A new statement, so a new snapshot: it sees a release or unrelease the lock waited for.
+    SELECT sr.released, sr.class_id INTO v_review_released, v_review_class_id
+    FROM public.submission_reviews sr
+    WHERE sr.id = NEW.submission_review_id;
+
+    IF v_review_released
+       AND public.authorizeforclassgrader(v_review_class_id)
+       AND v_review_class_id NOT IN (SELECT public.user_class_ids_with_capability('release_grades')) THEN
+      RAISE EXCEPTION 'Adding to a released review needs the release_grades capability in this class'
+        USING ERRCODE = 'insufficient_privilege';
+    END IF;
+  END IF;
+
+  IF NOT NEW.released THEN
     RETURN NEW;
   END IF;
   IF TG_OP = 'UPDATE' THEN
@@ -357,9 +438,11 @@ BEGIN
     END IF;
   END IF;
 
-  SELECT sr.released, sr.class_id INTO v_review_released, v_review_class_id
-  FROM public.submission_reviews sr
-  WHERE sr.id = NEW.submission_review_id;
+  IF TG_OP = 'UPDATE' THEN
+    SELECT sr.released, sr.class_id INTO v_review_released, v_review_class_id
+    FROM public.submission_reviews sr
+    WHERE sr.id = NEW.submission_review_id;
+  END IF;
 
   IF v_review_released IS NOT TRUE
      AND (
@@ -627,9 +710,13 @@ DROP POLICY IF EXISTS "Release managers always; others only own comment if revie
 DROP POLICY IF EXISTS "Release managers always; others only own comment if review not released" ON public.submission_file_comments;
 DROP POLICY IF EXISTS "Release managers always; others only own comment if review not released" ON public.submission_artifact_comments;
 
--- The same check as the INSERT policies comes first, before and after the edit, so a comment can't
--- be edited to point at another class's review, another submission's review, or another class's
--- submission.
+-- WITH CHECK starts with the same check as the INSERT policies, so a comment can't be edited to
+-- point at another class's review, another submission's review, or another class's submission.
+-- USING doesn't have it. The INSERT policies before this migration didn't tie a comment's review to
+-- its submission, so existing rows may not match. With the check in USING nobody could edit such a
+-- row, not even to fix it. Without it, whoever an edit branch admits can repair the row, and WITH
+-- CHECK refuses any edit that leaves a mismatch. Moving a comment to another review recomputes
+-- both reviews (submissionreviewrecompute, below).
 --
 -- The author branch admits an author who holds grade_submissions, a staff member assigned to the
 -- review (authorize_for_submission_review_comment_writable, as in 20260417120000), or a student
@@ -646,24 +733,6 @@ FOR UPDATE
 TO authenticated
 USING (
   (
-    (
-      submission_review_id IS NULL
-      AND EXISTS (
-        SELECT 1
-        FROM public.submissions s
-        WHERE s.id = submission_comments.submission_id
-          AND s.class_id = submission_comments.class_id
-      )
-    )
-    OR EXISTS (
-      SELECT 1
-      FROM public.submission_reviews sr
-      WHERE sr.id = submission_comments.submission_review_id
-        AND sr.class_id = submission_comments.class_id
-        AND sr.submission_id = submission_comments.submission_id
-    )
-  )
-  AND (
     class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
     OR (
       public.authorizeforprofile(author)
@@ -750,24 +819,6 @@ FOR UPDATE
 TO authenticated
 USING (
   (
-    (
-      submission_review_id IS NULL
-      AND EXISTS (
-        SELECT 1
-        FROM public.submissions s
-        WHERE s.id = submission_file_comments.submission_id
-          AND s.class_id = submission_file_comments.class_id
-      )
-    )
-    OR EXISTS (
-      SELECT 1
-      FROM public.submission_reviews sr
-      WHERE sr.id = submission_file_comments.submission_review_id
-        AND sr.class_id = submission_file_comments.class_id
-        AND sr.submission_id = submission_file_comments.submission_id
-    )
-  )
-  AND (
     class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
     OR (
       public.authorizeforprofile(author)
@@ -854,24 +905,6 @@ FOR UPDATE
 TO authenticated
 USING (
   (
-    (
-      submission_review_id IS NULL
-      AND EXISTS (
-        SELECT 1
-        FROM public.submissions s
-        WHERE s.id = submission_artifact_comments.submission_id
-          AND s.class_id = submission_artifact_comments.class_id
-      )
-    )
-    OR EXISTS (
-      SELECT 1
-      FROM public.submission_reviews sr
-      WHERE sr.id = submission_artifact_comments.submission_review_id
-        AND sr.class_id = submission_artifact_comments.class_id
-        AND sr.submission_id = submission_artifact_comments.submission_id
-    )
-  )
-  AND (
     class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
     OR (
       public.authorizeforprofile(author)
@@ -952,14 +985,173 @@ WITH CHECK (
 );
 
 COMMENT ON POLICY "Release managers always; others only own comment if review not released" ON public.submission_comments IS
-  'release_grades: any comment in the class, released or not. grade_submissions: own unreleased rows on an unreleased review. Other staff: own unreleased rows on an unreleased review they are assigned to. Students: own unreleased rows while the review is unreleased and not completed. Every comment must belong to its submission: its review, if any, is a review of that submission in the comment''s class, and a comment with no review is on a submission of the comment''s class. Own comments with no review are editable as before.';
+  'release_grades: any comment in the class, released or not. grade_submissions: own unreleased rows on an unreleased review. Other staff: own unreleased rows on an unreleased review they are assigned to. Students: own unreleased rows while the review is unreleased and not completed. An edit must leave the comment belonging to its submission: its review, if any, is a review of that submission in the comment''s class, and a comment with no review is on a submission of the comment''s class. Own comments with no review are editable as before.';
 COMMENT ON POLICY "Release managers always; others only own comment if review not released" ON public.submission_file_comments IS
-  'release_grades: any comment in the class, released or not. grade_submissions: own unreleased rows on an unreleased review. Other staff: own unreleased rows on an unreleased review they are assigned to. Students: own unreleased rows while the review is unreleased and not completed. Every comment must belong to its submission: its review, if any, is a review of that submission in the comment''s class, and a comment with no review is on a submission of the comment''s class. Own comments with no review are editable as before.';
+  'release_grades: any comment in the class, released or not. grade_submissions: own unreleased rows on an unreleased review. Other staff: own unreleased rows on an unreleased review they are assigned to. Students: own unreleased rows while the review is unreleased and not completed. An edit must leave the comment belonging to its submission: its review, if any, is a review of that submission in the comment''s class, and a comment with no review is on a submission of the comment''s class. Own comments with no review are editable as before.';
 COMMENT ON POLICY "Release managers always; others only own comment if review not released" ON public.submission_artifact_comments IS
-  'release_grades: any comment in the class, released or not. grade_submissions: own unreleased rows on an unreleased review. Other staff: own unreleased rows on an unreleased review they are assigned to. Students: own unreleased rows while the review is unreleased and not completed. Every comment must belong to its submission: its review, if any, is a review of that submission in the comment''s class, and a comment with no review is on a submission of the comment''s class. Own comments with no review are editable as before.';
+  'release_grades: any comment in the class, released or not. grade_submissions: own unreleased rows on an unreleased review. Other staff: own unreleased rows on an unreleased review they are assigned to. Students: own unreleased rows while the review is unreleased and not completed. An edit must leave the comment belonging to its submission: its review, if any, is a review of that submission in the comment''s class, and a comment with no review is on a submission of the comment''s class. Own comments with no review are editable as before.';
+
+-- The UPDATE policies let a comment move from one review of its submission to another (a
+-- release_grades holder anywhere, a grade_submissions holder between unreleased reviews), and a
+-- repair above moves one. The recompute trigger recomputed only the review the comment moved to,
+-- so the one it left kept the comment's points in its stored total. This is the body from
+-- 20260326120000_submissionreviewrecompute_soft_delete.sql with that second recompute added.
+CREATE OR REPLACE FUNCTION public.submissionreviewrecompute()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $function$
+DECLARE
+  existing_submission_review_id int8;
+  v_comment_deleted_at_changed boolean;
+BEGIN
+  v_comment_deleted_at_changed := false;
+  IF TG_OP = 'UPDATE' AND TG_TABLE_NAME IN (
+    'submission_comments',
+    'submission_file_comments',
+    'submission_artifact_comments'
+  ) THEN
+    v_comment_deleted_at_changed := OLD.deleted_at IS DISTINCT FROM NEW.deleted_at;
+  END IF;
+
+  IF NOT v_comment_deleted_at_changed AND pg_trigger_depth() > 1 THEN
+    RETURN NEW;
+  END IF;
+
+  IF 'rubric_check_id' = ANY (SELECT jsonb_object_keys(to_jsonb(NEW))) THEN
+    IF (
+      CASE
+        WHEN TG_OP = 'UPDATE' THEN COALESCE(NEW.rubric_check_id, OLD.rubric_check_id)
+        ELSE NEW.rubric_check_id
+      END
+    ) IS NULL THEN
+      RETURN NEW;
+    END IF;
+  END IF;
+
+  IF TG_TABLE_NAME = 'submission_reviews' THEN
+    existing_submission_review_id := NEW.id;
+  ELSIF 'submission_review_id' = ANY (SELECT jsonb_object_keys(to_jsonb(NEW))) THEN
+    existing_submission_review_id :=
+      CASE
+        WHEN TG_OP = 'UPDATE' THEN COALESCE(NEW.submission_review_id, OLD.submission_review_id)
+        ELSE NEW.submission_review_id
+      END;
+    IF existing_submission_review_id IS NULL THEN
+      RETURN NEW;
+    END IF;
+  ELSE
+    SELECT grading_review_id INTO existing_submission_review_id
+    FROM public.submissions
+    WHERE id = NEW.submission_id;
+  END IF;
+
+  IF existing_submission_review_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+
+  PERFORM public._submission_review_recompute_scores(existing_submission_review_id);
+
+  -- A comment moved off a review: recompute that one too. Nested, so OLD.submission_review_id is
+  -- only read on the comment tables, which have it.
+  IF TG_OP = 'UPDATE' AND TG_TABLE_NAME IN (
+    'submission_comments',
+    'submission_file_comments',
+    'submission_artifact_comments'
+  ) THEN
+    IF OLD.submission_review_id IS NOT NULL
+       AND OLD.submission_review_id IS DISTINCT FROM existing_submission_review_id THEN
+      PERFORM public._submission_review_recompute_scores(OLD.submission_review_id);
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$function$;
+
+COMMENT ON FUNCTION public.submissionreviewrecompute() IS
+  'Recompute submission review scores; on comment soft-delete/restore (deleted_at change), runs even at nested trigger depth and uses COALESCE(NEW, OLD) for rubric_check_id / submission_review_id. A comment moved to another review recomputes both reviews.';
 
 -- ---------------------------------------------------------------------------
--- 6. Finalize Grading
+-- 6. CLI comment import and sync
+-- ---------------------------------------------------------------------------
+
+-- The CLI's comment import adds comments to each named submission's grading review, and its sync
+-- soft-deletes rubric-check comments on the named submissions. cli_import_submission_comments_batch
+-- runs as SECURITY DEFINER under the service role, so neither the comment policies nor the release
+-- triggers apply to it, and it doesn't look at `released`. The edge function checks for released
+-- reviews first, but a review could be released between that read and the write. So for a caller
+-- without release_grades the edge function calls this instead: it locks every review of the
+-- submissions the call names, refuses if any is released, and runs the batch in the same
+-- transaction. A release waits for the lock, or the lock waits for the release and then sees it.
+-- The lock is FOR NO KEY UPDATE, and taken in id order, because the batch's recompute updates
+-- these rows afterwards (see lock_submission_review_for_comment).
+CREATE OR REPLACE FUNCTION public.cli_import_submission_comments_batch_unreleased(
+  p_class_id bigint,
+  p_assignment_id bigint,
+  p_mode text,
+  p_dry_run boolean,
+  p_file_comments jsonb,
+  p_artifact_comments jsonb,
+  p_submission_comments jsonb,
+  p_sync_submission_ids bigint[],
+  p_default_author uuid,
+  p_authors_by_submission jsonb,
+  p_skip_sync boolean DEFAULT false,
+  p_run_sync_only boolean DEFAULT false
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO ''
+AS $$
+DECLARE
+  v_submission_ids bigint[];
+  v_released bigint[];
+BEGIN
+  -- Malformed rows are left to the batch, which reports them one by one.
+  SELECT coalesce(array_agg(DISTINCT ids.id), '{}') INTO v_submission_ids
+  FROM (
+    SELECT unnest(coalesce(p_sync_submission_ids, '{}')) AS id
+    UNION
+    SELECT CASE WHEN e.value->>'submission_id' ~ '^[0-9]+$' THEN (e.value->>'submission_id')::bigint END
+    FROM unnest(ARRAY[p_file_comments, p_artifact_comments, p_submission_comments]) AS rows(arr)
+    CROSS JOIN LATERAL jsonb_array_elements(
+      CASE WHEN jsonb_typeof(rows.arr) = 'array' THEN rows.arr ELSE '[]'::jsonb END
+    ) AS e
+  ) ids
+  WHERE ids.id IS NOT NULL;
+
+  SELECT coalesce(array_agg(DISTINCT locked.submission_id ORDER BY locked.submission_id), '{}') INTO v_released
+  FROM (
+    SELECT sr.submission_id, sr.released
+    FROM public.submission_reviews sr
+    WHERE sr.class_id = p_class_id
+      AND sr.submission_id = ANY (v_submission_ids)
+    ORDER BY sr.id
+    FOR NO KEY UPDATE OF sr
+  ) locked
+  WHERE locked.released;
+
+  IF cardinality(v_released) > 0 THEN
+    RAISE EXCEPTION 'Changing a released grade needs the release_grades capability in the class. These submissions have released grades: %',
+      array_to_string(v_released[1:20], ', ') || CASE WHEN cardinality(v_released) > 20 THEN format(' (and %s more)', cardinality(v_released) - 20) ELSE '' END
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+
+  RETURN public.cli_import_submission_comments_batch(
+    p_class_id, p_assignment_id, p_mode, p_dry_run, p_file_comments, p_artifact_comments,
+    p_submission_comments, p_sync_submission_ids, p_default_author, p_authors_by_submission,
+    p_skip_sync, p_run_sync_only
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.cli_import_submission_comments_batch_unreleased(bigint, bigint, text, boolean, jsonb, jsonb, jsonb, bigint[], uuid, jsonb, boolean, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.cli_import_submission_comments_batch_unreleased(bigint, bigint, text, boolean, jsonb, jsonb, jsonb, bigint[], uuid, jsonb, boolean, boolean) TO service_role;
+
+-- ---------------------------------------------------------------------------
+-- 7. Finalize Grading
 -- ---------------------------------------------------------------------------
 
 CREATE OR REPLACE FUNCTION public.check_grading_completion_eligibility(p_assignment_id bigint)

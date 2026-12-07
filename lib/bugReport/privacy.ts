@@ -2473,6 +2473,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // UNCERTAIN: $.error is SQLERRM from a WHEN OTHERS handler and is marked free_text to be safe. Its raised messages contain only ids.
   clear_unfinished_review_assignments: { $: "none", "$.error": "free_text" },
   cli_import_submission_comments_batch: "none",
+  // The same result as cli_import_submission_comments_batch, which it calls. Service role only.
+  cli_import_submission_comments_batch_unreleased: "none",
   cloud_workspaces_enabled: "none",
   coder_workspace_deletion_date: "none",
   complete_eligible_grading_reviews: "none",
@@ -2522,6 +2524,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   discord_student_join_enabled: "none",
   // User ids and thread ids.
   discussion_private_post_readers: "none",
+  discussion_reply_can_answer: "none",
   discussion_threads_readable_by: "none",
   dual_active_invariants_version: "none",
   enqueue_autograder_reruns: {
@@ -3003,6 +3006,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   is_instructor_for_student: "none",
   kick_forgejo_reconciler: "none",
   leave_forgejo_assignment_group: "none",
+  lock_submission_review_for_comment: "none",
   log_api_gateway_call: "none",
   log_flashcard_interaction: "none",
   log_help_request_activity: "none",

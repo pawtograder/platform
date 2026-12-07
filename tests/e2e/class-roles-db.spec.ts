@@ -88,6 +88,9 @@ const DEFAULT_GRADER_SEED_LIST = [
 // What the default grader role holds in a new class, and so what a new custom role starts with: the
 // names on that list that are capabilities in this database, sorted.
 let DEFAULT_GRADER_CAPABILITIES: string[] = [];
+// Every capability in this database, sorted. A new class's instructor role holds all of them (the
+// seed CROSS JOINs the catalog), so other PRs' capabilities show up here too.
+let ALL_CAPABILITIES: string[] = [];
 const DEFAULT_ROLES = ["admin", "grader", "instructor", "student"];
 
 test.beforeAll(async () => {
@@ -95,6 +98,12 @@ test.beforeAll(async () => {
   expect(error).toBeNull();
   DEFAULT_GRADER_CAPABILITIES = (data ?? []).map((c) => c.name).sort();
   expect(DEFAULT_GRADER_CAPABILITIES, "this branch's grader capability").toContain("grade_submissions");
+
+  const { data: catalog, error: catalogError } = await supabase.from("capabilities").select("name");
+  expect(catalogError).toBeNull();
+  ALL_CAPABILITIES = (catalog ?? []).map((c) => c.name).sort();
+  // So a missing migration still fails.
+  expect(ALL_CAPABILITIES, "the capabilities this test expects").toEqual(expect.arrayContaining(SEEDED_CAPABILITIES));
 });
 
 async function defaultRoles(class_id: number) {
@@ -146,7 +155,7 @@ test.describe("class roles and capabilities", () => {
       roleFor(rolesA, app_role)
         .role_capabilities.map((rc) => rc.capability)
         .sort();
-    expect(capabilitiesOf("instructor")).toEqual(SEEDED_CAPABILITIES);
+    expect(capabilitiesOf("instructor")).toEqual(ALL_CAPABILITIES);
     expect(capabilitiesOf("grader")).toEqual(DEFAULT_GRADER_CAPABILITIES);
     expect(capabilitiesOf("student")).toEqual([]);
     expect(capabilitiesOf("admin")).toEqual([]);
@@ -270,7 +279,7 @@ test.describe("class roles and capabilities", () => {
       );
     expect(ownCapsError).toBeNull();
     expect(ownCaps ?? [], "a member must read their class's capability mappings").toHaveLength(
-      SEEDED_CAPABILITIES.length + DEFAULT_GRADER_CAPABILITIES.length
+      ALL_CAPABILITIES.length + DEFAULT_GRADER_CAPABILITIES.length
     );
 
     // RLS hides rows instead of raising, so check the error first: a null result from an error must not pass.
@@ -487,7 +496,7 @@ test.describe("custom class roles", () => {
       default_for: "grader"
     });
     expect(await roleCapabilities(graderRole.id)).toEqual(DEFAULT_GRADER_CAPABILITIES);
-    expect(await roleCapabilities(instructorRole.id)).toEqual(SEEDED_CAPABILITIES);
+    expect(await roleCapabilities(instructorRole.id)).toEqual(ALL_CAPABILITIES);
     for (const app_role of ["student", "admin"]) {
       expect(await roleCapabilities(defaultC(app_role).id), `the default ${app_role} role`).toEqual([]);
     }
@@ -894,14 +903,9 @@ test.describe("custom roles start as a copy of the default grader role", () => {
   });
 
   test("a grader on a custom role holds what that role turns on", async () => {
-    expect(await roleCapabilities(headTaRoleId)).toEqual([
-      "grade_submissions",
-      "manage_flashcards",
-      "manage_review_assignments",
-      "moderate_discussion",
-      "publish_groups",
-      "run_polls"
-    ]);
+    expect(await roleCapabilities(headTaRoleId)).toEqual(
+      [...DEFAULT_GRADER_CAPABILITIES, "manage_review_assignments", "publish_groups"].sort()
+    );
     expect(await holds(headTa, "manage_review_assignments"), "Head TA's extra").toBe(true);
     expect(await holds(headTa, "publish_groups"), "copied from the default grader role").toBe(true);
     expect(await holds(plainGrader, "manage_review_assignments"), "not on the default grader role").toBe(false);
@@ -934,7 +938,7 @@ test.describe("custom roles start as a copy of the default grader role", () => {
   });
 
   test("instructors still hold every capability, and students hold none", async () => {
-    for (const capability of SEEDED_CAPABILITIES) {
+    for (const capability of ALL_CAPABILITIES) {
       expect(await holds(instructorE, capability), `instructor: ${capability}`).toBe(true);
       expect(await holds(studentE, capability), `student: ${capability}`).toBe(false);
     }
@@ -993,13 +997,9 @@ test.describe("custom roles start as a copy of the default grader role", () => {
       .select("id")
       .single();
     expect(copyError).toBeNull();
-    expect(await roleCapabilities(copied!.id), "only what the creator holds is copied").toEqual([
-      "grade_submissions",
-      "manage_flashcards",
-      "moderate_discussion",
-      "publish_groups",
-      "run_polls"
-    ]);
+    expect(await roleCapabilities(copied!.id), "only what the creator holds is copied").toEqual(
+      [...DEFAULT_GRADER_CAPABILITIES, "publish_groups"].sort()
+    );
 
     // Nor take it away: removing manage_assignments from the default grader role is refused, since
     // the instructor couldn't give it back. Removing publish_groups, which they hold, still works.
@@ -1081,28 +1081,17 @@ test.describe("what useCapability reads (#1010, step 3)", () => {
   });
 
   test("user_class_capabilities() returns the user's own role's capabilities, per class", async () => {
-    expect(await capabilitiesOf(headTaF), "Head TA: the copy plus the extra").toEqual([
-      `${classF.id}:grade_submissions`,
-      `${classF.id}:manage_flashcards`,
-      `${classF.id}:manage_review_assignments`,
-      `${classF.id}:moderate_discussion`,
-      `${classF.id}:publish_groups`,
-      `${classF.id}:run_polls`
-    ]);
-    expect(await capabilitiesOf(plainGraderF), "a plain grader doesn't get Head TA's extra").toEqual([
-      `${classF.id}:grade_submissions`,
-      `${classF.id}:manage_flashcards`,
-      `${classF.id}:moderate_discussion`,
-      `${classF.id}:publish_groups`,
-      `${classF.id}:run_polls`
-    ]);
+    const inClass = (class_id: number, caps: string[]) => [...caps].sort().map((c) => `${class_id}:${c}`);
+    expect(await capabilitiesOf(headTaF), "Head TA: the copy plus the extra").toEqual(
+      inClass(classF.id, [...DEFAULT_GRADER_CAPABILITIES, "manage_review_assignments", "publish_groups"])
+    );
+    expect(await capabilitiesOf(plainGraderF), "a plain grader doesn't get Head TA's extra").toEqual(
+      inClass(classF.id, [...DEFAULT_GRADER_CAPABILITIES, "publish_groups"])
+    );
     // graderG holds the default grader capabilities in classG (seeded there), not anything from classF.
-    expect(await capabilitiesOf(graderG), "another class's grader gets nothing from this class").toEqual([
-      `${classG.id}:grade_submissions`,
-      `${classG.id}:manage_flashcards`,
-      `${classG.id}:moderate_discussion`,
-      `${classG.id}:run_polls`
-    ]);
+    expect(await capabilitiesOf(graderG), "another class's grader gets nothing from this class").toEqual(
+      inClass(classG.id, DEFAULT_GRADER_CAPABILITIES)
+    );
     expect(await capabilitiesOf(studentF), "a student gets nothing from the grader role").toEqual([]);
   });
 

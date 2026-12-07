@@ -1820,11 +1820,12 @@ function AssignToStudentPart({
   const assignedToReview =
     review !== undefined && myReviewAssignments.some((ra) => ra.submission_review_id === review.id);
   // The assignment is saved on the review row (patch_submission_review_rubric_part_assignment runs as
-  // the caller), so it follows the submission_reviews UPDATE policy (#1010): release_grades always;
-  // grade_submissions while the review is unreleased (on a released, incomplete review the policy
-  // lets a grader only complete it); an assignee while the review is incomplete.
+  // the caller), so it follows the submission_reviews UPDATE policy and its triggers (#1010):
+  // release_grades always. Otherwise only while the review is unreleased, since changing a released
+  // review's mapping changes published per-student totals (submission_reviews_score_needs_capability):
+  // grade_submissions, or an assignee while the review is also incomplete.
   const canAssign =
-    canReleaseGrades || (canGradeSubmissions && !review?.released) || (assignedToReview && !review?.completed_at);
+    canReleaseGrades || (!review?.released && (canGradeSubmissions || (assignedToReview && !review?.completed_at)));
   const assignments: RubricPartStudentAssignments =
     (review?.rubric_part_student_assignments as RubricPartStudentAssignments) ?? {};
   const assignedStudentId = assignments[String(part.id)] ?? null;

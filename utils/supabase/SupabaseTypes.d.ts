@@ -13917,6 +13917,23 @@ export type Database = {
         };
         Returns: Json;
       };
+      cli_import_submission_comments_batch_unreleased: {
+        Args: {
+          p_artifact_comments: Json;
+          p_assignment_id: number;
+          p_authors_by_submission: Json;
+          p_class_id: number;
+          p_default_author: string;
+          p_dry_run: boolean;
+          p_file_comments: Json;
+          p_mode: string;
+          p_run_sync_only?: boolean;
+          p_skip_sync?: boolean;
+          p_submission_comments: Json;
+          p_sync_submission_ids: number[];
+        };
+        Returns: Json;
+      };
       cloud_workspaces_enabled: { Args: { p_features: Json }; Returns: boolean };
       coder_workspace_deletion_date: {
         Args: { p_workspace_id: number };
@@ -14191,6 +14208,10 @@ export type Database = {
       discussion_private_post_readers: {
         Args: { p_thread_id: number };
         Returns: string[];
+      };
+      discussion_reply_can_answer: {
+        Args: { p_question: number; p_reply: number };
+        Returns: boolean;
       };
       discussion_threads_readable_by: {
         Args: { p_thread_ids: number[]; p_user_id: string };
@@ -15383,6 +15404,10 @@ export type Database = {
       leave_forgejo_assignment_group: {
         Args: { p_membership_id: number };
         Returns: boolean;
+      };
+      lock_submission_review_for_comment: {
+        Args: { p_submission_review_id: number };
+        Returns: undefined;
       };
       log_api_gateway_call: {
         Args: {
