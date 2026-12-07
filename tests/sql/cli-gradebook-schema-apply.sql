@@ -576,6 +576,7 @@ DECLARE
   v_gb bigint;
   v_result jsonb;
   v_failed boolean := false;
+  v_fp text;
 BEGIN
   INSERT INTO public.classes (name, slug) VALUES ('Auto-group create fixture', 'auto-group-create-' || md5(random()::text))
   RETURNING id INTO v_class;
@@ -627,6 +628,26 @@ BEGIN
     v_failed := true;
   END;
   IF NOT v_failed THEN RAISE EXCEPTION 'set_features accepted a non-gradebook flag'; END IF;
+
+  -- A feature-only plan is fingerprint-guarded too: a column edit after planning refuses it,
+  -- and the flag stays as it was.
+  v_fp := public.cli_gradebook_schema_fingerprint(v_class, v_gb);
+  UPDATE public.gradebook_columns SET name = 'HW 1 (edited)' WHERE gradebook_id = v_gb AND slug = 'hw-1';
+  v_failed := false;
+  BEGIN
+    PERFORM public.cli_gradebook_schema_apply(v_class,
+      jsonb_build_object('gradebook_id', v_gb,
+        'expected_features', jsonb_build_object('gradebook-topics', true),
+        'set_features', jsonb_build_object('gradebook-topics', false)),
+      v_fp, false);
+  EXCEPTION WHEN SQLSTATE 'PT409' THEN
+    v_failed := true;
+  END;
+  IF NOT v_failed THEN RAISE EXCEPTION 'a feature-only plan ignored a stale fingerprint'; END IF;
+  IF (SELECT f->>'enabled' FROM public.classes c, jsonb_array_elements(c.features) f
+      WHERE c.id = v_class AND f->>'name' = 'gradebook-topics') IS DISTINCT FROM 'true' THEN
+    RAISE EXCEPTION 'a refused feature-only plan wrote the flag';
+  END IF;
 END $$;
 
 -- The plan carries the feature flag values it was computed from; a mismatch is PT409.
