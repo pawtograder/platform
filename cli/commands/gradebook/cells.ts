@@ -199,18 +199,34 @@ export function buildCellsCommands(yargs: Argv): Argv {
 
           const r = (data.result ?? {}) as Record<string, unknown>;
           // A release change queues public recalculation through a trigger, outside `enqueued`.
-          if (!args.dryRun && args.wait && (Number(r.enqueued ?? 0) > 0 || Number(r.released_changed ?? 0) > 0)) {
-            data.wait = await waitForRecalc(args.class as string, {
-              students: !args.allStudents && students.length > 0 ? students : undefined,
-              timeoutSeconds: args.waitTimeout as number,
-              quiet: Boolean(args.json)
-            });
+          const failure = r.incomplete === true ? (r.failure as Record<string, unknown> | undefined) : undefined;
+          // An uncertain failed batch may also have queued recalculation.
+          if (
+            !args.dryRun &&
+            args.wait &&
+            (Number(r.enqueued ?? 0) > 0 ||
+              Number(r.released_changed ?? 0) > 0 ||
+              Number(failure?.uncertain_cells ?? 0) > 0)
+          ) {
+            // The writes have committed; a polling failure must not hide what they did.
+            try {
+              data.wait = await waitForRecalc(args.class as string, {
+                students: !args.allStudents && students.length > 0 ? students : undefined,
+                timeoutSeconds: args.waitTimeout as number,
+                quiet: Boolean(args.json)
+              });
+            } catch (err) {
+              data.wait_error = err instanceof Error ? err.message : String(err);
+              process.exitCode = 1;
+              logger.error(
+                `Waiting for recalculation failed: ${data.wait_error}. Check with \`pawtograder gradebook recalc status\`.`
+              );
+            }
           }
 
           // Cells edited by someone else between the server's read and its write are left alone.
           const conflicts = Number(r.conflicts ?? 0);
           if (conflicts > 0) process.exitCode = 1;
-          const failure = r.incomplete === true ? (r.failure as Record<string, unknown> | undefined) : undefined;
           if (failure) process.exitCode = 1;
 
           if (emitJson(args, data)) return;
@@ -227,8 +243,9 @@ export function buildCellsCommands(yargs: Argv): Argv {
           if (failure) {
             logger.error(
               `Batch ${failure.batch} of ${failure.batches} failed: ${failure.error}. The counts above are from the earlier ` +
-                `batches, which were written; ${failure.unattempted_cells} cell(s) were not attempted. Re-running the same ` +
-                `command is safe: cells already written show as unchanged.`
+                `batches, which were written. The failed batch's ${failure.uncertain_cells} cell(s) may or may not have been ` +
+                `written, and ${failure.unattempted_cells} later cell(s) were not sent. Re-running the same command is safe: ` +
+                `cells already written show as unchanged.`
             );
           }
           if (conflicts > 0) {

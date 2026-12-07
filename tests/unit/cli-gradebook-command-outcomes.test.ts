@@ -258,7 +258,7 @@ describe("gradebook command outcomes", () => {
           ...base,
           enqueued: 2500,
           incomplete: true,
-          failure: { batch: 2, batches: 2, error: "connection reset", unattempted_cells: 1 }
+          failure: { batch: 2, batches: 3, error: "connection reset", uncertain_cells: 2500, unattempted_cells: 1 }
         }
       });
 
@@ -267,7 +267,45 @@ describe("gradebook command outcomes", () => {
       expect(exitCode).toBeUndefined();
       expect(process.exitCode).toBe(1);
       expect(stdout.join("\n")).toMatch(/Partially updated "hw-1": matched=2500, changed=2500/);
-      expect(stderr.join("\n")).toMatch(/Batch 2 of 2 failed: connection reset[\s\S]*1 cell\(s\) were not attempted/);
+      expect(stderr.join("\n")).toMatch(
+        /Batch 2 of 3 failed: connection reset[\s\S]*2500 cell\(s\) may or may not have been written, and 1 later cell\(s\) were not sent/
+      );
+    });
+
+    it("--wait keeps a partial result when polling fails", async () => {
+      apiCallMock.mockImplementation(async (command: string) => {
+        if (command === "gradebook.cells.bulk_update")
+          return {
+            column: { id: 10, slug: "hw-1", name: "HW 1" },
+            result: {
+              ...base,
+              enqueued: 2500,
+              incomplete: true,
+              failure: { batch: 2, batches: 2, error: "boom", uncertain_cells: 1, unattempted_cells: 0 }
+            }
+          };
+        if (command === "gradebook.recalc.status") throw new Error("Permission denied: token expired");
+        throw new Error(`unexpected call ${command}`);
+      });
+
+      await runGradebook([
+        "cells",
+        "set",
+        "-c",
+        "1",
+        "--column",
+        "hw-1",
+        "--all-students",
+        "--score",
+        "5",
+        "--yes",
+        "--wait"
+      ]);
+
+      expect(exitCode).toBeUndefined();
+      expect(process.exitCode).toBe(1);
+      expect(stdout.join("\n")).toMatch(/Partially updated "hw-1"/);
+      expect(stderr.join("\n")).toMatch(/Waiting for recalculation failed: Permission denied/);
     });
 
     it("--wait polls after a release-only change, which enqueues through a trigger", async () => {

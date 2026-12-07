@@ -14,6 +14,9 @@
 #   5. Two calls on different columns for the same student, one also changing `released`, both
 #      complete: the calls take the student's recalculation locks in one order, so the release
 #      trigger's public-row lock cannot interleave with the other call's private-row lock.
+#   6. `recalc trigger` (enqueue_gradebook_row_recalculation_batch with the private row listed
+#      before the public row) and a bulk call for the same student both complete: the helper
+#      takes its locks in the same sorted order as the bulk call.
 set -euo pipefail
 : "${DB_URL:?set DB_URL to a disposable database}"
 
@@ -132,4 +135,25 @@ rcA=$(cat "$TMPDIR_A/a.rc")
 got=$(sql "SELECT string_agg(gradebook_column_id || '=' || score, ',' ORDER BY gradebook_column_id) FROM public.gradebook_column_students WHERE student_id = '$STU' AND is_private AND gradebook_column_id IN ($COL, $COL2)")
 [[ "$got" == "$COL=11,$COL2=22" ]] || fail "concurrent release + score calls wrote '$got'"
 echo "ok 5 - release + score and score-only calls on one student both complete"
+
+# 6. Session B holds the student's public-row lock (as a release trigger would) and then runs a
+#    release + score bulk call. Session A meanwhile runs the enqueue that `recalc trigger` sends:
+#    the private row, then the public row. Taken in input order, A holds the private lock and
+#    waits for the public one while B waits for the private one.
+ENQ_ROWS="ARRAY[jsonb_build_object('class_id', $CLASS, 'gradebook_id', (SELECT gradebook_id FROM public.classes WHERE id = $CLASS), 'student_id', '$STU', 'is_private', true),
+                jsonb_build_object('class_id', $CLASS, 'gradebook_id', (SELECT gradebook_id FROM public.classes WHERE id = $CLASS), 'student_id', '$STU', 'is_private', false)]"
+sql "DELETE FROM public.gradebook_row_recalc_state WHERE class_id = $CLASS" >/dev/null
+(svc "BEGIN; SELECT pg_advisory_xact_lock($PUBKEY); SELECT pg_sleep(1.5);
+      SELECT public.cli_bulk_update_gradebook_cells($CLASS, '[{\"gradebook_column_id\":$COL,\"student_id\":\"$STU\",\"score\":33,\"released\":false}]'::jsonb, false, NULL);
+      SELECT pg_sleep(0.5); COMMIT;" >/dev/null 2>"$TMPDIR_A/b.err" && echo 0 >"$TMPDIR_A/b.rc" || echo 1 >"$TMPDIR_A/b.rc") &
+sleep 0.5
+set +e
+resA=$(svc "SELECT public.enqueue_gradebook_row_recalculation_batch($ENQ_ROWS);" 2>&1)
+rcA=$?
+set -e
+wait
+rcB=$(cat "$TMPDIR_A/b.rc")
+[[ $rcA -eq 0 && $rcB -eq 0 ]] || fail "recalc trigger vs bulk call: enqueue rc $rcA ($resA), bulk rc $rcB ($(cat "$TMPDIR_A/b.err"))"
+[[ $(sql "SELECT score $CELL") == "33" ]] || fail "recalc trigger vs bulk call: bulk write missing"
+echo "ok 6 - recalc trigger enqueue and a release + score bulk call on one student both complete"
 

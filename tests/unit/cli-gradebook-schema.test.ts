@@ -587,6 +587,29 @@ describe("gradebookSchema", () => {
       );
     });
 
+    it("refuses moving an attempt out of a kept topic whose rule-managed standing is assignment-backed", () => {
+      const current = makeCurrentState();
+      current.topics[0]!.standing_column_slug = "assignment-hw1";
+      const desired: GradebookSchemaDocument = {
+        schema_version: 1,
+        columns: current.columns.map((c) => ({ slug: c.slug, name: c.name })),
+        topics: [
+          {
+            name: "Other",
+            standing_column: null,
+            standing_rule: null,
+            attempts: [{ column: "quiz-1-coupling", attempt_number: 1 }]
+          }
+        ]
+      };
+      const { preflight } = run(current, desired, false);
+      expect(preflight.errors).toContainEqual(
+        expect.stringContaining(
+          'Moving an attempt out of topic "Coupling" would regenerate its "best" standing column "assignment-hw1"'
+        )
+      );
+    });
+
     it("validates the render_expression of a new rule-managed standing column", () => {
       const current = makeCurrentState();
       const desired: GradebookSchemaDocument = {

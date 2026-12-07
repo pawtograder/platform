@@ -1145,10 +1145,18 @@ export function preflightGradebookSchemaPlan(
         );
       }
       // Applying a listed topic regenerates its standing expression, which would replace an
-      // assignment-backed column's formula and dependencies.
-      if (listedTopicLowers.has(t.name.toLowerCase()) && assignmentBacked.has(t.standing_column)) {
+      // assignment-backed column's formula and dependencies. So does moving an attempt out of a
+      // kept, unlisted topic (the attempt-change trigger regenerates that topic's standing).
+      const listed = listedTopicLowers.has(t.name.toLowerCase());
+      const keptLosesAttempt =
+        !listed &&
+        (current.topics.find((c) => c.name.toLowerCase() === t.name.toLowerCase())?.attempts.length ?? 0) !==
+          t.attempts.length;
+      if ((listed || keptLosesAttempt) && assignmentBacked.has(t.standing_column)) {
         errors.push(
-          `Topic "${t.name}" cannot use assignment-backed column "${t.standing_column}" as a "${t.standing_rule}" standing column: ` +
+          (listed
+            ? `Topic "${t.name}" cannot use assignment-backed column "${t.standing_column}" as a "${t.standing_rule}" standing column: `
+            : `Moving an attempt out of topic "${t.name}" would regenerate its "${t.standing_rule}" standing column "${t.standing_column}", which is assignment-backed: `) +
             `the rule would overwrite the column's assignment formula. Use a separate standing column, or standing_rule: null.`
         );
       }

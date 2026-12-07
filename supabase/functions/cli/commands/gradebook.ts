@@ -2693,27 +2693,48 @@ async function handleTopicsCreate(ctx: MCPAuthContext, params: Record<string, un
     attempt_number: a.attempt_number ?? null
   }));
   // The topic and each attempt are separate writes, so refuse anything the attempt writes would
-  // reject before the first one: a later failure would leave a half-built topic behind.
-  const seenNumbers = new Set<number>();
+  // reject before the first one: a later failure would leave a half-built topic behind. Attempts
+  // without a number get one here, by the rule gradebook_columns_set_topic applies at write time
+  // (highest number so far + 1, in list order), and every attempt is then sent with its number, so
+  // an automatic number cannot collide with an explicit one listed later.
   const seenColumns = new Set<number>();
+  let highest = 0;
+  const numbered = new Map<number, string>();
   for (const a of resolvedAttempts) {
-    const n = a.attempt_number;
-    if (n !== null) {
-      if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > 2147483647) {
-        throw new CLICommandError(
-          `Attempt number for "${a.column.slug}" must be a whole number from 1 to 2147483647 (got ${String(n)}); nothing was created.`,
-          400
-        );
-      }
-      if (seenNumbers.has(n)) {
-        throw new CLICommandError(`Attempt number ${n} is used more than once; nothing was created.`, 400);
-      }
-      seenNumbers.add(n);
-    }
     if (seenColumns.has(a.column.id)) {
       throw new CLICommandError(`Column "${a.column.slug}" is listed more than once; nothing was created.`, 400);
     }
     seenColumns.add(a.column.id);
+    let n = a.attempt_number;
+    if (n === null) {
+      n = highest + 1;
+    } else if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > 2147483647) {
+      throw new CLICommandError(
+        `Attempt number for "${a.column.slug}" must be a whole number from 1 to 2147483647 (got ${String(n)}); nothing was created.`,
+        400
+      );
+    }
+    if (n > 2147483647) {
+      throw new CLICommandError(
+        `Automatic attempt number for "${a.column.slug}" would exceed 2147483647; nothing was created.`,
+        400
+      );
+    }
+    const holder = numbered.get(n);
+    if (holder !== undefined) {
+      throw new CLICommandError(
+        `Attempt number ${n} would be used by both "${holder}" and "${a.column.slug}"` +
+          (a.attempt_number === null ||
+          resolvedAttempts.some((x) => x.column.slug === holder && x.attempt_number === null)
+            ? " (attempts without a number take the next number after the highest so far, in list order)"
+            : "") +
+          "; nothing was created.",
+        400
+      );
+    }
+    numbered.set(n, a.column.slug);
+    a.attempt_number = n;
+    highest = Math.max(highest, n);
   }
 
   const standingCol =
@@ -3394,7 +3415,15 @@ async function handleCellsBulkUpdate(ctx: MCPAuthContext, params: Record<string,
   // Each batch is its own transaction. When a later batch fails, the earlier ones stay committed:
   // return what they did, marked incomplete, instead of discarding it with the error.
   const batches = chunkArray(plannedUpdates, MAX_BULK_CELL_UPDATES_PER_CALL);
-  let failure: { batch: number; batches: number; error: string; unattempted_cells: number } | null = null;
+  let failure: {
+    batch: number;
+    batches: number;
+    error: string;
+    /** Cells in the failed batch: its transaction may or may not have committed (e.g. a dropped connection). */
+    uncertain_cells: number;
+    /** Cells in the batches after it, which were not sent. */
+    unattempted_cells: number;
+  } | null = null;
   for (const [batchIndex, batch] of batches.entries()) {
     const { data, error } = await supabase.rpc("cli_bulk_update_gradebook_cells", {
       p_class_id: classData.id,
@@ -3408,7 +3437,8 @@ async function handleCellsBulkUpdate(ctx: MCPAuthContext, params: Record<string,
         batch: batchIndex + 1,
         batches: batches.length,
         error: error.message,
-        unattempted_cells: batches.slice(batchIndex).reduce((n, b) => n + b.length, 0)
+        uncertain_cells: batch.length,
+        unattempted_cells: batches.slice(batchIndex + 1).reduce((n, b) => n + b.length, 0)
       };
       break;
     }
