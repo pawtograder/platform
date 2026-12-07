@@ -1756,7 +1756,7 @@ function GenericGradebookColumnHeader({
       <HStack alignItems="flex-end" w="100%" px={1.5}>
         <Box flex="1" display="flex" justifyContent="flex-end">
           {columnModel?.getIsFiltered() && (
-            <WrappedTooltip content="Clear filter">
+            <WrappedTooltip portalled content="Clear filter">
               <IconButton variant="ghost" colorPalette="gray" size="sm" onClick={() => setShowFilter(true)}>
                 <Icon as={TbFilter} />
               </IconButton>
@@ -2231,7 +2231,7 @@ function GradebookColumnHeader({
         </HStack>
 
         <Box px={1.5} pr={3} pb={0} flex="1" display="flex" flexDirection="column" justifyContent="space-between">
-          <WrappedTooltip content={toolTipText}>
+          <WrappedTooltip portalled content={toolTipText}>
             <Text
               fontWeight="semibold"
               fontSize="sm"
@@ -2284,31 +2284,34 @@ function GradebookColumnHeader({
               )}
               {column.instructor_only ? (
                 <Box position="relative" zIndex={10000}>
-                  <WrappedTooltip content="Staff-only: hidden from students until released">
+                  <WrappedTooltip portalled content="Staff-only: hidden from students until released">
                     <Icon as={LucideInfo} size="sm" color="purple.500" />
                   </WrappedTooltip>
                 </Box>
               ) : column.score_expression ? (
                 <Box position="relative" zIndex={10000}>
-                  <WrappedTooltip content="Visibility: Students see this value calculated based on released dependencies">
+                  <WrappedTooltip
+                    portalled
+                    content="Visibility: Students see this value calculated based on released dependencies"
+                  >
                     <Icon as={LucideInfo} size="sm" color="blue.500" />
                   </WrappedTooltip>
                 </Box>
               ) : hasMixedReleaseStatus ? (
                 <Box position="relative" zIndex={100}>
-                  <WrappedTooltip content="Some students have released grades, others don't">
+                  <WrappedTooltip portalled content="Some students have released grades, others don't">
                     <Icon as={LucideInfo} size="sm" color="red.500" />
                   </WrappedTooltip>
                 </Box>
               ) : column.released ? (
                 <Box position="relative" zIndex={100}>
-                  <WrappedTooltip content="Released to students">
+                  <WrappedTooltip portalled content="Released to students">
                     <Icon as={FaLockOpen} size="sm" color="green.500" />
                   </WrappedTooltip>
                 </Box>
               ) : (
                 <Box position="relative" zIndex={100}>
-                  <WrappedTooltip content="Not released to students">
+                  <WrappedTooltip portalled content="Not released to students">
                     <Icon as={FaLock} size="sm" color="orange.500" />
                   </WrappedTooltip>
                 </Box>
@@ -2318,7 +2321,7 @@ function GradebookColumnHeader({
               Max: {column.max_score ?? "N/A"}
             </Text>
             {columnModel?.getIsFiltered() && (
-              <WrappedTooltip content="Clear filter">
+              <WrappedTooltip portalled content="Clear filter">
                 <IconButton variant="ghost" colorPalette="gray" size="sm" onClick={() => setShowFilter(true)}>
                   <Icon as={TbFilter} />
                 </IconButton>
