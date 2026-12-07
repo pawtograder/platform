@@ -1057,6 +1057,25 @@ export function preflightGradebookSchemaPlan(
   const dependencyRefresh: string[] = [];
   const edges = new Map<string, string[]>();
 
+  // A prefix that reads columns or assignments is evaluated with every expression, but a
+  // rule-managed standing column stores only its attempt ids (the database regenerates them), so
+  // recalculation does not load what the prefix reads for it. Say so instead of failing silently.
+  if (effectivePrefix && effectivePrefix.trim() !== "" && ruleManaged.size > 0) {
+    const prefixOnly = resolve("0", desiredUniverse, desiredSlugById, effectivePrefix);
+    if (prefixOnly.ok && prefixOnly.deps) {
+      const read = [
+        ...prefixOnly.deps.gradebook_columns.map((s) => `"${s}"`),
+        ...prefixOnly.deps.assignments.map((id) => `assignment ${id}`)
+      ];
+      warnings.push(
+        `expression_prefix reads ${read.join(", ")}, but rule-managed standing column(s) ${[...ruleManaged.keys()]
+          .map((s) => `"${s}"`)
+          .join(", ")} store only their attempt dependencies, so recalculation does not load those values for them. ` +
+          `If the prefix dereferences them (e.g. .score), those standing columns will fail to calculate.`
+      );
+    }
+  }
+
   // Created columns.
   for (const col of plan.columns_to_create) {
     if (ruleManaged.has(col.slug)) {

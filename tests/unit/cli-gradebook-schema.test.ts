@@ -467,6 +467,61 @@ describe("gradebookSchema", () => {
     });
   });
 
+  describe("prefix reads vs rule-managed standings", () => {
+    const docWithPrefix = (current: CurrentGradebookState, prefix: string | null): GradebookSchemaDocument => ({
+      schema_version: 1,
+      gradebook: {
+        name: "CS 2100",
+        description: "Main gradebook",
+        expression_prefix: prefix,
+        final_grade_column: "final"
+      },
+      columns: current.columns.map((c) => ({
+        slug: c.slug,
+        name: c.name,
+        description: c.description,
+        max_score: c.max_score,
+        score_expression: c.score_expression,
+        render_expression: c.render_expression,
+        released: c.released,
+        instructor_only: c.instructor_only,
+        show_max_score: c.show_max_score,
+        show_calculated_ranges: c.show_calculated_ranges,
+        assignment_backed: c.assignment_backed
+      })),
+      groups: [{ name: "Homeworks", columns: ["assignment-hw1"] }],
+      topics: [
+        {
+          name: "Coupling",
+          standing_column: "topic-coupling",
+          standing_rule: "best",
+          attempts: [{ column: "quiz-1-coupling", attempt_number: 1 }]
+        }
+      ]
+    });
+
+    it("warns when the prefix reads a column a rule-managed standing column cannot load", () => {
+      const current = makeCurrentState();
+      const desired = docWithPrefix(current, 'x = gradebook_columns("assignment-hw1")');
+      const diff = computeGradebookSchemaDiff(current, desired, { prune: false });
+      const preflight = preflightGradebookSchemaPlan(current, desired, diff, tools);
+      expect(preflight.errors).toEqual([]);
+      expect(preflight.warnings).toContainEqual(
+        expect.stringContaining(
+          'expression_prefix reads "assignment-hw1", but rule-managed standing column(s) "topic-coupling"'
+        )
+      );
+    });
+
+    it("does not warn for a prefix that reads no columns", () => {
+      const current = makeCurrentState();
+      const desired = docWithPrefix(current, "scale = 2");
+      const diff = computeGradebookSchemaDiff(current, desired, { prune: false });
+      const preflight = preflightGradebookSchemaPlan(current, desired, diff, tools);
+      expect(preflight.warnings.filter((w) => w.includes("expression_prefix reads"))).toEqual([]);
+    });
+  });
+
   describe("desired-state preflight", () => {
     function calcState(): CurrentGradebookState {
       const current = makeCurrentState();
