@@ -43,12 +43,19 @@ CREATE FUNCTION pg_temp.bulk(p_updates jsonb, p_dry_run boolean DEFAULT false, p
   RETURNS jsonb LANGUAGE sql AS
   $$ SELECT public.cli_bulk_update_gradebook_cells(990101, p_updates, p_dry_run, p_request_id, p_only_if_missing, p_include_current) $$;
 CREATE FUNCTION pg_temp.expect_error(p_sql text, p_fragment text) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE v_raised boolean := false;
 BEGIN
-  EXECUTE p_sql;
-  RAISE EXCEPTION 'expected an error containing "%", got none', p_fragment;
-EXCEPTION WHEN OTHERS THEN
-  IF position(p_fragment IN SQLERRM) = 0 THEN
-    RAISE EXCEPTION 'expected an error containing "%", got: %', p_fragment, SQLERRM;
+  BEGIN
+    EXECUTE p_sql;
+  EXCEPTION WHEN OTHERS THEN
+    v_raised := true;
+    IF position(p_fragment IN SQLERRM) = 0 THEN
+      RAISE EXCEPTION 'expected an error containing "%", got: %', p_fragment, SQLERRM;
+    END IF;
+  END;
+  -- Outside the handler, so a call that succeeds cannot satisfy the fragment check.
+  IF NOT v_raised THEN
+    RAISE EXCEPTION 'expected an error, got none (wanted a message containing: %)', p_fragment;
   END IF;
 END $$;
 

@@ -158,9 +158,12 @@ REVOKE ALL ON FUNCTION public.cli_gradebook_schema_resolve_dependencies(jsonb, j
 --                      "attempts": [ { "column": slug, "attempt_number" } ] } ], "delete": [id] },
 --   "column_order": [slug, ...] | null,
 --   "auto_group"?: true  -- the apply turns column groups on and lists no groups: auto-group the
---                        -- gradebook first, as gradebook_enable_column_groups does, if no column
---                        -- is grouped yet. Ignored when "groups" is present (explicit groups win).
---                        -- The caller has checked the user is an instructor.
+--                        -- gradebook, as gradebook_enable_column_groups does, if no column is
+--                        -- grouped yet. Runs after columns are created and ordered. Ignored when
+--                        -- "groups" is present (explicit groups win).
+--   "expected_features"?: { name: boolean }  -- flag values the plan was computed from (PT409 if changed)
+--   "set_features"?: { name: boolean }  -- gradebook-column-groups / gradebook-topics values to write,
+--                        -- last, in this transaction. The caller has checked the user is an instructor.
 -- }
 -- "groups"/"topics" null means the schema did not mention them: membership is left alone. When
 -- present, "desired" is the complete list of schema groups/topics. A column listed in one of them
@@ -204,6 +207,8 @@ DECLARE
   v_topics_deleted integer := 0;
   v_attempts_changed integer := 0;
   v_groups_auto_created integer := 0;
+  v_feature record;
+  v_features_set jsonb := '{}'::jsonb;
   v_deps_only_changed bigint[] := '{}';
   v_recalc_rows jsonb[];
   v_reordered boolean := false;
@@ -268,8 +273,14 @@ BEGIN
   -- The planner also read the class's gradebook feature flags (classes.features is outside the
   -- fingerprint, which would otherwise conflict on unrelated class edits). The plan carries the
   -- values it used; the locked class row must still hold them.
-  IF p_plan ? 'expected_features' AND jsonb_typeof(p_plan->'expected_features') = 'object' THEN
+  -- The row is locked for update when this apply also writes the flags, so the check and the write
+  -- see the same row.
+  IF p_plan ? 'set_features' AND jsonb_typeof(p_plan->'set_features') = 'object' THEN
+    PERFORM 1 FROM public.classes WHERE id = p_class_id FOR UPDATE;
+  ELSIF p_plan ? 'expected_features' THEN
     PERFORM 1 FROM public.classes WHERE id = p_class_id FOR SHARE;
+  END IF;
+  IF p_plan ? 'expected_features' AND jsonb_typeof(p_plan->'expected_features') = 'object' THEN
     IF EXISTS (
       SELECT 1
       FROM jsonb_each(p_plan->'expected_features') ef(name, expected)
@@ -295,16 +306,6 @@ BEGIN
     -- column) and enqueues the recalculation that function would have, so the hook is skipped for
     -- this transaction. Transaction-local, and reverted if this block rolls back.
     PERFORM set_config('pawtograder.skip_gradebook_column_inserted_hook', 'on', true);
-
-    -- 2b. Auto-group on first enable of column groups (same work, same lock, as
-    --     gradebook_enable_column_groups), inside this transaction so a failed apply leaves no groups.
-    IF COALESCE((p_plan->>'auto_group')::boolean, false)
-       AND (p_plan->'groups' IS NULL OR jsonb_typeof(p_plan->'groups') = 'null')
-       AND NOT EXISTS (
-         SELECT 1 FROM public.gradebook_columns WHERE gradebook_id = v_gradebook_id AND group_id IS NOT NULL
-       ) THEN
-      v_groups_auto_created := public.gradebook_columns_auto_group(v_gradebook_id);
-    END IF;
 
     -- 3. Deletes. Topics and groups first (their delete triggers clear membership), then columns.
     IF p_plan->'topics' IS NOT NULL AND jsonb_typeof(p_plan->'topics') = 'object' THEN
@@ -663,6 +664,17 @@ BEGIN
       PERFORM public.gradebook_columns_compact_groups(v_gradebook_id);
     END IF;
 
+    -- 8b. Auto-group on first enable of column groups (same work, same lock, as
+    --     gradebook_enable_column_groups). After creates and ordering, so the new columns are
+    --     grouped in their final order; inside this transaction, so a failed apply leaves no groups.
+    IF COALESCE((p_plan->>'auto_group')::boolean, false)
+       AND (p_plan->'groups' IS NULL OR jsonb_typeof(p_plan->'groups') = 'null')
+       AND NOT EXISTS (
+         SELECT 1 FROM public.gradebook_columns WHERE gradebook_id = v_gradebook_id AND group_id IS NOT NULL
+       ) THEN
+      v_groups_auto_created := public.gradebook_columns_auto_group(v_gradebook_id);
+    END IF;
+
     -- 9. Gradebook settings (final_grade_column may name a column created above).
     IF p_plan->'gradebook' IS NOT NULL AND jsonb_typeof(p_plan->'gradebook') = 'object' THEN
       SELECT * INTO v_gradebook FROM public.gradebooks WHERE id = v_gradebook_id;
@@ -692,6 +704,30 @@ BEGIN
       v_gb_changed := v_gb_changed OR v_count > 0;
     END IF;
 
+    -- 10. Feature flags, in this transaction, on the class row locked above (same merge as
+    --     merge_class_feature: replace the entry by name, or append it).
+    IF p_plan ? 'set_features' AND jsonb_typeof(p_plan->'set_features') = 'object' THEN
+      FOR v_feature IN SELECT key, value FROM jsonb_each(p_plan->'set_features') LOOP
+        IF v_feature.key NOT IN ('gradebook-column-groups', 'gradebook-topics') OR jsonb_typeof(v_feature.value) <> 'boolean' THEN
+          RAISE EXCEPTION 'set_features accepts only gradebook-column-groups and gradebook-topics with boolean values'
+            USING ERRCODE = 'invalid_parameter_value';
+        END IF;
+        UPDATE public.classes c
+        SET features = CASE
+          WHEN EXISTS (SELECT 1 FROM jsonb_array_elements(arr.a) e WHERE e->>'name' = v_feature.key) THEN (
+            SELECT jsonb_agg(CASE WHEN e->>'name' = v_feature.key
+                                  THEN jsonb_build_object('name', v_feature.key, 'enabled', v_feature.value)
+                                  ELSE e END ORDER BY o)
+            FROM jsonb_array_elements(arr.a) WITH ORDINALITY x(e, o))
+          ELSE arr.a || jsonb_build_array(jsonb_build_object('name', v_feature.key, 'enabled', v_feature.value))
+        END
+        FROM (SELECT CASE WHEN jsonb_typeof(c2.features) = 'array' THEN c2.features ELSE '[]'::jsonb END AS a
+              FROM public.classes c2 WHERE c2.id = p_class_id) arr
+        WHERE c.id = p_class_id;
+        v_features_set := v_features_set || jsonb_build_object(v_feature.key, v_feature.value);
+      END LOOP;
+    END IF;
+
     PERFORM set_config('pawtograder.skip_gradebook_column_inserted_hook', 'off', true);
 
     v_result := jsonb_build_object(
@@ -712,7 +748,8 @@ BEGIN
       'topics_deleted', v_topics_deleted,
       'topic_attempts_changed', v_attempts_changed,
       'reordered', v_reordered,
-      'gradebook_settings_changed', v_gb_changed
+      'gradebook_settings_changed', v_gb_changed,
+      'features_set', v_features_set
     );
 
     IF p_dry_run THEN

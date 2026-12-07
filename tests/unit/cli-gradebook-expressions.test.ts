@@ -315,14 +315,25 @@ describe("gradebookExpressions", () => {
     });
 
     it.each(['gradebook_columns("hw-?")', 'gradebook_columns("hw-[12]")', 'assignments("lab-{1,2}")'])(
-      "rejects %s: evaluation expands only * globs",
+      "treats %s as an exact slug, as evaluation does without *",
       (expr) => {
         const res = extractAndValidateDependencies(`sum(${expr})`, -1, columns, assignments);
         expect(res.valid).toBe(false);
         expect(res.dependencies).toBeNull();
-        expect(res.dependencyErrors.join("\n")).toMatch(/glob syntax other than "\*"/);
+        expect(res.dependencyErrors.join("\n")).toMatch(/matched no/);
       }
     );
+
+    it("resolves a column whose slug contains glob characters", () => {
+      const res = extractAndValidateDependencies(
+        'gradebook_columns("quiz-?")',
+        -1,
+        [...columns, { ...columns[0], id: 99, slug: "quiz-?" }],
+        assignments
+      );
+      expect(res.valid).toBe(true);
+      expect(res.dependencies).toEqual({ gradebook_columns: [99] });
+    });
 
     it("still expands * globs that also use classes, as evaluation does via minimatch", () => {
       const res = extractAndValidateDependencies('sum(gradebook_columns("hw-[12]*"))', -1, columns, assignments);

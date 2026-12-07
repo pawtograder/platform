@@ -1004,10 +1004,14 @@ export function preflightGradebookSchemaPlan(
   const prefixChange = plan.gradebook_changes.expression_prefix;
   const effectivePrefix = prefixChange ? (prefixChange.to as string | null) : currentPrefix;
   const schemaPrefix = desired.gradebook?.expression_prefix;
+  let prefixSyntaxReported = false;
   if (schemaPrefix !== undefined && schemaPrefix !== null) {
     // Same check as `gradebook update --expression-prefix`.
     const check = tools.validateRenderExpression("0", schemaPrefix);
-    if (!check.valid) errors.push(`Invalid expression_prefix syntax: ${check.error}`);
+    if (!check.valid) {
+      errors.push(`Invalid expression_prefix syntax: ${check.error}`);
+      prefixSyntaxReported = true;
+    }
   }
 
   // Column universes. Existing columns keep their ids; new columns get synthetic negative ids.
@@ -1053,6 +1057,38 @@ export function preflightGradebookSchemaPlan(
     plan.topics_changes.filter((t) => t.action === "delete" && t.id !== undefined).map((t) => t.id as number)
   );
   const ruleManaged = ruleManagedStandingColumns(current, desired, (id) => prunedTopicIds.has(id));
+
+  // Document validation sees only the listed topics. A topic kept because --prune is off still
+  // owns its standing column, so check column roles across the final topic list, as the RPC does.
+  {
+    const finalTopics = desiredTopicList(current, desired, (id) => prunedTopicIds.has(id));
+    const standingOf = new Map<string, string>();
+    for (const t of finalTopics) {
+      if (!t.standing_column) continue;
+      const other = standingOf.get(t.standing_column);
+      if (other !== undefined) {
+        errors.push(
+          `Column "${t.standing_column}" would be the standing column of both topic "${other}" and topic "${t.name}"`
+        );
+      } else {
+        standingOf.set(t.standing_column, t.name);
+      }
+    }
+    for (const t of finalTopics) {
+      for (const a of t.attempts) {
+        const standingTopic = standingOf.get(a.column);
+        if (standingTopic !== undefined) {
+          errors.push(
+            `Column "${a.column}" would be both the standing column of topic "${standingTopic}" and an attempt of topic "${t.name}"` +
+              (desired.topics?.some((d) => d.name.toLowerCase() === standingTopic.toLowerCase())
+                ? ""
+                : ` (topic "${standingTopic}" is kept because it is not in the schema; list it with another standing column, or use --prune)`)
+          );
+        }
+      }
+    }
+  }
+
   const dependencies: Record<string, SlugDependencies | null> = {};
   const dependencyRefresh: string[] = [];
   const edges = new Map<string, string[]>();
@@ -1060,17 +1096,25 @@ export function preflightGradebookSchemaPlan(
   // A prefix that reads columns or assignments is evaluated with every expression, but a
   // rule-managed standing column stores only its attempt ids (the database regenerates them), so
   // recalculation does not load what the prefix reads for it. Say so instead of failing silently.
-  if (effectivePrefix && effectivePrefix.trim() !== "" && ruleManaged.size > 0) {
+  if (effectivePrefix && effectivePrefix.trim() !== "" && !prefixSyntaxReported) {
     const prefixOnly = resolve("0", desiredUniverse, desiredSlugById, effectivePrefix);
-    if (prefixOnly.ok && prefixOnly.deps) {
+    const standingList = [...ruleManaged.keys()].map((s) => `"${s}"`).join(", ");
+    if (!prefixOnly.ok) {
+      // Computed columns that are re-resolved report this too, but rule-managed standings are
+      // skipped by preflight, so without this a prefix they cannot evaluate would pass silently.
+      const msg =
+        `expression_prefix does not resolve: ${prefixOnly.error}` +
+        (ruleManaged.size > 0 ? ` (rule-managed standing column(s) ${standingList} would fail to calculate)` : "");
+      if (prefixChange) errors.push(msg);
+      else if (ruleManaged.size > 0) warnings.push(msg);
+    } else if (prefixOnly.deps && ruleManaged.size > 0) {
       const read = [
         ...prefixOnly.deps.gradebook_columns.map((s) => `"${s}"`),
         ...prefixOnly.deps.assignments.map((id) => `assignment ${id}`)
       ];
       warnings.push(
-        `expression_prefix reads ${read.join(", ")}, but rule-managed standing column(s) ${[...ruleManaged.keys()]
-          .map((s) => `"${s}"`)
-          .join(", ")} store only their attempt dependencies, so recalculation does not load those values for them. ` +
+        `expression_prefix reads ${read.join(", ")}, but rule-managed standing column(s) ${standingList} ` +
+          `store only their attempt dependencies, so recalculation does not load those values for them. ` +
           `If the prefix dereferences them (e.g. .score), those standing columns will fail to calculate.`
       );
     }
@@ -1300,6 +1344,7 @@ export interface GradebookSchemaRpcPlan {
   auto_group?: boolean;
   /** Feature flag values the plan was computed from; the RPC rejects the plan (PT409) if they changed. */
   expected_features?: Record<string, boolean>;
+  set_features?: Record<string, boolean>;
 }
 
 /** True when the RPC has structural work to do (everything except feature flags). */

@@ -1268,9 +1268,9 @@ async function runSchemaApplyRpc(
  * need `confirm: true` on this request, checked against that live plan before any write. Every
  * structural change and gradebook setting is applied by `cli_gradebook_schema_apply` in one
  * transaction that refuses to run if the gradebook changed since the plan was computed. Turning
- * column groups on without listing `groups` auto-groups the gradebook inside that same transaction.
- * Feature flags (instructor-only) are set afterwards through merge_class_feature, so a failed
- * structural apply leaves the flags untouched and a re-run plans the same work again.
+ * column groups on without listing `groups` auto-groups the gradebook inside that same transaction,
+ * after the columns are created and ordered. Feature flags (instructor-only, checked here) are
+ * written last in the same transaction, so the apply lands as a whole or not at all.
  */
 async function handleGradebookSchemaApply(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
   const { supabase, classData, gradebook } = await loadGradebookContext(ctx, params);
@@ -1323,12 +1323,14 @@ async function handleGradebookSchemaApply(ctx: MCPAuthContext, params: Record<st
     await assertUserIsClassInstructor(supabase, ctx.userId, classData.id);
   }
 
+  const setFeatures = Object.fromEntries(diff.feature_changes.map((f) => [f.feature, f.to]));
   let result: Json | null = null;
-  if (structuralWork || autoGroup) {
+  {
     const rpcPlan: GradebookSchemaRpcPlan = {
       ...planning.rpcPlan,
       ...(autoGroup ? { auto_group: true } : {}),
-      expected_features: planning.features
+      expected_features: planning.features,
+      ...(diff.feature_changes.length > 0 ? { set_features: setFeatures } : {})
     };
     const { data, error } = await supabase.rpc("cli_gradebook_schema_apply", {
       p_class_id: classData.id,
@@ -1351,28 +1353,7 @@ async function handleGradebookSchemaApply(ctx: MCPAuthContext, params: Record<st
     result = data;
   }
 
-  const featuresApplied: FeatureChangePlan[] = [];
-  if (diff.feature_changes.length > 0) {
-    const userClient = await createAuthenticatedSupabaseClient(ctx.userId);
-    for (const change of diff.feature_changes) {
-      const { error } = await userClient.rpc("merge_class_feature", {
-        p_class_id: classData.id,
-        p_name: change.feature,
-        p_enabled: change.to
-      });
-      if (error) {
-        const done = featuresApplied.map((f) => `${f.feature}=${f.to}`).join(", ");
-        throw new CLICommandError(
-          `Failed to set feature ${change.feature}=${change.to}: ${error.message}\n` +
-            (result !== null ? "The structural changes were applied. " : "") +
-            (done ? `Feature flag changes already applied: ${done}. ` : "") +
-            "Re-run the apply to finish.",
-          500
-        );
-      }
-      featuresApplied.push(change);
-    }
-  }
+  const featuresApplied: FeatureChangePlan[] = diff.feature_changes;
 
   return {
     success: true,
@@ -1381,6 +1362,7 @@ async function handleGradebookSchemaApply(ctx: MCPAuthContext, params: Record<st
       applied: true,
       diff,
       dependency_refresh: dependencyRefresh,
+      ...(autoGroup ? { auto_group: true } : {}),
       features_applied: featuresApplied,
       result
     }

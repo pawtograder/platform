@@ -259,6 +259,44 @@ describe("gradebook command outcomes", () => {
 
       expect(stdout.join("\n")).toMatch(/already matches schema/);
     });
+
+    it("--wait keeps a refresh-only apply's result when polling fails, and exits nonzero", async () => {
+      const file = path.join(dir, "schema.yml");
+      fs.writeFileSync(file, "columns: []\n");
+      apiCallMock.mockImplementation(async (command: string) => {
+        if (command === "gradebook.schema.apply")
+          return { applied: true, diff: { total_operations: 0, warnings: [] }, dependency_refresh: ["final"] };
+        if (command === "gradebook.recalc.status") throw new Error("Permission denied: token expired");
+        throw new Error(`unexpected call ${command}`);
+      });
+
+      await runGradebook(["schema", "apply", "-c", "1", "--file", file, "--yes", "--wait"]);
+
+      expect(exitCode).toBeUndefined();
+      expect(process.exitCode).toBe(1);
+      expect(stdout.join("\n")).toMatch(/Refresh stored dependencies: final/);
+      expect(stderr.join("\n")).toMatch(/schema was applied, but waiting for recalculation failed: Permission denied/);
+    });
+
+    it("previews automatic grouping alongside the feature change", async () => {
+      const file = path.join(dir, "schema.yml");
+      fs.writeFileSync(file, "columns: []\n");
+      apiCallMock.mockResolvedValue({
+        applied: false,
+        auto_group: true,
+        diff: {
+          total_operations: 1,
+          warnings: [],
+          feature_changes: [{ feature: "gradebook-column-groups", from: false, to: true }]
+        }
+      });
+
+      await runGradebook(["schema", "apply", "-c", "1", "--file", file, "--dry-run"]);
+
+      const text = stdout.join("\n");
+      expect(text).toMatch(/Feature gradebook-column-groups: false -> true/);
+      expect(text).toMatch(/Auto-create column groups/);
+    });
   });
 
   it("gradebook update prints planner warnings and dependency refreshes after a live prefix change", async () => {

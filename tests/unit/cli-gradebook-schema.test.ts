@@ -520,6 +520,16 @@ describe("gradebookSchema", () => {
       const preflight = preflightGradebookSchemaPlan(current, desired, diff, tools);
       expect(preflight.warnings.filter((w) => w.includes("expression_prefix reads"))).toEqual([]);
     });
+
+    it("refuses a new prefix that names no column, naming the standing columns it breaks", () => {
+      const current = makeCurrentState();
+      const desired = docWithPrefix(current, 'x = gradebook_columns("absent").score');
+      const diff = computeGradebookSchemaDiff(current, desired, { prune: false });
+      const preflight = preflightGradebookSchemaPlan(current, desired, diff, tools);
+      expect(preflight.errors).toContainEqual(
+        expect.stringMatching(/expression_prefix does not resolve: .*absent.*"topic-coupling" would fail to calculate/)
+      );
+    });
   });
 
   describe("desired-state preflight", () => {
@@ -542,6 +552,30 @@ describe("gradebookSchema", () => {
       const diff = computeGradebookSchemaDiff(current, desired, { prune });
       return { diff, preflight: preflightGradebookSchemaPlan(current, desired, diff, tools) };
     };
+
+    it("refuses an attempt that is still the standing column of a topic kept without --prune", () => {
+      const current = makeCurrentState();
+      const desired: GradebookSchemaDocument = {
+        schema_version: 1,
+        columns: current.columns.map((c) => ({ slug: c.slug, name: c.name })),
+        topics: [
+          {
+            name: "Other",
+            standing_column: null,
+            standing_rule: null,
+            attempts: [{ column: "topic-coupling", attempt_number: 1 }]
+          }
+        ]
+      };
+      const kept = run(current, desired, false).preflight;
+      expect(kept.errors).toContainEqual(
+        expect.stringContaining(
+          '"topic-coupling" would be both the standing column of topic "Coupling" and an attempt of topic "Other"'
+        )
+      );
+      const pruned = run(current, desired, true).preflight;
+      expect(pruned.errors.filter((e) => e.includes("would be both"))).toEqual([]);
+    });
 
     it("#8: refuses to prune a column a retained expression still needs", () => {
       const current = calcState();

@@ -114,10 +114,21 @@ export function buildSchemaCommands(yargs: Argv): Argv {
           };
 
           if (!args.dryRun && args.wait && data.applied) {
-            data.wait = await waitForRecalc(args.class as string, {
-              timeoutSeconds: args.waitTimeout as number,
-              quiet: Boolean(args.json)
-            });
+            // The apply has committed; a polling failure must not hide its result.
+            try {
+              data.wait = await waitForRecalc(args.class as string, {
+                timeoutSeconds: args.waitTimeout as number,
+                quiet: Boolean(args.json)
+              });
+            } catch (err) {
+              data.wait_error = err instanceof Error ? err.message : String(err);
+              process.exitCode = 1;
+              // stderr, so `--json` stdout stays parseable.
+              logger.error(
+                `The schema was applied, but waiting for recalculation failed: ${data.wait_error}. ` +
+                  "Check with `pawtograder gradebook recalc status`."
+              );
+            }
           }
 
           if (emitJson(args, data)) return;
@@ -157,6 +168,9 @@ export function buildSchemaCommands(yargs: Argv): Argv {
           for (const f of diff.feature_changes ?? []) {
             logger.info(`Feature ${f.feature}: ${f.from} -> ${f.to}`);
           }
+          // Independent of the operation count: enabling groups counts as an operation, but the
+          // grouping it triggers is not in the diff.
+          if (autoGroup) logger.info("Auto-create column groups (no groups listed; groups are being enabled)");
           if ((diff.columns_to_create?.length ?? 0) > 0) {
             logger.info(
               `Columns to create (${diff.columns_to_create!.length}): ${diff.columns_to_create!.map((c) => c.slug).join(", ")}`
