@@ -185,6 +185,62 @@ test.describe("A dead extraction does not lock the exam (#1445)", () => {
     });
   });
 
+  test("a job released back to the queue keeps its clock and is not killed on created_at", async () => {
+    // release() hands a job back for the dispatcher's retry. It used to clear started_at as it
+    // did so, which sent the row's clock back to created_at: a job that had waited out a long
+    // backlog before a recent claim was then reclaimed as stale while its own retry was still
+    // pending, and the retry found no queued row and dropped the rest of the extraction.
+    // Keeping started_at is what makes coalesce(started_at, created_at) mean "last sign of life"
+    // on this path too, which is what the function's comment claims it means.
+    await inRolledBackTx(async (db) => {
+      await seedExam(db, { pages: 2 });
+      const retrying = await enqueue(db);
+      // Queued an hour ago, claimed a minute ago, then released: exactly what release() leaves.
+      await db.query(
+        `update public.exam_template_extraction_jobs
+            set status='queued',
+                created_at = now() - interval '60 minutes',
+                started_at = now() - interval '1 minute'
+          where id=$1`,
+        [retrying]
+      );
+
+      expect(await enqueue(db)).toBe(retrying);
+      const { rows } = await db.query<{ status: string }>(
+        `select status from public.exam_template_extraction_jobs where id=$1`,
+        [retrying]
+      );
+      expect(rows[0].status).toBe("queued");
+      expect(await liveJobCount(db)).toBe(1);
+    });
+  });
+
+  test("a queued job no worker ever claimed does expire on its own age", async () => {
+    // The deliberate exception, stated in the migration's comment. started_at is null because
+    // nothing ever claimed it, so there is no silence to measure. If its queue message was lost
+    // nothing ever will claim it, and a queued row that never expires holds the partial unique
+    // index and locks Auto-extract for the exam forever. Expiring on age is the only way back.
+    await inRolledBackTx(async (db) => {
+      await seedExam(db, { pages: 2 });
+      const lost = await enqueue(db);
+      await db.query(
+        `update public.exam_template_extraction_jobs
+            set status='queued',
+                created_at = now() - interval '11 minutes',
+                started_at = null
+          where id=$1`,
+        [lost]
+      );
+
+      expect(await enqueue(db)).not.toBe(lost);
+      const { rows } = await db.query<{ status: string }>(
+        `select status from public.exam_template_extraction_jobs where id=$1`,
+        [lost]
+      );
+      expect(rows[0].status).toBe("failed");
+    });
+  });
+
   test("a claimed job that goes quiet for the window is still reclaimed", async () => {
     // The other half: timing from started_at must not make a dead worker unreclaimable.
     await inRolledBackTx(async (db) => {

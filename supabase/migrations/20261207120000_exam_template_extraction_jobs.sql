@@ -85,6 +85,16 @@ create policy exam_template_extraction_jobs_srv
 -- second job and the exam gets two paid extractions at once, which is the one thing this table
 -- exists to prevent. started_at is set when the worker claims the job, so
 -- coalesce(started_at, created_at) measures the silence rather than the age of the row.
+--
+-- One case does still time from created_at: a job no worker has ever claimed, where started_at is
+-- null. That is deliberate rather than an oversight in the sentence above. If such a job's queue
+-- message was lost, nothing will ever claim it, and a queued row that never expires holds the
+-- partial unique index and locks Auto-extract for that exam forever, which is the failure this
+-- function exists to undo. So an unclaimed job expires on its own age. The cost is that a job
+-- still waiting behind a long backlog can be failed while it is merely queued: the instructor
+-- loses a place in line and no work, because Auto-extract is idempotent and queues again. A
+-- released job is not in this case. release() leaves started_at alone, so its clock keeps running
+-- from the last claim rather than resetting to the age of the row.
 create or replace function public.exam_reclaim_stale_extraction_jobs(p_exam_id bigint)
 returns integer
 language plpgsql

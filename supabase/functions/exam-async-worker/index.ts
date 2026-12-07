@@ -18,6 +18,7 @@ import {
   TemplateExtractError,
   templateExtractGroupCount,
   wordsInRegion,
+  type ExamVisionProvider,
   type NormRect,
   type PageImage
 } from "../_shared/examVision.ts";
@@ -26,7 +27,7 @@ import { mapRectToScan, wordsToTemplate } from "../_shared/examRegistration.ts";
 import { alignBatch, loadTemplates, ocrWords, requireAligned, toOcrData } from "./pageAlignment.ts";
 import { downloadImage, downloadImageCached } from "./storage.ts";
 import { holdLease, type Lease } from "../_shared/examWorkerLease.ts";
-import { EXTRACTION_JOBS, failExtractionJobOnGiveUp } from "./extractionJobFailure.ts";
+import { EXTRACTION_JOBS, failExtractionJobOnGiveUp, releaseExtractionJob } from "./extractionJobFailure.ts";
 
 declare const EdgeRuntime: { waitUntil(promise: Promise<unknown>): void };
 
@@ -1012,15 +1013,11 @@ async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise
   // dispatcher is about to requeue; without it the requeued message would find 'running' and the
   // claim above would make it a no-op, so the retry budget would silently buy nothing.
   const release = async () => {
-    const { error } = await admin
-      .from(EXTRACTION_JOBS)
-      .update({ status: "queued", started_at: null })
-      .eq("id", jobId)
-      .eq("status", "running");
     // Nothing useful to throw at: the caller is already on its way out with the real error, and a
     // retry would find 'running' and skip the job either way. Say so loudly, and let the stale
-    // reclaim pick the row up. started_at is already set, so the 10-minute clock is running.
-    if (error) log(`extract_template job=${jobId} could not be released: ${error.message}`);
+    // reclaim pick the row up. releaseExtractionJob says why started_at survives a release.
+    const err = await releaseExtractionJob(admin, jobId);
+    if (err) log(`extract_template job=${jobId} could not be released: ${err.message}`);
   };
 
   const { data: pages, error: pagesErr } = await admin
@@ -1053,24 +1050,36 @@ async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise
     .eq("status", "running");
   if (totalErr) log(`extract_template job=${jobId} could not record groups_total: ${totalErr.message}`);
 
+  // Everything between the claim and the extractor runs under one release boundary. A throw in
+  // here left the row 'running' with nothing to redeliver: the requeued message re-claims on
+  // `status = 'queued'` and skips it, so the job sat until the 10 minute reclaim instead of
+  // failing now. Two paths reach it and neither is hypothetical. `arrayBuffer()` can reject on a
+  // page that downloaded, and `getExamVisionProvider()` throws when EXAM_VISION_PROVIDER or
+  // GOOGLE_API_KEY is unset, which is a misconfigured deploy rather than a bad exam and so fails
+  // every job until someone fixes the environment.
   const images: PageImage[] = [];
-  for (const p of pages) {
-    const { data, error: dlErr } = await admin.storage.from("exam-templates").download(p.image_path);
-    // Fail loudly, as the HTTP function did: skipping a page silently would feed the extractor a
-    // partial template and drop that page's questions and regions.
-    if (dlErr || !data) {
-      await release();
-      throw new Error(`download template page ${p.image_path} failed: ${dlErr?.message ?? "no data"}`);
+  let provider: ExamVisionProvider;
+  try {
+    for (const p of pages) {
+      const { data, error: dlErr } = await admin.storage.from("exam-templates").download(p.image_path);
+      // Fail loudly, as the HTTP function did: skipping a page silently would feed the extractor a
+      // partial template and drop that page's questions and regions.
+      if (dlErr || !data) {
+        throw new Error(`download template page ${p.image_path} failed: ${dlErr?.message ?? "no data"}`);
+      }
+      images.push({
+        name: p.image_path,
+        bytes: new Uint8Array(await data.arrayBuffer()),
+        width: p.width ?? 0,
+        height: p.height ?? 0
+      });
     }
-    images.push({
-      name: p.image_path,
-      bytes: new Uint8Array(await data.arrayBuffer()),
-      width: p.width ?? 0,
-      height: p.height ?? 0
-    });
+    provider = getExamVisionProvider();
+  } catch (err) {
+    await release();
+    throw err;
   }
 
-  const provider = getExamVisionProvider();
   try {
     const tree = await provider.extractTemplate(images, async (progress) => {
       await admin
