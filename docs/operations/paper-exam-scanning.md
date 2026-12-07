@@ -45,7 +45,7 @@ log.
 | Line                                                 | Means                                                                                 |
 | ---------------------------------------------------- | ------------------------------------------------------------------------------------- |
 | `run start`                                          | An invocation began                                                                   |
-| `pass N: read M message(s)`                          | What one queue read returned. Not queue depth                                         |
+| `read 0 message(s)`                                  | The queue was empty, so the run stopped. Printed only then                            |
 | `handling <method> msg_id=.. batch=.. read_ct=..`    | Printed before the handler, so a message that kills the isolate still leaves its name |
 | `retry N for <method> (batch B) in Ds: <error>`      | A transient failure requeued. **Not** an incident on its own                          |
 | `rate-limit retry N for <method> (batch B) in Ds`    | The provider asked us to slow down                                                    |
@@ -53,6 +53,21 @@ log.
 
 `read_ct` is the one to watch. A climbing `read_ct` on the same `msg_id` is the shape of a poison
 pill, and at 8 (`PGMQ_MAX_READ_CT`) the worker gives up on it.
+
+**Lease lines**, added by #1158. `process_page` and `match` run under a claim, and every queue
+disposition is checked against it, so a worker that lost its message changes nothing. Four lines
+say that happened:
+
+| Line                                                        | Means                                                      |
+| ----------------------------------------------------------- | ---------------------------------------------------------- |
+| `ack of msg N: another reader holds it now`                 | Finished the work, but another reader owns the message now |
+| `requeue of msg N: another reader holds it now`             | Same, on the retry path                                    |
+| `give-up of msg N: another reader holds it now; leaving...` | Same, on the give-up path; the holder disposes of it       |
+| `... (msg N); stopping, leaving the message to its holder`  | Noticed mid-handler and stopped                            |
+
+**None of these is an error.** They are the lease doing its job after a worker was slow or
+restarted, and the message is being handled by whoever holds it now. A burst of them means workers
+are overlapping, which is worth a look only if batches are also not advancing.
 
 **Sentry**, where every event carries `function=exam-async-worker` plus `exam_method` and
 `batch_id`, and, since #1293, an `attempt` tag saying which try gave up. Only give-ups are reported.
@@ -76,9 +91,16 @@ per submission**. For a 200-student, 4-page exam that is roughly **35 minutes fo
 batch that has been in `ocr` for twenty minutes is probably fine. One that has been there for three
 hours is not.
 
-The worker reads 5 messages at a time for up to 50 passes per invocation, with a 120 second
-visibility timeout. A message whose worker is killed mid-flight is never archived, so it reappears
-after 120 seconds and the next invocation picks it up. **Nothing is lost when the worker dies.** It
+The worker reads **one message at a time**, up to 250 per invocation, each read starting a 120
+second visibility window. It used to read 5 at once, and #1158 changed that because a read starts
+the clock on every message it returns: behind slow provider calls the four still waiting their turn
+came back while queued, a second invocation ran them too, and an invocation that stopped stranded
+all five for the whole window.
+
+How fast a dead worker's message comes back now depends on the method. `process_page` and `match`
+hold a renewable **30 second** lease while they run (`_shared/examWorkerLease.ts`), so a worker that
+dies hands those back in about 30 seconds. `finalize` and `extract_template` are not leased and
+still rely on the 120 second read window. **Nothing is lost when the worker dies** either way. It
 just gets slower.
 
 ## Checking it by hand
@@ -143,12 +165,12 @@ limit 50;
 ```
 
 Almost every row corresponds to a batch that was also set to `error`. The exception is a batch
-already in `completed`: `setBatchError` ends with `.neq('status', 'completed')` (`index.ts:167`), so
+already in `completed`: `setBatchError` ends with `.neq('status', 'completed')` (`index.ts:187`), so
 a late or duplicate finalize that read the row before it was stamped reaches the DLQ and Sentry
 without changing the batch. A DLQ row pointing at a `completed` batch is that case, not corruption.
 `envelope` holds the original message, so a reproduction does not need the queue.
 
-`error_type` is the error's class name (`index.ts:128`), which identifies two of the four give-up
+`error_type` is the error's class name (`index.ts:148`), which identifies two of the four give-up
 paths and not the other two. Read the row like this:
 
 | Give-up path                | How to recognize it                                           |
@@ -194,6 +216,12 @@ batch showing an error**, and expect it to sit in `ocr` for all of it. If the st
 moved and no error has appeared, check `ocr_pending` with the query above; if pages are still
 unread, find out whether the worker is running at all before anything else.
 
+**"Batch N is still being processed (status X); create submissions once it is back in review".**
+The trigger `trg_exam_scan_batch_refuse_finalize_before_review` (#1270, merged in #1319), which
+refuses a move to `finalizing` from `uploaded`, `ocr` or `matching`. Finalize is only valid out of
+`review`. This is the guard working, not a fault: something tried to finalize a batch that had gone
+back into processing. Let the batch reach `review` again and finalize from there.
+
 **Batch stuck in `uploaded`.** Nobody pressed Process, or the enqueue did not fire. Check the queue
 depth. An empty queue with a batch in `uploaded` means no message was ever sent.
 
@@ -203,7 +231,7 @@ At 8 reads the worker dead-letters it and sets the batch to `error`, and the env
 `handling` log line names the `batch` and the `method`, which is enough to reproduce. Do not simply
 delete the message: the batch would sit in a non-terminal status with nothing left to advance it.
 
-One thing to know before counting retries: `requeue()` sends a **fresh** PGMQ message, so `read_ct`
+One thing to know before counting retries: `replace()` (`requeue()` before #1158) sends a **fresh** PGMQ message, so `read_ct`
 resets to 0 on every requeue. The poison-pill guard therefore only catches messages that fail
 _before_ the handler requeues them. Budget exhaustion on the retry path is counted separately, by
 `retry_count` in the envelope, which is why both limits exist.
