@@ -2,9 +2,11 @@ import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import {
   deleteRepo,
   type ForgejoConfig,
-  listRecentCommitShas,
+  listRecentCommits,
   listRefTips,
+  lockRepo,
   readTopLevelTree,
+  type RecentCommit,
   type RefTip,
   revokeCollaborators,
   STALE_CLAIM_MINUTES
@@ -17,12 +19,12 @@ export type ForgejoRepositoryRow = { repository: string | null; synced_handout_s
 
 /** The Forgejo reads the checks make, swappable in tests. */
 export type ForgejoReads = {
-  commits: typeof listRecentCommitShas;
+  commits: typeof listRecentCommits;
   refs: typeof listRefTips;
   tree: typeof readTopLevelTree;
 };
 
-const forgejoReads: ForgejoReads = { commits: listRecentCommitShas, refs: listRefTips, tree: readTopLevelTree };
+const forgejoReads: ForgejoReads = { commits: listRecentCommits, refs: listRefTips, tree: readTopLevelTree };
 
 export type HandoutBaseline = {
   /** Newest first. */
@@ -67,7 +69,7 @@ async function matchesHandoutTree(tree: string, baseline: HandoutBaseline): Prom
 export async function forgejoRepoHasOnlyHandoutCommits(
   config: ForgejoConfig,
   repository: string,
-  commits: string[] | null,
+  commits: RecentCommit[] | null,
   baseline: HandoutBaseline,
   syncedHandoutSha: string | null,
   tree: typeof readTopLevelTree = readTopLevelTree
@@ -75,14 +77,21 @@ export async function forgejoRepoHasOnlyHandoutCommits(
   if (!commits || commits.length === 0) return true;
   if (commits.length === 1) {
     const [only] = commits;
-    if (baseline.shas.includes(only) || only === syncedHandoutSha) return true;
-    const files = await tree(config, repository, only);
+    if (baseline.shas.includes(only.sha) || only.sha === syncedHandoutSha) return true;
+    // Forgejo may send fewer commits than asked for ([api].MAX_RESPONSE_ITEMS), so one commit is the whole
+    // history only when it has no parent. A generated commit has none.
+    if (!only.root) return false;
+    const files = await tree(config, repository, only.sha);
     return files !== null && (await matchesHandoutTree(files, baseline));
   }
-  return hasOnlyHandoutCommits(commits, baseline.oldest, syncedHandoutSha);
+  return hasOnlyHandoutCommits(
+    commits.map((c) => c.sha),
+    baseline.oldest,
+    syncedHandoutSha
+  );
 }
 
-/** Deleting a repo deletes every ref, and listRecentCommitShas reads only the default branch. */
+/** Deleting a repo deletes every ref, and listRecentCommits reads only the default branch. */
 export function forgejoRefsHaveOnlyCheckedCommits(
   tips: RefTip[] | null,
   defaultBranch: string[],
@@ -106,7 +115,13 @@ export async function forgejoRepoIsUntouched(
     return false;
   }
   if (!commits || commits.length === 0) return true;
-  return forgejoRefsHaveOnlyCheckedCommits(await reads.refs(config, repository), commits, baseline, syncedHandoutSha);
+  const tips = await reads.refs(config, repository);
+  return forgejoRefsHaveOnlyCheckedCommits(
+    tips,
+    commits.map((c) => c.sha),
+    baseline,
+    syncedHandoutSha
+  );
 }
 
 /**
@@ -130,8 +145,8 @@ export async function assertForgejoRepositoriesHaveOnlyTemplateCommits(
   }
   let baseline: HandoutBaseline;
   try {
-    const shas = await reads.commits(config, templateRepo);
-    baseline = handoutBaseline(shas, (sha) => reads.tree(config, templateRepo, sha));
+    const commits = await reads.commits(config, templateRepo);
+    baseline = handoutBaseline(commits?.map((c) => c.sha) ?? null, (sha) => reads.tree(config, templateRepo, sha));
   } catch (error) {
     console.error("Error reading the Forgejo handout's commits:", error);
     throw new UserVisibleError(
@@ -181,6 +196,23 @@ export function forgejoUntouchedRecheck(
   };
 }
 
+/**
+ * Stops every student push before the last check. The archive flag makes Forgejo refuse each new push request,
+ * even one from a student forgejo-reconciler grants write again after this (a provisioning pass that read its
+ * backlog before the assignment was deleted). Removing the collaborators refuses a push that was already
+ * uploading: Forgejo's pre-receive hook checks the pusher's access, not the archive flag. A repo that ends up
+ * archived by the reconciler instead needs nothing undone: archiveRepo renames an archived repo too.
+ */
+export async function lockOutStudents(
+  config: ForgejoConfig,
+  repository: string,
+  lock: typeof lockRepo = lockRepo,
+  revoke: typeof revokeCollaborators = revokeCollaborators
+): Promise<void> {
+  await lock(config, repository);
+  await revoke(config, repository);
+}
+
 export type ForgejoCleanupCounts = { deleted: number; queued: number; skipped: number };
 
 /**
@@ -190,8 +222,8 @@ export type ForgejoCleanupCounts = { deleted: number; queued: number; skipped: n
  * archiving (and may already have renamed, freeing its name for a new repo) is never deleted here. Anything not
  * deleted here stays queued, and the reconciler archives it.
  *
- * Forgejo's DELETE has no condition to make it fail when the repo changed. So the students' push access is taken
- * away before the last check, and nothing they push can land between that check and the DELETE.
+ * Forgejo's DELETE has no condition to make it fail when the repo changed. So students are locked out
+ * (lockOutStudents) before the last check, and nothing they push can land between that check and the DELETE.
  */
 export async function deleteForgejoRepositoriesSynchronously(
   supabase: SupabaseClient<Database>,
@@ -199,7 +231,7 @@ export async function deleteForgejoRepositoriesSynchronously(
   targets: GitHubRepoTarget[],
   untouched: (target: GitHubRepoTarget) => Promise<boolean>,
   remove: typeof deleteRepo = deleteRepo,
-  revoke: typeof revokeCollaborators = revokeCollaborators,
+  lockOut: typeof lockOutStudents = lockOutStudents,
   now: () => Date = () => new Date()
 ): Promise<ForgejoCleanupCounts> {
   const counts: ForgejoCleanupCounts = { deleted: 0, queued: 0, skipped: 0 };
@@ -236,8 +268,7 @@ export async function deleteForgejoRepositoriesSynchronously(
       }
       let stillUntouched = false;
       try {
-        // The archive the reconciler does instead removes the collaborators too, so this needs no undoing.
-        if (target.kind === "student") await revoke(config, name);
+        if (target.kind === "student") await lockOut(config, name);
         stillUntouched = await untouched(target);
       } catch (recheckError) {
         console.warn(`Couldn't lock or recheck ${name} for student work before deleting it:`, recheckError);

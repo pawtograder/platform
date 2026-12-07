@@ -956,15 +956,18 @@ export async function archiveRepo(
   return destination;
 }
 
+/** `root`: the commit has no parent, so the history ends there. */
+export type RecentCommit = { sha: string; root: boolean };
+
 /**
- * SHAs of the newest commits on the default branch, newest first: one page, at most `limit` (Forgejo may cap it
- * lower at [api].MAX_RESPONSE_ITEMS). Null when the repo is gone, and empty when it has no commits yet (409).
+ * The newest commits on the default branch, newest first: one page, at most `limit` (Forgejo may cap it lower at
+ * [api].MAX_RESPONSE_ITEMS). Null when the repo is gone, and empty when it has no commits yet (409).
  */
-export async function listRecentCommitShas(
+export async function listRecentCommits(
   config: ForgejoConfig,
   repository: string,
   limit = 100
-): Promise<string[] | null> {
+): Promise<RecentCommit[] | null> {
   const res = await forgejo(
     config,
     "GET",
@@ -975,7 +978,11 @@ export async function listRecentCommitShas(
     return res.status === 404 ? null : [];
   }
   if (!res.ok) throw await failure(res, "commits read");
-  return ((await res.json()) as { sha: string }[]).map((c) => c.sha);
+  return ((await res.json()) as { sha: string; parents?: unknown[] }[]).map((c) => ({
+    sha: c.sha,
+    // A commit Forgejo sends without its parents is not taken as a root.
+    root: Array.isArray(c.parents) && c.parents.length === 0
+  }));
 }
 
 type GitTreePage = {
@@ -985,8 +992,9 @@ type GitTreePage = {
 };
 
 /**
- * The top-level entries of a commit's tree, one `mode type sha\tpath` line each, sorted. Two commits with the
- * same files give the same string. Forgejo has no field that gives a commit's tree sha: the commits API puts the
+ * The top-level entries of a commit's tree as a JSON array of `[mode, type, sha, path]`, sorted. Two commits with
+ * the same files give the same string, and JSON escapes the tabs and newlines a filename may hold, so a crafted
+ * name can't make one tree read as another. Forgejo has no field that gives a commit's tree sha: the commits API puts the
  * commit's own sha in `commit.tree.sha`, and /git/trees/{commit} answers with the commit's sha too. The entries'
  * shas are real, and a subdirectory's sha covers everything under it. Null when the repo is gone.
  */
@@ -1003,14 +1011,14 @@ export async function readTopLevelTree(config: ForgejoConfig, repository: string
     if (!res.ok) throw await failure(res, "tree read");
     const body = (await res.json()) as GitTreePage;
     const batch = body.tree ?? [];
-    entries.push(...batch.map((e) => `${e.mode} ${e.type} ${e.sha}\t${e.path}`));
+    entries.push(...batch.map((e) => JSON.stringify([e.mode, e.type, e.sha, e.path])));
     // Forgejo says `truncated` on the last page too when it is exactly full, so the count ends the list as well.
     const total = body.total_count;
     if (!body.truncated || batch.length === 0 || (total !== undefined && entries.length >= total)) {
       if (total !== undefined && entries.length !== total) {
         throw new Error(`Forgejo tree read failed: got ${entries.length} of ${total} entries`);
       }
-      return entries.sort().join("\n");
+      return `[${entries.sort().join(",")}]`;
     }
   }
   throw new Error("Forgejo tree read failed: the list didn't end");
@@ -1030,6 +1038,21 @@ export async function revokeCollaborators(config: ForgejoConfig, repository: str
   );
   if (collaborators === null) return false;
   for (const { login } of collaborators) await removeCollaborator(config, repository, login);
+  return true;
+}
+
+/**
+ * Marks the repo archived where it is. Forgejo then refuses every git push request to it, from anyone, including
+ * a collaborator granted write afterwards. archiveRepo still renames an archived repo. False when it is gone.
+ */
+export async function lockRepo(config: ForgejoConfig, repository: string): Promise<boolean> {
+  const res = await forgejo(config, "PATCH", `/repos/${repoPath(repository)}`, { archived: true });
+  if (res.status === 404) {
+    await res.body?.cancel();
+    return false;
+  }
+  if (!res.ok) throw await failure(res, "repo lock");
+  await res.body?.cancel();
   return true;
 }
 

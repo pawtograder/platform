@@ -3,8 +3,9 @@ import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import {
   deleteRepo,
   type ForgejoConfig,
-  listRecentCommitShas,
+  listRecentCommits,
   listRefTips,
+  lockRepo,
   readTopLevelTree,
   type RefTip,
   revokeCollaborators
@@ -17,7 +18,8 @@ import {
   type ForgejoReads,
   forgejoRefsHaveOnlyCheckedCommits,
   forgejoUntouchedRecheck,
-  handoutBaseline
+  handoutBaseline,
+  lockOutStudents
 } from "./forgejoCleanup.ts";
 import type { GitHubRepoTarget } from "./repositoryCleanup.ts";
 
@@ -34,6 +36,8 @@ function forgejoAnswering(status: number, body: string, calls: string[] = []): F
     }
   };
 }
+
+const config = forgejoAnswering(500, "{}");
 
 /** Answers `METHOD /path` from the table, and 404 for anything else. */
 function forgejoRouting(answers: Record<string, () => Response>, calls: string[] = []): ForgejoConfig {
@@ -67,13 +71,20 @@ const README = {
 };
 const SRC = { path: "src", mode: "040000", type: "tree", size: 0, sha: "fecabd4c47112bad84fb2043e1986130030dabb7" };
 
-function commitEntry(repository: string, sha: string) {
+function commitEntry(repository: string, sha: string, parents: string[] = []) {
   return {
     url: `${API}/repos/${repository}/git/commits/${sha}`,
     sha,
-    commit: { tree: { url: `${API}/repos/${repository}/git/trees/${sha}`, sha } }
+    commit: { tree: { url: `${API}/repos/${repository}/git/trees/${sha}`, sha } },
+    parents: parents.map((parent) => ({ url: `${API}/repos/${repository}/git/commits/${parent}`, sha: parent }))
   };
 }
+
+/** What readTopLevelTree gives for a tree of README.md and src/. */
+const README_AND_SRC = JSON.stringify([
+  ["040000", "tree", SRC.sha, "src"],
+  ["100644", "blob", README.sha, "README.md"]
+]);
 
 function treePage(repository: string, sha: string, tree: unknown[] | null, page = 1, truncated = false) {
   return json({
@@ -86,18 +97,23 @@ function treePage(repository: string, sha: string, tree: unknown[] | null, page 
   });
 }
 
-Deno.test("listRecentCommitShas: newest first, null for a missing repo, empty for an empty one", async () => {
-  const calls: string[] = [];
-  const body = JSON.stringify([commitEntry("org/r", H2), commitEntry("org/r", H1)]);
-  assertEquals(await listRecentCommitShas(forgejoAnswering(200, body, calls), "org/r"), [H2, H1]);
-  assertEquals(calls, ["GET /repos/org/r/commits?limit=100&stat=false&verification=false&files=false"]);
-  assertEquals(await listRecentCommitShas(forgejoAnswering(404, "{}"), "org/r"), null);
-  assertEquals(
-    await listRecentCommitShas(forgejoAnswering(409, '{"message":"Git Repository is empty."}'), "org/r"),
-    []
-  );
-  await assertRejects(() => listRecentCommitShas(forgejoAnswering(500, "{}"), "org/r"));
-});
+Deno.test(
+  "listRecentCommits: newest first with root commits marked, null for a missing repo, empty for an empty one",
+  async () => {
+    const calls: string[] = [];
+    const body = JSON.stringify([commitEntry("org/r", H2, [H1]), commitEntry("org/r", H1), { sha: "noparents" }]);
+    assertEquals(await listRecentCommits(forgejoAnswering(200, body, calls), "org/r"), [
+      { sha: H2, root: false },
+      { sha: H1, root: true },
+      // Sent without its parents: not taken as a root.
+      { sha: "noparents", root: false }
+    ]);
+    assertEquals(calls, ["GET /repos/org/r/commits?limit=100&stat=false&verification=false&files=false"]);
+    assertEquals(await listRecentCommits(forgejoAnswering(404, "{}"), "org/r"), null);
+    assertEquals(await listRecentCommits(forgejoAnswering(409, '{"message":"Git Repository is empty."}'), "org/r"), []);
+    await assertRejects(() => listRecentCommits(forgejoAnswering(500, "{}"), "org/r"));
+  }
+);
 
 Deno.test(
   "readTopLevelTree: two commits with the same files read the same, though Forgejo gives commit shas",
@@ -118,7 +134,7 @@ Deno.test(
       calls
     );
     const handout = await readTopLevelTree(config, "course/handout", H2);
-    assertEquals(handout, `040000 tree ${SRC.sha}\tsrc\n100644 blob ${README.sha}\tREADME.md`);
+    assertEquals(handout, README_AND_SRC);
     assertEquals(await readTopLevelTree(config, "course/hw", GENERATED), handout);
     assertEquals((await readTopLevelTree(config, "course/handout", H1)) === handout, false);
     assertEquals(calls.length, 3);
@@ -140,10 +156,7 @@ Deno.test("readTopLevelTree: reads every page, and ends on the count when the la
     },
     calls
   );
-  assertEquals(
-    await readTopLevelTree(config, "o/r", GENERATED),
-    `040000 tree ${SRC.sha}\tsrc\n100644 blob ${README.sha}\tREADME.md`
-  );
+  assertEquals(await readTopLevelTree(config, "o/r", GENERATED), README_AND_SRC);
   assertEquals(calls.length, 2);
   const short = forgejoRouting({
     [`GET /repos/o/r/git/trees/${GENERATED}?page=1&per_page=1000`]: json({
@@ -157,12 +170,23 @@ Deno.test("readTopLevelTree: reads every page, and ends on the count when the la
   await assertRejects(() => readTopLevelTree(short, "o/r", GENERATED), Error, "got 1 of 2");
 });
 
+Deno.test("readTopLevelTree: a filename with a tab and a newline can't read as two entries", async () => {
+  // One entry whose name spells out the rest of a two-entry tree, in the line format this used to use.
+  const crafted = { ...SRC, path: `src\n100644 blob ${README.sha}\tREADME.md` };
+  const config = forgejoRouting({
+    [`GET /repos/o/r/git/trees/${GENERATED}?page=1&per_page=1000`]: treePage("o/r", GENERATED, [crafted])
+  });
+  const tree = await readTopLevelTree(config, "o/r", GENERATED);
+  assertEquals(tree === README_AND_SRC, false);
+  assertEquals(JSON.parse(tree!), [["040000", "tree", SRC.sha, crafted.path]]);
+});
+
 Deno.test(
   "Forgejo safety check, on Forgejo's own answers: a generated repo passes, one with other files refuses",
   async () => {
     const answers = (studentTree: unknown[]) => ({
       "GET /repos/course/handout/commits?limit=100&stat=false&verification=false&files=false": json([
-        commitEntry("course/handout", H2),
+        commitEntry("course/handout", H2, [H1]),
         commitEntry("course/handout", H1)
       ]),
       [`GET /repos/course/handout/git/trees/${H2}?page=1&per_page=1000`]: treePage("course/handout", H2, [README, SRC]),
@@ -202,6 +226,72 @@ Deno.test(
     );
   }
 );
+
+Deno.test(
+  "Forgejo safety check: one commit returned from a longer history refuses, even with the handout's files",
+  async () => {
+    // generated -> solution -> revert, on an instance whose MAX_RESPONSE_ITEMS sends one commit per page.
+    const REVERT = "4b1e0c9d2f3a4b5c6d7e8f90a1b2c3d4e5f6a7b8";
+    const SOLUTION = "8c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d";
+    const config = forgejoRouting({
+      "GET /repos/course/handout/commits?limit=100&stat=false&verification=false&files=false": json([
+        commitEntry("course/handout", H2, [H1]),
+        commitEntry("course/handout", H1)
+      ]),
+      [`GET /repos/course/handout/git/trees/${H2}?page=1&per_page=1000`]: treePage("course/handout", H2, [README, SRC]),
+      "GET /repos/course/hw/commits?limit=100&stat=false&verification=false&files=false": json([
+        commitEntry("course/hw", REVERT, [SOLUTION])
+      ]),
+      [`GET /repos/course/hw/git/trees/${REVERT}?page=1&per_page=1000`]: treePage("course/hw", REVERT, [README, SRC])
+    });
+    await assertRejects(
+      () =>
+        assertForgejoRepositoriesHaveOnlyTemplateCommits(
+          config,
+          [{ repository: "course/hw", synced_handout_sha: null }],
+          "course/handout"
+        ),
+      UserVisibleError,
+      "course/hw has been modified beyond the template"
+    );
+  }
+);
+
+Deno.test("lockRepo: marks the repo archived where it is, false when it is gone", async () => {
+  const calls: string[] = [];
+  const bodies: unknown[] = [];
+  const answering: ForgejoConfig = {
+    ...forgejoAnswering(404, "{}"),
+    fetch: (url, init) => {
+      const request = init as RequestInit | undefined;
+      calls.push(`${request?.method} ${String(url).replace(API, "")}`);
+      bodies.push(JSON.parse(String(request?.body)));
+      return Promise.resolve(new Response('{"archived":true}', { status: 200 }));
+    }
+  };
+  assertEquals(await lockRepo(answering, "org/r"), true);
+  assertEquals(calls, ["PATCH /repos/org/r"]);
+  assertEquals(bodies, [{ archived: true }]);
+  assertEquals(await lockRepo(forgejoAnswering(404, "{}"), "org/r"), false);
+  await assertRejects(() => lockRepo(forgejoAnswering(500, "{}"), "org/r"));
+});
+
+Deno.test("lockOutStudents: archives first, then removes the collaborators; a failed archive stops there", async () => {
+  const log: string[] = [];
+  const lock = (_c: ForgejoConfig, name: string) => {
+    log.push(`lock ${name}`);
+    return Promise.resolve(true);
+  };
+  const revoke = (_c: ForgejoConfig, name: string) => {
+    log.push(`revoke ${name}`);
+    return Promise.resolve(true);
+  };
+  await lockOutStudents(config, "org/a", lock, revoke);
+  assertEquals(log, ["lock org/a", "revoke org/a"]);
+  log.length = 0;
+  await assertRejects(() => lockOutStudents(config, "org/a", () => Promise.reject(new Error("500")), revoke));
+  assertEquals(log, []);
+});
 
 Deno.test("deleteRepo: true when deleted, false when already gone, and other failures throw", async () => {
   const calls: string[] = [];
@@ -243,11 +333,10 @@ Deno.test("revokeCollaborators: removes every collaborator on every page, false 
   await assertRejects(() => revokeCollaborators(forgejoAnswering(500, "{}"), "org/r"));
 });
 
-const config = forgejoAnswering(500, "{}");
-
 /**
  * Fake reads. Each repo lists its default branch newest first as "sha" or "sha:files"; commits with the same
- * files label have the same top-level tree, and a commit with no label has files no other commit has.
+ * files label have the same top-level tree, and a commit with no label has files no other commit has. The
+ * last commit listed is the root.
  */
 function fakeReads(map: Record<string, string[] | null | Error>, extraRefs: Record<string, RefTip[]> = {}) {
   const treeReads: string[] = [];
@@ -257,16 +346,17 @@ function fakeReads(map: Record<string, string[] | null | Error>, extraRefs: Reco
     return value == null ? null : value.map((entry) => entry.split(":"));
   };
   const reads: ForgejoReads = {
-    commits: async (_c, repository) => history(repository)?.map(([sha]) => sha) ?? null,
+    commits: async (_c, repository) =>
+      history(repository)?.map(([sha], i, all) => ({ sha, root: i === all.length - 1 })) ?? null,
     tree: async (_c, repository, sha) => {
       treeReads.push(`${repository}@${sha}`);
       const found = history(repository)?.find(([s]) => s === sha);
       return found ? (found[1] ?? `files-of-${repository}@${sha}`) : null;
     },
     refs: async (c, repository) => {
-      const shas = await reads.commits(c, repository);
-      if (shas === null) return null;
-      const main = shas.length > 0 ? [{ ref: "refs/heads/main", sha: shas[0] }] : [];
+      const branch = await reads.commits(c, repository);
+      if (branch === null) return null;
+      const main = branch.length > 0 ? [{ ref: "refs/heads/main", sha: branch[0].sha }] : [];
       return [...main, ...(extraRefs[repository] ?? [])];
     }
   };
@@ -450,7 +540,7 @@ Deno.test("Forgejo safety check: preflight runs concurrently with a five-request
         await new Promise((resolve) => setTimeout(resolve, 1));
         active--;
         checked++;
-        return ["h1"];
+        return [{ sha: "h1", root: true }];
       },
       refs: () => Promise.resolve([{ ref: "refs/heads/main", sha: "h1" }])
     }
@@ -521,7 +611,7 @@ function fakeSupabase(pending: Pending[], opts: { unclaimable?: number[]; saveEr
 }
 
 const untouched = () => Promise.resolve(true);
-const revoked = () => Promise.resolve(true);
+const lockedOut = () => Promise.resolve();
 
 const target = (fullName: string, kind: GitHubRepoTarget["kind"] = "student"): GitHubRepoTarget => {
   const [org, repo] = fullName.split("/");
@@ -546,8 +636,8 @@ Deno.test("small batch: each queued repo is claimed, locked, rechecked, deleted,
       return Promise.resolve(name !== "org/handout");
     },
     (_c, name) => {
-      log.push(`revoke ${name}`);
-      return Promise.resolve(true);
+      log.push(`lock out ${name}`);
+      return Promise.resolve();
     }
   );
   assertEquals(counts, { deleted: 1, queued: 0, skipped: 1 });
@@ -555,7 +645,7 @@ Deno.test("small batch: each queued repo is claimed, locked, rechecked, deleted,
   assertEquals(log, [
     "find org/a",
     "claim 1",
-    "revoke org/a",
+    "lock out org/a",
     "recheck org/a",
     "delete org/a",
     "done 1 archived_at if claim claim-1 pending true",
@@ -596,7 +686,7 @@ Deno.test(
       [target("org/a"), target("org/b")],
       untouched,
       remove,
-      () => Promise.reject(new Error("must not revoke"))
+      () => Promise.reject(new Error("must not lock out"))
     );
     // org/a is held by a live claim, so it stays queued; org/b has no pending entry, so it was already archived.
     assertEquals(counts, { deleted: 0, queued: 1, skipped: 1 });
@@ -617,7 +707,7 @@ Deno.test("small batch: a repo with a recorded archive destination is left to th
       removed.push(name);
       return Promise.resolve(false);
     },
-    revoked
+    lockedOut
   );
   assertEquals(removed, []);
   assertEquals(counts, { deleted: 0, queued: 1, skipped: 0 });
@@ -632,7 +722,7 @@ Deno.test("small batch: a failed delete stays queued and never throws", async ()
     [target("org/a")],
     untouched,
     () => Promise.reject(new Error("Forgejo 500")),
-    revoked
+    lockedOut
   );
   assertEquals(counts, { deleted: 0, queued: 1, skipped: 0 });
   assertEquals(log, ["find org/a", "claim 1"]);
@@ -648,7 +738,7 @@ Deno.test("small batch: failing to mark a deleted repo done still counts it dele
     [target("org/a")],
     untouched,
     () => Promise.resolve(true),
-    revoked
+    lockedOut
   );
   assertEquals(counts, { deleted: 1, queued: 0, skipped: 0 });
 });
@@ -666,7 +756,7 @@ Deno.test("small batch: a repo pushed to since the preflight is released for arc
         removed.push(n);
         return Promise.resolve(true);
       },
-      revoked
+      lockedOut
     );
     assertEquals(removed, []);
     assertEquals(counts, { deleted: 0, queued: 1, skipped: 0 });
