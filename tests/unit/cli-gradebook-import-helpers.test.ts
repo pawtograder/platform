@@ -3,6 +3,7 @@
  */
 
 import {
+  assertNoDuplicatePlanTargets,
   escapeCsvField,
   formatCsvRow,
   parseColumnMappings,
@@ -210,6 +211,31 @@ describe("gradebook CLI helpers", () => {
           is_missing: false
         }
       ]);
+    });
+  });
+
+  describe("assertNoDuplicatePlanTargets", () => {
+    it("rejects two rows for one student in a column that would be created", () => {
+      const csv = ["SID,Quiz", "10001,5", "10001,7"].join("\n");
+      const plan = planCsvImport(csv, roster, columns, { createMissingColumns: true });
+      expect(plan.columnsToCreate.map((c) => c.slug)).toEqual(["quiz"]);
+      expect(() => assertNoDuplicatePlanTargets(plan)).toThrow(
+        /1 cell\(s\) are targeted more than once[\s\S]*new column quiz \/ student 11111111-1111-1111-1111-111111111111 \(2x\)/
+      );
+    });
+
+    it("rejects duplicates in existing columns, labelled by slug", () => {
+      const csv = ["SID,hw-1", "10001,5", "10001,7"].join("\n");
+      const plan = planCsvImport(csv, roster, columns);
+      expect(() => assertNoDuplicatePlanTargets(plan, (id) => (id === 10 ? "hw-1" : `column ${id}`))).toThrow(
+        /hw-1 \/ student 11111111-1111-1111-1111-111111111111 \(2x\)/
+      );
+    });
+
+    it("accepts one value per student per column, including the same student across columns", () => {
+      const csv = ["SID,hw-1,Quiz", "10001,5,1", "10002,7,2"].join("\n");
+      const plan = planCsvImport(csv, roster, columns, { createMissingColumns: true });
+      expect(() => assertNoDuplicatePlanTargets(plan)).not.toThrow();
     });
   });
 });

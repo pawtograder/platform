@@ -32,6 +32,7 @@ import { buildRecalcCommands } from "./recalc";
 import {
   addClassOption,
   addWaitOptions,
+  assertNoDuplicatePlanTargets,
   DEFAULT_IMPORT_CHUNK_SIZE,
   exportTempPath,
   formatCsvRow,
@@ -304,7 +305,8 @@ export const builder = (yargs: Argv) => {
           // truncated export never replaces a previous complete one.
           if (outputPath) tempPath = exportTempPath(outputPath);
           const out: Writable = tempPath
-            ? (fileStream = fs.createWriteStream(tempPath, { encoding: "utf-8", flags: "wx" }))
+            ? // Owner-only: grades must not become readable by other local users while written or after the rename.
+              (fileStream = fs.createWriteStream(tempPath, { encoding: "utf-8", flags: "wx", mode: 0o600 }))
             : process.stdout;
           const cols = parseListArg(args.columns);
           const students = parseListArg(args.student);
@@ -572,6 +574,10 @@ export const builder = (yargs: Argv) => {
             );
           }
 
+          // Check duplicates (new columns by planned slug) before creating anything, in both modes.
+          const existingSlugById = new Map<number, string>(existingCols.map((c) => [c.id, c.slug]));
+          assertNoDuplicatePlanTargets(plan, (id) => existingSlugById.get(id) ?? `column ${id}`);
+
           const allUpdates: BulkCellUpdatePayload[] = [...plan.updates];
           const createdColumns: Array<{ id: number; slug: string; name: string }> = [];
 
@@ -614,12 +620,23 @@ export const builder = (yargs: Argv) => {
           if (bulkIncomplete) process.exitCode = 1;
 
           let waitResult: RecalcWaitOutcome | undefined;
+          let waitError: string | undefined;
           // An uncertain chunk may have enqueued recalculation its zero count does not show.
           if (!args.dryRun && args.wait && bulkRecalcMayBePending(bulkResult)) {
-            waitResult = await waitForRecalc(args.class as string, {
-              timeoutSeconds: args.waitTimeout as number,
-              quiet: Boolean(args.json)
-            });
+            // A polling failure must not hide what the import wrote (or may have written).
+            try {
+              waitResult = await waitForRecalc(args.class as string, {
+                timeoutSeconds: args.waitTimeout as number,
+                quiet: Boolean(args.json)
+              });
+            } catch (err) {
+              waitError = err instanceof Error ? err.message : String(err);
+              process.exitCode = 1;
+              // stderr, so `--json` stdout stays parseable.
+              logger.error(
+                `Waiting for recalculation failed: ${waitError}. Check with \`pawtograder gradebook recalc status\`.`
+              );
+            }
           }
 
           const outputPayload = {
@@ -632,7 +649,8 @@ export const builder = (yargs: Argv) => {
             unmatched_students: plan.unmatchedStudents,
             unmapped_columns: plan.unmappedColumns,
             result: bulkResult,
-            ...(waitResult ? { wait: waitResult } : {})
+            ...(waitResult ? { wait: waitResult } : {}),
+            ...(waitError !== undefined ? { wait_error: waitError } : {})
           };
 
           if (emitJson(args, outputPayload)) return;
@@ -642,9 +660,11 @@ export const builder = (yargs: Argv) => {
               ? "Gradebook import dry run"
               : bulkIncomplete
                 ? "Gradebook import incomplete: some cells were not written"
-                : waitResult && !waitResult.settled
-                  ? "Gradebook import wrote grades, but recalculation timed out"
-                  : "Gradebook import complete"
+                : waitError !== undefined
+                  ? "Gradebook import wrote grades, but checking recalculation status failed"
+                  : waitResult && !waitResult.settled
+                    ? "Gradebook import wrote grades, but recalculation timed out"
+                    : "Gradebook import complete"
           );
           logger.info(`Rows read: ${plan.rowsRead}  |  Chunks: ${bulkResult.chunks}`);
           if (plan.columnsToCreate.length > 0) {
@@ -666,7 +686,7 @@ export const builder = (yargs: Argv) => {
             for (const c of createdColumns) columnLabel.set(c.id, c.slug);
             for (const line of describeBulkProblems(
               bulkResult,
-              (row) =>
+              (row: { gradebook_column_id: number; student_id: string }) =>
                 `${columnLabel.get(row.gradebook_column_id) ?? `column ${row.gradebook_column_id}`} / ${studentLabel.get(row.student_id) ?? row.student_id}`
             )) {
               logger.warning(line);

@@ -426,6 +426,45 @@ describe("gradebookSchema", () => {
       expect(diff.columns_to_update).toEqual([]);
       expect(diff.warnings.some((w) => w.includes("standing_rule"))).toBe(true);
     });
+
+    it("keeps an unlisted, unpruned topic's standing column rule-managed", () => {
+      const current = makeCurrentState();
+      const desired = { ...schemaFor(current), topics: [] };
+      desired.columns.find((c) => c.slug === "topic-coupling")!.score_expression = "42";
+      // Without --prune the topic stays (still `best`), so its standing expression is not writable.
+      const kept = computeGradebookSchemaDiff(current, desired);
+      expect(kept.columns_to_update).toEqual([]);
+      expect(kept.warnings.some((w) => w.includes("standing_rule"))).toBe(true);
+      // With --prune the topic is deleted, so the expression becomes the schema's to set.
+      const pruned = computeGradebookSchemaDiff(current, desired, { prune: true });
+      expect(pruned.columns_to_update.map((u) => [u.slug, u.patch.score_expression])).toEqual([
+        ["topic-coupling", "42"]
+      ]);
+      const preflight = preflightGradebookSchemaPlan(current, desired, pruned, tools);
+      expect(preflight.errors).toEqual([]);
+      expect(preflight.dependencies["topic-coupling"]).toBeNull();
+    });
+
+    it("drops an attempt moved out of a retained topic from that topic's rule-managed edges", () => {
+      const current = makeCurrentState();
+      // "Coupling" is unlisted and kept; its only attempt moves to a new listed topic.
+      const desired = {
+        ...schemaFor(current),
+        topics: [{ name: "Moved", attempts: [{ column: "quiz-1-coupling", attempt_number: 1 }] }]
+      };
+      // The moved attempt now reads the old standing column. That is only a cycle if the standing
+      // column still depended on the attempt, which it no longer does once the attempt moves.
+      desired.columns.find((c) => c.slug === "quiz-1-coupling")!.score_expression =
+        'gradebook_columns("topic-coupling")';
+      const diff = computeGradebookSchemaDiff(current, desired);
+      expect(diff.topics_changes.map((t) => [t.action, t.name])).toEqual([["create", "Moved"]]);
+      const preflight = preflightGradebookSchemaPlan(current, desired, diff, tools);
+      expect(preflight.errors).toEqual([]);
+      expect(preflight.dependencies["quiz-1-coupling"]).toEqual({
+        gradebook_columns: ["topic-coupling"],
+        assignments: []
+      });
+    });
   });
 
   describe("desired-state preflight", () => {

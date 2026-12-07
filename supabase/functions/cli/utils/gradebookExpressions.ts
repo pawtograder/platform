@@ -113,6 +113,9 @@ export interface StudentEvalOptions {
   assignments?: AssignmentDependencyCandidate[];
 }
 
+/** minimatch syntax that makes a key a glob even without `*`: `?`, classes, braces, negation, extglobs. */
+const GLOB_WITHOUT_STAR = /[?[\]{}]|^!|[+@!]\(/;
+
 /** Functions blocked in previews on top of the production guards (import, createUnit, reviver, resolve). */
 const PREVIEW_BLOCKED_FUNCTIONS = ["evaluate", "parse", "simplify", "derivative"] as const;
 
@@ -234,7 +237,7 @@ export function extractAndValidateDependencies(
     // string literal (a variable, a computed string, a number) would record no dependency and
     // evaluate against nothing. Reject it rather than persist an expression without its deps.
     const firstArg = fnNode.args?.[0];
-    const literal = firstArg?.type === "ConstantNode" ? (firstArg as ConstantNode).value : undefined;
+    const literal: unknown = firstArg?.type === "ConstantNode" ? (firstArg as ConstantNode).value : undefined;
     if (typeof literal !== "string") {
       const shown = firstArg ? firstArg.toString() : "";
       dependencyErrors.push(
@@ -244,8 +247,21 @@ export function extractAndValidateDependencies(
     }
     const pattern = literal;
 
+    // Evaluation expands a key only when it contains `*` (instrumentScoreExpression); any other
+    // key is looked up as an exact slug. A `?`, `[...]`, `{...}` or extglob pattern without `*`
+    // would validate here against several columns and then read none, so refuse it.
+    const isGlob = pattern.includes("*");
+    if (!isGlob && GLOB_WITHOUT_STAR.test(pattern)) {
+      dependencyErrors.push(
+        `${functionName}("${pattern}") uses glob syntax other than "*"; only "*" globs are expanded. ` +
+          `Use "*" (e.g. ${functionName}("quiz-*")) or name each slug exactly.`
+      );
+      return;
+    }
+    const matches = (slug: string) => (isGlob ? minimatch(slug, pattern) : slug === pattern);
+
     if (functionName === "gradebook_columns") {
-      const matching = columns.filter((c) => minimatch(c.slug, pattern));
+      const matching = columns.filter((c) => matches(c.slug));
       if (matching.length === 0) {
         dependencyErrors.push(`Invalid dependency: "${pattern}" matched no gradebook_columns`);
       } else {
@@ -255,7 +271,7 @@ export function extractAndValidateDependencies(
         }
       }
     } else {
-      const matching = assignments.filter((a) => a.slug !== null && minimatch(a.slug, pattern));
+      const matching = assignments.filter((a) => a.slug !== null && matches(a.slug));
       if (matching.length === 0) {
         dependencyErrors.push(`Invalid dependency: "${pattern}" matched no assignments`);
       } else {

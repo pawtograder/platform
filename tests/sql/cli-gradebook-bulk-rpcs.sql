@@ -28,6 +28,9 @@ INSERT INTO public.gradebook_columns (id, class_id, gradebook_id, name, slug, ma
 SELECT 990101, 990101, gradebook_id, 'HW1', 'bulk-hw1', 100 FROM public.classes WHERE id = 990101;
 INSERT INTO public.gradebook_columns (id, class_id, gradebook_id, name, slug, max_score)
 SELECT 990102, 990102, gradebook_id, 'Foreign', 'bulk-foreign', 100 FROM public.classes WHERE id = 990102;
+-- A calculated column: auto-routed scores land in score_override.
+INSERT INTO public.gradebook_columns (id, class_id, gradebook_id, name, slug, max_score, score_expression)
+SELECT 990103, 990101, gradebook_id, 'Calc', 'bulk-calc', 100, '100' FROM public.classes WHERE id = 990101;
 
 -- Shorthands: s(n) is student n's private profile, cell(n) its private hw1 cell.
 CREATE FUNCTION pg_temp.s(n int) RETURNS uuid LANGUAGE sql AS
@@ -162,6 +165,67 @@ BEGIN
   PERFORM pg_temp.bulk('[]'::jsonb, p_dry_run => true, p_request_id => '22222222-2222-4222-8222-222222222222');
   IF EXISTS (SELECT 1 FROM public.cli_gradebook_bulk_requests WHERE request_id = '22222222-2222-4222-8222-222222222222') THEN
     RAISE EXCEPTION 'dry run wrote a ledger row';
+  END IF;
+
+  ------------------------------------------------------------------ not_found names the missing target (CR [0])
+  r := pg_temp.bulk(jsonb_build_array(jsonb_build_object(
+         'gradebook_column_id', 990101, 'student_id', '00000000-0000-4000-8000-000000990199', 'score', 1)));
+  IF (r->>'not_found')::int <> 1 OR (r->>'changed')::int <> 0
+     OR r->'not_found_rows' <> jsonb_build_array(jsonb_build_object(
+          'gradebook_column_id', 990101, 'student_id', '00000000-0000-4000-8000-000000990199')) THEN
+    RAISE EXCEPTION 'not_found_rows: %', r;
+  END IF;
+
+  ------------------------------------------------------------------ is_missing pinned by a score write (CR [1]/[8])
+  -- The CLI read s1 as score 95, not missing, and pins both (a non-null score clears is_missing).
+  -- Another operator then marks the cell missing without touching the score.
+  UPDATE public.gradebook_column_students SET is_missing = true WHERE id = (pg_temp.cell(1)).id;
+  r := pg_temp.bulk(jsonb_build_array(jsonb_build_object(
+         'gradebook_column_id', 990101, 'student_id', pg_temp.s(1), 'score', 96,
+         'expected', jsonb_build_object('score', 95, 'is_missing', false))));
+  c := pg_temp.cell(1);
+  IF (r->>'conflicts')::int <> 1 OR c.score <> 95 OR NOT c.is_missing THEN
+    RAISE EXCEPTION 'is_missing pin did not refuse the write: % / %', to_jsonb(c), r;
+  END IF;
+  -- Still matching the snapshot: the implicit clear goes through.
+  r := pg_temp.bulk(jsonb_build_array(jsonb_build_object(
+         'gradebook_column_id', 990101, 'student_id', pg_temp.s(1), 'score', 96,
+         'expected', jsonb_build_object('score', 95, 'is_missing', true))));
+  c := pg_temp.cell(1);
+  IF (r->>'changed')::int <> 1 OR c.score <> 96 OR c.is_missing THEN
+    RAISE EXCEPTION 'matching is_missing pin: % / %', to_jsonb(c), r;
+  END IF;
+
+  ------------------------------------------------------------------ auto-routed score + explicit score_override (CR [13])
+  PERFORM pg_temp.expect_error(format('SELECT pg_temp.bulk(%L::jsonb)',
+    jsonb_build_array(jsonb_build_object('gradebook_column_id', 990103, 'student_id', pg_temp.s(2),
+                                         'score', NULL, 'score_override', 95, 'auto_route_score', true))),
+    'p_updates[0]: auto_route_score sends score to score_override on calculated column 990103');
+  PERFORM pg_temp.expect_error(format('SELECT pg_temp.bulk(%L::jsonb, true)',
+    jsonb_build_array(jsonb_build_object('gradebook_column_id', 990103, 'student_id', pg_temp.s(2),
+                                         'score', 50, 'score_override', 95, 'auto_route_score', true))),
+    'do not also set score_override');
+  -- Score-only auto-routing still lands in score_override.
+  r := pg_temp.bulk(jsonb_build_array(jsonb_build_object(
+         'gradebook_column_id', 990103, 'student_id', pg_temp.s(2), 'score', 42, 'auto_route_score', true)));
+  SELECT * INTO c FROM public.gradebook_column_students
+  WHERE gradebook_column_id = 990103 AND student_id = pg_temp.s(2) AND is_private;
+  IF (r->>'changed')::int <> 1 OR c.score_override <> 42 THEN RAISE EXCEPTION 'score-only auto-route: % / %', to_jsonb(c), r; END IF;
+  -- Both fields without auto-routing are written as given.
+  r := pg_temp.bulk(jsonb_build_array(jsonb_build_object(
+         'gradebook_column_id', 990103, 'student_id', pg_temp.s(2), 'score', 10, 'score_override', 43)));
+  SELECT * INTO c FROM public.gradebook_column_students
+  WHERE gradebook_column_id = 990103 AND student_id = pg_temp.s(2) AND is_private;
+  IF (r->>'changed')::int <> 1 OR c.score <> 10 OR c.score_override <> 43 THEN
+    RAISE EXCEPTION 'explicit score + override: % / %', to_jsonb(c), r;
+  END IF;
+  -- On a manual column auto_route_score is inert, so both fields are fine with it.
+  r := pg_temp.bulk(jsonb_build_array(jsonb_build_object(
+         'gradebook_column_id', 990101, 'student_id', pg_temp.s(3), 'score', 11, 'score_override', 12,
+         'auto_route_score', true)));
+  c := pg_temp.cell(3);
+  IF (r->>'changed')::int <> 1 OR c.score <> 11 OR c.score_override <> 12 THEN
+    RAISE EXCEPTION 'manual column auto-route with override: % / %', to_jsonb(c), r;
   END IF;
 
   ------------------------------------------------------------------ service_role only

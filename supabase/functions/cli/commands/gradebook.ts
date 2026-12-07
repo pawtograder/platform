@@ -1255,10 +1255,12 @@ async function runSchemaApplyRpc(
 
 /**
  * `gradebook.schema.apply`. The plan is always recomputed here from live state; destructive plans
- * need `confirm: true` on this request, checked against that live plan before any write. Feature
- * flags go through the instructor-authorized feature path first (enabling groups or topics), then
- * every structural change and gradebook setting is applied by `cli_gradebook_schema_apply` in one
- * transaction that refuses to run if the gradebook changed since the plan was computed.
+ * need `confirm: true` on this request, checked against that live plan before any write. Every
+ * structural change and gradebook setting is applied by `cli_gradebook_schema_apply` in one
+ * transaction that refuses to run if the gradebook changed since the plan was computed. Turning
+ * column groups on without listing `groups` auto-groups the gradebook inside that same transaction.
+ * Feature flags (instructor-only) are set afterwards through merge_class_feature, so a failed
+ * structural apply leaves the flags untouched and a re-run plans the same work again.
  */
 async function handleGradebookSchemaApply(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
   const { supabase, classData, gradebook } = await loadGradebookContext(ctx, params);
@@ -1272,96 +1274,90 @@ async function handleGradebookSchemaApply(ctx: MCPAuthContext, params: Record<st
   }
   const desired = validation.schema;
 
-  let planning = await planGradebookSchemaApply(supabase, classData.id, gradebook.id, desired, prune);
-  const requested = planning.diff;
+  const planning = await planGradebookSchemaApply(supabase, classData.id, gradebook.id, desired, prune);
+  const diff = planning.diff;
+  // Same rule as `gradebook features set`: the first enable of groups auto-groups the gradebook,
+  // unless this schema lists its own groups (which the structural apply then sets). The RPC skips
+  // it when a column is already grouped.
+  const autoGroup =
+    desired.groups === undefined && diff.feature_changes.some((f) => f.feature === "gradebook-column-groups" && f.to);
+  // A refresh-only plan (stored dependencies that no longer match their expressions) has no
+  // counted operations but still needs the RPC.
+  const structuralWork = rpcPlanHasWork(diff, planning.preflight);
+  const dependencyRefresh = planning.preflight.dependency_refresh;
 
-  if (dryRun || requested.total_operations === 0) {
+  if (dryRun || (!structuralWork && diff.feature_changes.length === 0)) {
     return {
       success: true,
       data: {
         dry_run: dryRun,
         applied: false,
-        confirmation_required: requested.has_destructive_changes,
-        diff: requested
+        confirmation_required: diff.has_destructive_changes,
+        diff,
+        dependency_refresh: dependencyRefresh,
+        ...(autoGroup ? { auto_group: true } : {})
       }
     };
   }
 
-  const requireConfirmation = (diff: GradebookSchemaDiffPlan, note = "") => {
-    if (diff.has_destructive_changes && !confirm) {
-      throw new CLICommandError(
-        `Refusing to apply destructive schema changes without confirmation:\n  - ${diff.destructive_reasons.join("\n  - ")}\n` +
-          `Preview with --dry-run, then pass --yes to proceed.${note}`,
-        409
-      );
-    }
-  };
-  requireConfirmation(requested);
+  if (diff.has_destructive_changes && !confirm) {
+    throw new CLICommandError(
+      `Refusing to apply destructive schema changes without confirmation:\n  - ${diff.destructive_reasons.join("\n  - ")}\n` +
+        `Preview with --dry-run, then pass --yes to proceed.`,
+      409
+    );
+  }
 
   // Toggling course feature flags is instructor-only; check before writing anything.
-  if (requested.feature_changes.length > 0) {
+  if (diff.feature_changes.length > 0) {
     await assertUserIsClassInstructor(supabase, ctx.userId, classData.id);
   }
 
-  const featuresApplied: FeatureChangePlan[] = [];
-  const partialNote = () =>
-    featuresApplied.length > 0
-      ? `\nFeature flag changes already applied: ${featuresApplied.map((f) => `${f.feature}=${f.to}`).join(", ")}.`
-      : "";
-
-  if (requested.feature_changes.length > 0) {
-    const userClient = await createAuthenticatedSupabaseClient(ctx.userId);
-    for (const change of requested.feature_changes) {
-      // Same path as `gradebook features set`. Turning groups on auto-groups a gradebook that has no
-      // groups yet, unless this schema lists its own groups (which the structural apply then sets).
-      const { error } =
-        change.feature === "gradebook-column-groups" && change.to && desired.groups === undefined
-          ? await userClient.rpc("gradebook_enable_column_groups", { p_class_id: classData.id })
-          : await userClient.rpc("merge_class_feature", {
-              p_class_id: classData.id,
-              p_name: change.feature,
-              p_enabled: change.to
-            });
-      if (error) {
-        throw new CLICommandError(
-          `Failed to set feature ${change.feature}=${change.to}: ${error.message}${partialNote()}`,
-          500
-        );
-      }
-      featuresApplied.push(change);
-    }
-
-    // Enabling groups can create groups, so plan again from the state that now exists.
-    try {
-      planning = await planGradebookSchemaApply(supabase, classData.id, gradebook.id, desired, prune);
-    } catch (err) {
-      if (err instanceof CLICommandError) throw new CLICommandError(`${err.message}${partialNote()}`, err.status);
-      throw err;
-    }
-    requireConfirmation(planning.diff, partialNote());
-  }
-
   let result: Json | null = null;
-  if (rpcPlanHasWork(planning.diff, planning.preflight)) {
+  if (structuralWork || autoGroup) {
+    const rpcPlan: GradebookSchemaRpcPlan = autoGroup ? { ...planning.rpcPlan, auto_group: true } : planning.rpcPlan;
     const { data, error } = await supabase.rpc("cli_gradebook_schema_apply", {
       p_class_id: classData.id,
-      p_plan: planning.rpcPlan as unknown as Json,
+      p_plan: rpcPlan as unknown as Json,
       p_expected_fingerprint: planning.fingerprint,
       p_dry_run: false
     });
     if (error) {
       if (error.code === "PT409") {
         throw new CLICommandError(
-          `The gradebook changed while the schema was being applied; no structural change was written. Re-run the apply.${partialNote()}`,
+          "The gradebook changed while the schema was being applied; nothing was written. Re-run the apply.",
           409
         );
       }
       throw new CLICommandError(
-        `Failed to apply gradebook schema; no structural change was written: ${error.message}${partialNote()}`,
+        `Failed to apply gradebook schema; nothing was written: ${error.message}`,
         error.code === "22023" || error.code === "23505" ? 400 : 500
       );
     }
     result = data;
+  }
+
+  const featuresApplied: FeatureChangePlan[] = [];
+  if (diff.feature_changes.length > 0) {
+    const userClient = await createAuthenticatedSupabaseClient(ctx.userId);
+    for (const change of diff.feature_changes) {
+      const { error } = await userClient.rpc("merge_class_feature", {
+        p_class_id: classData.id,
+        p_name: change.feature,
+        p_enabled: change.to
+      });
+      if (error) {
+        const done = featuresApplied.map((f) => `${f.feature}=${f.to}`).join(", ");
+        throw new CLICommandError(
+          `Failed to set feature ${change.feature}=${change.to}: ${error.message}\n` +
+            (result !== null ? "The structural changes were applied. " : "") +
+            (done ? `Feature flag changes already applied: ${done}. ` : "") +
+            "Re-run the apply to finish.",
+          500
+        );
+      }
+      featuresApplied.push(change);
+    }
   }
 
   return {
@@ -1369,11 +1365,8 @@ async function handleGradebookSchemaApply(ctx: MCPAuthContext, params: Record<st
     data: {
       dry_run: false,
       applied: true,
-      diff: {
-        ...planning.diff,
-        feature_changes: featuresApplied,
-        total_operations: planning.diff.total_operations - planning.diff.feature_changes.length + featuresApplied.length
-      },
+      diff,
+      dependency_refresh: dependencyRefresh,
       features_applied: featuresApplied,
       result
     }
@@ -1571,8 +1564,11 @@ async function handleColumnsCreate(ctx: MCPAuthContext, params: Record<string, u
   }
   const attemptNumber =
     params.attempt_number !== undefined && params.attempt_number !== null ? Number(params.attempt_number) : null;
-  if (attemptNumber !== null && (!Number.isInteger(attemptNumber) || attemptNumber <= 0)) {
-    throw new CLICommandError("attempt_number must be a positive integer", 400);
+  if (
+    attemptNumber !== null &&
+    (!Number.isInteger(attemptNumber) || attemptNumber <= 0 || attemptNumber > 2147483647)
+  ) {
+    throw new CLICommandError("attempt_number must be a positive integer (at most 2147483647)", 400);
   }
 
   const sortOrder =
@@ -2792,8 +2788,11 @@ async function handleTopicsSetAttempt(ctx: MCPAuthContext, params: Record<string
       ? null
       : Number(params.attempt_number);
 
-  if (attemptNumber !== null && (!Number.isInteger(attemptNumber) || attemptNumber <= 0)) {
-    throw new CLICommandError("attempt_number must be a positive integer", 400);
+  if (
+    attemptNumber !== null &&
+    (!Number.isInteger(attemptNumber) || attemptNumber <= 0 || attemptNumber > 2147483647)
+  ) {
+    throw new CLICommandError("attempt_number must be a positive integer (at most 2147483647)", 400);
   }
 
   if (dryRun) {
@@ -3135,7 +3134,26 @@ function fieldsTouchedByPatch(patch: Record<string, unknown>): WritableCellField
   if (patch.auto_route_score === true && "score" in patch && !fields.includes("score_override")) {
     fields.push("score_override");
   }
+  // A non-null score or override clears is_missing in the RPC, so a missing mark set after the
+  // read must be a conflict rather than silently cleared. Null clears and note-only patches leave it.
+  const nonNull = (k: string) => patch[k] !== undefined && patch[k] !== null;
+  if (!fields.includes("is_missing") && (nonNull("score") || nonNull("score_override"))) {
+    fields.push("is_missing");
+  }
   return fields;
+}
+
+/**
+ * On a calculated column an auto-routed score is written to score_override, so an explicit
+ * score_override in the same patch would be discarded. The RPC refuses this too.
+ */
+function assertNoDoubleOverrideRoute(patch: Record<string, unknown>, isCalculated: boolean, label: string): void {
+  if (isCalculated && patch.auto_route_score === true && "score" in patch && "score_override" in patch) {
+    throw new CLICommandError(
+      `${label}: auto_route_score sends score to score_override on a calculated column; do not also set score_override`,
+      400
+    );
+  }
 }
 
 type BulkRpcResult = {
@@ -3230,6 +3248,7 @@ async function handleCellsBulkUpdate(ctx: MCPAuthContext, params: Record<string,
 
   const columns = await fetchGradebookColumns(supabase, gradebook.id);
   const col = resolveSingleColumn(columns, params.column as string | number);
+  assertNoDoubleOverrideRoute(patch, col.score_expression !== null && col.score_expression !== undefined, "patch");
   const roster = await fetchClassRoster(supabase, classData.id, { includeDropped: Boolean(params.include_dropped) });
 
   let targetStudents: RosterStudent[];

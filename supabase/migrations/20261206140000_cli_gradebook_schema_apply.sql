@@ -26,6 +26,16 @@
 -- Covers every field the planner reads: gradebook settings, each column's structural fields,
 -- groups, topics, and the class's assignments (dependency resolution and assignment-backed
 -- detection). Cell values are not part of it, so grading activity does not invalidate a plan.
+--
+-- The gradebook, column, group and topic rows also contribute their xmin, so any committed write
+-- to one of them changes the fingerprint even when it restores the earlier values. The CLI reads
+-- the fingerprint first and the planning state after it, in several queries. Without xmin, an edit
+-- A -> B that lands between those reads and a second edit B -> A before the apply would leave the
+-- fingerprint unchanged while the plan was computed from B. (A transaction's own repeated writes
+-- share one xid, but no other session can observe their intermediate states.) Assignment rows
+-- contribute values only: they are written for reasons unrelated to the gradebook, and their xmin
+-- would turn those writes into spurious conflicts; the planner reads only their id, slug and
+-- gradebook_column_id.
 CREATE OR REPLACE FUNCTION public.cli_gradebook_schema_fingerprint_internal(p_gradebook_id bigint)
 RETURNS text
 LANGUAGE sql
@@ -34,23 +44,23 @@ SET search_path = public, pg_temp
 AS $$
   SELECT md5(
     COALESCE((
-      SELECT row(g.id, g.class_id, g.name, g.description, g.expression_prefix, g.final_grade_column)::text
+      SELECT row(g.xmin, g.id, g.class_id, g.name, g.description, g.expression_prefix, g.final_grade_column)::text
       FROM public.gradebooks g WHERE g.id = p_gradebook_id
     ), '') || '|' ||
     COALESCE((
       SELECT string_agg(row(
-        c.id, c.slug, c.name, c.description, c.max_score, c.score_expression, c.render_expression,
+        c.xmin, c.id, c.slug, c.name, c.description, c.max_score, c.score_expression, c.render_expression,
         c.released, c.instructor_only, c.show_max_score, c.show_calculated_ranges, c.sort_order,
         c.group_id, c.topic_id, c.attempt_number, c.dependencies
       )::text, ';' ORDER BY c.id)
       FROM public.gradebook_columns c WHERE c.gradebook_id = p_gradebook_id
     ), '') || '|' ||
     COALESCE((
-      SELECT string_agg(row(gr.id, gr.name)::text, ';' ORDER BY gr.id)
+      SELECT string_agg(row(gr.xmin, gr.id, gr.name)::text, ';' ORDER BY gr.id)
       FROM public.gradebook_column_groups gr WHERE gr.gradebook_id = p_gradebook_id
     ), '') || '|' ||
     COALESCE((
-      SELECT string_agg(row(t.id, t.name, t.standing_column_id, t.standing_rule)::text, ';' ORDER BY t.id)
+      SELECT string_agg(row(t.xmin, t.id, t.name, t.standing_column_id, t.standing_rule)::text, ';' ORDER BY t.id)
       FROM public.gradebook_topics t WHERE t.gradebook_id = p_gradebook_id
     ), '') || '|' ||
     COALESCE((
@@ -146,7 +156,11 @@ REVOKE ALL ON FUNCTION public.cli_gradebook_schema_resolve_dependencies(jsonb, j
 --   "groups": null | { "desired": [ { "id"?: existing id, "name", "columns": [slug] } ], "delete": [id] },
 --   "topics": null | { "desired": [ { "id"?, "name", "standing_column": slug|null, "standing_rule",
 --                      "attempts": [ { "column": slug, "attempt_number" } ] } ], "delete": [id] },
---   "column_order": [slug, ...] | null
+--   "column_order": [slug, ...] | null,
+--   "auto_group"?: true  -- the apply turns column groups on and lists no groups: auto-group the
+--                        -- gradebook first, as gradebook_enable_column_groups does, if no column
+--                        -- is grouped yet. Ignored when "groups" is present (explicit groups win).
+--                        -- The caller has checked the user is an instructor.
 -- }
 -- "groups"/"topics" null means the schema did not mention them: membership is left alone. When
 -- present, "desired" is the complete list of schema groups/topics. A column listed in one of them
@@ -189,6 +203,9 @@ DECLARE
   v_topics_created integer := 0;
   v_topics_deleted integer := 0;
   v_attempts_changed integer := 0;
+  v_groups_auto_created integer := 0;
+  v_deps_only_changed bigint[] := '{}';
+  v_recalc_rows jsonb[];
   v_reordered boolean := false;
   v_order bigint[];
   v_gb_changed boolean := false;
@@ -217,8 +234,17 @@ BEGIN
 
   v_gradebook_id := (p_plan->>'gradebook_id')::bigint;
 
-  -- 1. Lock. The gradebook row serializes schema applies; the advisory lock is the one the
-  --    column-order, group and topic RPCs take; the row locks hold off direct column edits.
+  -- 1. Lock. The advisory lock is the one the column-order, group, topic and auto-group RPCs take;
+  --    the gradebook row lock serializes schema applies; the other row locks hold off direct
+  --    column edits. The advisory lock comes first, as in those RPCs: auto-group holds it while its
+  --    group insert takes a key-share lock on the gradebook row (the foreign key check), so locking
+  --    the row first and then waiting for the advisory lock would deadlock with it. Taking the
+  --    advisory lock before the class check is harmless: the key is only a number, and the caller
+  --    is service_role.
+  IF v_gradebook_id IS NULL THEN
+    RAISE EXCEPTION 'p_plan.gradebook_id is required' USING ERRCODE = 'invalid_parameter_value';
+  END IF;
+  PERFORM pg_advisory_xact_lock(v_gradebook_id);
   SELECT * INTO v_gradebook FROM public.gradebooks
   WHERE id = v_gradebook_id AND class_id = p_class_id
   FOR UPDATE;
@@ -226,7 +252,6 @@ BEGIN
     RAISE EXCEPTION 'Gradebook % does not belong to class %', v_gradebook_id, p_class_id
       USING ERRCODE = 'invalid_parameter_value';
   END IF;
-  PERFORM pg_advisory_xact_lock(v_gradebook_id);
   PERFORM 1 FROM public.gradebook_columns WHERE gradebook_id = v_gradebook_id ORDER BY id FOR UPDATE;
   PERFORM 1 FROM public.gradebook_column_groups WHERE gradebook_id = v_gradebook_id ORDER BY id FOR UPDATE;
   SELECT COALESCE(array_agg(id), '{}') INTO v_initial_group_ids
@@ -241,6 +266,26 @@ BEGIN
   END IF;
 
   BEGIN  -- subtransaction so a dry run can roll everything back and still return the summary
+    -- Column inserts below would each fire trg_on_gradebook_column_inserted, which asks the
+    -- gradebook-column-inserted Edge Function (after commit) to recompute every other column's
+    -- dependencies from its bare score_expression. That function ignores expression_prefix, so it
+    -- would overwrite the prefix-aware dependencies this apply writes (a body of just `x`, with x
+    -- defined in the prefix, resolves to none). This apply writes every column's dependencies
+    -- itself (the planner's dependency_refresh covers retained columns whose globs gain a new
+    -- column) and enqueues the recalculation that function would have, so the hook is skipped for
+    -- this transaction. Transaction-local, and reverted if this block rolls back.
+    PERFORM set_config('pawtograder.skip_gradebook_column_inserted_hook', 'on', true);
+
+    -- 2b. Auto-group on first enable of column groups (same work, same lock, as
+    --     gradebook_enable_column_groups), inside this transaction so a failed apply leaves no groups.
+    IF COALESCE((p_plan->>'auto_group')::boolean, false)
+       AND (p_plan->'groups' IS NULL OR jsonb_typeof(p_plan->'groups') = 'null')
+       AND NOT EXISTS (
+         SELECT 1 FROM public.gradebook_columns WHERE gradebook_id = v_gradebook_id AND group_id IS NOT NULL
+       ) THEN
+      v_groups_auto_created := public.gradebook_columns_auto_group(v_gradebook_id);
+    END IF;
+
     -- 3. Deletes. Topics and groups first (their delete triggers clear membership), then columns.
     IF p_plan->'topics' IS NOT NULL AND jsonb_typeof(p_plan->'topics') = 'object' THEN
       SELECT COALESCE(array_agg(x::bigint), '{}') INTO v_delete_ids
@@ -351,6 +396,13 @@ BEGIN
              v_new_show_ranges, v_new_deps);
       GET DIAGNOSTICS v_count = ROW_COUNT;
       v_updated := v_updated + v_count;
+      -- A score_expression change enqueues recalculation through its own trigger; a dependency
+      -- change alone does not, so remember those columns.
+      IF v_count > 0 AND v_new_deps IS DISTINCT FROM v_col.dependencies
+         AND v_new_score_expr IS NOT DISTINCT FROM v_col.score_expression
+         AND v_new_score_expr IS NOT NULL THEN
+        v_deps_only_changed := v_deps_only_changed || v_col.id;
+      END IF;
 
       -- Visibility: the effective target state, applied here in the same transaction.
       v_vis := v_item->'visibility';
@@ -375,6 +427,25 @@ BEGIN
         END IF;
       END IF;
     END LOOP;
+
+    -- Recalculate the rows of columns whose stored dependencies changed with their expression
+    -- unchanged (a pruned dependency, a glob that now matches a new column, a prefix edit): the
+    -- recalculation reads dependency values only from the stored ids. This is the recalculation
+    -- the skipped gradebook-column-inserted hook used to enqueue.
+    IF COALESCE(array_length(v_deps_only_changed, 1), 0) > 0 THEN
+      SELECT array_agg(jsonb_build_object(
+               'class_id', r.class_id, 'gradebook_id', r.gradebook_id,
+               'student_id', r.student_id, 'is_private', r.is_private))
+      INTO v_recalc_rows
+      FROM (
+        SELECT DISTINCT gcs.class_id, gcs.gradebook_id, gcs.student_id, gcs.is_private
+        FROM public.gradebook_column_students gcs
+        WHERE gcs.gradebook_column_id = ANY (v_deps_only_changed)
+      ) r;
+      IF v_recalc_rows IS NOT NULL THEN
+        PERFORM public.enqueue_gradebook_row_recalculation_batch(v_recalc_rows);
+      END IF;
+    END IF;
 
     -- 6. Groups, reconciled as desired state.
     IF p_plan->'groups' IS NOT NULL AND jsonb_typeof(p_plan->'groups') = 'object' THEN
@@ -601,6 +672,8 @@ BEGIN
       v_gb_changed := v_gb_changed OR v_count > 0;
     END IF;
 
+    PERFORM set_config('pawtograder.skip_gradebook_column_inserted_hook', 'off', true);
+
     v_result := jsonb_build_object(
       'dry_run', p_dry_run,
       'applied', NOT p_dry_run,
@@ -608,9 +681,11 @@ BEGIN
       'fingerprint_after', public.cli_gradebook_schema_fingerprint_internal(v_gradebook_id),
       'columns_created', v_created,
       'columns_updated', v_updated,
+      'columns_dependencies_refreshed', COALESCE(array_length(v_deps_only_changed, 1), 0),
       'columns_deleted', v_deleted,
       'columns_released', v_released,
       'groups_created', v_groups_created,
+      'groups_auto_created', v_groups_auto_created,
       'groups_deleted', v_groups_deleted,
       'group_memberships_changed', v_membership_changed,
       'topics_created', v_topics_created,
@@ -639,6 +714,36 @@ GRANT EXECUTE ON FUNCTION public.cli_gradebook_schema_apply(bigint, jsonb, text,
 
 COMMENT ON FUNCTION public.cli_gradebook_schema_apply(bigint, jsonb, text, boolean) IS
   'CLI `gradebook schema apply`: applies a validated structural plan in one transaction after checking the gradebook fingerprint (SQLSTATE PT409 on mismatch). service_role only; the CLI Edge Function enforces manage_gradebook.';
+
+-- ---------------------------------------------------------------------------------------------
+-- Let cli_gradebook_schema_apply skip the column-inserted dependency hook
+-- ---------------------------------------------------------------------------------------------
+-- Same as 20250827000001's on_gradebook_column_inserted, plus the transaction-local opt-out that
+-- cli_gradebook_schema_apply sets (see the comment there). Every other insert path is unchanged.
+CREATE OR REPLACE FUNCTION public.on_gradebook_column_inserted()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF current_setting('pawtograder.skip_gradebook_column_inserted_hook', true) = 'on' THEN
+    RETURN NEW;
+  END IF;
+  -- Invoke edge function with context to recompute dependencies in same gradebook
+  PERFORM public.call_edge_function_internal_post_payload(
+    '/functions/v1/gradebook-column-inserted',
+    '{"Content-type":"application/json"}'::jsonb,
+    jsonb_build_object(
+      'class_id', NEW.class_id,
+      'gradebook_id', NEW.gradebook_id,
+      'new_column_id', NEW.id
+    ),
+    5000
+  );
+  RETURN NEW;
+END;
+$$;
 
 -- ---------------------------------------------------------------------------------------------
 -- Recalculate when the expression prefix changes

@@ -45,6 +45,7 @@ COMMENT ON TABLE public.cli_gradebook_bulk_requests IS
 --   keeps the value of the locked row: score, score_override, score_override_note, is_missing,
 --   is_excused, is_droppable, released
 --   auto_route_score (bool): write `score` to score_override when the column has a score_expression
+--     (an element that also names score_override is refused for such a column)
 --   expected (object, optional): field -> value the caller saw when it planned. The row is written
 --     only when every listed field still matches (IS NOT DISTINCT FROM); otherwise it is reported
 --     as a conflict with its current values and left alone.
@@ -61,9 +62,10 @@ COMMENT ON TABLE public.cli_gradebook_bulk_requests IS
 -- cell, so the caller can build `expected` for the live call.
 --
 -- Result: {total_input, matched, changed, unchanged, not_found, conflicts, skipped_not_missing,
---          enqueued, preview[], conflict_rows[], current[] (dry-run + p_include_current only),
+--          enqueued, preview[], conflict_rows[], not_found_rows[], current[] (dry-run + p_include_current only),
 --          request_id, replayed}
 --   conflict_rows: at most 200 {gradebook_column_id, student_id, current {writable fields}}
+--   not_found_rows: at most 200 {gradebook_column_id, student_id} with no private cell
 --   preview (dry-run only): at most 50 {gradebook_column_id, student_id, changed_fields[]}
 CREATE OR REPLACE FUNCTION public.cli_bulk_update_gradebook_cells(
   p_class_id bigint,
@@ -187,6 +189,24 @@ BEGIN
   IF v_invalid_column_id IS NOT NULL THEN
     RAISE EXCEPTION 'Invalid gradebook_column_id % for class %', v_invalid_column_id, p_class_id
       USING ERRCODE = 'foreign_key_violation';
+  END IF;
+
+  -- On a calculated column an auto-routed score is written to score_override, so an explicit
+  -- score_override in the same element would be silently discarded (while still deciding
+  -- is_missing). Refuse the ambiguity; explicit score + score_override without auto-routing is fine.
+  SELECT format('p_updates[%s]: auto_route_score sends score to score_override on calculated column %s; do not also set score_override',
+                e.ord - 1, gc.id) INTO v_bad
+  FROM jsonb_array_elements(p_updates) WITH ORDINALITY AS e(elem, ord)
+  JOIN public.gradebook_columns gc ON gc.id = (e.elem->>'gradebook_column_id')::bigint
+  WHERE e.elem->'auto_route_score' = 'true'::jsonb
+    AND e.elem ? 'score'
+    AND e.elem ? 'score_override'
+    AND gc.score_expression IS NOT NULL
+  ORDER BY e.ord
+  LIMIT 1;
+
+  IF v_bad IS NOT NULL THEN
+    RAISE EXCEPTION '%', v_bad USING ERRCODE = 'invalid_parameter_value';
   END IF;
 
   -- Live calls lock every target row first, in id order (so concurrent bulk calls cannot deadlock).
@@ -405,6 +425,19 @@ BEGIN
           ) AS item
           FROM planned p
           WHERE p.is_conflict
+          ORDER BY p.ord
+          LIMIT 200
+        ) x
+      ), '[]'::jsonb),
+      'not_found_rows', COALESCE((
+        SELECT jsonb_agg(x.item ORDER BY x.ord)
+        FROM (
+          SELECT p.ord, jsonb_build_object(
+            'gradebook_column_id', p.gradebook_column_id,
+            'student_id', p.student_id
+          ) AS item
+          FROM planned p
+          WHERE p.gcs_id IS NULL
           ORDER BY p.ord
           LIMIT 200
         ) x

@@ -672,6 +672,12 @@ export const BULK_CELL_FIELDS = [
 export type BulkCellField = (typeof BULK_CELL_FIELDS)[number];
 export type BulkCellValues = Partial<Record<BulkCellField, number | string | boolean | null>>;
 
+/** A cell an update names. */
+export interface BulkCellTarget {
+  gradebook_column_id: number;
+  student_id: string;
+}
+
 export interface BulkConflictRow {
   gradebook_column_id: number;
   student_id: string;
@@ -696,6 +702,7 @@ export interface AggregatedBulkResult {
   matched: number;
   changed: number;
   unchanged: number;
+  /** Targets with no private cell at write time; nothing was written for them. */
   not_found: number;
   /** Cells changed by someone else after this run read them; left unwritten. */
   conflicts: number;
@@ -708,6 +715,8 @@ export interface AggregatedBulkResult {
   replayed_chunks: number;
   preview: unknown[];
   conflict_rows: BulkConflictRow[];
+  /** The first targets counted in `not_found` (servers that predate this field report only the count). */
+  not_found_rows: BulkCellTarget[];
   /** At most one entry: processing stops at the first chunk that fails. */
   failures: BulkChunkFailure[];
 }
@@ -727,13 +736,17 @@ export function emptyBulkResult(chunks = 0): AggregatedBulkResult {
     replayed_chunks: 0,
     preview: [],
     conflict_rows: [],
+    not_found_rows: [],
     failures: []
   };
 }
 
-/** True when some requested cells were not written, or may not have been. */
+/**
+ * True when some requested cells were not written, or may not have been. Unchanged cells and
+ * `only_if_missing` skips are outcomes the caller asked for, so they do not count.
+ */
 export function bulkResultIncomplete(r: AggregatedBulkResult): boolean {
-  return r.conflicts > 0 || r.failures.length > 0;
+  return r.conflicts > 0 || r.not_found > 0 || r.failures.length > 0;
 }
 
 /**
@@ -744,22 +757,30 @@ export function bulkRecalcMayBePending(r: AggregatedBulkResult): boolean {
   return r.enqueued > 0 || r.failures.some((f) => f.status === "uncertain");
 }
 
-/** Human-readable lines for conflicts and chunk failures (empty when the run was complete). */
+/** Human-readable lines for conflicts, missing cells, and chunk failures (empty when the run was complete). */
 export function describeBulkProblems(
   r: AggregatedBulkResult,
-  describeCell?: (row: BulkConflictRow) => string
+  describeCell?: (row: BulkCellTarget) => string
 ): string[] {
   const lines: string[] = [];
+  const label = (row: BulkCellTarget) =>
+    describeCell ? describeCell(row) : `column ${row.gradebook_column_id} / student ${row.student_id}`;
   if (r.conflicts > 0) {
     lines.push(
       `${r.conflicts} cell(s) were changed by someone else after this run read them and were NOT written. Re-run to apply your values over the new ones.`
     );
     for (const row of r.conflict_rows.slice(0, 10)) {
-      const label = describeCell ? describeCell(row) : `column ${row.gradebook_column_id} / student ${row.student_id}`;
       const cur = row.current;
-      lines.push(`  - ${label}: now score=${cur.score ?? "null"}, override=${cur.score_override ?? "null"}`);
+      lines.push(`  - ${label(row)}: now score=${cur.score ?? "null"}, override=${cur.score_override ?? "null"}`);
     }
     if (r.conflicts > 10) lines.push(`  ... and ${r.conflicts - 10} more (see --json output)`);
+  }
+  if (r.not_found > 0) {
+    lines.push(
+      `${r.not_found} cell(s) had no gradebook cell to update (the student or column may have been removed after this run read the roster) and were NOT written.`
+    );
+    for (const row of r.not_found_rows.slice(0, 10)) lines.push(`  - ${label(row)}`);
+    if (r.not_found > 10) lines.push(`  ... and ${r.not_found - 10} more (see --json output)`);
   }
   for (const f of r.failures) {
     const notAttempted = r.chunks - f.chunk;
@@ -787,6 +808,42 @@ export function findDuplicateTargets(
   return Array.from(counts.values()).filter((e) => e.count > 1);
 }
 
+/**
+ * Refuse an import plan that targets one cell more than once, counting cells of columns it would
+ * create (keyed by planned slug). Run before any column is created, so a duplicate fails the
+ * import without leaving new columns behind; `runChunkedBulkUpdate` repeats the check for
+ * existing columns as a safeguard.
+ */
+export function assertNoDuplicatePlanTargets(
+  plan: Pick<ParsedImportPlan, "updates" | "pendingNewColumnCells">,
+  columnLabel: (id: number) => string = (id) => `column ${id}`
+): void {
+  const counts = new Map<string, { label: string; count: number }>();
+  const add = (key: string, label: string) => {
+    const entry = counts.get(key);
+    if (entry) entry.count++;
+    else counts.set(key, { label, count: 1 });
+  };
+  for (const u of plan.updates) {
+    add(
+      `id:${u.gradebook_column_id}:${u.student_id.toLowerCase()}`,
+      `${columnLabel(u.gradebook_column_id)} / student ${u.student_id}`
+    );
+  }
+  for (const p of plan.pendingNewColumnCells) {
+    add(`new:${p.slug}:${p.student_id.toLowerCase()}`, `new column ${p.slug} / student ${p.student_id}`);
+  }
+  const dups = Array.from(counts.values()).filter((e) => e.count > 1);
+  if (dups.length === 0) return;
+  const sample = dups
+    .slice(0, 10)
+    .map((d) => `${d.label} (${d.count}x)`)
+    .join("\n  - ");
+  throw new CLIError(
+    `${dups.length} cell(s) are targeted more than once in the input. Merge them into one record per cell:\n  - ${sample}`
+  );
+}
+
 /** Fields an update can change on a cell, and therefore the ones its `expected` pins. */
 export function fieldsTouchedByUpdate(u: BulkCellUpdatePayload): BulkCellField[] {
   const fields = BULK_CELL_FIELDS.filter((f) => u[f] !== undefined);
@@ -794,7 +851,16 @@ export function fieldsTouchedByUpdate(u: BulkCellUpdatePayload): BulkCellField[]
   if (u.auto_route_score && u.score !== undefined && !fields.includes("score_override")) {
     fields.push("score_override");
   }
+  // A non-null score or override clears is_missing on the server, so a newer missing mark must
+  // be a conflict rather than silently cleared. Null clears and note-only patches leave it alone.
+  if (!fields.includes("is_missing") && (isNonNull(u.score) || isNonNull(u.score_override))) {
+    fields.push("is_missing");
+  }
   return fields;
+}
+
+function isNonNull(v: unknown): boolean {
+  return v !== undefined && v !== null;
 }
 
 /** A 4xx answer: the server refused the request, so nothing in it was written. */
@@ -928,6 +994,9 @@ export async function runChunkedBulkUpdate(
     }
     if (Array.isArray(r.conflict_rows) && agg.conflict_rows.length < 200) {
       agg.conflict_rows.push(...(r.conflict_rows as BulkConflictRow[]).slice(0, 200 - agg.conflict_rows.length));
+    }
+    if (Array.isArray(r.not_found_rows) && agg.not_found_rows.length < 200) {
+      agg.not_found_rows.push(...(r.not_found_rows as BulkCellTarget[]).slice(0, 200 - agg.not_found_rows.length));
     }
   }
 

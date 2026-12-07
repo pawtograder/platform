@@ -72,6 +72,9 @@ export function instrumentScoreExpression(math: MathJsInstance, expr: MathNode, 
               const dependencySource = batchDependencySourceMap[fn.fn.name];
               const expandedKeys = dependencySource.expandKey({ key: argVal, class_id });
               newArgs.push(new math.ArrayNode(expandedKeys.map((key: string) => new math.ConstantNode(key))));
+              // Keep any arguments after the key, such as the review round in
+              // assignments("lab-*", "self-review").
+              newArgs.push(...fn.args.slice(1));
             } else {
               newArgs.push(...fn.args);
             }

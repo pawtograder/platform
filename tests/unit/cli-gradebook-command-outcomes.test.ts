@@ -126,6 +126,141 @@ describe("gradebook command outcomes", () => {
     expect(fs.readdirSync(dir)).toEqual(["grades.csv"]);
   });
 
+  it("export -o writes the file owner-only (0600), even over a wider existing file", async () => {
+    const out = path.join(dir, "grades.csv");
+    fs.writeFileSync(out, "previous\n", { mode: 0o644 });
+    streamMock.mockImplementation(
+      streamOf([metadata, row, { kind: "end", counts: { students: 1, columns: 1, cells: 1 } }])
+    );
+    const oldUmask = process.umask(0o022);
+    try {
+      await runGradebook(["export", "-c", "1", "-o", out]);
+    } finally {
+      process.umask(oldUmask);
+    }
+
+    expect(exitCode).toBeUndefined();
+    expect(fs.statSync(out).mode & 0o777).toBe(0o600);
+  });
+
+  describe("import", () => {
+    const S1 = "11111111-1111-4111-8111-111111111111";
+    const roster = {
+      students: [{ student_id: S1, name: "Alice", email: "a@x.edu", sid: 10001, disabled: false }],
+      columns: [{ id: 10, slug: "hw-1", name: "HW 1", max_score: 100, is_calculated: false }]
+    };
+    const okResult = {
+      result: {
+        total_input: 1,
+        matched: 1,
+        changed: 1,
+        unchanged: 0,
+        not_found: 0,
+        conflicts: 0,
+        skipped_not_missing: 0,
+        enqueued: 1,
+        preview: [],
+        conflict_rows: [],
+        current: [{ gradebook_column_id: 10, student_id: S1, values: { score: 1, is_missing: false } }]
+      }
+    };
+
+    function writeCsv(lines: string[]): string {
+      const file = path.join(dir, "in.csv");
+      fs.writeFileSync(file, lines.join("\n"));
+      return file;
+    }
+
+    it.each([[false], [true]])(
+      "refuses duplicate targets in a column it would create before creating it (dry run: %s)",
+      async (dryRun) => {
+        apiCallMock.mockImplementation(async (command: string) => {
+          if (command === "gradebook.roster") return roster;
+          throw new Error(`unexpected call ${command}`);
+        });
+        const file = writeCsv(["SID,hw-1,Quiz", "10001,5,1", "10001,,2"]);
+
+        await runGradebook([
+          "import",
+          "-c",
+          "1",
+          "--file",
+          file,
+          "--create-missing-columns",
+          ...(dryRun ? ["--dry-run"] : [])
+        ]);
+
+        expect(exitCode).toBe(1);
+        expect(stderr.join("\n")).toMatch(/targeted more than once[\s\S]*new column quiz/);
+        expect(apiCallMock.mock.calls.map((c) => c[0])).toEqual(["gradebook.roster"]);
+      }
+    );
+
+    it("--wait --json keeps the import result when polling fails, and exits nonzero", async () => {
+      apiCallMock.mockImplementation(async (command: string) => {
+        if (command === "gradebook.roster") return roster;
+        if (command === "gradebook.cells.bulk_update") return okResult;
+        if (command === "gradebook.recalc.status") throw new Error("Permission denied: token expired");
+        throw new Error(`unexpected call ${command}`);
+      });
+      const file = writeCsv(["SID,hw-1", "10001,5"]);
+
+      await runGradebook(["import", "-c", "1", "--file", file, "--wait", "--json"]);
+
+      expect(exitCode).toBeUndefined();
+      const payload = JSON.parse(stdout.join("\n"));
+      expect(payload.result).toMatchObject({ changed: 1, chunks_completed: 1 });
+      expect(payload.wait_error).toBe("Permission denied: token expired");
+      expect(payload.wait).toBeUndefined();
+      expect(process.exitCode).toBe(1);
+      expect(stderr.join("\n")).toMatch(/Waiting for recalculation failed: Permission denied/);
+    });
+
+    it("--wait text output keeps the import summary when polling fails", async () => {
+      apiCallMock.mockImplementation(async (command: string) => {
+        if (command === "gradebook.roster") return roster;
+        if (command === "gradebook.cells.bulk_update") return okResult;
+        if (command === "gradebook.recalc.status") throw new Error("Permission denied: token expired");
+        throw new Error(`unexpected call ${command}`);
+      });
+      const file = writeCsv(["SID,hw-1", "10001,5"]);
+
+      await runGradebook(["import", "-c", "1", "--file", file, "--wait"]);
+
+      expect(exitCode).toBeUndefined();
+      expect(process.exitCode).toBe(1);
+      const text = stdout.join("\n");
+      expect(text).toMatch(/checking recalculation status failed/);
+      expect(text).toMatch(/changed=1/);
+    });
+  });
+
+  describe("schema apply", () => {
+    it("prints planner warnings and says nothing was applied when the plan has zero operations", async () => {
+      const file = path.join(dir, "schema.yml");
+      fs.writeFileSync(file, "columns: []\n");
+      const warning = 'Skipping score_expression change on "quiz-standing": it is a topic standing column';
+      apiCallMock.mockResolvedValue({ applied: false, diff: { total_operations: 0, warnings: [warning] } });
+
+      await runGradebook(["schema", "apply", "-c", "1", "--file", file, "--yes"]);
+
+      const text = stdout.join("\n");
+      expect(text).toContain(warning);
+      expect(text).toMatch(/No changes were applied \(0 operations\)/);
+      expect(text).not.toMatch(/already matches/);
+    });
+
+    it("still reports a match when there are zero operations and no warnings", async () => {
+      const file = path.join(dir, "schema.yml");
+      fs.writeFileSync(file, "columns: []\n");
+      apiCallMock.mockResolvedValue({ applied: false, diff: { total_operations: 0, warnings: [] } });
+
+      await runGradebook(["schema", "apply", "-c", "1", "--file", file, "--yes"]);
+
+      expect(stdout.join("\n")).toMatch(/already matches schema/);
+    });
+  });
+
   it("columns validate-expression --json exits nonzero for an invalid expression", async () => {
     const invalid = {
       valid: false,

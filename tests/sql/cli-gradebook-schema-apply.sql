@@ -419,5 +419,154 @@ BEGIN
   END IF;
 END $$;
 
+-- An edit A -> B -> A committed by other transactions between the CLI's fingerprint read and the
+-- apply still changes the fingerprint (row xmin), so a plan computed from B is refused. Each
+-- BEGIN ... EXCEPTION block is a subtransaction with its own xid, standing in for another session.
+DO $$
+DECLARE
+  v_fp text;
+  v_col bigint;
+  v_failed boolean := false;
+BEGIN
+  INSERT INTO public.gradebook_columns (class_id, gradebook_id, slug, name, max_score)
+  VALUES ((SELECT v FROM fx WHERE k = 'class'), (SELECT v FROM fx WHERE k = 'gb'), 'aba', 'Original', 10)
+  RETURNING id INTO v_col;
+  v_fp := pg_temp.fp();
+  BEGIN
+    UPDATE public.gradebook_columns SET name = 'Target' WHERE id = v_col;
+  EXCEPTION WHEN OTHERS THEN RAISE;
+  END;
+  BEGIN
+    UPDATE public.gradebook_columns SET name = 'Original' WHERE id = v_col;
+  EXCEPTION WHEN OTHERS THEN RAISE;
+  END;
+  IF pg_temp.fp() = v_fp THEN
+    RAISE EXCEPTION 'an A -> B -> A edit left the fingerprint unchanged';
+  END IF;
+  BEGIN
+    PERFORM public.cli_gradebook_schema_apply((SELECT v FROM fx WHERE k = 'class'),
+      jsonb_build_object('gradebook_id', (SELECT v FROM fx WHERE k = 'gb'),
+                         'gradebook', jsonb_build_object('description', 'aba')),
+      v_fp, false);
+  EXCEPTION WHEN SQLSTATE 'PT409' THEN
+    v_failed := true;
+  END;
+  IF NOT v_failed THEN RAISE EXCEPTION 'a plan from before an A -> B -> A edit was accepted'; END IF;
+END $$;
+
+-- Columns the apply inserts do not fire the gradebook-column-inserted hook (it would rewrite other
+-- columns' dependencies without the expression prefix); other inserts still do.
+DO $$
+DECLARE
+  v_before bigint;
+  v_after bigint;
+BEGIN
+  SELECT count(*) INTO v_before FROM net.http_request_queue WHERE url LIKE '%/gradebook-column-inserted';
+  PERFORM pg_temp.apply(jsonb_build_object('columns_create', jsonb_build_array(
+    jsonb_build_object('slug', 'hook-1', 'name', 'Hook 1', 'max_score', 10),
+    jsonb_build_object('slug', 'hook-2', 'name', 'Hook 2', 'max_score', 10,
+                       'score_expression', 'gradebook_columns("hook-1")',
+                       'dependencies', jsonb_build_object('gradebook_columns', jsonb_build_array('hook-1'))))));
+  SELECT count(*) INTO v_after FROM net.http_request_queue WHERE url LIKE '%/gradebook-column-inserted';
+  IF v_after <> v_before THEN
+    RAISE EXCEPTION 'schema apply fired the column-inserted hook % time(s)', v_after - v_before;
+  END IF;
+  IF (pg_temp.col('hook-2')).dependencies IS DISTINCT FROM
+     jsonb_build_object('gradebook_columns', jsonb_build_array((pg_temp.col('hook-1')).id)) THEN
+    RAISE EXCEPTION 'hook-2 dependencies: %', (pg_temp.col('hook-2')).dependencies;
+  END IF;
+  -- The opt-out ends with the apply.
+  INSERT INTO public.gradebook_columns (class_id, gradebook_id, slug, name, max_score)
+  VALUES ((SELECT v FROM fx WHERE k = 'class'), (SELECT v FROM fx WHERE k = 'gb'), 'hook-direct', 'Direct', 10);
+  SELECT count(*) INTO v_after FROM net.http_request_queue WHERE url LIKE '%/gradebook-column-inserted';
+  IF v_after <> v_before + 1 THEN
+    RAISE EXCEPTION 'a direct insert after the apply did not fire the hook (% new)', v_after - v_before;
+  END IF;
+END $$;
+
+-- A dependency-only change (expression unchanged) enqueues recalculation for the column's rows,
+-- which the skipped hook used to do; the score_expression trigger does not cover it.
+DO $$
+DECLARE
+  v_student uuid := (SELECT student_id FROM fx_student);
+  v_result jsonb;
+  v_dirty integer;
+BEGIN
+  DELETE FROM public.gradebook_row_recalc_state WHERE student_id = v_student;
+  v_result := pg_temp.apply(jsonb_build_object('columns_update', jsonb_build_array(jsonb_build_object(
+    'id', (pg_temp.col('hook-2')).id, 'slug', 'hook-2',
+    'dependencies', jsonb_build_object('gradebook_columns', jsonb_build_array('hook-1', 'hook-direct'))))));
+  IF (v_result->>'columns_dependencies_refreshed')::integer <> 1 THEN
+    RAISE EXCEPTION 'expected one dependency refresh: %', v_result;
+  END IF;
+  SELECT count(*) INTO v_dirty FROM public.gradebook_row_recalc_state
+  WHERE student_id = v_student AND (dirty OR is_recalculating);
+  IF v_dirty <> 2 THEN
+    RAISE EXCEPTION 'dependency refresh dirtied % student rows, expected 2', v_dirty;
+  END IF;
+END $$;
+
+-- auto_group: groups an ungrouped gradebook inside the apply; a failing apply leaves no groups; a
+-- plan that lists groups, or a gradebook that already has groups, is not auto-grouped.
+DO $$
+DECLARE
+  v_class bigint;
+  v_gb bigint;
+  v_fp text;
+  v_result jsonb;
+  v_failed boolean := false;
+  s text;
+  i integer := 0;
+BEGIN
+  INSERT INTO public.classes (name, slug) VALUES ('Auto-group fixture', 'auto-group-fixture-' || md5(random()::text))
+  RETURNING id INTO v_class;
+  SELECT id INTO v_gb FROM public.gradebooks WHERE class_id = v_class;
+  FOREACH s IN ARRAY ARRAY['hw-1', 'hw-2', 'hw-3', 'lab-1', 'lab-2', 'lab-3'] LOOP
+    INSERT INTO public.gradebook_columns (class_id, gradebook_id, slug, name, max_score, sort_order)
+    VALUES (v_class, v_gb, s, 'Column ' || s, 10, i);
+    i := i + 1;
+  END LOOP;
+
+  -- Fails late (unknown column to delete): the auto-grouping rolls back with it.
+  v_fp := public.cli_gradebook_schema_fingerprint(v_class, v_gb);
+  BEGIN
+    PERFORM public.cli_gradebook_schema_apply(v_class,
+      jsonb_build_object('gradebook_id', v_gb, 'auto_group', true, 'columns_delete', jsonb_build_array(-1)), v_fp, false);
+  EXCEPTION WHEN invalid_parameter_value THEN
+    v_failed := true;
+  END;
+  IF NOT v_failed THEN RAISE EXCEPTION 'auto_group: the failing plan succeeded'; END IF;
+  IF EXISTS (SELECT 1 FROM public.gradebook_column_groups WHERE gradebook_id = v_gb) THEN
+    RAISE EXCEPTION 'auto_group: a failed apply left groups behind';
+  END IF;
+
+  -- Explicit groups win.
+  v_result := public.cli_gradebook_schema_apply(v_class,
+    jsonb_build_object('gradebook_id', v_gb, 'auto_group', true,
+      'groups', jsonb_build_object('desired', '[]'::jsonb, 'delete', '[]'::jsonb)),
+    public.cli_gradebook_schema_fingerprint(v_class, v_gb), true);
+  IF (v_result->>'groups_auto_created')::integer <> 0 THEN
+    RAISE EXCEPTION 'auto_group ran although the plan lists groups: %', v_result;
+  END IF;
+
+  v_result := public.cli_gradebook_schema_apply(v_class,
+    jsonb_build_object('gradebook_id', v_gb, 'auto_group', true),
+    public.cli_gradebook_schema_fingerprint(v_class, v_gb), false);
+  IF (v_result->>'groups_auto_created')::integer = 0
+     OR (v_result->>'groups_auto_created')::integer
+        <> (SELECT count(*) FROM public.gradebook_column_groups WHERE gradebook_id = v_gb)
+     OR NOT EXISTS (SELECT 1 FROM public.gradebook_columns WHERE gradebook_id = v_gb AND group_id IS NOT NULL) THEN
+    RAISE EXCEPTION 'auto_group did not group the gradebook: %', v_result;
+  END IF;
+
+  -- Already grouped: a second request is a no-op.
+  v_result := public.cli_gradebook_schema_apply(v_class,
+    jsonb_build_object('gradebook_id', v_gb, 'auto_group', true),
+    public.cli_gradebook_schema_fingerprint(v_class, v_gb), false);
+  IF (v_result->>'groups_auto_created')::integer <> 0 THEN
+    RAISE EXCEPTION 'auto_group regrouped an already grouped gradebook: %', v_result;
+  END IF;
+END $$;
+
 ROLLBACK;
 \echo 'cli-gradebook-schema-apply.sql: all checks passed'

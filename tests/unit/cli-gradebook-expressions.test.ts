@@ -265,6 +265,16 @@ describe("gradebookExpressions", () => {
       const total = evaluateScoreExpressionForStudent('sum(assignments("lab-*"))', [], null, options);
       expect(total.error).toBeNull();
       expect(total.score).toBe(65);
+
+      // The review round after a glob survives the expansion (it used to fall back to grading-review).
+      const globRound = evaluateScoreExpressionForStudent(
+        'sum(assignments("lab-*", "self-review"))',
+        [],
+        null,
+        options
+      );
+      expect(globRound.error).toBeNull();
+      expect(globRound.score).toBe(6);
     });
 
     it("blocks evaluate() in previews", () => {
@@ -302,6 +312,22 @@ describe("gradebookExpressions", () => {
       );
       expect(res.valid).toBe(true);
       expect(res.dependencies).toEqual({ gradebook_columns: [1, 2, 4], assignments: [10, 11] });
+    });
+
+    it.each(['gradebook_columns("hw-?")', 'gradebook_columns("hw-[12]")', 'assignments("lab-{1,2}")'])(
+      "rejects %s: evaluation expands only * globs",
+      (expr) => {
+        const res = extractAndValidateDependencies(`sum(${expr})`, -1, columns, assignments);
+        expect(res.valid).toBe(false);
+        expect(res.dependencies).toBeNull();
+        expect(res.dependencyErrors.join("\n")).toMatch(/glob syntax other than "\*"/);
+      }
+    );
+
+    it("still expands * globs that also use classes, as evaluation does via minimatch", () => {
+      const res = extractAndValidateDependencies('sum(gradebook_columns("hw-[12]*"))', -1, columns, assignments);
+      expect(res.valid).toBe(true);
+      expect(res.dependencies).toEqual({ gradebook_columns: [1, 2] });
     });
   });
 });

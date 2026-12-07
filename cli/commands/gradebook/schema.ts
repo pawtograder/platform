@@ -122,8 +122,29 @@ export function buildSchemaCommands(yargs: Argv): Argv {
 
           if (emitJson(args, data)) return;
 
+          const refresh = Array.isArray(data.dependency_refresh) ? (data.dependency_refresh as string[]) : [];
+          const autoGroup = data.auto_group === true;
+          if ((diff.total_operations ?? 0) === 0 && (refresh.length > 0 || autoGroup)) {
+            // No schema difference, but stored dependencies are stale or groups will be auto-created.
+            logger.step(`${args.dryRun ? "Dry run: would" : "Applied:"} bring the gradebook in line with its schema`);
+            if (refresh.length > 0) logger.info(`Refresh stored dependencies: ${refresh.join(", ")}`);
+            if (autoGroup) logger.info("Auto-create column groups");
+            for (const w of diff.warnings ?? []) logger.warning(w);
+            return;
+          }
+
           if ((diff.total_operations ?? 0) === 0) {
-            logger.success("Gradebook already matches schema (0 operations).");
+            // A requested edit the planner skips (e.g. a score_expression on a rule-managed standing
+            // column) yields zero operations plus a warning; that is not "already matches".
+            const warnings = diff.warnings ?? [];
+            if (warnings.length === 0) {
+              logger.success("Gradebook already matches schema (0 operations).");
+              return;
+            }
+            for (const w of warnings) logger.warning(w);
+            logger.warning(
+              `No changes were ${args.dryRun ? "planned" : "applied"} (0 operations). Any edit skipped in the warning(s) above was not made.`
+            );
             return;
           }
 

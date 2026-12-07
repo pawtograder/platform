@@ -21,6 +21,9 @@
 
 export const GRADEBOOK_SCHEMA_VERSION = 1;
 
+/** Largest value of a Postgres `integer` column (gradebook_columns.attempt_number). */
+const PG_INT4_MAX = 2147483647;
+
 export type StandingRule = "best" | "latest" | null;
 
 export const GRADEBOOK_SCHEMA_FEATURES = ["gradebook-column-groups", "gradebook-topics"] as const;
@@ -400,8 +403,10 @@ export function validateGradebookSchema(raw: unknown): {
               if (!col || !seenSlugs.has(col)) {
                 errors.push(`topics[${i}] ("${name}") references unknown attempt column "${col}"`);
               }
-              if (typeof num !== "number" || !Number.isInteger(num) || num <= 0) {
-                errors.push(`topics[${i}] ("${name}") attempt "${col}" must have a positive integer attempt_number`);
+              if (typeof num !== "number" || !Number.isInteger(num) || num <= 0 || num > PG_INT4_MAX) {
+                errors.push(
+                  `topics[${i}] ("${name}") attempt "${col}" must have a positive integer attempt_number (at most ${PG_INT4_MAX})`
+                );
               } else if (seenAttemptNums.has(num)) {
                 errors.push(`topics[${i}] ("${name}") has duplicate attempt_number ${num}`);
               } else {
@@ -414,7 +419,7 @@ export function validateGradebookSchema(raw: unknown): {
               } else if (col) {
                 claimedAsAttempt.set(col, name);
               }
-              if (col && typeof num === "number" && Number.isInteger(num) && num > 0) {
+              if (col && typeof num === "number" && Number.isInteger(num) && num > 0 && num <= PG_INT4_MAX) {
                 attempts.push({ column: col, attempt_number: num });
               }
             }
@@ -525,34 +530,52 @@ export function validateGradebookSchema(raw: unknown): {
   };
 }
 
-/** Topics as they will stand after apply: the schema's when it lists topics, else the current ones. */
-function desiredTopicList(current: CurrentGradebookState, desired: GradebookSchemaDocument) {
-  if (desired.topics !== undefined) {
-    return desired.topics.map((t) => ({
-      name: t.name,
-      standing_column: t.standing_column ?? null,
-      standing_rule: t.standing_rule ?? null,
-      attempts: t.attempts
-    }));
-  }
-  return current.topics.map((t) => ({
+/**
+ * Topics as they will stand after apply, mirroring cli_gradebook_schema_apply. Without `topics` in
+ * the schema, the current topics are untouched. With it, every schema topic ends exactly as listed,
+ * and a current topic the schema does not list is deleted when `isPruned` says so; otherwise it is
+ * kept with its standing column and rule, minus any attempt the schema moves into a listed topic.
+ */
+function desiredTopicList(
+  current: CurrentGradebookState,
+  desired: GradebookSchemaDocument,
+  isPruned: (topicId: number) => boolean
+) {
+  const fromCurrent = (t: CurrentGradebookState["topics"][number], movedOut: Set<string>) => ({
     name: t.name,
     standing_column: t.standing_column_slug,
     standing_rule: t.standing_rule,
+    attempts: t.attempts.filter((a) => !movedOut.has(a.column))
+  });
+  if (desired.topics === undefined) {
+    return current.topics.map((t) => fromCurrent(t, new Set()));
+  }
+  const listed = desired.topics.map((t) => ({
+    name: t.name,
+    standing_column: t.standing_column ?? null,
+    standing_rule: t.standing_rule ?? null,
     attempts: t.attempts
   }));
+  const listedNames = new Set(desired.topics.map((t) => t.name.toLowerCase()));
+  const listedAttempts = new Set(desired.topics.flatMap((t) => t.attempts.map((a) => a.column)));
+  const retained = current.topics
+    .filter((t) => !listedNames.has(t.name.toLowerCase()) && !isPruned(t.id))
+    .map((t) => fromCurrent(t, listedAttempts));
+  return [...listed, ...retained];
 }
 
 /**
  * Standing columns whose expression the database generates from the topic's attempts (a non-null
- * standing_rule), mapped to their attempt slugs. Their score_expression is not schema-managed.
+ * standing_rule), mapped to their attempt slugs, as of the final topic membership. Their
+ * score_expression is not schema-managed.
  */
 function ruleManagedStandingColumns(
   current: CurrentGradebookState,
-  desired: GradebookSchemaDocument
+  desired: GradebookSchemaDocument,
+  isPruned: (topicId: number) => boolean
 ): Map<string, string[]> {
   const out = new Map<string, string[]>();
-  for (const t of desiredTopicList(current, desired)) {
+  for (const t of desiredTopicList(current, desired, isPruned)) {
     if (t.standing_rule && t.standing_column) {
       out.set(
         t.standing_column,
@@ -580,7 +603,8 @@ export function computeGradebookSchemaDiff(
 ): GradebookSchemaDiffPlan {
   const prune = Boolean(options.prune);
   const warnings: string[] = [];
-  const ruleManaged = ruleManagedStandingColumns(current, desired);
+  // --prune deletes every topic the schema does not list (only when the schema lists topics).
+  const ruleManaged = ruleManagedStandingColumns(current, desired, () => prune);
 
   // 1. Gradebook metadata diff
   const gradebookChanges: Record<string, { from: unknown; to: unknown }> = {};
@@ -1025,7 +1049,10 @@ export function preflightGradebookSchemaPlan(
     };
   };
 
-  const ruleManaged = ruleManagedStandingColumns(current, desired);
+  const prunedTopicIds = new Set(
+    plan.topics_changes.filter((t) => t.action === "delete" && t.id !== undefined).map((t) => t.id as number)
+  );
+  const ruleManaged = ruleManagedStandingColumns(current, desired, (id) => prunedTopicIds.has(id));
   const dependencies: Record<string, SlugDependencies | null> = {};
   const dependencyRefresh: string[] = [];
   const edges = new Map<string, string[]>();
@@ -1246,6 +1273,12 @@ export interface GradebookSchemaRpcPlan {
     delete: number[];
   } | null;
   column_order: string[] | null;
+  /**
+   * Auto-group the gradebook in the same transaction when no column is grouped yet (what
+   * gradebook_enable_column_groups does on first enable). Set by the caller when the schema turns
+   * column groups on and does not list `groups`; the RPC ignores it when `groups` is present.
+   */
+  auto_group?: boolean;
 }
 
 /** True when the RPC has structural work to do (everything except feature flags). */

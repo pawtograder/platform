@@ -101,8 +101,9 @@ describe("runChunkedBulkUpdate", () => {
     const write = calls[1]!.params;
     expect(typeof write.request_id).toBe("string");
     const sent = write.updates as BulkCellUpdatePayload[];
-    // Auto-routed score may land in score_override, so both are pinned.
-    expect(sent[0]!.expected).toEqual({ score: 70, score_override: null });
+    // Auto-routed score may land in score_override, so both are pinned; a non-null score clears
+    // is_missing on the server, so is_missing is pinned too.
+    expect(sent[0]!.expected).toEqual({ score: 70, score_override: null, is_missing: false });
     // No current row (not found): nothing to pin.
     expect(sent[1]!.expected).toBeUndefined();
   });
@@ -190,6 +191,46 @@ describe("runChunkedBulkUpdate", () => {
   });
 });
 
+describe("runChunkedBulkUpdate: cells missing at write time", () => {
+  it("counts not_found as incomplete and names the missing target", async () => {
+    const { api } = fakeApi({ [S1]: { score: 70 } }, async () =>
+      cellResult({
+        matched: 0,
+        changed: 0,
+        enqueued: 0,
+        not_found: 1,
+        not_found_rows: [{ gradebook_column_id: 1, student_id: S1 }]
+      })
+    );
+    const res = await runChunkedBulkUpdate("c", [{ gradebook_column_id: 1, student_id: S1, score: 80 }], {
+      quiet: true,
+      api
+    });
+    expect(res.not_found).toBe(1);
+    expect(res.not_found_rows).toEqual([{ gradebook_column_id: 1, student_id: S1 }]);
+    expect(bulkResultIncomplete(res)).toBe(true);
+    const lines = describeBulkProblems(res, () => "hw1 / alice");
+    expect(lines[0]).toMatch(/1 cell\(s\) had no gradebook cell to update .* NOT written/);
+    expect(lines[1]).toBe("  - hw1 / alice");
+  });
+
+  it("does not treat unchanged cells or only_if_missing skips as incomplete", async () => {
+    const { api } = fakeApi({ [S1]: { score: 80 }, [S2]: { score: 5, is_missing: false } }, async () =>
+      cellResult({ total_input: 2, matched: 2, changed: 0, unchanged: 1, skipped_not_missing: 1, enqueued: 0 })
+    );
+    const res = await runChunkedBulkUpdate(
+      "c",
+      [
+        { gradebook_column_id: 1, student_id: S1, score: 80 },
+        { gradebook_column_id: 1, student_id: S2, score: 9, only_if_missing: true }
+      ],
+      { quiet: true, api }
+    );
+    expect(bulkResultIncomplete(res)).toBe(false);
+    expect(describeBulkProblems(res)).toEqual([]);
+  });
+});
+
 describe("bulk helpers", () => {
   it("findDuplicateTargets counts repeats per cell", () => {
     expect(
@@ -205,5 +246,24 @@ describe("bulk helpers", () => {
     expect(fieldsTouchedByUpdate({ gradebook_column_id: 1, student_id: S1, score_override_note: null })).toEqual([
       "score_override_note"
     ]);
+  });
+
+  it("fieldsTouchedByUpdate pins is_missing only when a non-null score or override can clear it", () => {
+    const base = { gradebook_column_id: 1, student_id: S1 };
+    expect(fieldsTouchedByUpdate({ ...base, score: 8 })).toEqual(["score", "is_missing"]);
+    expect(fieldsTouchedByUpdate({ ...base, score_override: 8 })).toEqual(["score_override", "is_missing"]);
+    expect(fieldsTouchedByUpdate({ ...base, score: 8, auto_route_score: true })).toEqual([
+      "score",
+      "score_override",
+      "is_missing"
+    ]);
+    // Null clears and note-only patches stay independent of the flag.
+    expect(fieldsTouchedByUpdate({ ...base, score: null })).toEqual(["score"]);
+    expect(fieldsTouchedByUpdate({ ...base, score_override: null, score_override_note: "x" })).toEqual([
+      "score_override",
+      "score_override_note"
+    ]);
+    // An explicit is_missing is listed once.
+    expect(fieldsTouchedByUpdate({ ...base, score: 8, is_missing: false })).toEqual(["score", "is_missing"]);
   });
 });
