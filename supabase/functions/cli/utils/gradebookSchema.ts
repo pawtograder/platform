@@ -586,6 +586,50 @@ function ruleManagedStandingColumns(
   return out;
 }
 
+/**
+ * Each column's group after apply, as a group key, mirroring cli_gradebook_schema_apply: listed
+ * groups get exactly their listed columns; an unlisted group that is not deleted keeps its members
+ * minus those moved into a listed group. Without `groups` in the schema, membership is unchanged.
+ */
+function finalGroupKeys(
+  current: CurrentGradebookState,
+  desired: GradebookSchemaDocument,
+  groupsChanges: GroupChangePlan[]
+): Map<string, string> {
+  const out = new Map<string, string>();
+  if (desired.groups === undefined) {
+    for (const g of current.groups) for (const slug of g.column_slugs) out.set(slug, `id:${g.id}`);
+    return out;
+  }
+  const deletedIds = new Set(groupsChanges.filter((g) => g.action === "delete").map((g) => g.id));
+  const listedLowers = new Set(desired.groups.map((g) => g.name.toLowerCase()));
+  for (const g of current.groups) {
+    if (listedLowers.has(g.name.toLowerCase()) || deletedIds.has(g.id)) continue;
+    for (const slug of g.column_slugs) out.set(slug, `id:${g.id}`);
+  }
+  for (const g of desired.groups) {
+    for (const slug of g.columns) out.set(slug, `name:${g.name.toLowerCase()}`);
+  }
+  return out;
+}
+
+/** Same rule as gradebook_columns_compact_groups: each group's members follow its first member. */
+function compactGroupOrder(order: string[], groupOf: Map<string, string>): string[] {
+  const firstPos = new Map<string, number>();
+  order.forEach((slug, idx) => {
+    const key = groupOf.get(slug);
+    if (key !== undefined && !firstPos.has(key)) firstPos.set(key, idx);
+  });
+  const anchor = (slug: string, idx: number) => {
+    const key = groupOf.get(slug);
+    return key === undefined ? idx : firstPos.get(key)!;
+  };
+  return order
+    .map((slug, idx) => ({ slug, idx, anchor: anchor(slug, idx) }))
+    .sort((a, b) => a.anchor - b.anchor || a.idx - b.idx)
+    .map((x) => x.slug);
+}
+
 const sameSet = (a: string[], b: string[]) => {
   if (a.length !== b.length) return false;
   const s = new Set(a);
@@ -788,16 +832,21 @@ export function computeGradebookSchemaDiff(
       }
     }
 
-    if (prune) {
-      for (const existing of current.groups) {
-        if (!desiredGroupLowers.has(existing.name.toLowerCase())) {
-          groupsChanges.push({
-            action: "delete",
-            id: existing.id,
-            name: existing.name,
-            columns: existing.column_slugs
-          });
-        }
+    // An unlisted group is deleted with --prune. Without it the group is kept, but if every one of
+    // its members moves into a listed group, the empty-group trigger deletes it anyway; plan that
+    // as a delete too, so it shows in the diff and needs confirmation.
+    const listedColumns = new Set(desired.groups.flatMap((g) => g.columns));
+    for (const existing of current.groups) {
+      if (desiredGroupLowers.has(existing.name.toLowerCase())) continue;
+      const emptiedByMoves =
+        existing.column_slugs.length > 0 && existing.column_slugs.every((slug) => listedColumns.has(slug));
+      if (prune || emptiedByMoves) {
+        groupsChanges.push({
+          action: "delete",
+          id: existing.id,
+          name: existing.name,
+          columns: existing.column_slugs
+        });
       }
     }
   }
@@ -873,7 +922,13 @@ export function computeGradebookSchemaDiff(
     )
     .map((c) => c.slug);
   const retainedExtras = currentOrderedSlugs.filter((s) => !desiredSlugs.has(s) && !deletedSlugs.has(s));
-  const desiredColumnOrder = [...desired.columns.map((c) => c.slug), ...retainedExtras];
+  // The apply writes this order and then compacts every group behind its first member
+  // (gradebook_columns_compact_groups), so plan the compacted order: otherwise a schema that lists
+  // a group's columns apart is reordered on every apply and never matches.
+  const desiredColumnOrder = compactGroupOrder(
+    [...desired.columns.map((c) => c.slug), ...retainedExtras],
+    finalGroupKeys(current, desired, groupsChanges)
+  );
   const reorderNeeded =
     columnsToCreate.length > 0 ||
     columnsToDelete.length > 0 ||
@@ -1074,6 +1129,30 @@ export function preflightGradebookSchemaPlan(
         standingOf.set(t.standing_column, t.name);
       }
     }
+    const deletedColumnSlugs = new Set(plan.columns_to_delete.map((c) => c.slug));
+    const assignmentBacked = new Set(current.columns.filter((c) => c.assignment_backed).map((c) => c.slug));
+    const listedTopicLowers = new Set((desired.topics ?? []).map((t) => t.name.toLowerCase()));
+    for (const t of finalTopics) {
+      if (!t.standing_column || !t.standing_rule) continue;
+      // Deleting a kept topic's standing column clears the link (ON DELETE SET NULL) but not its
+      // rule, which leaves a topic the schema validator rejects on the next export.
+      if (deletedColumnSlugs.has(t.standing_column)) {
+        errors.push(
+          `Column "${t.standing_column}" is the "${t.standing_rule}" standing column of topic "${t.name}" and cannot be deleted while the topic keeps it` +
+            (listedTopicLowers.has(t.name.toLowerCase())
+              ? ""
+              : ` (list the topic with another standing column, or delete it with --prune)`)
+        );
+      }
+      // Applying a listed topic regenerates its standing expression, which would replace an
+      // assignment-backed column's formula and dependencies.
+      if (listedTopicLowers.has(t.name.toLowerCase()) && assignmentBacked.has(t.standing_column)) {
+        errors.push(
+          `Topic "${t.name}" cannot use assignment-backed column "${t.standing_column}" as a "${t.standing_rule}" standing column: ` +
+            `the rule would overwrite the column's assignment formula. Use a separate standing column, or standing_rule: null.`
+        );
+      }
+    }
     for (const t of finalTopics) {
       for (const a of t.attempts) {
         const standingTopic = standingOf.get(a.column);
@@ -1123,10 +1202,9 @@ export function preflightGradebookSchemaPlan(
   // Created columns.
   for (const col of plan.columns_to_create) {
     if (ruleManaged.has(col.slug)) {
+      // The topic generates its score_expression; its render_expression is still the schema's.
       edges.set(col.slug, ruleManaged.get(col.slug)!);
-      continue;
-    }
-    if (col.score_expression) {
+    } else if (col.score_expression) {
       const r = resolve(col.score_expression, desiredUniverse, desiredSlugById, effectivePrefix);
       if (!r.ok) {
         errors.push(`Column "${col.slug}" score_expression: ${r.error}`);

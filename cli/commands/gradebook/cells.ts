@@ -198,7 +198,8 @@ export function buildCellsCommands(yargs: Argv): Argv {
           });
 
           const r = (data.result ?? {}) as Record<string, unknown>;
-          if (!args.dryRun && args.wait && Number(r.enqueued ?? 0) > 0) {
+          // A release change queues public recalculation through a trigger, outside `enqueued`.
+          if (!args.dryRun && args.wait && (Number(r.enqueued ?? 0) > 0 || Number(r.released_changed ?? 0) > 0)) {
             data.wait = await waitForRecalc(args.class as string, {
               students: !args.allStudents && students.length > 0 ? students : undefined,
               timeoutSeconds: args.waitTimeout as number,
@@ -209,17 +210,26 @@ export function buildCellsCommands(yargs: Argv): Argv {
           // Cells edited by someone else between the server's read and its write are left alone.
           const conflicts = Number(r.conflicts ?? 0);
           if (conflicts > 0) process.exitCode = 1;
+          const failure = r.incomplete === true ? (r.failure as Record<string, unknown> | undefined) : undefined;
+          if (failure) process.exitCode = 1;
 
           if (emitJson(args, data)) return;
           const col = (data.column ?? {}) as Record<string, unknown>;
           const skipped = Number(r.skipped_not_missing ?? 0);
           logger.success(
-            `${args.dryRun ? "Dry run" : "Updated"} "${col.slug}": matched=${r.matched ?? 0}, changed=${r.changed ?? 0}, unchanged=${r.unchanged ?? 0}, enqueued=${r.enqueued ?? 0}` +
+            `${args.dryRun ? "Dry run" : failure ? "Partially updated" : "Updated"} "${col.slug}": matched=${r.matched ?? 0}, changed=${r.changed ?? 0}, unchanged=${r.unchanged ?? 0}, enqueued=${r.enqueued ?? 0}` +
               (skipped > 0 ? `, skipped_not_missing=${skipped}` : "") +
               (conflicts > 0 ? `, conflicts=${conflicts}` : "")
           );
           if (skipped > 0) {
             logger.info(`${skipped} cell(s) were no longer missing when written and were skipped (--only-missing).`);
+          }
+          if (failure) {
+            logger.error(
+              `Batch ${failure.batch} of ${failure.batches} failed: ${failure.error}. The counts above are from the earlier ` +
+                `batches, which were written; ${failure.unattempted_cells} cell(s) were not attempted. Re-running the same ` +
+                `command is safe: cells already written show as unchanged.`
+            );
           }
           if (conflicts > 0) {
             logger.warning(

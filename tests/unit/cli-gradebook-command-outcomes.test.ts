@@ -120,6 +120,7 @@ describe("gradebook command outcomes", () => {
     await runGradebook(["export", "-c", "1", "-o", out]);
 
     expect(exitCode).toBeUndefined();
+    expect(process.exitCode).toBeUndefined();
     const text = fs.readFileSync(out, "utf-8");
     expect(text).toContain("HW 1");
     expect(text).toContain("Alice,a@x.edu,1,,,,90");
@@ -235,6 +236,68 @@ describe("gradebook command outcomes", () => {
     });
   });
 
+  describe("cells set", () => {
+    const base = {
+      total_input: 2500,
+      matched: 2500,
+      changed: 2500,
+      unchanged: 0,
+      not_found: 0,
+      conflicts: 0,
+      skipped_not_missing: 0,
+      enqueued: 0,
+      released_changed: 0,
+      preview: [],
+      conflict_rows: []
+    };
+
+    it("keeps the committed counts when a later batch fails, and exits nonzero", async () => {
+      apiCallMock.mockResolvedValue({
+        column: { id: 10, slug: "hw-1", name: "HW 1" },
+        result: {
+          ...base,
+          enqueued: 2500,
+          incomplete: true,
+          failure: { batch: 2, batches: 2, error: "connection reset", unattempted_cells: 1 }
+        }
+      });
+
+      await runGradebook(["cells", "set", "-c", "1", "--column", "hw-1", "--all-students", "--score", "5", "--yes"]);
+
+      expect(exitCode).toBeUndefined();
+      expect(process.exitCode).toBe(1);
+      expect(stdout.join("\n")).toMatch(/Partially updated "hw-1": matched=2500, changed=2500/);
+      expect(stderr.join("\n")).toMatch(/Batch 2 of 2 failed: connection reset[\s\S]*1 cell\(s\) were not attempted/);
+    });
+
+    it("--wait polls after a release-only change, which enqueues through a trigger", async () => {
+      apiCallMock.mockImplementation(async (command: string) => {
+        if (command === "gradebook.cells.bulk_update")
+          return {
+            column: { id: 10, slug: "hw-1", name: "HW 1" },
+            result: { ...base, changed: 1, released_changed: 1 }
+          };
+        if (command === "gradebook.recalc.status") return { summary: { pending: 0, recalculating: 0, dirty: 0 } };
+        throw new Error(`unexpected call ${command}`);
+      });
+
+      await runGradebook([
+        "cells",
+        "set",
+        "-c",
+        "1",
+        "--column",
+        "hw-1",
+        "--student",
+        "a@x.edu",
+        "--released",
+        "--wait"
+      ]);
+
+      expect(apiCallMock.mock.calls.map((c) => c[0])).toContain("gradebook.recalc.status");
+    });
+  });
+
   describe("schema apply", () => {
     it("prints planner warnings and says nothing was applied when the plan has zero operations", async () => {
       const file = path.join(dir, "schema.yml");
@@ -342,6 +405,7 @@ describe("gradebook command outcomes", () => {
 
     await runGradebook(["columns", "validate-expression", "-c", "1", "--score-expression", "1 + 1", "--json"]);
 
+    expect(exitCode).toBeUndefined();
     expect(process.exitCode).toBeUndefined();
   });
 

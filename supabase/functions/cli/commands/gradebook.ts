@@ -1760,6 +1760,24 @@ async function handleColumnsUpdate(ctx: MCPAuthContext, params: Record<string, u
       if (isAssignmentBacked) {
         throw new CLICommandError(`Cannot modify score_expression on assignment-backed column "${col.slug}"`, 400);
       }
+      // A topic rule (best/latest) generates its standing column's expression from the attempts;
+      // a direct edit would leave the topic advertising a rule its column no longer follows.
+      const { data: managingTopics, error: topicError } = await supabase
+        .from("gradebook_topics")
+        .select("name, standing_rule")
+        .eq("standing_column_id", col.id)
+        .not("standing_rule", "is", null);
+      if (topicError) {
+        throw new CLICommandError(`Failed to check topic standing rules: ${topicError.message}`, 500);
+      }
+      if ((managingTopics ?? []).length > 0) {
+        const t = managingTopics![0]!;
+        throw new CLICommandError(
+          `Cannot modify score_expression on "${col.slug}": it is the standing column of topic "${t.name}", whose "${t.standing_rule}" rule generates it. ` +
+            `Change the topic's rule to custom (standing_rule: null) first, or edit the topic's attempts.`,
+          400
+        );
+      }
       const depCheck = extractAndValidateDependencies(
         nextExpr,
         col.id,
@@ -2674,6 +2692,29 @@ async function handleTopicsCreate(ctx: MCPAuthContext, params: Record<string, un
     column: resolveSingleColumn(columns, a.column),
     attempt_number: a.attempt_number ?? null
   }));
+  // The topic and each attempt are separate writes, so refuse anything the attempt writes would
+  // reject before the first one: a later failure would leave a half-built topic behind.
+  const seenNumbers = new Set<number>();
+  const seenColumns = new Set<number>();
+  for (const a of resolvedAttempts) {
+    const n = a.attempt_number;
+    if (n !== null) {
+      if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > 2147483647) {
+        throw new CLICommandError(
+          `Attempt number for "${a.column.slug}" must be a whole number from 1 to 2147483647 (got ${String(n)}); nothing was created.`,
+          400
+        );
+      }
+      if (seenNumbers.has(n)) {
+        throw new CLICommandError(`Attempt number ${n} is used more than once; nothing was created.`, 400);
+      }
+      seenNumbers.add(n);
+    }
+    if (seenColumns.has(a.column.id)) {
+      throw new CLICommandError(`Column "${a.column.slug}" is listed more than once; nothing was created.`, 400);
+    }
+    seenColumns.add(a.column.id);
+  }
 
   const standingCol =
     params.standing_column !== undefined && params.standing_column !== null
@@ -3192,6 +3233,7 @@ type BulkRpcResult = {
   conflicts?: number;
   skipped_not_missing?: number;
   enqueued?: number;
+  released_changed?: number;
   preview?: unknown[];
   conflict_rows?: Array<{ gradebook_column_id: number; student_id: string; current: CellValues }>;
 };
@@ -3344,18 +3386,32 @@ async function handleCellsBulkUpdate(ctx: MCPAuthContext, params: Record<string,
     conflicts: 0,
     skipped_not_missing: 0,
     enqueued: 0,
+    released_changed: 0,
     preview: [] as unknown[],
     conflict_rows: [] as unknown[]
   };
 
-  for (const batch of chunkArray(plannedUpdates, MAX_BULK_CELL_UPDATES_PER_CALL)) {
+  // Each batch is its own transaction. When a later batch fails, the earlier ones stay committed:
+  // return what they did, marked incomplete, instead of discarding it with the error.
+  const batches = chunkArray(plannedUpdates, MAX_BULK_CELL_UPDATES_PER_CALL);
+  let failure: { batch: number; batches: number; error: string; unattempted_cells: number } | null = null;
+  for (const [batchIndex, batch] of batches.entries()) {
     const { data, error } = await supabase.rpc("cli_bulk_update_gradebook_cells", {
       p_class_id: classData.id,
       p_updates: batch as unknown as Json,
       p_dry_run: dryRun,
       p_only_if_missing: onlyMissing
     });
-    if (error) throw new CLICommandError(`Cell update failed: ${error.message}`, 400);
+    if (error) {
+      if (batchIndex === 0) throw new CLICommandError(`Cell update failed; nothing was written: ${error.message}`, 400);
+      failure = {
+        batch: batchIndex + 1,
+        batches: batches.length,
+        error: error.message,
+        unattempted_cells: batches.slice(batchIndex).reduce((n, b) => n + b.length, 0)
+      };
+      break;
+    }
     const res = (data ?? {}) as BulkRpcResult;
     aggregated.total_input += Number(res.total_input ?? 0);
     aggregated.matched += Number(res.matched ?? 0);
@@ -3365,6 +3421,7 @@ async function handleCellsBulkUpdate(ctx: MCPAuthContext, params: Record<string,
     aggregated.conflicts += Number(res.conflicts ?? 0);
     aggregated.skipped_not_missing += Number(res.skipped_not_missing ?? 0);
     aggregated.enqueued += Number(res.enqueued ?? 0);
+    aggregated.released_changed += Number(res.released_changed ?? 0);
     if (Array.isArray(res.preview) && aggregated.preview.length < 50) {
       aggregated.preview.push(...res.preview.slice(0, 50 - aggregated.preview.length));
     }
@@ -3385,7 +3442,7 @@ async function handleCellsBulkUpdate(ctx: MCPAuthContext, params: Record<string,
     data: {
       dry_run: dryRun,
       column: { id: col.id, slug: col.slug, name: col.name },
-      result: aggregated
+      result: failure ? { ...aggregated, incomplete: true, failure } : aggregated
     }
   };
 }

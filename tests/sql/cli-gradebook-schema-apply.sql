@@ -142,7 +142,7 @@ BEGIN
       jsonb_build_object('id', (SELECT v FROM fx WHERE k = 'topic_a'), 'name', 'TA', 'standing_column', NULL, 'standing_rule', NULL,
         'attempts', jsonb_build_array(jsonb_build_object('column', 't1', 'attempt_number', 1)))),
     'delete', '[]'::jsonb)));
-  IF (pg_temp.col('t3')).attempt_number <> 2 OR (pg_temp.col('t2')).attempt_number <> 1 THEN
+  IF (pg_temp.col('t3')).attempt_number IS DISTINCT FROM 2 OR (pg_temp.col('t2')).attempt_number IS DISTINCT FROM 1 THEN
     RAISE EXCEPTION 'attempt swap did not apply';
   END IF;
 END $$;
@@ -527,11 +527,13 @@ BEGIN
     i := i + 1;
   END LOOP;
 
-  -- Fails late (unknown column to delete): the auto-grouping rolls back with it.
+  -- Fails after auto-grouping has run (an unknown final_grade_column is checked in the settings
+  -- step, which follows it): the groups it created roll back with the apply.
   v_fp := public.cli_gradebook_schema_fingerprint(v_class, v_gb);
   BEGIN
     PERFORM public.cli_gradebook_schema_apply(v_class,
-      jsonb_build_object('gradebook_id', v_gb, 'auto_group', true, 'columns_delete', jsonb_build_array(-1)), v_fp, false);
+      jsonb_build_object('gradebook_id', v_gb, 'auto_group', true,
+        'gradebook', jsonb_build_object('final_grade_column', 'no-such-column')), v_fp, false);
   EXCEPTION WHEN invalid_parameter_value THEN
     v_failed := true;
   END;
@@ -583,7 +585,8 @@ BEGIN
   SELECT id INTO v_gb FROM public.gradebooks WHERE class_id = v_class;
   UPDATE public.classes SET features = '[{"name":"gradebook-column-groups","enabled":false}]'::jsonb WHERE id = v_class;
 
-  -- A plan that fails late writes neither groups nor the flag.
+  -- A plan that fails in the last step (an unknown set_features key, checked after creates and
+  -- auto-grouping) leaves no columns, no groups and no flag change.
   BEGIN
     PERFORM public.cli_gradebook_schema_apply(v_class,
       jsonb_build_object('gradebook_id', v_gb, 'auto_group', true,
@@ -591,13 +594,17 @@ BEGIN
         'set_features', jsonb_build_object('gradebook-column-groups', true),
         'columns_create', jsonb_build_array(
           jsonb_build_object('slug', 'hw-1', 'name', 'HW 1', 'max_score', 10),
-          jsonb_build_object('slug', 'hw-2', 'name', 'HW 2', 'max_score', 10)),
-        'columns_delete', jsonb_build_array(-1)),
+          jsonb_build_object('slug', 'hw-2', 'name', 'HW 2', 'max_score', 10))) ||
+        jsonb_build_object('set_features', jsonb_build_object('gradebook-column-groups', true, 'bogus-feature', true)),
       public.cli_gradebook_schema_fingerprint(v_class, v_gb), false);
   EXCEPTION WHEN invalid_parameter_value THEN
     v_failed := true;
   END;
   IF NOT v_failed THEN RAISE EXCEPTION 'auto_group create: the failing plan succeeded'; END IF;
+  IF EXISTS (SELECT 1 FROM public.gradebook_columns WHERE gradebook_id = v_gb)
+     OR EXISTS (SELECT 1 FROM public.gradebook_column_groups WHERE gradebook_id = v_gb) THEN
+    RAISE EXCEPTION 'a failed apply left its created columns or auto-created groups behind';
+  END IF;
   IF (SELECT features FROM public.classes WHERE id = v_class) <> '[{"name":"gradebook-column-groups","enabled":false}]'::jsonb THEN
     RAISE EXCEPTION 'a failed apply wrote the feature flag';
   END IF;

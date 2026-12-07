@@ -709,6 +709,8 @@ export interface AggregatedBulkResult {
   /** Cells skipped by only_if_missing because they were no longer missing at write time. */
   skipped_not_missing: number;
   enqueued: number;
+  /** Written cells whose `released` changed; their public rows are queued by a trigger, not counted in `enqueued`. */
+  released_changed: number;
   chunks: number;
   chunks_completed: number;
   /** Chunks whose retry returned the stored result of an earlier attempt that had committed. */
@@ -731,6 +733,7 @@ export function emptyBulkResult(chunks = 0): AggregatedBulkResult {
     conflicts: 0,
     skipped_not_missing: 0,
     enqueued: 0,
+    released_changed: 0,
     chunks,
     chunks_completed: 0,
     replayed_chunks: 0,
@@ -754,7 +757,7 @@ export function bulkResultIncomplete(r: AggregatedBulkResult): boolean {
  * zero `enqueued` count does not show, so it counts as pending.
  */
 export function bulkRecalcMayBePending(r: AggregatedBulkResult): boolean {
-  return r.enqueued > 0 || r.failures.some((f) => f.status === "uncertain");
+  return r.enqueued > 0 || r.released_changed > 0 || r.failures.some((f) => f.status === "uncertain");
 }
 
 /** Human-readable lines for conflicts, missing cells, and chunk failures (empty when the run was complete). */
@@ -989,6 +992,7 @@ export async function runChunkedBulkUpdate(
     agg.conflicts += Number(r.conflicts ?? 0);
     agg.skipped_not_missing += Number(r.skipped_not_missing ?? 0);
     agg.enqueued += Number(r.enqueued ?? 0);
+    agg.released_changed += Number(r.released_changed ?? 0);
     if (Array.isArray(r.preview) && agg.preview.length < 50) {
       agg.preview.push(...r.preview.slice(0, 50 - agg.preview.length));
     }

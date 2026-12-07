@@ -553,6 +553,62 @@ describe("gradebookSchema", () => {
       return { diff, preflight: preflightGradebookSchemaPlan(current, desired, diff, tools) };
     };
 
+    it("refuses pruning the standing column of a rule-managed topic the schema keeps", () => {
+      const current = makeCurrentState();
+      const desired: GradebookSchemaDocument = {
+        schema_version: 1,
+        columns: current.columns.filter((c) => c.slug !== "topic-coupling").map((c) => ({ slug: c.slug, name: c.name }))
+      };
+      const { preflight } = run(current, desired, true);
+      expect(preflight.errors).toContainEqual(
+        expect.stringContaining(
+          '"topic-coupling" is the "best" standing column of topic "Coupling" and cannot be deleted'
+        )
+      );
+    });
+
+    it("refuses a rule-managed standing on an assignment-backed column", () => {
+      const current = makeCurrentState();
+      const desired: GradebookSchemaDocument = {
+        schema_version: 1,
+        columns: current.columns.map((c) => ({ slug: c.slug, name: c.name })),
+        topics: [
+          {
+            name: "Coupling",
+            standing_column: "assignment-hw1",
+            standing_rule: "best",
+            attempts: [{ column: "quiz-1-coupling", attempt_number: 1 }]
+          }
+        ]
+      };
+      const { preflight } = run(current, desired, true);
+      expect(preflight.errors).toContainEqual(
+        expect.stringContaining('cannot use assignment-backed column "assignment-hw1" as a "best" standing column')
+      );
+    });
+
+    it("validates the render_expression of a new rule-managed standing column", () => {
+      const current = makeCurrentState();
+      const desired: GradebookSchemaDocument = {
+        schema_version: 1,
+        columns: [
+          ...current.columns.map((c) => ({ slug: c.slug, name: c.name })),
+          { slug: "topic-new", name: "New (best)", render_expression: "letter(score," }
+        ],
+        topics: [
+          {
+            name: "Coupling",
+            standing_column: "topic-coupling",
+            standing_rule: "best",
+            attempts: [{ column: "quiz-1-coupling", attempt_number: 1 }]
+          },
+          { name: "New", standing_column: "topic-new", standing_rule: "best", attempts: [] }
+        ]
+      };
+      const { preflight } = run(current, desired, false);
+      expect(preflight.errors).toContainEqual(expect.stringMatching(/Column "topic-new" render_expression:/));
+    });
+
     it("refuses an attempt that is still the standing column of a topic kept without --prune", () => {
       const current = makeCurrentState();
       const desired: GradebookSchemaDocument = {
@@ -811,6 +867,61 @@ describe("gradebookSchema", () => {
       expect(rpc.topics).toBeNull();
       expect(rpc.column_order).toBeNull();
       expect(rpc.gradebook).toBeNull();
+    });
+  });
+
+  describe("groups and order", () => {
+    const docFor = (current: CurrentGradebookState, order: string[], groups: GradebookSchemaDocument["groups"]) =>
+      ({
+        schema_version: 1,
+        columns: order.map((slug) => ({ slug, name: current.columns.find((c) => c.slug === slug)!.name })),
+        groups
+      }) as GradebookSchemaDocument;
+
+    it("plans the order the group compaction will produce, so a split group matches on re-apply", () => {
+      const current = makeCurrentState();
+      // Group {assignment-hw1, topic-coupling}, stored compacted: hw1, topic, quiz, final.
+      current.groups = [{ id: 10, name: "Homeworks", column_slugs: ["assignment-hw1", "topic-coupling"] }];
+      const bySlug = (slug: string) => current.columns.find((c) => c.slug === slug)!;
+      ["assignment-hw1", "topic-coupling", "quiz-1-coupling", "final"].forEach(
+        (slug, i) => (bySlug(slug).sort_order = i)
+      );
+      const desired = docFor(
+        current,
+        ["assignment-hw1", "quiz-1-coupling", "topic-coupling", "final"],
+        [{ name: "Homeworks", columns: ["assignment-hw1", "topic-coupling"] }]
+      );
+      const diff = computeGradebookSchemaDiff(current, desired, { prune: false });
+      expect(diff.desired_column_order).toEqual(["assignment-hw1", "topic-coupling", "quiz-1-coupling", "final"]);
+      expect(diff.reorder_needed).toBe(false);
+    });
+
+    it("plans and confirms deleting an unlisted group whose last member moves to a listed group", () => {
+      const current = makeCurrentState();
+      const desired = docFor(
+        current,
+        current.columns.map((c) => c.slug),
+        [{ name: "Other", columns: ["assignment-hw1"] }]
+      );
+      const diff = computeGradebookSchemaDiff(current, desired, { prune: false });
+      expect(diff.groups_changes).toContainEqual(
+        expect.objectContaining({ action: "delete", id: 10, name: "Homeworks" })
+      );
+      expect(diff.has_destructive_changes).toBe(true);
+      expect(diff.destructive_reasons.join("\n")).toMatch(/delete group\(s\): Homeworks/);
+    });
+
+    it("keeps an unlisted group that still has a member, without confirmation", () => {
+      const current = makeCurrentState();
+      current.groups = [{ id: 10, name: "Homeworks", column_slugs: ["assignment-hw1", "final"] }];
+      const desired = docFor(
+        current,
+        current.columns.map((c) => c.slug),
+        [{ name: "Other", columns: ["assignment-hw1"] }]
+      );
+      const diff = computeGradebookSchemaDiff(current, desired, { prune: false });
+      expect(diff.groups_changes.filter((g) => g.action === "delete")).toEqual([]);
+      expect(diff.has_destructive_changes).toBe(false);
     });
   });
 });

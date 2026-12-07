@@ -97,6 +97,7 @@ DECLARE
   v_rows_to_enqueue jsonb[];
   v_enqueued integer := 0;
   v_result jsonb;
+  v_lock_key bigint;
 BEGIN
   IF auth.role() IS DISTINCT FROM 'service_role' THEN
     RAISE EXCEPTION 'Access denied: service_role required'
@@ -233,6 +234,28 @@ BEGIN
       AND gcs.is_private = true
     ORDER BY gcs.id
     FOR UPDATE OF gcs;
+
+    -- Recalculation enqueueing takes a per-row advisory lock for each student's private and public
+    -- gradebook row: the release trigger takes the public one while the UPDATE below runs, and the
+    -- batch enqueue after it takes the private one and then the public one. Two calls that touch
+    -- the same students would take those in different orders and could deadlock, so take both
+    -- for every target student here, in one fixed order; the later acquisitions are re-entrant.
+    -- Same key as enqueue_gradebook_row_recalculation_batch.
+    FOR v_lock_key IN
+      SELECT hashtextextended(
+               p_class_id::text || ':' || t.gradebook_id::text || ':' || t.student_id::text || ':' || v.priv::text,
+               42)::bigint
+      FROM (
+        SELECT DISTINCT gc.gradebook_id, (elem->>'student_id')::uuid AS student_id
+        FROM jsonb_array_elements(p_updates) AS elem
+        JOIN public.gradebook_columns gc
+          ON gc.id = (elem->>'gradebook_column_id')::bigint AND gc.class_id = p_class_id
+      ) t
+      CROSS JOIN (VALUES (false), (true)) AS v(priv)
+      ORDER BY t.gradebook_id, t.student_id, v.priv
+    LOOP
+      PERFORM pg_advisory_xact_lock(v_lock_key);
+    END LOOP;
   END IF;
 
   WITH input AS (
@@ -393,6 +416,9 @@ BEGIN
       'not_found', (SELECT count(*) FROM planned WHERE gcs_id IS NULL),
       'conflicts', (SELECT count(*) FROM planned WHERE is_conflict),
       'skipped_not_missing', (SELECT count(*) FROM planned WHERE is_skipped),
+      -- Release changes queue the public rows through trigger_enqueue_recalc_on_released_change,
+      -- not through 'enqueued'; callers that wait for recalculation need to know about them.
+      'released_changed', (SELECT count(*) FROM planned WHERE will_write AND new_released IS DISTINCT FROM old_released),
       'enqueued', CASE WHEN v_live THEN 0
                        ELSE (SELECT count(DISTINCT student_id) FROM planned WHERE will_write AND needs_recalc) END,
       'preview', CASE WHEN v_live THEN '[]'::jsonb ELSE COALESCE((
@@ -472,7 +498,8 @@ BEGIN
         WHERE p.gcs_id IS NOT NULL
       ), '[]'::jsonb)
     ) ELSE '{}'::jsonb END,
-    (SELECT array_agg(row_obj) FROM recalc_rows)
+    (SELECT array_agg(row_obj ORDER BY row_obj->>'gradebook_id', row_obj->>'student_id', row_obj->>'is_private')
+     FROM recalc_rows)
   INTO v_result, v_rows_to_enqueue;
 
   IF v_live AND v_rows_to_enqueue IS NOT NULL AND array_length(v_rows_to_enqueue, 1) > 0 THEN

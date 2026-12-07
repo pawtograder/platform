@@ -95,9 +95,9 @@ BEGIN
   r := pg_temp.bulk(jsonb_build_array(
          jsonb_build_object('gradebook_column_id', 990101, 'student_id', pg_temp.s(1), 'score', 75)),
        p_dry_run => true, p_include_current => true);
-  IF (r->>'changed')::int <> 1 OR (pg_temp.cell(1)).score <> 70 THEN RAISE EXCEPTION 'dry run: %', r; END IF;
-  IF (r->'current'->0->'values'->>'score')::numeric <> 70 THEN RAISE EXCEPTION 'dry run current: %', r; END IF;
-  IF r->'preview'->0->'changed_fields' <> '["score"]'::jsonb THEN RAISE EXCEPTION 'dry run preview: %', r; END IF;
+  IF (r->>'changed')::int IS DISTINCT FROM 1 OR (pg_temp.cell(1)).score IS DISTINCT FROM 70 THEN RAISE EXCEPTION 'dry run: %', r; END IF;
+  IF (r->'current'->0->'values'->>'score')::numeric IS DISTINCT FROM 70 THEN RAISE EXCEPTION 'dry run current: %', r; END IF;
+  IF r->'preview'->0->'changed_fields' IS DISTINCT FROM '["score"]'::jsonb THEN RAISE EXCEPTION 'dry run preview: %', r; END IF;
 
   ------------------------------------------------------------------ expected mismatch -> conflict, not written (#29)
   -- The CLI planned against score = 70; someone has since set 90.
@@ -151,16 +151,16 @@ BEGIN
   r := pg_temp.bulk(jsonb_build_array(jsonb_build_object(
          'gradebook_column_id', 990101, 'student_id', pg_temp.s(1), 'score', 60)),
        p_request_id => '11111111-1111-4111-8111-111111111111');
-  IF (r->>'changed')::int <> 1 OR (r->>'replayed')::boolean OR (r->>'enqueued')::int <> 1 THEN RAISE EXCEPTION 'first call: %', r; END IF;
+  IF (r->>'changed')::int IS DISTINCT FROM 1 OR (r->>'replayed')::boolean IS NOT FALSE OR (r->>'enqueued')::int IS DISTINCT FROM 1 THEN RAISE EXCEPTION 'first call: %', r; END IF;
   -- Another operator saves 95 after the first call.
   UPDATE public.gradebook_column_students SET score = 95 WHERE id = (pg_temp.cell(1)).id;
   r := pg_temp.bulk(jsonb_build_array(jsonb_build_object(
          'gradebook_column_id', 990101, 'student_id', pg_temp.s(1), 'score', 60)),
        p_request_id => '11111111-1111-4111-8111-111111111111');
-  IF NOT (r->>'replayed')::boolean OR (r->>'changed')::int <> 1 OR (r->>'enqueued')::int <> 1 THEN
+  IF (r->>'replayed')::boolean IS NOT TRUE OR (r->>'changed')::int IS DISTINCT FROM 1 OR (r->>'enqueued')::int IS DISTINCT FROM 1 THEN
     RAISE EXCEPTION 'replay did not return the original result: %', r;
   END IF;
-  IF (pg_temp.cell(1)).score <> 95 THEN RAISE EXCEPTION 'replay overwrote the newer edit'; END IF;
+  IF (pg_temp.cell(1)).score IS DISTINCT FROM 95 THEN RAISE EXCEPTION 'replay overwrote the newer edit'; END IF;
   IF (SELECT count(*) FROM public.cli_gradebook_bulk_requests WHERE request_id = '11111111-1111-4111-8111-111111111111') <> 1 THEN
     RAISE EXCEPTION 'ledger row count';
   END IF;
@@ -233,6 +233,19 @@ BEGIN
   c := pg_temp.cell(3);
   IF (r->>'changed')::int <> 1 OR c.score <> 11 OR c.score_override <> 12 THEN
     RAISE EXCEPTION 'manual column auto-route with override: % / %', to_jsonb(c), r;
+  END IF;
+
+  ------------------------------------------------------------------ release-only change: reported for --wait
+  r := pg_temp.bulk(jsonb_build_array(jsonb_build_object(
+         'gradebook_column_id', 990101, 'student_id', pg_temp.s(3), 'released', NOT (pg_temp.cell(3)).released)));
+  IF (r->>'changed')::int IS DISTINCT FROM 1 OR (r->>'enqueued')::int IS DISTINCT FROM 0
+     OR (r->>'released_changed')::int IS DISTINCT FROM 1 THEN
+    RAISE EXCEPTION 'release-only change: %', r;
+  END IF;
+  r := pg_temp.bulk(jsonb_build_array(jsonb_build_object(
+         'gradebook_column_id', 990101, 'student_id', pg_temp.s(3), 'score_override_note', 'note only')));
+  IF (r->>'released_changed')::int IS DISTINCT FROM 0 THEN
+    RAISE EXCEPTION 'note-only change reported a release change: %', r;
   END IF;
 
   ------------------------------------------------------------------ service_role only
