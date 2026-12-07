@@ -644,6 +644,33 @@ BEGIN
     v_failed := true;
   END;
   IF NOT v_failed THEN RAISE EXCEPTION 'a feature-only plan ignored a stale fingerprint'; END IF;
+
+  -- The empty dry-run plan the handler uses to confirm a no-work result: it refuses a stale
+  -- fingerprint and a stale flag value, and writes nothing.
+  v_failed := false;
+  BEGIN
+    PERFORM public.cli_gradebook_schema_apply(v_class,
+      jsonb_build_object('gradebook_id', v_gb, 'expected_features', jsonb_build_object('gradebook-topics', true)),
+      v_fp, true);
+  EXCEPTION WHEN SQLSTATE 'PT409' THEN
+    v_failed := true;
+  END;
+  IF NOT v_failed THEN RAISE EXCEPTION 'the confirm check ignored a stale fingerprint'; END IF;
+  v_failed := false;
+  BEGIN
+    PERFORM public.cli_gradebook_schema_apply(v_class,
+      jsonb_build_object('gradebook_id', v_gb, 'expected_features', jsonb_build_object('gradebook-topics', false)),
+      public.cli_gradebook_schema_fingerprint(v_class, v_gb), true);
+  EXCEPTION WHEN SQLSTATE 'PT409' THEN
+    v_failed := true;
+  END;
+  IF NOT v_failed THEN RAISE EXCEPTION 'the confirm check ignored a stale flag value'; END IF;
+  v_result := public.cli_gradebook_schema_apply(v_class,
+    jsonb_build_object('gradebook_id', v_gb, 'expected_features', jsonb_build_object('gradebook-topics', true)),
+    public.cli_gradebook_schema_fingerprint(v_class, v_gb), true);
+  IF (v_result->>'dry_run')::boolean IS NOT TRUE THEN
+    RAISE EXCEPTION 'the confirm check on a current plan did not return a dry-run summary: %', v_result;
+  END IF;
   IF (SELECT f->>'enabled' FROM public.classes c, jsonb_array_elements(c.features) f
       WHERE c.id = v_class AND f->>'name' = 'gradebook-topics') IS DISTINCT FROM 'true' THEN
     RAISE EXCEPTION 'a refused feature-only plan wrote the flag';

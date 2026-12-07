@@ -1264,6 +1264,36 @@ async function runSchemaApplyRpc(
 }
 
 /**
+ * Confirms that what the planner read was one consistent state, for results that write nothing (a
+ * dry run, or "already matches"). The planner reads the fingerprint, then the gradebook, then the
+ * flags; a concurrent change between those reads can combine values that never coexisted. This
+ * runs the apply RPC's own checks (fingerprint, then the flags on the locked class row) on an
+ * empty plan, without writing.
+ */
+async function assertSchemaPlanBasisCurrent(
+  supabase: AdminClient,
+  classId: number,
+  gradebookId: number,
+  planning: { fingerprint: string; features: Record<string, boolean> }
+): Promise<void> {
+  const { error } = await supabase.rpc("cli_gradebook_schema_apply", {
+    p_class_id: classId,
+    p_plan: { gradebook_id: gradebookId, expected_features: planning.features } as unknown as Json,
+    p_expected_fingerprint: planning.fingerprint,
+    p_dry_run: true
+  });
+  if (error) {
+    if (error.code === "PT409") {
+      throw new CLICommandError(
+        "The gradebook changed while the schema plan was being computed. Re-run the command.",
+        409
+      );
+    }
+    throw new CLICommandError(`Failed to confirm the schema plan: ${error.message}`, 500);
+  }
+}
+
+/**
  * `gradebook.schema.apply`. The plan is always recomputed here from live state; destructive plans
  * need `confirm: true` on this request, checked against that live plan before any write. Every
  * structural change and gradebook setting is applied by `cli_gradebook_schema_apply` in one
@@ -1297,6 +1327,7 @@ async function handleGradebookSchemaApply(ctx: MCPAuthContext, params: Record<st
   const dependencyRefresh = planning.preflight.dependency_refresh;
 
   if (dryRun || (!structuralWork && diff.feature_changes.length === 0)) {
+    await assertSchemaPlanBasisCurrent(supabase, classData.id, gradebook.id, planning);
     return {
       success: true,
       data: {
