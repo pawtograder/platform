@@ -1,11 +1,12 @@
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import {
-  type CommitSummary,
   deleteRepo,
   type ForgejoConfig,
-  listRecentCommits,
+  listRecentCommitShas,
   listRefTips,
+  readTopLevelTree,
   type RefTip,
+  revokeCollaborators,
   STALE_CLAIM_MINUTES
 } from "../_shared/ForgejoWrapper.ts";
 import { UserVisibleError } from "../_shared/HandlerUtils.ts";
@@ -14,51 +15,83 @@ import { type GitHubRepoTarget, hasOnlyHandoutCommits, modifiedRepositoryMessage
 
 export type ForgejoRepositoryRow = { repository: string | null; synced_handout_sha: string | null };
 
-export type HandoutBaseline = { shas: Set<string>; trees: Set<string>; oldest: string | undefined };
+/** The Forgejo reads the checks make, swappable in tests. */
+export type ForgejoReads = {
+  commits: typeof listRecentCommitShas;
+  refs: typeof listRefTips;
+  tree: typeof readTopLevelTree;
+};
 
-export function handoutBaseline(commits: CommitSummary[] | null): HandoutBaseline {
-  const list = commits ?? [];
+const forgejoReads: ForgejoReads = { commits: listRecentCommitShas, refs: listRefTips, tree: readTopLevelTree };
+
+export type HandoutBaseline = {
+  /** Newest first. */
+  shas: string[];
+  oldest: string | undefined;
+  /** The top-level tree of a handout commit, read once and then remembered. */
+  treeOf: (sha: string) => Promise<string | null>;
+};
+
+export function handoutBaseline(
+  shas: string[] | null,
+  readTree: (sha: string) => Promise<string | null>
+): HandoutBaseline {
+  const list = shas ?? [];
+  const trees = new Map<string, Promise<string | null>>();
   return {
-    shas: new Set(list.map((c) => c.sha)),
-    trees: new Set(list.flatMap((c) => (c.tree ? [c.tree] : []))),
-    oldest: list[list.length - 1]?.sha
+    shas: list,
+    oldest: list[list.length - 1],
+    treeOf: (sha) => {
+      let tree = trees.get(sha);
+      if (!tree) {
+        tree = readTree(sha);
+        trees.set(sha, tree);
+      }
+      return tree;
+    }
   };
 }
 
-/** Generate-from-template writes one unrecorded commit with the handout's tree, so a lone commit may match by tree. */
-export function forgejoRepoHasOnlyHandoutCommits(
-  commits: CommitSummary[] | null,
+/** Newest first, since a repo is most likely generated from a recent handout. */
+async function matchesHandoutTree(tree: string, baseline: HandoutBaseline): Promise<boolean> {
+  for (const sha of baseline.shas) {
+    if ((await baseline.treeOf(sha)) === tree) return true;
+  }
+  return false;
+}
+
+/**
+ * Generate-from-template writes one unrecorded commit with the handout's files, so a lone commit passes when its
+ * top-level tree is the same as a handout commit's.
+ */
+export async function forgejoRepoHasOnlyHandoutCommits(
+  config: ForgejoConfig,
+  repository: string,
+  commits: string[] | null,
   baseline: HandoutBaseline,
-  syncedHandoutSha: string | null
-): boolean {
+  syncedHandoutSha: string | null,
+  tree: typeof readTopLevelTree = readTopLevelTree
+): Promise<boolean> {
   if (!commits || commits.length === 0) return true;
   if (commits.length === 1) {
     const [only] = commits;
-    return (
-      baseline.shas.has(only.sha) ||
-      only.sha === syncedHandoutSha ||
-      (only.tree !== null && baseline.trees.has(only.tree))
-    );
+    if (baseline.shas.includes(only) || only === syncedHandoutSha) return true;
+    const files = await tree(config, repository, only);
+    return files !== null && (await matchesHandoutTree(files, baseline));
   }
-  return hasOnlyHandoutCommits(
-    commits.map((c) => c.sha),
-    baseline.oldest,
-    syncedHandoutSha
-  );
+  return hasOnlyHandoutCommits(commits, baseline.oldest, syncedHandoutSha);
 }
 
-/** Deleting a repo deletes every ref, and listRecentCommits reads only the default branch. */
+/** Deleting a repo deletes every ref, and listRecentCommitShas reads only the default branch. */
 export function forgejoRefsHaveOnlyCheckedCommits(
   tips: RefTip[] | null,
-  defaultBranch: CommitSummary[],
+  defaultBranch: string[],
   baseline: HandoutBaseline,
   syncedHandoutSha: string | null
 ): boolean {
   if (!tips) return true;
-  const known = new Set(defaultBranch.map((c) => c.sha));
-  return tips.every(
-    (tip) => tip.sha !== "" && (known.has(tip.sha) || baseline.shas.has(tip.sha) || tip.sha === syncedHandoutSha)
-  );
+  const known = new Set([...defaultBranch, ...baseline.shas]);
+  return tips.every((tip) => tip.sha !== "" && (known.has(tip.sha) || tip.sha === syncedHandoutSha));
 }
 
 export async function forgejoRepoIsUntouched(
@@ -66,13 +99,14 @@ export async function forgejoRepoIsUntouched(
   repository: string,
   baseline: HandoutBaseline,
   syncedHandoutSha: string | null,
-  list: typeof listRecentCommits = listRecentCommits,
-  refs: typeof listRefTips = listRefTips
+  reads: ForgejoReads = forgejoReads
 ): Promise<boolean> {
-  const commits = await list(config, repository);
-  if (!forgejoRepoHasOnlyHandoutCommits(commits, baseline, syncedHandoutSha)) return false;
+  const commits = await reads.commits(config, repository);
+  if (!(await forgejoRepoHasOnlyHandoutCommits(config, repository, commits, baseline, syncedHandoutSha, reads.tree))) {
+    return false;
+  }
   if (!commits || commits.length === 0) return true;
-  return forgejoRefsHaveOnlyCheckedCommits(await refs(config, repository), commits, baseline, syncedHandoutSha);
+  return forgejoRefsHaveOnlyCheckedCommits(await reads.refs(config, repository), commits, baseline, syncedHandoutSha);
 }
 
 /**
@@ -85,8 +119,7 @@ export async function assertForgejoRepositoriesHaveOnlyTemplateCommits(
   config: ForgejoConfig,
   repositories: ForgejoRepositoryRow[],
   templateRepo: string | null,
-  list: typeof listRecentCommits = listRecentCommits,
-  refs: typeof listRefTips = listRefTips
+  reads: ForgejoReads = forgejoReads
 ): Promise<HandoutBaseline | null> {
   if (!repositories.some((repo) => repo.repository)) return null;
   if (!templateRepo) {
@@ -97,7 +130,8 @@ export async function assertForgejoRepositoriesHaveOnlyTemplateCommits(
   }
   let baseline: HandoutBaseline;
   try {
-    baseline = handoutBaseline(await list(config, templateRepo));
+    const shas = await reads.commits(config, templateRepo);
+    baseline = handoutBaseline(shas, (sha) => reads.tree(config, templateRepo, sha));
   } catch (error) {
     console.error("Error reading the Forgejo handout's commits:", error);
     throw new UserVisibleError(
@@ -110,9 +144,9 @@ export async function assertForgejoRepositoriesHaveOnlyTemplateCommits(
     if (!repo.repository) return;
     let untouched: boolean;
     try {
-      untouched = await forgejoRepoIsUntouched(config, repo.repository, baseline, repo.synced_handout_sha, list, refs);
+      untouched = await forgejoRepoIsUntouched(config, repo.repository, baseline, repo.synced_handout_sha, reads);
     } catch (error) {
-      console.error(`Error reading the commits or refs of ${repo.repository}:`, error);
+      console.error(`Error reading the commits, files or refs of ${repo.repository}:`, error);
       throw new UserVisibleError(
         `Cannot delete assignment: couldn't check ${repo.repository} on Forgejo for student work. Try again later.`,
         503
@@ -133,8 +167,7 @@ export function forgejoUntouchedRecheck(
   config: ForgejoConfig | null,
   baseline: HandoutBaseline | null,
   repositories: ForgejoRepositoryRow[],
-  list: typeof listRecentCommits = listRecentCommits,
-  refs: typeof listRefTips = listRefTips
+  reads: ForgejoReads = forgejoReads
 ): (target: GitHubRepoTarget) => Promise<boolean> {
   const synced = new Map<string, string | null>();
   for (const repo of repositories) {
@@ -144,7 +177,7 @@ export function forgejoUntouchedRecheck(
     if (target.kind !== "student") return true;
     const name = target.fullName.toLowerCase();
     if (!config || !baseline || !synced.has(name)) return false;
-    return await forgejoRepoIsUntouched(config, name, baseline, synced.get(name) ?? null, list, refs);
+    return await forgejoRepoIsUntouched(config, name, baseline, synced.get(name) ?? null, reads);
   };
 }
 
@@ -156,6 +189,9 @@ export type ForgejoCleanupCounts = { deleted: number; queued: number; skipped: n
  * forgejo_repo_archives; each one is claimed the way forgejo-reconciler claims it, so a repo the reconciler is
  * archiving (and may already have renamed, freeing its name for a new repo) is never deleted here. Anything not
  * deleted here stays queued, and the reconciler archives it.
+ *
+ * Forgejo's DELETE has no condition to make it fail when the repo changed. So the students' push access is taken
+ * away before the last check, and nothing they push can land between that check and the DELETE.
  */
 export async function deleteForgejoRepositoriesSynchronously(
   supabase: SupabaseClient<Database>,
@@ -163,6 +199,7 @@ export async function deleteForgejoRepositoriesSynchronously(
   targets: GitHubRepoTarget[],
   untouched: (target: GitHubRepoTarget) => Promise<boolean>,
   remove: typeof deleteRepo = deleteRepo,
+  revoke: typeof revokeCollaborators = revokeCollaborators,
   now: () => Date = () => new Date()
 ): Promise<ForgejoCleanupCounts> {
   const counts: ForgejoCleanupCounts = { deleted: 0, queued: 0, skipped: 0 };
@@ -199,9 +236,11 @@ export async function deleteForgejoRepositoriesSynchronously(
       }
       let stillUntouched = false;
       try {
+        // The archive the reconciler does instead removes the collaborators too, so this needs no undoing.
+        if (target.kind === "student") await revoke(config, name);
         stillUntouched = await untouched(target);
       } catch (recheckError) {
-        console.warn(`Couldn't recheck ${name} for student work before deleting it:`, recheckError);
+        console.warn(`Couldn't lock or recheck ${name} for student work before deleting it:`, recheckError);
       }
       if (!stillUntouched) {
         console.warn(`${name} changed since the delete check (or couldn't be rechecked); archiving it instead`);

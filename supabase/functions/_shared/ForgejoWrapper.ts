@@ -956,14 +956,15 @@ export async function archiveRepo(
   return destination;
 }
 
-export type CommitSummary = { sha: string; tree: string | null };
-
-/** Trees are needed: a template-generated repo starts with a new commit whose sha is in no handout history. */
-export async function listRecentCommits(
+/**
+ * SHAs of the newest commits on the default branch, newest first: one page, at most `limit` (Forgejo may cap it
+ * lower at [api].MAX_RESPONSE_ITEMS). Null when the repo is gone, and empty when it has no commits yet (409).
+ */
+export async function listRecentCommitShas(
   config: ForgejoConfig,
   repository: string,
   limit = 100
-): Promise<CommitSummary[] | null> {
+): Promise<string[] | null> {
   const res = await forgejo(
     config,
     "GET",
@@ -974,10 +975,62 @@ export async function listRecentCommits(
     return res.status === 404 ? null : [];
   }
   if (!res.ok) throw await failure(res, "commits read");
-  return ((await res.json()) as { sha: string; commit?: { tree?: { sha?: string } } }[]).map((c) => ({
-    sha: c.sha,
-    tree: c.commit?.tree?.sha ?? null
-  }));
+  return ((await res.json()) as { sha: string }[]).map((c) => c.sha);
+}
+
+type GitTreePage = {
+  tree: { path: string; mode: string; type: string; sha: string }[] | null;
+  truncated: boolean;
+  total_count?: number;
+};
+
+/**
+ * The top-level entries of a commit's tree, one `mode type sha\tpath` line each, sorted. Two commits with the
+ * same files give the same string. Forgejo has no field that gives a commit's tree sha: the commits API puts the
+ * commit's own sha in `commit.tree.sha`, and /git/trees/{commit} answers with the commit's sha too. The entries'
+ * shas are real, and a subdirectory's sha covers everything under it. Null when the repo is gone.
+ */
+export async function readTopLevelTree(config: ForgejoConfig, repository: string, sha: string): Promise<string | null> {
+  const path = `/repos/${repoPath(repository)}/git/trees/${encodeURIComponent(sha)}`;
+  const entries: string[] = [];
+  // Forgejo pages a tree at [api].DEFAULT_GIT_TREES_PER_PAGE entries (1000 unless an operator lowers it).
+  for (let page = 1; page <= 1000; page++) {
+    const res = await forgejo(config, "GET", `${path}?page=${page}&per_page=1000`);
+    if (res.status === 404) {
+      await res.body?.cancel();
+      return null;
+    }
+    if (!res.ok) throw await failure(res, "tree read");
+    const body = (await res.json()) as GitTreePage;
+    const batch = body.tree ?? [];
+    entries.push(...batch.map((e) => `${e.mode} ${e.type} ${e.sha}\t${e.path}`));
+    // Forgejo says `truncated` on the last page too when it is exactly full, so the count ends the list as well.
+    const total = body.total_count;
+    if (!body.truncated || batch.length === 0 || (total !== undefined && entries.length >= total)) {
+      if (total !== undefined && entries.length !== total) {
+        throw new Error(`Forgejo tree read failed: got ${entries.length} of ${total} entries`);
+      }
+      return entries.sort().join("\n");
+    }
+  }
+  throw new Error("Forgejo tree read failed: the list didn't end");
+}
+
+/**
+ * Removes every collaborator, which takes away the push access of each student on the repo. Forgejo checks
+ * access again in its pre-receive hook, so a push that is already uploading is refused too. Team access (the
+ * class's staff) stays. False when the repo is gone.
+ */
+export async function revokeCollaborators(config: ForgejoConfig, repository: string): Promise<boolean> {
+  const collaborators = await listPages<{ login: string }>(
+    config,
+    `/repos/${repoPath(repository)}/collaborators`,
+    "collaborators read",
+    true
+  );
+  if (collaborators === null) return false;
+  for (const { login } of collaborators) await removeCollaborator(config, repository, login);
+  return true;
 }
 
 export type RefTip = { ref: string; sha: string };
