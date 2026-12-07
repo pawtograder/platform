@@ -418,6 +418,15 @@ student is in no group. Group repositories need `group_config` `groups` or
 `autograder-create-repos-for-student` makes it the same way when they press
 "Create my test repo", with them as the writer.
 
+Each pass also syncs the class's `<slug>-staff` team in its Forgejo org: its
+members are the class's instructors, graders and admins with a Forgejo login,
+and it gets write access to the class's ready repositories and handouts.
+`assignment-create-handout-repo` runs the same step for its own class right
+after it creates a handout, so staff can open the handout at once. If that
+step fails, the handout is still created, Sentry gets an event tagged
+`handout_staff_grant_failed`, and staff get 404 on the handout until the next
+pass. To grant it sooner, enqueue a pass as described below.
+
 Failures send one Sentry event per kind per pass, fingerprinted
 `forgejo-reconciler` plus `provision-failed`, `repo-failed` (with
 `assignment_id` and `profile_id`), `group-repo-failed` or
