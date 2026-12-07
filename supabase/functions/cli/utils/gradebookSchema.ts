@@ -1086,8 +1086,12 @@ export function preflightGradebookSchemaPlan(
         const resolvedSlugs = after.deps?.gradebook_columns ?? [];
         const resolvedAssignments = after.deps?.assignments ?? [];
         const storedAssignments = [...(col.dependencies?.assignments ?? [])].sort((a, b) => a - b);
-        const sameSet = <T>(a: T[], b: T[]) =>
-          a.length === b.length && [...a].sort().every((v, i) => v === [...b].sort()[i]);
+        const sameSet = <T>(a: T[], b: T[]) => {
+          if (a.length !== b.length) return false;
+          const sa = [...a].sort();
+          const sb = [...b].sort();
+          return sa.every((v, i) => v === sb[i]);
+        };
         const resolvedChanged =
           !sameSet(storedSlugs, resolvedSlugs) || !sameSet(storedAssignments, resolvedAssignments);
         if (losesDependency || resolvedChanged) {

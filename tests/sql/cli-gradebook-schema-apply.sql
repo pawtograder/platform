@@ -384,5 +384,40 @@ BEGIN
   END IF;
 END $$;
 
+-- `columns delete` runs as a columns_delete-only plan. If final_grade_column moves onto the column
+-- after the CLI read its fingerprint, the delete is refused and the cells survive; with a fresh
+-- fingerprint, the cells and the column go together.
+DO $$
+DECLARE
+  v_fp text;
+  v_col bigint := (pg_temp.col('rel')).id;
+  v_cells integer;
+  v_plan jsonb;
+  v_failed boolean := false;
+BEGIN
+  SELECT count(*) INTO v_cells FROM public.gradebook_column_students WHERE gradebook_column_id = v_col;
+  IF v_cells = 0 THEN RAISE EXCEPTION 'fixture: rel has no cells'; END IF;
+  v_fp := pg_temp.fp();
+  UPDATE public.gradebooks SET final_grade_column = v_col WHERE id = (SELECT v FROM fx WHERE k = 'gb');
+  v_plan := jsonb_build_object('gradebook_id', (SELECT v FROM fx WHERE k = 'gb'), 'gradebook', null,
+    'columns_delete', jsonb_build_array(v_col), 'columns_create', '[]'::jsonb, 'columns_update', '[]'::jsonb,
+    'groups', null, 'topics', null, 'column_order', null);
+  BEGIN
+    PERFORM public.cli_gradebook_schema_apply((SELECT v FROM fx WHERE k = 'class'), v_plan, v_fp, false);
+  EXCEPTION WHEN SQLSTATE 'PT409' THEN
+    v_failed := true;
+  END;
+  IF NOT v_failed THEN RAISE EXCEPTION 'stale delete was not refused'; END IF;
+  IF (SELECT count(*) FROM public.gradebook_column_students WHERE gradebook_column_id = v_col) <> v_cells THEN
+    RAISE EXCEPTION 'stale delete removed cells';
+  END IF;
+  UPDATE public.gradebooks SET final_grade_column = NULL WHERE id = (SELECT v FROM fx WHERE k = 'gb');
+  PERFORM public.cli_gradebook_schema_apply((SELECT v FROM fx WHERE k = 'class'), v_plan, pg_temp.fp(), false);
+  IF EXISTS (SELECT 1 FROM public.gradebook_columns WHERE id = v_col)
+     OR EXISTS (SELECT 1 FROM public.gradebook_column_students WHERE gradebook_column_id = v_col) THEN
+    RAISE EXCEPTION 'fresh delete left the column or its cells';
+  END IF;
+END $$;
+
 ROLLBACK;
 \echo 'cli-gradebook-schema-apply.sql: all checks passed'

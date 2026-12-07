@@ -698,6 +698,62 @@ async function handleGradebookUpdate(ctx: MCPAuthContext, params: Record<string,
     return { success: true, data: { dry_run: dryRun, updated: false, changes: {}, gradebook } };
   }
 
+  if ("expression_prefix" in updates) {
+    // Every score expression is evaluated as prefix + expression, and recalculation fetches only the
+    // dependencies stored on each column. A prefix change therefore goes through the schema planner:
+    // it re-validates every expression under the new prefix and refreshes stored dependencies, and
+    // the RPC writes those and the prefix in one transaction, guarded by the structural fingerprint.
+    const finalSlug = (state: CurrentGradebookState) => {
+      if (!("final_grade_column" in updates)) return state.gradebook.final_grade_column_slug;
+      if (updates.final_grade_column === null) return null;
+      const col = state.columns.find((c) => c.id === updates.final_grade_column);
+      if (!col) throw new CLICommandError("final_grade_column no longer exists; re-run the command", 409);
+      return col.slug;
+    };
+    const planning = await planGradebookSchemaApply(
+      supabase,
+      classData.id,
+      gradebook.id,
+      (state) => {
+        const doc = schemaDocumentFromState(state);
+        doc.gradebook = {
+          ...doc.gradebook,
+          ...("name" in updates ? { name: updates.name as string } : {}),
+          ...("description" in updates ? { description: updates.description ?? null } : {}),
+          expression_prefix: updates.expression_prefix ?? null,
+          final_grade_column: finalSlug(state)
+        };
+        return doc;
+      },
+      false
+    );
+    const dependencyRefresh = planning.preflight.dependency_refresh;
+    if (dryRun) {
+      return {
+        success: true,
+        data: {
+          dry_run: true,
+          updated: false,
+          changes,
+          dependency_refresh: dependencyRefresh,
+          warnings: planning.diff.warnings
+        }
+      };
+    }
+    await runSchemaApplyRpc(supabase, classData.id, planning.rpcPlan, planning.fingerprint, "updating the gradebook");
+    const { data: refreshed, error: refreshError } = await supabase
+      .from("gradebooks")
+      .select("*")
+      .eq("id", gradebook.id)
+      .single();
+    if (refreshError)
+      throw new CLICommandError(`Gradebook updated, but re-reading it failed: ${refreshError.message}`, 500);
+    return {
+      success: true,
+      data: { dry_run: false, updated: true, changes, dependency_refresh: dependencyRefresh, gradebook: refreshed }
+    };
+  }
+
   if (dryRun) {
     return { success: true, data: { dry_run: true, updated: false, changes } };
   }
@@ -1067,7 +1123,76 @@ async function handleGradebookSchemaExport(ctx: MCPAuthContext, params: Record<s
   const { supabase, classData, gradebook } = await loadGradebookContext(ctx, params);
   const { state } = await buildCurrentGradebookState(supabase, classData, gradebook);
 
-  const schema: GradebookSchemaDocument = {
+  const schema = schemaDocumentFromState(state);
+
+  return {
+    success: true,
+    data: {
+      class: { id: classData.id, slug: classData.slug, name: classData.name },
+      schema
+    }
+  };
+}
+
+interface SchemaApplyPlanning {
+  fingerprint: string;
+  diff: GradebookSchemaDiffPlan;
+  preflight: GradebookSchemaPreflight;
+  rpcPlan: GradebookSchemaRpcPlan;
+}
+
+/**
+ * Plan a schema apply from live state: diff, desired-state preflight, and the RPC plan.
+ * The fingerprint is read before the state, so a change that lands after it makes the RPC's
+ * fingerprint check fail (PT409) instead of applying a plan computed from stale state.
+ */
+async function planGradebookSchemaApply(
+  supabase: AdminClient,
+  classId: number,
+  gradebookId: number,
+  desiredOrBuilder: GradebookSchemaDocument | ((state: CurrentGradebookState) => GradebookSchemaDocument),
+  prune: boolean
+): Promise<SchemaApplyPlanning> {
+  const { data: fingerprint, error: fpError } = await supabase.rpc("cli_gradebook_schema_fingerprint", {
+    p_class_id: classId,
+    p_gradebook_id: gradebookId
+  });
+  if (fpError || typeof fingerprint !== "string") {
+    throw new CLICommandError(`Failed to read gradebook state: ${fpError?.message ?? "no fingerprint returned"}`, 500);
+  }
+  const liveClass = await resolveClass(supabase, classId);
+  const { data: liveGradebook, error: gbError } = await supabase
+    .from("gradebooks")
+    .select("*")
+    .eq("id", gradebookId)
+    .eq("class_id", classId)
+    .single();
+  if (gbError) throw new CLICommandError(`Failed to load gradebook: ${gbError.message}`, 500);
+
+  const { state } = await buildCurrentGradebookState(supabase, liveClass, liveGradebook);
+  // A builder derives the desired document from this same post-fingerprint state, so a document
+  // built from an earlier read can never revert a change that landed in between.
+  const desired = typeof desiredOrBuilder === "function" ? desiredOrBuilder(state) : desiredOrBuilder;
+  const diff = computeGradebookSchemaDiff(state, desired, { prune });
+  const preflight = preflightGradebookSchemaPlan(state, desired, diff, {
+    extractDependencies: extractAndValidateDependencies,
+    validateRenderExpression
+  });
+  diff.warnings.push(...preflight.warnings);
+  if (preflight.errors.length > 0) {
+    throw new CLICommandError(`Schema validation failed:\n  - ${preflight.errors.join("\n  - ")}`, 400);
+  }
+  return {
+    fingerprint,
+    diff,
+    preflight,
+    rpcPlan: buildGradebookSchemaRpcPlan(state, desired, diff, preflight, gradebookId)
+  };
+}
+
+/** The schema document that describes `state` exactly (what `gradebook schema export` prints). */
+function schemaDocumentFromState(state: CurrentGradebookState): GradebookSchemaDocument {
+  return {
     schema_version: GRADEBOOK_SCHEMA_VERSION,
     gradebook: {
       name: state.gradebook.name,
@@ -1100,67 +1225,32 @@ async function handleGradebookSchemaExport(ctx: MCPAuthContext, params: Record<s
       attempts: t.attempts
     }))
   };
-
-  return {
-    success: true,
-    data: {
-      class: { id: classData.id, slug: classData.slug, name: classData.name },
-      schema
-    }
-  };
 }
 
-interface SchemaApplyPlanning {
-  fingerprint: string;
-  diff: GradebookSchemaDiffPlan;
-  preflight: GradebookSchemaPreflight;
-  rpcPlan: GradebookSchemaRpcPlan;
-}
-
-/**
- * Plan a schema apply from live state: diff, desired-state preflight, and the RPC plan.
- * The fingerprint is read before the state, so a change that lands after it makes the RPC's
- * fingerprint check fail (PT409) instead of applying a plan computed from stale state.
- */
-async function planGradebookSchemaApply(
+/** Run an RPC plan through cli_gradebook_schema_apply, mapping a stale fingerprint to 409. */
+async function runSchemaApplyRpc(
   supabase: AdminClient,
   classId: number,
-  gradebookId: number,
-  desired: GradebookSchemaDocument,
-  prune: boolean
-): Promise<SchemaApplyPlanning> {
-  const { data: fingerprint, error: fpError } = await supabase.rpc("cli_gradebook_schema_fingerprint", {
+  plan: GradebookSchemaRpcPlan,
+  fingerprint: string,
+  what: string
+): Promise<Json> {
+  const { data, error } = await supabase.rpc("cli_gradebook_schema_apply", {
     p_class_id: classId,
-    p_gradebook_id: gradebookId
+    p_plan: plan as unknown as Json,
+    p_expected_fingerprint: fingerprint,
+    p_dry_run: false
   });
-  if (fpError || typeof fingerprint !== "string") {
-    throw new CLICommandError(`Failed to read gradebook state: ${fpError?.message ?? "no fingerprint returned"}`, 500);
+  if (error) {
+    if (error.code === "PT409") {
+      throw new CLICommandError(`The gradebook changed while ${what}; nothing was written. Re-run the command.`, 409);
+    }
+    throw new CLICommandError(
+      `Failed while ${what}; nothing was written: ${error.message}`,
+      error.code === "22023" || error.code === "23505" ? 400 : 500
+    );
   }
-  const liveClass = await resolveClass(supabase, classId);
-  const { data: liveGradebook, error: gbError } = await supabase
-    .from("gradebooks")
-    .select("*")
-    .eq("id", gradebookId)
-    .eq("class_id", classId)
-    .single();
-  if (gbError) throw new CLICommandError(`Failed to load gradebook: ${gbError.message}`, 500);
-
-  const { state } = await buildCurrentGradebookState(supabase, liveClass, liveGradebook);
-  const diff = computeGradebookSchemaDiff(state, desired, { prune });
-  const preflight = preflightGradebookSchemaPlan(state, desired, diff, {
-    extractDependencies: extractAndValidateDependencies,
-    validateRenderExpression
-  });
-  diff.warnings.push(...preflight.warnings);
-  if (preflight.errors.length > 0) {
-    throw new CLICommandError(`Schema validation failed:\n  - ${preflight.errors.join("\n  - ")}`, 400);
-  }
-  return {
-    fingerprint,
-    diff,
-    preflight,
-    rpcPlan: buildGradebookSchemaRpcPlan(state, desired, diff, preflight, gradebookId)
-  };
+  return data;
 }
 
 /**
@@ -1534,6 +1624,7 @@ async function handleColumnsCreate(ctx: MCPAuthContext, params: Record<string, u
     const { error: relErr } = await supabase.from("gradebook_columns").update({ released: true }).eq("id", created.id);
     if (relErr)
       throw new CLICommandError(`Column created (id=${created.id}), but failed to release it: ${relErr.message}`, 500);
+    created.released = true;
   }
 
   const userClient = await createAuthenticatedSupabaseClient(ctx.userId);
@@ -1735,10 +1826,27 @@ async function handleColumnsUpdate(ctx: MCPAuthContext, params: Record<string, u
 }
 
 async function handleColumnsDelete(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
-  const { supabase, classData, gradebook } = await loadGradebookContext(ctx, params);
+  const { supabase, classData, gradebook: contextGradebook } = await loadGradebookContext(ctx, params);
   const selectors = Array.isArray(params.columns) ? (params.columns as Array<string | number>) : [];
   const dryRun = Boolean(params.dry_run);
   const force = Boolean(params.force);
+
+  // Read the structural fingerprint before the state the checks below use. The delete runs in
+  // cli_gradebook_schema_apply, which rejects it (409, nothing written) if anything those checks
+  // depend on (final_grade_column, dependencies, assignment links) changed in between.
+  const { data: fingerprint, error: fpError } = await supabase.rpc("cli_gradebook_schema_fingerprint", {
+    p_class_id: classData.id,
+    p_gradebook_id: contextGradebook.id
+  });
+  if (fpError || typeof fingerprint !== "string") {
+    throw new CLICommandError(`Failed to read gradebook state: ${fpError?.message ?? "no fingerprint returned"}`, 500);
+  }
+  const { data: gradebook, error: gbError } = await supabase
+    .from("gradebooks")
+    .select("*")
+    .eq("id", contextGradebook.id)
+    .single();
+  if (gbError) throw new CLICommandError(`Failed to load gradebook: ${gbError.message}`, 500);
 
   const [columns, assignments] = await Promise.all([
     fetchGradebookColumns(supabase, gradebook.id),
@@ -1778,25 +1886,25 @@ async function handleColumnsDelete(ctx: MCPAuthContext, params: Record<string, u
     return { success: true, data: { dry_run: true, deleted: [], would_delete: summary } };
   }
 
-  if (targets.some((t) => t.id === gradebook.final_grade_column)) {
-    const { error } = await supabase.from("gradebooks").update({ final_grade_column: null }).eq("id", gradebook.id);
-    if (error) throw new CLICommandError(`Failed to clear final_grade_column: ${error.message}`, 500);
-  }
+  // Cells, the columns and (with --force) the final_grade_column pointer go in one transaction.
+  const result = await runSchemaApplyRpc(
+    supabase,
+    classData.id,
+    {
+      gradebook_id: gradebook.id,
+      gradebook: null,
+      columns_delete: targets.map((t) => t.id),
+      columns_create: [],
+      columns_update: [],
+      groups: null,
+      topics: null,
+      column_order: null
+    },
+    fingerprint,
+    "deleting the column(s)"
+  );
 
-  for (const t of targets) {
-    // Cells reference their column with no cascade; the UI deletes them first too.
-    const { error: cellsError } = await supabase
-      .from("gradebook_column_students")
-      .delete()
-      .eq("gradebook_column_id", t.id)
-      .eq("gradebook_id", gradebook.id);
-    if (cellsError)
-      throw new CLICommandError(`Failed to delete cells of column "${t.slug}": ${cellsError.message}`, 500);
-    const { error } = await supabase.from("gradebook_columns").delete().eq("id", t.id).eq("gradebook_id", gradebook.id);
-    if (error) throw new CLICommandError(`Failed to delete column "${t.slug}": ${error.message}`, 500);
-  }
-
-  return { success: true, data: { dry_run: false, deleted: summary } };
+  return { success: true, data: { dry_run: false, deleted: summary, result } };
 }
 
 async function handleColumnsRelease(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
