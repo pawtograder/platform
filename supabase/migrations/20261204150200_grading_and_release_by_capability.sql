@@ -34,19 +34,26 @@
 --      the score tweak (tweak, tweak_note, per_student_tweaks, per_student_tweak_notes) by a
 --      signed-in user without release_grades: the screens show the tweak editor only to
 --      release_grades holders, but the UPDATE policy lets grade_submissions holders and assignees
---      write the row.
+--      write the row. A fourth refuses a change to the score of a released review (total_score and
+--      the other score columns the recompute writes) by a signed-in user without release_grades:
+--      the grade_submissions branch lets a grader complete a released, incomplete review (#843), and
+--      the same statement could set its score. A fifth refuses any change to a review's class_id by
+--      a signed-in user, and the release, tweak and score triggers check the class the review was
+--      in before the update.
 --   4. Comment INSERT on submission_comments, submission_file_comments and
---      submission_artifact_comments: the role branch becomes "release_grades, or grade_submissions
---      on an unreleased review", either one on no review or a review of the comment's class. The
---      assignee branch keeps its hard-deadline check, and a staff member without release_grades
---      can no longer use it on a released review (isLockedByRelease in
---      hooks/useGradingPermissions.ts). The non-review branch (authorize_for_submission) is copied
---      unchanged from 20260417120000.
---   5. Comment UPDATE (edit, soft delete) on the same three tables: release_grades replaces the
---      instructor check, and grade_submissions replaces the grader check inside the unreleased
---      branch. Both branches now also require the comment's review, if it has one, to be in the
---      comment's class, before and after the edit. The rest is copied unchanged from
---      20260520120000.
+--      submission_artifact_comments: every branch first requires the comment to belong where it
+--      says it does. Its review, if it has one, must be a review of the comment's submission in the
+--      comment's class, and a comment with no review must be on a submission of the comment's
+--      class. The role branch becomes "release_grades, or grade_submissions on no review or an
+--      unreleased one". The assignee branch keeps its hard-deadline check, and a staff member
+--      without release_grades can no longer use it on a released review (isLockedByRelease in
+--      hooks/useGradingPermissions.ts). The non-review branch (authorize_for_submission) is
+--      otherwise copied unchanged from 20260417120000.
+--   5. Comment UPDATE (edit, soft delete) on the same three tables: the same check comes first,
+--      before and after the edit, and release_grades replaces the instructor check. The author
+--      branch admits an author who holds grade_submissions, a staff member assigned to the review,
+--      or a student while the review is incomplete, and only while the comment itself is
+--      unreleased. The rest is copied unchanged from 20260520120000.
 --   6. check_grading_completion_eligibility and complete_eligible_grading_reviews (Finalize
 --      Grading) check grade_submissions instead of authorizeforclassgrader. Each is the body from
 --      20260303140000 with only that check changed.
@@ -57,16 +64,21 @@
 --     (through a direct update or the release RPCs), can no longer add a comment or rubric
 --     check to a released review (even one they are assigned to), can no longer mark one comment
 --     released before its review is, and can no longer change a score tweak. The screens already
---     hid all four from graders.
+--     hid all four from graders. They also can't write the score of a released review directly,
+--     which the screens never do, or edit their own comment once someone with release_grades has
+--     released it ahead of its review.
 --   * A grader on a custom role with release_grades turned on can release and unrelease grades
 --     (including Release all and Unrelease all) and change a released grade the way an instructor
 --     can: edit any review and its tweaks, and add, edit or delete any comment or rubric check.
 --     That reaches only their own class: adding a comment that names their class but points at
 --     another class's review is refused, and so is editing one to point there.
 --   * A custom role with grade_submissions turned off can't grade, except an unreleased review
---     they are assigned to.
---   * Students are unchanged: self-review and their own submission comments use the assignee and
---     non-review branches, and the released-review lock on the assignee branch is for staff only.
+--     they are assigned to. That now holds for editing and deleting their own comments, too.
+--   * Nobody signed in can move a review to another class, or write a comment whose class,
+--     submission and review don't match.
+--   * Students can do what the screens let them do before: self-review and their own submission
+--     comments use the assignee and non-review branches, and the released-review lock on the
+--     assignee branch is for staff only.
 --
 -- Not changed: the regrade request functions, the assignee branch of the UPDATE policies, the
 -- review_assignments policies, the release RPCs' bodies (they follow the policy and the trigger),
@@ -194,7 +206,7 @@ WITH CHECK (
 );
 
 COMMENT ON POLICY "Release managers full; graders limited on released complete reviews" ON public.submission_reviews IS
-  'release_grades: any review in the class. grade_submissions: a review that is unreleased or incomplete (#843: a grader may complete a released, incomplete review). Assignee: while the review is incomplete. Changing released, or the score tweak, also needs release_grades (triggers submission_reviews_release_needs_capability and submission_reviews_tweak_needs_capability).';
+  'release_grades: any review in the class. grade_submissions: a review that is unreleased or incomplete (#843: a grader may complete a released, incomplete review). Assignee: while the review is incomplete. Changing released, the score tweak, or the score of a released review also needs release_grades (triggers submission_reviews_release_needs_capability, submission_reviews_tweak_needs_capability and submission_reviews_score_needs_capability), and class_id never changes (submission_reviews_class_id_is_fixed).';
 
 -- ---------------------------------------------------------------------------
 -- 3. Changing `released` needs release_grades
@@ -209,7 +221,7 @@ BEGIN
   -- Only statements run by a signed-in user. SECURITY DEFINER functions run as their owner and the
   -- service role as service_role, so neither reaches the capability check.
   IF current_user = 'authenticated' AND NEW.released IS DISTINCT FROM OLD.released THEN
-    IF NEW.class_id NOT IN (SELECT public.user_class_ids_with_capability('release_grades')) THEN
+    IF OLD.class_id NOT IN (SELECT public.user_class_ids_with_capability('release_grades')) THEN
       RAISE EXCEPTION 'Releasing or unreleasing grades needs the release_grades capability in this class'
         USING ERRCODE = 'insufficient_privilege';
     END IF;
@@ -238,7 +250,7 @@ BEGIN
   IF current_user = 'authenticated'
      AND (NEW.tweak, NEW.tweak_note, NEW.per_student_tweaks, NEW.per_student_tweak_notes)
        IS DISTINCT FROM (OLD.tweak, OLD.tweak_note, OLD.per_student_tweaks, OLD.per_student_tweak_notes)
-     AND NEW.class_id NOT IN (SELECT public.user_class_ids_with_capability('release_grades')) THEN
+     AND OLD.class_id NOT IN (SELECT public.user_class_ids_with_capability('release_grades')) THEN
     RAISE EXCEPTION 'Changing a score tweak needs the release_grades capability in this class'
       USING ERRCODE = 'insufficient_privilege';
   END IF;
@@ -252,6 +264,65 @@ DROP TRIGGER IF EXISTS submission_reviews_tweak_needs_capability ON public.submi
 CREATE TRIGGER submission_reviews_tweak_needs_capability
 BEFORE UPDATE OF tweak, tweak_note, per_student_tweaks, per_student_tweak_notes ON public.submission_reviews
 FOR EACH ROW EXECUTE FUNCTION public.submission_reviews_tweak_needs_capability();
+
+-- The grade_submissions branch lets a grader complete a released, incomplete review (#843), and RLS
+-- can't tell that write from one that also changes the score. So a trigger refuses a change to the
+-- score columns of a released review by a signed-in user without release_grades. Completing the
+-- review with the score unchanged still works. The recompute after a comment changes runs as
+-- SECURITY DEFINER (_submission_review_recompute_scores), so this doesn't reach it.
+CREATE OR REPLACE FUNCTION public.submission_reviews_score_needs_capability()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path TO ''
+AS $$
+BEGIN
+  IF current_user = 'authenticated'
+     AND OLD.released
+     AND (NEW.total_score, NEW.total_autograde_score, NEW.individual_scores, NEW.per_student_grading_totals,
+          NEW.per_student_grading_shared_base)
+       IS DISTINCT FROM (OLD.total_score, OLD.total_autograde_score, OLD.individual_scores,
+          OLD.per_student_grading_totals, OLD.per_student_grading_shared_base)
+     AND OLD.class_id NOT IN (SELECT public.user_class_ids_with_capability('release_grades')) THEN
+    RAISE EXCEPTION 'Changing the score of a released review needs the release_grades capability in this class'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.submission_reviews_score_needs_capability() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS submission_reviews_score_needs_capability ON public.submission_reviews;
+CREATE TRIGGER submission_reviews_score_needs_capability
+BEFORE UPDATE OF total_score, total_autograde_score, individual_scores, per_student_grading_totals,
+  per_student_grading_shared_base ON public.submission_reviews
+FOR EACH ROW EXECUTE FUNCTION public.submission_reviews_score_needs_capability();
+
+-- A review stays in the class it was made in. The UPDATE policy checks the old row and the new row
+-- each on its own, so without this a user with grade_submissions in one class and release_grades in
+-- another could move a review into the second class and release it in the same statement, and the
+-- review would still belong to a submission in the first class. The release, tweak and score
+-- triggers above check OLD.class_id, the class the review was in before the update.
+CREATE OR REPLACE FUNCTION public.submission_reviews_class_id_is_fixed()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path TO ''
+AS $$
+BEGIN
+  IF current_user = 'authenticated' AND NEW.class_id IS DISTINCT FROM OLD.class_id THEN
+    RAISE EXCEPTION 'A review can''t move to another class'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.submission_reviews_class_id_is_fixed() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS submission_reviews_class_id_is_fixed ON public.submission_reviews;
+CREATE TRIGGER submission_reviews_class_id_is_fixed
+BEFORE UPDATE OF class_id ON public.submission_reviews
+FOR EACH ROW EXECUTE FUNCTION public.submission_reviews_class_id_is_fixed();
 
 -- Each comment has its own `released` flag, and a student sees a released comment on their own
 -- submission whatever its review says. So a signed-in user without release_grades can't make a
@@ -325,12 +396,22 @@ DROP POLICY IF EXISTS "insert for self with deadline check" ON public.submission
 DROP POLICY IF EXISTS "insert for self with deadline check" ON public.submission_file_comments;
 DROP POLICY IF EXISTS "insert for self with deadline check" ON public.submission_artifact_comments;
 
--- Each policy has three branches. The release_grades and grade_submissions branch checks the
--- capability in the comment's class_id, so it also requires the review to be in that class: else a
--- TA with release_grades in one class could comment on another class's grade. The assignee branch
--- follows isLockedByRelease in hooks/useGradingPermissions.ts: a staff member (instructor or grader
--- in the review's class) without release_grades can't add to a released review, even one they are
--- assigned to. A student's self-review isn't locked by its release.
+-- Every policy starts by checking that the comment belongs where it says it does: its review, if
+-- it has one, is a review of the comment's submission in the comment's class, and a comment with no
+-- review is on a submission of the comment's class. Nothing else ties these columns together, and
+-- the capabilities are checked in the comment's class_id. Without it a TA with release_grades in one
+-- class could comment on another class's grade, an assignee could file a comment under another
+-- class, and one rubric check could change one student's score while showing on another student's
+-- submission. With a review, the check reads submission_reviews, which every caller that passes a
+-- branch below can see (staff of the class, or an assignee through authorize_for_submission_review);
+-- without one it reads submissions, which staff of the class and the submission's owners can see.
+--
+-- Then one of four branches. release_grades: anything. grade_submissions: no review, or an
+-- unreleased one. The submission's owners: no review (authorize_for_submission, as in
+-- 20260417120000). An assignee: the review they are assigned to, with its hard-deadline check. The
+-- assignee branch follows isLockedByRelease in hooks/useGradingPermissions.ts: a staff member
+-- (instructor or grader in the review's class) without release_grades can't add to a released
+-- review, even one they are assigned to. A student's self-review isn't locked by its release.
 
 CREATE POLICY "insert for self with deadline check" ON public.submission_comments
     FOR INSERT
@@ -339,17 +420,24 @@ CREATE POLICY "insert for self with deadline check" ON public.submission_comment
         public.authorizeforprofile(author)
         AND (
             (
-                class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
-                AND (
-                    submission_review_id IS NULL
-                    OR EXISTS (
-                        SELECT 1
-                        FROM public.submission_reviews sr
-                        WHERE sr.id = submission_comments.submission_review_id
-                          AND sr.class_id = submission_comments.class_id
-                    )
+                submission_review_id IS NULL
+                AND EXISTS (
+                    SELECT 1
+                    FROM public.submissions s
+                    WHERE s.id = submission_comments.submission_id
+                      AND s.class_id = submission_comments.class_id
                 )
             )
+            OR EXISTS (
+                SELECT 1
+                FROM public.submission_reviews sr
+                WHERE sr.id = submission_comments.submission_review_id
+                  AND sr.class_id = submission_comments.class_id
+                  AND sr.submission_id = submission_comments.submission_id
+            )
+        )
+        AND (
+            class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
             OR (
                 class_id IN (SELECT public.user_class_ids_with_capability('grade_submissions'))
                 AND (
@@ -358,7 +446,6 @@ CREATE POLICY "insert for self with deadline check" ON public.submission_comment
                         SELECT 1
                         FROM public.submission_reviews sr
                         WHERE sr.id = submission_comments.submission_review_id
-                          AND sr.class_id = submission_comments.class_id
                           AND sr.released = false
                     )
                 )
@@ -400,17 +487,24 @@ CREATE POLICY "insert for self with deadline check" ON public.submission_file_co
         public.authorizeforprofile(author)
         AND (
             (
-                class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
-                AND (
-                    submission_review_id IS NULL
-                    OR EXISTS (
-                        SELECT 1
-                        FROM public.submission_reviews sr
-                        WHERE sr.id = submission_file_comments.submission_review_id
-                          AND sr.class_id = submission_file_comments.class_id
-                    )
+                submission_review_id IS NULL
+                AND EXISTS (
+                    SELECT 1
+                    FROM public.submissions s
+                    WHERE s.id = submission_file_comments.submission_id
+                      AND s.class_id = submission_file_comments.class_id
                 )
             )
+            OR EXISTS (
+                SELECT 1
+                FROM public.submission_reviews sr
+                WHERE sr.id = submission_file_comments.submission_review_id
+                  AND sr.class_id = submission_file_comments.class_id
+                  AND sr.submission_id = submission_file_comments.submission_id
+            )
+        )
+        AND (
+            class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
             OR (
                 class_id IN (SELECT public.user_class_ids_with_capability('grade_submissions'))
                 AND (
@@ -419,7 +513,6 @@ CREATE POLICY "insert for self with deadline check" ON public.submission_file_co
                         SELECT 1
                         FROM public.submission_reviews sr
                         WHERE sr.id = submission_file_comments.submission_review_id
-                          AND sr.class_id = submission_file_comments.class_id
                           AND sr.released = false
                     )
                 )
@@ -461,17 +554,24 @@ CREATE POLICY "insert for self with deadline check" ON public.submission_artifac
         public.authorizeforprofile(author)
         AND (
             (
-                class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
-                AND (
-                    submission_review_id IS NULL
-                    OR EXISTS (
-                        SELECT 1
-                        FROM public.submission_reviews sr
-                        WHERE sr.id = submission_artifact_comments.submission_review_id
-                          AND sr.class_id = submission_artifact_comments.class_id
-                    )
+                submission_review_id IS NULL
+                AND EXISTS (
+                    SELECT 1
+                    FROM public.submissions s
+                    WHERE s.id = submission_artifact_comments.submission_id
+                      AND s.class_id = submission_artifact_comments.class_id
                 )
             )
+            OR EXISTS (
+                SELECT 1
+                FROM public.submission_reviews sr
+                WHERE sr.id = submission_artifact_comments.submission_review_id
+                  AND sr.class_id = submission_artifact_comments.class_id
+                  AND sr.submission_id = submission_artifact_comments.submission_id
+            )
+        )
+        AND (
+            class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
             OR (
                 class_id IN (SELECT public.user_class_ids_with_capability('grade_submissions'))
                 AND (
@@ -480,7 +580,6 @@ CREATE POLICY "insert for self with deadline check" ON public.submission_artifac
                         SELECT 1
                         FROM public.submission_reviews sr
                         WHERE sr.id = submission_artifact_comments.submission_review_id
-                          AND sr.class_id = submission_artifact_comments.class_id
                           AND sr.released = false
                     )
                 )
@@ -526,9 +625,18 @@ DROP POLICY IF EXISTS "Release managers always; others only own comment if revie
 DROP POLICY IF EXISTS "Release managers always; others only own comment if review not released" ON public.submission_file_comments;
 DROP POLICY IF EXISTS "Release managers always; others only own comment if review not released" ON public.submission_artifact_comments;
 
--- Both branches require the comment's review to be in the comment's class, before and after the
--- edit. The capabilities are checked in the comment's class_id, so without this a TA with
--- release_grades in one class could edit a comment there to point at another class's review.
+-- The same check as the INSERT policies comes first, before and after the edit, so a comment can't
+-- be edited to point at another class's review, another submission's review, or another class's
+-- submission.
+--
+-- The author branch admits an author who holds grade_submissions, a staff member assigned to the
+-- review (authorize_for_submission_review_comment_writable, as in 20260417120000), or a student
+-- while the review is incomplete. Without the assignment check a staff member whose role lost
+-- grade_submissions could still edit or delete their rubric checks through the student path. It
+-- also needs the comment itself to be unreleased: a release_grades holder can release one comment
+-- before its review, the student then sees it, and the comment-release trigger doesn't run on an
+-- edit of points or deleted_at. Unreleasing a review unreleases its comments
+-- (submissionreviewreleasecascade), so a grader can edit them again after an unrelease.
 CREATE POLICY "Release managers always; others only own comment if review not released"
 ON public.submission_comments
 AS PERMISSIVE
@@ -536,62 +644,98 @@ FOR UPDATE
 TO authenticated
 USING (
   (
-    class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
-    AND (
+    (
       submission_review_id IS NULL
-      OR EXISTS (
+      AND EXISTS (
         SELECT 1
-        FROM public.submission_reviews sr
-        WHERE sr.id = submission_comments.submission_review_id
-          AND sr.class_id = submission_comments.class_id
+        FROM public.submissions s
+        WHERE s.id = submission_comments.submission_id
+          AND s.class_id = submission_comments.class_id
       )
     )
+    OR EXISTS (
+      SELECT 1
+      FROM public.submission_reviews sr
+      WHERE sr.id = submission_comments.submission_review_id
+        AND sr.class_id = submission_comments.class_id
+        AND sr.submission_id = submission_comments.submission_id
+    )
   )
-  OR (
-    public.authorizeforprofile(author)
-    AND (
-      submission_review_id IS NULL
-      OR EXISTS (
-        SELECT 1
-        FROM public.submission_reviews sr
-        WHERE sr.id = submission_comments.submission_review_id
-          AND sr.class_id = submission_comments.class_id
-          AND sr.released = false
-          AND (
-            submission_comments.class_id IN (SELECT public.user_class_ids_with_capability('grade_submissions'))
-            OR sr.completed_at IS NULL
+  AND (
+    class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
+    OR (
+      public.authorizeforprofile(author)
+      AND (
+        submission_review_id IS NULL
+        OR (
+          submission_comments.released = false
+          AND EXISTS (
+            SELECT 1
+            FROM public.submission_reviews sr
+            WHERE sr.id = submission_comments.submission_review_id
+              AND sr.released = false
+              AND (
+                submission_comments.class_id IN (SELECT public.user_class_ids_with_capability('grade_submissions'))
+                OR (
+                  public.authorizeforclassgrader(sr.class_id)
+                  AND public.authorize_for_submission_review_comment_writable(sr.id)
+                )
+                OR (
+                  NOT public.authorizeforclassgrader(sr.class_id)
+                  AND sr.completed_at IS NULL
+                )
+              )
           )
+        )
       )
     )
   )
 )
 WITH CHECK (
   (
-    class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
-    AND (
+    (
       submission_review_id IS NULL
-      OR EXISTS (
+      AND EXISTS (
         SELECT 1
-        FROM public.submission_reviews sr
-        WHERE sr.id = submission_comments.submission_review_id
-          AND sr.class_id = submission_comments.class_id
+        FROM public.submissions s
+        WHERE s.id = submission_comments.submission_id
+          AND s.class_id = submission_comments.class_id
       )
     )
+    OR EXISTS (
+      SELECT 1
+      FROM public.submission_reviews sr
+      WHERE sr.id = submission_comments.submission_review_id
+        AND sr.class_id = submission_comments.class_id
+        AND sr.submission_id = submission_comments.submission_id
+    )
   )
-  OR (
-    public.authorizeforprofile(author)
-    AND (
-      submission_review_id IS NULL
-      OR EXISTS (
-        SELECT 1
-        FROM public.submission_reviews sr
-        WHERE sr.id = submission_comments.submission_review_id
-          AND sr.class_id = submission_comments.class_id
-          AND sr.released = false
-          AND (
-            submission_comments.class_id IN (SELECT public.user_class_ids_with_capability('grade_submissions'))
-            OR sr.completed_at IS NULL
+  AND (
+    class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
+    OR (
+      public.authorizeforprofile(author)
+      AND (
+        submission_review_id IS NULL
+        OR (
+          submission_comments.released = false
+          AND EXISTS (
+            SELECT 1
+            FROM public.submission_reviews sr
+            WHERE sr.id = submission_comments.submission_review_id
+              AND sr.released = false
+              AND (
+                submission_comments.class_id IN (SELECT public.user_class_ids_with_capability('grade_submissions'))
+                OR (
+                  public.authorizeforclassgrader(sr.class_id)
+                  AND public.authorize_for_submission_review_comment_writable(sr.id)
+                )
+                OR (
+                  NOT public.authorizeforclassgrader(sr.class_id)
+                  AND sr.completed_at IS NULL
+                )
+              )
           )
+        )
       )
     )
   )
@@ -604,62 +748,98 @@ FOR UPDATE
 TO authenticated
 USING (
   (
-    class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
-    AND (
+    (
       submission_review_id IS NULL
-      OR EXISTS (
+      AND EXISTS (
         SELECT 1
-        FROM public.submission_reviews sr
-        WHERE sr.id = submission_file_comments.submission_review_id
-          AND sr.class_id = submission_file_comments.class_id
+        FROM public.submissions s
+        WHERE s.id = submission_file_comments.submission_id
+          AND s.class_id = submission_file_comments.class_id
       )
     )
+    OR EXISTS (
+      SELECT 1
+      FROM public.submission_reviews sr
+      WHERE sr.id = submission_file_comments.submission_review_id
+        AND sr.class_id = submission_file_comments.class_id
+        AND sr.submission_id = submission_file_comments.submission_id
+    )
   )
-  OR (
-    public.authorizeforprofile(author)
-    AND (
-      submission_review_id IS NULL
-      OR EXISTS (
-        SELECT 1
-        FROM public.submission_reviews sr
-        WHERE sr.id = submission_file_comments.submission_review_id
-          AND sr.class_id = submission_file_comments.class_id
-          AND sr.released = false
-          AND (
-            submission_file_comments.class_id IN (SELECT public.user_class_ids_with_capability('grade_submissions'))
-            OR sr.completed_at IS NULL
+  AND (
+    class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
+    OR (
+      public.authorizeforprofile(author)
+      AND (
+        submission_review_id IS NULL
+        OR (
+          submission_file_comments.released = false
+          AND EXISTS (
+            SELECT 1
+            FROM public.submission_reviews sr
+            WHERE sr.id = submission_file_comments.submission_review_id
+              AND sr.released = false
+              AND (
+                submission_file_comments.class_id IN (SELECT public.user_class_ids_with_capability('grade_submissions'))
+                OR (
+                  public.authorizeforclassgrader(sr.class_id)
+                  AND public.authorize_for_submission_review_comment_writable(sr.id)
+                )
+                OR (
+                  NOT public.authorizeforclassgrader(sr.class_id)
+                  AND sr.completed_at IS NULL
+                )
+              )
           )
+        )
       )
     )
   )
 )
 WITH CHECK (
   (
-    class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
-    AND (
+    (
       submission_review_id IS NULL
-      OR EXISTS (
+      AND EXISTS (
         SELECT 1
-        FROM public.submission_reviews sr
-        WHERE sr.id = submission_file_comments.submission_review_id
-          AND sr.class_id = submission_file_comments.class_id
+        FROM public.submissions s
+        WHERE s.id = submission_file_comments.submission_id
+          AND s.class_id = submission_file_comments.class_id
       )
     )
+    OR EXISTS (
+      SELECT 1
+      FROM public.submission_reviews sr
+      WHERE sr.id = submission_file_comments.submission_review_id
+        AND sr.class_id = submission_file_comments.class_id
+        AND sr.submission_id = submission_file_comments.submission_id
+    )
   )
-  OR (
-    public.authorizeforprofile(author)
-    AND (
-      submission_review_id IS NULL
-      OR EXISTS (
-        SELECT 1
-        FROM public.submission_reviews sr
-        WHERE sr.id = submission_file_comments.submission_review_id
-          AND sr.class_id = submission_file_comments.class_id
-          AND sr.released = false
-          AND (
-            submission_file_comments.class_id IN (SELECT public.user_class_ids_with_capability('grade_submissions'))
-            OR sr.completed_at IS NULL
+  AND (
+    class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
+    OR (
+      public.authorizeforprofile(author)
+      AND (
+        submission_review_id IS NULL
+        OR (
+          submission_file_comments.released = false
+          AND EXISTS (
+            SELECT 1
+            FROM public.submission_reviews sr
+            WHERE sr.id = submission_file_comments.submission_review_id
+              AND sr.released = false
+              AND (
+                submission_file_comments.class_id IN (SELECT public.user_class_ids_with_capability('grade_submissions'))
+                OR (
+                  public.authorizeforclassgrader(sr.class_id)
+                  AND public.authorize_for_submission_review_comment_writable(sr.id)
+                )
+                OR (
+                  NOT public.authorizeforclassgrader(sr.class_id)
+                  AND sr.completed_at IS NULL
+                )
+              )
           )
+        )
       )
     )
   )
@@ -672,73 +852,109 @@ FOR UPDATE
 TO authenticated
 USING (
   (
-    class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
-    AND (
+    (
       submission_review_id IS NULL
-      OR EXISTS (
+      AND EXISTS (
         SELECT 1
-        FROM public.submission_reviews sr
-        WHERE sr.id = submission_artifact_comments.submission_review_id
-          AND sr.class_id = submission_artifact_comments.class_id
+        FROM public.submissions s
+        WHERE s.id = submission_artifact_comments.submission_id
+          AND s.class_id = submission_artifact_comments.class_id
       )
     )
+    OR EXISTS (
+      SELECT 1
+      FROM public.submission_reviews sr
+      WHERE sr.id = submission_artifact_comments.submission_review_id
+        AND sr.class_id = submission_artifact_comments.class_id
+        AND sr.submission_id = submission_artifact_comments.submission_id
+    )
   )
-  OR (
-    public.authorizeforprofile(author)
-    AND (
-      submission_review_id IS NULL
-      OR EXISTS (
-        SELECT 1
-        FROM public.submission_reviews sr
-        WHERE sr.id = submission_artifact_comments.submission_review_id
-          AND sr.class_id = submission_artifact_comments.class_id
-          AND sr.released = false
-          AND (
-            submission_artifact_comments.class_id IN (SELECT public.user_class_ids_with_capability('grade_submissions'))
-            OR sr.completed_at IS NULL
+  AND (
+    class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
+    OR (
+      public.authorizeforprofile(author)
+      AND (
+        submission_review_id IS NULL
+        OR (
+          submission_artifact_comments.released = false
+          AND EXISTS (
+            SELECT 1
+            FROM public.submission_reviews sr
+            WHERE sr.id = submission_artifact_comments.submission_review_id
+              AND sr.released = false
+              AND (
+                submission_artifact_comments.class_id IN (SELECT public.user_class_ids_with_capability('grade_submissions'))
+                OR (
+                  public.authorizeforclassgrader(sr.class_id)
+                  AND public.authorize_for_submission_review_comment_writable(sr.id)
+                )
+                OR (
+                  NOT public.authorizeforclassgrader(sr.class_id)
+                  AND sr.completed_at IS NULL
+                )
+              )
           )
+        )
       )
     )
   )
 )
 WITH CHECK (
   (
-    class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
-    AND (
+    (
       submission_review_id IS NULL
-      OR EXISTS (
+      AND EXISTS (
         SELECT 1
-        FROM public.submission_reviews sr
-        WHERE sr.id = submission_artifact_comments.submission_review_id
-          AND sr.class_id = submission_artifact_comments.class_id
+        FROM public.submissions s
+        WHERE s.id = submission_artifact_comments.submission_id
+          AND s.class_id = submission_artifact_comments.class_id
       )
     )
+    OR EXISTS (
+      SELECT 1
+      FROM public.submission_reviews sr
+      WHERE sr.id = submission_artifact_comments.submission_review_id
+        AND sr.class_id = submission_artifact_comments.class_id
+        AND sr.submission_id = submission_artifact_comments.submission_id
+    )
   )
-  OR (
-    public.authorizeforprofile(author)
-    AND (
-      submission_review_id IS NULL
-      OR EXISTS (
-        SELECT 1
-        FROM public.submission_reviews sr
-        WHERE sr.id = submission_artifact_comments.submission_review_id
-          AND sr.class_id = submission_artifact_comments.class_id
-          AND sr.released = false
-          AND (
-            submission_artifact_comments.class_id IN (SELECT public.user_class_ids_with_capability('grade_submissions'))
-            OR sr.completed_at IS NULL
+  AND (
+    class_id IN (SELECT public.user_class_ids_with_capability('release_grades'))
+    OR (
+      public.authorizeforprofile(author)
+      AND (
+        submission_review_id IS NULL
+        OR (
+          submission_artifact_comments.released = false
+          AND EXISTS (
+            SELECT 1
+            FROM public.submission_reviews sr
+            WHERE sr.id = submission_artifact_comments.submission_review_id
+              AND sr.released = false
+              AND (
+                submission_artifact_comments.class_id IN (SELECT public.user_class_ids_with_capability('grade_submissions'))
+                OR (
+                  public.authorizeforclassgrader(sr.class_id)
+                  AND public.authorize_for_submission_review_comment_writable(sr.id)
+                )
+                OR (
+                  NOT public.authorizeforclassgrader(sr.class_id)
+                  AND sr.completed_at IS NULL
+                )
+              )
           )
+        )
       )
     )
   )
 );
 
 COMMENT ON POLICY "Release managers always; others only own comment if review not released" ON public.submission_comments IS
-  'release_grades: any comment in the class, released or not, whose review (if any) is in the same class. grade_submissions: own rows on an unreleased review. Students: own rows while the review is unreleased and not completed. NULL submission_review_id keeps prior behavior for non-review comments.';
+  'release_grades: any comment in the class, released or not. grade_submissions: own unreleased rows on an unreleased review. Other staff: own unreleased rows on an unreleased review they are assigned to. Students: own unreleased rows while the review is unreleased and not completed. Every comment must belong to its submission: its review, if any, is a review of that submission in the comment''s class, and a comment with no review is on a submission of the comment''s class. Own comments with no review are editable as before.';
 COMMENT ON POLICY "Release managers always; others only own comment if review not released" ON public.submission_file_comments IS
-  'release_grades: any comment in the class, released or not, whose review (if any) is in the same class. grade_submissions: own rows on an unreleased review. Students: own rows while the review is unreleased and not completed. NULL submission_review_id keeps prior behavior for non-review comments.';
+  'release_grades: any comment in the class, released or not. grade_submissions: own unreleased rows on an unreleased review. Other staff: own unreleased rows on an unreleased review they are assigned to. Students: own unreleased rows while the review is unreleased and not completed. Every comment must belong to its submission: its review, if any, is a review of that submission in the comment''s class, and a comment with no review is on a submission of the comment''s class. Own comments with no review are editable as before.';
 COMMENT ON POLICY "Release managers always; others only own comment if review not released" ON public.submission_artifact_comments IS
-  'release_grades: any comment in the class, released or not, whose review (if any) is in the same class. grade_submissions: own rows on an unreleased review. Students: own rows while the review is unreleased and not completed. NULL submission_review_id keeps prior behavior for non-review comments.';
+  'release_grades: any comment in the class, released or not. grade_submissions: own unreleased rows on an unreleased review. Other staff: own unreleased rows on an unreleased review they are assigned to. Students: own unreleased rows while the review is unreleased and not completed. Every comment must belong to its submission: its review, if any, is a review of that submission in the comment''s class, and a comment with no review is on a submission of the comment''s class. Own comments with no review are editable as before.';
 
 -- ---------------------------------------------------------------------------
 -- 6. Finalize Grading

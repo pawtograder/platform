@@ -58,8 +58,13 @@ test.describe("grading and releasing grades follow grade_submissions and release
   let graderClient: Client;
   let headTaClient: Client;
   let coordinatorClient: Client;
+  let headTaRoleId: number;
 
-  async function putOnNewRole(user: TestingUser, name: string, change: { add?: string[]; remove?: string[] }) {
+  async function putOnNewRole(
+    user: TestingUser,
+    name: string,
+    change: { add?: string[]; remove?: string[] }
+  ): Promise<number> {
     // Made by the service role, so it copies the default grader role (grade_submissions).
     const { data: role, error } = await supabase
       .from("class_roles")
@@ -84,6 +89,7 @@ test.describe("grading and releasing grades follow grade_submissions and release
           .eq("class_id", classA.id)
       ).error
     ).toBeNull();
+    return role!.id;
   }
 
   test.beforeAll(async () => {
@@ -109,7 +115,7 @@ test.describe("grading and releasing grades follow grade_submissions and release
     gradingCheckId = assignment.rubricChecks.find((c) => c.name === "Grading Review Check 2")!.id;
     selfReviewCheckId = assignment.rubricChecks.find((c) => c.name === "Self Review Check 2")!.id;
 
-    await putOnNewRole(headTa, "Head TA", { add: ["release_grades"] });
+    headTaRoleId = await putOnNewRole(headTa, "Head TA", { add: ["release_grades"] });
     await putOnNewRole(coordinator, "Course coordinator", { remove: ["grade_submissions"] });
 
     instructorClient = await createAuthenticatedClient(instructor);
@@ -149,11 +155,61 @@ test.describe("grading and releasing grades follow grade_submissions and release
   async function review(reviewId: number) {
     const { data, error } = await supabase
       .from("submission_reviews")
-      .select("released, completed_at, tweak")
+      .select("class_id, released, completed_at, completed_by, tweak, total_score")
       .eq("id", reviewId)
       .single();
     expect(error).toBeNull();
     return data!;
+  }
+
+  /** Assigns a user to review a submission's grading review, as the assign-reviews screen does. */
+  async function assignToGradingReview(
+    assignee: TestingUser,
+    sub: { submission_id: number; grading_review_id: number }
+  ) {
+    expect(
+      (
+        await supabase.from("review_assignments").insert({
+          assignee_profile_id: assignee.private_profile_id,
+          class_id: classA.id,
+          assignment_id: assignment.id,
+          submission_id: sub.submission_id,
+          submission_review_id: sub.grading_review_id,
+          rubric_id: assignment.grading_rubric_id!,
+          due_date: addDays(new Date(), 3).toISOString()
+        })
+      ).error
+    ).toBeNull();
+  }
+
+  /** An artifact on a submission, for the artifact comment table. */
+  async function newArtifact(sub: { submission_id: number }, class_id = classA.id) {
+    const { data, error } = await supabase
+      .from("submission_artifacts")
+      .insert({ name: "e2e artifact", submission_id: sub.submission_id, class_id })
+      .select("id")
+      .single();
+    expect(error).toBeNull();
+    return data!.id;
+  }
+
+  /**
+   * A new user on the Head TA role in class A (release_grades) who is also a default grader in
+   * class B (grade_submissions, no release_grades). Signed in, they can read class B's reviews.
+   */
+  async function headTaWhoGradesInClassB() {
+    const inB = await createUserInClass({ role: "grader", class_id: classB.id });
+    const inA = await createUserInClass({ role: "grader", class_id: classA.id, email: inB.email });
+    expect(
+      (
+        await supabase
+          .from("user_roles")
+          .update({ class_role_id: headTaRoleId })
+          .eq("user_id", inA.user_id)
+          .eq("class_id", classA.id)
+      ).error
+    ).toBeNull();
+    return { inA, inB, client: await createAuthenticatedClient(inB) };
   }
 
   /** A rubric check applied to the grading review, as the rubric sidebar's "Add Check" does. */
@@ -350,17 +406,84 @@ test.describe("grading and releasing grades follow grade_submissions and release
     expect((await review(sub.grading_review_id)).released).toBe(true);
   });
 
-  test("a default grader can still mark a released, incomplete review complete (#843)", async () => {
+  test("a default grader can still mark a released, incomplete review complete (#843), but not change its score", async () => {
     const sub = await newSubmission();
     await setReview(sub.grading_review_id, { released: true, completed: false });
+    const scoreBefore = (await review(sub.grading_review_id)).total_score;
+    const completedAt = new Date().toISOString();
+
+    // Before: the grade_submissions branch admits this write to complete the review, and nothing
+    // looked at total_score, so the grader could set a released grade in the same statement.
+    expectRefused(
+      await graderClient
+        .from("submission_reviews")
+        .update({ completed_at: completedAt, completed_by: plainGrader.private_profile_id, total_score: 999 })
+        .eq("id", sub.grading_review_id),
+      "a grader setting the score of a released review while completing it"
+    );
+    expect(await review(sub.grading_review_id)).toMatchObject({ completed_at: null, total_score: scoreBefore });
+
+    // Completing it with the score unchanged still works.
     const { data, error } = await graderClient
       .from("submission_reviews")
-      .update({ completed_at: new Date().toISOString(), completed_by: plainGrader.private_profile_id })
+      .update({ completed_at: completedAt, completed_by: plainGrader.private_profile_id })
       .eq("id", sub.grading_review_id)
       .select("id");
     expect(error).toBeNull();
     expect(data).toHaveLength(1);
-    expect(await review(sub.grading_review_id)).toMatchObject({ released: true });
+    const completed = await review(sub.grading_review_id);
+    expect(completed).toMatchObject({
+      released: true,
+      completed_by: plainGrader.private_profile_id,
+      total_score: scoreBefore
+    });
+    expect(new Date(completed.completed_at!).getTime()).toBe(new Date(completedAt).getTime());
+
+    // A Head TA holds release_grades, so may change a released score.
+    const { data: rescored, error: rescoreError } = await headTaClient
+      .from("submission_reviews")
+      .update({ total_score: 42 })
+      .eq("id", sub.grading_review_id)
+      .select("id");
+    expect(rescoreError).toBeNull();
+    expect(rescored).toHaveLength(1);
+  });
+
+  test("a review can't move to another class, even in the same write as a release", async () => {
+    // Grader in class B, Head TA (release_grades) in class A.
+    const { client } = await headTaWhoGradesInClassB();
+    const subB = await newSubmission(classB.id, assignmentB.id);
+    await setReview(subB.grading_review_id, { completed: true });
+
+    // Before: USING checked the old row (grade_submissions in class B), WITH CHECK the new row
+    // (release_grades in class A), and the release trigger only NEW.class_id, so this released class
+    // B's grade from class A.
+    expectRefused(
+      await client
+        .from("submission_reviews")
+        .update({ class_id: classA.id, released: true })
+        .eq("id", subB.grading_review_id),
+      "moving a class B review into class A and releasing it"
+    );
+    expectRefused(
+      await client.from("submission_reviews").update({ class_id: classA.id }).eq("id", subB.grading_review_id),
+      "moving a class B review into class A"
+    );
+    // In class B they hold grade_submissions only, so a plain release there is refused as before.
+    expectRefused(
+      await client.from("submission_reviews").update({ released: true }).eq("id", subB.grading_review_id),
+      "releasing a class B review with grade_submissions only"
+    );
+    expect(await review(subB.grading_review_id)).toMatchObject({ class_id: classB.id, released: false });
+
+    // Writing class_id without changing it still works.
+    const { data, error } = await client
+      .from("submission_reviews")
+      .update({ class_id: classB.id })
+      .eq("id", subB.grading_review_id)
+      .select("id");
+    expect(error).toBeNull();
+    expect(data).toHaveLength(1);
   });
 
   test("a default grader can't change a released grade", async () => {
@@ -758,29 +881,6 @@ test.describe("grading and releasing grades follow grade_submissions and release
       ).error,
       "a class A grader attaching a comment to a class B review"
     ).not.toBeNull();
-    // So is one from a Head TA, who holds release_grades in class A. Before, the release_grades
-    // branch checked only the comment's class_id, so this added to class B's released grade.
-    expectRefused(
-      await headTaClient.from("submission_comments").insert({
-        ...rubricCheckRow(subB, headTa, classA.id),
-        rubric_check_id: null
-      }),
-      "a class A Head TA attaching a comment to a class B review"
-    );
-    expectRefused(
-      await headTaClient.from("submission_file_comments").insert({
-        submission_id: subB.submission_id,
-        submission_file_id: subB.file_id,
-        submission_review_id: subB.grading_review_id,
-        class_id: classA.id,
-        author: headTa.private_profile_id,
-        comment: "Line comment",
-        line: 1,
-        released: true,
-        eventually_visible: true
-      }),
-      "a class A Head TA attaching a line comment to a class B review"
-    );
     for (const table of ["submission_comments", "submission_file_comments"] as const) {
       const { data: rows, error: rowsError } = await supabase
         .from(table)
@@ -798,6 +898,277 @@ test.describe("grading and releasing grades follow grade_submissions and release
       .eq("id", subB.grading_review_id);
     expect(ownError).toBeNull();
     expect((await review(subB.grading_review_id)).released).toBe(false);
+  });
+
+  test("release_grades in class A can't attach a comment to a class B review the caller can read", async () => {
+    // The caller grades in class B, so they can read its unreleased review, and holds release_grades
+    // only in class A. The comments are unreleased, so the comment-release trigger stays out of it
+    // and only the INSERT policy's class check refuses them.
+    const { inA, inB, client } = await headTaWhoGradesInClassB();
+    const subB = await newSubmission(classB.id, assignmentB.id);
+    const artifactB = await newArtifact(subB, classB.id);
+    const onReviewB = { submission_id: subB.submission_id, submission_review_id: subB.grading_review_id };
+    const unreleased = { comment: "Comment", released: false, eventually_visible: true };
+
+    // Before: the release_grades branch checked only the comment's class_id.
+    expectRefused(
+      await client
+        .from("submission_comments")
+        .insert({ ...onReviewB, ...unreleased, class_id: classA.id, author: inA.private_profile_id }),
+      "a class A release manager attaching a comment to a class B review"
+    );
+    expectRefused(
+      await client.from("submission_file_comments").insert({
+        ...onReviewB,
+        ...unreleased,
+        class_id: classA.id,
+        author: inA.private_profile_id,
+        submission_file_id: subB.file_id,
+        line: 1
+      }),
+      "a class A release manager attaching a line comment to a class B review"
+    );
+    expectRefused(
+      await client.from("submission_artifact_comments").insert({
+        ...onReviewB,
+        ...unreleased,
+        class_id: classA.id,
+        author: inA.private_profile_id,
+        submission_artifact_id: artifactB
+      }),
+      "a class A release manager attaching an artifact comment to a class B review"
+    );
+    for (const table of ["submission_comments", "submission_file_comments", "submission_artifact_comments"] as const) {
+      const { data: rows, error } = await supabase
+        .from(table)
+        .select("id")
+        .eq("submission_review_id", subB.grading_review_id);
+      expect(error).toBeNull();
+      expect(rows, `nothing was added to class B's review in ${table}`).toHaveLength(0);
+    }
+
+    // The same comment filed under class B, where they grade, goes in.
+    const { error: ownClassError } = await client
+      .from("submission_comments")
+      .insert({ ...onReviewB, ...unreleased, class_id: classB.id, author: inB.private_profile_id });
+    expect(ownClassError).toBeNull();
+  });
+
+  test("an assignee can't file a comment on their review under another class", async () => {
+    const sub = await newSubmission();
+    const artifact = await newArtifact(sub);
+    // The coordinator holds no capability in either class, so only the assignee branch admits them.
+    await assignToGradingReview(coordinator, sub);
+    const studentClient = await createAuthenticatedClient(sub.student);
+    const selfReviewId = await assignedSelfReview(sub);
+    const inClassB = { class_id: classB.id, released: false, eventually_visible: true, comment: "Comment" };
+
+    // Before: the assignee branch never read the comment's class_id, so these were filed under class B.
+    expectRefused(
+      await coordinatorClient.from("submission_comments").insert({
+        ...inClassB,
+        submission_id: sub.submission_id,
+        submission_review_id: sub.grading_review_id,
+        author: coordinator.private_profile_id
+      }),
+      "an assignee filing a comment under another class"
+    );
+    expectRefused(
+      await coordinatorClient.from("submission_file_comments").insert({
+        ...inClassB,
+        submission_id: sub.submission_id,
+        submission_review_id: sub.grading_review_id,
+        author: coordinator.private_profile_id,
+        submission_file_id: sub.file_id,
+        line: 1
+      }),
+      "an assignee filing a line comment under another class"
+    );
+    expectRefused(
+      await coordinatorClient.from("submission_artifact_comments").insert({
+        ...inClassB,
+        submission_id: sub.submission_id,
+        submission_review_id: sub.grading_review_id,
+        author: coordinator.private_profile_id,
+        submission_artifact_id: artifact
+      }),
+      "an assignee filing an artifact comment under another class"
+    );
+    expectRefused(
+      await studentClient.from("submission_comments").insert({
+        ...inClassB,
+        submission_id: sub.submission_id,
+        submission_review_id: selfReviewId,
+        author: sub.student.private_profile_id
+      }),
+      "a student filing a self-review comment under another class"
+    );
+    for (const table of ["submission_comments", "submission_file_comments", "submission_artifact_comments"] as const) {
+      const { data: rows, error } = await supabase
+        .from(table)
+        .select("id")
+        .eq("class_id", classB.id)
+        .eq("submission_id", sub.submission_id);
+      expect(error).toBeNull();
+      expect(rows, `nothing was filed under class B in ${table}`).toHaveLength(0);
+    }
+
+    // Under its own class, the assignment lets the coordinator comment.
+    const { error: ownClassError } = await coordinatorClient.from("submission_comments").insert({
+      ...inClassB,
+      class_id: classA.id,
+      submission_id: sub.submission_id,
+      submission_review_id: sub.grading_review_id,
+      author: coordinator.private_profile_id
+    });
+    expect(ownClassError).toBeNull();
+  });
+
+  test("a comment stays with its submission: its review is that submission's, and with no review it names that submission's class", async () => {
+    const sub = await newSubmission();
+    const other = await newSubmission();
+    const subB = await newSubmission(classB.id, assignmentB.id);
+    const artifact = await newArtifact(sub);
+    const studentClient = await createAuthenticatedClient(sub.student);
+    // The comment is on `sub`, but its review is the other student's.
+    const crossed = { submission_id: sub.submission_id, grading_review_id: other.grading_review_id };
+
+    // Before: each branch checked only that the review was in the comment's class, so one rubric
+    // check could change the other student's score and show on this student's submission.
+    expectRefused(
+      await graderClient.from("submission_comments").insert(rubricCheckRow(crossed, plainGrader)),
+      "a grader attaching a check to another submission's review"
+    );
+    expectRefused(
+      await headTaClient.from("submission_comments").insert(rubricCheckRow(crossed, headTa)),
+      "a Head TA attaching a check to another submission's review"
+    );
+    expectRefused(
+      await graderClient.from("submission_file_comments").insert({
+        submission_id: sub.submission_id,
+        submission_file_id: sub.file_id,
+        submission_review_id: other.grading_review_id,
+        class_id: classA.id,
+        author: plainGrader.private_profile_id,
+        comment: "Line comment",
+        line: 1,
+        released: false,
+        eventually_visible: true
+      }),
+      "a grader attaching a line comment to another submission's review"
+    );
+    expectRefused(
+      await graderClient.from("submission_artifact_comments").insert({
+        submission_id: sub.submission_id,
+        submission_artifact_id: artifact,
+        submission_review_id: other.grading_review_id,
+        class_id: classA.id,
+        author: plainGrader.private_profile_id,
+        comment: "Artifact comment",
+        released: false,
+        eventually_visible: true
+      }),
+      "a grader attaching an artifact comment to another submission's review"
+    );
+    // The assignee branch: assigned to the other review only.
+    await assignToGradingReview(coordinator, other);
+    expectRefused(
+      await coordinatorClient
+        .from("submission_comments")
+        .insert({ ...rubricCheckRow(crossed, coordinator), rubric_check_id: null }),
+      "an assignee attaching a comment on another submission to their review"
+    );
+
+    // An edit can't cross them either.
+    const ownCheck = await addCheckAsService(sub, plainGrader);
+    expectRefused(
+      await graderClient
+        .from("submission_comments")
+        .update({ submission_review_id: other.grading_review_id })
+        .eq("id", ownCheck),
+      "a grader pointing their check at another submission's review"
+    );
+    expectRefused(
+      await headTaClient
+        .from("submission_comments")
+        .update({ submission_review_id: other.grading_review_id })
+        .eq("id", ownCheck),
+      "a Head TA pointing a check at another submission's review"
+    );
+
+    // With no review, the comment's class must be its submission's. Before, the capability branches
+    // checked only the comment's class_id, and the owner branch only the submission.
+    const loose = { comment: "A note", released: true, eventually_visible: true };
+    expectRefused(
+      await headTaClient.from("submission_comments").insert({
+        ...loose,
+        submission_id: subB.submission_id,
+        class_id: classA.id,
+        author: headTa.private_profile_id
+      }),
+      "a class A Head TA posting on a class B submission"
+    );
+    expectRefused(
+      await graderClient.from("submission_comments").insert({
+        ...loose,
+        submission_id: subB.submission_id,
+        class_id: classA.id,
+        author: plainGrader.private_profile_id
+      }),
+      "a class A grader posting on a class B submission"
+    );
+    expectRefused(
+      await studentClient.from("submission_comments").insert({
+        ...loose,
+        submission_id: sub.submission_id,
+        class_id: classB.id,
+        author: sub.student.private_profile_id
+      }),
+      "a student filing a comment on their own submission under another class"
+    );
+    const looseNote = await graderClient
+      .from("submission_comments")
+      .insert({
+        ...loose,
+        submission_id: sub.submission_id,
+        class_id: classA.id,
+        author: plainGrader.private_profile_id
+      })
+      .select("id")
+      .single();
+    expect(looseNote.error).toBeNull();
+    expectRefused(
+      await graderClient
+        .from("submission_comments")
+        .update({ submission_id: subB.submission_id })
+        .eq("id", looseNote.data!.id),
+      "a grader moving their note onto a class B submission"
+    );
+
+    for (const table of ["submission_comments", "submission_file_comments", "submission_artifact_comments"] as const) {
+      const { data: rows, error } = await supabase
+        .from(table)
+        .select("id")
+        .eq("submission_review_id", other.grading_review_id);
+      expect(error).toBeNull();
+      expect(rows, `nothing landed on the other review in ${table}`).toHaveLength(0);
+    }
+    const { data: onB, error: onBError } = await supabase
+      .from("submission_comments")
+      .select("id")
+      .in("submission_id", [subB.submission_id]);
+    expect(onBError).toBeNull();
+    expect(onB, "nothing was posted on the class B submission").toHaveLength(0);
+    const { data: kept, error: keptError } = await supabase
+      .from("submission_comments")
+      .select("submission_id, submission_review_id")
+      .in("id", [ownCheck, looseNote.data!.id])
+      .order("id");
+    expect(keptError).toBeNull();
+    expect(kept).toEqual([
+      { submission_id: sub.submission_id, submission_review_id: sub.grading_review_id },
+      { submission_id: sub.submission_id, submission_review_id: null }
+    ]);
   });
 
   test("a comment can't be edited to point at another class's review", async () => {
@@ -860,6 +1231,127 @@ test.describe("grading and releasing grades follow grade_submissions and release
     expect((await comment(headTaCheck)).comment).toBe("Edited by the Head TA");
   });
 
+  test("staff without grade_submissions edit their own comments only on a review they are assigned to", async () => {
+    const sub = await newSubmission();
+    const artifact = await newArtifact(sub);
+    // The coordinator's comments from before their role lost grade_submissions, on an unreleased,
+    // incomplete review.
+    const onReview = {
+      submission_id: sub.submission_id,
+      submission_review_id: sub.grading_review_id,
+      class_id: classA.id,
+      author: coordinator.private_profile_id,
+      comment: "Applied before",
+      points: 10,
+      released: false,
+      eventually_visible: true
+    };
+    const ids = {
+      submission_comments: (await supabase.from("submission_comments").insert(onReview).select("id").single()).data!.id,
+      submission_file_comments: (
+        await supabase
+          .from("submission_file_comments")
+          .insert({ ...onReview, submission_file_id: sub.file_id, line: 1 })
+          .select("id")
+          .single()
+      ).data!.id,
+      submission_artifact_comments: (
+        await supabase
+          .from("submission_artifact_comments")
+          .insert({ ...onReview, submission_artifact_id: artifact })
+          .select("id")
+          .single()
+      ).data!.id
+    };
+
+    // Before: the author branch let anyone edit their own comment while the review was incomplete,
+    // the path meant for students.
+    for (const [table, id] of Object.entries(ids) as [keyof typeof ids, number][]) {
+      expectBlocked(
+        await coordinatorClient.from(table).update({ points: 0 }).eq("id", id).select("id"),
+        `a coordinator changing the points of their own ${table} row`
+      );
+      expectBlocked(
+        await coordinatorClient.from(table).update({ deleted_at: new Date().toISOString() }).eq("id", id).select("id"),
+        `a coordinator deleting their own ${table} row`
+      );
+      const { data: row, error } = await supabase.from(table).select("points, deleted_at").eq("id", id).single();
+      expect(error).toBeNull();
+      expect(row, `${table} ${id} is unchanged`).toEqual({ points: 10, deleted_at: null });
+    }
+
+    // Assigned to the review, they can, as the INSERT policy lets them add to it.
+    await assignToGradingReview(coordinator, sub);
+    for (const [table, id] of Object.entries(ids) as [keyof typeof ids, number][]) {
+      const { data, error } = await coordinatorClient.from(table).update({ points: 3 }).eq("id", id).select("id");
+      expect(error).toBeNull();
+      expect(data, `an assigned coordinator editing their own ${table} row`).toHaveLength(1);
+    }
+  });
+
+  test("a grader can't edit their own comment once it is released ahead of its review", async () => {
+    const sub = await newSubmission();
+    const ownCheck = await addCheckAsService(sub, plainGrader);
+    const { data: line, error: lineError } = await supabase
+      .from("submission_file_comments")
+      .insert({
+        submission_id: sub.submission_id,
+        submission_file_id: sub.file_id,
+        submission_review_id: sub.grading_review_id,
+        class_id: classA.id,
+        author: plainGrader.private_profile_id,
+        comment: "Line comment",
+        points: 10,
+        line: 1,
+        released: false,
+        eventually_visible: true
+      })
+      .select("id")
+      .single();
+    expect(lineError).toBeNull();
+
+    // An instructor releases both comments early, so the student sees them.
+    for (const [table, id] of [
+      ["submission_comments", ownCheck],
+      ["submission_file_comments", line!.id]
+    ] as const) {
+      const { data, error } = await instructorClient.from(table).update({ released: true }).eq("id", id).select("id");
+      expect(error).toBeNull();
+      expect(data).toHaveLength(1);
+    }
+
+    // Before: the author branch looked only at the review's release, so the grader could still
+    // change or delete what the student had been shown.
+    for (const [table, id] of [
+      ["submission_comments", ownCheck],
+      ["submission_file_comments", line!.id]
+    ] as const) {
+      expectBlocked(
+        await graderClient.from(table).update({ points: 0 }).eq("id", id).select("id"),
+        `a grader changing the points of their own released ${table} row`
+      );
+      expectBlocked(
+        await graderClient.from(table).update({ deleted_at: new Date().toISOString() }).eq("id", id).select("id"),
+        `a grader deleting their own released ${table} row`
+      );
+      const { data: row, error } = await supabase.from(table).select("points, deleted_at").eq("id", id).single();
+      expect(error).toBeNull();
+      expect(row).toEqual({ points: 10, deleted_at: null });
+    }
+
+    // Once the instructor takes the release back, it is theirs to edit again.
+    expect(
+      (await instructorClient.from("submission_comments").update({ released: false }).eq("id", ownCheck)).error
+    ).toBeNull();
+    const { data: edited, error: editError } = await graderClient
+      .from("submission_comments")
+      .update({ points: 3 })
+      .eq("id", ownCheck)
+      .select("id");
+    expect(editError).toBeNull();
+    expect(edited).toHaveLength(1);
+  });
+
   test("a custom role without grade_submissions can't grade or finalize", async () => {
     const sub = await newSubmission();
     expectRefused(
@@ -884,11 +1376,37 @@ test.describe("grading and releasing grades follow grade_submissions and release
     );
     expect((await review(sub.grading_review_id)).completed_at).toBeNull();
 
-    // A default grader still can.
-    const { error } = await graderClient.rpc("check_grading_completion_eligibility", {
+    // A default grader still can: once the review has its required checks, Finalize Grading
+    // completes it in their name.
+    const { data: required, error: requiredError } = await supabase
+      .from("rubric_checks")
+      .select("id")
+      .eq("rubric_id", assignment.grading_rubric_id!)
+      .eq("is_required", true);
+    expect(requiredError).toBeNull();
+    expect(required!.length).toBeGreaterThan(0);
+    for (const check of required!) {
+      expect(
+        (
+          await supabase
+            .from("submission_comments")
+            .insert({ ...rubricCheckRow(sub, plainGrader), rubric_check_id: check.id })
+        ).error
+      ).toBeNull();
+    }
+    const { data: eligibility, error } = await graderClient.rpc("check_grading_completion_eligibility", {
       p_assignment_id: assignment.id
     });
     expect(error).toBeNull();
+    expect(eligibility![0].completable).toBeGreaterThan(0);
+    const { data: finalized, error: finalizeError } = await graderClient.rpc("complete_eligible_grading_reviews", {
+      p_assignment_id: assignment.id
+    });
+    expect(finalizeError).toBeNull();
+    expect(finalized).toBeGreaterThan(0);
+    const completed = await review(sub.grading_review_id);
+    expect(completed.completed_at).not.toBeNull();
+    expect(completed.completed_by).toBe(plainGrader.private_profile_id);
   });
 
   test("instructors are unchanged: they release, unrelease and change released grades", async () => {
