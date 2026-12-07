@@ -9,8 +9,7 @@ import {
   publicSupabaseUrl,
   updateAutograderWorkflowHash
 } from "../_shared/GitHubWrapper.ts";
-import { classForgejoOrg, ensureHandoutRepo, forgejoConfig } from "../_shared/ForgejoWrapper.ts";
-import { forgejoGradeWorkflow } from "../_shared/forgejoGradeWorkflow.ts";
+import { forgejoConfig } from "../_shared/ForgejoWrapper.ts";
 import { getGitProvider } from "../_shared/GitProvider.ts";
 import { resolveTemplateRepos } from "../_shared/GitHubSyncHelpers.ts";
 import { assertUserHasCapabilityOrServiceRole, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
@@ -19,7 +18,7 @@ import { resolveHandoutRepoAction, type HandoutSourceAssignment } from "../_shar
 import { shouldSkipRealGithubForE2eFixture } from "../_shared/e2eGithubGuard.ts";
 import { describeHandoutSeedResult, seedHandoutFileHashes } from "../_shared/handoutFileHashes.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
-import { recordInitialHandoutCommit } from "../_shared/forgejoHandoutCommits.ts";
+import { createForgejoHandout } from "./forgejo.ts";
 
 async function handleRequest(req: Request, scope: Sentry.Scope) {
   const { assignment_id, class_id, template_repo_override } = (await req.json()) as AssignmentCreateHandoutRepoRequest;
@@ -118,36 +117,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
   }
 
   if (assignment.git_provider === "forgejo") {
-    // Student repos are generated from the handout. Forgejo has no fork path yet (FORGEJO_UNSUPPORTED_REPO_MODES).
-    if (assignment.repo_mode !== "template_only_staff") {
-      throw new UserVisibleError("Forgejo assignments can only use a template handout for now.", 400);
-    }
-    const config = forgejoConfig();
-    if (!config) throw new UserVisibleError("Forgejo is not set up on this deployment.", 503);
-    // Lowercased like every Forgejo repository Pawtograder stores (#1093), since Forgejo names are case-insensitive.
-    const org = classForgejoOrg(assignment.classes);
-    const name = `${assignment.classes.slug}-handout-${assignment.slug}`.toLowerCase();
-    scope.setTag("handout_repo_name", name);
-    scope.setTag("handout_repo_org", org);
-    // Without an autograder, grade.yml would fail in every student repo with nothing to report to, so one
-    // already in an adopted handout is removed.
-    const content = assignment.has_autograder === false ? null : forgejoGradeWorkflow(publicSupabaseUrl());
-    const sha = await ensureHandoutRepo(config, `${org}/${name}`, [{ path: GRADE_WORKFLOW_PATH, content }]);
-    // The forgejo-reconciler sets autograder.workflow_sha from this handout's grade.yml once it's released.
-    // Matching on the provider and mode means an assignment switched to GitHub, or to a mode without a handout,
-    // while the repo was set up never points at it.
-    const { data: saved, error } = await adminSupabase
-      .from("assignments")
-      .update({ template_repo: `${org}/${name}`, latest_template_sha: sha })
-      .eq("id", assignment_id)
-      .eq("git_provider", "forgejo")
-      .eq("repo_mode", "template_only_staff")
-      .select("id");
-    if (error) throw error;
-    if (!saved.length)
-      throw new UserVisibleError("This assignment's repository host or configuration changed. Try again.", 409);
-    await recordInitialHandoutCommit(adminSupabase, config, assignment, `${org}/${name}`, sha, scope);
-    return { repo_name: name, org_name: org, repo_mode: assignment.repo_mode };
+    return await createForgejoHandout(adminSupabase, forgejoConfig(), assignment, publicSupabaseUrl(), scope);
   }
 
   if (action.kind === "inherit_from_source") {
