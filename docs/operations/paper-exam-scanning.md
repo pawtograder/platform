@@ -198,6 +198,136 @@ keeping:
 - `[exam-async-worker] retry` over the last hour, to see whether transient failures are rising
 - `[exam-async-worker] handling` filtered to one `batch=`, to follow a single batch through
 
+### Checking the crops a grader will actually see
+
+Everything above says how far a batch got. None of it says whether what came out the other end is
+gradeable. A batch can reach `completed` with every page read and every student matched and still
+put an unusable answer in front of a grader, because the crop is built from two things the queries
+above never look at: the region box the instructor drew, and the page's pixel size. If either is
+missing or wrong, the answer is cropped to the wrong place or drawn at the wrong shape, and the
+batch still looks healthy. That is what #1089 was, and nothing in the status would have shown it.
+
+The artifact holds enough to check this without opening the UI. Each finalized submission carries
+one `exam_v1` row in `submission_artifacts`: `pages[]` has each page's storage key and its pixel
+`width` and `height`, and `questions[]` has each answer's normalized `region` box and `ocr_text`.
+A page whose pixel size the worker could not read is written as `width: 0, height: 0`
+(`index.ts:856`), which is exactly the state that makes a crop stretch.
+
+```sql
+select *
+from (
+  select ss.exam_index,
+         ss.submission_id,
+         (sa.id is null)                          as artifact_missing,
+         jsonb_array_length(sa.data->'pages')     as pages,
+         jsonb_array_length(sa.data->'questions') as questions,
+         (select count(*) from jsonb_array_elements(sa.data->'pages') p
+           where coalesce((p->>'width')::numeric, 0) <= 0
+              or coalesce((p->>'height')::numeric, 0) <= 0)             as pages_no_pixel_size,
+         (select count(*) from jsonb_array_elements(sa.data->'questions') q
+           where coalesce((q->'region'->>'width')::numeric, 0) <= 0
+              or coalesce((q->'region'->>'height')::numeric, 0) <= 0)   as regions_degenerate,
+         (select count(*) from jsonb_array_elements(sa.data->'questions') q
+           where (q->'region'->>'x')::numeric + (q->'region'->>'width')::numeric  > 1.001
+              or (q->'region'->>'y')::numeric + (q->'region'->>'height')::numeric > 1.001)
+                                                                         as regions_off_page,
+         (select count(*) from jsonb_array_elements(sa.data->'questions') q
+           where not exists (select 1 from jsonb_array_elements(sa.data->'pages') p
+                              where p->>'page_number' = q->>'page_number'))
+                                                                         as questions_no_page,
+         (select count(*) from jsonb_array_elements(sa.data->'questions') q
+           where coalesce(q->>'ocr_text', '') = '')                      as answers_empty
+  from public.exam_scanned_submissions ss
+  left join public.submission_artifacts sa
+         on sa.submission_id = ss.submission_id
+        and sa.data->>'format' = 'exam_v1'
+  where ss.batch_id = :batch_id
+    and ss.finalized_at is not null
+) r
+order by artifact_missing desc,
+         (coalesce(questions, 0) = 0) desc,
+         (pages_no_pixel_size + regions_degenerate + regions_off_page + questions_no_page) desc,
+         exam_index;
+```
+
+The ordering puts the worst row first, so on a healthy batch the first row is already clean and you
+can stop reading. Every column except the last should be `0` or `false` for every row.
+
+| Column                | What a nonzero value means                                                                                     |
+| --------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `artifact_missing`    | `finalized_at` is stamped but no exam artifact exists. The grader opens the submission and sees nothing at all |
+| `questions`           | `0` means the artifact was written with no answers. The grader sees the pages and no answer regions            |
+| `pages_no_pixel_size` | A page stored as 0x0. Every crop on that page is drawn at the wrong shape. This is the #1089 condition         |
+| `regions_degenerate`  | A region with zero width or height. The crop renders as a sliver or not at all                                 |
+| `regions_off_page`    | A region whose box runs past the page edge. The crop is clipped, and the end of the answer is not on screen    |
+| `questions_no_page`   | An answer pointing at a page the artifact does not carry. The crop has no image behind it                      |
+| `answers_empty`       | No OCR text for that answer. **Not a fault on its own**: a blank answer is empty too. See #1400                |
+
+`answers_empty` is deliberately left out of the ordering, because a student who answered nothing
+produces it legitimately and a batch with a few is normal. It is worth looking at when it is high
+across a whole batch, which usually means faint scans rather than empty papers.
+
+## Smoke test
+
+Run this after a deploy that touched the exam worker, and before turning the `exams` flag on for a
+course that has not used it before. It is written to be run by somebody who has not worked on Paper
+Exams: every step says where to click and what to expect, and nothing below needs knowledge of the
+code.
+
+**What you need first.** Staff access to a course on the environment you are testing, a PDF of a
+short exam (two pages is enough), and the same PDF printed, filled in by hand and scanned back as a
+second PDF, for two students. If you do not have scans, the test still catches most failures up to
+the point marked **(needs scans)**, so run it that far rather than skipping it.
+
+**Budget about 15 minutes**, most of it waiting. Measured on staging on 2026-11-11, Process takes
+roughly 2.5 seconds per page and finalize roughly 7.5 seconds per submission, so a 2-page, 2-student
+run is well under a minute of actual work. If a step has not finished in ten times the number below,
+stop and go to [Triage](#triage).
+
+1. **Turn the feature on.** Course Settings > Feature flags > **Paper exams**. The Exams item
+   appears in the course nav. If it does not, the flag did not save; reload before investigating.
+2. **Create the exam and upload the blank.** Exams > New, then upload the blank exam PDF. The pages
+   should rasterize and appear as thumbnails within a few seconds. **Fail if** the pages never
+   appear: that is the template extract path, not the scan path, and it fails on its own queue
+   message.
+3. **Draw regions.** Draw one name region, one student id region, and one answer region per
+   question, each on the page the question is on. Save. **Fail if** Save returns an error; the
+   message names the reason.
+4. **(needs scans) Upload the scans.** Exams > Scans > upload the scanned PDF, set pages per exam to
+   the number of pages in the blank, and press **Process**. The batch moves `uploaded` to `ocr`.
+5. **Wait for `review`.** The batch should reach `review` in well under a minute for two students.
+   **`review` is not a stall**: it means the system is now waiting for you. **Fail if** the batch is
+   still in `ocr` after ten minutes, or if it goes to `error`.
+6. **Confirm the matches.** Match Review shows each scanned exam with a detected name and SIS id.
+   Confirm both. **Fail if** a detected name is blank for a paper where the student clearly wrote
+   one: that is the identity region being drawn in the wrong place, not an OCR failure.
+7. **Finalize.** The batch goes `finalizing` then `completed`. **Fail if** it stays in `finalizing`
+   for more than a few minutes: see the `submissions > finalized` note under
+   [Checking it by hand](#checking-it-by-hand).
+8. **Open the grader view.** Go to the assignment's submissions and open one of the two students.
+   This is the step the whole pipeline exists for, and the only one that catches a bad crop.
+
+**It passes when all four of these are true on the grader view:**
+
+- Every question you drew a region for is listed, under the name you gave it rather than a number
+  like "Question 38".
+- Each answer shows a crop of the handwriting, and the crop contains the answer and not the
+  question text or the next answer.
+- The crops are all at the same zoom, so two students' answers to the same question are the same
+  size on screen.
+- The OCR text beside each crop is the text in the crop, or `(no text detected)` where the student
+  wrote nothing.
+
+**If it passes but you want to be sure**, run the query in
+[Checking the crops a grader will actually see](#checking-the-crops-a-grader-will-actually-see)
+against the batch you just finalized. Every column except `answers_empty` should be `0` or `false`
+for every row. That query checks the same four things mechanically, across every student rather
+than the one you opened.
+
+**Clean up.** Delete the test exam, and turn the `exams` flag back off if the course was not
+already using it. Note that turning the flag off does not stop work already queued; see the warning
+at the top of this document.
+
 ## Triage
 
 **Batch in `error`.** Read `exam_scan_batches.error` first. It is the exception message from the
@@ -222,6 +352,16 @@ refuses a move to `finalizing` from `uploaded`, `ocr` or `matching`. Finalize is
 `review`. This is the guard working, not a fault: something tried to finalize a batch that had gone
 back into processing. Let the batch reach `review` again and finalize from there.
 
+**"is matched to a different student than this finalize read; it will be retried".** Raised by
+`exam_create_submission`. Since #1270 the worker tells the RPC which student it read
+(`p_expected_profile_id`, `index.ts:803`) and the RPC refuses if the match has changed since. The
+worker surfaces it as `exam_create_submission failed: ...`. Like the trigger above, this is a
+guard doing its job: staff re-matched the paper while its finalize was in flight, and writing the submission under the
+profile the worker read would have filed one student's pages against another student's work. It
+throws a plain `Error`, so it goes to the transient path, and the retry reads the row again and
+uses the new match. Do nothing unless the same submission reaches `retry_count` 5, which would mean
+the match is being changed faster than a finalize can complete.
+
 **Batch stuck in `uploaded`.** Nobody pressed Process, or the enqueue did not fire. Check the queue
 depth. An empty queue with a batch in `uploaded` means no message was ever sent.
 
@@ -245,6 +385,16 @@ into the wall. The worker bounds these at 20 attempts before giving up.
 **Transient retries across many batches, no rate limits.** This is the provider being unwell. The
 backoff handles it and the batches will finish late rather than fail, unless one exhausts its 5
 attempts. Watch the `retry` lines; if they stop climbing, do nothing.
+
+**"did not finish within 60000ms" in the error.** A storage download that stalled. Since #1158
+every scan and template download inside `process_page` and `match` carries
+`LEASED_DOWNLOAD_TIMEOUT_MS` (60 seconds, `index.ts:60`), because a stalled download used to hold
+both the lease and the message for their whole window while doing nothing, and the message only
+came back once the window lapsed. It throws a plain `Error`, so it retries on the normal backoff
+and the batch recovers by itself. One or two in a run is the timeout doing its job. The same page
+timing out at `retry 4` and `retry 5` is a real problem: check the object's size in the
+`exam-scans` bucket before blaming the provider, because a page much larger than a scan page should
+be is the usual cause.
 
 **"Refusing to read it" in the error.** A scan path guard (#1078). The worker checks that every
 page's `image_path` names the class, exam and batch it is processing before reading any of them.
