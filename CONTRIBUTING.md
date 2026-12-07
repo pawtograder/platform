@@ -9,7 +9,7 @@ Most changes to Pawtograder are written with an agent, and that's fine. This sec
 - "Tests pass" means you ran them on this branch, and the PR shows the command and the result.
 - "No new type errors" means you ran `npx tsc --noEmit` on this branch.
 - If the PR cites users, TAs or interviews, link the notes.
-- If an agent reviewed your change, say an agent did. Don't call it "a review."
+- If an agent reviewed your change, say so, and link or paste what it found. That covers the code. A person still reviews the rest (section 6).
 
 A claim is **checked** when you can show the command you or an agent ran, or the page you clicked through, and what it returned.
 
@@ -23,27 +23,29 @@ A claim is **checked** when you can show the command you or an agent ran, or the
 
 - A review thread is **answered** when you reply on it: either the commit that fixes it, or why you won't change it. A silent push isn't an answer, and neither is resolving the thread without a reply.
 - If you requested changes, come back after the author replies. Approve, or say what's still open.
-- Authors and reviewers both answer within 48 hours. For a reviewer, the review request is the question. "I need a day on this one" counts as an answer.
-- **Agents answer agents; people answer people.** Your agent can reply to bot reviewers (CodeRabbit, Codex) on its own: fix the finding, or say why not. A reply to a human reviewer comes from you. Draft it with an agent if you like, but edit it until you'd stand behind every word.
+- Authors and reviewers both answer within 48 hours. For a reviewer, the review request is the question, and the clock starts when the PR is marked ready for review, not while it's a draft. "I need a day on this one" counts as an answer. If 48 hours pass with no answer, ping the person on Discord.
+- **A reply to a person is yours.** Your agent can reply to bot reviewers (CodeRabbit, Codex) on its own: fix the finding, or say why not. For a human reviewer, an agent can draft the reply, and can post it once you've read and approved the text. Never make a reviewer the first person to read your agent's words.
 - If you promise something by a date and it slips, say so on the thread.
 - Re-request a review only after you've pushed a fix or replied on every open thread.
 
 ### 4. Size it for a person
 
-- A reviewer should be able to read your PR in one sitting, about 20 minutes. If it's bigger than that, split it into a stack of smaller PRs, or say in the description why it should stay one PR.
+- Design your PR so a reviewer can do their part (section 6) in about 20 minutes. How you get there is for you and your reviewer to work out: a stack, a design discussion before the code, or a walkthrough. A picture is worth a thousand words. If you expect a change to run long, raise it with your reviewer before you open the PR, and note what you agreed in the description.
+- Splitting has costs too: every PR runs CI, needs its own description and review round, and has to be rebased when the one below it changes. Don't break a change into a string of tiny PRs to get under 20 minutes. Each PR in a stack should make sense on its own.
 - If your PR is stacked, say which PR it sits on and which commits are new. Or base it on that PR's branch, so the diff shows only yours.
-- Include documentation that explains the overall shape of the change and the architectural decisions it makes, so the reviewer doesn't have to work them out from the diff.
+- Write the description for the human part of the review: the overall shape of the change and its architectural decisions, how you read the requirements, and, for a UI change, screenshots or a preview. A decision someone will need after the PR closes goes in a file in the repo.
 - Draft means not ready. Mark the PR ready when you want a review, and don't leave a draft sitting for weeks.
 
 ### 5. Talk before you change someone else's work
 
-- If your agent's output changes a teammate's design or reopens a decision that was already made, talk to that person first.
+- If your agent's output changes a teammate's design or reopens a decision that was already made, talk to that person first. If it can't wait, open the PR now, tag them, and say how to revert it.
 - Check your agent's output yourself before anyone else reads it. Don't ask teammates to run it through their agents.
 - Design proposals go in a PR against the design doc, where they can be reviewed line by line, not as a PDF in chat.
 
-### 6. Say what the agent did
+### 6. Who reviews what
 
-- Start every review with an Agent line: what the agent did, and what you checked yourself. For example: "Agent: explained the recalculation path. Findings 1 and 3 came from `/code-review`; I reproduced 1 and couldn't reproduce 3, so I dropped it."
+- Rely on agents for code-level issues: correctness, tests, types, error handling and style. Rely on people for what an agent can't judge: the architecture, the UX, and whether the PR reads the requirements the way its users meant them.
+- Start every review with an Agent line: what the agent covered, and what you looked at yourself. For example: "Agent: `/code-review` covered the code; I reproduced finding 1 and dropped 3. I checked the schema design and clicked through the regrade flow on staging." A small review needs only a few words, such as "Agent: none."
 
 ### 7. If writing doesn't settle it, talk
 

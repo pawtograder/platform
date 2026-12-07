@@ -19,4 +19,4 @@ If you add a migration, pick a version later than the newest one on `staging` an
          END { for (v in names) if (names[v] > 1) print v ":" who[v] }' | sort
 ```
 
-If your PR's number appears in the output, rename your migration. The check counts file names, not PRs, because PRs in a stack carry the same migration file and aren't a collision. `gh pr list` returns at most 100 files per PR, so for a PR larger than that, check its migrations by hand.
+If your PR's number appears in the output, rename your migration. Another PR can take your version after you pick it, so run the check again when you mark the PR ready and before it merges. The check counts file names, not PRs, because PRs in a stack carry the same migration file and aren't a collision. `gh pr list` returns at most 100 files per PR, so for a PR larger than that, check its migrations by hand.
