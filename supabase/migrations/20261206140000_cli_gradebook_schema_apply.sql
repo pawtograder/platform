@@ -265,6 +265,26 @@ BEGIN
       USING ERRCODE = 'PT409';
   END IF;
 
+  -- The planner also read the class's gradebook feature flags (classes.features is outside the
+  -- fingerprint, which would otherwise conflict on unrelated class edits). The plan carries the
+  -- values it used; the locked class row must still hold them.
+  IF p_plan ? 'expected_features' AND jsonb_typeof(p_plan->'expected_features') = 'object' THEN
+    PERFORM 1 FROM public.classes WHERE id = p_class_id FOR SHARE;
+    IF EXISTS (
+      SELECT 1
+      FROM jsonb_each(p_plan->'expected_features') ef(name, expected)
+      WHERE expected IS DISTINCT FROM to_jsonb(COALESCE((
+        SELECT CASE WHEN jsonb_typeof(f->'enabled') = 'boolean' THEN (f->>'enabled')::boolean END
+        FROM public.classes c, jsonb_array_elements(CASE WHEN jsonb_typeof(c.features) = 'array' THEN c.features ELSE '[]'::jsonb END) f
+        WHERE c.id = p_class_id AND f->>'name' = ef.name
+        LIMIT 1
+      ), true))  -- gradebook-column-groups and gradebook-topics default to enabled
+    ) THEN
+      RAISE EXCEPTION 'Gradebook feature flags changed since the schema plan was computed; re-run the apply'
+        USING ERRCODE = 'PT409';
+    END IF;
+  END IF;
+
   BEGIN  -- subtransaction so a dry run can roll everything back and still return the summary
     -- Column inserts below would each fire trg_on_gradebook_column_inserted, which asks the
     -- gradebook-column-inserted Edge Function (after commit) to recompute every other column's

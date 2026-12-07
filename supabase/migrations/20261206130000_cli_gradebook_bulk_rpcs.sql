@@ -175,6 +175,16 @@ BEGIN
   -- Every referenced column must belong to this class's gradebook.
   SELECT c.gradebook_id INTO v_gradebook_id FROM public.classes c WHERE c.id = p_class_id;
 
+  -- Share-lock the target columns (id order) before anything reads them. The double-override
+  -- check below and the score routing further down both read score_expression; holding the lock
+  -- means no concurrent edit (manual <-> calculated) can commit between those reads. Lock order is
+  -- columns, then cells, the same order schema apply uses.
+  PERFORM 1
+  FROM public.gradebook_columns gc
+  WHERE gc.id IN (SELECT DISTINCT (elem->>'gradebook_column_id')::bigint FROM jsonb_array_elements(p_updates) AS elem)
+  ORDER BY gc.id
+  FOR SHARE;
+
   SELECT pc.gradebook_column_id INTO v_invalid_column_id
   FROM (
     SELECT DISTINCT (elem->>'gradebook_column_id')::bigint AS gradebook_column_id

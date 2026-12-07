@@ -1143,6 +1143,8 @@ async function handleGradebookSchemaExport(ctx: MCPAuthContext, params: Record<s
 
 interface SchemaApplyPlanning {
   fingerprint: string;
+  /** The gradebook feature flags as the planner read them (after the fingerprint). */
+  features: Record<string, boolean>;
   diff: GradebookSchemaDiffPlan;
   preflight: GradebookSchemaPreflight;
   rpcPlan: GradebookSchemaRpcPlan;
@@ -1191,6 +1193,7 @@ async function planGradebookSchemaApply(
   }
   return {
     fingerprint,
+    features: { ...state.features },
     diff,
     preflight,
     rpcPlan: buildGradebookSchemaRpcPlan(state, desired, diff, preflight, gradebookId)
@@ -1322,7 +1325,11 @@ async function handleGradebookSchemaApply(ctx: MCPAuthContext, params: Record<st
 
   let result: Json | null = null;
   if (structuralWork || autoGroup) {
-    const rpcPlan: GradebookSchemaRpcPlan = autoGroup ? { ...planning.rpcPlan, auto_group: true } : planning.rpcPlan;
+    const rpcPlan: GradebookSchemaRpcPlan = {
+      ...planning.rpcPlan,
+      ...(autoGroup ? { auto_group: true } : {}),
+      expected_features: planning.features
+    };
     const { data, error } = await supabase.rpc("cli_gradebook_schema_apply", {
       p_class_id: classData.id,
       p_plan: rpcPlan as unknown as Json,

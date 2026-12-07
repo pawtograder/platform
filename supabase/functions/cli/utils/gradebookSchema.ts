@@ -1298,6 +1298,8 @@ export interface GradebookSchemaRpcPlan {
    * column groups on and does not list `groups`; the RPC ignores it when `groups` is present.
    */
   auto_group?: boolean;
+  /** Feature flag values the plan was computed from; the RPC rejects the plan (PT409) if they changed. */
+  expected_features?: Record<string, boolean>;
 }
 
 /** True when the RPC has structural work to do (everything except feature flags). */

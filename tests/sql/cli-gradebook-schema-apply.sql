@@ -568,5 +568,29 @@ BEGIN
   END IF;
 END $$;
 
+-- The plan carries the feature flag values it was computed from; a mismatch is PT409.
+DO $$
+DECLARE
+  v_failed boolean := false;
+BEGIN
+  BEGIN
+    PERFORM pg_temp.apply(jsonb_build_object(
+      'gradebook', jsonb_build_object('description', 'flag race'),
+      'expected_features', jsonb_build_object('gradebook-topics', false)));
+  EXCEPTION WHEN SQLSTATE 'PT409' THEN
+    v_failed := true;
+  END;
+  IF NOT v_failed THEN RAISE EXCEPTION 'stale expected_features was not refused'; END IF;
+  IF (SELECT description FROM public.gradebooks WHERE id = (SELECT v FROM fx WHERE k = 'gb')) = 'flag race' THEN
+    RAISE EXCEPTION 'stale expected_features wrote the description';
+  END IF;
+  PERFORM pg_temp.apply(jsonb_build_object(
+    'gradebook', jsonb_build_object('description', 'flag ok'),
+    'expected_features', jsonb_build_object('gradebook-topics', true, 'gradebook-column-groups', true)));
+  IF (SELECT description FROM public.gradebooks WHERE id = (SELECT v FROM fx WHERE k = 'gb')) <> 'flag ok' THEN
+    RAISE EXCEPTION 'matching expected_features did not apply';
+  END IF;
+END $$;
+
 ROLLBACK;
 \echo 'cli-gradebook-schema-apply.sql: all checks passed'

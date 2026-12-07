@@ -9,6 +9,8 @@
 #   2. A patch whose `expected` score is stale when it acquires the lock is a conflict, not a write.
 #   3. commit -> concurrent edit -> replay of the same request id returns the stored result and
 #      writes nothing.
+#   4. A column turned calculated while the call waits is seen as calculated by both the
+#      double-override check and the score routing (the call share-locks its target columns).
 set -euo pipefail
 : "${DB_URL:?set DB_URL to a disposable database}"
 
@@ -89,3 +91,15 @@ score=$(sql "SELECT score $CELL")
 [[ $(jq -c 'del(.replayed)' <<<"$res2") == "$(jq -c 'del(.replayed)' <<<"$res1")" && $(jq -r .replayed <<<"$res2") == true ]] \
   || fail "replay result differs: $res1 vs $res2"
 echo "ok 3 - replay returned the original result ($(jq -c '{changed,enqueued,replayed}' <<<"$res2")) and kept score $score"
+
+# 4. Column becomes calculated while the call waits on the column lock.
+"${PSQL[@]}" -c "BEGIN; UPDATE public.gradebook_columns SET score_expression = '1' WHERE id = $COL; SELECT pg_sleep(2); COMMIT;" >/dev/null &
+sleep 0.5
+set +e
+res=$(bulk "[{\"gradebook_column_id\":$COL,\"student_id\":\"$STU\",\"score\":null,\"score_override\":95,\"auto_route_score\":true}]" 2>&1)
+rc=$?
+set -e
+wait
+[[ $rc -ne 0 && "$res" == *"do not also set score_override"* ]] || fail "call did not see the column turn calculated (rc $rc: $res)"
+sql "UPDATE public.gradebook_columns SET score_expression = NULL WHERE id = $COL" >/dev/null
+echo "ok 4 - a column made calculated during the lock wait is rejected consistently"
