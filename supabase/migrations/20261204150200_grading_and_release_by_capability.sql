@@ -97,8 +97,10 @@
 -- #1429's has the same list. #1299's, #1300's and #1301's leave out moderate_discussion, which this
 -- one names.
 --
--- Safe to run again: the inserts skip rows that exist, policies are dropped before they are
--- created, and CREATE OR REPLACE gives the same functions.
+-- Running it again: policies and triggers are dropped before they are created, and CREATE OR
+-- REPLACE gives the same functions. The grant backfill, though, restores the default grants: ON
+-- CONFLICT DO NOTHING skips grants that exist, but a grant removed since (grade_submissions taken
+-- off a custom role, say) is added back. Rerunning it can undo later permission changes.
 
 -- ---------------------------------------------------------------------------
 -- 1. The capabilities

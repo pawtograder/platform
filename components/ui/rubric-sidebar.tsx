@@ -47,6 +47,7 @@ import {
   useAssignmentController,
   useAssignmentData,
   useGraderPseudonymousMode,
+  useMyReviewAssignments,
   useReviewAssignment,
   useReviewAssignmentRubricParts,
   useRubricById,
@@ -1815,9 +1816,15 @@ function AssignToStudentPart({
 }) {
   const review = useSubmissionReviewForRubric(currentRubricId);
   const { canGradeSubmissions, canReleaseGrades } = useGradingPermissions();
-  // The assignment is saved on the review, so it follows the review UPDATE policy (#1010):
-  // release_grades always, grade_submissions while the review is unreleased or incomplete.
-  const canAssign = canReleaseGrades || (canGradeSubmissions && (!review?.released || !review?.completed_at));
+  const myReviewAssignments = useMyReviewAssignments(review?.submission_id);
+  const assignedToReview =
+    review !== undefined && myReviewAssignments.some((ra) => ra.submission_review_id === review.id);
+  // The assignment is saved on the review row (patch_submission_review_rubric_part_assignment runs as
+  // the caller), so it follows the submission_reviews UPDATE policy (#1010): release_grades always;
+  // grade_submissions while the review is unreleased (on a released, incomplete review the policy
+  // lets a grader only complete it); an assignee while the review is incomplete.
+  const canAssign =
+    canReleaseGrades || (canGradeSubmissions && !review?.released) || (assignedToReview && !review?.completed_at);
   const assignments: RubricPartStudentAssignments =
     (review?.rubric_part_student_assignments as RubricPartStudentAssignments) ?? {};
   const assignedStudentId = assignments[String(part.id)] ?? null;

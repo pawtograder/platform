@@ -1418,6 +1418,9 @@ test.describe("grading and releasing grades follow grade_submissions and release
       (await instructorClient.from("submission_reviews").update({ released: true }).eq("id", sub.grading_review_id))
         .error
     ).toBeNull();
+    // An update RLS hides changes 0 rows without an error, so make sure the release took before
+    // testing edits to a released grade.
+    expect((await review(sub.grading_review_id)).released, "the instructor released the review").toBe(true);
     const { data: edited, error: editError } = await instructorClient
       .from("submission_comments")
       .update({ points: 7 })

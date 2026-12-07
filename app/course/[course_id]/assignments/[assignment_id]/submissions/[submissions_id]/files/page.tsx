@@ -564,6 +564,11 @@ function ArtifactCommentsForm({
   if (lockedByRelease) {
     return null;
   }
+  // Staff comment only on a review they can write: the one they are assigned to, or a writable
+  // review. With neither, the grading review fallback would offer a save the database refuses.
+  if (isGraderOrInstructor && submissionReviewId === undefined) {
+    return null;
+  }
 
   return (
     <Box w="100%">
@@ -672,6 +677,15 @@ function ArtifactCheckPopover({
     }
   }, [isOpen]);
 
+  // A selected check belongs to the review it was picked for. When the target review changes, or the
+  // release lock hides the popover, close it and drop the selection, so a check from one review's
+  // rubric is never saved to another review.
+  useEffect(() => {
+    setIsOpen(false);
+    setSelectedCheckOption(null);
+    setSelectedSubOption(null);
+  }, [finalSubmissionReviewId, lockedByRelease]);
+
   // Filter criteria that have annotation checks targeting artifacts
   const criteriaWithArtifactAnnotationChecks = useMemo(() => {
     if (!rubricCriteria || !rubricChecks) return [];
@@ -726,6 +740,12 @@ function ArtifactCheckPopover({
         })
     })) as RubricCriteriaSelectGroupOption[];
   }, [criteriaWithArtifactAnnotationChecks, rubricChecks]);
+
+  // Staff annotate only a review they can write (see ArtifactCommentsForm), never the grading review
+  // as a fallback.
+  if (isGraderOrInstructor && submissionReviewId === undefined) {
+    return null;
+  }
 
   if (!criteriaOptions || criteriaOptions.length === 0) {
     const message = artifactCheckMessage({
