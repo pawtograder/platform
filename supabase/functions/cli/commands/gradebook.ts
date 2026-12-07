@@ -2700,6 +2700,8 @@ async function handleTopicsCreate(ctx: MCPAuthContext, params: Record<string, un
   const seenColumns = new Set<number>();
   let highest = 0;
   const numbered = new Map<number, string>();
+  /** Columns whose number was assigned automatically, so a collision can explain the numbering rule. */
+  const autoNumbered = new Set<string>();
   for (const a of resolvedAttempts) {
     if (seenColumns.has(a.column.id)) {
       throw new CLICommandError(`Column "${a.column.slug}" is listed more than once; nothing was created.`, 400);
@@ -2724,8 +2726,7 @@ async function handleTopicsCreate(ctx: MCPAuthContext, params: Record<string, un
     if (holder !== undefined) {
       throw new CLICommandError(
         `Attempt number ${n} would be used by both "${holder}" and "${a.column.slug}"` +
-          (a.attempt_number === null ||
-          resolvedAttempts.some((x) => x.column.slug === holder && x.attempt_number === null)
+          (a.attempt_number === null || autoNumbered.has(holder)
             ? " (attempts without a number take the next number after the highest so far, in list order)"
             : "") +
           "; nothing was created.",
@@ -2733,6 +2734,7 @@ async function handleTopicsCreate(ctx: MCPAuthContext, params: Record<string, un
       );
     }
     numbered.set(n, a.column.slug);
+    if (a.attempt_number === null) autoNumbered.add(a.column.slug);
     a.attempt_number = n;
     highest = Math.max(highest, n);
   }
@@ -3432,7 +3434,9 @@ async function handleCellsBulkUpdate(ctx: MCPAuthContext, params: Record<string,
       p_only_if_missing: onlyMissing
     });
     if (error) {
-      if (batchIndex === 0) throw new CLICommandError(`Cell update failed; nothing was written: ${error.message}`, 400);
+      // A dry run writes nothing. A live batch, even the first, may have committed before the
+      // error reached us (a dropped connection), so it is reported as uncertain, not as unwritten.
+      if (dryRun) throw new CLICommandError(`Cell update dry run failed: ${error.message}`, 400);
       failure = {
         batch: batchIndex + 1,
         batches: batches.length,

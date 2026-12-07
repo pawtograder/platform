@@ -272,6 +272,29 @@ describe("gradebook command outcomes", () => {
       );
     });
 
+    it("reports a failed first batch as uncertain, not as unwritten", async () => {
+      apiCallMock.mockResolvedValue({
+        column: { id: 10, slug: "hw-1", name: "HW 1" },
+        result: {
+          ...base,
+          matched: 0,
+          changed: 0,
+          incomplete: true,
+          failure: { batch: 1, batches: 2, error: "connection reset", uncertain_cells: 2500, unattempted_cells: 1 }
+        }
+      });
+
+      await runGradebook(["cells", "set", "-c", "1", "--column", "hw-1", "--all-students", "--score", "5", "--yes"]);
+
+      expect(exitCode).toBeUndefined();
+      expect(process.exitCode).toBe(1);
+      expect(stdout.join("\n")).toMatch(/Update failed "hw-1"/);
+      const err = stderr.join("\n");
+      expect(err).toMatch(/Batch 1 of 2 failed: connection reset\. No earlier batch was written\./);
+      expect(err).toMatch(/2500 cell\(s\) may or may not have been written, and 1 later cell\(s\) were not sent/);
+      expect(err).not.toMatch(/earlier batches, which were written/);
+    });
+
     it("--wait keeps a partial result when polling fails", async () => {
       apiCallMock.mockImplementation(async (command: string) => {
         if (command === "gradebook.cells.bulk_update")

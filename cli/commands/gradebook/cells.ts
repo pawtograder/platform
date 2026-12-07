@@ -233,7 +233,7 @@ export function buildCellsCommands(yargs: Argv): Argv {
           const col = (data.column ?? {}) as Record<string, unknown>;
           const skipped = Number(r.skipped_not_missing ?? 0);
           logger.success(
-            `${args.dryRun ? "Dry run" : failure ? "Partially updated" : "Updated"} "${col.slug}": matched=${r.matched ?? 0}, changed=${r.changed ?? 0}, unchanged=${r.unchanged ?? 0}, enqueued=${r.enqueued ?? 0}` +
+            `${args.dryRun ? "Dry run" : failure ? (Number(failure.batch) === 1 ? "Update failed" : "Partially updated") : "Updated"} "${col.slug}": matched=${r.matched ?? 0}, changed=${r.changed ?? 0}, unchanged=${r.unchanged ?? 0}, enqueued=${r.enqueued ?? 0}` +
               (skipped > 0 ? `, skipped_not_missing=${skipped}` : "") +
               (conflicts > 0 ? `, conflicts=${conflicts}` : "")
           );
@@ -242,8 +242,11 @@ export function buildCellsCommands(yargs: Argv): Argv {
           }
           if (failure) {
             logger.error(
-              `Batch ${failure.batch} of ${failure.batches} failed: ${failure.error}. The counts above are from the earlier ` +
-                `batches, which were written. The failed batch's ${failure.uncertain_cells} cell(s) may or may not have been ` +
+              `Batch ${failure.batch} of ${failure.batches} failed: ${failure.error}. ` +
+                (Number(failure.batch) === 1
+                  ? `No earlier batch was written. `
+                  : `The counts above are from the earlier batches, which were written. `) +
+                `The failed batch's ${failure.uncertain_cells} cell(s) may or may not have been ` +
                 `written, and ${failure.unattempted_cells} later cell(s) were not sent. Re-running the same command is safe: ` +
                 `cells already written show as unchanged.`
             );
