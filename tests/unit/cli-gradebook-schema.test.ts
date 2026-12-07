@@ -610,6 +610,53 @@ describe("gradebookSchema", () => {
       );
     });
 
+    it("refuses pruning an attempt of a kept topic whose rule-managed standing is assignment-backed", () => {
+      const current = makeCurrentState();
+      current.topics[0]!.standing_column_slug = "assignment-hw1";
+      const desired: GradebookSchemaDocument = {
+        schema_version: 1,
+        columns: current.columns
+          .filter((c) => c.slug !== "quiz-1-coupling")
+          .map((c) => ({ slug: c.slug, name: c.name }))
+      };
+      const { preflight } = run(current, desired, true);
+      expect(preflight.errors).toContainEqual(
+        expect.stringContaining(
+          'Deleting attempt "quiz-1-coupling" of topic "Coupling" would regenerate its current "best" standing column "assignment-hw1"'
+        )
+      );
+    });
+
+    it("refuses pruning an attempt even when the schema clears the assignment-backed standing rule", () => {
+      const current = makeCurrentState();
+      current.topics[0]!.standing_column_slug = "assignment-hw1";
+      const desired: GradebookSchemaDocument = {
+        schema_version: 1,
+        columns: current.columns
+          .filter((c) => c.slug !== "quiz-1-coupling")
+          .map((c) => ({ slug: c.slug, name: c.name })),
+        topics: [{ name: "Coupling", standing_column: null, standing_rule: null, attempts: [] }]
+      };
+      const { preflight } = run(current, desired, true);
+      expect(preflight.errors).toContainEqual(
+        expect.stringContaining('Deleting attempt "quiz-1-coupling" of topic "Coupling"')
+      );
+    });
+
+    it("allows pruning an attempt when the topic itself is pruned", () => {
+      const current = makeCurrentState();
+      current.topics[0]!.standing_column_slug = "assignment-hw1";
+      const desired: GradebookSchemaDocument = {
+        schema_version: 1,
+        columns: current.columns
+          .filter((c) => c.slug !== "quiz-1-coupling")
+          .map((c) => ({ slug: c.slug, name: c.name })),
+        topics: []
+      };
+      const { preflight } = run(current, desired, true);
+      expect(preflight.errors).not.toContainEqual(expect.stringContaining("Deleting attempt"));
+    });
+
     it("validates the render_expression of a new rule-managed standing column", () => {
       const current = makeCurrentState();
       const desired: GradebookSchemaDocument = {

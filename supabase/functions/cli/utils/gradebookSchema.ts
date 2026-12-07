@@ -1161,6 +1161,20 @@ export function preflightGradebookSchemaPlan(
         );
       }
     }
+    // Column deletes run before topics are reconciled (and after pruned topics are deleted), so
+    // deleting an attempt regenerates its topic's standing under the topic's CURRENT rule, even
+    // when this schema lists the topic with a new standing column or standing_rule: null.
+    for (const ct of current.topics) {
+      if (prunedTopicIds.has(ct.id) || !ct.standing_rule || !ct.standing_column_slug) continue;
+      if (!assignmentBacked.has(ct.standing_column_slug)) continue;
+      const deletedAttempts = ct.attempts.filter((a) => deletedColumnSlugs.has(a.column)).map((a) => a.column);
+      if (deletedAttempts.length > 0) {
+        errors.push(
+          `Deleting attempt ${deletedAttempts.map((s) => `"${s}"`).join(", ")} of topic "${ct.name}" would regenerate its current "${ct.standing_rule}" standing column "${ct.standing_column_slug}", which is assignment-backed: ` +
+            `the rule would overwrite the column's assignment formula. First apply a schema that gives the topic a separate standing column or standing_rule: null, then delete the attempt.`
+        );
+      }
+    }
     for (const t of finalTopics) {
       for (const a of t.attempts) {
         const standingTopic = standingOf.get(a.column);
