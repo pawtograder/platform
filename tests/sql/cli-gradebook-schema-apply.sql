@@ -304,5 +304,85 @@ BEGIN
   END IF;
 END $$;
 
+-- ---------------------------------------------------------------------------------------------
+-- Codex review follow-ups (need a student, so cells exist).
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_class bigint := (SELECT v FROM fx WHERE k = 'class');
+  v_uid uuid := gen_random_uuid();
+  v_priv uuid := gen_random_uuid();
+  v_pub uuid := gen_random_uuid();
+BEGIN
+  INSERT INTO auth.users (id, email) VALUES (v_uid, 'schema-apply-' || v_uid || '@example.test');
+  INSERT INTO public.profiles (id, class_id, is_private_profile, name)
+  VALUES (v_priv, v_class, true, 'Student private'), (v_pub, v_class, false, 'Student public');
+  INSERT INTO public.user_roles (user_id, class_id, role, private_profile_id, public_profile_id)
+  VALUES (v_uid, v_class, 'student', v_priv, v_pub);
+  CREATE TEMP TABLE fx_student ON COMMIT DROP AS SELECT v_priv AS student_id;
+END $$;
+
+-- A column created released has released cells (insert does not propagate released).
+DO $$
+DECLARE
+  v_unreleased integer;
+BEGIN
+  PERFORM pg_temp.apply(jsonb_build_object('columns_create', jsonb_build_array(jsonb_build_object(
+    'slug', 'rel', 'name', 'Released', 'max_score', 10, 'released', true))));
+  IF NOT (pg_temp.col('rel')).released THEN
+    RAISE EXCEPTION 'rel column is not released';
+  END IF;
+  SELECT count(*) INTO v_unreleased FROM public.gradebook_column_students
+  WHERE gradebook_column_id = (pg_temp.col('rel')).id AND NOT released;
+  IF v_unreleased <> 0 OR NOT EXISTS (
+    SELECT 1 FROM public.gradebook_column_students WHERE gradebook_column_id = (pg_temp.col('rel')).id) THEN
+    RAISE EXCEPTION 'rel cells not released (% unreleased)', v_unreleased;
+  END IF;
+END $$;
+
+-- Pruning every old member of a group the schema keeps, while giving it a new member, keeps the
+-- group (the empty-group trigger deletes it mid-apply; the RPC recreates it under the same name).
+DO $$
+DECLARE
+  v_result jsonb;
+  v_group bigint;
+BEGIN
+  SELECT group_id INTO v_group FROM public.gradebook_columns
+  WHERE gradebook_id = (SELECT v FROM fx WHERE k = 'gb') AND slug = 'b';
+  v_result := pg_temp.apply(jsonb_build_object(
+    'columns_delete', (SELECT jsonb_agg(id) FROM public.gradebook_columns
+                       WHERE gradebook_id = (SELECT v FROM fx WHERE k = 'gb') AND group_id = v_group),
+    'columns_create', jsonb_build_array(jsonb_build_object('slug', 'nb', 'name', 'NB', 'max_score', 10)),
+    'groups', jsonb_build_object(
+      'desired', jsonb_build_array(jsonb_build_object('id', v_group,
+        'name', (SELECT name FROM public.gradebook_column_groups WHERE id = v_group),
+        'columns', jsonb_build_array('nb'))),
+      'delete', '[]'::jsonb)));
+  IF (pg_temp.col('nb')).group_id IS NULL
+     OR (SELECT name FROM public.gradebook_column_groups WHERE id = (pg_temp.col('nb')).group_id) <> 'B' THEN
+    RAISE EXCEPTION 'nb is not in a recreated group B: %', v_result;
+  END IF;
+END $$;
+
+-- Changing the expression prefix enqueues recalculation for every student row.
+DO $$
+DECLARE
+  v_student uuid := (SELECT student_id FROM fx_student);
+  v_dirty integer;
+BEGIN
+  DELETE FROM public.gradebook_row_recalc_state WHERE student_id = v_student;
+  UPDATE public.gradebooks SET expression_prefix = 'scale = 2' WHERE id = (SELECT v FROM fx WHERE k = 'gb');
+  SELECT count(*) INTO v_dirty FROM public.gradebook_row_recalc_state
+  WHERE student_id = v_student AND (dirty OR is_recalculating);
+  IF v_dirty <> 2 THEN
+    RAISE EXCEPTION 'prefix change dirtied % student rows, expected 2', v_dirty;
+  END IF;
+  DELETE FROM public.gradebook_row_recalc_state WHERE student_id = v_student;
+  UPDATE public.gradebooks SET name = name WHERE id = (SELECT v FROM fx WHERE k = 'gb');
+  IF EXISTS (SELECT 1 FROM public.gradebook_row_recalc_state WHERE student_id = v_student) THEN
+    RAISE EXCEPTION 'an update that keeps the prefix enqueued recalculation';
+  END IF;
+END $$;
+
 ROLLBACK;
 \echo 'cli-gradebook-schema-apply.sql: all checks passed'

@@ -1080,8 +1080,17 @@ export function preflightGradebookSchemaPlan(
       const losesDependency = storedIds.some((id) => deletedIds.has(id));
       if (after.ok) {
         edges.set(col.slug, after.deps?.gradebook_columns ?? []);
-        if (losesDependency) {
-          // Still resolves (a glob matches other columns), but the stored ids name a deleted column.
+        // Recalculation loads dependency sources from the stored ids and expands globs only over
+        // those, so the stored set must match what the expression resolves to after this apply:
+        // a deleted column, a new column matching a glob, or a prefix change can all alter it.
+        const resolvedSlugs = after.deps?.gradebook_columns ?? [];
+        const resolvedAssignments = after.deps?.assignments ?? [];
+        const storedAssignments = [...(col.dependencies?.assignments ?? [])].sort((a, b) => a - b);
+        const sameSet = <T>(a: T[], b: T[]) =>
+          a.length === b.length && [...a].sort().every((v, i) => v === [...b].sort()[i]);
+        const resolvedChanged =
+          !sameSet(storedSlugs, resolvedSlugs) || !sameSet(storedAssignments, resolvedAssignments);
+        if (losesDependency || resolvedChanged) {
           dependencies[col.slug] = after.deps;
           dependencyRefresh.push(col.slug);
         }

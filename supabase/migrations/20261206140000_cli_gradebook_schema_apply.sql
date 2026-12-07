@@ -180,6 +180,8 @@ DECLARE
   v_deleted integer := 0;
   v_released integer := 0;
   v_group_ids bigint[] := '{}';
+  v_initial_group_ids bigint[] := '{}';
+  v_release_after_create bigint[] := '{}';
   v_groups_created integer := 0;
   v_groups_deleted integer := 0;
   v_membership_changed integer := 0;
@@ -227,6 +229,8 @@ BEGIN
   PERFORM pg_advisory_xact_lock(v_gradebook_id);
   PERFORM 1 FROM public.gradebook_columns WHERE gradebook_id = v_gradebook_id ORDER BY id FOR UPDATE;
   PERFORM 1 FROM public.gradebook_column_groups WHERE gradebook_id = v_gradebook_id ORDER BY id FOR UPDATE;
+  SELECT COALESCE(array_agg(id), '{}') INTO v_initial_group_ids
+  FROM public.gradebook_column_groups WHERE gradebook_id = v_gradebook_id;
   PERFORM 1 FROM public.gradebook_topics WHERE gradebook_id = v_gradebook_id ORDER BY id FOR UPDATE;
 
   -- 2. The plan must have been computed from exactly this state.
@@ -264,6 +268,10 @@ BEGIN
         UPDATE public.gradebooks SET final_grade_column = NULL WHERE id = v_gradebook_id;
         v_gb_changed := true;
       END IF;
+      -- Cells reference their column with no cascade (the UI deletes them first too); the plan's
+      -- destructive confirmation covered losing them.
+      DELETE FROM public.gradebook_column_students
+      WHERE gradebook_id = v_gradebook_id AND gradebook_column_id = ANY (v_delete_ids);
       DELETE FROM public.gradebook_columns WHERE gradebook_id = v_gradebook_id AND id = ANY (v_delete_ids);
       GET DIAGNOSTICS v_deleted = ROW_COUNT;
       IF v_deleted <> array_length(v_delete_ids, 1) THEN
@@ -286,16 +294,25 @@ BEGIN
       ) VALUES (
         p_class_id, v_gradebook_id, v_item->>'slug', v_item->>'name', v_item->>'description',
         (v_item->>'max_score')::numeric, v_item->>'score_expression', v_item->>'render_expression',
-        COALESCE((v_item->>'released')::boolean, false),
+        false,  -- released below, once the cells exist (insert does not propagate released)
         COALESCE((v_item->>'instructor_only')::boolean, false),
         COALESCE((v_item->>'show_max_score')::boolean, true),
         COALESCE((v_item->>'show_calculated_ranges')::boolean, false),
         public.cli_gradebook_schema_resolve_dependencies(v_item->'dependencies', v_ids),
         NULL  -- the sort-order trigger appends; column_order places it below
       ) RETURNING id INTO v_new_id;
+      IF COALESCE((v_item->>'released')::boolean, false) THEN
+        v_release_after_create := v_release_after_create || v_new_id;
+      END IF;
       v_ids := v_ids || jsonb_build_object(v_item->>'slug', v_new_id);
       v_created := v_created || jsonb_build_array(jsonb_build_object('slug', v_item->>'slug', 'id', v_new_id));
     END LOOP;
+
+    -- The new-column cell trigger inserts every cell unreleased, and released only propagates on
+    -- UPDATE OF released, so a column created released is released here, after its cells exist.
+    IF COALESCE(array_length(v_release_after_create, 1), 0) > 0 THEN
+      UPDATE public.gradebook_columns SET released = true WHERE id = ANY (v_release_after_create);
+    END IF;
 
     -- 5. Updates. Each row is written once, and only when a value actually changes.
     FOR v_item IN SELECT value FROM jsonb_array_elements(COALESCE(p_plan->'columns_update', '[]'::jsonb)) LOOP
@@ -367,12 +384,20 @@ BEGIN
           UPDATE public.gradebook_column_groups SET name = btrim(v_item->>'name')
           WHERE id = (v_item->>'id')::bigint AND gradebook_id = v_gradebook_id
             AND name IS DISTINCT FROM btrim(v_item->>'name');
-          IF NOT EXISTS (SELECT 1 FROM public.gradebook_column_groups
-                         WHERE id = (v_item->>'id')::bigint AND gradebook_id = v_gradebook_id) THEN
+          IF EXISTS (SELECT 1 FROM public.gradebook_column_groups
+                     WHERE id = (v_item->>'id')::bigint AND gradebook_id = v_gradebook_id) THEN
+            v_group_ids := v_group_ids || (v_item->>'id')::bigint;
+          ELSIF (v_item->>'id')::bigint = ANY (v_initial_group_ids) THEN
+            -- The group existed when this apply started, and the empty-group trigger deleted it when
+            -- the prune above removed its last old member. Recreate it for its new members.
+            INSERT INTO public.gradebook_column_groups (class_id, gradebook_id, name)
+            VALUES (p_class_id, v_gradebook_id, btrim(v_item->>'name'))
+            RETURNING id INTO v_new_id;
+            v_group_ids := v_group_ids || v_new_id;
+          ELSE
             RAISE EXCEPTION 'Group % (%) is not in this gradebook', v_item->>'id', v_item->>'name'
               USING ERRCODE = 'invalid_parameter_value';
           END IF;
-          v_group_ids := v_group_ids || (v_item->>'id')::bigint;
         ELSE
           INSERT INTO public.gradebook_column_groups (class_id, gradebook_id, name)
           VALUES (p_class_id, v_gradebook_id, btrim(v_item->>'name'))
@@ -614,3 +639,47 @@ GRANT EXECUTE ON FUNCTION public.cli_gradebook_schema_apply(bigint, jsonb, text,
 
 COMMENT ON FUNCTION public.cli_gradebook_schema_apply(bigint, jsonb, text, boolean) IS
   'CLI `gradebook schema apply`: applies a validated structural plan in one transaction after checking the gradebook fingerprint (SQLSTATE PT409 on mismatch). service_role only; the CLI Edge Function enforces manage_gradebook.';
+
+-- ---------------------------------------------------------------------------------------------
+-- Recalculate when the expression prefix changes
+-- ---------------------------------------------------------------------------------------------
+-- Every score expression is evaluated as prefix + expression, but the recalculation triggers
+-- only watch gradebook_columns. A prefix edit (a helper or constant) left every calculated score
+-- stale until something else dirtied the row. This covers the UI, `gradebook update` and
+-- `gradebook schema apply`, which all write gradebooks.expression_prefix directly.
+CREATE OR REPLACE FUNCTION public.gradebook_enqueue_recalc_on_prefix_change()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_rows jsonb[];
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM public.gradebook_columns
+    WHERE gradebook_id = NEW.id AND score_expression IS NOT NULL AND btrim(score_expression) <> ''
+  ) THEN
+    RETURN NULL;
+  END IF;
+  SELECT array_agg(jsonb_build_object(
+           'class_id', NEW.class_id, 'gradebook_id', NEW.id,
+           'student_id', ur.private_profile_id, 'is_private', p.is_private))
+  INTO v_rows
+  FROM public.user_roles ur
+  CROSS JOIN (VALUES (true), (false)) AS p(is_private)
+  WHERE ur.class_id = NEW.class_id AND ur.role = 'student' AND ur.private_profile_id IS NOT NULL;
+  IF v_rows IS NOT NULL THEN
+    PERFORM public.enqueue_gradebook_row_recalculation_batch(v_rows);
+  END IF;
+  RETURN NULL;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.gradebook_enqueue_recalc_on_prefix_change() FROM PUBLIC, anon, authenticated;
+
+CREATE TRIGGER gradebook_enqueue_recalc_on_prefix_change
+  AFTER UPDATE OF expression_prefix ON public.gradebooks
+  FOR EACH ROW
+  WHEN (OLD.expression_prefix IS DISTINCT FROM NEW.expression_prefix)
+  EXECUTE FUNCTION public.gradebook_enqueue_recalc_on_prefix_change();

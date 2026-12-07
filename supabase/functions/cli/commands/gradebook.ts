@@ -1522,8 +1522,19 @@ async function handleColumnsCreate(ctx: MCPAuthContext, params: Record<string, u
     };
   }
 
-  const { data: created, error } = await supabase.from("gradebook_columns").insert(insertPayload).select("*").single();
+  // The new-column trigger inserts every cell unreleased, and released only propagates to cells on
+  // UPDATE OF released. Insert unreleased, then release once the cells exist.
+  const { data: created, error } = await supabase
+    .from("gradebook_columns")
+    .insert({ ...insertPayload, released: false })
+    .select("*")
+    .single();
   if (error) throw new CLICommandError(`Failed to create gradebook column: ${error.message}`, 500);
+  if (insertPayload.released) {
+    const { error: relErr } = await supabase.from("gradebook_columns").update({ released: true }).eq("id", created.id);
+    if (relErr)
+      throw new CLICommandError(`Column created (id=${created.id}), but failed to release it: ${relErr.message}`, 500);
+  }
 
   const userClient = await createAuthenticatedSupabaseClient(ctx.userId);
   if (targetGroup) {
@@ -1773,6 +1784,14 @@ async function handleColumnsDelete(ctx: MCPAuthContext, params: Record<string, u
   }
 
   for (const t of targets) {
+    // Cells reference their column with no cascade; the UI deletes them first too.
+    const { error: cellsError } = await supabase
+      .from("gradebook_column_students")
+      .delete()
+      .eq("gradebook_column_id", t.id)
+      .eq("gradebook_id", gradebook.id);
+    if (cellsError)
+      throw new CLICommandError(`Failed to delete cells of column "${t.slug}": ${cellsError.message}`, 500);
     const { error } = await supabase.from("gradebook_columns").delete().eq("id", t.id).eq("gradebook_id", gradebook.id);
     if (error) throw new CLICommandError(`Failed to delete column "${t.slug}": ${error.message}`, 500);
   }

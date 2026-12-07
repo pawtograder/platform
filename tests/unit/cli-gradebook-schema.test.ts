@@ -74,6 +74,7 @@ function makeCurrentState(): CurrentGradebookState {
         description: null,
         max_score: 4,
         score_expression: 'max(gradebook_columns("quiz-1-coupling"))',
+        dependencies: { gradebook_columns: [2] },
         render_expression: null,
         released: false,
         instructor_only: true,
@@ -92,6 +93,7 @@ function makeCurrentState(): CurrentGradebookState {
         description: null,
         max_score: 100,
         score_expression: 'gradebook_columns("assignment-hw1")',
+        dependencies: { gradebook_columns: [1] },
         render_expression: "letter(score, max_score)",
         released: false,
         instructor_only: false,
@@ -498,6 +500,30 @@ describe("gradebookSchema", () => {
         set: {},
         dependencies: { gradebook_columns: ["quiz-2-coupling"], assignments: [] }
       });
+    });
+
+    it("refreshes stored dependencies when a new column joins a retained glob", () => {
+      const current = calcState();
+      const topic = current.columns.find((c) => c.slug === "topic-coupling")!;
+      topic.score_expression = 'max(gradebook_columns("quiz-*"))';
+      const desired = keepAll(current);
+      desired.columns.push({ slug: "quiz-2-coupling", name: "Quiz 2", max_score: 10 });
+      const { diff, preflight } = run(current, desired);
+      expect(preflight.errors).toEqual([]);
+      expect(preflight.dependency_refresh).toEqual(["topic-coupling"]);
+      const rpc = buildGradebookSchemaRpcPlan(current, desired, diff, preflight, 1);
+      expect(rpc.columns_update).toContainEqual({
+        id: 3,
+        slug: "topic-coupling",
+        set: {},
+        dependencies: { gradebook_columns: ["quiz-1-coupling", "quiz-2-coupling"], assignments: [] }
+      });
+    });
+
+    it("plans no dependency refresh when the stored set already matches", () => {
+      const current = calcState();
+      const { preflight } = run(current, keepAll(current));
+      expect(preflight.dependency_refresh).toEqual([]);
     });
 
     it("#14: rejects a new column that references itself", () => {
