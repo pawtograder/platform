@@ -39,7 +39,6 @@ function forgejoAnswering(status: number, body: string, calls: string[] = []): F
 
 const config = forgejoAnswering(500, "{}");
 
-/** Answers `METHOD /path` from the table, and 404 for anything else. */
 function forgejoRouting(answers: Record<string, () => Response>, calls: string[] = []): ForgejoConfig {
   return {
     ...forgejoAnswering(404, "{}"),
@@ -56,9 +55,7 @@ const json =
   () =>
     new Response(JSON.stringify(body), { headers: { "content-type": "application/json", ...headers } });
 
-// Shapes and shas below are from Forgejo 15.0.9: a handout made with auto_init plus one commit that adds src/,
-// and a repo generated from it. Forgejo puts each commit's own sha where the tree's sha belongs, in the commits
-// list and in /git/trees/{commit}, so only the tree entries tell two commits' files apart.
+// Shapes and shas below were captured from Forgejo 15.0.9.
 const H1 = "97c3bb35156b48f3366e1c6ce0cabc0756783f3f";
 const H2 = "9e4da06ae60d5661cc55ccd409f6f27475633581";
 const GENERATED = "dd7d427c8e8eca04e4fa80f18b6c4c1fc2bed54c";
@@ -80,7 +77,6 @@ function commitEntry(repository: string, sha: string, parents: string[] = []) {
   };
 }
 
-/** What readTopLevelTree gives for a tree of README.md and src/. */
 const README_AND_SRC = JSON.stringify([
   ["040000", "tree", SRC.sha, "src"],
   ["100644", "blob", README.sha, "README.md"]
@@ -105,7 +101,6 @@ Deno.test(
     assertEquals(await listRecentCommits(forgejoAnswering(200, body, calls), "org/r"), [
       { sha: H2, root: false },
       { sha: H1, root: true },
-      // Sent without its parents: not taken as a root.
       { sha: "noparents", root: false }
     ]);
     assertEquals(calls, ["GET /repos/org/r/commits?limit=100&stat=false&verification=false&files=false"]);
@@ -171,7 +166,6 @@ Deno.test("readTopLevelTree: reads every page, and ends on the count when the la
 });
 
 Deno.test("readTopLevelTree: a filename with a tab and a newline can't read as two entries", async () => {
-  // One entry whose name spells out the rest of a two-entry tree, in the line format this used to use.
   const crafted = { ...SRC, path: `src\n100644 blob ${README.sha}\tREADME.md` };
   const config = forgejoRouting({
     [`GET /repos/o/r/git/trees/${GENERATED}?page=1&per_page=1000`]: treePage("o/r", GENERATED, [crafted])
@@ -211,7 +205,6 @@ Deno.test(
       "course/handout"
     );
     assertEquals(baseline?.oldest, H1);
-    // An older handout version passes too.
     await assertForgejoRepositoriesHaveOnlyTemplateCommits(forgejoRouting(answers([README])), repos, "course/handout");
     const studentFile = { ...README, sha: "5e0e5d1c0e4a2f0a6b1d38f2a8f0b0c3d2e1f4a5" };
     await assertRejects(
@@ -230,7 +223,6 @@ Deno.test(
 Deno.test(
   "Forgejo safety check: one commit returned from a longer history refuses, even with the handout's files",
   async () => {
-    // generated -> solution -> revert, on an instance whose MAX_RESPONSE_ITEMS sends one commit per page.
     const REVERT = "4b1e0c9d2f3a4b5c6d7e8f90a1b2c3d4e5f6a7b8";
     const SOLUTION = "8c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d";
     const config = forgejoRouting({
@@ -333,11 +325,6 @@ Deno.test("revokeCollaborators: removes every collaborator on every page, false 
   await assertRejects(() => revokeCollaborators(forgejoAnswering(500, "{}"), "org/r"));
 });
 
-/**
- * Fake reads. Each repo lists its default branch newest first as "sha" or "sha:files"; commits with the same
- * files label have the same top-level tree, and a commit with no label has files no other commit has. The
- * last commit listed is the root.
- */
 function fakeReads(map: Record<string, string[] | null | Error>, extraRefs: Record<string, RefTip[]> = {}) {
   const treeReads: string[] = [];
   const history = (repository: string) => {
@@ -641,7 +628,6 @@ Deno.test("small batch: each queued repo is claimed, locked, rechecked, deleted,
     }
   );
   assertEquals(counts, { deleted: 1, queued: 0, skipped: 1 });
-  // The handout is staff's: its collaborators are left alone.
   assertEquals(log, [
     "find org/a",
     "claim 1",

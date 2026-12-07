@@ -17,7 +17,6 @@ import { type GitHubRepoTarget, hasOnlyHandoutCommits, modifiedRepositoryMessage
 
 export type ForgejoRepositoryRow = { repository: string | null; synced_handout_sha: string | null };
 
-/** The Forgejo reads the checks make, swappable in tests. */
 export type ForgejoReads = {
   commits: typeof listRecentCommits;
   refs: typeof listRefTips;
@@ -27,10 +26,8 @@ export type ForgejoReads = {
 const forgejoReads: ForgejoReads = { commits: listRecentCommits, refs: listRefTips, tree: readTopLevelTree };
 
 export type HandoutBaseline = {
-  /** Newest first. */
   shas: string[];
   oldest: string | undefined;
-  /** The top-level tree of a handout commit, read once and then remembered. */
   treeOf: (sha: string) => Promise<string | null>;
 };
 
@@ -54,7 +51,6 @@ export function handoutBaseline(
   };
 }
 
-/** Newest first, since a repo is most likely generated from a recent handout. */
 async function matchesHandoutTree(tree: string, baseline: HandoutBaseline): Promise<boolean> {
   for (const sha of baseline.shas) {
     if ((await baseline.treeOf(sha)) === tree) return true;
@@ -62,10 +58,7 @@ async function matchesHandoutTree(tree: string, baseline: HandoutBaseline): Prom
   return false;
 }
 
-/**
- * Generate-from-template writes one unrecorded commit with the handout's files, so a lone commit passes when its
- * top-level tree is the same as a handout commit's.
- */
+/** Generate-from-template writes one unrecorded root commit with the handout's files, so match it by tree. */
 export async function forgejoRepoHasOnlyHandoutCommits(
   config: ForgejoConfig,
   repository: string,
@@ -78,8 +71,7 @@ export async function forgejoRepoHasOnlyHandoutCommits(
   if (commits.length === 1) {
     const [only] = commits;
     if (baseline.shas.includes(only.sha) || only.sha === syncedHandoutSha) return true;
-    // Forgejo may send fewer commits than asked for ([api].MAX_RESPONSE_ITEMS), so one commit is the whole
-    // history only when it has no parent. A generated commit has none.
+    // Forgejo may cap the page ([api].MAX_RESPONSE_ITEMS): one commit is the whole history only if it's a root.
     if (!only.root) return false;
     const files = await tree(config, repository, only.sha);
     return files !== null && (await matchesHandoutTree(files, baseline));
@@ -91,7 +83,6 @@ export async function forgejoRepoHasOnlyHandoutCommits(
   );
 }
 
-/** Deleting a repo deletes every ref, and listRecentCommits reads only the default branch. */
 export function forgejoRefsHaveOnlyCheckedCommits(
   tips: RefTip[] | null,
   defaultBranch: string[],
@@ -177,7 +168,6 @@ export async function assertForgejoRepositoriesHaveOnlyTemplateCommits(
   return baseline;
 }
 
-/** Catches pushes since the preflight; the handout is staff's, so it isn't rechecked. */
 export function forgejoUntouchedRecheck(
   config: ForgejoConfig | null,
   baseline: HandoutBaseline | null,
@@ -196,13 +186,7 @@ export function forgejoUntouchedRecheck(
   };
 }
 
-/**
- * Stops every student push before the last check. The archive flag makes Forgejo refuse each new push request,
- * even one from a student forgejo-reconciler grants write again after this (a provisioning pass that read its
- * backlog before the assignment was deleted). Removing the collaborators refuses a push that was already
- * uploading: Forgejo's pre-receive hook checks the pusher's access, not the archive flag. A repo that ends up
- * archived by the reconciler instead needs nothing undone: archiveRepo renames an archived repo too.
- */
+/** Archive first (survives a reconciler re-grant), then revoke (the pre-receive hook ignores the archive flag). */
 export async function lockOutStudents(
   config: ForgejoConfig,
   repository: string,
@@ -221,9 +205,7 @@ export type ForgejoCleanupCounts = { deleted: number; queued: number; skipped: n
  * forgejo_repo_archives; each one is claimed the way forgejo-reconciler claims it, so a repo the reconciler is
  * archiving (and may already have renamed, freeing its name for a new repo) is never deleted here. Anything not
  * deleted here stays queued, and the reconciler archives it.
- *
- * Forgejo's DELETE has no condition to make it fail when the repo changed. So students are locked out
- * (lockOutStudents) before the last check, and nothing they push can land between that check and the DELETE.
+ * Forgejo's DELETE is unconditional, so students are locked out before the last check.
  */
 export async function deleteForgejoRepositoriesSynchronously(
   supabase: SupabaseClient<Database>,
@@ -275,7 +257,6 @@ export async function deleteForgejoRepositoriesSynchronously(
       }
       if (!stillUntouched) {
         console.warn(`${name} changed since the delete check (or couldn't be rechecked); archiving it instead`);
-        // Release the claim so the reconciler archives it on its next pass rather than once the claim goes stale.
         const { error: releaseError } = await supabase
           .from("forgejo_repo_archives")
           .update({ claimed_at: null })

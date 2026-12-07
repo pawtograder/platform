@@ -956,13 +956,9 @@ export async function archiveRepo(
   return destination;
 }
 
-/** `root`: the commit has no parent, so the history ends there. */
 export type RecentCommit = { sha: string; root: boolean };
 
-/**
- * The newest commits on the default branch, newest first: one page, at most `limit` (Forgejo may cap it lower at
- * [api].MAX_RESPONSE_ITEMS). Null when the repo is gone, and empty when it has no commits yet (409).
- */
+/** Newest first, one page; Forgejo may cap it below `limit` at [api].MAX_RESPONSE_ITEMS. */
 export async function listRecentCommits(
   config: ForgejoConfig,
   repository: string,
@@ -980,7 +976,6 @@ export async function listRecentCommits(
   if (!res.ok) throw await failure(res, "commits read");
   return ((await res.json()) as { sha: string; parents?: unknown[] }[]).map((c) => ({
     sha: c.sha,
-    // A commit Forgejo sends without its parents is not taken as a root.
     root: Array.isArray(c.parents) && c.parents.length === 0
   }));
 }
@@ -991,17 +986,10 @@ type GitTreePage = {
   total_count?: number;
 };
 
-/**
- * The top-level entries of a commit's tree as a JSON array of `[mode, type, sha, path]`, sorted. Two commits with
- * the same files give the same string, and JSON escapes the tabs and newlines a filename may hold, so a crafted
- * name can't make one tree read as another. Forgejo has no field that gives a commit's tree sha: the commits API puts the
- * commit's own sha in `commit.tree.sha`, and /git/trees/{commit} answers with the commit's sha too. The entries'
- * shas are real, and a subdirectory's sha covers everything under it. Null when the repo is gone.
- */
+/** Forgejo reports the commit's own sha as its tree sha (commits API and /git/trees), so only the entries are real. */
 export async function readTopLevelTree(config: ForgejoConfig, repository: string, sha: string): Promise<string | null> {
   const path = `/repos/${repoPath(repository)}/git/trees/${encodeURIComponent(sha)}`;
   const entries: string[] = [];
-  // Forgejo pages a tree at [api].DEFAULT_GIT_TREES_PER_PAGE entries (1000 unless an operator lowers it).
   for (let page = 1; page <= 1000; page++) {
     const res = await forgejo(config, "GET", `${path}?page=${page}&per_page=1000`);
     if (res.status === 404) {
@@ -1024,11 +1012,7 @@ export async function readTopLevelTree(config: ForgejoConfig, repository: string
   throw new Error("Forgejo tree read failed: the list didn't end");
 }
 
-/**
- * Removes every collaborator, which takes away the push access of each student on the repo. Forgejo checks
- * access again in its pre-receive hook, so a push that is already uploading is refused too. Team access (the
- * class's staff) stays. False when the repo is gone.
- */
+/** Also refuses an in-flight push: Forgejo's pre-receive hook rechecks the pusher's access. */
 export async function revokeCollaborators(config: ForgejoConfig, repository: string): Promise<boolean> {
   const collaborators = await listPages<{ login: string }>(
     config,
@@ -1041,10 +1025,7 @@ export async function revokeCollaborators(config: ForgejoConfig, repository: str
   return true;
 }
 
-/**
- * Marks the repo archived where it is. Forgejo then refuses every git push request to it, from anyone, including
- * a collaborator granted write afterwards. archiveRepo still renames an archived repo. False when it is gone.
- */
+/** Archived, Forgejo refuses every push, even after a collaborator re-grant; archiveRepo still renames it. */
 export async function lockRepo(config: ForgejoConfig, repository: string): Promise<boolean> {
   const res = await forgejo(config, "PATCH", `/repos/${repoPath(repository)}`, { archived: true });
   if (res.status === 404) {
