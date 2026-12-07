@@ -1106,7 +1106,16 @@ async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise
         await release();
         throw cause;
       }
-      await finish({ status: "failed", error: err.message });
+      try {
+        await finish({ status: "failed", error: err.message });
+      } catch (finishErr) {
+        // Same rule as the no-pages branch above: the terminal write is the only thing left, so a
+        // claim held past a failed one helps nobody. Without this the requeued delivery re-claims
+        // on `status = 'queued'`, finds 'running', archives the retry, and the editor waits out
+        // the ten minute reclaim for a failure we already know the reason for.
+        await release();
+        throw finishErr;
+      }
       log(`extract_template job=${jobId} failed: ${err.message}`);
       return;
     }
