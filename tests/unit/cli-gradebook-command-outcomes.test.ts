@@ -293,6 +293,8 @@ describe("gradebook command outcomes", () => {
       expect(err).toMatch(/Batch 1 of 2 failed: connection reset\. No earlier batch was written\./);
       expect(err).toMatch(/2500 cell\(s\) may or may not have been written, and 1 later cell\(s\) were not sent/);
       expect(err).not.toMatch(/earlier batches, which were written/);
+      expect(err).toMatch(/overwrites any edit made to these cells since this run/);
+      expect(err).not.toMatch(/is safe/);
     });
 
     it("--wait keeps a partial result when polling fails", async () => {

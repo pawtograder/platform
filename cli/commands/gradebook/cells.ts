@@ -247,8 +247,9 @@ export function buildCellsCommands(yargs: Argv): Argv {
                   ? `No earlier batch was written. `
                   : `The counts above are from the earlier batches, which were written. `) +
                 `The failed batch's ${failure.uncertain_cells} cell(s) may or may not have been ` +
-                `written, and ${failure.unattempted_cells} later cell(s) were not sent. Re-running the same command is safe: ` +
-                `cells already written show as unchanged.`
+                `written, and ${failure.unattempted_cells} later cell(s) were not sent. Check the column before re-running: a re-run reads the ` +
+                `cells again, so it shows cells already written as unchanged, but it also overwrites any edit made ` +
+                `to these cells since this run, without a conflict.`
             );
           }
           if (conflicts > 0) {
