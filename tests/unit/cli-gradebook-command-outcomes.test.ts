@@ -119,7 +119,7 @@ describe("gradebook command outcomes", () => {
 
     await runGradebook(["export", "-c", "1", "-o", out]);
 
-    expect(exitCode).toBeUndefined();
+    expect(process.exit).not.toHaveBeenCalled();
     expect(process.exitCode).toBeUndefined();
     const text = fs.readFileSync(out, "utf-8");
     expect(text).toContain("HW 1");
@@ -443,7 +443,7 @@ describe("gradebook command outcomes", () => {
 
     await runGradebook(["columns", "validate-expression", "-c", "1", "--score-expression", "1 + 1", "--json"]);
 
-    expect(exitCode).toBeUndefined();
+    expect(process.exit).not.toHaveBeenCalled();
     expect(process.exitCode).toBeUndefined();
   });
 
