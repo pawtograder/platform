@@ -462,6 +462,12 @@ export default function RegionEditor({
       // from what was actually stored). setSavedSnapshot here too so the editor is not briefly
       // marked dirty between the save and the reload landing.
       setSavedSnapshot(snapshotOf(questions, regions));
+      // Shut the gate in the same update that starts the reload. The load effect sets "loading"
+      // too, but only once it runs, which is a commit too late: `saving` goes false and the load
+      // effect's state lands together, so for one render the import effect would see a ready
+      // editor and a reload already on its way. Only the success path does this, because a save
+      // that threw never bumps reloadKey and nothing would ever set it back to "ready".
+      setStructureLoad("loading");
       setReloadKey((k) => k + 1);
       if (rubric === "failed") {
         toaster.warning({ title: "Saved, but the rubric wasn't built", description: rubricError });
@@ -635,13 +641,21 @@ export default function RegionEditor({
   // and call setQuestions with the saved tree, and the proposal would vanish under a toast that
   // said it had been imported. The id is recorded only when the import actually runs, so the
   // effect comes back to it once the load lands rather than marking it done and dropping it.
+  //
+  // The save request itself is the other half of that window. `save` captures the tree, awaits
+  // saveExamStructure, and only then starts the reload, so for the length of that request the
+  // editor still looks ready. A run finishing there would be imported and marked imported, and
+  // the reload that follows would discard it. Waiting on `saving` covers it, and a save that
+  // fails releases the gate with the editor still ready rather than waiting for a reload that
+  // the failure means will never start.
   useEffect(() => {
     if (!extractJob || extractJob.status !== "succeeded" || !extractJob.result) return;
+    if (saving) return;
     if (!structureReady) return;
     if (importedJobs.current.has(extractJob.id)) return;
     importedJobs.current.add(extractJob.id);
     importProposal(extractJob.result);
-  }, [extractJob, structureReady, importProposal]);
+  }, [extractJob, saving, structureReady, importProposal]);
 
   // A discovered run that finishes while the editor is open is offered, not applied. The effect
   // above already skips it, because the mount lookup recorded it in importedJobs; this is what
