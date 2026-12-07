@@ -261,6 +261,24 @@ describe("gradebook command outcomes", () => {
     });
   });
 
+  it("gradebook update prints planner warnings and dependency refreshes after a live prefix change", async () => {
+    apiCallMock.mockResolvedValue({
+      dry_run: false,
+      updated: true,
+      changes: { expression_prefix: { from: "", to: 'x = gradebook_columns("hw-1")' } },
+      dependency_refresh: ["total"],
+      warnings: ['expression_prefix reads "hw-1", but rule-managed standing column(s) "topic" store only ...'],
+      gradebook: {}
+    });
+
+    await runGradebook(["update", "-c", "1", "--expression-prefix", 'x = gradebook_columns("hw-1")']);
+
+    const out = [...stdout, ...stderr].join("\n");
+    expect(out).toContain("Updated expression_prefix");
+    expect(out).toContain("Refreshed stored dependencies: total");
+    expect(out).toContain('expression_prefix reads "hw-1"');
+  });
+
   it("columns validate-expression --json exits nonzero for an invalid expression", async () => {
     const invalid = {
       valid: false,

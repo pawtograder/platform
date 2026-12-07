@@ -750,7 +750,14 @@ async function handleGradebookUpdate(ctx: MCPAuthContext, params: Record<string,
       throw new CLICommandError(`Gradebook updated, but re-reading it failed: ${refreshError.message}`, 500);
     return {
       success: true,
-      data: { dry_run: false, updated: true, changes, dependency_refresh: dependencyRefresh, gradebook: refreshed }
+      data: {
+        dry_run: false,
+        updated: true,
+        changes,
+        dependency_refresh: dependencyRefresh,
+        warnings: planning.diff.warnings,
+        gradebook: refreshed
+      }
     };
   }
 

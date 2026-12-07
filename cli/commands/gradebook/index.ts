@@ -206,6 +206,11 @@ export const builder = (yargs: Argv) => {
           } else {
             logger.success(`${args.dryRun ? "Dry run: would update" : "Updated"} ${changed.join(", ")}`);
           }
+          const refresh = Array.isArray(data.dependency_refresh) ? (data.dependency_refresh as string[]) : [];
+          if (refresh.length > 0) {
+            logger.info(`${args.dryRun ? "Would refresh" : "Refreshed"} stored dependencies: ${refresh.join(", ")}`);
+          }
+          for (const w of Array.isArray(data.warnings) ? (data.warnings as string[]) : []) logger.warning(w);
         } catch (error) {
           handleError(error);
         }
