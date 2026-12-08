@@ -84,7 +84,7 @@ export function toastAutograderSyncFailed(detail: string, target: SyncTarget): v
   });
 }
 
-export type AutograderRollbackSkipReason = "marker-unavailable" | "superseded";
+export type AutograderRollbackSkipReason = "marker-unavailable" | "superseded" | "prior-unknown";
 
 export function toastAutograderRollbackUnconfirmed(
   params: {
@@ -98,7 +98,9 @@ export function toastAutograderRollbackUnconfirmed(
   const why =
     params.reason === "superseded"
       ? "another save changed the assignment after this one"
-      : "this save's write could not be identified";
+      : params.reason === "prior-unknown"
+        ? "the previous setting is not known on this page"
+        : "this save's write could not be identified";
   toaster.create({
     title: "Autograder setting not confirmed",
     description:
