@@ -7,10 +7,13 @@
  * menus, Edit, Move, Release, Delete and Convert Missing to 0). Instructors see no change.
  *
  * The default instructor role holds manage_gradebook, the default grader role doesn't.
+ *
+ * #1477: a save the database refuses (manage_gradebook turned off mid-session) shows an error and
+ * keeps the score box open.
  */
 import { expect, test, type Page } from "@playwright/test";
 import { createClass, createUserInClass, loginAsUser, supabase, type TestingUser } from "./TestingUtils";
-import { tableRegion, waitForVirtualizerIdle } from "./gradebookTableHelpers";
+import { tableRegion, waitForToastsGone, waitForVirtualizerIdle } from "./gradebookTableHelpers";
 
 test.describe.configure({ mode: "serial" });
 
@@ -24,6 +27,9 @@ test.describe("gradebook controls gated by manage_gradebook", () => {
   let headTaRoleId: number;
   const GROUP = "Quizzes";
   const STANDALONE = "Participation";
+  // A calculated column, so its score box has Override and Reset.
+  const CALCULATED = "Calculated";
+  let calculatedColumnId: number;
 
   test.beforeAll(async () => {
     const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -49,6 +55,22 @@ test.describe("gradebook controls gated by manage_gradebook", () => {
       expect(error).toBeNull();
       ids.push(data!.id);
     }
+    const { data: calculated, error: calculatedError } = await supabase
+      .from("gradebook_columns")
+      .insert({
+        class_id: course.id,
+        gradebook_id,
+        slug: "calculated",
+        name: CALCULATED,
+        max_score: 10,
+        sort_order: ids.length,
+        score_expression: "gradebook_columns('participation')",
+        dependencies: { gradebook_columns: [ids[2]] }
+      })
+      .select("id")
+      .single();
+    expect(calculatedError).toBeNull();
+    calculatedColumnId = calculated!.id;
     // A group of two columns, so the header shows the group menu and Auto-layout.
     const { error: groupError } = await supabase.rpc("gradebook_column_group_create", {
       p_gradebook_id: gradebook_id,
@@ -218,6 +240,69 @@ test.describe("gradebook controls gated by manage_gradebook", () => {
       await expect(dragHandles).toHaveCount(0, { timeout: 30_000 });
       // ...while the dialog stays open.
       await expect(dialog).toBeVisible();
+    } finally {
+      await supabase.from("role_capabilities").insert({ role_id: headTaRoleId, capability: "manage_gradebook" });
+    }
+  });
+
+  // The page still shows the score box after the role change; the database refuses the save.
+  test("a Head TA's refused Override and Reset show an error and save nothing (#1477)", async ({ page }) => {
+    const savedOverride = async () => {
+      const { data, error } = await supabase
+        .from("gradebook_column_students")
+        .select("score_override")
+        .eq("gradebook_column_id", calculatedColumnId)
+        .eq("student_id", student.private_profile_id)
+        .eq("is_private", true)
+        .single();
+      expect(error).toBeNull();
+      return data!.score_override;
+    };
+    expect(
+      (
+        await supabase
+          .from("gradebook_column_students")
+          .update({ score_override: 5 })
+          .eq("gradebook_column_id", calculatedColumnId)
+          .eq("student_id", student.private_profile_id)
+          .eq("is_private", true)
+      ).error
+    ).toBeNull();
+
+    await loginAsUser(page, headTa, course);
+    await openGradebook(page);
+    const dragHandles = tableRegion(page).locator('[aria-label="Drag to reorder column"]');
+    await expect(dragHandles.first()).toBeAttached();
+    await tableRegion(page)
+      .getByRole("gridcell", { name: new RegExp(`^Grade cell for ${CALCULATED}.*:`) })
+      .click();
+    const overrideInput = page.locator('input[name="score_override"]');
+    await expect(overrideInput).toBeVisible();
+
+    try {
+      expect(
+        (
+          await supabase
+            .from("role_capabilities")
+            .delete()
+            .eq("role_id", headTaRoleId)
+            .eq("capability", "manage_gradebook")
+        ).error
+      ).toBeNull();
+      await expect(dragHandles).toHaveCount(0, { timeout: 30_000 });
+
+      const error = page.getByText("Grade not saved");
+      await overrideInput.fill("9");
+      await page.getByRole("button", { name: "Override", exact: true }).click();
+      await expect(error).toBeVisible();
+      await expect(overrideInput, "the score box stays open with the typed value").toHaveValue("9");
+      expect(await savedOverride()).toBe(5);
+
+      await waitForToastsGone(page);
+      await page.getByRole("button", { name: "Reset", exact: true }).click();
+      await expect(error).toBeVisible();
+      await expect(overrideInput).toBeVisible();
+      expect(await savedOverride()).toBe(5);
     } finally {
       await supabase.from("role_capabilities").insert({ role_id: headTaRoleId, capability: "manage_gradebook" });
     }
