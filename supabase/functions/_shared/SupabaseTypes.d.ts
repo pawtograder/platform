@@ -3971,6 +3971,73 @@ export type Database = {
           }
         ];
       };
+      exam_template_extraction_jobs: {
+        Row: {
+          class_id: number;
+          created_at: string;
+          created_by: string | null;
+          error: Pii<"free_text", string> | null;
+          exam_id: number;
+          finished_at: string | null;
+          groups_done: number;
+          groups_total: number | null;
+          id: number;
+          result: Pii<"free_text", Json> | null;
+          started_at: string | null;
+          status: string;
+        };
+        Insert: {
+          class_id: number;
+          created_at?: string;
+          created_by?: string | null;
+          error?: string | null;
+          exam_id: number;
+          finished_at?: string | null;
+          groups_done?: number;
+          groups_total?: number | null;
+          id?: number;
+          result?: Json | null;
+          started_at?: string | null;
+          status?: string;
+        };
+        Update: {
+          class_id?: number;
+          created_at?: string;
+          created_by?: string | null;
+          error?: string | null;
+          exam_id?: number;
+          finished_at?: string | null;
+          groups_done?: number;
+          groups_total?: number | null;
+          id?: number;
+          result?: Json | null;
+          started_at?: string | null;
+          status?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "exam_template_extraction_jobs_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "exam_template_extraction_jobs_created_by_fkey";
+            columns: ["created_by"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          },
+          {
+            foreignKeyName: "exam_template_extraction_jobs_exam_id_fkey";
+            columns: ["exam_id"];
+            isOneToOne: false;
+            referencedRelation: "exams";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
       exam_template_pages: {
         Row: {
           class_id: number;
@@ -14293,6 +14360,10 @@ export type Database = {
         Args: { p_batch_id: number };
         Returns: number;
       };
+      enqueue_exam_template_extraction: {
+        Args: { p_exam_id: number };
+        Returns: number;
+      };
       enqueue_github_archive_repo: {
         Args: {
           p_class_id: number;
@@ -14432,6 +14503,10 @@ export type Database = {
       exam_link_scan_groups: {
         Args: { p_batch_id: number; p_groups: Json };
         Returns: Json;
+      };
+      exam_reclaim_stale_extraction_jobs: {
+        Args: { p_exam_id: number };
+        Returns: number;
       };
       exam_sync_rubric_from_questions: {
         Args: { p_exam_id: number; p_rubric_id: number };
