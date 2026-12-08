@@ -30,6 +30,8 @@ import {
   insertPreBakedSubmission,
   type TestingUser
 } from "./TestingUtils";
+import type { Client as PgClient } from "pg";
+import { backendPid, beginAsUser, privilegedClient, waitUntilBlocked } from "./courseGeminiKeyDb";
 
 type WriteResult = { data: unknown[] | null; error: unknown };
 type Client = SupabaseClient<Database>;
@@ -1315,6 +1317,7 @@ test.describe("grading and releasing grades follow grade_submissions and release
   test("a comment that already points at another submission's review can be repaired, but not kept that way", async () => {
     const sub = await newSubmission();
     const other = await newSubmission();
+    const subScoreBefore = await computedScore(sub.grading_review_id);
     const otherScoreBefore = await computedScore(other.grading_review_id);
     // The INSERT policies before #1010 allowed this: a check on `sub` counted on `other`'s review.
     const { data: crossed, error: crossedError } = await supabase
@@ -1325,7 +1328,11 @@ test.describe("grading and releasing grades follow grade_submissions and release
       .select("id")
       .single();
     expect(crossedError).toBeNull();
-    expect((await review(other.grading_review_id)).total_score).not.toBe(otherScoreBefore);
+    const otherScoreWithCheck = (await review(other.grading_review_id)).total_score;
+    expect(otherScoreWithCheck).not.toBe(otherScoreBefore);
+    expect((await review(sub.grading_review_id)).total_score, "the check doesn't count on its own review yet").toBe(
+      subScoreBefore
+    );
 
     // An edit that leaves it crossed is refused.
     expectRefused(
@@ -1353,6 +1360,11 @@ test.describe("grading and releasing grades follow grade_submissions and release
     expect((await review(other.grading_review_id)).total_score, "the other review lost the check").toBe(
       otherScoreBefore
     );
+    // Read without recomputing again: the repair's own recompute must have counted it on `sub`.
+    expect(
+      (await review(sub.grading_review_id)).total_score - subScoreBefore,
+      "the repaired review gained what the other lost"
+    ).toBeCloseTo(otherScoreWithCheck - otherScoreBefore);
   });
 
   test("staff without grade_submissions edit their own comments only on a review they are assigned to", async () => {
@@ -1650,5 +1662,256 @@ test.describe("grading and releasing grades follow grade_submissions and release
       .eq("submission_id", sub.submission_id);
     expect(error).toBeNull();
     expect(rows).toHaveLength(0);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Moving a comment to a review that is being released
+  // ---------------------------------------------------------------------------
+
+  /** Ends a raw connection's transaction, whatever state it is in, and closes it. */
+  async function closePg(...clients: PgClient[]) {
+    for (const c of clients) {
+      await c.query("ROLLBACK").catch(() => undefined);
+      await c.end();
+    }
+  }
+
+  async function commentReview(id: number) {
+    const { data, error } = await supabase
+      .from("submission_comments")
+      .select("submission_review_id, released, deleted_at")
+      .eq("id", id)
+      .single();
+    expect(error).toBeNull();
+    return data!;
+  }
+
+  test("a grader's move to a review released while it waits is refused once the release commits", async () => {
+    const sub = await newSubmission();
+    const selfReviewId = await assignedSelfReview(sub);
+    const check = await addCheckAsService(sub, plainGrader);
+    const releaser = await privilegedClient();
+    const mover = await privilegedClient();
+    const monitor = await privilegedClient();
+    try {
+      // The instructor releases the self-review and holds the transaction open.
+      await beginAsUser(releaser, instructor.user_id);
+      await releaser.query("UPDATE public.submission_reviews SET released = true WHERE id = $1", [selfReviewId]);
+
+      // The grader moves their unreleased check there. The policy's snapshot still shows it unreleased.
+      await beginAsUser(mover, plainGrader.user_id);
+      const moverPid = await backendPid(mover);
+      const move = mover
+        .query("UPDATE public.submission_comments SET submission_review_id = $1 WHERE id = $2", [selfReviewId, check])
+        .then(
+          () => null,
+          (e: { code?: string; message?: string }) => e
+        );
+      const { observed } = await waitUntilBlocked(monitor, moverPid, await backendPid(releaser), 5000);
+      expect(observed, "the move waits for the release").toBe(true);
+
+      await releaser.query("COMMIT");
+      const moveError = await move;
+      expect(moveError?.code, "the move rechecks the review after the release").toBe("42501");
+      expect(moveError?.message).toContain("release_grades");
+    } finally {
+      await closePg(releaser, mover, monitor);
+    }
+    expect((await review(selfReviewId)).released).toBe(true);
+    expect((await commentReview(check)).submission_review_id, "the check stayed where it was").toBe(
+      sub.grading_review_id
+    );
+  });
+
+  test("a grader can't move a comment to a released review; a Head TA can", async () => {
+    const sub = await newSubmission();
+    const selfReviewId = await assignedSelfReview(sub);
+    await setReview(selfReviewId, { released: true });
+
+    const graderCheck = await addCheckAsService(sub, plainGrader);
+    const refused = await graderClient
+      .from("submission_comments")
+      .update({ submission_review_id: selfReviewId })
+      .eq("id", graderCheck)
+      .select("id");
+    expectRefused(refused, "a default grader moving a check to a released review");
+    expect((refused.error as { message?: string } | null)?.message).toContain("Moving a comment to a released review");
+    expect((await commentReview(graderCheck)).submission_review_id).toBe(sub.grading_review_id);
+
+    const headTaCheck = await addCheckAsService(sub, headTa);
+    const { data: moved, error: moveError } = await headTaClient
+      .from("submission_comments")
+      .update({ submission_review_id: selfReviewId })
+      .eq("id", headTaCheck)
+      .select("id");
+    expect(moveError).toBeNull();
+    expect(moved).toHaveLength(1);
+    expect((await commentReview(headTaCheck)).submission_review_id).toBe(selfReviewId);
+  });
+
+  // ---------------------------------------------------------------------------
+  // The CLI import wrapper for callers without release_grades
+  // ---------------------------------------------------------------------------
+
+  /** A submission-level rubric check row as `submissions comments import` sends it. */
+  function cliRow(submission_id: number | string, rubric_check_id = gradingCheckId, comment = "CLI check") {
+    return { submission_id, comment, rubric_check_id, points: 1, author: plainGrader.private_profile_id };
+  }
+
+  function cliBatch(args: {
+    mode: "import" | "sync";
+    rows: ReturnType<typeof cliRow>[];
+    syncIds?: number[];
+    skipSync?: boolean;
+    runSyncOnly?: boolean;
+  }) {
+    return supabase.rpc("cli_import_submission_comments_batch_unreleased", {
+      p_class_id: classA.id,
+      p_assignment_id: assignment.id,
+      p_mode: args.mode,
+      p_dry_run: false,
+      p_file_comments: [],
+      p_artifact_comments: [],
+      p_submission_comments: args.rows,
+      p_sync_submission_ids: args.syncIds ?? [],
+      p_default_author: plainGrader.private_profile_id,
+      p_authors_by_submission: {},
+      p_skip_sync: args.skipSync ?? false,
+      p_run_sync_only: args.runSyncOnly ?? false
+    });
+  }
+
+  async function cliComments(submission_id: number, comment = "CLI check") {
+    const { data, error } = await supabase
+      .from("submission_comments")
+      .select("id, deleted_at")
+      .eq("submission_id", submission_id)
+      .eq("comment", comment);
+    expect(error).toBeNull();
+    return data ?? [];
+  }
+
+  test("an import isn't refused for a released submission named only in its sync list; a sync is", async () => {
+    const target = await newSubmission();
+    const releasedElsewhere = await newSubmission();
+    await setReview(releasedElsewhere.grading_review_id, { released: true });
+
+    // `prepare` fills the sync list from the file's summary in import mode too; an import never
+    // soft-deletes, so it doesn't write to that submission.
+    const imported = await cliBatch({
+      mode: "import",
+      rows: [cliRow(target.submission_id)],
+      syncIds: [target.submission_id, releasedElsewhere.submission_id],
+      skipSync: true
+    });
+    expect(imported.error).toBeNull();
+    expect(await cliComments(target.submission_id)).toHaveLength(1);
+
+    // The sync that follows does soft-delete on every submission in the list.
+    const synced = await cliBatch({
+      mode: "sync",
+      rows: [cliRow(target.submission_id)],
+      syncIds: [target.submission_id, releasedElsewhere.submission_id],
+      runSyncOnly: true
+    });
+    expect(synced.error?.code).toBe("42501");
+    expect(synced.error?.message).toContain(String(releasedElsewhere.submission_id));
+  });
+
+  test("a submission id in any form the cast accepts still counts as released", async () => {
+    const sub = await newSubmission();
+    await setReview(sub.grading_review_id, { released: true });
+    const id = sub.submission_id;
+    for (const form of [` ${id} `, `+${id}`, `0x${id.toString(16)}`, `${id}`]) {
+      const { error } = await cliBatch({ mode: "import", rows: [cliRow(form)], skipSync: true });
+      expect(error?.code, `submission_id ${JSON.stringify(form)}`).toBe("42501");
+    }
+    expect(await cliComments(id), "nothing was written to the released review").toHaveLength(0);
+  });
+
+  test("a sync refuses to delete a comment released before its review, and still deletes unreleased ones", async () => {
+    const sub = await newSubmission();
+    const other = await newSubmission();
+    // Released on its own by an instructor; the review itself is not released.
+    const { data: early, error: earlyError } = await supabase
+      .from("submission_comments")
+      .insert({ ...rubricCheckRow(sub, instructor), released: true })
+      .select("id")
+      .single();
+    expect(earlyError).toBeNull();
+    expect((await review(sub.grading_review_id)).released).toBe(false);
+
+    // The file has the check for `other` only, so the sync would delete it on `sub`.
+    const refused = await cliBatch({
+      mode: "sync",
+      rows: [cliRow(other.submission_id)],
+      syncIds: [sub.submission_id, other.submission_id],
+      runSyncOnly: true
+    });
+    expect(refused.error?.code).toBe("42501");
+    expect(refused.error?.message).toContain(String(sub.submission_id));
+    expect((await commentReview(early!.id)).deleted_at, "the released comment survives").toBeNull();
+
+    // A file that keeps the check on `sub` deletes nothing there, so it goes through.
+    const kept = await cliBatch({
+      mode: "sync",
+      rows: [cliRow(sub.submission_id), cliRow(other.submission_id)],
+      syncIds: [sub.submission_id, other.submission_id],
+      runSyncOnly: true
+    });
+    expect(kept.error).toBeNull();
+    expect((await commentReview(early!.id)).deleted_at).toBeNull();
+
+    // An unreleased obsolete check is deleted as before.
+    const plain = await newSubmission();
+    const obsolete = await addCheckAsService(plain, plainGrader);
+    const synced = await cliBatch({
+      mode: "sync",
+      rows: [cliRow(other.submission_id)],
+      syncIds: [plain.submission_id, other.submission_id],
+      runSyncOnly: true
+    });
+    expect(synced.error).toBeNull();
+    expect((await commentReview(obsolete)).deleted_at, "the unreleased check was deleted").not.toBeNull();
+  });
+
+  test("a sync that meets a comment being released waits for it, then refuses", async () => {
+    const sub = await newSubmission();
+    const other = await newSubmission();
+    const check = await addCheckAsService(sub, plainGrader);
+    const releaser = await privilegedClient();
+    const monitor = await privilegedClient();
+    try {
+      // The instructor releases the one comment early and holds the transaction open.
+      await beginAsUser(releaser, instructor.user_id);
+      await releaser.query("UPDATE public.submission_comments SET released = true WHERE id = $1", [check]);
+      const releaserPid = await backendPid(releaser);
+
+      const sync = cliBatch({
+        mode: "sync",
+        rows: [cliRow(other.submission_id)],
+        syncIds: [sub.submission_id, other.submission_id],
+        runSyncOnly: true
+      });
+      let blocked = false;
+      for (let i = 0; i < 250 && !blocked; i++) {
+        const { rows } = await monitor.query<{ n: number }>(
+          "SELECT count(*)::int AS n FROM pg_stat_activity WHERE $1::int = ANY (pg_blocking_pids(pid))",
+          [releaserPid]
+        );
+        blocked = rows[0].n > 0;
+        if (!blocked) await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(blocked, "the sync waits for the release").toBe(true);
+
+      await releaser.query("COMMIT");
+      const { error } = await sync;
+      expect(error?.code, "the sync sees the comment released").toBe("42501");
+    } finally {
+      await closePg(releaser, monitor);
+    }
+    const after = await commentReview(check);
+    expect(after.released).toBe(true);
+    expect(after.deleted_at, "the released comment survives").toBeNull();
   });
 });

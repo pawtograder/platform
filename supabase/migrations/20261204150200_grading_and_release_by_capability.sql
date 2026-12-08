@@ -373,9 +373,19 @@ FOR EACH ROW EXECUTE FUNCTION public.submission_reviews_stay_with_their_submissi
 -- the insert waits for the release or unrelease and then reads the review as it left it: a staff
 -- member without release_grades is then refused on a released review, as the INSERT policies
 -- would refuse them, and a released comment on an unreleased review is refused below.
--- Edits need no lock: the UPDATE policies also need the comment itself to be unreleased, and the
--- release cascade updates every comment on the review, so an edit racing a release is either
--- ordered before it or finds the comment released.
+-- An edit in place needs no lock: the UPDATE policies also need the comment itself to be
+-- unreleased, and the release cascade updates every comment on the review, so an edit racing a
+-- release is either ordered before it or finds the comment released.
+--
+-- A move to another review does need it. The cascade of a release of the review it moves to only
+-- reaches comments already on that review, so it can't see the comment still moving in, and the
+-- UPDATE policies read the destination's `released` from the statement's snapshot. Without the
+-- lock the comment could land unreleased on a review released while it moved, and its recompute
+-- would change that review's published total. So a move locks both reviews, in id order so two
+-- moves in opposite directions can't deadlock in the recompute that updates both, and then
+-- rereads the destination: a caller without release_grades is refused if it is released. A move
+-- off a review that is being released can still deadlock with that release's cascade, as it
+-- could before through the recompute; Postgres then aborts one of the two.
 CREATE OR REPLACE FUNCTION public.lock_submission_review_for_comment(p_submission_review_id bigint)
 RETURNS void
 LANGUAGE plpgsql
@@ -425,6 +435,28 @@ BEGIN
        AND public.authorizeforclassgrader(v_review_class_id)
        AND v_review_class_id NOT IN (SELECT public.user_class_ids_with_capability('release_grades')) THEN
       RAISE EXCEPTION 'Adding to a released review needs the release_grades capability in this class'
+        USING ERRCODE = 'insufficient_privilege';
+    END IF;
+  END IF;
+
+  IF TG_OP = 'UPDATE' AND NEW.submission_review_id IS DISTINCT FROM OLD.submission_review_id THEN
+    IF OLD.submission_review_id IS NOT NULL AND OLD.submission_review_id < NEW.submission_review_id THEN
+      PERFORM public.lock_submission_review_for_comment(OLD.submission_review_id);
+      PERFORM public.lock_submission_review_for_comment(NEW.submission_review_id);
+    ELSIF OLD.submission_review_id IS NOT NULL THEN
+      PERFORM public.lock_submission_review_for_comment(NEW.submission_review_id);
+      PERFORM public.lock_submission_review_for_comment(OLD.submission_review_id);
+    ELSE
+      PERFORM public.lock_submission_review_for_comment(NEW.submission_review_id);
+    END IF;
+    -- A new statement, so a new snapshot: it sees a release the lock waited for.
+    SELECT sr.released, sr.class_id INTO v_review_released, v_review_class_id
+    FROM public.submission_reviews sr
+    WHERE sr.id = NEW.submission_review_id;
+
+    IF v_review_released
+       AND v_review_class_id NOT IN (SELECT public.user_class_ids_with_capability('release_grades')) THEN
+      RAISE EXCEPTION 'Moving a comment to a released review needs the release_grades capability in this class'
         USING ERRCODE = 'insufficient_privilege';
     END IF;
   END IF;
@@ -1082,10 +1114,27 @@ COMMENT ON FUNCTION public.submissionreviewrecompute() IS
 -- triggers apply to it, and it doesn't look at `released`. The edge function checks for released
 -- reviews first, but a review could be released between that read and the write. So for a caller
 -- without release_grades the edge function calls this instead: it locks every review of the
--- submissions the call names, refuses if any is released, and runs the batch in the same
+-- submissions the call writes to, refuses if any is released, and runs the batch in the same
 -- transaction. A release waits for the lock, or the lock waits for the release and then sees it.
 -- The lock is FOR NO KEY UPDATE, and taken in id order, because the batch's recompute updates
 -- these rows afterwards (see lock_submission_review_for_comment).
+--
+-- The submissions the call writes to are the rows' submissions, plus p_sync_submission_ids when
+-- the batch runs its soft-delete. An import passes p_skip_sync, and the batch then never reads
+-- that list, so a released submission named only there doesn't refuse it. A row's submission_id
+-- counts when it is anything the batch's `::bigint` cast accepts (pg_input_is_valid), so a padded
+-- or hex id can't skip the lock and still be written.
+--
+-- A comment can be released before its review (by a release_grades holder), and a sync would
+-- soft-delete it while the review is unreleased. So before a soft-delete the wrapper also locks
+-- the comments the batch is about to delete and refuses if any is released. It finds them with
+-- the batch's own predicate (20260803130000_numeric_points_in_rubric_and_comment_rpcs.sql, the
+-- SYNC section): on the sync's submissions, not deleted, a rubric check named in the call, and no
+-- row of the call for that submission and check. Locking the rows, not only reading them, makes
+-- the check hold until the write: a release of one of them that is still running is waited for and
+-- then seen, and one that starts later waits for this transaction. A release of one comment
+-- locks the comment and then, in its recompute, the review, the opposite of the order here; if
+-- the two meet, Postgres aborts one of them and neither writes anything.
 CREATE OR REPLACE FUNCTION public.cli_import_submission_comments_batch_unreleased(
   p_class_id bigint,
   p_assignment_id bigint,
@@ -1106,19 +1155,34 @@ SECURITY DEFINER
 SET search_path TO ''
 AS $$
 DECLARE
+  v_deletes boolean := coalesce((p_mode = 'sync' AND NOT p_skip_sync) OR p_run_sync_only, false);
+  v_row_submission_ids bigint[];
   v_submission_ids bigint[];
+  v_sync_ids bigint[];
+  v_rubric_ids bigint[];
   v_released bigint[];
 BEGIN
-  -- Malformed rows are left to the batch, which reports them one by one.
+  -- Malformed rows are left to the batch, which reports them one by one or fails on them.
+  CREATE TEMP TABLE _cli_unreleased_rows ON COMMIT DROP AS
+  SELECT
+    CASE WHEN pg_input_is_valid(e.value->>'submission_id', 'bigint')
+      THEN (e.value->>'submission_id')::bigint END AS submission_id,
+    CASE WHEN pg_input_is_valid(NULLIF(e.value->>'rubric_check_id', ''), 'bigint')
+      THEN NULLIF(e.value->>'rubric_check_id', '')::bigint END AS rubric_check_id
+  FROM unnest(ARRAY[p_file_comments, p_artifact_comments, p_submission_comments]) AS rows(arr)
+  CROSS JOIN LATERAL jsonb_array_elements(
+    CASE WHEN jsonb_typeof(rows.arr) = 'array' THEN rows.arr ELSE '[]'::jsonb END
+  ) AS e;
+
+  SELECT coalesce(array_agg(DISTINCT r.submission_id), '{}') INTO v_row_submission_ids
+  FROM _cli_unreleased_rows r
+  WHERE r.submission_id IS NOT NULL;
+
   SELECT coalesce(array_agg(DISTINCT ids.id), '{}') INTO v_submission_ids
   FROM (
-    SELECT unnest(coalesce(p_sync_submission_ids, '{}')) AS id
+    SELECT unnest(v_row_submission_ids) AS id
     UNION
-    SELECT CASE WHEN e.value->>'submission_id' ~ '^[0-9]+$' THEN (e.value->>'submission_id')::bigint END
-    FROM unnest(ARRAY[p_file_comments, p_artifact_comments, p_submission_comments]) AS rows(arr)
-    CROSS JOIN LATERAL jsonb_array_elements(
-      CASE WHEN jsonb_typeof(rows.arr) = 'array' THEN rows.arr ELSE '[]'::jsonb END
-    ) AS e
+    SELECT unnest(CASE WHEN v_deletes THEN coalesce(p_sync_submission_ids, '{}') ELSE '{}' END)
   ) ids
   WHERE ids.id IS NOT NULL;
 
@@ -1138,6 +1202,85 @@ BEGIN
       array_to_string(v_released[1:20], ', ') || CASE WHEN cardinality(v_released) > 20 THEN format(' (and %s more)', cardinality(v_released) - 20) ELSE '' END
       USING ERRCODE = 'insufficient_privilege';
   END IF;
+
+  IF v_deletes AND NOT p_dry_run THEN
+    -- The batch's v_sync_ids and v_all_rubric_ids.
+    v_sync_ids := CASE
+      WHEN coalesce(array_length(p_sync_submission_ids, 1), 0) > 0 THEN p_sync_submission_ids
+      WHEN p_mode = 'sync' THEN v_row_submission_ids
+      ELSE '{}'
+    END;
+    SELECT coalesce(array_agg(DISTINCT r.rubric_check_id), '{}') INTO v_rubric_ids
+    FROM _cli_unreleased_rows r
+    WHERE r.rubric_check_id IS NOT NULL;
+
+    -- In the batch's order: file, artifact, then submission comments.
+    SELECT coalesce(array_agg(DISTINCT locked.submission_id ORDER BY locked.submission_id), '{}') INTO v_released
+    FROM (
+      SELECT c.submission_id, c.released
+      FROM public.submission_file_comments c
+      WHERE c.submission_id = ANY (v_sync_ids)
+        AND c.deleted_at IS NULL
+        AND c.rubric_check_id = ANY (v_rubric_ids)
+        AND NOT EXISTS (
+          SELECT 1 FROM _cli_unreleased_rows r
+          WHERE r.submission_id = c.submission_id AND r.rubric_check_id = c.rubric_check_id
+        )
+      ORDER BY c.id
+      FOR NO KEY UPDATE OF c
+    ) locked
+    WHERE locked.released;
+
+    SELECT coalesce(array_agg(DISTINCT ids.id ORDER BY ids.id), '{}') INTO v_released
+    FROM (
+      SELECT unnest(v_released) AS id
+      UNION
+      SELECT locked.submission_id
+      FROM (
+        SELECT c.submission_id, c.released
+        FROM public.submission_artifact_comments c
+        WHERE c.submission_id = ANY (v_sync_ids)
+          AND c.deleted_at IS NULL
+          AND c.rubric_check_id = ANY (v_rubric_ids)
+          AND NOT EXISTS (
+            SELECT 1 FROM _cli_unreleased_rows r
+            WHERE r.submission_id = c.submission_id AND r.rubric_check_id = c.rubric_check_id
+          )
+        ORDER BY c.id
+        FOR NO KEY UPDATE OF c
+      ) locked
+      WHERE locked.released
+    ) ids;
+
+    SELECT coalesce(array_agg(DISTINCT ids.id ORDER BY ids.id), '{}') INTO v_released
+    FROM (
+      SELECT unnest(v_released) AS id
+      UNION
+      SELECT locked.submission_id
+      FROM (
+        SELECT c.submission_id, c.released
+        FROM public.submission_comments c
+        WHERE c.submission_id = ANY (v_sync_ids)
+          AND c.deleted_at IS NULL
+          AND c.rubric_check_id = ANY (v_rubric_ids)
+          AND NOT EXISTS (
+            SELECT 1 FROM _cli_unreleased_rows r
+            WHERE r.submission_id = c.submission_id AND r.rubric_check_id = c.rubric_check_id
+          )
+        ORDER BY c.id
+        FOR NO KEY UPDATE OF c
+      ) locked
+      WHERE locked.released
+    ) ids;
+
+    IF cardinality(v_released) > 0 THEN
+      RAISE EXCEPTION 'Deleting a released comment needs the release_grades capability in the class. The sync would delete released comments on these submissions: %',
+        array_to_string(v_released[1:20], ', ') || CASE WHEN cardinality(v_released) > 20 THEN format(' (and %s more)', cardinality(v_released) - 20) ELSE '' END
+        USING ERRCODE = 'insufficient_privilege';
+    END IF;
+  END IF;
+
+  DROP TABLE _cli_unreleased_rows;
 
   RETURN public.cli_import_submission_comments_batch(
     p_class_id, p_assignment_id, p_mode, p_dry_run, p_file_comments, p_artifact_comments,

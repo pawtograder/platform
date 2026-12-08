@@ -160,6 +160,8 @@ export function CommentActions({
   const { private_profile_id, public_profile_id } = useClassProfiles();
   const { canGradeSubmissions, canReleaseGrades, isLockedByRelease } = useGradingPermissions();
   const isStudent = useIsStudent();
+  const isStaff = useIsGraderOrInstructor();
+  const myReviewAssignments = useMyReviewAssignments(comment.submission_id);
 
   // Get the submission review to check completion and release (issue #446: no grader edits after release)
   const submissionReview = useSubmissionReviewOrGradingReview(comment.submission_review_id ?? undefined);
@@ -169,13 +171,19 @@ export function CommentActions({
   // Who can edit/delete this comment, as the comment UPDATE policy decides (#1010):
   // 1. release_grades: every comment, released or not
   // 2. grade_submissions: their own comments while the review is not released to students
-  // 3. Anyone else (students): their own comments while the review is not completed and not released
+  // 3. Other staff: their own comments on a review they are assigned to, completed or not, while it
+  //    is not released
+  // 4. Anyone else (students): their own comments while the review is not completed and not released
   const isCommentAuthor = comment.author === private_profile_id || comment.author === public_profile_id;
   const isReviewCompleted = comment.submission_review_id ? submissionReview?.completed_at != null : false;
   const isReviewReleased = Boolean(submissionReview?.released);
+  const isAssignedToReview = myReviewAssignments.some((ra) => ra.submission_review_id === comment.submission_review_id);
 
   const canEditComment =
-    canReleaseGrades || (isCommentAuthor && !isReviewReleased && (canGradeSubmissions || !isReviewCompleted));
+    canReleaseGrades ||
+    (isCommentAuthor &&
+      !isReviewReleased &&
+      (canGradeSubmissions || (isStaff && comment.submission_review_id ? isAssignedToReview : !isReviewCompleted)));
 
   // Don't show actions if user can't edit
   if (!canEditComment) {

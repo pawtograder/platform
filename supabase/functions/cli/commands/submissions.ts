@@ -16,6 +16,7 @@ import { getAdminClient } from "../utils/supabase.ts";
 import { classSummary, resolveAssignment, resolveClass } from "../utils/resolvers.ts";
 import { assertUserCanAccessClass, assertUserHasClassCapability, userHasClassCapability } from "../utils/auth.ts";
 import { pageAll } from "../utils/paging.ts";
+import { commentImportFailure } from "../utils/commentImportProgress.ts";
 import { decodeBase64Strict } from "../utils/base64.ts";
 import { gradingTotalForStudent } from "../utils/gradingTotals.ts";
 import { resolveSelectors } from "../utils/selectors.ts";
@@ -377,8 +378,10 @@ async function runCommentsImportOrSync(ctx: MCPAuthContext, params: Record<strin
   await assertSubmissionsBelongToAssignment(supabase, classData.id, assignment.id, syncIds, "sync_submission_ids");
 
   const canChangeReleased = await userHasClassCapability(ctx.userId, classData.id, "release_grades");
+  // The sync IDs only count for a sync: an import never soft-deletes, so a released submission
+  // that appears only in that list (prepare fills it from the file's summary) isn't written to.
   await assertReleasedGradesWritable(supabase, canChangeReleased, classData.id, [
-    ...syncIds,
+    ...(p.mode === "sync" ? syncIds : []),
     ...(payload.file_comments ?? []).map((row) => row.submission_id),
     ...(payload.artifact_comments ?? []).map((row) => row.submission_id),
     ...(payload.submission_comments ?? []).map((row) => row.submission_id)
@@ -402,6 +405,21 @@ async function runCommentsImportOrSync(ctx: MCPAuthContext, params: Record<strin
 
   const summary = emptySummary();
   const errorsDetail: Json[] = [];
+  // Each call is its own transaction, so a failure leaves the earlier ones written: say how many.
+  const totalChunks = Math.ceil(queue.length / COMMENT_CHUNK);
+  let completedChunks = 0;
+  const failure = (phase: "import" | "sync", error: { message: string; code?: string }) => {
+    const { message, details } = commentImportFailure({
+      phase,
+      rpcMessage: error.message,
+      dryRun,
+      completedChunks,
+      totalChunks,
+      summary,
+      errors: errorsDetail
+    });
+    return new CLICommandError(message, rpcStatus(error.code), details);
+  };
 
   for (let i = 0; i < queue.length; i += COMMENT_CHUNK) {
     const slice = queue.slice(i, i + COMMENT_CHUNK);
@@ -417,12 +435,13 @@ async function runCommentsImportOrSync(ctx: MCPAuthContext, params: Record<strin
       p_run_sync_only: false
     });
 
-    if (error) throw new CLICommandError(`RPC error: ${error.message}`, rpcStatus(error.code));
+    if (error) throw failure("import", error);
     const row = data as { summary?: Record<string, Record<string, number>>; errors_detail?: Json[] };
     mergeRpcSummary(summary, row);
     if (Array.isArray(row.errors_detail)) {
       errorsDetail.push(...row.errors_detail);
     }
+    completedChunks++;
   }
 
   if (p.mode === "sync") {
@@ -436,7 +455,7 @@ async function runCommentsImportOrSync(ctx: MCPAuthContext, params: Record<strin
       p_skip_sync: false,
       p_run_sync_only: true
     });
-    if (error) throw new CLICommandError(`RPC sync error: ${error.message}`, rpcStatus(error.code));
+    if (error) throw failure("sync", error);
     const row = data as { summary?: Record<string, Record<string, number>>; errors_detail?: Json[] };
     mergeRpcSummary(summary, row);
     if (Array.isArray(row.errors_detail)) {
