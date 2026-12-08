@@ -137,6 +137,11 @@ DROP POLICY IF EXISTS "Extension granters can delete extensions" ON public.assig
 -- assignment, the student and the group are in that class. Otherwise grant_extensions in class A
 -- would let someone write an extension for a class B assignment or student by labelling it class A
 -- (and the review due date trigger would then move class B's review assignments).
+--
+-- The student branch takes a student or a group, not both. With a group,
+-- authorize_to_create_own_due_date_extension checks only that the caller is in the group, and the
+-- trigger moves student_id's review assignments when it is set, so a row with both would move a
+-- classmate's review due dates. The app sends student_id as null when it sends a group.
 CREATE POLICY "Extension granters and students using late tokens can add" ON public.assignment_due_date_exceptions
   FOR INSERT TO authenticated
   WITH CHECK (
@@ -171,8 +176,11 @@ CREATE POLICY "Extension granters and students using late tokens can add" ON pub
         )
       )
     )
-    OR public.authorize_to_create_own_due_date_extension(
-      student_id, assignment_group_id, assignment_id, class_id, creator_id, hours, tokens_consumed
+    OR (
+      (assignment_group_id IS NULL OR student_id IS NULL)
+      AND public.authorize_to_create_own_due_date_extension(
+        student_id, assignment_group_id, assignment_id, class_id, creator_id, hours, tokens_consumed
+      )
     )
   );
 

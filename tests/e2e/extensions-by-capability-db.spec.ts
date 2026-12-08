@@ -9,7 +9,8 @@
  * and only staff with grant_extensions can update an extension. Its assignment, student and group must
  * be in the row's class, and so must a class-wide extension's student, so the capability in one class
  * can't reach another. Every grader and instructor of the class can still read extensions, students
- * still use late tokens, and gifting tokens stays instructor-only. Whoever grants an extension, the
+ * still use late tokens (for themselves or for their group, not both in one row), and gifting tokens
+ * stays instructor-only. Whoever grants an extension, the
  * student's review assignment due dates move with it (#1411).
  *
  * Default per-PR lane; lives at tests/e2e/ root so it isn't testIgnore'd.
@@ -554,6 +555,59 @@ test.describe("due date extensions follow grant_extensions", () => {
     });
     expect(error, "spending a late token").toBeNull();
     expect((await reviewDueDate(reviewAssignment.id)) - before).toBe(24 * 60 * 60 * 1000);
+  });
+
+  test("a student spending a late token for their group can't also name a classmate, whose review due date stays", async () => {
+    const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+    const { student, reviewAssignment } = await studentWithReviewAssignment();
+    const { student: classmate, reviewAssignment: classmateReview } = await studentWithReviewAssignment();
+    const { data: group, error: groupError } = await supabase
+      .from("assignment_groups")
+      .insert({ class_id: classA.id, assignment_id: assignmentId, name: `extensions-group-${Date.now()}` })
+      .select("id")
+      .single();
+    expect(groupError).toBeNull();
+    expect(
+      (
+        await supabase.from("assignment_groups_members").insert({
+          assignment_group_id: group!.id,
+          assignment_id: assignmentId,
+          class_id: classA.id,
+          added_by: student.private_profile_id,
+          profile_id: student.private_profile_id
+        })
+      ).error
+    ).toBeNull();
+    const lateToken = {
+      assignment_id: assignmentId,
+      assignment_group_id: group!.id,
+      class_id: classA.id,
+      creator_id: student.private_profile_id,
+      hours: 24,
+      tokens_consumed: 1
+    };
+    const client = await createAuthenticatedClient(student);
+
+    // Before: the group membership check passed, and the trigger moved the classmate's review.
+    const { error: bothError } = await client
+      .from("assignment_due_date_exceptions")
+      .insert({ ...lateToken, student_id: classmate.private_profile_id });
+    expect(bothError?.code, "a group late token that also names a classmate").toBe("42501");
+    const { data: written, error: writtenError } = await supabase
+      .from("assignment_due_date_exceptions")
+      .select("id")
+      .eq("student_id", classmate.private_profile_id);
+    expect(writtenError).toBeNull();
+    expect(written, "no extension names the classmate").toEqual([]);
+    expect(await reviewDueDate(classmateReview.id)).toBe(new Date(classmateReview.due_date).getTime());
+
+    // The group's own late token still works and moves only its members' review due dates.
+    const { error: groupTokenError } = await client
+      .from("assignment_due_date_exceptions")
+      .insert({ ...lateToken, student_id: null });
+    expect(groupTokenError, "spending a late token for the group").toBeNull();
+    expect((await reviewDueDate(reviewAssignment.id)) - new Date(reviewAssignment.due_date).getTime()).toBe(ONE_DAY_MS);
+    expect(await reviewDueDate(classmateReview.id)).toBe(new Date(classmateReview.due_date).getTime());
   });
 
   test("gifting late tokens stays instructor-only", async () => {
