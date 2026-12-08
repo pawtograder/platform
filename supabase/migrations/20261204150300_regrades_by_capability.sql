@@ -18,9 +18,10 @@
 --      escalated request stays instructor-only (authorizeforclassinstructor), as does
 --      update_regrade_request_points, which this migration doesn't touch.
 --   3. Commenting on a regrade request: staff need handle_regrades in the comment's class instead of
---      authorizeforclassgrader. Students still comment on open requests for their own submission
---      through authorize_for_submission_regrade_comment.
---   4. Three holes in the same policies are closed:
+--      authorizeforclassgrader. Students still comment on open requests for their own submission;
+--      the policy now checks that itself instead of calling authorize_for_submission_regrade_comment
+--      (see 4).
+--   4. Four holes in the same policies are closed:
 --      - The regrade request SELECT policy's staff branch compared ur.class_id to itself, so a grader
 --        or instructor of any class could read every class's regrade requests. It now checks the
 --        request's own class. Every grader and instructor of that class can still read them, with or
@@ -32,11 +33,17 @@
 --      - The same policy never checked the author, so a student on the submission could post a
 --        comment that showed a TA's name. The author must now be the caller's own private or
 --        public profile in the comment's class.
+--      - The student branch went through authorize_for_submission, which admits anyone with an
+--        active admin role in any class, so a grader without handle_regrades who was an admin in
+--        another class could still comment. It now needs an active student enrollment in the
+--        request's class, on the request's submission or its group.
 --
 -- Who gains or loses: instructors, default graders and existing custom roles hold handle_regrades,
 -- so nothing changes for them, except that staff of one class no longer read another class's
 -- regrade requests. A custom role an instructor turns handle_regrades off for loses Resolve and
--- staff comments. Students and admins hold nothing new.
+-- staff comments. Students hold nothing new. Admins lose commenting on regrade requests unless
+-- they hold handle_regrades in the class: the admin role holds no capabilities, and the student
+-- branch no longer lets an admin through.
 --
 -- Not changed: creating and opening requests (create_regrade_request, create_regrade_request_for_check),
 -- escalating, closing, editing points, the comment SELECT policy, notifications and Discord posts.
@@ -585,6 +592,12 @@ CREATE POLICY "Staff and the submission's students read regrade requests" ON pub
 -- The request is read under the caller's own RLS, so it must be one they can see: staff of its
 -- class, or a student on its submission. The author must be the caller's own profile in the
 -- comment's class, private or public: staff post as their public profile in pseudonymous mode.
+--
+-- Without handle_regrades, the caller must be an active student of the request's class who owns
+-- its submission or is in its group, and the request must not be closed. This used to call
+-- authorize_for_submission_regrade_comment, whose authorize_for_submission lets anyone with an
+-- active admin role in any class through, so a grader without handle_regrades who was an admin
+-- elsewhere could still comment as staff. user_privileges holds only active enrollments.
 DROP POLICY IF EXISTS "allow_create_if_authorized_for_submission_regrade_comment" ON public.submission_regrade_request_comments;
 DROP POLICY IF EXISTS "Regrade handlers and the submission's students can comment" ON public.submission_regrade_request_comments;
 CREATE POLICY "Regrade handlers and the submission's students can comment" ON public.submission_regrade_request_comments
@@ -606,6 +619,25 @@ CREATE POLICY "Regrade handlers and the submission's students can comment" ON pu
     )
     AND (
       class_id IN (SELECT public.user_class_ids_with_capability('handle_regrades'))
-      OR public.authorize_for_submission_regrade_comment(submission_regrade_request_id)
+      OR EXISTS (
+        SELECT 1
+        FROM public.submission_regrade_requests r
+        JOIN public.submissions s ON s.id = r.submission_id
+        JOIN public.user_privileges up
+          ON up.class_id = r.class_id
+         AND up.user_id = auth.uid()
+         AND up.role = 'student'
+        WHERE r.id = submission_regrade_request_comments.submission_regrade_request_id
+          AND r.status <> 'closed'
+          AND (
+            up.private_profile_id = s.profile_id
+            OR EXISTS (
+              SELECT 1
+              FROM public.assignment_groups_members agm
+              WHERE agm.assignment_group_id = s.assignment_group_id
+                AND agm.profile_id = up.private_profile_id
+            )
+          )
+      )
     )
   );

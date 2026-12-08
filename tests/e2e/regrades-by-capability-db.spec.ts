@@ -34,6 +34,8 @@ test.describe("regrade requests follow handle_regrades", () => {
   let graderA: TestingUser;
   let headTaA: TestingUser;
   let coordinatorA: TestingUser;
+  let coordinatorB: TestingUser;
+  let coordinatorRole: number;
   let studentA: TestingUser;
   let graderB: TestingUser;
   let instructorB: TestingUser;
@@ -41,9 +43,10 @@ test.describe("regrade requests follow handle_regrades", () => {
   let assignmentId: number;
   let submissionId: number;
   let rubricCheckId: number;
+  let suffix: string;
 
   test.beforeAll(async () => {
-    const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     classA = await createClass({ name: `E2E Regrades A ${suffix}` });
     classB = await createClass({ name: `E2E Regrades B ${suffix}` });
     instructorA = await createUserInClass({ role: "instructor", class_id: classA.id });
@@ -58,11 +61,11 @@ test.describe("regrade requests follow handle_regrades", () => {
     // holds handle_regrades; in A their role turns it off.
     const coordinatorEmail = `regrade-coordinator-${suffix}@pawtograder.net`;
     coordinatorA = await createUserInClass({ role: "grader", class_id: classA.id, email: coordinatorEmail });
-    await createUserInClass({ role: "grader", class_id: classB.id, email: coordinatorEmail });
+    coordinatorB = await createUserInClass({ role: "grader", class_id: classB.id, email: coordinatorEmail });
 
     // Custom roles start as a copy of the default grader role, so both start with handle_regrades.
     const headTaRole = await createRole(classA.id, "Head TA");
-    const coordinatorRole = await createRole(classA.id, "Course coordinator");
+    coordinatorRole = await createRole(classA.id, "Course coordinator");
     expect(
       (
         await supabase
@@ -344,20 +347,106 @@ test.describe("regrade requests follow handle_regrades", () => {
       .insert(commentRow(request.id, graderB.private_profile_id));
     expect(classAError?.code, "a comment naming class A from a class B grader").toBe("42501");
 
-    // The class must match even for someone the rest of the policy lets through: the coordinator
-    // holds handle_regrades in class B and can read the request as class A staff, and the student is
-    // allowed on their own request. Under the old policy both of these passed.
-    for (const [user, who] of [
-      [coordinatorA, "a grader naming the class where they hold handle_regrades"],
-      [studentA, "the submission's student naming another class"]
-    ] as const) {
-      const client = await createAuthenticatedClient(user);
-      const { error } = await client
-        .from("submission_regrade_request_comments")
-        .insert(commentRow(request.id, user.private_profile_id, { class_id: classB.id }));
-      expect(error?.code, who).toBe("42501");
-    }
+    // The class must match even for someone the rest of the policy lets through. The coordinator can
+    // read the request as class A staff, posts as their own class B profile, and holds
+    // handle_regrades in class B, so only the comparison of the comment's class with the request's
+    // refuses it. Under the old policy it passed.
+    const coordinator = await createAuthenticatedClient(coordinatorA);
+    const { error: coordinatorError } = await coordinator
+      .from("submission_regrade_request_comments")
+      .insert(commentRow(request.id, coordinatorB.private_profile_id, { class_id: classB.id }));
+    expect(coordinatorError?.code, "a grader naming the class where they hold handle_regrades").toBe("42501");
+
+    // The student is allowed on their own request, but not under another class.
+    const student = await createAuthenticatedClient(studentA);
+    const { error: studentError } = await student
+      .from("submission_regrade_request_comments")
+      .insert(commentRow(request.id, studentA.private_profile_id, { class_id: classB.id }));
+    expect(studentError?.code, "the submission's student naming another class").toBe("42501");
 
     expect(await commentsOn(request.id)).toEqual([]);
+  });
+
+  test("a grader without handle_regrades can't comment by being an admin in another class", async () => {
+    // authorize_for_submission, which the student branch used to call, lets an active admin of any
+    // class through.
+    const email = `regrade-admin-elsewhere-${suffix}@pawtograder.net`;
+    const graderAdmin = await createUserInClass({ role: "grader", class_id: classA.id, email });
+    await createUserInClass({ role: "admin", class_id: classB.id, email });
+    await putOnRole(graderAdmin, coordinatorRole);
+
+    const request = await newRequest("opened");
+    const client = await createAuthenticatedClient(graderAdmin);
+    const { error } = await client
+      .from("submission_regrade_request_comments")
+      .insert(commentRow(request.id, graderAdmin.private_profile_id));
+    expect(error?.code).toBe("42501");
+    expect(await commentsOn(request.id)).toEqual([]);
+  });
+
+  test("every member of a group can comment on the group's request; a classmate outside it can't", async () => {
+    const groupAssignment = await insertAssignment({
+      due_date: addDays(new Date(), 1).toUTCString(),
+      class_id: classA.id,
+      name: "Regrades by capability (groups)",
+      group_config: "groups",
+      regrade_deadline: addDays(new Date(), 7).toISOString()
+    });
+    const opener = await createUserInClass({ role: "student", class_id: classA.id });
+    const partner = await createUserInClass({ role: "student", class_id: classA.id });
+    const { data: group, error: groupError } = await supabase
+      .from("assignment_groups")
+      .insert({ assignment_id: groupAssignment.id, class_id: classA.id, name: `e2eregrade${suffix.slice(0, 6)}` })
+      .select("id")
+      .single();
+    expect(groupError).toBeNull();
+    for (const member of [opener, partner]) {
+      const { error } = await supabase.from("assignment_groups_members").insert({
+        assignment_group_id: group!.id,
+        assignment_id: groupAssignment.id,
+        class_id: classA.id,
+        profile_id: member.private_profile_id,
+        added_by: instructorA.private_profile_id
+      });
+      expect(error).toBeNull();
+    }
+    const groupSubmission = await insertPreBakedSubmission({
+      assignment_group_id: group!.id,
+      assignment_id: groupAssignment.id,
+      class_id: classA.id
+    });
+    const { data: checks, error: checksError } = await supabase
+      .from("rubric_checks")
+      .select("id, rubric_criteria!inner(rubric_id)")
+      .eq("rubric_criteria.rubric_id", groupAssignment.grading_rubric_id!)
+      .eq("is_annotation", false)
+      .order("id", { ascending: true })
+      .limit(1);
+    expect(checksError).toBeNull();
+    const request = await createRegradeRequest(
+      groupSubmission.submission_id,
+      groupAssignment.id,
+      opener.private_profile_id,
+      graderA.private_profile_id,
+      checks![0].id,
+      classA.id,
+      "opened",
+      { initialPoints: 1 }
+    );
+    const onGroup = { submission_id: groupSubmission.submission_id, assignment_id: groupAssignment.id };
+
+    const partnerClient = await createAuthenticatedClient(partner);
+    const { error: partnerError } = await partnerClient
+      .from("submission_regrade_request_comments")
+      .insert(commentRow(request.id, partner.private_profile_id, onGroup));
+    expect(partnerError, "the partner, through the group").toBeNull();
+
+    const outsiderClient = await createAuthenticatedClient(studentA);
+    const { error: outsiderError } = await outsiderClient
+      .from("submission_regrade_request_comments")
+      .insert(commentRow(request.id, studentA.private_profile_id, onGroup));
+    expect(outsiderError?.code, "a classmate outside the group").toBe("42501");
+
+    expect((await commentsOn(request.id)).map((c) => c.author)).toEqual([partner.private_profile_id]);
   });
 });
