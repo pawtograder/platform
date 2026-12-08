@@ -162,4 +162,18 @@ describe("toastAutograderRollbackUnconfirmed", () => {
     expect(toast.description).toContain("not turned on (conflict)");
     expect(toast.description).toContain("another save changed the assignment");
   });
+
+  it("says the previous setting is unknown when the page had no baseline", () => {
+    toastAutograderRollbackUnconfirmed(
+      {
+        detail: "conflict",
+        requestedHasAutograder: true,
+        reason: "prior-unknown",
+        otherChanges: "Other changes on this page were not saved."
+      },
+      target
+    );
+
+    expect(create.mock.calls[0][0].description).toContain("previous setting is not known");
+  });
 });

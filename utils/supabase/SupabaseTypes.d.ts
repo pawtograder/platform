@@ -14680,7 +14680,7 @@ export type Database = {
         }[];
       };
       forgejo_staff_teams: {
-        Args: { p_instance_url: string; p_limit: number };
+        Args: { p_class_id?: number; p_instance_url: string; p_limit: number };
         Returns: {
           class_id: number;
           logins: string[];
