@@ -17,10 +17,11 @@
 --        that class. It also checks that the assignment, the student and the group are in that
 --        class, so grant_extensions in one class can't write another class's extension under its
 --        own class_id. The student branch (late tokens, authorize_to_create_own_due_date_extension)
---        is unchanged.
+--        now takes a student or a group, not both. On both branches, a group must belong to the
+--        row's assignment.
 --      - UPDATE: only staff with grant_extensions in the row's class can update an extension, and
---        only one they created, as before, with the same class checks before and after. No screen
---        updates these rows: the app creates and deletes them.
+--        only one they created, as before, with the same class and group checks before and after.
+--        No screen updates these rows: the app creates and deletes them.
 --      - DELETE: needs grant_extensions in the row's class.
 --   3. student_deadline_extensions: writing needs grant_extensions in the row's class. Adding and
 --      editing also need the student to be in that class, before and after the edit, since the
@@ -144,44 +145,51 @@ DROP POLICY IF EXISTS "Extension granters can delete extensions" ON public.assig
 -- authorize_to_create_own_due_date_extension checks only that the caller is in the group, and the
 -- trigger moves student_id's review assignments when it is set, so a row with both would move a
 -- classmate's review due dates. The app sends student_id as null when it sends a group.
+--
+-- A group must also belong to the row's assignment. That check sits outside both branches: a
+-- student in a group on one assignment could otherwise spend a late token on another assignment
+-- under that group, and the trigger would move the group members' review due dates there.
 CREATE POLICY "Extension granters and students using late tokens can add" ON public.assignment_due_date_exceptions
   FOR INSERT TO authenticated
   WITH CHECK (
     (
-      class_id IN (SELECT public.user_class_ids_with_capability('grant_extensions'))
-      AND EXISTS (
-        SELECT 1 FROM public.user_privileges up
-        WHERE up.user_id = auth.uid()
-          AND up.class_id = assignment_due_date_exceptions.class_id
-          AND (up.public_profile_id = assignment_due_date_exceptions.creator_id
-               OR up.private_profile_id = assignment_due_date_exceptions.creator_id)
-      )
-      AND EXISTS (
-        SELECT 1 FROM public.assignments a
-        WHERE a.id = assignment_due_date_exceptions.assignment_id
-          AND a.class_id = assignment_due_date_exceptions.class_id
-      )
-      AND (
-        student_id IS NULL
-        OR EXISTS (
-          SELECT 1 FROM public.profiles p
-          WHERE p.id = assignment_due_date_exceptions.student_id
-            AND p.class_id = assignment_due_date_exceptions.class_id
-        )
-      )
-      AND (
-        assignment_group_id IS NULL
-        OR EXISTS (
-          SELECT 1 FROM public.assignment_groups ag
-          WHERE ag.id = assignment_due_date_exceptions.assignment_group_id
-            AND ag.class_id = assignment_due_date_exceptions.class_id
-        )
+      assignment_group_id IS NULL
+      OR EXISTS (
+        SELECT 1 FROM public.assignment_groups ag
+        WHERE ag.id = assignment_due_date_exceptions.assignment_group_id
+          AND ag.class_id = assignment_due_date_exceptions.class_id
+          AND ag.assignment_id = assignment_due_date_exceptions.assignment_id
       )
     )
-    OR (
-      (assignment_group_id IS NULL OR student_id IS NULL)
-      AND public.authorize_to_create_own_due_date_extension(
-        student_id, assignment_group_id, assignment_id, class_id, creator_id, hours, tokens_consumed
+    AND (
+      (
+        class_id IN (SELECT public.user_class_ids_with_capability('grant_extensions'))
+        AND EXISTS (
+          SELECT 1 FROM public.user_privileges up
+          WHERE up.user_id = auth.uid()
+            AND up.class_id = assignment_due_date_exceptions.class_id
+            AND (up.public_profile_id = assignment_due_date_exceptions.creator_id
+                 OR up.private_profile_id = assignment_due_date_exceptions.creator_id)
+        )
+        AND EXISTS (
+          SELECT 1 FROM public.assignments a
+          WHERE a.id = assignment_due_date_exceptions.assignment_id
+            AND a.class_id = assignment_due_date_exceptions.class_id
+        )
+        AND (
+          student_id IS NULL
+          OR EXISTS (
+            SELECT 1 FROM public.profiles p
+            WHERE p.id = assignment_due_date_exceptions.student_id
+              AND p.class_id = assignment_due_date_exceptions.class_id
+          )
+        )
+      )
+      OR (
+        (assignment_group_id IS NULL OR student_id IS NULL)
+        AND public.authorize_to_create_own_due_date_extension(
+          student_id, assignment_group_id, assignment_id, class_id, creator_id, hours, tokens_consumed
+        )
       )
     )
   );
@@ -216,6 +224,7 @@ CREATE POLICY "Extension granters can edit extensions they created" ON public.as
         SELECT 1 FROM public.assignment_groups ag
         WHERE ag.id = assignment_due_date_exceptions.assignment_group_id
           AND ag.class_id = assignment_due_date_exceptions.class_id
+          AND ag.assignment_id = assignment_due_date_exceptions.assignment_id
       )
     )
   )
@@ -247,6 +256,7 @@ CREATE POLICY "Extension granters can edit extensions they created" ON public.as
         SELECT 1 FROM public.assignment_groups ag
         WHERE ag.id = assignment_due_date_exceptions.assignment_group_id
           AND ag.class_id = assignment_due_date_exceptions.class_id
+          AND ag.assignment_id = assignment_due_date_exceptions.assignment_id
       )
     )
   );

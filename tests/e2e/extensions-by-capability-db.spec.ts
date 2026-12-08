@@ -8,10 +8,11 @@
  * them; a custom role that turns it off loses all three. Staff still edit only extensions they created,
  * and only staff with grant_extensions can update an extension. Its assignment, student and group must
  * be in the row's class, and so must a class-wide extension's student, so the capability in one class
- * can't reach another. Every grader and instructor of the class can still read extensions, students
- * still use late tokens (for themselves or for their group, not both in one row), and gifting tokens
- * stays instructor-only. Whoever grants an extension, the
- * student's review assignment due dates move with it (#1411).
+ * can't reach another. A group must also be on the row's assignment, for staff and for a student's late
+ * token. Every grader and instructor of the class can still read extensions, students still use late
+ * tokens (for themselves or for their group, not both in one row), and gifting tokens stays
+ * instructor-only. Whoever grants an extension, the student's review assignment due dates move with it
+ * (#1411).
  *
  * Default per-PR lane; lives at tests/e2e/ root so it isn't testIgnore'd.
  */
@@ -608,6 +609,89 @@ test.describe("due date extensions follow grant_extensions", () => {
     expect(groupTokenError, "spending a late token for the group").toBeNull();
     expect((await reviewDueDate(reviewAssignment.id)) - new Date(reviewAssignment.due_date).getTime()).toBe(ONE_DAY_MS);
     expect(await reviewDueDate(classmateReview.id)).toBe(new Date(classmateReview.due_date).getTime());
+  });
+
+  test("an extension's group must belong to its assignment, for a student's late token and for staff", async () => {
+    // A group on another class A assignment, whose member has a review assignment on this one.
+    const otherAssignment = await insertAssignment({
+      due_date: addDays(new Date(), 1).toUTCString(),
+      class_id: classA.id,
+      name: "Extensions by capability, other assignment"
+    });
+    const { student, reviewAssignment } = await studentWithReviewAssignment();
+    const { data: otherGroup, error: groupError } = await supabase
+      .from("assignment_groups")
+      .insert({ class_id: classA.id, assignment_id: otherAssignment.id, name: `extensions-other-${Date.now()}` })
+      .select("id")
+      .single();
+    expect(groupError).toBeNull();
+    expect(
+      (
+        await supabase.from("assignment_groups_members").insert({
+          assignment_group_id: otherGroup!.id,
+          assignment_id: otherAssignment.id,
+          class_id: classA.id,
+          added_by: student.private_profile_id,
+          profile_id: student.private_profile_id
+        })
+      ).error
+    ).toBeNull();
+
+    // Before: the membership check passed, and the trigger moved the member's review due date here.
+    const studentClient = await createAuthenticatedClient(student);
+    const { error: tokenError } = await studentClient.from("assignment_due_date_exceptions").insert({
+      assignment_id: assignmentId,
+      assignment_group_id: otherGroup!.id,
+      student_id: null,
+      class_id: classA.id,
+      creator_id: student.private_profile_id,
+      hours: 24,
+      tokens_consumed: 1
+    });
+    expect(tokenError?.code, "a late token under another assignment's group").toBe("42501");
+    expect(await reviewDueDate(reviewAssignment.id)).toBe(new Date(reviewAssignment.due_date).getTime());
+
+    const grader = await createAuthenticatedClient(graderA);
+    const underOtherGroup = { student_id: null, assignment_group_id: otherGroup!.id };
+    const { error: addError } = await grader
+      .from("assignment_due_date_exceptions")
+      .insert({ ...extensionBy(graderA), ...underOtherGroup });
+    expect(addError?.code, "a grader adding an extension under another assignment's group").toBe("42501");
+    const { data: written, error: writtenError } = await supabase
+      .from("assignment_due_date_exceptions")
+      .select("id")
+      .eq("assignment_id", assignmentId)
+      .eq("assignment_group_id", otherGroup!.id);
+    expect(writtenError).toBeNull();
+    expect(written, "no extension on this assignment names the other assignment's group").toEqual([]);
+
+    // Their own extension can't be moved under that group, and a mismatched row can't be edited.
+    const own = await seedExtension(graderA, 4);
+    const { error: moveError } = await grader
+      .from("assignment_due_date_exceptions")
+      .update(underOtherGroup)
+      .eq("id", own);
+    expect(moveError?.code, "a grader moving their extension under another assignment's group").toBe("42501");
+    const { data: mismatched, error: mismatchedError } = await supabase
+      .from("assignment_due_date_exceptions")
+      .insert({ ...extensionBy(graderA, 2), ...underOtherGroup })
+      .select("id")
+      .single();
+    expect(mismatchedError).toBeNull();
+    const { data: edited, error: editError } = await grader
+      .from("assignment_due_date_exceptions")
+      .update({ hours: 40 })
+      .eq("id", mismatched!.id)
+      .select("id");
+    expect(editError).toBeNull();
+    expect(edited, "editing an extension whose group is on another assignment").toEqual([]);
+    expect(await extension(mismatched!.id)).toEqual({ hours: 2, tokens_consumed: 0 });
+
+    // On its own assignment the group still works.
+    const { error: ownAssignmentError } = await grader
+      .from("assignment_due_date_exceptions")
+      .insert({ ...extensionBy(graderA), ...underOtherGroup, assignment_id: otherAssignment.id });
+    expect(ownAssignmentError, "a grader adding an extension for the group on its own assignment").toBeNull();
   });
 
   test("gifting late tokens stays instructor-only", async () => {
