@@ -2,11 +2,12 @@
  * #1010 step 4a: controls graders can't use are hidden with useCapability(), and instructors see
  * the pages unchanged.
  *
- * - Manage Review Assignments: its actions, and the Bulk Assign and Reassign pages, need
- *   manage_review_assignments. Without it those two pages send you back to the reviews page.
+ * - Manage Review Assignments (Grading Assignments): the page, its actions, and the Bulk Assign and
+ *   Reassign pages need manage_review_assignments. Without it the nav item is hidden and the pages
+ *   say the viewer has no access.
  * - Manage Groups: staging changes and publishing need publish_groups; Copy Groups and the mentor
- *   drop-down need manage_groups. Without either the page is read-only. capability-gated-groups.spec.ts
- *   covers a role with only one of the two.
+ *   drop-down need manage_groups. Without either the nav item is hidden and the page says the viewer
+ *   has no access. capability-gated-groups.spec.ts covers a role with only one of the two.
  * - Flashcard Decks: create / delete need manage_flashcards. The default grader role holds it; a
  *   custom role with it turned off keeps the nav entry and hides list controls and deck-detail add / edit /
  *   delete card controls.
@@ -122,6 +123,8 @@ test.describe("controls gated by capabilities", () => {
     expect(groupError).toBeNull();
   });
 
+  // The page shown in place of one the viewer's role can't use.
+  const NO_ACCESS = "You do not have access to this page";
   const reviewsUrl = () => `/course/${course.id}/manage/assignments/${assignmentId}/reviews`;
 
   async function gotoWithCapabilities(page: Page, url: string, heading: string) {
@@ -149,9 +152,10 @@ test.describe("controls gated by capabilities", () => {
     await expect(page.getByRole("cell", { name: groupName })).toBeVisible();
   }
 
-  test("a grader doesn't see the review-assignment actions", async ({ page }) => {
+  test("a grader sees neither Grading Assignments nor its actions, and is told why", async ({ page }) => {
     await loginAsUser(page, grader, course);
-    await openReviewsTable(page);
+    await gotoWithCapabilities(page, reviewsUrl(), NO_ACCESS);
+    await expect(page.getByRole("link", { name: "Grading Assignments" })).toHaveCount(0);
     await expect(page.getByRole("heading", { name: "Assignment Management" })).toHaveCount(0);
     for (const name of REVIEW_LINKS) {
       await expect(page.getByRole("link", { name }), name).toHaveCount(0);
@@ -159,15 +163,14 @@ test.describe("controls gated by capabilities", () => {
     for (const name of REVIEW_ACTIONS) {
       await expect(page.getByRole("button", { name }), name).toHaveCount(0);
     }
-    await expect(page.getByRole("button", { name: "Edit review assignment" })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Delete review assignment" })).toHaveCount(0);
   });
 
-  test("a grader who opens Bulk Assign or Reassign is sent back to the reviews page", async ({ page }) => {
+  test("a grader who opens Bulk Assign or Reassign is told they have no access", async ({ page }) => {
     await loginAsUser(page, grader, course);
     for (const subpage of ["bulk-assign", "reassign"]) {
-      await gotoWithCapabilities(page, `${reviewsUrl()}/${subpage}`, "Manage Review Assignments");
-      await expect(page, subpage).toHaveURL(new RegExp(`${reviewsUrl()}$`));
+      await gotoWithCapabilities(page, `${reviewsUrl()}/${subpage}`, NO_ACCESS);
+      await expect(page, subpage).toHaveURL(new RegExp(`${reviewsUrl()}/${subpage}$`));
+      await expect(page.getByRole("button", { name: /Prepare/ })).toHaveCount(0);
     }
   });
 
@@ -191,16 +194,13 @@ test.describe("controls gated by capabilities", () => {
     await expect(page.getByRole("button", { name: "Prepare Reassignments" })).toBeVisible();
   });
 
-  test("a grader sees Manage Groups read-only", async ({ page }) => {
+  test("a grader with neither groups capability sees neither Manage Groups nor its page", async ({ page }) => {
     await loginAsUser(page, grader, course);
-    await openGroupsByGroup(page);
-    await expect(page.getByRole("button", { name: "Export as CSV" }).first()).toBeVisible();
+    await gotoWithCapabilities(page, `/course/${course.id}/manage/assignments/${assignmentId}/groups`, NO_ACCESS);
+    await expect(page.getByRole("link", { name: "Manage Groups" })).toHaveCount(0);
     for (const name of GROUP_ACTIONS) {
       await expect(page.getByRole("button", { name }), name).toHaveCount(0);
     }
-    await expect(page.getByRole("combobox")).toHaveCount(0);
-    const groupRow = page.getByRole("row").filter({ has: page.getByRole("cell", { name: groupName }) });
-    await expect(groupRow.getByText(grader.private_profile_name)).toBeVisible();
   });
 
   test("an instructor can still change groups and publish", async ({ page }) => {

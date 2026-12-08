@@ -164,3 +164,7 @@ export function groupCapabilities(rows: readonly { name: string; description: st
   }
   return groups;
 }
+
+export const MANAGE_ASSIGNMENTS_CAPABILITIES: readonly string[] = Object.entries(CAPABILITY_CATALOG)
+  .filter(([, copy]) => copy.area === "Manage Assignments")
+  .map(([name]) => name);

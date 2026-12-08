@@ -1,6 +1,7 @@
 "use client";
 
-import { useCapability, useClassProfiles, useIsGraderOrInstructor, useIsInstructor } from "@/hooks/useClassProfiles";
+import { useClassProfiles, useHasCapability, useIsGraderOrInstructor, useIsInstructor } from "@/hooks/useClassProfiles";
+import { MANAGE_ASSIGNMENTS_CAPABILITIES } from "@/app/course/[course_id]/manage/course/roles/capabilityCatalog";
 import { useViewAsStudentDataMask } from "@/hooks/useViewAsStudentDataMask";
 import {
   useAssignments,
@@ -32,8 +33,8 @@ type StaticPage = {
   feature?: CourseFeatureName;
   defaultEnabled?: boolean;
   audience?: Audience;
-  /** Shown only to users holding this capability (#1010). */
-  capability?: "manage_gradebook";
+  /** Shown only to users holding this capability, or any one of a list (#1010). */
+  capability?: string | readonly string[];
 };
 
 const STATIC_PAGES: StaticPage[] = [
@@ -82,7 +83,12 @@ const STATIC_PAGES: StaticPage[] = [
 ];
 
 const STAFF_STATIC_PAGES: StaticPage[] = [
-  { label: "Manage assignments", href: (c) => `/course/${c}/manage/assignments`, audience: "staff" },
+  {
+    label: "Manage assignments",
+    href: (c) => `/course/${c}/manage/assignments`,
+    audience: "staff",
+    capability: MANAGE_ASSIGNMENTS_CAPABILITIES
+  },
   {
     label: "Manage gradebook",
     href: (c) => `/course/${c}/manage/gradebook`,
@@ -95,7 +101,8 @@ const STAFF_STATIC_PAGES: StaticPage[] = [
   {
     label: "Manage regrade requests",
     href: (c) => `/course/${c}/manage/regrade-requests`,
-    audience: "staff"
+    audience: "staff",
+    capability: "handle_regrades"
   },
   { label: "Course settings", href: (c) => `/course/${c}/manage/course`, audience: "staff" },
   { label: "Enrollments", href: (c) => `/course/${c}/manage/course/enrollments`, audience: "staff" },
@@ -106,23 +113,32 @@ const STAFF_STATIC_PAGES: StaticPage[] = [
 
 /**
  * Sub-pages exposed when an instructor or grader picks an assignment from
- * the palette. Mirrors the side nav in `ManageAssignmentNav` so muscle
- * memory carries over. Keep `graderOk: true` for entries graders can see.
+ * the palette. Mirrors the side nav in `ManageAssignmentNav`, capabilities
+ * included (#1010), so muscle memory carries over.
  */
-const ASSIGNMENT_STAFF_SUBPAGES: { label: string; path: string; graderOk?: boolean; instructorOnly?: boolean }[] = [
-  { label: "Assignment Home", path: "", graderOk: true },
-  { label: "Edit Assignment", path: "/edit", instructorOnly: true },
+const ASSIGNMENT_STAFF_SUBPAGES: {
+  label: string;
+  path: string;
+  capability?: string | readonly string[];
+  instructorOnly?: boolean;
+}[] = [
+  { label: "Assignment Home", path: "" },
+  { label: "Edit Assignment", path: "/edit", capability: "manage_assignments" },
   { label: "Configure Autograder", path: "/autograder", instructorOnly: true },
-  { label: "Configure Rubric", path: "/rubric", instructorOnly: true },
-  { label: "Test Assignment", path: "/test", graderOk: true },
-  { label: "Repository Status", path: "/repositories", instructorOnly: true },
+  { label: "Configure Rubric", path: "/rubric", capability: "manage_rubrics" },
+  { label: "Test Assignment", path: "/test", capability: ["manage_assignments", "grade_submissions"] },
+  {
+    label: "Repository Status",
+    path: "/repositories",
+    capability: ["manage_student_repositories", "manage_assignments"]
+  },
   { label: "Rerun Autograder", path: "/rerun-autograder", instructorOnly: true },
-  { label: "Manage Due Date Exceptions", path: "/due-date-exceptions", graderOk: true },
-  { label: "Grading Assignments", path: "/reviews", graderOk: true },
-  { label: "Manage Groups", path: "/groups", graderOk: true },
-  { label: "Manage Regrade Requests", path: "/regrade-requests", graderOk: true },
+  { label: "Manage Due Date Exceptions", path: "/due-date-exceptions", capability: "grant_extensions" },
+  { label: "Grading Assignments", path: "/reviews", capability: "manage_review_assignments" },
+  { label: "Manage Groups", path: "/groups", capability: ["manage_groups", "publish_groups"] },
+  { label: "Manage Regrade Requests", path: "/regrade-requests", capability: "handle_regrades" },
   { label: "Security Audit", path: "/security", instructorOnly: true },
-  { label: "Test Insights", path: "/test-insights", graderOk: true }
+  { label: "Test Insights", path: "/test-insights", capability: "manage_assignments" }
 ];
 
 /**
@@ -143,7 +159,7 @@ export function useGlobalSearchIndex(): SearchHit[] {
   const courseId = role?.class_id ?? 0;
   const isInstructor = useIsInstructor();
   const isStaff = useIsGraderOrInstructor();
-  const canManageGradebook = useCapability("manage_gradebook");
+  const hasCapability = useHasCapability();
   const rawFeatures = (course as Partial<CourseWithFeatures> | undefined)?.features;
   const features = React.useMemo(() => (Array.isArray(rawFeatures) ? rawFeatures : []), [rawFeatures]);
 
@@ -168,6 +184,11 @@ export function useGlobalSearchIndex(): SearchHit[] {
       return !isStaff;
     };
 
+    // Instructors hold every capability; isInstructor keeps their entries if the lookup fails, like
+    // the sidebar links.
+    const capabilityAllows = (capability: string | readonly string[] | undefined) =>
+      !capability || isInstructor || (typeof capability === "string" ? [capability] : capability).some(hasCapability);
+
     const out: SearchHit[] = [];
 
     for (const page of STATIC_PAGES) {
@@ -184,9 +205,7 @@ export function useGlobalSearchIndex(): SearchHit[] {
       for (const page of STAFF_STATIC_PAGES) {
         if (!isFeatureOn(page.feature, page.defaultEnabled ?? true)) continue;
         if (!audienceAllows(page.audience)) continue;
-        // Instructors hold every capability; isInstructor keeps their entry if the lookup fails,
-        // like the sidebar link.
-        if (page.capability === "manage_gradebook" && !(canManageGradebook || isInstructor)) continue;
+        if (!capabilityAllows(page.capability)) continue;
         out.push({
           id: `setting:${page.label}`,
           kind: "setting",
@@ -205,11 +224,9 @@ export function useGlobalSearchIndex(): SearchHit[] {
       // Students go straight to the student-facing assignment page.
       let children: SearchHit[] | undefined;
       if (isStaff) {
-        children = ASSIGNMENT_STAFF_SUBPAGES.filter((sp) => {
-          if (sp.instructorOnly) return isInstructor;
-          // graderOk (or unset) is visible to both instructors and graders
-          return true;
-        }).map((sp) => ({
+        children = ASSIGNMENT_STAFF_SUBPAGES.filter((sp) =>
+          sp.instructorOnly ? isInstructor : capabilityAllows(sp.capability)
+        ).map((sp) => ({
           id: `assignment:${a.id}:${sp.path || "home"}`,
           kind: "assignment" as const,
           title: sp.label,
@@ -291,7 +308,7 @@ export function useGlobalSearchIndex(): SearchHit[] {
     return out;
   }, [
     assignments,
-    canManageGradebook,
+    hasCapability,
     courseId,
     features,
     filterDiscussionTeaser,

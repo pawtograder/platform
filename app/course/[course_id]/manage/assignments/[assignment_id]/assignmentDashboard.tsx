@@ -1,6 +1,7 @@
 "use client";
 
 import { useColorModeValue } from "@/components/ui/color-mode";
+import { useHasCapability } from "@/hooks/useClassProfiles";
 import {
   Bar,
   BarChart,
@@ -192,6 +193,9 @@ function StatTile({
 export default function AssignmentDashboard({ tableController }: AssignmentDashboardProps) {
   const tickColor = useColorModeValue("black", "white");
   const tooltipBg = useColorModeValue("white", "#1A1A1A");
+  const hasCapability = useHasCapability();
+  // Same rule as the Repository Status page and its side-menu item (#1010).
+  const canSeeRepositories = ["manage_student_repositories", "manage_assignments"].some(hasCapability);
   const { course_id, assignment_id } = useParams();
   const supabase = useMemo(() => createClient(), []);
 
@@ -362,12 +366,17 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
         </Heading>
         <Text fontSize="sm" color="fg.muted" mb={3}>
           Every enrolled student appears here. Students without a submission can be graded anyway using the &ldquo;Grade
-          anyway&rdquo; action, which creates an empty submission for them. To see every student&apos;s repository,
-          visit the{" "}
-          <Link asChild color="fg.info">
-            <NextLink href={repositoriesHref}>Repository Status</NextLink>
-          </Link>{" "}
-          page.
+          anyway&rdquo; action, which creates an empty submission for them.
+          {canSeeRepositories && (
+            <>
+              {" "}
+              To see every student&apos;s repository, visit the{" "}
+              <Link asChild color="fg.info">
+                <NextLink href={repositoriesHref}>Repository Status</NextLink>
+              </Link>{" "}
+              page.
+            </>
+          )}
         </Text>
         {tableCohort && (
           <HStack mb={3} p={2} px={3} borderRadius="md" bg="bg.info" justify="space-between" wrap="wrap" gap={2}>

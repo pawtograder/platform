@@ -21,7 +21,8 @@ jest.mock("next/navigation", () => ({
 
 jest.mock("@/hooks/useClassProfiles", () => ({
   useCapability: () => true,
-  useIsGraderOrInstructor: () => true
+  useIsGraderOrInstructor: () => true,
+  useIsInstructor: () => true
 }));
 
 jest.mock("@/hooks/useCourseController", () => ({
