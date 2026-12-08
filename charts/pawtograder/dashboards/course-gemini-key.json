@@ -1,0 +1,269 @@
+{
+  "uid": "pawtograder-course-gemini-key",
+  "title": "Pawtograder · Course Gemini Key Failures",
+  "description": "Unexpected failures when instructors save or remove a course Gemini API key (#1126), from Postgres logs in Loki. Not an overall health check. Auto-refresh is off by default.",
+  "tags": [
+    "pawtograder",
+    "byok",
+    "loki"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "graphTooltip": 1,
+  "annotations": {
+    "list": []
+  },
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "refresh": "",
+  "templating": {
+    "list": [
+      {
+        "name": "loki",
+        "label": "Loki",
+        "type": "datasource",
+        "query": "loki",
+        "current": {},
+        "hide": 0,
+        "refresh": 1,
+        "regex": ""
+      },
+      {
+        "name": "namespace",
+        "label": "Namespace",
+        "type": "query",
+        "datasource": {
+          "type": "loki",
+          "uid": "${loki}"
+        },
+        "query": "label_values({component=\"postgres\"}, namespace)",
+        "regex": "pawtograder.*",
+        "refresh": 2,
+        "includeAll": false,
+        "multi": false,
+        "sort": 1,
+        "current": {},
+        "description": "One namespace at a time: summing staging, previews and production would mix environments."
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "text",
+      "title": "",
+      "gridPos": {
+        "h": 5,
+        "w": 16,
+        "x": 0,
+        "y": 0
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "This dashboard tracks unexpected failures when instructors save or remove a Gemini API key.\n\n- **0**: No failures recorded.\n- **Above 0**: Check the error logs below.\n- **No telemetry**: No Postgres logs observed.\n\nRun the smoke test to verify that BYOK works. See the [troubleshooting guide](https://github.com/pawtograder/platform/blob/staging/docs/operations/course-gemini-api-key.md) for diagnostic queries and known limitations."
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Recorded failures",
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "description": "Failure lines in the selected range: one per save or remove that failed in the database's catch-all handler. Shows 0 only when Postgres logs were observed in the range (the query adds 0 × all Postgres lines). No telemetry means no Postgres logs were observed, which can be a quiet period or a collection problem, so failures are unknown. Not counted: statement timeouts, other failures outside the catch-all handler, and failures before the database. 0 does not show that BYOK works; the smoke test does.",
+      "gridPos": {
+        "h": 5,
+        "w": 8,
+        "x": 16,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "editorMode": "code",
+          "queryType": "instant",
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", component=\"postgres\"} |= \"course_gemini_key failed for class\" [$__range])) or (0 * sum(count_over_time({namespace=~\"$namespace\", component=\"postgres\"} [$__range])))",
+          "legendFormat": "failures"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "No telemetry",
+          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "orange",
+                "value": null
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "0",
+                  "color": "text",
+                  "index": 0
+                }
+              }
+            },
+            {
+              "type": "range",
+              "options": {
+                "from": 1,
+                "to": 1000000000,
+                "result": {
+                  "color": "red",
+                  "index": 1
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "justifyMode": "center",
+        "text": {
+          "valueSize": 40
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Failures over time",
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "description": "One point per interval. Above 0: recorded failures. At 0: Postgres logs were observed and none was a failure. No point: no Postgres logs were observed in that point's lookback window, which can be a quiet period or a collection problem. Points at the edges of the range can include logs from just outside it.",
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "editorMode": "code",
+          "queryType": "range",
+          "expr": "sum(count_over_time({namespace=~\"$namespace\", component=\"postgres\"} |= \"course_gemini_key failed for class\" [$__interval])) or (0 * sum(count_over_time({namespace=~\"$namespace\", component=\"postgres\"} [$__interval])))",
+          "legendFormat": "failures"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "thresholds"
+          },
+          "custom": {
+            "drawStyle": "points",
+            "fillOpacity": 80,
+            "spanNulls": false,
+            "pointSize": 9,
+            "axisSoftMax": 1,
+            "showPoints": "always",
+            "axisLabel": "failures",
+            "lineWidth": 0,
+            "gradientMode": "scheme"
+          },
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "text",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 0.5
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": false,
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "single",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 7,
+      "type": "logs",
+      "title": "Error logs",
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "description": "Each line names the operation, the course (class) id and the SQLSTATE. See the troubleshooting guide for what each SQLSTATE means. Keep the filter on this message: a slow save can log the submitted key in nearby lines.",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 12
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "${loki}"
+          },
+          "editorMode": "code",
+          "queryType": "range",
+          "expr": "{namespace=~\"$namespace\", component=\"postgres\"} |= \"course_gemini_key failed for class\""
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": false,
+        "enableLogDetails": true,
+        "dedupStrategy": "none",
+        "sortOrder": "Descending"
+      }
+    }
+  ]
+}

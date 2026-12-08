@@ -327,18 +327,32 @@ Deno.test(
 );
 
 /** A client whose repositories lookup returns `rows`, recording the repository it was asked for. */
-function repositoriesClient(rows: { git_provider: string }[], error: { message: string } | null = null) {
+/** Answers the `repositories` lookup with `rows` and the `assignments` (handout) lookup with `handouts`. */
+function repositoriesClient(
+  rows: { git_provider: string }[],
+  error: { message: string } | null = null,
+  handouts: { git_provider: string }[] = []
+) {
   const asked: unknown[] = [];
-  const query = {
-    select: () => query,
-    eq: (column: string, value: unknown) => {
-      asked.push([column, value]);
-      return query;
-    },
-    then: (done: (result: { data: { git_provider: string }[] | null; error: unknown }) => void) =>
-      done({ data: error ? null : rows, error })
+  const queryFor = (table: string, result: { git_provider: string }[]) => {
+    const query = {
+      select: () => query,
+      eq: (column: string, value: unknown) => {
+        asked.push([table, column, value]);
+        return query;
+      },
+      then: (done: (result: { data: { git_provider: string }[] | null; error: unknown }) => void) =>
+        done({ data: error ? null : result, error })
+    };
+    return query;
   };
-  const client = { from: (table: string) => (assertEquals(table, "repositories"), query) };
+  const client = {
+    from: (table: string) => {
+      if (table === "repositories") return queryFor(table, rows);
+      assertEquals(table, "assignments");
+      return queryFor(table, handouts);
+    }
+  };
   return { client: client as unknown as Parameters<typeof assertJobTokenMatchesRepository>[0], asked };
 }
 
@@ -347,19 +361,29 @@ Deno.test(
   async () => {
     const github = { git_provider: "github" };
     const forgejo = { git_provider: "forgejo" };
-    const cases: [provider: "github" | "forgejo", rows: { git_provider: string }[], accepted: boolean][] = [
-      ["github", [github], true],
-      ["github", [], true], // grader, handout and E2E repositories have no row
-      ["github", [forgejo], false],
-      ["forgejo", [forgejo], true],
-      ["forgejo", [github], false],
-      ["forgejo", [], false],
+    const cases: [
+      provider: "github" | "forgejo",
+      rows: { git_provider: string }[],
+      handouts: { git_provider: string }[],
+      accepted: boolean
+    ][] = [
+      ["github", [github], [], true],
+      ["github", [], [], true], // grader and E2E repositories have no row and are no assignment's handout
+      ["github", [forgejo], [], false],
+      ["forgejo", [forgejo], [], true],
+      ["forgejo", [github], [], false],
+      ["forgejo", [], [], false],
       // A name is unique per provider (#1093), so it can be on both hosts.
-      ["github", [github, forgejo], true],
-      ["forgejo", [github, forgejo], true]
+      ["github", [github, forgejo], [], true],
+      ["forgejo", [github, forgejo], [], true],
+      // A handout has no row and takes its assignment's provider (#1440).
+      ["forgejo", [], [forgejo], true],
+      ["github", [], [forgejo], false],
+      ["github", [], [github], true],
+      ["forgejo", [], [github], false]
     ];
-    for (const [provider, rows, accepted] of cases) {
-      const { client, asked } = repositoriesClient(rows);
+    for (const [provider, rows, handouts, accepted] of cases) {
+      const { client, asked } = repositoriesClient(rows, null, handouts);
       const check = () => assertJobTokenMatchesRepository(client, { repository: "demo-class/hw1-student1", provider });
       if (accepted) {
         await check();
@@ -368,7 +392,9 @@ Deno.test(
         assertInstanceOf(err, JobTokenRejectedError);
         assertEquals(err.reason, "provider");
       }
-      assertEquals(asked, [["repository", "demo-class/hw1-student1"]]);
+      const expected: unknown[] = [["repositories", "repository", "demo-class/hw1-student1"]];
+      if (rows.length === 0) expected.push(["assignments", "template_repo", "demo-class/hw1-student1"]);
+      assertEquals(asked, expected);
     }
   }
 );

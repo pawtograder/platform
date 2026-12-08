@@ -45,6 +45,19 @@ export type Database = {
         Args: { message_id: number; queue_name: string };
         Returns: boolean;
       };
+      exam_worker_ack: {
+        Args: { p_msg_id: number; p_read_ct: number };
+        Returns: string;
+      };
+      exam_worker_requeue: {
+        Args: {
+          p_delay: number;
+          p_message: Json;
+          p_msg_id: number;
+          p_read_ct: number;
+        };
+        Returns: string;
+      };
       pop: {
         Args: { queue_name: string };
         Returns: unknown[];
@@ -80,6 +93,15 @@ export type Database = {
       send_batch: {
         Args: { messages: Json[]; queue_name: string; sleep_seconds?: number };
         Returns: number[];
+      };
+      set_vt_if_claimed: {
+        Args: {
+          msg_id: number;
+          queue_name: string;
+          read_ct: number;
+          vt: number;
+        };
+        Returns: boolean;
       };
     };
     Enums: {
@@ -3946,6 +3968,73 @@ export type Database = {
             isOneToOne: false;
             referencedRelation: "submissions_with_grades_for_assignment_nice";
             referencedColumns: ["activesubmissionid"];
+          }
+        ];
+      };
+      exam_template_extraction_jobs: {
+        Row: {
+          class_id: number;
+          created_at: string;
+          created_by: string | null;
+          error: Pii<"free_text", string> | null;
+          exam_id: number;
+          finished_at: string | null;
+          groups_done: number;
+          groups_total: number | null;
+          id: number;
+          result: Pii<"free_text", Json> | null;
+          started_at: string | null;
+          status: string;
+        };
+        Insert: {
+          class_id: number;
+          created_at?: string;
+          created_by?: string | null;
+          error?: string | null;
+          exam_id: number;
+          finished_at?: string | null;
+          groups_done?: number;
+          groups_total?: number | null;
+          id?: number;
+          result?: Json | null;
+          started_at?: string | null;
+          status?: string;
+        };
+        Update: {
+          class_id?: number;
+          created_at?: string;
+          created_by?: string | null;
+          error?: string | null;
+          exam_id?: number;
+          finished_at?: string | null;
+          groups_done?: number;
+          groups_total?: number | null;
+          id?: number;
+          result?: Json | null;
+          started_at?: string | null;
+          status?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "exam_template_extraction_jobs_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "exam_template_extraction_jobs_created_by_fkey";
+            columns: ["created_by"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          },
+          {
+            foreignKeyName: "exam_template_extraction_jobs_exam_id_fkey";
+            columns: ["exam_id"];
+            isOneToOne: false;
+            referencedRelation: "exams";
+            referencedColumns: ["id"];
           }
         ];
       };
@@ -11370,6 +11459,8 @@ export type Database = {
         Row: {
           created_at: string;
           deleted_at: string | null;
+          draft_seq: number | null;
+          draft_session: string | null;
           id: string;
           is_submitted: boolean;
           profile_id: string;
@@ -11381,6 +11472,8 @@ export type Database = {
         Insert: {
           created_at?: string;
           deleted_at?: string | null;
+          draft_seq?: number | null;
+          draft_session?: string | null;
           id?: string;
           is_submitted?: boolean;
           profile_id: string;
@@ -11392,6 +11485,8 @@ export type Database = {
         Update: {
           created_at?: string;
           deleted_at?: string | null;
+          draft_seq?: number | null;
+          draft_session?: string | null;
           id?: string;
           is_submitted?: boolean;
           profile_id?: string;
@@ -14286,6 +14381,10 @@ export type Database = {
         Args: { p_batch_id: number };
         Returns: number;
       };
+      enqueue_exam_template_extraction: {
+        Args: { p_exam_id: number };
+        Returns: number;
+      };
       enqueue_github_archive_repo: {
         Args: {
           p_class_id: number;
@@ -14426,6 +14525,10 @@ export type Database = {
         Args: { p_batch_id: number; p_groups: Json };
         Returns: Json;
       };
+      exam_reclaim_stale_extraction_jobs: {
+        Args: { p_exam_id: number };
+        Returns: number;
+      };
       exam_sync_rubric_from_questions: {
         Args: { p_exam_id: number; p_rubric_id: number };
         Returns: undefined;
@@ -14433,6 +14536,53 @@ export type Database = {
       exam_upsert_questions_and_regions: {
         Args: { p_exam_id: number; p_questions: Json; p_regions: Json };
         Returns: undefined;
+      };
+      exam_worker_give_up: {
+        Args: {
+          p_batch_id?: number;
+          p_class_id?: number;
+          p_debug_id?: string;
+          p_envelope: Json;
+          p_error_message: string;
+          p_error_type: string;
+          p_method: string;
+          p_msg_id: number;
+          p_read_ct: number;
+          p_retry_count: number;
+        };
+        Returns: string;
+      };
+      exam_worker_link_scan_groups: {
+        Args: {
+          p_batch_id: number;
+          p_groups: Json;
+          p_msg_id: number;
+          p_read_ct: number;
+        };
+        Returns: Json;
+      };
+      exam_worker_set_batch_status: {
+        Args: {
+          p_batch_id: number;
+          p_from: string[];
+          p_msg_id: number;
+          p_read_ct: number;
+          p_status: string;
+        };
+        Returns: string;
+      };
+      exam_worker_set_match_suggestion: {
+        Args: {
+          p_detected_name?: string;
+          p_detected_sis_id?: string;
+          p_match_confidence: number;
+          p_match_status: string;
+          p_matched_profile_id?: string;
+          p_msg_id: number;
+          p_read_ct: number;
+          p_scanned_id: number;
+        };
+        Returns: string;
       };
       finalize_submission_early: {
         Args: { this_assignment_id: number; this_profile_id: string };
@@ -14551,7 +14701,7 @@ export type Database = {
         }[];
       };
       forgejo_staff_teams: {
-        Args: { p_instance_url: string; p_limit: number };
+        Args: { p_class_id?: number; p_instance_url: string; p_limit: number };
         Returns: {
           class_id: number;
           logins: string[];
