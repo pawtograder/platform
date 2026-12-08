@@ -2611,7 +2611,10 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
         <HStack flexWrap="wrap">
           <AskForHelpButton />
           <SubmissionHistory submission={submission} />
-          {assignment.repo_mode === "none" && (
+          {/* Exams, quizzes and surveys are repo_mode 'none' too, but their submission is the scan,
+              the quiz or the survey. An upload here would become the active submission and push the
+              graded one aside (#1459), so only code assignments offer it, as on the assignment page. */}
+          {assignment.repo_mode === "none" && (assignment.assignment_type ?? "code") === "code" && (
             <UploadSubmissionDialog
               assignmentId={assignment.id}
               // Staff submit on behalf of the submission's owner/group; the
