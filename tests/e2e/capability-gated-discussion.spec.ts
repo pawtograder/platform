@@ -239,9 +239,10 @@ test.describe("Discussion moderation controls follow moderate_discussion", () =>
     // A public question: the staff-only reply is labelled and offers no Mark as Answer; the public
     // reply still offers it.
     await openThread(page, grader);
+    // Check what is present first: a toHaveCount(0) passes before the replies' buttons have rendered.
     await expect(staffOnlyBadge("A staff-only reply")).toBeVisible();
-    await expect(markAnswer("A staff-only reply")).toHaveCount(0);
     await expect(markAnswer("Another student's reply")).toBeVisible();
+    await expect(markAnswer("A staff-only reply")).toHaveCount(0);
     await expect(staffOnlyBadge("Another student's reply")).toHaveCount(0);
 
     // A private question: its reply is private with the thread, so no label and Mark as Answer works.
