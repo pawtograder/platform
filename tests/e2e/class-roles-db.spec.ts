@@ -41,6 +41,9 @@
  * release_grades is on the instructor role only. seed_default_class_roles() names the shared #1010
  * grader list (DEFAULT_GRADER_SEED_LIST), and a new class's grader holds the names on it that exist.
  *
+ * 20261207120200_regrades_by_capability.sql: handle_regrades is also on the default grader role, so a
+ * new custom role copies it (DEFAULT_GRADER_CAPABILITIES).
+ *
  * Default per-PR lane; lives at tests/e2e/ root so it isn't testIgnore'd.
  */
 import { addDays } from "date-fns";
@@ -57,6 +60,7 @@ import {
 
 const SEEDED_CAPABILITIES = [
   "grade_submissions",
+  "handle_regrades",
   "manage_assignments",
   "manage_flashcards",
   "manage_gradebook",
@@ -97,7 +101,9 @@ test.beforeAll(async () => {
   const { data, error } = await supabase.from("capabilities").select("name").in("name", DEFAULT_GRADER_SEED_LIST);
   expect(error).toBeNull();
   DEFAULT_GRADER_CAPABILITIES = (data ?? []).map((c) => c.name).sort();
-  expect(DEFAULT_GRADER_CAPABILITIES, "this branch's grader capability").toContain("grade_submissions");
+  expect(DEFAULT_GRADER_CAPABILITIES, "this branch's grader capabilities").toEqual(
+    expect.arrayContaining(["grade_submissions", "handle_regrades"])
+  );
 
   const { data: catalog, error: catalogError } = await supabase.from("capabilities").select("name");
   expect(catalogError).toBeNull();
@@ -149,7 +155,7 @@ test.describe("class roles and capabilities", () => {
 
   const roleFor = (roles: typeof rolesA, app_role: string) => roles.find((r) => r.default_for === app_role)!;
 
-  test("a new class gets default roles: instructor holds every seeded capability, grader holds grade_submissions and manage_flashcards", async () => {
+  test("a new class gets default roles: instructor holds every seeded capability, grader holds DEFAULT_GRADER_CAPABILITIES", async () => {
     expect(rolesA.map((r) => r.default_for).sort()).toEqual(DEFAULT_ROLES);
     const capabilitiesOf = (app_role: string) =>
       roleFor(rolesA, app_role)
@@ -591,7 +597,7 @@ test.describe("custom class roles", () => {
       expect(extraError).toBeNull();
       expect(extra).toHaveLength(0);
     } finally {
-      // Other tests in this class expect only the seeded grader capabilities.
+      // Other tests in this class expect the default grader role to hold only DEFAULT_GRADER_CAPABILITIES.
       const { error } = await supabase
         .from("role_capabilities")
         .delete()
