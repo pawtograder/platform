@@ -674,10 +674,17 @@ export default function RegionEditor({
     // The button is disabled until the load lands, but the guard is here too: this is the call
     // that discards answer keys, and confirmReplacesAnswerKey cannot see them before the load.
     if (!structureReady) return;
+    // `structureReady` does not cover the save request itself. `save` sets `saving` first and only
+    // puts the load back to "loading" once saveExamStructure returns, so for the whole length of
+    // that request the editor still reports itself ready. An import started there is applied and
+    // then discarded by the reload the save is about to begin, leaving a toast that says it was
+    // imported over a tree that is the saved one. The automatic import effect above already waits
+    // on `saving`; this is the same window reached by clicking rather than by a run finishing.
+    if (saving) return;
     if (!confirmReplacesAnswerKey()) return;
     importProposal(recoveredJob.result);
     setRecoveredJob(null);
-  }, [recoveredJob, structureReady, confirmReplacesAnswerKey, importProposal]);
+  }, [recoveredJob, structureReady, saving, confirmReplacesAnswerKey, importProposal]);
 
   const autoExtract = useCallback(async () => {
     if (!structureReady) return;
@@ -782,7 +789,7 @@ export default function RegionEditor({
               This page did not start that run, so its result was not imported. Importing replaces the question
               structure on screen, including any answer keys, so it is your call.
             </Text>
-            <Button size="xs" variant="outline" onClick={importRecoveredJob} disabled={!structureReady}>
+            <Button size="xs" variant="outline" onClick={importRecoveredJob} disabled={!structureReady || saving}>
               Import proposed structure
             </Button>
           </VStack>
