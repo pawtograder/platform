@@ -8,6 +8,11 @@
  *
  * The menu only offers Delete while the page thinks the delete is allowed, so these are stale-page
  * refusals: the review was released, or the self-review deadline passed, after the page loaded.
+ *
+ * Which comments get the menu at all follows the comment UPDATE policy (#1010,
+ * 20261207120100_grading_and_release_by_capability.sql): a staff author without grade_submissions
+ * or release_grades keeps it on a review they are assigned to, completed or not, and doesn't get it
+ * on one they aren't assigned to.
  */
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import { render, screen, waitFor } from "@testing-library/react";
@@ -23,6 +28,9 @@ const AUTHOR = "author-private-profile";
 // What the mocked hooks return; each test sets the viewer and the review.
 let role: "student" | "grader" | "instructor";
 let reviewRubricRound: string | null;
+let capabilities: string[];
+let assignedToReview: boolean;
+let reviewCompletedAt: string | null;
 const deleteComment = jest.fn();
 
 // rubric-sidebar imports these for other components; CommentActions doesn't render them, and their
@@ -36,14 +44,16 @@ jest.mock("@/hooks/useSubmission", () => ({
     submission_file_comments: { delete: jest.fn() },
     submission_artifact_comments: { delete: jest.fn() }
   }),
-  // As the page saw it: not completed, not released.
-  useSubmissionReviewOrGradingReview: () => ({ id: 3, rubric_id: 5, completed_at: null, released: false })
+  // As the page saw it: not released, and completed when a test says so.
+  useSubmissionReviewOrGradingReview: () => ({ id: 3, rubric_id: 5, completed_at: reviewCompletedAt, released: false })
 }));
 jest.mock("@/hooks/useAssignment", () => ({
-  useRubricById: () => ({ id: 5, review_round: reviewRubricRound })
+  useRubricById: () => ({ id: 5, review_round: reviewRubricRound }),
+  useMyReviewAssignments: () => (assignedToReview ? [{ id: 9, submission_review_id: 3 }] : [])
 }));
 jest.mock("@/hooks/useClassProfiles", () => ({
   useClassProfiles: () => ({ private_profile_id: AUTHOR, public_profile_id: "author-public-profile" }),
+  useCapability: (capability: string) => capabilities.includes(capability),
   useIsGraderOrInstructor: () => role !== "student",
   useIsInstructor: () => role === "instructor",
   useIsStudent: () => role === "student"
@@ -53,16 +63,21 @@ jest.mock("@/hooks/useStaffErrorRole", () => ({ useViewerErrorRole: () => role }
 const comment = {
   id: 42,
   author: AUTHOR,
+  submission_id: 7,
   submission_review_id: 3,
   comment: "Looks good"
 } as unknown as SubmissionComments;
 
-async function chooseDelete() {
+function renderActions() {
   render(
     <ChakraProvider value={defaultSystem}>
       <CommentActions comment={comment} setIsEditing={jest.fn()} />
     </ChakraProvider>
   );
+}
+
+async function chooseDelete() {
+  renderActions();
   const user = userEvent.setup();
   await user.click(screen.getByRole("button", { name: "Comment options" }));
   await user.click(await screen.findByRole("menuitem", { name: "Delete" }));
@@ -81,6 +96,9 @@ beforeEach(() => {
   jest.mocked(toaster.error).mockClear();
   deleteComment.mockReset();
   reviewRubricRound = "grading-review";
+  capabilities = ["grade_submissions"];
+  assignedToReview = false;
+  reviewCompletedAt = null;
 });
 
 describe("CommentActions delete", () => {
@@ -110,6 +128,7 @@ describe("CommentActions delete", () => {
 
   it("tells a student the self-review deadline has passed", async () => {
     role = "student";
+    capabilities = [];
     reviewRubricRound = "self-review";
     deleteComment.mockRejectedValue(refusedWriteError("delete"));
 
@@ -120,5 +139,41 @@ describe("CommentActions delete", () => {
       title: "Couldn't delete comment",
       description: expect.stringContaining("self-review due date has passed")
     });
+  });
+});
+
+describe("CommentActions menu", () => {
+  const menu = () => screen.queryByRole("button", { name: "Comment options" });
+
+  it("keeps Edit and Delete for staff without either capability on a completed review they are assigned to", () => {
+    role = "grader";
+    capabilities = [];
+    assignedToReview = true;
+    reviewCompletedAt = "2026-12-01T00:00:00Z";
+    renderActions();
+    expect(menu()).not.toBeNull();
+  });
+
+  it("hides them from staff without either capability on a review they aren't assigned to", () => {
+    role = "grader";
+    capabilities = [];
+    assignedToReview = false;
+    renderActions();
+    expect(menu()).toBeNull();
+  });
+
+  it("keeps them for grade_submissions on a completed review without an assignment", () => {
+    role = "grader";
+    reviewCompletedAt = "2026-12-01T00:00:00Z";
+    renderActions();
+    expect(menu()).not.toBeNull();
+  });
+
+  it("hides them from a student once the review is completed", () => {
+    role = "student";
+    capabilities = [];
+    reviewCompletedAt = "2026-12-01T00:00:00Z";
+    renderActions();
+    expect(menu()).toBeNull();
   });
 });

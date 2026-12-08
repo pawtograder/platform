@@ -15,6 +15,7 @@ import {
   useWritableSubmissionReviews
 } from "./useSubmission";
 import { useNavigationProgress } from "@/components/ui/navigation-progress";
+import { useCapabilityOnceLoaded } from "@/hooks/useClassProfiles";
 import { useAssignmentGroupWithMembersLoadState } from "@/hooks/useCourseController";
 import {
   computeRubricGradingCompletion,
@@ -67,6 +68,13 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
   const submission = useSubmission();
   const myAssignedReviews = useMyReviewAssignments(submission?.id);
   const writableReviews = useWritableSubmissionReviews();
+  // #1010: writableReviews follows release_grades and grade_submissions. Until both have loaded it
+  // uses the app-role rule, which leaves out reviews a Head TA can write (release_grades on a grader
+  // role), so checking selected_review_id or selected_rubric_id against it then would drop a valid
+  // deep link, and nothing puts it back once the capabilities arrive.
+  const releaseGradesLoaded = useCapabilityOnceLoaded("release_grades") !== undefined;
+  const gradeSubmissionsLoaded = useCapabilityOnceLoaded("grade_submissions") !== undefined;
+  const writableReviewsSettled = releaseGradesLoaded && gradeSubmissionsLoaded;
   const assignmentController = useAssignmentController();
   const [scrollToRubricId, setScrollToRubricId] = useState<number | undefined>(undefined);
   const [scrollToExamQuestionId, setScrollToExamQuestionId] = useState<number | undefined>(undefined);
@@ -122,8 +130,8 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
       }
     }
 
-    // Validate selected_review_id
-    if (selectedReviewIdParam) {
+    // Validate selected_review_id, once writableReviews has settled
+    if (selectedReviewIdParam && writableReviewsSettled) {
       const selectedId = parseInt(selectedReviewIdParam, 10);
       const validReviewIds = writableReviews?.map((wr) => wr.id) || [];
       // Also include grading review id if present
@@ -134,8 +142,8 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
       }
     }
 
-    // Validate selected_rubric_id
-    if (selectedRubricIdParam) {
+    // Validate selected_rubric_id, once writableReviews has settled
+    if (selectedRubricIdParam && writableReviewsSettled) {
       const selectedRubricId = parseInt(selectedRubricIdParam, 10);
       if (Number.isFinite(selectedRubricId)) {
         const validRubricIds = [];
@@ -170,6 +178,7 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
     selectedRubricIdParam,
     myAssignedReviews,
     writableReviews,
+    writableReviewsSettled,
     submission.grading_review_id,
     assignmentController.assignment.grading_rubric_id,
     assignmentController.isReady,
