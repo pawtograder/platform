@@ -10,7 +10,7 @@
  * refusals: the review was released, or the self-review deadline passed, after the page loaded.
  *
  * Which comments get the menu at all follows the comment UPDATE policy (#1010,
- * 20261204150200_grading_and_release_by_capability.sql): a staff author without grade_submissions
+ * 20261207120100_grading_and_release_by_capability.sql): a staff author without grade_submissions
  * or release_grades keeps it on a review they are assigned to, completed or not, and doesn't get it
  * on one they aren't assigned to.
  */

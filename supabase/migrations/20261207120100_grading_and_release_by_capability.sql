@@ -98,10 +98,11 @@
 -- 20261123120000 on staging later that day, then 20261123180000 until #1299 and #1300 put
 -- 20261124130000 and 20261124130100 on staging on 2026-11-24, then 20261124150200 until #1297
 -- put its own 20261124150200 on staging and #1432 and #1433 put 20261125120000 and 20261125120100
--- there on 2026-11-25, and then 20261126150200 until #1429 put 20261128120000 and #1319 put
--- 20261130120000 on staging. It now sorts after every migration on staging and in every open PR (the
--- newest is 20261203120000, in #1308 and #1463), and before #1409 (20261204150300) and #1410
--- (20261204150400), which build on it. #1299, #1300 and #1429 (on staging) and #1301
+-- there on 2026-11-25, then 20261126150200 until #1429 put 20261128120000 and #1319 put
+-- 20261130120000 on staging, and then 20261204150200 until #1186 put 20261206120000 and #1470 put
+-- 20261206130000 on staging. It now sorts after every migration on staging and in every open PR (the
+-- newest is 20261207120000, in #1454), and before #1409 (20261207120200) and #1410
+-- (20261207120300), which build on it. #1299, #1300 and #1429 (on staging) and #1301
 -- (20261124130200) also redefine seed_default_class_roles(), and this one runs after all of them.
 -- #1429's has the same list. #1299's, #1300's and #1301's leave out moderate_discussion, which this
 -- one names.
