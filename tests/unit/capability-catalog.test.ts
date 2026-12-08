@@ -68,7 +68,8 @@ test("the Manage Assignments tab follows every capability in its area, and only 
       "manage_review_assignments",
       "manage_rubrics",
       "manage_student_repositories",
-      "publish_groups"
+      "publish_groups",
+      "release_grades"
     ].sort()
   );
 });

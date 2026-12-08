@@ -51,6 +51,12 @@ export const CAPABILITY_CATALOG = {
     label: "Grade submissions",
     info: "Allows grading student submissions with the assignment's rubric, and trying the assignment on the Test Assignment page."
   },
+  release_grades: {
+    area: "Manage Assignments",
+    section: "Grading",
+    label: "Release grades",
+    info: "Allows releasing and unreleasing grades, and changing a grade after it is released."
+  },
   handle_regrades: {
     area: "Manage Assignments",
     section: "Grading",

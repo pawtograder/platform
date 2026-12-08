@@ -48,7 +48,7 @@ test.describe("Staff & Roles page", () => {
   async function openRolesPage(page: Page, { guide = false } = {}) {
     if (!guide) await page.addInitScript(() => localStorage.setItem("pawtograder:staff-roles-guide-dismissed", "1"));
     const capabilities = page.waitForResponse((r) => r.url().includes("/rpc/user_class_capabilities") && r.ok());
-    await gotoCourseUrlWhenHeadingVisible(page, rolesUrl(), "Staff & Roles");
+    await gotoCourseUrlWhenHeadingVisible(page, rolesUrl(), /^Staff & Roles$/);
     await capabilities;
   }
 

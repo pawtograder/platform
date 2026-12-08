@@ -1,7 +1,7 @@
 "use client";
 
 import { useColorModeValue } from "@/components/ui/color-mode";
-import { useHasCapability } from "@/hooks/useClassProfiles";
+import { useHasCapability, useIsInstructor } from "@/hooks/useClassProfiles";
 import {
   Bar,
   BarChart,
@@ -194,8 +194,10 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
   const tickColor = useColorModeValue("black", "white");
   const tooltipBg = useColorModeValue("white", "#1A1A1A");
   const hasCapability = useHasCapability();
-  // Same rule as the Repository Status page and its side-menu item (#1010).
-  const canSeeRepositories = ["manage_student_repositories", "manage_assignments"].some(hasCapability);
+  const isInstructor = useIsInstructor();
+  // Same rule as the Repository Status page and its side-menu item (#1010). isInstructor keeps the
+  // link if the capability lookup fails.
+  const canSeeRepositories = isInstructor || ["manage_student_repositories", "manage_assignments"].some(hasCapability);
   const { course_id, assignment_id } = useParams();
   const supabase = useMemo(() => createClient(), []);
 

@@ -114,6 +114,7 @@ export function CreateRoleDialog({
                         groups={groups}
                         roleName={name.trim() || "New role"}
                         idPrefix="new-role"
+                        inDialog
                         isOn={(capability) => capabilities.has(capability)}
                         onChange={(capability, turnOn) =>
                           setCapabilities((prev) => {

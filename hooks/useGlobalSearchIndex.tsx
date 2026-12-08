@@ -215,8 +215,10 @@ export function useGlobalSearchIndex(): SearchHit[] {
       }
     }
 
+    // Staff without any Manage Assignments capability can't open the manage pages these hits lead to.
+    const canManageAssignments = !isStaff || capabilityAllows(MANAGE_ASSIGNMENTS_CAPABILITIES);
     for (const a of assignments) {
-      if (!a.title) continue;
+      if (!a.title || !canManageAssignments) continue;
       const studentUrl = `/course/${courseId}/assignments/${a.id}`;
       const manageBase = `/course/${courseId}/manage/assignments/${a.id}`;
       // Instructors/graders land on the manage view by default and get a

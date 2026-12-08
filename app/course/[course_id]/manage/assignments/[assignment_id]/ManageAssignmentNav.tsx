@@ -187,7 +187,8 @@ export function ManageAssignmentNav({
         .filter((item) => {
           if (item.capability) {
             const names: readonly string[] = typeof item.capability === "string" ? [item.capability] : item.capability;
-            return names.some(hasCapability);
+            // Instructors hold every capability; isInstructor keeps their items if the lookup fails.
+            return names.some(hasCapability) || isInstructor;
           }
           if (!item.instructorsOnly) return true;
           if (item.instructorsOnly === "graderOrInstructor") return isGraderOrInstructor;

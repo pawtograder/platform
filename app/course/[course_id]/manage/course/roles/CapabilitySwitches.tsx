@@ -15,7 +15,8 @@ export function CapabilitySwitches({
   idPrefix,
   isOn,
   isDisabled,
-  onChange
+  onChange,
+  inDialog = false
 }: {
   groups: CapabilityGroup[];
   /** Names the role in each switch's accessible name. */
@@ -25,6 +26,8 @@ export function CapabilitySwitches({
   isOn: (capability: string) => boolean;
   isDisabled?: (capability: string) => boolean;
   onChange: (capability: string, turnOn: boolean) => void;
+  /** In a dialog the info popover renders inside it, so the dialog's focus trap can reach it. */
+  inDialog?: boolean;
 }) {
   return (
     <>
@@ -52,13 +55,19 @@ export function CapabilitySwitches({
                       <Text>{capability.label}</Text>
                       {/* A click-to-open toggletip, not a hover tooltip: it has to work on touch,
                           on click and from a screen reader. */}
-                      <PopoverRoot positioning={{ placement: "top" }}>
+                      <PopoverRoot
+                        positioning={
+                          inDialog
+                            ? { placement: "top", strategy: "fixed", hideWhenDetached: true }
+                            : { placement: "top" }
+                        }
+                      >
                         <PopoverTrigger asChild>
                           <IconButton size="2xs" variant="ghost" aria-label={`About ${capability.label}`}>
                             <FiInfo />
                           </IconButton>
                         </PopoverTrigger>
-                        <PopoverContent maxW="sm">
+                        <PopoverContent maxW="sm" portalled={!inDialog}>
                           <PopoverArrow />
                           <PopoverBody>
                             <Text fontSize="sm">{capability.info}</Text>
