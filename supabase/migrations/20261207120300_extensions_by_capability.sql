@@ -63,8 +63,10 @@
 -- stays right after both, so it also runs after #1299's, #1300's, #1301's and #1429's migrations,
 -- which redefine seed_default_class_roles() too.
 --
--- Safe to run again: the inserts skip rows that exist, CREATE OR REPLACE gives the same function,
--- and each policy is dropped first.
+-- Running it again: policies are dropped before they are created, and CREATE OR REPLACE gives the
+-- same functions. The grant backfill, though, restores the default grants: ON CONFLICT DO NOTHING
+-- skips grants that exist, but a grant removed since (grant_extensions taken off a custom role, say)
+-- is added back. Rerunning it can undo later permission changes.
 
 -- ---------------------------------------------------------------------------
 -- 1. The capability, on the default instructor and grader roles and on every custom role
