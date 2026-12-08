@@ -1161,6 +1161,7 @@ DECLARE
   v_sync_ids bigint[];
   v_rubric_ids bigint[];
   v_released bigint[];
+  v_comment_released bigint[];
 BEGIN
   -- Malformed rows are left to the batch, which reports them one by one or fails on them.
   CREATE TEMP TABLE _cli_unreleased_rows ON COMMIT DROP AS
@@ -1186,7 +1187,15 @@ BEGIN
   ) ids
   WHERE ids.id IS NOT NULL;
 
-  SELECT coalesce(array_agg(DISTINCT locked.submission_id ORDER BY locked.submission_id), '{}') INTO v_released
+  -- `released` is read in the aggregate's FILTER, not in a WHERE: Postgres pushes a WHERE on the
+  -- locking subquery's output down into its scan, below the lock, where it reads the statement's
+  -- snapshot. A review whose release hasn't committed then fails it, is never locked, and the
+  -- wrapper doesn't wait for the release. With FILTER every row the scan finds is locked, and the
+  -- lock returns the row as the release left it.
+  SELECT coalesce(
+    array_agg(DISTINCT locked.submission_id ORDER BY locked.submission_id) FILTER (WHERE locked.released),
+    '{}'
+  ) INTO v_released
   FROM (
     SELECT sr.submission_id, sr.released
     FROM public.submission_reviews sr
@@ -1194,8 +1203,7 @@ BEGIN
       AND sr.submission_id = ANY (v_submission_ids)
     ORDER BY sr.id
     FOR NO KEY UPDATE OF sr
-  ) locked
-  WHERE locked.released;
+  ) locked;
 
   IF cardinality(v_released) > 0 THEN
     RAISE EXCEPTION 'Changing a released grade needs the release_grades capability in the class. These submissions have released grades: %',
@@ -1214,8 +1222,12 @@ BEGIN
     FROM _cli_unreleased_rows r
     WHERE r.rubric_check_id IS NOT NULL;
 
-    -- In the batch's order: file, artifact, then submission comments.
-    SELECT coalesce(array_agg(DISTINCT locked.submission_id ORDER BY locked.submission_id), '{}') INTO v_released
+    -- In the batch's order: file, artifact, then submission comments. `released` is read in the
+    -- FILTER, not a WHERE, for the reason given at the review lock above.
+    SELECT coalesce(
+      array_agg(DISTINCT locked.submission_id ORDER BY locked.submission_id) FILTER (WHERE locked.released),
+      '{}'
+    ) INTO v_released
     FROM (
       SELECT c.submission_id, c.released
       FROM public.submission_file_comments c
@@ -1228,50 +1240,48 @@ BEGIN
         )
       ORDER BY c.id
       FOR NO KEY UPDATE OF c
-    ) locked
-    WHERE locked.released;
+    ) locked;
+
+    SELECT coalesce(
+      array_agg(DISTINCT locked.submission_id ORDER BY locked.submission_id) FILTER (WHERE locked.released),
+      '{}'
+    ) INTO v_comment_released
+    FROM (
+      SELECT c.submission_id, c.released
+      FROM public.submission_artifact_comments c
+      WHERE c.submission_id = ANY (v_sync_ids)
+        AND c.deleted_at IS NULL
+        AND c.rubric_check_id = ANY (v_rubric_ids)
+        AND NOT EXISTS (
+          SELECT 1 FROM _cli_unreleased_rows r
+          WHERE r.submission_id = c.submission_id AND r.rubric_check_id = c.rubric_check_id
+        )
+      ORDER BY c.id
+      FOR NO KEY UPDATE OF c
+    ) locked;
+    v_released := v_released || v_comment_released;
+
+    SELECT coalesce(
+      array_agg(DISTINCT locked.submission_id ORDER BY locked.submission_id) FILTER (WHERE locked.released),
+      '{}'
+    ) INTO v_comment_released
+    FROM (
+      SELECT c.submission_id, c.released
+      FROM public.submission_comments c
+      WHERE c.submission_id = ANY (v_sync_ids)
+        AND c.deleted_at IS NULL
+        AND c.rubric_check_id = ANY (v_rubric_ids)
+        AND NOT EXISTS (
+          SELECT 1 FROM _cli_unreleased_rows r
+          WHERE r.submission_id = c.submission_id AND r.rubric_check_id = c.rubric_check_id
+        )
+      ORDER BY c.id
+      FOR NO KEY UPDATE OF c
+    ) locked;
+    v_released := v_released || v_comment_released;
 
     SELECT coalesce(array_agg(DISTINCT ids.id ORDER BY ids.id), '{}') INTO v_released
-    FROM (
-      SELECT unnest(v_released) AS id
-      UNION
-      SELECT locked.submission_id
-      FROM (
-        SELECT c.submission_id, c.released
-        FROM public.submission_artifact_comments c
-        WHERE c.submission_id = ANY (v_sync_ids)
-          AND c.deleted_at IS NULL
-          AND c.rubric_check_id = ANY (v_rubric_ids)
-          AND NOT EXISTS (
-            SELECT 1 FROM _cli_unreleased_rows r
-            WHERE r.submission_id = c.submission_id AND r.rubric_check_id = c.rubric_check_id
-          )
-        ORDER BY c.id
-        FOR NO KEY UPDATE OF c
-      ) locked
-      WHERE locked.released
-    ) ids;
-
-    SELECT coalesce(array_agg(DISTINCT ids.id ORDER BY ids.id), '{}') INTO v_released
-    FROM (
-      SELECT unnest(v_released) AS id
-      UNION
-      SELECT locked.submission_id
-      FROM (
-        SELECT c.submission_id, c.released
-        FROM public.submission_comments c
-        WHERE c.submission_id = ANY (v_sync_ids)
-          AND c.deleted_at IS NULL
-          AND c.rubric_check_id = ANY (v_rubric_ids)
-          AND NOT EXISTS (
-            SELECT 1 FROM _cli_unreleased_rows r
-            WHERE r.submission_id = c.submission_id AND r.rubric_check_id = c.rubric_check_id
-          )
-        ORDER BY c.id
-        FOR NO KEY UPDATE OF c
-      ) locked
-      WHERE locked.released
-    ) ids;
+    FROM unnest(v_released) AS ids(id);
 
     IF cardinality(v_released) > 0 THEN
       RAISE EXCEPTION 'Deleting a released comment needs the release_grades capability in the class. The sync would delete released comments on these submissions: %',

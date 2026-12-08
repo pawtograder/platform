@@ -1887,12 +1887,13 @@ test.describe("grading and releasing grades follow grade_submissions and release
       await releaser.query("UPDATE public.submission_comments SET released = true WHERE id = $1", [check]);
       const releaserPid = await backendPid(releaser);
 
+      // A query builder sends nothing until it is awaited or then'd, so start it now.
       const sync = cliBatch({
         mode: "sync",
         rows: [cliRow(other.submission_id)],
         syncIds: [sub.submission_id, other.submission_id],
         runSyncOnly: true
-      });
+      }).then((result) => result);
       let blocked = false;
       for (let i = 0; i < 250 && !blocked; i++) {
         const { rows } = await monitor.query<{ n: number }>(
@@ -1913,5 +1914,46 @@ test.describe("grading and releasing grades follow grade_submissions and release
     const after = await commentReview(check);
     expect(after.released).toBe(true);
     expect(after.deleted_at, "the released comment survives").toBeNull();
+  });
+
+  test("a sync that meets a release of its review waits for it, then refuses", async () => {
+    const sub = await newSubmission();
+    const releaser = await privilegedClient();
+    const monitor = await privilegedClient();
+    try {
+      // The instructor releases the grading review and holds the transaction open.
+      await beginAsUser(releaser, instructor.user_id);
+      await releaser.query("UPDATE public.submission_reviews SET released = true WHERE id = $1", [
+        sub.grading_review_id
+      ]);
+      const releaserPid = await backendPid(releaser);
+
+      // The file keeps the check on `sub` and `sub` has no comments, so the sync would delete
+      // nothing: only the lock on the review can make it wait.
+      const sync = cliBatch({
+        mode: "sync",
+        rows: [cliRow(sub.submission_id)],
+        syncIds: [sub.submission_id],
+        runSyncOnly: true
+      }).then((result) => result);
+      let blocked = false;
+      for (let i = 0; i < 250 && !blocked; i++) {
+        const { rows } = await monitor.query<{ n: number }>(
+          "SELECT count(*)::int AS n FROM pg_stat_activity WHERE $1::int = ANY (pg_blocking_pids(pid))",
+          [releaserPid]
+        );
+        blocked = rows[0].n > 0;
+        if (!blocked) await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(blocked, "the sync waits for the release").toBe(true);
+
+      await releaser.query("COMMIT");
+      const { error } = await sync;
+      expect(error?.code, "the sync sees the review released").toBe("42501");
+      expect(error?.message).toContain(String(sub.submission_id));
+    } finally {
+      await closePg(releaser, monitor);
+    }
+    expect((await review(sub.grading_review_id)).released).toBe(true);
   });
 });
