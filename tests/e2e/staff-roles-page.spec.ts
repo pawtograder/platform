@@ -1,5 +1,5 @@
 /**
- * The Staff Roles page (Course Settings): an instructor makes a custom grader role, chooses what it
+ * The Staff & Roles page (Course Settings): an instructor makes a custom grader role, chooses what it
  * can do, puts a grader on it, and the grader's pages follow. The database rules behind it are
  * covered in class-roles-db.spec.ts; this covers the screen.
  */
@@ -15,7 +15,7 @@ import {
 
 test.describe.configure({ mode: "serial" });
 
-test.describe("Staff Roles page", () => {
+test.describe("Staff & Roles page", () => {
   test.describe.configure({ timeout: 180_000 });
   let course: Awaited<ReturnType<typeof createClass>>;
   let instructor: TestingUser;
@@ -43,9 +43,12 @@ test.describe("Staff Roles page", () => {
 
   const rolesUrl = () => `/course/${course.id}/manage/course/roles`;
 
-  async function openRolesPage(page: Page) {
+  // The first-visit guide is covered by its own test; elsewhere it stays closed so it doesn't add a
+  // second "Create a role" button.
+  async function openRolesPage(page: Page, { guide = false } = {}) {
+    if (!guide) await page.addInitScript(() => localStorage.setItem("pawtograder:staff-roles-guide-dismissed", "1"));
     const capabilities = page.waitForResponse((r) => r.url().includes("/rpc/user_class_capabilities") && r.ok());
-    await gotoCourseUrlWhenHeadingVisible(page, rolesUrl(), "Staff roles");
+    await gotoCourseUrlWhenHeadingVisible(page, rolesUrl(), "Staff & Roles");
     await capabilities;
   }
 
@@ -56,7 +59,7 @@ test.describe("Staff Roles page", () => {
 
   async function showStaff(page: Page) {
     await page.getByRole("link", { name: "Staff & Roles", exact: true }).click();
-    await page.getByRole("tab", { name: "Staff", exact: true }).click();
+    await expect(page.getByText("Assign each grader to a role.", { exact: false })).toBeVisible();
   }
 
   async function editRole(page: Page, name: string) {
@@ -65,11 +68,15 @@ test.describe("Staff Roles page", () => {
     await page.getByRole("combobox", { name: "Role to edit", exact: true }).selectOption({ label: name });
   }
 
-  async function roleCount(page: Page, name: string, count: string) {
-    await page.getByRole("link", { name: "Staff & Roles", exact: true }).click();
-    await page.getByRole("tab", { name: "Roles", exact: true }).click();
-    await expect(page.getByRole("row").filter({ has: page.getByRole("link", { name, exact: true }) })).toContainText(
-      count
+  async function roleCount(page: Page, name: string, count: number) {
+    await showCapabilities(page, name);
+    const people = page.getByRole("region", { name: "Staff members on this role", exact: true });
+    await expect(people).toContainText(
+      `${count === 0 ? "No staff members" : count === 1 ? "1 staff member" : `${count} staff members`} on ${name}`
+    );
+    await expect(people.getByRole("link", { name: "See in Staff & Roles" })).toHaveAttribute(
+      "href",
+      /\/staff\?role=\d+$/
     );
   }
 
@@ -110,21 +117,21 @@ test.describe("Staff Roles page", () => {
     ).toBeVisible();
     await expect(
       assignments
-        .getByRole("region", { name: "Reviews", exact: true })
-        .getByRole("switch", { name: "Grader: Manage review assignments" })
+        .getByRole("region", { name: "Grading", exact: true })
+        .getByRole("switch", { name: "Grader: Manage grading assignments" })
     ).toBeVisible();
     // The "i" opens on click (and so on tap and from a screen reader), and the switch is described by
     // the same text so it is read without opening anything.
     await page.getByRole("button", { name: "About Manage assignments", exact: true }).click();
-    await expect(page.getByRole("dialog")).toContainText("Create and edit assignments in Manage Assignments");
+    await expect(page.getByRole("dialog")).toContainText("Allows creating and editing assignments");
     await page.keyboard.press("Escape");
     await expect(page.getByRole("switch", { name: "Grader: Manage assignments" })).toHaveAccessibleDescription(
-      /Create and edit assignments in Manage Assignments/
+      /Allows creating and editing assignments/
     );
     await showStaff(page);
     await expect(page.getByRole("combobox", { name: `Role for ${grader.private_profile_name}` })).toBeVisible();
     await expect(page.getByRole("combobox", { name: `Role for ${otherGrader.private_profile_name}` })).toBeVisible();
-    await roleCount(page, "Grader", "2 people");
+    await roleCount(page, "Grader", 2);
   });
 
   test("another instructor's role changes appear without reloading", async ({ page, browser }) => {
@@ -304,7 +311,7 @@ test.describe("Staff Roles page", () => {
       await loginAsUser(page, instructor, course);
       await openRolesPage(page);
       await showCapabilities(page, name);
-      const labels = ["Manage assignments", "Publish groups", "Manage review assignments"];
+      const labels = ["Manage assignments", "Publish groups", "Manage grading assignments"];
       const boxes = labels.map((label) => page.getByRole("switch", { name: `${name}: ${label}`, exact: true }));
       for (const box of boxes) await expect(box).not.toBeChecked();
       const reads: URL[] = [];
@@ -352,7 +359,7 @@ test.describe("Staff Roles page", () => {
     const dialog = page.getByRole("dialog");
     await dialog.getByLabel("Role name").fill(roleName);
     await dialog.getByRole("button", { name: "Create role" }).click();
-    await roleCount(page, roleName, "0 people");
+    await roleCount(page, roleName, 0);
 
     const roleId = await customRoleId(roleName);
     expect(roleId).toBeDefined();
@@ -406,7 +413,7 @@ test.describe("Staff Roles page", () => {
     await expect(select).toBeEnabled();
     expect(enrollmentReads.length).toBeGreaterThan(0);
     for (const url of enrollmentReads) expect(url.searchParams.has("id")).toBe(true);
-    await roleCount(page, roleName, "1 person");
+    await roleCount(page, roleName, 1);
 
     const graderContext = await browser.newContext();
     const graderPage = await graderContext.newPage();
@@ -430,9 +437,16 @@ test.describe("Staff Roles page", () => {
     await editRole(page, roleName);
     await page.getByRole("button", { name: `Delete ${roleName}` }).click();
     const dialog = page.getByRole("alertdialog");
-    await expect(dialog.getByText("1 person is on this role.")).toBeVisible();
+    await expect(
+      dialog.getByText("1 staff member is on this role. Move them to another role in Staff & Roles before deleting it.")
+    ).toBeVisible();
     await expect(dialog.getByRole("button", { name: "Delete role" })).toHaveCount(0);
-    await dialog.getByRole("button", { name: "Close" }).click();
+    // The link opens Staff & Roles filtered to this role, so the staff member is easy to move.
+    await dialog.getByRole("link", { name: "Go to Staff & Roles" }).click();
+    await expect(page).toHaveURL(new RegExp(`/roles/staff\\?role=${await customRoleId(roleName)}$`));
+    await expect(page.getByLabel("Filter by role")).toHaveValue(String(await customRoleId(roleName)));
+    await expect(page.getByRole("combobox", { name: `Role for ${grader.private_profile_name}` })).toBeVisible();
+    await expect(page.getByRole("combobox", { name: `Role for ${otherGrader.private_profile_name}` })).toHaveCount(0);
     expect(await customRoleId(roleName)).toBeDefined();
   });
 
@@ -444,14 +458,14 @@ test.describe("Staff Roles page", () => {
     const renameDialog = page.getByRole("dialog");
     await renameDialog.getByLabel("Role name").fill(renamedRole);
     await renameDialog.getByRole("button", { name: "Rename" }).click();
-    await roleCount(page, renamedRole, "1 person");
+    await roleCount(page, renamedRole, 1);
     expect(await customRoleId(renamedRole)).toBeDefined();
 
     await showStaff(page);
     await page.getByRole("combobox", { name: `Role for ${grader.private_profile_name}` }).selectOption({
       label: "Grader"
     });
-    await roleCount(page, renamedRole, "0 people");
+    await roleCount(page, renamedRole, 0);
 
     await editRole(page, renamedRole);
 
@@ -474,7 +488,7 @@ test.describe("Staff Roles page", () => {
       const createDialog = page.getByRole("dialog");
       await createDialog.getByLabel("Role name").fill(disabledOnlyRole);
       await createDialog.getByRole("button", { name: "Create role" }).click();
-      await roleCount(page, disabledOnlyRole, "0 people");
+      await roleCount(page, disabledOnlyRole, 0);
 
       await showStaff(page);
       await page
@@ -503,7 +517,7 @@ test.describe("Staff Roles page", () => {
 
       await page.reload();
       await openRolesPage(page);
-      await roleCount(page, disabledOnlyRole, "0 people");
+      await roleCount(page, disabledOnlyRole, 0);
       await editRole(page, disabledOnlyRole);
       await page.getByRole("button", { name: `Delete ${disabledOnlyRole}` }).click();
       const dialog = page.getByRole("alertdialog");
@@ -530,6 +544,121 @@ test.describe("Staff Roles page", () => {
     }
   });
 
+  async function enrollmentRoleId(user: TestingUser) {
+    const { data } = await supabase
+      .from("user_roles")
+      .select("class_role_id")
+      .eq("class_id", course.id)
+      .eq("private_profile_id", user.private_profile_id)
+      .single();
+    return data?.class_role_id;
+  }
+
+  async function moveBackAndDelete(user: TestingUser, roleId: number | undefined) {
+    const { error: moveError } = await supabase
+      .from("user_roles")
+      .update({ class_role_id: graderRoleId })
+      .eq("class_id", course.id)
+      .eq("private_profile_id", user.private_profile_id);
+    expect(moveError).toBeNull();
+    if (roleId != null) expect((await supabase.from("class_roles").delete().eq("id", roleId)).error).toBeNull();
+  }
+
+  test("an instructor creates a role in one step, with its capabilities and staff members", async ({ page }) => {
+    const name = `One step ${Date.now().toString(36)}`;
+    let roleId: number | undefined;
+    try {
+      await loginAsUser(page, instructor, course);
+      await openRolesPage(page);
+      const graderCaps = await roleCapabilities(graderRoleId);
+      expect(graderCaps).not.toContain("manage_gradebook");
+      await page.getByRole("button", { name: "Create a role" }).click();
+      const dialog = page.getByRole("dialog");
+      await dialog.getByLabel("Role name").fill(name);
+      // The switches start from the Grader role's capabilities.
+      const gradebook = dialog.getByRole("switch", { name: `${name}: Manage gradebook` });
+      await expect(gradebook).not.toBeChecked();
+      // The switch sits far down the dialog's scroll area; toggle it from the keyboard.
+      await gradebook.focus();
+      await page.keyboard.press("Space");
+      await expect(gradebook).toBeChecked();
+      await dialog.getByRole("textbox", { name: "Search by name" }).fill(otherGrader.private_profile_name);
+      await expect(dialog.getByRole("checkbox", { name: grader.private_profile_name, exact: true })).toHaveCount(0);
+      await dialog.getByRole("checkbox", { name: otherGrader.private_profile_name, exact: true }).focus();
+      await page.keyboard.press("Space");
+      await expect(dialog.getByText("1 selected", { exact: true })).toBeVisible();
+      await dialog.getByRole("button", { name: "Create role" }).click();
+      await expect(dialog).toHaveCount(0);
+
+      // The new role opens on Roles & Capabilities, with its staff member.
+      await expect.poll(() => customRoleId(name)).toBeDefined();
+      roleId = await customRoleId(name);
+      await expect(page).toHaveURL(new RegExp(`/roles/capabilities\\?role=${roleId}$`));
+      const people = page.getByRole("region", { name: "Staff members on this role", exact: true });
+      await expect(people).toContainText(`1 staff member on ${name}`);
+      await expect(page.getByRole("switch", { name: `${name}: Manage gradebook` })).toBeChecked();
+      expect(await roleCapabilities(roleId!)).toEqual([...graderCaps, "manage_gradebook"].sort());
+      await expect.poll(() => enrollmentRoleId(otherGrader)).toBe(roleId);
+    } finally {
+      await moveBackAndDelete(otherGrader, roleId ?? (await customRoleId(name)));
+    }
+  });
+
+  test("Staff & Roles filters by role and by name, and keeps someone just moved in view", async ({ page }) => {
+    const name = `Filter role ${Date.now().toString(36)}`;
+    const { data: role, error } = await supabase
+      .from("class_roles")
+      .insert({ class_id: course.id, name })
+      .select("id")
+      .single();
+    expect(error).toBeNull();
+    try {
+      await loginAsUser(page, instructor, course);
+      await openRolesPage(page);
+      await showStaff(page);
+      const filter = page.getByLabel("Filter by role");
+      const graderSelect = page.getByRole("combobox", { name: `Role for ${grader.private_profile_name}` });
+      await filter.selectOption({ label: name });
+      await expect(page.getByText("No one matches.", { exact: true })).toBeVisible();
+      await filter.selectOption({ label: "Grader" });
+      await expect(graderSelect).toBeVisible();
+      await graderSelect.selectOption({ label: name });
+      await expect.poll(() => enrollmentRoleId(grader)).toBe(role!.id);
+      // Still listed under Grader until the filter changes, so they don't vanish mid-edit.
+      await expect(graderSelect).toHaveValue(String(role!.id));
+      await filter.selectOption({ label: name });
+      await expect(graderSelect).toBeVisible();
+      await filter.selectOption({ label: "Grader" });
+      await expect(graderSelect).toHaveCount(0);
+
+      await filter.selectOption({ label: "All roles" });
+      await page.getByLabel("Search by name").fill(otherGrader.private_profile_name);
+      await expect(page.getByRole("combobox", { name: `Role for ${otherGrader.private_profile_name}` })).toBeVisible();
+      await expect(graderSelect).toHaveCount(0);
+    } finally {
+      await moveBackAndDelete(grader, role?.id);
+    }
+  });
+
+  test("the guide shows on the first visit, closes, and comes back from How to use Staff & Roles", async ({ page }) => {
+    await loginAsUser(page, instructor, course);
+    await openRolesPage(page, { guide: true });
+    const guide = page.getByRole("region", { name: "Welcome to Staff & Roles" });
+    await expect(guide).toBeVisible();
+    await guide.getByRole("button", { name: "Got it" }).click();
+    await expect(guide).toHaveCount(0);
+    // Closing it is remembered in this browser.
+    await page.reload();
+    const reopen = page.getByRole("button", { name: "How to use Staff & Roles" });
+    await expect(reopen).toBeVisible({ timeout: 60_000 });
+    await expect(guide).toHaveCount(0);
+    await reopen.click();
+    await expect(guide).toBeVisible();
+    await guide.getByRole("button", { name: "Create a role" }).click();
+    await expect(guide).toHaveCount(0);
+    await expect(page.getByRole("dialog").getByRole("heading", { name: "New role" })).toBeVisible();
+  });
+
   test("a change the database refuses is shown as not saved, and the toggle goes back", async ({ page }) => {
     await loginAsUser(page, instructor, course);
     await openRolesPage(page);
@@ -554,7 +683,7 @@ test.describe("Staff Roles page", () => {
     // Toast and live-region both say this; scope to the toast root so the assertion is unique.
     const toast = page
       .locator('[data-scope="toast"][data-part="root"]')
-      .filter({ hasText: "You don't have permission to change roles in this class." });
+      .filter({ hasText: "You do not have permission to change roles in this class." });
     await expect(toast).toHaveCount(1);
     await expect(box).not.toBeChecked();
     const graderCapsAfter = await roleCapabilities(graderRoleId);

@@ -152,7 +152,7 @@ const LinkItems = (courseID: number) => [
         target: `/course/${courseID}/manage/course/enrollments`
       },
       {
-        name: "Staff Roles",
+        name: "Staff & Roles",
         icon: FiShield,
         instructors_only: true,
         target: `/course/${courseID}/manage/course/roles`
