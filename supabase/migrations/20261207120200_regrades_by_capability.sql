@@ -49,7 +49,7 @@
 -- escalating, closing, editing points, the comment SELECT policy, notifications and Discord posts.
 --
 -- seed_default_class_roles() is re-created in full with the same body as
--- 20261204150200_grading_and_release_by_capability.sql. Its grader list is the one every #1010
+-- 20261207120100_grading_and_release_by_capability.sql. Its grader list is the one every #1010
 -- migration that redefines it writes (moderate_discussion, grade_submissions, handle_regrades,
 -- grant_extensions, help_students, manage_flashcards, run_polls); only the names that are
 -- capabilities yet join.
@@ -60,11 +60,13 @@
 -- to 20261124150200 and this one to 20261124150300. On 2026-11-25 #1297 put its own
 -- 20261124150200 on staging and #1432 and #1433 put 20261125120000 and 20261125120100 there, so
 -- #1408's moved to 20261126150200 and this one to 20261126150300. #1429 then put 20261128120000 and
--- #1319 put 20261130120000 on staging, so #1408's moved to 20261204150200, after every migration on
--- staging and in every open PR (the newest is 20261203120000, in #1308 and #1463). This one stays
--- right after #1408's and before #1410's (20261204150400), so it also runs after #1299's, #1300's,
--- #1301's and #1429's migrations, which redefine seed_default_class_roles() too, and after #1432's,
--- which redefines update_regrade_request_status.
+-- #1319 put 20261130120000 on staging, so #1408's moved to 20261204150200 and this one to
+-- 20261204150300. #1186 and #1470 then put 20261206120000 and 20261206130000 on staging, so #1408's
+-- moved to 20261207120100, after every migration on staging and in every open PR (the newest is
+-- 20261207120000, in #1454), and this one to 20261207120200. This one stays right after #1408's and
+-- before #1410's (20261207120300), so it also runs after #1299's, #1300's, #1301's and #1429's
+-- migrations, which redefine seed_default_class_roles() too, and after #1432's, which redefines
+-- update_regrade_request_status.
 --
 -- Safe to run again: the inserts skip rows that exist, CREATE OR REPLACE gives the same functions,
 -- and each policy is dropped first.
@@ -83,7 +85,7 @@ FROM public.class_roles cr
 WHERE cr.default_for IN ('instructor', 'grader') OR cr.default_for IS NULL
 ON CONFLICT DO NOTHING;
 
--- The same function as 20261204150200_grading_and_release_by_capability.sql: the grader list there
+-- The same function as 20261207120100_grading_and_release_by_capability.sql: the grader list there
 -- already names handle_regrades, which joins now that it exists. Instructors get it from the
 -- CROSS JOIN.
 CREATE OR REPLACE FUNCTION public.seed_default_class_roles(p_class_id bigint)
