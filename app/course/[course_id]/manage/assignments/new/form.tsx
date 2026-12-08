@@ -42,14 +42,14 @@ import { useFeatureEnabled, useSuggestedDueDateEmphasisEnabled } from "@/hooks/u
 import { COURSE_FEATURES } from "@/lib/courseFeatures";
 import { useTableControllerTableValues } from "@/lib/TableController";
 import {
-  FORGEJO_AUTOGRADER_REQUIRED_REASON,
   FORGEJO_UNSUPPORTED_SETTINGS,
-  forgejoAutograderLockedOn,
   forgejoSettingState,
   repoModeUnavailableReason,
   submissionModeUnavailableReason
 } from "@/lib/gitProviderOptions";
 import RepositoryHostPicker, { useSavedAssignment, useSelectedGitProvider } from "./repositoryHostPicker";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 /**
  * Form-local Field wrapper. For `orientation="horizontal"` it lays the field out as a
@@ -641,9 +641,7 @@ function RepositoryConfigurationSubform({ form }: { form: UseFormReturnType<Assi
   // to 'none' and back left it false with the checkbox re-enabled and unchecked, silently
   // turning a mode experiment into a repo-only assignment. Both save paths already coerce
   // the persisted value, so display is all that is needed here.
-  // Forgejo has no push-direct submissions yet, so its autograder is held on (both save paths write true).
-  const autograderLockedOn = !autograderDisabled && forgejoAutograderLockedOn(provider, saved);
-  const autograderChecked = !autograderDisabled && (autograderLockedOn || watch("has_autograder") !== false);
+  const autograderChecked = !autograderDisabled && watch("has_autograder") !== false;
   // Forgejo runs grade.yml in Forgejo Actions (#1239), so the GitHub wording below doesn't apply.
   const isForgejo = provider === "forgejo";
   // fork-from-prior adopts the SOURCE assignment's handout repo and forks each
@@ -734,10 +732,12 @@ function RepositoryConfigurationSubform({ form }: { form: UseFormReturnType<Assi
           <Fieldset.Content>
             <Field
               helperText={
-                autograderLockedOn
-                  ? FORGEJO_AUTOGRADER_REQUIRED_REASON
-                  : autograderDisabled || isForgejo
-                    ? undefined
+                autograderDisabled
+                  ? undefined
+                  : isForgejo
+                    ? autograderChecked
+                      ? "Handout and student repositories include the grading workflow (.github/workflows/grade.yml), and student pushes run it in Forgejo Actions."
+                      : "Handout and student repositories are created WITHOUT the grading workflow, so no Forgejo Actions run. Each push to the default branch of a student repository creates a submission for you to grade by hand."
                     : autograderChecked
                       ? "Handout and student repositories include the grading workflow (.github/workflows/grade.yml), and a push with #submit in the commit message runs it."
                       : "Handout and student repositories are created WITHOUT the grading workflow, so no GitHub Actions run and students never see a failing check. Every push to the student repository creates a submission for you to grade by hand — no #submit needed. A solution repository is still created for your reference solution and grading notes."
@@ -759,7 +759,7 @@ function RepositoryConfigurationSubform({ form }: { form: UseFormReturnType<Assi
                 render={({ field }) => (
                   <Checkbox.Root
                     checked={autograderChecked}
-                    disabled={autograderDisabled || autograderLockedOn}
+                    disabled={autograderDisabled}
                     onCheckedChange={(checked) => field.onChange(!!checked.checked)}
                   >
                     <Checkbox.HiddenInput />
@@ -1036,6 +1036,7 @@ export default function AssignmentForm({
   form: UseFormReturnType<Assignment>;
   onSubmit: (values: FieldValues) => void;
 }) {
+  const errorRole = useStaffErrorRole();
   const {
     handleSubmit,
     register,
@@ -1144,14 +1145,14 @@ export default function AssignmentForm({
           description: "An error occurred while saving the assignment. Please try again."
         });
         toaster.error({
-          title: "Error creating assignment: " + (error instanceof Error ? error.name : "Unknown"),
-          description: error instanceof Error ? error.message : "An unexpected error occurred. Please try again."
+          title: "Error creating assignment",
+          description: getUserFacingErrorMessage(error, { role: errorRole })
         });
       } finally {
         setIsSubmitting(false);
       }
     },
-    [onSubmit, timezone]
+    [errorRole, onSubmit, timezone]
   );
 
   return (
@@ -1175,13 +1176,13 @@ export default function AssignmentForm({
                       isEditing
                         ? "Type cannot be changed after creation"
                         : examTypeAvailable
-                          ? "Code: GitHub repo + autograder. Quiz: in-app questions, objective answers auto-graded. Paper exam: printable + scan/OCR. Survey: completion earns credit."
-                          : "Code: GitHub repo + autograder. Quiz: in-app questions, objective answers auto-graded. Survey: completion earns credit. Paper exam needs Paper exams turned on under Course Settings › Feature flags."
+                          ? "Code: Git repository + autograder. Quiz: in-app questions, objective answers auto-graded. Paper exam: printable + scan/OCR. Survey: completion earns credit."
+                          : "Code: Git repository + autograder. Quiz: in-app questions, objective answers auto-graded. Survey: completion earns credit. Paper exam needs Paper exams turned on under Course Settings › Feature flags."
                     }
                   >
                     <NativeSelectRoot disabled={isEditing}>
                       <NativeSelectField {...register("assignment_type")}>
-                        <option value="code">Code (GitHub + autograder)</option>
+                        <option value="code">Code (Git repository + autograder)</option>
                         <option value="quiz">Quiz / worksheet (in-app)</option>
                         <option value="exam" disabled={!examTypeAvailable}>
                           Paper exam (scan &amp; OCR)

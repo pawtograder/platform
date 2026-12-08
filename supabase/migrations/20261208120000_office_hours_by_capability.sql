@@ -102,8 +102,8 @@ BEGIN
   SELECT cr.id, c.name
   FROM public.class_roles cr
   JOIN public.capabilities c ON c.name IN (
-    'help_students', 'manage_flashcards', 'run_polls',
-    'grade_submissions', 'handle_regrades', 'grant_extensions'
+    'moderate_discussion', 'grade_submissions', 'handle_regrades', 'grant_extensions',
+    'help_students', 'manage_flashcards', 'run_polls'
   )
   WHERE cr.class_id = p_class_id AND cr.default_for = 'grader'
   ON CONFLICT DO NOTHING;
@@ -1056,7 +1056,8 @@ AS $function$
               'discord_channel_group_id',
               'office_hours_ics_url',
               'events_ics_url',
-              'office_hours_description'
+              'office_hours_description',
+              'default_git_provider'
             ]) AND public.authorizeforclassinstructor(new_row.id))
             OR (changed.key = 'office_hours_health_thresholds'
                 AND new_row.id IN (SELECT public.user_class_ids_with_capability('manage_office_hours')))

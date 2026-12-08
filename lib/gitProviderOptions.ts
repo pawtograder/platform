@@ -18,6 +18,26 @@ export function cloudWorkspacesEnabled(features: { name: string; enabled: boolea
   return courseFeatureEffectiveEnabled(features, COURSE_FEATURES.CLOUD_WORKSPACES, false);
 }
 
+export type CourseDefaultGitProviderInput = {
+  features: { name: string; enabled: boolean }[] | null | undefined;
+  default_git_provider?: string | null;
+  github_org?: string | null;
+};
+
+/**
+ * Effective default repository host for a new code assignment in a course.
+ * Honored only while cloud-workspaces is enabled; otherwise GitHub.
+ * When cloud-workspaces is enabled and no explicit course default is saved,
+ * a course with no GitHub organization defaults to Forgejo and a course with
+ * one keeps GitHub.
+ */
+export function defaultGitProviderForCourse(course: CourseDefaultGitProviderInput | null | undefined): GitProviderName {
+  if (!course || !cloudWorkspacesEnabled(course.features)) return "github";
+  if (course.default_git_provider === "forgejo") return "forgejo";
+  if (course.default_git_provider === "github") return "github";
+  return course.github_org?.trim() ? "github" : "forgejo";
+}
+
 /**
  * Whether the form shows the Repository host picker. Only code assignments have a repository.
  * With the flag off the picker stays hidden, unless the saved assignment is already on Forgejo:
@@ -99,10 +119,7 @@ export const FORGEJO_UNSUPPORTED_SUBMISSION_MODES: Readonly<Record<string, strin
   pr: "Pull-request submissions are only read from GitHub."
 };
 
-/**
- * Checkbox settings that Forgejo can't use yet. The form shows them off and disabled. The
- * autograder is the opposite case, see forgejoAutograderLockedOn.
- */
+/** Checkbox settings that Forgejo can't use yet. The form shows them off and disabled. */
 export const FORGEJO_UNSUPPORTED_SETTINGS = {
   // Branch rules are applied by GitHub repository creation; nothing creates Forgejo repositories here.
   branch_protection: "Branch protection is only applied to GitHub repositories.",
@@ -132,28 +149,11 @@ export type SavedHostValues = {
 };
 
 /**
- * Why a Forgejo assignment keeps its autograder on. Forgejo has no push-direct submissions yet
- * (handleForgejoPush records checks only), so a push becomes a submission only through a grading
- * run. assignment-sync-autograder-workflow refuses the disable with the same reason.
- */
-export const FORGEJO_AUTOGRADER_REQUIRED_REASON =
-  "On Forgejo a push only becomes a submission through a grading run, so the autograder can't be turned off yet.";
-
-/**
  * True when an unsupported value should be shown as saved rather than overridden: the assignment
  * was already saved on Forgejo with it. Anything else is a new choice and follows the Forgejo rules.
  */
 export function keepsSavedForgejoValue(saved: SavedHostValues | undefined): boolean {
   return saved?.git_provider === "forgejo";
-}
-
-/**
- * Whether the autograder control is held on (FORGEJO_AUTOGRADER_REQUIRED_REASON). A Forgejo
- * assignment saved with it off, from before this rule, can still be turned on.
- */
-export function forgejoAutograderLockedOn(provider: string, saved: SavedHostValues | undefined): boolean {
-  if (provider !== "forgejo") return false;
-  return !(keepsSavedForgejoValue(saved) && saved?.has_autograder === false);
 }
 
 /** Why `mode` is disabled in the Repository configuration select, or null when it is offered. */

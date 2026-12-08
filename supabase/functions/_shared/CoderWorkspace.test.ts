@@ -140,6 +140,8 @@ class FakeCoder {
   failSecretWrite = false;
   failKeyDelete = false;
   noProviders = false;
+  /** Coder rejects CODER_API_TOKEN: the owner token expired past CODER_MAX_ADMIN_TOKEN_LIFETIME, or was revoked. */
+  failOwnerAuth = false;
 
   constructor(private clock: Clock) {}
 
@@ -263,6 +265,7 @@ class FakeCoder {
       }
       throw new Error(`fake Coder: no student-key route for ${method} ${path}`);
     }
+    if (this.failOwnerAuth) return json(401, { message: "API key expired." });
     if ((m = path.match(/^\/users\/([^/]+)\/secrets$/)) && method === "POST") {
       return json(403, { message: "Forbidden." });
     }
@@ -618,7 +621,7 @@ function setup() {
   const reported: unknown[] = [];
   const deps: Deps = {
     db,
-    coder: { url: CODER_URL, token: "owner-token", fetch: coder.fetch },
+    coder: { url: CODER_URL, token: "owner-token", ownerToken: "owner-token", fetch: coder.fetch },
     forgejo: { url: FORGEJO_URL, authorization: "Basic eA==", authSourceId: 1, fetch: forgejo.fetch },
     github: { url: "https://github.com", externalAuthId: "github" },
     report: (e) => reported.push(e),
@@ -679,6 +682,18 @@ Deno.test(
     assertEquals(coder.posts(/^\/users$/).length, 1, "no second create");
     assertEquals(coder.users.length, 2);
     assertEquals(coder.workspaces.length, 0, "no workspace before the student has signed in and linked Forgejo");
+  }
+);
+
+Deno.test(
+  "an expired CODER_API_TOKEN: a 401 from Coder is an operator error naming the token, not a generic 500",
+  async () => {
+    const { coder, deps } = setup();
+    coder.failOwnerAuth = true;
+    const err = await assertRejects(() => openWorkspace(deps, ALEX, { assignment_id: 41 }), UserVisibleError);
+    assertEquals(err.status, 502);
+    assert(err.details.includes("CODER_API_TOKEN"), err.details);
+    assert(err.details.includes("coder tokens create --lifetime"), err.details);
   }
 );
 
@@ -1032,6 +1047,7 @@ Deno.test("a failed build reports the build step and Coder's job error", async (
   const res = await openWorkspace(deps, ALEX, { assignment_id: 41 });
   assertEquals(res.status, "failed");
   assertEquals(res.step, "build");
+  assert(res.message!.includes("capacity is full"));
   assertEquals(res.failure, {
     step: "build",
     script: null,
@@ -2349,6 +2365,20 @@ Deno.test("github: a repository on GitHub clones from github.com and mints no Fo
   );
 });
 
+Deno.test("github: a linked GitHub account commits as its no-reply address", async () => {
+  const { coder, deps } = setup();
+  githubProvider(coder);
+  const linked: Caller = { ...ALEX, githubUserId: "583231", githubUsername: "alexkim" };
+  await openWorkspace(deps, linked, { assignment_id: 42 });
+  signInAndLink(coder, linked);
+  const res = await openWorkspace(deps, linked, { assignment_id: 42 });
+  assertEquals(res.status, "starting");
+  assertEquals(coder.secrets[res.coder_user_id!].git_email, {
+    value: "583231+alexkim@users.noreply.github.com\n",
+    file_path: "/home/coder/.git-email"
+  });
+});
+
 Deno.test("github: a commit email key that couldn't be deleted doesn't block the next open's", async () => {
   const { coder, deps } = setup();
   githubProvider(coder);
@@ -2589,16 +2619,21 @@ Deno.test("credentials: a status read that finishes a restart stores a token bef
   );
 });
 
-Deno.test("credentials: no Forgejo account yet: credentials_unavailable, and nothing is built", async () => {
-  const { coder, db, deps } = setup();
+Deno.test("credentials: no Forgejo account yet: credentials_unavailable, reported, and nothing is built", async () => {
+  const { coder, db, deps, reported } = setup();
   coder.noProviders = true;
   delete db.forgejoLogins[ALEX.userId];
   await openWorkspace(deps, ALEX, { assignment_id: 41 });
   coder.users.find((u) => u.email === coderEmail(ALEX.userId))!.subject = ALEX.userId;
+  const before = reported.length;
   const res = await openWorkspace(deps, ALEX, { assignment_id: 41 });
   assertEquals(res.status, "credentials_unavailable");
   assertEquals(coder.workspaces.length, 0);
   assertEquals(coder.keys.length, 0);
+  // A 200 never reaches the HTTP error metrics, so the report is the only signal.
+  assertEquals(reported.length, before + 1);
+  assert(!String(reported[before]).includes(ALEX.userId));
+  assert(!String(reported[before]).includes(ALEX.email));
 });
 
 Deno.test("credentials: a failed mint or secret write is reported, builds nothing, and leaves no key", async () => {
@@ -2838,4 +2873,57 @@ Deno.test("credentials: a commit email that can't be written stops the start, so
     coder.keys.every((k) => k.deleted),
     "the short-lived key is deleted"
   );
+});
+
+Deno.test("Coder API failures have actionable messages at the request boundary", async () => {
+  for (const [status, text] of [
+    [400, "capacity"],
+    [402, "capacity"],
+    [403, "permissions"],
+    [404, "template"],
+    [409, "Wait"],
+    [500, "temporarily unavailable"],
+    [503, "temporarily unavailable"]
+  ] as const) {
+    const { deps } = setup();
+    deps.coder.fetch = () =>
+      Promise.resolve(
+        new Response(JSON.stringify({ message: status === 400 ? "Workspace quota exceeded" : "raw Coder detail" }), {
+          status
+        })
+      );
+    const err = await assertRejects(
+      () => withinBudget(startBudget(3000), () => openWorkspace(deps, ALEX, { assignment_id: 41 })),
+      UserVisibleError
+    );
+    assert(err.details.includes(text), err.details);
+  }
+});
+
+Deno.test("GitHub template must declare the configured external auth provider", async () => {
+  const { coder, deps } = setup();
+  coder.noProviders = true;
+  const err = await assertRejects(() => openWorkspace(deps, ALEX, { assignment_id: 42 }), UserVisibleError);
+  assertEquals(err.status, 503);
+  assert(err.details.includes("CODER_GITHUB_AUTH_ID"));
+  assertEquals(coder.workspaces.length, 0);
+});
+
+Deno.test("GitHub status reports disabled external auth before offering open", async () => {
+  const { coder, deps } = setup();
+  deps.github = null;
+  const res = await workspaceStatus(deps, ALEX, { assignment_id: 42 });
+  assertEquals(res.status, "unavailable");
+  assertEquals(coder.calls.length, 0);
+});
+
+Deno.test("scheduling failures explain capacity while retaining raw logs", async () => {
+  const { coder, deps } = setup();
+  await openWorkspace(deps, ALEX, { assignment_id: 41 });
+  signInAndLink(coder, ALEX);
+  coder.nextBuildStatus = "failed";
+  coder.nextJobError = "0/3 nodes are available: Insufficient cpu";
+  const res = await openWorkspace(deps, ALEX, { assignment_id: 41 });
+  assert(res.message!.includes("capacity is full"));
+  assertEquals(res.failure!.log_lines, [coder.nextJobError]);
 });

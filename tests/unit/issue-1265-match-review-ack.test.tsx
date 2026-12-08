@@ -14,7 +14,7 @@ const mockWrites: Op[][] = [];
 function mockChain(table: string) {
   const ops: Op[] = [];
   const chain: Record<string, unknown> = {};
-  for (const method of ["select", "eq", "is", "order", "not", "maybeSingle", "update", "single"])
+  for (const method of ["select", "eq", "in", "is", "order", "not", "maybeSingle", "update", "single"])
     chain[method] = (...args: unknown[]) => {
       ops.push([method, ...args]);
       return chain;
@@ -32,6 +32,13 @@ jest.mock("@/utils/supabase/client", () => ({
 const mockToastError = jest.fn();
 jest.mock("@/components/ui/toaster", () => ({
   toaster: { success: jest.fn(), error: (...a: unknown[]) => mockToastError(...a) }
+}));
+
+// Staff error messages pick their wording from useIsInstructor (useStaffErrorRole), which needs a
+// ClassProfileProvider; this renders the page without one.
+jest.mock("@/hooks/useClassProfiles", () => ({
+  ...jest.requireActual("@/hooks/useClassProfiles"),
+  useIsInstructor: () => true
 }));
 
 import MatchReview from "@/app/course/[course_id]/manage/assignments/[assignment_id]/exam/MatchReview";

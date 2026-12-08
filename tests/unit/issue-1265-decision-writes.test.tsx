@@ -19,7 +19,7 @@ let mockRows: Record<string, unknown>[] = [];
 function mockChain(table: string) {
   const ops: Op[] = [];
   const chain: Record<string, unknown> = {};
-  for (const method of ["select", "eq", "is", "order", "not", "maybeSingle", "update", "single", "limit"])
+  for (const method of ["select", "eq", "in", "is", "order", "not", "maybeSingle", "update", "single", "limit"])
     chain[method] = (...args: unknown[]) => {
       ops.push([method, ...args]);
       return chain;
@@ -52,6 +52,13 @@ jest.mock("@/utils/supabase/client", () => ({
 const mockToastError = jest.fn();
 jest.mock("@/components/ui/toaster", () => ({
   toaster: { success: jest.fn(), error: (...a: unknown[]) => mockToastError(...a) }
+}));
+
+// Staff error messages pick their wording from useIsInstructor (useStaffErrorRole), which needs a
+// ClassProfileProvider; this renders the page without one.
+jest.mock("@/hooks/useClassProfiles", () => ({
+  ...jest.requireActual("@/hooks/useClassProfiles"),
+  useIsInstructor: () => true
 }));
 
 import MatchReview from "@/app/course/[course_id]/manage/assignments/[assignment_id]/exam/MatchReview";
@@ -92,6 +99,7 @@ test("Confirm anyway is conditional on the student, name and SIS id that were sh
     expect.arrayContaining([
       ["update", { match_status: "confirmed" }],
       ["eq", "id", 1],
+      ["in", "match_status", ["suggested", "confirmed"]],
       ["eq", "matched_profile_id", "p1"],
       ["eq", "detected_name", "ALPHA TESTER"],
       ["eq", "detected_sis_id", "001234"]
@@ -110,6 +118,7 @@ test("a one-click confirm also requires the shown name; a name that changed unde
   await waitFor(() => expect(mockWrites).toHaveLength(1));
   expect(mockWrites[0]).toEqual(
     expect.arrayContaining([
+      ["in", "match_status", ["suggested", "confirmed"]],
       ["eq", "detected_name", "Tester, Alpha"],
       ["is", "detected_sis_id", null]
     ])
@@ -121,12 +130,36 @@ test("a one-click confirm also requires the shown name; a name that changed unde
   );
 });
 
+test("a skipped exam can be confirmed, but only while it is still skipped", async () => {
+  // Another grader's newer Skip makes a Confirm from an older screen match nothing (#1270); a grader who
+  // sees the Skip can still confirm deliberately. Equivalent names, so one click writes.
+  mockRows = [row(1, { matched_profile_id: "p3", match_status: "skipped", detected_name: "Alpha Tester" })];
+  review();
+  await screen.findByText("skipped");
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Confirm" })));
+  await waitFor(() => expect(mockWrites).toHaveLength(1));
+  expect(mockWrites[0]).toEqual(
+    expect.arrayContaining([
+      ["update", { match_status: "confirmed" }],
+      ["in", "match_status", ["skipped", "confirmed"]],
+      ["eq", "matched_profile_id", "p3"]
+    ])
+  );
+  expect(mockToastError).not.toHaveBeenCalled();
+});
+
 test("picking a student and skipping apply only to the exam as shown, and a miss is reported", async () => {
   mockRows = [row(1, { matched_profile_id: null, match_status: "unmatched", detected_name: "Dana Lee" })];
   review();
   await screen.findByText("Dana Lee", { selector: "p" });
   mockWriteResult = async () => ({ data: [], error: null });
-  await act(async () => fireEvent.change(screen.getByRole("combobox"), { target: { value: "p2" } }));
+  // #1270's searchable picker: type, then choose with Enter.
+  const picker = screen.getByRole("combobox");
+  await waitFor(() => expect(picker).not.toBeDisabled());
+  fireEvent.focus(picker);
+  fireEvent.change(picker, { target: { value: "Dana" } });
+  await screen.findAllByRole("option");
+  await act(async () => fireEvent.keyDown(picker, { key: "Enter", code: "Enter" }));
   await waitFor(() => expect(mockWrites).toHaveLength(1));
   expect(mockWrites[0]).toEqual(
     expect.arrayContaining([

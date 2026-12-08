@@ -20,7 +20,9 @@ import {
 import type { GitHubCleanupStrategy, GitHubRepoTarget } from "./repositoryCleanup.ts";
 import {
   assertForgejoRepositoriesHaveOnlyTemplateCommits,
-  deleteForgejoRepositoriesSynchronously
+  deleteForgejoRepositoriesSynchronously,
+  forgejoUntouchedRecheck,
+  type HandoutBaseline
 } from "./forgejoCleanup.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
 
@@ -248,6 +250,7 @@ async function deleteAssignment(req: Request, scope: Sentry.Scope): Promise<Assi
   await assertNoReleasedSubmissionReviews(adminSupabase, assignment_id);
   // A Forgejo assignment's student repos and handout are on Forgejo; its grader repo stays on GitHub (D6).
   const forgejo = assignment.git_provider === "forgejo" ? forgejoConfig() : null;
+  let forgejoBaseline: HandoutBaseline | null = null;
   if (assignment.git_provider === "forgejo") {
     if (!forgejo) {
       throw new UserVisibleError("Cannot delete a Forgejo assignment: Forgejo is not configured on this server.", 400);
@@ -256,7 +259,11 @@ async function deleteAssignment(req: Request, scope: Sentry.Scope): Promise<Assi
     if (handout) {
       await assertForgejoCourseOrg(adminSupabase, class_id, handout.split("/")[0]);
     }
-    await assertForgejoRepositoriesHaveOnlyTemplateCommits(forgejo, assignmentRepositories, handout || null);
+    forgejoBaseline = await assertForgejoRepositoriesHaveOnlyTemplateCommits(
+      forgejo,
+      assignmentRepositories,
+      handout || null
+    );
   } else {
     await assertRepositoriesHaveOnlyTemplateCommits(assignmentRepositories, assignment.template_repo);
   }
@@ -371,9 +378,15 @@ async function deleteAssignment(req: Request, scope: Sentry.Scope): Promise<Assi
     githubRepositoriesSkipped += synchronousCleanup.skipped;
   }
 
+  const forgejoCleanupConfig = forgejo ?? forgejoConfig();
   const forgejoCleanup =
     cleanupStrategy === "delete_synchronously"
-      ? await deleteForgejoRepositoriesSynchronously(adminSupabase, forgejo ?? forgejoConfig(), forgejoTargets)
+      ? await deleteForgejoRepositoriesSynchronously(
+          adminSupabase,
+          forgejoCleanupConfig,
+          forgejoTargets,
+          forgejoUntouchedRecheck(forgejoCleanupConfig, forgejoBaseline, assignmentRepositories)
+        )
       : { deleted: 0, queued: forgejoTargets.length, skipped: 0 };
 
   const baseMessage =
