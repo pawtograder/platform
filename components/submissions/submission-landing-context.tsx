@@ -8,9 +8,21 @@ import { createContext, useContext } from "react";
  * redirects. `ready` is false while that decision can still change, so the page waits instead of
  * redirecting to Autograder Detail and then again to Grade.
  */
-export type SubmissionLanding = { ready: boolean; landOnGrade: boolean };
+export type SubmissionLanding = {
+  ready: boolean;
+  landOnGrade: boolean;
+  /**
+   * Set once the user has started a navigation of their own (clicked a tab or any link, or gone
+   * back). The layout records it because it is mounted, with its tabs, before the index page is.
+   */
+  superseded: { current: boolean };
+};
 
-export const SubmissionLandingContext = createContext<SubmissionLanding>({ ready: true, landOnGrade: false });
+export const SubmissionLandingContext = createContext<SubmissionLanding>({
+  ready: true,
+  landOnGrade: false,
+  superseded: { current: false }
+});
 
 export function useSubmissionLanding(): SubmissionLanding {
   return useContext(SubmissionLandingContext);

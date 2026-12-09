@@ -2160,10 +2160,36 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
       document.title = `${assignment?.title} - Submission #${submission.ordinal} - Pawtograder`;
     }
   }, [assignment, isGraderOrInstructor, submitter, submission]);
+  // The index page's landing redirect may wait on the feedback lookup. Record any navigation the
+  // user starts meanwhile (a tab, any link, including the switcher's portalled list, or Back) so
+  // that redirect never overrides it. Reset on arriving at the bare submission URL.
+  const landingSuperseded = useRef(false);
+  const isIndexPath = SUBMISSION_INDEX_PATH.test(pathname);
+  useEffect(() => {
+    if (isIndexPath) landingSuperseded.current = false;
+  }, [isIndexPath, pathname]);
+  useEffect(() => {
+    const onClick = (event: MouseEvent) => {
+      const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
+      // A link to another submission's bare URL starts a fresh landing rather than overriding one.
+      if (link && !SUBMISSION_INDEX_PATH.test(new URL(link.getAttribute("href") ?? "", window.location.href).pathname))
+        landingSuperseded.current = true;
+    };
+    const onPopState = () => {
+      landingSuperseded.current = true;
+    };
+    document.addEventListener("click", onClick, true);
+    window.addEventListener("popstate", onPopState);
+    return () => {
+      document.removeEventListener("click", onClick, true);
+      window.removeEventListener("popstate", onPopState);
+    };
+  }, []);
   const landing = useMemo(
     () => ({
       ready: isGraderOrInstructor || Boolean(gradingReviewForDefault?.released) || feedbackLoaded,
-      landOnGrade: studentLandsOnGrade
+      landOnGrade: studentLandsOnGrade,
+      superseded: landingSuperseded
     }),
     [isGraderOrInstructor, gradingReviewForDefault?.released, feedbackLoaded, studentLandsOnGrade]
   );
@@ -2557,6 +2583,8 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
     </SubmissionLandingContext.Provider>
   );
 }
+
+const SUBMISSION_INDEX_PATH = /\/submissions\/\d+\/?$/;
 
 export default function SubmissionsLayoutWrapper({
   children,

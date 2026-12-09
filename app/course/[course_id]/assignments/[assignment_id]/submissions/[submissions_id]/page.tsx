@@ -17,7 +17,7 @@ export default function SubmissionsView() {
   const hasGraderOutput = submissionHasGraderOutput(submission?.grader_results);
   // Decided by the submission layout: students land on Grade when this submission has released
   // feedback (a released grade or released comments on any non-self review).
-  const { ready: landingReady, landOnGrade } = useSubmissionLanding();
+  const { ready: landingReady, landOnGrade, superseded } = useSubmissionLanding();
   // Never strand the page on this blank index route: if the lookup is slow or fails, land on the
   // tab chosen without it.
   const [waitedTooLong, setWaitedTooLong] = useState(false);
@@ -29,7 +29,8 @@ export default function SubmissionsView() {
   const ready = landingReady || waitedTooLong;
 
   useEffect(() => {
-    if (!submission || !ready) {
+    // A navigation the user already started must win: replacing the URL now would cancel it.
+    if (!submission || !ready || superseded.current) {
       return;
     }
 
@@ -43,7 +44,18 @@ export default function SubmissionsView() {
       queryString ? `?${queryString}` : ""
     }`;
     router.replace(redirectUrl);
-  }, [router, course_id, assignment_id, submissions_id, searchParams, submission, hasGraderOutput, ready, landOnGrade]);
+  }, [
+    router,
+    course_id,
+    assignment_id,
+    submissions_id,
+    searchParams,
+    submission,
+    hasGraderOutput,
+    ready,
+    landOnGrade,
+    superseded
+  ]);
 
   return <div></div>;
 }
