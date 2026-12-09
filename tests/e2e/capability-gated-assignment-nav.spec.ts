@@ -1,7 +1,8 @@
 /**
  * User study 2, finding 1 (#1010): a TA sees only the Manage Assignments pages their role can use.
- * Each assignment side-menu item follows its capability, a saved link to a page the role can't use
- * says so instead of redirecting (QA I-7), Grading Assignments opens on a tab the TA can use (QA
+ * Each assignment side-menu item follows its capability, except the pages every grader can read
+ * (Manage Due Date Exceptions, Grading Assignments, Manage Groups). A saved link to a page the role
+ * can't use says so instead of redirecting (QA I-7), Grading Assignments opens on a tab the TA can use (QA
  * A-1), Sync Staff Team is for instructors only (QA A-2), and the Manage Assignments tab shows only
  * with at least one of its capabilities. Instructors see every item.
  */
@@ -99,14 +100,15 @@ test.describe("Manage Assignments shows a TA only what their role can use", () =
       "Assignment Home",
       "Configure Rubric",
       "Manage Due Date Exceptions",
-      "Grading Assignments"
+      "Grading Assignments",
+      "Manage Groups"
     ]);
     await expect(page.getByRole("link", { name: "Manage Assignments" }).first()).toBeVisible();
   });
 
   test("a Lab TA who opens a saved link to a page they can't use is told so, with a way back", async ({ page }) => {
     await loginAsUser(page, labTa, course);
-    for (const subpage of ["edit", "test", "groups", "regrade-requests", "repositories", "test-insights"]) {
+    for (const subpage of ["edit", "test", "regrade-requests", "repositories", "test-insights"]) {
       await page.goto(`${assignmentUrl()}/${subpage}`);
       await expect(page.getByRole("heading", { name: NO_ACCESS }), subpage).toBeVisible({ timeout: 60_000 });
       await expect(page, subpage).toHaveURL(new RegExp(`${assignmentUrl()}/${subpage}$`));
@@ -121,7 +123,14 @@ test.describe("Manage Assignments shows a TA only what their role can use", () =
   test("a TA who can grade can try the assignment, but Test Insights needs Manage assignments", async ({ page }) => {
     await loginAsUser(page, gradingTa, course);
     await gotoLoaded(page, assignmentUrl(), /^Assignment:/);
-    await expect(sideMenu(page).getByRole("link")).toHaveText(["Assignment Home", "Test Assignment"]);
+    // Due date exceptions, grading assignments and groups are readable by every grader.
+    await expect(sideMenu(page).getByRole("link")).toHaveText([
+      "Assignment Home",
+      "Test Assignment",
+      "Manage Due Date Exceptions",
+      "Grading Assignments",
+      "Manage Groups"
+    ]);
     await page.goto(`${assignmentUrl()}/test-insights`);
     await expect(page.getByRole("heading", { name: NO_ACCESS })).toBeVisible({ timeout: 60_000 });
   });

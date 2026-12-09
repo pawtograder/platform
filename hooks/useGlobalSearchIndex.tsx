@@ -133,9 +133,9 @@ const ASSIGNMENT_STAFF_SUBPAGES: {
     capability: ["manage_student_repositories", "manage_assignments"]
   },
   { label: "Rerun Autograder", path: "/rerun-autograder", instructorOnly: true },
-  { label: "Manage Due Date Exceptions", path: "/due-date-exceptions", capability: "grant_extensions" },
-  { label: "Grading Assignments", path: "/reviews", capability: "manage_review_assignments" },
-  { label: "Manage Groups", path: "/groups", capability: ["manage_groups", "publish_groups"] },
+  { label: "Manage Due Date Exceptions", path: "/due-date-exceptions" },
+  { label: "Grading Assignments", path: "/reviews" },
+  { label: "Manage Groups", path: "/groups" },
   { label: "Manage Regrade Requests", path: "/regrade-requests", capability: "handle_regrades" },
   { label: "Security Audit", path: "/security", instructorOnly: true },
   { label: "Test Insights", path: "/test-insights", capability: "manage_assignments" }

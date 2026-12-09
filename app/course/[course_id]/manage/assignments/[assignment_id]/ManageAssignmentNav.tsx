@@ -114,21 +114,23 @@ const LinkItems = (courseId: number, assignmentId: number): NavItem[] => [
   {
     label: "Manage Due Date Exceptions",
     href: `/course/${courseId}/manage/assignments/${assignmentId}/due-date-exceptions`,
-    icon: FaCalendar,
-    capability: "grant_extensions"
+    // Readable by all staff; the actions on the page need grant_extensions.
+    icon: FaCalendar
   },
   {
     label: "Grading Assignments",
     href: `/course/${courseId}/manage/assignments/${assignmentId}/reviews`,
     icon: FaSearch,
-    capability: "manage_review_assignments",
+    // Graders without manage_review_assignments see their own assignments here, read-only.
+    instructorsOnly: "graderOrInstructor",
     types: ["code", "quiz", "exam"]
   },
   {
     label: "Manage Groups",
     href: `/course/${courseId}/manage/assignments/${assignmentId}/groups`,
     icon: FaUsers,
-    capability: ["manage_groups", "publish_groups"],
+    // Readable by all staff; editing needs manage_groups and publishing publish_groups.
+    instructorsOnly: "graderOrInstructor",
     types: ["code"]
   },
   {
