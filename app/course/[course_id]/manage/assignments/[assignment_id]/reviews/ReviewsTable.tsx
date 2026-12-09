@@ -8,7 +8,7 @@ import PersonName from "@/components/ui/person-name";
 import { PopConfirm } from "@/components/ui/popconfirm";
 import { toaster } from "@/components/ui/toaster";
 import { useActiveSubmissions, useAssignmentController, useRubricParts, useRubrics } from "@/hooks/useAssignment";
-import { useCapability, useCapabilityOnceLoaded, useClassProfiles } from "@/hooks/useClassProfiles";
+import { useCapability, useCapabilityOnceLoaded, useClassProfiles, useIsInstructor } from "@/hooks/useClassProfiles";
 import { useCourseController } from "@/hooks/useCourseController";
 import { useVirtualizedRowWindow } from "@/hooks/useVirtualizedRowWindow";
 import { useTableControllerTable } from "@/hooks/useTableControllerTable";
@@ -79,8 +79,10 @@ export default function ReviewsTable({
   const canManageReviews = useCapability("manage_review_assignments");
   // Undefined until the capabilities load, so the table waits instead of loading the wrong rows.
   const canManageReviewsLoaded = useCapabilityOnceLoaded("manage_review_assignments");
+  const isInstructor = useIsInstructor();
   // Staff without manage_review_assignments see only the grading assigned to them, read-only (#1010).
-  const ownAssignmentsOnly = canManageReviewsLoaded === false;
+  // Instructors see every grader's assignments, even if the capability lookup fails.
+  const ownAssignmentsOnly = !isInstructor && canManageReviewsLoaded === false;
   const { classRealTimeController, userRolesWithProfiles, assignmentDueDateExceptions, assignmentGroupsWithMembers } =
     useCourseController();
   const assignmentController = useAssignmentController();
