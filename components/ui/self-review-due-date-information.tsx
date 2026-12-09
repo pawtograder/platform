@@ -14,7 +14,12 @@ import { HStack, Text, VStack } from "@chakra-ui/react";
 import { addHours } from "date-fns";
 import { useState } from "react";
 
-export default function SelfReviewDueDateInformation() {
+/**
+ * When the self review is due and, if the assignment allows it, the button to finalize early.
+ * `compact` is the one-line form for the submission header: the due date as a short label beside
+ * the button (the button's confirmation still explains that finalizing locks the submission).
+ */
+export default function SelfReviewDueDateInformation({ variant = "full" }: { variant?: "full" | "compact" } = {}) {
   const settings = useSelfReviewSettings();
   const selfReviewRubric = useRubric("self-review");
   const myReviewAssignments = useMyReviewAssignments();
@@ -32,6 +37,25 @@ export default function SelfReviewDueDateInformation() {
 
   if (!settings.enabled || !myReviews || !assignment || isGrader) {
     return <></>;
+  }
+  if (!selfReviewAssignment && variant === "compact") {
+    return (
+      <HStack gap={2} flexWrap="wrap" data-testid="self-review-header-action">
+        <Text fontSize="sm" color="fg.muted">
+          Self-review due <TimeZoneAwareDate date={selfReviewDueDate} format="MMM d, h:mm a" />
+        </Text>
+        {settings.allow_early && (
+          <FinalizeSubmissionEarly
+            assignment={assignment}
+            private_profile_id={private_profile_id}
+            enabled={settings.allow_early}
+            setLoading={setIsLoading}
+            loading={isLoading}
+            compact
+          />
+        )}
+      </HStack>
+    );
   }
   if (!selfReviewAssignment) {
     if (settings.allow_early) {

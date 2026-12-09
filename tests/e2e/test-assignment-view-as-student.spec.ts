@@ -294,7 +294,7 @@ test.describe("Test Assignment student preview", () => {
     const banner = page.getByRole("alert", { name: "Viewing as student" });
     await expect(banner).toBeVisible();
     await expect(banner).toContainText("Previewing your own submission as a student");
-    await expect(page.getByRole("button", { name: "Submission History" })).toBeVisible();
+    await expect(page.getByTestId("submission-switcher")).toBeVisible();
     await expect(page.getByRole("button", { name: "Commit History" })).toHaveCount(0);
     await expect(page.getByText("Student's Due Date:")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Course Settings menu" })).toHaveCount(0);

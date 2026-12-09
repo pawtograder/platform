@@ -92,8 +92,8 @@ test.describe("Submission history review realtime (issue #598)", () => {
     await page.waitForLoadState("networkidle");
     await dismissTimeZonePreferenceModal(page, 10_000);
 
-    // Open the submission history popover.
-    const historyButton = page.getByRole("button", { name: "Submission History" });
+    // Open the submission switcher's list (it replaced the "Submission History" popover).
+    const historyButton = page.getByTestId("submission-switcher");
     await expect(historyButton).toBeVisible({ timeout: 30_000 });
     await historyButton.click();
 
@@ -103,7 +103,7 @@ test.describe("Submission history review realtime (issue #598)", () => {
     // that regressed in #598.
     const historyPopover = page
       .locator('[data-scope="popover"][data-part="content"]')
-      .filter({ hasText: "Submission History" });
+      .filter({ hasText: "Your submissions" });
     await expect(historyPopover).toBeVisible({ timeout: 15_000 });
 
     // Wait for the history row to load (autograder score 5/10 from the prebaked

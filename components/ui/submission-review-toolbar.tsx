@@ -10,8 +10,7 @@ import {
   useRubricCriteriaByRubric,
   useRubricParts,
   useRubrics,
-  useRubricWithParts,
-  useSelfReviewSettings
+  useRubricWithParts
 } from "@/hooks/useAssignment";
 import {
   Box,
@@ -57,7 +56,6 @@ import { useCallback, useMemo, useState } from "react";
 import { FaRegCheckCircle } from "react-icons/fa";
 import { useRouter } from "next/navigation";
 import PersonName from "./person-name";
-import SelfReviewDueDateInformation from "./self-review-due-date-information";
 import { toaster } from "./toaster";
 
 function ActiveReviewPicker() {
@@ -809,11 +807,8 @@ function CompletedReviewHistory({ excludeReviewAssignmentId }: { excludeReviewAs
 
 export default function SubmissionReviewToolbar() {
   const writableReviews = useWritableSubmissionReviews();
-  const selfReviewSettings = useSelfReviewSettings();
   const activeReviewAssignmentId = useActiveReviewAssignmentId();
-  const isStudent = useIsStudent();
   const ignoreAssignedReview = useIgnoreAssignedReview();
-  const canSubmitEarlyForSelfReview = selfReviewSettings.enabled && selfReviewSettings.allow_early && isStudent;
 
   // Check if there's an active, incomplete review assignment
   const activeReviewAssignment = useReviewAssignment(activeReviewAssignmentId);
@@ -822,7 +817,6 @@ export default function SubmissionReviewToolbar() {
   if (
     !ignoreAssignedReview &&
     (!writableReviews || writableReviews.length === 0 || writableReviews.length === 1) &&
-    !canSubmitEarlyForSelfReview &&
     !activeReviewAssignmentId
   ) {
     return <></>;
@@ -830,7 +824,8 @@ export default function SubmissionReviewToolbar() {
 
   return (
     <Box w="100%" p={2} borderRadius="md" borderWidth="1px" borderColor="border.info" bg="bg.info">
-      <SelfReviewDueDateInformation />
+      {/* The self-review due date and "Finalize Submission Early" live in the submission header
+          (SelfReviewDueDateInformation variant="compact"), beside the submission they act on. */}
       <VStack w="100%" alignItems="flex-start" gap={2}>
         {writableReviews && writableReviews.length > 1 && <ActiveReviewPicker />}
         <ReviewAssignmentActions />

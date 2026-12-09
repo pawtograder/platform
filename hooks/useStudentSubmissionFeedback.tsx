@@ -46,15 +46,24 @@ export function useStudentSubmissionFeedback({
     let cancelled = false;
     const supabase = createClient();
     (async () => {
-      const { data, error } = await supabase.rpc("get_student_submission_feedback", {
-        p_class_id: classId,
-        ...(privateProfileId ? { p_student_profile_id: privateProfileId } : {}),
-        ...(assignmentId != null ? { p_assignment_id: assignmentId } : {}),
-        ...(assignmentGroupId != null ? { p_assignment_group_id: assignmentGroupId } : {})
-      });
+      let data: unknown;
+      let error: unknown;
+      try {
+        ({ data, error } = await supabase.rpc("get_student_submission_feedback", {
+          p_class_id: classId,
+          ...(privateProfileId ? { p_student_profile_id: privateProfileId } : {}),
+          ...(assignmentId != null ? { p_assignment_id: assignmentId } : {}),
+          ...(assignmentGroupId != null ? { p_assignment_group_id: assignmentGroupId } : {})
+        }));
+      } catch (thrown) {
+        error = thrown;
+      }
       if (cancelled) return;
       if (error) {
         Sentry.captureException(error);
+        // Fail open: callers wait for a result before choosing a landing tab, so report "nothing
+        // found" rather than leaving them waiting.
+        setSummary((prev) => prev ?? new Map());
         return;
       }
       setSummary(
