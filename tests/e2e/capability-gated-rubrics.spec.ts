@@ -1,7 +1,7 @@
 /**
  * #1010: editing rubrics needs manage_rubrics (20261123150300_rubrics_by_capability.sql). Without
- * it the Configure Rubric nav item is hidden, and opening the rubric page by URL sends you back to
- * the assignment page. A Head TA on a custom role with manage_rubrics sees it and can save a rubric.
+ * it the Configure Rubric nav item is hidden, and opening the rubric page by URL says the viewer has
+ * no access, with a link to the assignment page. A Head TA on a custom role with manage_rubrics sees it and can save a rubric.
  * Instructors see no change.
  *
  * The default instructor role holds manage_rubrics, the default grader role doesn't.
@@ -70,13 +70,13 @@ test.describe("rubric editing gated by manage_rubrics", () => {
   // useCapability is false while loading, so "hidden" only means something once the answer is in.
   // ClassCapabilitiesProvider adds data-capabilities-loaded in the same render that applies the
   // answer. It also adds it, with no capabilities, after the lookup fails a few times, so this first
-  // waits for a successful lookup. "Manage Groups" showing means the nav has rendered.
-  async function openGroupsPage(page: Page) {
+  // waits for a successful lookup. "Assignment Home" showing means the nav has rendered.
+  async function openAssignmentHome(page: Page) {
     const capabilities = capabilityLookup(page);
-    await gotoCourseUrlWhenHeadingVisible(page, `${assignmentUrl()}/groups`, "Configure Groups");
+    await gotoCourseUrlWhenHeadingVisible(page, assignmentUrl(), "Assignment:");
     await capabilities;
     await expect(page.locator('[data-capabilities-loaded="true"]').first()).toBeAttached();
-    await expect(page.getByRole("link", { name: "Manage Groups" }).first()).toBeVisible();
+    await expect(page.getByRole("link", { name: "Assignment Home" }).first()).toBeVisible();
   }
 
   // The manage layout renders the page twice (mobile and desktop); the region picks the visible copy.
@@ -84,16 +84,18 @@ test.describe("rubric editing gated by manage_rubrics", () => {
 
   test("a grader doesn't see Configure Rubric", async ({ page }) => {
     await loginAsUser(page, grader, course);
-    await openGroupsPage(page);
+    await openAssignmentHome(page);
     await expect(page.getByRole("link", { name: "Configure Rubric" })).toHaveCount(0);
   });
 
-  test("a grader who opens the rubric page by URL is sent back to the assignment page", async ({ page }) => {
+  test("a grader who opens the rubric page by URL is told they have no access", async ({ page }) => {
     await loginAsUser(page, grader, course);
-    const capabilities = capabilityLookup(page);
     await page.goto(`${assignmentUrl()}/rubric`);
-    await capabilities;
-    await expect(page).toHaveURL(new RegExp(`${assignmentUrl()}$`));
+    await expect(page.getByRole("heading", { name: "You do not have access to this page" })).toBeVisible({
+      timeout: 60_000
+    });
+    await expect(page).toHaveURL(new RegExp(`${assignmentUrl()}/rubric$`));
+    await expect(page.getByRole("link", { name: "Go to Assignment Home" })).toHaveAttribute("href", assignmentUrl());
     await expect(rubricEditor(page)).toHaveCount(0);
   });
 
@@ -106,13 +108,13 @@ test.describe("rubric editing gated by manage_rubrics", () => {
 
   test("an instructor still sees Configure Rubric", async ({ page }) => {
     await loginAsUser(page, instructor, course);
-    await openGroupsPage(page);
+    await openAssignmentHome(page);
     await expect(page.getByRole("link", { name: "Configure Rubric" }).first()).toBeVisible();
   });
 
   test("a Head TA with manage_rubrics sees Configure Rubric and saves an edit", async ({ page }) => {
     await loginAsUser(page, headTa, course);
-    await openGroupsPage(page);
+    await openAssignmentHome(page);
     await page.getByRole("link", { name: "Configure Rubric" }).first().click();
 
     await rubricEditor(page)

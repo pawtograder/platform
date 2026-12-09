@@ -1,12 +1,11 @@
-import { userHasClassCapability } from "@/lib/ssrUtils";
-import { redirect } from "next/navigation";
+import { RequireClassCapability } from "@/components/course/require-class-capability";
 import type { ReactNode } from "react";
 
 export const metadata = {
   title: "Edit Rubric"
 };
 
-// Editing a rubric needs manage_rubrics (#1010); without it, back to the assignment page.
+// Editing a rubric needs manage_rubrics (#1010). Without it, the page says so instead of redirecting.
 // manage/layout.tsx has already turned away non-staff and view-as.
 export default async function RubricLayout({
   children,
@@ -16,8 +15,14 @@ export default async function RubricLayout({
   params: Promise<{ course_id: string; assignment_id: string }>;
 }) {
   const { course_id, assignment_id } = await params;
-  if (!(await userHasClassCapability(Number.parseInt(course_id, 10), "manage_rubrics"))) {
-    redirect(`/course/${course_id}/manage/assignments/${assignment_id}`);
-  }
-  return <>{children}</>;
+  return (
+    <RequireClassCapability
+      courseId={Number.parseInt(course_id, 10)}
+      capability={"manage_rubrics"}
+      fallbackHref={`/course/${course_id}/manage/assignments/${assignment_id}`}
+      fallbackLabel="Go to Assignment Home"
+    >
+      {children}
+    </RequireClassCapability>
+  );
 }
