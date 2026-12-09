@@ -3971,6 +3971,73 @@ export type Database = {
           }
         ];
       };
+      exam_template_extraction_jobs: {
+        Row: {
+          class_id: number;
+          created_at: string;
+          created_by: string | null;
+          error: Pii<"free_text", string> | null;
+          exam_id: number;
+          finished_at: string | null;
+          groups_done: number;
+          groups_total: number | null;
+          id: number;
+          result: Pii<"free_text", Json> | null;
+          started_at: string | null;
+          status: string;
+        };
+        Insert: {
+          class_id: number;
+          created_at?: string;
+          created_by?: string | null;
+          error?: string | null;
+          exam_id: number;
+          finished_at?: string | null;
+          groups_done?: number;
+          groups_total?: number | null;
+          id?: number;
+          result?: Json | null;
+          started_at?: string | null;
+          status?: string;
+        };
+        Update: {
+          class_id?: number;
+          created_at?: string;
+          created_by?: string | null;
+          error?: string | null;
+          exam_id?: number;
+          finished_at?: string | null;
+          groups_done?: number;
+          groups_total?: number | null;
+          id?: number;
+          result?: Json | null;
+          started_at?: string | null;
+          status?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "exam_template_extraction_jobs_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "exam_template_extraction_jobs_created_by_fkey";
+            columns: ["created_by"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          },
+          {
+            foreignKeyName: "exam_template_extraction_jobs_exam_id_fkey";
+            columns: ["exam_id"];
+            isOneToOne: false;
+            referencedRelation: "exams";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
       exam_template_pages: {
         Row: {
           class_id: number;
@@ -13945,6 +14012,23 @@ export type Database = {
         };
         Returns: Json;
       };
+      cli_import_submission_comments_batch_unreleased: {
+        Args: {
+          p_artifact_comments: Json;
+          p_assignment_id: number;
+          p_authors_by_submission: Json;
+          p_class_id: number;
+          p_default_author: string;
+          p_dry_run: boolean;
+          p_file_comments: Json;
+          p_mode: string;
+          p_run_sync_only?: boolean;
+          p_skip_sync?: boolean;
+          p_submission_comments: Json;
+          p_sync_submission_ids: number[];
+        };
+        Returns: Json;
+      };
       cloud_workspaces_enabled: { Args: { p_features: Json }; Returns: boolean };
       coder_workspace_deletion_date: {
         Args: { p_workspace_id: number };
@@ -14220,6 +14304,10 @@ export type Database = {
         Args: { p_thread_id: number };
         Returns: string[];
       };
+      discussion_reply_can_answer: {
+        Args: { p_question: number; p_reply: number };
+        Returns: boolean;
+      };
       discussion_threads_readable_by: {
         Args: { p_thread_ids: number[]; p_user_id: string };
         Returns: number[];
@@ -14291,6 +14379,10 @@ export type Database = {
       enqueue_exam_finalize: { Args: { p_batch_id: number }; Returns: number };
       enqueue_exam_process_batch: {
         Args: { p_batch_id: number };
+        Returns: number;
+      };
+      enqueue_exam_template_extraction: {
+        Args: { p_exam_id: number };
         Returns: number;
       };
       enqueue_github_archive_repo: {
@@ -14432,6 +14524,10 @@ export type Database = {
       exam_link_scan_groups: {
         Args: { p_batch_id: number; p_groups: Json };
         Returns: Json;
+      };
+      exam_reclaim_stale_extraction_jobs: {
+        Args: { p_exam_id: number };
+        Returns: number;
       };
       exam_sync_rubric_from_questions: {
         Args: { p_exam_id: number; p_rubric_id: number };
@@ -15458,6 +15554,10 @@ export type Database = {
       leave_forgejo_assignment_group: {
         Args: { p_membership_id: number };
         Returns: boolean;
+      };
+      lock_submission_review_for_comment: {
+        Args: { p_submission_review_id: number };
+        Returns: undefined;
       };
       log_api_gateway_call: {
         Args: {

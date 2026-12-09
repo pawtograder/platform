@@ -156,7 +156,8 @@ serveWithSentryFlush(async (req) => {
         Sentry.captureException(error, { tags: { endpoint: "cli" } });
       }
 
-      return new Response(JSON.stringify({ error: error.message }), {
+      const body = error.details ? { error: error.message, details: error.details } : { error: error.message };
+      return new Response(JSON.stringify(body), {
         status: error.status,
         headers: { ...corsHeaders, "Content-Type": "application/json" }
       });

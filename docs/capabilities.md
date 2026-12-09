@@ -1,6 +1,6 @@
 # Capabilities and class roles
 
-Status: **In progress** (#1010) · Migrations: `20261027120000_class_roles_and_capabilities.sql`, `20261030120000_protect_class_roles.sql`, `20261106120000_role_capabilities_broadcast.sql`, `20261106140000_assignments_save_by_capability.sql`, `20261108120000_review_assignments_by_capability.sql`, `20261119120000_custom_roles_copy_grader_role.sql`, `20261121160200_repository_status_by_capability.sql`, `20261122110000_gradebook_by_capability.sql`, `20261122110100_gradebook_view_by_capability.sql`, `20261122210300_roster_by_capability.sql`, `20261122210400_class_sections_rename_by_capability.sql`, `20261122210500_enrollments_by_capability.sql`, `20261122210600_groups_by_capability.sql`, `20261123150300_rubrics_by_capability.sql`, `20261123160000_announcements_by_capability.sql`, `20261124130000_flashcards_manage_by_capability.sql`, `20261124130100_surveys_polls_by_capability.sql`, `20261128120000_discussion_by_capability.sql`, `20261208120000_office_hours_by_capability.sql`
+Status: **In progress** (#1010) · Migrations: `20261027120000_class_roles_and_capabilities.sql`, `20261030120000_protect_class_roles.sql`, `20261106120000_role_capabilities_broadcast.sql`, `20261106140000_assignments_save_by_capability.sql`, `20261108120000_review_assignments_by_capability.sql`, `20261119120000_custom_roles_copy_grader_role.sql`, `20261121160200_repository_status_by_capability.sql`, `20261122110000_gradebook_by_capability.sql`, `20261122110100_gradebook_view_by_capability.sql`, `20261122210300_roster_by_capability.sql`, `20261122210400_class_sections_rename_by_capability.sql`, `20261122210500_enrollments_by_capability.sql`, `20261122210600_groups_by_capability.sql`, `20261123150300_rubrics_by_capability.sql`, `20261123160000_announcements_by_capability.sql`, `20261124130000_flashcards_manage_by_capability.sql`, `20261124130100_surveys_polls_by_capability.sql`, `20261128120000_discussion_by_capability.sql`, `20261207120100_grading_and_release_by_capability.sql`, `20261207120200_regrades_by_capability.sql`, `20261207120300_extensions_by_capability.sql`, `20261208120000_office_hours_by_capability.sql`
 
 A **capability** is one action, such as `manage_review_assignments`. A **class role** is a bundle
 of capabilities in one class. Every class has four default roles (instructor, grader, student,
@@ -122,7 +122,12 @@ Write one migration that:
    that met it, so no one gains access the old rule denied.
 
 3. Updates `public.seed_default_class_roles()` if a default role other than instructor should get
-   it in new classes too. It sets up the default roles when a class is created.
+   it in new classes too. It sets up the default roles when a class is created. For the grader role,
+   every #1010 migration that redefines it writes the same list: `moderate_discussion`,
+   `grade_submissions`, `handle_regrades`, `grant_extensions`, `help_students`, `manage_flashcards`
+   and `run_polls`. The list is joined to `public.capabilities`, so a name from a PR that hasn't
+   merged is skipped until its capability exists, and whichever migration runs last keeps every
+   other PR's grants. A capability added to the list later goes into every open PR's copy.
 
 Only migrations add capabilities. The app can't write `capabilities`, and of the default roles it can
 only change the grader role's capabilities.
@@ -157,6 +162,117 @@ Without it, a staff member can't open the gradebook page, read other students' g
 override a score or use Convert Missing to 0, and the private grades on a student's profile page are
 hidden. It is instructor-only by default, so graders on the default grader role don't have the
 gradebook until an instructor gives it to their role. Students still see their own released grades.
+
+## Grading and releasing grades
+
+Two capabilities split grading from publishing it (`20261207120100_grading_and_release_by_capability.sql`):
+
+| Capability          | Lets the holder                                                                                                                                                                                                                   | Default roles                                                    |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| `grade_submissions` | Apply rubric checks, add comments, and edit or delete their own unreleased comments, while the review is unreleased; mark a review complete while it is unreleased, or released but still incomplete (#843); use Finalize Grading | instructor, grader, and every custom role made before it existed |
+| `release_grades`    | Release and unrelease grades (one review, selected submissions, Release all, code walks), and change a released grade: edit any review and its score tweaks, and add, edit or delete any comment or rubric check                  | instructor                                                       |
+
+`grade_submissions` is on the default grader role, so a new custom role copies
+it, and `seed_default_class_roles()` puts it on the grader role of a new class. A Head TA who should
+fix released grades (#1353) needs `release_grades` turned on, which also gives them Release all.
+
+Both capabilities reach only reviews in the class where they are held. Every comment INSERT policy,
+and the WITH CHECK of every comment UPDATE policy, first checks that the comment belongs where it
+says it does: its review, if it has one, is a review of the comment's own submission in the
+comment's class, and a comment with no review is on a submission of the comment's class. So holding
+`release_grades` in one class doesn't let a TA comment on another class's grade, an assignee can't
+file a comment under another class, and one rubric check can't change one student's score while
+showing on another student's submission. The UPDATE policies leave the check out of USING: rows
+written before this change may not match, and whoever may edit such a row can still repair it, but
+only into one that matches. A review can't move to another class or submission either (see the
+triggers below). Moving a comment from one review to another recomputes both reviews' scores.
+
+The assignee rules don't need either capability: a student on a self-review, or anyone with a review
+assignment, can still write that review as before. One exception follows `isLockedByRelease`: a staff
+member without `release_grades` can't add a comment or rubric check to a released review, even one
+they are assigned to. A student's self-review isn't locked by its release.
+
+Editing or soft-deleting your own comment on a review follows the same split. Someone with
+`grade_submissions` can edit their own comments while the review is unreleased; other staff only on a
+review they are assigned to; a student only while the review is also incomplete. In every case the
+comment itself must be unreleased: a `release_grades` holder can release one comment ahead of its
+review, and once a student can see it, only `release_grades` changes it. Unreleasing a review
+unreleases its comments, so they can be edited again. Comments with no review are edited as before.
+
+RLS can't compare a row's old and new values, so the UPDATE policy on `submission_reviews` can't tell
+a release from any other edit. A `BEFORE UPDATE OF released` trigger
+(`submission_reviews_release_needs_capability`) refuses the change for a signed-in user without
+`release_grades`. It checks only statements run as `authenticated`, so SECURITY DEFINER functions and
+the service role are not affected, while the SECURITY INVOKER release RPCs are. The score tweak works
+the same way: the tweak editor is shown only to `release_grades` holders, and
+`submission_reviews_tweak_needs_capability` refuses a change to `tweak`, `tweak_note`,
+`per_student_tweaks` or `per_student_tweak_notes` from a signed-in user without it, including a
+`grade_submissions` holder or an assignee who may write the rest of the review.
+
+#843 lets a grader complete a released review that is still incomplete, and the policy can't tell
+that write from one that also changes the score. So `submission_reviews_score_needs_capability`
+refuses a change to the score of a released review (`total_score`, `total_autograde_score`,
+`individual_scores`, `per_student_grading_totals`, `per_student_grading_shared_base`) from a
+signed-in user without `release_grades`; completing it with the score unchanged still works. The
+recompute after a comment changes runs as SECURITY DEFINER, so it isn't affected. For the same
+reason the trigger also refuses a change to `rubric_part_student_assignments` (which student each
+rubric part is graded for) on a released review: the recompute it starts rewrites the per-student
+totals, and the trigger can't see that write. So the rubric sidebar offers reassignment on a
+released review only to `release_grades` holders. And
+`submission_reviews_stay_with_their_submission` refuses any change to a review's `class_id` or
+`submission_id` from a signed-in user: the policy checks the old row and the new row each on its
+own, so a user with `grade_submissions` in one class and `release_grades` in another could
+otherwise move a review into the second class and release it, and the policy never looks at
+`submission_id`, which the comment policies trust to be in the review's class. The release, tweak
+and score triggers check the class the review was in before the update.
+
+Each comment also has its own `released` flag, and a student sees any released comment on their own
+submission. So `submission_comment_release_needs_capability`, a trigger on `submission_comments`,
+`submission_file_comments` and `submission_artifact_comments`, refuses `released = true` on a comment
+whose review isn't released (by insert, by update, or by moving it onto such a review) for a signed-in
+user without `release_grades`. Comments with no review, and comments on a released review, are not
+affected. It runs as the caller, so its read of the review goes through RLS. Its `search_path` is
+`public`, not empty, because the review SELECT policy a student reaches calls the older
+`authorize_for_submission_review()`, which names its tables without a schema. With an empty path a
+student would get "relation does not exist" instead of the refusal.
+
+The INSERT policies read `released` from the statement's snapshot, so on their own they can't order
+a new comment against a release or unrelease of its review that runs at the same time. On an insert,
+the same trigger first locks the review row (`lock_submission_review_for_comment`, SECURITY DEFINER,
+for staff of the class and the review's assignees) and then reads the review again. A release or
+unrelease then waits for the insert to commit, so its cascade sees the comment, or the insert waits
+for it and is refused when the review is now released and the caller is staff without
+`release_grades`.
+
+On screen, `useGradingPermissions()` (in `hooks/useGradingPermissions.ts`) gives
+`canGradeSubmissions`, `canReleaseGrades` and `isLockedByRelease(released)`; the rubric sidebar, the
+annotation menus and popups, and the comment forms use it. `useWritableSubmissionReviews()` decides
+which reviews a staff member can write from the same two capabilities. The CLI's
+`submissions comments import` and `sync` need `grade_submissions`, and refuse submissions with a
+released review unless the caller holds `release_grades`. For a caller without it, each write goes
+through `cli_import_submission_comments_batch_unreleased`, which locks the reviews it touches and
+checks again in the write's transaction, so a release between the first check and the write is
+caught too.
+
+## Capabilities on the default grader role
+
+Most capabilities are instructor-only by default. Like `grade_submissions`, **`handle_regrades`** is
+also on the default grader role and on every custom role, because any grader could resolve a regrade
+request before it existed.
+It covers resolving a request and commenting on any request as staff. Closing an escalated request
+and editing a request's points stay instructor-only (`authorizeforclassinstructor`), so a grader
+with `handle_regrades` still can't make the final decision. Every grader and instructor of the class
+can read its regrade requests with or without the capability.
+
+Like `handle_regrades`, **`grant_extensions`** is on the default grader role and on every custom
+role, because any grader could grant an extension before it existed.
+It covers adding, editing and deleting a student's extension on one assignment
+(`assignment_due_date_exceptions`) and a student's class-wide extension
+(`student_deadline_extensions`). A staff member's extension must have its assignment, student and
+group in the row's class, so holding `grant_extensions` in one class doesn't reach another class's
+extensions. Gifting late tokens and setting the class's late token allocation
+stay instructor-only. Every grader and instructor of the class can read its extensions with or without
+the capability, and students still use their own late tokens.
 
 ## For the UI: useCapability
 
@@ -243,61 +359,6 @@ and cannot change them), and the anon/student insert path through `can_access_po
 CLI `surveys.copy` requires active instructor or grader access in the source class and
 `manage_surveys` in the target class. The target check uses the caller-scoped capability RPC,
 including for dry runs. `assignments.copy` requires instructor access in the target class.
-
-## help_students and manage_office_hours
-
-`help_students` covers what staff do to help in office hours (area 10): updating and deleting help
-requests (status and assignee), resolving or ending tickets through `finish_help_request`,
-escalating through `escalate_help_request`, and reading queue health through `office_hours_queue_health`.
-It also covers staff chat messages (`instructors_only`), staff
-membership updates, creating moderation records, karma note writes, work-session inserts, joining
-and leaving queues (`help_queue_assignments` writes), and creating/editing/deleting help queues.
-Day one, the default instructor role, the default grader role and every existing custom role hold
-it. Assign / resolve / end / escalate / moderate / karma controls and queue create/edit/delete follow
-`useCapability("help_students")`. Helpers and policies that used to call
-`authorizeforhelprequeststaff` also keep class admins (the admin role holds no capabilities by
-design, so those checks OR the same `user_privileges.role = 'admin'` test the old helper used).
-
-`manage_office_hours` covers instructor-only office hours configuration: help request templates
-(insert/update/delete), instructor CRUD on `student_help_activity`, instructor update/delete of
-moderation records, deleting (or updating another TA's) work sessions, and updating
-`classes.office_hours_health_thresholds`. Day one, only the
-default instructor role holds it. Template create/edit/delete and the templates settings page
-follow `useCapability` / `useCapabilityOnceLoaded("manage_office_hours")`. Creating a moderation
-action is allowed with either capability (matching the INSERT policies), and delete/update of
-moderation and work sessions follow `manage_office_hours`. Queue Health Colors inputs and Save Colors
-also require it. The classes column allowlist checks each changed column: a custom role with
-`manage_office_hours` can update thresholds, but cannot change other class settings. Instructors
-also need the capability to update thresholds.
-
-The escalation rules still apply to capability holders and students. An ended (`closed`) ticket
-cannot reopen. Direct updates cannot change `escalation_count`, `last_escalated_at`, or
-`check_in_expires_at`; only the escalation RPCs update those fields on the caller's behalf.
-Students can only change status from `open` or `in_progress` to `resolved`. The student check-in
-RPC keeps staging's solo-request rule and locking. The staff dashboard shows health cards and
-red-queue alerts only when the feature is enabled and the caller holds `help_students`. It computes
-them in the browser from the realtime queue, request and shift tables and does not call
-`office_hours_queue_health`. That RPC is still an API of its own, checked separately: the caller
-must hold `help_students` in the class.
-
-Starting a shift (Start Working) needs `help_students`. Ending your own open shift does not, so a TA
-whose role loses `help_students` can still stop working, and the shift stops counting as staffed.
-A work session's request must be in the session's class on UPDATE as well as INSERT.
-
-Left as views or student actions: all office-hours SELECT policies; student create/update of their
-own requests; student chat, watchers, receipts and feedback; `authorizeforhelprequeststaff` and
-`can_access_help_request` (staff can still read private requests without `help_students`);
-video meeting session SELECT and service-role participation writes;
-`create_help_request_with_participants` (class membership, not staff-only).
-
-Graders could create and edit help queues and queue assignments before this capability work, so
-those writes follow `help_students` rather than `manage_office_hours` (the plan's "configure
-queues" row). The team should decide whether queue configuration should move to
-`manage_office_hours`, which would take it away from default graders. CLI `help-requests close`
-stays instructor-only for the same reason: switching it to `help_students` would give graders a
-CLI path they did not have. Starting and ending a video meeting is still authorized by role in the
-edge functions, so turning `help_students` off does not stop it; moving those functions to the
-capability is left for a follow-up.
 
 ## Groups: publish_groups and manage_groups
 
