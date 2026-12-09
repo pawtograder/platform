@@ -49,25 +49,26 @@ name: Migration versions
 #
 # VERSIONS OLDER THAN THE BASE BRANCH
 # -----------------------------------
-# migrate.sh applies every file it has no row for, in file name order. Say
-# staging already has 20261206120000_*.sql and a PR adds 20261128120000_*.sql.
+# migrate.sh applies every file whose version has no row in
+# supabase_migrations.schema_migrations, in file name order. Say staging
+# already has 20261206120000_*.sql and a PR adds 20261128120000_*.sql.
 # On a fresh database, such as the one CI builds, the PR's file runs first and
 # staging's runs after it. On production, staging's file has already run, so
 # the PR's file runs after it. When both files redefine the same function, CI
 # tests staging's definition and production keeps the PR's. Neither tree has a
-# duplicate, so neither migrate.sh nor tests/unit/migration-versions.test.ts can
-# see it.
+# duplicate, so neither migrate.sh nor tests/unit/migration-versions.test.ts
+# fails on it.
 #
 # So this also lists the migration files on the base branch, as the branch is
 # when the check runs, and fails if this PR adds a version that is not newer
-# than the newest one there. Most of these are not mistakes by the author:
-# other PRs merged while this one stayed open. The fix is still a rename. A file
-# the base branch already has at the same path with the same blob SHA is
-# skipped, for the same reason as a stacked branch above.
+# than the newest one there. Most of these failures happen because other PRs
+# merged while this one stayed open, and the author still has to rename the
+# file. This skips a file that the base branch already has at the same path
+# with the same blob SHA, for the same reason as a stacked branch above.
 #
-# The same caveat as WHICH PR GOES RED applies, more often: a PR that passed
-# falls behind as soon as staging gets a newer migration, and this only notices
-# on its next push.
+# The caveat in WHICH PR GOES RED applies here too, and more often. A PR that
+# passed falls behind as soon as staging gets a newer migration, and this check
+# only fails it on the PR's next push.
 #
 # WHY IT NEEDS NO TRUST GATE
 # --------------------------
@@ -202,8 +203,8 @@ jobs:
             }
 
             // Versions that are not newer than the newest migration on the base branch. See
-            // "VERSIONS OLDER THAN THE BASE BRANCH" in the header. The branch is read as it is now,
-            // not as it was when the PR was opened, because the PR will merge into the current one.
+            // "VERSIONS OLDER THAN THE BASE BRANCH" in the header. This reads the branch as it is now,
+            // not as it was when the PR was opened, because the PR's files will land on the current one.
             const baseRef = self.base.ref;
             const { data: baseBranch } = await github.rest.repos.getBranch({ owner, repo, branch: baseRef });
 
@@ -224,7 +225,7 @@ jobs:
               const { data } = await github.rest.git.getTree({ owner, repo, tree_sha: migrationsTree });
               // A truncated listing could be missing the newest file, and then this would pass a PR it
               // should fail. Same rule as for our own file list above: fail rather than pass on a
-              // partial read.
+              // partial file list.
               if (data.truncated) {
                 core.setFailed(
                   `The list of migration files on ${baseRef} came back truncated, so the newest version ` +
@@ -250,12 +251,13 @@ jobs:
               core.info(`Newest migration on ${baseRef}: ${newestOnBase}`);
               for (const [version, files] of mine) {
                 if (version > newestOnBase) continue;
-                // The same path with the same bytes on the base branch is a file that already merged
-                // there, for example through the parent of a stacked branch. It is not a new migration.
+                // A file at the same path with the same blob SHA on the base branch already reached it
+                // through a merged PR, for example the parent of a stacked branch. It is not a new
+                // migration.
                 const behind = files.filter((f) => onBase.get(f.name) !== f.sha);
                 if (behind.length === 0) continue;
-                // A different file with the same version already on the base branch is a collision
-                // that has already half happened: merging this PR puts both files in one tree.
+                // A different file with the same version is already on the base branch, so merging this
+                // PR would put both files in one tree.
                 const taken = baseVersions.get(version);
                 if (taken) {
                   collided = true;
@@ -364,7 +366,7 @@ jobs:
               core.info(`No migration version problems. ${coverage}${newest}`);
               await core.summary
                 .addHeading('Migration versions', 3)
-                .addRaw(`No collisions found. ${coverage}${newest}`)
+                .addRaw(`No migration version problems found. ${coverage}${newest}`)
                 .write();
               return;
             }
@@ -380,7 +382,7 @@ jobs:
             if (behindBase) {
               reasons.push(
                 'migrate.sh runs files in name order, so on a fresh database, such as ' +
-                `CI's, an older version runs before the newer migrations on ${baseRef}, ` +
+                `CI's, a file with an older version runs before the newer migrations on ${baseRef}, ` +
                 'while on production it runs after them. If this file and a newer one ' +
                 'redefine the same function, CI tests one definition and production ' +
                 'keeps the other.'
