@@ -1,7 +1,8 @@
 name: Migration versions
 
 # Catches two migration files that share a version prefix BEFORE both are in the
-# same tree.
+# same tree, and a migration whose version is not newer than the newest one on
+# the base branch.
 #
 # THE GAP THIS FILLS
 # ------------------
@@ -46,12 +47,34 @@ name: Migration versions
 # green tick on A is not a promise that A is unique forever. Pushing to A
 # re-runs this and will then fail it too.
 #
+# VERSIONS OLDER THAN THE BASE BRANCH
+# -----------------------------------
+# migrate.sh applies every file it has no row for, in file name order. Say
+# staging already has 20261206120000_*.sql and a PR adds 20261128120000_*.sql.
+# On a fresh database, such as the one CI builds, the PR's file runs first and
+# staging's runs after it. On production, staging's file has already run, so
+# the PR's file runs after it. When both files redefine the same function, CI
+# tests staging's definition and production keeps the PR's. Neither tree has a
+# duplicate, so neither migrate.sh nor tests/unit/migration-versions.test.ts can
+# see it.
+#
+# So this also lists the migration files on the base branch, as the branch is
+# when the check runs, and fails if this PR adds a version that is not newer
+# than the newest one there. Most of these are not mistakes by the author:
+# other PRs merged while this one stayed open. The fix is still a rename. A file
+# the base branch already has at the same path with the same blob SHA is
+# skipped, for the same reason as a stacked branch above.
+#
+# The same caveat as WHICH PR GOES RED applies, more often: a PR that passed
+# falls behind as soon as staging gets a newer migration, and this only notices
+# on its next push.
+#
 # WHY IT NEEDS NO TRUST GATE
 # --------------------------
 # Unlike every job in lint.yml, this never checks out or executes PR code. It
-# reads file names and blob SHAs out of the pull request API with a read-only
-# token, so a fork PR is no more dangerous here than a link to one. That is why
-# it runs on ubuntu-latest with no _trust-gate.yml call, no
+# reads file names and blob SHAs out of the pull request and git tree APIs with
+# a read-only token, so a fork PR is no more dangerous here than a link to one.
+# That is why it runs on ubuntu-latest with no _trust-gate.yml call, no
 # allow-unsafe-pr-checkout, and no actions/checkout at all.
 #
 # It is still pull_request_target rather than pull_request, for the reason the
@@ -161,15 +184,92 @@ jobs:
             core.info(`This PR introduces: ${[...mine.keys()].sort().join(', ')}`);
 
             const problems = [];
+            // Which kinds of problem were found, so the advice explains only those.
+            let collided = false;
+            let behindBase = false;
 
             // Cheap and worth having even though migrate.sh would catch it: two
             // files in THIS PR sharing a prefix is the same bug one tree earlier,
             // and the author is right here.
             for (const [version, files] of mine) {
               if (files.length > 1) {
+                collided = true;
                 problems.push(
                   `Version ${version} is used by ${files.length} files in this pull request:\n` +
                   files.map((f) => `    ${f.name}`).join('\n')
+                );
+              }
+            }
+
+            // Versions that are not newer than the newest migration on the base branch. See
+            // "VERSIONS OLDER THAN THE BASE BRANCH" in the header. The branch is read as it is now,
+            // not as it was when the PR was opened, because the PR will merge into the current one.
+            const baseRef = self.base.ref;
+            const { data: baseBranch } = await github.rest.repos.getBranch({ owner, repo, branch: baseRef });
+
+            // Walk root -> supabase -> migrations one level at a time. A recursive tree of the whole
+            // repository is far larger than the one directory this needs.
+            async function childTree(treeSha, name) {
+              const { data } = await github.rest.git.getTree({ owner, repo, tree_sha: treeSha });
+              const entry = data.tree.find((e) => e.path === name && e.type === 'tree');
+              return entry ? entry.sha : null;
+            }
+            const supabaseTree = await childTree(baseBranch.commit.commit.tree.sha, 'supabase');
+            const migrationsTree = supabaseTree ? await childTree(supabaseTree, 'migrations') : null;
+
+            const onBase = new Map(); // path -> blob SHA
+            const baseVersions = new Map(); // version -> [path]
+            let newestOnBase = null;
+            if (migrationsTree) {
+              const { data } = await github.rest.git.getTree({ owner, repo, tree_sha: migrationsTree });
+              // A truncated listing could be missing the newest file, and then this would pass a PR it
+              // should fail. Same rule as for our own file list above: fail rather than pass on a
+              // partial read.
+              if (data.truncated) {
+                core.setFailed(
+                  `The list of migration files on ${baseRef} came back truncated, so the newest version ` +
+                  `there is unknown. Compare the versions by hand.`
+                );
+                return;
+              }
+              for (const entry of data.tree) {
+                if (entry.type !== 'blob') continue;
+                const path = DIR + entry.path;
+                const version = versionOf(path);
+                if (!version) continue;
+                onBase.set(path, entry.sha);
+                baseVersions.set(version, [...(baseVersions.get(version) ?? []), path]);
+                // Compared as strings, which is the order migrate.sh sorts file names in.
+                if (newestOnBase === null || version > newestOnBase) newestOnBase = version;
+              }
+            }
+
+            if (newestOnBase === null) {
+              core.info(`${baseRef} has no migrations, so no version can be behind it.`);
+            } else {
+              core.info(`Newest migration on ${baseRef}: ${newestOnBase}`);
+              for (const [version, files] of mine) {
+                if (version > newestOnBase) continue;
+                // The same path with the same bytes on the base branch is a file that already merged
+                // there, for example through the parent of a stacked branch. It is not a new migration.
+                const behind = files.filter((f) => onBase.get(f.name) !== f.sha);
+                if (behind.length === 0) continue;
+                // A different file with the same version already on the base branch is a collision
+                // that has already half happened: merging this PR puts both files in one tree.
+                const taken = baseVersions.get(version);
+                if (taken) {
+                  collided = true;
+                  problems.push(
+                    `Version ${version} is already used on ${baseRef}:\n` +
+                    `    ${baseRef}:\n` + taken.map((p) => `      ${p}`).join('\n') + '\n' +
+                    `    this PR:\n` + behind.map((f) => `      ${f.name}`).join('\n')
+                  );
+                  continue;
+                }
+                behindBase = true;
+                problems.push(
+                  `Version ${version} is not newer than ${newestOnBase}, the newest migration on ${baseRef}:\n` +
+                  behind.map((f) => `    ${f.name}`).join('\n')
                 );
               }
             }
@@ -226,6 +326,7 @@ jobs:
                   continue;
                 }
 
+                collided = true;
                 problems.push(
                   `Version ${version} is already claimed by #${other.number} (${other.title}):\n` +
                   clashes
@@ -258,23 +359,40 @@ jobs:
                   ? `Compared ${mine.size} version(s) against all ${others.length} other open pull requests.`
                   : `Compared ${mine.size} version(s) against ${compared} of ${others.length} other open pull ` +
                     `requests. The rest ${gaps.join(', and ')}, so they are not covered by this result.`;
-              core.info(`No migration version collisions. ${coverage}`);
+              const newest =
+                newestOnBase === null ? '' : ` Every version is newer than ${newestOnBase}, the newest on ${baseRef}.`;
+              core.info(`No migration version problems. ${coverage}${newest}`);
               await core.summary
                 .addHeading('Migration versions', 3)
-                .addRaw(`No collisions found. ${coverage}`)
+                .addRaw(`No collisions found. ${coverage}${newest}`)
                 .write();
               return;
             }
 
+            const reasons = [];
+            if (collided) {
+              reasons.push(
+                'Two files that share a version are one migration to migrate.sh: it ' +
+                'applies the first, skips the second in silence, and the skip surfaces ' +
+                'as a refused deploy a release later.'
+              );
+            }
+            if (behindBase) {
+              reasons.push(
+                'migrate.sh runs files in name order, so on a fresh database, such as ' +
+                `CI's, an older version runs before the newer migrations on ${baseRef}, ` +
+                'while on production it runs after them. If this file and a newer one ' +
+                'redefine the same function, CI tests one definition and production ' +
+                'keeps the other.'
+              );
+            }
+            const target = newestOnBase === null ? `the newest one on ${baseRef}` : newestOnBase;
             const advice =
-              'Rename the file in THIS pull request to a fresh version, past the ' +
-              'newest one on staging and unused by any other open pull request. ' +
-              'Two files that share a version are one migration to migrate.sh: it ' +
-              'applies the first, skips the second in silence, and the skip surfaces ' +
-              'as a refused deploy a release later.';
+              `Rename the file in THIS pull request to a fresh version, past ${target} ` +
+              `and unused by any other open pull request. ${reasons.join(' ')}`;
 
             await core.summary
-              .addHeading('Migration version collision', 3)
+              .addHeading('Migration version problems', 3)
               .addRaw(problems.map((p) => `<pre>${p}</pre>`).join(''))
               .addRaw(advice)
               .write();
