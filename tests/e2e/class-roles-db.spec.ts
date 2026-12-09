@@ -64,6 +64,7 @@ import {
   insertPreBakedSubmission,
   insertOfficeHoursQueue,
   insertHelpRequest,
+  setCourseFeature,
   type TestingUser
 } from "./TestingUtils";
 
@@ -3810,6 +3811,72 @@ test.describe("office hours follow help_students and manage_office_hours (#1010,
       .from("help_queue_assignments")
       .update({ is_active: false, ended_at: new Date().toISOString() })
       .eq("id", othersShift);
+  });
+
+  test("with shift release on, a TA without help_students can end a shift while helping, and the request goes back to the queue", async () => {
+    // release_help_requests_on_shift_end() clears the assignee under the TA's JWT; before the
+    // pawtograder.help_request_shift_release flag, enforce_help_request_update_columns() refused
+    // that and rolled back the whole stop (CodeRabbit on #1301).
+    await setCourseFeature(classH.id, "office-hours-shift-release", true);
+    let shiftId: number | undefined;
+    try {
+      const { data: shift, error: shiftError } = await supabase
+        .from("help_queue_assignments")
+        .insert({
+          class_id: classH.id,
+          help_queue_id: queueId,
+          ta_profile_id: withoutHelp.private_profile_id,
+          is_active: true,
+          started_at: new Date().toISOString(),
+          ended_at: null,
+          max_concurrent_students: 1
+        })
+        .select("id")
+        .single();
+      expect(shiftError).toBeNull();
+      shiftId = shift!.id;
+      const req = await seedRequest("Released when the shift ends");
+      const { error: helpError } = await supabase
+        .from("help_requests")
+        .update({ status: "in_progress", assignee: withoutHelp.private_profile_id })
+        .eq("id", req.id);
+      expect(helpError).toBeNull();
+
+      const client = await createAuthenticatedClient(withoutHelp);
+      const { data: ended, error: endError } = await client
+        .from("help_queue_assignments")
+        .update({ is_active: false, ended_at: new Date().toISOString() })
+        .eq("id", shiftId)
+        .select("id");
+      expect(endError, "ending the shift while helping").toBeNull();
+      expect(ended ?? [], "ending your own shift while helping, without help_students").toHaveLength(1);
+
+      const { data: after, error: afterError } = await supabase
+        .from("help_requests")
+        .select("status, assignee")
+        .eq("id", req.id)
+        .single();
+      expect(afterError).toBeNull();
+      expect(after).toEqual({ status: "open", assignee: null });
+
+      // The flag lasts only for the release: the TA still can't take a request directly.
+      const { data: take, error: takeError } = await client
+        .from("help_requests")
+        .update({ status: "in_progress", assignee: withoutHelp.private_profile_id })
+        .eq("id", req.id)
+        .select("id");
+      expect(take ?? [], "taking a request without help_students after the release").toHaveLength(0);
+      if (takeError) expect(takeError.code).toBe("42501");
+    } finally {
+      await setCourseFeature(classH.id, "office-hours-shift-release", false);
+      if (shiftId !== undefined) {
+        await supabase
+          .from("help_queue_assignments")
+          .update({ is_active: false, ended_at: new Date().toISOString() })
+          .eq("id", shiftId)
+          .is("ended_at", null);
+      }
+    }
   });
 
   test("a work session cannot be moved to a request in another class", async () => {

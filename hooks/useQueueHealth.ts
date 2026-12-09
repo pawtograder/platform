@@ -19,12 +19,18 @@ export { DEFAULT_QUEUE_HEALTH_THRESHOLDS } from "@/lib/queueHealthThresholds";
 const CLOCK_TICK_MS = 15_000;
 /** How long to wait before refetching a table whose first load failed. */
 const LOAD_RETRY_MS = 15_000;
+/**
+ * How often a hidden tab catches the queue tables up. A background tab stops renewing its realtime
+ * lease after about ten minutes, so broadcasts stop arriving there, and without this the red-queue
+ * alert never fires from a hidden tab. 30 s is the interval the old RPC poll used.
+ */
+export const HIDDEN_CATCH_UP_MS = 30_000;
 
 /**
  * Health numbers for every active queue in the class, keyed by queue id, plus the class's
  * thresholds for the colors. Computed in the browser from the office-hours TableControllers, so
- * the counts change as soon as a realtime broadcast arrives, and the page makes no extra database
- * calls for them.
+ * the counts change as soon as a realtime broadcast arrives. A visible tab makes no extra database
+ * calls for them; a hidden one catches the tables up every 30 s (see HIDDEN_CATCH_UP_MS).
  */
 export function useQueueHealth(enabled: boolean = true): {
   byQueue: Record<number, QueueHealth>;
@@ -71,6 +77,23 @@ export function useQueueHealth(enabled: boolean = true): {
       if (retry) clearTimeout(retry);
     };
   }, [controller, enabled]);
+
+  // While the tab is hidden, fetch the rows that changed since the last one each table holds. A
+  // visible tab gets them by realtime, and a tab shown again reconnects and catches up by itself.
+  useEffect(() => {
+    if (!enabled || !loaded) return;
+    let inFlight = false;
+    const catchUp = () => {
+      if (document.visibilityState !== "hidden" || inFlight) return;
+      inFlight = true;
+      const tables = [controller.helpQueues, controller.helpRequests, controller.helpQueueAssignments];
+      void Promise.allSettled(tables.map((table) => table.catchUpSinceWatermark())).finally(() => {
+        inFlight = false;
+      });
+    };
+    const timer = setInterval(catchUp, HIDDEN_CATCH_UP_MS);
+    return () => clearInterval(timer);
+  }, [controller, enabled, loaded]);
 
   useEffect(() => {
     if (!enabled) return;
