@@ -44,6 +44,9 @@
  * 20261207120200_regrades_by_capability.sql: handle_regrades is also on the default grader role, so a
  * new custom role copies it (DEFAULT_GRADER_CAPABILITIES).
  *
+ * 20261207120300_extensions_by_capability.sql: grant_extensions is also on the default grader role,
+ * so a new custom role copies it (DEFAULT_GRADER_CAPABILITIES).
+ *
  * Default per-PR lane; lives at tests/e2e/ root so it isn't testIgnore'd.
  */
 import { addDays } from "date-fns";
@@ -60,6 +63,7 @@ import {
 
 const SEEDED_CAPABILITIES = [
   "grade_submissions",
+  "grant_extensions",
   "handle_regrades",
   "manage_assignments",
   "manage_flashcards",
@@ -102,7 +106,7 @@ test.beforeAll(async () => {
   expect(error).toBeNull();
   DEFAULT_GRADER_CAPABILITIES = (data ?? []).map((c) => c.name).sort();
   expect(DEFAULT_GRADER_CAPABILITIES, "this branch's grader capabilities").toEqual(
-    expect.arrayContaining(["grade_submissions", "handle_regrades"])
+    expect.arrayContaining(["grade_submissions", "grant_extensions", "handle_regrades"])
   );
 
   const { data: catalog, error: catalogError } = await supabase.from("capabilities").select("name");
