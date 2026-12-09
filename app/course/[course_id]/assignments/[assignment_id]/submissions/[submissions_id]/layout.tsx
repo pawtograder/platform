@@ -87,6 +87,9 @@ import { CrudFilter, useInvalidate, useList } from "@refinedev/core";
 import * as Sentry from "@sentry/nextjs";
 import { format, formatRelative, isAfter } from "date-fns";
 import NextLink from "next/link";
+import { GradedSubmissionsBanner } from "@/components/submissions/graded-submissions-banner";
+import { useStudentSubmissionFeedback } from "@/hooks/useStudentSubmissionFeedback";
+import { submissionHref } from "@/lib/studentSubmissionFeedback";
 import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
 import { ElementType as ReactElementType, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BsFileEarmarkCodeFill, BsThreeDots } from "react-icons/bs";
@@ -2367,6 +2370,19 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
   const isGraderOrInstructor = useIsGraderOrInstructor();
   const { assignment } = useAssignmentController();
   const repoHost = useRepoWebHost(assignment.git_provider);
+  const { private_profile_id: viewerProfileId } = useClassProfiles();
+  // Every submission of this student (or group) with released feedback, for the banner that points
+  // a student who resubmitted back at their graded submission. A group submission's profile_id can
+  // be null, so group submissions are looked up by group.
+  const feedbackByAssignment = useStudentSubmissionFeedback({
+    classId: submission.class_id,
+    privateProfileId: submission.assignment_group_id == null ? submission.profile_id : null,
+    assignmentGroupId: submission.assignment_group_id,
+    assignmentId: submission.assignment_id,
+    scoreProfileId: isGraderOrInstructor ? submission.profile_id : viewerProfileId
+  });
+  const feedbackSummary = feedbackByAssignment?.get(submission.assignment_id);
+  const activeSubmission = feedbackSummary?.active;
   // No-submission assignments (graded manually, no artifact) have no files or autograder output,
   // so those tabs don't exist. The Grade tab is the only relevant one and gets the full screen.
   const isNoSubmissionAssignment = assignment.repo_mode === "no_submission";
@@ -2604,9 +2620,34 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
             <Text fontSize="xs">
               Use the submission history to view or change the active submission. The active submission is the one that
               will be graded.
+              {activeSubmission && activeSubmission.submissionId !== submission.id && (
+                <>
+                  {" "}
+                  <Link
+                    color="white"
+                    variant="underline"
+                    fontWeight="semibold"
+                    href={submissionHref(
+                      Number(course_id),
+                      submission.assignment_id,
+                      activeSubmission.submissionId,
+                      isStaffGradeRoute
+                    )}
+                  >
+                    Go to the active submission (#{activeSubmission.ordinal})
+                  </Link>
+                </>
+              )}
             </Text>
           </Box>
         )}
+        <GradedSubmissionsBanner
+          summary={feedbackSummary}
+          currentSubmissionId={submission.id}
+          courseId={Number(course_id)}
+          totalPoints={assignment.total_points}
+          graderInterface={isStaffGradeRoute}
+        />
         {/* Wraps so submission actions reflow at narrow/zoomed widths (WCAG 1.4.10). */}
         <HStack flexWrap="wrap">
           <AskForHelpButton />

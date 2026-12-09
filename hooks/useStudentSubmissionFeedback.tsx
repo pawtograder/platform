@@ -1,0 +1,118 @@
+"use client";
+
+import { useCourseController } from "@/hooks/useCourseController";
+import {
+  AssignmentFeedbackSummary,
+  StudentSubmissionFeedbackRow,
+  summarizeStudentSubmissionFeedback
+} from "@/lib/studentSubmissionFeedback";
+import { createClient } from "@/utils/supabase/client";
+import * as Sentry from "@sentry/nextjs";
+import { createContext, useContext, useEffect, useState } from "react";
+
+const REFETCH_DEBOUNCE_MS = 1000;
+
+/**
+ * Loads `get_student_submission_feedback` for one student (optionally one assignment) and keeps it
+ * fresh when that student's submissions or reviews change (a new active submission, a review release).
+ */
+export function useStudentSubmissionFeedback({
+  classId,
+  privateProfileId,
+  assignmentId,
+  assignmentGroupId,
+  scoreProfileId
+}: {
+  classId: number | null | undefined;
+  /** The student whose submissions to list (their individual and group submissions). */
+  privateProfileId: string | null | undefined;
+  assignmentId?: number | null;
+  /** Also list this group's submissions (a group submission's profile_id can be null). */
+  assignmentGroupId?: number | null;
+  /** Whose per-student total to read from split-graded reviews; defaults to privateProfileId. */
+  scoreProfileId?: string | null;
+}): Map<number, AssignmentFeedbackSummary> | undefined {
+  const [summary, setSummary] = useState<Map<number, AssignmentFeedbackSummary> | undefined>(undefined);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const courseController = useCourseController();
+
+  useEffect(() => {
+    if (!classId || (!privateProfileId && assignmentGroupId == null)) {
+      setSummary(undefined);
+      return;
+    }
+    let cancelled = false;
+    const supabase = createClient();
+    (async () => {
+      const { data, error } = await supabase.rpc("get_student_submission_feedback", {
+        p_class_id: classId,
+        ...(privateProfileId ? { p_student_profile_id: privateProfileId } : {}),
+        ...(assignmentId != null ? { p_assignment_id: assignmentId } : {}),
+        ...(assignmentGroupId != null ? { p_assignment_group_id: assignmentGroupId } : {})
+      });
+      if (cancelled) return;
+      if (error) {
+        Sentry.captureException(error);
+        return;
+      }
+      setSummary(
+        summarizeStudentSubmissionFeedback(
+          (data ?? []) as StudentSubmissionFeedbackRow[],
+          scoreProfileId ?? privateProfileId
+        )
+      );
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [classId, privateProfileId, assignmentId, assignmentGroupId, scoreProfileId, refreshKey]);
+
+  useEffect(() => {
+    const realtime = courseController?.classRealTimeController;
+    if (!realtime || !classId || (!privateProfileId && assignmentGroupId == null)) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => setRefreshKey((k) => k + 1), REFETCH_DEBOUNCE_MS);
+    };
+    const unsubscribers = [
+      realtime.subscribe({ table: "submissions" }, schedule),
+      realtime.subscribe({ table: "submission_reviews" }, schedule)
+    ];
+    return () => {
+      if (timer) clearTimeout(timer);
+      unsubscribers.forEach((unsubscribe) => unsubscribe());
+    };
+  }, [courseController, classId, privateProfileId, assignmentGroupId]);
+
+  return summary;
+}
+
+const StudentSubmissionFeedbackContext = createContext<Map<number, AssignmentFeedbackSummary> | undefined>(undefined);
+
+/** Fetches feedback for one student once and shares it with every gradebook card below. */
+export function StudentSubmissionFeedbackProvider({
+  classId,
+  privateProfileId,
+  children
+}: {
+  classId: number | null | undefined;
+  privateProfileId: string | null | undefined;
+  children: React.ReactNode;
+}) {
+  const summary = useStudentSubmissionFeedback({ classId, privateProfileId });
+  return (
+    <StudentSubmissionFeedbackContext.Provider value={summary}>{children}</StudentSubmissionFeedbackContext.Provider>
+  );
+}
+
+/** Feedback summary for the first of `assignmentIds` that has one, from the nearest provider. */
+export function useAssignmentFeedbackSummary(assignmentIds: number[]): AssignmentFeedbackSummary | undefined {
+  const summary = useContext(StudentSubmissionFeedbackContext);
+  if (!summary) return undefined;
+  for (const id of assignmentIds) {
+    const found = summary.get(id);
+    if (found) return found;
+  }
+  return undefined;
+}
