@@ -15056,6 +15056,7 @@ export type Database = {
         Returns: {
           assignment_group_id: number;
           assignment_id: number;
+          assignment_total_points: number;
           created_at: string;
           grading_individual_scores: Json;
           grading_per_student_grading_totals: Json;

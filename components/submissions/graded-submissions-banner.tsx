@@ -14,13 +14,11 @@ export function GradedSubmissionsBanner({
   summary,
   currentSubmissionId,
   courseId,
-  totalPoints,
   graderInterface
 }: {
   summary: AssignmentFeedbackSummary | undefined;
   currentSubmissionId: number;
   courseId: number;
-  totalPoints: number | null | undefined;
   graderInterface: boolean;
 }) {
   if (!summary) return null;
@@ -58,7 +56,8 @@ export function GradedSubmissionsBanner({
         {graded.map((g) => {
           const isCurrent = g.submissionId === currentSubmissionId;
           const tags = [g.isActive ? "active" : null, isCurrent ? "viewing now" : null].filter(Boolean);
-          const score = g.score != null ? ` — ${g.score}${totalPoints != null ? `/${totalPoints}` : ""}` : "";
+          const score =
+            g.score != null ? ` — ${g.score}${summary.totalPoints != null ? `/${summary.totalPoints}` : ""}` : "";
           const label = `Submission #${g.ordinal}${score}${tags.length > 0 ? ` (${tags.join(", ")})` : ""}`;
           return (
             <List.Item key={g.submissionId}>

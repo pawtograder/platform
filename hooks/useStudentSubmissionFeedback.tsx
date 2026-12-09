@@ -75,13 +75,23 @@ export function useStudentSubmissionFeedback({
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => setRefreshKey((k) => k + 1), REFETCH_DEBOUNCE_MS);
     };
+    // These broadcasts cover grading-review releases and new active submissions. Some releases
+    // (e.g. a bulk code-walk release) reach only the staff channel, so a student would never get
+    // an event for them; refetching when the tab regains focus covers that case.
+    const onVisible = () => {
+      if (document.visibilityState === "visible") schedule();
+    };
     const unsubscribers = [
       realtime.subscribe({ table: "submissions" }, schedule),
       realtime.subscribe({ table: "submission_reviews" }, schedule)
     ];
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", schedule);
     return () => {
       if (timer) clearTimeout(timer);
       unsubscribers.forEach((unsubscribe) => unsubscribe());
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", schedule);
     };
   }, [courseController, classId, privateProfileId, assignmentGroupId]);
 

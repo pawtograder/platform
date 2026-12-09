@@ -22,7 +22,6 @@ import {
   priorGradedSubmissionMessage,
   submissionHref
 } from "@/lib/studentSubmissionFeedback";
-import { useParams } from "next/navigation";
 import {
   GradebookWhatIfProvider,
   IncompleteValuesAdvice,
@@ -184,7 +183,9 @@ function WhatIfScoreCell({
     hasNumericScore = true;
   }
   const showMaxScore = hasNumericScore && column.max_score != null;
-  const priorGradedMessage = feedback ? priorGradedSubmissionMessage(feedback, column.max_score) : null;
+  const priorGradedMessage = feedback
+    ? priorGradedSubmissionMessage(feedback, { showingWhatIf: isShowingWhatIf })
+    : null;
   // Screen readers get the value in words. "5/100" is at best ambiguous read as
   // "5 slash 100"; a status word paired with a max is actively wrong, so the max
   // moves to a "worth N points" clause where it is still available but no longer
@@ -636,7 +637,7 @@ function CollapsedGroupColumn({
 }
 
 export function WhatIf({ private_profile_id, whatIfEnabled }: { private_profile_id: string; whatIfEnabled: boolean }) {
-  const { course_id } = useParams();
+  const classId = useGradebookController().class_id;
   const columns = useGradebookColumns();
   const columnGroupsEnabled = useCourseFeature(COURSE_FEATURES.GRADEBOOK_COLUMN_GROUPS, true);
   const columnGroups = useGradebookColumnGroups();
@@ -782,7 +783,7 @@ export function WhatIf({ private_profile_id, whatIfEnabled }: { private_profile_
   }, [groupedColumns, collapsedGroups, toggleGroup, private_profile_id, whatIfEnabled]);
 
   return (
-    <StudentSubmissionFeedbackProvider classId={Number(course_id)} privateProfileId={private_profile_id}>
+    <StudentSubmissionFeedbackProvider classId={classId} privateProfileId={private_profile_id}>
       <VStack w="100%" maxW="3xl" align="flex-start" role="region" aria-label="Student Gradebook" gap={0}>
         {!whatIfEnabled && (
           <Text fontSize="sm" color="fg.muted" px={2} py={2} w="100%">

@@ -2645,7 +2645,6 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
           summary={feedbackSummary}
           currentSubmissionId={submission.id}
           courseId={Number(course_id)}
-          totalPoints={assignment.total_points}
           graderInterface={isStaffGradeRoute}
         />
         {/* Wraps so submission actions reflow at narrow/zoomed widths (WCAG 1.4.10). */}

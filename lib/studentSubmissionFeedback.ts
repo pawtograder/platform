@@ -18,6 +18,7 @@ export type StudentSubmissionFeedbackRow = {
   grading_per_student_grading_totals: unknown;
   grading_individual_scores: unknown;
   has_released_feedback: boolean;
+  assignment_total_points: number | null;
 };
 
 export type GradedSubmissionSummary = {
@@ -31,12 +32,37 @@ export type GradedSubmissionSummary = {
 
 export type AssignmentFeedbackSummary = {
   assignmentId: number;
+  /** The assignment's point total, the denominator for a submission's grading score. */
+  totalPoints: number | null;
   active: { submissionId: number; ordinal: number; hasFeedback: boolean } | null;
-  /** Every submission with released feedback, newest (highest ordinal) first. */
+  /** Every submission with released feedback, newest first by creation time. */
   graded: GradedSubmissionSummary[];
   /** The newest graded submission that is not the active one, if any. */
   latestPriorGraded: GradedSubmissionSummary | null;
 };
+
+function isEmptyMap(value: unknown): boolean {
+  return value == null || (typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0);
+}
+
+/**
+ * The grading total to show. With a student, this is that student's total. Without one (staff
+ * viewing a group submission whose profile_id is null), only an unsplit review has a single total
+ * that applies to everyone; a split-graded review has no one score to show.
+ */
+function gradingScore(row: StudentSubmissionFeedbackRow, privateProfileId: string | null | undefined): number | null {
+  if (!row.grading_review_released) return null;
+  const review = {
+    total_score: row.grading_total_score,
+    per_student_grading_totals: row.grading_per_student_grading_totals,
+    individual_scores: row.grading_individual_scores
+  };
+  if (privateProfileId) return getDisplayedGradingTotalForStudent(review, privateProfileId);
+  if (isEmptyMap(review.per_student_grading_totals) && isEmptyMap(review.individual_scores)) {
+    return typeof review.total_score === "number" && Number.isFinite(review.total_score) ? review.total_score : null;
+  }
+  return null;
+}
 
 /** Groups RPC rows by assignment for one student. */
 export function summarizeStudentSubmissionFeedback(
@@ -44,11 +70,24 @@ export function summarizeStudentSubmissionFeedback(
   privateProfileId: string | null | undefined
 ): Map<number, AssignmentFeedbackSummary> {
   const byAssignment = new Map<number, AssignmentFeedbackSummary>();
-  const sorted = [...rows].sort((a, b) => a.assignment_id - b.assignment_id || b.ordinal - a.ordinal);
+  // Newest first by creation time: individual and group submissions keep separate ordinal
+  // counters, so ordinal does not order a history that mixes the two.
+  const sorted = [...rows].sort(
+    (a, b) =>
+      a.assignment_id - b.assignment_id ||
+      Date.parse(b.created_at) - Date.parse(a.created_at) ||
+      b.submission_id - a.submission_id
+  );
   for (const row of sorted) {
     let summary = byAssignment.get(row.assignment_id);
     if (!summary) {
-      summary = { assignmentId: row.assignment_id, active: null, graded: [], latestPriorGraded: null };
+      summary = {
+        assignmentId: row.assignment_id,
+        totalPoints: row.assignment_total_points == null ? null : Number(row.assignment_total_points),
+        active: null,
+        graded: [],
+        latestPriorGraded: null
+      };
       byAssignment.set(row.assignment_id, summary);
     }
     if (row.is_active && !summary.active) {
@@ -63,16 +102,7 @@ export function summarizeStudentSubmissionFeedback(
         submissionId: row.submission_id,
         ordinal: row.ordinal,
         isActive: row.is_active,
-        score: row.grading_review_released
-          ? getDisplayedGradingTotalForStudent(
-              {
-                total_score: row.grading_total_score,
-                per_student_grading_totals: row.grading_per_student_grading_totals,
-                individual_scores: row.grading_individual_scores
-              },
-              privateProfileId
-            )
-          : null,
+        score: gradingScore(row, privateProfileId),
         releasedAt: row.grading_released_at
       };
       summary.graded.push(graded);
@@ -103,17 +133,20 @@ export function submissionHref(
  */
 export function priorGradedSubmissionMessage(
   summary: AssignmentFeedbackSummary,
-  maxScore: number | null | undefined
+  { showingWhatIf = false }: { showingWhatIf?: boolean } = {}
 ): string | null {
   const prior = summary.latestPriorGraded;
   if (!prior) return null;
-  const outOf = maxScore != null ? `/${maxScore}` : "";
+  // The submission's own point total, not the gradebook column's maximum: a column that depends on
+  // an assignment can be scaled to a different maximum.
+  const outOf = summary.totalPoints != null ? `/${summary.totalPoints}` : "";
   const priorPart =
     prior.score != null
       ? `Your earlier submission #${prior.ordinal} was graded ${prior.score}${outOf}, and its feedback is available.`
       : `Your earlier submission #${prior.ordinal} has feedback available.`;
   const active = summary.active;
-  if (!active) return priorPart;
+  // A What If value is hypothetical, so the shown score is not the active submission's.
+  if (!active || showingWhatIf) return priorPart;
   const activePart = active.hasFeedback
     ? `The score shown is for your active submission #${active.ordinal}.`
     : `The score shown is for your active submission #${active.ordinal}, which has not been graded yet.`;

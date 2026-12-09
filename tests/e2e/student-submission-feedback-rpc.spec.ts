@@ -90,6 +90,9 @@ test.describe("get_student_submission_feedback", () => {
     expect(graded).toMatchObject({ is_active: false, has_released_feedback: true, grading_review_released: true });
     expect(Number(graded!.grading_total_score)).toBe(RELEASED_GRADE);
     expect(graded!.grading_released_at).not.toBeNull();
+    expect(Number(graded!.assignment_total_points)).toBe(100);
+    // Newest first by creation time.
+    expect(rows.map((r) => r.submission_id)).toEqual([activeSubmissionId, gradedSubmissionId]);
   });
 
   test("a released self-review comment is not feedback; a released code-walk comment is", async () => {

@@ -60,8 +60,15 @@ jest.mock("@/hooks/useGradebook", () => ({
   useGradebookColumn: () => column,
   useGradebookColumnStudent: () => studentGrade,
   useGradebookController: () => controller,
+  useAssignmentIdsForColumn: () => [],
   useLinkToAssignment: () => null,
   useSubmissionIDForColumn: () => submissionStatus
+}));
+
+// The feedback provider fetches over Supabase and listens on realtime; these tests cover rendering only.
+jest.mock("@/hooks/useStudentSubmissionFeedback", () => ({
+  StudentSubmissionFeedbackProvider: ({ children }: { children?: unknown }) => children,
+  useAssignmentFeedbackSummary: () => undefined
 }));
 
 // These tests exercise the slug-prefix grouping, i.e. a course with stored column groups off.

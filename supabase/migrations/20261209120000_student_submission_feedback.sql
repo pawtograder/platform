@@ -7,7 +7,9 @@
 -- submission that carries feedback released to the student. "Feedback" means either
 --   * the submission's grading review is released, or
 --   * a released, undeleted comment (general, file, or artifact) belongs to a review whose rubric
---     is not a self-review rubric (code walks and other non-self reviews count).
+--     is not a self-review rubric (code walks and other non-self reviews count). A rubric the
+--     caller cannot read (a private rubric) yields a NULL review_round, so the review is also
+--     checked against the assignment's self_review_rubric_id.
 --
 -- Grading-review score fields come back only when that review is released, so an instructor who
 -- calls this for a student sees exactly what the student would see. The function is SECURITY
@@ -34,7 +36,8 @@ RETURNS TABLE (
   grading_total_score numeric,
   grading_per_student_grading_totals jsonb,
   grading_individual_scores jsonb,
-  has_released_feedback boolean
+  has_released_feedback boolean,
+  assignment_total_points numeric
 )
 LANGUAGE sql
 STABLE
@@ -48,8 +51,9 @@ AS $$
       AND agm.class_id = p_class_id
   ),
   subs AS (
-    SELECT s.*
+    SELECT s.*, a.self_review_rubric_id, a.total_points
     FROM public.submissions s
+    LEFT JOIN public.assignments a ON a.id = s.assignment_id
     WHERE s.class_id = p_class_id
       AND (p_assignment_id IS NULL OR s.assignment_id = p_assignment_id)
       AND (
@@ -67,6 +71,7 @@ AS $$
       s.is_active,
       s.created_at,
       s.released,
+      s.total_points,
       gr.released AS gr_released,
       gr.total_score,
       gr.per_student_grading_totals,
@@ -82,6 +87,7 @@ AS $$
             AND c.released
             AND c.deleted_at IS NULL
             AND ru.review_round IS DISTINCT FROM 'self-review'
+            AND r.rubric_id IS DISTINCT FROM s.self_review_rubric_id
         )
         OR EXISTS (
           SELECT 1
@@ -92,6 +98,7 @@ AS $$
             AND c.released
             AND c.deleted_at IS NULL
             AND ru.review_round IS DISTINCT FROM 'self-review'
+            AND r.rubric_id IS DISTINCT FROM s.self_review_rubric_id
         )
         OR EXISTS (
           SELECT 1
@@ -102,6 +109,7 @@ AS $$
             AND c.released
             AND c.deleted_at IS NULL
             AND ru.review_round IS DISTINCT FROM 'self-review'
+            AND r.rubric_id IS DISTINCT FROM s.self_review_rubric_id
         )
       ) AS has_feedback
     FROM subs s
@@ -119,10 +127,13 @@ AS $$
     CASE WHEN sc.gr_released THEN sc.total_score END,
     CASE WHEN sc.gr_released THEN sc.per_student_grading_totals END,
     CASE WHEN sc.gr_released THEN sc.individual_scores END,
-    sc.has_feedback
+    sc.has_feedback,
+    sc.total_points
   FROM scored sc
   WHERE sc.is_active OR sc.has_feedback
-  ORDER BY sc.assignment_id, sc.ordinal DESC;
+  -- Newest first by creation time, not ordinal: individual and group submissions keep separate
+  -- ordinal counters, so a student who joins a group restarts at #1.
+  ORDER BY sc.assignment_id, sc.created_at DESC, sc.id DESC;
 $$;
 
 COMMENT ON FUNCTION public.get_student_submission_feedback(bigint, uuid, bigint, bigint) IS

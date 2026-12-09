@@ -2907,6 +2907,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   get_student_submission_feedback: {
     "$[*].assignment_group_id": "none",
     "$[*].assignment_id": "none",
+    "$[*].assignment_total_points": "none",
     "$[*].created_at": "none",
     "$[*].grading_individual_scores": "grade",
     "$[*].grading_per_student_grading_totals": "grade",
