@@ -7,9 +7,11 @@
 -- submission that carries feedback released to the student. "Feedback" means either
 --   * the submission's grading review is released, or
 --   * a released, undeleted comment (general, file, or artifact) belongs to a review whose rubric
---     is not a self-review rubric (code walks and other non-self reviews count). A rubric the
---     caller cannot read (a private rubric) yields a NULL review_round, so the review is also
---     checked against the assignment's self_review_rubric_id.
+--     is not a self-review rubric (code walks and other non-self reviews count). The rubric is
+--     inner-joined: a rubric the caller cannot read (private, or on an archived assignment) gives
+--     no review_round to check, so its comments do not count. That can miss a comment on a hidden
+--     non-self rubric, but never shows a self-review as feedback. The assignment's
+--     self_review_rubric_id is checked too, as a second guard.
 --
 -- Grading-review score fields come back only when that review is released, so an instructor who
 -- calls this for a student sees exactly what the student would see. The function is SECURITY
@@ -82,7 +84,7 @@ AS $$
           SELECT 1
           FROM public.submission_comments c
           JOIN public.submission_reviews r ON r.id = c.submission_review_id
-          LEFT JOIN public.rubrics ru ON ru.id = r.rubric_id
+          JOIN public.rubrics ru ON ru.id = r.rubric_id
           WHERE c.submission_id = s.id
             AND c.released
             AND c.deleted_at IS NULL
@@ -93,7 +95,7 @@ AS $$
           SELECT 1
           FROM public.submission_file_comments c
           JOIN public.submission_reviews r ON r.id = c.submission_review_id
-          LEFT JOIN public.rubrics ru ON ru.id = r.rubric_id
+          JOIN public.rubrics ru ON ru.id = r.rubric_id
           WHERE c.submission_id = s.id
             AND c.released
             AND c.deleted_at IS NULL
@@ -104,7 +106,7 @@ AS $$
           SELECT 1
           FROM public.submission_artifact_comments c
           JOIN public.submission_reviews r ON r.id = c.submission_review_id
-          LEFT JOIN public.rubrics ru ON ru.id = r.rubric_id
+          JOIN public.rubrics ru ON ru.id = r.rubric_id
           WHERE c.submission_id = s.id
             AND c.released
             AND c.deleted_at IS NULL

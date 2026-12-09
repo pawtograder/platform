@@ -11,6 +11,8 @@ import * as Sentry from "@sentry/nextjs";
 import { createContext, useContext, useEffect, useState } from "react";
 
 const REFETCH_DEBOUNCE_MS = 1000;
+/** Fallback poll for releases no broadcast reaches while the tab stays open and focused. */
+const VISIBLE_POLL_MS = 2 * 60 * 1000;
 
 /**
  * Loads `get_student_submission_feedback` for one student (optionally one assignment) and keeps it
@@ -77,7 +79,8 @@ export function useStudentSubmissionFeedback({
     };
     // These broadcasts cover grading-review releases and new active submissions. Some releases
     // (e.g. a bulk code-walk release) reach only the staff channel, so a student would never get
-    // an event for them; refetching when the tab regains focus covers that case.
+    // an event for them; refetching when the tab regains focus, plus a slow poll while it stays
+    // visible, covers that case.
     const onVisible = () => {
       if (document.visibilityState === "visible") schedule();
     };
@@ -87,8 +90,12 @@ export function useStudentSubmissionFeedback({
     ];
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("focus", schedule);
+    const poll = setInterval(() => {
+      if (document.visibilityState === "visible") schedule();
+    }, VISIBLE_POLL_MS);
     return () => {
       if (timer) clearTimeout(timer);
+      clearInterval(poll);
       unsubscribers.forEach((unsubscribe) => unsubscribe());
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("focus", schedule);

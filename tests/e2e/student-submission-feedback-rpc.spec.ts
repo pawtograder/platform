@@ -126,6 +126,37 @@ test.describe("get_student_submission_feedback", () => {
     expect(asOther).toEqual([]);
   });
 
+  test("a self-review comment does not count when its rubric and assignment are hidden from the student", async () => {
+    // A separate assignment, so this does not disturb the rows the other tests assert on.
+    const suffix = `${Date.now().toString(36)}-hidden`;
+    const hidden = await insertAssignment({
+      class_id: classId,
+      due_date: addDays(new Date(), 1).toISOString(),
+      name: `E2E Feedback Hidden ${suffix}`,
+      assignment_slug: `e2e-feedback-hidden-${suffix}`
+    });
+    const submission = await insertPreBakedSubmission({
+      assignment_id: hidden.id,
+      class_id: classId,
+      student_profile_id: student.private_profile_id,
+      repositorySuffix: `feedback-hidden-${classId}`
+    });
+    await addReleasedReviewComment(submission.submission_id, hidden.self_review_rubric_id!, "hidden self review");
+    const { error: rubricError } = await supabase
+      .from("rubrics")
+      .update({ is_private: true })
+      .eq("id", hidden.self_review_rubric_id!);
+    if (rubricError) throw new Error(`Failed to hide rubric: ${rubricError.message}`);
+    const { error: archiveError } = await supabase
+      .from("assignments")
+      .update({ archived_at: new Date().toISOString() })
+      .eq("id", hidden.id);
+    if (archiveError) throw new Error(`Failed to archive assignment: ${archiveError.message}`);
+
+    const rows = (await callAs(student, student.private_profile_id)).filter((r) => r.assignment_id === hidden.id);
+    expect(rows.filter((r) => r.has_released_feedback)).toEqual([]);
+  });
+
   async function callAs(user: TestingUser, profileId: string) {
     const client = await createAuthenticatedClient(user);
     const { data, error } = await client.rpc("get_student_submission_feedback", {
