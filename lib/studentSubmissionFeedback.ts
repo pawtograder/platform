@@ -64,6 +64,22 @@ function gradingScore(row: StudentSubmissionFeedbackRow, privateProfileId: strin
   return null;
 }
 
+/**
+ * Compares two timestamptz strings at microsecond precision. `Date.parse` keeps only milliseconds,
+ * which would let this order disagree with the RPC's `ORDER BY created_at` for two submissions
+ * created in the same millisecond.
+ */
+function compareTimestamps(a: string, b: string): number {
+  const ms = Date.parse(a) - Date.parse(b);
+  if (ms !== 0) return ms;
+  return subMillisecondMicros(a) - subMillisecondMicros(b);
+}
+
+function subMillisecondMicros(ts: string): number {
+  const fraction = /\.(\d+)/.exec(ts)?.[1] ?? "";
+  return Number(fraction.padEnd(6, "0").slice(3, 6));
+}
+
 /** Groups RPC rows by assignment for one student. */
 export function summarizeStudentSubmissionFeedback(
   rows: StudentSubmissionFeedbackRow[],
@@ -75,7 +91,7 @@ export function summarizeStudentSubmissionFeedback(
   const sorted = [...rows].sort(
     (a, b) =>
       a.assignment_id - b.assignment_id ||
-      Date.parse(b.created_at) - Date.parse(a.created_at) ||
+      compareTimestamps(b.created_at, a.created_at) ||
       b.submission_id - a.submission_id
   );
   for (const row of sorted) {

@@ -195,4 +195,28 @@ describe("review follow-ups", () => {
       "Your earlier submission #1 was graded 8/10, and its feedback is available."
     );
   });
+
+  it("orders two submissions from the same millisecond by microseconds, as the SQL does", () => {
+    // The newer submission has the smaller id, so an id tie-break alone would pick the older one.
+    const summary = summarizeStudentSubmissionFeedback(
+      [
+        row({
+          submission_id: 9,
+          ordinal: 1,
+          created_at: "2026-12-01T10:00:00.123100+00:00",
+          has_released_feedback: true
+        }),
+        row({
+          submission_id: 8,
+          ordinal: 2,
+          created_at: "2026-12-01T10:00:00.123900+00:00",
+          has_released_feedback: true
+        }),
+        row({ submission_id: 10, ordinal: 3, created_at: "2026-12-02T00:00:00+00:00", is_active: true })
+      ],
+      "student"
+    ).get(10)!;
+    expect(summary.graded.map((g) => g.submissionId)).toEqual([8, 9]);
+    expect(summary.latestPriorGraded?.submissionId).toBe(8);
+  });
 });
