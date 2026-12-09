@@ -1,5 +1,17 @@
 # AGENTS.md
 
+## Before you open or update a pull request
+
+These checks are yours to run. Report what you found in the PR description, and never report a result you didn't produce in this session. The rules behind them are in [`CONTRIBUTING.md`](./CONTRIBUTING.md).
+
+1. **Migration version.** If you add a migration, run the check in [`supabase/migrations/AGENTS.md`](./supabase/migrations/AGENTS.md) and pick a version no other PR uses.
+2. **Tests you claim.** Run every test the PR description says passes, and paste the command and its summary line.
+3. **Type check and lint.** Run `npx tsc --noEmit` and `npm run lint`, and report any new errors.
+4. **Overlapping PRs.** List the open PRs that touch the same files, and put them in the PR description under "Touches."
+5. **Size.** If you think a reviewer couldn't do their part in about 20 minutes (sections 4 and 6 of `CONTRIBUTING.md`), tell your human and suggest options to raise with the reviewer, such as a stack or a walkthrough. Don't decide it yourself. Splitting isn't free: each PR adds a CI run, a review round and rebases, so propose a few PRs that each make sense on their own, never a string of tiny ones. A very large PR has the opposite problem: it can exceed what CodeRabbit will review. Once they've agreed on an approach, note it in the PR description. Ask your human what documentation would help them and a reviewer follow the change. If they are uncertain, encourage them to reach out to the project maintainers to discuss the best approach before proceeding.
+6. **Review threads.** You may reply to bot reviewers (CodeRabbit, Codex) and resolve their threads: fix the finding, or say why not. For a human reviewer, draft the reply, show it to your human, and remind them that the reply is theirs to stand behind. Reviews work the same way: cover the code-level issues, and list any architecture, UX or requirements questions for your human to judge rather than ruling on them. Start every draft with the Agent line from section 6 of `CONTRIBUTING.md`, and post, resolve or submit nothing your human hasn't read and approved.
+7. **Escalate, don't loop.** If a human reviewer's concern is still open after one round of replies, don't draft another reply. Tell your human to set up a call with the reviewer, and offer to prepare what they'll need to show.
+
 ## Cursor Cloud specific instructions
 
 ### Overview
