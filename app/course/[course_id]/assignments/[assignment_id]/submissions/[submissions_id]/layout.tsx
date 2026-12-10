@@ -2325,11 +2325,15 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
             {/* Semantic page title (WCAG 1.3.1/2.4.6). Who and which submission are shown by the
               grading picker and the switcher beside it, so the heading is for screen readers. */}
             <VisuallyHidden as="h1">
-              {assignmentGroupWithMembers
-                ? `Group ${assignmentGroupWithMembers.name} - `
-                : isGraderOrInstructor && submitter?.name
-                  ? `${submitter.name} - `
-                  : ""}
+              {assignmentGroupWithMembers ? (
+                <>
+                  Group <ReportBlock>{assignmentGroupWithMembers.name}</ReportBlock> -{" "}
+                </>
+              ) : isGraderOrInstructor && submitter?.name ? (
+                <>
+                  <ReportBlock>{submitter.name}</ReportBlock> -{" "}
+                </>
+              ) : null}
               Submission #{submission.ordinal}
             </VisuallyHidden>
             {isGraderOrInstructor && (
