@@ -15046,6 +15046,29 @@ export type Database = {
           window_open: boolean;
         }[];
       };
+      get_student_submission_feedback: {
+        Args: {
+          p_assignment_group_id?: number;
+          p_assignment_id?: number;
+          p_class_id: number;
+          p_student_profile_id?: string;
+        };
+        Returns: {
+          assignment_group_id: number;
+          assignment_id: number;
+          assignment_total_points: number;
+          created_at: string;
+          grading_individual_scores: Json;
+          grading_per_student_grading_totals: Json;
+          grading_released_at: string;
+          grading_review_released: boolean;
+          grading_total_score: number;
+          has_released_feedback: boolean;
+          is_active: boolean;
+          ordinal: number;
+          submission_id: number;
+        }[];
+      };
       get_student_summary: {
         Args: { p_class_id: number; p_student_profile_id: string };
         Returns: Json;
