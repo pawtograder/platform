@@ -335,6 +335,20 @@ export function apiKeyId(key: string): string {
   return key.slice(0, 10);
 }
 
+/** The config token's own key, or null when Coder rejects the token (missing, expired or deleted). */
+export async function getOwnKey(config: CoderConfig): Promise<CoderApiKey | null> {
+  // Without ownerToken a 401 comes back as a status, not as the 502 meant for students.
+  const { status, data, error } = await coder<CoderApiKey>(
+    { ...config, ownerToken: undefined },
+    "API key lookup",
+    "GET",
+    `/users/me/keys/${encodeURIComponent(apiKeyId(config.token))}`
+  );
+  if (status === 401) return null;
+  if (error) throw error;
+  return data;
+}
+
 /** Expired keys too: v2.37.3 leaves them out unless asked, and they still hold their names. */
 export async function listUserKeys(config: CoderConfig, userId: string): Promise<CoderApiKey[]> {
   return await get<CoderApiKey[]>(

@@ -3121,6 +3121,24 @@ coderBootstrap:
     requests: { cpu: 50m, memory: 64Mi }
     limits: { cpu: 500m, memory: 256Mi }
 
+# Mints a new CODER_API_TOKEN (lifetime coder.maxAdminTokenLifetime) into Secret <release>-coder-api,
+# restarts the functions Deployments onto it, then deletes the older pawtograder-edge-functions-*
+# tokens. The job then owns that Secret: remove any ExternalSecret that writes it before enabling.
+# docs/operations/forgejo-coder.md, "Coder API token".
+coderTokenRotation:
+  enabled: false
+  # Monthly, so a failure has months to be fixed before the 30-day expiry warning.
+  schedule: "17 6 1 * *"
+  image: node:22.12.0-alpine
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    seccompProfile: { type: RuntimeDefault }
+  containerSecurityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities: { drop: ["ALL"] }
+
 appDatabases:
   resources:
     requests: { cpu: 10m, memory: 32Mi }
