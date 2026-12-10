@@ -2386,15 +2386,12 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
                   )}
                 </HStack>
               )}
-              {/* Staff read each submission's time in the switcher's list. */}
-              {!isGraderOrInstructor && (
-                <Tooltip content={<TimeZoneAwareDate date={submission.created_at} format="MMM d, h:mm a" />}>
-                  <Text color="fg.muted" data-visual-test="transparent">
-                    · Submitted{" "}
-                    {formatRelative(new TZDate(submission.created_at, safeTimeZone), TZDate.tz(safeTimeZone))}
-                  </Text>
-                </Tooltip>
-              )}
+              {/* The submission time, without opening the switcher's list (#103b). */}
+              <Tooltip content={<TimeZoneAwareDate date={submission.created_at} format="MMM d, h:mm a" />}>
+                <Text color="fg.muted" data-visual-test="transparent">
+                  · Submitted {formatRelative(new TZDate(submission.created_at, safeTimeZone), TZDate.tz(safeTimeZone))}
+                </Text>
+              </Tooltip>
               {/* Read-only grading signal: when the assignment requires an open PR, surface whether
                 this submission's PR is currently open. Derived entirely from already-loaded fields
                 (submission.pr_state + assignment.require_pr_open) — does NOT change grade computation. */}
