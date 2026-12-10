@@ -1,0 +1,778 @@
+/* eslint-disable no-console */
+/**
+ * `pawtograder gradebook columns ...` subcommands.
+ */
+
+import * as fs from "fs";
+import type { Argv } from "yargs";
+import { apiCall } from "@/cli/utils/api";
+import { CLIError, handleError, logger } from "@/cli/utils/logger";
+import { addJsonOption, emitJson, printTable, truncate } from "@/cli/utils/output";
+import {
+  addClassOption,
+  addConfirmOption,
+  addWaitOptions,
+  parseListArg,
+  readInlineOrFile,
+  requireConfirmation,
+  waitForRecalc
+} from "./helpers";
+
+export function buildColumnsCommands(yargs: Argv): Argv {
+  return yargs
+    .command(
+      "list",
+      "List gradebook columns in display order",
+      (y) =>
+        addJsonOption(
+          addClassOption(y)
+            .option("group", { describe: "Filter by column group ID or name", type: "string" })
+            .option("topic", { describe: "Filter by topic ID or name", type: "string" })
+            .option("columns", {
+              describe: "Filter by column id, slug, or glob (comma-separated or repeated)",
+              type: "array"
+            })
+            .option("released", { describe: "Filter by released state (true|false)", type: "boolean" })
+            .option("calculated", { describe: "Filter by calculated vs manual (true|false)", type: "boolean" })
+            .option("instructor-only", { describe: "Filter by instructor-only state (true|false)", type: "boolean" })
+            .option("stats", {
+              describe: "Include aggregate cell statistics per column",
+              type: "boolean",
+              default: false
+            })
+        ),
+      async (args) => {
+        try {
+          const cols = parseListArg(args.columns);
+          const data = await apiCall("gradebook.columns.list", {
+            class: args.class as string,
+            group: args.group,
+            topic: args.topic,
+            columns: cols.length > 0 ? cols : undefined,
+            released: args.released,
+            calculated: args.calculated,
+            instructor_only: args.instructorOnly,
+            include_stats: Boolean(args.stats)
+          });
+          if (emitJson(args, data)) return;
+
+          const columns = (data.columns ?? []) as Array<Record<string, unknown>>;
+          logger.step(`Gradebook columns for ${data.class.name} (${columns.length})`);
+          if (columns.length === 0) {
+            logger.info("No matching columns.");
+            return;
+          }
+
+          if (args.stats) {
+            printTable(
+              ["#", "Slug", "Name", "Kind", "Max", "Group", "Topic", "Rel", "Graded", "Missing", "Avg"],
+              columns.map((c) => {
+                const st = (c.stats ?? {}) as Record<string, unknown>;
+                return [
+                  c.sort_order as number | null,
+                  c.slug as string,
+                  truncate(c.name as string, 28),
+                  c.kind as string,
+                  c.max_score as number | null,
+                  truncate(c.group_name as string | null, 18),
+                  c.topic_name
+                    ? `${truncate(c.topic_name as string, 16)} (#${c.attempt_number})`
+                    : c.standing_for_topic_name
+                      ? `Standing: ${truncate(c.standing_for_topic_name as string, 14)}`
+                      : null,
+                  c.instructor_only ? "Instr" : c.released ? "Yes" : "No",
+                  st.graded_count as number | null,
+                  st.missing_count as number | null,
+                  st.avg_score as number | null
+                ];
+              })
+            );
+          } else {
+            printTable(
+              ["#", "ID", "Slug", "Name", "Kind", "Max", "Group", "Topic", "Released"],
+              columns.map((c) => [
+                c.sort_order as number | null,
+                c.id as number,
+                c.slug as string,
+                truncate(c.name as string, 32),
+                c.kind as string,
+                c.max_score as number | null,
+                truncate(c.group_name as string | null, 20),
+                c.topic_name
+                  ? `${truncate(c.topic_name as string, 18)} (#${c.attempt_number})`
+                  : c.standing_for_topic_name
+                    ? `Standing (${c.standing_rule ?? "custom"}): ${truncate(c.standing_for_topic_name as string, 14)}`
+                    : null,
+                c.instructor_only ? "Instructor-only" : c.released ? "Yes" : "No"
+              ])
+            );
+          }
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .command(
+      "get <column>",
+      "Show full details, expressions, dependencies, and stats for a column",
+      (y) =>
+        addJsonOption(
+          addClassOption(y).positional("column", {
+            describe: "Column ID, slug, or exact name",
+            type: "string",
+            demandOption: true
+          })
+        ),
+      async (args) => {
+        try {
+          const data = await apiCall("gradebook.columns.get", {
+            class: args.class as string,
+            column: args.column as string
+          });
+          if (emitJson(args, data)) return;
+
+          const col = data.column as Record<string, unknown>;
+          const stats = (data.stats ?? {}) as Record<string, unknown>;
+          const dependents = (data.dependents ?? []) as Array<{ id: number; slug: string; name: string }>;
+
+          logger.step(`${col.name} (${col.slug})`);
+          logger.info(`ID: ${col.id}  |  Sort order: ${col.sort_order ?? "-"}  |  Kind: ${col.kind}`);
+          logger.info(
+            `Max score: ${col.max_score ?? "-"}  |  Released: ${col.released ? "Yes" : "No"}  |  Instructor-only: ${col.instructor_only ? "Yes" : "No"}`
+          );
+          if (data.is_final_grade_column) logger.info("Final grade column: Yes");
+          if (col.group_name) logger.info(`Group: ${col.group_name} (id=${col.group_id})`);
+          if (col.topic_name) logger.info(`Topic attempt: ${col.topic_name} #${col.attempt_number}`);
+          if (col.standing_for_topic_name) {
+            logger.info(`Topic standing: ${col.standing_for_topic_name} (rule: ${col.standing_rule ?? "custom"})`);
+          }
+          if (col.description) logger.info(`Description: ${col.description}`);
+          if (col.score_expression) {
+            logger.blank();
+            logger.info("Score expression:");
+            console.log(`   ${String(col.score_expression).replace(/\n/g, "\n   ")}`);
+          }
+          if (col.render_expression) {
+            logger.blank();
+            logger.info("Render expression:");
+            console.log(`   ${String(col.render_expression).replace(/\n/g, "\n   ")}`);
+          }
+          if (dependents.length > 0) {
+            logger.blank();
+            logger.info(`Referenced by: ${dependents.map((d) => d.slug).join(", ")}`);
+          }
+          if (Object.keys(stats).length > 0) {
+            logger.blank();
+            logger.info(
+              `Active students: ${stats.total_cells ?? 0} total, ${stats.graded_count ?? 0} graded, ${stats.missing_count ?? 0} missing, ${stats.excused_count ?? 0} excused, ${stats.overridden_count ?? 0} overridden`
+            );
+            if (stats.avg_score !== null && stats.avg_score !== undefined) {
+              logger.info(`Score range: min=${stats.min_score}, avg=${stats.avg_score}, max=${stats.max_score}`);
+            }
+          }
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .command(
+      "create",
+      "Create a manual or calculated gradebook column",
+      (y) =>
+        addJsonOption(
+          addWaitOptions(
+            addClassOption(y)
+              .option("name", { describe: "Display name for the column", type: "string", demandOption: true })
+              .option("slug", { describe: "Unique immutable column slug", type: "string", demandOption: true })
+              .option("max-score", { describe: "Maximum score (number)", type: "number" })
+              .option("description", { describe: "Column description", type: "string" })
+              .option("score-expression", { describe: "MathJS score expression (calculated column)", type: "string" })
+              .option("score-expression-file", { describe: "Read score expression from file", type: "string" })
+              .option("render-expression", { describe: "MathJS render expression", type: "string" })
+              .option("render-expression-file", { describe: "Read render expression from file", type: "string" })
+              .option("released", { describe: "Release column immediately", type: "boolean", default: false })
+              .option("instructor-only", { describe: "Mark column instructor-only", type: "boolean", default: false })
+              .option("show-max-score", { describe: "Display max score", type: "boolean", default: true })
+              .option("show-calculated-ranges", {
+                describe: "Show calculated score ranges",
+                type: "boolean",
+                default: false
+              })
+              .option("group", { describe: "Assign to existing (or create new) column group name", type: "string" })
+              .option("topic", { describe: "Assign as an attempt for topic ID or name", type: "string" })
+              .option("attempt", { describe: "Topic attempt number (defaults to next available)", type: "number" })
+              .option("sort-order", { describe: "Explicit 0-based position", type: "number" })
+              .option("dry-run", { describe: "Validate without creating", type: "boolean", default: false })
+          )
+        ),
+      async (args) => {
+        try {
+          const scoreExpr = readInlineOrFile(
+            args.scoreExpression as string | undefined,
+            args.scoreExpressionFile as string | undefined,
+            "score-expression"
+          );
+          const renderExpr = readInlineOrFile(
+            args.renderExpression as string | undefined,
+            args.renderExpressionFile as string | undefined,
+            "render-expression"
+          );
+
+          const data = await apiCall("gradebook.columns.create", {
+            class: args.class as string,
+            name: args.name,
+            slug: args.slug,
+            max_score: args.maxScore,
+            description: args.description,
+            score_expression: scoreExpr,
+            render_expression: renderExpr,
+            released: args.released,
+            instructor_only: args.instructorOnly,
+            show_max_score: args.showMaxScore,
+            show_calculated_ranges: args.showCalculatedRanges,
+            group: args.group,
+            topic: args.topic,
+            attempt_number: args.attempt,
+            sort_order: args.sortOrder,
+            dry_run: args.dryRun
+          });
+
+          if (!args.dryRun && args.wait && scoreExpr) {
+            data.wait = await waitForRecalc(args.class as string, {
+              timeoutSeconds: args.waitTimeout as number,
+              quiet: Boolean(args.json)
+            });
+          }
+
+          if (emitJson(args, data)) return;
+          if (args.dryRun) {
+            logger.success(`Dry run valid: would create column "${args.slug}" (${args.name})`);
+          } else {
+            const col = data.column as Record<string, unknown>;
+            logger.success(`Created column "${col.slug}" (id=${col.id})`);
+          }
+          const deps = (data.matched_column_dependencies ?? []) as string[];
+          if (deps.length > 0) logger.info(`Column dependencies: ${deps.join(", ")}`);
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .command(
+      "update <column>",
+      "Update a gradebook column's metadata or expressions",
+      (y) =>
+        addJsonOption(
+          addWaitOptions(
+            addClassOption(y)
+              .positional("column", { describe: "Column ID, slug, or exact name", type: "string", demandOption: true })
+              .option("name", { describe: "New display name", type: "string" })
+              .option("description", { describe: "New description", type: "string" })
+              .option("max-score", { describe: "New maximum score", type: "number" })
+              .option("score-expression", { describe: "New MathJS score expression", type: "string" })
+              .option("score-expression-file", { describe: "Read new score expression from file", type: "string" })
+              .option("clear-score-expression", {
+                describe: "Clear score expression (convert to manual)",
+                type: "boolean",
+                default: false
+              })
+              .option("render-expression", { describe: "New MathJS render expression", type: "string" })
+              .option("render-expression-file", { describe: "Read new render expression from file", type: "string" })
+              .option("clear-render-expression", {
+                describe: "Clear render expression",
+                type: "boolean",
+                default: false
+              })
+              .option("instructor-only", { describe: "Set instructor-only flag", type: "boolean" })
+              .option("show-max-score", { describe: "Show max score", type: "boolean" })
+              .option("show-calculated-ranges", { describe: "Show calculated ranges", type: "boolean" })
+              .option("dry-run", { describe: "Validate and show diff without saving", type: "boolean", default: false })
+          )
+        ),
+      async (args) => {
+        try {
+          const scoreExpr = args.clearScoreExpression
+            ? null
+            : readInlineOrFile(
+                args.scoreExpression as string | undefined,
+                args.scoreExpressionFile as string | undefined,
+                "score-expression"
+              );
+          const renderExpr = args.clearRenderExpression
+            ? null
+            : readInlineOrFile(
+                args.renderExpression as string | undefined,
+                args.renderExpressionFile as string | undefined,
+                "render-expression"
+              );
+
+          const payload: Record<string, unknown> = {
+            class: args.class as string,
+            column: args.column as string,
+            dry_run: args.dryRun
+          };
+          if (args.name !== undefined) payload.name = args.name;
+          if (args.description !== undefined) payload.description = args.description;
+          if (args.maxScore !== undefined) payload.max_score = args.maxScore;
+          if (scoreExpr !== undefined) payload.score_expression = scoreExpr;
+          if (renderExpr !== undefined) payload.render_expression = renderExpr;
+          if (args.instructorOnly !== undefined) payload.instructor_only = args.instructorOnly;
+          if (args.showMaxScore !== undefined) payload.show_max_score = args.showMaxScore;
+          if (args.showCalculatedRanges !== undefined) payload.show_calculated_ranges = args.showCalculatedRanges;
+
+          const data = await apiCall("gradebook.columns.update", payload);
+
+          if (!args.dryRun && args.wait && data.updated && scoreExpr !== undefined) {
+            data.wait = await waitForRecalc(args.class as string, {
+              timeoutSeconds: args.waitTimeout as number,
+              quiet: Boolean(args.json)
+            });
+          }
+
+          if (emitJson(args, data)) return;
+          const changedKeys = Object.keys((data.changes ?? {}) as Record<string, unknown>);
+          if (changedKeys.length === 0) {
+            logger.info("No changes detected.");
+            return;
+          }
+          if (args.dryRun) {
+            logger.step(`Dry run: would update ${changedKeys.join(", ")} on "${args.column}"`);
+          } else {
+            logger.success(`Updated ${changedKeys.join(", ")} on "${args.column}"`);
+          }
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .command(
+      "delete <columns..>",
+      "Delete one or more gradebook columns (by ID, slug, or glob)",
+      (y) =>
+        addJsonOption(
+          addConfirmOption(
+            addClassOption(y)
+              .positional("columns", {
+                describe: "Column ID(s), slug(s), or glob(s)",
+                type: "string",
+                array: true,
+                demandOption: true
+              })
+              .option("force", {
+                describe: "Allow deleting columns referenced by other columns or final_grade_column",
+                type: "boolean",
+                default: false
+              })
+              .option("dry-run", {
+                describe: "Preview columns to delete without deleting",
+                type: "boolean",
+                default: false
+              })
+          )
+        ),
+      async (args) => {
+        try {
+          requireConfirmation(args, "delete gradebook column(s)");
+          const cols = parseListArg(args.columns);
+          const data = await apiCall("gradebook.columns.delete", {
+            class: args.class as string,
+            columns: cols,
+            force: Boolean(args.force),
+            dry_run: Boolean(args.dryRun)
+          });
+          if (emitJson(args, data)) return;
+          if (args.dryRun) {
+            const would = (data.would_delete ?? []) as Array<{ id: number; slug: string; name: string }>;
+            logger.step(`Dry run: would delete ${would.length} column(s)`);
+            for (const c of would) logger.info(`- ${c.slug} (${c.name}, id=${c.id})`);
+          } else {
+            const deleted = (data.deleted ?? []) as Array<{ id: number; slug: string; name: string }>;
+            logger.success(`Deleted ${deleted.length} column(s): ${deleted.map((c) => c.slug).join(", ")}`);
+          }
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .command(
+      "release <columns..>",
+      "Release gradebook column(s) to students",
+      (y) =>
+        addJsonOption(
+          addWaitOptions(
+            addConfirmOption(
+              addClassOption(y)
+                .positional("columns", {
+                  describe: "Column ID(s), slug(s), or glob(s)",
+                  type: "string",
+                  array: true,
+                  demandOption: true
+                })
+                .option("release-instructor-only", {
+                  describe: "Permanently convert instructor-only column(s) to student-visible and release",
+                  type: "boolean",
+                  default: false
+                })
+                .option("dry-run", {
+                  describe: "Preview release changes without saving",
+                  type: "boolean",
+                  default: false
+                })
+            )
+          )
+        ),
+      async (args) => {
+        try {
+          if (args.releaseInstructorOnly) {
+            requireConfirmation(args, "permanently convert instructor-only column(s) to student-visible and release");
+          }
+          const cols = parseListArg(args.columns);
+          const data = await apiCall("gradebook.columns.release", {
+            class: args.class as string,
+            columns: cols,
+            released: true,
+            release_instructor_only: Boolean(args.releaseInstructorOnly),
+            dry_run: Boolean(args.dryRun)
+          });
+          if (!args.dryRun && args.wait && ((data.changed as unknown[])?.length ?? 0) > 0) {
+            data.wait = await waitForRecalc(args.class as string, {
+              timeoutSeconds: args.waitTimeout as number,
+              quiet: Boolean(args.json)
+            });
+          }
+          if (emitJson(args, data)) return;
+          if (args.dryRun) {
+            const list = (data.would_change ?? []) as Array<{ slug: string; was_instructor_only: boolean }>;
+            logger.step(
+              `Dry run: would release ${list.length} column(s) (${(data.unchanged as unknown[]).length} already released)`
+            );
+            for (const c of list) {
+              logger.info(`- ${c.slug}${c.was_instructor_only ? " (converting from instructor-only)" : ""}`);
+            }
+          } else {
+            const changed = (data.changed ?? []) as Array<{ slug: string }>;
+            logger.success(
+              `Released ${changed.length} column(s) (${(data.unchanged as unknown[]).length} already released)`
+            );
+          }
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .command(
+      "unrelease <columns..>",
+      "Hide released gradebook column(s) from students",
+      (y) =>
+        addJsonOption(
+          addConfirmOption(
+            addClassOption(y)
+              .positional("columns", {
+                describe: "Column ID(s), slug(s), or glob(s)",
+                type: "string",
+                array: true,
+                demandOption: true
+              })
+              .option("dry-run", {
+                describe: "Preview unrelease changes without saving",
+                type: "boolean",
+                default: false
+              })
+          )
+        ),
+      async (args) => {
+        try {
+          requireConfirmation(args, "unrelease gradebook column(s)");
+          const cols = parseListArg(args.columns);
+          const data = await apiCall("gradebook.columns.release", {
+            class: args.class as string,
+            columns: cols,
+            released: false,
+            dry_run: Boolean(args.dryRun)
+          });
+          if (emitJson(args, data)) return;
+          if (args.dryRun) {
+            const list = (data.would_change ?? []) as Array<{ slug: string }>;
+            logger.step(`Dry run: would unrelease ${list.length} column(s)`);
+          } else {
+            const changed = (data.changed ?? []) as Array<{ slug: string }>;
+            logger.success(
+              `Unreleased ${changed.length} column(s) (${(data.unchanged as unknown[]).length} already unreleased)`
+            );
+          }
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .command(
+      "reorder",
+      "Reorder gradebook columns (with automatic group compaction)",
+      (y) =>
+        addJsonOption(
+          addClassOption(y)
+            .option("order", {
+              describe: "Ordered list of column slugs or IDs (comma-separated or repeated)",
+              type: "array"
+            })
+            .option("file", { describe: "File containing one column slug/ID per line", type: "string" })
+            .option("strict", {
+              describe: "Fail if any existing column is omitted from the order list",
+              type: "boolean",
+              default: false
+            })
+            .option("dry-run", {
+              describe: "Preview resulting column order without saving",
+              type: "boolean",
+              default: false
+            })
+        ),
+      async (args) => {
+        try {
+          let order = parseListArg(args.order);
+          if (args.file) {
+            if (!fs.existsSync(args.file as string)) throw new CLIError(`Order file not found: ${args.file}`);
+            const lines = fs
+              .readFileSync(args.file as string, "utf-8")
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter((l) => l.length > 0 && !l.startsWith("#"));
+            order = [...order, ...lines];
+          }
+          if (order.length === 0) throw new CLIError("Specify --order <slugs...> or --file <path>");
+          const data = await apiCall("gradebook.columns.reorder", {
+            class: args.class as string,
+            order,
+            strict: Boolean(args.strict),
+            dry_run: Boolean(args.dryRun)
+          });
+          if (emitJson(args, data)) return;
+          const resultOrder = (data.order ?? []) as Array<{ sort_order: number; slug: string; name: string }>;
+          logger.success(
+            args.dryRun
+              ? `Dry run: ${resultOrder.length} column(s) ordered`
+              : `Reordered ${resultOrder.length} column(s)`
+          );
+          printTable(
+            ["#", "Slug", "Name"],
+            resultOrder.map((c) => [c.sort_order, c.slug, truncate(c.name, 40)])
+          );
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .command(
+      "move <column>",
+      "Move a single column left, right, before, or after another column",
+      (y) =>
+        addJsonOption(
+          addClassOption(y)
+            .positional("column", { describe: "Column ID, slug, or exact name", type: "string", demandOption: true })
+            .option("left", { describe: "Move one position left", type: "boolean", default: false })
+            .option("right", { describe: "Move one position right", type: "boolean", default: false })
+            .option("before", { describe: "Place immediately before this column slug/ID", type: "string" })
+            .option("after", { describe: "Place immediately after this column slug/ID", type: "string" })
+            .option("dry-run", { describe: "Preview without saving", type: "boolean", default: false })
+        ),
+      async (args) => {
+        try {
+          const direction = args.left ? "left" : args.right ? "right" : undefined;
+          const data = await apiCall("gradebook.columns.move", {
+            class: args.class as string,
+            column: args.column as string,
+            direction,
+            before: args.before,
+            after: args.after,
+            dry_run: Boolean(args.dryRun)
+          });
+          if (emitJson(args, data)) return;
+          logger.success(args.dryRun ? `Dry run: would move "${args.column}"` : `Moved column "${args.column}"`);
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .command(
+      "auto-layout",
+      "Arrange columns topologically by dependencies and compact groups",
+      (y) =>
+        addJsonOption(
+          addClassOption(y).option("dry-run", {
+            describe: "Preview without changing order",
+            type: "boolean",
+            default: false
+          })
+        ),
+      async (args) => {
+        try {
+          const data = await apiCall("gradebook.columns.auto_layout", {
+            class: args.class as string,
+            dry_run: Boolean(args.dryRun)
+          });
+          if (emitJson(args, data)) return;
+          if (args.dryRun) {
+            logger.info(String(data.message ?? "Dry run complete."));
+          } else {
+            const cols = (data.columns ?? []) as Array<{ sort_order: number; slug: string; name: string }>;
+            logger.success(`Auto-layout complete (${cols.length} columns)`);
+          }
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .command(
+      "convert-missing <columns..>",
+      "Convert missing/empty scores to 0 (sets override on calculated columns) and recalculate dependents",
+      (y) =>
+        addJsonOption(
+          addWaitOptions(
+            addConfirmOption(
+              addClassOption(y)
+                .positional("columns", {
+                  describe: "Column ID(s), slug(s), or glob(s)",
+                  type: "string",
+                  array: true,
+                  demandOption: true
+                })
+                .option("dry-run", {
+                  describe: "Preview affected counts without modifying grades",
+                  type: "boolean",
+                  default: false
+                })
+            )
+          )
+        ),
+      async (args) => {
+        try {
+          requireConfirmation(args, "convert missing grades to 0");
+          const cols = parseListArg(args.columns);
+          const data = await apiCall("gradebook.columns.convert_missing", {
+            class: args.class as string,
+            columns: cols,
+            dry_run: Boolean(args.dryRun)
+          });
+          if (!args.dryRun && args.wait && Number(data.total_converted ?? 0) > 0) {
+            data.wait = await waitForRecalc(args.class as string, {
+              timeoutSeconds: args.waitTimeout as number,
+              quiet: Boolean(args.json)
+            });
+          }
+          if (emitJson(args, data)) return;
+          const rows = (data.columns ?? []) as Array<Record<string, unknown>>;
+          if (args.dryRun) {
+            logger.step("Dry run: estimated missing cells to convert to 0");
+            printTable(
+              ["Slug", "Name", "Calculated", "Flagged Missing", "Est. Total"],
+              rows.map((r) => [
+                r.slug as string,
+                truncate(r.name as string, 30),
+                r.is_calculated as boolean,
+                r.missing_count as number,
+                r.estimated_to_convert as number
+              ])
+            );
+          } else {
+            logger.success(`Converted ${data.total_converted} missing cell(s) to 0`);
+            printTable(
+              ["Slug", "Name", "Converted"],
+              rows.map((r) => [r.slug as string, truncate(r.name as string, 30), r.converted as number])
+            );
+          }
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .command(
+      "validate-expression",
+      "Parse, validate dependencies/cycles, and optionally test an expression against students",
+      (y) =>
+        addJsonOption(
+          addClassOption(y)
+            .option("column", {
+              describe: "Existing column to test against (for cycle checks or default expression)",
+              type: "string"
+            })
+            .option("score-expression", { describe: "Score expression to validate", type: "string" })
+            .option("score-expression-file", { describe: "Read score expression from file", type: "string" })
+            .option("render-expression", { describe: "Render expression to validate", type: "string" })
+            .option("render-expression-file", { describe: "Read render expression from file", type: "string" })
+            .option("student", {
+              describe: "Evaluate against specific student(s) (email, SID, or UUID)",
+              type: "array"
+            })
+            .option("sample", { describe: "Evaluate against N sample active students (max 25)", type: "number" })
+        ),
+      async (args) => {
+        try {
+          const scoreExpr = readInlineOrFile(
+            args.scoreExpression as string | undefined,
+            args.scoreExpressionFile as string | undefined,
+            "score-expression"
+          );
+          const renderExpr = readInlineOrFile(
+            args.renderExpression as string | undefined,
+            args.renderExpressionFile as string | undefined,
+            "render-expression"
+          );
+          const students = parseListArg(args.student);
+
+          const data = await apiCall("gradebook.columns.validate_expression", {
+            class: args.class as string,
+            column: args.column,
+            score_expression: scoreExpr,
+            render_expression: renderExpr,
+            students: students.length > 0 ? students : undefined,
+            sample: args.sample
+          });
+          if (emitJson(args, data)) {
+            // Scripts check the exit status, so an invalid expression must fail in --json mode too.
+            if (!data.valid) process.exitCode = 1;
+            return;
+          }
+
+          const scoreRes = data.score_expression as Record<string, unknown>;
+          const renderRes = data.render_expression as Record<string, unknown>;
+
+          if (data.valid) {
+            logger.success("Expression is valid.");
+          } else {
+            logger.error("Expression validation failed.");
+          }
+          if (scoreRes.parseError) logger.error(`Score parse error: ${scoreRes.parseError}`);
+          for (const err of (scoreRes.dependencyErrors ?? []) as string[]) logger.error(`Dependency error: ${err}`);
+          if (renderRes.error) logger.error(`Render parse error: ${renderRes.error}`);
+
+          const matchedCols = (scoreRes.matchedColumnSlugs ?? []) as string[];
+          if (matchedCols.length > 0)
+            logger.info(`Matched column dependencies (${matchedCols.length}): ${matchedCols.join(", ")}`);
+          const matchedAssigns = (scoreRes.matchedAssignmentSlugs ?? []) as string[];
+          if (matchedAssigns.length > 0) {
+            logger.info(`Matched assignment dependencies (${matchedAssigns.length}): ${matchedAssigns.join(", ")}`);
+          }
+
+          const evals = (data.evaluations ?? []) as Array<Record<string, unknown>>;
+          if (evals.length > 0) {
+            printTable(
+              ["Student", "Email", "Score", "Rendered", "Missing Deps", "Error"],
+              evals.map((e) => [
+                truncate(e.name as string | null, 24),
+                e.email as string | null,
+                e.score as number | null,
+                (e.rendered as string | undefined) ?? null,
+                ((e.missing_columns as string[]) ?? []).join(", ") || null,
+                e.error as string | null
+              ])
+            );
+          }
+
+          if (!data.valid) process.exitCode = 1;
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .demandCommand(1, "Specify a columns action");
+}

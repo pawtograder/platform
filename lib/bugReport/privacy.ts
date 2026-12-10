@@ -430,6 +430,11 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "classes.start_date": "none",
   "classes.term": "none",
   "classes.time_zone": "none",
+  "cli_gradebook_bulk_requests.class_id": "none",
+  "cli_gradebook_bulk_requests.created_at": "none",
+  "cli_gradebook_bulk_requests.request_id": "none",
+  // Stored cli_bulk_update_gradebook_cells result: conflict_rows[*].current carries scores, flags and score_override_note
+  "cli_gradebook_bulk_requests.result": "free_text",
   "coder_accounts.coder_user_id": "none",
   // Coder username, built from the email's local part, like a Forgejo login
   "coder_accounts.coder_username": "handle",
@@ -2496,6 +2501,17 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   clear_org_membership_and_repair: "none",
   // UNCERTAIN: $.error is SQLERRM from a WHEN OTHERS handler and is marked free_text to be safe. Its raised messages contain only ids.
   clear_unfinished_review_assignments: { $: "none", "$.error": "free_text" },
+  cli_bulk_update_gradebook_cells: {
+    $: "none",
+    "$.conflict_rows[*].current": "grade",
+    "$.conflict_rows[*].current.score_override_note": "free_text",
+    "$.current[*].values": "grade",
+    "$.current[*].values.score_override_note": "free_text"
+  },
+  cli_gradebook_column_stats: "none",
+  cli_gradebook_recalc_status: "none",
+  cli_gradebook_schema_apply: "none",
+  cli_gradebook_schema_fingerprint: "none",
   cli_import_submission_comments_batch: "none",
   // The same result as cli_import_submission_comments_batch, which it calls. Service role only.
   cli_import_submission_comments_batch_unreleased: "none",

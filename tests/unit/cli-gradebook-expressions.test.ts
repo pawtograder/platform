@@ -1,0 +1,344 @@
+/**
+ * @jest-environment node
+ */
+
+import {
+  compileRenderExpression,
+  evaluateScoreExpressionForStudent,
+  extractAndValidateDependencies,
+  normalizeExpression,
+  validateRenderExpression,
+  type AssignmentDependencyCandidate,
+  type ColumnDependencyCandidate,
+  type StudentCellForEval
+} from "../../supabase/functions/cli/utils/gradebookExpressions";
+
+describe("gradebookExpressions", () => {
+  const columns: ColumnDependencyCandidate[] = [
+    { id: 1, slug: "hw-1", dependencies: null },
+    { id: 2, slug: "hw-2", dependencies: null },
+    { id: 3, slug: "quiz-1", dependencies: null },
+    { id: 4, slug: "hw-avg", dependencies: { gradebook_columns: [1, 2] } },
+    { id: 5, slug: "final", dependencies: { gradebook_columns: [3, 4] } }
+  ];
+
+  const assignments: AssignmentDependencyCandidate[] = [
+    { id: 10, slug: "lab-1" },
+    { id: 11, slug: "lab-2" }
+  ];
+
+  describe("normalizeExpression", () => {
+    it("normalizes empty and whitespace-only expressions to null", () => {
+      expect(normalizeExpression(null)).toBeNull();
+      expect(normalizeExpression(undefined)).toBeNull();
+      expect(normalizeExpression("")).toBeNull();
+      expect(normalizeExpression("   \n\t ")).toBeNull();
+      expect(normalizeExpression("mean(gradebook_columns('hw-*'))")).toBe("mean(gradebook_columns('hw-*'))");
+    });
+  });
+
+  describe("extractAndValidateDependencies", () => {
+    it("extracts glob column and assignment dependencies", () => {
+      const res = extractAndValidateDependencies(
+        'mean(gradebook_columns("hw-*")) * 0.7 + mean(assignments("lab-*")) * 0.3',
+        -1,
+        columns,
+        assignments
+      );
+      expect(res.valid).toBe(true);
+      expect(res.parseError).toBeNull();
+      expect(res.dependencyErrors).toEqual([]);
+      expect(res.dependencies).toEqual({
+        gradebook_columns: [1, 2, 4],
+        assignments: [10, 11]
+      });
+      expect(res.matchedColumnSlugs).toEqual(["hw-1", "hw-2", "hw-avg"]);
+      expect(res.matchedAssignmentSlugs).toEqual(["lab-1", "lab-2"]);
+    });
+
+    it("returns null dependencies for manual/empty expressions", () => {
+      const res = extractAndValidateDependencies("   ", -1, columns, assignments);
+      expect(res.valid).toBe(true);
+      expect(res.dependencies).toBeNull();
+    });
+
+    it("reports syntax parse errors", () => {
+      const res = extractAndValidateDependencies("mean(gradebook_columns('hw-1'", -1, columns, assignments);
+      expect(res.valid).toBe(false);
+      expect(res.parseError).toBeTruthy();
+    });
+
+    it("rejects unmatched column and assignment globs", () => {
+      const res = extractAndValidateDependencies(
+        'gradebook_columns("nonexistent-*") + assignments("missing-lab")',
+        -1,
+        columns,
+        assignments
+      );
+      expect(res.valid).toBe(false);
+      expect(res.dependencyErrors).toHaveLength(2);
+      expect(res.dependencyErrors[0]).toContain("nonexistent-*");
+      expect(res.dependencyErrors[1]).toContain("missing-lab");
+    });
+
+    it("detects direct self-cycles", () => {
+      const res = extractAndValidateDependencies('gradebook_columns("hw-avg") + 1', 4, columns, assignments);
+      expect(res.valid).toBe(false);
+      expect(res.dependencyErrors).toContain("Cycle detected in score expression");
+    });
+
+    it("detects transitive dependency cycles", () => {
+      // hw-1 (id=1) -> final (id=5) -> hw-avg (id=4) -> hw-1 (id=1)
+      const res = extractAndValidateDependencies('gradebook_columns("final")', 1, columns, assignments);
+      expect(res.valid).toBe(false);
+      expect(res.dependencyErrors).toContain("Cycle detected in score expression");
+    });
+
+    it("supports multi-line gradebook expression_prefix", () => {
+      const res = extractAndValidateDependencies('W * gradebook_columns("hw-1")', -1, columns, assignments, "W = 0.5");
+      expect(res.valid).toBe(true);
+      expect(res.dependencies).toEqual({ gradebook_columns: [1] });
+    });
+  });
+
+  describe("validateRenderExpression and compileRenderExpression", () => {
+    it("validates render expression syntax", () => {
+      expect(validateRenderExpression("letter(score, max_score)").valid).toBe(true);
+      expect(validateRenderExpression("letter(score,").valid).toBe(false);
+    });
+
+    it("evaluates built-in letter, check, checkOrX, and customLabel functions", () => {
+      const letterRenderer = compileRenderExpression("letter(score, max_score)");
+      expect(letterRenderer({ score: 95, score_override: null, is_missing: false, max_score: 100 })).toBe("A");
+      expect(letterRenderer({ score: 85, score_override: 91, is_missing: false, max_score: 100 })).toBe("A-");
+      expect(letterRenderer({ score: null, score_override: null, is_missing: true, max_score: 100 })).toBe("Missing");
+      expect(letterRenderer({ score: null, score_override: null, is_missing: false, max_score: 100 })).toBe("-");
+
+      const checkRenderer = compileRenderExpression("check(score, max_score)");
+      expect(checkRenderer({ score: 92, score_override: null, is_missing: false, max_score: 100 })).toBe("✔️+");
+      expect(checkRenderer({ score: 50, score_override: null, is_missing: false, max_score: 100 })).toBe("❌");
+
+      const checkOrXRenderer = compileRenderExpression("checkOrX(score, max_score)");
+      expect(checkOrXRenderer({ score: 1, score_override: null, is_missing: false, max_score: 1 })).toBe("✔️");
+      expect(checkOrXRenderer({ score: 0, score_override: null, is_missing: false, max_score: 1 })).toBe("❌");
+
+      const customRenderer = compileRenderExpression('customLabel(score, [[90, "Pass+"], [70, "Pass"], [0, "Retry"]])');
+      expect(customRenderer({ score: 75, score_override: null, is_missing: false, max_score: 100 })).toBe("Pass");
+    });
+
+    it("supports expression_prefix helpers and blocks disallowed security functions", () => {
+      const prefixed = compileRenderExpression("round(scale * score, 1)", "scale = 2");
+      expect(prefixed({ score: 12.34, score_override: null, is_missing: false, max_score: 100 })).toBe("24.7");
+
+      const blocked = compileRenderExpression('evaluate("1+1")');
+      expect(blocked({ score: 50, score_override: null, is_missing: false, max_score: 100 })).toBe(
+        "Expression evaluation error"
+      );
+    });
+  });
+
+  describe("evaluateScoreExpressionForStudent", () => {
+    const studentCells: StudentCellForEval[] = [
+      {
+        column_id: 1,
+        column_slug: "hw-1",
+        max_score: 100,
+        score: 80,
+        score_override: null,
+        is_missing: false,
+        is_excused: false,
+        is_droppable: true,
+        is_private: true
+      },
+      {
+        column_id: 2,
+        column_slug: "hw-2",
+        max_score: 100,
+        score: 60,
+        score_override: 90,
+        is_missing: false,
+        is_excused: false,
+        is_droppable: true,
+        is_private: true
+      },
+      {
+        column_id: 3,
+        column_slug: "hw-3",
+        max_score: 100,
+        score: null,
+        score_override: null,
+        is_missing: true,
+        is_excused: false,
+        is_droppable: true,
+        is_private: true
+      },
+      {
+        column_id: 4,
+        column_slug: "hw-4",
+        max_score: 100,
+        score: null,
+        score_override: null,
+        is_missing: true,
+        is_excused: true,
+        is_droppable: true,
+        is_private: true
+      }
+    ];
+
+    it("respects score_override, excludes excused cells, and tracks missing dependencies", () => {
+      // Production mean: hw-1 = 80, hw-2 = 90 (override), hw-3 = missing (0/100), hw-4 = excused (excluded).
+      const res = evaluateScoreExpressionForStudent('mean(gradebook_columns("hw-*"))', studentCells);
+      expect(res.error).toBeNull();
+      expect(res.score).toBeCloseTo((100 * (80 + 90 + 0)) / 300, 5);
+      // Production reports every missing dependency, excused or not, in incomplete_values.
+      expect(res.missing_columns).toEqual(["hw-3", "hw-4"]);
+    });
+
+    it("supports drop_lowest and max across attempts with production eligibility", () => {
+      // Production drop_lowest ignores cells with no score (hw-3, hw-4), so of [80, 90] it drops 80.
+      const dropped = evaluateScoreExpressionForStudent(
+        'mean(drop_lowest(gradebook_columns("hw-*"), 1))',
+        studentCells
+      );
+      expect(dropped.error).toBeNull();
+      expect(dropped.score).toBeCloseTo(90, 5);
+
+      const best = evaluateScoreExpressionForStudent('max(gradebook_columns("hw-*"))', studentCells);
+      expect(best.error).toBeNull();
+      expect(best.score).toBe(90);
+    });
+
+    const cell = (slug: string, score: number, max_score: number): StudentCellForEval => ({
+      column_id: 0,
+      column_slug: slug,
+      max_score,
+      score,
+      score_override: null,
+      is_missing: false,
+      is_excused: false,
+      is_droppable: true,
+      is_private: true
+    });
+    const unequal = [cell("q-1", 8, 10), cell("q-2", 50, 100), cell("q-3", 90, 100)];
+
+    it("weights mean by each cell's own max_score", () => {
+      const res = evaluateScoreExpressionForStudent('mean(gradebook_columns("q-*"))', unequal.slice(0, 2));
+      expect(res.error).toBeNull();
+      expect(res.score).toBeCloseTo((100 * 58) / 110, 5); // ~52.73, not (8 + 50) / 2 = 29
+    });
+
+    it("drop_lowest drops by score ratio, not raw points", () => {
+      // 50/100 (50%) is lower than 8/10 (80%): keep 8/10 and 90/100 -> 100 * 98 / 110.
+      const res = evaluateScoreExpressionForStudent('mean(drop_lowest(gradebook_columns("q-*"), 1))', unequal);
+      expect(res.error).toBeNull();
+      expect(res.score).toBeCloseTo((100 * 98) / 110, 5);
+    });
+
+    it("evaluates assignments() from per-round review scores", () => {
+      const row = (slug: string, id: number, score: number | null, extra = {}) => ({
+        assignment_id: id,
+        class_id: 7,
+        student_private_profile_id: "s1",
+        assignment_slug: slug,
+        scores_by_round_private: { "grading-review": score, "self-review": 3 },
+        scores_by_round_public: { "grading-review": score },
+        individual_scores: null,
+        per_student_grading_totals: null,
+        ...extra
+      });
+      const options = {
+        class_id: 7,
+        student_id: "s1",
+        assignments: [
+          { id: 10, slug: "lab-1" },
+          { id: 11, slug: "lab-2" }
+        ],
+        assignmentRows: [row("lab-1", 10, 40), row("lab-2", 11, 20, { per_student_grading_totals: { s1: 25 } })]
+      };
+      const single = evaluateScoreExpressionForStudent('assignments("lab-1")', [], null, options);
+      expect(single).toEqual({ score: 40, missing_columns: [], error: null });
+
+      const round = evaluateScoreExpressionForStudent('assignments("lab-1", "self-review")', [], null, options);
+      expect(round.score).toBe(3);
+
+      // Glob expands over the assignments; lab-2 prefers per_student_grading_totals.
+      const total = evaluateScoreExpressionForStudent('sum(assignments("lab-*"))', [], null, options);
+      expect(total.error).toBeNull();
+      expect(total.score).toBe(65);
+
+      // The review round after a glob survives the expansion (it used to fall back to grading-review).
+      const globRound = evaluateScoreExpressionForStudent(
+        'sum(assignments("lab-*", "self-review"))',
+        [],
+        null,
+        options
+      );
+      expect(globRound.error).toBeNull();
+      expect(globRound.score).toBe(6);
+    });
+
+    it("blocks evaluate() in previews", () => {
+      const res = evaluateScoreExpressionForStudent('evaluate("1+1")', []);
+      expect(res.score).toBeNull();
+      expect(res.error).toMatch(/not allowed/);
+    });
+  });
+
+  describe("dependency call arguments", () => {
+    it("rejects a non-literal gradebook_columns argument", () => {
+      const res = extractAndValidateDependencies(
+        "sum(gradebook_columns(target))",
+        -1,
+        columns,
+        assignments,
+        'target = "hw-1"'
+      );
+      expect(res.valid).toBe(false);
+      expect(res.dependencyErrors.join("\n")).toMatch(/gradebook_columns\(target\) must name its dependency/);
+    });
+
+    it("rejects a non-literal assignments argument", () => {
+      const res = extractAndValidateDependencies('assignments(concat("lab-", "1"))', -1, columns, assignments);
+      expect(res.valid).toBe(false);
+      expect(res.dependencyErrors[0]).toMatch(/assignments\(.*\) must name its dependency with a string literal/);
+    });
+
+    it("keeps literal slugs and globs working", () => {
+      const res = extractAndValidateDependencies(
+        'gradebook_columns("hw-1") + mean(gradebook_columns("hw-*")) + assignments("lab-*", "grading-review")',
+        -1,
+        columns,
+        assignments
+      );
+      expect(res.valid).toBe(true);
+      expect(res.dependencies).toEqual({ gradebook_columns: [1, 2, 4], assignments: [10, 11] });
+    });
+
+    it.each(['gradebook_columns("hw-?")', 'gradebook_columns("hw-[12]")', 'assignments("lab-{1,2}")'])(
+      "treats %s as an exact slug, as evaluation does without *",
+      (expr) => {
+        const res = extractAndValidateDependencies(`sum(${expr})`, -1, columns, assignments);
+        expect(res.valid).toBe(false);
+        expect(res.dependencies).toBeNull();
+        expect(res.dependencyErrors.join("\n")).toMatch(/matched no/);
+      }
+    );
+
+    it("resolves a column whose slug contains glob characters", () => {
+      const res = extractAndValidateDependencies(
+        'gradebook_columns("quiz-?")',
+        -1,
+        [...columns, { ...columns[0], id: 99, slug: "quiz-?" }],
+        assignments
+      );
+      expect(res.valid).toBe(true);
+      expect(res.dependencies).toEqual({ gradebook_columns: [99] });
+    });
+
+    it("still expands * globs that also use classes, as evaluation does via minimatch", () => {
+      const res = extractAndValidateDependencies('sum(gradebook_columns("hw-[12]*"))', -1, columns, assignments);
+      expect(res.valid).toBe(true);
+      expect(res.dependencies).toEqual({ gradebook_columns: [1, 2] });
+    });
+  });
+});

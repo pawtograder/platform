@@ -462,6 +462,10 @@
       { "name": "classes_gradebook_id_fkey", "columns": ["gradebook_id"], "ref": "gradebooks" }
     ]
   },
+  "cli_gradebook_bulk_requests": {
+    "kind": "table",
+    "fks": [{ "name": "cli_gradebook_bulk_requests_class_id_fkey", "columns": ["class_id"], "ref": "classes" }]
+  },
   "coder_accounts": {
     "kind": "table",
     "fks": [{ "name": "coder_accounts_user_id_fkey", "columns": ["user_id"], "ref": "users" }]

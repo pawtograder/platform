@@ -2198,6 +2198,35 @@ export type Database = {
           }
         ];
       };
+      cli_gradebook_bulk_requests: {
+        Row: {
+          class_id: number;
+          created_at: string;
+          request_id: string;
+          result: Pii<"free_text", Json>;
+        };
+        Insert: {
+          class_id: number;
+          created_at?: string;
+          request_id: string;
+          result: Json;
+        };
+        Update: {
+          class_id?: number;
+          created_at?: string;
+          request_id?: string;
+          result?: Json;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "cli_gradebook_bulk_requests_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
       coder_accounts: {
         Row: {
           coder_user_id: string;
@@ -13994,6 +14023,46 @@ export type Database = {
           p_student_tag_filters?: Json;
         };
         Returns: Json;
+      };
+      cli_bulk_update_gradebook_cells: {
+        Args: {
+          p_class_id: number;
+          p_dry_run?: boolean;
+          p_include_current?: boolean;
+          p_only_if_missing?: boolean;
+          p_request_id?: string;
+          p_updates: Json;
+        };
+        Returns: Json;
+      };
+      cli_gradebook_column_stats: {
+        Args: {
+          p_class_id: number;
+          p_column_ids?: number[];
+          p_gradebook_id: number;
+        };
+        Returns: Json;
+      };
+      cli_gradebook_recalc_status: {
+        Args: {
+          p_class_id: number;
+          p_gradebook_id: number;
+          p_student_ids?: string[];
+        };
+        Returns: Json;
+      };
+      cli_gradebook_schema_apply: {
+        Args: {
+          p_class_id: number;
+          p_dry_run?: boolean;
+          p_expected_fingerprint: string;
+          p_plan: Json;
+        };
+        Returns: Json;
+      };
+      cli_gradebook_schema_fingerprint: {
+        Args: { p_class_id: number; p_gradebook_id: number };
+        Returns: string;
       };
       cli_import_submission_comments_batch: {
         Args: {
