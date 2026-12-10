@@ -127,14 +127,19 @@ test.describe("Finding feedback after a resubmission", () => {
     await expect(page.getByTestId("submission-status-chips")).toContainText("Active");
     await expect(page.getByTestId("submission-status-chips")).toContainText("Not graded yet");
 
-    const notices = page.getByRole("region", { name: "Submission notices" });
-    await expect(notices).toContainText("Feedback was released on submission #1");
-    await expect(notices).toContainText(`#1 was graded ${RELEASED_GRADE}/100.`);
-    await notices.getByRole("link", { name: "View feedback on #1" }).click();
+    // Pointing elsewhere is a chip in the header row; its detail is in the tooltip.
+    const chips = page.getByRole("group", { name: "Submission notices" });
+    const feedbackChip = chips.getByRole("link", { name: "Feedback on #1" });
+    await feedbackChip.hover();
+    await expect(page.getByRole("tooltip")).toContainText("Feedback was released on submission #1");
+    await expect(page.getByRole("tooltip")).toContainText(`#1 was graded ${RELEASED_GRADE}/100.`);
+    await feedbackChip.click();
 
     await expect(page).toHaveURL(new RegExp(`/submissions/${gradedSubmissionId}(/|$)`));
-    await expect(notices).toContainText("Viewing a previous submission.");
-    await expect(notices).toContainText("Your active submission is #2.");
+    // Viewing a previous submission changes what the page means, so it is a strip, not a chip.
+    const strip = page.getByRole("region", { name: "Submission notice" });
+    await expect(strip).toContainText("Viewing a previous submission.");
+    await expect(strip).toContainText("Your active submission is #2.");
     await expect(page.getByRole("link", { name: "Go to the active submission (#2)" })).toBeVisible();
     await expect(page.getByTestId("submission-status-chips")).toContainText(`Graded ${RELEASED_GRADE}/100`);
   });
@@ -172,7 +177,8 @@ test.describe("Finding feedback after a resubmission", () => {
     await expect(page).toHaveURL(new RegExp(`/submissions/${activeSubmissionId}/grade`));
     await expect(page.getByTestId("submission-status-chips")).toContainText("Graded 90/100");
     // #1's feedback is still pointed at.
-    const notices = page.getByRole("region", { name: "Submission notices" });
-    await expect(notices.getByRole("link", { name: "View feedback on #1" })).toBeVisible();
+    await expect(
+      page.getByRole("group", { name: "Submission notices" }).getByRole("link", { name: "Feedback on #1" })
+    ).toBeVisible();
   });
 });

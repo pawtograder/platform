@@ -137,7 +137,13 @@ export default function FinalizeSubmissionEarly({
       <PopConfirm
         triggerLabel="Finalize Submission Early"
         trigger={
-          <Button variant="solid" colorPalette="green" loading={loading} disabled={!enabled || isReadOnly}>
+          <Button
+            variant={compact ? "outline" : "solid"}
+            size={compact ? "sm" : "md"}
+            colorPalette="green"
+            loading={loading}
+            disabled={!enabled || isReadOnly}
+          >
             Finalize Submission Early
           </Button>
         }

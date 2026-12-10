@@ -26,6 +26,8 @@ import UploadSubmissionDialog from "@/components/submissions/upload-submission-d
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { DataListItem, DataListRoot } from "@/components/ui/data-list";
 import Link from "@/components/ui/link";
+import AssignmentGradingToolbar from "@/components/ui/assignment-grading-toolbar";
+import { AssignmentDueDate } from "@/components/ui/assignment-due-date";
 import PersonName from "@/components/ui/person-name";
 import SubmissionRegradeRequestsPanel from "@/components/regrade-requests/SubmissionRegradeRequestsPanel";
 import { ListOfRubricsInSidebar, RubricCheckComment } from "@/components/ui/rubric-sidebar";
@@ -75,7 +77,11 @@ import { TZDate } from "@date-fns/tz";
 import * as Sentry from "@sentry/nextjs";
 import { format, formatRelative, isAfter } from "date-fns";
 import NextLink from "next/link";
-import { SubmissionHeaderNotices, SubmissionHeaderNotice } from "@/components/submissions/submission-header-notices";
+import {
+  SubmissionHeaderNotice,
+  SubmissionNoticeChips,
+  SubmissionNoticeStrip
+} from "@/components/submissions/submission-header-notices";
 import {
   StatusChips,
   SubmissionSwitcher,
@@ -90,6 +96,7 @@ import { useParams, usePathname, useRouter, useSearchParams } from "next/navigat
 import { ElementType as ReactElementType, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BsFileEarmarkCodeFill, BsThreeDots } from "react-icons/bs";
 import {
+  FaArrowLeft,
   FaBell,
   FaCheckCircle,
   FaClipboardList,
@@ -1144,9 +1151,8 @@ function SubmissionHistory({ submission }: { submission: SubmissionWithGraderRes
       unmountOnExit
     >
       <Dialog.Trigger asChild>
-        <Button variant="outline">
+        <Button variant="ghost" size="sm" aria-label="Commit History" title="Commit History">
           <Icon as={FaHistory} />
-          Commit History
         </Button>
       </Dialog.Trigger>
       <Dialog.Backdrop />
@@ -2230,12 +2236,14 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
           href: submissionHref(Number(course_id), submission.assignment_id, activeRef.id, isStaffGradeRoute)
         }
       : undefined;
-  // Most important first; the header shows the first and folds the rest behind "+N more".
+  // Most important first. Prominent ones (a previous or not-for-grading submission) are a strip
+  // under the header row; the rest are chips in it.
   const headerNotices: SubmissionHeaderNotice[] = [];
   if (submission.is_not_graded) {
     headerNotices.push({
       id: "not-for-grading",
       tone: "warning",
+      prominent: true,
       title: "Viewing a not-for-grading submission.",
       body: "This submission was created with #NOT-GRADED in the commit message and cannot ever become active. It will not be graded. You can still see autograder feedback.",
       action: goToActive
@@ -2246,6 +2254,7 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
     headerNotices.push({
       id: "previous",
       tone: "warning",
+      prominent: true,
       title: "Viewing a previous submission.",
       body: activeRef
         ? `${owner} active submission is #${activeRef.ordinal}${activeGrade ? ` (${activeGrade.label.toLowerCase()})` : ""}. Only the active submission is graded.`
@@ -2257,6 +2266,7 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
     headerNotices.push({
       id: "can-still-submit",
       tone: "warning",
+      chipLabel: "Can still submit",
       title: "The student can still make a new submission.",
       body: "Grading checks will not transfer. Only begin grading this submission if you are certain that the student will not make new submissions."
     });
@@ -2272,6 +2282,8 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
     headerNotices.push({
       id: "feedback-elsewhere",
       tone: "info",
+      chipLabel:
+        otherFeedback.length === 1 ? `Feedback on #${newest.ordinal}` : `Feedback on ${otherFeedback.length} others`,
       title:
         otherFeedback.length === 1
           ? `Feedback was released on submission #${newest.ordinal}`
@@ -2286,57 +2298,59 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
   return (
     <SubmissionLandingContext.Provider value={landing}>
       <Flex direction="column" minW="0px">
-        <VStack px={4} pt={3} pb={3} gap={3} align="stretch">
-          <HStack gap={3} flexWrap="wrap" alignItems="center">
-            {/* Semantic page title (WCAG 1.3.1/2.4.6). Staff and group submissions show who the
-              submission belongs to; "Submission #N" itself is the switcher beside it, so the
-              heading carries it for screen readers only. */}
-            <HStack gap={1} as="h1" fontSize="md" fontWeight="normal" m={0} flexWrap="wrap">
-              {assignmentGroupWithMembers ? (
-                <HStack gap={1} flexWrap="wrap" alignItems="baseline">
-                  <HStack gap={1}>
-                    Group <ReportBlock>{assignmentGroupWithMembers.name}</ReportBlock> (
-                    {[...assignmentGroupWithMembers.assignment_groups_members]
-                      .sort((a, b) => a.id - b.id)
-                      .map((member) => (
-                        <HStack key={member.id} gap={1}>
-                          {isGraderOrInstructor ? (
-                            <StudentSummaryTrigger
-                              student_id={member.profile_id}
-                              course_id={parseInt(course_id as string, 10)}
-                            >
-                              <PersonName uid={member.profile_id} showAvatar={false} />
-                            </StudentSummaryTrigger>
-                          ) : (
-                            <PersonName uid={member.profile_id} showAvatar={false} />
-                          )}
-                        </HStack>
-                      ))}
-                    )
-                  </HStack>
-                  {assignmentGroupWithMembers.mentor_profile_id && (
-                    <Text fontSize="sm" color="fg.muted">
-                      Mentor: <PersonName uid={assignmentGroupWithMembers.mentor_profile_id} showAvatar={false} />
-                    </Text>
-                  )}
-                </HStack>
-              ) : isGraderOrInstructor && submission.profile_id ? (
-                <StudentSummaryTrigger student_id={submission.profile_id} course_id={parseInt(course_id as string, 10)}>
-                  <Text fontWeight="semibold">{submitter?.name}</Text>
-                </StudentSummaryTrigger>
-              ) : null}
-              <VisuallyHidden>
-                {!assignmentGroupWithMembers && !isGraderOrInstructor && submitter?.name
-                  ? `${submitter.name} - `
-                  : " - "}
-                Submission #{submission.ordinal}
-              </VisuallyHidden>
-              {isDroppedStudent && (
-                <Text color="fg.inverted" bg="bg.inverted" px={1}>
-                  (Dropped)
-                </Text>
-              )}
+        <VStack px={4} pt={2} pb={2} gap={2} align="stretch">
+          <HStack gap={2} flexWrap="wrap" alignItems="center" data-testid="submission-header-row">
+            {/* Breadcrumb: the assignment this submission belongs to (the way back). */}
+            <HStack as="nav" aria-label="Breadcrumb" gap={2} flex="none">
+              <Link
+                href={
+                  isGraderOrInstructor
+                    ? `/course/${course_id}/manage/assignments/${assignment.id}`
+                    : `/course/${course_id}/assignments/${assignment.id}`
+                }
+                fontWeight="semibold"
+                fontSize="sm"
+                color="fg"
+                display="inline-flex"
+                alignItems="center"
+                gap={2}
+              >
+                <Icon as={FaArrowLeft} aria-hidden />
+                {assignment.title}
+              </Link>
+              <Text color="fg.muted" aria-hidden>
+                /
+              </Text>
             </HStack>
+            {/* Semantic page title (WCAG 1.3.1/2.4.6). Who and which submission are shown by the
+              grading picker and the switcher beside it, so the heading is for screen readers. */}
+            <VisuallyHidden as="h1">
+              {assignmentGroupWithMembers
+                ? `Group ${assignmentGroupWithMembers.name} - `
+                : isGraderOrInstructor && submitter?.name
+                  ? `${submitter.name} - `
+                  : ""}
+              Submission #{submission.ordinal}
+            </VisuallyHidden>
+            {isGraderOrInstructor && (
+              <>
+                <AssignmentGradingToolbar />
+                {!assignmentGroupWithMembers && submission.profile_id && (
+                  <StudentSummaryTrigger
+                    student_id={submission.profile_id}
+                    course_id={parseInt(course_id as string, 10)}
+                  />
+                )}
+                <Text color="fg.muted" aria-hidden>
+                  /
+                </Text>
+              </>
+            )}
+            {isDroppedStudent && (
+              <Text color="fg.inverted" bg="bg.inverted" px={1} fontSize="sm">
+                (Dropped)
+              </Text>
+            )}
             <SubmissionSwitcher
               submission={submission}
               rows={submissionHistory.rows}
@@ -2348,9 +2362,67 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
             <HStack gap={1} flexWrap="wrap" data-testid="submission-status-chips">
               <StatusChips chips={currentChips} />
             </HStack>
+            <SubmissionNoticeChips notices={headerNotices.filter((notice) => !notice.prominent)} />
+            <HStack gap={2} fontSize="sm" color="fg.muted" flexWrap="wrap">
+              {submission.sha && submission.repository && (
+                <HStack gap={1}>
+                  <Link href={repoWebUrl(repoHost, submission.repository, `/commit/${submission.sha}`)} target="_blank">
+                    {isGraderOrInstructor ? submission.sha.substring(0, 7) : `Commit ${submission.sha.substring(0, 7)}`}
+                  </Link>
+                  {repoHost && (
+                    <Link
+                      href={repoWebUrl(repoHost, submission.repository, `/archive/${submission.sha}.zip`)}
+                      target="_blank"
+                      aria-label={
+                        isGraderOrInstructor ? `Download commit ${submission.sha.substring(0, 7)}` : undefined
+                      }
+                    >
+                      {isGraderOrInstructor ? <Icon as={FiDownloadCloud} aria-hidden /> : "(Download)"}
+                    </Link>
+                  )}
+                </HStack>
+              )}
+              {/* Staff read each submission's time in the switcher's list. */}
+              {!isGraderOrInstructor && (
+                <Tooltip content={<TimeZoneAwareDate date={submission.created_at} format="MMM d, h:mm a" />}>
+                  <Text color="fg.muted" data-visual-test="transparent">
+                    · Submitted{" "}
+                    {formatRelative(new TZDate(submission.created_at, safeTimeZone), TZDate.tz(safeTimeZone))}
+                  </Text>
+                </Tooltip>
+              )}
+              {/* Read-only grading signal: when the assignment requires an open PR, surface whether
+                this submission's PR is currently open. Derived entirely from already-loaded fields
+                (submission.pr_state + assignment.require_pr_open) — does NOT change grade computation. */}
+              {isGraderOrInstructor && assignment?.submission_mode === "pr" && assignment?.require_pr_open && (
+                <RequiredPrOpenIndicator prState={submission.pr_state} />
+              )}
+            </HStack>
             <Box flex="1" />
-            {/* Finalizing acts on the active submission, so it sits beside that one only. */}
-            {!isGraderOrInstructor && submission.is_active && <SelfReviewDueDateInformation variant="compact" />}
+            {isGraderOrInstructor && dueDate && (
+              <HStack
+                gap={1}
+                fontSize="sm"
+                borderWidth={hasExtension ? "1px" : 0}
+                borderColor="border.warning"
+                borderRadius="md"
+                px={hasExtension ? 2 : 0}
+                data-testid="staff-student-due-date"
+              >
+                <Tooltip content="The student's own due date, including any extension">
+                  <Text whiteSpace="nowrap">
+                    Due <TimeZoneAwareDate date={dueDate} format="MMM d, h:mm a" />
+                    {Boolean(hasExtension) && ` (+${hoursExtended}h)`}
+                  </Text>
+                </Tooltip>
+                <AdjustDueDateDialog
+                  student_id={submission.profile_id || ""}
+                  group={assignmentGroupWithMembers || undefined}
+                  assignment={assignment}
+                  compact
+                />
+              </HStack>
+            )}
             <SubmissionHistory submission={submission} />
             {/* Exams, quizzes and surveys are repo_mode 'none' too, but their submission is the scan,
               the quiz or the survey. An upload here would become the active submission and push the
@@ -2383,58 +2455,7 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
             {isInstructor && <ExportSubmissionMetadataButton submission={submission} />}
           </HStack>
 
-          {/* Commit/download when present; timestamp always on the same row (#103b). */}
-          <HStack gap={2} flexWrap="wrap" fontSize="sm" color="fg.muted">
-            {submission.sha && submission.repository && (
-              <HStack gap={1}>
-                <Link href={repoWebUrl(repoHost, submission.repository, `/commit/${submission.sha}`)} target="_blank">
-                  Commit {submission.sha.substring(0, 7)}
-                </Link>
-                {repoHost && (
-                  <Link
-                    href={repoWebUrl(repoHost, submission.repository, `/archive/${submission.sha}.zip`)}
-                    target="_blank"
-                  >
-                    (Download)
-                  </Link>
-                )}
-              </HStack>
-            )}
-            <Tooltip content={<TimeZoneAwareDate date={submission.created_at} format="MMM d, h:mm a" />}>
-              <Text color="fg.muted" data-visual-test="transparent">
-                · Submitted {formatRelative(new TZDate(submission.created_at, safeTimeZone), TZDate.tz(safeTimeZone))}
-              </Text>
-            </Tooltip>
-            {/* Read-only grading signal: when the assignment requires an open PR, surface whether
-              this submission's PR is currently open. Derived entirely from already-loaded fields
-              (submission.pr_state + assignment.require_pr_open) — does NOT change grade computation. */}
-            {isGraderOrInstructor && assignment?.submission_mode === "pr" && assignment?.require_pr_open && (
-              <RequiredPrOpenIndicator prState={submission.pr_state} />
-            )}
-            {isGraderOrInstructor && dueDate && (
-              <HStack
-                gap={1}
-                color="fg"
-                borderWidth={hasExtension ? "1px" : 0}
-                borderColor="border.warning"
-                borderRadius="md"
-                px={hasExtension ? 2 : 0}
-              >
-                <Text>
-                  · Student&apos;s Due Date: <TimeZoneAwareDate date={dueDate} format="MMM d, h:mm a" />
-                  {Boolean(hasExtension) && ` (${hoursExtended}-hour extension applied)`}
-                </Text>
-                <AdjustDueDateDialog
-                  student_id={submission.profile_id || ""}
-                  group={assignmentGroupWithMembers || undefined}
-                  assignment={assignment}
-                />
-              </HStack>
-            )}
-          </HStack>
-
-          <SubmissionHeaderNotices notices={headerNotices} />
-          <SubmissionReviewToolbar />
+          <SubmissionNoticeStrip notices={headerNotices.filter((notice) => notice.prominent)} />
         </VStack>
 
         <Box
@@ -2529,6 +2550,19 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
               </NextLink>
             </Button>
           )}
+          <Box flex="1" />
+          {/* What to work on and by when, at the end of the tab row: the review picker and the
+            active review assignment's actions; for students also the deadlines and Finalize. */}
+          <HStack gap={3} px={2} py={1} flexWrap="wrap" justifyContent="flex-end" alignItems="center">
+            <SubmissionReviewToolbar />
+            {!isGraderOrInstructor && (
+              <Box fontSize="sm" data-testid="student-due-date">
+                <AssignmentDueDate assignment={assignment} showLateTokenButton={true} showDue={true} compact />
+              </Box>
+            )}
+            {/* Finalizing acts on the active submission, so it is offered on that one only. */}
+            {!isGraderOrInstructor && submission.is_active && <SelfReviewDueDateInformation variant="compact" />}
+          </HStack>
         </Box>
         {isNoSubmissionAssignment && !isSurveySubPage ? (
           // No-submission assignments have no files/autograder content worth rendering, and their

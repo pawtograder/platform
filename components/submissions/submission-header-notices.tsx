@@ -1,10 +1,10 @@
 "use client";
 
 import { Button } from "@/components/ui/button";
-import { Box, HStack, Icon, Text, VStack } from "@chakra-ui/react";
+import { Tooltip } from "@/components/ui/tooltip";
+import { Box, HStack, Icon, Popover, Portal, Text } from "@chakra-ui/react";
 import NextLink from "next/link";
-import { useState } from "react";
-import { FaExclamationCircle, FaRegCommentDots } from "react-icons/fa";
+import { FaExclamationTriangle, FaRegCommentDots } from "react-icons/fa";
 
 export type SubmissionHeaderNotice = {
   id: string;
@@ -12,88 +12,130 @@ export type SubmissionHeaderNotice = {
   title: string;
   body?: React.ReactNode;
   action?: { label: string; href: string };
+  /**
+   * Changes what the whole page means (a previous or not-for-grading submission): shown as a
+   * one-line strip under the header row. Everything else is a chip in the header row.
+   */
+  prominent?: boolean;
+  /** Short text for the chip form. Defaults to the title. */
+  chipLabel?: string;
 };
 
 const TONES = {
-  warning: { palette: "orange", icon: FaExclamationCircle },
+  warning: { palette: "orange", icon: FaExclamationTriangle },
   info: { palette: "blue", icon: FaRegCommentDots }
 } as const;
 
-function NoticeRow({ notice }: { notice: SubmissionHeaderNotice }) {
-  const tone = TONES[notice.tone];
+/**
+ * Notices that change what the page means, as one line each: title, body, and the way out.
+ * Callers pass only `prominent` notices, most important first.
+ */
+export function SubmissionNoticeStrip({ notices }: { notices: SubmissionHeaderNotice[] }) {
+  if (notices.length === 0) return null;
   return (
-    <HStack gap={3} align="center" flexWrap="wrap" w="100%" data-testid={`submission-notice-${notice.id}`}>
-      <Icon as={tone.icon} color="colorPalette.fg" aria-hidden flexShrink={0} />
-      <Box flex="1 1 320px" minW={0}>
-        <Text as="h2" fontSize="sm" fontWeight="semibold" m={0}>
-          {notice.title}
-        </Text>
-        {notice.body && (
-          <Text fontSize="sm" color="colorPalette.fg">
-            {notice.body}
-          </Text>
-        )}
-      </Box>
-      {notice.action && (
-        <Button asChild size="sm" variant="outline" colorPalette={tone.palette} bg="bg">
-          <NextLink href={notice.action.href}>{notice.action.label}</NextLink>
-        </Button>
-      )}
-    </HStack>
+    <Box role="region" aria-label="Submission notice" w="100%">
+      {notices.map((notice) => {
+        const tone = TONES[notice.tone];
+        return (
+          <HStack
+            key={notice.id}
+            data-testid={`submission-notice-${notice.id}`}
+            colorPalette={tone.palette}
+            bg="colorPalette.subtle"
+            borderWidth="1px"
+            borderColor="colorPalette.muted"
+            borderRadius="md"
+            px={3}
+            py={1.5}
+            gap={2}
+            flexWrap="wrap"
+            fontSize="sm"
+          >
+            <Icon as={tone.icon} color="colorPalette.fg" aria-hidden flexShrink={0} />
+            <Text as="h2" fontSize="sm" fontWeight="semibold" m={0}>
+              {notice.title}
+            </Text>
+            {notice.body && (
+              <Text flex="1 1 320px" color="colorPalette.fg">
+                {notice.body}
+              </Text>
+            )}
+            {notice.action && (
+              <Button asChild size="xs" variant="outline" colorPalette={tone.palette} bg="bg">
+                <NextLink href={notice.action.href}>{notice.action.label}</NextLink>
+              </Button>
+            )}
+          </HStack>
+        );
+      })}
+    </Box>
   );
 }
 
 /**
- * The submission header's single notice slot. Callers pass every notice that applies, most
- * important first; only the first is shown, and the rest sit behind a "+N more" toggle so the
- * header never stacks a banner per condition.
+ * The other notices, as chips in the header row. A notice with an action is a link straight to
+ * it (its detail in a tooltip); one without opens a popover with the detail.
  */
-export function SubmissionHeaderNotices({ notices }: { notices: SubmissionHeaderNotice[] }) {
-  const [expanded, setExpanded] = useState(false);
+export function SubmissionNoticeChips({ notices }: { notices: SubmissionHeaderNotice[] }) {
   if (notices.length === 0) return null;
-  const [first, ...rest] = notices;
-  const tone = TONES[first.tone];
   return (
-    <VStack
-      role="region"
-      aria-label="Submission notices"
-      colorPalette={tone.palette}
-      bg="colorPalette.subtle"
-      borderWidth="1px"
-      borderColor="colorPalette.muted"
-      borderRadius="md"
-      px={4}
-      py={3}
-      gap={3}
-      align="stretch"
-      w="100%"
-    >
-      <NoticeRow notice={first} />
-      {expanded &&
-        rest.map((notice) => (
-          <Box
-            key={notice.id}
-            borderTopWidth="1px"
-            borderColor="colorPalette.muted"
-            pt={3}
-            colorPalette={TONES[notice.tone].palette}
-          >
-            <NoticeRow notice={notice} />
-          </Box>
-        ))}
-      {rest.length > 0 && (
-        <Button
-          variant="plain"
-          size="xs"
-          alignSelf="flex-start"
-          textDecoration="underline"
-          px={0}
-          aria-expanded={expanded}
-          onClick={() => setExpanded((v) => !v)}
-        >
-          {expanded ? "Show fewer notices" : `+${rest.length} more ${rest.length === 1 ? "notice" : "notices"}`}
-        </Button>
-      )}
-    </VStack>
+    <HStack gap={1} flexWrap="wrap" role="group" aria-label="Submission notices">
+      {notices.map((notice) => {
+        const tone = TONES[notice.tone];
+        const label = notice.chipLabel ?? notice.title;
+        const chipStyle = {
+          size: "xs" as const,
+          variant: "subtle" as const,
+          colorPalette: tone.palette,
+          borderWidth: "1px",
+          borderColor: "colorPalette.muted",
+          borderRadius: "full",
+          fontWeight: "semibold"
+        };
+        if (notice.action) {
+          return (
+            <Tooltip
+              key={notice.id}
+              content={
+                <>
+                  {notice.title}
+                  {notice.body ? <> {notice.body}</> : null}
+                </>
+              }
+            >
+              <Button asChild {...chipStyle} data-testid={`submission-notice-${notice.id}`}>
+                <NextLink href={notice.action.href}>
+                  <Icon as={tone.icon} aria-hidden />
+                  {label}
+                </NextLink>
+              </Button>
+            </Tooltip>
+          );
+        }
+        return (
+          <Popover.Root key={notice.id} positioning={{ placement: "bottom-start" }}>
+            <Popover.Trigger asChild>
+              <Button {...chipStyle} data-testid={`submission-notice-${notice.id}`}>
+                <Icon as={tone.icon} aria-hidden />
+                {label}
+              </Button>
+            </Popover.Trigger>
+            <Portal>
+              <Popover.Positioner>
+                <Popover.Content maxW="360px">
+                  <Popover.Arrow>
+                    <Popover.ArrowTip />
+                  </Popover.Arrow>
+                  <Popover.Body fontSize="sm">
+                    <Text fontWeight="semibold">{notice.title}</Text>
+                    {notice.body && <Text color="fg.muted">{notice.body}</Text>}
+                  </Popover.Body>
+                </Popover.Content>
+              </Popover.Positioner>
+            </Portal>
+          </Popover.Root>
+        );
+      })}
+    </HStack>
   );
 }
