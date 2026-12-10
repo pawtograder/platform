@@ -2143,6 +2143,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "user_roles.class_section_id": "none",
   "user_roles.disabled": "none",
   "user_roles.github_org_confirmed": "none",
+  "user_roles.github_org_left_at": "none",
   "user_roles.id": "none",
   "user_roles.invitation_date": "none",
   "user_roles.invitation_id": "none",
