@@ -14,43 +14,59 @@
 -- reviews on two assignments (653/1307 code walk, 635/1285 code walk).
 --
 -- THE FIX, in two parts:
---   1. Drop the `AND is_grading_review` gate, so every review of a split rubric stores
---      per_student_grading_totals. Nothing else in the function depends on the round: autograde
---      is already 0 outside the grading review, and the cap follows the rubric's own
---      cap_score_to_assignment_points.
+--   1. Build per_student_grading_totals for split rubrics in every round. Autograde remains
+--      exclusive to the grading review, and the cap follows cap_score_to_assignment_points.
+--      On the older recompute body, seed the deduction criteria for non-grading reviews so a
+--      student with no deductions receives full credit for those criteria.
 --   2. submissions_with_reviews_by_round_for_assignment (the gradebook's only source for
 --      assignments(...)) now reports each round's score as that student's per-student line when
---      the review has one, and total_score otherwise. The grading-review override in
---      DependencySource.ts reads the same value, so it is now redundant but still consistent.
+--      the review has one, and total_score otherwise.
 --
--- WHY THE FUNCTION IS PATCHED IN PLACE instead of redefined. Open PR #1451 (staging) redefines this
--- function in full. migrate.sh applies a missing version regardless of order, so a full
--- CREATE OR REPLACE copied from main would silently revert #1451's changes whenever the two meet,
--- which is exactly how 20260604000000 once reverted per_student_tweaks (see 20260811120000).
--- Rewriting only the gate line composes with either body. The patch refuses to guess: it raises
--- unless the gate occurs exactly once, and it is a no-op when the gate is already gone.
+-- The patch accepts the recompute body on main and the one in PR #1451, which already seeds
+-- individual criteria. If #1451 is deployed later, its full function replacement must carry
+-- this gate change or a follow-up migration must reapply it.
 
 DO $patch$
 DECLARE
   v_def text;
+  v_patched text;
   c_gate constant text := 'IF v_has_split_rubric AND is_grading_review THEN';
   c_open constant text := 'IF v_has_split_rubric THEN';
+  c_raw constant text := E'    SELECT * FROM individual_raw\n    UNION ALL\n    SELECT * FROM assigned_raw';
+  c_seed constant text := $seed$
+    UNION ALL
+    SELECT target.student_id::text, c.id, 0::numeric
+    FROM public.submission_reviews sr
+    JOIN public.rubric_criteria c ON c.rubric_id = sr.rubric_id
+    JOIN public.rubric_parts rp ON rp.id = c.rubric_part_id AND rp.is_individual_grading
+    CROSS JOIN unnest(public._grade_targets_for_submission(v_submission_id)) AS target(student_id)
+    WHERE NOT is_grading_review
+      AND sr.id = p_submission_review_id
+      AND NOT c.is_additive AND NOT c.is_deduction_only
+      AND EXISTS (SELECT 1 FROM public.rubric_checks ch WHERE ch.rubric_criteria_id = c.id)$seed$;
   v_count int;
 BEGIN
   v_def := pg_get_functiondef('public._submission_review_recompute_scores(bigint)'::regprocedure);
+  v_patched := v_def;
   v_count := (length(v_def) - length(replace(v_def, c_gate, ''))) / length(c_gate);
 
-  IF v_count = 0 THEN
-    IF position(c_open IN v_def) > 0 THEN
-      RAISE NOTICE '_submission_review_recompute_scores: round gate already removed, nothing to patch';
-      RETURN;
-    END IF;
-    RAISE EXCEPTION '_submission_review_recompute_scores: neither the grading-review gate nor the open split-rubric branch was found; the function changed shape, so patch it by hand';
-  ELSIF v_count > 1 THEN
-    RAISE EXCEPTION '_submission_review_recompute_scores: grading-review gate occurs % times, expected 1', v_count;
+  IF v_count = 1 THEN
+    v_patched := replace(v_patched, c_gate, c_open);
+  ELSIF v_count <> 0 OR position(c_open IN v_def) = 0 THEN
+    RAISE EXCEPTION '_submission_review_recompute_scores: unexpected split-rubric gate';
   END IF;
 
-  EXECUTE replace(v_def, c_gate, c_open);
+  IF position('CROSS JOIN individual_criteria ic' IN v_def) = 0 AND position(c_seed IN v_def) = 0 THEN
+    v_count := (length(v_def) - length(replace(v_def, c_raw, ''))) / length(c_raw);
+    IF v_count <> 1 THEN
+      RAISE EXCEPTION '_submission_review_recompute_scores: unexpected individual score calculation';
+    END IF;
+    v_patched := replace(v_patched, c_raw, c_raw || c_seed);
+  END IF;
+
+  IF v_patched <> v_def THEN
+    EXECUTE v_patched;
+  END IF;
 END;
 $patch$;
 
@@ -121,38 +137,94 @@ JOIN LATERAL (
 COMMENT ON VIEW public.submissions_with_reviews_by_round_for_assignment IS
   'One row per student per assignment. scores_by_round_* map each review round to this student''s score: their per_student_grading_totals line when the review is split, else total_score. individual_scores and per_student_grading_totals are the grading review''s maps.';
 
--- Backfill: recompute every review of a split rubric outside the grading review. Those are the
--- only rows whose per_student_grading_totals the old gate left NULL. Grading reviews already
--- computed correctly and are left alone.
+-- A membership change invalidates the saved lines even when the rubric comments are untouched.
+-- Keep the trigger scoped to non-grading reviews so it can coexist with #1451's grading trigger.
+CREATE OR REPLACE FUNCTION public._recompute_split_rounds_after_group_membership_change()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $function$
+DECLARE
+  v_old_group_id bigint;
+  v_new_group_id bigint;
+  v_refresh_departed boolean := false;
+  r record;
+BEGIN
+  IF TG_OP = 'UPDATE' AND (OLD.assignment_group_id, OLD.profile_id) = (NEW.assignment_group_id, NEW.profile_id) THEN
+    RETURN NULL;
+  END IF;
+  IF TG_OP <> 'INSERT' THEN
+    v_old_group_id := OLD.assignment_group_id;
+  END IF;
+  IF TG_OP <> 'DELETE' THEN
+    v_new_group_id := NEW.assignment_group_id;
+  END IF;
+
+  FOR r IN
+    SELECT sr.id, s.assignment_group_id, s.is_active, sr.per_student_grading_totals
+    FROM public.submissions s
+    JOIN public.submission_reviews sr ON sr.submission_id = s.id
+    WHERE s.assignment_group_id IN (v_old_group_id, v_new_group_id)
+      AND sr.id IS DISTINCT FROM s.grading_review_id
+      AND sr.per_student_grading_shared_base IS NOT NULL
+    ORDER BY sr.id
+  LOOP
+    IF r.assignment_group_id = v_old_group_id AND r.is_active THEN
+      v_refresh_departed := true;
+    END IF;
+    -- Earlier deferred events may already have refreshed the map for this group.
+    IF (r.assignment_group_id = v_old_group_id AND r.per_student_grading_totals ? OLD.profile_id::text)
+       OR (r.assignment_group_id = v_new_group_id
+           AND NOT coalesce(r.per_student_grading_totals ? NEW.profile_id::text, false)) THEN
+      PERFORM public._submission_review_recompute_scores(r.id);
+    END IF;
+  END LOOP;
+
+  -- The review UPDATE enqueues current members. The departed member needs a separate refresh.
+  IF v_refresh_departed THEN
+    FOR r IN
+      SELECT DISTINCT gcs.class_id, gcs.gradebook_id, gcs.student_id, gcs.is_private
+      FROM public.gradebook_columns gc
+      JOIN public.gradebook_column_students gcs ON gcs.gradebook_column_id = gc.id
+      WHERE gc.dependencies->'assignments' @> to_jsonb(ARRAY[OLD.assignment_id]::bigint[])
+        AND gcs.class_id = OLD.class_id AND gcs.student_id = OLD.profile_id
+    LOOP
+      PERFORM public.enqueue_gradebook_row_recalculation(
+        r.class_id, r.gradebook_id, r.student_id, r.is_private, 'submission_review_change', NULL
+      );
+    END LOOP;
+  END IF;
+  RETURN NULL;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public._recompute_split_rounds_after_group_membership_change() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS assignment_groups_members_recompute_split_rounds ON public.assignment_groups_members;
+CREATE CONSTRAINT TRIGGER assignment_groups_members_recompute_split_rounds
+  AFTER INSERT OR UPDATE OR DELETE ON public.assignment_groups_members
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW
+  EXECUTE FUNCTION public._recompute_split_rounds_after_group_membership_change();
+
+-- Backfill every non-grading review of a split rubric, including inactive submissions that can
+-- be reactivated. The old gate already populated per-student totals for grading reviews.
 --
 -- The function's trailing UPDATE fires trigger_recalculate_dependent_columns_on_review_update,
--- which enqueues a gradebook recalculation for exactly the students whose maps changed.
+-- which enqueues gradebook recalculation when the stored scores change.
 --
 -- Bounded for the same reason as 20260811120000: each recompute holds pg_advisory_xact_lock(id)
 -- until this migration commits. Prod has about 140 such reviews.
 DO $backfill$
 DECLARE
-  r record;
-  v_total int;
-  v_count int := 0;
+  v_review_ids bigint[];
+  v_review_id bigint;
   c_max_rows constant int := 5000;
 BEGIN
-  SELECT count(*) INTO v_total
-  FROM public.submission_reviews sr
-  WHERE EXISTS (
-      SELECT 1 FROM public.rubric_parts rp
-      WHERE rp.rubric_id = sr.rubric_id
-        AND (rp.is_individual_grading OR rp.is_assign_to_student)
-    )
-    AND NOT EXISTS (SELECT 1 FROM public.submissions s WHERE s.grading_review_id = sr.id);
-
-  IF v_total > c_max_rows THEN
-    RAISE EXCEPTION
-      'split-rubric backfill covers % reviews, over the % row ceiling. Each recompute holds an advisory lock until commit, so a run this size risks max_locks_per_transaction and blocks live grading. Backfill in chunks (see 20260421130000) and re-run this migration with the loop removed.',
-      v_total, c_max_rows;
-  END IF;
-
-  FOR r IN
+  -- Use one snapshot for both the size check and the loop.
+  SELECT coalesce(array_agg(id ORDER BY id), ARRAY[]::bigint[]) INTO v_review_ids
+  FROM (
     SELECT sr.id
     FROM public.submission_reviews sr
     WHERE EXISTS (
@@ -162,11 +234,20 @@ BEGIN
       )
       AND NOT EXISTS (SELECT 1 FROM public.submissions s WHERE s.grading_review_id = sr.id)
     ORDER BY sr.id
+    LIMIT c_max_rows + 1
+  ) candidates;
+
+  IF cardinality(v_review_ids) > c_max_rows THEN
+    RAISE EXCEPTION
+      'split-rubric backfill exceeds the % review ceiling. Each recompute holds an advisory lock until commit.',
+      c_max_rows;
+  END IF;
+
+  FOREACH v_review_id IN ARRAY v_review_ids
   LOOP
-    PERFORM public._submission_review_recompute_scores(r.id);
-    v_count := v_count + 1;
+    PERFORM public._submission_review_recompute_scores(v_review_id);
   END LOOP;
 
-  RAISE NOTICE 'split-rubric backfill: recomputed % non-grading submission_reviews', v_count;
+  RAISE NOTICE 'split-rubric backfill: recomputed % non-grading submission_reviews', cardinality(v_review_ids);
 END;
 $backfill$;

@@ -59,7 +59,14 @@ async function insertRubric(review_round: "code-walk" | "meta-grading-review", n
 }
 
 /** One part with one additive criterion and one check worth the criterion's full points. */
-async function insertPart(rubricId: number, name: string, ordinal: number, mode: PartMode, points: number) {
+async function insertPart(
+  rubricId: number,
+  name: string,
+  ordinal: number,
+  mode: PartMode,
+  points: number,
+  isAdditive = true
+) {
   const { data: part, error: partError } = await supabase
     .from("rubric_parts")
     .insert({
@@ -85,7 +92,7 @@ async function insertPart(rubricId: number, name: string, ordinal: number, mode:
       name: `${name} criteria`,
       ordinal: 0,
       total_points: points,
-      is_additive: true
+      is_additive: isAdditive
     })
     .select("id")
     .single();
@@ -234,9 +241,12 @@ test.describe("split rubrics across review rounds", () => {
   let c: TestingUser;
   let submissionId: number;
   let assignmentSlug: string;
+  let groupId: number;
 
   // Code walk: the CS 3100 shape. Q1 and Q2 each have one slot per member.
   let codeWalkReviewId: number;
+  let codeWalkRubricId: number;
+  let codeWalkColumnId: number;
   let q1: Part[];
   let q2: Part[];
   let q3: Part;
@@ -303,6 +313,7 @@ test.describe("split rubrics across review rounds", () => {
       .select("id")
       .single();
     if (groupError) throw new Error(`group insert failed: ${groupError.message}`);
+    groupId = group.id;
     for (const s of [a, b, c]) {
       const { error } = await supabase.from("assignment_groups_members").insert({
         assignment_group_id: group.id,
@@ -315,7 +326,7 @@ test.describe("split rubrics across review rounds", () => {
     }
 
     // Rubric structure must exist before the submission so its reviews see every part.
-    const codeWalkRubricId = await insertRubric("code-walk", "Code walk");
+    codeWalkRubricId = await insertRubric("code-walk", "Code walk");
     q1 = [
       await insertPart(codeWalkRubricId, "Q1: Trace I", 0, "assign", 1),
       await insertPart(codeWalkRubricId, "Q1: Trace II", 1, "assign", 1),
@@ -538,6 +549,7 @@ test.describe("split rubrics across review rounds", () => {
       .single();
     if (columnError) throw new Error(`code-walk gradebook column lookup failed: ${columnError.message}`);
     expect(column.score_expression).toBe(`assignments("${assignmentSlug}", "code-walk")`);
+    codeWalkColumnId = column.id;
 
     const expected: Record<string, number> = {
       [a.private_profile_id]: 2,
@@ -556,6 +568,85 @@ test.describe("split rubrics across review rounds", () => {
       // Before the fix every member got the group's total_score (7 here).
       expect(scores).toEqual(expected);
     }).toPass({ timeout: 120_000 });
+  });
+
+  test("code walk: a member without a deduction earns the full criterion score", async () => {
+    const deduction = await insertPart(codeWalkRubricId, "Individual explanation", 7, "individual", 4, false);
+    await addComment(submissionId, codeWalkReviewId, deduction, 1, a.private_profile_id);
+
+    expect((await readReview(codeWalkReviewId)).per_student_grading_totals).toEqual({
+      [a.private_profile_id]: 5,
+      [b.private_profile_id]: 7,
+      [c.private_profile_id]: 6
+    });
+    expect((await readRounds(b.private_profile_id)).pub["code-walk"]).toBe(7);
+  });
+
+  test("code walk: leaving and rejoining a graded group refreshes its score lines", async () => {
+    const readStudentCell = async () => {
+      await kickGradebookWorker();
+      const { data, error } = await supabase
+        .from("gradebook_column_students")
+        .select("score")
+        .eq("gradebook_column_id", codeWalkColumnId)
+        .eq("student_id", c.private_profile_id)
+        .eq("is_private", true)
+        .single();
+      if (error) throw new Error(error.message);
+      return data.score;
+    };
+
+    const { error: deleteError } = await supabase
+      .from("assignment_groups_members")
+      .delete()
+      .eq("assignment_group_id", groupId)
+      .eq("profile_id", c.private_profile_id);
+    if (deleteError) throw new Error(deleteError.message);
+
+    expect((await readReview(codeWalkReviewId)).per_student_grading_totals).toEqual({
+      [a.private_profile_id]: 5,
+      [b.private_profile_id]: 7
+    });
+    await expect.poll(readStudentCell, { timeout: 60_000 }).toBeNull();
+
+    const { error: insertError } = await supabase.from("assignment_groups_members").insert({
+      assignment_group_id: groupId,
+      profile_id: c.private_profile_id,
+      assignment_id: assignmentId,
+      class_id: classId,
+      added_by: instructor.private_profile_id
+    });
+    if (insertError) throw new Error(insertError.message);
+
+    expect((await readRounds(c.private_profile_id)).pub["code-walk"]).toBe(6);
+    await expect.poll(readStudentCell, { timeout: 60_000 }).toBe(6);
+  });
+
+  test("code walk: cap and floor apply after each student's tweak", async () => {
+    const { data: assignment, error: assignmentError } = await supabase
+      .from("assignments")
+      .select("total_points")
+      .eq("id", assignmentId)
+      .single();
+    if (assignmentError) throw new Error(assignmentError.message);
+    const cap = assignment.total_points;
+    if (cap === null || cap <= 7) throw new Error("Expected an assignment cap above the untweaked scores");
+
+    const { error } = await supabase
+      .from("rubrics")
+      .update({ cap_score_to_assignment_points: true })
+      .eq("id", codeWalkRubricId);
+    if (error) throw new Error(error.message);
+    await updateReview(codeWalkReviewId, {
+      per_student_tweaks: { [a.private_profile_id]: cap, [b.private_profile_id]: -cap }
+    });
+
+    expect((await readReview(codeWalkReviewId)).per_student_grading_totals).toEqual({
+      [a.private_profile_id]: cap,
+      [b.private_profile_id]: 0,
+      [c.private_profile_id]: 6
+    });
+    expect((await readRounds(b.private_profile_id)).pub["code-walk"]).toBe(0);
   });
 });
 
