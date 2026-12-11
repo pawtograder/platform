@@ -741,14 +741,8 @@ function ReviewAssignmentActions({ showsPicker }: { showsPicker: boolean }) {
   if ((!activeReviewAssignment && !ignoreAssignedReview) || !activeSubmissionReview) {
     return null;
   }
-  if (
-    activeReviewAssignment &&
-    !ignoreAssignedReview &&
-    activeReviewAssignment.submission_review_id !== activeSubmissionReview.id
-  ) {
-    return null;
-  }
-
+  // A completed assignment has nothing left to act on, so its completion line shows whichever
+  // review is on screen: a student reading their grading results still sees the self-review done.
   if (activeReviewAssignment && activeReviewAssignment.completed_at) {
     if (!activeReviewAssignment.completed_by) return null;
     return (
@@ -762,6 +756,14 @@ function ReviewAssignmentActions({ showsPicker }: { showsPicker: boolean }) {
         by <PersonName uid={activeReviewAssignment.completed_by} showAvatar={false} />
       </Text>
     );
+  }
+
+  if (
+    activeReviewAssignment &&
+    !ignoreAssignedReview &&
+    activeReviewAssignment.submission_review_id !== activeSubmissionReview.id
+  ) {
+    return null;
   }
 
   return (

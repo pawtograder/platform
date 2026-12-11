@@ -1151,8 +1151,10 @@ function SubmissionHistory({ submission }: { submission: SubmissionWithGraderRes
       unmountOnExit
     >
       <Dialog.Trigger asChild>
-        <Button variant="ghost" size="sm" aria-label="Commit History" title="Commit History">
-          <Icon as={FaHistory} />
+        {/* Labelled, beside the switcher: the long form of its list, every commit with metadata. */}
+        <Button variant="outline" size="sm" title="Every commit to the repository, with its submission (if any)">
+          <Icon as={FaHistory} aria-hidden />
+          Commit History
         </Button>
       </Dialog.Trigger>
       <Dialog.Backdrop />
@@ -2363,6 +2365,7 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
               chipsFor={chipsFor}
               graderInterface={isStaffGradeRoute}
             />
+            <SubmissionHistory submission={submission} />
             <HStack gap={1} flexWrap="wrap" data-testid="submission-status-chips">
               <StatusChips chips={currentChips} />
             </HStack>
@@ -2424,7 +2427,6 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
                 />
               </HStack>
             )}
-            <SubmissionHistory submission={submission} />
             {/* Exams, quizzes and surveys are repo_mode 'none' too, but their submission is the scan,
               the quiz or the survey. An upload here would become the active submission and push the
               graded one aside (#1459), so only code assignments offer it, as on the assignment page. */}
