@@ -1,20 +1,20 @@
 import {
-  type AssignmentsForStudentDashboard,
+  type LatestSubmissionLabelInput,
   formatLatestSubmissionLabel,
+  formatPointsMaximum,
   shouldShowGradingTotal
 } from "@/lib/studentGradeLabels";
 
-function row(overrides: Partial<AssignmentsForStudentDashboard>): AssignmentsForStudentDashboard {
+function row(overrides: Partial<LatestSubmissionLabelInput>): LatestSubmissionLabelInput {
   return {
     submission_id: 1,
     submission_ordinal: 1,
     total_points: 100,
     grading_total_score: null,
-    grading_submission_review_completed_at: null,
     grader_result_score: null,
     grader_result_max_score: null,
     ...overrides
-  } as AssignmentsForStudentDashboard;
+  };
 }
 
 describe("formatLatestSubmissionLabel", () => {
@@ -24,12 +24,12 @@ describe("formatLatestSubmissionLabel", () => {
     expect(formatLatestSubmissionLabel(row({ grading_total_score: 100 }))).toBe("#1 (100/100)");
   });
 
-  it("shows the hand-grade total for a released, completed review", () => {
-    expect(
-      formatLatestSubmissionLabel(
-        row({ grading_total_score: 87.5, grading_submission_review_completed_at: "2026-12-11T15:53:08Z" })
-      )
-    ).toBe("#1 (87.5/100)");
+  it("keeps a fractional hand-grade total", () => {
+    expect(formatLatestSubmissionLabel(row({ grading_total_score: 87.5 }))).toBe("#1 (87.5/100)");
+  });
+
+  it("shows a released total with '?' when the assignment has no points maximum", () => {
+    expect(formatLatestSubmissionLabel(row({ grading_total_score: 8, total_points: null }))).toBe("#1 (8/?)");
   });
 
   it("falls back to the autograder score when no grade is released", () => {
@@ -55,5 +55,14 @@ describe("shouldShowGradingTotal", () => {
     expect(shouldShowGradingTotal({ released: false, completed_at: null })).toBe(false);
     expect(shouldShowGradingTotal(null)).toBe(false);
     expect(shouldShowGradingTotal(undefined)).toBe(false);
+  });
+});
+
+describe("formatPointsMaximum", () => {
+  it("prints the maximum, or '?' when it is unset", () => {
+    expect(formatPointsMaximum(100)).toBe("100");
+    expect(formatPointsMaximum(0)).toBe("0");
+    expect(formatPointsMaximum(null)).toBe("?");
+    expect(formatPointsMaximum(undefined)).toBe("?");
   });
 });

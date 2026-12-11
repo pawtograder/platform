@@ -20,17 +20,36 @@ export function shouldShowGradingTotal<T extends { released?: boolean | null; co
 }
 
 /**
+ * The fields `formatLatestSubmissionLabel` reads, with the nullability the RPC really has. The
+ * generated RPC return type marks columns from its LEFT JOINs (e.g. `submission_id`) as non-null,
+ * but they are NULL when the student has not submitted.
+ */
+export type LatestSubmissionLabelInput = {
+  submission_id: number | null;
+  submission_ordinal: number | null;
+  total_points: number | null;
+  grading_total_score: number | null;
+  grader_result_score: number | null;
+  grader_result_max_score: number | null;
+};
+
+/** Denominator for a hand-grade total; "?" when the assignment has no points maximum set. */
+export function formatPointsMaximum(totalPoints: number | null | undefined): string {
+  return totalPoints == null ? "?" : String(totalPoints);
+}
+
+/**
  * Label for the student Assignments tab's "latest submission" cell. The RPC returns
  * `grading_total_score` only for a released grading review, so a non-null total is the release
  * signal; otherwise fall back to the autograder score.
  */
-export function formatLatestSubmissionLabel(assignment: AssignmentsForStudentDashboard): string {
-  if (!assignment.submission_id) {
+export function formatLatestSubmissionLabel(assignment: LatestSubmissionLabelInput): string {
+  if (assignment.submission_id == null) {
     return "Have not submitted yet";
   }
   const ordinal = assignment.submission_ordinal ?? 0;
-  if (assignment.grading_total_score != null && assignment.total_points != null) {
-    return `#${ordinal} (${assignment.grading_total_score}/${assignment.total_points})`;
+  if (assignment.grading_total_score != null) {
+    return `#${ordinal} (${assignment.grading_total_score}/${formatPointsMaximum(assignment.total_points)})`;
   }
   const agScore = assignment.grader_result_score ?? 0;
   const agMax = assignment.grader_result_max_score ?? 0;
