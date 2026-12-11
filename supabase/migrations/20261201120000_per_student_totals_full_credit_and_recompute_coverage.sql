@@ -346,7 +346,10 @@ BEGIN
       AND (rp.is_individual_grading = true OR rp.is_assign_to_student = true)
   ) INTO v_has_split_rubric;
 
-  IF v_has_split_rubric AND is_grading_review THEN
+  -- Every review round, not only the grading review: a code walk with assign-to-student parts
+  -- needs per-student lines too (#1492, migration 20261211120000). Keeping the old
+  -- `AND is_grading_review` gate here would undo #1492 whenever this migration applies after it.
+  IF v_has_split_rubric THEN
     SELECT sum(score) INTO shared_hand_score FROM (
       SELECT c.id,
         CASE
