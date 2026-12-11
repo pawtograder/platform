@@ -27,13 +27,16 @@ export default function FinalizeSubmissionEarly({
   private_profile_id,
   enabled,
   setLoading,
-  loading
+  loading,
+  compact = false
 }: {
   assignment: Assignment;
   private_profile_id: string;
   enabled: boolean;
   setLoading: (loading: boolean) => void;
   loading: boolean;
+  /** Size to the button alone, for placing it in a toolbar row instead of beside a paragraph. */
+  compact?: boolean;
 }) {
   const supabase = useMemo(() => createClient(), []);
   const isReadOnly = useIsReadOnly();
@@ -130,11 +133,17 @@ export default function FinalizeSubmissionEarly({
   };
 
   return (
-    <Box width={{ base: "100%", md: "50%" }} alignItems={"center"}>
+    <Box width={compact ? "auto" : { base: "100%", md: "50%" }} alignItems={"center"}>
       <PopConfirm
         triggerLabel="Finalize Submission Early"
         trigger={
-          <Button variant="solid" colorPalette="green" loading={loading} disabled={!enabled || isReadOnly}>
+          <Button
+            variant={compact ? "outline" : "solid"}
+            size={compact ? "sm" : "md"}
+            colorPalette="green"
+            loading={loading}
+            disabled={!enabled || isReadOnly}
+          >
             Finalize Submission Early
           </Button>
         }

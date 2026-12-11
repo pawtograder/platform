@@ -21,8 +21,9 @@ import { Skeleton } from "./skeleton";
 import { useSuggestedDueDateEmphasisEnabled } from "@/hooks/useCourseFeatures";
 import { getStudentFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { toaster } from "./toaster";
+import { Tooltip } from "./tooltip";
 
-function LateTokenButton({ assignment }: { assignment: Assignment }) {
+function LateTokenButton({ assignment, compact = false }: { assignment: Assignment; compact?: boolean }) {
   const { private_profile_id, role } = useClassProfiles();
   const lateTokens = useLateTokens();
   const [open, setOpen] = useState(false);
@@ -111,12 +112,22 @@ function LateTokenButton({ assignment }: { assignment: Assignment }) {
         setOpen(details.open);
       }}
     >
-      <Dialog.Trigger asChild>
-        <Button size="xs" variant="surface" colorPalette="yellow">
-          Extend {deadlineNounTitle}
-        </Button>
-      </Dialog.Trigger>
-      {requireTokensBeforeDueDate && (
+      {compact && requireTokensBeforeDueDate ? (
+        <Tooltip content={`Tokens must be applied before the ${deadlineNoun}.`}>
+          <Dialog.Trigger asChild>
+            <Button size="xs" variant="surface" colorPalette="yellow">
+              Extend {deadlineNounTitle}
+            </Button>
+          </Dialog.Trigger>
+        </Tooltip>
+      ) : (
+        <Dialog.Trigger asChild>
+          <Button size="xs" variant="surface" colorPalette="yellow">
+            Extend {deadlineNounTitle}
+          </Button>
+        </Dialog.Trigger>
+      )}
+      {requireTokensBeforeDueDate && !compact && (
         <Text fontSize="sm" color="fg.muted">
           Tokens must be applied before the {deadlineNoun}.
         </Text>
@@ -219,12 +230,15 @@ function LateTokenButton({ assignment }: { assignment: Assignment }) {
 export function AssignmentDueDate({
   assignment,
   showLateTokenButton = false,
-  showDue = false
+  showDue = false,
+  compact = false
 }: {
   assignment: Assignment;
   showLateTokenButton?: boolean;
   showTimeZone?: boolean;
   showDue?: boolean;
+  /** One line for a header: the extension note and the token rule move into tooltips. */
+  compact?: boolean;
 }) {
   const { private_profile_id } = useClassProfiles();
   const ourAssignmentGroup = useAssignmentGroupForUser({ assignment_id: assignment.id });
@@ -251,12 +265,17 @@ export function AssignmentDueDate({
       }
       trailing={
         <>
-          {hoursExtended > 0 && (
-            <Text>
-              ({hoursExtended}-hour extension applied, {lateTokensConsumed} late tokens consumed)
-            </Text>
-          )}
-          {showLateTokenButton && <LateTokenButton assignment={assignment} />}
+          {hoursExtended > 0 &&
+            (compact ? (
+              <Tooltip content={`${hoursExtended}-hour extension applied, ${lateTokensConsumed} late tokens consumed`}>
+                <Text>(+{hoursExtended}h)</Text>
+              </Tooltip>
+            ) : (
+              <Text>
+                ({hoursExtended}-hour extension applied, {lateTokensConsumed} late tokens consumed)
+              </Text>
+            ))}
+          {showLateTokenButton && <LateTokenButton assignment={assignment} compact={compact} />}
         </>
       }
     />

@@ -119,19 +119,49 @@ test.describe("Finding feedback after a resubmission", () => {
     await expect(card.getByText("Feedback available")).toHaveCount(0);
   });
 
-  test("ungraded active submission page lists the graded submission", async ({ page }) => {
+  test("ungraded active submission page points at the graded submission", async ({ page }) => {
     await loginAsUser(page, student, course);
     await page.goto(`/course/${course.id}/assignments/${assignmentId}/submissions/${activeSubmissionId}`);
-    const banner = page.getByRole("region", { name: "Graded submissions" });
-    await expect(banner).toBeVisible();
-    await expect(banner).toContainText("Feedback was released on submission #1");
-    await banner.getByRole("link", { name: `Submission #1 — ${RELEASED_GRADE}/100` }).click();
+    // Nothing on #2 is released, so the page keeps landing on autograder output.
+    await expect(page).toHaveURL(new RegExp(`/submissions/${activeSubmissionId}/(results|files)`));
+    await expect(page.getByTestId("submission-status-chips")).toContainText("Active");
+    await expect(page.getByTestId("submission-status-chips")).toContainText("Not graded yet");
+
+    // Pointing elsewhere is a chip in the header row; its detail is in the tooltip.
+    const chips = page.getByRole("group", { name: "Submission notices" });
+    const feedbackChip = chips.getByRole("link", { name: "Feedback on #1" });
+    await feedbackChip.hover();
+    await expect(page.getByRole("tooltip")).toContainText("Feedback was released on submission #1");
+    await expect(page.getByRole("tooltip")).toContainText(`#1 was graded ${RELEASED_GRADE}/100.`);
+    await feedbackChip.click();
 
     await expect(page).toHaveURL(new RegExp(`/submissions/${gradedSubmissionId}(/|$)`));
-    await expect(page.getByText("Viewing a previous submission.")).toBeVisible();
+    // Viewing a previous submission changes what the page means, so it is a strip, not a chip.
+    const strip = page.getByRole("region", { name: "Submission notice" });
+    await expect(strip).toContainText("Viewing a previous submission.");
+    await expect(strip).toContainText("Your active submission is #2.");
     await expect(page.getByRole("link", { name: "Go to the active submission (#2)" })).toBeVisible();
-    // Only the viewed submission has feedback, so there is nothing else to point at.
-    await expect(page.getByRole("region", { name: "Graded submissions" })).toHaveCount(0);
+    await expect(page.getByTestId("submission-status-chips")).toContainText(`Graded ${RELEASED_GRADE}/100`);
+  });
+
+  test("a submission with released feedback opens on the Grade tab", async ({ page }) => {
+    await loginAsUser(page, student, course);
+    await page.goto(`/course/${course.id}/assignments/${assignmentId}/submissions/${gradedSubmissionId}`);
+    await expect(page).toHaveURL(new RegExp(`/submissions/${gradedSubmissionId}/grade`));
+  });
+
+  test("the submission switcher lists every submission with its status", async ({ page }) => {
+    await loginAsUser(page, student, course);
+    await page.goto(`/course/${course.id}/assignments/${assignmentId}/submissions/${activeSubmissionId}/files`);
+    await page.getByTestId("submission-switcher").click();
+    const list = page.locator('[data-scope="popover"][data-part="content"]').filter({ hasText: "Your submissions" });
+    await expect(list).toBeVisible();
+    await expect(list.getByRole("listitem")).toHaveCount(2);
+    await expect(list.getByRole("listitem").nth(0)).toContainText("Not graded yet");
+    await expect(list.getByRole("listitem").nth(1)).toContainText(`Graded ${RELEASED_GRADE}/100`);
+    // Before the due date a student may still choose which submission is graded.
+    await expect(list.getByRole("button", { name: "Make submission #1 active" })).toBeVisible();
+    await expect(list).toContainText("You can change it until the due date.");
   });
 
   test("once the active submission is graded, the gradebook says feedback is available", async ({ page }) => {
@@ -143,8 +173,12 @@ test.describe("Finding feedback after a resubmission", () => {
     await expect(card.getByRole("link", { name: /View feedback on earlier submission #1/ })).toBeVisible();
 
     await page.goto(`/course/${course.id}/assignments/${assignmentId}/submissions/${activeSubmissionId}`);
-    const banner = page.getByRole("region", { name: "Graded submissions" });
-    await expect(banner.getByText("Submission #2 — 90/100 (active, viewing now)")).toBeVisible();
-    await expect(banner.getByRole("link", { name: `Submission #1 — ${RELEASED_GRADE}/100` })).toBeVisible();
+    // Now that #2 has released feedback, it opens on Grade.
+    await expect(page).toHaveURL(new RegExp(`/submissions/${activeSubmissionId}/grade`));
+    await expect(page.getByTestId("submission-status-chips")).toContainText("Graded 90/100");
+    // #1's feedback is still pointed at.
+    await expect(
+      page.getByRole("group", { name: "Submission notices" }).getByRole("link", { name: "Feedback on #1" })
+    ).toBeVisible();
   });
 });
