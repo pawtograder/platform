@@ -13,6 +13,7 @@ import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { isOwnRepositoryForAssignment } from "@/lib/ownRepositoryForAssignment";
 import { useCourseController } from "@/hooks/useCourseController";
 import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
+import { shouldShowGradingTotal } from "@/lib/studentGradeLabels";
 import { useFindTableControllerValue, useListTableControllerValues } from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
 import {
@@ -377,7 +378,7 @@ export default function AssignmentPage() {
                         isReadOnly && submission.submission_reviews && !submission.submission_reviews.released
                           ? null
                           : submission.submission_reviews;
-                      const gradeLabel = review?.completed_at
+                      const gradeLabel = shouldShowGradingTotal(review)
                         ? `${getDisplayedGradingTotalForStudent(review, private_profile_id) ?? review.total_score ?? "—"}/${assignment.total_points}`
                         : submission.is_active
                           ? "Pending"
