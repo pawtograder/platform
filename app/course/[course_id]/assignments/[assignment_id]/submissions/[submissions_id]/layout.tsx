@@ -77,6 +77,7 @@ import { StaffCommitHistory } from "@/components/submissions/staff-commit-histor
 import { activateSubmission } from "@/lib/edgeFunctions";
 import { formatGradingReviewScoreLines } from "@/lib/formatGradingReviewForMarkdown";
 import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
+import { formatPointsMaximum, shouldShowGradingTotal } from "@/lib/studentGradeLabels";
 import { graderResultsHasAutograderTestsOrOutput, submissionHasGraderOutput } from "@/lib/submissionHasGraderOutput";
 import { createClient } from "@/utils/supabase/client";
 import { GraderResultTestExtraData } from "@/utils/supabase/DatabaseTypes";
@@ -1247,12 +1248,14 @@ function SubmissionHistoryContents({ submission }: { submission: SubmissionWithG
                             ? null
                             : historical_submission.submission_reviews;
                         return (
-                          review?.completed_at &&
-                          (getDisplayedGradingTotalForStudent(review, private_profile_id) ??
-                            review.total_score ??
-                            "—") +
-                            "/" +
-                            (assignment?.total_points ?? <Skeleton height="20px" />)
+                          shouldShowGradingTotal(review) && (
+                            <>
+                              {getDisplayedGradingTotalForStudent(review, private_profile_id) ??
+                                review.total_score ??
+                                "—"}
+                              /{assignment ? formatPointsMaximum(assignment.total_points) : <Skeleton height="20px" />}
+                            </>
+                          )
                         );
                       })()}
                     </Link>
