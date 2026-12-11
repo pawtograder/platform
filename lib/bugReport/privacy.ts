@@ -2278,6 +2278,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].bare_regrade_requests[*].assignee_email": "email"
   },
   // DRAFT: new entry, review and remove this comment
+  // boolean: whether this transaction already ran a deferred recompute for the key
+  _deferred_recompute_claim: "none",
   _due_date_lookup_allowed: "none",
   _eval_rubric_report_filter: "none",
   _grade_targets_for_submission: "none",
@@ -2287,6 +2289,10 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _rubric_report_cohort_member_ids: "none",
   _submission_review_is_completable: "none",
   _submission_review_recompute_scores: "none",
+  // rubric part names (course content) in a fixed error message
+  _unassigned_assign_to_student_message: "none",
+  // rubric part names (course content)
+  _unassigned_assign_to_student_parts: "none",
   _validate_rubric_report_filter: "none",
   acquire_assignment_due_date_exception_lock: "none",
   admin_bind_lti_context: { $table: "lti_context_links" },

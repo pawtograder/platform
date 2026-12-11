@@ -13238,6 +13238,7 @@ export type Database = {
         Args: { p_check_ids: number[]; p_class_id: number; p_rubric_id: number };
         Returns: Json;
       };
+      _deferred_recompute_claim: { Args: { p_key: string }; Returns: boolean }
       _due_date_lookup_allowed: {
         Args: {
           p_assignment_group_id: number;
@@ -13297,6 +13298,19 @@ export type Database = {
         Args: { p_submission_review_id: number };
         Returns: undefined;
       };
+      _unassigned_assign_to_student_message: {
+        Args: { p_part_names: string[] }
+        Returns: string
+      }
+      _unassigned_assign_to_student_parts: {
+        Args: {
+          p_assignments: Json
+          p_part_ids: number[]
+          p_rubric_id: number
+          p_submission_id: number
+        }
+        Returns: string[]
+      }
       _validate_rubric_report_filter: {
         Args: { p_depth: number; p_node: Json };
         Returns: undefined;

@@ -1809,6 +1809,9 @@ export function ListOfRubricsInSidebar({ scrollRootRef }: { scrollRootRef: React
   );
 }
 
+const UNDECIDED_CHOICE = "__undecided__";
+const SKIP_CHOICE = "__skip__";
+
 function AssignToStudentPart({
   part,
   groupMembers,
@@ -1836,33 +1839,41 @@ function AssignToStudentPart({
     canReleaseGrades || (!review?.released && (canGradeSubmissions || (assignedToReview && !review?.completed_at)));
   const assignments: RubricPartStudentAssignments =
     (review?.rubric_part_student_assignments as RubricPartStudentAssignments) ?? {};
-  const assignedStudentId = assignments[String(part.id)] ?? null;
-  const [selectedStudent, setSelectedStudent] = useState<string | null>(assignedStudentId);
-  const selectedStudentRef = useRef(selectedStudent);
-  selectedStudentRef.current = selectedStudent;
+  // Three states, stored in one map key: missing (or '') = no decision yet, which blocks completing
+  // a group review; null = the grader chose Skip; a profile id = that student.
+  const partKey = String(part.id);
+  const storedValue = Object.prototype.hasOwnProperty.call(assignments, partKey) ? assignments[partKey] : undefined;
+  const assignedChoice: string =
+    storedValue === undefined || storedValue === "" ? UNDECIDED_CHOICE : (storedValue ?? SKIP_CHOICE);
+  const [choice, setChoice] = useState<string>(assignedChoice);
+  const choiceRef = useRef(choice);
+  choiceRef.current = choice;
+  const selectedStudent = choice === UNDECIDED_CHOICE || choice === SKIP_CHOICE ? null : choice;
 
   useEffect(() => {
-    setSelectedStudent(assignedStudentId);
-  }, [assignedStudentId]);
+    setChoice(assignedChoice);
+  }, [assignedChoice]);
 
   const handleAssign = useCallback(
-    async (studentId: string | null) => {
-      if (!review) return;
-      const previous = selectedStudentRef.current;
-      setSelectedStudent(studentId);
-      selectedStudentRef.current = studentId;
+    async (nextChoice: string) => {
+      if (!review || nextChoice === UNDECIDED_CHOICE) return;
+      const studentId = nextChoice === SKIP_CHOICE ? null : nextChoice;
+      const previous = choiceRef.current;
+      setChoice(nextChoice);
+      choiceRef.current = nextChoice;
 
       const supabase = createClient();
       const { error } = await supabase.rpc("patch_submission_review_rubric_part_assignment", {
         p_submission_review_id: review.id,
         p_rubric_part_id: part.id,
-        // DB clears the assignment when null; generated Args type is non-null.
+        // null stores the key with a JSON null value, which is how Skip is recorded; the generated
+        // Args type is non-null.
         p_student_profile_id: studentId as string
       });
 
       if (error) {
-        setSelectedStudent(previous);
-        selectedStudentRef.current = previous;
+        setChoice(previous);
+        choiceRef.current = previous;
         toaster.error({
           title: "Could not update rubric assignment",
           description: error.message
@@ -1897,13 +1908,13 @@ function AssignToStudentPart({
         <NativeSelectRoot>
           <NativeSelectField
             aria-label={`Assign ${part.name} to student`}
-            value={selectedStudent ?? "__skip__"}
-            onChange={(e) => {
-              const val = e.target.value;
-              handleAssign(val === "__skip__" ? null : val);
-            }}
+            value={choice}
+            onChange={(e) => handleAssign(e.target.value)}
           >
-            <option value="__skip__">Skip (hide this part)</option>
+            <option value={UNDECIDED_CHOICE} disabled>
+              Choose a student…
+            </option>
+            <option value={SKIP_CHOICE}>Skip (applies to no one)</option>
             {groupMembers.map((member) => (
               <GroupMemberSelectOption key={member.profile_id} profileId={member.profile_id} />
             ))}
