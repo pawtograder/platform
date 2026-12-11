@@ -335,6 +335,9 @@ class AssignmentsDependencySource extends DependencySourceBase {
       }
       // Prefer per_student_grading_totals (shared hand + autograde + tweak + individual slice).
       // Else fall back to individual_scores (legacy slice only) when present.
+      // Since 20261211120000 the view already puts each student's per-student line into every
+      // round of scores_by_round_*, including code walks, so the grading-review override below
+      // agrees with it. It stays for the legacy individual_scores fallback.
       const profileId = row.student_private_profile_id;
       const combined = row.per_student_grading_totals?.[profileId];
       if (combined !== undefined && combined !== null) {
