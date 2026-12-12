@@ -547,7 +547,8 @@ class GradebookColumnsDependencySource extends DependencySourceBase {
             ...studentRecord,
             score: studentRecord.score_override ?? studentRecord.score ?? null,
             max_score: col?.max_score ?? 0,
-            column_slug: col?.slug ?? "unknown"
+            column_slug: col?.slug ?? "unknown",
+            optional_for_completeness: col?.optional_for_completeness ?? false
           },
           display: studentRecord.score?.toString() ?? "",
           class_id: studentRecord.class_id,

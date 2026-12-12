@@ -19,6 +19,7 @@ import {
 } from "@/supabase/functions/gradebook-column-recalculate/expression/commonMathFunctions";
 import {
   dedupeIncompleteValues,
+  isOptionalForCompleteness,
   pushMissingDependenciesToContext,
   type IncompleteValuesAdvice
 } from "@/supabase/functions/gradebook-column-recalculate/expression/shared";
@@ -410,11 +411,13 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
           column_slug: thisColumn.slug ?? "",
           is_private: columnStudent?.is_private ?? false,
           incomplete_values: columnStudent?.incomplete_values ?? null,
-          released
+          released,
+          optional_for_completeness: thisColumn.optional_for_completeness ?? false
         };
         // Propagate not_released / missing for report_only policy so the
-        // caller can see which slugs caused undefined intermediates.
-        if (!ret.released && ret.score === null && !ret.is_private) {
+        // caller can see which slugs caused undefined intermediates. A column marked
+        // optional_for_completeness never does (pushMissingDependenciesToContext skips it too).
+        if (!isOptionalForCompleteness(ret) && !ret.released && ret.score === null && !ret.is_private) {
           if (!context.incomplete_values) context.incomplete_values = {};
           if (!context.incomplete_values.not_released) context.incomplete_values.not_released = {};
           if (!context.incomplete_values.not_released.gradebook_columns) {

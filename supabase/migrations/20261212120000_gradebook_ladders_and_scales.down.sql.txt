@@ -1,0 +1,27 @@
+-- Down path for 20261212120000_gradebook_ladders_and_scales.sql. Not applied by the Supabase CLI
+-- (wrong extension); run by hand with psql --single-transaction.
+--
+-- Grades are never touched by the up migration. What is lost: every column scale, pin and lock
+-- flag, every group's summary column and collapsed mode, and every gradebook's grading policy.
+-- Columns marked optional_for_completeness count as incomplete again at their next recalculation.
+
+DROP POLICY IF EXISTS "Gradebook managers can edit the grading policy" ON public.gradebooks;
+REVOKE UPDATE (grading_policy) ON public.gradebooks FROM authenticated;
+-- Restore the table-level grant from 20250614231720 (with no UPDATE policy it allows nothing).
+GRANT UPDATE ON public.gradebooks TO anon, authenticated;
+ALTER TABLE public.gradebooks DROP CONSTRAINT IF EXISTS gradebooks_grading_policy_check;
+ALTER TABLE public.gradebooks DROP COLUMN IF EXISTS grading_policy;
+
+REVOKE UPDATE (summary_column_id, collapsed_mode) ON public.gradebook_column_groups FROM authenticated;
+DROP INDEX IF EXISTS public.gradebook_column_groups_summary_column_id_idx;
+ALTER TABLE public.gradebook_column_groups DROP CONSTRAINT IF EXISTS gradebook_column_groups_summary_column_fkey;
+ALTER TABLE public.gradebook_column_groups DROP CONSTRAINT IF EXISTS gradebook_column_groups_collapsed_mode_check;
+ALTER TABLE public.gradebook_column_groups DROP COLUMN IF EXISTS collapsed_mode;
+ALTER TABLE public.gradebook_column_groups DROP COLUMN IF EXISTS summary_column_id;
+
+ALTER TABLE public.gradebook_columns DROP CONSTRAINT IF EXISTS gradebook_columns_pin_order_check;
+ALTER TABLE public.gradebook_columns DROP CONSTRAINT IF EXISTS gradebook_columns_scale_check;
+ALTER TABLE public.gradebook_columns DROP COLUMN IF EXISTS is_locked;
+ALTER TABLE public.gradebook_columns DROP COLUMN IF EXISTS pin_order;
+ALTER TABLE public.gradebook_columns DROP COLUMN IF EXISTS optional_for_completeness;
+ALTER TABLE public.gradebook_columns DROP COLUMN IF EXISTS scale;

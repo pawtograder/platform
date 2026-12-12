@@ -11,6 +11,7 @@ import * as Sentry from "@sentry/nextjs";
 import { toaster } from "@/components/ui/toaster";
 import {
   dedupeIncompleteValues,
+  isOptionalForCompleteness,
   pushMissingDependenciesToContext
 } from "@/supabase/functions/gradebook-column-recalculate/expression/shared";
 import {
@@ -47,6 +48,7 @@ export type GradebookColumnStudentWithMaxScore = Omit<GradebookColumnStudent, "s
   score: number;
   max_score: number;
   column_slug: string;
+  optional_for_completeness?: boolean;
 };
 
 type AssignmentForStudentDashboard =
@@ -392,11 +394,15 @@ class GradebookWhatIfController {
               is_private: false,
               is_recalculating: false,
               column_slug: thisColumn!.slug!,
-              updated_at: column.updated_at
+              updated_at: column.updated_at,
+              optional_for_completeness: thisColumn.optional_for_completeness ?? false
             };
+            // A column marked optional_for_completeness never makes its dependents incomplete:
+            // not when it is blank, missing or unreleased, and not through what it depends on.
+            const optionalForCompleteness = isOptionalForCompleteness(ret);
             //Find any not released or missing values that this column depends on
             const existingIncompleteValues = this.getIncompleteValues(columnId);
-            if (existingIncompleteValues && ret.score_override === null) {
+            if (existingIncompleteValues && ret.score_override === null && !optionalForCompleteness) {
               if (existingIncompleteValues.missing?.gradebook_columns) {
                 if (!context.incomplete_values) {
                   context.incomplete_values = {};
@@ -429,7 +435,12 @@ class GradebookWhatIfController {
 
             // Track not-released values: use pre-coercion `score` (can be undefined)
             // since ret.score is coerced via `?? 0` and would never be null/undefined.
-            if (!ret.released && !ret.is_private && (score === null || score === undefined)) {
+            if (
+              !optionalForCompleteness &&
+              !ret.released &&
+              !ret.is_private &&
+              (score === null || score === undefined)
+            ) {
               if (!context.incomplete_values) {
                 context.incomplete_values = {};
               }

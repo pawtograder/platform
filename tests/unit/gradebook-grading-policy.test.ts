@@ -1,0 +1,919 @@
+import {
+  columnScaleOrNull,
+  createCS2000PolicyTemplate,
+  createCS4130PolicyTemplate,
+  evaluateGradingPolicy,
+  formatMaxBelowTarget,
+  inferScaleFromRenderExpression,
+  parseColumnScale,
+  parseGradingPolicy,
+  resolveScaleEntry,
+  type GradebookGradingPolicyV1,
+  type GradingPolicyColumn,
+  type GradingPolicyEvaluation,
+  type TierEvaluation
+} from "@/lib/gradebookGradingPolicy";
+
+// Personas and expected grades come from the two course models the ladder was designed against:
+// sweep-results-cs4130/config.ts and sweep-results-cs4130/unified-gradebook-prototype.html (CS 4130
+// Spring 2027 bands, CS 2000 specs grading). "Week 9" is mid-semester; "pre-final" is grading week.
+
+const tier = (ev: GradingPolicyEvaluation, grade: string): TierEvaluation => {
+  const t = ev.tiers.find((x) => x.grade === grade);
+  if (!t) throw new Error(`no tier ${grade}`);
+  return t;
+};
+const texts = (t: TierEvaluation) => t.prescriptions.map((p) => p.text);
+
+// =============================================================================================
+// CS 4130 model
+// =============================================================================================
+
+const MET = 'customLabel(score,[1,"Met";0,"Not met"])';
+const WALK = 'customLabel(score,[2,"Verified";1,"Needs follow-up";0,"Unmet"])';
+const EXAM = 'customLabel(score,[3,"Distinction";2,"Credit";1,"Pass";0,"Below Pass"])';
+const UNMET_SO_FAR = 'customLabel(score,[1,"Unmet";0,"Met so far"])';
+
+type Scores = Record<string, number>;
+
+type ColumnWithRender = GradingPolicyColumn & { slug: string; name: string; max_score: number; render?: string };
+const CS4130_COLUMN_DEFS: ColumnWithRender[] = [
+  ...["pass-m1-accepted", "pass-d2-requirements", "pass-d4-guarantees", "pass-d6-challenges", "pass-d6-prediction"].map(
+    (slug) => ({ slug, name: slug, max_score: 1, render: MET })
+  ),
+  ...["M1", "D2", "D3", "D4", "D6"].map((ms) => ({
+    slug: `walk-${ms.toLowerCase()}`,
+    name: `${ms}: Code walk`,
+    max_score: 2,
+    render: WALK
+  })),
+  ...["M1", "D2", "D3", "D4", "D5", "D6"].map((ms) => ({
+    slug: `manifest-${ms.toLowerCase()}`,
+    name: `${ms}: Manifest complete`,
+    max_score: 1,
+    render: MET
+  })),
+  ...[1, 2, 3, 4].map((n) => ({ slug: `memo-${n}`, name: `Memo ${n}`, max_score: 1, render: MET })),
+  { slug: "exam-paper", name: "Final exam (paper)", max_score: 3, render: EXAM },
+  { slug: "exam-oral", name: "Final exam: oral check", max_score: 1 },
+  ...["credit-m1-heldout", "credit-placement", "credit-seeded-bug"].map((slug) => ({ slug, name: slug, max_score: 1 })),
+  ...["dist-config-challenge", "dist-fire-led", "dist-ladder", "dist-user-research", "dist-red-team"].map((slug) => ({
+    slug,
+    name: slug,
+    max_score: 1
+  })),
+  ...["hd-upstreamed", "hd-measurement", "hd-teammate"].map((slug) => ({ slug, name: slug, max_score: 1 })),
+  { slug: "sessions-missed", name: "Sessions missed", max_score: 26 }
+];
+const CS4130_COLUMNS: GradingPolicyColumn[] = CS4130_COLUMN_DEFS.map(({ render, ...c }) => ({
+  ...c,
+  scale: render ? inferScaleFromRenderExpression(render) : null
+}));
+
+const MID_SLUGS = new Set([
+  "pass-m1-accepted",
+  "walk-m1",
+  "manifest-m1",
+  "pass-d2-requirements",
+  "walk-d2",
+  "manifest-d2",
+  "memo-1",
+  "walk-d3",
+  "manifest-d3",
+  "memo-2",
+  "credit-m1-heldout",
+  "sessions-missed"
+]);
+
+function base4130(): Scores {
+  const s: Scores = {};
+  for (const c of CS4130_COLUMNS) {
+    if (c.slug.startsWith("pass-") || c.slug.startsWith("manifest-") || c.slug.startsWith("memo-")) s[c.slug] = 1;
+    else if (c.slug.startsWith("walk-")) s[c.slug] = 2;
+    else if (c.slug.startsWith("credit-") || c.slug.startsWith("dist-") || c.slug.startsWith("hd-")) s[c.slug] = 0;
+  }
+  s["exam-paper"] = 1;
+  s["sessions-missed"] = 1;
+  return s;
+}
+const strong4130 = (): Scores => ({
+  ...base4130(),
+  "credit-m1-heldout": 1,
+  "credit-placement": 1,
+  "credit-seeded-bug": 1,
+  "dist-config-challenge": 1,
+  "dist-fire-led": 1,
+  "dist-ladder": 1,
+  "dist-user-research": 1
+});
+
+type Persona4130 = { key: string; scores: Scores; omit?: string[] };
+const CS4130_PERSONAS: Persona4130[] = [
+  { key: "ava", scores: strong4130() },
+  {
+    key: "ben",
+    scores: {
+      ...base4130(),
+      "credit-placement": 1,
+      "credit-seeded-bug": 1,
+      "dist-fire-led": 1,
+      "dist-ladder": 1,
+      "exam-paper": 3
+    }
+  },
+  {
+    key: "chloe",
+    scores: {
+      ...base4130(),
+      "credit-m1-heldout": 1,
+      "credit-placement": 1,
+      "credit-seeded-bug": 1,
+      "dist-ladder": 1,
+      "dist-red-team": 1
+    }
+  },
+  { key: "dev", scores: { ...base4130(), "credit-placement": 1, "exam-paper": 2 } },
+  { key: "eli", scores: base4130() },
+  { key: "fatima", scores: { ...base4130(), "walk-d4": 0, "exam-paper": 2 } },
+  { key: "gabe", scores: { ...base4130(), "memo-3": 0, "manifest-d3": 0, "pass-d6-prediction": 0 } },
+  {
+    key: "hana",
+    scores: {
+      ...base4130(),
+      "walk-d3": 0,
+      "walk-d6": 0,
+      "pass-d4-guarantees": 0,
+      "memo-2": 0,
+      "pass-d6-challenges": 0
+    }
+  },
+  {
+    key: "ivan",
+    scores: {
+      ...base4130(),
+      "walk-d2": 0,
+      "walk-d3": 0,
+      "walk-d4": 0,
+      "walk-d6": 0,
+      "pass-d2-requirements": 0,
+      "pass-d4-guarantees": 0,
+      "manifest-d4": 0,
+      "memo-4": 0,
+      "exam-paper": 0
+    }
+  },
+  {
+    key: "jules",
+    scores: { ...base4130(), "exam-paper": 0, "exam-oral": 1, "credit-placement": 1, "credit-seeded-bug": 1 }
+  },
+  { key: "kai", scores: { ...strong4130(), "sessions-missed": 6 } },
+  { key: "lena", scores: { ...strong4130(), "dist-red-team": 1, "exam-paper": 0 } },
+  { key: "mo", scores: { ...strong4130(), "hd-upstreamed": 1 } },
+  { key: "noor", scores: { ...base4130(), "walk-d6": 1 } },
+  { key: "omar", scores: base4130(), omit: ["exam-paper"] }
+];
+
+type Phase = "mid" | "prefinal";
+
+/**
+ * Week 9: what has been graded is closed; everything else, and the attendance count, is open.
+ * Pre-final (grading week): everything is closed except the optional oral check.
+ */
+function cs4130Inputs(key: string, phase: Phase, opts: { examOpen?: boolean } = {}) {
+  const p = CS4130_PERSONAS.find((x) => x.key === key)!;
+  const values: Record<string, number | null> = {};
+  for (const [slug, v] of Object.entries(p.scores)) {
+    if (p.omit?.includes(slug)) continue;
+    if (phase === "mid" && !MID_SLUGS.has(slug)) continue;
+    values[slug] = phase === "mid" && slug === "sessions-missed" ? Math.min(v, Math.ceil(v / 2)) : v;
+  }
+  const columns = CS4130_COLUMNS.map((c) => ({
+    ...c,
+    is_locked:
+      phase === "mid"
+        ? MID_SLUGS.has(c.slug) && c.slug !== "sessions-missed"
+        : c.slug !== "exam-oral" && !(opts.examOpen && c.slug === "exam-paper")
+  }));
+  return { columns, values };
+}
+
+function eval4130(key: string, phase: Phase, options: Parameters<typeof evaluateGradingPolicy>[3] = {}) {
+  const { columns, values } = cs4130Inputs(key, phase);
+  return evaluateGradingPolicy(createCS4130PolicyTemplate(), columns, values, options);
+}
+
+// =============================================================================================
+// CS 2000 model
+// =============================================================================================
+
+type BonusState = "earned" | "available" | "forfeited";
+type Snapshot = {
+  skills: (number | null)[];
+  chats: (number | null)[];
+  pair: (number | null)[];
+  bonuses: { reflections: BonusState; labPartner: BonusState };
+};
+type Persona2000 = { key: string; mid: Snapshot; prefinal: Snapshot };
+
+const n = null;
+const CS2000_PERSONAS: Persona2000[] = [
+  {
+    key: "devon",
+    mid: {
+      skills: [2, 2, 2, 2, 2, 2, 1, 2, n, n, n, n, n],
+      chats: [100, 100, 85, 80, 75, 90, n, n, n, n],
+      pair: [100, 35, n],
+      bonuses: { reflections: "available", labPartner: "available" }
+    },
+    prefinal: {
+      skills: [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1],
+      chats: [100, 100, 85, 80, 75, 90, 82, 88, 78, 85],
+      pair: [100, 35, 99],
+      bonuses: { reflections: "earned", labPartner: "earned" }
+    }
+  },
+  {
+    key: "maya",
+    mid: {
+      skills: [2, 2, 2, 2, 2, 1, 2, 1, n, n, n, n, n],
+      chats: [100, 100, 82, 78, 60, 84, n, n, n, n],
+      pair: [85, 72, n],
+      bonuses: { reflections: "available", labPartner: "available" }
+    },
+    prefinal: {
+      skills: [2, 2, 2, 2, 2, 2, 2, 1, 2, 2, 1, 2, 1],
+      chats: [100, 100, 82, 78, 60, 84, 88, 76, 82, 80],
+      pair: [85, 72, 86],
+      bonuses: { reflections: "available", labPartner: "earned" }
+    }
+  },
+  {
+    key: "priya",
+    mid: {
+      skills: [2, 2, 1, 2, 0, 1, 0, 2, n, n, n, n, n],
+      chats: [100, 100, 65, 70, 55, 72, n, n, n, n],
+      pair: [80, 74, n],
+      bonuses: { reflections: "forfeited", labPartner: "available" }
+    },
+    prefinal: {
+      skills: [2, 2, 1, 2, 0, 1, 0, 2, 2, 1, 0, 2, 1],
+      chats: [100, 100, 65, 70, 55, 72, 68, 74, 60, 70],
+      pair: [80, 74, 72],
+      bonuses: { reflections: "forfeited", labPartner: "earned" }
+    }
+  },
+  {
+    key: "chloe",
+    mid: {
+      skills: [2, 2, 2, 2, 2, 2, 2, 1, n, n, n, n, n],
+      chats: [100, 0, 50, 55, 60, 45, n, n, n, n],
+      pair: [88, 84, n],
+      bonuses: { reflections: "available", labPartner: "available" }
+    },
+    prefinal: {
+      skills: [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+      chats: [100, 0, 50, 55, 60, 45, 68, 72, 65, 70],
+      pair: [88, 84, 86],
+      bonuses: { reflections: "earned", labPartner: "available" }
+    }
+  },
+  {
+    key: "samir",
+    mid: {
+      skills: [2, 2, 2, 2, 2, 2, 2, 2, n, n, n, n, n],
+      chats: [100, 100, 92, 95, 88, 90, n, n, n, n],
+      pair: [95, 88, n],
+      bonuses: { reflections: "available", labPartner: "earned" }
+    },
+    prefinal: {
+      skills: [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+      chats: [100, 100, 92, 95, 88, 90, 94, 92, 90, 95],
+      pair: [95, 88, 92],
+      bonuses: { reflections: "earned", labPartner: "earned" }
+    }
+  },
+  {
+    key: "lucas",
+    mid: {
+      skills: [2, 1, 2, 0, 1, 0, 0, 1, n, n, n, n, n],
+      chats: [100, 100, 55, 60, 50, 65, n, n, n, n],
+      pair: [70, 62, n],
+      bonuses: { reflections: "forfeited", labPartner: "forfeited" }
+    },
+    prefinal: {
+      skills: [2, 2, 2, 1, 2, 0, 0, 2, 1, 1, 1, 2, 2],
+      chats: [100, 100, 55, 60, 50, 65, 62, 58, 64, 60],
+      pair: [70, 62, 68],
+      bonuses: { reflections: "forfeited", labPartner: "forfeited" }
+    }
+  }
+];
+
+const SKILL_SCALE = {
+  version: 1,
+  entries: [
+    { value: 2, label: "Meets", tone: "success" },
+    { value: 1, label: "Approaching", tone: "warning" },
+    { value: 0, label: "Not yet", tone: "danger" }
+  ]
+};
+
+const NOW = { mid: new Date("2027-03-15T12:00:00Z"), prefinal: new Date("2027-04-21T12:00:00Z") };
+const CS2000_POLICY = createCS2000PolicyTemplate({ retakesBindingFrom: "2027-04-20" });
+
+/**
+ * Week 9: graded skills stay open (reassessed during the term) and the retake budget does not
+ * bind yet; graded chats and pairings are closed. Pre-final: skills stay open for the three
+ * final-day retakes, everything else is closed, and an available bonus is still open.
+ */
+function cs2000Inputs(key: string, phase: Phase) {
+  const snap = CS2000_PERSONAS.find((p) => p.key === key)![phase];
+  const columns: GradingPolicyColumn[] = [];
+  const values: Record<string, number | null> = {};
+  snap.skills.forEach((v, i) => {
+    columns.push({
+      slug: `skill-${i + 1}`,
+      name: `Skill ${i + 1}`,
+      max_score: 2,
+      is_locked: false,
+      scale: SKILL_SCALE
+    });
+    values[`skill-${i + 1}`] = v;
+  });
+  snap.chats.forEach((v, i) => {
+    columns.push({ slug: `chat-${i + 1}`, name: `Chat ${i + 1}`, max_score: 100, is_locked: v !== null });
+    values[`chat-${i + 1}`] = v;
+  });
+  snap.pair.forEach((v, i) => {
+    columns.push({ slug: `pair-${i + 1}`, name: `Pairing ${i + 1}`, max_score: 100, is_locked: v !== null });
+    values[`pair-${i + 1}`] = v;
+  });
+  const bonus = (slug: string, state: BonusState) => {
+    columns.push({ slug, name: slug, max_score: 1, is_locked: state !== "available" });
+    values[slug] = state === "earned" ? 1 : state === "forfeited" ? 0 : null;
+  };
+  bonus("bonus-reflections", snap.bonuses.reflections);
+  bonus("bonus-lab-partner", snap.bonuses.labPartner);
+  return { columns, values };
+}
+
+function eval2000(key: string, phase: Phase, options: Parameters<typeof evaluateGradingPolicy>[3] = {}) {
+  const { columns, values } = cs2000Inputs(key, phase);
+  return evaluateGradingPolicy(CS2000_POLICY, columns, values, { now: NOW[phase], ...options });
+}
+
+// =============================================================================================
+// Schemas
+// =============================================================================================
+
+describe("parseColumnScale", () => {
+  test("accepts a v1 scale and sorts entries highest first", () => {
+    const r = parseColumnScale({
+      version: 1,
+      entries: [
+        { value: 0, label: "Unmet", tone: "danger" },
+        { value: 2, label: "Verified", short_label: "✓", tone: "success" },
+        { value: 1, label: "Needs follow-up", tone: "warning" }
+      ]
+    });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.value?.entries.map((e) => e.value)).toEqual([2, 1, 0]);
+  });
+
+  test("NULL means a numeric column", () => {
+    expect(parseColumnScale(null)).toEqual({ ok: true, value: null });
+  });
+
+  test("rejects another version", () => {
+    const r = parseColumnScale({ version: 2, entries: [{ value: 1, label: "Met", tone: "success" }] });
+    expect(r.ok).toBe(false);
+  });
+
+  test.each([
+    ["an unknown tone", { version: 1, entries: [{ value: 1, label: "Met", tone: "green" }] }],
+    ["a blank label", { version: 1, entries: [{ value: 1, label: "  ", tone: "success" }] }],
+    ["a non-numeric value", { version: 1, entries: [{ value: "1", label: "Met", tone: "success" }] }],
+    [
+      "a duplicate value",
+      {
+        version: 1,
+        entries: [
+          { value: 1, label: "Met", tone: "success" },
+          { value: 1, label: "Also met", tone: "success" }
+        ]
+      }
+    ],
+    ["no entries", { version: 1, entries: [] }],
+    ["entries that are not an array", { version: 1, entries: {} }]
+  ])("rejects %s", (_name, raw) => {
+    expect(parseColumnScale(raw).ok).toBe(false);
+    expect(columnScaleOrNull(raw)).toBeNull();
+  });
+});
+
+describe("parseGradingPolicy", () => {
+  test("both course templates are valid v1 policies", () => {
+    for (const policy of [createCS4130PolicyTemplate(), createCS2000PolicyTemplate(), CS2000_POLICY]) {
+      const r = parseGradingPolicy(JSON.parse(JSON.stringify(policy)));
+      expect(r).toEqual({ ok: true, value: policy });
+    }
+  });
+
+  test("NULL means no ladder", () => {
+    expect(parseGradingPolicy(null)).toEqual({ ok: true, value: null });
+  });
+
+  test("rejects another version", () => {
+    expect(parseGradingPolicy({ ...createCS4130PolicyTemplate(), version: 2 }).ok).toBe(false);
+  });
+
+  test.each<[string, (p: GradebookGradingPolicyV1) => unknown]>([
+    ["tiers that are not an array", (p) => ({ ...p, tiers: {} })],
+    ["no tiers", (p) => ({ ...p, tiers: [] })],
+    ["a duplicate grade", (p) => ({ ...p, tiers: [p.tiers[0], p.tiers[0]] })],
+    ["an unknown requirement kind", (p) => ({ ...p, tiers: [{ grade: "A", requirements: [{ kind: "vibes" }] }] })],
+    ["a cap to a grade that is not a tier", (p) => ({ ...p, modifiers: [{ ...p.modifiers[1], max_grade: "Z" }] })],
+    ["an unknown modifier kind", (p) => ({ ...p, modifiers: [{ ...p.modifiers[0], kind: "curve" }] })],
+    ["a projection mode outside the enum", (p) => ({ ...p, bonus_projection_mode: "optimistic" })]
+  ])("rejects %s", (_name, mutate) => {
+    expect(parseGradingPolicy(mutate(createCS4130PolicyTemplate())).ok).toBe(false);
+  });
+
+  test("rejects a requirement naming an unknown retake budget, and a bonus on an unknown dimension", () => {
+    const policy = createCS2000PolicyTemplate();
+    expect(parseGradingPolicy({ ...policy, shared_retake_budgets: [] }).ok).toBe(false);
+    expect(
+      parseGradingPolicy({ ...policy, modifiers: [{ ...policy.modifiers[1], target_dimension_id: "quizzes" }] }).ok
+    ).toBe(false);
+  });
+});
+
+// =============================================================================================
+// Scales
+// =============================================================================================
+
+describe("resolveScaleEntry", () => {
+  const scale = inferScaleFromRenderExpression(WALK)!;
+  test("exact match", () => {
+    expect(resolveScaleEntry(scale, 1)?.label).toBe("Needs follow-up");
+  });
+  test("between entries: highest entry at or below the score, like customLabel", () => {
+    expect(resolveScaleEntry(scale, 1.5)?.label).toBe("Needs follow-up");
+    expect(resolveScaleEntry(scale, 7)?.label).toBe("Verified");
+  });
+  test("below every entry, or no score: none", () => {
+    expect(resolveScaleEntry(scale, -1)).toBeNull();
+    expect(resolveScaleEntry(scale, null)).toBeNull();
+    expect(resolveScaleEntry(null, 2)).toBeNull();
+  });
+});
+
+describe("inferScaleFromRenderExpression", () => {
+  test("code walk scale, with tones from the labels", () => {
+    expect(inferScaleFromRenderExpression(WALK)).toEqual({
+      version: 1,
+      entries: [
+        { value: 2, label: "Verified", tone: "success" },
+        { value: 1, label: "Needs follow-up", tone: "warning" },
+        { value: 0, label: "Unmet", tone: "danger" }
+      ]
+    });
+  });
+  test("exam buckets", () => {
+    expect(inferScaleFromRenderExpression(EXAM)?.entries.map((e) => [e.label, e.tone])).toEqual([
+      ["Distinction", "success"],
+      ["Credit", "success"],
+      ["Pass", "success"],
+      ["Below Pass", "danger"]
+    ]);
+  });
+  test("an inverted count reads its labels, not its positions", () => {
+    expect(inferScaleFromRenderExpression(UNMET_SO_FAR)?.entries.map((e) => [e.value, e.tone])).toEqual([
+      [1, "danger"],
+      [0, "success"]
+    ]);
+    expect(inferScaleFromRenderExpression(MET)?.entries.map((e) => e.tone)).toEqual(["success", "danger"]);
+  });
+  test("labels with no keywords fall back to position", () => {
+    expect(
+      inferScaleFromRenderExpression('customLabel(score, [3, "Gold"; 2, "Silver"; 1, "Bronze"])')?.entries.map(
+        (e) => e.tone
+      )
+    ).toEqual(["success", "warning", "danger"]);
+  });
+  test("anything but customLabel is not a scale", () => {
+    expect(inferScaleFromRenderExpression("letter(score)")).toBeNull();
+    expect(inferScaleFromRenderExpression(null)).toBeNull();
+    expect(inferScaleFromRenderExpression('customLabel(score,[1,"A";1,"B"])')).toBeNull();
+  });
+  test("an inferred scale is a valid scale", () => {
+    for (const expr of [MET, WALK, EXAM, UNMET_SO_FAR]) {
+      expect(parseColumnScale(inferScaleFromRenderExpression(expr)).ok).toBe(true);
+    }
+  });
+});
+
+describe("formatMaxBelowTarget", () => {
+  test("never rounds a maximum up to its target", () => {
+    expect(formatMaxBelowTarget(69.75, 70)).toBe("69.7");
+    expect(formatMaxBelowTarget(79.96, 80)).toBe("79.9");
+    expect(formatMaxBelowTarget(70.75, 80)).toBe("70.7");
+    expect(formatMaxBelowTarget(65, 70)).toBe("65");
+  });
+});
+
+// =============================================================================================
+// CS 4130: all 15 personas, Week 9 and pre-final
+// =============================================================================================
+
+// [Week 9 headline, pre-final headline (assume available), pre-final headline (base_only)].
+// Week 9 and pre-final headlines match the prototype's solver. Omar's pre-final differs on purpose:
+// the prototype left an unrecorded exam open, while here the closed exam with no score is missing
+// and fails its Pass requirement (config.ts: "should fail the exam requirement").
+const CS4130_EXPECTED: Record<string, [string, string, string]> = {
+  ava: ["A", "A", "A"],
+  ben: ["A", "A", "A"],
+  chloe: ["A", "A-", "A-"],
+  dev: ["A", "B+", "B+"],
+  eli: ["A", "B", "B"],
+  fatima: ["A", "C+", "C+"],
+  gabe: ["C+", "C", "C"],
+  hana: ["C+", "D", "D"],
+  ivan: ["C", "F", "F"],
+  jules: ["A", "B+", "B+"],
+  kai: ["A", "B", "B"],
+  lena: ["A", "A", "C+"],
+  mo: ["A", "A", "A"],
+  noor: ["A", "B", "B"],
+  omar: ["A", "C+", "C+"]
+};
+
+describe("CS 4130 personas", () => {
+  test.each(Object.entries(CS4130_EXPECTED))("%s", (key, [mid, pre, preBase]) => {
+    expect(eval4130(key, "mid").headlineGrade).toBe(mid);
+    expect(eval4130(key, "prefinal").headlineGrade).toBe(pre);
+    expect(eval4130(key, "prefinal", { projectionMode: "base_only" }).headlineGrade).toBe(preBase);
+    expect(eval4130(key, "prefinal").unknownSlugs).toEqual([]);
+  });
+
+  test("pre-final grades are locked in for everyone but Lena, whose oral check is still open", () => {
+    for (const [key, [, pre]] of Object.entries(CS4130_EXPECTED)) {
+      const ev = eval4130(key, "prefinal");
+      expect(ev.earnedGrade).toBe(key === "lena" ? "C+" : pre);
+    }
+  });
+
+  test("Week 9: nothing is guaranteed yet", () => {
+    expect(eval4130("ava", "mid").earnedGrade).toBe("F");
+  });
+
+  test("Ava: Distinction through the project, every tier locked in", () => {
+    const ev = eval4130("ava", "prefinal");
+    expect(ev.tiers.every((t) => t.status === "locked_in")).toBe(true);
+    expect(tier(ev, "A").isHeadline).toBe(true);
+    expect(ev.triageFlags).toMatchObject({ hasDanger: false, hasWarning: false, modifierDependent: false });
+  });
+
+  test("Ben: a Distinction exam counts as one Credit item and two Distinction units", () => {
+    const ev = eval4130("ben", "prefinal");
+    const a = tier(ev, "A");
+    expect(a.requirements.map((r) => [r.label, r.current])).toEqual([
+      ["Pass requirements unmet", 0],
+      ["Credit items", 3],
+      ["Distinction units", 4]
+    ]);
+  });
+
+  test("Ben in Week 9: Distinction needs the exam or every project item", () => {
+    const ev = eval4130("ben", "mid");
+    const dist = tier(ev, "A").requirements.find((r) => r.label === "Distinction units")!;
+    expect(dist.best).toBe(7);
+    expect(dist.prescription.text).toMatch(/Final exam \(paper\) at Distinction or better counts \+2/);
+  });
+
+  test("Eli in Week 9: missed the M1 Credit item, so A- requires the Credit exam", () => {
+    const ev = eval4130("eli", "mid");
+    const credit = tier(ev, "A-").requirements.find((r) => r.label === "Credit items")!;
+    expect(credit.best).toBe(3);
+    expect(credit.prescription.tone).toBe("warning");
+    expect(credit.prescription.text).toContain("every remaining item");
+    expect(credit.prescription.text).toContain("Final exam (paper) at Credit or better");
+  });
+
+  test("Gabe in Week 9: the D3 manifest already fails, so B and above are out", () => {
+    const ev = eval4130("gabe", "mid");
+    expect(["A", "A-", "B+", "B"].map((g) => tier(ev, g).status)).toEqual([
+      "unreachable",
+      "unreachable",
+      "unreachable",
+      "unreachable"
+    ]);
+    expect(texts(tier(ev, "B"))[0]).toBe("✗ Pass requirements unmet: 1 already (max 0): Assurance manifest");
+    expect(tier(ev, "C+").status).toBe("reachable");
+  });
+
+  test("Gabe pre-final: the manifest and the memos count once each", () => {
+    const ev = eval4130("gabe", "prefinal");
+    expect(tier(ev, "C").requirements[0].current).toBe(3);
+  });
+
+  test("Hana in Week 9: two unmet already, zero margin for C+", () => {
+    const ev = eval4130("hana", "mid");
+    expect(ev.headlineGrade).toBe("C+");
+    const cPlus = tier(ev, "C+");
+    expect(cPlus.prescriptions[0]).toMatchObject({ tone: "warning" });
+    expect(cPlus.prescriptions[0].text).toMatch(
+      /^Pass requirements unmet: clear all \d+ remaining \(2 already, 0 margin\)$/
+    );
+    expect(ev.triageFlags.hasWarning).toBe(true);
+  });
+
+  test("Ivan: nine Pass requirements unmet is below every tier", () => {
+    const ev = eval4130("ivan", "prefinal");
+    expect(ev.tiers.every((t) => t.status === "unreachable")).toBe(true);
+    expect(ev.triageFlags.hasDanger).toBe(true);
+  });
+
+  test("Jules: the oral check earned lifts the exam to Pass, so B+ depends on it", () => {
+    const ev = eval4130("jules", "prefinal");
+    const oral = ev.modifiers.find((m) => m.id === "oral-check")!;
+    expect(oral).toMatchObject({ state: "earned", applied: true, applicable: true, eligible: true });
+    expect(ev.baseHeadlineGrade).toBe("C+");
+    expect(ev.triageFlags.modifierDependent).toBe(true);
+    expect(tier(ev, "B+")).toMatchObject({ status: "locked_in" });
+    expect(ev.triageFlags.rescueAvailable).toBe(false);
+  });
+
+  test("Kai pre-final: six sessions missed caps a Distinction project at B", () => {
+    const ev = eval4130("kai", "prefinal");
+    expect(ev.headlineGrade).toBe("B");
+    expect(ev.baseHeadlineGrade).toBe("B");
+    expect(ev.triageFlags.capped).toBe(true);
+    expect(ev.triageFlags.hasDanger).toBe(true);
+    const a = tier(ev, "A");
+    expect(a).toMatchObject({ status: "unreachable", blockedBy: "cap" });
+    expect(texts(a)).toEqual(["✗ Attendance: capped at B (Sessions missed = 6)"]);
+    expect(ev.modifiers.find((m) => m.id === "attendance-cap")).toMatchObject({ state: "forfeited", triggered: true });
+  });
+
+  test("Kai in Week 9: three missed, one more before the cap", () => {
+    const ev = eval4130("kai", "mid");
+    expect(ev.headlineGrade).toBe("A");
+    expect(texts(tier(ev, "A"))).toContain("⚠ Attendance: 1 more before the B cap");
+    expect(texts(tier(ev, "B")).some((t) => t.includes("cap"))).toBe(false);
+    expect(ev.triageFlags.hasWarning).toBe(true);
+  });
+
+  test("Lena pre-final: Below Pass exam, oral check available because no code walk is unmet", () => {
+    const ev = eval4130("lena", "prefinal");
+    expect(ev.headlineGrade).toBe("A");
+    expect(ev.baseHeadlineGrade).toBe("C+");
+    expect(ev.earnedGrade).toBe("C+");
+    expect(ev.triageFlags).toMatchObject({
+      rescueAvailable: true,
+      modifierDependent: true,
+      baseTopUnreachable: true,
+      hasWarning: true
+    });
+    const a = tier(ev, "A");
+    expect(a).toMatchObject({ status: "reachable_via_modifier", via: ["oral-check"], isHeadline: true });
+    expect(a.prescriptions[0]).toMatchObject({ tone: "bonus", modifier_id: "oral-check" });
+    expect(tier(ev, "C+").status).toBe("locked_in");
+  });
+
+  test("Lena with the oral check forfeited falls to C+", () => {
+    const ev = eval4130("lena", "prefinal", { modifierOverrides: { "oral-check": "forfeited" } });
+    expect(ev.headlineGrade).toBe("C+");
+    expect(tier(ev, "A").status).toBe("unreachable");
+    expect(ev.triageFlags.modifierForfeited).toBe(true);
+  });
+
+  test("an unmet code walk makes the oral check ineligible", () => {
+    const { columns, values } = cs4130Inputs("lena", "prefinal");
+    const ev = evaluateGradingPolicy(createCS4130PolicyTemplate(), columns, { ...values, "walk-d3": 0 });
+    expect(ev.modifiers.find((m) => m.id === "oral-check")).toMatchObject({ state: "available", eligible: false });
+    expect(ev.triageFlags.rescueAvailable).toBe(false);
+    expect(ev.headlineGrade).toBe("C+");
+  });
+
+  test("Mo: Distinction plus upstreamed work is still an A", () => {
+    expect(eval4130("mo", "prefinal").headlineGrade).toBe("A");
+  });
+
+  test("Noor: a code walk at Needs follow-up is not unmet", () => {
+    const ev = eval4130("noor", "prefinal");
+    expect(tier(ev, "B").requirements[0].current).toBe(0);
+  });
+
+  test("Omar: a closed exam with no score is missing and fails its Pass requirement", () => {
+    const ev = eval4130("omar", "prefinal");
+    expect(ev.headlineGrade).toBe("C+");
+    expect(ev.triageFlags.hasMissingClosed).toBe(true);
+    expect(ev.triageFlags.hasDanger).toBe(true);
+    expect(tier(ev, "B").requirements[0].missingClosed).toEqual(["exam-paper"]);
+  });
+
+  test("Omar while the exam is still open: B, with the exam as the one remaining Pass requirement", () => {
+    const { columns, values } = cs4130Inputs("omar", "prefinal", { examOpen: true });
+    const ev = evaluateGradingPolicy(createCS4130PolicyTemplate(), columns, values);
+    expect(ev.headlineGrade).toBe("B");
+    expect(ev.triageFlags.hasMissingClosed).toBe(false);
+    expect(texts(tier(ev, "B"))[0]).toBe("Pass requirements unmet: clear all 1 remaining");
+    expect(ev.earnedGrade).toBe("C+");
+  });
+});
+
+// =============================================================================================
+// CS 2000: all 6 personas, Week 9 and pre-final
+// =============================================================================================
+
+// [headline, baseHeadlineGrade] for Week 9 and pre-final, matching the prototype's "with bonuses"
+// and "base" ceilings.
+const CS2000_EXPECTED: Record<string, { mid: [string, string]; prefinal: [string, string] }> = {
+  devon: { mid: ["A", "A-"], prefinal: ["A", "A-"] },
+  maya: { mid: ["A", "A"], prefinal: ["A", "A-"] },
+  priya: { mid: ["A", "A"], prefinal: ["B+", "B+"] },
+  chloe: { mid: ["A", "A"], prefinal: ["A", "B"] },
+  samir: { mid: ["A", "A"], prefinal: ["A", "A"] },
+  lucas: { mid: ["A-", "A-"], prefinal: ["B", "B"] }
+};
+
+describe("CS 2000 personas", () => {
+  test.each(Object.entries(CS2000_EXPECTED))("%s", (key, expected) => {
+    for (const phase of ["mid", "prefinal"] as const) {
+      const ev = eval2000(key, phase);
+      expect([phase, ev.headlineGrade, ev.baseHeadlineGrade]).toEqual([phase, ...expected[phase]]);
+      expect(ev.unknownSlugs).toEqual([]);
+    }
+  });
+
+  test("Devon in Week 9: the 35% pairing no-show caps pairing at 70.7%, so A is out on base", () => {
+    const ev = eval2000("devon", "mid");
+    expect(ev.triageFlags.baseTopUnreachable).toBe(true);
+    const a = tier(ev, "A");
+    expect(a.status).toBe("reachable_via_modifier");
+    expect(a.via).toEqual(["reflections"]);
+    expect(a.prescriptions[0]).toMatchObject({ tone: "bonus", text: "✦ Via Reflections bonus: A- lifted to A" });
+    // A's own pairing requirement, from the base evaluation of A-'s neighbour:
+    const pairingForA = evaluateGradingPolicy(
+      CS2000_POLICY,
+      cs2000Inputs("devon", "mid").columns,
+      cs2000Inputs("devon", "mid").values,
+      {
+        now: NOW.mid,
+        projectionMode: "base_only"
+      }
+    );
+    expect(tier(pairingForA, "A").status).toBe("unreachable");
+    expect(texts(tier(pairingForA, "A"))).toContain("✗ Pairing: max 70.7% (need 80%)");
+    // A- needs 99% on the last pairing.
+    expect(texts(tier(ev, "A-"))).toContain("Pairing: need 99% on the 1 remaining item (for 70%)");
+  });
+
+  test("Devon pre-final: reflections earned lifts A- to A; forfeiting it flips A to unreachable", () => {
+    const ev = eval2000("devon", "prefinal");
+    expect(ev.headlineGrade).toBe("A");
+    expect(ev.earnedGrade).toBe("A");
+    expect(ev.triageFlags.modifierDependent).toBe(true);
+    expect(tier(ev, "A").status).toBe("locked_in");
+    expect(texts(tier(ev, "A"))[0]).toBe("✦ Via Reflections bonus: A- lifted to A");
+
+    const forfeited = eval2000("devon", "prefinal", { modifierOverrides: { reflections: "forfeited" } });
+    expect(forfeited.headlineGrade).toBe("A-");
+    expect(tier(forfeited, "A")).toMatchObject({ status: "unreachable", blockedBy: "requirements" });
+    expect(texts(tier(forfeited, "A"))).toContain("✗ Pairing: max 70.3% (need 80%)");
+    expect(forfeited.triageFlags.modifierForfeited).toBe(true);
+    expect(forfeited.modifiers.find((m) => m.id === "reflections")).toMatchObject({ overridden: true, applied: false });
+  });
+
+  test("Maya pre-final: pairing tops out at 79.6% for A, and the available reflections bonus lifts A- to A", () => {
+    const ev = eval2000("maya", "prefinal");
+    expect(ev.headlineGrade).toBe("A");
+    expect(eval2000("maya", "prefinal", { projectionMode: "base_only" }).headlineGrade).toBe("A-");
+    expect(tier(ev, "A")).toMatchObject({ status: "reachable_via_modifier", via: ["reflections"] });
+    const aMinus = tier(ev, "A-");
+    expect(aMinus.retakesNeeded).toEqual({ "final-retakes": 2 });
+    expect(texts(aMinus)).toContain("Final-day retakes: uses 2 of 3");
+    const baseOnly = eval2000("maya", "prefinal", { modifierOverrides: { reflections: "forfeited" } });
+    expect(texts(tier(baseOnly, "A"))).toContain("✗ Pairing: max 79.6% (need 80%)");
+  });
+
+  test("Priya pre-final: B+ takes all three final-day retakes", () => {
+    const ev = eval2000("priya", "prefinal");
+    const bPlus = tier(ev, "B+");
+    expect(bPlus.retakesNeeded).toEqual({ "final-retakes": 3 });
+    expect(texts(bPlus)).toContain("Final-day retakes: uses 3 of 3");
+    expect(tier(ev, "A-")).toMatchObject({ status: "unreachable", blockedBy: "retake_budget" });
+    expect(texts(tier(ev, "A-"))).toContain("✗ Final-day retakes: needs 6, only 3");
+    expect(ev.modifiers.find((m) => m.id === "reflections")?.state).toBe("forfeited");
+    expect(ev.triageFlags.modifierForfeited).toBe(true);
+  });
+
+  test("Chloe pre-final: chats are the bottleneck; the lab partner bonus clears 70", () => {
+    const ev = eval2000("chloe", "prefinal");
+    const aMinus = tier(ev, "A-");
+    expect(aMinus.status).toBe("reachable_via_modifier");
+    expect(aMinus.via).toEqual(["lab-partner"]);
+    const chats = aMinus.requirements.find((r) => r.label === "Assignment chats")!;
+    expect(chats.current).toBeCloseTo(72.5, 5);
+    const base = eval2000("chloe", "prefinal", { projectionMode: "base_only" });
+    expect(base.headlineGrade).toBe("B+");
+    expect(texts(tier(base, "A-"))).toContain("✗ Assignment chats: max 67.5% (need 70%)");
+  });
+
+  test("Chloe in Week 9: the drop-2 chat average says what is needed on the remaining four", () => {
+    const ev = eval2000("chloe", "mid", { projectionMode: "base_only" });
+    const chats = tier(ev, "A").requirements.find((r) => r.label === "Assignment chats")!;
+    // [100, 0, 50, 55, 60, 45] + four at x, drop the two lowest (0 and 45): (100+50+55+60+4x)/8 >= 80
+    expect(chats.minNeededPct).toBe(94);
+    expect(chats.prescription.text).toBe("Assignment chats: need 94% on each of 4 remaining (for 80%)");
+  });
+
+  test("Samir: cruising, everything locked in at A", () => {
+    const ev = eval2000("samir", "prefinal");
+    expect(ev.earnedGrade).toBe("A");
+    expect(tier(ev, "A").status).toBe("locked_in");
+  });
+
+  test("Lucas pre-final: one retake lifts D+ to C+", () => {
+    const ev = eval2000("lucas", "prefinal");
+    expect(ev.earnedGrade).toBe("D+");
+    expect(tier(ev, "D+").status).toBe("locked_in");
+    expect(tier(ev, "C+")).toMatchObject({ status: "reachable", retakesNeeded: { "final-retakes": 1 } });
+    expect(texts(tier(ev, "C+"))).toContain("Final-day retakes: uses 1 of 3");
+    expect(tier(ev, "B").retakesNeeded).toEqual({ "final-retakes": 2 });
+    expect(ev.headlineGrade).toBe("B");
+  });
+
+  test("before the retake budget binds, improvement is unlimited; once it binds, Lucas cannot reach A-", () => {
+    const { columns, values } = cs2000Inputs("lucas", "mid");
+    const before = evaluateGradingPolicy(CS2000_POLICY, columns, values, { now: NOW.mid });
+    expect(before.headlineGrade).toBe("A-");
+    expect(texts(tier(before, "A-")).some((t) => t.startsWith("Final-day retakes:"))).toBe(false);
+    const after = evaluateGradingPolicy(CS2000_POLICY, columns, values, { now: NOW.prefinal });
+    expect(tier(after, "A-")).toMatchObject({ status: "unreachable", blockedBy: "retake_budget" });
+    expect(texts(tier(after, "A-"))).toContain("✗ Final-day retakes: needs 5, only 3");
+  });
+
+  test("the lab partner bonus never pushes the chat average past 100", () => {
+    const ev = eval2000("samir", "prefinal");
+    const chats = tier(ev, "A").requirements.find((r) => r.label === "Assignment chats")!;
+    expect(chats.current).toBeLessThanOrEqual(100);
+  });
+});
+
+// =============================================================================================
+// Item states
+// =============================================================================================
+
+describe("item states", () => {
+  const policy: GradebookGradingPolicyV1 = {
+    version: 1,
+    bonus_projection_mode: "assume_available",
+    modifiers: [],
+    tiers: [
+      {
+        grade: "Pass",
+        requirements: [
+          { kind: "count_at_least", label: "Met", targets: ["q-*"], threshold: { op: ">=", value: 1 }, min_count: 2 }
+        ]
+      }
+    ]
+  };
+  const cols = (locked: boolean[]): GradingPolicyColumn[] =>
+    locked.map((l, i) => ({ slug: `q-${i + 1}`, name: `Q${i + 1}`, max_score: 1, is_locked: l }));
+
+  test("upcoming items can still be met; missing ones cannot", () => {
+    expect(evaluateGradingPolicy(policy, cols([true, false]), { "q-1": 1, "q-2": null }).headlineGrade).toBe("Pass");
+    const ev = evaluateGradingPolicy(policy, cols([true, true]), { "q-1": 1, "q-2": null });
+    expect(ev.headlineGrade).toBe("F");
+    expect(ev.triageFlags.hasMissingClosed).toBe(true);
+  });
+
+  test("is_missing counts as missing even on an open column", () => {
+    const ev = evaluateGradingPolicy(policy, cols([true, false]), {
+      "q-1": 1,
+      "q-2": { score: null, is_missing: true }
+    });
+    expect(ev.headlineGrade).toBe("F");
+  });
+
+  test("an improvable item counts at its current score at worst and can still be improved", () => {
+    const ev = evaluateGradingPolicy(policy, cols([true, false]), { "q-1": 1, "q-2": 0 });
+    expect(ev.headlineGrade).toBe("Pass");
+    expect(ev.earnedGrade).toBe("F");
+    expect(tier(ev, "Pass").status).toBe("reachable");
+  });
+
+  test("an unknown slug is reported, not silently treated as a column", () => {
+    const ev = evaluateGradingPolicy(
+      {
+        ...policy,
+        tiers: [{ grade: "Pass", requirements: [{ ...policy.tiers[0].requirements[0], targets: ["quiz-1"] } as never] }]
+      },
+      cols([true]),
+      { "q-1": 1 }
+    );
+    expect(ev.unknownSlugs).toEqual(["quiz-1"]);
+  });
+});

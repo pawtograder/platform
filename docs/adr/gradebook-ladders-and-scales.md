@@ -1,0 +1,149 @@
+# ADR: Gradebook ladders, modifiers and categorical scales
+
+Status: accepted, December 2026. Phase 1 (storage, the solver, and the completeness flag) ships
+first; the student and instructor views follow in a second change that reads them.
+
+## Context
+
+Two courses planned for Spring 2027 grade on ladders rather than on weighted percentages. CS 4130
+grades in bands: 13 Pass requirements, Credit items, Distinction units, an oral check that can lift
+a Below Pass exam to Pass, and a letter capped at B after more than four missed sessions. CS 2000
+grades on specifications: 13 skills at Meets, Approaching or Not yet, ten assignment chats averaged
+after dropping the lowest two, three pairing sessions weighted 10/45/45, three final-day retakes, a
+reflections bonus worth one letter step, and a lab-partner bonus of +5 on the chat average.
+
+Both fit in today's gradebook as computed columns. `sweep-results-cs4130/config.ts` builds CS 4130
+that way, down to a `case_when` that maps bands to letters. Three things did not fit:
+
+- What a score means lived only in render expressions (`customLabel(score, [2, "Verified"; ...])`),
+  so nothing but the renderer could tell that 1 on a code walk means "Needs follow-up".
+- A blank Distinction item made every column that read it incomplete, so a student on track for B
+  saw their band and letter as incomplete all term.
+- Nothing could answer the student's real question, "what do I still need for an A-?", because the
+  ladder was spread across expressions that compute only the current letter.
+
+The prototype in `sweep-results-cs4130/unified-gradebook-prototype.html` answered that question for
+the fifteen CS 4130 personas in `config.ts` and six CS 2000 personas, at Week 9 and in grading
+week. It hard-coded each course. This change stores the same information as data and replaces the
+two hard-coded solvers with one.
+
+## Decision
+
+**A scale belongs to a column.** `gradebook_columns.scale` holds
+`{version: 1, entries: [{value, label, short_label?, tone}]}`. A score shows the entry with the
+highest value at or below it, which is what `customLabel` returns for breakpoints listed from
+highest to lowest. `inferScaleFromRenderExpression` reads an existing `customLabel` render
+expression into a scale, taking each tone from the label's words ("Unmet" is danger, "Needs
+follow-up" is warning) before its position, because CS 4130's `customLabel(score, [1, "Unmet"; 0,
+"Met so far"])` puts the bad value on top.
+
+**A ladder belongs to a gradebook.** `gradebooks.grading_policy` holds the tiers, from best to
+worst, each a letter with requirements. Four requirement kinds cover both courses and the
+weighted-percentage case:
+
+| Kind                    | Meaning                                                          | Used for                                                          |
+| ----------------------- | ---------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `count_at_least`        | at least N targets meet a threshold                              | CS 2000 skills at Meets                                           |
+| `count_at_most`         | at most N targets fail; a shared group fails as one slot         | CS 4130's 13 Pass slots (the manifest and the memos are one each) |
+| `weighted_avg_at_least` | a weighted percentage average, optionally dropping the lowest K  | CS 2000 chats and pairing                                         |
+| `weighted_sum_at_least` | a sum of points, each term optionally conditional on a threshold | CS 4130 Credit and Distinction, where the exam counts +1 and +2   |
+
+Modifiers change the letter the requirements give. `bonus_step` moves it up N tiers, never past
+an optional `max_grade`. `bonus_dimension` adds to every requirement sharing a `dimension_id`.
+`rescue` lifts one item's score, such as an exam from Below Pass to Pass, optionally only while no
+listed item is unmet. `cap` limits the letter when a column crosses a threshold. Each modifier
+reads one source column and is earned, available or forfeited. A shared retake budget limits how
+many scored items can still improve, and binds only from an optional `binding_from` date, because
+CS 2000 reassesses skills all term and limits retakes only on the final day.
+
+**The database checks only the envelope.** The CHECK constraints require an object with
+`version = 1` and an array (`entries` or `tiers`). `parseColumnScale` and `parseGradingPolicy` in
+`lib/gradebookGradingPolicy.ts` validate the rest with zod, including references between parts: a
+cap's `max_grade` must be a tier, a budget id must exist, and a dimension bonus must name a
+dimension some requirement uses. A version 2 can add fields without a migration.
+
+**The solver is pure and never writes a grade.** `evaluateGradingPolicy(policy, columns, values)`
+classifies each item from the column's new `is_locked` flag and the student's value:
+
+| State      | Rule                                        | Best case                    | Worst case    |
+| ---------- | ------------------------------------------- | ---------------------------- | ------------- |
+| upcoming   | no score, column open                       | full marks                   | zero, or fail |
+| improvable | score, column open                          | full marks (uses the budget) | current score |
+| locked     | score, column closed                        | current score                | current score |
+| missing    | `is_missing`, or no score and column closed | zero, or fail                | zero, or fail |
+
+Each tier is then locked in (met at the worst case), reachable, reachable only through a modifier,
+or unreachable because of a cap, a requirement, or the retake budget. Each tier carries
+prescriptions with a tone, such as "Pairing: need 99% on the 1 remaining item (for 70%)". Averages
+find the smallest whole percent that reaches the target by binary search over 0 to 100, and a
+maximum below its target is floored to one decimal, so a maximum of 69.75% shows as 69.7% and
+never as "max 70% (need 70%)". The course's computed columns remain the grade of record. The
+solver explains them and does not replace them.
+
+The solver returns three grades. `headlineGrade` uses the earned modifiers, plus the available
+ones under `assume_available`. `baseHeadlineGrade` uses no lifting modifier at all. `earnedGrade` is
+the floor: every open item at its worst and only earned modifiers. Caps apply to all three. With
+these, a Week 9 CS 2000 student whose pairing no-show caps pairing at 70.7% sees A as reachable only
+through the reflections bonus, and an instructor can filter for students whose letter depends on a
+modifier.
+
+Requirements that share a retake budget need the largest of their retake counts, not the sum,
+because one retake lifts an item to its best score and so satisfies every requirement on it at
+once. For CS 2000 that is the rule the course already uses: raising a Not yet skill to Meets both
+adds a Meets and removes a Not yet.
+
+**`optional_for_completeness` stops blank optional evidence from making a column incomplete.** When
+it is true on a column, a blank, missing or unreleased score there is never recorded in a
+dependent column's `incomplete_values`, and neither is anything that column was itself waiting on.
+The recalculation worker (`expression/shared.ts`, used by both dependency paths) and the browser
+(What-If and the expression tester) apply the same rule.
+
+**Groups gain a summary.** `gradebook_column_groups.summary_column_id` names the column a collapsed
+group shows, such as a topic standing or a band count, and `collapsed_mode` says what to show:
+`auto`, `summary_column`, `counts` or `latest`. A composite foreign key keeps the summary column in
+the group's own gradebook, the same form as `group_id` and a topic's standing column. Deleting the
+column clears only `summary_column_id`.
+
+**`pin_order` marks the columns a summary view shows first.** It is display only.
+
+**Writes follow `manage_gradebook`.** The new `gradebook_columns` fields fall under the existing
+"Gradebook managers can edit columns" policy. The two group fields join `name` in the column
+grant under "Gradebook managers can rename groups". `gradebooks` had a table-level UPDATE grant
+and no UPDATE policy, so no signed-in user could change a gradebook. That grant is replaced by a
+grant on `grading_policy` alone and a policy on `manage_gradebook`, so the new policy cannot be
+used to move a gradebook to another class or change its final grade column. Everyone in a class can
+read `gradebooks` already, so students read the policy their What-If page evaluates.
+
+## Personas
+
+`tests/unit/gradebook-grading-policy.test.ts` runs all fifteen CS 4130 and six CS 2000 personas at
+Week 9 and in grading week, using the two templates `createCS4130PolicyTemplate` and
+`createCS2000PolicyTemplate`. The headline grade matches the prototype for every persona and phase
+except one. A cross-check of every tier against the prototype found two differences, both on
+purpose:
+
+- Omar never sat the final. The prototype treated the unrecorded exam as still open and gave B.
+  Here the exam column is closed in grading week, so the blank is missing and fails its Pass
+  requirement: C+, as `config.ts` asked ("should fail the exam requirement"). With the exam column
+  still open he gets B, with the exam as the one remaining Pass requirement.
+- The prototype counted an available lab-partner bonus toward a locked-in tier. Here only earned
+  modifiers count toward locked in, so Chloe's A- is reachable through the bonus but not yet locked
+  in.
+
+## Consequences
+
+- No existing gradebook changes. Every new column is NULL or false, which is today's behavior,
+  until an instructor sets it.
+- A gradebook can have a ladder that disagrees with its own computed letter column. The solver
+  does not check them against each other. The instructor view should show both.
+- `is_locked` is set by hand. Nothing closes a column when its assignment's due date passes.
+- The CS 2000 template is one ladder for both phases. The retake budget's `binding_from` date, not
+  a second policy, makes Week 9 retakes unlimited.
+- High Distinction in CS 4130 is not a tier, because it gives the same letter as Distinction.
+
+## Down path
+
+Run by hand: `supabase/migrations/20261212120000_gradebook_ladders_and_scales.down.sql.txt`. It
+drops the new columns and restores the table-level UPDATE grant on `gradebooks`. Grades are never
+touched. Columns marked `optional_for_completeness` count as incomplete again at their next
+recalculation.

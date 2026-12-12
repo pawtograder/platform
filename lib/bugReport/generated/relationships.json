@@ -880,6 +880,11 @@
         "name": "gradebook_column_groups_gradebook_class_fkey",
         "columns": ["gradebook_id", "class_id"],
         "ref": "gradebooks"
+      },
+      {
+        "name": "gradebook_column_groups_summary_column_fkey",
+        "columns": ["summary_column_id", "gradebook_id"],
+        "ref": "gradebook_columns"
       }
     ]
   },

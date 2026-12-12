@@ -1,0 +1,125 @@
+-- Gradebook ladders, modifiers and categorical scales (phase 1: storage only).
+--
+-- Band, specs and mastery courses (CS 4130, CS 2000) grade on a ladder of letter tiers, each
+-- reached by meeting requirements over many small columns, with bonuses that lift a letter and
+-- caps that lower it. Until now the gradebook could store each column, but not what its scores
+-- mean ("2 = Verified"), which columns a student may leave blank, or the ladder itself. Those lived
+-- in hand-written render and score expressions, and nothing could tell a student what they still
+-- need. This migration stores them; lib/gradebookGradingPolicy.ts reads them.
+--
+-- What:
+--   1. gradebook_columns:
+--        scale                      the column's categorical scale (versioned JSON; NULL = numeric)
+--        optional_for_completeness  a blank score here never makes a dependent column incomplete
+--        pin_order                  position among the columns a student sees first (NULL = not pinned)
+--        is_locked                  the column is closed: a blank score is missing, not upcoming
+--      Writes follow the existing "Gradebook managers can edit columns" policy (manage_gradebook).
+--   2. gradebook_column_groups: summary_column_id (the column a collapsed group shows) and
+--      collapsed_mode. The summary column must be in the group's own gradebook, which a composite
+--      foreign key enforces, the same form group_id and a topic's standing column use. Both are
+--      writable through a column grant, like name, under "Gradebook managers can rename groups".
+--   3. gradebooks.grading_policy: the ladder (versioned JSON; NULL = no ladder). gradebooks had no
+--      UPDATE policy, so no signed-in user could write any of its columns. Now a user holding
+--      manage_gradebook in the gradebook's class can write grading_policy and nothing else.
+--      Everyone in the class can already read gradebooks ("class views"), so students read the
+--      policy their What-If page evaluates.
+--
+-- The JSON checks only pin the envelope (an object with version 1 and an array). The shape of each
+-- entry is validated by parseColumnScale / parseGradingPolicy in lib/gradebookGradingPolicy.ts, so
+-- a later version can add fields without a migration.
+--
+-- Nothing existing changes: every new column is NULL or false, which is today's behavior.
+--
+-- Design record: docs/adr/gradebook-ladders-and-scales.md.
+-- Down path: 20261212120000_gradebook_ladders_and_scales.down.sql.txt (not applied by the CLI).
+
+-- ---------------------------------------------------------------------------------------------
+-- 1. gradebook_columns
+-- ---------------------------------------------------------------------------------------------
+
+ALTER TABLE public.gradebook_columns
+  ADD COLUMN scale jsonb,
+  ADD COLUMN optional_for_completeness boolean NOT NULL DEFAULT false,
+  ADD COLUMN pin_order smallint,
+  ADD COLUMN is_locked boolean NOT NULL DEFAULT false;
+
+ALTER TABLE public.gradebook_columns
+  ADD CONSTRAINT gradebook_columns_scale_check CHECK (
+    scale IS NULL
+    OR (
+      jsonb_typeof(scale) = 'object'
+      AND (scale->>'version') = '1'
+      AND jsonb_typeof(scale->'entries') = 'array'
+    )
+  ),
+  ADD CONSTRAINT gradebook_columns_pin_order_check CHECK (pin_order IS NULL OR pin_order >= 0);
+
+COMMENT ON COLUMN public.gradebook_columns.scale IS
+  'Categorical scale: {version: 1, entries: [{value, label, short_label?, tone}]}. A score shows the label of the highest entry at or below it. NULL = numeric column. Validated by parseColumnScale in lib/gradebookGradingPolicy.ts.';
+COMMENT ON COLUMN public.gradebook_columns.optional_for_completeness IS
+  'When true, a blank, missing or unreleased score in this column is never recorded in a dependent column''s incomplete_values (optional evidence such as Distinction items or a bonus).';
+COMMENT ON COLUMN public.gradebook_columns.pin_order IS
+  'Position among pinned columns (lowest first) in summary views. NULL = not pinned.';
+COMMENT ON COLUMN public.gradebook_columns.is_locked IS
+  'True when the item is closed: a blank score is missing rather than upcoming, and a score cannot improve. Read by the grading-policy solver for remaining-capacity math.';
+
+-- ---------------------------------------------------------------------------------------------
+-- 2. gradebook_column_groups
+-- ---------------------------------------------------------------------------------------------
+
+ALTER TABLE public.gradebook_column_groups
+  ADD COLUMN summary_column_id bigint,
+  ADD COLUMN collapsed_mode text NOT NULL DEFAULT 'auto';
+
+ALTER TABLE public.gradebook_column_groups
+  ADD CONSTRAINT gradebook_column_groups_collapsed_mode_check
+    CHECK (collapsed_mode IN ('auto', 'summary_column', 'counts', 'latest')),
+  -- The summary column must belong to the group's own gradebook (target: the
+  -- gradebook_columns_id_gradebook_id_key from 20261110130000). Deleting the column clears only
+  -- summary_column_id; the group keeps its gradebook_id.
+  ADD CONSTRAINT gradebook_column_groups_summary_column_fkey
+    FOREIGN KEY (summary_column_id, gradebook_id) REFERENCES public.gradebook_columns (id, gradebook_id)
+    ON DELETE SET NULL (summary_column_id);
+
+CREATE INDEX gradebook_column_groups_summary_column_id_idx
+  ON public.gradebook_column_groups (summary_column_id) WHERE summary_column_id IS NOT NULL;
+
+COMMENT ON COLUMN public.gradebook_column_groups.summary_column_id IS
+  'Column whose score a collapsed group shows (for example a topic standing or a band count). Any column of the same gradebook, member or not. NULL = none.';
+COMMENT ON COLUMN public.gradebook_column_groups.collapsed_mode IS
+  'What a collapsed group shows: auto (summary column if set, else latest), summary_column, counts (scale entries tallied by tone), latest (the most recent scored member). A summary_column mode with no summary column falls back to auto.';
+
+-- Same rule as name: the "Gradebook managers can rename groups" policy (manage_gradebook) decides
+-- the row, and only these columns are directly writable.
+GRANT UPDATE (summary_column_id, collapsed_mode) ON public.gradebook_column_groups TO authenticated;
+
+-- ---------------------------------------------------------------------------------------------
+-- 3. gradebooks.grading_policy
+-- ---------------------------------------------------------------------------------------------
+
+ALTER TABLE public.gradebooks ADD COLUMN grading_policy jsonb;
+
+ALTER TABLE public.gradebooks
+  ADD CONSTRAINT gradebooks_grading_policy_check CHECK (
+    grading_policy IS NULL
+    OR (
+      jsonb_typeof(grading_policy) = 'object'
+      AND (grading_policy->>'version') = '1'
+      AND jsonb_typeof(grading_policy->'tiers') = 'array'
+    )
+  );
+
+COMMENT ON COLUMN public.gradebooks.grading_policy IS
+  'Letter ladder, modifiers and retake budgets: {version: 1, tiers: [...], modifiers: [...], ...}. NULL = no ladder. Validated and evaluated by lib/gradebookGradingPolicy.ts.';
+
+-- The table-level UPDATE grant from 20250614231720 had no policy behind it, so it allowed nothing.
+-- Replace it with a grant on grading_policy alone, so the new policy cannot be used to change a
+-- gradebook's class, final grade column or expression prefix.
+REVOKE UPDATE ON public.gradebooks FROM anon, authenticated;
+GRANT UPDATE (grading_policy) ON public.gradebooks TO authenticated;
+
+DROP POLICY IF EXISTS "Gradebook managers can edit the grading policy" ON public.gradebooks;
+CREATE POLICY "Gradebook managers can edit the grading policy" ON public.gradebooks
+  FOR UPDATE TO authenticated
+  USING (class_id IN (SELECT public.user_class_ids_with_capability('manage_gradebook')))
+  WITH CHECK (class_id IN (SELECT public.user_class_ids_with_capability('manage_gradebook')));
