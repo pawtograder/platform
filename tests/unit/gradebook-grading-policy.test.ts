@@ -1,6 +1,7 @@
 import {
   columnScaleOrNull,
   createCS2000PolicyTemplate,
+  createCS2100PolicyTemplate,
   createCS4130PolicyTemplate,
   evaluateGradingPolicy,
   formatMaxBelowTarget,
@@ -414,7 +415,12 @@ describe("parseColumnScale", () => {
 
 describe("parseGradingPolicy", () => {
   test("both course templates are valid v1 policies", () => {
-    for (const policy of [createCS4130PolicyTemplate(), createCS2000PolicyTemplate(), CS2000_POLICY]) {
+    for (const policy of [
+      createCS4130PolicyTemplate(),
+      createCS2000PolicyTemplate(),
+      createCS2100PolicyTemplate(),
+      CS2000_POLICY
+    ]) {
       const r = parseGradingPolicy(JSON.parse(JSON.stringify(policy)));
       expect(r).toEqual({ ok: true, value: policy });
     }
@@ -879,6 +885,202 @@ describe("CS 2000 personas", () => {
     const ev = eval2000("samir", "prefinal");
     const chats = tier(ev, "A").requirements.find((r) => r.label === "Assignment chats")!;
     expect(chats.current).toBeLessThanOrEqual(100);
+  });
+});
+
+// =============================================================================================
+// CS 2100: thresholds, nearest-percent rounding, drop-1 lab, 2-attempt topics & lecture bump
+// =============================================================================================
+
+describe("CS 2100 threshold grading", () => {
+  const policy = createCS2100PolicyTemplate();
+
+  const makeColumns = (opts: {
+    lockedHw?: number;
+    lockedLabs?: number;
+    lockedCodewalks?: number;
+    lockedTopics?: number;
+    lectureLocked?: boolean;
+  }): GradingPolicyColumn[] => {
+    const lockedHw = opts.lockedHw ?? 8;
+    const lockedLabs = opts.lockedLabs ?? 10;
+    const lockedCodewalks = opts.lockedCodewalks ?? 4;
+    const lockedTopics = opts.lockedTopics ?? 8;
+    return [
+      ...Array.from({ length: 8 }, (_, i) => ({
+        slug: `hw-${i + 1}`,
+        name: `Homework ${i + 1}`,
+        max_score: 100,
+        is_locked: i < lockedHw
+      })),
+      ...Array.from({ length: 10 }, (_, i) => ({
+        slug: `lab-${i + 1}`,
+        name: `Lab ${i + 1}`,
+        max_score: 100,
+        is_locked: i < lockedLabs
+      })),
+      ...Array.from({ length: 4 }, (_, i) => ({
+        slug: `codewalk-${i + 1}`,
+        name: `Codewalk ${i + 1}`,
+        max_score: 100,
+        is_locked: i < lockedCodewalks
+      })),
+      ...Array.from({ length: 8 }, (_, i) => ({
+        slug: `topic-${i + 1}`,
+        name: `Exam Topic ${i + 1}`,
+        max_score: 100,
+        is_locked: i < lockedTopics
+      })),
+      {
+        slug: "lecture-activities",
+        name: "Lecture activities",
+        max_score: 100,
+        is_locked: opts.lectureLocked ?? true
+      }
+    ];
+  };
+
+  const fillScores = (opts: {
+    hw: (number | null)[];
+    labs: (number | null)[];
+    codewalks: (number | null)[];
+    topics: (number | null)[];
+    lecture: number | null;
+  }): Record<string, number | null> => {
+    const out: Record<string, number | null> = { "lecture-activities": opts.lecture };
+    opts.hw.forEach((v, i) => (out[`hw-${i + 1}`] = v));
+    opts.labs.forEach((v, i) => (out[`lab-${i + 1}`] = v));
+    opts.codewalks.forEach((v, i) => (out[`codewalk-${i + 1}`] = v));
+    opts.topics.forEach((v, i) => (out[`topic-${i + 1}`] = v));
+    return out;
+  };
+
+  test("syllabus example: 72% coursework + 85% exam topics gives B; 75% lecture activities bumps B to B+", () => {
+    const cols = makeColumns({});
+    const vals = fillScores({
+      hw: Array(8).fill(72),
+      labs: [0, ...Array(9).fill(72)], // lowest lab (0) dropped -> 72%
+      codewalks: Array(4).fill(72),
+      topics: Array(8).fill(85),
+      lecture: 75
+    });
+    const ev = evaluateGradingPolicy(policy, cols, vals);
+    expect(ev.baseHeadlineGrade).toBe("B");
+    expect(ev.headlineGrade).toBe("B+");
+    expect(ev.earnedGrade).toBe("B+");
+    expect(ev.triageFlags.modifierDependent).toBe(true);
+    expect(ev.modifiers[0]).toMatchObject({ id: "lecture-activity-bump", state: "earned", applied: true });
+    expect(texts(tier(ev, "B+"))[0]).toBe("✦ Via Lecture activity bump: B lifted to B+");
+  });
+
+  test("nearest-percent rounding: 79.5% rounds up to 80% (A), while 79.2% rounds down to 79% (A-)", () => {
+    const cols = makeColumns({});
+    // 79.5% average: four 79s and four 80s -> rounds to 80%
+    const up = evaluateGradingPolicy(
+      policy,
+      cols,
+      fillScores({
+        hw: [79, 79, 79, 79, 80, 80, 80, 80],
+        labs: [0, 80, 80, 80, 80, 80, 80, 80, 80, 80],
+        codewalks: [80, 80, 80, 80],
+        topics: [92, 93, 93, 93, 93, 93, 93, 93], // 92.875% -> rounds to 93%
+        lecture: 60
+      })
+    );
+    expect(up.baseHeadlineGrade).toBe("A");
+    expect(up.headlineGrade).toBe("A");
+    expect(up.modifiers[0].state).toBe("forfeited");
+
+    // 79.25% average: six 79s and two 80s -> rounds to 79% (fails 80% for A, passes 76% for A-)
+    const down = evaluateGradingPolicy(
+      policy,
+      cols,
+      fillScores({
+        hw: [79, 79, 79, 79, 79, 79, 80, 80],
+        labs: [0, 80, 80, 80, 80, 80, 80, 80, 80, 80],
+        codewalks: [80, 80, 80, 80],
+        topics: [93, 93, 93, 93, 93, 93, 93, 93],
+        lecture: 60
+      })
+    );
+    expect(down.baseHeadlineGrade).toBe("A-");
+    expect(down.headlineGrade).toBe("A-");
+    expect(texts(tier(down, "A"))).toContain("✗ Homework: max 79% (need 80%)");
+  });
+
+  test("failing grade (F) is never bumped by lecture activities, even at 100%", () => {
+    const cols = makeColumns({});
+    const ev = evaluateGradingPolicy(
+      policy,
+      cols,
+      fillScores({
+        hw: Array(8).fill(95),
+        labs: Array(10).fill(95),
+        codewalks: Array(4).fill(95),
+        topics: Array(8).fill(55), // below 60% minimum for D-
+        lecture: 100
+      })
+    );
+    expect(ev.baseHeadlineGrade).toBe("F");
+    expect(ev.headlineGrade).toBe("F");
+    expect(ev.earnedGrade).toBe("F");
+    expect(ev.triageFlags.modifierDependent).toBe(false);
+    expect(ev.modifiers[0]).toMatchObject({ state: "earned", applied: true });
+  });
+
+  test("lecture activity bump rounds to nearest percent and stays available while open below 70%", () => {
+    const openCols = makeColumns({ lectureLocked: false });
+    const baseScores = {
+      hw: Array(8).fill(72),
+      labs: Array(10).fill(72),
+      codewalks: Array(4).fill(72),
+      topics: Array(8).fill(85)
+    };
+    // 69.5% rounds to 70% -> earned!
+    const roundedUp = evaluateGradingPolicy(policy, openCols, fillScores({ ...baseScores, lecture: 69.5 }));
+    expect(roundedUp.modifiers[0].state).toBe("earned");
+    expect(roundedUp.headlineGrade).toBe("B+");
+    expect(roundedUp.earnedGrade).toBe("B+");
+
+    // 62% while still open -> available (not forfeited); assumed raises B to B+, earned stays B.
+    const openBelow = evaluateGradingPolicy(policy, openCols, fillScores({ ...baseScores, lecture: 62 }));
+    expect(openBelow.modifiers[0].state).toBe("available");
+    expect(openBelow.headlineGrade).toBe("B+");
+    expect(openBelow.earnedGrade).toBe("B");
+
+    // 69.4% once locked -> rounds to 69% -> forfeited.
+    const lockedBelow = evaluateGradingPolicy(
+      policy,
+      makeColumns({ lectureLocked: true }),
+      fillScores({ ...baseScores, lecture: 69.4 })
+    );
+    expect(lockedBelow.modifiers[0].state).toBe("forfeited");
+    expect(lockedBelow.headlineGrade).toBe("B");
+  });
+
+  test("two-attempt exam topics keep Attempt 1 as floor while open, and already-100% topics are not counted as remaining", () => {
+    // Topics 1-4 locked after second attempt; topics 5-6 have Attempt 1 scored (topic 5 is already 100%,
+    // topic 6 is 70% and can improve on Attempt 2); topics 7-8 are upcoming.
+    const cols = makeColumns({ lockedHw: 6, lockedLabs: 7, lockedCodewalks: 3, lockedTopics: 4, lectureLocked: false });
+    const ev = evaluateGradingPolicy(
+      policy,
+      cols,
+      fillScores({
+        hw: [88, 90, 85, 82, 86, 84, null, null],
+        labs: [0, 90, 88, 92, 85, 90, 95, null, null, null],
+        codewalks: [85, 88, 90, null],
+        topics: [95, 92, 90, 88, 100, 70, null, null],
+        lecture: 78
+      })
+    );
+    expect(ev.headlineGrade).toBe("A");
+    expect(ev.baseHeadlineGrade).toBe("A");
+    const examReq = tier(ev, "A").requirements.find((r) => r.label === "Exam topics")!;
+    // Worst case keeps topic-5=100, topic-6=70 (Attempt 1 cannot drop!), topics 7-8=0 -> (95+92+90+88+100+70)/8 = 66.875 -> 67%
+    expect(examReq.worst).toBe(67);
+    // Only 3 topics still need work (topic-6 at 70%, topic-7 upcoming, topic-8 upcoming); topic-5 at 100% is excluded!
+    expect(examReq.prescription.text).toContain("each of 3 remaining");
+    expect(examReq.minNeededPct).toBe(92); // (95+92+90+88+100+92+92+92)/8 = 92.625 -> rounds to 93%
   });
 });
 

@@ -204,6 +204,7 @@ const WeightedAvgAtLeastSchema = z
     items: z.array(z.object({ slug: slugPattern, weight: z.number().finite().positive() })).min(1),
     drop_lowest: z.number().int().min(0).optional(),
     min_pct: z.number().finite().min(0),
+    rounding: z.enum(["none", "nearest"]).optional(),
     dimension_id: nonBlank.optional()
   })
   .superRefine((req, ctx) => {
@@ -249,7 +250,9 @@ const BonusStepSchema = z.object({
   kind: z.literal("bonus_step"),
   steps: z.number().int().positive(),
   max_grade: nonBlank.optional(),
+  earned_op: z.enum(["==", ">=", ">"]).optional(),
   earned_value: finiteNumber,
+  rounding: z.enum(["none", "nearest"]).optional(),
   available_value: finiteNumber.optional(),
   forfeited_value: finiteNumber.optional()
 });
@@ -259,7 +262,9 @@ const BonusDimensionSchema = z.object({
   kind: z.literal("bonus_dimension"),
   target_dimension_id: nonBlank,
   delta: finiteNumber.positive(),
+  earned_op: z.enum(["==", ">=", ">"]).optional(),
   earned_value: finiteNumber,
+  rounding: z.enum(["none", "nearest"]).optional(),
   available_value: finiteNumber.optional(),
   forfeited_value: finiteNumber.optional()
 });
@@ -1062,7 +1067,8 @@ function evalWeightedAvg(
     const kept = [...vals].sort((a, b) => a.pct - b.pct).slice(drop);
     const w = kept.reduce((a, v) => a + v.weight, 0);
     const raw = w > 0 ? kept.reduce((a, v) => a + v.pct * v.weight, 0) / w : 0;
-    return Math.min(100, raw + delta);
+    const adjusted = Math.min(100, raw + delta);
+    return req.rounding === "nearest" ? Math.round(adjusted + EPS) : adjusted;
   };
   const withFill = (fill: number) =>
     average(
@@ -1079,7 +1085,9 @@ function evalWeightedAvg(
         }
       })
     ) ?? 0;
-  const open = entries.filter((e) => e.item.status === "upcoming" || e.item.status === "improvable").length;
+  const open = entries.filter(
+    (e) => e.item.status === "upcoming" || (e.item.status === "improvable" && pct(e.item) < 100 - EPS)
+  ).length;
   const current = average(
     entries
       .filter((e) => e.item.status !== "upcoming")
@@ -1470,12 +1478,28 @@ function evaluateStudentPolicy(
                 : Math.ceil(v - t - EPS) - 1;
       }
     } else {
+      const earnedOp = modifier.kind === "rescue" ? "==" : (modifier.earned_op ?? "==");
+      const rounding = modifier.kind === "rescue" ? "none" : (modifier.rounding ?? "none");
+      const normalizeSource = (v: number) => (rounding === "nearest" ? Math.round(v + EPS) : v);
       if (sourceScore !== null) {
-        if (compare(sourceScore, "==", modifier.earned_value)) state = "earned";
+        const effectiveSource = normalizeSource(sourceScore);
+        if (compare(effectiveSource, earnedOp, modifier.earned_value)) state = "earned";
         else if (
           modifier.kind !== "rescue" &&
           modifier.available_value !== undefined &&
-          compare(sourceScore, "==", modifier.available_value)
+          compare(effectiveSource, "==", modifier.available_value)
+        )
+          state = "available";
+        else if (modifier.forfeited_value !== undefined && compare(effectiveSource, "==", modifier.forfeited_value))
+          state = "forfeited";
+        else if (
+          earnedOp !== "==" &&
+          source &&
+          !sourceClosed &&
+          !sourceColumn?.is_locked &&
+          possibleScores(source, [modifier.earned_value]).some((s) =>
+            compare(normalizeSource(s), earnedOp, modifier.earned_value)
+          )
         )
           state = "available";
         else state = "forfeited";
@@ -1951,5 +1975,83 @@ export function createCS2000PolicyTemplate(options: { retakesBindingFrom?: strin
       }
       return { grade: row.grade, requirements };
     })
+  };
+}
+
+/**
+ * CS 2100 (Program Design and Implementation I) threshold grading: equally weighted Homework,
+ * Labs (lowest 1 dropped), Codewalks, and Exam Topics (each topic's score is the max of two
+ * attempts, kept open until its second attempt closes), all rounded to the nearest percent, plus
+ * a Lecture Activity bump (+1 row for >= 70%, never bumping an F).
+ */
+export function createCS2100PolicyTemplate(): GradebookGradingPolicyV1 {
+  const ladder: { grade: string; coursework: number; topics: number }[] = [
+    { grade: "A", coursework: 80, topics: 93 },
+    { grade: "A-", coursework: 76, topics: 90 },
+    { grade: "B+", coursework: 73, topics: 86 },
+    { grade: "B", coursework: 70, topics: 83 },
+    { grade: "B-", coursework: 66, topics: 80 },
+    { grade: "C+", coursework: 63, topics: 76 },
+    { grade: "C", coursework: 60, topics: 73 },
+    { grade: "C-", coursework: 56, topics: 70 },
+    { grade: "D+", coursework: 53, topics: 66 },
+    { grade: "D", coursework: 50, topics: 63 },
+    { grade: "D-", coursework: 46, topics: 60 }
+  ];
+  return {
+    version: 1,
+    bonus_projection_mode: "assume_available",
+    fallback_grade: "F",
+    modifiers: [
+      {
+        id: "lecture-activity-bump",
+        kind: "bonus_step",
+        label: "Lecture activity bump",
+        description: "70% or higher on lecture activities bumps a passing grade up one row (not from F).",
+        steps: 1,
+        source_column_slug: "lecture-activities",
+        earned_op: ">=",
+        earned_value: 70,
+        rounding: "nearest"
+      }
+    ],
+    tiers: ladder.map((row) => ({
+      grade: row.grade,
+      requirements: [
+        {
+          kind: "weighted_avg_at_least",
+          label: "Homework",
+          items: [{ slug: "hw-*", weight: 1 }],
+          min_pct: row.coursework,
+          rounding: "nearest",
+          dimension_id: "homework"
+        },
+        {
+          kind: "weighted_avg_at_least",
+          label: "Labs",
+          items: [{ slug: "lab-*", weight: 1 }],
+          drop_lowest: 1,
+          min_pct: row.coursework,
+          rounding: "nearest",
+          dimension_id: "labs"
+        },
+        {
+          kind: "weighted_avg_at_least",
+          label: "Codewalks",
+          items: [{ slug: "codewalk-*", weight: 1 }],
+          min_pct: row.coursework,
+          rounding: "nearest",
+          dimension_id: "codewalks"
+        },
+        {
+          kind: "weighted_avg_at_least",
+          label: "Exam topics",
+          items: [{ slug: "topic-*", weight: 1 }],
+          min_pct: row.topics,
+          rounding: "nearest",
+          dimension_id: "exam-topics"
+        }
+      ]
+    }))
   };
 }

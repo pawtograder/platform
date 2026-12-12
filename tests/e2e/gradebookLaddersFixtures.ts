@@ -15,6 +15,7 @@
  */
 import {
   createCS2000PolicyTemplate,
+  createCS2100PolicyTemplate,
   createCS4130PolicyTemplate,
   inferScaleFromRenderExpression,
   type GradebookColumnScaleV1,
@@ -713,4 +714,138 @@ export function cs2000PolicyInputs(key: string) {
     values[slug] = { score: state === "earned" ? 1 : state === "forfeited" ? 0 : null };
   }
   return { columns, values };
+}
+
+// =============================================================================================
+// CS 2100: rounded percentage thresholds + drop-1 lab + 2-attempt topics + lecture bump
+// =============================================================================================
+
+type Cs2100Persona = {
+  key: string;
+  name: string;
+  hw: (number | null)[];
+  labs: (number | null)[];
+  codewalks: (number | null)[];
+  topics: (number | null)[];
+  lecture: number | null;
+};
+
+export const CS2100_PERSONAS: Cs2100Persona[] = [
+  {
+    key: "elena",
+    name: "Elena Reyes",
+    hw: [92, 88, 95, 90, 86, 91, null, null],
+    labs: [0, 94, 90, 92, 88, 95, 91, null, null, null],
+    codewalks: [90, 92, 88, null],
+    topics: [96, 94, 92, 95, 100, 88, null, null],
+    lecture: 84
+  },
+  {
+    key: "marcus",
+    name: "Marcus Vance",
+    hw: [84, 82, 86, 80, 85, 83, null, null],
+    labs: [0, 85, 84, 82, 88, 86, 83, null, null, null],
+    codewalks: [85, 82, 84, null],
+    // Locked topics 1-4 average 82.75%; even with 100% on topics 5-8, max is 91.375 -> 91% (< 93% for A, >= 90% for A-).
+    // Earned lecture activity (76% >= 70%) lifts A- to A!
+    topics: [84, 82, 80, 85, 78, 80, null, null],
+    lecture: 76
+  },
+  {
+    key: "nina",
+    name: "Nina Patel",
+    hw: [72, 74, 70, 71, 73, 72, null, null],
+    labs: [0, 74, 72, 75, 71, 73, 72, null, null, null],
+    codewalks: [72, 74, 70, null],
+    topics: [84, 82, 86, 85, 80, 82, null, null],
+    // Still open and below 70%: Assumed if done lifts B -> B+ (or A- -> A if topics improve), Earned only drops the bump.
+    lecture: 62
+  },
+  {
+    key: "owen",
+    name: "Owen Park",
+    hw: [90, 88, 92, 86, 89, 91, null, null],
+    labs: [90, 88, 92, 85, 88, 90, 91, null, null, null],
+    codewalks: [88, 90, 86, null],
+    // Locked topics 1-4 total 50; even with 100 on topics 5-8, max is 450/8 = 56.25 -> 56% (< 60% for D-).
+    // 90% lecture activities does NOT bump an F!
+    topics: [10, 15, 10, 15, 40, 45, null, null],
+    lecture: 90
+  }
+];
+
+export async function createCs2100ThresholdsGradebook(): Promise<LadderFixture> {
+  const course = await createClass({ name: "CS 2100 Program Design & Implementation I" });
+  for (const f of ["gradebook-column-groups", "gradebook-topics", "gradebook-what-if"]) {
+    await setCourseFeature(course.id, f, true);
+  }
+  const { instructor, students } = await createStaffAndStudents(
+    course,
+    "CS2100",
+    CS2100_PERSONAS.map((p) => p.name)
+  );
+  const blankIfNull = (v: number | null) => (v === null ? undefined : v);
+
+  const hws: ColumnSpec[] = Array.from({ length: 8 }, (_, i) => ({
+    slug: `hw-${i + 1}`,
+    name: `Homework ${i + 1}`,
+    max_score: 100,
+    score: (s: number) => blankIfNull(CS2100_PERSONAS[s].hw[i]),
+    fields: { is_locked: i < 6, description: "Equally weighted homework average (rounded to nearest %)." }
+  }));
+  const labs: ColumnSpec[] = Array.from({ length: 10 }, (_, i) => ({
+    slug: `lab-${i + 1}`,
+    name: `Lab ${i + 1}`,
+    max_score: 100,
+    score: (s: number) => blankIfNull(CS2100_PERSONAS[s].labs[i]),
+    fields: { is_locked: i < 7, description: "Equally weighted lab average; lowest 1 lab dropped." }
+  }));
+  const codewalks: ColumnSpec[] = Array.from({ length: 4 }, (_, i) => ({
+    slug: `codewalk-${i + 1}`,
+    name: `Codewalk ${i + 1}`,
+    max_score: 100,
+    score: (s: number) => blankIfNull(CS2100_PERSONAS[s].codewalks[i]),
+    fields: { is_locked: i < 3, description: "Equally weighted codewalk average." }
+  }));
+  const topics: ColumnSpec[] = Array.from({ length: 8 }, (_, i) => ({
+    slug: `topic-${i + 1}`,
+    name: `Exam Topic ${i + 1}`,
+    max_score: 100,
+    score: (s: number) => blankIfNull(CS2100_PERSONAS[s].topics[i]),
+    // Topics 1-4 closed after Attempt 2; topics 5-6 open between Attempt 1 & Attempt 2; topics 7-8 upcoming.
+    fields: { is_locked: i < 4, description: "Highest of both exam attempts for this topic." }
+  }));
+  const lecture: ColumnSpec = {
+    slug: "lecture-activities",
+    name: "Lecture activities",
+    max_score: 100,
+    score: (s: number) => blankIfNull(CS2100_PERSONAS[s].lecture),
+    fields: {
+      is_locked: false,
+      pin_order: 1,
+      description: "70% or higher bumps a passing letter grade up one row (never bumps an F)."
+    }
+  };
+  const groups: [string, ColumnSpec[]][] = [
+    ["Homework", hws],
+    ["Labs", labs],
+    ["Codewalks", codewalks],
+    ["Exam topics", topics]
+  ];
+  const specs = [...hws, ...labs, ...codewalks, ...topics, lecture];
+  const { ids: columns, writesStartedAt } = await insertColumns(course.id, specs, students);
+  const gradebook_id = await gradebookIdFor(course.id);
+  for (const [name, cols] of groups) {
+    const { error } = await supabase.rpc("gradebook_column_group_create", {
+      p_gradebook_id: gradebook_id,
+      p_name: name,
+      p_column_ids: cols.map((c) => columns.get(c.slug)!)
+    });
+    if (error) throw new Error(`Failed to create group ${name}: ${error.message}`);
+  }
+  const policy = createCS2100PolicyTemplate();
+  await storePolicy(gradebook_id, policy);
+  await waitForGradebookRecalculation(course.id, writesStartedAt);
+  const byKey = new Map(CS2100_PERSONAS.map((p, i) => [p.key, students[i]]));
+  return { course, instructor, students, byKey, columns, gradebook_id, policy };
 }

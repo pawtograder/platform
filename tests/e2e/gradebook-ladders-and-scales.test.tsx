@@ -16,8 +16,10 @@ import { mkdirSync } from "fs";
 import { expect, test } from "../global-setup";
 import {
   createCs2000SpecsGradebook,
+  createCs2100ThresholdsGradebook,
   createCs4130BandGradebook,
   CS2000_PERSONAS,
+  CS2100_PERSONAS,
   CS4130_PERSONAS,
   type LadderFixture
 } from "./gradebookLaddersFixtures";
@@ -617,5 +619,80 @@ test.describe("Gradebook ladders: CS 2000 specs, Week 9", () => {
     await expect(json).not.toHaveValue(/binding_from/);
     await expect(dialog.getByText(/^Valid: 11 tiers/)).toBeVisible();
     await dialog.getByRole("button", { name: "Cancel" }).click();
+  });
+});
+
+// =============================================================================================
+// CS 2100
+// =============================================================================================
+
+let fixture2100: LadderFixture;
+
+test.describe("Gradebook ladders: CS 2100 thresholds, drop-1 lab & lecture bump", () => {
+  test.describe.configure({ mode: "serial" });
+  test.use({ viewport: VIEWPORT, colorScheme: "light" });
+
+  test.beforeAll(async () => {
+    test.setTimeout(600_000);
+    fixture2100 = await createCs2100ThresholdsGradebook();
+  });
+
+  test("Marcus: A via earned Lecture activity bump (76% >= 70%), exam topics cap base at A- (max 91%)", async ({
+    page
+  }) => {
+    await openStudentGradebook(page, fixture2100, "marcus");
+    const region = studentRegion(page);
+    const standing = region.getByRole("region", { name: "Standing summary" });
+
+    await expect(headline(page)).toHaveText("A");
+    await expect(standing.getByRole("group", { name: "Best reachable" })).toContainText("base A-");
+    await expect(ladderRow(page, "A")).toHaveAttribute("data-status", "reachable_via_modifier");
+    await expect(ladderRow(page, "A")).toContainText("✦ Via Lecture activity bump: A- lifted to A");
+    await expect(region.getByRole("button", { name: /^Lecture activity bump: ✓ Earned/ })).toBeVisible();
+    await assertStudentPageAccessible(page, "CS 2100 student view, Marcus");
+    await shoot(page, "cs2100-student-marcus");
+
+    // Simulate forfeiting the lecture activity bump: A drops to Unreachable with rounded max 91% (need 93%).
+    const bump = region.getByRole("button", { name: /^Lecture activity bump:/ });
+    await bump.click();
+    await expect(headline(page)).toHaveText("A-");
+    await expect(ladderRow(page, "A")).toHaveAttribute("data-status", "unreachable");
+    await expect(ladderRow(page, "A")).toContainText("✗ Exam topics: max 91% (need 93%)");
+    await region.getByRole("button", { name: "Reset What-If" }).click();
+    await expect(headline(page)).toHaveText("A");
+  });
+
+  test("Owen: failing Exam topics stays F even with 90% Lecture activities earned", async ({ page }) => {
+    await openStudentGradebook(page, fixture2100, "owen");
+    const region = studentRegion(page);
+    await expect(headline(page)).toHaveText("F");
+    await expect(region.getByRole("button", { name: /^Lecture activity bump: ✓ Earned/ })).toBeVisible();
+    await expect(ladderRow(page, "D-")).toHaveAttribute("data-status", "unreachable");
+    await expect(ladderRow(page, "D-")).toContainText("✗ Exam topics: max 56% (need 60%)");
+  });
+
+  test("Instructor: CS 2100 triage chips, Marcus inspector, and CS 2100 policy template", async ({ page }) => {
+    await loginAsUser(page, fixture2100.instructor, fixture2100.course);
+    await openInstructorGradebook(page, fixture2100.course.id, CS2100_PERSONAS.length);
+    await settleInstructorGradebook(page);
+    await shoot(page, "cs2100-instructor-table", false);
+
+    await expectTriage(page, "modifier_dependent", ["Marcus Vance", "Nina Patel"]);
+    await expectTriage(page, "danger", ["Owen Park"]);
+
+    await pickTriage(page, "modifier_dependent");
+    await openInspectorFor(page, "Marcus Vance");
+    const dialog = inspector(page);
+    await expect(dialog.getByText(/^Target: A$/)).toBeVisible();
+    await expect(dialog.getByText(/^Next fallback: A-$/)).toBeVisible();
+    await expect(dialog).toContainText("Via Lecture activity bump: A- lifted to A");
+    await dialog.getByRole("button", { name: "Close" }).click();
+
+    await page.getByRole("button", { name: "Grading Policy" }).click();
+    const policyDialog = page.getByRole("dialog", { name: "Grading policy" });
+    await policyDialog.getByRole("button", { name: "CS 2100 Thresholds + Lecture Bump Template" }).click();
+    await expect(policyDialog.getByText(/^Valid: 11 tiers, 1 modifiers\.$/)).toBeVisible();
+    await expect(policyDialog.getByText(/^Not in this gradebook:/)).toHaveCount(0);
+    await policyDialog.getByRole("button", { name: "Cancel" }).click();
   });
 });

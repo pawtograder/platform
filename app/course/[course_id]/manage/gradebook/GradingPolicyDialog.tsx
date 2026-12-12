@@ -7,6 +7,7 @@ import { toaster } from "@/components/ui/toaster";
 import { useGradebookController, useGradebookColumns, useGradebookGradingPolicy } from "@/hooks/useGradebook";
 import {
   createCS2000PolicyTemplate,
+  createCS2100PolicyTemplate,
   createCS4130PolicyTemplate,
   evaluateGradingPolicy,
   parseGradingPolicy,
@@ -19,7 +20,8 @@ import { LuListChecks } from "react-icons/lu";
 
 const TEMPLATES: { id: string; label: string; build: () => GradebookGradingPolicyV1 }[] = [
   { id: "cs4130", label: "CS 4130 Band Template", build: createCS4130PolicyTemplate },
-  { id: "cs2000", label: "CS 2000 Skills + Bonuses Template", build: () => createCS2000PolicyTemplate() }
+  { id: "cs2000", label: "CS 2000 Skills + Bonuses Template", build: () => createCS2000PolicyTemplate() },
+  { id: "cs2100", label: "CS 2100 Thresholds + Lecture Bump Template", build: createCS2100PolicyTemplate }
 ];
 
 type Check =

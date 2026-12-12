@@ -5,12 +5,15 @@ worker, pure grading-policy solver, and the student and instructor gradebook vie
 
 ## Context
 
-Two courses planned for Spring 2027 grade on ladders rather than on weighted percentages. CS 4130
-grades in bands: 13 Pass requirements, Credit items, Distinction units, an oral check that can lift
-a Below Pass exam to Pass, and a letter capped at B after more than four missed sessions. CS 2000
-grades on specifications: 13 skills at Meets, Approaching or Not yet, ten assignment chats averaged
-after dropping the lowest two, three pairing sessions weighted 10/45/45, three final-day retakes, a
-reflections bonus worth one letter step, and a lab-partner bonus of +5 on the chat average.
+Three courses grade on ladders rather than on weighted percentages. CS 4130 (Spring 2027) grades in
+bands: 13 Pass requirements, Credit items, Distinction units, an oral check that can lift a Below
+Pass exam to Pass, and a letter capped at B after more than four missed sessions. CS 2000 grades on
+specifications: 13 skills at Meets, Approaching or Not yet, ten assignment chats averaged after
+dropping the lowest two, three pairing sessions weighted 10/45/45, three final-day retakes, a
+reflections bonus worth one letter step, and a lab-partner bonus of +5 on the chat average. CS 2100
+grades on four rounded-percentage thresholds across 11 rows (Homework, Labs with the lowest 1
+dropped, Codewalks, and Exam Topics where each topic keeps the max of two attempts), plus a Lecture
+Activity bump (+1 row at ≥ 70%, never bumping an F).
 
 Both fit in today's gradebook as computed columns. `sweep-results-cs4130/config.ts` builds CS 4130
 that way, down to a `case_when` that maps bands to letters. Three things did not fit:
@@ -41,20 +44,26 @@ follow-up" is warning) before its position, because CS 4130's `customLabel(score
 worst, each a letter with requirements. Four requirement kinds cover both courses and the
 weighted-percentage case:
 
-| Kind                    | Meaning                                                          | Used for                                                          |
-| ----------------------- | ---------------------------------------------------------------- | ----------------------------------------------------------------- |
-| `count_at_least`        | at least N targets meet a threshold                              | CS 2000 skills at Meets                                           |
-| `count_at_most`         | at most N targets fail; a shared group fails as one slot         | CS 4130's 13 Pass slots (the manifest and the memos are one each) |
-| `weighted_avg_at_least` | a weighted percentage average, optionally dropping the lowest K  | CS 2000 chats and pairing                                         |
-| `weighted_sum_at_least` | a sum of points, each term optionally conditional on a threshold | CS 4130 Credit and Distinction, where the exam counts +1 and +2   |
+| Kind                    | Meaning                                                                                        | Used for                                                                 |
+| ----------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `count_at_least`        | at least N targets meet a threshold                                                            | CS 2000 skills at Meets                                                  |
+| `count_at_most`         | at most N targets fail; a shared group fails as one slot                                       | CS 4130's 13 Pass slots (the manifest and the memos are one each)        |
+| `weighted_avg_at_least` | a weighted percentage average, optionally dropping the lowest K or rounding to nearest percent | CS 2000 chats & pairing; CS 2100 homework, labs, codewalks & exam topics |
+| `weighted_sum_at_least` | a sum of points, each term optionally conditional on a threshold                               | CS 4130 Credit and Distinction, where the exam counts +1 and +2          |
 
 Modifiers change the letter the requirements give. `bonus_step` moves it up N tiers, never past
-an optional `max_grade`. `bonus_dimension` adds to every requirement sharing a `dimension_id`.
-`rescue` lifts one item's score, such as an exam from Below Pass to Pass, optionally only while no
-listed item is unmet. `cap` limits the letter when a column crosses a threshold. Each modifier
-reads one source column and is earned, available or forfeited. A shared retake budget limits how
-many scored items can still improve, and binds only from an optional `binding_from` date, because
-CS 2000 reassesses skills all term and limits retakes only on the final day.
+an optional `max_grade` and never lifting out of `fallback_grade` (F). `bonus_dimension` adds to
+every requirement sharing a `dimension_id`. Both bonus kinds default to matching `earned_value` by
+equality and also accept `earned_op` (`>=` / `>`) and `rounding: "nearest"` for continuous
+threshold bonuses like CS 2100's ≥ 70% lecture activity bump (remaining `available` while the
+source column is still open and can still reach the threshold). `rescue` lifts one item's score,
+such as an exam from Below Pass to Pass, optionally only while no listed item is unmet. `cap`
+limits the letter when a column crosses a threshold. Each modifier reads one source column and is
+earned, available or forfeited. A shared retake budget limits how many scored items can still
+improve, and binds only from an optional `binding_from` date, because CS 2000 reassesses skills all
+term and limits retakes only on the final day. CS 2100's "highest of two attempts" per exam topic
+maps directly to an `improvable` column (`is_locked: false` until the second attempt closes), whose
+worst case preserves Attempt 1 and whose best case rises to 100%.
 
 **The database checks only the envelope.** The CHECK constraints require an object with
 `version = 1` and an array (`entries` or `tiers`). `parseColumnScale` and `parseGradingPolicy` in
@@ -138,18 +147,18 @@ gradebooks refresh immediately without a reload.
   `Missing / closed blank`), horizontally pinned standing columns (which unpin cleanly on narrow
   viewports), sticky group labels, per-column scale distribution headers, a `StudentProgressInspector`
   dialog (`Progress` + `Preview Student View` tabs), and a `GradingPolicyDialog` editor with live
-  zod validation and built-in CS 4130 / CS 2000 templates.
+  zod validation and built-in CS 4130 / CS 2000 / CS 2100 templates.
 - **Grade masking:** When instructor grade obfuscation is active (`useCanShowGradeFor`), the triage
   bar, header scale distributions, and student inspector hide grade-derived summaries until an
   individual student is explicitly revealed.
 
 ## Personas
 
-`tests/unit/gradebook-grading-policy.test.ts` runs all fifteen CS 4130 and six CS 2000 personas at
-Week 9 and in grading week, using the two templates `createCS4130PolicyTemplate` and
-`createCS2000PolicyTemplate`. The headline grade matches the prototype for every persona and phase
-except one. A cross-check of every tier against the prototype found two differences, both on
-purpose:
+`tests/unit/gradebook-grading-policy.test.ts` runs all fifteen CS 4130 personas, six CS 2000
+personas, and five CS 2100 personas across mid-term and final states using
+`createCS4130PolicyTemplate`, `createCS2000PolicyTemplate`, and `createCS2100PolicyTemplate`. The
+headline grade matches the prototype for every CS 4130 and CS 2000 persona and phase except one. A
+cross-check of every tier against the prototype found two differences, both on purpose:
 
 - Omar never sat the final. The prototype treated the unrecorded exam as still open and gave B.
   Here the exam column is closed in grading week, so the blank is missing and fails its Pass
