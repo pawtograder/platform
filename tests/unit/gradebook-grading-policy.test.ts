@@ -1546,6 +1546,62 @@ describe("reachability and guaranteed grades", () => {
       ]
     };
     expect(evaluateGradingPolicy(twelveCompatible, twelveCols, {}).headlineGrade).toBe("A");
+
+    // 12 open items needing >= 6 `== 0` and >= 6 `== 1`: search exceeds 2,048 combinations and stays indeterminate
+    // without falsely claiming base top is unreachable or reporting B as the definitive best reachable grade.
+    const twelveSplit: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_least", targets: ["q-*"], threshold: { op: "==", value: 0 }, min_count: 6 },
+            { kind: "count_at_least", targets: ["q-*"], threshold: { op: "==", value: 1 }, min_count: 6 }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const splitEv = evaluateGradingPolicy(twelveSplit, twelveCols, {});
+    expect(tier(splitEv, "A").status).toBe("indeterminate");
+    expect(splitEv.headlineGrade).toBe("B");
+    expect(splitEv.headlineIndeterminate).toBe(true);
+    expect(splitEv.indeterminateAboveHeadline).toEqual(["A"]);
+    expect(splitEv.triageFlags.baseTopUnreachable).toBe(false);
+    expect(splitEv.triageFlags.hasIndeterminate).toBe(true);
+
+    // Unscaled numeric item [0, 1] with count_at_most prohibiting == 0 and == 1: 0.5 satisfies both.
+    const interiorPolicy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_most", targets: ["a"], threshold: { op: "==", value: 0 }, max_count: 0 },
+            { kind: "count_at_most", targets: ["a"], threshold: { op: "==", value: 1 }, max_count: 0 }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const unscaledCol: GradingPolicyColumn[] = [{ slug: "a", name: "Item A", max_score: 1, is_locked: false }];
+    expect(evaluateGradingPolicy(interiorPolicy, unscaledCol, { a: null }).headlineGrade).toBe("A");
+    // Discrete binary scale [0, 1] has no 0.5 value, so prohibiting both 0 and 1 remains impossible.
+    const binaryScale = {
+      version: 1 as const,
+      entries: [
+        { value: 0, label: "No", short_label: "N", tone: "danger" as const },
+        { value: 1, label: "Yes", short_label: "Y", tone: "success" as const }
+      ]
+    };
+    const discreteCol: GradingPolicyColumn[] = [
+      { slug: "a", name: "Item A", max_score: 1, is_locked: false, scale: binaryScale }
+    ];
+    expect(evaluateGradingPolicy(interiorPolicy, discreteCol, { a: null }).headlineGrade).toBe("B");
   });
 
   test("a blank open bonus source whose max_score cannot reach its threshold is forfeited", () => {

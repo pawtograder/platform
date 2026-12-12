@@ -205,7 +205,10 @@ export type Badge = { label: string; tone: PrescriptionTone };
 /** The status a ladder row shows. */
 export function tierBadge(tier: TierEvaluation, evaluation: GradingPolicyEvaluation): Badge {
   if (tier.status === "locked_in") return { label: "✓ Locked in", tone: "success" };
-  if (tier.status === "indeterminate") return { label: "Evidence unavailable", tone: "neutral" };
+  if (tier.status === "indeterminate") {
+    const hasUnknown = tier.requirements.some((r) => r.unknownSlugs?.length);
+    return { label: hasUnknown ? "Evidence unavailable" : "Indeterminate", tone: "neutral" };
+  }
   if (tier.status === "unreachable") {
     return tier.blockedBy === "cap" ? { label: "Capped", tone: "warning" } : { label: "Unreachable", tone: "danger" };
   }
@@ -214,7 +217,12 @@ export function tierBadge(tier: TierEvaluation, evaluation: GradingPolicyEvaluat
     const allRescues = kinds.length > 0 && kinds.every((k) => k === "rescue");
     return { label: allRescues ? "✦ Via rescue" : "✦ Via bonus", tone: "bonus" };
   }
-  if (tier.isHeadline) return { label: "Highest reachable", tone: "info" };
+  if (tier.isHeadline) {
+    return {
+      label: evaluation.headlineIndeterminate ? "Confirmed reachable" : "Highest reachable",
+      tone: "info"
+    };
+  }
   return { label: "Achievable", tone: "neutral" };
 }
 

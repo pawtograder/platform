@@ -917,3 +917,42 @@ test("usePolicyBindingNow re-arms timers when binding_from is more than MAX_TIME
     jest.useRealTimers();
   }
 });
+
+test("standing strip preserves uncertainty when a higher tier is indeterminate", () => {
+  const columns = makeColumns(
+    Array.from({ length: 12 }, (_, i) => ({
+      slug: `q-${i + 1}`,
+      name: `Q${i + 1}`,
+      max_score: 1,
+      is_locked: false
+    }))
+  );
+  const policy: GradebookGradingPolicyV1 = {
+    version: 1,
+    bonus_projection_mode: "assume_available",
+    modifiers: [],
+    tiers: [
+      {
+        grade: "A",
+        requirements: [
+          { kind: "count_at_least", targets: ["q-*"], threshold: { op: "==", value: 0 }, min_count: 6 },
+          { kind: "count_at_least", targets: ["q-*"], threshold: { op: "==", value: 1 }, min_count: 6 }
+        ]
+      },
+      { grade: "B", requirements: [] }
+    ]
+  };
+  fx = {
+    columns,
+    groups: [],
+    topics: [],
+    policy: { policy, raw: policy, error: null },
+    grades: new Map(),
+    features: true
+  };
+  renderStudent();
+  expect(screen.getByText("Best confirmed")).toBeInTheDocument();
+  expect(screen.queryByText("Best reachable")).toBeNull();
+  expect(screen.getByText("A indeterminate")).toBeInTheDocument();
+  expect(screen.getByTestId("standing-headline")).toHaveTextContent("B");
+});

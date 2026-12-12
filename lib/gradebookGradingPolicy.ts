@@ -552,13 +552,19 @@ export type GradingPolicyTriageFlags = {
   hasMissingClosed: boolean;
   /** A rescue the student is eligible for is still open and would lift a failed item. */
   rescueAvailable: boolean;
+  /** At least one uncapped tier could not be proven reachable or unreachable. */
+  hasIndeterminate: boolean;
 };
 
 export type GradingPolicyEvaluation = {
   projectionMode: ProjectionMode;
-  /** Best grade reachable in the projection (earned modifiers, plus available ones when assumed), after caps. */
+  /** Best grade confirmed reachable in the projection (earned modifiers, plus available ones when assumed), after caps. */
   headlineGrade: string;
-  /** Best grade reachable with no lifting modifier at all, after caps. */
+  /** True when at least one higher uncapped tier is indeterminate, so headlineGrade is a confirmed lower bound. */
+  headlineIndeterminate: boolean;
+  /** Higher uncapped grades above headlineGrade whose reachability could not be determined. */
+  indeterminateAboveHeadline: string[];
+  /** Best grade confirmed reachable with no lifting modifier at all, after caps. */
   baseHeadlineGrade: string;
   /** Highest grade already guaranteed: every open item at its worst, earned modifiers only, after caps. */
   earnedGrade: string;
@@ -726,21 +732,56 @@ function thresholdLabel(item: ItemValue | undefined, op: string, value: number):
   return `≤ ${shown}`;
 }
 
-/** Endpoints and equality boundaries suffice for the v1 predicates and positive linear terms. */
+/**
+ * Candidate points for an unscaled continuous numeric range `[lower, upper]`: the endpoints,
+ * every in-range predicate threshold, and one midpoint per open interval between consecutive
+ * boundaries so overlapping exclusions (e.g. `!= 0` and `!= 1` on `[0, 1]`) find interior scores.
+ */
+function numericDomainCandidates(lower: number, upper: number, thresholds: number[]): number[] {
+  if (upper <= lower + EPS) return [lower];
+  const boundaries = [
+    lower,
+    upper,
+    ...thresholds.filter((value) => Number.isFinite(value) && value > lower + EPS && value < upper - EPS)
+  ].sort((a, b) => a - b);
+  const deduped: number[] = [];
+  for (const value of boundaries) {
+    if (deduped.length === 0 || value - deduped[deduped.length - 1] > EPS) {
+      deduped.push(value);
+    }
+  }
+  const result = [...deduped];
+  for (let i = 0; i + 1 < deduped.length; i++) {
+    const a = deduped[i];
+    const b = deduped[i + 1];
+    if (b - a > 2 * EPS) result.push((a + b) / 2);
+  }
+  return result;
+}
+
+/** Endpoints, equality boundaries, and interior midpoints for unscaled numeric items; scale entries for scaled items. */
 function possibleScores(item: ItemValue, thresholds: number[]): number[] {
   if (item.scale) return item.scale.entries.map((entry) => entry.value);
   const max = Math.max(0, item.maxScore);
-  return [0, max, ...thresholds.filter((value) => value > 0 && value < max)];
+  return numericDomainCandidates(0, max, thresholds);
 }
 
 /** Candidate scores for an open item: an improvable item keeps its current score at worst. */
 function improvableScores(item: ItemValue, thresholds: number[]): number[] {
-  const candidates = possibleScores(item, thresholds);
+  if (item.scale) {
+    const candidates = item.scale.entries.map((entry) => entry.value);
+    if (item.status === "improvable" && item.score !== null) {
+      const minScore = item.score;
+      return [minScore, ...candidates.filter((score) => score >= minScore - EPS)];
+    }
+    return candidates;
+  }
+  const max = Math.max(0, item.maxScore);
   if (item.status === "improvable" && item.score !== null) {
     const minScore = item.score;
-    return [minScore, ...candidates.filter((score) => score >= minScore - EPS)];
+    return numericDomainCandidates(minScore, Math.max(minScore, max), thresholds);
   }
-  return candidates;
+  return numericDomainCandidates(0, max, thresholds);
 }
 
 type RetakeConstraint = {
@@ -1838,6 +1879,8 @@ function evaluateStudentPolicy(
   const earnedIndex = finalIndex(earned.steppedIndex, earnedCapIndex);
 
   // ---- per-tier status
+  const tierIsIndeterminate = (t: TierScenarioResult): boolean =>
+    Boolean(t.jointIndeterminate) || t.requirements.some((requirement) => Boolean(requirement.unknownSlugs?.length));
   const viaStep = (result: ScenarioResult, j: number, useLockedIn = false): number => {
     if (result.scenario.steps.length === 0) return -1;
     for (let k = j + 1; k < result.tiers.length; k++) {
@@ -1845,6 +1888,13 @@ function evaluateStudentPolicy(
       if (meets && landingIndex(k, result.scenario.steps) <= j) return k;
     }
     return -1;
+  };
+  const viaIndeterminateStep = (result: ScenarioResult, j: number): boolean => {
+    if (result.scenario.steps.length === 0) return false;
+    for (let k = j + 1; k < result.tiers.length; k++) {
+      if (tierIsIndeterminate(result.tiers[k]) && landingIndex(k, result.scenario.steps) <= j) return true;
+    }
+    return false;
   };
   const nonStepLiftIds = resolved
     .filter((r) => r.applied && (r.kind === "rescue" || r.kind === "bonus_dimension"))
@@ -1903,7 +1953,15 @@ function evaluateStudentPolicy(
         });
         if (via.length === 0) via = nonStepLiftIds;
       }
-    } else if (p.jointIndeterminate || p.requirements.some((requirement) => requirement.unknownSlugs?.length)) {
+    } else if (
+      tierIsIndeterminate(p) ||
+      viaIndeterminateStep(projection, j) ||
+      (capIndex > 0 &&
+        j === capIndex &&
+        projection.tiers.some(
+          (t, k) => k < capIndex && (tierIsIndeterminate(t) || viaIndeterminateStep(projection, k))
+        ))
+    ) {
       status = "indeterminate";
     } else {
       status = "unreachable";
@@ -1972,6 +2030,13 @@ function evaluateStudentPolicy(
           modifier_id: id
         });
       }
+      if (status === "indeterminate" && effective.jointIndeterminate) {
+        prescriptions.push({
+          tone: "info",
+          text: "Overlapping requirements on open items exceeded the joint feasibility search limit",
+          source: "requirement"
+        });
+      }
       prescriptions.push(...effective.requirements.map((r) => r.prescription));
       // Before a budget binds, improvement is unlimited and the requirement lines already say
       // what is needed.
@@ -2019,20 +2084,32 @@ function evaluateStudentPolicy(
 
   // ---- triage
   const headlineTier = headlineIndex === -1 ? null : tiers[headlineIndex];
+  const indeterminateAboveHeadline = tiers
+    .filter((t) => t.status === "indeterminate" && (headlineIndex === -1 || t.index < headlineIndex))
+    .map((t) => t.grade);
+  const headlineIndeterminate = indeterminateAboveHeadline.length > 0;
+  const baseTopIndeterminate = !capped(0) && !base.tiers[0].direct && tierIsIndeterminate(base.tiers[0]);
+  const baseIndeterminateAboveOrAtHeadline =
+    headlineIndex !== -1 &&
+    base.tiers.some((t, idx) => !capped(idx) && idx <= headlineIndex && !t.direct && tierIsIndeterminate(t));
+  const baseHasIndeterminate = base.tiers.some(
+    (t, idx) => !capped(idx) && (baseIndex === -1 || idx < baseIndex) && !t.direct && tierIsIndeterminate(t)
+  );
   const allSlugsRead = new Set(projection.tiers.flatMap((t) => t.requirements.flatMap((r) => r.missingClosed)));
   const liftingKinds = new Set(["bonus_step", "bonus_dimension", "rescue"]);
   const triageFlags: GradingPolicyTriageFlags = {
-    baseTopUnreachable: !(base.tiers[0].direct && !capped(0)),
-    modifierDependent: headlineIndex !== baseIndex,
+    baseTopUnreachable: capped(0) || (!base.tiers[0].direct && !baseTopIndeterminate),
+    modifierDependent: headlineIndex !== baseIndex && !baseIndeterminateAboveOrAtHeadline,
     capped: projection.steppedIndex !== -1 && capIndex > projection.steppedIndex,
     modifierForfeited: resolved.some((r) => liftingKinds.has(r.kind) && r.state === "forfeited" && r.applicable),
     hasDanger: false,
     hasWarning: false,
     hasMissingClosed: allSlugsRead.size > 0,
-    rescueAvailable: resolved.some((r) => r.kind === "rescue" && r.state === "available" && r.applicable && r.eligible)
+    rescueAvailable: resolved.some((r) => r.kind === "rescue" && r.state === "available" && r.applicable && r.eligible),
+    hasIndeterminate: tiers.some((t) => t.status === "indeterminate") || baseHasIndeterminate
   };
   triageFlags.hasDanger =
-    headlineIndex === -1 ||
+    (headlineIndex === -1 && !headlineIndeterminate) ||
     triageFlags.capped ||
     triageFlags.hasMissingClosed ||
     (headlineTier?.prescriptions.some((p) => p.tone === "danger") ?? false);
@@ -2044,6 +2121,8 @@ function evaluateStudentPolicy(
   return {
     projectionMode,
     headlineGrade: gradeAt(headlineIndex),
+    headlineIndeterminate,
+    indeterminateAboveHeadline,
     baseHeadlineGrade: gradeAt(baseIndex),
     earnedGrade: gradeAt(earnedIndex),
     earnedPreCapGrade: gradeAt(earned.steppedIndex),

@@ -71,6 +71,7 @@ function Prescriptions({ tier }: { tier: TierEvaluation }) {
 
 const FLAG_LABELS: [keyof GradingPolicyEvaluation["triageFlags"], string][] = [
   ["baseTopUnreachable", "Base top unreachable"],
+  ["hasIndeterminate", "Indeterminate tier"],
   ["modifierDependent", "Modifier-dependent"],
   ["capped", "Capped"],
   ["modifierForfeited", "Bonus forfeited"],
@@ -94,19 +95,26 @@ function PolicyBreakdown({
   return (
     <VStack align="stretch" gap={2}>
       <SimpleGrid columns={{ base: 1, md: 3 }} gap={2}>
-        <MiniBox title="Headline">
+        <MiniBox title={evaluation.headlineIndeterminate ? "Headline (confirmed)" : "Headline"}>
           <HStack gap={2} flexWrap="wrap">
             <TonePill tone={gradeTone(policy, evaluation.headlineGrade)} size="md">
               {evaluation.headlineGrade}
             </TonePill>
             <Text fontSize="xs" color="fg.muted">
+              {evaluation.headlineIndeterminate
+                ? `${evaluation.indeterminateAboveHeadline.join(", ")} indeterminate · `
+                : ""}
               base {evaluation.baseHeadlineGrade} · floor {evaluation.earnedGrade}
             </Text>
           </HStack>
           {flags.length > 0 && (
             <HStack gap={1} flexWrap="wrap">
               {flags.map(([key, label]) => (
-                <TonePill key={key} tone={key === "rescueAvailable" ? "bonus" : "warning"} fontSize="2xs">
+                <TonePill
+                  key={key}
+                  tone={key === "rescueAvailable" ? "bonus" : key === "hasIndeterminate" ? "neutral" : "warning"}
+                  fontSize="2xs"
+                >
                   {label}
                 </TonePill>
               ))}

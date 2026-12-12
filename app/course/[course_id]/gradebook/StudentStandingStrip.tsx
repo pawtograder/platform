@@ -98,26 +98,34 @@ export function StudentStandingStrip() {
     const { policy, evaluation, projectionMode } = policyState;
     const headline = evaluation.headlineGrade;
     const headlineTier = evaluation.tiers.find((t) => t.isHeadline);
-    const finished = headlineTier?.status === "locked_in";
+    const uncertain = evaluation.headlineIndeterminate;
+    const finished = !uncertain && headlineTier?.status === "locked_in";
     const withBonus = evaluation.headlineGrade !== evaluation.baseHeadlineGrade;
     const uncappedGrade = evaluation.projectedPreCapGrade;
+    const higherGrades = evaluation.indeterminateAboveHeadline;
     cards.push(
       <KpiCard
         key="headline"
-        label={finished ? "Locked-in letter" : "Best reachable"}
+        label={uncertain ? "Best confirmed" : finished ? "Locked-in letter" : "Best reachable"}
         tag={
-          withBonus ? (
+          uncertain ? (
+            <TonePill tone="neutral" fontSize="2xs" px={1.5}>
+              {higherGrades.length === 1 ? `${higherGrades[0]} indeterminate` : "Higher tier indeterminate"}
+            </TonePill>
+          ) : withBonus ? (
             <TonePill tone="bonus" fontSize="2xs" px={1.5}>
               ✦ w/ bonus
             </TonePill>
           ) : undefined
         }
         sub={
-          finished
-            ? "Locked in: nothing still open can change it"
-            : projectionMode === "assume_available"
-              ? "Assumes available bonuses and rescues are done"
-              : "Without bonuses or rescues still open"
+          uncertain
+            ? `Higher ${higherGrades.length === 1 ? "tier" : "tiers"} (${higherGrades.join(", ")}) could not be determined`
+            : finished
+              ? "Locked in: nothing still open can change it"
+              : projectionMode === "assume_available"
+                ? "Assumes available bonuses and rescues are done"
+                : "Without bonuses or rescues still open"
         }
       >
         <TonePill tone={gradeTone(policy, headline)} size="lg" data-testid="standing-headline">
