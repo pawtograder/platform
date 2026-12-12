@@ -165,16 +165,20 @@ async function getUserRolesForCourseUntimed(
 }
 
 /**
- * Whether the signed-in user holds `capability` in the class, asked with their own session so
- * `user_class_capabilities()` answers for them — the same rule RLS and `useCapability` use
- * (docs/capabilities.md). Uncached, so a role change applies on the next page load. Fails closed.
+ * Whether the signed-in user holds `capability` (or, for a list, any of them) in the class, asked
+ * with their own session so `user_class_capabilities()` answers for them — the same rule RLS and
+ * `useCapability` use (docs/capabilities.md). Uncached, so a role change applies on the next page
+ * load. Fails closed.
  */
-export async function userHasClassCapability(course_id: number, capability: string): Promise<boolean> {
+export async function userHasClassCapability(
+  course_id: number,
+  capability: string | readonly string[]
+): Promise<boolean> {
   const client = await createUserClient();
   const { data, error } = await client
     .rpc("user_class_capabilities")
     .eq("class_id", course_id)
-    .eq("capability", capability);
+    .in("capability", typeof capability === "string" ? [capability] : [...capability]);
   return !error && (data?.length ?? 0) > 0;
 }
 

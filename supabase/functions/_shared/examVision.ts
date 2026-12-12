@@ -37,9 +37,24 @@ export type ProposedTree = { questions: ProposedQuestion[]; regions: ProposedReg
 export type IdentityResult = { sisId?: string; name?: string };
 export type StructuredAnswer = { value: unknown; text: string };
 
+/**
+ * One page group of an Auto-extract run has settled. `groupsDone` counts every group that has
+ * finished, whether or not it answered, so it reaches `groupsTotal` even on a run that fails.
+ */
+export type TemplateExtractProgress = {
+  groupsTotal: number;
+  groupsDone: number;
+  firstPage: number;
+  lastPage: number;
+  ok: boolean;
+};
+
 export interface ExamVisionProvider {
   ocrImage(page: PageImage): Promise<{ text: string; words: WordBox[] }>;
-  extractTemplate(pages: PageImage[]): Promise<ProposedTree>;
+  extractTemplate(
+    pages: PageImage[],
+    onProgress?: (progress: TemplateExtractProgress) => void | Promise<void>
+  ): Promise<ProposedTree>;
   readIdentity(page: PageImage, region: NormRect | null): Promise<IdentityResult>;
   structureAnswer(
     answerType: string | null,
@@ -85,6 +100,15 @@ export class ProviderTransientError extends Error {
 const GEMINI_TIMEOUT_MS = 60000;
 /** Template pages per Auto-extract request; 2 pages took 18-27s against GEMINI_TIMEOUT_MS. */
 const TEMPLATE_PAGES_PER_REQUEST = 2;
+
+/**
+ * How many Gemini requests an Auto-extract of this many pages will make (#1445). Exported so the
+ * worker can record the total before the first group settles, instead of duplicating the grouping
+ * rule and drifting from it.
+ */
+export function templateExtractGroupCount(pageCount: number): number {
+  return Math.ceil(Math.max(0, pageCount) / TEMPLATE_PAGES_PER_REQUEST);
+}
 /** A run of template pages sent in one Auto-extract request, numbered from 1 across the template. */
 type PageGroup = { firstPage: number; lastPage: number };
 
@@ -312,8 +336,30 @@ export class FakeExamVisionProvider implements ExamVisionProvider {
     }
     return Promise.resolve({ text, words });
   }
-  extractTemplate(_pages: PageImage[]): Promise<ProposedTree> {
-    return Promise.resolve({ questions: [], regions: [] });
+  // Groups the pages and reports progress the same way the real provider does, so the local E2E
+  // and the worker's progress writes (#1445) run the same path they will in production. There is
+  // still nothing to propose: the fake reads no images.
+  async extractTemplate(
+    pages: PageImage[],
+    onProgress?: (progress: TemplateExtractProgress) => void | Promise<void>
+  ): Promise<ProposedTree> {
+    const groupsTotal = templateExtractGroupCount(pages.length);
+    for (let g = 0; g < groupsTotal; g++) {
+      const firstPage = g * TEMPLATE_PAGES_PER_REQUEST + 1;
+      try {
+        await onProgress?.({
+          groupsTotal,
+          groupsDone: g + 1,
+          firstPage,
+          lastPage: Math.min(firstPage + TEMPLATE_PAGES_PER_REQUEST - 1, pages.length),
+          ok: true
+        });
+      } catch {
+        // Swallowed, like the real provider: the sink writes a job row, and a failed write must
+        // not lose an extraction. A fake that propagated here would hide that difference.
+      }
+    }
+    return { questions: [], regions: [] };
   }
   readIdentity(page: PageImage, _region: NormRect | null): Promise<IdentityResult> {
     const sisId = page.name.match(/sis-([A-Za-z0-9]+)/)?.[1];
@@ -513,13 +559,46 @@ class GeminiVision {
   // in groups of TEMPLATE_PAGES_PER_REQUEST, all at once (the rate limiter still spaces the
   // requests), and the answers are merged. allSettled rather than all, so no request is left
   // running after this returns and every group that failed can be named.
-  async extractTemplate(pages: PageImage[]): Promise<ProposedTree> {
+  async extractTemplate(
+    pages: PageImage[],
+    onProgress?: (progress: TemplateExtractProgress) => void | Promise<void>
+  ): Promise<ProposedTree> {
     const groups: (PageGroup & { pages: PageImage[] })[] = [];
     for (let i = 0; i < pages.length; i += TEMPLATE_PAGES_PER_REQUEST) {
       const slice = pages.slice(i, i + TEMPLATE_PAGES_PER_REQUEST);
       groups.push({ firstPage: i + 1, lastPage: i + slice.length, pages: slice });
     }
-    const settled = await Promise.allSettled(groups.map((group) => this.extractTemplateGroup(group, pages.length)));
+    // Report each group as it settles (#1445), so a run that takes minutes can show which pages
+    // are done rather than only succeeding or failing at the end. A progress sink that throws is
+    // swallowed: it writes a status row, and failing to write one must not lose a paid extraction.
+    let groupsDone = 0;
+    const report = async (group: PageGroup, ok: boolean) => {
+      groupsDone += 1;
+      if (!onProgress) return;
+      try {
+        await onProgress({
+          groupsTotal: groups.length,
+          groupsDone,
+          firstPage: group.firstPage,
+          lastPage: group.lastPage,
+          ok
+        });
+      } catch {
+        // deliberately ignored
+      }
+    };
+    const settled = await Promise.allSettled(
+      groups.map(async (group) => {
+        try {
+          const tree = await this.extractTemplateGroup(group, pages.length);
+          await report(group, true);
+          return tree;
+        } catch (err) {
+          await report(group, false);
+          throw err;
+        }
+      })
+    );
     const answered: (PageGroup & { tree: ProposedTree })[] = [];
     const failed: [number, number][] = [];
     let firstFailure: unknown;
@@ -601,7 +680,12 @@ class GeminiVision {
 }
 
 /** External OCR (Vision) for ocrImage + Gemini for the vision/structuring tasks. */
-class CompositeExamVisionProvider implements ExamVisionProvider {
+/**
+ * The provider every deployed environment actually gets: Google Vision for OCR, Gemini for
+ * everything else. Exported for tests, like FakeExamVisionProvider above, because a method that
+ * quietly drops an argument type-checks fine and only the real path shows it.
+ */
+export class CompositeExamVisionProvider implements ExamVisionProvider {
   constructor(
     private ocr: GoogleVisionOcr,
     private gemini: GeminiVision
@@ -609,8 +693,13 @@ class CompositeExamVisionProvider implements ExamVisionProvider {
   ocrImage(page: PageImage) {
     return this.ocr.ocrImage(page);
   }
-  extractTemplate(pages: PageImage[]) {
-    return this.gemini.extractTemplate(pages);
+  // onProgress MUST be forwarded. Dropping it compiles, because an implementation may take fewer
+  // parameters than its interface, and it passes every test that uses FakeExamVisionProvider,
+  // because the fake calls the callback itself. What it breaks is only visible against real
+  // Gemini: the job row never advances past groups_done 0, so a multi-minute run shows no
+  // progress at all and then jumps to done, which is the display #1445 exists to provide.
+  extractTemplate(pages: PageImage[], onProgress?: (progress: TemplateExtractProgress) => void | Promise<void>) {
+    return this.gemini.extractTemplate(pages, onProgress);
   }
   readIdentity(page: PageImage, region: NormRect | null) {
     return this.gemini.readIdentity(page, region);

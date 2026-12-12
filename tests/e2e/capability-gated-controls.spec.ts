@@ -2,8 +2,9 @@
  * #1010 step 4a: controls graders can't use are hidden with useCapability(), and instructors see
  * the pages unchanged.
  *
- * - Manage Review Assignments: its actions, and the Bulk Assign and Reassign pages, need
- *   manage_review_assignments. Without it those two pages send you back to the reviews page.
+ * - Manage Review Assignments (Grading Assignments): its actions, and the Bulk Assign and Reassign
+ *   pages, need manage_review_assignments. Without it the page is read-only and lists only the
+ *   viewer's own grading assignments, and Bulk Assign and Reassign say the viewer has no access.
  * - Manage Groups: staging changes and publishing need publish_groups; Copy Groups and the mentor
  *   drop-down need manage_groups. Without either the page is read-only. capability-gated-groups.spec.ts
  *   covers a role with only one of the two.
@@ -13,6 +14,10 @@
  * - Manage Surveys: create / publish / delete need manage_surveys (instructor-only by default).
  * - Manage Polls: create / open / close / delete need run_polls. The default grader role holds it; a
  *   custom role with it turned off hides those controls.
+ * - Office hours: Start/Stop Working, End/Delete assignment, karma create/edit/delete, and Create New
+ *   Queue need help_students. Chat Moderation shows for help_students OR manage_office_hours.
+ *   Template create/edit/delete need manage_office_hours (the settings page stays readable).
+ *   AI Help, Discord, and video Start/End stay role-based with the live-meeting edge functions.
  *
  * Default roles only for the review and groups checks: the instructor role holds every capability,
  * the grader role none of these, until the last review test gives the default grader role
@@ -27,6 +32,9 @@ import {
   createUserInClass,
   gotoCourseUrlWhenHeadingVisible,
   insertAssignment,
+  insertHelpQueueAssignment,
+  insertHelpRequest,
+  insertOfficeHoursQueue,
   insertPreBakedSubmission,
   loginAsUser,
   supabase,
@@ -72,6 +80,8 @@ test.describe("controls gated by capabilities", () => {
   let instructor: TestingUser;
   let grader: TestingUser;
   let student: TestingUser;
+  // Their submission is assigned to the instructor, so it shows only to someone who sees every row.
+  let otherStudent: TestingUser;
   let assignmentId: number;
   let groupName: string;
 
@@ -81,6 +91,7 @@ test.describe("controls gated by capabilities", () => {
     instructor = await createUserInClass({ role: "instructor", class_id: course.id });
     grader = await createUserInClass({ role: "grader", class_id: course.id });
     student = await createUserInClass({ role: "student", class_id: course.id });
+    otherStudent = await createUserInClass({ role: "student", class_id: course.id });
 
     const assignment = await insertAssignment({
       class_id: course.id,
@@ -111,6 +122,23 @@ test.describe("controls gated by capabilities", () => {
     });
     expect(error).toBeNull();
 
+    // A second one, assigned to the instructor: a grader without manage_review_assignments sees only their own.
+    const otherSubmission = await insertPreBakedSubmission({
+      student_profile_id: otherStudent.private_profile_id,
+      assignment_id: assignmentId,
+      class_id: course.id
+    });
+    const { error: otherError } = await supabase.from("review_assignments").insert({
+      assignee_profile_id: instructor.private_profile_id,
+      class_id: course.id,
+      assignment_id: assignmentId,
+      submission_id: otherSubmission.submission_id,
+      submission_review_id: otherSubmission.grading_review_id,
+      rubric_id: assignment.grading_rubric_id!,
+      due_date: addDays(new Date(), 1).toUTCString()
+    });
+    expect(otherError).toBeNull();
+
     // One group mentored by the grader, so the mentor shows as a drop-down (or as text).
     groupName = `e2ementored${suffix.slice(0, 4)}`;
     const { error: groupError } = await supabase.from("assignment_groups").insert({
@@ -122,6 +150,8 @@ test.describe("controls gated by capabilities", () => {
     expect(groupError).toBeNull();
   });
 
+  // The page shown in place of one the viewer's role can't use.
+  const NO_ACCESS = "You do not have access to this page";
   const reviewsUrl = () => `/course/${course.id}/manage/assignments/${assignmentId}/reviews`;
 
   async function gotoWithCapabilities(page: Page, url: string, heading: string) {
@@ -149,9 +179,10 @@ test.describe("controls gated by capabilities", () => {
     await expect(page.getByRole("cell", { name: groupName })).toBeVisible();
   }
 
-  test("a grader doesn't see the review-assignment actions", async ({ page }) => {
+  test("a grader sees their own grading assignments read-only, without the actions", async ({ page }) => {
     await loginAsUser(page, grader, course);
     await openReviewsTable(page);
+    await expect(page.getByRole("link", { name: "Grading Assignments" }).first()).toBeVisible();
     await expect(page.getByRole("heading", { name: "Assignment Management" })).toHaveCount(0);
     for (const name of REVIEW_LINKS) {
       await expect(page.getByRole("link", { name }), name).toHaveCount(0);
@@ -161,19 +192,24 @@ test.describe("controls gated by capabilities", () => {
     }
     await expect(page.getByRole("button", { name: "Edit review assignment" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Delete review assignment" })).toHaveCount(0);
+    // The instructor's grading assignment isn't listed (the instructor test below sees it).
+    await expect(page.getByText(otherStudent.private_profile_name)).toHaveCount(0);
   });
 
-  test("a grader who opens Bulk Assign or Reassign is sent back to the reviews page", async ({ page }) => {
+  test("a grader who opens Bulk Assign or Reassign is told they have no access", async ({ page }) => {
     await loginAsUser(page, grader, course);
     for (const subpage of ["bulk-assign", "reassign"]) {
-      await gotoWithCapabilities(page, `${reviewsUrl()}/${subpage}`, "Manage Review Assignments");
-      await expect(page, subpage).toHaveURL(new RegExp(`${reviewsUrl()}$`));
+      await gotoWithCapabilities(page, `${reviewsUrl()}/${subpage}`, NO_ACCESS);
+      await expect(page, subpage).toHaveURL(new RegExp(`${reviewsUrl()}/${subpage}$`));
+      await expect(page.getByRole("button", { name: /Prepare/ })).toHaveCount(0);
     }
   });
 
   test("an instructor sees the review-assignment actions as before", async ({ page }) => {
     await loginAsUser(page, instructor, course);
     await openReviewsTable(page);
+    // Every grading assignment, including the one assigned to the instructor.
+    await expect(page.getByText(otherStudent.private_profile_name).first()).toBeVisible();
     for (const name of REVIEW_LINKS) {
       await expect(page.getByRole("link", { name }), name).toBeVisible();
     }
@@ -194,6 +230,7 @@ test.describe("controls gated by capabilities", () => {
   test("a grader sees Manage Groups read-only", async ({ page }) => {
     await loginAsUser(page, grader, course);
     await openGroupsByGroup(page);
+    await expect(page.getByRole("link", { name: "Manage Groups" }).first()).toBeVisible();
     await expect(page.getByRole("button", { name: "Export as CSV" }).first()).toBeVisible();
     for (const name of GROUP_ACTIONS) {
       await expect(page.getByRole("button", { name }), name).toHaveCount(0);
@@ -599,5 +636,263 @@ test.describe("poll controls gated by run_polls", () => {
     await newCapabilities;
     await expect(page.getByRole("heading", { name: "Create Poll" })).toBeVisible();
     await expect(page).toHaveURL(new RegExp(`/course/${course.id}/manage/polls/new`));
+  });
+});
+
+test.describe("office hours controls gated by help_students and manage_office_hours", () => {
+  test.describe.configure({ timeout: 180_000 });
+  let course: Awaited<ReturnType<typeof createClass>>;
+  let instructor: TestingUser;
+  let graderWithoutHelp: TestingUser;
+  let graderManageOnly: TestingUser;
+  let plainGrader: TestingUser;
+  let student: TestingUser;
+  let queueId: number;
+  let helpRequestId: number;
+  // In progress and assigned to that grader, so Escalate would show if help_students weren't checked.
+  let withoutHelpRequestId: number;
+  let plainGraderRequestId: number;
+
+  test.beforeAll(async () => {
+    const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    course = await createClass({ name: `E2E OH Gates ${suffix}` });
+    instructor = await createUserInClass({ role: "instructor", class_id: course.id });
+    graderWithoutHelp = await createUserInClass({ role: "grader", class_id: course.id });
+    graderManageOnly = await createUserInClass({ role: "grader", class_id: course.id });
+    plainGrader = await createUserInClass({ role: "grader", class_id: course.id });
+    student = await createUserInClass({ role: "student", class_id: course.id });
+
+    const { data: noHelpRole, error: noHelpRoleError } = await supabase
+      .from("class_roles")
+      .insert({ class_id: course.id, name: "No Help TA" })
+      .select("id")
+      .single();
+    expect(noHelpRoleError).toBeNull();
+    expect(
+      (
+        await supabase
+          .from("role_capabilities")
+          .delete()
+          .eq("role_id", noHelpRole!.id)
+          .eq("capability", "help_students")
+      ).error
+    ).toBeNull();
+
+    const { data: noHelpRow, error: noHelpRowError } = await supabase
+      .from("user_roles")
+      .select("id")
+      .eq("user_id", graderWithoutHelp.user_id)
+      .eq("class_id", course.id)
+      .single();
+    expect(noHelpRowError).toBeNull();
+    expect(
+      (await supabase.from("user_roles").update({ class_role_id: noHelpRole!.id }).eq("id", noHelpRow!.id)).error
+    ).toBeNull();
+
+    const { data: manageOnlyRole, error: manageOnlyRoleError } = await supabase
+      .from("class_roles")
+      .insert({ class_id: course.id, name: "Manage OH Only TA" })
+      .select("id")
+      .single();
+    expect(manageOnlyRoleError).toBeNull();
+    expect(
+      (
+        await supabase.from("role_capabilities").insert({
+          role_id: manageOnlyRole!.id,
+          capability: "manage_office_hours"
+        })
+      ).error
+    ).toBeNull();
+    expect(
+      (
+        await supabase
+          .from("role_capabilities")
+          .delete()
+          .eq("role_id", manageOnlyRole!.id)
+          .eq("capability", "help_students")
+      ).error
+    ).toBeNull();
+
+    const { data: manageOnlyRow, error: manageOnlyRowError } = await supabase
+      .from("user_roles")
+      .select("id")
+      .eq("user_id", graderManageOnly.user_id)
+      .eq("class_id", course.id)
+      .single();
+    expect(manageOnlyRowError).toBeNull();
+    expect(
+      (await supabase.from("user_roles").update({ class_role_id: manageOnlyRole!.id }).eq("id", manageOnlyRow!.id))
+        .error
+    ).toBeNull();
+
+    const queue = await insertOfficeHoursQueue({ class_id: course.id, name: `OH Gate Queue ${suffix}` });
+    queueId = queue.id;
+    await insertHelpQueueAssignment({
+      class_id: course.id,
+      help_queue_id: queueId,
+      ta_profile_id: instructor.private_profile_id
+    });
+    const helpRequest = await insertHelpRequest({
+      class_id: course.id,
+      student_profile_id: student.private_profile_id,
+      request: `OH gate help request ${suffix}`,
+      help_queue_id: queueId
+    });
+    helpRequestId = helpRequest.id;
+    for (const [helper, assign] of [
+      [graderWithoutHelp, (id: number) => (withoutHelpRequestId = id)],
+      [plainGrader, (id: number) => (plainGraderRequestId = id)]
+    ] as const) {
+      const { id } = await insertHelpRequest({
+        class_id: course.id,
+        student_profile_id: student.private_profile_id,
+        request: `OH gate in progress for ${helper.private_profile_id} ${suffix}`,
+        help_queue_id: queueId
+      });
+      expect(
+        (
+          await supabase
+            .from("help_requests")
+            .update({ status: "in_progress", assignee: helper.private_profile_id })
+            .eq("id", id)
+        ).error
+      ).toBeNull();
+      assign(id);
+    }
+
+    expect(
+      (
+        await supabase.from("student_karma_notes").insert({
+          class_id: course.id,
+          student_profile_id: student.private_profile_id,
+          karma_score: 1,
+          internal_notes: `OH gate karma ${suffix}`,
+          created_by_id: instructor.user_id,
+          last_activity_at: new Date().toISOString()
+        })
+      ).error
+    ).toBeNull();
+  });
+
+  // Like the other describes: "hidden" only means something once a capability lookup for this class
+  // has succeeded and the provider has applied it.
+  async function gotoWithCapabilities(page: Page, url: string) {
+    const lookup = page.waitForResponse(
+      (r) => r.url().includes("/rpc/user_class_capabilities") && r.url().includes(`class_id=eq.${course.id}`) && r.ok()
+    );
+    await page.goto(url);
+    await lookup;
+    await expect(page.locator('[data-capabilities-loaded="true"]')).toBeAttached();
+  }
+
+  test("a grader without help_students does not see Create New Queue", async ({ page }) => {
+    await loginAsUser(page, graderWithoutHelp, course);
+    await gotoWithCapabilities(page, `/course/${course.id}/manage/office-hours/settings/queues`);
+    await expect(page.getByRole("heading", { name: "Help Queues" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Create New Queue", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Create Your First Queue", exact: true })).toHaveCount(0);
+  });
+
+  test("a grader without help_students does not see Start Working, End/Delete assignment, or karma writes", async ({
+    page
+  }) => {
+    await loginAsUser(page, graderWithoutHelp, course);
+
+    await gotoWithCapabilities(page, `/course/${course.id}/manage/office-hours`);
+    await expect(page.getByRole("heading", { name: "Help Queues" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Start Working", exact: true })).toHaveCount(0);
+
+    await gotoWithCapabilities(page, `/course/${course.id}/manage/office-hours/settings/assignments`);
+    await expect(page.getByRole("heading", { name: "Help Queue Assignment Management" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "End Assignment" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Delete" })).toHaveCount(0);
+
+    await gotoWithCapabilities(page, `/course/${course.id}/manage/office-hours/settings/karma`);
+    await expect(page.getByRole("heading", { name: "Student Karma Management" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Add Karma Entry", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Create First Karma Entry", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Edit" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Delete" })).toHaveCount(0);
+  });
+
+  test("a grader without help_students can still end their own open shift", async ({ page }) => {
+    // Revoking help_students must not strand a shift: Stop Working stays for your own shift,
+    // and ending it goes through "Staff can end their own active shift".
+    await insertHelpQueueAssignment({
+      class_id: course.id,
+      help_queue_id: queueId,
+      ta_profile_id: graderWithoutHelp.private_profile_id
+    });
+    await loginAsUser(page, graderWithoutHelp, course);
+    await gotoWithCapabilities(page, `/course/${course.id}/manage/office-hours`);
+    // On shift, the page shows the working view, and the header carries Stop Working with a count.
+    await expect(page.getByRole("heading", { name: "Requests I'm Responsible For" })).toBeVisible();
+    const stop = page.getByRole("button", { name: /^Stop Working \(1\)$/ });
+    await expect(stop).toBeVisible();
+
+    await stop.click();
+    await expect(page.getByText("Stopped working on queue")).toBeVisible();
+    // Off shift, the dashboard returns, with no way to start a new shift.
+    await expect(page.getByRole("heading", { name: "Help Queues" })).toBeVisible();
+    await expect(page.getByRole("button", { name: /Stop Working/ })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Start Working", exact: true })).toHaveCount(0);
+    const { data: open } = await supabase
+      .from("help_queue_assignments")
+      .select("id")
+      .eq("ta_profile_id", graderWithoutHelp.private_profile_id)
+      .is("ended_at", null);
+    expect(open ?? []).toHaveLength(0);
+  });
+
+  test("a grader with only manage_office_hours sees Moderation in a request chat", async ({ page }) => {
+    await loginAsUser(page, graderManageOnly, course);
+    await gotoWithCapabilities(page, `/course/${course.id}/manage/office-hours/request/${helpRequestId}`);
+    await expect(page.getByText(`Request #${helpRequestId}`)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Moderation" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Karma" })).toHaveCount(0);
+  });
+
+  test("a grader without help_students sees no Escalate, Resolve or End ticket in a request chat", async ({ page }) => {
+    await loginAsUser(page, graderWithoutHelp, course);
+    await gotoWithCapabilities(page, `/course/${course.id}/manage/office-hours/request/${withoutHelpRequestId}`);
+    await expect(page.getByText(`Request #${withoutHelpRequestId}`)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Escalate" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Resolve" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "End ticket" })).toHaveCount(0);
+  });
+
+  test("a default grader with help_students sees Escalate, Resolve and End ticket on their request", async ({
+    page
+  }) => {
+    await loginAsUser(page, plainGrader, course);
+    await gotoWithCapabilities(page, `/course/${course.id}/manage/office-hours/request/${plainGraderRequestId}`);
+    await expect(page.getByText(`Request #${plainGraderRequestId}`)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Escalate" }).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: "Resolve" }).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: "End ticket" }).first()).toBeVisible();
+  });
+
+  test("a default grader with help_students sees Create New Queue", async ({ page }) => {
+    await loginAsUser(page, plainGrader, course);
+    await gotoWithCapabilities(page, `/course/${course.id}/manage/office-hours/settings/queues`);
+    await expect(page.getByRole("heading", { name: "Help Queues" })).toBeVisible();
+    // Header create is always shown when capable; empty-state may also show before queues load.
+    await expect(page.getByRole("button", { name: "Create New Queue", exact: true })).toBeVisible();
+  });
+
+  test("a grader without manage_office_hours can open templates settings but not create", async ({ page }) => {
+    await loginAsUser(page, plainGrader, course);
+    await gotoWithCapabilities(page, `/course/${course.id}/manage/office-hours/settings/templates`);
+    await expect(page.getByRole("heading", { name: "Help Request Templates" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Create New Template", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Create Your First Template", exact: true })).toHaveCount(0);
+  });
+
+  test("an instructor with manage_office_hours can open templates settings", async ({ page }) => {
+    await loginAsUser(page, instructor, course);
+    await gotoWithCapabilities(page, `/course/${course.id}/manage/office-hours/settings/templates`);
+    await expect(page.getByRole("heading", { name: "Help Request Templates" })).toBeVisible();
+    // Header and empty-state both offer a create button; match the header by exact name.
+    await expect(page.getByRole("button", { name: "Create New Template", exact: true })).toBeVisible();
   });
 });

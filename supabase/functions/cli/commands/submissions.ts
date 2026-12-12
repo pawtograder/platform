@@ -14,8 +14,9 @@ import type {
 } from "../types.ts";
 import { getAdminClient } from "../utils/supabase.ts";
 import { classSummary, resolveAssignment, resolveClass } from "../utils/resolvers.ts";
-import { assertUserCanAccessClass } from "../utils/auth.ts";
+import { assertUserCanAccessClass, assertUserHasClassCapability, userHasClassCapability } from "../utils/auth.ts";
 import { pageAll } from "../utils/paging.ts";
+import { commentImportFailure } from "../utils/commentImportProgress.ts";
 import { decodeBase64Strict } from "../utils/base64.ts";
 import { gradingTotalForStudent } from "../utils/gradingTotals.ts";
 import { resolveSelectors } from "../utils/selectors.ts";
@@ -135,6 +136,59 @@ async function assertSubmissionsBelongToAssignment(
     );
   }
   return ownedIds;
+}
+
+/**
+ * Refuses a comment import or sync that touches a released grade unless the caller holds
+ * release_grades (#1010).
+ *
+ * An import adds comments to each named submission's grading review, and a sync soft-deletes
+ * rubric-check comments on the named submissions, so on a released review either one changes a
+ * grade students already see. The batch RPC runs on the service role and doesn't look at
+ * `released`, so this is the check that matches the comment policies. It counts a submission as
+ * released when any of its reviews is, since a sync can reach comments on more than the grading
+ * review.
+ *
+ * This read gives the caller the list of released submissions up front. It can't stop a release
+ * that lands between it and the write, so for a caller without release_grades the writes go
+ * through cli_import_submission_comments_batch_unreleased, which repeats the check under a lock in
+ * the write's own transaction.
+ */
+async function assertReleasedGradesWritable(
+  supabase: ReturnType<typeof getAdminClient>,
+  canChangeReleased: boolean,
+  classId: number,
+  submissionIds: number[]
+): Promise<void> {
+  if (canChangeReleased) return;
+  const unique = [...new Set(submissionIds)];
+  if (unique.length === 0) return;
+
+  const released = new Set<number>();
+  for (let i = 0; i < unique.length; i += 500) {
+    const batch = unique.slice(i, i + 500);
+    const rows = await pageAll<{ submission_id: number }>(
+      () =>
+        supabase
+          .from("submission_reviews")
+          .select("submission_id")
+          .eq("class_id", classId)
+          .eq("released", true)
+          .in("submission_id", batch)
+          .order("id", { ascending: true }),
+      "Failed to check for released grades"
+    );
+    rows.forEach((r) => released.add(r.submission_id));
+  }
+  if (released.size === 0) return;
+
+  const ids = [...released].sort((a, b) => a - b);
+  throw new CLICommandError(
+    "Changing a released grade needs the release_grades capability in the class. These submissions have released grades: " +
+      ids.slice(0, 20).join(", ") +
+      (ids.length > 20 ? ` (and ${ids.length - 20} more)` : ""),
+    403
+  );
 }
 
 /**
@@ -308,7 +362,7 @@ async function runCommentsImportOrSync(ctx: MCPAuthContext, params: Record<strin
   const classData = await resolveClass(supabase, p.class);
   const assignment = await resolveAssignment(supabase, classData.id, p.assignment);
 
-  await assertUserCanAccessClass(supabase, ctx.userId, classData.id);
+  await assertUserHasClassCapability(ctx.userId, classData.id, "grade_submissions");
 
   const dryRun = p.dry_run === true;
   const payload = p.payload;
@@ -323,6 +377,22 @@ async function runCommentsImportOrSync(ctx: MCPAuthContext, params: Record<strin
   // out-of-class rows individually, which the deletes do not do.
   await assertSubmissionsBelongToAssignment(supabase, classData.id, assignment.id, syncIds, "sync_submission_ids");
 
+  const canChangeReleased = await userHasClassCapability(ctx.userId, classData.id, "release_grades");
+  // The sync IDs only count for a sync: an import never soft-deletes, so a released submission
+  // that appears only in that list (prepare fills it from the file's summary) isn't written to.
+  await assertReleasedGradesWritable(supabase, canChangeReleased, classData.id, [
+    ...(p.mode === "sync" ? syncIds : []),
+    ...(payload.file_comments ?? []).map((row) => row.submission_id),
+    ...(payload.artifact_comments ?? []).map((row) => row.submission_id),
+    ...(payload.submission_comments ?? []).map((row) => row.submission_id)
+  ]);
+  // Without release_grades, each write rechecks `released` under a lock in its own transaction.
+  const batchRpc = canChangeReleased
+    ? "cli_import_submission_comments_batch"
+    : "cli_import_submission_comments_batch_unreleased";
+  // That recheck refuses with 42501 when a review was released after the check above.
+  const rpcStatus = (code: string | undefined) => (code === "42501" ? 403 : 500);
+
   const queue = buildWorkQueue(payload);
 
   const rpcArgsBase = {
@@ -335,11 +405,26 @@ async function runCommentsImportOrSync(ctx: MCPAuthContext, params: Record<strin
 
   const summary = emptySummary();
   const errorsDetail: Json[] = [];
+  // Each call is its own transaction, so a failure leaves the earlier ones written: say how many.
+  const totalChunks = Math.ceil(queue.length / COMMENT_CHUNK);
+  let completedChunks = 0;
+  const failure = (phase: "import" | "sync", error: { message: string; code?: string }) => {
+    const { message, details } = commentImportFailure({
+      phase,
+      rpcMessage: error.message,
+      dryRun,
+      completedChunks,
+      totalChunks,
+      summary,
+      errors: errorsDetail
+    });
+    return new CLICommandError(message, rpcStatus(error.code), details);
+  };
 
   for (let i = 0; i < queue.length; i += COMMENT_CHUNK) {
     const slice = queue.slice(i, i + COMMENT_CHUNK);
     const { file_comments, artifact_comments, submission_comments } = slicePayloadFromWork(slice);
-    const { data, error } = await supabase.rpc("cli_import_submission_comments_batch", {
+    const { data, error } = await supabase.rpc(batchRpc, {
       ...rpcArgsBase,
       p_mode: "import",
       p_file_comments: file_comments as unknown as Json,
@@ -350,16 +435,17 @@ async function runCommentsImportOrSync(ctx: MCPAuthContext, params: Record<strin
       p_run_sync_only: false
     });
 
-    if (error) throw new CLICommandError(`RPC error: ${error.message}`, 500);
+    if (error) throw failure("import", error);
     const row = data as { summary?: Record<string, Record<string, number>>; errors_detail?: Json[] };
     mergeRpcSummary(summary, row);
     if (Array.isArray(row.errors_detail)) {
       errorsDetail.push(...row.errors_detail);
     }
+    completedChunks++;
   }
 
   if (p.mode === "sync") {
-    const { data, error } = await supabase.rpc("cli_import_submission_comments_batch", {
+    const { data, error } = await supabase.rpc(batchRpc, {
       ...rpcArgsBase,
       p_mode: "sync",
       p_file_comments: payload.file_comments as unknown as Json,
@@ -369,7 +455,7 @@ async function runCommentsImportOrSync(ctx: MCPAuthContext, params: Record<strin
       p_skip_sync: false,
       p_run_sync_only: true
     });
-    if (error) throw new CLICommandError(`RPC sync error: ${error.message}`, 500);
+    if (error) throw failure("sync", error);
     const row = data as { summary?: Record<string, Record<string, number>>; errors_detail?: Json[] };
     mergeRpcSummary(summary, row);
     if (Array.isArray(row.errors_detail)) {
@@ -438,7 +524,7 @@ async function handleCommentsPrepare(ctx: MCPAuthContext, params: Record<string,
   const supabase = getAdminClient();
   const classData = await resolveClass(supabase, p.class);
   const assignment = await resolveAssignment(supabase, classData.id, p.assignment);
-  await assertUserCanAccessClass(supabase, ctx.userId, classData.id);
+  await assertUserHasClassCapability(ctx.userId, classData.id, "grade_submissions");
 
   if (p.author_profile_id && p.rubric_part_id) {
     throw new CLICommandError("Specify only one of author_profile_id or rubric_part_id");

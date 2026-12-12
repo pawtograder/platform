@@ -93,8 +93,9 @@ To supply the two edge Secrets, write OpenBao with
 `scripts/setup-openbao-edge-functions.sh --env staging --bundle forgejo-webhook --from-file <file>`
 (key `FORGEJO_WEBHOOK_SECRET` at `kv/apps/pawtograder/forgejo-webhook-staging`)
 or `--bundle coder-api` (key `CODER_API_TOKEN` at
-`kv/apps/pawtograder/coder-api-staging`). Add ExternalSecrets
-`pawtograder-forgejo-webhook` and `pawtograder-coder-api` outside the chart.
+`kv/apps/pawtograder/coder-api-staging`; see [Coder API token](#coder-api-token)
+for minting it). Add ExternalSecrets `pawtograder-forgejo-webhook` and
+`pawtograder-coder-api` outside the chart, from the manifest in that section.
 Once `kubectl -n "$NS" get externalsecret` shows them synced, restart both
 functions Deployments and wait for each:
 
@@ -105,6 +106,196 @@ kubectl -n "$NS" rollout status deploy/pawtograder-functions-canary
 ```
 
 Then repeat check 1 and test a push and a workspace request.
+
+## Coder API token
+
+`workspace-open` and `workspace-status` call Coder with `CODER_API_TOKEN`. It
+has to be an owner's token, because `workspace-open` reads each student's OIDC
+link (`GET /api/v2/debug/{user}/debug-link`). Mint it as the first owner,
+whose login is in Secret `pawtograder-coder-admin` (`email`, `password`).
+
+Coder caps a token an owner mints at `CODER_MAX_ADMIN_TOKEN_LIFETIME`. The
+chart sets that from `coder.maxAdminTokenLifetime`, `8760h` by default, where
+Coder's own default is 168h. coderd reads it at startup, so check it before
+minting. A token can't outlive the cap that was in force when it was minted:
+
+```bash
+kubectl -n "$NS" exec deploy/coder -- printenv CODER_MAX_ADMIN_TOKEN_LIFETIME   # expect 8760h
+```
+
+If it's unset or lower, upgrade the chart and run
+`kubectl -n "$NS" rollout restart deploy/coder` before you continue.
+
+### Mint and store it
+
+This keeps the owner's password and the new token out of the terminal, the
+process list and shell history. They live only in shell variables and in 0600
+files that are deleted at the end. Run it from a checkout of this repo, with
+`kubectl`, `jq` and `curl`, and `bao` signed in as
+`scripts/setup-openbao-edge-functions.sh` expects:
+
+```bash
+ENV=staging   # NS is set at the top of this runbook
+umask 077
+dir=$(mktemp -d)
+kubectl -n "$NS" port-forward svc/coder 18080:80 >/dev/null & pf=$!
+sleep 3
+url=http://127.0.0.1:18080
+kubectl -n "$NS" get secret pawtograder-coder-admin -o json \
+  | jq '{email: (.data.email | @base64d), password: (.data.password | @base64d)}' > "$dir/login.json"
+session=$(curl -fsS -H 'Content-Type: application/json' --data-binary @"$dir/login.json" \
+  "$url/api/v2/users/login" | jq -r .session_token)
+printf 'Coder-Session-Token: %s\n' "$session" > "$dir/auth"
+name=pawtograder-edge-functions-$(date +%Y%m%d)
+jq -n --arg name "$name" '{token_name: $name, lifetime: (8760 * 3600 * 1000000000)}' \
+  | curl -fsS -H @"$dir/auth" -H 'Content-Type: application/json' --data-binary @- \
+      "$url/api/v2/users/me/keys/tokens" \
+  | jq -r '"CODER_API_TOKEN=" + .key' > "$dir/coder-api.env"
+curl -fsS -X POST -H @"$dir/auth" "$url/api/v2/users/logout" >/dev/null
+kill "$pf"
+scripts/setup-openbao-edge-functions.sh --env "$ENV" --bundle coder-api --from-file "$dir/coder-api.env"
+rm -r "$dir"
+unset session
+echo "minted $name"
+```
+
+`lifetime` is in nanoseconds. Coder refuses a token name that's already
+taken, so the date in the name also keeps a same-day re-mint from colliding
+with the old token. Add a suffix if you mint twice in one day.
+
+The chart doesn't render `pawtograder-coder-api` (staging doesn't use
+`secrets.externalSecret`), so apply it once per namespace. It must exist
+before the functions start, because an absent `envFromSecrets` name is
+skipped without an error:
+
+```yaml
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: pawtograder-coder-api
+  namespace: pawtograder-staging
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    name: openbao
+    kind: ClusterSecretStore
+  target:
+    name: pawtograder-coder-api
+    creationPolicy: Owner
+  dataFrom:
+    - extract:
+        key: apps/pawtograder/coder-api-staging
+```
+
+`pawtograder-forgejo-webhook` has the same shape, with
+`apps/pawtograder/forgejo-webhook-staging`.
+
+Make ESO pick up the new KV version now rather than at the next hourly
+refresh, wait for it, then restart both functions Deployments (envFrom is read
+at container start):
+
+```bash
+kubectl -n "$NS" annotate externalsecret pawtograder-coder-api force-sync="$(date +%s)" --overwrite
+kubectl -n "$NS" wait externalsecret/pawtograder-coder-api --for=condition=Ready --timeout=120s
+kubectl -n "$NS" rollout restart deploy/pawtograder-functions deploy/pawtograder-functions-canary
+kubectl -n "$NS" rollout status deploy/pawtograder-functions
+kubectl -n "$NS" rollout status deploy/pawtograder-functions-canary
+```
+
+### Check it
+
+Run live check 1: every functions pod should print `CODER_API_TOKEN ok`. Then
+check that the token Kubernetes holds authenticates as an owner. This reads it
+from the Secret into a 0600 file, not onto the screen:
+
+```bash
+umask 077
+dir=$(mktemp -d)
+kubectl -n "$NS" get secret pawtograder-coder-api -o json \
+  | jq -r '"Coder-Session-Token: " + (.data.CODER_API_TOKEN | @base64d)' > "$dir/auth"
+kubectl -n "$NS" port-forward svc/coder 18080:80 >/dev/null & pf=$!
+sleep 3
+curl -fsS -H @"$dir/auth" http://127.0.0.1:18080/api/v2/users/me | jq '{username, roles: [.roles[].name]}'
+kill "$pf"
+rm -r "$dir"
+```
+
+It should list `owner` among the roles. A 401 means the token is wrong,
+expired or removed. Then open a workspace from an assignment page in a course
+with Cloud Workspaces on.
+
+### Alerts
+
+On every scrape, the `metrics` function asks Coder about the
+`CODER_API_TOKEN` its own pod holds and exports two gauges per pod:
+`pawtograder_coder_api_token_authenticated` (0 when the token is missing,
+expired or deleted) and `pawtograder_coder_api_token_expires_at_seconds`,
+labeled with `token_name`. If Coder doesn't answer, both are absent rather
+than 0. With `coder.enabled` and `monitoring.prometheusRules.enabled`, the
+chart alerts on them:
+
+| Alert                                  | Severity | Fires when                                                              |
+| -------------------------------------- | -------- | ----------------------------------------------------------------------- |
+| `PawtograderCoderApiTokenRejected`     | critical | Any functions pod's token has been rejected for 2m                      |
+| `PawtograderCoderApiTokenExpiringSoon` | warning  | Any pod's token expires in under 30 days                                |
+| `PawtograderCoderApiTokenExpiring`     | critical | Any pod's token expires in under 7 days                                 |
+| `PawtograderCoderTokenRotationFailed`  | warning  | The newest rotation Job failed (only with `coderTokenRotation.enabled`) |
+
+To read the gauges from one pod (staging's edge `/metrics` has no token):
+
+```bash
+kubectl -n "$NS" port-forward deploy/pawtograder-functions 18081:9000 >/dev/null & pf=$!
+sleep 3
+curl -fsS http://127.0.0.1:18081/metrics | grep '^pawtograder_coder_api_token'
+kill "$pf"
+```
+
+### Rotate it
+
+With `coderTokenRotation.enabled`, CronJob `pawtograder-coder-token-rotation`
+rotates the token on the first of each month. It signs in as the owner from
+`pawtograder-coder-admin` and mints `pawtograder-edge-functions-<YYYYMMDDHHMM>`
+with the `coder.maxAdminTokenLifetime` lifetime. It checks that the new token
+authenticates as an owner and writes it to Secret `pawtograder-coder-api`.
+Then it restarts every functions Deployment and waits for each rollout. It
+checks the token again, and only then deletes the owner's other tokens whose
+names start with `pawtograder-edge-functions`. A failure at any step stops the
+Job before that deletion, so the old token keeps working. The Job's log names
+the step, and `PawtograderCoderTokenRotationFailed` fires. A token minted by a
+failed run is deleted by the next run that succeeds.
+
+The Job writes `pawtograder-coder-api` itself, so the ExternalSecret from
+[Mint and store it](#mint-and-store-it) must go first. ESO would put the
+OpenBao value back at its next refresh, so the Job refuses to run while
+anything owns the Secret. To switch, orphan the Secret (the functions keep
+their current token), upgrade with `coderTokenRotation.enabled: true`, and run
+the Job once by hand:
+
+```bash
+kubectl -n "$NS" delete externalsecret pawtograder-coder-api --cascade=orphan
+kubectl -n "$NS" get secret pawtograder-coder-api -o jsonpath='{.metadata.ownerReferences}'   # expect nothing
+```
+
+The OpenBao path `kv/apps/pawtograder/coder-api-<env>` isn't read after
+that. A namespace rebuilt without the Secret gets it from the first run.
+
+To rotate now, for example after a `PawtograderCoderApiTokenRejected` page or
+a leaked token, run the same Job by hand. Keep the name prefix: the failure
+alert matches on it, and a manual run that succeeds clears it.
+
+```bash
+job=pawtograder-coder-token-rotation-manual-$(date +%s)
+kubectl -n "$NS" create job "$job" --from=cronjob/pawtograder-coder-token-rotation
+kubectl -n "$NS" logs -f "job/$job"
+kubectl -n "$NS" wait "job/$job" --for=condition=complete --timeout=30m
+```
+
+Without the CronJob, the token expires on its own date, whatever the cap is,
+so put that date on a calendar. Rotate well before it: mint a new token (the
+block above, which dates the name), force the sync, restart both Deployments,
+run the check, and only then remove the old token, as the owner, under
+Account > Tokens in Coder's UI or with `coder tokens remove <old name>`.
+Removing it first breaks every workspace open until the restart finishes.
 
 ## Forgejo
 
@@ -418,6 +609,15 @@ student is in no group. Group repositories need `group_config` `groups` or
 `autograder-create-repos-for-student` makes it the same way when they press
 "Create my test repo", with them as the writer.
 
+Each pass also syncs the class's `<slug>-staff` team in its Forgejo org: its
+members are the class's instructors, graders and admins with a Forgejo login,
+and it gets write access to the class's ready repositories and handouts.
+`assignment-create-handout-repo` runs the same step for its own class right
+after it creates a handout, so staff can open the handout at once. If that
+step fails, the handout is still created, Sentry gets an event tagged
+`handout_staff_grant_failed`, and staff get 404 on the handout until the next
+pass. To grant it sooner, enqueue a pass as described below.
+
 Failures send one Sentry event per kind per pass, fingerprinted
 `forgejo-reconciler` plus `provision-failed`, `repo-failed` (with
 `assignment_id` and `profile_id`), `group-repo-failed` or
@@ -507,6 +707,7 @@ WHERE a.user_id = '<user id>' AND a.instance_url = 'https://coder.staging.pawtog
 | Status or error                                                     | Meaning                                                                                                                                                      |
 | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 503 `Coder workspaces are not set up on this deployment`            | `CODER_URL` or `CODER_API_TOKEN` is missing                                                                                                                  |
+| 502 `Coder rejected Pawtograder's API token (CODER_API_TOKEN: ...)` | Coder answered 401 to the owner's token, usually because it expired or was removed. Mint a new one: [Coder API token](#coder-api-token)                      |
 | 503 `Forgejo workspaces are not set up on this deployment`          | The Forgejo configuration is incomplete when opening a Forgejo repo. See live check 1                                                                        |
 | 400 `This deployment can't open GitHub repositories in a workspace` | `CODER_GITHUB_AUTH_ID` is missing when opening a GitHub repo                                                                                                 |
 | 403 `Cloud workspaces are not enabled for this course`              | The class flag is off                                                                                                                                        |

@@ -17,7 +17,7 @@ const headTa = { id: 5, name: "Head TA", default_for: null };
 const coordinator = { id: 6, name: "coordinator", default_for: null };
 const all = [coordinator, admin, headTa, student, instructor, grader];
 
-describe("Staff Roles page helpers", () => {
+describe("Staff & Roles page helpers", () => {
   test("a capability name reads as a sentence-case label", () => {
     expect(capabilityLabel("manage_review_assignments")).toBe("Manage review assignments");
     expect(capabilityLabel("publish_groups")).toBe("Publish groups");
@@ -59,28 +59,28 @@ describe("Staff Roles page helpers", () => {
 
   test("database error codes become sentences an instructor can act on", () => {
     expect(roleChangeErrorMessage({ code: "23505" })).toMatch(/already has a role with that name/);
-    expect(roleChangeErrorMessage({ code: "23503" })).toMatch(/Move them to another role first/);
-    expect(roleChangeErrorMessage({ code: "42501" })).toMatch(/don't have permission/);
-    expect(roleChangeErrorMessage({ code: "XX000", message: "boom" })).toBe("The change wasn't saved: boom");
+    expect(roleChangeErrorMessage({ code: "23503" })).toMatch(/Move them to another role in Staff & Roles first/);
+    expect(roleChangeErrorMessage({ code: "42501" })).toMatch(/do not have permission/);
+    expect(roleChangeErrorMessage({ code: "XX000", message: "boom" })).toBe("The change was not saved: boom");
     expect(roleChangeErrorMessage(null)).toMatch(/Check your connection/);
-    expect(ROLE_CHANGE_REFUSED_MESSAGE).toMatch(/wasn't saved/);
+    expect(ROLE_CHANGE_REFUSED_MESSAGE).toMatch(/was not saved/);
   });
 
-  test("the delete dialog blocks on active people, then on removed graders only, else allows delete", () => {
+  test("the delete dialog blocks on active staff members, then on removed graders only, else allows delete", () => {
     expect(deleteRoleDialogCopy({ active: 1, disabled: 0 })).toEqual({
       blocked: true,
-      description: "1 person is on this role. Move them to another role under People first, then delete it."
+      description: "1 staff member is on this role. Move them to another role in Staff & Roles before deleting it."
     });
     expect(deleteRoleDialogCopy({ active: 0, disabled: 1 })).toEqual({
       blocked: true,
       description:
-        "1 removed grader is still on this role. Re-enable them under Enrollments and move them to another role, then delete it."
+        "1 removed grader is still on this role. Re-enable them in Course Settings > Enrollments and move them to another role before deleting it."
     });
     expect(deleteRoleDialogCopy({ active: 0, disabled: 2 }).description).toMatch(/2 removed graders/);
-    expect(deleteRoleDialogCopy({ active: 2, disabled: 3 }).description).toMatch(/2 people are/);
+    expect(deleteRoleDialogCopy({ active: 2, disabled: 3 }).description).toMatch(/2 staff members are/);
     expect(deleteRoleDialogCopy({ active: 0, disabled: 0 })).toEqual({
       blocked: false,
-      description: "Nobody is on this role. Deleting it can't be undone."
+      description: "No staff members are on this role. Deleting it cannot be undone."
     });
   });
 });

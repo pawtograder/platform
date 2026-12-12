@@ -1,8 +1,8 @@
 /**
  * #1010: the Repository Status actions need manage_student_repositories
  * (20261121160200_repository_status_by_capability.sql). Without it the Repository Status nav item
- * is hidden, and someone who opens the page by URL sees the table but not Retry creation, Fix
- * Permissions or Cleanup individual repositories. A Head TA on a custom role with
+ * is hidden, and someone who opens the page by URL is told they have no access (manage_assignments
+ * also opens the page, for its Sync button). A Head TA on a custom role with
  * manage_student_repositories sees them and can fix permissions. Instructors see no change.
  *
  * Sync (one row, or Sync Selected) calls queue_repository_syncs, which checks manage_assignments, so
@@ -112,10 +112,15 @@ test.describe("Repository Status actions gated by manage_student_repositories", 
     await expect(page.getByRole("checkbox", { name: "Select all repositories" }), "row checkboxes").toHaveCount(count);
   }
 
-  test("a grader sees the table but not the actions or the nav item", async ({ page }) => {
+  test("a grader sees neither the nav item nor the page, and is told why", async ({ page }) => {
     await loginAsUser(page, grader, course);
-    await openRepositoriesPage(page);
+    await page.goto(repositoriesUrl());
+    await expect(page.getByRole("heading", { name: "You do not have access to this page" })).toBeVisible({
+      timeout: 60_000
+    });
     await expect(page).toHaveURL(new RegExp(`${repositoriesUrl()}$`));
+    await expect(page.locator('[data-capabilities-loaded="true"]').first()).toBeAttached();
+    await expect(page.getByRole("link", { name: repositoryName })).toHaveCount(0);
     for (const name of actions) {
       await expect(page.getByRole("button", { name }), name).toHaveCount(0);
     }

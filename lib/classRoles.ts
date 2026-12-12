@@ -1,5 +1,5 @@
 /**
- * Helpers for the Staff Roles page (Course Settings). The rules themselves live in the database
+ * Helpers for the Staff & Roles page (Course Settings). The rules themselves live in the database
  * (docs/capabilities.md); these only shape what the page shows and says.
  */
 
@@ -67,28 +67,28 @@ export function roleChangeErrorMessage(error: { code?: string; message?: string 
     case "23505":
       return "This class already has a role with that name.";
     case "23503":
-      return "People are still on this role. Move them to another role first.";
+      return "Staff members are still on this role. Move them to another role in Staff & Roles first.";
     case "23514":
-      return "That role name isn't allowed.";
+      return "That role name is not allowed.";
     case "42501":
-      return "You don't have permission to change roles in this class. Ask an instructor.";
+      return "You do not have permission to change roles in this class. Contact your instructor.";
     default:
       return error?.message
-        ? `The change wasn't saved: ${error.message}`
-        : "The change wasn't saved. Check your connection and try again.";
+        ? `The change was not saved: ${error.message}`
+        : "The change was not saved. Check your connection and try again.";
   }
 }
 
 /** The message for a write the database accepted but applied to no rows (refused by a policy). */
 export const ROLE_CHANGE_REFUSED_MESSAGE =
-  "The change wasn't saved. You may no longer have permission to change roles in this class.";
+  "The change was not saved. You may no longer have permission to change roles in this class.";
 
-/** Active graders shown in the People table, plus every enrollment (including disabled) that still holds the role. */
+/** Active graders shown in Staff & Roles, plus every enrollment (including disabled) that still holds the role. */
 export type RoleMembershipCounts = { active: number; disabled: number };
 
 /**
  * Copy for the delete-role dialog. The foreign key counts every enrollment on the role, so a role
- * whose only members are disabled graders is blocked even though the People table shows nobody.
+ * whose only members are disabled graders is blocked even though Staff & Roles shows nobody.
  */
 export function deleteRoleDialogCopy(counts: RoleMembershipCounts): { blocked: boolean; description: string } {
   const { active, disabled } = counts;
@@ -97,8 +97,8 @@ export function deleteRoleDialogCopy(counts: RoleMembershipCounts): { blocked: b
       blocked: true,
       description:
         active === 1
-          ? "1 person is on this role. Move them to another role under People first, then delete it."
-          : `${active} people are on this role. Move them to another role under People first, then delete it.`
+          ? "1 staff member is on this role. Move them to another role in Staff & Roles before deleting it."
+          : `${active} staff members are on this role. Move them to another role in Staff & Roles before deleting it.`
     };
   }
   if (disabled > 0) {
@@ -106,12 +106,12 @@ export function deleteRoleDialogCopy(counts: RoleMembershipCounts): { blocked: b
       blocked: true,
       description:
         disabled === 1
-          ? "1 removed grader is still on this role. Re-enable them under Enrollments and move them to another role, then delete it."
-          : `${disabled} removed graders are still on this role. Re-enable them under Enrollments and move them to another role, then delete it.`
+          ? "1 removed grader is still on this role. Re-enable them in Course Settings > Enrollments and move them to another role before deleting it."
+          : `${disabled} removed graders are still on this role. Re-enable them in Course Settings > Enrollments and move them to another role before deleting it.`
     };
   }
   return {
     blocked: false,
-    description: "Nobody is on this role. Deleting it can't be undone."
+    description: "No staff members are on this role. Deleting it cannot be undone."
   };
 }

@@ -8,7 +8,7 @@ import PersonName from "@/components/ui/person-name";
 import { PopConfirm } from "@/components/ui/popconfirm";
 import { toaster } from "@/components/ui/toaster";
 import { useActiveSubmissions, useAssignmentController, useRubricParts, useRubrics } from "@/hooks/useAssignment";
-import { useCapability, useClassProfiles } from "@/hooks/useClassProfiles";
+import { useCapability, useCapabilityOnceLoaded, useClassProfiles, useIsInstructor } from "@/hooks/useClassProfiles";
 import { useCourseController } from "@/hooks/useCourseController";
 import { useVirtualizedRowWindow } from "@/hooks/useVirtualizedRowWindow";
 import { useTableControllerTable } from "@/hooks/useTableControllerTable";
@@ -75,8 +75,14 @@ export default function ReviewsTable({
   const errorRole = useStaffErrorRole();
   const { course_id } = useParams();
   const { mutate: deleteReviewAssignment } = useDelete();
-  const { role: course } = useClassProfiles();
+  const { role: course, private_profile_id: myProfileId } = useClassProfiles();
   const canManageReviews = useCapability("manage_review_assignments");
+  // Undefined until the capabilities load, so the table waits instead of loading the wrong rows.
+  const canManageReviewsLoaded = useCapabilityOnceLoaded("manage_review_assignments");
+  const isInstructor = useIsInstructor();
+  // Staff without manage_review_assignments see only the grading assigned to them, read-only (#1010).
+  // Instructors see every grader's assignments, even if the capability lookup fails.
+  const ownAssignmentsOnly = !isInstructor && canManageReviewsLoaded === false;
   const { classRealTimeController, userRolesWithProfiles, assignmentDueDateExceptions, assignmentGroupsWithMembers } =
     useCourseController();
   const assignmentController = useAssignmentController();
@@ -181,11 +187,15 @@ export default function ReviewsTable({
         const tableController = new TableController<"review_assignments", typeof joinData, number>({
           client: supabase,
           table: "review_assignments",
-          query: supabase
-            .from("review_assignments")
-            .select(joinData)
-            .eq("assignment_id", Number(assignmentId))
-            .order("id", { ascending: true })
+          // Same rows as the table: a grader without manage_review_assignments exports only their own.
+          query: (ownAssignmentsOnly
+            ? supabase
+                .from("review_assignments")
+                .select(joinData)
+                .eq("assignment_id", Number(assignmentId))
+                .eq("assignee_profile_id", myProfileId)
+            : supabase.from("review_assignments").select(joinData).eq("assignment_id", Number(assignmentId))
+          ).order("id", { ascending: true })
         });
         await tableController.readyPromise;
         // Type assertion is safe here - we've selected all fields used in CSV export
@@ -408,7 +418,9 @@ export default function ReviewsTable({
     getReviewStatus,
     course.classes.time_zone,
     userRolesWithProfiles,
-    assignmentDueDateExceptions
+    assignmentDueDateExceptions,
+    ownAssignmentsOnly,
+    myProfileId
   ]);
 
   // Helper function to create filter options from unique values
@@ -658,12 +670,15 @@ export default function ReviewsTable({
   useEffect(() => {
     if (!classRealTimeController) return;
 
-    if (!rubricsReady) {
+    if (!rubricsReady || canManageReviewsLoaded === undefined) {
       setTableController(undefined);
       return;
     }
 
     let query = supabase.from("review_assignments").select(joinedSelect).eq("assignment_id", Number(assignmentId));
+    if (ownAssignmentsOnly) {
+      query = query.eq("assignee_profile_id", myProfileId);
+    }
 
     if (variant === "grading") {
       if (selfReviewRubric?.id != null) {
@@ -680,13 +695,25 @@ export default function ReviewsTable({
       table: "review_assignments",
       classRealTimeController,
       selectForSingleRow: joinedSelect,
+      // A broadcast about another grader's assignment must not add it to this grader's list.
+      realtimeFilter: ownAssignmentsOnly ? { assignee_profile_id: myProfileId } : undefined,
       debounceInterval: 1000
     });
     setTableController(tc);
     return () => {
       tc.close();
     };
-  }, [classRealTimeController, supabase, assignmentId, variant, selfReviewRubric?.id, rubricsReady]);
+  }, [
+    classRealTimeController,
+    supabase,
+    assignmentId,
+    variant,
+    selfReviewRubric?.id,
+    rubricsReady,
+    canManageReviewsLoaded,
+    ownAssignmentsOnly,
+    myProfileId
+  ]);
 
   const table = useTableControllerTable<
     "review_assignments",

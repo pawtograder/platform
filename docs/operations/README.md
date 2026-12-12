@@ -32,6 +32,9 @@ bootstrap in [`../../DEPLOYMENT.md`](../../DEPLOYMENT.md) and the chart docs in
 - [User-Facing Errors](./error-surfacing.md): what users see when RLS or a database
   function refuses a request, which errors reach Sentry and how they are tagged, and
   how to trace a given message back to its cause (#983).
+- [Paper Exam Scanning](./paper-exam-scanning.md): the batch status machine, the
+  worker's log lines and dead-letter table, what "slow" looks like at exam
+  scale, and how to tell a stuck batch from a working one.
 - [Incident Response](./incident-response.md): severity definitions, first
   response, and per-component triage.
 - [Data Retention & Storage Sizing](./data-retention.md): where data lives
