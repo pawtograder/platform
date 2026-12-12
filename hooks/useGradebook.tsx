@@ -2067,32 +2067,42 @@ export class GradebookController {
   ): Promise<void> {
     return this.table.updateGradebookEntry(gcs_id, updates);
   }
-  exportGradebook(courseController: CourseController, options?: { useRenderExpressions?: boolean }) {
+  async exportGradebook(courseController: CourseController, options?: { useRenderExpressions?: boolean }) {
     const useRenderExpressions = options?.useRenderExpressions ?? false;
+    // Staff pages get no SSR prefetch, and the gradebook table loads class sections through its own
+    // query, so these controllers can be created by this very call. Reading list() before they are
+    // ready returns no rows, which exported an empty section for every student (#1465).
+    await Promise.all([
+      courseController.userRolesWithProfiles.readyPromise,
+      courseController.profiles.readyPromise,
+      courseController.classSections.readyPromise,
+      courseController.labSections.readyPromise,
+      courseController.tags.readyPromise
+    ]);
     const roster = courseController.getRosterWithUserInfo().data;
     const columns = [...this.gradebook_columns.rows];
     columns.sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0));
 
-    // Get class sections and lab sections for lookups
-    const classSections = courseController.classSections.list().data;
-    const labSections = courseController.listLabSections().data;
+    const classSectionNames = new Map(courseController.classSections.list().data.map((s) => [s.id, s.name]));
+    const labSectionNames = new Map(courseController.labSections.list().data.map((s) => [s.id, s.name]));
+    const tagNamesByProfile = new Map<string, string[]>();
+    for (const tag of courseController.tags.list().data) {
+      const names = tagNamesByProfile.get(tag.profile_id) ?? [];
+      names.push(tag.name);
+      tagNamesByProfile.set(tag.profile_id, names);
+    }
 
     const result = [];
-    result.push(["Name", "Email", "SID", "Course Section", "Lab Section", "Tags", ...columns.map((col) => col.name)]);
+    result.push(["Name", "Email", "SID", "Class Section", "Lab Section", "Tags", ...columns.map((col) => col.name)]);
     roster.forEach((student) => {
       if (student.disabled) return; //Skip dropped students
       const studentGradebookController = this.getStudentGradebookController(student.private_profile_id);
       const userProfile = courseController.profiles.getById(student.private_profile_id);
 
-      // Get section names
-      const classSection = classSections.find((s) => s.id === student.class_section_id);
-      const labSection = labSections.find((s) => s.id === student.lab_section_id);
-      const courseSectionName = classSection?.name ?? "";
-      const labSectionName = labSection?.name ?? "";
-
-      // Get tags for this student
-      const tags = courseController.getTagsForProfile(student.private_profile_id).data || [];
-      const tagNames = tags.map((tag) => tag.name).join(" ");
+      const classSectionName =
+        student.class_section_id != null ? (classSectionNames.get(student.class_section_id) ?? "") : "";
+      const labSectionName = student.lab_section_id != null ? (labSectionNames.get(student.lab_section_id) ?? "") : "";
+      const tagNames = (tagNamesByProfile.get(student.private_profile_id) ?? []).join(" ");
 
       const gradesForStudent = columns.map((col) => {
         const gradebookEntry = studentGradebookController.getGradesForStudent(col.id);
@@ -2115,7 +2125,7 @@ export class GradebookController {
         userProfile.data.name ?? "Unknown",
         student.users.email ?? "Unknown",
         student.users.sis_user_id,
-        courseSectionName,
+        classSectionName,
         labSectionName,
         tagNames,
         ...gradesForStudent
