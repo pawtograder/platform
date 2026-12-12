@@ -1,14 +1,13 @@
 "use client";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
 
-//
+import { GRADEBOOK_WARNING_COLOR, TonePill } from "@/components/gradebook/TonePill";
 import { useColorMode } from "@/components/ui/color-mode";
-//
 import { Tooltip } from "@/components/ui/tooltip";
 import { useCanShowGradeFor } from "@/hooks/useCourseController";
 import { useGradebookColumn, useGradebookColumnStudent, useGradebookController } from "@/hooks/useGradebook";
 import { IncompleteValuesAdvice } from "@/hooks/useGradebookWhatIf";
-import { resolveScaleEntry } from "@/lib/gradebookGradingPolicy";
+import { resolveScaleEntry, type GradebookInstructorDisplayV1 } from "@/lib/gradebookGradingPolicy";
 import { scaleForColumn, TONE_PALETTE } from "@/lib/gradebookPolicyDisplay";
 import { Box, Float, HStack, Heading, Icon, Text, VStack } from "@chakra-ui/react";
 import { memo, useCallback, useId, useMemo, useRef, useState } from "react";
@@ -58,7 +57,15 @@ export function IncompleteValuesList(incompleteValues: IncompleteValuesAdvice) {
   return allKeys.join(", ");
 }
 
-export default function GradebookCell({ columnId, studentId }: { columnId: number; studentId: string }) {
+export default function GradebookCell({
+  columnId,
+  studentId,
+  cellStyle = "pill"
+}: {
+  columnId: number;
+  studentId: string;
+  cellStyle?: GradebookInstructorDisplayV1["cell_style"];
+}) {
   const gradebookController = useGradebookController();
   const column = useGradebookColumn(columnId);
   const studentGradebookColumn = useGradebookColumnStudent(columnId, studentId);
@@ -122,12 +129,21 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
       studentGradebookColumn &&
         (studentGradebookColumn.score !== undefined || studentGradebookColumn.score_override !== undefined)
     ) && canShowGradeFor;
-  // A scaled column is tinted by what its score means (Verified green, Needs follow-up orange,
-  // Unmet red), with its label in place of the number. Hidden grades are never tinted.
+  // A scaled column displays its semantic label in place of the raw number, styled according to
+  // the gradebook's `instructor_display.cell_style` ("pill", "tint", or "text"). Hidden grades
+  // are never styled semantically.
   const scaleEntry = hasRenderableScore
     ? resolveScaleEntry(scale, studentGradebookColumn.score_override ?? studentGradebookColumn.score ?? null)
     : null;
   const palette = scaleEntry ? TONE_PALETTE[scaleEntry.tone] : null;
+  const semanticColor = scaleEntry
+    ? scaleEntry.tone === "warning"
+      ? GRADEBOOK_WARNING_COLOR
+      : `${palette}.fg`
+    : undefined;
+  const useCellTint = Boolean(palette) && cellStyle === "tint";
+  const usePill = Boolean(scaleEntry) && cellStyle === "pill";
+  const useColoredText = Boolean(palette) && (cellStyle === "tint" || cellStyle === "text");
   const renderedText = hasRenderableScore
     ? scaleEntry
       ? scaleEntry.label
@@ -138,6 +154,9 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
     : canShowGradeFor
       ? "(N/A)"
       : "Hidden";
+  const hasCornerMarker =
+    canShowGradeFor &&
+    (isSpecial || studentGradebookColumn?.incomplete_values || studentGradebookColumn?.is_recalculating);
 
   const cellInner = (
     <Box
@@ -148,16 +167,21 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
       py={1}
       px={2}
       minW={0}
-      bg={palette ? `${palette}.subtle` : undefined}
-      color={palette ? `${palette}.fg` : undefined}
-      fontWeight={palette ? "semibold" : undefined}
-      border="1px solid"
-      borderColor="border.subtle"
-      _hover={{ border: "2px solid border.info", borderColor: "border.info" }}
-      _active={{ border: "2px solid border.info", borderColor: "border.info" }}
+      minH="30px"
+      display="flex"
+      alignItems="center"
+      justifyContent="flex-end"
+      borderRadius="sm"
+      bg={useCellTint ? `${palette}.subtle` : "transparent"}
+      color={useColoredText ? semanticColor : undefined}
+      fontWeight={useColoredText ? "semibold" : undefined}
+      transition="box-shadow 120ms ease"
+      _hover={{ boxShadow: "inset 0 0 0 1.5px var(--chakra-colors-border-info)" }}
+      _focusVisible={{ outline: "none", boxShadow: "inset 0 0 0 2px var(--chakra-colors-border-info)" }}
       position="relative"
       role="gridcell"
       data-gradebook-cell-trigger=""
+      data-cell-style={cellStyle}
       data-column-id={String(columnId)}
       data-student-id={studentId}
       aria-label={
@@ -204,18 +228,33 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
       )}
       {/* One line, truncated: a long label never wraps past the virtualized row height. Leaves room
           for the corner marker, which otherwise sits on the last digit of a right-aligned score. */}
-      <Text
-        truncate
-        title={typeof renderedText === "string" ? renderedText : undefined}
-        pr={
-          canShowGradeFor &&
-          (isSpecial || studentGradebookColumn?.incomplete_values || studentGradebookColumn?.is_recalculating)
-            ? 2.5
-            : undefined
-        }
-      >
-        {renderedText}
-      </Text>
+      {usePill && scaleEntry ? (
+        <Box maxW="100%" minW={0} pr={hasCornerMarker ? 2.5 : undefined}>
+          <TonePill
+            tone={scaleEntry.tone}
+            maxW="100%"
+            overflow="hidden"
+            title={scaleEntry.label}
+            px={2}
+            py={0}
+            fontSize="xs"
+          >
+            <Text as="span" truncate>
+              {scaleEntry.label}
+            </Text>
+          </TonePill>
+        </Box>
+      ) : (
+        <Text
+          truncate
+          fontSize="sm"
+          fontVariantNumeric="tabular-nums"
+          title={typeof renderedText === "string" ? renderedText : undefined}
+          pr={hasCornerMarker ? 2.5 : undefined}
+        >
+          {renderedText}
+        </Text>
+      )}
     </Box>
   );
 
@@ -223,14 +262,7 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
   // portalled, so its content (which can hold the override note) is blocked separately.
   return (
     <ReportBlock>
-      <Box
-        w="100%"
-        textAlign="right"
-        border="1px solid"
-        borderColor="border.muted"
-        position="relative"
-        _hover={{ border: "2px solid border.info", borderColor: "border.info" }}
-      >
+      <Box w="100%" textAlign="right" position="relative">
         {hovered && canShowGradeFor && scoreAdvice ? (
           <Tooltip
             content={<ReportBlock>{scoreAdvice}</ReportBlock>}

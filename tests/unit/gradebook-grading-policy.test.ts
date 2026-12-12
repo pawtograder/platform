@@ -8,6 +8,7 @@ import {
   inferScaleFromRenderExpression,
   parseColumnScale,
   parseGradingPolicy,
+  resolveInstructorDisplay,
   resolveScaleEntry,
   type GradebookGradingPolicyV1,
   type GradebookRequirementV1,
@@ -452,6 +453,29 @@ describe("parseGradingPolicy", () => {
     expect(
       parseGradingPolicy({ ...policy, modifiers: [{ ...policy.modifiers[1], target_dimension_id: "quizzes" }] }).ok
     ).toBe(false);
+  });
+
+  test("instructor_display defaults cleanly and validates enum values", () => {
+    expect(resolveInstructorDisplay(null)).toEqual({
+      cell_style: "pill",
+      row_style: "borders",
+      show_header_distributions: true
+    });
+    const base = createCS2100PolicyTemplate();
+    const parsed = parseGradingPolicy({
+      ...base,
+      instructor_display: { cell_style: "text", row_style: "clean", show_header_distributions: false }
+    });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(resolveInstructorDisplay(parsed.value)).toEqual({
+        cell_style: "text",
+        row_style: "clean",
+        show_header_distributions: false
+      });
+    }
+    expect(parseGradingPolicy({ ...base, instructor_display: { cell_style: "rainbow" } }).ok).toBe(false);
+    expect(parseGradingPolicy({ ...base, instructor_display: { row_style: "dotted" } }).ok).toBe(false);
   });
 });
 

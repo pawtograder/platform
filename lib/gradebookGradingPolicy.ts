@@ -323,12 +323,36 @@ const RetakeBudgetSchema = z.object({
   binding_from: z.string().datetime({ offset: true }).or(z.string().date()).optional()
 });
 
+export const GradebookInstructorDisplayV1Schema = z.object({
+  /** How categorical scale cells render in the instructor table. Default `"pill"`. */
+  cell_style: z.enum(["pill", "tint", "text"]).optional(),
+  /** Row separation in the instructor table. Default `"borders"`. */
+  row_style: z.enum(["borders", "clean", "zebra"]).optional(),
+  /** Compact scale distribution summary in column headers. Default `true`. */
+  show_header_distributions: z.boolean().optional()
+});
+
+export type GradebookInstructorDisplayV1 = z.infer<typeof GradebookInstructorDisplayV1Schema>;
+export type ResolvedInstructorDisplay = Required<GradebookInstructorDisplayV1>;
+
+export function resolveInstructorDisplay(
+  policy: GradebookGradingPolicyV1 | null | undefined
+): ResolvedInstructorDisplay {
+  return {
+    cell_style: policy?.instructor_display?.cell_style ?? "pill",
+    row_style: policy?.instructor_display?.row_style ?? "borders",
+    show_header_distributions: policy?.instructor_display?.show_header_distributions ?? true
+  };
+}
+
 export const GradebookGradingPolicyV1Schema = z
   .object({
     version: z.literal(1),
     bonus_projection_mode: z.enum(["assume_available", "base_only"]),
     /** Grade shown when no tier is reachable. Default "F". */
     fallback_grade: nonBlank.optional(),
+    /** Optional instructor table presentation preferences. */
+    instructor_display: GradebookInstructorDisplayV1Schema.optional(),
     shared_retake_budgets: z.array(RetakeBudgetSchema).optional(),
     modifiers: z.array(GradebookModifierV1Schema),
     tiers: z.array(TierSchema).min(1)
@@ -1836,6 +1860,7 @@ export function createCS4130PolicyTemplate(): GradebookGradingPolicyV1 {
     version: 1,
     bonus_projection_mode: "assume_available",
     fallback_grade: "F",
+    instructor_display: { cell_style: "pill", row_style: "borders" },
     modifiers: [
       {
         id: "oral-check",
@@ -1898,6 +1923,7 @@ export function createCS2000PolicyTemplate(options: { retakesBindingFrom?: strin
     version: 1,
     bonus_projection_mode: "assume_available",
     fallback_grade: "F",
+    instructor_display: { cell_style: "pill", row_style: "borders" },
     shared_retake_budgets: [
       {
         id: "final-retakes",
@@ -2002,6 +2028,7 @@ export function createCS2100PolicyTemplate(): GradebookGradingPolicyV1 {
     version: 1,
     bonus_projection_mode: "assume_available",
     fallback_grade: "F",
+    instructor_display: { cell_style: "pill", row_style: "borders" },
     modifiers: [
       {
         id: "lecture-activity-bump",

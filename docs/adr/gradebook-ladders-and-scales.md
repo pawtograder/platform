@@ -147,7 +147,11 @@ gradebooks refresh immediately without a reload.
   `Missing / closed blank`), horizontally pinned standing columns (which unpin cleanly on narrow
   viewports), sticky group labels, per-column scale distribution headers, a `StudentProgressInspector`
   dialog (`Progress` + `Preview Student View` tabs), and a `GradingPolicyDialog` editor with live
-  zod validation and built-in CS 4130 / CS 2000 / CS 2100 templates.
+  zod validation and built-in CS 4130 / CS 2000 / CS 2100 templates. Optional
+  `grading_policy.instructor_display` (`cell_style`: `"pill" | "tint" | "text"`, `row_style`:
+  `"borders" | "clean" | "zebra"`, `show_header_distributions`) lets courses customize instructor
+  table styling in JSONB, defaulting to semantic pills on neutral bordered rows so row lines carry
+  cleanly across collapsed groups and scaled columns.
 - **Grade masking:** When instructor grade obfuscation is active (`useCanShowGradeFor`), the triage
   bar, header scale distributions, and student inspector hide grade-derived summaries until an
   individual student is explicitly revealed.
