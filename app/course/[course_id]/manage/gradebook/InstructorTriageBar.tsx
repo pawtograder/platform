@@ -91,7 +91,7 @@ export function InstructorTriageBar({
   const filters = triageFiltersFor(hasPolicy);
   const all = [...triage.values()];
   return (
-    <HStack role="group" aria-label="Triage filters" gap={1.5} flexWrap="wrap" py={2}>
+    <HStack role="group" aria-label="Triage filters" gap={1.5} flexWrap="wrap" py={2} px={2}>
       <Text fontSize="xs" fontWeight="bold" color="fg.muted" textTransform="uppercase" letterSpacing="wider" mr={1}>
         Triage
       </Text>

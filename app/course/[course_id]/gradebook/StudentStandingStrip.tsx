@@ -102,7 +102,7 @@ export function StudentStandingStrip() {
     cards.push(
       <KpiCard
         key="headline"
-        label={finished ? "Course letter" : "Best reachable"}
+        label={finished ? "Locked-in letter" : "Best reachable"}
         tag={
           withBonus ? (
             <TonePill tone="bonus" fontSize="2xs" px={1.5}>

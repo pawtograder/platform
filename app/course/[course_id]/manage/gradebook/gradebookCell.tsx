@@ -202,8 +202,18 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
           </Box>
         </Float>
       )}
-      {/* One line, truncated: a long label never wraps past the virtualized row height. */}
-      <Text truncate title={typeof renderedText === "string" ? renderedText : undefined}>
+      {/* One line, truncated: a long label never wraps past the virtualized row height. Leaves room
+          for the corner marker, which otherwise sits on the last digit of a right-aligned score. */}
+      <Text
+        truncate
+        title={typeof renderedText === "string" ? renderedText : undefined}
+        pr={
+          canShowGradeFor &&
+          (isSpecial || studentGradebookColumn?.incomplete_values || studentGradebookColumn?.is_recalculating)
+            ? 2.5
+            : undefined
+        }
+      >
         {renderedText}
       </Text>
     </Box>

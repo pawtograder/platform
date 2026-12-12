@@ -408,10 +408,12 @@ function canEditColumn(column: GradebookColumn) {
  */
 function IncompleteValuesNote({
   incompleteValues,
-  column_id
+  column_id,
+  private_profile_id
 }: {
   incompleteValues: IncompleteValuesAdvice;
   column_id: number;
+  private_profile_id: string;
 }) {
   const controller = useGradebookController();
   const column = useGradebookColumn(column_id);
@@ -421,8 +423,19 @@ function IncompleteValuesNote({
     return map;
   }, [controller.columns]);
   const nameOf = useCallback((slug: string) => columnsBySlug.get(slug)?.name ?? slug, [columnsBySlug]);
-  const missing = [...new Set(incompleteValues.missing?.gradebook_columns ?? [])];
-  const pending = [...new Set(incompleteValues.not_released?.gradebook_columns ?? [])];
+  // The recalculation records any blank dependency as "missing". A blank in a column that is still
+  // open, and not marked missing for this student, is an item nobody has graded yet: a projection.
+  const recordedMissing = [...new Set(incompleteValues.missing?.gradebook_columns ?? [])];
+  const notYetGraded = (slug: string) => {
+    const dep = columnsBySlug.get(slug);
+    if (!dep || dep.is_locked === true) return false;
+    const cell = controller.getGradebookColumnStudent(dep.id, private_profile_id);
+    return cell?.is_missing !== true;
+  };
+  const missing = recordedMissing.filter((slug) => !notYetGraded(slug));
+  const pending = [
+    ...new Set([...(incompleteValues.not_released?.gradebook_columns ?? []), ...recordedMissing.filter(notYetGraded)])
+  ];
 
   // The direct, required dependencies: an optional one never makes the value incomplete.
   const dependencyIds = (column.dependencies as { gradebook_columns?: number[] } | null)?.gradebook_columns ?? [];
@@ -457,10 +470,10 @@ function IncompleteValuesNote({
               <Icon
                 fontSize="sm"
                 as={isWarning ? FaExclamationTriangle : LuInfo}
-                color={isWarning ? "fg.warning" : "fg.muted"}
+                color={isWarning ? "orange.fg" : "fg.muted"}
                 aria-hidden="true"
               />
-              <Text fontSize="xs" color={isWarning ? "fg.warning" : "fg.muted"} fontWeight="medium">
+              <Text fontSize="xs" color={isWarning ? "orange.fg" : "fg.muted"} fontWeight="medium">
                 {title}
               </Text>
             </HStack>
@@ -667,7 +680,11 @@ function GradebookCard({
         <Markdown style={COLUMN_DESCRIPTION_STYLE}>{column.description}</Markdown>
       </Box>
       {hasIncompleteValues && (
-        <IncompleteValuesNote incompleteValues={incompleteValues as IncompleteValuesAdvice} column_id={column.id} />
+        <IncompleteValuesNote
+          incompleteValues={incompleteValues as IncompleteValuesAdvice}
+          column_id={column.id}
+          private_profile_id={private_profile_id}
+        />
       )}
     </Card.Root>
   );
@@ -710,7 +727,7 @@ function GroupHeader({
           {name}
         </Text>
         {columnCount > 1 && (
-          <Text as="span" fontSize="xs" color="fg.subtle" whiteSpace="nowrap">
+          <Text as="span" fontSize="xs" color="fg.muted" whiteSpace="nowrap">
             {columnCount} {pluralize(countNoun, columnCount)}
           </Text>
         )}
@@ -814,7 +831,13 @@ function CollapsedGroupColumn({
 /** Status counts of a group's scaled columns for the header, such as "4/5 Met". */
 function GroupStatusRollup({ columns }: { columns: GradebookColumn[] }) {
   const { valueOf } = useStudentGradebook();
-  const summary = summarizeStatusCounts(columns.map((c) => ({ scale: scaleForColumn(c), score: valueOf(c.id).score })));
+  // A blank optional item (an oral check nobody needs) is not "upcoming" work: leave it out.
+  const summary = summarizeStatusCounts(
+    columns
+      .map((c) => ({ column: c, score: valueOf(c.id).score }))
+      .filter(({ column, score }) => !(column.optional_for_completeness && (score === null || score === undefined)))
+      .map(({ column, score }) => ({ scale: scaleForColumn(column), score }))
+  );
   if (!summary) return null;
   return (
     <ReportBlock>
@@ -823,12 +846,29 @@ function GroupStatusRollup({ columns }: { columns: GradebookColumn[] }) {
   );
 }
 
-type RollupKind = { kind: "column"; column: GradebookColumn } | { kind: "counts" } | null;
+/** How much of a numeric group is graded, such as "6/10 graded". */
+function GroupGradedRollup({ columns }: { columns: GradebookColumn[] }) {
+  const { valueOf } = useStudentGradebook();
+  const graded = columns.filter((c) => {
+    const score = valueOf(c.id).score;
+    return score !== null && score !== undefined;
+  }).length;
+  return (
+    <ReportBlock>
+      <Text as="span" fontSize="xs" color="fg.muted" whiteSpace="nowrap">
+        {graded}/{columns.length} graded
+      </Text>
+    </ReportBlock>
+  );
+}
+
+type RollupKind = { kind: "column"; column: GradebookColumn } | { kind: "counts" } | { kind: "graded" } | null;
 
 /**
  * What a group's header summarizes, in the redesigned view: its summary column (or a topic's
  * standing) when the viewer can see it, else status counts when its columns have scales (or the
- * group asks for counts). Null keeps the old behavior: a collapsed group shows one of its cards.
+ * group asks for counts), else how many of its items are graded. Null ("latest", or a topic with
+ * no visible standing) keeps the old behavior: a collapsed group shows one of its cards.
  */
 function rollupFor(group: GroupedColumnsEntry<GradebookColumn>, columnsById: Map<number, GradebookColumn>): RollupKind {
   if (group.standingColumnId != null) {
@@ -842,7 +882,8 @@ function rollupFor(group: GroupedColumnsEntry<GradebookColumn>, columnsById: Map
   }
   if (mode === "latest") return null;
   if (group.columns.some((c) => scaleForColumn(c) !== null)) return { kind: "counts" };
-  return null;
+  // A numeric group: say how much is graded rather than showing one arbitrary item.
+  return group.topicId == null ? { kind: "graded" } : null;
 }
 
 type GradebookView = "topics" | "groups";
@@ -1023,6 +1064,8 @@ export function WhatIf({ private_profile_id, whatIfEnabled }: { private_profile_
               <StudentColumnValue column={rollup.column} />
             ) : rollup?.kind === "counts" ? (
               <GroupStatusRollup columns={group.columns} />
+            ) : rollup?.kind === "graded" ? (
+              <GroupGradedRollup columns={group.columns} />
             ) : undefined
           }
         />

@@ -180,7 +180,7 @@ export function StudentTopicMatrix({ matrix }: { matrix: TopicMatrix<GradebookCo
                     <Table.Cell key={g.id} textAlign="center">
                       {cells.length === 0 ? (
                         <>
-                          <chakra.span color="fg.subtle" aria-hidden="true">
+                          <chakra.span color="fg.muted" aria-hidden="true">
                             —
                           </chakra.span>
                           <chakra.span srOnly>Not part of this milestone</chakra.span>

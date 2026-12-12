@@ -176,6 +176,19 @@ import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 const GRADE_COL_WIDTH = 120;
+/** Widest a scaled column grows by default to fit its longest label. */
+const SCALED_COL_MAX_WIDTH = 190;
+
+/**
+ * Default width of a column: wide enough that its longest scale label ("Below Pass", "Needs
+ * follow-up") shows whole in a cell pill instead of truncating to "Below P…".
+ */
+function defaultColumnWidth(column: Parameters<typeof scaleForColumn>[0]): number {
+  const scale = scaleForColumn(column);
+  if (!scale) return GRADE_COL_WIDTH;
+  const longest = Math.max(...scale.entries.map((e) => e.label.length));
+  return Math.min(SCALED_COL_MAX_WIDTH, Math.max(GRADE_COL_WIDTH, Math.ceil(longest * 8.5 + 48)));
+}
 
 /** Line clamp for gradebook column header titles (see GradebookColumnHeader / GenericGradebookColumnHeader). */
 const GRADE_HEADER_MAX_TITLE_LINES = 2;
@@ -3300,7 +3313,19 @@ export default function GradebookTable() {
   // Column resize state: committed widths (triggers re-render) + live ref (no re-render during drag)
   const [columnWidths, setColumnWidths] = useState<Record<string, number>>({});
   const liveWidthsRef = useRef<Map<string, number>>(new Map());
-  const getColWidth = useCallback((colId: string): number => columnWidths[colId] ?? GRADE_COL_WIDTH, [columnWidths]);
+  const defaultWidths = useMemo(
+    () => new Map(gradebookColumns.map((c) => [c.id, defaultColumnWidth(c)])),
+    [gradebookColumns]
+  );
+  const getColWidth = useCallback(
+    (colId: string): number => {
+      const committed = columnWidths[colId];
+      if (committed !== undefined) return committed;
+      const id = gradebookColumnIdOf(colId);
+      return (id !== null ? defaultWidths.get(id) : undefined) ?? GRADE_COL_WIDTH;
+    },
+    [columnWidths, defaultWidths]
+  );
 
   const scrollableWidth = useMemo(
     () => scrollableLeafColumns.reduce((sum, col) => sum + getColWidth(col.id), 0),
@@ -4119,6 +4144,7 @@ export default function GradebookTable() {
                             style={{ overflow: "clip" }}
                             px={1}
                             title={`${label} · ${countText}`}
+                            data-gradebook-header-unit=""
                           >
                             {/* The label sticks just right of the frozen columns, so a wide group stays named while
                                 its columns scroll past. A collapsed group is one column wide: the label truncates
@@ -4143,8 +4169,9 @@ export default function GradebookTable() {
                               <Text fontWeight="bold" fontSize="sm" color="fg.muted" truncate minW={0}>
                                 {label}
                               </Text>
-                              {!seg.isCollapsed && (
-                                <Box as="span" fontSize="xs" color="fg.subtle" whiteSpace="nowrap" flexShrink={0}>
+                              {/* A one-column group is as wide as its name; the count would only crowd it out. */}
+                              {!seg.isCollapsed && seg.itemCount > 1 && (
+                                <Box as="span" fontSize="xs" color="fg.muted" whiteSpace="nowrap" flexShrink={0}>
                                   {countText}
                                 </Box>
                               )}

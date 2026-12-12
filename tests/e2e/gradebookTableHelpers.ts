@@ -23,6 +23,16 @@ export async function headerUnits(page: Page): Promise<string[]> {
     );
 }
 
+/** Group/topic header titles in the instructor table, left to right: "Labs · 4 columns". */
+export async function headerUnitTitles(page: Page): Promise<string[]> {
+  return tableRegion(page)
+    .locator("thead tr")
+    .first()
+    .evaluate((row) =>
+      Array.from(row.querySelectorAll("[data-gradebook-header-unit]")).map((el) => el.getAttribute("title") ?? "")
+    );
+}
+
 /** Settled virtualized table: same row transforms and scroll offsets on two animation frames. */
 export async function waitForVirtualizerIdle(page: Page) {
   // Forget the previous call's signature. Expanding groups or switching views changes columns but
@@ -162,10 +172,10 @@ export async function waitForToastsGone(page: Page) {
   await expect(page.locator('[data-scope="toast"][data-state="open"]')).toHaveCount(0, { timeout: 15_000 });
 }
 
-export async function openInstructorGradebook(page: Page, courseId: number) {
+export async function openInstructorGradebook(page: Page, courseId: number, studentCount = 6) {
   await page.goto(`/course/${courseId}/manage/gradebook`);
   await expect(tableRegion(page)).toBeVisible({ timeout: 60_000 });
-  await expect(page.getByText(/Showing 6 students/)).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText(`Showing ${studentCount} students`)).toBeVisible({ timeout: 60_000 });
   await waitForVirtualizerIdle(page);
 }
 

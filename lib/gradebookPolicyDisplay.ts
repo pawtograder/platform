@@ -126,6 +126,13 @@ export function summarizeStatusCounts(items: StatusItem[]): StatusSummary | null
       ? "success"
       : "neutral");
 
+  // One scaled item: its label says it all ("Met", "Pass not yet met"), not "1/1 Met" or
+  // "1 Pass not yet met".
+  if (scaled.length === 1) {
+    const entry = resolved[0];
+    return { text: entry ? entry.label : "Upcoming", tone, graded: graded.length, total: 1 };
+  }
+
   const signature = (s: GradebookColumnScaleV1) => JSON.stringify(s.entries.map((e) => [e.value, e.label]));
   const first = signature(scaled[0].scale);
   const binary = scaled[0].scale.entries.length === 2 && scaled.every((i) => signature(i.scale) === first);
@@ -155,17 +162,39 @@ export function summarizeStatusCounts(items: StatusItem[]): StatusSummary | null
   return { text: parts.join(" · "), tone, graded: graded.length, total: scaled.length };
 }
 
-/** Class-wide distribution for a scaled column header: "13✓ · 2✗". */
+/**
+ * Each entry's mark in a distribution: its glyph while every glyph in the scale is distinct, else
+ * a short form of the label, so "Distinction", "Credit" and "Pass" (all success) never read as
+ * "1✓ · 2✓ · 9✓".
+ */
+function distributionMarks(scale: GradebookColumnScaleV1): Map<number, string> {
+  const glyphs = scale.entries.map((e) => entryGlyph(e));
+  if (new Set(glyphs).size === glyphs.length) return new Map(scale.entries.map((e, i) => [e.value, glyphs[i]]));
+  const initials = scale.entries.map(
+    (e) =>
+      e.short_label ??
+      e.label
+        .split(/[\s-]+/)
+        .filter(Boolean)
+        .map((w) => w[0].toUpperCase())
+        .join("")
+  );
+  const marks = new Set(initials).size === initials.length ? initials : scale.entries.map((e) => e.label);
+  return new Map(scale.entries.map((e, i) => [e.value, ` ${marks[i]}`]));
+}
+
+/** Class-wide distribution for a scaled column header: "13✓ · 2✗", or "1 D · 2 C · 9 P · 2 BP". */
 export function distributionText(scale: GradebookColumnScaleV1, scores: (number | null | undefined)[]): string {
   const counts = new Map<number, number>();
   for (const s of scores) {
     const e = resolveScaleEntry(scale, s ?? null);
     if (e) counts.set(e.value, (counts.get(e.value) ?? 0) + 1);
   }
+  const marks = distributionMarks(scale);
   return [...scale.entries]
     .sort((a, b) => b.value - a.value)
     .filter((e) => counts.get(e.value))
-    .map((e) => `${counts.get(e.value)}${entryGlyph(e)}`)
+    .map((e) => `${counts.get(e.value)}${marks.get(e.value)}`)
     .join(" · ");
 }
 
