@@ -1522,6 +1522,30 @@ describe("reachability and guaranteed grades", () => {
       ]
     };
     expect(evaluateGradingPolicy(compatible, cols, { a: null }).headlineGrade).toBe("A");
+
+    // 12 open items (4096 combinations) with compatible `== 0` and `>= 0`: O(N) shared-candidate fast path succeeds.
+    const twelveCols: GradingPolicyColumn[] = Array.from({ length: 12 }, (_, i) => ({
+      slug: `q-${i + 1}`,
+      name: `Q${i + 1}`,
+      max_score: 1,
+      is_locked: false
+    }));
+    const twelveCompatible: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_least", targets: ["q-*"], threshold: { op: "==", value: 0 }, min_count: 12 },
+            { kind: "count_at_least", targets: ["q-*"], threshold: { op: ">=", value: 0 }, min_count: 12 }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    expect(evaluateGradingPolicy(twelveCompatible, twelveCols, {}).headlineGrade).toBe("A");
   });
 
   test("a blank open bonus source whose max_score cannot reach its threshold is forfeited", () => {

@@ -1290,6 +1290,7 @@ type TierScenarioResult = {
   retakesNeeded: Record<string, number>;
   budgetOk: boolean;
   requirementsOk: boolean;
+  jointIndeterminate?: boolean;
   direct: boolean;
   lockedIn: boolean;
 };
@@ -1359,20 +1360,23 @@ function evalTierRequirements(ctx: Context, tier: GradebookTierV1, items: Map<st
   return { requirements, retakesNeeded, budgetOk, requirementsOk };
 }
 
+type JointAssignmentResult = "ok" | "impossible" | "indeterminate";
+
 /**
  * When multiple requirements in one tier constrain the same open item and at least one constraint
  * is non-monotone (e.g. `== 1` and `== 2`), verify that a single score assignment per contested
  * item satisfies every requirement and retake budget simultaneously.
  */
-function hasJointScoreAssignment(
+function checkJointScoreAssignment(
   ctx: Context,
   tier: GradebookTierV1,
   items: Map<string, ItemValue>,
   scenario: Scenario
-): boolean {
+): JointAssignmentResult {
   const refCounts = new Map<string, number>();
   const nonMonotone = new Set<string>();
   const slugThresholds = new Map<string, number[]>();
+  const slugReqs = new Map<string, GradebookRequirementV1[]>();
   const addThreshold = (slug: string, value: number) => {
     const arr = slugThresholds.get(slug) ?? [];
     arr.push(value);
@@ -1384,6 +1388,9 @@ function hasJointScoreAssignment(
       const item = items.get(slug);
       if (!item || (item.status !== "upcoming" && item.status !== "improvable")) continue;
       refCounts.set(slug, (refCounts.get(slug) ?? 0) + 1);
+      const reqs = slugReqs.get(slug) ?? [];
+      reqs.push(req);
+      slugReqs.set(slug, reqs);
       const maxVal = item.scale ? Math.max(...item.scale.entries.map((e) => e.value)) : Math.max(0, item.maxScore);
       if (req.kind === "count_at_least") {
         addThreshold(slug, req.threshold.value);
@@ -1408,29 +1415,79 @@ function hasJointScoreAssignment(
     }
   }
   const contested = [...nonMonotone].filter((slug) => (refCounts.get(slug) ?? 0) >= 2);
-  if (contested.length === 0) return true;
+  if (contested.length === 0) return "ok";
+
   const candidateLists = contested.map((slug) => {
     const item = items.get(slug)!;
     const raw = improvableScores(item, slugThresholds.get(slug) ?? []);
-    const unique = [...new Set(raw)];
+    const unique = [...new Set(raw)].sort((a, b) => b - a);
     return { slug, item, values: unique };
   });
+
+  const satisfiesAllPredicates = (slug: string, val: number): boolean => {
+    for (const req of slugReqs.get(slug) ?? []) {
+      if (req.kind === "count_at_least" && !compare(val, req.threshold.op, req.threshold.value)) return false;
+      if (req.kind === "count_at_most") {
+        const grouped = new Set((req.shared_groups ?? []).flatMap((g) => ctx.expand(g.slugs).slugs));
+        if (!grouped.has(slug) && compare(val, req.threshold.op, req.threshold.value)) return false;
+        for (const g of req.shared_groups ?? []) {
+          if (ctx.expand(g.slugs).slugs.includes(slug) && compare(val, g.fail_op, g.fail_value)) return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  const verifyAssignment = (assigned: Map<string, ItemValue>, usedByBudget: Map<string, number>): boolean => {
+    const check = evalTierRequirements(ctx, tier, assigned, scenario);
+    if (!check.requirementsOk) return false;
+    for (const [budgetId, budget] of ctx.budgets) {
+      const extra = usedByBudget.get(budgetId) ?? 0;
+      const needed = (check.retakesNeeded[budgetId] ?? 0) + extra;
+      if (needed > budget.capacity) return false;
+    }
+    return true;
+  };
+
+  const countUpgrades = (assigned: Map<string, ItemValue>): Map<string, number> => {
+    const used = new Map<string, number>();
+    for (const { slug, item } of candidateLists) {
+      const val = assigned.get(slug)?.score;
+      if (
+        item.status === "improvable" &&
+        item.score !== null &&
+        val !== null &&
+        val !== undefined &&
+        val > item.score + EPS
+      ) {
+        for (const [budgetId, budget] of ctx.budgets) {
+          if (budget.targets.has(slug)) used.set(budgetId, (used.get(budgetId) ?? 0) + 1);
+        }
+      }
+    }
+    return used;
+  };
+
+  // O(N) fast path: pick the highest candidate per contested slug that satisfies every predicate
+  // on that slug (e.g. `== 0` and `>= 0` over 12+ items both pass at 0 without exponential search).
+  const preferred = new Map(items);
+  let allHaveShared = true;
+  for (const { slug, item, values } of candidateLists) {
+    const shared = values.find((v) => satisfiesAllPredicates(slug, v));
+    if (shared !== undefined) preferred.set(slug, { ...item, status: "locked", score: shared });
+    else allHaveShared = false;
+  }
+  if (allHaveShared && verifyAssignment(preferred, countUpgrades(preferred))) return "ok";
+
   let totalCombinations = 1;
   for (const entry of candidateLists) {
     totalCombinations *= entry.values.length;
-    if (totalCombinations > 2048) return false;
+    if (totalCombinations > 2048) return "indeterminate";
   }
   const assigned = new Map(items);
   const search = (idx: number, usedByBudget: Map<string, number>): boolean => {
     if (idx === candidateLists.length) {
-      const check = evalTierRequirements(ctx, tier, assigned, scenario);
-      if (!check.requirementsOk) return false;
-      for (const [budgetId, budget] of ctx.budgets) {
-        const extra = usedByBudget.get(budgetId) ?? 0;
-        const needed = (check.retakesNeeded[budgetId] ?? 0) + extra;
-        if (needed > budget.capacity) return false;
-      }
-      return true;
+      return verifyAssignment(assigned, usedByBudget);
     }
     const { slug, item, values } = candidateLists[idx];
     for (const val of values) {
@@ -1455,7 +1512,7 @@ function hasJointScoreAssignment(
     assigned.set(slug, item);
     return false;
   };
-  return search(0, new Map());
+  return search(0, new Map()) ? "ok" : "impossible";
 }
 
 function evaluateTierInScenario(
@@ -1470,13 +1527,14 @@ function evaluateTierInScenario(
     budgetOk,
     requirementsOk: rawRequirementsOk
   } = evalTierRequirements(ctx, tier, items, scenario);
-  const jointOk = rawRequirementsOk && budgetOk ? hasJointScoreAssignment(ctx, tier, items, scenario) : true;
-  const requirementsOk = rawRequirementsOk && jointOk;
+  const joint = rawRequirementsOk && budgetOk ? checkJointScoreAssignment(ctx, tier, items, scenario) : "ok";
+  const requirementsOk = rawRequirementsOk && joint === "ok";
   return {
     requirements: requirements.map(({ retakes: _retakes, ...result }) => result),
     retakesNeeded,
     budgetOk,
     requirementsOk,
+    jointIndeterminate: joint === "indeterminate",
     direct: requirementsOk && budgetOk,
     lockedIn: requirements.every((r) => r.lockedIn)
   };
@@ -1845,7 +1903,7 @@ function evaluateStudentPolicy(
         });
         if (via.length === 0) via = nonStepLiftIds;
       }
-    } else if (p.requirements.some((requirement) => requirement.unknownSlugs?.length)) {
+    } else if (p.jointIndeterminate || p.requirements.some((requirement) => requirement.unknownSlugs?.length)) {
       status = "indeterminate";
     } else {
       status = "unreachable";
