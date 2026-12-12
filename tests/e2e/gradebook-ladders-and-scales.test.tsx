@@ -261,8 +261,9 @@ test.describe("Gradebook ladders: CS 4130 bands, grading week", () => {
     await expect(
       region.getByRole("region", { name: "Standing summary" }).getByRole("group", { name: "Locked-in letter" })
     ).toContainText("B");
-    // Kai passed the exam, so the oral rescue has nothing to do.
-    await expect(region.getByRole("button", { name: /^Oral check: Not needed/ })).toBeVisible();
+    // Kai passed the exam, so the oral rescue has nothing to do and renders as a static badge.
+    await expect(region.getByText("Not needed")).toBeVisible();
+    await expect(region.getByRole("button", { name: /^Oral check: Not needed/ })).toHaveCount(0);
     await expect(region.getByText("Active cap")).toBeVisible();
     const band = region.getByRole("group", { name: "Band" });
     await expect(band).toContainText("Distinction");
