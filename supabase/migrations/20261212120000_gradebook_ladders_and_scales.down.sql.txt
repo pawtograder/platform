@@ -8,7 +8,9 @@
 DROP POLICY IF EXISTS "Gradebook managers can edit the grading policy" ON public.gradebooks;
 REVOKE UPDATE (grading_policy) ON public.gradebooks FROM authenticated;
 -- Restore the table-level grant from 20250614231720 (with no UPDATE policy it allows nothing).
-GRANT UPDATE ON public.gradebooks TO anon, authenticated;
+GRANT UPDATE ON TABLE public.gradebooks TO authenticated;
+DROP TRIGGER IF EXISTS broadcast_gradebook_policy_change ON public.gradebooks;
+DROP FUNCTION IF EXISTS public.broadcast_gradebook_policy_change();
 ALTER TABLE public.gradebooks DROP CONSTRAINT IF EXISTS gradebooks_grading_policy_check;
 ALTER TABLE public.gradebooks DROP COLUMN IF EXISTS grading_policy;
 
@@ -18,6 +20,42 @@ ALTER TABLE public.gradebook_column_groups DROP CONSTRAINT IF EXISTS gradebook_c
 ALTER TABLE public.gradebook_column_groups DROP CONSTRAINT IF EXISTS gradebook_column_groups_collapsed_mode_check;
 ALTER TABLE public.gradebook_column_groups DROP COLUMN IF EXISTS collapsed_mode;
 ALTER TABLE public.gradebook_column_groups DROP COLUMN IF EXISTS summary_column_id;
+
+CREATE OR REPLACE FUNCTION public.recalculate_gradebook_column_for_all_students_statement() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path = public, pg_temp
+    AS $$
+DECLARE
+  rows_to_enqueue jsonb[];
+  row_rec RECORD;
+BEGIN
+  rows_to_enqueue := ARRAY[]::jsonb[];
+
+  FOR row_rec IN (
+    SELECT DISTINCT gcs.class_id, gcs.gradebook_id, gcs.student_id, gcs.is_private
+    FROM new_table n
+    JOIN old_table o ON n.id = o.id
+    JOIN public.gradebook_column_students gcs ON gcs.gradebook_column_id = n.id
+    WHERE n.score_expression IS DISTINCT FROM o.score_expression
+       OR n.instructor_only IS DISTINCT FROM o.instructor_only
+  ) LOOP
+    rows_to_enqueue := array_append(rows_to_enqueue,
+      jsonb_build_object(
+        'class_id', row_rec.class_id,
+        'gradebook_id', row_rec.gradebook_id,
+        'student_id', row_rec.student_id,
+        'is_private', row_rec.is_private
+      )
+    );
+  END LOOP;
+
+  IF array_length(rows_to_enqueue, 1) > 0 THEN
+    PERFORM public.enqueue_gradebook_row_recalculation_batch(rows_to_enqueue);
+  END IF;
+
+  RETURN NULL;
+END;
+$$;
 
 ALTER TABLE public.gradebook_columns DROP CONSTRAINT IF EXISTS gradebook_columns_pin_order_check;
 ALTER TABLE public.gradebook_columns DROP CONSTRAINT IF EXISTS gradebook_columns_scale_check;

@@ -1,3 +1,4 @@
+/// <reference lib="deno.ns" />
 import { assertEquals } from "jsr:@std/assert@^1";
 import { dedupeIncompleteValues, pickPreferredGradebookValue, pushMissingDependenciesToContext } from "./shared.ts";
 
@@ -8,7 +9,12 @@ import { dedupeIncompleteValues, pickPreferredGradebookValue, pushMissingDepende
 const dep = (
   column_slug: string,
   score: number | null,
-  extra: { is_missing?: boolean; optional_for_completeness?: boolean | null; incomplete_values?: unknown } = {}
+  extra: {
+    is_missing?: boolean;
+    is_excused?: boolean;
+    optional_for_completeness?: boolean | null;
+    incomplete_values?: unknown;
+  } = {}
 ) => ({ column_slug, score, score_override: null, is_missing: extra.is_missing ?? false, ...extra });
 
 const missingOf = (ctx: { incomplete_values: { missing?: { gradebook_columns?: string[] } } | null }) =>
@@ -70,4 +76,17 @@ Deno.test("pickPreferredGradebookValue keeps the optional flag from the base row
   const picked = pickPreferredGradebookValue(override, base);
   assertEquals(picked?.score, 5);
   assertEquals(picked?.optional_for_completeness, true);
+});
+
+Deno.test("excused score does not propagate a direct or nested missing dependency", () => {
+  const ctx: { incomplete_values: null } = { incomplete_values: null };
+  pushMissingDependenciesToContext(
+    ctx,
+    dep("excused", null, {
+      is_excused: true,
+      is_missing: true,
+      incomplete_values: { missing: { gradebook_columns: ["child"] } }
+    })
+  );
+  assertEquals(ctx.incomplete_values, null);
 });

@@ -15,6 +15,7 @@ export type GradebookColumnDependencyValue = {
   score: number | null;
   score_override: number | null;
   is_missing?: boolean | null;
+  is_excused?: boolean | null;
   column_slug: string;
   incomplete_values?: unknown | null;
   /**
@@ -67,8 +68,7 @@ export function pushMissingDependenciesToContext(
 ): void {
   const values = Array.isArray(valueOrValues) ? valueOrValues : [valueOrValues];
   for (const value of values) {
-    if (!value) continue;
-    if (isOptionalForCompleteness(value)) continue;
+    if (!value || value.is_excused || isOptionalForCompleteness(value)) continue;
 
     if (value.is_missing || (value.score === null && value.score_override === null)) {
       ensureMissingColumns(context).push(value.column_slug);

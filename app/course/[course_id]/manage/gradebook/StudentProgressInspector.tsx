@@ -1,9 +1,10 @@
 "use client";
 
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
-import { TonePill } from "@/components/gradebook/TonePill";
+import { GRADEBOOK_WARNING_COLOR, TonePill } from "@/components/gradebook/TonePill";
 import { DialogCloseTrigger } from "@/components/ui/dialog";
 import PersonName from "@/components/ui/person-name";
+import { useCanShowGradeFor } from "@/hooks/useCourseController";
 import { useGradebookController, useStudentDetailView } from "@/hooks/useGradebook";
 import { GradebookWhatIfProvider } from "@/hooks/useGradebookWhatIf";
 import {
@@ -16,21 +17,20 @@ import {
   gradeTone,
   modifierBadge,
   prescriptionKind,
-  scaleForColumn,
   tierBadge,
   type StudentTriage
 } from "@/lib/gradebookPolicyDisplay";
 import type { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
 import { Box, chakra, Dialog, Heading, HStack, Portal, SimpleGrid, Tabs, Text, VStack } from "@chakra-ui/react";
 import type { ReactNode } from "react";
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { WhatIf } from "../../gradebook/whatIf";
-import { staffCellValue } from "./InstructorTriageBar";
+import { staffStudentValues, useStudentTriage, type GradebookScales } from "./InstructorTriageBar";
 
 const KIND_COLOR = {
   met: "fg.success",
   need: "fg",
-  warn: "fg.warning",
+  warn: GRADEBOOK_WARNING_COLOR,
   danger: "fg.error",
   bonus: "purple.fg"
 } as const;
@@ -88,7 +88,7 @@ function PolicyBreakdown({
   const definitions = new Map(policy.modifiers.map((m) => [m.id, m]));
   const target = evaluation.tiers.find((t) => t.isHeadline);
   const fallback = target
-    ? evaluation.tiers.find((t) => t.index > target.index && t.status !== "unreachable")
+    ? evaluation.tiers.find((t) => t.index > target.index && t.status !== "unreachable" && t.status !== "indeterminate")
     : undefined;
   const flags = FLAG_LABELS.filter(([key]) => evaluation.triageFlags[key]);
   return (
@@ -149,30 +149,44 @@ function PolicyBreakdown({
         </MiniBox>
       )}
       {evaluation.unknownSlugs.length > 0 && (
-        <Text fontSize="xs" color="fg.warning">
-          The policy names columns this gradebook does not have: {evaluation.unknownSlugs.join(", ")}
+        <Text fontSize="xs" color={GRADEBOOK_WARNING_COLOR}>
+          Required evidence is unavailable: {evaluation.unknownSlugs.join(", ")}
         </Text>
       )}
     </VStack>
   );
 }
 
-function AttentionItems({ studentId, columns }: { studentId: string; columns: GradebookColumn[] }) {
+function AttentionItems({
+  studentId,
+  columns,
+  scales,
+  epoch
+}: {
+  studentId: string;
+  columns: GradebookColumn[];
+  scales: GradebookScales;
+  epoch: number;
+}) {
   const controller = useGradebookController();
   const { danger, warning, missing } = useMemo(() => {
     const out = { danger: [] as string[], warning: [] as string[], missing: [] as string[] };
+    const values = staffStudentValues(controller, studentId);
     for (const c of columns) {
-      const v = staffCellValue(controller, c.id, studentId);
+      const v = values.get(c.id);
+      if (v?.is_excused) continue;
       if (v?.is_missing || (c.is_locked && (v?.score ?? null) === null && !v?.is_excused)) {
         out.missing.push(c.name);
         continue;
       }
-      const entry = resolveScaleEntry(scaleForColumn(c), v?.score ?? null);
+      const entry = resolveScaleEntry(scales.get(c.id), v?.score ?? null);
       if (entry?.tone === "danger") out.danger.push(`${c.name}: ${entry.label}`);
       else if (entry?.tone === "warning") out.warning.push(`${c.name}: ${entry.label}`);
     }
     return out;
-  }, [controller, columns, studentId]);
+    // The epoch tracks changes to the mutable gradebook controller.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [controller, columns, studentId, scales, epoch]);
   const lists: [string, string[], "danger" | "warning"][] = [
     ["Unmet / danger", danger, "danger"],
     ["Follow-up / warning", warning, "warning"],
@@ -187,7 +201,7 @@ function AttentionItems({ studentId, columns }: { studentId: string; columns: Gr
           ) : (
             <VStack as="ul" align="start" gap={0.5} listStyleType="none" m={0} p={0}>
               {items.map((item) => (
-                <chakra.li key={item} color={tone === "danger" ? "fg.error" : "fg.warning"}>
+                <chakra.li key={item} color={tone === "danger" ? "fg.error" : GRADEBOOK_WARNING_COLOR}>
                   {item}
                 </chakra.li>
               ))}
@@ -204,13 +218,34 @@ export function StudentProgressPanel({
   studentId,
   triage,
   policy,
-  columns
+  columns,
+  scales
 }: {
   studentId: string;
   triage: StudentTriage | undefined;
   policy: GradebookGradingPolicyV1 | null;
   columns: GradebookColumn[];
+  scales: GradebookScales;
 }) {
+  const canShow = useCanShowGradeFor(studentId);
+  const controller = useGradebookController();
+  const [epoch, setEpoch] = useState(0);
+  useEffect(() => {
+    if (!canShow) return;
+    return controller.subscribeColumnsForStudent(studentId, () => setEpoch((value) => value + 1));
+  }, [canShow, controller, studentId]);
+  const studentIds = useMemo(() => [studentId], [studentId]);
+  const individualTriage = useStudentTriage({
+    controller,
+    studentIds,
+    columns,
+    scales,
+    policy,
+    epoch,
+    enabled: canShow && !!policy && !triage
+  });
+  if (!canShow) return <Text color="fg.muted">Grades are masked for this student.</Text>;
+  const evaluation = triage?.evaluation ?? individualTriage.get(studentId)?.evaluation;
   return (
     <Tabs.Root defaultValue="progress" variant="line" lazyMount>
       <Tabs.List>
@@ -220,8 +255,8 @@ export function StudentProgressPanel({
       <Tabs.Content value="progress">
         <ReportBlock as="div">
           <VStack align="stretch" gap={3}>
-            {policy && triage?.evaluation ? (
-              <PolicyBreakdown policy={policy} evaluation={triage.evaluation} />
+            {policy && evaluation ? (
+              <PolicyBreakdown policy={policy} evaluation={evaluation} />
             ) : (
               <Text fontSize="sm" color="fg.muted">
                 This gradebook has no grading policy. Add one with the Grading Policy button to see each student&apos;s
@@ -232,7 +267,7 @@ export function StudentProgressPanel({
               <Heading as="h3" size="xs" mb={1.5}>
                 Items needing attention
               </Heading>
-              <AttentionItems studentId={studentId} columns={columns} />
+              <AttentionItems studentId={studentId} columns={columns} scales={scales} epoch={epoch} />
             </Box>
           </VStack>
         </ReportBlock>
@@ -258,11 +293,13 @@ export function StudentProgressPanel({
 export function StudentProgressInspector({
   triage,
   policy,
-  columns
+  columns,
+  scales
 }: {
   triage: Map<string, StudentTriage>;
   policy: GradebookGradingPolicyV1 | null;
   columns: GradebookColumn[];
+  scales: GradebookScales;
 }) {
   const { view, setView } = useStudentDetailView();
   return (
@@ -283,7 +320,14 @@ export function StudentProgressInspector({
             </Dialog.Header>
             <Dialog.Body pb={4}>
               {view && (
-                <StudentProgressPanel studentId={view} triage={triage.get(view)} policy={policy} columns={columns} />
+                <StudentProgressPanel
+                  key={view}
+                  studentId={view}
+                  triage={triage.get(view)}
+                  policy={policy}
+                  columns={columns}
+                  scales={scales}
+                />
               )}
             </Dialog.Body>
           </Dialog.Content>

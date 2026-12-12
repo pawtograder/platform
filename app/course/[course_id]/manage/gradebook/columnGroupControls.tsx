@@ -395,19 +395,23 @@ const COLLAPSED_MODE_OPTIONS: { value: CollapsedMode; label: string; hint: strin
   {
     value: "auto",
     label: "Automatic",
-    hint: "The summary column when one is set and visible; otherwise status counts for labeled columns, else the latest graded column."
+    hint: "Shows a visible summary column. Without one, students see status counts for labeled columns and the instructor table shows the latest graded column."
   },
   {
     value: "summary_column",
     label: "Summary column",
-    hint: "Always the summary column (falls back to Automatic if hidden)."
+    hint: "Shows the chosen summary column where available and otherwise uses Automatic."
   },
   {
     value: "counts",
     label: "Status counts",
-    hint: "Counts of each label, such as “4/5 Met” or “3 Verified · 1 Follow-up”."
+    hint: "Students see label counts or how many items are graded. The instructor table shows the latest graded column."
   },
-  { value: "latest", label: "Latest graded column", hint: "The most recent column that has grades (the old behavior)." }
+  {
+    value: "latest",
+    label: "Latest graded column",
+    hint: "Shows the latest column with a visible score for the student or any student in the instructor table."
+  }
 ];
 
 /**
@@ -459,7 +463,8 @@ export function GroupSummaryDialog({ groupId, name, onClose }: { groupId: number
                   </chakra.label>
                   <Text fontSize="xs" color="fg.muted" mb={1}>
                     Students see it on the group&apos;s header. A column in this group also stands in for the group when
-                    it is collapsed here; a column from elsewhere does not, so the table falls back to Auto.
+                    it is collapsed here. For a summary column outside the group, the table shows the latest graded
+                    group column.
                   </Text>
                   <NativeSelect.Root size="sm">
                     <NativeSelect.Field

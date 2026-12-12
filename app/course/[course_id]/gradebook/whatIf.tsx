@@ -789,31 +789,12 @@ function CollapsedGroupColumn({
   whatIfEnabled: boolean;
   compact?: boolean;
 }) {
-  // For now, let's use a simpler approach that checks just the first and last columns
-  // to avoid React hooks rule violations with dynamic loops
-  const firstGrade = useGradebookColumnStudent(groupColumns[0].id, private_profile_id);
-  const lastGrade = useGradebookColumnStudent(
-    groupColumns.length > 1 ? groupColumns[groupColumns.length - 1].id : groupColumns[0].id,
-    private_profile_id
-  );
-
-  // Determine which column to show: first if no grades anywhere, otherwise last
-  const selectedColumn = useMemo(() => {
-    // Check if any of the checked columns have grades
-    const firstScore = firstGrade?.score_override ?? firstGrade?.score;
-    const lastScore = lastGrade?.score_override ?? lastGrade?.score;
-
-    const hasFirstGrade = firstScore !== null && firstScore !== undefined;
-    const hasLastGrade = lastScore !== null && lastScore !== undefined;
-
-    // If either has a grade, show the last column (preferred when grades exist)
-    if (hasFirstGrade || hasLastGrade) {
-      return groupColumns[groupColumns.length - 1];
-    }
-
-    // No grades found in sampled columns, show first column
-    return groupColumns[0];
-  }, [groupColumns, firstGrade, lastGrade]);
+  const { valueOf } = useStudentGradebook();
+  const selectedColumn =
+    groupColumns.findLast((column) => {
+      const grade = valueOf(column.id);
+      return grade.score != null && (grade.released || grade.isWhatIf) && !grade.is_missing && !grade.is_excused;
+    }) ?? groupColumns[0];
 
   return (
     <GradebookCard
@@ -849,9 +830,10 @@ function GroupStatusRollup({ columns }: { columns: GradebookColumn[] }) {
 /** How much of a numeric group is graded, such as "6/10 graded". */
 function GroupGradedRollup({ columns }: { columns: GradebookColumn[] }) {
   const { valueOf } = useStudentGradebook();
+  if (columns.length <= 1) return null;
   const graded = columns.filter((c) => {
-    const score = valueOf(c.id).score;
-    return score !== null && score !== undefined;
+    const grade = valueOf(c.id);
+    return grade.score != null && (grade.released || grade.isWhatIf) && !grade.is_missing && !grade.is_excused;
   }).length;
   return (
     <ReportBlock>
@@ -870,8 +852,12 @@ type RollupKind = { kind: "column"; column: GradebookColumn } | { kind: "counts"
  * group asks for counts), else how many of its items are graded. Null ("latest", or a topic with
  * no visible standing) keeps the old behavior: a collapsed group shows one of its cards.
  */
-function rollupFor(group: GroupedColumnsEntry<GradebookColumn>, columnsById: Map<number, GradebookColumn>): RollupKind {
-  if (group.standingColumnId != null) {
+function rollupFor(
+  group: GroupedColumnsEntry<GradebookColumn>,
+  columnsById: Map<number, GradebookColumn>,
+  enhanced: boolean
+): RollupKind {
+  if (enhanced && group.standingColumnId != null) {
     const standing = columnsById.get(group.standingColumnId);
     if (standing) return { kind: "column", column: standing };
   }
@@ -883,7 +869,7 @@ function rollupFor(group: GroupedColumnsEntry<GradebookColumn>, columnsById: Map
   if (mode === "latest") return null;
   if (group.columns.some((c) => scaleForColumn(c) !== null)) return { kind: "counts" };
   // A numeric group: say how much is graded rather than showing one arbitrary item.
-  return group.topicId == null ? { kind: "graded" } : null;
+  return group.topicId == null && (enhanced || mode === "counts") ? { kind: "graded" } : null;
 }
 
 type GradebookView = "topics" | "groups";
@@ -1036,7 +1022,7 @@ export function WhatIf({ private_profile_id, whatIfEnabled }: { private_profile_
       // Header group; a one-column group has nothing to collapse.
       const isCollapsible = group.columns.length > 1;
       const isCollapsed = isCollapsible && collapsedGroups.has(groupKey);
-      const rollup = enhanced ? rollupFor(group, columnsById) : null;
+      const rollup = rollupFor(group, columnsById, enhanced);
       const isTopic = group.topicId != null;
       const attempts = isTopic ? group.columns.filter((c) => c.id !== group.standingColumnId) : group.columns;
       // In topic view an attempt is tagged with its milestone; in group view, an item with its topic.
@@ -1091,7 +1077,7 @@ export function WhatIf({ private_profile_id, whatIfEnabled }: { private_profile_
           />
         );
       } else {
-        // Show the appropriate column when collapsed (first if no grades, last if grades exist)
+        // Show the most recent visible score, with the first column as the blank fallback.
         items.push(
           <CollapsedGroupColumn
             key={`collapsed-${groupKey}`}
@@ -1132,20 +1118,27 @@ export function WhatIf({ private_profile_id, whatIfEnabled }: { private_profile_
 
   if (!enhanced) {
     return (
-      <VStack w="100%" maxW="3xl" align="flex-start" role="region" aria-label="Student Gradebook" gap={0}>
-        {!whatIfEnabled && (
-          <Text fontSize="sm" color="fg.muted" px={2} py={2} w="100%">
-            Grade simulations (What If) are not enabled for this course. You can still view released grades below.
-          </Text>
-        )}
-        {/* Expand/Collapse All Buttons */}
-        {expandCollapse && (
-          <Box w="100%" px={2} py={2}>
-            {expandCollapse}
-          </Box>
-        )}
-        {renderedItems}
-      </VStack>
+      <StudentGradebookProvider
+        policy={null}
+        columns={columns}
+        private_profile_id={private_profile_id}
+        whatIfEnabled={whatIfEnabled}
+      >
+        <VStack w="100%" maxW="3xl" align="flex-start" role="region" aria-label="Student Gradebook" gap={0}>
+          {!whatIfEnabled && (
+            <Text fontSize="sm" color="fg.muted" px={2} py={2} w="100%">
+              Grade simulations (What If) are not enabled for this course. You can still view released grades below.
+            </Text>
+          )}
+          {/* Expand/Collapse All Buttons */}
+          {expandCollapse && (
+            <Box w="100%" px={2} py={2}>
+              {expandCollapse}
+            </Box>
+          )}
+          {renderedItems}
+        </VStack>
+      </StudentGradebookProvider>
     );
   }
 

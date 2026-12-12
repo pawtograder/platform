@@ -3,21 +3,19 @@
 import { useGradebookWhatIf } from "@/hooks/useGradebookWhatIf";
 import { useStudentGradebookValues, type StudentEffectiveValue } from "@/hooks/useStudentGradebookValues";
 import {
-  evaluateGradingPolicy,
+  compileGradingPolicy,
   type GradebookGradingPolicyV1,
   type GradingPolicyEvaluation,
   type ModifierState,
   type ProjectionMode
 } from "@/lib/gradebookGradingPolicy";
-import { nextModifierState, policyColumnsFrom, policyValuesFrom, uncappedHeadline } from "@/lib/gradebookPolicyDisplay";
+import { nextModifierState, policyColumnsFrom, policyValuesFrom } from "@/lib/gradebookPolicyDisplay";
 import type { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
 import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
 
 export type StudentPolicyState = {
   policy: GradebookGradingPolicyV1;
   evaluation: GradingPolicyEvaluation;
-  /** The headline with caps cleared, when a cap lowers it ("cap from A"). */
-  uncappedGrade: string | null;
   projectionMode: ProjectionMode;
   setProjectionMode: (mode: ProjectionMode) => void;
   modifierOverrides: Record<string, ModifierState>;
@@ -75,33 +73,29 @@ export function StudentGradebookProvider({
   const projectionMode: ProjectionMode = projectionChoice ?? policy?.bonus_projection_mode ?? "assume_available";
 
   const columnsById = useMemo(() => new Map(columns.map((c) => [c.id, c])), [columns]);
-  const policyColumns = useMemo(() => policyColumnsFrom(columns), [columns]);
+  const evaluate = useMemo(
+    () => (policy ? compileGradingPolicy(policy, policyColumnsFrom(columns)) : null),
+    [policy, columns]
+  );
   const values = useMemo(
-    () => policyValuesFrom(columns, valueOf),
+    () => (evaluate ? policyValuesFrom(columns, valueOf) : {}),
     // valueOf changes with `version`.
-    [columns, valueOf]
+    [columns, valueOf, evaluate]
   );
 
   const evaluation = useMemo(
-    () => (policy ? evaluateGradingPolicy(policy, policyColumns, values, { projectionMode, modifierOverrides }) : null),
-    [policy, policyColumns, values, projectionMode, modifierOverrides]
-  );
-  const uncappedGrade = useMemo(
-    () =>
-      policy && evaluation?.triageFlags.capped
-        ? uncappedHeadline(policy, policyColumns, values, { projectionMode, modifierOverrides })
-        : null,
-    [policy, evaluation, policyColumns, values, projectionMode, modifierOverrides]
+    () => evaluate?.(values, { projectionMode, modifierOverrides }) ?? null,
+    [evaluate, values, projectionMode, modifierOverrides]
   );
 
   const cycleModifier = useCallback(
     (modifierId: string) => {
       const current = evaluation?.modifiers.find((m) => m.id === modifierId);
-      if (!current || !policy) return;
+      if (!current || !evaluate) return;
       const next = nextModifierState(current.state);
       // What the modifier would be with no simulation: when the cycle comes back to it, drop the
       // override so the page shows "no simulation" again.
-      const natural = evaluateGradingPolicy(policy, policyColumns, values, {
+      const natural = evaluate(values, {
         projectionMode,
         modifierOverrides: Object.fromEntries(Object.entries(modifierOverrides).filter(([id]) => id !== modifierId))
       }).modifiers.find((m) => m.id === modifierId)?.state;
@@ -112,7 +106,7 @@ export function StudentGradebookProvider({
         return copy;
       });
     },
-    [evaluation, policy, policyColumns, values, projectionMode, modifierOverrides]
+    [evaluation, evaluate, values, projectionMode, modifierOverrides]
   );
 
   const hasSimulation =
@@ -135,7 +129,6 @@ export function StudentGradebookProvider({
           ? {
               policy,
               evaluation,
-              uncappedGrade,
               projectionMode,
               setProjectionMode,
               modifierOverrides,
@@ -154,7 +147,6 @@ export function StudentGradebookProvider({
       version,
       policy,
       evaluation,
-      uncappedGrade,
       projectionMode,
       modifierOverrides,
       cycleModifier,

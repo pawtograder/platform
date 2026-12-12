@@ -47,11 +47,18 @@ const noGroups: never[] = [];
 const noPolicy = { policy: null, raw: null, error: null };
 let studentGrade: StudentGrade | undefined;
 let submissionStatus: { status: string };
-let controller: { columns: GradebookColumn[]; getRendererForColumn: () => (...args: unknown[]) => string };
+let controller: {
+  columns: GradebookColumn[];
+  getRendererForColumn: () => (...args: unknown[]) => string;
+  subscribeColumnsForStudent: () => () => void;
+  getGradebookColumnStudent: () => unknown;
+};
 let whatIfController: {
   setWhatIfGrade: () => void;
   clearGrade: () => void;
   getIncompleteValues: () => undefined;
+  subscribe: () => () => void;
+  getGrade: () => undefined;
 };
 
 jest.mock("@/hooks/useGradebook", () => ({
@@ -124,7 +131,12 @@ function renderGradebook() {
 function useColumn(next: GradebookColumn) {
   column = next;
   columns = [next];
-  controller = { columns, getRendererForColumn: () => () => "A-" };
+  controller = {
+    columns,
+    subscribeColumnsForStudent: () => () => {},
+    getGradebookColumnStudent: () => studentGrade,
+    getRendererForColumn: () => () => "A-"
+  };
 }
 
 beforeEach(() => {
@@ -134,7 +146,9 @@ beforeEach(() => {
   whatIfController = {
     setWhatIfGrade: () => {},
     clearGrade: () => {},
-    getIncompleteValues: () => undefined
+    getIncompleteValues: () => undefined,
+    subscribe: () => () => {},
+    getGrade: () => undefined
   };
 });
 

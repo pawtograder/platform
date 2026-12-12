@@ -4,7 +4,11 @@
  * progress inspector. The solver itself is covered by gradebook-grading-policy.test.ts; these
  * tests check that the UI feeds it the right values and shows what it returns.
  */
-import { useStudentTriage, InstructorTriageBar } from "@/app/course/[course_id]/manage/gradebook/InstructorTriageBar";
+import {
+  useGradebookScales,
+  useStudentTriage,
+  InstructorTriageBar
+} from "@/app/course/[course_id]/manage/gradebook/InstructorTriageBar";
 import { StudentProgressPanel } from "@/app/course/[course_id]/manage/gradebook/StudentProgressInspector";
 import { WhatIf } from "@/app/course/[course_id]/gradebook/whatIf";
 import type { GradebookController } from "@/hooks/useGradebook";
@@ -16,7 +20,7 @@ import {
 import { triageFiltersFor, type TriageFilterId } from "@/lib/gradebookPolicyDisplay";
 import type { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
 import { useState, useSyncExternalStore, type ReactNode } from "react";
 
 // =============================================================================================
@@ -44,6 +48,12 @@ type Fixture = {
 };
 
 let fx: Fixture;
+let canShowGrades = true;
+const gradeListeners = new Set<() => void>();
+
+jest.mock("@/hooks/useCourseController", () => ({
+  useCanShowGradeFor: () => canShowGrades
+}));
 const gradeKey = (columnId: number, studentId: string) => `${columnId}:${studentId}`;
 
 /** In-memory What-If store with the subset of GradebookWhatIfController the page uses. */
@@ -82,7 +92,15 @@ const controller = {
     return fx.columns;
   },
   getGradebookColumnStudent: (columnId: number, studentId: string) => fx.grades.get(gradeKey(columnId, studentId)),
-  subscribeColumnsForStudent: () => () => {},
+  getColumnsForStudent: (studentId: string) =>
+    fx.columns.flatMap((column) => {
+      const grade = fx.grades.get(gradeKey(column.id, studentId));
+      return grade ? [{ ...grade, gradebook_column_id: column.id }] : [];
+    }),
+  subscribeColumnsForStudent: (_studentId: string, cb: () => void) => {
+    gradeListeners.add(cb);
+    return () => gradeListeners.delete(cb);
+  },
   getRendererForColumn: () => () => ""
 };
 
@@ -413,13 +431,20 @@ describe("Lena (CS 4130, grading week)", () => {
     expect(rung("A")).toHaveAttribute("data-status", "reachable_via_modifier");
     expect(rung("C+")).toHaveAttribute("data-status", "locked_in");
     expect(within(rung("C+")).getByText(/Locked in/)).toBeInTheDocument();
+    expect(rung("C+")).toHaveTextContent("1 ≤ 2");
+    expect(rung("C")).toHaveTextContent("1 ≤ 4");
+    expect(rung("D")).toHaveTextContent("1 ≤ 6");
+    const band = screen.getByRole("group", { name: "Band" });
+    expect(band).toHaveTextContent("1–2 unmet");
+    expect(band).toHaveTextContent("Distinction via oral check");
+    expect(band.querySelectorAll("[data-earned]")).toHaveLength(3);
     expect(screen.getByRole("button", { name: "Assume available" })).toHaveAttribute("aria-pressed", "true");
   });
 
   test("Base + upside shows C+; a What-If Pass on the oral check lifts it to A", () => {
     renderStudent();
-    fireEvent.click(screen.getByRole("button", { name: "Base + upside" }));
-    expect(screen.getByRole("button", { name: "Base + upside" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Earned only" }));
+    expect(screen.getByRole("button", { name: "Earned only" })).toHaveAttribute("aria-pressed", "true");
     expect(standingHeadline()).toHaveTextContent("C+");
     expect(headlineRung()).toHaveAttribute("data-grade", "C+");
 
@@ -605,7 +630,9 @@ describe("instructor triage", () => {
       studentIds: STUDENTS,
       columns: fx.columns,
       policy: fx.policy.policy,
-      epoch: 0
+      epoch: 0,
+      scales: useGradebookScales(fx.columns),
+      enabled: true
     });
     const filter = triageFiltersFor(true).find((f) => f.id === active)!;
     const shown = STUDENTS.filter((s) => filter.test(triage.get(s)!));
@@ -649,15 +676,49 @@ describe("instructor triage", () => {
     expect(rows()).toEqual(["lena", "ava"]);
   });
 
+  test("disabled triage skips roster reads and live updates reuse unchanged evaluations", () => {
+    useCohort();
+    const readGrades = jest.spyOn(controller, "getColumnsForStudent");
+    const { result, rerender } = renderHook(
+      ({ enabled, epoch }) =>
+        useStudentTriage({
+          controller: controller as unknown as GradebookController,
+          studentIds: STUDENTS,
+          columns: fx.columns,
+          scales: useGradebookScales(fx.columns),
+          policy: fx.policy.policy,
+          epoch,
+          enabled
+        }),
+      { initialProps: { enabled: false, epoch: 0 } }
+    );
+    try {
+      expect(result.current.size).toBe(0);
+      expect(readGrades).not.toHaveBeenCalled();
+      rerender({ enabled: true, epoch: 1 });
+      const prior = result.current;
+      const exam = fx.columns.find((column) => column.slug === "exam-paper")!;
+      fx.grades.set(gradeKey(exam.id, "lena"), grade(1));
+      rerender({ enabled: true, epoch: 2 });
+      expect(result.current.get("ava")).toBe(prior.get("ava"));
+      expect(result.current.get("lena")).not.toBe(prior.get("lena"));
+    } finally {
+      readGrades.mockRestore();
+    }
+  });
+
   test("the inspector shows the student's ladder breakdown and the preview tab", () => {
     useCohort();
     const Panel = () => {
+      const scales = useGradebookScales(fx.columns);
       const triage = useStudentTriage({
         controller: controller as unknown as GradebookController,
         studentIds: ["lena"],
         columns: fx.columns,
         policy: fx.policy.policy,
-        epoch: 0
+        epoch: 0,
+        scales,
+        enabled: true
       });
       return (
         <StudentProgressPanel
@@ -665,6 +726,7 @@ describe("instructor triage", () => {
           triage={triage.get("lena")}
           policy={fx.policy.policy}
           columns={fx.columns}
+          scales={scales}
         />
       );
     };
@@ -682,5 +744,102 @@ describe("instructor triage", () => {
     expect(screen.getByText("Target: A")).toBeInTheDocument();
     expect(screen.getByText(/base C\+ · floor C\+/)).toBeInTheDocument();
     expect(screen.getByText("Rescue eligible")).toBeInTheDocument();
+
+    const exam = fx.columns.find((column) => column.slug === "exam-paper")!;
+    act(() => {
+      fx.grades.set(gradeKey(exam.id, "lena"), grade(1));
+      gradeListeners.forEach((notify) => notify());
+    });
+    expect(screen.queryByText(/Final exam \(paper\): Below Pass/)).toBeNull();
   });
+});
+
+test("a masked inspector exposes neither grades nor a student preview", () => {
+  canShowGrades = false;
+  try {
+    render(
+      <ChakraProvider value={defaultSystem}>
+        <StudentProgressPanel
+          studentId="lena"
+          triage={undefined}
+          policy={fx.policy.policy}
+          columns={fx.columns}
+          scales={new Map()}
+        />
+      </ChakraProvider>
+    );
+    expect(screen.getByText("Grades are masked for this student.")).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: "Preview Student View" })).toBeNull();
+    expect(screen.queryByText("Items needing attention")).toBeNull();
+    expect(screen.queryByText("Modifiers")).toBeNull();
+  } finally {
+    canShowGrades = true;
+  }
+});
+
+test("numeric group summaries honor the configured mode and latest uses the last visible score", () => {
+  const columns = makeColumns([
+    { slug: "quiz-1", name: "Quiz one", max_score: 100, group_id: 1 },
+    { slug: "quiz-2", name: "Quiz two", max_score: 100, group_id: 1 },
+    { slug: "quiz-3", name: "Quiz three", max_score: 100, group_id: 1 },
+    { slug: "summary", name: "Group total", max_score: 100 },
+    { slug: "single", name: "Single numeric item", max_score: 100, group_id: 2 }
+  ]);
+  fx = {
+    columns,
+    groups: [
+      { id: 1, name: "Numeric quizzes", summary_column_id: columns[3].id, collapsed_mode: "summary_column" },
+      { id: 2, name: "Single item", collapsed_mode: "counts" }
+    ],
+    topics: [],
+    policy: { policy: null, raw: null, error: null },
+    grades: new Map(),
+    features: true
+  };
+  setGrades(STUDENT, columns, { "quiz-1": 10, "quiz-2": 22, summary: 42, single: 1 });
+  fx.grades.set(gradeKey(columns[2].id, STUDENT), grade(99, { released: false }));
+  const view = renderStudent();
+  const group = () => screen.getByRole("button", { name: /^Numeric quizzes/ });
+  expect(group()).toHaveTextContent("42");
+  expect(screen.queryByRole("article", { name: "Grade for Quiz two" })).toBeNull();
+  expect(screen.queryByText("1/1 graded")).toBeNull();
+
+  fx.groups = [{ ...fx.groups[0], collapsed_mode: "counts" }, fx.groups[1]];
+  view.rerender(
+    <ChakraProvider value={defaultSystem}>
+      <WhatIf private_profile_id={STUDENT} whatIfEnabled />
+    </ChakraProvider>
+  );
+  expect(group()).toHaveTextContent("2/3 graded");
+
+  fx.groups = [{ ...fx.groups[0], collapsed_mode: "latest" }, fx.groups[1]];
+  view.rerender(
+    <ChakraProvider value={defaultSystem}>
+      <WhatIf private_profile_id={STUDENT} whatIfEnabled />
+    </ChakraProvider>
+  );
+  expect(screen.getByRole("article", { name: "Grade for Quiz two" })).toBeInTheDocument();
+  expect(screen.queryByRole("article", { name: "Grade for Quiz three" })).toBeNull();
+});
+
+test("a legacy numeric topic keeps its standing card when collapsed", () => {
+  const columns = makeColumns([
+    { slug: "attempt-1", name: "Attempt one", max_score: 10, topic_id: 1, attempt_number: 1 },
+    { slug: "attempt-2", name: "Attempt two", max_score: 10, topic_id: 1, attempt_number: 2 },
+    { slug: "topic-standing", name: "Best attempt", max_score: 10 }
+  ]);
+  fx = {
+    columns,
+    groups: [],
+    topics: [{ id: 1, name: "Numeric topic", standing_column_id: columns[2].id, standing_rule: "best" }],
+    policy: { policy: null, raw: null, error: null },
+    grades: new Map(),
+    features: true
+  };
+  setGrades(STUDENT, columns, { "attempt-1": 4, "attempt-2": 8, "topic-standing": 8 });
+  renderStudent();
+  const topic = screen.getByRole("button", { name: /^Numeric topic\s*2 attempts$/ });
+  expect(topic).toHaveAttribute("aria-expanded", "false");
+  expect(screen.getByRole("article", { name: "Grade for Best attempt" })).toHaveTextContent("8/10");
+  expect(screen.queryByRole("article", { name: "Grade for Attempt one" })).toBeNull();
 });

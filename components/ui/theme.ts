@@ -41,10 +41,7 @@ const config = defineConfig({
         fg: {
           muted: { value: { base: "{colors.gray.600}", _dark: "{colors.gray.400}" } },
           success: { value: { base: "{colors.green.700}", _dark: "{colors.green.300}" } },
-          error: { value: { base: "{colors.red.700}", _dark: "{colors.red.300}" } },
-          // Default fg.warning (orange.600) is 3.55:1 on white. orange.800 clears AA on white,
-          // bg.warning and the blue.subtle highlight of the current grade-ladder row.
-          warning: { value: { base: "{colors.orange.800}", _dark: "{colors.orange.300}" } }
+          error: { value: { base: "{colors.red.700}", _dark: "{colors.red.300}" } }
         }
       }
     }

@@ -48,9 +48,9 @@ ALTER TABLE public.gradebook_columns
     scale IS NULL
     OR (
       jsonb_typeof(scale) = 'object'
-      AND (scale->>'version') = '1'
+      AND (scale->'version') = '1'::jsonb
       AND jsonb_typeof(scale->'entries') = 'array'
-    )
+    ) IS TRUE
   ),
   ADD CONSTRAINT gradebook_columns_pin_order_check CHECK (pin_order IS NULL OR pin_order >= 0);
 
@@ -104,9 +104,9 @@ ALTER TABLE public.gradebooks
     grading_policy IS NULL
     OR (
       jsonb_typeof(grading_policy) = 'object'
-      AND (grading_policy->>'version') = '1'
+      AND (grading_policy->'version') = '1'::jsonb
       AND jsonb_typeof(grading_policy->'tiers') = 'array'
-    )
+    ) IS TRUE
   );
 
 COMMENT ON COLUMN public.gradebooks.grading_policy IS
@@ -123,3 +123,82 @@ CREATE POLICY "Gradebook managers can edit the grading policy" ON public.gradebo
   FOR UPDATE TO authenticated
   USING (class_id IN (SELECT public.user_class_ids_with_capability('manage_gradebook')))
   WITH CHECK (class_id IN (SELECT public.user_class_ids_with_capability('manage_gradebook')));
+
+
+-- The statement trigger already supplies transition tables. A dependency can be blank for a
+-- student with no cell yet, so a completeness change also queues rows recorded on other columns.
+CREATE OR REPLACE FUNCTION public.recalculate_gradebook_column_for_all_students_statement() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path = public, pg_temp
+    AS $$
+DECLARE
+  rows_to_enqueue jsonb[];
+  row_rec RECORD;
+BEGIN
+  rows_to_enqueue := ARRAY[]::jsonb[];
+
+  FOR row_rec IN (
+    WITH changed AS (
+      SELECT n.id, n.gradebook_id,
+        n.score_expression IS DISTINCT FROM o.score_expression
+          OR n.instructor_only IS DISTINCT FROM o.instructor_only AS recalculate_column,
+        n.optional_for_completeness IS DISTINCT FROM o.optional_for_completeness AS recalculate_gradebook
+      FROM new_table n
+      JOIN old_table o ON n.id = o.id
+    )
+    SELECT DISTINCT gcs.class_id, gcs.gradebook_id, gcs.student_id, gcs.is_private
+    FROM public.gradebook_column_students gcs
+    JOIN changed c ON c.id = gcs.gradebook_column_id
+    WHERE c.recalculate_column
+    UNION
+    SELECT gcs.class_id, gcs.gradebook_id, gcs.student_id, gcs.is_private
+    FROM public.gradebook_column_students gcs
+    JOIN (SELECT DISTINCT gradebook_id FROM changed WHERE recalculate_gradebook) c
+      ON c.gradebook_id = gcs.gradebook_id
+  ) LOOP
+    rows_to_enqueue := array_append(rows_to_enqueue,
+      jsonb_build_object(
+        'class_id', row_rec.class_id,
+        'gradebook_id', row_rec.gradebook_id,
+        'student_id', row_rec.student_id,
+        'is_private', row_rec.is_private
+      )
+    );
+  END LOOP;
+
+  IF array_length(rows_to_enqueue, 1) > 0 THEN
+    PERFORM public.enqueue_gradebook_row_recalculation_batch(rows_to_enqueue);
+  END IF;
+
+  RETURN NULL;
+END;
+$$;
+
+-- Invalidate the cached gradebook row. Subscribers read the new policy through their own RLS.
+CREATE FUNCTION public.broadcast_gradebook_policy_change() RETURNS trigger
+  LANGUAGE plpgsql SECURITY DEFINER
+  SET search_path = public, pg_temp
+AS $$
+DECLARE
+  payload jsonb;
+BEGIN
+  payload := jsonb_build_object(
+    'type', 'table_change',
+    'operation', 'UPDATE',
+    'table', TG_TABLE_NAME,
+    'row_id', NEW.id,
+    'class_id', NEW.class_id,
+    'timestamp', now()
+  );
+  PERFORM public.safe_broadcast(payload, 'broadcast', 'class:' || NEW.class_id || ':staff', true);
+  PERFORM public.safe_broadcast(payload, 'broadcast', 'class:' || NEW.class_id || ':students', true);
+  RETURN NULL;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.broadcast_gradebook_policy_change() FROM PUBLIC, anon, authenticated;
+
+CREATE TRIGGER broadcast_gradebook_policy_change
+  AFTER UPDATE OF grading_policy ON public.gradebooks
+  FOR EACH ROW WHEN (OLD.grading_policy IS DISTINCT FROM NEW.grading_policy)
+  EXECUTE FUNCTION public.broadcast_gradebook_policy_change();

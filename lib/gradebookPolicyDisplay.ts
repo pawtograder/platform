@@ -5,10 +5,8 @@
  */
 import {
   columnScaleOrNull,
-  evaluateGradingPolicy,
   inferScaleFromRenderExpression,
   resolveScaleEntry,
-  type EvaluateGradingPolicyOptions,
   type GradebookColumnScaleEntry,
   type GradebookColumnScaleV1,
   type GradebookGradingPolicyV1,
@@ -155,7 +153,7 @@ export function summarizeStatusCounts(items: StatusItem[]): StatusSummary | null
     counts.set(label, c);
   }
   const parts = [...counts.entries()]
-    .sort((a, b) => TONE_ORDER.indexOf(a[1].tone) - TONE_ORDER.indexOf(b[1].tone))
+    .sort((a, b) => TONE_ORDER.indexOf(a[1].tone) - TONE_ORDER.indexOf(b[1].tone) || a[0].localeCompare(b[0]))
     .map(([label, c]) => `${c.count} ${label}`);
   const upcoming = scaled.length - graded.length;
   if (upcoming > 0) parts.push(`${upcoming} upcoming`);
@@ -207,6 +205,7 @@ export type Badge = { label: string; tone: PrescriptionTone };
 /** The status a ladder row shows. */
 export function tierBadge(tier: TierEvaluation, evaluation: GradingPolicyEvaluation): Badge {
   if (tier.status === "locked_in") return { label: "✓ Locked in", tone: "success" };
+  if (tier.status === "indeterminate") return { label: "Evidence unavailable", tone: "neutral" };
   if (tier.status === "unreachable") {
     return tier.blockedBy === "cap" ? { label: "Capped", tone: "warning" } : { label: "Unreachable", tone: "danger" };
   }
@@ -261,12 +260,12 @@ export function modifierBadge(
     }
     return { label: "Clear", tone: "success" };
   }
-  if (modifier.kind === "rescue" && modifier.state !== "earned" && !modifier.applicable) {
-    return { label: "Not needed", tone: "neutral" };
+  if (modifier.kind === "rescue") {
+    if (!modifier.applicable) return { label: "Not needed", tone: "neutral" };
+    if (!modifier.eligible) return { label: "Not eligible", tone: "neutral" };
   }
   if (modifier.state === "earned") return { label: "✓ Earned", tone: "success" };
   if (modifier.state === "forfeited") return { label: "✗ Forfeited", tone: "danger" };
-  if (modifier.kind === "rescue" && !modifier.eligible) return { label: "Not eligible", tone: "neutral" };
   return projectionMode === "assume_available"
     ? { label: "✦ Assumed if done", tone: "bonus" }
     : { label: "Available", tone: "bonus" };
@@ -316,18 +315,6 @@ export function policyValuesFrom(
     if (v) values[c.slug] = { score: v.score, is_missing: v.is_missing, is_excused: v.is_excused };
   }
   return values;
-}
-
-/** The headline the ladder would give with every cap cleared, for "cap from B+". */
-export function uncappedHeadline(
-  policy: GradebookGradingPolicyV1,
-  columns: GradingPolicyColumn[],
-  values: Record<string, GradingPolicyStudentValue>,
-  options: EvaluateGradingPolicyOptions
-): string {
-  const overrides: Record<string, ModifierState> = { ...(options.modifierOverrides ?? {}) };
-  for (const m of policy.modifiers) if (m.kind === "cap") overrides[m.id] = "earned";
-  return evaluateGradingPolicy(policy, columns, values, { ...options, modifierOverrides: overrides }).headlineGrade;
 }
 
 // =============================================================================================

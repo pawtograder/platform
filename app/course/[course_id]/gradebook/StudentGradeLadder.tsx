@@ -1,16 +1,16 @@
 "use client";
 
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
-import { TonePill } from "@/components/gradebook/TonePill";
+import { GRADEBOOK_WARNING_COLOR, TonePill } from "@/components/gradebook/TonePill";
 import type { Prescription } from "@/lib/gradebookGradingPolicy";
 import { prescriptionKind, tierBadge, TONE_PALETTE, type PrescriptionKind } from "@/lib/gradebookPolicyDisplay";
 import { Box, chakra, Grid, Heading, HStack, Text, VStack } from "@chakra-ui/react";
 import { useStudentGradebook } from "./studentGradebookContext";
 
-const KIND_STYLE: Record<PrescriptionKind, { color: string; fontWeight: string }> = {
+const KIND_STYLE: Record<PrescriptionKind, { color: string | typeof GRADEBOOK_WARNING_COLOR; fontWeight: string }> = {
   met: { color: "fg.success", fontWeight: "normal" },
   need: { color: "fg", fontWeight: "medium" },
-  warn: { color: "fg.warning", fontWeight: "semibold" },
+  warn: { color: GRADEBOOK_WARNING_COLOR, fontWeight: "semibold" },
   danger: { color: "fg.error", fontWeight: "semibold" },
   bonus: { color: `${TONE_PALETTE.bonus}.fg`, fontWeight: "semibold" }
 };
@@ -70,7 +70,7 @@ export function StudentGradeLadder() {
           What it takes for each grade
         </Heading>
         <Text fontSize="xs" color="fg.muted">
-          {projectionMode === "assume_available" ? "Includes available bonuses and rescues" : "Base only"}
+          {projectionMode === "assume_available" ? "Assume available" : "Earned only"}
         </Text>
       </HStack>
       <ReportBlock as="div">
@@ -96,15 +96,16 @@ export function StudentGradeLadder() {
                 bg={
                   tier.status === "locked_in"
                     ? "green.subtle"
-                    : tier.isHeadline && !unreachable
-                      ? "blue.subtle"
-                      : undefined
+                    : unreachable
+                      ? "bg.subtle"
+                      : tier.isHeadline
+                        ? "blue.subtle"
+                        : undefined
                 }
-                opacity={unreachable ? 0.62 : 1}
                 aria-current={tier.isHeadline ? "true" : undefined}
               >
                 <VStack align="start" gap={0} lineHeight="1.15">
-                  <Text fontWeight="extrabold" fontSize="md">
+                  <Text fontWeight="extrabold" fontSize="md" color={unreachable ? "fg.muted" : undefined}>
                     {tier.grade}
                   </Text>
                   {tier.band && (

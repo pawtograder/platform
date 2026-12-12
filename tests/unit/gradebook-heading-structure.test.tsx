@@ -29,8 +29,19 @@ let columns: GradebookColumn[];
 const noGroups: never[] = [];
 const noPolicy = { policy: null, raw: null, error: null };
 let byId: Map<number, GradebookColumn>;
-let controller: { columns: GradebookColumn[]; getRendererForColumn: () => (...args: unknown[]) => string };
-let whatIfController: { setWhatIfGrade: () => void; clearGrade: () => void; getIncompleteValues: () => undefined };
+let controller: {
+  columns: GradebookColumn[];
+  getRendererForColumn: () => (...args: unknown[]) => string;
+  subscribeColumnsForStudent: () => () => void;
+  getGradebookColumnStudent: () => unknown;
+};
+let whatIfController: {
+  setWhatIfGrade: () => void;
+  clearGrade: () => void;
+  getIncompleteValues: () => undefined;
+  subscribe: () => () => void;
+  getGrade: () => undefined;
+};
 
 jest.mock("@/hooks/useGradebook", () => ({
   useGradebookColumns: () => columns,
@@ -86,7 +97,12 @@ function makeColumn(id: number, name: string, slug: string, sortOrder: number): 
 function useColumns(next: GradebookColumn[]) {
   columns = next;
   byId = new Map(next.map((c) => [c.id, c]));
-  controller = { columns, getRendererForColumn: () => () => "A-" };
+  controller = {
+    columns,
+    subscribeColumnsForStudent: () => () => {},
+    getGradebookColumnStudent: () => ({ score: 50, score_override: null, released: true }),
+    getRendererForColumn: () => () => "A-"
+  };
 }
 
 function renderGradebook() {
@@ -98,7 +114,13 @@ function renderGradebook() {
 }
 
 beforeEach(() => {
-  whatIfController = { setWhatIfGrade: () => {}, clearGrade: () => {}, getIncompleteValues: () => undefined };
+  whatIfController = {
+    setWhatIfGrade: () => {},
+    clearGrade: () => {},
+    getIncompleteValues: () => undefined,
+    subscribe: () => () => {},
+    getGrade: () => undefined
+  };
 });
 
 describe("gradebook heading structure", () => {

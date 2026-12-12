@@ -5,6 +5,9 @@ import { TONE_PALETTE } from "@/lib/gradebookPolicyDisplay";
 import { chakra, type HTMLChakraProps } from "@chakra-ui/react";
 import { forwardRef } from "react";
 
+/** AA warning text against gradebook surfaces in both color modes. */
+export const GRADEBOOK_WARNING_COLOR = { base: "orange.800", _dark: "orange.300" } as const;
+
 type TonePillProps = HTMLChakraProps<"span"> & { tone: PrescriptionTone; size?: "sm" | "md" | "lg" };
 
 /**
@@ -29,7 +32,7 @@ export const TonePill = forwardRef<HTMLSpanElement, TonePillProps>(function Tone
       borderWidth="1px"
       borderColor={`${palette}.muted`}
       bg={`${palette}.subtle`}
-      color={`${palette}.fg`}
+      color={tone === "warning" ? GRADEBOOK_WARNING_COLOR : `${palette}.fg`}
       fontSize={size === "lg" ? "lg" : size === "md" ? "sm" : "xs"}
       fontWeight={size === "lg" ? "bold" : "semibold"}
       lineHeight="1.5"

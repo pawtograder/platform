@@ -1,5 +1,6 @@
 "use client";
 
+import { GRADEBOOK_WARNING_COLOR } from "@/components/gradebook/TonePill";
 import { DialogCloseTrigger } from "@/components/ui/dialog";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { toaster } from "@/components/ui/toaster";
@@ -145,7 +146,7 @@ export function GradingPolicyDialog() {
                         .
                       </Text>
                       {check.unknownSlugs.length > 0 && (
-                        <Text fontSize="sm" color="fg.warning">
+                        <Text fontSize="sm" color={GRADEBOOK_WARNING_COLOR}>
                           Not in this gradebook: {check.unknownSlugs.join(", ")}. Requirements on them count nothing
                           until columns with these slugs exist.
                         </Text>

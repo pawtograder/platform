@@ -9,7 +9,7 @@ import { useStudentGradebook } from "./studentGradebookContext";
 
 const MODES: { id: ProjectionMode; label: string; hint: string }[] = [
   { id: "assume_available", label: "Assume available", hint: "Count bonuses and rescues you can still earn" },
-  { id: "base_only", label: "Base + upside", hint: "Show the grade without them, and what they would add" }
+  { id: "base_only", label: "Earned only", hint: "Count bonuses and rescues you have already earned" }
 ];
 
 /** Two-option segmented control, as pressed toggle buttons. */

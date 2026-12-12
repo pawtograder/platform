@@ -1,4 +1,4 @@
-import { GradebookColumnStudent, GradebookColumnWithEntries } from "@/utils/supabase/DatabaseTypes";
+import { GradebookColumn, GradebookColumnStudent, GradebookColumnWithEntries } from "@/utils/supabase/DatabaseTypes";
 import { all, create, FunctionNode, MathNode } from "mathjs";
 import { minimatch } from "minimatch";
 import React, { createContext, useContext, useEffect, useRef, useState } from "react";
@@ -53,14 +53,14 @@ export type GradebookColumnStudentWithMaxScore = Omit<GradebookColumnStudent, "s
 
 type AssignmentForStudentDashboard =
   Database["public"]["Functions"]["get_assignments_for_student_dashboard"]["Returns"][number];
-class GradebookWhatIfController {
+export class GradebookWhatIfController {
   private _grades: GradebookWhatIfGradeMap = {};
   public debugID: string = crypto.randomUUID();
   private _incompleteValues: GradebookWhatIfIncompleteValuesMap = {};
   private _subscribers: (() => void)[] = [];
   // Tracks columns explicitly set by user input (vs derived what-if values).
   private _userSetWhatIfColumns = new Set<number>();
-  private _gradebookUnsubscribe: (() => void) | null = null;
+  private _unsubscribes: (() => void)[] = [];
   private _assignments: AssignmentForStudentDashboard[] = [];
   // Track shown errors to avoid spamming the user with duplicate toasts (scoped per controller instance)
   private _shownExpressionErrors = new Set<string>();
@@ -128,39 +128,68 @@ class GradebookWhatIfController {
   }
 
   private setupGradebookListener() {
-    // Subscribe to gradebook column student changes for this specific student
-    this._gradebookUnsubscribe = this.gradebookController.subscribeColumnsForStudent(
-      this.private_profile_id,
-      (students) => {
-        let hasChanges = false;
-        const changedColumnIds: number[] = [];
-
-        for (const student of students) {
-          const gradebookScore =
-            student.score_override !== null ? student.score_override : (student.score ?? undefined);
-          const existingGrade = this._grades[student.gradebook_column_id];
-          if (!existingGrade || existingGrade.gradebook_score !== gradebookScore) {
-            if (!existingGrade) {
-              this._grades[student.gradebook_column_id] = {
-                what_if: undefined,
-                report_only: undefined,
-                assume_max: undefined,
-                assume_zero: undefined,
-                gradebook_score: gradebookScore
-              };
-            } else {
-              existingGrade.gradebook_score = gradebookScore;
+    type DependencyGrade = Pick<GradebookColumnStudent, "released" | "is_missing" | "is_excused"> & {
+      score: number | undefined;
+    };
+    let previousGrades = new Map<number, DependencyGrade>();
+    this._unsubscribes.push(
+      this.gradebookController.subscribeColumnsForStudent(this.private_profile_id, (students) => {
+        const grades = new Map<number, DependencyGrade>(
+          students.map((student) => [
+            student.gradebook_column_id,
+            {
+              score: student.score_override ?? student.score ?? undefined,
+              released: student.released,
+              is_missing: student.is_missing,
+              is_excused: student.is_excused
             }
-            hasChanges = true;
-            changedColumnIds.push(student.gradebook_column_id);
-          }
+          ])
+        );
+        const changed = new Set<number>();
+        for (const [id, grade] of grades) {
+          const prev = previousGrades.get(id);
+          if (
+            !prev ||
+            prev.score !== grade.score ||
+            prev.released !== grade.released ||
+            prev.is_missing !== grade.is_missing ||
+            prev.is_excused !== grade.is_excused
+          )
+            changed.add(id);
         }
+        for (const id of previousGrades.keys()) {
+          if (!grades.has(id)) changed.add(id);
+        }
+        previousGrades = grades;
+        if (!changed.size) return;
+        for (const id of changed) {
+          this._grades[id] = {
+            what_if: this._grades[id]?.what_if,
+            report_only: this._grades[id]?.report_only,
+            assume_max: this._grades[id]?.assume_max,
+            assume_zero: this._grades[id]?.assume_zero,
+            gradebook_score: grades.get(id)?.score
+          };
+        }
+        this.recalculateDependentColumns([...changed]);
+        this.notify();
+      })
+    );
 
-        // If there were changes, recalculate any what-if grades that depend on these columns
-        if (hasChanges) {
-          this.recalculateDependentColumns(changedColumnIds);
-        }
-      }
+    const optionalById = (columns: GradebookColumn[]) =>
+      new Map(columns.map((column) => [column.id, column.optional_for_completeness]));
+    let previousOptional = optionalById(this.gradebookController.columns);
+    this._unsubscribes.push(
+      this.gradebookController.gradebook_columns.list((columns) => {
+        const next = optionalById(columns);
+        const changed = [...next.keys()].filter(
+          (id) => previousOptional.has(id) && previousOptional.get(id) !== next.get(id)
+        );
+        previousOptional = next;
+        if (!changed.length) return;
+        this.recalculateDependentColumns(changed);
+        this.notify();
+      }).unsubscribe
     );
   }
 
@@ -341,6 +370,7 @@ class GradebookWhatIfController {
             let score: number | undefined;
             let released = columnStudent?.released ?? false;
             let is_missing = columnStudent?.is_missing ?? true;
+            const isExcused = columnStudent?.is_excused ?? false;
             if (TRACE_WHAT_IF_CALCULATIONS) {
               console.log("===========Getting Score For Column =============");
               console.log("columnStudent", columnStudent);
@@ -351,14 +381,12 @@ class GradebookWhatIfController {
               console.log("================================================");
             }
 
-            if (columnStudent?.score_override !== null && columnStudent?.score_override !== undefined) {
+            if (isExcused) {
+              score = columnStudent?.score_override ?? columnStudent?.score ?? undefined;
+            } else if (columnStudent?.score_override != null) {
               score = columnStudent.score_override;
               is_missing = false;
               released = true;
-              if (incompleteValues) {
-                delete incompleteValues.missing;
-                delete incompleteValues.not_released;
-              }
             } else if (whatIfVal?.what_if !== undefined && whatIfVal.what_if !== null) {
               score = whatIfVal.what_if;
               is_missing = false;
@@ -381,15 +409,16 @@ class GradebookWhatIfController {
                   score = 0;
                 }
               }
-            } else if (columnStudent?.score !== null && columnStudent?.score !== undefined) {
+            } else if (columnStudent?.score != null) {
               score = columnStudent.score;
             } else {
               score = undefined;
             }
 
+            const existingIncompleteValues = columnStudent?.score_override != null ? null : incompleteValues;
             const ret: GradebookColumnStudentWithMaxScore = {
               is_missing: is_missing,
-              is_excused: false,
+              is_excused: isExcused,
               is_droppable: true,
               score: score ?? 0,
               score_override: null,
@@ -402,7 +431,7 @@ class GradebookWhatIfController {
               score_override_note: null,
               student_id: this.private_profile_id,
               max_score: thisColumn?.max_score ?? 0,
-              incomplete_values: incompleteValues,
+              incomplete_values: existingIncompleteValues,
               is_private: false,
               is_recalculating: false,
               column_slug: thisColumn!.slug!,
@@ -413,8 +442,7 @@ class GradebookWhatIfController {
             // not when it is blank, missing or unreleased, and not through what it depends on.
             const optionalForCompleteness = isOptionalForCompleteness(ret);
             //Find any not released or missing values that this column depends on
-            const existingIncompleteValues = this.getIncompleteValues(columnId);
-            if (existingIncompleteValues && ret.score_override === null && !optionalForCompleteness) {
+            if (existingIncompleteValues && !isExcused && !optionalForCompleteness) {
               if (existingIncompleteValues.missing?.gradebook_columns) {
                 if (!context.incomplete_values) {
                   context.incomplete_values = {};
@@ -449,6 +477,7 @@ class GradebookWhatIfController {
             // since ret.score is coerced via `?? 0` and would never be null/undefined.
             if (
               !optionalForCompleteness &&
+              !isExcused &&
               !ret.released &&
               !ret.is_private &&
               (score === null || score === undefined)
@@ -661,10 +690,8 @@ class GradebookWhatIfController {
 
   // Cleanup method to unsubscribe from gradebook listener
   cleanup() {
-    if (this._gradebookUnsubscribe) {
-      this._gradebookUnsubscribe();
-      this._gradebookUnsubscribe = null;
-    }
+    for (const unsubscribe of this._unsubscribes) unsubscribe();
+    this._unsubscribes = [];
     // Clear error tracking Set when controller is cleaned up
     this._shownExpressionErrors.clear();
     this._userSetWhatIfColumns.clear();

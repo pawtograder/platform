@@ -53,3 +53,11 @@ describe("distributionText", () => {
     expect(distributionText(EXAM, [3, 2, 2, 1, 1, 1, 0])).toBe("1 D · 2 C · 3 P · 1 BP");
   });
 });
+
+test("mixed rollups order same-tone labels consistently", () => {
+  const met = { version: 1, entries: [{ value: 1, label: "Met", tone: "success" }] } as const;
+  const verified = { version: 1, entries: [{ value: 1, label: "Verified", tone: "success" }] } as const;
+  const items = [verified, met].map((scale) => ({ scale: { ...scale, entries: [...scale.entries] }, score: 1 }));
+  expect(summarizeStatusCounts(items)?.text).toBe("1 Met · 1 Verified");
+  expect(summarizeStatusCounts([...items].reverse())?.text).toBe("1 Met · 1 Verified");
+});

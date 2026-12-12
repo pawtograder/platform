@@ -7,17 +7,9 @@
  *   - CS 2000 specs in Week 9: Devon (35% pairing no-show, reflections bonus available), the
  *     instructor triage chips, and the Grading Policy dialog.
  *
- * Expected triage sets come from the same solver the page runs, over the fixture's own inputs, so
- * a chip that filters the wrong rows fails here even when its count looks plausible.
- *
  * Screenshots for review go to sweep-results-cs4130/final-shots/ (gitignored), not to Argos.
  */
-import {
-  evaluateGradingPolicy,
-  type GradingPolicyEvaluation,
-  type GradingPolicyStudentValue
-} from "@/lib/gradebookGradingPolicy";
-import { TRIAGE_FILTERS, type TriageFilterId } from "@/lib/gradebookPolicyDisplay";
+import type { TriageFilterId } from "@/lib/gradebookPolicyDisplay";
 import type { Page } from "@playwright/test";
 import dotenv from "dotenv";
 import { mkdirSync } from "fs";
@@ -25,8 +17,6 @@ import { expect, test } from "../global-setup";
 import {
   createCs2000SpecsGradebook,
   createCs4130BandGradebook,
-  cs2000PolicyInputs,
-  cs4130PolicyInputs,
   CS2000_PERSONAS,
   CS4130_PERSONAS,
   type LadderFixture
@@ -74,7 +64,7 @@ function ladderRow(page: Page, grade: string) {
   return studentRegion(page).getByRole("list", { name: "Grade ladder" }).locator(`li[data-grade="${grade}"]`);
 }
 
-async function setProjection(page: Page, label: "Assume available" | "Base + upside") {
+async function setProjection(page: Page, label: "Assume available" | "Earned only") {
   const button = studentRegion(page)
     .getByRole("group", { name: "Bonus projection" })
     .getByRole("button", { name: label });
@@ -87,19 +77,6 @@ async function expectNoRawFractionsOnScaledColumns(page: Page) {
   const text = await studentRegion(page).innerText();
   expect(text).not.toMatch(/\(\d+\/[123]\)/);
   expect(text).not.toMatch(/\.\.\.\s*$/m);
-}
-
-/** Students the solver puts behind a triage chip, by display name. */
-function expectedForFilter(
-  filter: TriageFilterId,
-  personas: { key: string; name: string }[],
-  evaluate: (key: string) => GradingPolicyEvaluation
-): string[] {
-  const def = TRIAGE_FILTERS.find((f) => f.id === filter)!;
-  return personas
-    .filter((p) => def.test({ evaluation: evaluate(p.key), scaledDanger: false, scaledWarning: false, missing: false }))
-    .map((p) => p.name)
-    .sort();
 }
 
 async function visibleStudentNames(page: Page): Promise<string[]> {
@@ -139,10 +116,6 @@ async function openInspectorFor(page: Page, name: string) {
 // CS 4130
 // =============================================================================================
 
-function eval4130(key: string) {
-  const { columns, values } = cs4130PolicyInputs(key);
-  return evaluateGradingPolicy(fixture4130.policy, columns, values as Record<string, GradingPolicyStudentValue>);
-}
 let fixture4130: LadderFixture;
 
 test.describe("Gradebook ladders: CS 4130 bands, grading week", () => {
@@ -162,7 +135,9 @@ test.describe("Gradebook ladders: CS 4130 bands, grading week", () => {
     await expect(headline(page)).toHaveText("A");
     const standing = region.getByRole("region", { name: "Standing summary" });
     await expect(standing.getByRole("group", { name: "Best reachable" })).toContainText("base C+");
-    await expect(standing.getByRole("group", { name: "Band" })).toContainText("Distinction");
+    const band = standing.getByRole("group", { name: "Band" });
+    await expect(band).toContainText("1–2 unmet");
+    await expect(band).toContainText("Distinction via oral check");
     await expect(standing.getByRole("group", { name: "Pass requirements unmet" })).toContainText("1");
     // The pinned course letter is the computed grade of record: the exam is still Below Pass.
     await expect(standing.getByRole("group", { name: "Course letter" })).toContainText("C+");
@@ -183,6 +158,9 @@ test.describe("Gradebook ladders: CS 4130 bands, grading week", () => {
     await expect(ladderRow(page, "A")).toContainText("✦ Via rescue");
     await expect(ladderRow(page, "A")).toContainText("Oral check");
     await expect(ladderRow(page, "C+")).toHaveAttribute("data-status", "locked_in");
+    await expect(ladderRow(page, "C+")).toContainText("1 ≤ 2");
+    await expect(ladderRow(page, "C")).toContainText("1 ≤ 4");
+    await expect(ladderRow(page, "D")).toContainText("1 ≤ 6");
     await expect(region.getByRole("button", { name: /^Oral check: ✦ Assumed if done/ })).toBeVisible();
 
     // Nothing is incomplete: the blank oral check is optional for completeness.
@@ -199,8 +177,8 @@ test.describe("Gradebook ladders: CS 4130 bands, grading week", () => {
     await assertStudentPageAccessible(page, "ladder student view, Lena");
     await shoot(page, "cs4130-student-lena");
 
-    // Base + upside: C+, and A is still within reach by the rescue.
-    await setProjection(page, "Base + upside");
+    // Earned only: C+, and A is still within reach by the rescue.
+    await setProjection(page, "Earned only");
     await expect(headline(page)).toHaveText("C+");
 
     // Simulate passing the oral check with the label-aware picker.
@@ -283,6 +261,9 @@ test.describe("Gradebook ladders: CS 4130 bands, grading week", () => {
     // Kai passed the exam, so the oral rescue has nothing to do.
     await expect(region.getByRole("button", { name: /^Oral check: Not needed/ })).toBeVisible();
     await expect(region.getByText("Active cap")).toBeVisible();
+    const band = region.getByRole("group", { name: "Band" });
+    await expect(band).toContainText("Distinction");
+    await expect(band).toContainText("Capped at B");
 
     for (const grade of ["A", "A-", "B+"]) {
       await expect(ladderRow(page, grade)).toHaveAttribute("data-status", "unreachable");
@@ -299,6 +280,9 @@ test.describe("Gradebook ladders: CS 4130 bands, grading week", () => {
     await expect(region.getByRole("article", { name: "Grade for Sessions missed" })).toContainText("6");
     await expectNoRawFractionsOnScaledColumns(page);
     await shoot(page, "cs4130-student-kai");
+    await page.emulateMedia({ colorScheme: "dark" });
+    await expect(page.locator("html")).toHaveClass(/\bdark\b/);
+    await assertStudentPageAccessible(page, "ladder student view, capped in dark mode");
   });
 
   test("Instructor: pinned columns, sticky group labels, triage chips and the progress inspector", async ({ page }) => {
@@ -315,6 +299,18 @@ test.describe("Gradebook ladders: CS 4130 bands, grading week", () => {
     const firstGroupLabel = table.locator("[data-gradebook-header-unit]").first();
     await expect(firstGroupLabel).toBeVisible();
     await shoot(page, "cs4130-instructor-table", false);
+
+    const disclosure = table.locator("[data-gradebook-header-unit]").getByRole("button", { expanded: false }).first();
+    const disclosureLabel = (await disclosure.textContent())!.trim();
+    const groupButton = table
+      .locator("[data-gradebook-header-unit]")
+      .getByRole("button", { name: disclosureLabel, exact: true });
+    await disclosure.focus();
+    await page.keyboard.press("Space");
+    await expect(groupButton).toHaveAttribute("aria-expanded", "true");
+    await groupButton.focus();
+    await page.keyboard.press("Enter");
+    await expect(groupButton).toHaveAttribute("aria-expanded", "false");
 
     // Expand everything so the first group is wide, then scroll right through it.
     await table.getByRole("button", { name: "Expand all groups" }).click();
@@ -335,21 +331,34 @@ test.describe("Gradebook ladders: CS 4130 bands, grading week", () => {
     await settleInstructorGradebook(page);
     const geometry = await table.evaluate((el, pinId) => {
       const pinned = el.querySelector(`thead [data-col-id="pin_${pinId}"]`)!.getBoundingClientRect();
-      const label = el.querySelector("[data-e2e-widest] p")!.getBoundingClientRect();
+      const label = el.querySelector("[data-e2e-widest] [data-gradebook-group-label]")!.getBoundingClientRect();
       return { pinnedRight: pinned.right, labelLeft: label.left, labelWidth: label.width };
     }, fixture4130.columns.get("final-letter"));
     expect(geometry.labelLeft).toBeGreaterThanOrEqual(geometry.pinnedRight);
     expect(geometry.labelWidth).toBeGreaterThan(20);
-    // Frozen cells are opaque: a scrolled grade never shows through a pinned cell.
-    const pinnedCellBg = await table
-      .locator(`tbody [data-column-id="${fixture4130.columns.get("final-letter")}"]`)
-      .first()
-      .evaluate((cell) => {
-        let el: HTMLElement | null = cell as HTMLElement;
-        while (el && el.tagName !== "TD") el = el.parentElement;
-        return getComputedStyle(el!).backgroundColor;
-      });
-    expect(pinnedCellBg).not.toMatch(/rgba\(\d+, \d+, \d+, 0\)|transparent/);
+    const pinnedCell = table.locator(`tbody [data-column-id="${fixture4130.columns.get("final-letter")}"]`).first();
+    const opaque = (element: Element) => {
+      const paint = document.createElement("canvas").getContext("2d")!;
+      paint.clearRect(0, 0, 1, 1);
+      paint.fillStyle = getComputedStyle(element.closest("td, th")!).backgroundColor;
+      paint.fillRect(0, 0, 1, 1);
+      return paint.getImageData(0, 0, 1, 1).data[3];
+    };
+    expect(await pinnedCell.evaluate(opaque)).toBe(255);
+    await pinnedCell.hover();
+    expect(await pinnedCell.evaluate(opaque)).toBe(255);
+
+    await page.setViewportSize({ width: 430, height: 850 });
+    await table.evaluate((el) => el.scrollTo({ left: 0 }));
+    await settleInstructorGradebook(page);
+    await expect(pinnedHeader).toHaveCSS("left", "auto");
+    expect(await pinnedHeader.evaluate(opaque)).toBe(255);
+    await pinnedCell.hover();
+    expect(await pinnedCell.evaluate(opaque)).toBe(255);
+    await table.evaluate((el) => el.scrollTo({ left: 300 }));
+    await expect.poll(() => table.evaluate((el) => el.scrollLeft)).toBeGreaterThan(200);
+
+    await page.setViewportSize(VIEWPORT);
     await table.evaluate((el) => el.scrollTo({ left: 0 }));
     await table.getByRole("button", { name: "Collapse all groups" }).click();
     await settleInstructorGradebook(page);
@@ -363,16 +372,24 @@ test.describe("Gradebook ladders: CS 4130 bands, grading week", () => {
     );
     expect(overflowing).toEqual([]);
 
-    // Triage chips filter rows to exactly the students the solver flags.
-    const personas = CS4130_PERSONAS;
-    await expectTriage(page, "base_top_unreachable", expectedForFilter("base_top_unreachable", personas, eval4130));
+    await expectTriage(page, "base_top_unreachable", [
+      "Chloe Marquez",
+      "Dev Raman",
+      "Eli Brennan",
+      "Fatima Zahid",
+      "Gabe Thornton",
+      "Hana Sato",
+      "Ivan Petrov",
+      "Jules Moreau",
+      "Kai Lindqvist",
+      "Lena Fischer",
+      "Noor Haddad",
+      "Omar Castillo"
+    ]);
     await expectTriage(page, "rescue_eligible", ["Lena Fischer"]);
     await expectTriage(page, "capped", ["Kai Lindqvist"]);
-    await pickTriage(page, "warning");
-    await expect.poll(() => visibleStudentNames(page)).toContain("Noor Haddad");
-    await expect.poll(() => visibleStudentNames(page)).toContain("Lena Fischer");
-    await expect.poll(() => visibleStudentNames(page)).not.toContain("Ava Okafor");
-    await expectTriage(page, "all", personas.map((p) => p.name).sort());
+    await expectTriage(page, "warning", ["Lena Fischer", "Noor Haddad"]);
+    await expectTriage(page, "all", CS4130_PERSONAS.map((p) => p.name).sort());
 
     // The inspector: Lena's ladder breakdown, then her own page as she sees it.
     await openInspectorFor(page, "Lena Fischer");
@@ -382,11 +399,48 @@ test.describe("Gradebook ladders: CS 4130 bands, grading week", () => {
     await expect(dialog).toContainText("Oral check");
     await waitForToastsGone(page);
     await shoot(page, "cs4130-instructor-inspector", false);
+    const { error } = await supabase
+      .from("gradebook_column_students")
+      .update({ score: 1 })
+      .eq("gradebook_column_id", fixture4130.columns.get("walk-d6")!)
+      .eq("student_id", fixture4130.byKey.get("lena")!.private_profile_id)
+      .eq("is_private", true);
+    expect(error).toBeNull();
+    await expect(dialog.getByText("D6: Code walk: Needs follow-up")).toBeVisible();
     await dialog.getByRole("tab", { name: "Preview Student View" }).click();
     const preview = dialog.getByRole("region", { name: "Student Gradebook" });
     await expect(preview.getByTestId("standing-headline")).toHaveText("A");
     await expect(preview.getByRole("list", { name: "Grade ladder" })).toBeVisible();
     await expect(preview.getByRole("table", { name: "Recurring requirements" })).toBeVisible();
+  });
+
+  test("Instructor masking removes triage, scale distributions, and the selected student's breakdown", async ({
+    page
+  }) => {
+    await loginAsUser(page, fixture4130.instructor, fixture4130.course);
+    await openInstructorGradebook(page, fixture4130.course.id, CS4130_PERSONAS.length);
+    const table = tableRegion(page);
+    await expect(table.locator("[data-gradebook-scale-distribution]").first()).toBeVisible();
+    await pickTriage(page, "capped");
+    const mask = page.getByRole("button", { name: "Toggle obfuscated grades mode" });
+    await mask.click();
+    await expect(page.getByText("Triage is hidden while grades are masked.")).toBeVisible();
+    await expect(page.getByRole("group", { name: "Triage filters" })).toHaveCount(0);
+    await expect(table.locator("[data-gradebook-scale-distribution]")).toHaveCount(0);
+    await expect.poll(() => visibleStudentNames(page)).toEqual(CS4130_PERSONAS.map((p) => p.name).sort());
+    const row = table.getByRole("row", { name: "Student Kai Lindqvist grades" });
+    await row.getByText("Kai Lindqvist", { exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: /Kai Lindqvist/ });
+    await expect(dialog.getByText("Grades are masked for this student.")).toBeVisible();
+    await expect(dialog.getByRole("tab", { name: "Preview Student View" })).toHaveCount(0);
+    await expect(dialog.getByText("Items needing attention")).toHaveCount(0);
+    await dialog.getByRole("button", { name: "Close" }).click();
+    await row.getByRole("button", { name: "Show this student's grades" }).click();
+    await openInspectorFor(page, "Kai Lindqvist");
+    await expect(inspector(page).getByText("Headline", { exact: true })).toBeVisible();
+    await expect(inspector(page).getByText("Attendance", { exact: true })).toBeVisible();
+    await expect(page.getByRole("group", { name: "Triage filters" })).toHaveCount(0);
+    await expect(table.locator("[data-gradebook-scale-distribution]")).toHaveCount(0);
   });
 });
 
@@ -395,10 +449,6 @@ test.describe("Gradebook ladders: CS 4130 bands, grading week", () => {
 // =============================================================================================
 
 let fixture2000: LadderFixture;
-function eval2000(key: string) {
-  const { columns, values } = cs2000PolicyInputs(key);
-  return evaluateGradingPolicy(fixture2000.policy, columns, values as Record<string, GradingPolicyStudentValue>);
-}
 
 test.describe("Gradebook ladders: CS 2000 specs, Week 9", () => {
   test.describe.configure({ mode: "serial" });
@@ -423,6 +473,10 @@ test.describe("Gradebook ladders: CS 2000 specs, Week 9", () => {
     await expect(ladderRow(page, "A")).toContainText("✦ Via bonus");
     await expect(ladderRow(page, "A")).toContainText("✦ Via Reflections bonus: A- lifted to A");
     await expect(ladderRow(page, "A-")).toContainText("Pairing: need 99% on the 1 remaining item (for 70%)");
+    const guaranteed = standing.getByRole("group", { name: "Guaranteed" });
+    await expect(guaranteed).toContainText("D+");
+    await expect(guaranteed.locator("[data-earned]")).toHaveCount(3);
+    await expect(ladderRow(page, "A-")).toContainText("0 so far (5 upcoming)");
     // Skills are labels on a three-level scale, never "2/2".
     await region.getByRole("button", { name: /^Skills\s*13 items/ }).click();
     await expect(region.getByRole("article", { name: "Grade for Skill 7" })).toContainText("Approaching");
@@ -440,9 +494,9 @@ test.describe("Gradebook ladders: CS 2000 specs, Week 9", () => {
     await assertStudentPageAccessible(page, "ladder student view, Devon");
     await shoot(page, "cs2000-student-devon");
 
-    // Base + upside: A- is the base ceiling, and A is out without the bonus: the 35% no-show caps
+    // Earned only: A- is the base ceiling, and A is out without the bonus: the 35% no-show caps
     // pairing at 70.7%, never rounded up to a misleading "max 70% (need 70%)".
-    await setProjection(page, "Base + upside");
+    await setProjection(page, "Earned only");
     await expect(headline(page)).toHaveText("A-");
     await expect(ladderRow(page, "A")).toHaveAttribute("data-status", "unreachable");
     await expect(ladderRow(page, "A")).toContainText("Unreachable");
@@ -477,13 +531,8 @@ test.describe("Gradebook ladders: CS 2000 specs, Week 9", () => {
     await settleInstructorGradebook(page);
     await shoot(page, "cs2000-instructor-table", false);
 
-    const personas = CS2000_PERSONAS;
-    const baseTop = expectedForFilter("base_top_unreachable", personas, eval2000);
-    expect(baseTop).toContain("Devon Brooks");
-    await expectTriage(page, "base_top_unreachable", baseTop);
-    const dependent = expectedForFilter("modifier_dependent", personas, eval2000);
-    expect(dependent).toContain("Devon Brooks");
-    await expectTriage(page, "modifier_dependent", dependent);
+    await expectTriage(page, "base_top_unreachable", ["Devon Brooks", "Lucas Ferreira"]);
+    await expectTriage(page, "modifier_dependent", ["Devon Brooks"]);
     await expectTriage(page, "bonus_forfeited", ["Lucas Ferreira", "Priya Raman"]);
 
     await pickTriage(page, "modifier_dependent");
@@ -495,8 +544,10 @@ test.describe("Gradebook ladders: CS 2000 specs, Week 9", () => {
     await expect(dialog).toContainText("Pairing: need 99% on the 1 remaining item (for 70%)");
   });
 
-  test("Instructor: the Grading Policy dialog validates, saves a template, and the policy persists", async ({
-    page
+  test("Instructor: the Grading Policy dialog validates, saves, and refreshes open gradebooks", async ({
+    page,
+    browser,
+    baseURL
   }) => {
     await loginAsUser(page, fixture2000.instructor, fixture2000.course);
     await openInstructorGradebook(page, fixture2000.course.id, CS2000_PERSONAS.length);
@@ -522,9 +573,29 @@ test.describe("Gradebook ladders: CS 2000 specs, Week 9", () => {
     await expect(dialog.getByText(/^Valid: 11 tiers, 2 modifiers, 1 retake budget\(s\)\.$/)).toBeVisible();
     await expect(dialog.getByText(/^Not in this gradebook:/)).toHaveCount(0);
     await expect(json).not.toHaveValue(/binding_from/);
-    await dialog.getByRole("button", { name: "Save" }).click();
-    await expect(page.getByText("Grading policy saved")).toBeAttached();
-    await expect(dialog).toBeHidden();
+    const studentSession = await browser.newContext({ baseURL });
+    const staffPage = await page.context().newPage();
+    try {
+      const studentPage = await studentSession.newPage();
+      await Promise.all([
+        openStudentGradebook(studentPage, fixture2000, "devon"),
+        openInstructorGradebook(staffPage, fixture2000.course.id, CS2000_PERSONAS.length)
+      ]);
+      const modifierDependent = staffPage
+        .getByRole("group", { name: "Triage filters" })
+        .locator('[data-triage-filter="modifier_dependent"]');
+      await expect(headline(studentPage)).toHaveText("A");
+      await expect(modifierDependent).toContainText("1");
+      const template = JSON.parse(await json.inputValue());
+      await json.fill(JSON.stringify({ ...template, bonus_projection_mode: "base_only" }));
+      await dialog.getByRole("button", { name: "Save" }).click();
+      await expect(page.getByText("Grading policy saved")).toBeAttached();
+      await expect(dialog).toBeHidden();
+      await expect(headline(studentPage)).toHaveText("A-");
+      await expect(modifierDependent).toContainText("0");
+    } finally {
+      await Promise.all([studentSession.close(), staffPage.close()]);
+    }
 
     const { data } = await supabase
       .from("gradebooks")

@@ -17,8 +17,8 @@ export async function headerUnits(page: Page): Promise<string[]> {
     .locator("thead tr")
     .first()
     .evaluate((row) =>
-      Array.from(row.querySelectorAll("p"))
-        .map((p) => (p.textContent ?? "").trim())
+      Array.from(row.querySelectorAll("[data-gradebook-group-label]"))
+        .map((label) => (label.textContent ?? "").trim())
         .filter((t) => t.length > 0)
     );
 }
