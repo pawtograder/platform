@@ -27,6 +27,7 @@ import { Database } from "@/utils/supabase/SupabaseTypes";
 // Types are imported statically for type checking, but actual library is loaded dynamically
 import type { ConstantNode, FunctionNode, MathNode, Matrix } from "mathjs";
 import { minimatch } from "minimatch";
+import { parseGradingPolicy, type GradebookGradingPolicyV1 } from "@/lib/gradebookGradingPolicy";
 import {
   filterGradebookColumnsForStudentView,
   filterGradebookEntriesForCaller,
@@ -191,6 +192,43 @@ export function useGradebookExpressionPrefix() {
     return unsubscribe;
   }, [gradebookController]);
   return prefix;
+}
+
+export type GradebookGradingPolicyState = {
+  /** The parsed ladder, or null when the gradebook has none or it does not validate. */
+  policy: GradebookGradingPolicyV1 | null;
+  /** `gradebooks.grading_policy` as stored. */
+  raw: Json | null;
+  /** Why the stored policy did not validate (shown to instructors; students just get no ladder). */
+  error: string | null;
+};
+
+const NO_GRADING_POLICY: GradebookGradingPolicyState = { policy: null, raw: null, error: null };
+
+function gradingPolicyState(raw: Json | null | undefined): GradebookGradingPolicyState {
+  if (raw === null || raw === undefined) return NO_GRADING_POLICY;
+  const parsed = parseGradingPolicy(raw);
+  return parsed.ok ? { policy: parsed.value, raw, error: null } : { policy: null, raw, error: parsed.error };
+}
+
+/**
+ * `gradebooks.grading_policy`, parsed, and kept current as the row changes. Every class member can
+ * read the gradebook row, so students get the same ladder their What-If page evaluates.
+ */
+export function useGradebookGradingPolicy(): GradebookGradingPolicyState {
+  const gradebookController = useGradebookController();
+  const [raw, setRaw] = useState<Json | null>(() => gradebookController.gradingPolicyRaw);
+  useEffect(() => {
+    const pick = (rows: { id: number; grading_policy: Json | null }[]) =>
+      (rows.find((r) => r.id === gradebookController.gradebook_id) ?? rows[0])?.grading_policy ?? null;
+    const { unsubscribe, data } = gradebookController.gradebook_row.list((rows) => setRaw(pick(rows)));
+    setRaw(pick(data));
+    return unsubscribe;
+  }, [gradebookController]);
+  // Rows are replaced on every realtime tick; parse only when the stored JSON actually changes.
+  const key = raw === null ? null : JSON.stringify(raw);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  return useMemo(() => gradingPolicyState(raw), [key]);
 }
 
 export function useGradebookColumn(column_id: number) {
@@ -1472,7 +1510,8 @@ export class GradebookController {
       client,
       table: "gradebooks",
       query: client.from("gradebooks").select("*").eq("id", gradebook_id),
-      classRealTimeController
+      classRealTimeController,
+      enableAutoRefetch: true
     });
     this.gradebook_columns = new TableController({
       client,
@@ -1654,6 +1693,23 @@ export class GradebookController {
   /** Expression prefix from `gradebooks.expression_prefix`, prepended to every column's render expression. */
   public get expressionPrefix() {
     return this._expression_prefix;
+  }
+
+  /** `gradebooks.grading_policy` as stored (unparsed); see `useGradebookGradingPolicy`. */
+  public get gradingPolicyRaw(): Json | null {
+    const rows = this.gradebook_row.rows;
+    return (rows.find((r) => r.id === this.gradebook_id) ?? rows[0])?.grading_policy ?? null;
+  }
+
+  /**
+   * Replace `gradebooks.grading_policy` (null clears it). The policy is validated first, so an
+   * invalid ladder never reaches the database. Writing needs manage_gradebook: RLS refuses
+   * everyone else, and the refusal comes back as an error.
+   */
+  public async updateGradingPolicy(policy: GradebookGradingPolicyV1 | null): Promise<void> {
+    const parsed = parseGradingPolicy(policy);
+    if (!parsed.ok) throw new Error(`Invalid grading policy: ${parsed.error}`);
+    await this.gradebook_row.update(this.gradebook_id, { grading_policy: (policy ?? null) as Json | null });
   }
 
   // Removed old subscription methods - use TableController directly

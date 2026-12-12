@@ -31,6 +31,7 @@
     ".next",
     ".next-sso-e2e",
     "charts",
+    "sweep-results-*",
     "tests/e2e/forgejo-coder/functions-router.ts"
   ]
 }

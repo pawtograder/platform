@@ -2,18 +2,20 @@
 
 import { MenuContent, MenuItem, MenuRoot, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { toaster } from "@/components/ui/toaster";
-import { useGradebookController } from "@/hooks/useGradebook";
+import { useGradebookColumns, useGradebookController } from "@/hooks/useGradebook";
 import {
   moveColumnInLayout,
   moveGroupInLayout,
+  normalizeCollapsedMode,
+  type CollapsedMode,
   type GroupedColumns,
   type LayoutColumn
 } from "@/lib/gradebookColumnGroups";
 import { createClient } from "@/utils/supabase/client";
 import type { GradebookColumnGroup } from "@/utils/supabase/DatabaseTypes";
-import { Box, Button, Dialog, IconButton, Input, NativeSelect, Portal, Text, VStack } from "@chakra-ui/react";
+import { Box, Button, chakra, Dialog, IconButton, Input, NativeSelect, Portal, Text, VStack } from "@chakra-ui/react";
 import { createContext, useCallback, useContext, useMemo, useState } from "react";
-import { LuArrowLeft, LuArrowRight, LuEllipsisVertical, LuPencil, LuTrash } from "react-icons/lu";
+import { LuArrowLeft, LuArrowRight, LuEllipsisVertical, LuPencil, LuSigma, LuTrash } from "react-icons/lu";
 
 /** What the column header and dialogs need from the table about groups. */
 export type ColumnGroupsContextValue = {
@@ -84,6 +86,13 @@ export function useColumnGroupActions() {
       renameGroup: (groupId: number, name: string) =>
         run("Failed to rename the group", () =>
           supabase.from("gradebook_column_groups").update({ name }).eq("id", groupId)
+        ),
+      setGroupSummary: (groupId: number, summaryColumnId: number | null, collapsedMode: CollapsedMode) =>
+        run("Failed to save the group's summary", () =>
+          supabase
+            .from("gradebook_column_groups")
+            .update({ summary_column_id: summaryColumnId, collapsed_mode: collapsedMode })
+            .eq("id", groupId)
         ),
       deleteGroup: (groupId: number) =>
         run("Failed to delete the group", () => supabase.from("gradebook_column_groups").delete().eq("id", groupId)),
@@ -250,6 +259,7 @@ export function GroupHeaderMenu({ groupKey, groupId, name }: { groupKey: string;
   const actions = useColumnGroupActions();
   const [isRenaming, setIsRenaming] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [isEditingSummary, setIsEditingSummary] = useState(false);
   const left = moveGroupInLayout(groupedColumns, groupKey, -1);
   const right = moveGroupInLayout(groupedColumns, groupKey, 1);
 
@@ -265,6 +275,9 @@ export function GroupHeaderMenu({ groupKey, groupId, name }: { groupKey: string;
           <MenuItem value="rename" onClick={() => setIsRenaming(true)}>
             <LuPencil /> Rename group
           </MenuItem>
+          <MenuItem value="summary" onClick={() => setIsEditingSummary(true)}>
+            <LuSigma /> Summary &amp; collapsed display…
+          </MenuItem>
           <MenuItem value="left" disabled={!left} onClick={() => left && actions.reorder(left).catch(() => {})}>
             <LuArrowLeft /> Move group left
           </MenuItem>
@@ -277,6 +290,9 @@ export function GroupHeaderMenu({ groupKey, groupId, name }: { groupKey: string;
           </MenuItem>
         </MenuContent>
       </MenuRoot>
+      {isEditingSummary && (
+        <GroupSummaryDialog groupId={groupId} name={name} onClose={() => setIsEditingSummary(false)} />
+      )}
       {isRenaming && (
         <RenameGroupDialog
           name={name}
@@ -366,6 +382,147 @@ function RenameGroupDialog({
                 disabled={value.trim() === "" || value.trim() === name}
               >
                 Rename
+              </Button>
+            </Dialog.Footer>
+          </Dialog.Content>
+        </Dialog.Positioner>
+      </Portal>
+    </Dialog.Root>
+  );
+}
+
+const COLLAPSED_MODE_OPTIONS: { value: CollapsedMode; label: string; hint: string }[] = [
+  {
+    value: "auto",
+    label: "Automatic",
+    hint: "Shows a visible summary column. Without one, students see status counts for labeled columns and the instructor table shows the latest graded column."
+  },
+  {
+    value: "summary_column",
+    label: "Summary column",
+    hint: "Shows the chosen summary column where available and otherwise uses Automatic."
+  },
+  {
+    value: "counts",
+    label: "Status counts",
+    hint: "Students see label counts or how many items are graded. The instructor table shows the latest graded column."
+  },
+  {
+    value: "latest",
+    label: "Latest graded column",
+    hint: "Shows the latest column with a visible score for the student or any student in the instructor table."
+  }
+];
+
+/**
+ * What a collapsed group shows, for students and in the instructor table: a summary column (a
+ * topic standing, a band count) from anywhere in the gradebook, and the collapsed mode.
+ */
+export function GroupSummaryDialog({ groupId, name, onClose }: { groupId: number; name: string; onClose: () => void }) {
+  const { groups } = useColumnGroupsContext();
+  const columns = useGradebookColumns();
+  const actions = useColumnGroupActions();
+  const group = groups.find((g) => g.id === groupId);
+  const [summaryId, setSummaryId] = useState<string>(
+    group?.summary_column_id == null ? "" : String(group.summary_column_id)
+  );
+  const [mode, setMode] = useState<CollapsedMode>(normalizeCollapsedMode(group?.collapsed_mode));
+  const [isSaving, setIsSaving] = useState(false);
+  const sorted = useMemo(() => {
+    const inGroup = columns.filter((c) => c.group_id === groupId);
+    const others = columns.filter((c) => c.group_id !== groupId);
+    const byOrder = (a: (typeof columns)[number], b: (typeof columns)[number]) =>
+      (a.sort_order ?? 0) - (b.sort_order ?? 0) || a.id - b.id;
+    return { inGroup: [...inGroup].sort(byOrder), others: [...others].sort(byOrder) };
+  }, [columns, groupId]);
+  const save = async () => {
+    setIsSaving(true);
+    try {
+      await actions.setGroupSummary(groupId, summaryId === "" ? null : Number(summaryId), mode);
+      onClose();
+    } catch {
+      // toasted by the action
+    } finally {
+      setIsSaving(false);
+    }
+  };
+  return (
+    <Dialog.Root open onOpenChange={(d) => !d.open && onClose()} size="md" placement="center">
+      <Portal>
+        <Dialog.Backdrop />
+        <Dialog.Positioner>
+          <Dialog.Content>
+            <Dialog.Header>
+              <Dialog.Title>Summary for &ldquo;{name}&rdquo;</Dialog.Title>
+            </Dialog.Header>
+            <Dialog.Body>
+              <VStack align="stretch" gap={4}>
+                <Box>
+                  <chakra.label htmlFor="group-summary-column" fontSize="sm" fontWeight="medium" display="block">
+                    Summary column
+                  </chakra.label>
+                  <Text fontSize="xs" color="fg.muted" mb={1}>
+                    Students see it on the group&apos;s header. A column in this group also stands in for the group when
+                    it is collapsed here. For a summary column outside the group, the table shows the latest graded
+                    group column.
+                  </Text>
+                  <NativeSelect.Root size="sm">
+                    <NativeSelect.Field
+                      id="group-summary-column"
+                      value={summaryId}
+                      onChange={(e) => setSummaryId(e.target.value)}
+                    >
+                      <option value="">None</option>
+                      {sorted.inGroup.length > 0 && (
+                        <optgroup label="In this group">
+                          {sorted.inGroup.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      <optgroup label="Other columns">
+                        {sorted.others.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    </NativeSelect.Field>
+                    <NativeSelect.Indicator />
+                  </NativeSelect.Root>
+                </Box>
+                <Box>
+                  <chakra.label htmlFor="group-collapsed-mode" fontSize="sm" fontWeight="medium" display="block">
+                    When collapsed, show
+                  </chakra.label>
+                  <NativeSelect.Root size="sm" mt={1}>
+                    <NativeSelect.Field
+                      id="group-collapsed-mode"
+                      value={mode}
+                      onChange={(e) => setMode(normalizeCollapsedMode(e.target.value))}
+                    >
+                      {COLLAPSED_MODE_OPTIONS.map((o) => (
+                        <option key={o.value} value={o.value}>
+                          {o.label}
+                        </option>
+                      ))}
+                    </NativeSelect.Field>
+                    <NativeSelect.Indicator />
+                  </NativeSelect.Root>
+                  <Text fontSize="xs" color="fg.muted" mt={1}>
+                    {COLLAPSED_MODE_OPTIONS.find((o) => o.value === mode)?.hint}
+                  </Text>
+                </Box>
+              </VStack>
+            </Dialog.Body>
+            <Dialog.Footer>
+              <Button variant="outline" onClick={onClose} disabled={isSaving}>
+                Cancel
+              </Button>
+              <Button colorPalette="green" onClick={save} loading={isSaving}>
+                Save
               </Button>
             </Dialog.Footer>
           </Dialog.Content>

@@ -129,6 +129,28 @@ describe("gradebook expression shared helpers", () => {
     expect(context.incomplete_values?.missing?.gradebook_columns).toEqual(["missing-col", "nested-col"]);
   });
 
+  test("pushMissingDependenciesToContext skips a dependency marked optional_for_completeness", () => {
+    const context: { incomplete_values: IncompleteValuesAdvice | null } = {
+      incomplete_values: null
+    };
+    const required: GradebookColumnDependencyValue = {
+      score: null,
+      score_override: null,
+      is_missing: false,
+      column_slug: "pass-d2-requirements"
+    };
+    const optionalBlank: GradebookColumnDependencyValue = {
+      score: null,
+      score_override: null,
+      is_missing: true,
+      column_slug: "dist-ladder",
+      optional_for_completeness: true,
+      incomplete_values: { missing: { gradebook_columns: ["nested-col"] } }
+    };
+    pushMissingDependenciesToContext(context, [required, optionalBlank]);
+    expect(context.incomplete_values?.missing?.gradebook_columns).toEqual(["pass-d2-requirements"]);
+  });
+
   test("dedupeIncompleteValues removes duplicate column slugs", () => {
     const input: IncompleteValuesAdvice = {
       missing: {
