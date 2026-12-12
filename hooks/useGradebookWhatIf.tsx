@@ -267,6 +267,18 @@ class GradebookWhatIfController {
     this.notify();
   }
 
+  /** Columns the student set a hypothetical value on (not the values derived from them). */
+  getUserSetColumnIds(): number[] {
+    return [...this._userSetWhatIfColumns];
+  }
+
+  /** Drop every hypothetical value, returning the page to the released grades. */
+  clearAll() {
+    for (const columnId of [...this._userSetWhatIfColumns]) {
+      this.clearGrade(columnId);
+    }
+  }
+
   // Clear what-if grades for a column
   clearGrade(columnId: number) {
     const existingGrade = this._grades[columnId];

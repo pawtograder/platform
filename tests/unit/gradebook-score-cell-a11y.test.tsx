@@ -44,6 +44,7 @@ type StudentGrade = {
 let column: GradebookColumn;
 let columns: GradebookColumn[];
 const noGroups: never[] = [];
+const noPolicy = { policy: null, raw: null, error: null };
 let studentGrade: StudentGrade | undefined;
 let submissionStatus: { status: string };
 let controller: { columns: GradebookColumn[]; getRendererForColumn: () => (...args: unknown[]) => string };
@@ -57,6 +58,8 @@ jest.mock("@/hooks/useGradebook", () => ({
   useGradebookColumns: () => columns,
   useGradebookColumnGroups: () => noGroups,
   useGradebookTopics: () => noGroups,
+  // No ladder: these tests cover a traditional gradebook.
+  useGradebookGradingPolicy: () => noPolicy,
   useGradebookColumn: () => column,
   useGradebookColumnStudent: () => studentGrade,
   useGradebookController: () => controller,

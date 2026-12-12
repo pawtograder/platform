@@ -27,6 +27,7 @@ const STUDENT_ID = "student-profile-1";
 // unstable `useGradebookColumns()` return spins `WhatIf`'s grouping effect.
 let columns: GradebookColumn[];
 const noGroups: never[] = [];
+const noPolicy = { policy: null, raw: null, error: null };
 let byId: Map<number, GradebookColumn>;
 let controller: { columns: GradebookColumn[]; getRendererForColumn: () => (...args: unknown[]) => string };
 let whatIfController: { setWhatIfGrade: () => void; clearGrade: () => void; getIncompleteValues: () => undefined };
@@ -35,6 +36,8 @@ jest.mock("@/hooks/useGradebook", () => ({
   useGradebookColumns: () => columns,
   useGradebookColumnGroups: () => noGroups,
   useGradebookTopics: () => noGroups,
+  // No ladder: these tests cover a traditional gradebook.
+  useGradebookGradingPolicy: () => noPolicy,
   useGradebookColumn: (id: number) => byId.get(id),
   useGradebookColumnStudent: () => ({
     score: 50,

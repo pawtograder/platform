@@ -1,0 +1,208 @@
+"use client";
+
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { TonePill } from "@/components/gradebook/TonePill";
+import { useGradebookWhatIf } from "@/hooks/useGradebookWhatIf";
+import { resolveScaleEntry } from "@/lib/gradebookGradingPolicy";
+import {
+  entryGlyph,
+  isDiscreteScale,
+  nextScaleValue,
+  scaleForColumn,
+  shortGroupLabel,
+  summarizeStatusCounts,
+  TONE_PALETTE,
+  type TopicMatrix
+} from "@/lib/gradebookPolicyDisplay";
+import type { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
+import { Box, chakra, Heading, HStack, Table, Text } from "@chakra-ui/react";
+import { useStudentGradebook } from "./studentGradebookContext";
+import { StudentColumnValue } from "./studentColumnValue";
+
+function hasColumnDependencies(column: GradebookColumn) {
+  const deps = column.dependencies as { gradebook_columns?: number[] } | null;
+  return !!deps?.gradebook_columns?.length;
+}
+
+function MatrixCell({
+  column,
+  groupName,
+  topicName
+}: {
+  column: GradebookColumn;
+  groupName: string;
+  topicName: string;
+}) {
+  const { valueOf, whatIfEnabled } = useStudentGradebook();
+  const whatIf = useGradebookWhatIf();
+  const scale = scaleForColumn(column);
+  const v = valueOf(column.id);
+  const entry = resolveScaleEntry(scale, v.score);
+  const tone = entry?.tone ?? (v.is_missing ? "danger" : "neutral");
+  const glyph = v.score === null && v.is_missing ? "✗" : entryGlyph(entry);
+  const label = entry?.label ?? (v.score === null ? (v.is_missing ? "Missing" : "Upcoming") : String(v.score));
+  const editable = whatIfEnabled && isDiscreteScale(scale) && !hasColumnDependencies(column);
+  const palette = TONE_PALETTE[tone];
+  const style = {
+    minW: "2rem",
+    px: 1.5,
+    py: 0.5,
+    borderRadius: "md",
+    fontSize: "xs",
+    fontWeight: "bold",
+    bg: `${palette}.subtle`,
+    color: `${palette}.fg`,
+    boxShadow: v.isWhatIf ? "0 0 0 2px var(--chakra-colors-blue-solid)" : undefined
+  } as const;
+  const name = `${topicName}, ${groupName}: ${label}${v.isWhatIf ? " (simulated)" : ""}`;
+
+  if (!editable || !scale) {
+    return (
+      <ReportBlock>
+        <chakra.span display="inline-block" textAlign="center" title={column.name} {...style}>
+          <chakra.span aria-hidden="true">{glyph}</chakra.span>
+          <chakra.span srOnly>{name}</chakra.span>
+        </chakra.span>
+      </ReportBlock>
+    );
+  }
+  const next = nextScaleValue(scale, v.score);
+  // Landing back on the released value clears the simulation.
+  const backToActual = next === v.actual;
+  const nextLabel = backToActual ? "the released grade" : (resolveScaleEntry(scale, next)?.label ?? String(next));
+  return (
+    <ReportBlock>
+      <chakra.button
+        type="button"
+        cursor="pointer"
+        borderWidth="1px"
+        borderColor="transparent"
+        _hover={{ borderColor: `${palette}.emphasized` }}
+        _focusVisible={{ outline: "2px solid", outlineColor: "blue.focusRing", outlineOffset: "1px" }}
+        title={`${column.name}: ${label}. Click to simulate ${nextLabel}.`}
+        aria-label={`${name}. Simulate ${nextLabel}`}
+        onClick={() => {
+          if (backToActual) whatIf.clearGrade(column.id);
+          else whatIf.setWhatIfGrade(column.id, next, null);
+        }}
+        {...style}
+      >
+        <chakra.span aria-hidden="true">{glyph}</chakra.span>
+      </chakra.button>
+    </ReportBlock>
+  );
+}
+
+function StandingCell({ standing, attempts }: { standing: GradebookColumn | null; attempts: GradebookColumn[] }) {
+  const { valueOf } = useStudentGradebook();
+  if (standing) return <StudentColumnValue column={standing} />;
+  const summary = summarizeStatusCounts(
+    attempts.map((c) => ({ scale: scaleForColumn(c), score: valueOf(c.id).score }))
+  );
+  if (!summary) return null;
+  return (
+    <ReportBlock>
+      <TonePill tone={summary.tone}>{summary.text}</TonePill>
+    </ReportBlock>
+  );
+}
+
+/**
+ * Topics that recur across milestone groups (a code walk at every milestone), as one compact
+ * table: a row per topic, a column per milestone, and the topic's standing last. With What-If on,
+ * a cell can be clicked through the column's scale.
+ */
+export function StudentTopicMatrix({ matrix }: { matrix: TopicMatrix<GradebookColumn> }) {
+  const { whatIfEnabled } = useStudentGradebook();
+  return (
+    <Box
+      as="section"
+      aria-labelledby="gradebook-topic-matrix-heading"
+      w="100%"
+      bg="bg.panel"
+      borderWidth="1px"
+      borderColor="border.muted"
+      borderRadius="md"
+      overflow="hidden"
+    >
+      <HStack
+        justify="space-between"
+        gap={2}
+        px={3}
+        py={2}
+        bg="bg.subtle"
+        borderBottomWidth="1px"
+        borderColor="border.muted"
+        flexWrap="wrap"
+      >
+        <Heading as="h2" size="xs" id="gradebook-topic-matrix-heading">
+          Recurring requirements
+        </Heading>
+        <Text fontSize="xs" color="fg.muted">
+          Topic × milestone{whatIfEnabled ? " · click a cell to simulate" : ""}
+        </Text>
+      </HStack>
+      <Box overflowX="auto">
+        <Table.Root size="sm" variant="line" aria-labelledby="gradebook-topic-matrix-heading">
+          <Table.Header>
+            <Table.Row bg="bg.panel">
+              <Table.ColumnHeader scope="col" color="fg.muted" fontSize="xs" ps={3}>
+                Topic
+              </Table.ColumnHeader>
+              {matrix.groups.map((g) => (
+                <Table.ColumnHeader
+                  key={g.id}
+                  scope="col"
+                  textAlign="center"
+                  color="fg.muted"
+                  fontSize="xs"
+                  title={g.name}
+                >
+                  <chakra.abbr title={g.name} textDecoration="none">
+                    {shortGroupLabel(g.name)}
+                  </chakra.abbr>
+                </Table.ColumnHeader>
+              ))}
+              <Table.ColumnHeader scope="col" textAlign="end" color="fg.muted" fontSize="xs" pe={3}>
+                Standing
+              </Table.ColumnHeader>
+            </Table.Row>
+          </Table.Header>
+          <Table.Body>
+            {matrix.rows.map((row) => (
+              <Table.Row key={row.topicId} bg="bg.panel">
+                <Table.Cell as="th" scope="row" fontWeight="semibold" fontSize="sm" ps={3} whiteSpace="nowrap">
+                  {row.name}
+                </Table.Cell>
+                {matrix.groups.map((g) => {
+                  const cells = row.cells.get(g.id) ?? [];
+                  return (
+                    <Table.Cell key={g.id} textAlign="center">
+                      {cells.length === 0 ? (
+                        <>
+                          <chakra.span color="fg.subtle" aria-hidden="true">
+                            —
+                          </chakra.span>
+                          <chakra.span srOnly>Not part of this milestone</chakra.span>
+                        </>
+                      ) : (
+                        <HStack gap={1} justify="center">
+                          {cells.map((c) => (
+                            <MatrixCell key={c.id} column={c} groupName={g.name} topicName={row.name} />
+                          ))}
+                        </HStack>
+                      )}
+                    </Table.Cell>
+                  );
+                })}
+                <Table.Cell textAlign="end" pe={3}>
+                  <StandingCell standing={row.standing} attempts={row.attempts} />
+                </Table.Cell>
+              </Table.Row>
+            ))}
+          </Table.Body>
+        </Table.Root>
+      </Box>
+    </Box>
+  );
+}

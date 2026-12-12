@@ -23,13 +23,20 @@ import {
   useGradebookColumnGrades,
   useGradebookColumnGroups,
   useGradebookColumns,
+  useGradebookGradingPolicy,
   useGradebookTopics,
   useGradebookController,
   useGradebookRefetchStatus,
   useIsGradebookDataReady,
   useStudentDetailView
 } from "@/hooks/useGradebook";
-import { GradebookWhatIfProvider } from "@/hooks/useGradebookWhatIf";
+import {
+  cleanGroupName,
+  distributionText,
+  scaleForColumn,
+  triageFiltersFor,
+  type TriageFilterId
+} from "@/lib/gradebookPolicyDisplay";
 import { createClient } from "@/utils/supabase/client";
 import {
   ClassSection,
@@ -116,10 +123,19 @@ import {
   LuX
 } from "react-icons/lu";
 import { TbEye, TbEyeOff, TbFilter } from "react-icons/tb";
-import { WhatIf } from "../../gradebook/whatIf";
+import { GradingPolicyDialog } from "./GradingPolicyDialog";
+import { InstructorTriageBar, useStudentTriage } from "./InstructorTriageBar";
+import { StudentProgressInspector } from "./StudentProgressInspector";
 import { ExpressionBuilder, shouldBlockSave } from "@/app/course/[course_id]/manage/gradebook/expressionBuilder";
 import type { ValidationResult } from "@/lib/gradebookExpressionTester";
 import GradebookCell from "./gradebookCell";
+import {
+  ColumnPolicyFields,
+  columnPolicyDraftFrom,
+  columnPolicyValues,
+  type ColumnPolicyDraft
+} from "./ColumnPolicyFields";
+import type { Json } from "@/utils/supabase/SupabaseTypes";
 import {
   applyGroupChoice,
   isIncompleteGroupChoice,
@@ -149,6 +165,7 @@ import {
   isHeaderGroup,
   legacySlugLayout,
   topicLayout,
+  withoutColumns,
   type GroupedColumns
 } from "@/lib/gradebookColumnGroups";
 import { useCourseFeature } from "@/hooks/useCourseFeatures";
@@ -349,6 +366,15 @@ function insertColumnAtGap(
 
 const MemoizedGradebookCell = React.memo(GradebookCell);
 
+/** TanStack id of a pinned column, drawn frozen left of the scrolling area. */
+const PINNED_PREFIX = "pin_";
+/** The gradebook column id behind a TanStack column id (`grade_12` or `pin_12`), or null. */
+function gradebookColumnIdOf(tanstackId: string): number | null {
+  if (tanstackId.startsWith("grade_")) return Number(tanstackId.slice(6));
+  if (tanstackId.startsWith(PINNED_PREFIX)) return Number(tanstackId.slice(PINNED_PREFIX.length));
+  return null;
+}
+
 const GradebookPointerOpener = React.forwardRef<HTMLDivElement, React.ComponentProps<typeof Box>>(
   function GradebookPointerOpener({ children, ...rest }, ref) {
     const { openAt } = useGradebookPopover();
@@ -417,6 +443,8 @@ function AddColumnDialog() {
   const { enabled: columnGroupsEnabled } = useColumnGroupsContext();
   const columnGroupActions = useColumnGroupActions();
   const [groupChoice, setGroupChoice] = useState<GroupChoice>({ kind: "none" });
+  const [policyDraft, setPolicyDraft] = useState<ColumnPolicyDraft>(() => columnPolicyDraftFrom(null));
+  const policyResult = columnPolicyValues(policyDraft);
 
   const [isLoading, setIsLoading] = useState(false);
   const onClose = useCallback(() => {
@@ -462,6 +490,7 @@ function AddColumnDialog() {
     if (!isOpen) {
       reset();
       setGroupChoice({ kind: "none" });
+      setPolicyDraft(columnPolicyDraftFrom(null));
       setIsExpressionBuilderExpanded(false);
       setValidation(null);
     }
@@ -473,6 +502,10 @@ function AddColumnDialog() {
         title: "Invalid score expression",
         description: validation?.parseError || validation?.dependencyError || "Fix the expression before saving."
       });
+      return;
+    }
+    if (!policyResult.ok) {
+      toaster.error({ title: "Fix the column's display settings", description: policyResult.error });
       return;
     }
     setIsLoading(true);
@@ -489,7 +522,9 @@ function AddColumnDialog() {
         dependencies,
         class_id: gradebookController.class_id,
         gradebook_id: gradebookController.gradebook_id,
-        sort_order: gradebookController.gradebook_columns.rows.length
+        sort_order: gradebookController.gradebook_columns.rows.length,
+        ...policyResult.values,
+        scale: policyResult.values.scale as Json | null
       });
       // The column is committed at this point. If grouping fails, close the dialog anyway: a
       // retry would only fail on the now-taken slug. The group action has shown its own error.
@@ -672,6 +707,11 @@ function AddColumnDialog() {
                     Staff-only column (hidden from students until you release it)
                   </Checkbox>
                 </Box>
+                <ColumnPolicyFields
+                  value={policyDraft}
+                  onChange={setPolicyDraft}
+                  renderExpression={renderExpressionValue}
+                />
                 <HStack justifyContent="flex-end">
                   <Button
                     type="submit"
@@ -679,7 +719,8 @@ function AddColumnDialog() {
                     loading={isLoading}
                     disabled={
                       shouldBlockSave(validation, scoreExpression) ||
-                      (columnGroupsEnabled && isIncompleteGroupChoice(groupChoice))
+                      (columnGroupsEnabled && isIncompleteGroupChoice(groupChoice)) ||
+                      !policyResult.ok
                     }
                   >
                     Save
@@ -707,6 +748,8 @@ function EditColumnDialog({ columnId, onClose }: { columnId: number; onClose: ()
   const { enabled: columnGroupsEnabled } = useColumnGroupsContext();
   const columnGroupActions = useColumnGroupActions();
   const [groupChoice, setGroupChoice] = useState<GroupChoice>(() => groupChoiceFor(column?.group_id));
+  const [policyDraft, setPolicyDraft] = useState<ColumnPolicyDraft>(() => columnPolicyDraftFrom(column));
+  const policyResult = columnPolicyValues(policyDraft);
 
   type FormValues = {
     name: string;
@@ -759,6 +802,7 @@ function EditColumnDialog({ columnId, onClose }: { columnId: number; onClose: ()
         showCalculatedRanges: column.show_calculated_ranges ?? false,
         instructorOnly: column.instructor_only ?? false
       });
+      setPolicyDraft(columnPolicyDraftFrom(column));
       // Clear any ValidationResult cached from a previously-edited column so
       // a stale error state can't briefly gate the Save button before
       // ExpressionBuilder's first `onValidationChange` fires for the new one.
@@ -789,6 +833,10 @@ function EditColumnDialog({ columnId, onClose }: { columnId: number; onClose: ()
         title: "Invalid score expression",
         description: validation?.parseError || validation?.dependencyError || "Fix the score expression before saving."
       });
+      return;
+    }
+    if (!policyResult.ok) {
+      toaster.error({ title: "Fix the column's display settings", description: policyResult.error });
       return;
     }
     toaster.create({
@@ -826,7 +874,9 @@ function EditColumnDialog({ columnId, onClose }: { columnId: number; onClose: ()
           render_expression: data.renderExpression?.length ? data.renderExpression : null,
           show_calculated_ranges: data.showCalculatedRanges ?? false,
           instructor_only: submittedInstructorOnly,
-          dependencies
+          dependencies,
+          ...policyResult.values,
+          scale: policyResult.values.scale as Json | null
         }
       });
       if (columnGroupsEnabled) {
@@ -1009,6 +1059,11 @@ function EditColumnDialog({ columnId, onClose }: { columnId: number; onClose: ()
                     Staff-only column (hidden from students until you release it)
                   </Checkbox>
                 </Box>
+                <ColumnPolicyFields
+                  value={policyDraft}
+                  onChange={setPolicyDraft}
+                  renderExpression={renderExpressionValue}
+                />
                 <Box>
                   <Label htmlFor="renderExpression">Render Expression</Label>
                   <Input id="renderExpression" {...register("renderExpression")} placeholder="Render Expression" />
@@ -1031,7 +1086,8 @@ function EditColumnDialog({ columnId, onClose }: { columnId: number; onClose: ()
                     loading={isLoading}
                     disabled={
                       (canEditScoreExpression && shouldBlockSave(validation, scoreExpression)) ||
-                      (columnGroupsEnabled && isIncompleteGroupChoice(groupChoice))
+                      (columnGroupsEnabled && isIncompleteGroupChoice(groupChoice)) ||
+                      !policyResult.ok
                     }
                   >
                     Save
@@ -1788,6 +1844,19 @@ function GradebookColumnHeader({
   const gradebookController = useGradebookController();
   const areAllDependenciesReleased = useAreAllDependenciesReleased(column_id);
   const allGrades = useGradebookColumnGrades(column_id);
+  const scale = useMemo(() => scaleForColumn(column), [column]);
+  // Class-wide counts per label ("13✓ · 2✗") for a scaled column.
+  const distribution = useMemo(
+    () =>
+      scale
+        ? distributionText(
+            scale,
+            allGrades.map((g) => g.score_override ?? g.score)
+          )
+        : null,
+    [scale, allGrades]
+  );
+  const showMaxScore = column.show_max_score !== false;
 
   // Check for mixed release status (some students have released grades, others don't)
   const hasMixedReleaseStatus = useMemo(() => {
@@ -2314,9 +2383,24 @@ function GradebookColumnHeader({
                 </Box>
               )}
             </HStack>
-            <Text fontSize="xs" color="fg.muted" fontWeight="medium" minW="fit-content">
-              Max: {column.max_score ?? "N/A"}
-            </Text>
+            {scale ? (
+              <Text
+                fontSize="xs"
+                color="fg.muted"
+                fontWeight="medium"
+                truncate
+                minW={0}
+                title={`${distribution || "No scores yet"}${showMaxScore ? ` · Max: ${column.max_score ?? "N/A"}` : ""}`}
+              >
+                {distribution || "—"}
+              </Text>
+            ) : (
+              showMaxScore && (
+                <Text fontSize="xs" color="fg.muted" fontWeight="medium" minW="fit-content">
+                  Max: {column.max_score ?? "N/A"}
+                </Text>
+              )
+            )}
             {columnModel?.getIsFiltered() && (
               <WrappedTooltip content="Clear filter">
                 <IconButton variant="ghost" colorPalette="gray" size="sm" onClick={() => setShowFilter(true)}>
@@ -2593,32 +2677,6 @@ function StudentNameCell({ uid }: { uid: string }) {
   );
 }
 const MemoizedStudentNameCell = React.memo(StudentNameCell);
-function StudentDetailDialog() {
-  const { view, setView } = useStudentDetailView();
-  return (
-    <Dialog.Root open={!!view} onOpenChange={(details) => (!details.open ? setView(null) : undefined)} lazyMount>
-      <Dialog.Backdrop />
-      <Dialog.Positioner>
-        <Dialog.Content>
-          <Dialog.Header>
-            <Dialog.Title>{view && <PersonName uid={view} size="md" />}</Dialog.Title>
-          </Dialog.Header>
-          <Dialog.Body>
-            <Text fontSize="sm" color="fg.muted">
-              This view allows you to simulate the impact of a grade change. Students have the exact same interface (but
-              can only see released gradebook columns and scores).
-            </Text>
-            {view && (
-              <GradebookWhatIfProvider private_profile_id={view}>
-                <WhatIf private_profile_id={view} whatIfEnabled={true} />
-              </GradebookWhatIfProvider>
-            )}
-          </Dialog.Body>
-        </Dialog.Content>
-      </Dialog.Positioner>
-    </Dialog.Root>
-  );
-}
 export default function GradebookTable() {
   const errorRole = useStaffErrorRole();
   const { course_id } = useParams();
@@ -2630,6 +2688,20 @@ export default function GradebookTable() {
   const columnGroups = useGradebookColumnGroups();
   const topicsEnabled = useCourseFeature(COURSE_FEATURES.GRADEBOOK_TOPICS, true);
   const topics = useGradebookTopics();
+  const { policy: gradingPolicy } = useGradebookGradingPolicy();
+  // Columns with a pin_order freeze right of the student name, in pin order. Keyed by id list so
+  // the column definitions stay stable across realtime ticks of the column list.
+  const pinnedKey = useMemo(
+    () =>
+      gradebookColumns
+        .filter((c) => c.pin_order != null)
+        .sort((a, b) => (a.pin_order ?? 0) - (b.pin_order ?? 0) || a.id - b.id)
+        .map((c) => c.id)
+        .join(","),
+    [gradebookColumns]
+  );
+  const pinnedIdList = useMemo(() => (pinnedKey ? pinnedKey.split(",").map(Number) : []), [pinnedKey]);
+  const pinnedIdSet = useMemo(() => new Set(pinnedIdList), [pinnedIdList]);
   // Topic view (one unit per topic) vs. the group view. Defaults on once the gradebook has topics.
   const [topicViewPreferred, setTopicViewPreferred] = useState(true);
   const topicView = topicsEnabled && topics.length > 0 && topicViewPreferred;
@@ -2746,7 +2818,14 @@ export default function GradebookTable() {
   }));
   columnsForGrouping.sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0));
   const cachedColumnsKey = JSON.stringify(columnsForGrouping);
-  const cachedGroupsKey = JSON.stringify(columnGroups.map((g) => ({ id: g.id, name: g.name })));
+  const cachedGroupsKey = JSON.stringify(
+    columnGroups.map((g) => ({
+      id: g.id,
+      name: g.name,
+      summary_column_id: g.summary_column_id,
+      collapsed_mode: g.collapsed_mode
+    }))
+  );
   const cachedTopicsKey = JSON.stringify(
     topics.map((t) => ({
       id: t.id,
@@ -2760,14 +2839,23 @@ export default function GradebookTable() {
   const groupLayout = useMemo(() => {
     const columns = JSON.parse(cachedColumnsKey) as GradebookGroupedColumnRef[];
     if (columnGroupsEnabled) {
-      return databaseLayout(columns, JSON.parse(cachedGroupsKey) as { id: number; name: string }[]);
+      return databaseLayout(
+        columns,
+        JSON.parse(cachedGroupsKey) as {
+          id: number;
+          name: string;
+          summary_column_id: number | null;
+          collapsed_mode: string;
+        }[]
+      );
     }
     return legacySlugLayout(columns);
   }, [cachedColumnsKey, cachedGroupsKey, columnGroupsEnabled]);
-  // What the table draws: in topic view each topic is one unit; otherwise the group layout.
+  // What the table draws: in topic view each topic is one unit; otherwise the group layout. Pinned
+  // columns are drawn on their own, frozen at the left, so they leave their groups here.
   const groupedColumns = useMemo(
-    () => (topicView ? topicLayout(groupLayout, JSON.parse(cachedTopicsKey)) : groupLayout),
-    [topicView, groupLayout, cachedTopicsKey]
+    () => withoutColumns(topicView ? topicLayout(groupLayout, JSON.parse(cachedTopicsKey)) : groupLayout, pinnedIdSet),
+    [topicView, groupLayout, cachedTopicsKey, pinnedIdSet]
   );
   const unitKeyByColumnId = useMemo(() => columnUnitKeys(groupedColumns), [groupedColumns]);
   /** Keys of groups with more than one column: the ones that can collapse. */
@@ -3006,6 +3094,25 @@ export default function GradebookTable() {
       }
     ];
 
+    // Pinned standing columns, frozen right of the student name.
+    pinnedIdList.forEach((colId, pinnedIndex) => {
+      cols.push({
+        id: `${PINNED_PREFIX}${colId}`,
+        header: "Pinned",
+        accessorFn: (row) => scoreMapsRef.current.sortVal.get(row.id)?.get(colId) ?? null,
+        sortingFn: (rowA, rowB, columnId) =>
+          compareGradeColumnSortValues(rowA.getValue(columnId), rowB.getValue(columnId)),
+        cell: ({ row }) => <MemoizedGradebookCell columnId={colId} studentId={row.original.id} />,
+        enableColumnFilter: true,
+        filterFn: (row, columnId, filterValue) => {
+          const fv = scoreMapsRef.current.filterVal.get(row.original.id)?.get(colId) ?? null;
+          return gradebookScoreFilterMatches(filterValue, gradebookScoreToFilterRawString(fv));
+        },
+        enableSorting: true,
+        meta: { pinnedIndex }
+      });
+    });
+
     // Only add class section column if there are class sections
     if (classSections?.data && classSections.data.length > 0) {
       cols.push({
@@ -3126,7 +3233,8 @@ export default function GradebookTable() {
     collapsedGroups,
     findBestColumnToShow,
     classSections?.data,
-    labSections
+    labSections,
+    pinnedIdList
     // intentionally NOT depending on `scoreMaps`: accessorFn/filterFn read
     // it via scoreMapsRef. Row-model invalidation on data ticks is driven by
     // `studentProfiles` getting a fresh array reference per epoch (see memo
@@ -3142,10 +3250,28 @@ export default function GradebookTable() {
   // stale after a realtime score update. Returning a fresh array reference
   // per epoch tick invalidates the row-model memos without rebuilding any
   // ColumnDef — accessors then run with the live scoreMapsRef values.
+  const studentIds = useMemo(() => students.map((s) => s.private_profile_id), [students]);
+  const triage = useStudentTriage({
+    controller: gradebookController,
+    studentIds,
+    columns: gradebookColumns,
+    policy: gradingPolicy,
+    epoch: gradebookDataEpoch
+  });
+  const showTriage = gradingPolicy !== null || gradebookColumns.some((c) => scaleForColumn(c) !== null);
+  const [triageFilterChoice, setTriageFilter] = useState<TriageFilterId>("all");
+  const triageFilter: TriageFilterId = showTriage ? triageFilterChoice : "all";
   const studentProfiles = useMemo(() => {
-    return students.map((student) => student.profiles);
+    const all = students.map((student) => student.profiles);
+    if (triageFilter === "all") return all;
+    const filter = triageFiltersFor(gradingPolicy !== null).find((f) => f.id === triageFilter);
+    if (!filter) return all;
+    return all.filter((p) => {
+      const t = triage.get(p.id);
+      return t ? filter.test(t) : false;
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [students, gradebookDataEpoch]);
+  }, [students, gradebookDataEpoch, triageFilter, triage, gradingPolicy]);
   // Table instance
   const table = useReactTable({
     data: studentProfiles,
@@ -3307,6 +3433,27 @@ export default function GradebookTable() {
 
   // Dynamic first column width calculation
   const [firstColumnWidth, setFirstColumnWidth] = useState(180); // Default width
+  const pinnedCount = pinnedIdList.length;
+  /** Sticky `left` of each pinned column: right after the student name and the pins before it. */
+  const pinnedLefts = useMemo(() => {
+    let x = firstColumnWidth;
+    return pinnedIdList.map((id) => {
+      const left = x;
+      x += getColWidth(`${PINNED_PREFIX}${id}`);
+      return left;
+    });
+  }, [pinnedIdList, firstColumnWidth, getColWidth]);
+  /** Width that stays on screen while the grades scroll: the student name plus pinned columns. */
+  const frozenStickyWidth = useMemo(
+    () => pinnedIdList.reduce((w, id) => w + getColWidth(`${PINNED_PREFIX}${id}`), firstColumnWidth),
+    [pinnedIdList, firstColumnWidth, getColWidth]
+  );
+  /** Sticky `left` for a frozen cell at this index (0 = student name), or undefined if it scrolls. */
+  const stickyLeftFor = useCallback(
+    (frozenIdx: number): number | undefined =>
+      frozenIdx === 0 ? 0 : frozenIdx <= pinnedCount ? pinnedLefts[frozenIdx - 1] : undefined,
+    [pinnedCount, pinnedLefts]
+  );
 
   // Header height state for Safari compatibility
   const [headerHeight, setHeaderHeight] = useState(0);
@@ -3449,6 +3596,8 @@ export default function GradebookTable() {
       standingRule: string | null;
       isCollapsed: boolean;
       groupColumnsLen: number;
+      /** Items the label counts: a topic's attempts (its standing column excluded), else every column. */
+      itemCount: number;
     };
     const segments: Seg[] = [];
     let pos = 0;
@@ -3485,7 +3634,9 @@ export default function GradebookTable() {
           topicId: group.topicId ?? null,
           standingRule: group.standingRule ?? null,
           isCollapsed,
-          groupColumnsLen: groupColumns.length
+          groupColumnsLen: groupColumns.length,
+          itemCount:
+            group.topicId != null && group.standingColumnId != null ? groupColumns.length - 1 : groupColumns.length
         });
         pos += width;
         i += span;
@@ -3521,11 +3672,17 @@ export default function GradebookTable() {
       const frozenCells = cells.slice(0, frozenColumnCount);
       const scrollCells = cells.slice(frozenColumnCount);
 
-      const cellBody = (cell: (typeof cells)[0], isStickyFirst: boolean, asTableCell: boolean) => {
+      /** `frozenIdx`: position among the frozen cells (0 = student name), or null for a scrolling cell. */
+      const cellBody = (cell: (typeof cells)[0], frozenIdx: number | null, asTableCell: boolean) => {
+        const isStickyFirst = frozenIdx === 0;
+        const stickyLeft = frozenIdx === null ? undefined : stickyLeftFor(frozenIdx);
+        const isSticky = stickyLeft !== undefined;
+        const isLastSticky = isSticky && pinnedCount > 0 && frozenIdx === pinnedCount;
         const isCollapsedColumn = (cell.column.columnDef.meta as { isCollapsed?: boolean })?.isCollapsed;
         const inner = (
           <>
             {isCollapsedColumn && (
+              // A narrow strip, so a collapsed column keeps most of its width for the value.
               <IconButton
                 size="xs"
                 variant="ghost"
@@ -3542,16 +3699,16 @@ export default function GradebookTable() {
                 minW="auto"
                 h="auto"
                 p={0}
-                w={8}
+                w={4}
                 bg="bg.surface"
                 border="1px solid"
                 borderColor="border.muted"
                 borderRadius={0}
               >
-                <Icon as={LuChevronRight} boxSize={5} />
+                <Icon as={LuChevronRight} boxSize={3.5} />
               </IconButton>
             )}
-            <Box pl={isCollapsedColumn ? 8 : 0} overflow="hidden" w="100%" minW={0}>
+            <Box pl={isCollapsedColumn ? 3 : 0} overflow="hidden" w="100%" minW={0}>
               {cell.column.columnDef.cell
                 ? flexRender(cell.column.columnDef.cell, cell.getContext())
                 : String(cell.getValue())}
@@ -3559,7 +3716,7 @@ export default function GradebookTable() {
           </>
         );
 
-        const bg = isStickyFirst
+        const bg = isSticky
           ? idx % 2 === 0
             ? "bg.subtle"
             : "bg.muted"
@@ -3570,15 +3727,19 @@ export default function GradebookTable() {
               : "bg.muted";
 
         const styleBase = {
-          ...(isStickyFirst
+          ...(isSticky
             ? {
                 position: "sticky" as const,
-                left: 0,
-                zIndex: 18,
-                borderRight: "1px solid var(--chakra-colors-border-muted)",
-                width: `${firstColumnWidth}px`,
-                maxWidth: `${firstColumnWidth}px`,
-                minWidth: `${firstColumnWidth}px`
+                left: stickyLeft,
+                zIndex: isStickyFirst ? 18 : 17,
+                // The last frozen column gets a heavier divider: everything right of it scrolls.
+                borderRight: isLastSticky
+                  ? "2px solid var(--chakra-colors-border-emphasized)"
+                  : "1px solid var(--chakra-colors-border-muted)",
+                boxShadow: isLastSticky ? "4px 0 6px -4px rgba(0,0,0,0.18)" : undefined,
+                width: `${isStickyFirst ? firstColumnWidth : getColWidth(cell.column.id)}px`,
+                maxWidth: `${isStickyFirst ? firstColumnWidth : getColWidth(cell.column.id)}px`,
+                minWidth: `${isStickyFirst ? firstColumnWidth : getColWidth(cell.column.id)}px`
               }
             : {
                 width: `${getColWidth(cell.column.id)}px`,
@@ -3646,7 +3807,7 @@ export default function GradebookTable() {
             tableLayout: "fixed"
           }}
         >
-          {frozenCells.map((cell, colIdx) => cellBody(cell, colIdx === 0, true))}
+          {frozenCells.map((cell, colIdx) => cellBody(cell, colIdx, true))}
           <Table.Cell
             key={`${row.id}-scroll-region`}
             p={0}
@@ -3667,7 +3828,7 @@ export default function GradebookTable() {
                 if (!cell) return null;
                 return (
                   <Box key={cell.id} position="absolute" top={0} left={`${vc.start}px`} w={`${vc.size}px`} h="100%">
-                    {cellBody(cell, false, false)}
+                    {cellBody(cell, null, false)}
                   </Box>
                 );
               })}
@@ -3685,7 +3846,9 @@ export default function GradebookTable() {
       firstColumnWidth,
       headerHeight,
       isSafari,
-      getColWidth
+      getColWidth,
+      stickyLeftFor,
+      pinnedCount
     ]
   );
 
@@ -3755,7 +3918,15 @@ export default function GradebookTable() {
           animation: gradebook-pulse 2s ease-in-out infinite;
         }
       `}</style>
-      <StudentDetailDialog />
+      <StudentProgressInspector triage={triage} policy={gradingPolicy} columns={gradebookColumns} />
+      {showTriage && (
+        <InstructorTriageBar
+          triage={triage}
+          hasPolicy={gradingPolicy !== null}
+          active={triageFilter}
+          onChange={setTriageFilter}
+        />
+      )}
       <GradebookPopoverProvider>
         <DndContext
           sensors={dndSensors}
@@ -3826,13 +3997,22 @@ export default function GradebookTable() {
                         style={{
                           position: "sticky",
                           top: 0,
-                          left: colIdx === 0 ? 0 : undefined,
-                          zIndex: colIdx === 0 ? 21 : 19,
+                          left: stickyLeftFor(colIdx),
+                          zIndex: colIdx === 0 ? 21 : stickyLeftFor(colIdx) !== undefined ? 20 : 19,
                           minWidth: colIdx === 0 ? firstColumnWidth : getColWidth(header.column.id),
                           width: colIdx === 0 ? firstColumnWidth : getColWidth(header.column.id),
-                          backgroundColor: "var(--chakra-colors-bg-subtle)"
+                          backgroundColor: "var(--chakra-colors-bg-subtle)",
+                          borderRight:
+                            pinnedCount > 0 && colIdx === pinnedCount
+                              ? "2px solid var(--chakra-colors-border-emphasized)"
+                              : undefined
                         }}
                       >
+                        {colIdx === 1 && pinnedCount > 0 && (
+                          <Text fontSize="xs" fontWeight="semibold" color="fg.muted" textTransform="uppercase" px={2}>
+                            Pinned
+                          </Text>
+                        )}
                         {colIdx === 0 && (collapsibleGroupKeys.length > 0 || topics.length > 0) && (
                           <HStack gap={1} justifyContent="flex-end" position="absolute" top={1} right={1} zIndex={22}>
                             {topicsEnabled && topics.length > 0 && (
@@ -3905,53 +4085,79 @@ export default function GradebookTable() {
                     }}
                   >
                     <Box position="relative" w={`${scrollableWidth}px`} minH="36px">
-                      {scrollableRow1Segments.map((seg) => (
-                        <Box
-                          key={seg.key}
-                          position="absolute"
-                          left={`${seg.left}px`}
-                          top={0}
-                          w={`${seg.width}px`}
-                          minH="36px"
-                          bg={seg.isCollapsed ? "bg.warning" : "bg.emphasized"}
-                          cursor="pointer"
-                          onClick={() => toggleGroup(seg.groupKey)}
-                          _hover={{ bg: "bg.info" }}
-                          borderBottom="1px solid"
-                          borderColor="border.emphasized"
-                          display="flex"
-                          alignItems="center"
-                          justifyContent="center"
-                          overflow="hidden"
-                          px={1}
-                          title={seg.groupName}
-                        >
-                          {/* A collapsed group is one column wide: the label truncates and the menu keeps its size. */}
-                          <HStack gap={1} justifyContent="center" alignItems="center" py={1} minW={0} maxW="100%">
-                            <Icon
-                              as={collapsedGroups.has(seg.groupKey) ? LuChevronRight : LuChevronDown}
-                              boxSize={3}
-                              color="fg.muted"
-                              flexShrink={0}
-                            />
-                            <Text fontWeight="bold" fontSize="sm" color="fg.muted" truncate minW={0}>
-                              {seg.topicId != null
-                                ? `${seg.groupName}${seg.standingRule ? ` (${STANDING_RULE_LABEL[seg.standingRule] ?? seg.standingRule})` : ""}`
-                                : `${seg.groupColumnsLen} ${
-                                    seg.groupId != null
-                                      ? seg.groupName
-                                      : pluralize(seg.groupName.charAt(0).toUpperCase() + seg.groupName.slice(1))
-                                  }...`}
-                            </Text>
-                            {seg.groupId != null && canManageGradebook && (
-                              <GroupHeaderMenu groupKey={seg.groupKey} groupId={seg.groupId} name={seg.groupName} />
-                            )}
-                            {seg.topicId != null && canManageGradebook && topicsById.get(seg.topicId) && (
-                              <TopicHeaderMenu topic={topicsById.get(seg.topicId)!} />
-                            )}
-                          </HStack>
-                        </Box>
-                      ))}
+                      {scrollableRow1Segments.map((seg) => {
+                        const collapsible = seg.groupColumnsLen > 1;
+                        const label =
+                          seg.topicId != null
+                            ? `${seg.groupName}${seg.standingRule ? ` (${STANDING_RULE_LABEL[seg.standingRule] ?? seg.standingRule})` : ""}`
+                            : seg.groupId != null
+                              ? cleanGroupName(seg.groupName)
+                              : pluralize(seg.groupName.charAt(0).toUpperCase() + seg.groupName.slice(1));
+                        const countText =
+                          seg.topicId != null
+                            ? `${seg.itemCount} ${pluralize("attempt", seg.itemCount)}`
+                            : `${seg.itemCount} ${pluralize("column", seg.itemCount)}`;
+                        return (
+                          <Box
+                            key={seg.key}
+                            position="absolute"
+                            left={`${seg.left}px`}
+                            top={0}
+                            w={`${seg.width}px`}
+                            minH="36px"
+                            bg={seg.isCollapsed ? "bg.warning" : "bg.emphasized"}
+                            cursor={collapsible ? "pointer" : undefined}
+                            onClick={collapsible ? () => toggleGroup(seg.groupKey) : undefined}
+                            _hover={collapsible ? { bg: "bg.info" } : undefined}
+                            borderBottom="1px solid"
+                            borderLeft="1px solid"
+                            borderColor="border.emphasized"
+                            display="flex"
+                            alignItems="center"
+                            justifyContent="flex-start"
+                            // clip, not hidden: hidden would make this a scroll container and break the sticky label.
+                            style={{ overflow: "clip" }}
+                            px={1}
+                            title={`${label} · ${countText}`}
+                          >
+                            {/* The label sticks just right of the frozen columns, so a wide group stays named while
+                                its columns scroll past. A collapsed group is one column wide: the label truncates
+                                and the menu keeps its size. */}
+                            <HStack
+                              gap={1}
+                              alignItems="center"
+                              py={1}
+                              minW={0}
+                              maxW="100%"
+                              position="sticky"
+                              left={`${frozenStickyWidth + 4}px`}
+                            >
+                              {collapsible && (
+                                <Icon
+                                  as={collapsedGroups.has(seg.groupKey) ? LuChevronRight : LuChevronDown}
+                                  boxSize={3}
+                                  color="fg.muted"
+                                  flexShrink={0}
+                                />
+                              )}
+                              <Text fontWeight="bold" fontSize="sm" color="fg.muted" truncate minW={0}>
+                                {label}
+                              </Text>
+                              {!seg.isCollapsed && (
+                                <Box as="span" fontSize="xs" color="fg.subtle" whiteSpace="nowrap" flexShrink={0}>
+                                  {countText}
+                                </Box>
+                              )}
+                              {seg.groupId != null && canManageGradebook && (
+                                <GroupHeaderMenu groupKey={seg.groupKey} groupId={seg.groupId} name={seg.groupName} />
+                              )}
+                              {seg.topicId != null && canManageGradebook && topicsById.get(seg.topicId) && (
+                                <TopicHeaderMenu topic={topicsById.get(seg.topicId)!} />
+                              )}
+                            </HStack>
+                          </Box>
+                        );
+                      })}
                     </Box>
                   </Table.ColumnHeader>
                 </Table.Row>
@@ -3975,17 +4181,21 @@ export default function GradebookTable() {
                           style={{
                             position: "sticky",
                             top: 0,
-                            left: colIdx === 0 ? 0 : undefined,
-                            zIndex: colIdx === 0 ? 21 : 19,
+                            left: stickyLeftFor(colIdx),
+                            zIndex: colIdx === 0 ? 21 : stickyLeftFor(colIdx) !== undefined ? 20 : 19,
                             minWidth: colIdx === 0 ? firstColumnWidth : getColWidth(header.column.id),
                             width: colIdx === 0 ? firstColumnWidth : getColWidth(header.column.id),
                             height: "auto",
-                            backgroundColor: "var(--chakra-colors-bg-subtle)"
+                            backgroundColor: "var(--chakra-colors-bg-subtle)",
+                            borderRight:
+                              pinnedCount > 0 && colIdx === pinnedCount
+                                ? "2px solid var(--chakra-colors-border-emphasized)"
+                                : undefined
                           }}
                         >
-                          {header.column.id.startsWith("grade_") ? (
+                          {gradebookColumnIdOf(header.column.id) != null ? (
                             <GradebookColumnHeader
-                              column_id={Number(header.column.id.slice(6))}
+                              column_id={gradebookColumnIdOf(header.column.id)!}
                               isSorted={header.column.getIsSorted()}
                               toggleSorting={header.column.toggleSorting}
                               clearSorting={header.column.clearSorting}
@@ -4207,6 +4417,7 @@ export default function GradebookTable() {
                     <Icon as={LuSparkles} mr={2} /> Suggest Topics
                   </Button>
                 )}
+                <GradingPolicyDialog />
                 <ImportGradebookColumn />
                 <AddColumnDialog />
               </>

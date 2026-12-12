@@ -8,8 +8,10 @@ import { Tooltip } from "@/components/ui/tooltip";
 import { useCanShowGradeFor } from "@/hooks/useCourseController";
 import { useGradebookColumn, useGradebookColumnStudent, useGradebookController } from "@/hooks/useGradebook";
 import { IncompleteValuesAdvice } from "@/hooks/useGradebookWhatIf";
+import { resolveScaleEntry } from "@/lib/gradebookGradingPolicy";
+import { scaleForColumn, TONE_PALETTE } from "@/lib/gradebookPolicyDisplay";
 import { Box, Float, HStack, Heading, Icon, Text, VStack } from "@chakra-ui/react";
-import { memo, useCallback, useId, useRef, useState } from "react";
+import { memo, useCallback, useId, useMemo, useRef, useState } from "react";
 import { FaRobot } from "react-icons/fa6";
 import { LuCalculator } from "react-icons/lu";
 import { useGradebookPopover } from "./GradebookPopoverProvider";
@@ -66,6 +68,7 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
   const triggerRef = useRef<HTMLDivElement | null>(null);
   const [hovered, setHovered] = useState(false);
   const canShowGradeFor = useCanShowGradeFor(studentId);
+  const scale = useMemo(() => scaleForColumn(column), [column]);
 
   const onKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -104,7 +107,7 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
         scoreAdvice += ` with note: ${studentGradebookColumn.score_override_note}`;
       }
     }
-    if (column.render_expression && !scoreAdvice) {
+    if ((column.render_expression || scale) && !scoreAdvice) {
       scoreAdvice = `Raw score: ${studentGradebookColumn?.score_override ?? studentGradebookColumn?.score ?? "Missing"}`;
     }
     if (studentGradebookColumn?.incomplete_values) {
@@ -119,6 +122,22 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
       studentGradebookColumn &&
         (studentGradebookColumn.score !== undefined || studentGradebookColumn.score_override !== undefined)
     ) && canShowGradeFor;
+  // A scaled column is tinted by what its score means (Verified green, Needs follow-up orange,
+  // Unmet red), with its label in place of the number. Hidden grades are never tinted.
+  const scaleEntry = hasRenderableScore
+    ? resolveScaleEntry(scale, studentGradebookColumn.score_override ?? studentGradebookColumn.score ?? null)
+    : null;
+  const palette = scaleEntry ? TONE_PALETTE[scaleEntry.tone] : null;
+  const renderedText = hasRenderableScore
+    ? scaleEntry
+      ? scaleEntry.label
+      : gradebookController.getRendererForColumn(column.id)({
+          ...studentGradebookColumn,
+          max_score: column.max_score
+        })
+    : canShowGradeFor
+      ? "(N/A)"
+      : "Hidden";
 
   const cellInner = (
     <Box
@@ -127,7 +146,11 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
       w="100%"
       h="100%"
       py={1}
-      px={4}
+      px={2}
+      minW={0}
+      bg={palette ? `${palette}.subtle` : undefined}
+      color={palette ? `${palette}.fg` : undefined}
+      fontWeight={palette ? "semibold" : undefined}
       border="1px solid"
       borderColor="border.subtle"
       _hover={{ border: "2px solid border.info", borderColor: "border.info" }}
@@ -142,10 +165,12 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
           ? `Grade cell for ${column.name}: ${
               studentGradebookColumn &&
               (studentGradebookColumn.score !== undefined || studentGradebookColumn.score_override !== undefined)
-                ? gradebookController.getRendererForColumn(column.id)({
-                    ...studentGradebookColumn,
-                    max_score: column.max_score
-                  })
+                ? scaleEntry
+                  ? `${scaleEntry.label} (${studentGradebookColumn.score_override ?? studentGradebookColumn.score})`
+                  : gradebookController.getRendererForColumn(column.id)({
+                      ...studentGradebookColumn,
+                      max_score: column.max_score
+                    })
                 : "Not available"
             }`
           : `Grade cell for ${column.name}: Grade not available`
@@ -177,15 +202,9 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
           </Box>
         </Float>
       )}
-      <Text>
-        {hasRenderableScore
-          ? gradebookController.getRendererForColumn(column.id)({
-              ...studentGradebookColumn,
-              max_score: column.max_score
-            })
-          : canShowGradeFor
-            ? "(N/A)"
-            : "Hidden"}
+      {/* One line, truncated: a long label never wraps past the virtualized row height. */}
+      <Text truncate title={typeof renderedText === "string" ? renderedText : undefined}>
+        {renderedText}
       </Text>
     </Box>
   );

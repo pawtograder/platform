@@ -1,14 +1,32 @@
 import Markdown from "@/components/ui/markdown";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { ScalePill, TonePill } from "@/components/gradebook/TonePill";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { useCourseFeature, useGradebookWhatIfFeatureEnabled } from "@/hooks/useCourseFeatures";
 import { COURSE_FEATURES } from "@/lib/courseFeatures";
-import { databaseLayout, isHeaderGroup, legacySlugLayout, topicLayout } from "@/lib/gradebookColumnGroups";
+import {
+  databaseLayout,
+  isHeaderGroup,
+  legacySlugLayout,
+  topicLayout,
+  type GroupedColumnsEntry
+} from "@/lib/gradebookColumnGroups";
+import { resolveScaleEntry, type GradebookColumnScaleV1 } from "@/lib/gradebookGradingPolicy";
+import {
+  buildTopicMatrix,
+  cleanGroupName,
+  isDiscreteScale,
+  scaleForColumn,
+  shortGroupLabel,
+  summarizeStatusCounts,
+  TONE_PALETTE
+} from "@/lib/gradebookPolicyDisplay";
 import {
   useGradebookColumn,
   useGradebookColumnGroups,
   useGradebookColumns,
+  useGradebookGradingPolicy,
   useGradebookTopics,
   useGradebookColumnStudent,
   useGradebookController,
@@ -28,7 +46,7 @@ import {
   Button,
   Card,
   chakra,
-  Code,
+  Flex,
   Float,
   Heading,
   HStack,
@@ -40,10 +58,9 @@ import {
   VStack
 } from "@chakra-ui/react";
 
-import { Alert } from "@/components/ui/alert";
 import { SpokenValue } from "@/components/ui/spoken-value";
 import pluralize from "pluralize";
-import type { CSSProperties, MouseEvent } from "react";
+import type { CSSProperties, MouseEvent, ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 // Module-stable style — `<Markdown>` is `memo`-wrapped (see
@@ -51,18 +68,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 const COLUMN_DESCRIPTION_STYLE: CSSProperties = { fontSize: "0.8rem" };
 import { FaExclamationTriangle, FaMagic } from "react-icons/fa";
 import { FaPencil } from "react-icons/fa6";
-import { LuChevronDown, LuChevronRight, LuExternalLink } from "react-icons/lu";
-
-/**
- * Render a grade cell that displays the student's current score, status text, optional rendered expression, and an inline "What If" editor when enabled.
- *
- * @param column - The gradebook column to display; used to determine rendering, max score, and expression output.
- * @param private_profile_id - The student's private profile ID used to fetch their grade and submission status.
- * @param isEditing - When true, the cell shows a numeric input to edit the hypothetical ("What If") grade.
- * @param setIsEditing - Callback to toggle the editing state for this cell.
- *
- * @returns The JSX element representing the score cell, including optional expression rendering, max score, a What If editor, and an instructor override indicator when applicable.
- */
+import { LuChevronDown, LuChevronRight, LuExternalLink, LuInfo } from "react-icons/lu";
+import { StudentGradeLadder } from "./StudentGradeLadder";
+import { ResetSimulationButton, StudentModifiersBar } from "./StudentModifiersBar";
+import { StudentStandingStrip } from "./StudentStandingStrip";
+import { StudentTopicMatrix } from "./StudentTopicMatrix";
+import { StudentColumnValue } from "./studentColumnValue";
+import { StudentGradebookProvider, useStudentGradebook } from "./studentGradebookContext";
 
 /**
  * Two decimal places, the same as the instructor gradebook's default render (`round(score, 2)`),
@@ -71,6 +83,82 @@ import { LuChevronDown, LuChevronRight, LuExternalLink } from "react-icons/lu";
 function roundScoreForDisplay(score: number): number {
   return Math.round(score * 100) / 100;
 }
+
+/**
+ * Label-aware What-If: a column with a short scale ("Met | Not met", "Verified | Follow-up |
+ * Unmet") is simulated by picking a label, not by typing its number. A group of pressed-state
+ * buttons, so every option is reachable by Tab and announced with its state.
+ */
+function ScaleWhatIfEditor({
+  column,
+  scale,
+  current,
+  onPick,
+  onClear,
+  onClose
+}: {
+  column: GradebookColumn;
+  scale: GradebookColumnScaleV1;
+  current: number | null | undefined;
+  onPick: (value: number) => void;
+  onClear: () => void;
+  /** `restoreFocus` is false when focus already moved elsewhere. */
+  onClose: (restoreFocus: boolean) => void;
+}) {
+  const groupRef = useRef<HTMLDivElement>(null);
+  const selected = current === null || current === undefined ? null : resolveScaleEntry(scale, current);
+  const focusValue = selected?.value ?? scale.entries[0].value;
+  return (
+    <VStack align="end" gap={1}>
+      <HStack
+        ref={groupRef}
+        role="group"
+        aria-label={`Hypothetical result for ${column.name}`}
+        gap={1}
+        flexWrap="wrap"
+        justifyContent="flex-end"
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            onClose(true);
+          }
+        }}
+        onBlur={(e) => {
+          if (!groupRef.current?.contains(e.relatedTarget as Node | null)) onClose(false);
+        }}
+      >
+        {scale.entries.map((entry) => {
+          const isSelected = selected?.value === entry.value;
+          return (
+            <Button
+              key={entry.value}
+              size="2xs"
+              variant={isSelected ? "solid" : "outline"}
+              colorPalette={isSelected ? TONE_PALETTE[entry.tone] : "gray"}
+              aria-pressed={isSelected}
+              autoFocus={entry.value === focusValue}
+              onClick={() => onPick(entry.value)}
+            >
+              {entry.label}
+            </Button>
+          );
+        })}
+        <Button size="2xs" variant="ghost" onClick={onClear}>
+          Clear
+        </Button>
+      </HStack>
+      <Text fontSize="xs" color="fg.muted">
+        What if? Pick a result to simulate your grade.
+      </Text>
+    </VStack>
+  );
+}
+
+/**
+ * The score part of a grade card: a scale label as a pill, or the render expression's output,
+ * with the raw score after it unless the column hides its maximum (`show_max_score`), and an
+ * inline "What If" editor when enabled. Never wraps: a long column name wraps instead.
+ */
 function WhatIfScoreCell({
   column,
   private_profile_id,
@@ -90,6 +178,7 @@ function WhatIfScoreCell({
   const whatIfController = useGradebookWhatIf();
   const score = studentGrade?.score_override ?? studentGrade?.score;
   const submissionStatus = useSubmissionIDForColumn(column.id, private_profile_id);
+  const scale = useMemo(() => scaleForColumn(column), [column]);
   const modifiedColumnsRef = useRef(new Set<number>());
   // Editing is user-initiated, so the autoFocus move is legitimate (WCAG 3.2.1);
   // when the editor closes, focus returns to the edit button that opened it.
@@ -102,7 +191,34 @@ function WhatIfScoreCell({
     stopEditing();
     requestAnimationFrame(() => document.getElementById(editButtonId)?.focus());
   };
+  const isShowingWhatIf =
+    whatIfEnabled &&
+    studentGrade?.score_override == null &&
+    whatIfVal?.what_if !== undefined &&
+    whatIfVal?.what_if !== null &&
+    whatIfVal?.what_if !== score;
   if (isEditing && whatIfEnabled) {
+    if (isDiscreteScale(scale)) {
+      return (
+        <ReportBlock>
+          <ScaleWhatIfEditor
+            column={column}
+            scale={scale}
+            current={isShowingWhatIf ? whatIfVal?.what_if : score}
+            onPick={(value) => {
+              if (value === score) whatIfController.clearGrade(column.id);
+              else whatIfController.setWhatIfGrade(column.id, value, null);
+              closeEditor();
+            }}
+            onClear={() => {
+              whatIfController.clearGrade(column.id);
+              closeEditor();
+            }}
+            onClose={(restoreFocus) => (restoreFocus ? closeEditor() : stopEditing())}
+          />
+        </ReportBlock>
+      );
+    }
     return (
       <Box display="flex" flexDirection="column" alignItems="center">
         <ReportBlock>
@@ -140,13 +256,9 @@ function WhatIfScoreCell({
       </Box>
     );
   }
-  const isShowingWhatIf =
-    whatIfEnabled &&
-    studentGrade?.score_override == null &&
-    whatIfVal?.what_if !== undefined &&
-    whatIfVal?.what_if !== null &&
-    whatIfVal?.what_if !== score;
   const max_score = column.max_score ?? 100;
+  // The instructor can hide the maximum: a categorical column then shows only its label.
+  const showMaxPreference = column.show_max_score !== false;
   // `hasNumericScore` tracks whether `scoreToShow` is a real point value rather
   // than a status word. The two are rendered very differently: only a number
   // takes the "/max" suffix, and only a number is spoken as "N of M points"
@@ -172,19 +284,25 @@ function WhatIfScoreCell({
     scoreToShow = roundScoreForDisplay(whatIfVal?.what_if ?? 0);
     hasNumericScore = true;
   }
-  const showMaxScore = hasNumericScore && column.max_score != null;
+  const scaleEntry = hasNumericScore ? resolveScaleEntry(scale, Number(scoreToShow)) : null;
+  const hasMax = column.max_score != null && showMaxPreference;
+  const showMaxScore = hasNumericScore && hasMax;
   // Screen readers get the value in words. "5/100" is at best ambiguous read as
   // "5 slash 100"; a status word paired with a max is actively wrong, so the max
   // moves to a "worth N points" clause where it is still available but no longer
   // reads as a fraction of a score the student does not have.
   let spokenScore: string;
   if (hasNumericScore) {
-    spokenScore = column.max_score != null ? `${scoreToShow} of ${column.max_score} points` : `${scoreToShow} points`;
+    spokenScore = hasMax ? `${scoreToShow} of ${column.max_score} points` : `${scoreToShow} points`;
   } else {
-    spokenScore = column.max_score != null ? `${scoreToShow}, worth ${column.max_score} points` : `${scoreToShow}`;
+    spokenScore = hasMax ? `${scoreToShow}, worth ${column.max_score} points` : `${scoreToShow}`;
   }
+  // A label (scale or render expression) is the value; the raw score follows in parentheses,
+  // or is left out when the column hides its maximum.
+  const hasLabel = scaleEntry !== null || !!column.render_expression;
+  const showRawScore = !hasLabel || !hasNumericScore || showMaxPreference;
   return (
-    <HStack gap={0} pr={2} flexWrap="wrap" justifyContent="flex-end">
+    <HStack gap={1} pr={2} flexWrap="nowrap" justifyContent="flex-end" flexShrink={0}>
       {studentGrade?.score_override != null && studentGrade?.released && (
         <Tooltip
           content={`This value is overridden by an instructor, and does not reflect the calculated value. If you have a concern, please contact the instructor.${studentGrade?.score_override_note ? ` Note from instructor: ${studentGrade.score_override_note}` : ""}`}
@@ -194,26 +312,24 @@ function WhatIfScoreCell({
           </Float>
         </Tooltip>
       )}
-      {column.render_expression && (
-        <Box pr={1}>
-          <ReportBlock>
-            <Text fontSize="sm">
-              {" "}
-              {renderer(
-                isShowingWhatIf
-                  ? {
-                      score: whatIfVal?.what_if ?? null,
-                      score_override: null,
-                      is_missing: false,
-                      is_excused: false,
-                      is_droppable: false,
-                      released: false,
-                      max_score: max_score
-                    }
-                  : studentGrade
-                    ? { ...studentGrade, max_score }
-                    : {
-                        score: null,
+      {scaleEntry ? (
+        <ReportBlock>
+          <ScalePill
+            entry={scaleEntry}
+            title={showRawScore ? undefined : spokenScore}
+            boxShadow={isShowingWhatIf ? "0 0 0 2px var(--chakra-colors-blue-solid)" : undefined}
+          />
+        </ReportBlock>
+      ) : (
+        column.render_expression && (
+          <Box pr={1} flexShrink={0}>
+            <ReportBlock>
+              <Text fontSize="sm" whiteSpace="nowrap">
+                {" "}
+                {renderer(
+                  isShowingWhatIf
+                    ? {
+                        score: whatIfVal?.what_if ?? null,
                         score_override: null,
                         is_missing: false,
                         is_excused: false,
@@ -221,24 +337,40 @@ function WhatIfScoreCell({
                         released: false,
                         max_score: max_score
                       }
-              )}
+                    : studentGrade
+                      ? { ...studentGrade, max_score }
+                      : {
+                          score: null,
+                          score_override: null,
+                          is_missing: false,
+                          is_excused: false,
+                          is_droppable: false,
+                          released: false,
+                          max_score: max_score
+                        }
+                )}
+              </Text>
+            </ReportBlock>
+          </Box>
+        )
+      )}
+      {showRawScore && (
+        <>
+          {/* Punctuation that only groups the label with the raw score visually — spoken it is
+              just "left paren" noise, and the SpokenValue below already reads the score as a
+              phrase. */}
+          {hasLabel && <chakra.span aria-hidden="true">(</chakra.span>}
+          <ReportBlock>
+            <Text fontSize={hasLabel ? "xs" : "sm"} whiteSpace="nowrap" color={hasLabel ? "fg.muted" : undefined}>
+              <SpokenValue spoken={spokenScore}>
+                {scoreToShow}
+                {showMaxScore && `/${column.max_score}`}
+              </SpokenValue>
             </Text>
           </ReportBlock>
-        </Box>
+          {hasLabel && <chakra.span aria-hidden="true">)</chakra.span>}
+        </>
       )}
-      {/* Punctuation that only groups the rendered expression with the raw
-          score visually — spoken it is just "left paren" noise, and the
-          SpokenValue below already reads the score as a phrase. */}
-      {column.render_expression && <chakra.span aria-hidden="true">(</chakra.span>}
-      <ReportBlock>
-        <Text fontSize="sm" whiteSpace="nowrap">
-          <SpokenValue spoken={spokenScore}>
-            {scoreToShow}
-            {showMaxScore && `/${column.max_score}`}
-          </SpokenValue>
-        </Text>
-      </ReportBlock>
-      {column.render_expression && <chakra.span aria-hidden="true">)</chakra.span>}
       {whatIfEnabled && canEditColumn(column) && (
         // Keyboard path into what-if editing (WCAG 2.1.1): the card-level click
         // handler is a pointer convenience; this button is the operable control.
@@ -268,68 +400,69 @@ function canEditColumn(column: GradebookColumn) {
   );
 }
 
-function IncompleteValuesAlert({
+/**
+ * Why a computed value is not final. Mid-semester most computed columns still wait on items that
+ * are simply not graded yet: that is a projection, shown as a calm note with how much is in. A
+ * warning is kept for what will not fix itself: an item marked missing, or one that is closed
+ * with no score.
+ */
+function IncompleteValuesNote({
   incompleteValues,
   column_id
 }: {
   incompleteValues: IncompleteValuesAdvice;
   column_id: number;
 }) {
-  const grade = useWhatIfGrade(column_id);
-  const report_only = grade?.report_only;
   const controller = useGradebookController();
-  const slugToName = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const col of controller.columns) {
-      if (col.slug && col.name) map.set(col.slug, col.name);
-    }
+  const column = useGradebookColumn(column_id);
+  const columnsBySlug = useMemo(() => {
+    const map = new Map<string, GradebookColumn>();
+    for (const col of controller.columns) if (col.slug) map.set(col.slug, col);
     return map;
   }, [controller.columns]);
-  const resolveNames = useCallback(
-    (slugs: string[] | undefined) => slugs?.map((s) => slugToName.get(s) ?? s),
-    [slugToName]
-  );
-  const missingGradebookColumns = resolveNames(incompleteValues.missing?.gradebook_columns);
-  const notReleasedGradebookColumns = resolveNames(incompleteValues.not_released?.gradebook_columns);
-  const column = useGradebookColumn(column_id);
-  const hasRenderExpr = column.render_expression !== null;
-  const renderer = controller.getRendererForColumn(column_id);
-  const maxGrade = useMemo(() => {
-    if (grade?.assume_max !== undefined && renderer && hasRenderExpr) {
-      return renderer({
-        score: grade.assume_max,
-        score_override: null,
-        is_missing: false,
-        is_excused: false,
-        is_droppable: false,
-        released: false,
-        max_score: column.max_score ?? 100
-      });
-    }
-    return undefined;
-  }, [renderer, grade?.assume_max, column.max_score, hasRenderExpr]);
-  const minGrade = useMemo(() => {
-    if (grade?.assume_zero !== undefined && renderer && hasRenderExpr) {
-      return renderer({
-        score: grade.assume_zero,
-        score_override: null,
-        is_missing: false,
-        is_excused: false,
-        is_droppable: false,
-        released: false,
-        max_score: column.max_score ?? 100
-      });
-    }
-    return undefined;
-  }, [renderer, grade?.assume_zero, column.max_score, hasRenderExpr]);
+  const nameOf = useCallback((slug: string) => columnsBySlug.get(slug)?.name ?? slug, [columnsBySlug]);
+  const missing = [...new Set(incompleteValues.missing?.gradebook_columns ?? [])];
+  const pending = [...new Set(incompleteValues.not_released?.gradebook_columns ?? [])];
+
+  // The direct, required dependencies: an optional one never makes the value incomplete.
+  const dependencyIds = (column.dependencies as { gradebook_columns?: number[] } | null)?.gradebook_columns ?? [];
+  const required = dependencyIds
+    .map((id) => controller.columns.find((c) => c.id === id))
+    .filter((c): c is GradebookColumn => !!c && c.optional_for_completeness !== true);
+  const pendingSet = new Set(pending);
+  const pendingDirect = required.filter((c) => pendingSet.has(c.slug)).length;
+  const closedBlank = pending.filter((slug) => columnsBySlug.get(slug)?.is_locked === true);
+  const isWarning = missing.length > 0 || closedBlank.length > 0;
+  if (missing.length === 0 && pending.length === 0) return null;
+
+  const title = isWarning
+    ? `Incomplete: ${missing.length + closedBlank.length} missing`
+    : required.length > 0 && pendingDirect > 0
+      ? `Projected (${required.length - pendingDirect}/${required.length} graded)`
+      : `Projected (${pending.length} not yet graded)`;
+  const stillPending = pending.filter((slug) => !closedBlank.includes(slug));
+
   return (
-    <Accordion.Root collapsible defaultValue={[]}>
-      <Accordion.Item value="incomplete-values">
-        <Accordion.ItemTrigger bg="bg.info" borderRadius="md" py={1}>
-          <HStack gap={2} pl={2} justifyContent="space-between" w="100%">
+    <Accordion.Root collapsible defaultValue={[]} mt={1}>
+      <Accordion.Item value="incomplete-values" borderBottomWidth={0}>
+        <Accordion.ItemTrigger
+          bg={isWarning ? "bg.warning" : "bg.subtle"}
+          borderRadius="md"
+          py={0.5}
+          px={2}
+          cursor="pointer"
+        >
+          <HStack gap={2} justifyContent="space-between" w="100%">
             <HStack gap={2}>
-              <Icon fontSize="sm" as={FaExclamationTriangle} color="fg.info" />
-              <Text fontSize="sm">Incomplete Values</Text>
+              <Icon
+                fontSize="sm"
+                as={isWarning ? FaExclamationTriangle : LuInfo}
+                color={isWarning ? "fg.warning" : "fg.muted"}
+                aria-hidden="true"
+              />
+              <Text fontSize="xs" color={isWarning ? "fg.warning" : "fg.muted"} fontWeight="medium">
+                {title}
+              </Text>
             </HStack>
             <Accordion.ItemIndicator>
               <Icon as={LuChevronDown} />
@@ -337,26 +470,19 @@ function IncompleteValuesAlert({
           </HStack>
         </Accordion.ItemTrigger>
         <Accordion.ItemContent>
-          <Accordion.ItemBody>
-            <Alert variant="subtle" title="Incomplete Values" zIndex={1}>
-              <Text fontSize="sm">This value can not be fully calculated right now.</Text>
-              {false && column.show_calculated_ranges && (
-                <Text fontSize="sm">
-                  The score <Code variant="surface">{report_only}</Code> only considers values that have been graded.
-                  Assuming full marks for the missing items, the best possible value is{" "}
-                  <Code variant="surface">{grade?.assume_max}</Code> {maxGrade ? `(${maxGrade})` : ""} and assuming
-                  existing marks remain as they are, the worst possible value is{" "}
-                  <Code variant="surface">{grade?.assume_zero}</Code> {minGrade ? `(${minGrade})` : ""}.
-                </Text>
+          <Accordion.ItemBody px={2} py={1.5}>
+            <VStack align="start" gap={1} fontSize="sm">
+              <Text>
+                {isWarning
+                  ? "This value counts some items as missing. It will not change on its own."
+                  : "This value is a projection from what has been graded so far. It will change as these are graded:"}
+              </Text>
+              {missing.length > 0 && <Text>Missing: {missing.map(nameOf).join(", ")}</Text>}
+              {closedBlank.length > 0 && <Text>Closed with no score: {closedBlank.map(nameOf).join(", ")}</Text>}
+              {stillPending.length > 0 && (
+                <Text color="fg.muted">Not graded yet: {stillPending.map(nameOf).join(", ")}</Text>
               )}
-              <Box>
-                <Text fontSize="sm">The current score will change when these grades are available:</Text>
-                {missingGradebookColumns && <Text fontSize="sm">Missing: {missingGradebookColumns.join(", ")}</Text>}
-                {notReleasedGradebookColumns && (
-                  <Text fontSize="sm">Not graded: {notReleasedGradebookColumns.join(", ")}</Text>
-                )}
-              </Box>
-            </Alert>
+            </VStack>
           </Accordion.ItemBody>
         </Accordion.ItemContent>
       </Accordion.Item>
@@ -383,15 +509,22 @@ function GradebookCard({
   // an ungrouped column is a direct child of the page's h1 and stays an h2.
   // Keeping this honest matters for heading navigation — a fixed level would
   // either skip h2 or flatten the group relationship away (WCAG 1.3.1).
-  headingLevel = 2
+  headingLevel = 2,
+  compact = false,
+  tag
 }: {
   column: GradebookColumn;
   private_profile_id: string;
   isCollapsedGroupItem?: boolean;
   whatIfEnabled: boolean;
   headingLevel?: 2 | 3;
+  /** One-line row with the description behind an info toggle (the redesigned gradebook). */
+  compact?: boolean;
+  /** Small label before the name: the item's milestone in topic view, or its topic in group view. */
+  tag?: string | null;
 }) {
   const [isEditing, setIsEditing] = useState(false);
+  const [showDescription, setShowDescription] = useState(false);
   const whatIfVal = useWhatIfGrade(column.id);
   const studentGrade = useGradebookColumnStudent(column.id, private_profile_id);
   const score = studentGrade?.score_override ?? studentGrade?.score;
@@ -407,15 +540,39 @@ function GradebookCard({
   const incompleteValues = whatIfIncompleteValues ?? studentGrade?.incomplete_values;
   const hasIncompleteValues = incompleteValues && Object.keys(incompleteValues).length > 0;
   const linkToAssignment = useLinkToAssignment(column.id, private_profile_id);
+  const hasDescription = !!column.description?.trim();
+  const descriptionId = `grade-description-${column.id}`;
+
+  const heading = (
+    <Heading
+      as={headingLevel === 3 ? "h3" : "h2"}
+      size="sm"
+      id={`grade-title-${column.id}`}
+      fontWeight={compact ? "medium" : undefined}
+    >
+      {column.name}
+    </Heading>
+  );
+  const link = linkToAssignment && (
+    <Link
+      ml={compact ? 0 : 2}
+      fontSize="sm"
+      href={linkToAssignment}
+      target="_blank"
+      aria-label={`View submission for ${column.name}`}
+    >
+      <Icon as={LuExternalLink} /> View Submission
+    </Link>
+  );
 
   return (
     <Card.Root
       key={column.id}
       role="article"
       aria-label={`Grade for ${column.name}`}
-      aria-describedby={`grade-description-${column.id}`}
+      aria-describedby={descriptionId}
       w={isCollapsedGroupItem ? "calc(100% - 1rem)" : "100%"}
-      bg={isShowingWhatIf ? "bg.info" : undefined}
+      bg={isShowingWhatIf ? "bg.info" : compact ? "bg.panel" : undefined}
       justifyContent="space-between"
       cursor={canEdit ? "pointer" : "default"}
       display="flex"
@@ -433,8 +590,8 @@ function GradebookCard({
       borderRadius="none"
       borderBottom="none"
       textAlign="left"
-      px={2}
-      py={1}
+      px={compact ? 3 : 2}
+      py={compact ? 1.5 : 1}
       ml={isCollapsedGroupItem ? 4 : 0}
       borderLeft={isCollapsedGroupItem ? "3px solid" : undefined}
       borderLeftColor={isCollapsedGroupItem ? "border.muted" : undefined}
@@ -446,26 +603,49 @@ function GradebookCard({
           </Float>
         </Tooltip>
       )}
-      <HStack align="start" flexWrap="wrap" gap={2} w="100%">
-        <Card.Header flexGrow={10} minW={0} p={0}>
-          <VStack align="start" w="100%">
-            <Heading as={headingLevel === 3 ? "h3" : "h2"} size="sm" id={`grade-title-${column.id}`}>
-              {column.name}
-            </Heading>
-            {linkToAssignment && (
-              <Link
-                ml={2}
-                fontSize="sm"
-                href={linkToAssignment}
-                target="_blank"
-                aria-label={`View submission for ${column.name}`}
-              >
-                <Icon as={LuExternalLink} /> View Submission
-              </Link>
-            )}
-          </VStack>
+      <HStack align={compact ? "center" : "start"} flexWrap="wrap" gap={2} w="100%">
+        <Card.Header flexGrow={10} flexBasis={compact ? "14rem" : undefined} minW={0} p={0}>
+          {compact ? (
+            <HStack gap={1.5} minW={0} flexWrap="wrap">
+              {tag && (
+                <Text
+                  as="span"
+                  fontFamily="mono"
+                  fontSize="2xs"
+                  fontWeight="semibold"
+                  px={1}
+                  borderRadius="sm"
+                  bg="bg.muted"
+                  color="fg.muted"
+                  whiteSpace="nowrap"
+                >
+                  {tag}
+                </Text>
+              )}
+              {heading}
+              {hasDescription && (
+                <IconButton
+                  size="2xs"
+                  variant="ghost"
+                  colorPalette="gray"
+                  aria-expanded={showDescription}
+                  aria-controls={descriptionId}
+                  aria-label={`${showDescription ? "Hide" : "Show"} details for ${column.name}`}
+                  onClick={() => setShowDescription((v) => !v)}
+                >
+                  <LuInfo />
+                </IconButton>
+              )}
+              {link}
+            </HStack>
+          ) : (
+            <VStack align="start" w="100%">
+              {heading}
+              {link}
+            </VStack>
+          )}
         </Card.Header>
-        <Card.Body p={0}>
+        <Card.Body p={0} flexShrink={0} flexGrow={0} alignItems="flex-end">
           <WhatIfScoreCell
             column={column}
             private_profile_id={private_profile_id}
@@ -475,29 +655,73 @@ function GradebookCard({
           />
         </Card.Body>
       </HStack>
-      <Box id={`grade-description-${column.id}`} overflowWrap="anywhere" w="100%">
+      {/* Kept in the DOM when folded: aria-describedby still reads it. */}
+      <Box
+        id={descriptionId}
+        overflowWrap="anywhere"
+        w="100%"
+        hidden={compact && !showDescription}
+        pt={compact && showDescription ? 1 : 0}
+        color={compact ? "fg.muted" : undefined}
+      >
         <Markdown style={COLUMN_DESCRIPTION_STYLE}>{column.description}</Markdown>
       </Box>
       {hasIncompleteValues && (
-        <IncompleteValuesAlert incompleteValues={incompleteValues as IncompleteValuesAdvice} column_id={column.id} />
+        <IncompleteValuesNote incompleteValues={incompleteValues as IncompleteValuesAdvice} column_id={column.id} />
       )}
     </Card.Root>
   );
 }
+
 function GroupHeader({
   groupName,
   isStoredGroup,
   columnCount,
+  countNoun,
+  isCollapsible,
   isCollapsed,
-  onToggle
+  onToggle,
+  rollup
 }: {
   groupName: string;
   /** Stored group names render verbatim; legacy (slug-guessed) names are singular and pluralized here. */
   isStoredGroup: boolean;
   columnCount: number;
+  /** What the count counts: "item" for a group, "attempt" for a topic. */
+  countNoun: string;
+  /** A one-column group has nothing to fold, so it gets no chevron and no button. */
+  isCollapsible: boolean;
   isCollapsed: boolean;
   onToggle: () => void;
+  /** Summary shown at the right of the header: a summary column's value or status counts. */
+  rollup?: ReactNode;
 }) {
+  const name = isStoredGroup
+    ? cleanGroupName(groupName)
+    : pluralize(groupName.charAt(0).toUpperCase() + groupName.slice(1));
+  const inner = (
+    // Buttons only permit phrasing content, so the layout wrappers render as spans.
+    <HStack as="span" justifyContent="space-between" alignItems="center" gap={2} w="100%">
+      <HStack as="span" gap={2} minW={0}>
+        {isCollapsible && (
+          <Icon as={isCollapsed ? LuChevronRight : LuChevronDown} boxSize={4} color="fg.muted" aria-hidden="true" />
+        )}
+        <Text as="span" fontWeight="bold" fontSize="sm" color="fg.muted">
+          {name}
+        </Text>
+        {columnCount > 1 && (
+          <Text as="span" fontSize="xs" color="fg.subtle" whiteSpace="nowrap">
+            {columnCount} {pluralize(countNoun, columnCount)}
+          </Text>
+        )}
+      </HStack>
+      {rollup && (
+        <HStack as="span" gap={1} flexShrink={0}>
+          {rollup}
+        </HStack>
+      )}
+    </HStack>
+  );
   return (
     // The group name is a heading as well as a control (WCAG 1.3.1): it labels
     // the block of columns beneath it, so heading navigation has to be able to
@@ -507,35 +731,32 @@ function GroupHeader({
     // the heading carries the structure, the button carries the operability.
     // fontSize/fontWeight inherit so this stays visually identical.
     <chakra.h2 w="100%" m={0} fontSize="inherit" fontWeight="inherit">
-      {/* A real <button> (WCAG 2.1.1/4.1.2): keyboard focusable/operable with the
-          expanded state announced — the clickable-div version locked keyboard users
-          out of expanding gradebook groups entirely. type="button" pins the default
-          away from type=submit so a form ancestor never treats toggling as a submit. */}
-      <Card.Root
-        asChild
-        w="100%"
-        bg="bg.subtle"
-        cursor="pointer"
-        borderRadius="none"
-        borderBottom="none"
-        textAlign="left"
-        px={2}
-        py={2}
-        _hover={{ bg: "bg.info" }}
-      >
-        <button type="button" aria-expanded={!isCollapsed} onClick={onToggle}>
-          {/* Buttons only permit phrasing content, so the layout wrappers render as spans. */}
-          <HStack as="span" justifyContent="space-between" alignItems="center">
-            <HStack as="span" gap={2}>
-              <Icon as={isCollapsed ? LuChevronRight : LuChevronDown} boxSize={4} color="fg.muted" aria-hidden="true" />
-              <Text as="span" fontWeight="bold" fontSize="sm" color="fg.muted">
-                {columnCount}{" "}
-                {isStoredGroup ? groupName : pluralize(groupName.charAt(0).toUpperCase() + groupName.slice(1))}...
-              </Text>
-            </HStack>
-          </HStack>
-        </button>
-      </Card.Root>
+      {isCollapsible ? (
+        // A real <button> (WCAG 2.1.1/4.1.2): keyboard focusable/operable with the
+        // expanded state announced — the clickable-div version locked keyboard users
+        // out of expanding gradebook groups entirely. type="button" pins the default
+        // away from type=submit so a form ancestor never treats toggling as a submit.
+        <Card.Root
+          asChild
+          w="100%"
+          bg="bg.subtle"
+          cursor="pointer"
+          borderRadius="none"
+          borderBottom="none"
+          textAlign="left"
+          px={2}
+          py={2}
+          _hover={{ bg: "bg.info" }}
+        >
+          <button type="button" aria-expanded={!isCollapsed} onClick={onToggle}>
+            {inner}
+          </button>
+        </Card.Root>
+      ) : (
+        <Card.Root w="100%" bg="bg.subtle" borderRadius="none" borderBottom="none" px={2} py={2}>
+          {inner}
+        </Card.Root>
+      )}
     </chakra.h2>
   );
 }
@@ -543,11 +764,13 @@ function GroupHeader({
 function CollapsedGroupColumn({
   groupColumns,
   private_profile_id,
-  whatIfEnabled
+  whatIfEnabled,
+  compact
 }: {
   groupColumns: GradebookColumn[];
   private_profile_id: string;
   whatIfEnabled: boolean;
+  compact?: boolean;
 }) {
   // For now, let's use a simpler approach that checks just the first and last columns
   // to avoid React hooks rule violations with dynamic loops
@@ -583,9 +806,46 @@ function CollapsedGroupColumn({
       isCollapsedGroupItem={true}
       whatIfEnabled={whatIfEnabled}
       headingLevel={3}
+      compact={compact}
     />
   );
 }
+
+/** Status counts of a group's scaled columns for the header, such as "4/5 Met". */
+function GroupStatusRollup({ columns }: { columns: GradebookColumn[] }) {
+  const { valueOf } = useStudentGradebook();
+  const summary = summarizeStatusCounts(columns.map((c) => ({ scale: scaleForColumn(c), score: valueOf(c.id).score })));
+  if (!summary) return null;
+  return (
+    <ReportBlock>
+      <TonePill tone={summary.tone}>{summary.text}</TonePill>
+    </ReportBlock>
+  );
+}
+
+type RollupKind = { kind: "column"; column: GradebookColumn } | { kind: "counts" } | null;
+
+/**
+ * What a group's header summarizes, in the redesigned view: its summary column (or a topic's
+ * standing) when the viewer can see it, else status counts when its columns have scales (or the
+ * group asks for counts). Null keeps the old behavior: a collapsed group shows one of its cards.
+ */
+function rollupFor(group: GroupedColumnsEntry<GradebookColumn>, columnsById: Map<number, GradebookColumn>): RollupKind {
+  if (group.standingColumnId != null) {
+    const standing = columnsById.get(group.standingColumnId);
+    if (standing) return { kind: "column", column: standing };
+  }
+  const mode = group.collapsedMode ?? "auto";
+  if (group.summaryColumnId != null && (mode === "auto" || mode === "summary_column")) {
+    const summary = columnsById.get(group.summaryColumnId);
+    if (summary) return { kind: "column", column: summary };
+  }
+  if (mode === "latest") return null;
+  if (group.columns.some((c) => scaleForColumn(c) !== null)) return { kind: "counts" };
+  return null;
+}
+
+type GradebookView = "topics" | "groups";
 
 export function WhatIf({ private_profile_id, whatIfEnabled }: { private_profile_id: string; whatIfEnabled: boolean }) {
   const columns = useGradebookColumns();
@@ -593,19 +853,53 @@ export function WhatIf({ private_profile_id, whatIfEnabled }: { private_profile_
   const columnGroups = useGradebookColumnGroups();
   const topicsEnabled = useCourseFeature(COURSE_FEATURES.GRADEBOOK_TOPICS, true);
   const topics = useGradebookTopics();
+  const { policy } = useGradebookGradingPolicy();
+
+  // The redesigned page (standing strip, ladder, compact rows, rollups) is for gradebooks that use
+  // ladders, scales or pinned columns. A traditional gradebook keeps its familiar cards.
+  const enhanced = useMemo(
+    () => policy !== null || columns.some((c) => c.pin_order != null || scaleForColumn(c) !== null),
+    [policy, columns]
+  );
+  const hasStoredGroups = columnGroupsEnabled && columnGroups.length > 0;
+  const hasTopics = topicsEnabled && topics.length > 0;
+  // With both, students choose: by topic (each recurring requirement in one place) or by
+  // milestone group (every group, in course order, so no milestone disappears into topics).
+  const canSwitchView = enhanced && hasStoredGroups && hasTopics;
+  const [view, setView] = useState<GradebookView>("topics");
+  const showTopics = hasTopics && (!canSwitchView || view === "topics");
 
   // Collapse state keyed by unit key, so two groups that share a name collapse independently.
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
 
   // Stored groups when the course has them on; otherwise the legacy slug-prefix heuristic. With
   // topics on, each topic is one unit that collapses to its standing.
-  const groupedColumns = useMemo(() => {
-    const base = columnGroupsEnabled ? databaseLayout(columns, columnGroups) : legacySlugLayout(columns);
-    return topicsEnabled && topics.length > 0 ? topicLayout(base, topics) : base;
-  }, [columns, columnGroups, columnGroupsEnabled, topics, topicsEnabled]);
+  const baseLayout = useMemo(
+    () => (columnGroupsEnabled ? databaseLayout(columns, columnGroups) : legacySlugLayout(columns)),
+    [columns, columnGroups, columnGroupsEnabled]
+  );
+  const groupedColumns = useMemo(
+    () => (showTopics ? topicLayout(baseLayout, topics) : baseLayout),
+    [baseLayout, topics, showTopics]
+  );
+  // Recurring topics (one attempt per milestone) collapse into one matrix in the topic view.
+  const matrix = useMemo(
+    () => (enhanced && showTopics && columnGroupsEnabled ? buildTopicMatrix(columns, columnGroups, topics) : null),
+    [enhanced, showTopics, columnGroupsEnabled, columns, columnGroups, topics]
+  );
+  const matrixTopicIds = useMemo(() => new Set(matrix?.rows.map((r) => r.topicId) ?? []), [matrix]);
+  const columnsById = useMemo(() => new Map(columns.map((c) => [c.id, c])), [columns]);
+  const groupNameById = useMemo(() => new Map(columnGroups.map((g) => [g.id, g.name])), [columnGroups]);
+  const topicNameById = useMemo(() => new Map(topics.map((t) => [t.id, t.name])), [topics]);
+
   const collapsibleGroupKeys = useMemo(
-    () => Object.keys(groupedColumns).filter((key) => groupedColumns[key].columns.length > 1),
-    [groupedColumns]
+    () =>
+      Object.keys(groupedColumns).filter(
+        (key) =>
+          groupedColumns[key].columns.length > 1 &&
+          !(groupedColumns[key].topicId != null && matrixTopicIds.has(groupedColumns[key].topicId!))
+      ),
+    [groupedColumns, matrixTopicIds]
   );
 
   // Initialize all groups as collapsed by default, but preserve existing collapsed state
@@ -635,6 +929,12 @@ export function WhatIf({ private_profile_id, whatIfEnabled }: { private_profile_
     });
   }, [collapsibleGroupKeys]);
 
+  // Switching views shows a different set of units: start each view collapsed.
+  const switchView = useCallback((next: GradebookView) => {
+    collapseInitializedRef.current = false;
+    setView(next);
+  }, []);
+
   const toggleGroup = useCallback((groupKey: string) => {
     setCollapsedGroups((prev) => {
       const newSet = new Set(prev);
@@ -660,97 +960,221 @@ export function WhatIf({ private_profile_id, whatIfEnabled }: { private_profile_
   // Build the rendered items
   const renderedItems = useMemo(() => {
     const items: JSX.Element[] = [];
+    let matrixPlaced = false;
 
     Object.entries(groupedColumns).forEach(([groupKey, group]) => {
+      const card = (column: GradebookColumn, headingLevel: 2 | 3, tag?: string | null) => (
+        <GradebookCard
+          key={column.id}
+          column={column}
+          private_profile_id={private_profile_id}
+          whatIfEnabled={whatIfEnabled}
+          headingLevel={headingLevel}
+          compact={enhanced}
+          tag={enhanced ? tag : undefined}
+        />
+      );
       if (!isHeaderGroup(group)) {
         // Single column - no need for group header
-        const column = group.columns[0];
+        items.push(card(group.columns[0], 2));
+        return;
+      }
+      if (group.topicId != null && matrixTopicIds.has(group.topicId)) {
+        // Every recurring topic is one row of the matrix, drawn where the first one sits.
+        if (!matrixPlaced && matrix) {
+          matrixPlaced = true;
+          items.push(
+            <Box key="topic-matrix" w="100%" py={2}>
+              <StudentTopicMatrix matrix={matrix} />
+            </Box>
+          );
+        }
+        return;
+      }
+
+      // Header group; a one-column group has nothing to collapse.
+      const isCollapsible = group.columns.length > 1;
+      const isCollapsed = isCollapsible && collapsedGroups.has(groupKey);
+      const rollup = enhanced ? rollupFor(group, columnsById) : null;
+      const isTopic = group.topicId != null;
+      const attempts = isTopic ? group.columns.filter((c) => c.id !== group.standingColumnId) : group.columns;
+      // In topic view an attempt is tagged with its milestone; in group view, an item with its topic.
+      const tagFor = (column: GradebookColumn) =>
+        isTopic
+          ? column.group_id != null && groupNameById.has(column.group_id)
+            ? shortGroupLabel(groupNameById.get(column.group_id)!)
+            : null
+          : column.topic_id != null
+            ? (topicNameById.get(column.topic_id) ?? null)
+            : null;
+
+      items.push(
+        <GroupHeader
+          key={`header-${groupKey}`}
+          groupName={group.groupName}
+          isStoredGroup={group.groupId != null || group.topicId != null}
+          columnCount={attempts.length}
+          countNoun={isTopic ? "attempt" : "item"}
+          isCollapsible={isCollapsible}
+          isCollapsed={isCollapsed}
+          onToggle={() => toggleGroup(groupKey)}
+          rollup={
+            rollup?.kind === "column" ? (
+              <StudentColumnValue column={rollup.column} />
+            ) : rollup?.kind === "counts" ? (
+              <GroupStatusRollup columns={group.columns} />
+            ) : undefined
+          }
+        />
+      );
+
+      if (!isCollapsed) {
+        // Show all columns when expanded
+        group.columns.forEach((column) => items.push(card(column, 3, tagFor(column))));
+      } else if (rollup) {
+        // The header already carries the group's value.
+      } else if (group.standingColumnId != null) {
+        // A collapsed topic shows its standing.
+        const standing = group.columns.find((c) => c.id === group.standingColumnId)!;
         items.push(
           <GradebookCard
-            key={column.id}
-            column={column}
+            key={`collapsed-${groupKey}`}
+            column={standing}
             private_profile_id={private_profile_id}
+            isCollapsedGroupItem={true}
             whatIfEnabled={whatIfEnabled}
+            headingLevel={3}
+            compact={enhanced}
           />
         );
       } else {
-        // Header group; a one-column group has nothing to collapse.
-        const isCollapsed = group.columns.length > 1 && collapsedGroups.has(groupKey);
-
-        // Add group header
+        // Show the appropriate column when collapsed (first if no grades, last if grades exist)
         items.push(
-          <GroupHeader
-            key={`header-${groupKey}`}
-            groupName={group.groupName}
-            isStoredGroup={group.groupId != null || group.topicId != null}
-            columnCount={group.columns.length}
-            isCollapsed={isCollapsed}
-            onToggle={() => toggleGroup(groupKey)}
+          <CollapsedGroupColumn
+            key={`collapsed-${groupKey}`}
+            groupColumns={group.columns}
+            private_profile_id={private_profile_id}
+            whatIfEnabled={whatIfEnabled}
+            compact={enhanced}
           />
         );
-
-        if (!isCollapsed) {
-          // Show all columns when expanded
-          group.columns.forEach((column) => {
-            items.push(
-              <GradebookCard
-                key={column.id}
-                column={column}
-                private_profile_id={private_profile_id}
-                whatIfEnabled={whatIfEnabled}
-                headingLevel={3}
-              />
-            );
-          });
-        } else if (group.standingColumnId != null) {
-          // A collapsed topic shows its standing.
-          const standing = group.columns.find((c) => c.id === group.standingColumnId)!;
-          items.push(
-            <GradebookCard
-              key={`collapsed-${groupKey}`}
-              column={standing}
-              private_profile_id={private_profile_id}
-              isCollapsedGroupItem={true}
-              whatIfEnabled={whatIfEnabled}
-              headingLevel={3}
-            />
-          );
-        } else {
-          // Show the appropriate column when collapsed (first if no grades, last if grades exist)
-          items.push(
-            <CollapsedGroupColumn
-              key={`collapsed-${groupKey}`}
-              groupColumns={group.columns}
-              private_profile_id={private_profile_id}
-              whatIfEnabled={whatIfEnabled}
-            />
-          );
-        }
       }
     });
 
     return items;
-  }, [groupedColumns, collapsedGroups, toggleGroup, private_profile_id, whatIfEnabled]);
+  }, [
+    groupedColumns,
+    collapsedGroups,
+    toggleGroup,
+    private_profile_id,
+    whatIfEnabled,
+    enhanced,
+    matrix,
+    matrixTopicIds,
+    columnsById,
+    groupNameById,
+    topicNameById
+  ]);
 
+  const expandCollapse = collapsibleGroupKeys.length > 0 && (
+    <HStack gap={2} justifyContent="flex-end">
+      <Button variant="ghost" size="sm" onClick={expandAll} colorPalette="blue">
+        <Icon as={LuChevronDown} mr={2} /> Expand All
+      </Button>
+      <Button variant="ghost" size="sm" onClick={collapseAll} colorPalette="blue">
+        <Icon as={LuChevronRight} mr={2} /> Collapse All
+      </Button>
+    </HStack>
+  );
+
+  if (!enhanced) {
+    return (
+      <VStack w="100%" maxW="3xl" align="flex-start" role="region" aria-label="Student Gradebook" gap={0}>
+        {!whatIfEnabled && (
+          <Text fontSize="sm" color="fg.muted" px={2} py={2} w="100%">
+            Grade simulations (What If) are not enabled for this course. You can still view released grades below.
+          </Text>
+        )}
+        {/* Expand/Collapse All Buttons */}
+        {expandCollapse && (
+          <Box w="100%" px={2} py={2}>
+            {expandCollapse}
+          </Box>
+        )}
+        {renderedItems}
+      </VStack>
+    );
+  }
+
+  const hasModifiersBar = !!policy && policy.modifiers.length > 0;
   return (
-    <VStack w="100%" maxW="3xl" align="flex-start" role="region" aria-label="Student Gradebook" gap={0}>
-      {!whatIfEnabled && (
-        <Text fontSize="sm" color="fg.muted" px={2} py={2} w="100%">
-          Grade simulations (What If) are not enabled for this course. You can still view released grades below.
-        </Text>
-      )}
-      {/* Expand/Collapse All Buttons */}
-      {collapsibleGroupKeys.length > 0 && (
-        <HStack gap={2} justifyContent="flex-end" w="100%" px={2} py={2}>
-          <Button variant="ghost" size="sm" onClick={expandAll} colorPalette="blue">
-            <Icon as={LuChevronDown} mr={2} /> Expand All
-          </Button>
-          <Button variant="ghost" size="sm" onClick={collapseAll} colorPalette="blue">
-            <Icon as={LuChevronRight} mr={2} /> Collapse All
-          </Button>
-        </HStack>
-      )}
-      {renderedItems}
-    </VStack>
+    <StudentGradebookProvider
+      policy={policy}
+      columns={columns}
+      private_profile_id={private_profile_id}
+      whatIfEnabled={whatIfEnabled}
+    >
+      <VStack w="100%" maxW="5xl" align="stretch" role="region" aria-label="Student Gradebook" gap={3} py={2}>
+        {!whatIfEnabled && (
+          <Text fontSize="sm" color="fg.muted">
+            Grade simulations (What If) are not enabled for this course. You can still view released grades below.
+          </Text>
+        )}
+        <StudentStandingStrip />
+        <StudentModifiersBar />
+        <StudentGradeLadder />
+        <Flex justify="space-between" align="center" gap={2} wrap="wrap">
+          <HStack gap={2}>
+            {canSwitchView && (
+              <HStack
+                role="group"
+                aria-label="Arrange gradebook"
+                gap={0.5}
+                p={0.5}
+                bg="bg.muted"
+                borderWidth="1px"
+                borderColor="border.muted"
+                borderRadius="md"
+              >
+                {(
+                  [
+                    ["topics", "By Band / Topics"],
+                    ["groups", "By Milestone / Groups"]
+                  ] as const
+                ).map(([id, label]) => (
+                  <Button
+                    key={id}
+                    size="2xs"
+                    variant={view === id ? "surface" : "ghost"}
+                    colorPalette={view === id ? "blue" : "gray"}
+                    aria-pressed={view === id}
+                    onClick={() => switchView(id)}
+                    fontWeight="semibold"
+                  >
+                    {label}
+                  </Button>
+                ))}
+              </HStack>
+            )}
+            {!hasModifiersBar && <ResetSimulationButton />}
+          </HStack>
+          {expandCollapse}
+        </Flex>
+        <VStack
+          align="stretch"
+          gap={0}
+          w="100%"
+          borderWidth="1px"
+          borderColor="border.muted"
+          borderRadius="md"
+          overflow="hidden"
+          css={{
+            "& > *:not(:first-of-type)": { borderTopWidth: "1px", borderTopColor: "var(--chakra-colors-border-muted)" }
+          }}
+        >
+          {renderedItems}
+        </VStack>
+      </VStack>
+    </StudentGradebookProvider>
   );
 }

@@ -1,0 +1,441 @@
+/**
+ * Display rules for gradebook scales and ladders, shared by the student What-If page and the
+ * instructor gradebook. Pure functions only: the solver is `lib/gradebookGradingPolicy.ts`, and
+ * this file decides how its results read (labels, tones, counts, filters).
+ */
+import {
+  columnScaleOrNull,
+  evaluateGradingPolicy,
+  inferScaleFromRenderExpression,
+  resolveScaleEntry,
+  type EvaluateGradingPolicyOptions,
+  type GradebookColumnScaleEntry,
+  type GradebookColumnScaleV1,
+  type GradebookGradingPolicyV1,
+  type GradebookModifierV1,
+  type GradingPolicyColumn,
+  type GradingPolicyEvaluation,
+  type GradingPolicyStudentValue,
+  type ModifierState,
+  type PrescriptionTone,
+  type ProjectionMode,
+  type ResolvedModifier,
+  type ScaleTone,
+  type TierEvaluation
+} from "./gradebookGradingPolicy";
+import { compareColumnOrder, type LayoutColumn, type LayoutGroup, type LayoutTopic } from "./gradebookColumnGroups";
+
+// =============================================================================================
+// Scales and tones
+// =============================================================================================
+
+/** The fields of a gradebook column that say what its scores mean. */
+export type ScaledColumnLike = { scale?: unknown; render_expression?: string | null };
+
+/** A column's scale: the stored one, else one read from a `customLabel(...)` render expression. */
+export function scaleForColumn(column: ScaledColumnLike): GradebookColumnScaleV1 | null {
+  return columnScaleOrNull(column.scale) ?? inferScaleFromRenderExpression(column.render_expression);
+}
+
+/** A scale small enough to pick from with buttons (What-If, the topic matrix). */
+export function isDiscreteScale(scale: GradebookColumnScaleV1 | null | undefined): scale is GradebookColumnScaleV1 {
+  return !!scale && scale.entries.length >= 2 && scale.entries.length <= 5;
+}
+
+/** Chakra color palette for each tone. Pair `${palette}.subtle` with `${palette}.fg` for contrast in both modes. */
+export const TONE_PALETTE: Record<PrescriptionTone, string> = {
+  success: "green",
+  warning: "orange",
+  danger: "red",
+  info: "blue",
+  neutral: "gray",
+  bonus: "purple"
+};
+
+/** Compact glyph for a tone, for matrix cells. No score yet is `·`. */
+export const TONE_GLYPH: Record<ScaleTone, string> = {
+  success: "✓",
+  warning: "~",
+  danger: "✗",
+  info: "+",
+  neutral: "–"
+};
+export const UPCOMING_GLYPH = "·";
+
+/** A scale entry's short form: its `short_label`, else the tone glyph. */
+export function entryGlyph(entry: GradebookColumnScaleEntry | null): string {
+  if (!entry) return UPCOMING_GLYPH;
+  return entry.short_label ?? TONE_GLYPH[entry.tone];
+}
+
+/**
+ * The value a click on a scaled cell moves to: the next entry down the scale (highest first),
+ * wrapping from the lowest back to the highest, so every entry is reachable from any start. The
+ * caller clears the hypothetical value when the cycle lands back on the released one.
+ */
+export function nextScaleValue(scale: GradebookColumnScaleV1, current: number | null): number {
+  const values = [...scale.entries].sort((a, b) => b.value - a.value).map((e) => e.value);
+  const entry = current === null ? null : resolveScaleEntry(scale, current);
+  const i = entry ? values.indexOf(entry.value) : -1;
+  return i === -1 ? values[0] : values[(i + 1) % values.length];
+}
+
+/** Removes a trailing "..." or "…" left in stored group and topic names by the old header format. */
+export function cleanGroupName(name: string): string {
+  return name.replace(/\s*(\.\.\.|…)\s*$/, "");
+}
+
+/** "D3: Grounded system" reads as "D3" in a narrow matrix header; other names are kept. */
+export function shortGroupLabel(name: string): string {
+  const clean = cleanGroupName(name);
+  const m = clean.match(/^([^:–—-]{1,8})\s*[:–—-]\s+/);
+  return m ? m[1].trim() : clean;
+}
+
+// =============================================================================================
+// Status counts (collapsed group headers, topic standings, instructor column headers)
+// =============================================================================================
+
+export type StatusItem = { scale: GradebookColumnScaleV1 | null; score: number | null | undefined };
+export type StatusSummary = { text: string; tone: ScaleTone; graded: number; total: number };
+
+const TONE_ORDER: ScaleTone[] = ["success", "info", "warning", "danger", "neutral"];
+
+function worstTone(tones: ScaleTone[]): ScaleTone | null {
+  if (tones.includes("danger")) return "danger";
+  if (tones.includes("warning")) return "warning";
+  return null;
+}
+
+/**
+ * Counts of a set of scaled scores, such as "4/5 Met" for a binary scale or
+ * "3 Verified · 1 Follow-up · 1 upcoming" for a longer one. Columns without a scale are left out;
+ * null when none has one.
+ */
+export function summarizeStatusCounts(items: StatusItem[]): StatusSummary | null {
+  const scaled = items.filter(
+    (i): i is { scale: GradebookColumnScaleV1; score: number | null | undefined } => !!i.scale
+  );
+  if (scaled.length === 0) return null;
+  const resolved = scaled.map((i) => resolveScaleEntry(i.scale, i.score ?? null));
+  const graded = resolved.filter((e): e is GradebookColumnScaleEntry => e !== null);
+  const tones = graded.map((e) => e.tone);
+  const tone: ScaleTone =
+    worstTone(tones) ??
+    (graded.length === scaled.length && graded.length > 0 && tones.every((t) => t === "success" || t === "info")
+      ? "success"
+      : "neutral");
+
+  const signature = (s: GradebookColumnScaleV1) => JSON.stringify(s.entries.map((e) => [e.value, e.label]));
+  const first = signature(scaled[0].scale);
+  const binary = scaled[0].scale.entries.length === 2 && scaled.every((i) => signature(i.scale) === first);
+  if (binary) {
+    const good = scaled[0].scale.entries.find((e) => e.tone === "success") ?? scaled[0].scale.entries[0];
+    const n = graded.filter((e) => e.value === good.value).length;
+    return {
+      text: `${n}/${scaled.length} ${good.short_label ?? good.label}`,
+      tone,
+      graded: graded.length,
+      total: scaled.length
+    };
+  }
+
+  const counts = new Map<string, { count: number; tone: ScaleTone }>();
+  for (const e of graded) {
+    const label = e.label;
+    const c = counts.get(label) ?? { count: 0, tone: e.tone };
+    c.count++;
+    counts.set(label, c);
+  }
+  const parts = [...counts.entries()]
+    .sort((a, b) => TONE_ORDER.indexOf(a[1].tone) - TONE_ORDER.indexOf(b[1].tone))
+    .map(([label, c]) => `${c.count} ${label}`);
+  const upcoming = scaled.length - graded.length;
+  if (upcoming > 0) parts.push(`${upcoming} upcoming`);
+  return { text: parts.join(" · "), tone, graded: graded.length, total: scaled.length };
+}
+
+/** Class-wide distribution for a scaled column header: "13✓ · 2✗". */
+export function distributionText(scale: GradebookColumnScaleV1, scores: (number | null | undefined)[]): string {
+  const counts = new Map<number, number>();
+  for (const s of scores) {
+    const e = resolveScaleEntry(scale, s ?? null);
+    if (e) counts.set(e.value, (counts.get(e.value) ?? 0) + 1);
+  }
+  return [...scale.entries]
+    .sort((a, b) => b.value - a.value)
+    .filter((e) => counts.get(e.value))
+    .map((e) => `${counts.get(e.value)}${entryGlyph(e)}`)
+    .join(" · ");
+}
+
+// =============================================================================================
+// Ladder display
+// =============================================================================================
+
+export type Badge = { label: string; tone: PrescriptionTone };
+
+/** The status a ladder row shows. */
+export function tierBadge(tier: TierEvaluation, evaluation: GradingPolicyEvaluation): Badge {
+  if (tier.status === "locked_in") return { label: "✓ Locked in", tone: "success" };
+  if (tier.status === "unreachable") {
+    return tier.blockedBy === "cap" ? { label: "Capped", tone: "warning" } : { label: "Unreachable", tone: "danger" };
+  }
+  if (tier.status === "reachable_via_modifier") {
+    const kinds = tier.via.map((id) => evaluation.modifiers.find((m) => m.id === id)?.kind);
+    const allRescues = kinds.length > 0 && kinds.every((k) => k === "rescue");
+    return { label: allRescues ? "✦ Via rescue" : "✦ Via bonus", tone: "bonus" };
+  }
+  if (tier.isHeadline) return { label: "Highest reachable", tone: "info" };
+  return { label: "Achievable", tone: "neutral" };
+}
+
+/** Prescription tones as the ladder's chip kinds. */
+export type PrescriptionKind = "met" | "need" | "warn" | "danger" | "bonus";
+export function prescriptionKind(tone: PrescriptionTone): PrescriptionKind {
+  switch (tone) {
+    case "success":
+      return "met";
+    case "warning":
+      return "warn";
+    case "danger":
+      return "danger";
+    case "bonus":
+      return "bonus";
+    default:
+      return "need";
+  }
+}
+
+/** Tone of a letter grade by where it sits in the ladder (top third success, bottom danger). */
+export function gradeTone(policy: GradebookGradingPolicyV1, grade: string): ScaleTone {
+  const i = policy.tiers.findIndex((t) => t.grade === grade);
+  if (i === -1) return "danger";
+  const n = policy.tiers.length;
+  if (i < Math.ceil(n / 2)) return "success";
+  if (i < n - 1) return "warning";
+  return "danger";
+}
+
+/** What a modifier chip says, given the projection the student chose. */
+export function modifierBadge(
+  modifier: ResolvedModifier,
+  projectionMode: ProjectionMode,
+  definition?: GradebookModifierV1
+): Badge {
+  if (modifier.kind === "cap") {
+    if (modifier.triggered) return { label: "Active cap", tone: "warning" };
+    const left = modifier.stepsUntilTriggered;
+    const warnWithin = definition?.kind === "cap" ? (definition.warn_within ?? 1) : 1;
+    if (modifier.state === "available" && left !== undefined && left <= warnWithin) {
+      return { label: left === 0 ? "At the limit" : `${left} left before cap`, tone: "warning" };
+    }
+    return { label: "Clear", tone: "success" };
+  }
+  if (modifier.kind === "rescue" && modifier.state !== "earned" && !modifier.applicable) {
+    return { label: "Not needed", tone: "neutral" };
+  }
+  if (modifier.state === "earned") return { label: "✓ Earned", tone: "success" };
+  if (modifier.state === "forfeited") return { label: "✗ Forfeited", tone: "danger" };
+  if (modifier.kind === "rescue" && !modifier.eligible) return { label: "Not eligible", tone: "neutral" };
+  return projectionMode === "assume_available"
+    ? { label: "✦ Assumed if done", tone: "bonus" }
+    : { label: "Available", tone: "bonus" };
+}
+
+/** A modifier's simulated state after one click: available, then earned, then forfeited. */
+export function nextModifierState(state: ModifierState): ModifierState {
+  return state === "available" ? "earned" : state === "earned" ? "forfeited" : "available";
+}
+
+// =============================================================================================
+// Solver inputs from gradebook rows
+// =============================================================================================
+
+export type PolicyColumnLike = ScaledColumnLike & {
+  id: number;
+  slug: string | null;
+  name: string;
+  max_score: number | null;
+  is_locked?: boolean | null;
+};
+
+/** The solver's view of the gradebook's columns, with inferred scales filled in. */
+export function policyColumnsFrom(columns: readonly PolicyColumnLike[]): GradingPolicyColumn[] {
+  return columns
+    .filter((c): c is PolicyColumnLike & { slug: string } => !!c.slug)
+    .map((c) => ({
+      slug: c.slug,
+      name: c.name,
+      max_score: c.max_score,
+      is_locked: c.is_locked ?? false,
+      scale: scaleForColumn(c)
+    }));
+}
+
+export type StudentCellValue = { score: number | null; is_missing?: boolean | null; is_excused?: boolean | null };
+
+/** The solver's per-slug values from a column-id keyed lookup. */
+export function policyValuesFrom(
+  columns: readonly PolicyColumnLike[],
+  valueOf: (columnId: number) => StudentCellValue | undefined
+): Record<string, GradingPolicyStudentValue> {
+  const values: Record<string, GradingPolicyStudentValue> = {};
+  for (const c of columns) {
+    if (!c.slug) continue;
+    const v = valueOf(c.id);
+    if (v) values[c.slug] = { score: v.score, is_missing: v.is_missing, is_excused: v.is_excused };
+  }
+  return values;
+}
+
+/** The headline the ladder would give with every cap cleared, for "cap from B+". */
+export function uncappedHeadline(
+  policy: GradebookGradingPolicyV1,
+  columns: GradingPolicyColumn[],
+  values: Record<string, GradingPolicyStudentValue>,
+  options: EvaluateGradingPolicyOptions
+): string {
+  const overrides: Record<string, ModifierState> = { ...(options.modifierOverrides ?? {}) };
+  for (const m of policy.modifiers) if (m.kind === "cap") overrides[m.id] = "earned";
+  return evaluateGradingPolicy(policy, columns, values, { ...options, modifierOverrides: overrides }).headlineGrade;
+}
+
+// =============================================================================================
+// Topic × milestone matrix
+// =============================================================================================
+
+export type TopicMatrixRow<C> = {
+  topicId: number;
+  name: string;
+  standing: C | null;
+  /** Attempts by matrix column (group id); a group the topic has no attempt in is missing. */
+  cells: Map<number, C[]>;
+  attempts: C[];
+};
+export type TopicMatrix<C> = { groups: { id: number; name: string }[]; rows: TopicMatrixRow<C>[] };
+
+/**
+ * Topics whose attempts sit in two or more stored groups (a code walk per milestone), as a
+ * matrix: one row per topic, one column per group that holds any such attempt, in display
+ * order. Null when no topic recurs across groups.
+ */
+export function buildTopicMatrix<C extends LayoutColumn>(
+  columns: readonly C[],
+  groups: readonly LayoutGroup[],
+  topics: readonly LayoutTopic[]
+): TopicMatrix<C> | null {
+  const ordered = [...columns].sort(compareColumnOrder);
+  const groupById = new Map(groups.map((g) => [g.id, g]));
+  const groupOrder: number[] = [];
+  for (const c of ordered) {
+    if (c.group_id != null && groupById.has(c.group_id) && !groupOrder.includes(c.group_id))
+      groupOrder.push(c.group_id);
+  }
+  const byId = new Map(columns.map((c) => [c.id, c]));
+  const rows: TopicMatrixRow<C>[] = [];
+  for (const topic of topics) {
+    const attempts = ordered
+      .filter((c) => c.topic_id === topic.id && c.id !== topic.standing_column_id)
+      .sort((a, b) => (a.attempt_number ?? 0) - (b.attempt_number ?? 0) || a.id - b.id);
+    const cells = new Map<number, C[]>();
+    for (const a of attempts) {
+      if (a.group_id == null || !groupById.has(a.group_id)) continue;
+      cells.set(a.group_id, [...(cells.get(a.group_id) ?? []), a]);
+    }
+    if (cells.size < 2) continue;
+    const standing = topic.standing_column_id != null ? (byId.get(topic.standing_column_id) ?? null) : null;
+    rows.push({ topicId: topic.id, name: cleanGroupName(topic.name), standing, cells, attempts });
+  }
+  if (rows.length === 0) return null;
+  const used = new Set(rows.flatMap((r) => [...r.cells.keys()]));
+  return {
+    groups: groupOrder.filter((id) => used.has(id)).map((id) => ({ id, name: groupById.get(id)!.name })),
+    rows
+  };
+}
+
+// =============================================================================================
+// Instructor triage
+// =============================================================================================
+
+export type StudentTriage = {
+  evaluation: GradingPolicyEvaluation | null;
+  /** Some scaled column shows a danger entry (Unmet, Not yet). */
+  scaledDanger: boolean;
+  /** Some scaled column shows a warning entry (Needs follow-up, Approaching). */
+  scaledWarning: boolean;
+  /** Some column is marked missing. */
+  missing: boolean;
+};
+
+export type TriageFilterId =
+  | "all"
+  | "base_top_unreachable"
+  | "modifier_dependent"
+  | "capped"
+  | "bonus_forfeited"
+  | "rescue_eligible"
+  | "danger"
+  | "warning"
+  | "missing_closed";
+
+export type TriageFilter = {
+  id: TriageFilterId;
+  label: string;
+  /** Only meaningful with a ladder. */
+  needsPolicy: boolean;
+  test: (t: StudentTriage) => boolean;
+};
+
+export const TRIAGE_FILTERS: TriageFilter[] = [
+  { id: "all", label: "All", needsPolicy: false, test: () => true },
+  {
+    id: "base_top_unreachable",
+    label: "Base top unreachable",
+    needsPolicy: true,
+    test: (t) => !!t.evaluation?.triageFlags.baseTopUnreachable
+  },
+  {
+    id: "modifier_dependent",
+    label: "Modifier-dependent",
+    needsPolicy: true,
+    test: (t) => !!t.evaluation?.triageFlags.modifierDependent
+  },
+  { id: "capped", label: "Capped", needsPolicy: true, test: (t) => !!t.evaluation?.triageFlags.capped },
+  {
+    id: "bonus_forfeited",
+    label: "Bonus forfeited",
+    needsPolicy: true,
+    test: (t) => !!t.evaluation?.triageFlags.modifierForfeited
+  },
+  {
+    id: "rescue_eligible",
+    label: "Rescue eligible",
+    needsPolicy: true,
+    test: (t) => !!t.evaluation?.triageFlags.rescueAvailable
+  },
+  {
+    id: "danger",
+    label: "Has unmet / danger",
+    needsPolicy: false,
+    test: (t) => t.scaledDanger || !!t.evaluation?.triageFlags.hasDanger
+  },
+  {
+    id: "warning",
+    label: "Needs follow-up / warning",
+    needsPolicy: false,
+    test: (t) => t.scaledWarning || !!t.evaluation?.triageFlags.hasWarning
+  },
+  {
+    id: "missing_closed",
+    label: "Missing / closed blank",
+    needsPolicy: false,
+    test: (t) => t.missing || !!t.evaluation?.triageFlags.hasMissingClosed
+  }
+];
+
+/** The filters to offer: all of them with a ladder; without one, only those scales can answer. */
+export function triageFiltersFor(hasPolicy: boolean): TriageFilter[] {
+  return TRIAGE_FILTERS.filter((f) => hasPolicy || !f.needsPolicy);
+}
