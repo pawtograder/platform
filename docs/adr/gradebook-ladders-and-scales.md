@@ -1,7 +1,7 @@
 # ADR: Gradebook ladders, modifiers and categorical scales
 
-Status: accepted, December 2026. Phase 1 (storage, the solver, and the completeness flag) ships
-first; the student and instructor views follow in a second change that reads them.
+Status: accepted, December 2026. Ships as one PR covering the schema migration, recalculation
+worker, pure grading-policy solver, and the student and instructor gradebook views.
 
 ## Context
 
@@ -82,21 +82,30 @@ solver explains them and does not replace them.
 
 The solver returns three grades. `headlineGrade` uses the earned modifiers, plus the available
 ones under `assume_available`. `baseHeadlineGrade` uses no lifting modifier at all. `earnedGrade` is
-the floor: every open item at its worst and only earned modifiers. Caps apply to all three. With
-these, a Week 9 CS 2000 student whose pairing no-show caps pairing at 70.7% sees A as reachable only
-through the reflections bonus, and an instructor can filter for students whose letter depends on a
-modifier.
+the floor: every open item at its worst and only earned modifiers. Open caps apply to all three
+grades, rescue modifiers check their eligibility even when earned, and bonus stacking never demotes
+a tier. With these, a Week 9 CS 2000 student whose pairing no-show caps pairing at 70.7% sees A as
+reachable only through the reflections bonus, and an instructor can filter for students whose letter
+depends on a modifier.
 
-Requirements that share a retake budget need the largest of their retake counts, not the sum,
-because one retake lifts an item to its best score and so satisfies every requirement on it at
-once. For CS 2000 that is the rule the course already uses: raising a Not yet skill to Meets both
-adds a Meets and removes a Not yet.
+Two solver invariants keep prescriptions honest:
+
+- `weighted_avg_at_least` rejects `drop_lowest > 0` when term weights differ, because an optimal
+  equal-weight drop is well-defined while dropping weighted terms is ambiguous.
+- Requirements that share a retake budget count distinct upgradable items (not the sum of individual
+  deficits), because one retake lifts an item to its best score and satisfies every requirement on
+  it at once. For CS 2000 that is the rule the course already uses: raising a Not yet skill to Meets
+  both adds a Meets and removes a Not yet.
+- Weighted terms referencing the same slug share one score, counts check attainable `max_score`, and
+  hidden or absent evidence leaves affected tiers indeterminate rather than fabricating a pass or
+  fail.
 
 **`optional_for_completeness` stops blank optional evidence from making a column incomplete.** When
 it is true on a column, a blank, missing or unreleased score there is never recorded in a
 dependent column's `incomplete_values`, and neither is anything that column was itself waiting on.
 The recalculation worker (`expression/shared.ts`, used by both dependency paths) and the browser
-(What-If and the expression tester) apply the same rule.
+(What-If and the expression tester) apply the same rule, and toggling `optional_for_completeness`
+enqueues recalculation of dependent columns in Postgres.
 
 **Groups gain a summary.** `gradebook_column_groups.summary_column_id` names the column a collapsed
 group shows, such as a topic standing or a band count, and `collapsed_mode` says what to show:
@@ -106,13 +115,33 @@ column clears only `summary_column_id`.
 
 **`pin_order` marks the columns a summary view shows first.** It is display only.
 
-**Writes follow `manage_gradebook`.** The new `gradebook_columns` fields fall under the existing
-"Gradebook managers can edit columns" policy. The two group fields join `name` in the column
-grant under "Gradebook managers can rename groups". `gradebooks` had a table-level UPDATE grant
-and no UPDATE policy, so no signed-in user could change a gradebook. That grant is replaced by a
-grant on `grading_policy` alone and a policy on `manage_gradebook`, so the new policy cannot be
+**Writes follow `manage_gradebook` and broadcast live.** The new `gradebook_columns` fields fall
+under the existing "Gradebook managers can edit columns" policy. The two group fields join `name` in
+the column grant under "Gradebook managers can rename groups". `gradebooks` had a table-level UPDATE
+grant and no UPDATE policy, so no signed-in user could change a gradebook. That grant is replaced by
+a grant on `grading_policy` alone and a policy on `manage_gradebook`, so the new policy cannot be
 used to move a gradebook to another class or change its final grade column. Everyone in a class can
-read `gradebooks` already, so students read the policy their What-If page evaluates.
+read `gradebooks` already, so students read the policy their What-If page evaluates. Updating
+`gradebooks.grading_policy` fires an RLS-filtered realtime broadcast so open student and staff
+gradebooks refresh immediately without a reload.
+
+**Student and instructor views stay additive and respect grade masking.**
+
+- **Student view:** When a gradebook has a `grading_policy`, the What-If page renders a standing
+  summary strip (headline reachable or locked-in letter, earned pre-cap band/guaranteed standing,
+  pinned columns), modifier chips (`Assume available` / `Earned only` toggle plus click-to-simulate
+  earned/forfeited states), a prescriptive grade ladder listing every tier from top to bottom, and
+  either a Topic × Milestone matrix or collapsible milestone/group summaries with scale-aware badges
+  (never raw `(1/1)` fractions) and label-aware What-If pickers.
+- **Instructor view:** Adds a policy-driven triage bar (`Base top unreachable`, `Modifier-dependent`,
+  `Capped`, `Bonus forfeited`, `Rescue eligible`, `Has unmet / danger`, `Needs follow-up / warning`,
+  `Missing / closed blank`), horizontally pinned standing columns (which unpin cleanly on narrow
+  viewports), sticky group labels, per-column scale distribution headers, a `StudentProgressInspector`
+  dialog (`Progress` + `Preview Student View` tabs), and a `GradingPolicyDialog` editor with live
+  zod validation and built-in CS 4130 / CS 2000 templates.
+- **Grade masking:** When instructor grade obfuscation is active (`useCanShowGradeFor`), the triage
+  bar, header scale distributions, and student inspector hide grade-derived summaries until an
+  individual student is explicitly revealed.
 
 ## Personas
 
