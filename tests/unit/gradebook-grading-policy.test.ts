@@ -1852,7 +1852,10 @@ describe("reachability and guaranteed grades", () => {
       ]
     };
     const twoEv = evaluateGradingPolicy(twoItemPolicy, twoCols, { a: null, b: null });
-    expect(tier(twoEv, "A").status).not.toBe("unreachable");
+    expect(tier(twoEv, "A").status).toBe("indeterminate");
+    expect(twoEv.headlineGrade).toBe("B");
+    expect(twoEv.headlineIndeterminate).toBe(true);
+    expect(texts(tier(twoEv, "A"))[0]).toContain("finite score sampling");
   });
 
   test("rescue earned floor checks improvable watched items that could retake into fail_value", () => {
@@ -1895,6 +1898,18 @@ describe("reachability and guaranteed grades", () => {
     // Locked walk at 30/100 cannot change to 50 -> guaranteed floor is A.
     const lockedWalkCols = openWalkCols.map((c) => (c.slug === "walk" ? { ...c, is_locked: true } : c));
     expect(evaluateGradingPolicy(policy, lockedWalkCols, { exam: 0, oral: 1, walk: 30 }).earnedGrade).toBe("A");
+    // Open blank walk even on a scale omitting fail_value (50) can still close blank as missing -> floor stays B.
+    const positiveOnlyScale = {
+      version: 1 as const,
+      entries: [
+        { value: 1, label: "Pass", short_label: "P", tone: "success" as const },
+        { value: 2, label: "High", short_label: "H", tone: "success" as const }
+      ]
+    };
+    const scaledBlankCols = openWalkCols.map((c) => (c.slug === "walk" ? { ...c, scale: positiveOnlyScale } : c));
+    const blankScaled = evaluateGradingPolicy(policy, scaledBlankCols, { exam: 0, oral: 1, walk: null });
+    expect(blankScaled.headlineGrade).toBe("A");
+    expect(blankScaled.earnedGrade).toBe("B");
   });
 
   test("a definitive failed requirement keeps a tier unreachable even if another requirement has unknown slugs", () => {

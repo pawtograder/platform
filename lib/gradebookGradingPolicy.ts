@@ -489,6 +489,8 @@ export type RequirementEvaluation = {
   target: number;
   /** Improvements this requirement needs from its retake budget (0 without one). */
   upgradesNeeded: number;
+  /** True when `upgradesNeeded` is an upper bound because retake minimization hit its search limit. */
+  upgradesNeededApproximate?: boolean;
   retakeBudgetId?: string;
   /** For averages: the lowest score needed on every open item (integer percent). */
   minNeededPct?: number;
@@ -814,8 +816,10 @@ function retakeLowerBound({ slots, needed }: RetakeConstraint): number {
 const MAX_RETAKE_SEARCH_NODES = 2048;
 
 type RetakeMinimizationResult = {
-  /** Minimum retakes found (upper bound when `indeterminate` is true). */
+  /** Best retake count found (exact when `exact` is true; upper bound when `exact` is false). */
   needed: number;
+  /** True when the search proved `needed` is minimal (did not hit the node cap). */
+  exact: boolean;
   /** True when the search hit its node cap without deciding whether `capacity` suffices. */
   indeterminate: boolean;
 };
@@ -881,7 +885,7 @@ function minimumRetakes(
   }
   search(new Set());
   const indeterminate = hitLimit && best > capacity && minUnexploredLowerBound <= capacity;
-  return { needed: best, indeterminate };
+  return { needed: best, exact: !hitLimit, indeterminate };
 }
 
 // ---- count_at_least -----------------------------------------------------------------------------
@@ -1059,7 +1063,9 @@ function evalCountAtMost(
     budgetedNeeded > 0 && fixedFails.length <= req.max_count
       ? { needed: budgetedNeeded, slots: fixable.filter((s) => s.upgrades.length > 0).map((s) => s.upgrades) }
       : undefined;
-  const upgradesNeeded = retakes ? minimumRetakes([retakes]).needed : 0;
+  const retakeResult = retakes ? minimumRetakes([retakes]) : null;
+  const upgradesNeeded = retakeResult ? retakeResult.needed : 0;
+  const upgradesNeededApproximate = retakeResult ? !retakeResult.exact : false;
   const best = fixedFails.length;
   const worst = current + pending.length;
   const reachable = best <= req.max_count;
@@ -1119,6 +1125,7 @@ function evalCountAtMost(
     worst,
     target: req.max_count,
     upgradesNeeded,
+    ...(upgradesNeededApproximate ? { upgradesNeededApproximate: true } : {}),
     retakes,
     retakeBudgetId: req.retake_budget_id,
     missingClosed,
@@ -1361,8 +1368,10 @@ type TierScenarioResult = {
   budgetOk: boolean;
   budgetDefinitivelyExceeded?: boolean;
   indeterminateBudgets?: Set<string>;
+  approximateBudgets?: Set<string>;
   requirementsOk: boolean;
   jointIndeterminate?: boolean;
+  jointIndeterminateReason?: "limit" | "sample";
   direct: boolean;
   lockedIn: boolean;
 };
@@ -1381,7 +1390,13 @@ function applyRescues(ctx: Context, rescueIds: Set<string>): Map<string, ItemVal
   return items;
 }
 
-function evalTierRequirements(ctx: Context, tier: GradebookTierV1, items: Map<string, ItemValue>, scenario: Scenario) {
+function evalTierRequirements(
+  ctx: Context,
+  tier: GradebookTierV1,
+  items: Map<string, ItemValue>,
+  scenario: Scenario,
+  residualCapacity: ReadonlyMap<string, number> = new Map()
+) {
   const requirements = tier.requirements.map((req, i): RequirementResult => {
     const delta = "dimension_id" in req && req.dimension_id ? (scenario.dimensionDeltas.get(req.dimension_id) ?? 0) : 0;
     let result: RequirementResult;
@@ -1426,20 +1441,30 @@ function evalTierRequirements(ctx: Context, tier: GradebookTierV1, items: Map<st
   }
   const retakesNeeded: Record<string, number> = {};
   const indeterminateBudgets = new Set<string>();
+  const approximateBudgets = new Set<string>();
   let budgetDefinitivelyExceeded = false;
   for (const [id, constraints] of byBudget) {
-    const capacity = ctx.budgets.get(id)?.capacity ?? Number.POSITIVE_INFINITY;
+    const capacity = residualCapacity.get(id) ?? ctx.budgets.get(id)?.capacity ?? Number.POSITIVE_INFINITY;
     const result = minimumRetakes(constraints, capacity);
     retakesNeeded[id] = result.needed;
     if (result.indeterminate) indeterminateBudgets.add(id);
     else if (result.needed > capacity) budgetDefinitivelyExceeded = true;
+    else if (!result.exact) approximateBudgets.add(id);
   }
   const budgetOk = !budgetDefinitivelyExceeded && indeterminateBudgets.size === 0;
   const requirementsOk = requirements.every((r) => r.reachable);
-  return { requirements, retakesNeeded, budgetOk, budgetDefinitivelyExceeded, indeterminateBudgets, requirementsOk };
+  return {
+    requirements,
+    retakesNeeded,
+    budgetOk,
+    budgetDefinitivelyExceeded,
+    indeterminateBudgets,
+    approximateBudgets,
+    requirementsOk
+  };
 }
 
-type JointAssignmentResult = "ok" | "impossible" | "indeterminate";
+type JointAssignmentResult = "ok" | "impossible" | "indeterminate_limit" | "indeterminate_sample";
 
 /**
  * When multiple requirements in one tier constrain the same open item and at least one constraint
@@ -1531,24 +1556,18 @@ function checkJointScoreAssignment(
 
   let sawIndeterminate = false;
   const verifyAssignment = (assigned: Map<string, ItemValue>, usedByBudget: Map<string, number>): boolean => {
-    const check = evalTierRequirements(ctx, tier, assigned, scenario);
+    const residual = new Map<string, number>();
+    for (const [budgetId, budget] of ctx.budgets) {
+      residual.set(budgetId, budget.capacity - (usedByBudget.get(budgetId) ?? 0));
+    }
+    const check = evalTierRequirements(ctx, tier, assigned, scenario, residual);
     if (!check.requirementsOk) return false;
     if (check.budgetDefinitivelyExceeded) return false;
-    let indeterminateBudget = false;
-    for (const [budgetId, budget] of ctx.budgets) {
-      const extra = usedByBudget.get(budgetId) ?? 0;
-      const needed = (check.retakesNeeded[budgetId] ?? 0) + extra;
-      if (check.indeterminateBudgets.has(budgetId)) {
-        indeterminateBudget = true;
-      } else if (needed > budget.capacity) {
-        return false;
-      }
-    }
-    if (indeterminateBudget) {
+    if (check.indeterminateBudgets.size > 0) {
       sawIndeterminate = true;
       return false;
     }
-    return true;
+    return check.budgetOk;
   };
 
   const countUpgrades = (assigned: Map<string, ItemValue>): Map<string, number> => {
@@ -1584,7 +1603,7 @@ function checkJointScoreAssignment(
   let totalCombinations = 1;
   for (const entry of candidateLists) {
     totalCombinations *= entry.values.length;
-    if (totalCombinations > 2048) return "indeterminate";
+    if (totalCombinations > 2048) return "indeterminate_limit";
   }
   const assigned = new Map(items);
   const search = (idx: number, usedByBudget: Map<string, number>): boolean => {
@@ -1615,10 +1634,10 @@ function checkJointScoreAssignment(
     return false;
   };
   if (search(0, new Map())) return "ok";
-  if (sawIndeterminate) return "indeterminate";
+  if (sawIndeterminate) return "indeterminate_limit";
   // When an unscaled continuous item participates in an average or linear-sum requirement, an
   // unsampled interior score could still satisfy all constraints; preserve uncertainty.
-  if (contested.some((slug) => continuousAggregateSlugs.has(slug))) return "indeterminate";
+  if (contested.some((slug) => continuousAggregateSlugs.has(slug))) return "indeterminate_sample";
   return "impossible";
 }
 
@@ -1634,18 +1653,23 @@ function evaluateTierInScenario(
     budgetOk,
     budgetDefinitivelyExceeded,
     indeterminateBudgets,
+    approximateBudgets,
     requirementsOk: rawRequirementsOk
   } = evalTierRequirements(ctx, tier, items, scenario);
   const joint = rawRequirementsOk && budgetOk ? checkJointScoreAssignment(ctx, tier, items, scenario) : "ok";
   const requirementsOk = rawRequirementsOk && joint === "ok";
+  const jointIndeterminate = joint === "indeterminate_limit" || joint === "indeterminate_sample";
   return {
     requirements: requirements.map(({ retakes: _retakes, ...result }) => result),
     retakesNeeded,
     budgetOk,
     budgetDefinitivelyExceeded,
     indeterminateBudgets,
+    approximateBudgets,
     requirementsOk,
-    jointIndeterminate: joint === "indeterminate",
+    jointIndeterminate,
+    jointIndeterminateReason:
+      joint === "indeterminate_sample" ? "sample" : joint === "indeterminate_limit" ? "limit" : undefined,
     direct: requirementsOk && budgetOk,
     lockedIn: requirements.every((r) => r.lockedIn)
   };
@@ -1851,7 +1875,8 @@ function evaluateStudentPolicy(
             eligible &&
             slugs.every((slug) => {
               const item = baseItems.get(slug)!;
-              if (item.status !== "upcoming" && item.status !== "improvable") return true;
+              if (item.status === "upcoming") return false;
+              if (item.status !== "improvable") return true;
               return !improvableScores(item, [failValue]).some((s) => compare(s, "==", failValue));
             });
         }
@@ -2109,7 +2134,10 @@ function evaluateStudentPolicy(
       if (status === "indeterminate" && effective.jointIndeterminate) {
         prescriptions.push({
           tone: "info",
-          text: "Overlapping requirements on open items exceeded the joint feasibility search limit",
+          text:
+            effective.jointIndeterminateReason === "sample"
+              ? "Overlapping requirements on continuous open items could not be resolved by finite score sampling"
+              : "Overlapping requirements on open items exceeded the joint feasibility search limit",
           source: "requirement"
         });
       }
@@ -2121,13 +2149,17 @@ function evaluateStudentPolicy(
         const capacity = budget.capacity;
         if (!Number.isFinite(capacity)) continue;
         const uncertainBudget = effective.indeterminateBudgets?.has(budgetId) ?? false;
+        const approxBudget = effective.approximateBudgets?.has(budgetId) ?? false;
         prescriptions.push({
-          tone: uncertainBudget ? "info" : n > capacity ? "danger" : n === capacity ? "warning" : "info",
+          tone:
+            uncertainBudget || approxBudget ? "info" : n > capacity ? "danger" : n === capacity ? "warning" : "info",
           text: uncertainBudget
             ? `${budget.budget.label}: retake feasibility search limit reached (at most ${n} needed; budget ${capacity})`
-            : n > capacity
-              ? `✗ ${budget.budget.label}: needs ${n}, only ${capacity}`
-              : `${budget.budget.label}: uses ${n} of ${capacity}`,
+            : approxBudget
+              ? `${budget.budget.label}: uses at most ${n} of ${capacity}`
+              : n > capacity
+                ? `✗ ${budget.budget.label}: needs ${n}, only ${capacity}`
+                : `${budget.budget.label}: uses ${n} of ${capacity}`,
           source: "retake_budget"
         });
       }

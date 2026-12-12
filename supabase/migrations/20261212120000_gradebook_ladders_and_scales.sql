@@ -179,6 +179,79 @@ BEGIN
 END;
 $$;
 
+-- Match lock order (private before public) in submission activation recalculations so concurrent
+-- optionality edits and submission activations never deadlock on advisory locks.
+CREATE OR REPLACE FUNCTION public.submission_active_recalculate_dependent_columns_statement()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_batch jsonb[];
+BEGIN
+  WITH changed_submissions AS (
+    SELECT
+      n.id,
+      n.class_id,
+      n.assignment_id,
+      n.profile_id,
+      n.assignment_group_id
+    FROM new_table n
+    JOIN old_table o ON o.id = n.id
+    WHERE n.is_active IS DISTINCT FROM o.is_active
+  ),
+  affected_rows AS (
+    SELECT DISTINCT gcs.class_id, gcs.gradebook_id, gcs.student_id, gcs.is_private
+    FROM changed_submissions s
+    JOIN public.gradebook_columns gc
+      ON gc.class_id = s.class_id
+     AND gc.dependencies->'assignments' @> to_jsonb(ARRAY[s.assignment_id]::bigint[])
+    JOIN public.gradebook_column_students gcs
+      ON gcs.gradebook_column_id = gc.id
+     AND gcs.student_id = s.profile_id
+    WHERE s.assignment_group_id IS NULL
+      AND s.profile_id IS NOT NULL
+
+    UNION
+
+    SELECT DISTINCT gcs.class_id, gcs.gradebook_id, gcs.student_id, gcs.is_private
+    FROM changed_submissions s
+    JOIN public.assignment_groups_members agm
+      ON agm.assignment_id = s.assignment_id
+     AND agm.assignment_group_id = s.assignment_group_id
+    JOIN public.gradebook_columns gc
+      ON gc.class_id = s.class_id
+     AND gc.dependencies->'assignments' @> to_jsonb(ARRAY[s.assignment_id]::bigint[])
+    JOIN public.gradebook_column_students gcs
+      ON gcs.gradebook_column_id = gc.id
+     AND gcs.student_id = agm.profile_id
+    WHERE s.assignment_group_id IS NOT NULL
+  )
+  SELECT coalesce(
+    array_agg(
+      jsonb_build_object(
+        'class_id', class_id,
+        'gradebook_id', gradebook_id,
+        'student_id', student_id,
+        'is_private', is_private,
+        'source', 'deps_update'
+      )
+      ORDER BY class_id, gradebook_id, student_id, is_private DESC
+    ),
+    ARRAY[]::jsonb[]
+  )
+  INTO v_batch
+  FROM affected_rows;
+
+  IF coalesce(array_length(v_batch, 1), 0) > 0 THEN
+    PERFORM public.enqueue_gradebook_row_recalculation_batch(v_batch);
+  END IF;
+
+  RETURN NULL;
+END;
+$$;
+
 -- Invalidate the cached gradebook row. Subscribers read the new policy through their own RLS.
 CREATE FUNCTION public.broadcast_gradebook_policy_change() RETURNS trigger
   LANGUAGE plpgsql SECURITY DEFINER
