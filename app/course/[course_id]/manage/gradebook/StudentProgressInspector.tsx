@@ -147,7 +147,9 @@ function PolicyBreakdown({
               <Prescriptions tier={target} />
             </>
           ) : (
-            <Text color="fg.error">No tier is reachable.</Text>
+            <Text color={evaluation.headlineIndeterminate ? "fg.muted" : "fg.error"}>
+              {evaluation.headlineIndeterminate ? "No tier confirmed reachable." : "No tier is reachable."}
+            </Text>
           )}
         </MiniBox>
       </SimpleGrid>

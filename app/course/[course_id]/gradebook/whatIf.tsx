@@ -904,7 +904,9 @@ function rollupFor(
     if (summary) return { kind: "column", column: summary };
   }
   if (mode === "latest") return null;
-  if (group.columns.some((c) => scaleForColumn(c) !== null)) return { kind: "counts" };
+  if (group.columns.some((c) => scaleForColumn(c) !== null) && (enhanced || mode === "counts")) {
+    return { kind: "counts" };
+  }
   // A numeric group: say how much is graded rather than showing one arbitrary item.
   return group.topicId == null && (enhanced || mode === "counts") ? { kind: "graded" } : null;
 }
@@ -995,10 +997,14 @@ export function WhatIf({ private_profile_id, whatIfEnabled }: { private_profile_
   }, [collapsibleGroupKeys]);
 
   // Switching views shows a different set of units: start each view collapsed.
-  const switchView = useCallback((next: GradebookView) => {
-    collapseInitializedRef.current = false;
-    setView(next);
-  }, []);
+  const switchView = useCallback(
+    (next: GradebookView) => {
+      if (next === view) return;
+      collapseInitializedRef.current = false;
+      setView(next);
+    },
+    [view]
+  );
 
   const toggleGroup = useCallback((groupKey: string) => {
     setCollapsedGroups((prev) => {

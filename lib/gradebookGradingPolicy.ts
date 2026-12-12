@@ -811,7 +811,19 @@ function retakeLowerBound({ slots, needed }: RetakeConstraint): number {
   return Math.max(sizes[0], Math.ceil(smallestSlots / mostSlotsPerUpgrade));
 }
 
-function minimumRetakes(constraints: RetakeConstraint[]): number {
+const MAX_RETAKE_SEARCH_NODES = 2048;
+
+type RetakeMinimizationResult = {
+  /** Minimum retakes found (upper bound when `indeterminate` is true). */
+  needed: number;
+  /** True when the search hit its node cap without deciding whether `capacity` suffices. */
+  indeterminate: boolean;
+};
+
+function minimumRetakes(
+  constraints: RetakeConstraint[],
+  capacity = Number.POSITIVE_INFINITY
+): RetakeMinimizationResult {
   const greedy = new Set<string>();
   for (const constraint of constraints) {
     for (;;) {
@@ -823,7 +835,16 @@ function minimumRetakes(constraints: RetakeConstraint[]): number {
   }
   let best = greedy.size;
   const seen = new Set<string>();
+  let visited = 0;
+  let hitLimit = false;
+  let minUnexploredLowerBound = Number.POSITIVE_INFINITY;
+
   function search(selected: Set<string>) {
+    if (visited >= MAX_RETAKE_SEARCH_NODES) {
+      hitLimit = true;
+      return;
+    }
+    visited++;
     const pending = constraints
       .map((constraint) => remainingRetakeSlots(constraint, selected))
       .filter((c) => c.needed > 0);
@@ -849,10 +870,18 @@ function minimumRetakes(constraints: RetakeConstraint[]): number {
 
     // Every solution must complete at least one more slot in this constraint.
     const { slots } = pending.reduce((a, b) => (a.slots.length <= b.slots.length ? a : b));
-    for (const slot of slots) search(new Set([...selected, ...slot]));
+    for (const slot of slots) {
+      if (visited >= MAX_RETAKE_SEARCH_NODES) {
+        hitLimit = true;
+        minUnexploredLowerBound = Math.min(minUnexploredLowerBound, selected.size + lowerBound);
+        return;
+      }
+      search(new Set([...selected, ...slot]));
+    }
   }
   search(new Set());
-  return best;
+  const indeterminate = hitLimit && best > capacity && minUnexploredLowerBound <= capacity;
+  return { needed: best, indeterminate };
 }
 
 // ---- count_at_least -----------------------------------------------------------------------------
@@ -1030,7 +1059,7 @@ function evalCountAtMost(
     budgetedNeeded > 0 && fixedFails.length <= req.max_count
       ? { needed: budgetedNeeded, slots: fixable.filter((s) => s.upgrades.length > 0).map((s) => s.upgrades) }
       : undefined;
-  const upgradesNeeded = retakes ? minimumRetakes([retakes]) : 0;
+  const upgradesNeeded = retakes ? minimumRetakes([retakes]).needed : 0;
   const best = fixedFails.length;
   const worst = current + pending.length;
   const reachable = best <= req.max_count;
@@ -1330,6 +1359,8 @@ type TierScenarioResult = {
   requirements: RequirementEvaluation[];
   retakesNeeded: Record<string, number>;
   budgetOk: boolean;
+  budgetDefinitivelyExceeded?: boolean;
+  indeterminateBudgets?: Set<string>;
   requirementsOk: boolean;
   jointIndeterminate?: boolean;
   direct: boolean;
@@ -1393,12 +1424,19 @@ function evalTierRequirements(ctx: Context, tier: GradebookTierV1, items: Map<st
     constraints.push(requirement.retakes);
     byBudget.set(requirement.retakeBudgetId, constraints);
   }
-  const retakesNeeded = Object.fromEntries([...byBudget].map(([id, constraints]) => [id, minimumRetakes(constraints)]));
-  const budgetOk = Object.entries(retakesNeeded).every(
-    ([id, n]) => n <= (ctx.budgets.get(id)?.capacity ?? Number.POSITIVE_INFINITY)
-  );
+  const retakesNeeded: Record<string, number> = {};
+  const indeterminateBudgets = new Set<string>();
+  let budgetDefinitivelyExceeded = false;
+  for (const [id, constraints] of byBudget) {
+    const capacity = ctx.budgets.get(id)?.capacity ?? Number.POSITIVE_INFINITY;
+    const result = minimumRetakes(constraints, capacity);
+    retakesNeeded[id] = result.needed;
+    if (result.indeterminate) indeterminateBudgets.add(id);
+    else if (result.needed > capacity) budgetDefinitivelyExceeded = true;
+  }
+  const budgetOk = !budgetDefinitivelyExceeded && indeterminateBudgets.size === 0;
   const requirementsOk = requirements.every((r) => r.reachable);
-  return { requirements, retakesNeeded, budgetOk, requirementsOk };
+  return { requirements, retakesNeeded, budgetOk, budgetDefinitivelyExceeded, indeterminateBudgets, requirementsOk };
 }
 
 type JointAssignmentResult = "ok" | "impossible" | "indeterminate";
@@ -1418,6 +1456,7 @@ function checkJointScoreAssignment(
   const nonMonotone = new Set<string>();
   const slugThresholds = new Map<string, number[]>();
   const slugReqs = new Map<string, GradebookRequirementV1[]>();
+  const continuousAggregateSlugs = new Set<string>();
   const addThreshold = (slug: string, value: number) => {
     const arr = slugThresholds.get(slug) ?? [];
     arr.push(value);
@@ -1425,10 +1464,14 @@ function checkJointScoreAssignment(
   };
   for (const req of tier.requirements) {
     const slugs = ctx.expand(requirementPatterns(req)).slugs;
+    const groupRefs = new Map<string, number>();
+    for (const group of req.kind === "count_at_most" ? (req.shared_groups ?? []) : []) {
+      for (const slug of ctx.expand(group.slugs).slugs) groupRefs.set(slug, (groupRefs.get(slug) ?? 0) + 1);
+    }
     for (const slug of slugs) {
       const item = items.get(slug);
       if (!item || (item.status !== "upcoming" && item.status !== "improvable")) continue;
-      refCounts.set(slug, (refCounts.get(slug) ?? 0) + 1);
+      refCounts.set(slug, (refCounts.get(slug) ?? 0) + (groupRefs.get(slug) ?? 1));
       const reqs = slugReqs.get(slug) ?? [];
       reqs.push(req);
       slugReqs.set(slug, reqs);
@@ -1450,7 +1493,14 @@ function checkJointScoreAssignment(
           if (term.when) {
             addThreshold(slug, term.when.value);
             if (term.when.op === "==" && !compare(maxVal, "==", term.when.value)) nonMonotone.add(slug);
+          } else if (!item.scale && item.maxScore > 0 && ctx.expand([term.slug]).slugs.includes(slug)) {
+            continuousAggregateSlugs.add(slug);
           }
+        }
+      } else if (req.kind === "weighted_avg_at_least") {
+        if (!item.scale && item.maxScore > 0) {
+          addThreshold(slug, (req.min_pct / 100) * item.maxScore);
+          continuousAggregateSlugs.add(slug);
         }
       }
     }
@@ -1479,13 +1529,24 @@ function checkJointScoreAssignment(
     return true;
   };
 
+  let sawIndeterminate = false;
   const verifyAssignment = (assigned: Map<string, ItemValue>, usedByBudget: Map<string, number>): boolean => {
     const check = evalTierRequirements(ctx, tier, assigned, scenario);
     if (!check.requirementsOk) return false;
+    if (check.budgetDefinitivelyExceeded) return false;
+    let indeterminateBudget = false;
     for (const [budgetId, budget] of ctx.budgets) {
       const extra = usedByBudget.get(budgetId) ?? 0;
       const needed = (check.retakesNeeded[budgetId] ?? 0) + extra;
-      if (needed > budget.capacity) return false;
+      if (check.indeterminateBudgets.has(budgetId)) {
+        indeterminateBudget = true;
+      } else if (needed > budget.capacity) {
+        return false;
+      }
+    }
+    if (indeterminateBudget) {
+      sawIndeterminate = true;
+      return false;
     }
     return true;
   };
@@ -1553,7 +1614,12 @@ function checkJointScoreAssignment(
     assigned.set(slug, item);
     return false;
   };
-  return search(0, new Map()) ? "ok" : "impossible";
+  if (search(0, new Map())) return "ok";
+  if (sawIndeterminate) return "indeterminate";
+  // When an unscaled continuous item participates in an average or linear-sum requirement, an
+  // unsampled interior score could still satisfy all constraints; preserve uncertainty.
+  if (contested.some((slug) => continuousAggregateSlugs.has(slug))) return "indeterminate";
+  return "impossible";
 }
 
 function evaluateTierInScenario(
@@ -1566,6 +1632,8 @@ function evaluateTierInScenario(
     requirements,
     retakesNeeded,
     budgetOk,
+    budgetDefinitivelyExceeded,
+    indeterminateBudgets,
     requirementsOk: rawRequirementsOk
   } = evalTierRequirements(ctx, tier, items, scenario);
   const joint = rawRequirementsOk && budgetOk ? checkJointScoreAssignment(ctx, tier, items, scenario) : "ok";
@@ -1574,6 +1642,8 @@ function evaluateTierInScenario(
     requirements: requirements.map(({ retakes: _retakes, ...result }) => result),
     retakesNeeded,
     budgetOk,
+    budgetDefinitivelyExceeded,
+    indeterminateBudgets,
     requirementsOk,
     jointIndeterminate: joint === "indeterminate",
     direct: requirementsOk && budgetOk,
@@ -1781,8 +1851,8 @@ function evaluateStudentPolicy(
             eligible &&
             slugs.every((slug) => {
               const item = baseItems.get(slug)!;
-              if (item.status !== "upcoming") return true;
-              return !possibleScores(item, [failValue]).some((s) => compare(s, "==", failValue));
+              if (item.status !== "upcoming" && item.status !== "improvable") return true;
+              return !improvableScores(item, [failValue]).some((s) => compare(s, "==", failValue));
             });
         }
       }
@@ -1879,8 +1949,14 @@ function evaluateStudentPolicy(
   const earnedIndex = finalIndex(earned.steppedIndex, earnedCapIndex);
 
   // ---- per-tier status
+  const hasDefinitiveFailure = (t: TierScenarioResult): boolean =>
+    Boolean(t.budgetDefinitivelyExceeded) ||
+    t.requirements.some((requirement) => !requirement.reachable && !requirement.unknownSlugs?.length);
   const tierIsIndeterminate = (t: TierScenarioResult): boolean =>
-    Boolean(t.jointIndeterminate) || t.requirements.some((requirement) => Boolean(requirement.unknownSlugs?.length));
+    !hasDefinitiveFailure(t) &&
+    (Boolean(t.jointIndeterminate) ||
+      Boolean(t.indeterminateBudgets?.size) ||
+      t.requirements.some((requirement) => Boolean(requirement.unknownSlugs?.length)));
   const viaStep = (result: ScenarioResult, j: number, useLockedIn = false): number => {
     if (result.scenario.steps.length === 0) return -1;
     for (let k = j + 1; k < result.tiers.length; k++) {
@@ -2044,10 +2120,12 @@ function evaluateStudentPolicy(
         const budget = budgets.get(budgetId)!;
         const capacity = budget.capacity;
         if (!Number.isFinite(capacity)) continue;
+        const uncertainBudget = effective.indeterminateBudgets?.has(budgetId) ?? false;
         prescriptions.push({
-          tone: n > capacity ? "danger" : n === capacity ? "warning" : "info",
-          text:
-            n > capacity
+          tone: uncertainBudget ? "info" : n > capacity ? "danger" : n === capacity ? "warning" : "info",
+          text: uncertainBudget
+            ? `${budget.budget.label}: retake feasibility search limit reached (at most ${n} needed; budget ${capacity})`
+            : n > capacity
               ? `✗ ${budget.budget.label}: needs ${n}, only ${capacity}`
               : `${budget.budget.label}: uses ${n} of ${capacity}`,
           source: "retake_budget"

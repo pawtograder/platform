@@ -39,8 +39,8 @@ function MatrixCell({
   const v = valueOf(column.id);
   const entry = resolveScaleEntry(scale, v.score);
   const tone = entry?.tone ?? (v.is_missing ? "danger" : "neutral");
-  const numericLabel =
-    v.score !== null ? (column.max_score ? `${v.score}/${column.max_score}` : String(v.score)) : null;
+  const showMax = column.show_max_score !== false && column.max_score != null;
+  const numericLabel = v.score !== null ? (showMax ? `${v.score}/${column.max_score}` : String(v.score)) : null;
   const glyph =
     v.score === null ? (v.is_missing ? "✗" : v.is_excused ? "E" : "·") : entry ? entryGlyph(entry) : numericLabel!;
   const label =

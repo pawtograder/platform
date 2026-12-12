@@ -1716,4 +1716,213 @@ describe("reachability and guaranteed grades", () => {
     expect(tier(ev, "B")).toMatchObject({ status: "locked_in", isHeadline: true });
     expect(texts(tier(ev, "B"))[0]).toContain("A capped at B");
   });
+
+  test("bounded retake search preserves uncertainty on large overlapping triple budgets", () => {
+    // 11 disjoint triples; each pair in a triple requires >= 1 upgrade (33 requirements, 2 options each).
+    const cols: GradingPolicyColumn[] = [];
+    const reqs: GradebookGradingPolicyV1["tiers"][number]["requirements"] = [];
+    const values: Record<string, number> = {};
+    for (let t = 0; t < 11; t++) {
+      const a = `t${t}-a`;
+      const b = `t${t}-b`;
+      const c = `t${t}-c`;
+      for (const slug of [a, b, c]) {
+        cols.push({ slug, name: slug, max_score: 1, is_locked: false });
+        values[slug] = 0;
+      }
+      for (const pair of [
+        [a, b],
+        [b, c],
+        [a, c]
+      ]) {
+        reqs.push({
+          kind: "count_at_least",
+          targets: pair,
+          threshold: { op: ">=", value: 1 },
+          min_count: 1,
+          retake_budget_id: "retakes"
+        });
+      }
+    }
+    const policy = (maxUpgrades: number): GradebookGradingPolicyV1 => ({
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      shared_retake_budgets: [{ id: "retakes", label: "Retakes", target_slugs: ["t*"], max_upgrades: maxUpgrades }],
+      modifiers: [],
+      tiers: [
+        { grade: "A", requirements: reqs },
+        { grade: "B", requirements: [] }
+      ]
+    });
+    // Optimal cover for 11 triples is 22 retakes; with capacity 21 (below greedy 22, above lower bound 11)
+    // the node-capped search must stay fast and preserve uncertainty rather than falsely marking unreachable.
+    const ev = evaluateGradingPolicy(policy(21), cols, values);
+    expect(tier(ev, "A").status).toBe("indeterminate");
+    expect(ev.headlineIndeterminate).toBe(true);
+    expect(ev.triageFlags.baseTopUnreachable).toBe(false);
+    expect(ev.triageFlags.hasIndeterminate).toBe(true);
+    // Capacity 22 is satisfied immediately by the greedy cover (2 per triple).
+    expect(evaluateGradingPolicy(policy(22), cols, values).headlineGrade).toBe("A");
+  });
+
+  test("shared_groups overlaps within one count_at_most requirement are checked jointly", () => {
+    const binaryScale = {
+      version: 1 as const,
+      entries: [
+        { value: 0, label: "No", short_label: "N", tone: "danger" as const },
+        { value: 1, label: "Yes", short_label: "Y", tone: "success" as const }
+      ]
+    };
+    const policy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            {
+              kind: "count_at_most",
+              targets: ["a"],
+              threshold: { op: "==", value: 0 },
+              max_count: 0,
+              shared_groups: [
+                { label: "G1", slugs: ["a"], fail_op: "==", fail_value: 0 },
+                { label: "G2", slugs: ["a"], fail_op: "==", fail_value: 1 }
+              ]
+            }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const discreteCol: GradingPolicyColumn[] = [
+      { slug: "a", name: "Item A", max_score: 1, is_locked: false, scale: binaryScale }
+    ];
+    expect(evaluateGradingPolicy(policy, discreteCol, { a: null }).headlineGrade).toBe("B");
+  });
+
+  test("continuous average + exclusion finds interior scores and never falsely rules out unsampled intervals", () => {
+    const cols: GradingPolicyColumn[] = [{ slug: "a", name: "Item A", max_score: 100, is_locked: false }];
+    const policy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "weighted_avg_at_least", items: [{ slug: "a", weight: 1 }], min_pct: 80 },
+            { kind: "count_at_most", targets: ["a"], threshold: { op: "==", value: 100 }, max_count: 0 }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    expect(evaluateGradingPolicy(policy, cols, { a: null }).headlineGrade).toBe("A");
+
+    // Two continuous open items where individual target 80% is excluded on `a` (<= 70) and `b` (!= 100),
+    // yet a = 70, b = 95 achieves 82.5% >= 80%: must not falsely mark A unreachable if samples miss it.
+    const twoCols: GradingPolicyColumn[] = [
+      { slug: "a", name: "Item A", max_score: 100, is_locked: false },
+      { slug: "b", name: "Item B", max_score: 100, is_locked: false }
+    ];
+    const twoItemPolicy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            {
+              kind: "weighted_avg_at_least",
+              items: [
+                { slug: "a", weight: 1 },
+                { slug: "b", weight: 1 }
+              ],
+              min_pct: 82
+            },
+            { kind: "count_at_most", targets: ["a"], threshold: { op: ">=", value: 71 }, max_count: 0 },
+            { kind: "count_at_most", targets: ["b"], threshold: { op: "==", value: 100 }, max_count: 0 },
+            { kind: "count_at_most", targets: ["b"], threshold: { op: "==", value: 91 }, max_count: 0 }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const twoEv = evaluateGradingPolicy(twoItemPolicy, twoCols, { a: null, b: null });
+    expect(tier(twoEv, "A").status).not.toBe("unreachable");
+  });
+
+  test("rescue earned floor checks improvable watched items that could retake into fail_value", () => {
+    const policy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [
+        {
+          id: "oral",
+          kind: "rescue",
+          label: "Oral check",
+          source_column_slug: "oral",
+          target_slug: "exam",
+          lifts_from_op: "==",
+          lifts_from_value: 0,
+          lifts_to_value: 1,
+          earned_value: 1,
+          eligible_when: { no_unmet_slugs: ["walk"], fail_value: 50 }
+        }
+      ],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [{ kind: "count_at_least", targets: ["exam"], threshold: { op: ">=", value: 1 }, min_count: 1 }]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const openWalkCols: GradingPolicyColumn[] = [
+      { slug: "exam", name: "Exam", max_score: 1, is_locked: true },
+      { slug: "oral", name: "Oral", max_score: 1, is_locked: true },
+      { slug: "walk", name: "Walk", max_score: 100, is_locked: false }
+    ];
+    // Open scored walk at 30/100 can retake to fail_value 50 -> cannot guarantee rescue.
+    const lowOpen = evaluateGradingPolicy(policy, openWalkCols, { exam: 0, oral: 1, walk: 30 });
+    expect(lowOpen.headlineGrade).toBe("A");
+    expect(lowOpen.earnedGrade).toBe("B");
+    // Open scored walk already at 60/100 cannot drop to 50 -> guaranteed floor is A.
+    expect(evaluateGradingPolicy(policy, openWalkCols, { exam: 0, oral: 1, walk: 60 }).earnedGrade).toBe("A");
+    // Locked walk at 30/100 cannot change to 50 -> guaranteed floor is A.
+    const lockedWalkCols = openWalkCols.map((c) => (c.slug === "walk" ? { ...c, is_locked: true } : c));
+    expect(evaluateGradingPolicy(policy, lockedWalkCols, { exam: 0, oral: 1, walk: 30 }).earnedGrade).toBe("A");
+  });
+
+  test("a definitive failed requirement keeps a tier unreachable even if another requirement has unknown slugs", () => {
+    const policy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_least", targets: ["locked-a"], threshold: { op: ">=", value: 1 }, min_count: 1 },
+            { kind: "count_at_least", targets: ["staff-only"], threshold: { op: ">=", value: 1 }, min_count: 1 }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const cols: GradingPolicyColumn[] = [{ slug: "locked-a", name: "Locked A", max_score: 1, is_locked: true }];
+    // Locked item fails definitively -> A is unreachable (not indeterminate), baseTopUnreachable is true.
+    const failed = evaluateGradingPolicy(policy, cols, { "locked-a": 0 });
+    expect(tier(failed, "A").status).toBe("unreachable");
+    expect(failed.triageFlags.baseTopUnreachable).toBe(true);
+    expect(failed.headlineIndeterminate).toBe(false);
+    // Locked item passes -> only unknown evidence prevents decision, so A is indeterminate.
+    const uncertain = evaluateGradingPolicy(policy, cols, { "locked-a": 1 });
+    expect(tier(uncertain, "A").status).toBe("indeterminate");
+    expect(uncertain.triageFlags.baseTopUnreachable).toBe(false);
+    expect(uncertain.headlineIndeterminate).toBe(true);
+  });
 });
