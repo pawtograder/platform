@@ -1,5 +1,6 @@
 "use client";
 
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { GRADEBOOK_WARNING_COLOR, TonePill } from "@/components/gradebook/TonePill";
 import { gradeTone, TONE_PALETTE } from "@/lib/gradebookPolicyDisplay";
 import type { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
@@ -13,14 +14,16 @@ function KpiCard({
   label,
   tag,
   children,
-  sub
+  sub,
+  block = false
 }: {
   label: string;
   tag?: ReactNode;
   children: ReactNode;
   sub?: ReactNode;
+  block?: boolean;
 }) {
-  return (
+  const card = (
     <VStack
       align="stretch"
       gap={1}
@@ -58,6 +61,7 @@ function KpiCard({
       )}
     </VStack>
   );
+  return block ? <ReportBlock>{card}</ReportBlock> : card;
 }
 
 /** One bar segment per tier, lit up to the earned tier. */
@@ -106,6 +110,7 @@ export function StudentStandingStrip() {
     cards.push(
       <KpiCard
         key="headline"
+        block
         label={uncertain ? "Best confirmed" : finished ? "Locked-in letter" : "Best reachable"}
         tag={
           uncertain ? (
@@ -162,6 +167,7 @@ export function StudentStandingStrip() {
     cards.push(
       <KpiCard
         key="floor"
+        block
         label={bands ? "Band" : "Guaranteed"}
         sub={bands ? bandDetail : "Even if every open item ends at its worst"}
       >

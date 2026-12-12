@@ -573,8 +573,8 @@ const EARNED_SCALE: GradebookColumnScaleV1 = {
   ]
 };
 
-/** Final-day retakes bind in grading week, so in Week 9 skills can still be reassessed freely. */
-export const CS2000_RETAKES_BIND_FROM = "2027-04-20";
+/** Final-day retakes bind in grading week (always 30 days ahead so Week 9 tests never expire). */
+export const CS2000_RETAKES_BIND_FROM = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
 export async function createCs2000SpecsGradebook(): Promise<LadderFixture> {
   const course = await createClass({ name: "CS 2000 Program Design Studio" });

@@ -68,21 +68,32 @@ test("What-If recalculates when dependency release, excusal or completeness chan
 
   expect(controller.getGrade(3)?.report_only).toBe(50);
   expect(incompleteness()).toBeNull();
-  updateGrade({ released: false, score: null });
-  expect(incompleteness()).toEqual({ not_released: { gradebook_columns: ["quiz-two"] } });
+  // Release-only transition (score unchanged at 20): assume_max jumps to (80 + 100) / 2 = 90 and notifies listeners.
+  updateGrade({ released: false });
   expect(controller.getGrade(3)?.assume_max).toBe(90);
+  expect(listener).toHaveBeenCalledTimes(1);
+  // Score cleared while still unreleased: now records not_released incompleteness.
+  updateGrade({ score: null });
+  expect(incompleteness()).toEqual({ not_released: { gradebook_columns: ["quiz-two"] } });
   setOptional(true);
   expect(incompleteness()).toBeNull();
   setOptional(false);
   expect(incompleteness()?.not_released?.gradebook_columns).toEqual(["quiz-two"]);
-  updateGrade({ is_excused: true, is_missing: true });
+  // Missing-only transition: marks the dependency missing without changing is_excused.
+  updateGrade({ is_missing: true });
+  expect(incompleteness()).toEqual({
+    missing: { gradebook_columns: ["quiz-two"] },
+    not_released: { gradebook_columns: ["quiz-two"] }
+  });
+  // Excusal-only transition: excuses the dependency while is_missing stays true.
+  updateGrade({ is_excused: true });
   expect(incompleteness()).toBeNull();
   expect(controller.getGrade(3)?.report_only).toBe(80);
   expect(controller.getGrade(3)?.assume_max).toBe(80);
   updateGrade({ released: true, score: 20, is_excused: false, is_missing: false });
   expect(controller.getGrade(3)?.report_only).toBe(50);
   expect(incompleteness()).toBeNull();
-  expect(listener).toHaveBeenCalledTimes(5);
+  expect(listener).toHaveBeenCalledTimes(7);
 
   controller.cleanup();
   expect(unsubscribeGrades).toHaveBeenCalledTimes(1);

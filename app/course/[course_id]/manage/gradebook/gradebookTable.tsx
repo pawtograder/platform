@@ -306,11 +306,19 @@ type GradebookGroupedColumnRef = {
 function buildVisibleReorderUnits(args: {
   scrollableLeafColumns: TanStackColumn<UserProfile, unknown>[];
   groupedColumns: GroupedColumns<GradebookGroupedColumnRef>;
+  fullGroupedColumns: GroupedColumns<GradebookGroupedColumnRef>;
   unitKeyByColumnId: Map<number, string>;
   collapsedGroups: Set<string>;
   findBestColumnToShow: (columns: GradebookGroupedColumnRef[]) => GradebookGroupedColumnRef;
 }): number[][] {
-  const { scrollableLeafColumns, groupedColumns, unitKeyByColumnId, collapsedGroups, findBestColumnToShow } = args;
+  const {
+    scrollableLeafColumns,
+    groupedColumns,
+    fullGroupedColumns,
+    unitKeyByColumnId,
+    collapsedGroups,
+    findBestColumnToShow
+  } = args;
   const units: number[][] = [];
   for (const leaf of scrollableLeafColumns) {
     if (!String(leaf.id).startsWith("grade_")) continue;
@@ -324,7 +332,7 @@ function buildVisibleReorderUnits(args: {
     if (collapsedGroups.has(key)) {
       const best = collapsedColumnFor(group, findBestColumnToShow);
       if (colId !== best.id) continue;
-      units.push(group.columns.map((c) => c.id));
+      units.push((fullGroupedColumns[key] ?? group).columns.map((c) => c.id));
     } else {
       units.push([colId]);
     }
@@ -2888,10 +2896,15 @@ export default function GradebookTable() {
     return legacySlugLayout(columns);
   }, [cachedColumnsKey, cachedGroupsKey, columnGroupsEnabled]);
   // What the table draws: in topic view each topic is one unit; otherwise the group layout. Pinned
-  // columns are drawn on their own, frozen at the left, so they leave their groups here.
+  // columns are drawn on their own, frozen at the left, so they leave their groups here for
+  // presentation only — fullDisplayLayout retains every stored member for collapsed-group reorder units.
+  const fullDisplayLayout = useMemo(
+    () => (topicView ? topicLayout(groupLayout, JSON.parse(cachedTopicsKey)) : groupLayout),
+    [topicView, groupLayout, cachedTopicsKey]
+  );
   const groupedColumns = useMemo(
-    () => withoutColumns(topicView ? topicLayout(groupLayout, JSON.parse(cachedTopicsKey)) : groupLayout, pinnedIdSet),
-    [topicView, groupLayout, cachedTopicsKey, pinnedIdSet]
+    () => withoutColumns(fullDisplayLayout, pinnedIdSet),
+    [fullDisplayLayout, pinnedIdSet]
   );
   const unitKeyByColumnId = useMemo(() => columnUnitKeys(groupedColumns), [groupedColumns]);
   /** Keys of groups with more than one column: the ones that can collapse. */
@@ -3360,11 +3373,12 @@ export default function GradebookTable() {
       buildVisibleReorderUnits({
         scrollableLeafColumns,
         groupedColumns,
+        fullGroupedColumns: fullDisplayLayout,
         unitKeyByColumnId,
         collapsedGroups,
         findBestColumnToShow
       }),
-    [scrollableLeafColumns, groupedColumns, unitKeyByColumnId, collapsedGroups, findBestColumnToShow]
+    [scrollableLeafColumns, groupedColumns, fullDisplayLayout, unitKeyByColumnId, collapsedGroups, findBestColumnToShow]
   );
 
   // The order the table shows. With stored groups a group is drawn at its first member, so this can

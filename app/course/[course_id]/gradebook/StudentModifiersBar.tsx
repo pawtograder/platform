@@ -102,8 +102,9 @@ export function StudentModifiersBar() {
         {evaluation.modifiers.map((m) => {
           const definition = definitions.get(m.id);
           const badge = modifierBadge(m, projectionMode, definition);
-          const clickable = whatIfEnabled && m.kind !== "cap";
-          const simulated = Object.prototype.hasOwnProperty.call(modifierOverrides, m.id);
+          const effectiveRescue = m.kind !== "rescue" || (m.eligible && m.applicable);
+          const clickable = whatIfEnabled && m.kind !== "cap" && effectiveRescue;
+          const simulated = clickable && Object.prototype.hasOwnProperty.call(modifierOverrides, m.id);
           const forfeited = m.kind !== "cap" && m.state === "forfeited";
           const name = (
             <Text

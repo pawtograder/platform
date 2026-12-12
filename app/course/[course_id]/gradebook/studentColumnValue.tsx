@@ -40,7 +40,15 @@ export function StudentColumnValue({ column, size = "sm" }: { column: GradebookC
   if (entry) {
     return (
       <ReportBlock>
-        <ScalePill entry={entry} size={size} title={pointsPhrase} data-what-if={v.isWhatIf ? "" : undefined} />
+        <ScalePill
+          entry={entry}
+          size={size}
+          title={v.isWhatIf ? `${pointsPhrase} (simulated)` : pointsPhrase}
+          boxShadow={v.isWhatIf ? "0 0 0 2px var(--chakra-colors-blue-solid)" : undefined}
+          data-what-if={v.isWhatIf ? "" : undefined}
+        >
+          {v.isWhatIf && <chakra.span srOnly> (simulated)</chakra.span>}
+        </ScalePill>
       </ReportBlock>
     );
   }

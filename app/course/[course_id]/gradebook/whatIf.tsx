@@ -192,16 +192,18 @@ function WhatIfScoreCell({
     stopEditing();
     requestAnimationFrame(() => document.getElementById(editButtonId)?.focus());
   };
+  const isExcused = studentGrade?.is_excused === true;
   const isShowingWhatIf =
     whatIfEnabled &&
+    !isExcused &&
     studentGrade?.score_override == null &&
     whatIfVal?.what_if !== undefined &&
     whatIfVal?.what_if !== null &&
     whatIfVal?.what_if !== score;
-  if (isEditing && whatIfEnabled) {
+  if (isEditing && whatIfEnabled && !isExcused) {
     if (isDiscreteScale(scale)) {
       return (
-        <ReportBlock>
+        <ReportBlock as="div">
           <ScaleWhatIfEditor
             column={column}
             scale={scale}
@@ -266,8 +268,10 @@ function WhatIfScoreCell({
   // (issue #915 — every status used to pick up the suffix, so a submitted-but-
   // ungraded item rendered "Submitted/100" and announced "Submitted slash 100").
   let scoreToShow: string | number = "N/A";
+  let rawScore: number | null = null;
   let hasNumericScore = false;
   if (score !== null && score !== undefined) {
+    rawScore = score;
     scoreToShow = roundScoreForDisplay(score);
     hasNumericScore = true;
   } else if (submissionStatus.status === "no-submission") {
@@ -282,10 +286,11 @@ function WhatIfScoreCell({
     scoreToShow = "In Progress";
   }
   if (isShowingWhatIf) {
-    scoreToShow = roundScoreForDisplay(whatIfVal?.what_if ?? 0);
+    rawScore = whatIfVal?.what_if ?? 0;
+    scoreToShow = roundScoreForDisplay(rawScore);
     hasNumericScore = true;
   }
-  const scaleEntry = hasNumericScore ? resolveScaleEntry(scale, Number(scoreToShow)) : null;
+  const scaleEntry = hasNumericScore && rawScore !== null ? resolveScaleEntry(scale, rawScore) : null;
   const hasMax = column.max_score != null && showMaxPreference;
   const showMaxScore = hasNumericScore && hasMax;
   // Screen readers get the value in words. "5/100" is at best ambiguous read as
@@ -372,7 +377,7 @@ function WhatIfScoreCell({
           {hasLabel && <chakra.span aria-hidden="true">)</chakra.span>}
         </>
       )}
-      {whatIfEnabled && canEditColumn(column) && (
+      {whatIfEnabled && canEditColumn(column) && !isExcused && (
         // Keyboard path into what-if editing (WCAG 2.1.1): the card-level click
         // handler is a pointer convenience; this button is the operable control.
         <IconButton
@@ -434,9 +439,10 @@ function IncompleteValuesNote({
     return cell?.is_missing !== true;
   };
   const missing = recordedMissing.filter((slug) => !notYetGraded(slug));
+  const missingSet = new Set(missing);
   const pending = [
     ...new Set([...(incompleteValues.not_released?.gradebook_columns ?? []), ...recordedMissing.filter(notYetGraded)])
-  ];
+  ].filter((slug) => !missingSet.has(slug));
 
   // The direct, required dependencies: an optional one never makes the value incomplete.
   const dependencyIds = (column.dependencies as { gradebook_columns?: number[] } | null)?.gradebook_columns ?? [];
@@ -542,13 +548,15 @@ function GradebookCard({
   const whatIfVal = useWhatIfGrade(column.id);
   const studentGrade = useGradebookColumnStudent(column.id, private_profile_id);
   const score = studentGrade?.score_override ?? studentGrade?.score;
+  const isExcused = studentGrade?.is_excused === true;
   const isShowingWhatIf =
     whatIfEnabled &&
+    !isExcused &&
     studentGrade?.score_override == null &&
     whatIfVal?.what_if !== undefined &&
     whatIfVal?.what_if !== null &&
     whatIfVal?.what_if !== score;
-  const canEdit = whatIfEnabled && canEditColumn(column);
+  const canEdit = whatIfEnabled && canEditColumn(column) && !isExcused;
   const whatIfController = useGradebookWhatIf();
   const whatIfIncompleteValues = whatIfController.getIncompleteValues(column.id);
   const incompleteValues = whatIfIncompleteValues ?? studentGrade?.incomplete_values;
@@ -810,21 +818,49 @@ function CollapsedGroupColumn({
   );
 }
 
-/** Status counts of a group's scaled columns for the header, such as "4/5 Met". */
-function GroupStatusRollup({ columns }: { columns: GradebookColumn[] }) {
-  const { valueOf } = useStudentGradebook();
+function groupStatusSummary(columns: GradebookColumn[], valueOf: ReturnType<typeof useStudentGradebook>["valueOf"]) {
   // A blank optional item (an oral check nobody needs) is not "upcoming" work: leave it out.
-  const summary = summarizeStatusCounts(
+  return summarizeStatusCounts(
     columns
       .map((c) => ({ column: c, score: valueOf(c.id).score }))
       .filter(({ column, score }) => !(column.optional_for_completeness && (score === null || score === undefined)))
       .map(({ column, score }) => ({ scale: scaleForColumn(column), score }))
   );
+}
+
+/** Status counts of a group's scaled columns for the header, such as "4/5 Met". */
+function GroupStatusRollup({ columns }: { columns: GradebookColumn[] }) {
+  const { valueOf } = useStudentGradebook();
+  const summary = groupStatusSummary(columns, valueOf);
   if (!summary) return null;
   return (
     <ReportBlock>
       <TonePill tone={summary.tone}>{summary.text}</TonePill>
     </ReportBlock>
+  );
+}
+
+/** Renders the collapsed fallback card only when the status-count header rollup had no summary to show. */
+function CollapsedCountsFallback({
+  groupColumns,
+  private_profile_id,
+  whatIfEnabled,
+  compact
+}: {
+  groupColumns: GradebookColumn[];
+  private_profile_id: string;
+  whatIfEnabled: boolean;
+  compact?: boolean;
+}) {
+  const { valueOf } = useStudentGradebook();
+  if (groupStatusSummary(groupColumns, valueOf)) return null;
+  return (
+    <CollapsedGroupColumn
+      groupColumns={groupColumns}
+      private_profile_id={private_profile_id}
+      whatIfEnabled={whatIfEnabled}
+      compact={compact}
+    />
   );
 }
 
@@ -1062,6 +1098,17 @@ export function WhatIf({ private_profile_id, whatIfEnabled }: { private_profile_
       if (!isCollapsed) {
         // Show all columns when expanded
         group.columns.forEach((column) => items.push(card(column, 3, tagFor(column))));
+      } else if (rollup?.kind === "counts") {
+        // Keep the collapsed fallback card when all scaled members are blank optional items and the rollup is empty.
+        items.push(
+          <CollapsedCountsFallback
+            key={`collapsed-${groupKey}`}
+            groupColumns={group.columns}
+            private_profile_id={private_profile_id}
+            whatIfEnabled={whatIfEnabled}
+            compact={enhanced}
+          />
+        );
       } else if (rollup) {
         // The header already carries the group's value.
       } else if (group.standingColumnId != null) {

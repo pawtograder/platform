@@ -146,15 +146,20 @@ BEGIN
       FROM new_table n
       JOIN old_table o ON n.id = o.id
     )
-    SELECT DISTINCT gcs.class_id, gcs.gradebook_id, gcs.student_id, gcs.is_private
-    FROM public.gradebook_column_students gcs
-    JOIN changed c ON c.id = gcs.gradebook_column_id
-    WHERE c.recalculate_column
-    UNION
-    SELECT gcs.class_id, gcs.gradebook_id, gcs.student_id, gcs.is_private
-    FROM public.gradebook_column_students gcs
-    JOIN (SELECT DISTINCT gradebook_id FROM changed WHERE recalculate_gradebook) c
-      ON c.gradebook_id = gcs.gradebook_id
+    SELECT class_id, gradebook_id, student_id, is_private
+    FROM (
+      SELECT DISTINCT gcs.class_id, gcs.gradebook_id, gcs.student_id, gcs.is_private
+      FROM public.gradebook_column_students gcs
+      JOIN changed c ON c.id = gcs.gradebook_column_id
+      WHERE c.recalculate_column
+      UNION
+      SELECT gcs.class_id, gcs.gradebook_id, gcs.student_id, gcs.is_private
+      FROM public.gradebook_column_students gcs
+      JOIN (SELECT DISTINCT gradebook_id FROM changed WHERE recalculate_gradebook) c
+        ON c.gradebook_id = gcs.gradebook_id
+    ) affected
+    -- Acquire each student's private advisory lock before the public lock, matching the review path.
+    ORDER BY class_id, gradebook_id, student_id, is_private DESC
   ) LOOP
     rows_to_enqueue := array_append(rows_to_enqueue,
       jsonb_build_object(

@@ -49,11 +49,13 @@ export const TonePill = forwardRef<HTMLSpanElement, TonePillProps>(function Tone
 export function ScalePill({
   entry,
   short = false,
+  children,
   ...rest
 }: { entry: GradebookColumnScaleEntry; short?: boolean } & Omit<TonePillProps, "tone">) {
   return (
     <TonePill tone={entry.tone} {...rest}>
       {short ? (entry.short_label ?? entry.label) : entry.label}
+      {children}
     </TonePill>
   );
 }

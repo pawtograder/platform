@@ -41,9 +41,13 @@ function MatrixCell({
   const tone = entry?.tone ?? (v.is_missing ? "danger" : "neutral");
   const numericLabel =
     v.score !== null ? (column.max_score ? `${v.score}/${column.max_score}` : String(v.score)) : null;
-  const glyph = v.score === null ? (v.is_missing ? "✗" : "·") : entry ? entryGlyph(entry) : numericLabel!;
-  const label = entry?.label ?? (v.score === null ? (v.is_missing ? "Missing" : "Upcoming") : numericLabel!);
-  const editable = whatIfEnabled && isDiscreteScale(scale) && !hasColumnDependencies(column);
+  const glyph =
+    v.score === null ? (v.is_missing ? "✗" : v.is_excused ? "E" : "·") : entry ? entryGlyph(entry) : numericLabel!;
+  const label =
+    entry?.label ??
+    (v.score === null ? (v.is_missing ? "Missing" : v.is_excused ? "Excused" : "Upcoming") : numericLabel!);
+  const editable =
+    whatIfEnabled && isDiscreteScale(scale) && !hasColumnDependencies(column) && !v.isOverridden && !v.is_excused;
   const palette = TONE_PALETTE[tone];
   const style = {
     minW: "2rem",
@@ -68,9 +72,14 @@ function MatrixCell({
       </ReportBlock>
     );
   }
+  const scaleValues = [...scale.entries].sort((a, b) => b.value - a.value).map((e) => e.value);
+  const actualInScale = v.actual !== null && scaleValues.includes(v.actual);
+  const actualResolvedEntry = v.actual !== null ? resolveScaleEntry(scale, v.actual) : null;
+  const wrapAfter = actualResolvedEntry !== null ? actualResolvedEntry.value : scaleValues[scaleValues.length - 1];
   const next = nextScaleValue(scale, v.score);
-  // Landing back on the released value clears the simulation.
-  const backToActual = next === v.actual;
+  // Landing back on the released value (or wrapping a full cycle when the released value is blank
+  // or between scale breakpoints) clears this cell's simulation without resetting other edits.
+  const backToActual = actualInScale ? next === v.actual : v.isWhatIf && v.score === wrapAfter;
   const nextLabel = backToActual ? "the released grade" : (resolveScaleEntry(scale, next)?.label ?? String(next));
   return (
     <ReportBlock>

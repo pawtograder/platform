@@ -19,6 +19,7 @@ import {
   createCs2100ThresholdsGradebook,
   createCs4130BandGradebook,
   CS2000_PERSONAS,
+  CS2000_RETAKES_BIND_FROM,
   CS2100_PERSONAS,
   CS4130_PERSONAS,
   type LadderFixture
@@ -558,7 +559,7 @@ test.describe("Gradebook ladders: CS 2000 specs, Week 9", () => {
     const dialog = page.getByRole("dialog", { name: "Grading policy" });
     const json = dialog.getByRole("textbox", { name: "Grading policy JSON" });
     // The stored policy loads into the editor.
-    await expect(json).toHaveValue(/"binding_from": "2027-04-20"/);
+    await expect(json).toHaveValue(new RegExp(`"binding_from": "${CS2000_RETAKES_BIND_FROM}"`));
     await expect(dialog.getByText(/^Valid: 11 tiers, 2 modifiers, 1 retake budget\(s\)\.$/)).toBeVisible();
 
     await json.fill("{ not json");

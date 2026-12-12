@@ -1510,7 +1510,8 @@ export class GradebookController {
       client,
       table: "gradebooks",
       query: client.from("gradebooks").select("*").eq("id", gradebook_id),
-      classRealTimeController
+      classRealTimeController,
+      enableAutoRefetch: true
     });
     this.gradebook_columns = new TableController({
       client,

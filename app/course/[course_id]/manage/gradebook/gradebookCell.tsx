@@ -132,9 +132,10 @@ export default function GradebookCell({
   // A scaled column displays its semantic label in place of the raw number, styled according to
   // the gradebook's `instructor_display.cell_style` ("pill", "tint", or "text"). Hidden grades
   // are never styled semantically.
-  const scaleEntry = hasRenderableScore
-    ? resolveScaleEntry(scale, studentGradebookColumn.score_override ?? studentGradebookColumn.score ?? null)
-    : null;
+  const scaleEntry =
+    hasRenderableScore && !studentGradebookColumn.is_missing
+      ? resolveScaleEntry(scale, studentGradebookColumn.score_override ?? studentGradebookColumn.score ?? null)
+      : null;
   const palette = scaleEntry ? TONE_PALETTE[scaleEntry.tone] : null;
   const semanticColor = scaleEntry
     ? scaleEntry.tone === "warning"

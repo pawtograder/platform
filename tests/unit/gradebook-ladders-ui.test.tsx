@@ -757,6 +757,7 @@ describe("instructor triage", () => {
 });
 
 test("a masked inspector exposes neither grades nor a student preview", () => {
+  useLena();
   canShowGrades = false;
   try {
     render(

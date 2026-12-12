@@ -115,38 +115,49 @@ export function summarizeStatusCounts(items: StatusItem[]): StatusSummary | null
     (i): i is { scale: GradebookColumnScaleV1; score: number | null | undefined } => !!i.scale
   );
   if (scaled.length === 0) return null;
-  const resolved = scaled.map((i) => resolveScaleEntry(i.scale, i.score ?? null));
-  const graded = resolved.filter((e): e is GradebookColumnScaleEntry => e !== null);
-  const tones = graded.map((e) => e.tone);
+  const resolved = scaled.map((i) => ({
+    blank: i.score == null,
+    score: i.score ?? null,
+    entry: resolveScaleEntry(i.scale, i.score ?? null)
+  }));
+  const gradedEntries = resolved.map((r) => r.entry).filter((e): e is GradebookColumnScaleEntry => e !== null);
+  const gradedCount = resolved.filter((r) => !r.blank).length;
+  const unmatchedCount = resolved.filter((r) => !r.blank && r.entry === null).length;
+  const blankCount = resolved.filter((r) => r.blank).length;
+  const tones = gradedEntries.map((e) => e.tone);
   const tone: ScaleTone =
     worstTone(tones) ??
-    (graded.length === scaled.length && graded.length > 0 && tones.every((t) => t === "success" || t === "info")
+    (gradedEntries.length === scaled.length &&
+    gradedEntries.length > 0 &&
+    tones.every((t) => t === "success" || t === "info")
       ? "success"
       : "neutral");
 
   // One scaled item: its label says it all ("Met", "Pass not yet met"), not "1/1 Met" or
   // "1 Pass not yet met".
   if (scaled.length === 1) {
-    const entry = resolved[0];
-    return { text: entry ? entry.label : "Upcoming", tone, graded: graded.length, total: 1 };
+    const firstItem = resolved[0];
+    if (firstItem.entry) return { text: firstItem.entry.label, tone, graded: 1, total: 1 };
+    if (!firstItem.blank) return { text: String(firstItem.score), tone, graded: 1, total: 1 };
+    return { text: "Upcoming", tone, graded: 0, total: 1 };
   }
 
-  const signature = (s: GradebookColumnScaleV1) => JSON.stringify(s.entries.map((e) => [e.value, e.label]));
+  const signature = (s: GradebookColumnScaleV1) => JSON.stringify(s.entries.map((e) => [e.value, e.label, e.tone]));
   const first = signature(scaled[0].scale);
   const binary = scaled[0].scale.entries.length === 2 && scaled.every((i) => signature(i.scale) === first);
   if (binary) {
     const good = scaled[0].scale.entries.find((e) => e.tone === "success") ?? scaled[0].scale.entries[0];
-    const n = graded.filter((e) => e.value === good.value).length;
+    const n = gradedEntries.filter((e) => e.value === good.value).length;
     return {
       text: `${n}/${scaled.length} ${good.short_label ?? good.label}`,
       tone,
-      graded: graded.length,
+      graded: gradedCount,
       total: scaled.length
     };
   }
 
   const counts = new Map<string, { count: number; tone: ScaleTone }>();
-  for (const e of graded) {
+  for (const e of gradedEntries) {
     const label = e.label;
     const c = counts.get(label) ?? { count: 0, tone: e.tone };
     c.count++;
@@ -155,9 +166,9 @@ export function summarizeStatusCounts(items: StatusItem[]): StatusSummary | null
   const parts = [...counts.entries()]
     .sort((a, b) => TONE_ORDER.indexOf(a[1].tone) - TONE_ORDER.indexOf(b[1].tone) || a[0].localeCompare(b[0]))
     .map(([label, c]) => `${c.count} ${label}`);
-  const upcoming = scaled.length - graded.length;
-  if (upcoming > 0) parts.push(`${upcoming} upcoming`);
-  return { text: parts.join(" · "), tone, graded: graded.length, total: scaled.length };
+  if (unmatchedCount > 0) parts.push(`${unmatchedCount} other`);
+  if (blankCount > 0) parts.push(`${blankCount} upcoming`);
+  return { text: parts.join(" · "), tone, graded: gradedCount, total: scaled.length };
 }
 
 /**

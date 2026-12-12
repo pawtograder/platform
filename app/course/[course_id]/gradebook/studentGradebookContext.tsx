@@ -57,6 +57,8 @@ export function useStudentGradebook(): StudentGradebookState {
  * modifiers. One evaluation feeds the standing strip, the modifiers bar and the ladder, so they
  * can never disagree.
  */
+const EMPTY_OVERRIDES: Record<string, ModifierState> = Object.freeze(Object.create(null));
+
 export function StudentGradebookProvider({
   policy,
   columns,
@@ -88,13 +90,16 @@ export function StudentGradebookProvider({
     [columns, valueOf, evaluate]
   );
 
+  const activeModifierOverrides = whatIfEnabled ? modifierOverrides : EMPTY_OVERRIDES;
+
   const evaluation = useMemo(
-    () => evaluate?.(values, { projectionMode, modifierOverrides, now: bindingNow }) ?? null,
-    [evaluate, values, projectionMode, modifierOverrides, bindingNow]
+    () => evaluate?.(values, { projectionMode, modifierOverrides: activeModifierOverrides, now: bindingNow }) ?? null,
+    [evaluate, values, projectionMode, activeModifierOverrides, bindingNow]
   );
 
   const cycleModifier = useCallback(
     (modifierId: string) => {
+      if (!whatIfEnabled) return;
       const current = evaluation?.modifiers.find((m) => m.id === modifierId);
       if (!current || !evaluate) return;
       const next = nextModifierState(current.state);
@@ -114,11 +119,11 @@ export function StudentGradebookProvider({
         return copy;
       });
     },
-    [evaluation, evaluate, values, projectionMode, modifierOverrides, bindingNow]
+    [whatIfEnabled, evaluation, evaluate, values, projectionMode, modifierOverrides, bindingNow]
   );
 
   const hasSimulation =
-    Object.keys(modifierOverrides).length > 0 || (whatIfEnabled && whatIf.getUserSetColumnIds().length > 0);
+    whatIfEnabled && (Object.keys(modifierOverrides).length > 0 || whatIf.getUserSetColumnIds().length > 0);
   const resetSimulation = useCallback(() => {
     setModifierOverrides(Object.create(null));
     whatIf.clearAll();
@@ -139,7 +144,7 @@ export function StudentGradebookProvider({
               evaluation,
               projectionMode,
               setProjectionMode,
-              modifierOverrides,
+              modifierOverrides: activeModifierOverrides,
               cycleModifier
             }
           : null,
@@ -156,7 +161,7 @@ export function StudentGradebookProvider({
       policy,
       evaluation,
       projectionMode,
-      modifierOverrides,
+      activeModifierOverrides,
       cycleModifier,
       hasSimulation,
       resetSimulation

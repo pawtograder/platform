@@ -175,7 +175,9 @@ export async function waitForToastsGone(page: Page) {
 export async function openInstructorGradebook(page: Page, courseId: number, studentCount = 6) {
   await page.goto(`/course/${courseId}/manage/gradebook`);
   await expect(tableRegion(page)).toBeVisible({ timeout: 60_000 });
-  await expect(page.getByText(`Showing ${studentCount} students`)).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText(`Showing ${studentCount} student${studentCount === 1 ? "" : "s"}`)).toBeVisible({
+    timeout: 60_000
+  });
   await waitForVirtualizerIdle(page);
 }
 

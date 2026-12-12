@@ -417,7 +417,13 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
         // Propagate not_released / missing for report_only policy so the
         // caller can see which slugs caused undefined intermediates. A column marked
         // optional_for_completeness never does (pushMissingDependenciesToContext skips it too).
-        if (!isOptionalForCompleteness(ret) && !ret.released && ret.score === null && !ret.is_private) {
+        if (
+          !isOptionalForCompleteness(ret) &&
+          !ret.is_excused &&
+          !ret.released &&
+          ret.score === null &&
+          !ret.is_private
+        ) {
           if (!context.incomplete_values) context.incomplete_values = {};
           if (!context.incomplete_values.not_released) context.incomplete_values.not_released = {};
           if (!context.incomplete_values.not_released.gradebook_columns) {

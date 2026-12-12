@@ -55,6 +55,8 @@ export type StudentEffectiveValue = StudentCellValue & {
   actual: number | null;
   /** `score` is a hypothetical What-If value rather than the released one. */
   isWhatIf: boolean;
+  /** Instructor set an explicit score_override on this cell. */
+  isOverridden: boolean;
   released: boolean;
   is_missing: boolean;
   is_excused: boolean;
@@ -62,8 +64,8 @@ export type StudentEffectiveValue = StudentCellValue & {
 
 /**
  * One student's effective score for any column: the released score (override first), or the
- * What-If value when one is set and the instructor has not overridden the cell. This is the rule
- * the score cells use, so the ladder, rollups and matrix agree with what each card shows.
+ * What-If value when one is set and the instructor has not overridden or excused the cell. This
+ * is the rule the score cells use, so the ladder, rollups and matrix agree with what each card shows.
  *
  * `version` changes whenever a grade or a hypothetical value changes, so callers can memoize on it.
  */
@@ -86,10 +88,13 @@ export function useStudentGradebookValues(private_profile_id: string, whatIfEnab
     (columnId: number): StudentEffectiveValue => {
       const grade = gradebookController.getGradebookColumnStudent(columnId, private_profile_id);
       const actual = grade ? (grade.score_override ?? grade.score ?? null) : null;
+      const isOverridden = grade?.score_override != null;
+      const isExcused = grade?.is_excused ?? false;
       const hypothetical = whatIf.getGrade(columnId)?.what_if;
       const isWhatIf =
         whatIfEnabled &&
-        grade?.score_override == null &&
+        !isOverridden &&
+        !isExcused &&
         hypothetical !== undefined &&
         hypothetical !== null &&
         hypothetical !== actual;
@@ -97,10 +102,11 @@ export function useStudentGradebookValues(private_profile_id: string, whatIfEnab
         score: isWhatIf ? (hypothetical as number) : actual,
         actual,
         isWhatIf,
+        isOverridden,
         released: grade?.released ?? false,
         // A hypothetical score stands in for a missing one, as it does in the What-If cells.
         is_missing: isWhatIf ? false : (grade?.is_missing ?? false),
-        is_excused: grade?.is_excused ?? false
+        is_excused: isExcused
       };
     },
     // `version` is the change signal: the controllers are mutable and keep their identity.

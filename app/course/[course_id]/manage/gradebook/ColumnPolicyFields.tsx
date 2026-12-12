@@ -45,8 +45,8 @@ export function columnPolicyValues(
   if (!scale.ok) return { ok: false, error: `Scale: ${scale.error}` };
   const pin = draft.pinOrder.trim();
   const pinOrder = pin === "" ? null : Number(pin);
-  if (pinOrder !== null && (!Number.isInteger(pinOrder) || pinOrder < 0)) {
-    return { ok: false, error: "Pin order must be a whole number (0 or more), or blank" };
+  if (pinOrder !== null && (!Number.isInteger(pinOrder) || pinOrder < 0 || pinOrder > 32767)) {
+    return { ok: false, error: "Pin order must be a whole number between 0 and 32767, or blank" };
   }
   return {
     ok: true,
