@@ -45,7 +45,7 @@ export function usePolicyBindingNow(policy: GradebookGradingPolicyV1 | null, ena
         document.removeEventListener("visibilitychange", onVisibility);
       }
     };
-  }, [nextBindingMs]);
+  }, [nextBindingMs, tick]);
 
   return useMemo(() => new Date(tick), [tick]);
 }

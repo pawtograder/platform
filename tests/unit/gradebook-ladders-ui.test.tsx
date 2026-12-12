@@ -12,6 +12,7 @@ import {
 import { StudentProgressPanel } from "@/app/course/[course_id]/manage/gradebook/StudentProgressInspector";
 import { WhatIf } from "@/app/course/[course_id]/gradebook/whatIf";
 import type { GradebookController } from "@/hooks/useGradebook";
+import { usePolicyBindingNow } from "@/hooks/useStudentGradebookValues";
 import {
   createCS2000PolicyTemplate,
   createCS4130PolicyTemplate,
@@ -843,4 +844,76 @@ test("a legacy numeric topic keeps its standing card when collapsed", () => {
   expect(topic).toHaveAttribute("aria-expanded", "false");
   expect(screen.getByRole("article", { name: "Grade for Best attempt" })).toHaveTextContent("8/10");
   expect(screen.queryByRole("article", { name: "Grade for Attempt one" })).toBeNull();
+});
+
+test("cycling a modifier with ID '__proto__' saves and clears its simulated override", () => {
+  const columns = makeColumns([
+    { slug: "a", name: "Core", max_score: 1, is_locked: true },
+    { slug: "bonus", name: "Proto bonus", max_score: 1, is_locked: false }
+  ]);
+  const policy: GradebookGradingPolicyV1 = {
+    version: 1,
+    bonus_projection_mode: "assume_available",
+    modifiers: [
+      {
+        id: "__proto__",
+        kind: "bonus_step",
+        label: "Proto bonus",
+        source_column_slug: "bonus",
+        steps: 1,
+        earned_value: 1
+      }
+    ],
+    tiers: [
+      {
+        grade: "A",
+        requirements: [{ kind: "count_at_least", targets: ["a"], threshold: { op: ">=", value: 1 }, min_count: 1 }]
+      },
+      { grade: "B", requirements: [] }
+    ]
+  };
+  fx = {
+    columns,
+    groups: [],
+    topics: [],
+    policy: { policy, raw: policy, error: null },
+    grades: new Map(),
+    features: true
+  };
+  setGrades(STUDENT, columns, { a: 0, bonus: null });
+  renderStudent(true);
+  expect(screen.getByTestId("standing-headline")).toHaveTextContent("A");
+  const chip = () => screen.getByRole("button", { name: /^Proto bonus:/ });
+  // available -> earned (simulated) -> forfeited (simulated, drops headline to B)
+  fireEvent.click(chip());
+  expect(chip()).toHaveAccessibleName(/Earned \(simulated\)/);
+  fireEvent.click(chip());
+  expect(chip()).toHaveAccessibleName(/Forfeited \(simulated\)/);
+  expect(screen.getByTestId("standing-headline")).toHaveTextContent("B");
+});
+
+test("usePolicyBindingNow re-arms timers when binding_from is more than MAX_TIMEOUT_MS away", () => {
+  jest.useFakeTimers();
+  try {
+    const start = new Date("2027-01-01T00:00:00.000Z").getTime();
+    jest.setSystemTime(start);
+    const bindingAt = new Date(start + 30 * 24 * 60 * 60 * 1000); // 30 days > 24.85-day MAX_TIMEOUT_MS
+    const policy = createCS2000PolicyTemplate({ retakesBindingFrom: bindingAt.toISOString() });
+    const { result } = renderHook(() => usePolicyBindingNow(policy, true));
+    expect(result.current.getTime()).toBeLessThan(bindingAt.getTime());
+
+    // First capped timeout (~24.85 days): advances tick and must re-arm for the remaining ~5.15 days.
+    act(() => {
+      jest.advanceTimersByTime(2_147_483_647);
+    });
+    expect(result.current.getTime()).toBeLessThan(bindingAt.getTime());
+
+    // Remaining time (~5.15 days + 100ms): reaches and passes binding_from.
+    act(() => {
+      jest.advanceTimersByTime(6 * 24 * 60 * 60 * 1000);
+    });
+    expect(result.current.getTime()).toBeGreaterThanOrEqual(bindingAt.getTime());
+  } finally {
+    jest.useRealTimers();
+  }
 });

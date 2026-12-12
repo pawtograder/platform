@@ -73,7 +73,7 @@ export function StudentGradebookProvider({
   const { valueOf, version } = useStudentGradebookValues(private_profile_id, whatIfEnabled);
   const whatIf = useGradebookWhatIf();
   const [projectionChoice, setProjectionMode] = useState<ProjectionMode | null>(null);
-  const [modifierOverrides, setModifierOverrides] = useState<Record<string, ModifierState>>({});
+  const [modifierOverrides, setModifierOverrides] = useState<Record<string, ModifierState>>(() => Object.create(null));
   const projectionMode: ProjectionMode = projectionChoice ?? policy?.bonus_projection_mode ?? "assume_available";
   const bindingNow = usePolicyBindingNow(policy);
 
@@ -100,13 +100,15 @@ export function StudentGradebookProvider({
       const next = nextModifierState(current.state);
       // What the modifier would be with no simulation: when the cycle comes back to it, drop the
       // override so the page shows "no simulation" again.
+      const withoutId: Record<string, ModifierState> = Object.assign(Object.create(null), modifierOverrides);
+      delete withoutId[modifierId];
       const natural = evaluate(values, {
         projectionMode,
         now: bindingNow,
-        modifierOverrides: Object.fromEntries(Object.entries(modifierOverrides).filter(([id]) => id !== modifierId))
+        modifierOverrides: withoutId
       }).modifiers.find((m) => m.id === modifierId)?.state;
       setModifierOverrides((prev) => {
-        const copy = { ...prev };
+        const copy: Record<string, ModifierState> = Object.assign(Object.create(null), prev);
         if (next === natural) delete copy[modifierId];
         else copy[modifierId] = next;
         return copy;
@@ -118,7 +120,7 @@ export function StudentGradebookProvider({
   const hasSimulation =
     Object.keys(modifierOverrides).length > 0 || (whatIfEnabled && whatIf.getUserSetColumnIds().length > 0);
   const resetSimulation = useCallback(() => {
-    setModifierOverrides({});
+    setModifierOverrides(Object.create(null));
     whatIf.clearAll();
   }, [whatIf]);
 
