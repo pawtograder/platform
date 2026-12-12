@@ -2,8 +2,53 @@
 
 import { useGradebookController } from "@/hooks/useGradebook";
 import { useGradebookWhatIf } from "@/hooks/useGradebookWhatIf";
+import type { GradebookGradingPolicyV1 } from "@/lib/gradebookGradingPolicy";
 import type { StudentCellValue } from "@/lib/gradebookPolicyDisplay";
 import { useCallback, useEffect, useMemo, useState } from "react";
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * Returns a `Date` that advances whenever the next `binding_from` timestamp on a policy's
+ * shared retake budgets passes (and rechecks when a hidden tab becomes visible again). When
+ * the policy has no future binding deadline, schedules no timer or event listener.
+ */
+export function usePolicyBindingNow(policy: GradebookGradingPolicyV1 | null, enabled = true): Date {
+  const [tick, setTick] = useState(() => Date.now());
+  const nextBindingMs = useMemo(() => {
+    if (!enabled || !policy?.shared_retake_budgets?.length) return null;
+    let earliest: number | null = null;
+    for (const budget of policy.shared_retake_budgets) {
+      if (!budget.binding_from) continue;
+      const ts = Date.parse(budget.binding_from);
+      if (!Number.isFinite(ts) || ts <= tick) continue;
+      if (earliest === null || ts < earliest) earliest = ts;
+    }
+    return earliest;
+  }, [enabled, policy, tick]);
+
+  useEffect(() => {
+    if (nextBindingMs === null) return;
+    const delay = Math.min(Math.max(0, nextBindingMs - Date.now()) + 50, MAX_TIMEOUT_MS);
+    const timer = setTimeout(() => setTick(Date.now()), delay);
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible" && Date.now() >= nextBindingMs) {
+        setTick(Date.now());
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
+    return () => {
+      clearTimeout(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
+    };
+  }, [nextBindingMs]);
+
+  return useMemo(() => new Date(tick), [tick]);
+}
 
 export type StudentEffectiveValue = StudentCellValue & {
   /** Score as released (override first), ignoring any hypothetical value. */

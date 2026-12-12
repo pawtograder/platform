@@ -274,8 +274,8 @@ export function StudentProgressPanel({
       </Tabs.Content>
       <Tabs.Content value="preview">
         <Text fontSize="sm" color="fg.muted" mb={2}>
-          What this student sees. What-If changes here are a simulation and save nothing. Students see only released
-          columns and scores.
+          Simulate grade changes in the student layout using staff-visible scores. What-If changes here save nothing;
+          students see this same layout with only their released columns and scores.
         </Text>
         <GradebookWhatIfProvider private_profile_id={studentId}>
           <WhatIf private_profile_id={studentId} whatIfEnabled={true} />

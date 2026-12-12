@@ -39,8 +39,10 @@ function MatrixCell({
   const v = valueOf(column.id);
   const entry = resolveScaleEntry(scale, v.score);
   const tone = entry?.tone ?? (v.is_missing ? "danger" : "neutral");
-  const glyph = v.score === null && v.is_missing ? "✗" : entryGlyph(entry);
-  const label = entry?.label ?? (v.score === null ? (v.is_missing ? "Missing" : "Upcoming") : String(v.score));
+  const numericLabel =
+    v.score !== null ? (column.max_score ? `${v.score}/${column.max_score}` : String(v.score)) : null;
+  const glyph = v.score === null ? (v.is_missing ? "✗" : "·") : entry ? entryGlyph(entry) : numericLabel!;
+  const label = entry?.label ?? (v.score === null ? (v.is_missing ? "Missing" : "Upcoming") : numericLabel!);
   const editable = whatIfEnabled && isDiscreteScale(scale) && !hasColumnDependencies(column);
   const palette = TONE_PALETTE[tone];
   const style = {

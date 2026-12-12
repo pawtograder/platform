@@ -39,6 +39,7 @@ import {
   useGradebookWhatIf,
   useWhatIfGrade
 } from "@/hooks/useGradebookWhatIf";
+import { columnScaleOrNull } from "@/lib/gradebookGradingPolicy";
 import { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
 import {
   Accordion,
@@ -882,10 +883,11 @@ export function WhatIf({ private_profile_id, whatIfEnabled }: { private_profile_
   const topics = useGradebookTopics();
   const { policy } = useGradebookGradingPolicy();
 
-  // The redesigned page (standing strip, ladder, compact rows, rollups) is for gradebooks that use
-  // ladders, scales or pinned columns. A traditional gradebook keeps its familiar cards.
+  // The redesigned page (standing strip, ladder, compact rows, rollups) is for gradebooks that
+  // explicitly opt into ladders, stored scales, or pinned columns. Inferred scales alone keep
+  // existing gradebooks on their familiar cards.
   const enhanced = useMemo(
-    () => policy !== null || columns.some((c) => c.pin_order != null || scaleForColumn(c) !== null),
+    () => policy !== null || columns.some((c) => c.pin_order != null || columnScaleOrNull(c.scale) !== null),
     [policy, columns]
   );
   const hasStoredGroups = columnGroupsEnabled && columnGroups.length > 0;

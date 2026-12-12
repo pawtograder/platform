@@ -1,7 +1,11 @@
 "use client";
 
 import { useGradebookWhatIf } from "@/hooks/useGradebookWhatIf";
-import { useStudentGradebookValues, type StudentEffectiveValue } from "@/hooks/useStudentGradebookValues";
+import {
+  usePolicyBindingNow,
+  useStudentGradebookValues,
+  type StudentEffectiveValue
+} from "@/hooks/useStudentGradebookValues";
 import {
   compileGradingPolicy,
   type GradebookGradingPolicyV1,
@@ -71,6 +75,7 @@ export function StudentGradebookProvider({
   const [projectionChoice, setProjectionMode] = useState<ProjectionMode | null>(null);
   const [modifierOverrides, setModifierOverrides] = useState<Record<string, ModifierState>>({});
   const projectionMode: ProjectionMode = projectionChoice ?? policy?.bonus_projection_mode ?? "assume_available";
+  const bindingNow = usePolicyBindingNow(policy);
 
   const columnsById = useMemo(() => new Map(columns.map((c) => [c.id, c])), [columns]);
   const evaluate = useMemo(
@@ -84,8 +89,8 @@ export function StudentGradebookProvider({
   );
 
   const evaluation = useMemo(
-    () => evaluate?.(values, { projectionMode, modifierOverrides }) ?? null,
-    [evaluate, values, projectionMode, modifierOverrides]
+    () => evaluate?.(values, { projectionMode, modifierOverrides, now: bindingNow }) ?? null,
+    [evaluate, values, projectionMode, modifierOverrides, bindingNow]
   );
 
   const cycleModifier = useCallback(
@@ -97,6 +102,7 @@ export function StudentGradebookProvider({
       // override so the page shows "no simulation" again.
       const natural = evaluate(values, {
         projectionMode,
+        now: bindingNow,
         modifierOverrides: Object.fromEntries(Object.entries(modifierOverrides).filter(([id]) => id !== modifierId))
       }).modifiers.find((m) => m.id === modifierId)?.state;
       setModifierOverrides((prev) => {
@@ -106,7 +112,7 @@ export function StudentGradebookProvider({
         return copy;
       });
     },
-    [evaluation, evaluate, values, projectionMode, modifierOverrides]
+    [evaluation, evaluate, values, projectionMode, modifierOverrides, bindingNow]
   );
 
   const hasSimulation =

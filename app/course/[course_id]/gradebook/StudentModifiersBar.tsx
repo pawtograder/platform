@@ -103,7 +103,7 @@ export function StudentModifiersBar() {
           const definition = definitions.get(m.id);
           const badge = modifierBadge(m, projectionMode, definition);
           const clickable = whatIfEnabled && m.kind !== "cap";
-          const simulated = m.id in modifierOverrides;
+          const simulated = Object.prototype.hasOwnProperty.call(modifierOverrides, m.id);
           const forfeited = m.kind !== "cap" && m.state === "forfeited";
           const name = (
             <Text

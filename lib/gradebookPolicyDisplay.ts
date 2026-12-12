@@ -355,11 +355,15 @@ export function buildTopicMatrix<C extends LayoutColumn>(
       .filter((c) => c.topic_id === topic.id && c.id !== topic.standing_column_id)
       .sort((a, b) => (a.attempt_number ?? 0) - (b.attempt_number ?? 0) || a.id - b.id);
     const cells = new Map<number, C[]>();
+    let ungrouped = 0;
     for (const a of attempts) {
-      if (a.group_id == null || !groupById.has(a.group_id)) continue;
+      if (a.group_id == null || !groupById.has(a.group_id)) {
+        ungrouped++;
+        continue;
+      }
       cells.set(a.group_id, [...(cells.get(a.group_id) ?? []), a]);
     }
-    if (cells.size < 2) continue;
+    if (cells.size < 2 || ungrouped > 0) continue;
     const standing = topic.standing_column_id != null ? (byId.get(topic.standing_column_id) ?? null) : null;
     rows.push({ topicId: topic.id, name: cleanGroupName(topic.name), standing, cells, attempts });
   }

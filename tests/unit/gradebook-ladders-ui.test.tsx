@@ -15,6 +15,7 @@ import type { GradebookController } from "@/hooks/useGradebook";
 import {
   createCS2000PolicyTemplate,
   createCS4130PolicyTemplate,
+  inferScaleFromRenderExpression,
   type GradebookGradingPolicyV1
 } from "@/lib/gradebookGradingPolicy";
 import { triageFiltersFor, type TriageFilterId } from "@/lib/gradebookPolicyDisplay";
@@ -524,7 +525,7 @@ describe("topic matrix", () => {
           slug: `walk-${ms.toLowerCase()}`,
           name: `${ms}: Code walk`,
           max_score: 2,
-          render_expression: WALK,
+          scale: inferScaleFromRenderExpression(WALK),
           group_id: groupOf(ms),
           topic_id: 1,
           attempt_number: ++order
@@ -534,7 +535,7 @@ describe("topic matrix", () => {
           slug: `manifest-${ms.toLowerCase()}`,
           name: `${ms}: Manifest complete`,
           max_score: 1,
-          render_expression: MET,
+          scale: inferScaleFromRenderExpression(MET),
           group_id: groupOf(ms),
           topic_id: 2,
           attempt_number: ++order

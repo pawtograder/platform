@@ -1,6 +1,7 @@
 "use client";
 
 import type { GradebookController } from "@/hooks/useGradebook";
+import { usePolicyBindingNow } from "@/hooks/useStudentGradebookValues";
 import {
   compileGradingPolicy,
   resolveScaleEntry,
@@ -71,6 +72,7 @@ export function useStudentTriage({
   epoch: number;
   enabled: boolean;
 }): Map<string, StudentTriage> {
+  const bindingNow = usePolicyBindingNow(policy, enabled);
   const evaluateRoster = useMemo(() => {
     const cache = new Map<string, { values: Map<number, StudentCellValue>; triage: StudentTriage }>();
     const policyColumns = columns
@@ -83,9 +85,8 @@ export function useStudentTriage({
         budget.binding_from ? [Date.parse(budget.binding_from)] : []
       ) ?? [];
     let bindingCount = 0;
-    return (ids: string[]) => {
+    return (ids: string[], now: Date) => {
       const result = new Map<string, StudentTriage>();
-      const now = new Date();
       const currentBindingCount = bindingDates.filter((date) => date <= now.getTime()).length;
       if (currentBindingCount !== bindingCount) cache.clear();
       bindingCount = currentBindingCount;
@@ -126,10 +127,10 @@ export function useStudentTriage({
     };
   }, [controller, columns, policy, scales]);
   return useMemo(
-    () => evaluateRoster(enabled ? studentIds : []),
+    () => evaluateRoster(enabled ? studentIds : [], bindingNow),
     // The epoch invalidates the result when the mutable controller receives new grades.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [evaluateRoster, enabled, studentIds, epoch]
+    [evaluateRoster, enabled, studentIds, epoch, bindingNow]
   );
 }
 

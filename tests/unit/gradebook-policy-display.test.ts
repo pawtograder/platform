@@ -1,5 +1,5 @@
 import type { GradebookColumnScaleV1 } from "@/lib/gradebookGradingPolicy";
-import { distributionText, summarizeStatusCounts } from "@/lib/gradebookPolicyDisplay";
+import { buildTopicMatrix, distributionText, summarizeStatusCounts } from "@/lib/gradebookPolicyDisplay";
 
 const MET: GradebookColumnScaleV1 = {
   version: 1,
@@ -60,4 +60,19 @@ test("mixed rollups order same-tone labels consistently", () => {
   const items = [verified, met].map((scale) => ({ scale: { ...scale, entries: [...scale.entries] }, score: 1 }));
   expect(summarizeStatusCounts(items)?.text).toBe("1 Met · 1 Verified");
   expect(summarizeStatusCounts([...items].reverse())?.text).toBe("1 Met · 1 Verified");
+});
+
+test("buildTopicMatrix skips topics that have ungrouped attempts so they stay visible as cards", () => {
+  const groups = [
+    { id: 1, name: "M1" },
+    { id: 2, name: "M2" }
+  ];
+  const topics = [{ id: 10, name: "Code walks", standing_column_id: null, standing_rule: null }];
+  const cols = [
+    { id: 101, slug: "w1", name: "Walk 1", group_id: 1, topic_id: 10, attempt_number: 1, sort_order: 1 },
+    { id: 102, slug: "w2", name: "Walk 2", group_id: 2, topic_id: 10, attempt_number: 2, sort_order: 2 },
+    { id: 103, slug: "w3", name: "Walk 3", group_id: null, topic_id: 10, attempt_number: 3, sort_order: 3 }
+  ];
+  expect(buildTopicMatrix(cols, groups, topics)).toBeNull();
+  expect(buildTopicMatrix(cols.slice(0, 2), groups, topics)?.rows).toHaveLength(1);
 });
