@@ -233,6 +233,29 @@ test.describe("reactivation unreleases the reopened grading review", () => {
     expect(await reviewAssignmentSubmission(a, b, c, newer)).toBe(c.submission_id);
   });
 
+  test("an incomplete submission (NULL grading_review_id) is not promotable", async () => {
+    const { a, b, c } = await threeGradedSubmissions();
+    // The push-direct incomplete marker: cleanup nulled the review link and did not finish.
+    const { error: markError } = await supabase
+      .from("submissions")
+      .update({ grading_review_id: null })
+      .eq("id", b.submission_id);
+    if (markError) {
+      throw new Error(`Failed to mark submission ${b.submission_id} incomplete: ${markError.message}`);
+    }
+
+    for (const expected of [undefined, c.submission_id]) {
+      const { data: status, error } = await supabase.rpc("submission_promote_to_active", {
+        p_submission_id: b.submission_id,
+        ...(expected === undefined ? {} : { p_expected_active_submission_id: expected })
+      });
+      expect(error).toBeNull();
+      expect(status).toBe("not_promotable");
+      // Nothing was demoted.
+      await expectActive(a, b, c, c);
+    }
+  });
+
   test("retiring a rejected push before restoring leaves the restored submission released (the old order)", async () => {
     const { a, b, c, rejected } = await rejectedPushOnTopOfThree();
 

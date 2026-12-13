@@ -532,6 +532,20 @@ async function createPushDirectSubmission(
       // Deliberately does NOT return: the push is ingested fresh below, as though it had just
       // arrived, which is what the extension makes it.
     } else if (existing.is_active === false) {
+      // A retained rejection is inactive by the time this branch sees it, but a worker that stopped
+      // between restore and retire in restorePreviousThenRetire ("deactivate" mode) leaves it
+      // inactive with its files still present: the restore demoted it, the retire never ran. Both
+      // paths below decline to promote it, so finish the retire here. deactivateRejectedSubmission
+      // is idempotent, and the row is already inactive, so no deactivation trigger runs.
+      if (existingRejectionType) {
+        const retired = await deactivateRejectedSubmission(adminSupabase, existing.id, scope);
+        if (!retired) {
+          throw new Error(
+            `Could not remove the files of rejected submission ${existing.id} for ${repoName}@${sha}; ` +
+              `rejecting this delivery so GitHub retries it`
+          );
+        }
+      }
       // A force-push BACK to an already-recorded commit is not a redelivery, and the sha-keyed
       // lookup cannot tell them apart. Student pushes A, then B, then force-pushes A again: this
       // branch is reached with A's submission present but inactive, so treating it as a duplicate
@@ -1512,7 +1526,11 @@ async function reactivatePreviousSubmission(
         // #NOT-GRADED rows are deliberately left inactive by the insert trigger, so
         // promoting one would activate a submission the student asked not to be
         // graded. Only ever restore a gradeable submission.
-        .eq("is_not_graded", false);
+        .eq("is_not_graded", false)
+        // Nor an incomplete one: a NULL grading_review_id is the marker for a push-direct row
+        // whose cleanup did not finish (see existingIsIncomplete). submission_promote_to_active
+        // refuses the same rows, so the scan must skip them rather than stop on a refusal.
+        .not("grading_review_id", "is", null);
       if (excludeSubmissionId !== undefined) {
         base = base.neq("id", excludeSubmissionId);
       }

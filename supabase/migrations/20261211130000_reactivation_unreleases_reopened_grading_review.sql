@@ -348,7 +348,10 @@ BEGIN
     WHERE id = p_submission_id
     FOR UPDATE;
 
-    IF NOT FOUND OR target.is_not_graded THEN
+    -- A NULL grading_review_id is the push-direct incomplete marker (cleanup started and did not
+    -- finish). Every completed submission has one: assignments_grader_config_auto_populate gives each
+    -- assignment a grading rubric, and the AFTER-INSERT hook creates the review from it.
+    IF NOT FOUND OR target.is_not_graded OR target.grading_review_id IS NULL THEN
         RETURN 'not_promotable';
     END IF;
 
@@ -402,7 +405,7 @@ COMMENT ON FUNCTION public.submission_promote_to_active(bigint, bigint) IS
 same transaction so the deferred deactivation trigger moves review assignments onto this submission. With
 p_expected_active_submission_id set, promotes only when no submission other than that one (or the target) is active,
 and otherwise returns ''superseded'' without changing anything. Returns ''promoted'', ''already_active'', ''superseded''
-or ''not_promotable'' (missing or NOT-GRADED target).';
+or ''not_promotable'' (missing, NOT-GRADED or incomplete target, i.e. NULL grading_review_id).';
 
 REVOKE ALL ON FUNCTION public.submission_promote_to_active(bigint, bigint) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.submission_promote_to_active(bigint, bigint) TO service_role;
