@@ -17,7 +17,7 @@ import { earnedPointsForCriterion, maxPointsForCriterion } from "@/lib/rubric/po
 import {
   commentInScope,
   criterionScopeForTarget,
-  handGradingContributionFromReview,
+  handGradingHeadline,
   resolveHandGradingTarget,
   scopedHandGradingTotals,
   type CriterionScope
@@ -541,8 +541,8 @@ export default function HandGradingSection({ reviewId, appliedOnly }: HandGradin
 
   // Headline from the DB, so autograde, tweaks, the cap and the 0 floor are accounted for exactly
   // as in the gradebook. The per-criterion sum is only a fallback before the first recompute.
-  const dbHandEarned = handGradingContributionFromReview(review, target);
-  const headlineEarned = dbHandEarned ?? totalEarned;
+  const isSplitRubric = (rubricParts ?? []).some((p) => p.is_individual_grading || p.is_assign_to_student);
+  const headlineEarned = handGradingHeadline({ review, target, isSplitRubric, calculatedEarned: totalEarned });
 
   if (!reviewId || !review) {
     return null;

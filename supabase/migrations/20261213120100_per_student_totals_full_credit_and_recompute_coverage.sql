@@ -56,9 +56,11 @@
 -- 4. Backfill: recompute every grading review whose stored per-student line can change --
 --    submissions without a group on a rubric with an individual-grading or assign-to-student part
 --    (278 on prod at time of writing), and any grading review on a rubric whose individual-grading
---    parts contain a deduct-from-total criterion (0 on prod). On group submissions the only other
---    change is that individual_scores now lists every target (0 where they have no slice); those
---    rows pick it up on their next recompute. Also every non-grading review of a split rubric
+--    parts contain a deduct-from-total criterion (0 on prod), and any completed or released
+--    grading review of a split rubric that has no per-student lines yet (nobody wrote to it, so
+--    it holds the insert hook's 0). On group submissions the only other change is that
+--    individual_scores now lists every target (0 where they have no slice); those rows pick it up
+--    on their next recompute. Also every non-grading review of a split rubric
 --    (code walk, self review, meta grading), as #1492 does: the old recompute never wrote their
 --    per-student totals.
 --
@@ -589,6 +591,7 @@ DECLARE
   v_group_id bigint;
   r record;
   v_member record;
+  v_review_ids bigint[];
 BEGIN
   FOR v_group_id IN
     SELECT DISTINCT g FROM unnest(ARRAY[
@@ -601,12 +604,15 @@ BEGIN
     -- Every review of the group's submissions, not only submissions.grading_review_id: the
     -- recompute writes per-student totals in every round (code walks included), and each of them
     -- reads the grade targets.
-    FOR r IN
-      SELECT sr.id
-      FROM public.submissions s
-      INNER JOIN public.submission_reviews sr ON sr.submission_id = s.id
-      WHERE s.assignment_group_id = v_group_id
-      ORDER BY sr.id
+    SELECT coalesce(array_agg(sr.id ORDER BY sr.id), '{}') INTO v_review_ids
+    FROM public.submissions s
+    INNER JOIN public.submission_reviews sr ON sr.submission_id = s.id
+    WHERE s.assignment_group_id = v_group_id;
+    -- Lock the review rows (in id order) before any recompute takes its advisory lock:
+    -- lock_submission_review_for_comment takes the row lock first and the comment trigger then
+    -- asks for the advisory lock, so taking them in the other order here could deadlock.
+    PERFORM 1 FROM public.submission_reviews WHERE id = ANY(v_review_ids) ORDER BY id FOR UPDATE;
+    FOR r IN SELECT unnest(v_review_ids) AS id
     LOOP
       PERFORM public._submission_review_recompute_scores(r.id);
     END LOOP;
@@ -726,18 +732,20 @@ SET search_path TO 'public', 'pg_temp'
 AS $function$
 DECLARE
   r record;
+  v_review_ids bigint[];
 BEGIN
   IF NOT public._deferred_recompute_claim('assignment_total:' || NEW.id) THEN
     RETURN NULL;
   END IF;
-  FOR r IN
-    SELECT sr.id
-    FROM public.submissions s
-    INNER JOIN public.submission_reviews sr ON sr.submission_id = s.id
-    INNER JOIN public.rubrics rb ON rb.id = sr.rubric_id
-    WHERE s.assignment_id = NEW.id
-      AND rb.cap_score_to_assignment_points = true
-    ORDER BY sr.id
+  SELECT coalesce(array_agg(sr.id ORDER BY sr.id), '{}') INTO v_review_ids
+  FROM public.submissions s
+  INNER JOIN public.submission_reviews sr ON sr.submission_id = s.id
+  INNER JOIN public.rubrics rb ON rb.id = sr.rubric_id
+  WHERE s.assignment_id = NEW.id
+    AND rb.cap_score_to_assignment_points = true;
+  -- Row locks before the recompute's advisory locks, as in the membership trigger above.
+  PERFORM 1 FROM public.submission_reviews WHERE id = ANY(v_review_ids) ORDER BY id FOR UPDATE;
+  FOR r IN SELECT unnest(v_review_ids) AS id
   LOOP
     PERFORM public._submission_review_recompute_scores(r.id);
   END LOOP;
@@ -781,6 +789,7 @@ declare
   v_scoring_before text;
   v_scoring_after text;
   r_review record;
+  v_review_ids bigint[];
 begin
   select class_id, assignment_id, delivery_mode into v_class_id, v_assignment_id, v_delivery
     from public.exams where id = p_exam_id;
@@ -1050,8 +1059,11 @@ begin
     into v_scoring_after;
 
   if v_scoring_after is distinct from v_scoring_before then
-    for r_review in
-      select sr.id from public.submission_reviews sr where sr.rubric_id = p_rubric_id order by sr.id
+    select coalesce(array_agg(sr.id order by sr.id), '{}') into v_review_ids
+      from public.submission_reviews sr where sr.rubric_id = p_rubric_id;
+    -- Row locks before the recompute's advisory locks, as in the membership trigger (3b).
+    perform 1 from public.submission_reviews where id = any(v_review_ids) order by id for update;
+    for r_review in select unnest(v_review_ids) as id
     loop
       perform public._submission_review_recompute_scores(r_review.id);
     end loop;
@@ -1135,7 +1147,9 @@ COMMENT ON VIEW public.submissions_with_reviews_by_round_for_assignment IS
 ----------------------------------------------------------------------------------------------
 -- Bounded for the same reason as 20260811120000: each recompute holds pg_advisory_xact_lock(id)
 -- until this migration commits. The predicate is tight (278 grading reviews plus about 140
--- non-grading split reviews on prod when written), so the size is asserted rather than assumed.
+-- non-grading split reviews on prod when written; the finalized-without-lines clause was added
+-- later and not counted on prod, but it only selects split-rubric grading reviews that no grader
+-- wrote to), so the size is asserted rather than assumed.
 -- The function's trailing UPDATE fires trigger_recalculate_dependent_columns_on_review_update,
 -- which enqueues gradebook recalculation when the stored scores change.
 DO $backfill$
@@ -1166,6 +1180,20 @@ BEGIN
         AND NOT c.is_additive
         AND NOT coalesce(c.is_deduction_only, false)
     )
+    -- A completed or released grading review of a split rubric that never got per-student lines:
+    -- nobody wrote a comment, tweak or part assignment, so it still holds the insert hook's 0
+    -- (for example a group submission with an additive individual part and an uncommented
+    -- deduct-from-total shared part). The completion/release trigger in 3b' covers future
+    -- transitions; these already transitioned and never will again.
+    OR (
+      (sr.completed_at IS NOT NULL OR sr.released = true)
+      AND sr.per_student_grading_totals IS NULL
+      AND EXISTS (
+        SELECT 1 FROM public.rubric_parts rp
+        WHERE rp.rubric_id = sr.rubric_id
+          AND (rp.is_individual_grading OR rp.is_assign_to_student)
+      )
+    )
   UNION
   -- Every non-grading review (code walk, self review, meta grading) of a split rubric, including
   -- reviews of inactive submissions that can be reactivated. Same predicate as #1492's backfill
@@ -1187,6 +1215,9 @@ BEGIN
       v_total, c_max_rows;
   END IF;
 
+  -- Row locks before the recompute's advisory locks, as in the membership trigger (3b).
+  PERFORM 1 FROM public.submission_reviews
+  WHERE id IN (SELECT id FROM _per_student_backfill) ORDER BY id FOR UPDATE;
   FOR r IN SELECT id FROM _per_student_backfill ORDER BY id LOOP
     PERFORM public._submission_review_recompute_scores(r.id);
     v_count := v_count + 1;

@@ -5,6 +5,8 @@ import {
   displayedTotalForTarget,
   gradeLedgerBreakdownFromReview,
   handGradingContributionFromReview,
+  handGradingHeadline,
+  isReviewScoreUncomputed,
   isPerStudentLineCapped,
   resolveHandGradingTarget,
   scopedHandGradingTotals
@@ -148,6 +150,70 @@ describe("handGradingContributionFromReview", () => {
 
   it("rounds float noise", () => {
     expect(handGradingContributionFromReview({ total_score: 0.3, total_autograde_score: 0.1 }, null)).toBe(0.2);
+  });
+});
+
+describe("handGradingHeadline", () => {
+  // What submissions_after_insert_hook stores: total_score 0, not null, and no per-student lines.
+  const untouched = { total_score: 0, total_autograde_score: 0, tweak: 0, completed_at: null, released: false };
+
+  it("shows the calculated points for an untouched split review (insert hook's 0)", () => {
+    expect(isReviewScoreUncomputed(untouched, true)).toBe(true);
+    expect(handGradingHeadline({ review: untouched, target: ALICE, isSplitRubric: true, calculatedEarned: 20 })).toBe(
+      20
+    );
+  });
+
+  it("shows the calculated points for an untouched non-split draft review", () => {
+    expect(handGradingHeadline({ review: untouched, target: null, isSplitRubric: false, calculatedEarned: 15 })).toBe(
+      15
+    );
+  });
+
+  it("uses the stored line once a split review has been recomputed, even when it is 0", () => {
+    const computed = {
+      ...untouched,
+      per_student_grading_shared_base: 0,
+      per_student_grading_totals: { [ALICE]: 0 }
+    };
+    expect(isReviewScoreUncomputed(computed, true)).toBe(false);
+    expect(handGradingHeadline({ review: computed, target: ALICE, isSplitRubric: true, calculatedEarned: 20 })).toBe(0);
+  });
+
+  it("treats a legacy individual_scores map as computed", () => {
+    expect(isReviewScoreUncomputed({ ...untouched, individual_scores: { [ALICE]: 4 } }, true)).toBe(false);
+  });
+
+  it("uses the stored score for a completed or released non-split review", () => {
+    const completed = { ...untouched, completed_at: "2026-12-01T00:00:00Z" };
+    expect(handGradingHeadline({ review: completed, target: null, isSplitRubric: false, calculatedEarned: 15 })).toBe(
+      0
+    );
+    const released = { ...untouched, released: true };
+    expect(handGradingHeadline({ review: released, target: null, isSplitRubric: false, calculatedEarned: 15 })).toBe(0);
+  });
+
+  it("uses the stored score once a non-split review has any score input", () => {
+    for (const review of [
+      { ...untouched, total_score: 12 },
+      { ...untouched, total_autograde_score: 5, total_score: 5 },
+      { ...untouched, tweak: -2 },
+      { ...untouched, per_student_tweaks: { [ALICE]: -1 } }
+    ]) {
+      expect(isReviewScoreUncomputed(review, false)).toBe(false);
+    }
+    expect(
+      handGradingHeadline({
+        review: { ...untouched, total_score: 12 },
+        target: null,
+        isSplitRubric: false,
+        calculatedEarned: 15
+      })
+    ).toBe(12);
+  });
+
+  it("falls back to the calculated points with no review", () => {
+    expect(handGradingHeadline({ review: null, target: ALICE, isSplitRubric: true, calculatedEarned: 7 })).toBe(7);
   });
 });
 

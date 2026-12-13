@@ -153,7 +153,10 @@ export type HandGradingReviewFields = {
   tweak?: number | null;
   per_student_tweaks?: unknown;
   per_student_grading_totals?: unknown;
+  per_student_grading_shared_base?: number | null;
   individual_scores?: unknown;
+  completed_at?: string | null;
+  released?: boolean | null;
 };
 
 /** Which stored score the displayed total for a grade target comes from. */
@@ -249,6 +252,55 @@ export function handGradingContributionFromReview(
   autoEarned?: number | null
 ): number | null {
   return gradeLedgerBreakdownFromReview(review, target, autoEarned)?.hand ?? null;
+}
+
+/**
+ * Whether the review's stored score was never computed. submissions_after_insert_hook creates a
+ * review with total_score = 0, not null, so a stored 0 alone does not mean "computed zero".
+ *
+ * - Split rubric (an individual-grading or assign-to-student part): every recompute stores
+ *   per_student_grading_shared_base and per-student lines, so neither being present (nor a legacy
+ *   individual_scores map) means no recompute ran yet.
+ * - Other rubrics: no column marks a recompute. The review counts as uncomputed while it is not
+ *   completed or released and every stored input is still the insert hook's value (0 score, no
+ *   autograde, no tweak, no per-student tweak). Any applied comment or autograde result triggers a
+ *   recompute, so a computed zero with this shape means the criteria are worth 0 too.
+ */
+export function isReviewScoreUncomputed(
+  review: HandGradingReviewFields | null | undefined,
+  isSplitRubric: boolean
+): boolean {
+  if (!review) return false;
+  if (isSplitRubric) {
+    return (
+      review.per_student_grading_shared_base == null &&
+      review.per_student_grading_totals == null &&
+      review.individual_scores == null
+    );
+  }
+  if (review.completed_at != null || review.released) return false;
+  return (
+    (finiteNumber(review.total_score) ?? 0) === 0 &&
+    (finiteNumber(review.total_autograde_score) ?? 0) === 0 &&
+    (finiteNumber(review.tweak) ?? 0) === 0 &&
+    Object.keys(numberMap(review.per_student_tweaks)).length === 0
+  );
+}
+
+/**
+ * The hand-grading headline: the stored score's hand term, so autograde, tweaks, the cap and the
+ * 0 floor match the gradebook. Before the first recompute the stored score is the insert hook's
+ * placeholder, so the per-criterion sum (`calculatedEarned`) is shown instead.
+ */
+export function handGradingHeadline(input: {
+  review: HandGradingReviewFields | null | undefined;
+  target: string | null;
+  isSplitRubric: boolean;
+  calculatedEarned: number;
+}): number {
+  const { review, target, isSplitRubric, calculatedEarned } = input;
+  if (isReviewScoreUncomputed(review, isSplitRubric)) return calculatedEarned;
+  return handGradingContributionFromReview(review, target) ?? calculatedEarned;
 }
 
 /** The total of gradeLedgerBreakdownFromReview: the number the gradebook shows for `target`. */
