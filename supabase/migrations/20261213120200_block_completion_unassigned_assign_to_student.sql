@@ -27,7 +27,8 @@
 -- non-group submission the part belongs to the sole submitter (`submissions.profile_id`; the
 -- per-student score SQL attributes it to them), so nothing is blocked, and the part is no longer
 -- skipped: its required checks and min/max criteria are enforced exactly as for an assigned part.
--- (The *_for_uncovered helpers do not read the assignment map, so they need no change.)
+-- (The *_for_uncovered helpers do not read the assignment map; they change only for the NULL
+-- comment target fallback.)
 --
 -- Scope follows the existing rules:
 --
@@ -45,6 +46,10 @@
 --     `completed_at` update (the toolbar's "Complete Review" button on a review with no open
 --     review assignments). Nothing validated that path server-side before; this trigger enforces
 --     only the assign-to-student rule, not required checks.
+--
+-- Every per-student comparison in these validators, and in the three *_for_uncovered helpers
+-- redefined at the end, treats a NULL comment target on a submission without a group as the
+-- submitter's, matching the score recompute in 20261213120100 (see the last section).
 --
 -- The three redefined functions are copied verbatim from
 -- 20260811130100_per_student_completion_fails_closed.sql (still their current definitions) with
@@ -152,6 +157,7 @@ DECLARE
   v_count int;
   v_num_targets int;
   v_is_group boolean;
+  v_sole_target uuid;
 BEGIN
   v_submission_review_id := NEW.submission_review_id;
   v_rubric_id := NEW.rubric_id;
@@ -171,7 +177,9 @@ BEGIN
 
   v_targets := public._grade_targets_for_submission(v_submission_id);
   v_num_targets := COALESCE(array_length(v_targets, 1), 0);
-  SELECT s.assignment_group_id IS NOT NULL INTO v_is_group
+  SELECT s.assignment_group_id IS NOT NULL,
+         CASE WHEN s.assignment_group_id IS NULL THEN s.profile_id END
+  INTO v_is_group, v_sole_target
   FROM public.submissions s
   WHERE s.id = v_submission_id;
   v_is_group := COALESCE(v_is_group, false);
@@ -222,19 +230,19 @@ BEGIN
           WHERE sc.submission_review_id = v_submission_review_id
             AND sc.rubric_check_id = v_check_record.check_id
             AND sc.deleted_at IS NULL
-            AND sc.target_student_profile_id = v_target
+            AND COALESCE(sc.target_student_profile_id, v_sole_target) = v_target
           UNION ALL
           SELECT 1 FROM public.submission_file_comments sfc
           WHERE sfc.submission_review_id = v_submission_review_id
             AND sfc.rubric_check_id = v_check_record.check_id
             AND sfc.deleted_at IS NULL
-            AND sfc.target_student_profile_id = v_target
+            AND COALESCE(sfc.target_student_profile_id, v_sole_target) = v_target
           UNION ALL
           SELECT 1 FROM public.submission_artifact_comments sac
           WHERE sac.submission_review_id = v_submission_review_id
             AND sac.rubric_check_id = v_check_record.check_id
             AND sac.deleted_at IS NULL
-            AND sac.target_student_profile_id = v_target
+            AND COALESCE(sac.target_student_profile_id, v_sole_target) = v_target
         ) INTO v_has_comment;
         IF NOT v_has_comment THEN
           v_missing_checks := array_append(v_missing_checks, v_check_record.check_name);
@@ -309,19 +317,19 @@ BEGIN
                 WHERE sc.submission_review_id = v_submission_review_id
                   AND sc.rubric_check_id = rc2.id
                   AND sc.deleted_at IS NULL
-                  AND sc.target_student_profile_id = v_target
+                  AND COALESCE(sc.target_student_profile_id, v_sole_target) = v_target
                 UNION ALL
                 SELECT 1 FROM public.submission_file_comments sfc
                 WHERE sfc.submission_review_id = v_submission_review_id
                   AND sfc.rubric_check_id = rc2.id
                   AND sfc.deleted_at IS NULL
-                  AND sfc.target_student_profile_id = v_target
+                  AND COALESCE(sfc.target_student_profile_id, v_sole_target) = v_target
                 UNION ALL
                 SELECT 1 FROM public.submission_artifact_comments sac
                 WHERE sac.submission_review_id = v_submission_review_id
                   AND sac.rubric_check_id = rc2.id
                   AND sac.deleted_at IS NULL
-                  AND sac.target_student_profile_id = v_target
+                  AND COALESCE(sac.target_student_profile_id, v_sole_target) = v_target
               )
           ),
           0
@@ -473,6 +481,7 @@ DECLARE
   v_count int;
   v_num_targets int;
   v_is_group boolean;
+  v_sole_target uuid;
 BEGIN
   SELECT sr.rubric_id, sr.submission_id, COALESCE(sr.rubric_part_student_assignments, '{}'::jsonb)
   INTO v_rubric_id, v_submission_id, v_assignments
@@ -485,7 +494,9 @@ BEGIN
 
   v_targets := public._grade_targets_for_submission(v_submission_id);
   v_num_targets := COALESCE(array_length(v_targets, 1), 0);
-  SELECT s.assignment_group_id IS NOT NULL INTO v_is_group
+  SELECT s.assignment_group_id IS NOT NULL,
+         CASE WHEN s.assignment_group_id IS NULL THEN s.profile_id END
+  INTO v_is_group, v_sole_target
   FROM public.submissions s
   WHERE s.id = v_submission_id;
   v_is_group := COALESCE(v_is_group, false);
@@ -525,19 +536,19 @@ BEGIN
           WHERE sc.submission_review_id = p_submission_review_id
             AND sc.rubric_check_id = v_check_record.check_id
             AND sc.deleted_at IS NULL
-            AND sc.target_student_profile_id = v_target
+            AND COALESCE(sc.target_student_profile_id, v_sole_target) = v_target
           UNION ALL
           SELECT 1 FROM public.submission_file_comments sfc
           WHERE sfc.submission_review_id = p_submission_review_id
             AND sfc.rubric_check_id = v_check_record.check_id
             AND sfc.deleted_at IS NULL
-            AND sfc.target_student_profile_id = v_target
+            AND COALESCE(sfc.target_student_profile_id, v_sole_target) = v_target
           UNION ALL
           SELECT 1 FROM public.submission_artifact_comments sac
           WHERE sac.submission_review_id = p_submission_review_id
             AND sac.rubric_check_id = v_check_record.check_id
             AND sac.deleted_at IS NULL
-            AND sac.target_student_profile_id = v_target
+            AND COALESCE(sac.target_student_profile_id, v_sole_target) = v_target
         ) INTO v_has_comment;
         IF NOT v_has_comment THEN
           RETURN false;
@@ -604,19 +615,19 @@ BEGIN
                 WHERE sc.submission_review_id = p_submission_review_id
                   AND sc.rubric_check_id = rc2.id
                   AND sc.deleted_at IS NULL
-                  AND sc.target_student_profile_id = v_target
+                  AND COALESCE(sc.target_student_profile_id, v_sole_target) = v_target
                 UNION ALL
                 SELECT 1 FROM public.submission_file_comments sfc
                 WHERE sfc.submission_review_id = p_submission_review_id
                   AND sfc.rubric_check_id = rc2.id
                   AND sfc.deleted_at IS NULL
-                  AND sfc.target_student_profile_id = v_target
+                  AND COALESCE(sfc.target_student_profile_id, v_sole_target) = v_target
                 UNION ALL
                 SELECT 1 FROM public.submission_artifact_comments sac
                 WHERE sac.submission_review_id = p_submission_review_id
                   AND sac.rubric_check_id = rc2.id
                   AND sac.deleted_at IS NULL
-                  AND sac.target_student_profile_id = v_target
+                  AND COALESCE(sac.target_student_profile_id, v_sole_target) = v_target
               )
           ),
           0
@@ -946,3 +957,274 @@ CREATE TRIGGER enforce_submission_review_assign_to_student_completion
   FOR EACH ROW
   WHEN (OLD.completed_at IS NULL AND NEW.completed_at IS NOT NULL)
   EXECUTE FUNCTION public.validate_submission_review_assign_to_student_completion();
+
+-- Legacy untargeted comments on a solo submission count toward completion.
+--
+-- _submission_review_recompute_scores (20261213120100) attributes a NULL comment target on a
+-- submission without a group to its submitter, so the check scores and shows as applied. Databases
+-- where the target triggers were disabled (every one built from migrations before 20261213120100)
+-- can hold such rows. The validators above and these three helpers therefore read
+-- COALESCE(target_student_profile_id, sole submitter) instead of the raw target; otherwise a check
+-- that already counts toward the student's score would still be reported missing. On a group
+-- submission the sole target is NULL and the comparison is unchanged. The helpers are copied from
+-- 20260811130100 with only that change; CREATE OR REPLACE keeps their grants (20261015120000).
+CREATE OR REPLACE FUNCTION public.check_required_check_satisfied_for_uncovered(
+  p_submission_review_id bigint,
+  p_rubric_check_id bigint,
+  p_is_individual boolean,
+  p_targets uuid[],
+  p_num_targets int
+)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  i int;
+  v_target uuid;
+  v_sole_target uuid;
+  v_has boolean;
+BEGIN
+  -- FAIL CLOSED: a required check on a per-student rubric part cannot be satisfied when the
+  -- submission has no students to grade. Zero targets used to share this branch with
+  -- "not per-student", so any single comment on the check counted for the whole (empty) group.
+  IF p_is_individual AND COALESCE(p_num_targets, 0) = 0 THEN
+    RETURN false;
+  END IF;
+
+  IF NOT p_is_individual THEN
+    RETURN EXISTS (
+      SELECT 1 FROM submission_comments sc
+      WHERE sc.submission_review_id = p_submission_review_id
+        AND sc.rubric_check_id = p_rubric_check_id
+        AND sc.deleted_at IS NULL
+      UNION ALL
+      SELECT 1 FROM submission_file_comments sfc
+      WHERE sfc.submission_review_id = p_submission_review_id
+        AND sfc.rubric_check_id = p_rubric_check_id
+        AND sfc.deleted_at IS NULL
+      UNION ALL
+      SELECT 1 FROM submission_artifact_comments sac
+      WHERE sac.submission_review_id = p_submission_review_id
+        AND sac.rubric_check_id = p_rubric_check_id
+        AND sac.deleted_at IS NULL
+    );
+  END IF;
+
+  -- A solo submission's NULL comment target belongs to its submitter, as in the score recompute.
+  SELECT CASE WHEN s.assignment_group_id IS NULL THEN s.profile_id END
+  INTO v_sole_target
+  FROM submission_reviews sr
+  JOIN submissions s ON s.id = sr.submission_id
+  WHERE sr.id = p_submission_review_id;
+
+  FOR i IN 1..p_num_targets LOOP
+    v_target := p_targets[i];
+    SELECT EXISTS (
+      SELECT 1 FROM submission_comments sc
+      WHERE sc.submission_review_id = p_submission_review_id
+        AND sc.rubric_check_id = p_rubric_check_id
+        AND sc.deleted_at IS NULL
+        AND COALESCE(sc.target_student_profile_id, v_sole_target) = v_target
+      UNION ALL
+      SELECT 1 FROM submission_file_comments sfc
+      WHERE sfc.submission_review_id = p_submission_review_id
+        AND sfc.rubric_check_id = p_rubric_check_id
+        AND sfc.deleted_at IS NULL
+        AND COALESCE(sfc.target_student_profile_id, v_sole_target) = v_target
+      UNION ALL
+      SELECT 1 FROM submission_artifact_comments sac
+      WHERE sac.submission_review_id = p_submission_review_id
+        AND sac.rubric_check_id = p_rubric_check_id
+        AND sac.deleted_at IS NULL
+        AND COALESCE(sac.target_student_profile_id, v_sole_target) = v_target
+    ) INTO v_has;
+    IF NOT v_has THEN
+      RETURN false;
+    END IF;
+  END LOOP;
+  RETURN true;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.criteria_min_satisfied_for_uncovered(
+  p_submission_review_id bigint,
+  p_rubric_criteria_id bigint,
+  p_min int,
+  p_is_individual boolean,
+  p_targets uuid[],
+  p_num_targets int
+)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  i int;
+  v_target uuid;
+  v_sole_target uuid;
+  v_count int;
+BEGIN
+  -- FAIL CLOSED: a per-student minimum cannot be verified with no students to grade. Zero targets
+  -- used to fall back to the submission-wide count, which answers a different question.
+  IF p_is_individual AND COALESCE(p_num_targets, 0) = 0 THEN
+    RETURN false;
+  END IF;
+
+  IF NOT p_is_individual THEN
+    SELECT COUNT(DISTINCT rc.id)
+    INTO v_count
+    FROM rubric_checks rc
+    WHERE rc.rubric_criteria_id = p_rubric_criteria_id
+      AND EXISTS (
+        SELECT 1 FROM submission_comments sc
+        WHERE sc.submission_review_id = p_submission_review_id
+          AND sc.rubric_check_id = rc.id
+          AND sc.deleted_at IS NULL
+        UNION ALL
+        SELECT 1 FROM submission_file_comments sfc
+        WHERE sfc.submission_review_id = p_submission_review_id
+          AND sfc.rubric_check_id = rc.id
+          AND sfc.deleted_at IS NULL
+        UNION ALL
+        SELECT 1 FROM submission_artifact_comments sac
+        WHERE sac.submission_review_id = p_submission_review_id
+          AND sac.rubric_check_id = rc.id
+          AND sac.deleted_at IS NULL
+      );
+    RETURN v_count >= p_min;
+  END IF;
+
+  -- A solo submission's NULL comment target belongs to its submitter, as in the score recompute.
+  SELECT CASE WHEN s.assignment_group_id IS NULL THEN s.profile_id END
+  INTO v_sole_target
+  FROM submission_reviews sr
+  JOIN submissions s ON s.id = sr.submission_id
+  WHERE sr.id = p_submission_review_id;
+
+  FOR i IN 1..p_num_targets LOOP
+    v_target := p_targets[i];
+    SELECT COUNT(DISTINCT rc.id)
+    INTO v_count
+    FROM rubric_checks rc
+    WHERE rc.rubric_criteria_id = p_rubric_criteria_id
+      AND EXISTS (
+        SELECT 1 FROM submission_comments sc
+        WHERE sc.submission_review_id = p_submission_review_id
+          AND sc.rubric_check_id = rc.id
+          AND sc.deleted_at IS NULL
+          AND COALESCE(sc.target_student_profile_id, v_sole_target) = v_target
+        UNION ALL
+        SELECT 1 FROM submission_file_comments sfc
+        WHERE sfc.submission_review_id = p_submission_review_id
+          AND sfc.rubric_check_id = rc.id
+          AND sfc.deleted_at IS NULL
+          AND COALESCE(sfc.target_student_profile_id, v_sole_target) = v_target
+        UNION ALL
+        SELECT 1 FROM submission_artifact_comments sac
+        WHERE sac.submission_review_id = p_submission_review_id
+          AND sac.rubric_check_id = rc.id
+          AND sac.deleted_at IS NULL
+          AND COALESCE(sac.target_student_profile_id, v_sole_target) = v_target
+      );
+    IF v_count < p_min THEN
+      RETURN false;
+    END IF;
+  END LOOP;
+  RETURN true;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.criteria_max_satisfied_for_uncovered(
+  p_submission_review_id bigint,
+  p_rubric_criteria_id bigint,
+  p_max int,
+  p_is_individual boolean,
+  p_targets uuid[],
+  p_num_targets int
+)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  i int;
+  v_target uuid;
+  v_sole_target uuid;
+  v_count int;
+BEGIN
+  -- FAIL CLOSED: a per-student maximum cannot be verified with no students to grade. Zero targets
+  -- used to fall back to the submission-wide count, which answers a different question.
+  IF p_is_individual AND COALESCE(p_num_targets, 0) = 0 THEN
+    RETURN false;
+  END IF;
+
+  IF NOT p_is_individual THEN
+    SELECT COUNT(DISTINCT rc.id)
+    INTO v_count
+    FROM rubric_checks rc
+    WHERE rc.rubric_criteria_id = p_rubric_criteria_id
+      AND EXISTS (
+        SELECT 1 FROM submission_comments sc
+        WHERE sc.submission_review_id = p_submission_review_id
+          AND sc.rubric_check_id = rc.id
+          AND sc.deleted_at IS NULL
+        UNION ALL
+        SELECT 1 FROM submission_file_comments sfc
+        WHERE sfc.submission_review_id = p_submission_review_id
+          AND sfc.rubric_check_id = rc.id
+          AND sfc.deleted_at IS NULL
+        UNION ALL
+        SELECT 1 FROM submission_artifact_comments sac
+        WHERE sac.submission_review_id = p_submission_review_id
+          AND sac.rubric_check_id = rc.id
+          AND sac.deleted_at IS NULL
+      );
+    RETURN v_count <= p_max;
+  END IF;
+
+  -- A solo submission's NULL comment target belongs to its submitter, as in the score recompute.
+  SELECT CASE WHEN s.assignment_group_id IS NULL THEN s.profile_id END
+  INTO v_sole_target
+  FROM submission_reviews sr
+  JOIN submissions s ON s.id = sr.submission_id
+  WHERE sr.id = p_submission_review_id;
+
+  FOR i IN 1..p_num_targets LOOP
+    v_target := p_targets[i];
+    SELECT COUNT(DISTINCT rc.id)
+    INTO v_count
+    FROM rubric_checks rc
+    WHERE rc.rubric_criteria_id = p_rubric_criteria_id
+      AND EXISTS (
+        SELECT 1 FROM submission_comments sc
+        WHERE sc.submission_review_id = p_submission_review_id
+          AND sc.rubric_check_id = rc.id
+          AND sc.deleted_at IS NULL
+          AND COALESCE(sc.target_student_profile_id, v_sole_target) = v_target
+        UNION ALL
+        SELECT 1 FROM submission_file_comments sfc
+        WHERE sfc.submission_review_id = p_submission_review_id
+          AND sfc.rubric_check_id = rc.id
+          AND sfc.deleted_at IS NULL
+          AND COALESCE(sfc.target_student_profile_id, v_sole_target) = v_target
+        UNION ALL
+        SELECT 1 FROM submission_artifact_comments sac
+        WHERE sac.submission_review_id = p_submission_review_id
+          AND sac.rubric_check_id = rc.id
+          AND sac.deleted_at IS NULL
+          AND COALESCE(sac.target_student_profile_id, v_sole_target) = v_target
+      );
+    IF v_count > p_max THEN
+      RETURN false;
+    END IF;
+  END LOOP;
+  RETURN true;
+END;
+$$;

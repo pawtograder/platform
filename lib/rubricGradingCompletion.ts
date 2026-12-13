@@ -25,7 +25,7 @@ function partHasNoAssignedStudent(
  */
 export function partAssignToStudentUnchosen(
   partId: number,
-  assignments: Record<string, string | null> | null | undefined
+  assignments: Partial<Record<string, string | null>> | null | undefined
 ): boolean {
   const key = String(partId);
   if (!assignments || !Object.prototype.hasOwnProperty.call(assignments, key)) {
@@ -43,17 +43,32 @@ export function partAssignToStudentUnchosen(
  */
 export function partAssignToStudentUnresolved(
   partId: number,
-  assignments: Record<string, string | null> | null | undefined,
+  assignments: Partial<Record<string, string | null>> | null | undefined,
   gradeTargets: string[] | null
 ): boolean {
   if (partAssignToStudentUnchosen(partId, assignments)) {
     return true;
   }
   const value = assignments![String(partId)];
-  if (value === null) {
+  if (value == null) {
     return false;
   }
   return gradeTargets !== null && !gradeTargets.includes(value);
+}
+
+/**
+ * Whether the grading sidebar renders the assign-to-student selector (group members plus "Skip")
+ * for this part. On a group submission it is shown as soon as membership has loaded, even when the
+ * group has no members left: `unassignedAssignToStudentParts` and the server still require a
+ * decision there, and an explicit Skip is the one the grader can make. On a solo submission the part
+ * belongs to the submitter, so it renders as an ordinary part.
+ */
+export function showAssignToStudentSelector(input: {
+  part: Pick<RubricPart, "is_assign_to_student">;
+  isGroupSubmission: boolean;
+  groupMembersLoaded: boolean;
+}): boolean {
+  return Boolean(input.part.is_assign_to_student) && input.isGroupSubmission && input.groupMembersLoaded;
 }
 
 /**
@@ -126,11 +141,23 @@ export function gradeTargetsForSubmission(input: {
   return [];
 }
 
+/**
+ * The student a comment counts for. On a submission without a group, a comment with no target
+ * belongs to the sole submitter (`soleTarget`), as in `_submission_review_recompute_scores` and the
+ * server's completion validators. Legacy rows written while the target triggers were disabled have
+ * a NULL target; without this fallback a check would score for the student and still be reported
+ * missing. On a group submission `soleTarget` is null and the raw target is used.
+ */
+function commentTarget(comment: RubricGradingComment, soleTarget: string | null): string | null {
+  return comment.target_student_profile_id ?? soleTarget;
+}
+
 function checkHasCommentForMode(
   checkId: number,
   comments: RubricGradingComment[],
   part: RubricPart | undefined,
   targets: string[],
+  soleTarget: string | null,
   isSkipped: (part: RubricPart) => boolean
 ): boolean {
   if (!part) {
@@ -147,7 +174,7 @@ function checkHasCommentForMode(
   }
   if (part.is_individual_grading && targets.length > 0) {
     return targets.every((tid) =>
-      comments.some((c) => c.rubric_check_id === checkId && c.target_student_profile_id === tid)
+      comments.some((c) => c.rubric_check_id === checkId && commentTarget(c, soleTarget) === tid)
     );
   }
   if (part.is_individual_grading) {
@@ -161,6 +188,7 @@ function countDistinctChecksAppliedForCriteria(
   comments: RubricGradingComment[],
   part: RubricPart | undefined,
   targets: string[],
+  soleTarget: string | null,
   isSkipped: (part: RubricPart) => boolean
 ): number {
   if (!part) {
@@ -174,7 +202,7 @@ function countDistinctChecksAppliedForCriteria(
       ...targets.map(
         (tid) =>
           checksForCriteria.filter((check) =>
-            comments.some((c) => c.rubric_check_id === check.id && c.target_student_profile_id === tid)
+            comments.some((c) => c.rubric_check_id === check.id && commentTarget(c, soleTarget) === tid)
           ).length
       )
     );
@@ -226,6 +254,10 @@ export function computeRubricGradingCompletion(input: {
   const isSkipped = (part: RubricPart) =>
     isGroupSubmission && part.is_assign_to_student && partHasNoAssignedStudent(part.id, rubricPartStudentAssignments);
 
+  // A solo submission's grade targets are exactly its submitter (gradeTargetsForSubmission), the
+  // student the server's `v_sole_target` names.
+  const soleTarget = !isGroupSubmission && gradeTargets.length === 1 ? gradeTargets[0] : null;
+
   const scope: Set<number> | null = rubricPartIdsInScope === null ? null : new Set(rubricPartIdsInScope);
 
   const checksInScope =
@@ -246,6 +278,7 @@ export function computeRubricGradingCompletion(input: {
       comments,
       part,
       gradeTargets,
+      soleTarget,
       isSkipped
     );
     return { criteria, check_count_applied };
@@ -267,7 +300,7 @@ export function computeRubricGradingCompletion(input: {
     if (!check.is_required) return false;
     const criteria = allCriteria.find((c) => c.id === check.rubric_criteria_id);
     const part = criteria ? partForCriteria(criteria, rubricParts) : undefined;
-    return !checkHasCommentForMode(check.id, comments, part, gradeTargets, isSkipped);
+    return !checkHasCommentForMode(check.id, comments, part, gradeTargets, soleTarget, isSkipped);
   });
 
   const missing_optional_checks = checksInScope.filter((check) => {
@@ -278,7 +311,7 @@ export function computeRubricGradingCompletion(input: {
     if (part && isSkipped(part)) {
       return false;
     }
-    const applied = checkHasCommentForMode(check.id, comments, part, gradeTargets, isSkipped);
+    const applied = checkHasCommentForMode(check.id, comments, part, gradeTargets, soleTarget, isSkipped);
     if (applied) return false;
     return !saturatedCriteria.some((item) => item.criteria.id === check.rubric_criteria_id);
   });

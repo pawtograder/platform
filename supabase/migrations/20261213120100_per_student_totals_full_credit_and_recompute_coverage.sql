@@ -53,7 +53,13 @@
 --    (278 on prod at time of writing), and any grading review on a rubric whose individual-grading
 --    parts contain a deduct-from-total criterion (0 on prod). On group submissions the only other
 --    change is that individual_scores now lists every target (0 where they have no slice); those
---    rows pick it up on their next recompute.
+--    rows pick it up on their next recompute. Also every non-grading review of a split rubric
+--    (code walk, self review, meta grading), as #1492 does: the old recompute never wrote their
+--    per-student totals.
+--
+-- 5. submissions_with_reviews_by_round_for_assignment (section 3e) reports each round's score as
+--    the student's per-student line when the review has one, else total_score. This is #1492's
+--    view (20261211120000 on main), so staging and main read the same gradebook score.
 
 ----------------------------------------------------------------------------------------------
 -- 1. Score recompute.
@@ -952,11 +958,84 @@ end;
 $function$;
 
 ----------------------------------------------------------------------------------------------
+-- 3e. Gradebook view: each round's score is this student's line.
+----------------------------------------------------------------------------------------------
+-- The gradebook view, identical to #1492 (20261211120000 on main). Same columns, names and types
+-- as 20260322120000, so CREATE OR REPLACE keeps its grants and SupabaseTypes.d.ts is unchanged.
+-- The only change is the score in each round's map: the student's per_student_grading_totals line
+-- when the review is split, else total_score. Without it, a code walk whose parts are assigned to
+-- different members gives every member the group-wide total_score, although the recompute above
+-- stores each member's own line.
+CREATE OR REPLACE VIEW public.submissions_with_reviews_by_round_for_assignment
+WITH (security_invoker = 'true')
+AS
+WITH
+  all_submissions AS (
+    SELECT ur.private_profile_id, a.class_id, s.assignment_id, a.slug AS assignment_slug, s.id AS submission_id
+    FROM public.submissions s
+    JOIN public.assignments a ON a.id = s.assignment_id
+    JOIN public.user_roles ur ON (ur.class_id = a.class_id AND ur.role = 'student'::public.app_role AND ur.disabled = false AND ur.private_profile_id = s.profile_id)
+    WHERE s.is_active = true AND s.assignment_group_id IS NULL
+    UNION ALL
+    SELECT agm.profile_id AS private_profile_id, a.class_id, s.assignment_id, a.slug AS assignment_slug, s.id AS submission_id
+    FROM public.submissions s
+    JOIN public.assignments a ON a.id = s.assignment_id
+    JOIN public.assignment_groups_members agm ON (agm.assignment_id = s.assignment_id AND agm.assignment_group_id = s.assignment_group_id)
+    JOIN public.user_roles ur ON (ur.class_id = a.class_id AND ur.role = 'student'::public.app_role AND ur.disabled = false AND ur.private_profile_id = agm.profile_id)
+    WHERE s.is_active = true AND s.assignment_group_id IS NOT NULL
+  )
+SELECT
+  bs.class_id, bs.assignment_id, bs.assignment_slug,
+  bs.private_profile_id AS student_private_profile_id,
+  coalesce(agg.scores_by_round_private, '{}'::jsonb) AS scores_by_round_private,
+  coalesce(agg.scores_by_round_public, '{}'::jsonb) AS scores_by_round_public,
+  agg.individual_scores,
+  agg.per_student_grading_totals
+FROM all_submissions bs
+JOIN LATERAL (
+  SELECT
+    jsonb_object_agg(x.review_round::text, x.student_score) FILTER (WHERE true) AS scores_by_round_private,
+    jsonb_object_agg(x.review_round::text, x.student_score) FILTER (WHERE x.released) AS scores_by_round_public,
+    (SELECT sr2.individual_scores FROM public.submission_reviews sr2
+     WHERE sr2.submission_id = bs.submission_id
+     AND sr2.id = (SELECT s.grading_review_id FROM public.submissions s WHERE s.id = bs.submission_id)
+    ) AS individual_scores,
+    (SELECT sr3.per_student_grading_totals FROM public.submission_reviews sr3
+     WHERE sr3.submission_id = bs.submission_id
+     AND sr3.id = (SELECT s2.grading_review_id FROM public.submissions s2 WHERE s2.id = bs.submission_id)
+    ) AS per_student_grading_totals
+  FROM (
+    SELECT DISTINCT ON (r.review_round)
+      r.review_round,
+      -- This student's line when the review is split, else the review's single total. A key that
+      -- holds anything but a JSON number is ignored rather than cast, so one bad map entry cannot
+      -- fail the whole gradebook read.
+      coalesce(
+        CASE
+          WHEN jsonb_typeof(sr.per_student_grading_totals -> bs.private_profile_id::text) = 'number'
+          THEN (sr.per_student_grading_totals ->> bs.private_profile_id::text)::numeric
+        END,
+        sr.total_score
+      ) AS student_score,
+      sr.released, sr.completed_at, sr.id
+    FROM public.submission_reviews sr
+    JOIN public.rubrics r ON r.id = sr.rubric_id
+    WHERE sr.submission_id = bs.submission_id
+    ORDER BY r.review_round, sr.completed_at DESC NULLS LAST, sr.id DESC
+  ) x
+) agg ON true;
+
+COMMENT ON VIEW public.submissions_with_reviews_by_round_for_assignment IS
+  'One row per student per assignment. scores_by_round_* map each review round to this student''s score: their per_student_grading_totals line when the review is split, else total_score. individual_scores and per_student_grading_totals are the grading review''s maps.';
+
+----------------------------------------------------------------------------------------------
 -- 4. Backfill.
 ----------------------------------------------------------------------------------------------
 -- Bounded for the same reason as 20260811120000: each recompute holds pg_advisory_xact_lock(id)
--- until this migration commits. The predicate is tight (278 rows on prod when written), so the
--- size is asserted rather than assumed.
+-- until this migration commits. The predicate is tight (278 grading reviews plus about 140
+-- non-grading split reviews on prod when written), so the size is asserted rather than assumed.
+-- The function's trailing UPDATE fires trigger_recalculate_dependent_columns_on_review_update,
+-- which enqueues gradebook recalculation when the stored scores change.
 DO $backfill$
 DECLARE
   r record;
@@ -984,7 +1063,20 @@ BEGIN
         AND rp.is_individual_grading
         AND NOT c.is_additive
         AND NOT coalesce(c.is_deduction_only, false)
-    );
+    )
+  UNION
+  -- Every non-grading review (code walk, self review, meta grading) of a split rubric, including
+  -- reviews of inactive submissions that can be reactivated. Same predicate as #1492's backfill
+  -- (20261211120000 on main): the recompute used to write per-student totals only for grading
+  -- reviews, so these have none, or lines without full credit for uncommented criteria.
+  SELECT sr.id
+  FROM public.submission_reviews sr
+  WHERE EXISTS (
+      SELECT 1 FROM public.rubric_parts rp
+      WHERE rp.rubric_id = sr.rubric_id
+        AND (rp.is_individual_grading OR rp.is_assign_to_student)
+    )
+    AND NOT EXISTS (SELECT 1 FROM public.submissions s WHERE s.grading_review_id = sr.id);
 
   SELECT count(*) INTO v_total FROM _per_student_backfill;
   IF v_total > c_max_rows THEN

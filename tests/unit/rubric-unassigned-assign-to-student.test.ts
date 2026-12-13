@@ -3,6 +3,8 @@
  */
 import {
   computeRubricGradingCompletion,
+  partAssignToStudentUnresolved,
+  showAssignToStudentSelector,
   unassignedAssignToStudentMessage,
   unassignedAssignToStudentParts
 } from "@/lib/rubricGradingCompletion";
@@ -248,5 +250,50 @@ describe("computeRubricGradingCompletion with an unassigned assign-to-student pa
     const result = run(false, [{ rubric_check_id: 2000 }]);
     expect(result.missing_required_checks).toEqual([]);
     expect(result.missing_required_criteria).toEqual([]);
+  });
+});
+
+describe("empty group: the sidebar offers Skip, and Skip unblocks completion", () => {
+  it("shows the selector on a group submission once membership has loaded, even with no members", () => {
+    // The sidebar used to render the selector only when the group had members, so an empty group
+    // could never record the Skip that the completion gate below requires.
+    expect(showAssignToStudentSelector({ part: presentation, isGroupSubmission: true, groupMembersLoaded: true })).toBe(
+      true
+    );
+  });
+
+  it("does not show the selector while membership is loading", () => {
+    expect(
+      showAssignToStudentSelector({ part: presentation, isGroupSubmission: true, groupMembersLoaded: false })
+    ).toBe(false);
+  });
+
+  it("does not show the selector on a solo submission or for an ordinary part", () => {
+    expect(
+      showAssignToStudentSelector({ part: presentation, isGroupSubmission: false, groupMembersLoaded: true })
+    ).toBe(false);
+    expect(showAssignToStudentSelector({ part: shared, isGroupSubmission: true, groupMembersLoaded: true })).toBe(
+      false
+    );
+  });
+
+  it("blocks an undecided part on an empty group, and accepts Skip there", () => {
+    const base = {
+      rubricParts: [presentation],
+      isGroupSubmission: true,
+      rubricPartIdsInScope: null,
+      reviewRound: "grading-review",
+      gradeTargets: [] as string[]
+    };
+    expect(unassignedAssignToStudentParts({ ...base, rubricPartStudentAssignments: {} }).map((p) => p.id)).toEqual([
+      20
+    ]);
+    expect(unassignedAssignToStudentParts({ ...base, rubricPartStudentAssignments: { "20": null } })).toEqual([]);
+  });
+
+  it("treats a stored student as undecided once the group is empty", () => {
+    // The selector then shows "Choose a student…" rather than a departed member, as the server does.
+    expect(partAssignToStudentUnresolved(20, { "20": "departed" }, [])).toBe(true);
+    expect(partAssignToStudentUnresolved(20, { "20": null }, [])).toBe(false);
   });
 });

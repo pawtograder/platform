@@ -88,6 +88,7 @@ import {
 } from "@/lib/studentFacingErrorMessages";
 import { useIsTableControllerReady } from "@/lib/TableController";
 import { parseAppliedExamPoints } from "@/lib/rubric/pointsSanitize";
+import { partAssignToStudentUnresolved, showAssignToStudentSelector } from "@/lib/rubricGradingCompletion";
 import { Icon } from "@chakra-ui/react";
 import { formatRelative } from "date-fns";
 import { usePathname, useSearchParams } from "next/navigation";
@@ -1844,16 +1845,16 @@ function AssignToStudentPart({
   const partKey = String(part.id);
   const storedValue = Object.prototype.hasOwnProperty.call(assignments, partKey) ? assignments[partKey] : undefined;
   // A stored student who has since left the group is not a decision either (the server refuses to
-  // complete the review until someone picks again), so the dropdown asks for a choice.
-  const storedStudentLeftGroup =
-    typeof storedValue === "string" &&
-    storedValue !== "" &&
-    groupMembers.length > 0 &&
-    !groupMembers.some((m) => m.profile_id === storedValue);
-  const assignedChoice: string =
-    storedValue === undefined || storedValue === "" || storedStudentLeftGroup
-      ? UNDECIDED_CHOICE
-      : (storedValue ?? SKIP_CHOICE);
+  // complete the review until someone picks again), so the dropdown asks for a choice. The sidebar
+  // renders this component only once membership has loaded, so an empty list means the group really
+  // has no members; Skip is then the only choice offered.
+  const assignedChoice: string = partAssignToStudentUnresolved(
+    part.id,
+    assignments,
+    groupMembers.map((m) => m.profile_id)
+  )
+    ? UNDECIDED_CHOICE
+    : (storedValue ?? SKIP_CHOICE);
   const [choice, setChoice] = useState<string>(assignedChoice);
   const choiceRef = useRef(choice);
   choiceRef.current = choice;
@@ -2291,7 +2292,11 @@ export function RubricSidebar({ rubricId }: { rubricId: number }) {
               );
             }
             const part = segment.part;
-            if (part.is_assign_to_student && hasGroupMembers) {
+            // groupMembersContextReady is true in this branch. An empty group still gets the
+            // selector: completion needs a decision, and Skip is the one available.
+            if (
+              showAssignToStudentSelector({ part, isGroupSubmission, groupMembersLoaded: groupMembersContextReady })
+            ) {
               return (
                 <AssignToStudentPart
                   key={part.name + "-" + part.id}
