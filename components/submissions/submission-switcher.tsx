@@ -37,15 +37,45 @@ export type SubmissionStatusChip = {
   hasGrade?: boolean;
 };
 
-type SubmissionLike = Pick<SubmissionWithGraderResultsAndReview, "id" | "is_active" | "is_not_graded"> & {
-  submission_reviews?: SubmissionWithGraderResultsAndReview["submission_reviews"] | null;
+export type SubmissionHistoryReview = Pick<
+  NonNullable<SubmissionWithGraderResultsAndReview["submission_reviews"]>,
+  "completed_at" | "released" | "total_score" | "per_student_grading_totals" | "individual_scores"
+>;
+
+export type SubmissionHeaderRow = Pick<
+  SubmissionWithGraderResultsAndReview,
+  "id" | "ordinal" | "is_active" | "is_not_graded"
+> & {
+  submission_reviews?: SubmissionHistoryReview | null;
 };
+
+export type SubmissionSwitcherRow = SubmissionHeaderRow &
+  Pick<SubmissionWithGraderResultsAndReview, "class_id" | "assignment_id" | "created_at"> & {
+    grader_results?: Pick<
+      NonNullable<SubmissionWithGraderResultsAndReview["grader_results"]>,
+      "score" | "max_score" | "errors"
+    > | null;
+  };
+
+/**
+ * Narrow column projections for the submission header and switcher. Neither selects `*` or
+ * `grader_results.lint_output` (which can be large text blobs); the header query also omits
+ * `grader_results` entirely and fetches only the viewed and active rows.
+ */
+export const SUBMISSION_HEADER_SELECT =
+  "id, ordinal, is_active, is_not_graded, submission_reviews!submissions_grading_review_id_fkey(completed_at, released, total_score, per_student_grading_totals, individual_scores)";
+
+export const SUBMISSION_SWITCHER_SELECT =
+  "id, class_id, assignment_id, ordinal, is_active, is_not_graded, created_at, grader_results!grader_results_submission_id_fkey(score, max_score, errors), submission_reviews!submissions_grading_review_id_fkey(completed_at, released, total_score, per_student_grading_totals, individual_scores)";
+
+type SubmissionLike = Pick<SubmissionHeaderRow, "id" | "is_active" | "is_not_graded" | "submission_reviews">;
 
 /**
  * The status chips for one submission: whether it is active, whether it can be graded, and its
- * grading state. A student only ever receives released reviews (RLS), so a completed review means
- * a released grade; staff also see completed reviews that are not released yet. An instructor
- * viewing as a student reads through staff RLS, so `hideUnreleased` withholds those the same way.
+ * grading state. A grading review can be released even when `completed_at` is null, so released
+ * and completed states are checked independently: a student only ever receives released reviews
+ * (RLS), while staff also see completed reviews that are not released yet. An instructor viewing
+ * as a student reads through staff RLS, so `hideUnreleased` withholds unreleased reviews.
  */
 export function submissionStatusChips(
   sub: SubmissionLike,
@@ -66,7 +96,7 @@ export function submissionStatusChips(
   }
   const rawReview = sub.submission_reviews ?? null;
   const review = opts.hideUnreleased && rawReview && !rawReview.released ? null : rawReview;
-  if (review?.completed_at) {
+  if (review && (review.released || review.completed_at)) {
     // Staff on a group submission have no one student (profile_id is null): a split-graded review
     // then has no single score, so the chip says "Graded" without one.
     const score = displayedGradingScore(review, opts.scoreProfileId);
@@ -127,37 +157,87 @@ function useRefetchOnReviewChange(ids: readonly number[]) {
   }, [courseController, idsKey, invalidate]);
 }
 
-/** Keeps the other listed submissions live while the switcher is open, and catches up on opening. */
-function HistoryReviewSubscriptions({ ids }: { ids: readonly number[] }) {
-  const invalidate = useInvalidate();
-  useEffect(() => {
-    invalidate({ resource: "submissions", invalidates: ["list"] });
-  }, [invalidate]);
-  useRefetchOnReviewChange(ids);
-  return null;
+function ownerFilterForSubmission(
+  submission: Pick<SubmissionWithGraderResultsAndFiles, "assignment_group_id" | "profile_id">
+): CrudFilter {
+  return submission.assignment_group_id
+    ? { field: "assignment_group_id", operator: "eq", value: submission.assignment_group_id }
+    : { field: "profile_id", operator: "eq", value: submission.profile_id };
 }
 
 /**
- * Every submission this student (or group) made for the submission's assignment, newest first,
- * with its grading review. Refetches when the viewed or active submission's review changes (issue
- * #598; the switcher covers the rest while it is open) and reports when a different submission becomes active (a new push arrived while this page is open).
+ * Classifies a realtime `submissions` broadcast for the currently viewed submission:
+ * - `"refresh"`: the viewed submission itself just became active (refresh header state, no New badge).
+ * - `"refresh_and_notify"`: a different submission for the same student/group became active (refresh + New badge).
+ * - `"ignore"`: unrelated event or deactivation.
+ */
+export function classifySubmissionActivationBroadcast(
+  message: BroadcastMessage,
+  viewed: Pick<SubmissionWithGraderResultsAndFiles, "id" | "assignment_id" | "profile_id" | "assignment_group_id">
+): "ignore" | "refresh" | "refresh_and_notify" {
+  const row = message.data;
+  if (
+    (message.operation !== "INSERT" && message.operation !== "UPDATE") ||
+    !row ||
+    typeof row !== "object" ||
+    !("is_active" in row) ||
+    row.is_active !== true ||
+    !("id" in row) ||
+    !("assignment_id" in row) ||
+    row.assignment_id !== viewed.assignment_id
+  ) {
+    return "ignore";
+  }
+  const isSameStudent =
+    "profile_id" in row &&
+    row.profile_id === viewed.profile_id &&
+    !("assignment_group_id" in row && row.assignment_group_id) &&
+    !viewed.assignment_group_id;
+  const isSameGroup =
+    "assignment_group_id" in row &&
+    row.assignment_group_id !== null &&
+    row.assignment_group_id === viewed.assignment_group_id;
+  if (!isSameStudent && !isSameGroup) {
+    return "ignore";
+  }
+  return row.id === viewed.id ? "refresh" : "refresh_and_notify";
+}
+
+/**
+ * Lightweight header state for the viewed submission and the active submission for the same
+ * student/group (at most 2 rows, narrow scalar projection). The full submission list is loaded
+ * lazily only when the switcher popover opens. Refetches when the viewed or active submission's
+ * review changes (issue #598) or when any matching submission becomes active, and reports when a
+ * different submission becomes active (a new push arrived while this page is open).
  */
 export function useSubmissionHistory(submission: SubmissionWithGraderResultsAndFiles) {
-  const groupOrProfileFilter: CrudFilter = submission.assignment_group_id
-    ? { field: "assignment_group_id", operator: "eq", value: submission.assignment_group_id }
-    : { field: "profile_id", operator: "eq", value: submission.profile_id };
+  const groupOrProfileFilter = ownerFilterForSubmission(submission);
   const invalidate = useInvalidate();
   const courseController = useCourseController();
   const [hasNewSubmission, setHasNewSubmission] = useState(false);
-  const { data, isLoading } = useList<SubmissionWithGraderResultsAndReview>({
+
+  useEffect(() => {
+    setHasNewSubmission(false);
+  }, [submission.id]);
+
+  const { data, isLoading } = useList<SubmissionHeaderRow>({
     resource: "submissions",
     meta: {
-      select:
-        "*, grader_results!grader_results_submission_id_fkey(*), submission_reviews!submissions_grading_review_id_fkey(*)"
+      select: SUBMISSION_HEADER_SELECT
     },
-    filters: [{ field: "assignment_id", operator: "eq", value: submission.assignment_id }, groupOrProfileFilter],
+    filters: [
+      { field: "assignment_id", operator: "eq", value: submission.assignment_id },
+      groupOrProfileFilter,
+      {
+        operator: "or",
+        value: [
+          { field: "id", operator: "eq", value: submission.id },
+          { field: "is_active", operator: "eq", value: true }
+        ]
+      }
+    ],
     sorters: [{ field: "created_at", order: "desc" }],
-    pagination: { pageSize: 1000 }
+    pagination: { pageSize: 10 }
   });
   const rows = useMemo(() => data?.data ?? [], [data?.data]);
   // Only the viewed and the active submission stay live while the switcher is closed. The rest
@@ -171,31 +251,12 @@ export function useSubmissionHistory(submission: SubmissionWithGraderResultsAndF
   useEffect(() => {
     if (!courseController?.classRealTimeController) return;
     return courseController.classRealTimeController.subscribe({ table: "submissions" }, (message: BroadcastMessage) => {
-      const row = message.data;
-      if (
-        (message.operation !== "INSERT" && message.operation !== "UPDATE") ||
-        !row ||
-        typeof row !== "object" ||
-        !("is_active" in row) ||
-        row.is_active !== true ||
-        !("id" in row) ||
-        row.id === submission.id ||
-        !("assignment_id" in row) ||
-        row.assignment_id !== submission.assignment_id
-      ) {
-        return;
-      }
-      const isSameStudent =
-        "profile_id" in row &&
-        row.profile_id === submission.profile_id &&
-        !("assignment_group_id" in row && row.assignment_group_id) &&
-        !submission.assignment_group_id;
-      const isSameGroup =
-        "assignment_group_id" in row &&
-        row.assignment_group_id !== null &&
-        row.assignment_group_id === submission.assignment_group_id;
-      if (isSameStudent || isSameGroup) {
+      const action = classifySubmissionActivationBroadcast(message, submission);
+      if (action === "refresh_and_notify") {
         setHasNewSubmission(true);
+        invalidate({ resource: "submissions", invalidates: ["list"] });
+      } else if (action === "refresh") {
+        setHasNewSubmission(false);
         invalidate({ resource: "submissions", invalidates: ["list"] });
       }
     });
@@ -212,55 +273,57 @@ export function useSubmissionHistory(submission: SubmissionWithGraderResultsAndF
 }
 
 /**
- * "Submission #N ▾": names the submission being viewed and opens the list of all of them, with
- * each one's status, to move between them or (before the due date, for students) change which
- * one is active.
+ * Full submission list rendered only while the switcher popover is open. Keeps the full history
+ * query and its extra per-row review channels off the initial page load and closed-state broadcasts.
  */
-export function SubmissionSwitcher({
+function SubmissionSwitcherList({
   submission,
-  rows,
-  isLoading,
-  hasNewSubmission,
   chipsFor,
-  graderInterface
+  graderInterface,
+  tz,
+  canActivate,
+  showAutograder,
+  onClose
 }: {
   submission: SubmissionWithGraderResultsAndFiles;
-  rows: SubmissionWithGraderResultsAndReview[];
-  isLoading: boolean;
-  hasNewSubmission: boolean;
   chipsFor: (sub: SubmissionLike) => SubmissionStatusChip[];
   graderInterface: boolean;
+  tz: string;
+  canActivate: boolean;
+  showAutograder: boolean;
+  onClose: () => void;
 }) {
   const router = useRouter();
   const invalidate = useInvalidate();
-  const { assignment } = useAssignmentController();
-  const { time_zone } = useCourse();
-  const tz = time_zone || "America/New_York";
-  const isStaff = useIsGraderOrInstructor();
-  const { isReadOnly } = useClassProfiles();
-  const [open, setOpen] = useState(false);
   const [activatingId, setActivatingId] = useState<number | null>(null);
-  const { dueDate } = useAssignmentDueDate(assignment, {
-    studentPrivateProfileId: submission.profile_id || undefined,
-    assignmentGroupId: submission.assignment_group_id || undefined
+  const { data, isLoading } = useList<SubmissionSwitcherRow>({
+    resource: "submissions",
+    meta: {
+      select: SUBMISSION_SWITCHER_SELECT
+    },
+    filters: [
+      { field: "assignment_id", operator: "eq", value: submission.assignment_id },
+      ownerFilterForSubmission(submission)
+    ],
+    sorters: [{ field: "created_at", order: "desc" }],
+    pagination: { pageSize: 1000 },
+    queryOptions: { refetchOnMount: "always" }
   });
-  // Rows the history hook does not already keep live (it covers the viewed and the active one).
+  const rows = useMemo(() => data?.data ?? [], [data?.data]);
+  // Rows the header hook does not already keep live (it covers the viewed and the active one).
   const otherRowIds = useMemo(
     () => rows.filter((r) => r.id !== submission.id && !r.is_active).map((r) => r.id),
     [rows, submission.id]
   );
-  const pastDue = Boolean(dueDate && TZDate.tz(tz).getTime() > dueDate.getTime());
-  // Students choose their graded submission only until the due date; staff can at any time.
-  const canActivate = isStaff || (!pastDue && !isReadOnly);
-  const showAutograder = assignment?.repo_mode !== "none" && assignment?.repo_mode !== "no_submission";
+  useRefetchOnReviewChange(otherRowIds);
 
-  const activate = async (target: SubmissionWithGraderResultsAndReview, href: string) => {
+  const activate = async (target: SubmissionSwitcherRow, href: string) => {
     setActivatingId(target.id);
     try {
       await activateSubmission({ submission_id: target.id }, createClient());
       invalidate({ resource: "submissions", invalidates: ["list"] });
       toaster.create({ title: "Active submission changed", type: "success" });
-      setOpen(false);
+      onClose();
       router.push(href);
     } catch (error) {
       const errorId = Sentry.captureException(error);
@@ -274,14 +337,108 @@ export function SubmissionSwitcher({
     }
   };
 
+  if (isLoading) {
+    return <Skeleton height="80px" m={3} />;
+  }
+
+  return (
+    <VStack as="ul" listStyleType="none" m={0} p={0} gap={0} maxH="400px" overflowY="auto" align="stretch">
+      {rows.map((row) => {
+        const href = submissionHref(row.class_id, row.assignment_id, row.id, graderInterface);
+        const isCurrent = row.id === submission.id;
+        return (
+          <HStack
+            as="li"
+            key={row.id}
+            px={3}
+            py={2}
+            gap={3}
+            borderBottomWidth="1px"
+            bg={isCurrent ? "bg.emphasized" : undefined}
+            flexWrap="wrap"
+          >
+            <Link href={href} fontWeight="semibold" aria-current={isCurrent ? "page" : undefined} onClick={onClose}>
+              #{row.ordinal}
+            </Link>
+            <HStack gap={1} flex="1" flexWrap="wrap">
+              <StatusChips chips={chipsFor(row)} size="sm" />
+            </HStack>
+            <VStack gap={0} align="flex-end">
+              <Text fontSize="xs" color="fg.muted">
+                {formatRelative(new TZDate(row.created_at || new Date().toUTCString(), tz), TZDate.tz(tz))}
+              </Text>
+              {showAutograder && (
+                <ReportBlock>
+                  <Text fontSize="xs" color="fg.muted">
+                    {!row.grader_results
+                      ? "Autograder running"
+                      : graderResultIndicatesFailure(row.grader_results.errors)
+                        ? "Autograder error"
+                        : `Autograder ${row.grader_results.score}/${row.grader_results.max_score}`}
+                  </Text>
+                </ReportBlock>
+              )}
+            </VStack>
+            {!row.is_active && !row.is_not_graded && canActivate && (
+              <Button
+                size="xs"
+                variant="outline"
+                colorPalette="blue"
+                loading={activatingId === row.id}
+                disabled={activatingId !== null}
+                onClick={() => activate(row, href)}
+                aria-label={`Make submission #${row.ordinal} active`}
+              >
+                <Icon as={FaCheckCircle} aria-hidden />
+                Make active
+              </Button>
+            )}
+          </HStack>
+        );
+      })}
+    </VStack>
+  );
+}
+
+/**
+ * "Submission #N ▾": names the submission being viewed and opens the list of all of them, with
+ * each one's status, to move between them or (before the due date, for students) change which
+ * one is active.
+ */
+export function SubmissionSwitcher({
+  submission,
+  hasNewSubmission,
+  chipsFor,
+  graderInterface
+}: {
+  submission: SubmissionWithGraderResultsAndFiles;
+  hasNewSubmission: boolean;
+  chipsFor: (sub: SubmissionLike) => SubmissionStatusChip[];
+  graderInterface: boolean;
+}) {
+  const { assignment } = useAssignmentController();
+  const { time_zone } = useCourse();
+  const tz = time_zone || "America/New_York";
+  const isStaff = useIsGraderOrInstructor();
+  const { isReadOnly } = useClassProfiles();
+  const [open, setOpen] = useState(false);
+  const { dueDate } = useAssignmentDueDate(assignment, {
+    studentPrivateProfileId: submission.profile_id || undefined,
+    assignmentGroupId: submission.assignment_group_id || undefined
+  });
+  const pastDue = Boolean(dueDate && TZDate.tz(tz).getTime() > dueDate.getTime());
+  // Students choose their graded submission only until the due date; staff can at any time.
+  const canActivate = isStaff || (!pastDue && !isReadOnly);
+  const showAutograder = assignment?.repo_mode !== "none" && assignment?.repo_mode !== "no_submission";
+
   return (
     <PopoverRoot
       open={open}
       onOpenChange={(e) => setOpen(e.open)}
       positioning={{ placement: "bottom-start" }}
       lazyMount
+      unmountOnExit
     >
-      {open && <HistoryReviewSubscriptions ids={otherRowIds} />}
       <PopoverTrigger asChild>
         <Button
           variant="outline"
@@ -306,69 +463,16 @@ export function SubmissionSwitcher({
           <Box px={3} py={2} borderBottomWidth="1px">
             <Text fontWeight="semibold">{isStaff ? "Submissions" : "Your submissions"}</Text>
           </Box>
-          {isLoading ? (
-            <Skeleton height="80px" m={3} />
-          ) : (
-            <VStack as="ul" listStyleType="none" m={0} p={0} gap={0} maxH="400px" overflowY="auto" align="stretch">
-              {rows.map((row) => {
-                const href = submissionHref(row.class_id, row.assignment_id, row.id, graderInterface);
-                const isCurrent = row.id === submission.id;
-                return (
-                  <HStack
-                    as="li"
-                    key={row.id}
-                    px={3}
-                    py={2}
-                    gap={3}
-                    borderBottomWidth="1px"
-                    bg={isCurrent ? "bg.emphasized" : undefined}
-                    flexWrap="wrap"
-                  >
-                    <Link
-                      href={href}
-                      fontWeight="semibold"
-                      aria-current={isCurrent ? "page" : undefined}
-                      onClick={() => setOpen(false)}
-                    >
-                      #{row.ordinal}
-                    </Link>
-                    <HStack gap={1} flex="1" flexWrap="wrap">
-                      <StatusChips chips={chipsFor(row)} size="sm" />
-                    </HStack>
-                    <VStack gap={0} align="flex-end">
-                      <Text fontSize="xs" color="fg.muted">
-                        {formatRelative(new TZDate(row.created_at || new Date().toUTCString(), tz), TZDate.tz(tz))}
-                      </Text>
-                      {showAutograder && (
-                        <ReportBlock>
-                          <Text fontSize="xs" color="fg.muted">
-                            {!row.grader_results
-                              ? "Autograder running"
-                              : graderResultIndicatesFailure(row.grader_results.errors)
-                                ? "Autograder error"
-                                : `Autograder ${row.grader_results.score}/${row.grader_results.max_score}`}
-                          </Text>
-                        </ReportBlock>
-                      )}
-                    </VStack>
-                    {!row.is_active && !row.is_not_graded && canActivate && (
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        colorPalette="blue"
-                        loading={activatingId === row.id}
-                        disabled={activatingId !== null}
-                        onClick={() => activate(row, href)}
-                        aria-label={`Make submission #${row.ordinal} active`}
-                      >
-                        <Icon as={FaCheckCircle} aria-hidden />
-                        Make active
-                      </Button>
-                    )}
-                  </HStack>
-                );
-              })}
-            </VStack>
+          {open && (
+            <SubmissionSwitcherList
+              submission={submission}
+              chipsFor={chipsFor}
+              graderInterface={graderInterface}
+              tz={tz}
+              canActivate={canActivate}
+              showAutograder={showAutograder}
+              onClose={() => setOpen(false)}
+            />
           )}
           <Box px={3} py={2} bg="bg.subtle">
             <Text fontSize="xs" color="fg.muted">

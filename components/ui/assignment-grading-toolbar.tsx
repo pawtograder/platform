@@ -114,6 +114,15 @@ function SubmissionSelector() {
   );
 
   if (groups.length === 0) {
+    // Even when no active submissions exist (e.g., the assignment has only a #NOT-GRADED
+    // submission), keep showing the viewed submission's author since the page h1 is visually hidden.
+    if (selectedOption) {
+      return (
+        <Box flex="0 1 auto" fontSize="sm" fontWeight="semibold" data-testid="grading-submission-picker">
+          <ViewedSubmissionAuthorName />
+        </Box>
+      );
+    }
     return (
       <Box flex="0 1 320px" minW="200px">
         <Text fontSize="sm" color="fg.muted">

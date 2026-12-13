@@ -3,9 +3,39 @@
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { Button } from "@/components/ui/button";
 import { Tooltip } from "@/components/ui/tooltip";
+import type { GradedSubmissionSummary } from "@/lib/studentSubmissionFeedback";
 import { Box, HStack, Icon, Popover, Portal, Text } from "@chakra-ui/react";
 import NextLink from "next/link";
 import { FaExclamationTriangle, FaRegCommentDots } from "react-icons/fa";
+
+/**
+ * Short parenthetical description of released feedback on another submission. Uses
+ * `gradingReleased` (not `score != null`) so a released grade without a single displayable total
+ * (e.g., staff viewing a split-graded group submission) is still described as graded rather than
+ * released comments.
+ */
+export function otherFeedbackDetail(
+  feedback: Pick<GradedSubmissionSummary, "gradingReleased" | "score">,
+  totalPoints: number | null | undefined
+): string {
+  if (feedback.gradingReleased) {
+    return feedback.score != null
+      ? `graded ${feedback.score}${totalPoints != null ? `/${totalPoints}` : ""}`
+      : "graded";
+  }
+  return "released comments";
+}
+
+/** Sentence form for a single other submission with released feedback. */
+export function otherFeedbackSentence(
+  feedback: Pick<GradedSubmissionSummary, "ordinal" | "gradingReleased" | "score">,
+  totalPoints: number | null | undefined
+): string {
+  if (feedback.gradingReleased) {
+    return `#${feedback.ordinal} was ${otherFeedbackDetail(feedback, totalPoints)}.`;
+  }
+  return `#${feedback.ordinal} has released comments.`;
+}
 
 export type SubmissionHeaderNotice = {
   id: string;

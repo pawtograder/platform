@@ -79,6 +79,8 @@ import * as Sentry from "@sentry/nextjs";
 import { format, formatRelative, isAfter } from "date-fns";
 import NextLink from "next/link";
 import {
+  otherFeedbackDetail,
+  otherFeedbackSentence,
   SubmissionHeaderNotice,
   SubmissionNoticeChips,
   SubmissionNoticeStrip
@@ -2289,8 +2291,6 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
   const otherFeedback = (feedbackSummary?.graded ?? []).filter((g) => g.submissionId !== submission.id);
   if (otherFeedback.length > 0) {
     const total = feedbackSummary?.totalPoints;
-    const feedbackDetail = (g: (typeof otherFeedback)[number]) =>
-      g.score != null ? `graded ${g.score}${total != null ? `/${total}` : ""}` : "released comments";
     const feedbackHref = (g: (typeof otherFeedback)[number]) =>
       submissionHref(Number(course_id), submission.assignment_id, g.submissionId, isStaffGradeRoute);
     const newest = otherFeedback[0];
@@ -2301,10 +2301,7 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
             tone: "info",
             chipLabel: `Feedback on #${newest.ordinal}`,
             title: `Feedback was released on submission #${newest.ordinal}`,
-            body:
-              newest.score != null
-                ? `#${newest.ordinal} was ${feedbackDetail(newest)}.`
-                : `#${newest.ordinal} has released comments.`,
+            body: otherFeedbackSentence(newest, total),
             action: { label: `View feedback on #${newest.ordinal}`, href: feedbackHref(newest) }
           }
         : {
@@ -2317,7 +2314,7 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
                 {otherFeedback.map((g) => (
                   <List.Item key={g.submissionId}>
                     <Link href={feedbackHref(g)}>
-                      View feedback on #{g.ordinal} ({feedbackDetail(g)})
+                      View feedback on #{g.ordinal} ({otherFeedbackDetail(g, total)})
                     </Link>
                   </List.Item>
                 ))}
@@ -2394,8 +2391,6 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
             )}
             <SubmissionSwitcher
               submission={submission}
-              rows={submissionHistory.rows}
-              isLoading={submissionHistory.isLoading}
               hasNewSubmission={submissionHistory.hasNewSubmission}
               chipsFor={chipsFor}
               graderInterface={isStaffGradeRoute}
