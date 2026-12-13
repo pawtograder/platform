@@ -1418,6 +1418,66 @@ spec:
               {{`{{ $labels.pod }}`}} in {{ $ns }} has held above
               {{ .Values.monitoring.prometheusRules.edgeFunctionMemoryRatio | default 0.85 }} of its
               memory limit for 15m. Expect an OOM kill, and with it a burst of 502s.
+    {{- if .Values.coder.enabled }}
+    - name: pawtograder.coder
+      rules:
+        # From the metrics function, per functions pod. min: one pod on a dead token fails the
+        # workspace opens it serves. Coder being down leaves both series absent, not 0.
+        - alert: PawtograderCoderApiTokenRejected
+          expr: |
+            min by (namespace) (pawtograder_coder_api_token_authenticated{namespace="{{ $ns }}"}) == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Coder rejects the edge functions' CODER_API_TOKEN"
+            description: >-
+              A functions pod in {{ $ns }} holds a CODER_API_TOKEN that is missing, expired or
+              deleted, so its workspace opens fail with a 502. Runbook:
+              docs/operations/forgejo-coder.md, "Coder API token".
+        - alert: PawtograderCoderApiTokenExpiringSoon
+          expr: |
+            min by (namespace) (pawtograder_coder_api_token_expires_at_seconds{namespace="{{ $ns }}"}) - time() < 30 * 86400
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: "The edge functions' CODER_API_TOKEN expires in under 30 days"
+            description: >-
+              Rotate it: docs/operations/forgejo-coder.md, "Coder API token".
+        - alert: PawtograderCoderApiTokenExpiring
+          expr: |
+            min by (namespace) (pawtograder_coder_api_token_expires_at_seconds{namespace="{{ $ns }}"}) - time() < 7 * 86400
+          for: 10m
+          labels:
+            severity: critical
+          annotations:
+            summary: "The edge functions' CODER_API_TOKEN expires in under 7 days"
+            description: >-
+              Workspace opens in {{ $ns }} start failing when it does. Rotate it now:
+              docs/operations/forgejo-coder.md, "Coder API token".
+        {{- if .Values.coderTokenRotation.enabled }}
+        {{- $rotation := include "pawtograder.componentName" (dict "ctx" . "component" "coder-token-rotation") }}
+        # The newest failed rotation Job started after the newest successful one finished.
+        # completion_time is only set on success, and the Job runs once (backoffLimit 0).
+        - alert: PawtograderCoderTokenRotationFailed
+          expr: |
+            max(
+              kube_job_status_start_time{namespace="{{ $ns }}", job_name=~"{{ $rotation }}-.*"}
+              and on (job_name) (kube_job_status_failed{namespace="{{ $ns }}", job_name=~"{{ $rotation }}-.*"} > 0)
+            )
+            > (max(kube_job_status_completion_time{namespace="{{ $ns }}", job_name=~"{{ $rotation }}-.*"}) or vector(0))
+          labels:
+            severity: warning
+            # max() drops it, and the AlertmanagerConfig only routes this namespace's alerts.
+            namespace: {{ $ns }}
+          annotations:
+            summary: "Coder API token rotation failed"
+            description: >-
+              The last {{ $rotation }} Job in {{ $ns }} failed. The old token still works. Read the
+              Job's log, then run it again: docs/operations/forgejo-coder.md, "Coder API token".
+        {{- end }}
+    {{- end }}
     - name: pawtograder.secrets
       rules:
         # An ExternalSecret is not Ready — ESO syncs at refreshInterval and

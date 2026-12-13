@@ -92,7 +92,8 @@ for (const kind of ["student", "handout", "grader"]) {
         p_is_grader: kind === "grader"
       });
     await ok(switchHost(f.assignment.id, "forgejo"));
-    if (kind !== "student") expect((await reserve()).error?.code).toBe("23514");
+    // A Forgejo assignment's grader stays on GitHub (D6), so only the handout reservation is refused.
+    if (kind === "handout") expect((await reserve()).error?.code).toBe("23514");
     await ok(switchHost(f.assignment.id, "github"));
     if (kind === "student") await ok(repository(f));
     else await ok(reserve());
@@ -306,11 +307,7 @@ for (const provider of ["github", "forgejo"] as const) {
     expect(archives.map((a) => a.repository)).toEqual(provider === "forgejo" ? [handout.toLowerCase()] : []);
   });
 }
-for (const endpoint of [
-  "assignment-create-all-repos",
-  "assignment-create-solution-repo",
-  "github-repo-configure-webhook"
-]) {
+for (const endpoint of ["assignment-create-all-repos", "github-repo-configure-webhook"]) {
   test(`${endpoint} rejects a Forgejo assignment`, async () => {
     const { course, assignment } = await fixture("forgejo");
     const instructor = await createUserInClass({ class_id: course.id, role: "instructor" });
@@ -338,6 +335,19 @@ for (const endpoint of [
   });
 }
 
+test("assignment-create-solution-repo reserves a Forgejo assignment's grader repo on GitHub", async () => {
+  const { course, assignment } = await fixture("forgejo");
+  const instructor = await createUserInClass({ class_id: course.id, role: "instructor" });
+  // The fixture class is an e2e-ignore- class in pawtograder-playground, so the function stops before calling GitHub.
+  const { data, error } = await supabase.functions.invoke("assignment-create-solution-repo", {
+    headers: { Authorization: `Bearer ${await getAuthTokenForUser(instructor)}` },
+    body: { class_id: course.id, assignment_id: assignment.id }
+  });
+  expect(error).toBeNull();
+  expect(data).toMatchObject({ skipped: true });
+  const saved = await ok(supabase.from("autograder").select("grader_repo").eq("id", assignment.id).single());
+  expect(saved.grader_repo).toBe(`${course.github_org}/${course.slug}-solution-${assignment.slug}`);
+});
 test("assignment-sync-autograder-workflow takes the Forgejo path instead of refusing the assignment", async () => {
   // CI has no Forgejo settings, so the Forgejo path answers 503 instead of the GitHub refusal.
   const { course, assignment } = await fixture("forgejo");
