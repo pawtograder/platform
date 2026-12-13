@@ -18,7 +18,9 @@ import {
 } from "@/hooks/useGradebook";
 import { StudentSubmissionFeedbackProvider, useAssignmentFeedbackSummary } from "@/hooks/useStudentSubmissionFeedback";
 import {
+  activeSubmissionHref,
   AssignmentFeedbackSummary,
+  displayedScoreIsActiveSubmissions,
   otherSubmissionAdjective,
   priorGradedSubmissionMessage,
   submissionHref
@@ -185,7 +187,14 @@ function WhatIfScoreCell({
   }
   const showMaxScore = hasNumericScore && column.max_score != null;
   const priorGradedMessage = feedback
-    ? priorGradedSubmissionMessage(feedback, { showingWhatIf: isShowingWhatIf })
+    ? priorGradedSubmissionMessage(feedback, {
+        scoreIsActiveSubmissions: displayedScoreIsActiveSubmissions({
+          showingWhatIf: isShowingWhatIf,
+          showingOverride: studentGrade?.score_override != null,
+          showingNumericScore: studentGrade?.score != null,
+          dependsOnOtherColumns: dependsOnGradebookColumns(column)
+        })
+      })
     : null;
   // Screen readers get the value in words. "5/100" is at best ambiguous read as
   // "5 slash 100"; a status word paired with a max is actively wrong, so the max
@@ -292,13 +301,18 @@ function WhatIfScoreCell({
 }
 
 function canEditColumn(column: GradebookColumn) {
+  return !dependsOnGradebookColumns(column);
+}
+
+/** Whether a column is calculated from other gradebook columns. */
+function dependsOnGradebookColumns(column: GradebookColumn) {
   const deps = column.dependencies;
-  return !(
+  return Boolean(
     deps &&
-    typeof deps === "object" &&
-    "gradebook_columns" in deps &&
-    Array.isArray((deps as { gradebook_columns?: number[] }).gradebook_columns) &&
-    (deps as { gradebook_columns?: number[] }).gradebook_columns!.length > 0
+      typeof deps === "object" &&
+      "gradebook_columns" in deps &&
+      Array.isArray((deps as { gradebook_columns?: number[] }).gradebook_columns) &&
+      (deps as { gradebook_columns?: number[] }).gradebook_columns!.length > 0
   );
 }
 
@@ -440,9 +454,11 @@ function GradebookCard({
   const whatIfIncompleteValues = whatIfController.getIncompleteValues(column.id);
   const incompleteValues = whatIfIncompleteValues ?? studentGrade?.incomplete_values;
   const hasIncompleteValues = incompleteValues && Object.keys(incompleteValues).length > 0;
-  const linkToAssignment = useLinkToAssignment(column.id, private_profile_id);
+  const initialLinkToAssignment = useLinkToAssignment(column.id, private_profile_id);
   const assignmentIds = useAssignmentIdsForColumn(column.id);
   const feedback = useAssignmentFeedbackSummary(assignmentIds);
+  // The gradebook's submission map is loaded once; the feedback summary follows resubmissions.
+  const linkToAssignment = activeSubmissionHref(column.class_id, feedback, initialLinkToAssignment);
   const priorGraded = feedback?.latestPriorGraded;
 
   return (

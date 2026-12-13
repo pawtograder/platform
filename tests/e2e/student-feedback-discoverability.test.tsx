@@ -113,7 +113,7 @@ test.describe("Finding feedback after a resubmission", () => {
     const indicator = card.getByRole("button", { name: /Your earlier submission #1 was graded 77\/100/ });
     await expect(indicator).toBeVisible();
     await indicator.hover();
-    await expect(page.getByRole("tooltip")).toContainText("which has not been graded yet");
+    await expect(page.getByRole("tooltip")).toContainText("has no released feedback yet");
 
     // The active submission has no feedback yet.
     await expect(card.getByText("Feedback available")).toHaveCount(0);

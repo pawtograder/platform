@@ -1,5 +1,7 @@
 import {
+  activeSubmissionHref,
   AssignmentFeedbackSummary,
+  displayedScoreIsActiveSubmissions,
   feedbackSummaryForColumn,
   otherSubmissionAdjective,
   priorGradedSubmissionMessage,
@@ -108,10 +110,34 @@ describe("priorGradedSubmissionMessage", () => {
     row({ submission_id: 2, ordinal: 2, is_active: true })
   ];
 
-  it("names the earlier score and says the active submission is ungraded", () => {
+  it("names the earlier score and says the active submission has no released feedback", () => {
+    const summary = summarizeStudentSubmissionFeedback(rows, "student").get(10)!;
+    expect(priorGradedSubmissionMessage(summary, { scoreIsActiveSubmissions: true })).toBe(
+      "Your earlier submission #1 was graded 77/100, and its feedback is available. The score shown is for your active submission #2, which has no released feedback yet."
+    );
+  });
+
+  it("never says the active submission was not graded, since grading can finish unreleased", () => {
+    const summary = summarizeStudentSubmissionFeedback(rows, "student").get(10)!;
+    for (const scoreIsActiveSubmissions of [true, false]) {
+      expect(priorGradedSubmissionMessage(summary, { scoreIsActiveSubmissions })).not.toMatch(/not been graded/);
+    }
+  });
+
+  it("does not attribute the shown value to the active submission unless told it is that score", () => {
     const summary = summarizeStudentSubmissionFeedback(rows, "student").get(10)!;
     expect(priorGradedSubmissionMessage(summary)).toBe(
-      "Your earlier submission #1 was graded 77/100, and its feedback is available. The score shown is for your active submission #2, which has not been graded yet."
+      "Your earlier submission #1 was graded 77/100, and its feedback is available. Your active submission #2 has no released feedback yet."
+    );
+  });
+
+  it("keeps only the earlier feedback when the active submission has feedback and the score is not its own", () => {
+    const summary = summarizeStudentSubmissionFeedback(
+      [rows[0], row({ submission_id: 2, ordinal: 2, is_active: true, has_released_feedback: true })],
+      "student"
+    ).get(10)!;
+    expect(priorGradedSubmissionMessage(summary, { scoreIsActiveSubmissions: false })).toBe(
+      "Your earlier submission #1 was graded 77/100, and its feedback is available."
     );
   });
 
@@ -123,7 +149,7 @@ describe("priorGradedSubmissionMessage", () => {
       ],
       "student"
     ).get(10)!;
-    expect(priorGradedSubmissionMessage(summary)).toBe(
+    expect(priorGradedSubmissionMessage(summary, { scoreIsActiveSubmissions: true })).toBe(
       "Your earlier submission #1 has feedback available. The score shown is for your active submission #2."
     );
   });
@@ -173,7 +199,7 @@ describe("review follow-ups", () => {
     expect(summary.get(20)!.graded[0].score).toBeNull();
   });
 
-  it("uses the assignment total, and drops the active-score sentence while What If is shown", () => {
+  it("uses the assignment total, and drops the active-score attribution while What If is shown", () => {
     const summary = summarizeStudentSubmissionFeedback(
       [
         row({
@@ -194,8 +220,14 @@ describe("review follow-ups", () => {
       ],
       "student"
     ).get(10)!;
-    expect(priorGradedSubmissionMessage(summary, { showingWhatIf: true })).toBe(
-      "Your earlier submission #1 was graded 8/10, and its feedback is available."
+    const scoreIsActiveSubmissions = displayedScoreIsActiveSubmissions({
+      showingWhatIf: true,
+      showingOverride: false,
+      showingNumericScore: true,
+      dependsOnOtherColumns: false
+    });
+    expect(priorGradedSubmissionMessage(summary, { scoreIsActiveSubmissions })).toBe(
+      "Your earlier submission #1 was graded 8/10, and its feedback is available. Your active submission #2 has no released feedback yet."
     );
   });
 
@@ -242,8 +274,8 @@ describe("submissions newer than the active one", () => {
     const summary = summarizeStudentSubmissionFeedback(rows, "student").get(10)!;
     expect(summary.latestPriorGraded).toMatchObject({ submissionId: 2, relationToActive: "newer" });
     expect(otherSubmissionAdjective(summary.latestPriorGraded!)).toBe("newer");
-    expect(priorGradedSubmissionMessage(summary)).toBe(
-      "Your newer submission #2 was graded 85/100, and its feedback is available. The score shown is for your active submission #1, which has not been graded yet."
+    expect(priorGradedSubmissionMessage(summary, { scoreIsActiveSubmissions: true })).toBe(
+      "Your newer submission #2 was graded 85/100, and its feedback is available. The score shown is for your active submission #1, which has no released feedback yet."
     );
   });
 
@@ -299,5 +331,50 @@ describe("feedbackSummaryForColumn", () => {
   it("returns nothing for a column with no assignment, or before the summaries load", () => {
     expect(feedbackSummaryForColumn(summaries, [])).toBeUndefined();
     expect(feedbackSummaryForColumn(undefined, [10])).toBeUndefined();
+  });
+});
+
+describe("displayedScoreIsActiveSubmissions", () => {
+  const own = {
+    showingWhatIf: false,
+    showingOverride: false,
+    showingNumericScore: true,
+    dependsOnOtherColumns: false
+  };
+
+  it("is true for a computed score from a column that reports on the assignment alone", () => {
+    expect(displayedScoreIsActiveSubmissions(own)).toBe(true);
+  });
+
+  it.each([
+    ["a What If value", { showingWhatIf: true }],
+    ["an instructor override", { showingOverride: true }],
+    ["a status such as Submitted", { showingNumericScore: false }],
+    ["a calculation that also reads other gradebook columns", { dependsOnOtherColumns: true }]
+  ])("is false when the cell shows %s", (_label, change) => {
+    expect(displayedScoreIsActiveSubmissions({ ...own, ...change })).toBe(false);
+  });
+});
+
+describe("activeSubmissionHref", () => {
+  const summary: AssignmentFeedbackSummary = {
+    assignmentId: 10,
+    totalPoints: 100,
+    active: { submissionId: 2, ordinal: 2, hasFeedback: false },
+    graded: [],
+    latestPriorGraded: null
+  };
+
+  it("links to the refreshed active submission rather than the one loaded with the gradebook", () => {
+    expect(activeSubmissionHref(5, summary, "/course/5/assignments/10/submissions/1")).toBe(
+      "/course/5/assignments/10/submissions/2"
+    );
+  });
+
+  it("falls back to the gradebook's link with no feedback summary or no active submission", () => {
+    const fallback = "/course/5/assignments/10/submissions/1";
+    expect(activeSubmissionHref(5, undefined, fallback)).toBe(fallback);
+    expect(activeSubmissionHref(5, { ...summary, active: null }, fallback)).toBe(fallback);
+    expect(activeSubmissionHref(5, undefined, null)).toBeNull();
   });
 });
