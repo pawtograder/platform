@@ -87,7 +87,12 @@ async function readAssignmentCell(assignment: Assignment, studentProfileId: stri
 /** Adds a part with one deduct-from-total criterion and one check; returns the check id. */
 async function addDeductPart(
   assignment: Assignment,
-  opts: { name: string; mode: "is_individual_grading" | "is_assign_to_student"; total: number; checkPoints: number }
+  opts: {
+    name: string;
+    mode: "is_individual_grading" | "is_assign_to_student" | "standard";
+    total: number;
+    checkPoints: number;
+  }
 ): Promise<{ partId: number; checkId: number }> {
   const rubric_id = assignment.grading_rubric_id!;
   const { data: part, error: partError } = await supabase
@@ -495,6 +500,69 @@ test.describe("exam rubric sync recomputes graded reviews when it changes a crit
     // Before 20261213120100 nothing recomputed here, so the review kept the 10-point cap.
     const afterSync = Number((await readReview(reviewId)).total_score);
     expect(afterSync - beforeSync).toBe(1);
+  });
+});
+
+test.describe("completing an untouched standard-rubric review", () => {
+  test.describe.configure({ mode: "serial" });
+
+  let course: Course;
+  let students: TestingUser[];
+  let instructor: TestingUser;
+  let assignment: Assignment;
+
+  test("setup: an individual assignment with a standard deduct-from-total part", async () => {
+    course = await createClass();
+    const users = await createUsersInClass([
+      { class_id: course.id, role: "student", useMagicLink: false },
+      { class_id: course.id, role: "student", useMagicLink: false },
+      { class_id: course.id, role: "instructor", useMagicLink: false }
+    ]);
+    students = users.slice(0, 2);
+    instructor = users[2];
+    assignment = await insertAssignment({
+      due_date: addDays(new Date(), 7).toUTCString(),
+      class_id: course.id,
+      name: "Standard deduct-from-total, untouched",
+      group_config: "individual"
+    });
+    await addDeductPart(assignment, { name: "Style", mode: "standard", total: 8, checkPoints: 2 });
+  });
+
+  async function newReview(student: TestingUser): Promise<number> {
+    const submission = await insertPreBakedSubmission({
+      student_profile_id: student.private_profile_id,
+      assignment_id: assignment.id,
+      class_id: course.id
+    });
+    const untouched = await readReview(submission.grading_review_id);
+    // submissions_after_insert_hook stores 0, and nothing has recomputed since.
+    expect(Number(untouched.total_score)).toBe(0);
+    return submission.grading_review_id;
+  }
+
+  test("completing it stores full credit, as the split mode does", async () => {
+    // The rubric editor suggests switching individual-grading parts on an individual assignment to
+    // Standard. Without a recompute on completion the standard review kept the insert hook's 0.
+    const reviewId = await newReview(students[0]);
+    const { error } = await supabase
+      .from("submission_reviews")
+      .update({ completed_at: new Date().toISOString(), completed_by: instructor.private_profile_id })
+      .eq("id", reviewId);
+    expect(error).toBeNull();
+    const completed = await readReview(reviewId);
+    expect(Number(completed.total_score)).toBeGreaterThanOrEqual(8);
+    expect(completed.per_student_grading_totals).toBeNull();
+  });
+
+  test("a total_score written in the completing UPDATE is kept", async () => {
+    const reviewId = await newReview(students[1]);
+    const { error } = await supabase
+      .from("submission_reviews")
+      .update({ completed_at: new Date().toISOString(), completed_by: instructor.private_profile_id, total_score: 3 })
+      .eq("id", reviewId);
+    expect(error).toBeNull();
+    expect(Number((await readReview(reviewId)).total_score)).toBe(3);
   });
 });
 

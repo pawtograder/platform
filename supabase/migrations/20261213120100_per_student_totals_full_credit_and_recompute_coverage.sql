@@ -51,7 +51,9 @@
 --    the review UPDATE only reaches current members, so a departed student kept the group's grade.
 --    A split-rubric review is also recomputed when it becomes completed or released, so one that
 --    nobody wrote to (only uncommented deduct-from-total criteria) stores full credit, not the
---    insert hook's 0.
+--    insert hook's 0. So is an untouched standard-rubric review with a deduct-from-total criterion
+--    (total_score 0 and unchanged by the statement, no live comment), so switching a part to
+--    Standard scores the same.
 --
 -- 4. Backfill: recompute every grading review whose stored per-student line can change --
 --    submissions without a group on a rubric with an individual-grading or assign-to-student part
@@ -681,11 +683,18 @@ CREATE CONSTRAINT TRIGGER assignment_groups_members_recompute_grading_reviews
 -- submissionreviewrecompute, whose pg_trigger_depth() guard would skip a completion or release
 -- that arrives from another trigger (review assignment completion, release cascade).
 --
--- Only reviews of a split rubric (an individual-grading or assign-to-student part) are
--- recomputed: those are the reviews whose per-student lines the gradebook and the grading headline
--- read, and that this migration changes. A rubric without split parts keeps its old behavior:
--- several test fixtures and seeders complete or release a review and write total_score in the same
--- UPDATE, and recomputing every review would overwrite that.
+-- Two kinds of review are recomputed:
+--   * Every review of a split rubric (an individual-grading or assign-to-student part): those are
+--     the reviews whose per-student lines the gradebook and the grading headline read.
+--   * An untouched review of a standard rubric that has a deduct-from-total criterion: total_score
+--     is still 0, the statement did not change it, and the review has no live comment. The rubric
+--     editor suggests switching individual-grading parts on an individual assignment to Standard,
+--     so a standard rubric must award the same full credit the split one does.
+-- Any other standard review keeps its old behavior: several test fixtures and seeders complete or
+-- release a review and write total_score in the same UPDATE, and a recompute would overwrite it.
+-- The standard-rubric conditions keep those writes intact: a statement that changes total_score is
+-- never recomputed, and every fixture that writes a 0 does so on additive-only rubrics, where the
+-- untouched score is 0 anyway.
 CREATE OR REPLACE FUNCTION public._recompute_submission_review_on_complete_or_release()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -698,6 +707,28 @@ BEGIN
     WHERE rp.rubric_id = NEW.rubric_id
       AND (rp.is_individual_grading OR rp.is_assign_to_student)
   ) THEN
+    PERFORM public._submission_review_recompute_scores(NEW.id);
+  ELSIF NEW.total_score IS NOT DISTINCT FROM OLD.total_score
+    AND coalesce(NEW.total_score, 0) = 0
+    AND EXISTS (
+      SELECT 1 FROM public.rubric_criteria c
+      WHERE c.rubric_id = NEW.rubric_id
+        AND NOT c.is_additive
+        AND NOT coalesce(c.is_deduction_only, false)
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM public.submission_comments sc
+      WHERE sc.submission_review_id = NEW.id AND sc.deleted_at IS NULL
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM public.submission_file_comments sfc
+      WHERE sfc.submission_review_id = NEW.id AND sfc.deleted_at IS NULL
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM public.submission_artifact_comments sac
+      WHERE sac.submission_review_id = NEW.id AND sac.deleted_at IS NULL
+    )
+  THEN
     PERFORM public._submission_review_recompute_scores(NEW.id);
   END IF;
   RETURN NULL;
@@ -717,7 +748,7 @@ CREATE TRIGGER submission_reviews_recompute_on_complete_or_release
   EXECUTE FUNCTION public._recompute_submission_review_on_complete_or_release();
 
 COMMENT ON TRIGGER submission_reviews_recompute_on_complete_or_release ON public.submission_reviews IS
-  'Recompute the scores of a split-rubric review when it becomes completed or released, so a review nobody wrote to (only uncommented deduct-from-total criteria) stores full credit and per-student lines instead of the insert hook''s 0.';
+  'Recompute the scores of a review when it becomes completed or released, so a review nobody wrote to (only uncommented deduct-from-total criteria) stores full credit instead of the insert hook''s 0. Covers every split-rubric review, and a standard-rubric review whose total_score is 0, unchanged by the statement, with a deduct-from-total criterion and no live comment.';
 
 ----------------------------------------------------------------------------------------------
 -- 3c. assignments.total_points: the cap of every capped grading review on the assignment.
