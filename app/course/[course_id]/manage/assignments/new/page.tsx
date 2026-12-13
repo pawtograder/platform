@@ -73,6 +73,7 @@ export default function NewAssignmentPage() {
         // it the insert leaves git_provider to its database default, as before #1091.
         const isForgejo = isCode && cloudWorkspacesOn && getValues("git_provider") === "forgejo";
         const willCreateRepos = !isNoRepo;
+        const createsGraderRepo = !isForgejo || !!course?.github_org;
 
         // Validate the fork/source autograder agreement BEFORE inserting anything.
         // assignment-create-handout-repo rejects this mismatch, but by then the
@@ -134,7 +135,9 @@ export default function NewAssignmentPage() {
           title: "Creating Assignment",
           description: willCreateRepos
             ? isForgejo
-              ? "Creating the handout repository on Forgejo... This may take a few moments."
+              ? createsGraderRepo
+                ? "Creating the handout repository on Forgejo and the grader repository on GitHub... This may take a few moments."
+                : "Creating the handout repository on Forgejo... This may take a few moments."
               : "Creating GitHub repositories for handout and grader... This may take a few moments."
             : "Setting up assignment...",
           type: "loading"
@@ -302,9 +305,9 @@ export default function NewAssignmentPage() {
                 { assignment_id: data.id, class_id: Number.parseInt(course_id as string) },
                 supabase
               );
-              // assignment-create-solution-repo refuses Forgejo; the instructor picks a GitHub grader repo on the
-              // Autograder page, where this form now lands.
-              if (!isForgejo) {
+              // A Forgejo assignment's grader repo is on GitHub (D6), in the course's GitHub org. A course with no
+              // GitHub org has nowhere to create it, so the instructor picks one on the Autograder page instead.
+              if (createsGraderRepo) {
                 await assignmentCreateSolutionRepo(
                   { assignment_id: data.id, class_id: Number.parseInt(course_id as string) },
                   supabase
@@ -319,7 +322,9 @@ export default function NewAssignmentPage() {
               title: "Assignment Created Successfully",
               description: willCreateRepos
                 ? isForgejo
-                  ? "The handout repository has been created on Forgejo. Student repositories are created on release."
+                  ? createsGraderRepo
+                    ? "The handout repository has been created on Forgejo and the grader repository on GitHub. Student repositories are created on release."
+                    : "The handout repository has been created on Forgejo. Student repositories are created on release."
                   : "GitHub repositories have been created and the assignment is ready."
                 : isCode
                   ? "The assignment is ready."
@@ -357,7 +362,7 @@ export default function NewAssignmentPage() {
       }
       await create();
     },
-    [cloudWorkspacesOn, errorRole, course_id, getValues, mutateAsync, revalidateServerCaches]
+    [cloudWorkspacesOn, course?.github_org, errorRole, course_id, getValues, mutateAsync, revalidateServerCaches]
   );
   const selectedGitProvider = useSelectedGitProvider(form);
   const isForgejoSelected = cloudWorkspacesOn && selectedGitProvider === "forgejo";
@@ -369,7 +374,10 @@ export default function NewAssignmentPage() {
         {isForgejoSelected ? "Forgejo" : "GitHub"} repository created for them to submit their work, and a new gradebook
         column will be created to track grades. After creating the assignment, you will be able to customize the grading
         configuration further and edit the handout and grader repositories.
-        {isForgejoSelected && " The grader repository stays on GitHub, and you choose it on the Autograder page."}
+        {isForgejoSelected &&
+          (course?.github_org
+            ? ` The grader repository stays on GitHub and is created in ${course.github_org}.`
+            : " The grader repository stays on GitHub, and you choose it on the Autograder page.")}
       </Text>
       <CreateAssignment form={form} onSubmit={onSubmit} />
     </Box>

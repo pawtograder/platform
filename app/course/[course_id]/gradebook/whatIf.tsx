@@ -1,5 +1,5 @@
 import Markdown from "@/components/ui/markdown";
-import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { REPORT_BLOCK_ATTRIBUTE, ReportBlock } from "@/components/bugReport/ReportBlock";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { useCourseFeature, useGradebookWhatIfFeatureEnabled } from "@/hooks/useCourseFeatures";
@@ -18,7 +18,10 @@ import {
 } from "@/hooks/useGradebook";
 import { StudentSubmissionFeedbackProvider, useAssignmentFeedbackSummary } from "@/hooks/useStudentSubmissionFeedback";
 import {
+  activeSubmissionHref,
   AssignmentFeedbackSummary,
+  displayedScoreIsActiveSubmissions,
+  otherSubmissionAdjective,
   priorGradedSubmissionMessage,
   submissionHref
 } from "@/lib/studentSubmissionFeedback";
@@ -184,7 +187,14 @@ function WhatIfScoreCell({
   }
   const showMaxScore = hasNumericScore && column.max_score != null;
   const priorGradedMessage = feedback
-    ? priorGradedSubmissionMessage(feedback, { showingWhatIf: isShowingWhatIf })
+    ? priorGradedSubmissionMessage(feedback, {
+        scoreIsActiveSubmissions: displayedScoreIsActiveSubmissions({
+          showingWhatIf: isShowingWhatIf,
+          showingOverride: studentGrade?.score_override != null,
+          showingNumericScore: studentGrade?.score != null,
+          dependsOnOtherColumns: dependsOnGradebookColumns(column)
+        })
+      })
     : null;
   // Screen readers get the value in words. "5/100" is at best ambiguous read as
   // "5 slash 100"; a status word paired with a max is actively wrong, so the max
@@ -244,10 +254,14 @@ function WhatIfScoreCell({
           SpokenValue below already reads the score as a phrase. */}
       {column.render_expression && <chakra.span aria-hidden="true">(</chakra.span>}
       {priorGradedMessage && (
-        // The gradebook score is the active submission's. When an earlier submission was graded,
-        // its score is one hover (or focus) away so a resubmission does not hide it.
-        <Tooltip content={priorGradedMessage} showArrow>
+        // The gradebook score is the active submission's. When another submission was graded, its
+        // score is one hover (or focus) away so a resubmission does not hide it. The message holds
+        // that score, and grades are kept out of bug reports structurally, so both the button
+        // (whose aria-label carries it) and the tooltip text are blocked. The text gets its own
+        // marker because tooltip content renders beside the button, or in a portal, not inside it.
+        <Tooltip content={<ReportBlock>{priorGradedMessage}</ReportBlock>} showArrow>
           <IconButton
+            {...{ [REPORT_BLOCK_ATTRIBUTE]: "" }}
             aria-label={priorGradedMessage}
             size="2xs"
             variant="ghost"
@@ -287,13 +301,18 @@ function WhatIfScoreCell({
 }
 
 function canEditColumn(column: GradebookColumn) {
+  return !dependsOnGradebookColumns(column);
+}
+
+/** Whether a column is calculated from other gradebook columns. */
+function dependsOnGradebookColumns(column: GradebookColumn) {
   const deps = column.dependencies;
-  return !(
+  return Boolean(
     deps &&
-    typeof deps === "object" &&
-    "gradebook_columns" in deps &&
-    Array.isArray((deps as { gradebook_columns?: number[] }).gradebook_columns) &&
-    (deps as { gradebook_columns?: number[] }).gradebook_columns!.length > 0
+      typeof deps === "object" &&
+      "gradebook_columns" in deps &&
+      Array.isArray((deps as { gradebook_columns?: number[] }).gradebook_columns) &&
+      (deps as { gradebook_columns?: number[] }).gradebook_columns!.length > 0
   );
 }
 
@@ -435,9 +454,11 @@ function GradebookCard({
   const whatIfIncompleteValues = whatIfController.getIncompleteValues(column.id);
   const incompleteValues = whatIfIncompleteValues ?? studentGrade?.incomplete_values;
   const hasIncompleteValues = incompleteValues && Object.keys(incompleteValues).length > 0;
-  const linkToAssignment = useLinkToAssignment(column.id, private_profile_id);
+  const initialLinkToAssignment = useLinkToAssignment(column.id, private_profile_id);
   const assignmentIds = useAssignmentIdsForColumn(column.id);
   const feedback = useAssignmentFeedbackSummary(assignmentIds);
+  // The gradebook's submission map is loaded once; the feedback summary follows resubmissions.
+  const linkToAssignment = activeSubmissionHref(column.class_id, feedback, initialLinkToAssignment);
   const priorGraded = feedback?.latestPriorGraded;
 
   return (
@@ -506,9 +527,10 @@ function GradebookCard({
                 fontSize="sm"
                 href={submissionHref(column.class_id, feedback.assignmentId, priorGraded.submissionId)}
                 target="_blank"
-                aria-label={`View feedback on earlier submission #${priorGraded.ordinal} for ${column.name}`}
+                aria-label={`View feedback on ${otherSubmissionAdjective(priorGraded)} submission #${priorGraded.ordinal} for ${column.name}`}
               >
-                <Icon as={LuHistory} /> View feedback on earlier submission #{priorGraded.ordinal}
+                <Icon as={LuHistory} />{" "}
+                {`View feedback on ${otherSubmissionAdjective(priorGraded)} submission #${priorGraded.ordinal}`}
               </Link>
             )}
           </VStack>

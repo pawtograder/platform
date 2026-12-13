@@ -2760,6 +2760,11 @@ WS_NS=(--set coderBootstrap.workspaceNamespace=pawtograder-ws
   --set 'coder.coder.serviceAccount.workspaceNamespaces[0].workspacePerms=true')
 
 apps_has "apps: the shipped overlay renders" yes "kind: Deployment"
+apps_refused "apps: Coder token rotation needs its Secret in envFromSecrets" \
+  "pawtograder-coder-api in edgeFunctions.envFromSecrets" --set coderTokenRotation.enabled=true
+apps_has "apps: Coder token rotation may restart only the functions Deployments" yes \
+  'resourceNames: ["pawtograder-functions"]' --set coderTokenRotation.enabled=true \
+  --set 'edgeFunctions.envFromSecrets={pawtograder-coder-api}'
 apps_refused "apps: postgres-meta reachable from jobs is refused" \
   "stops their pods reaching postgres-meta" --set meta.enabled=true
 apps_refused "apps: Studio reachable from jobs is refused" \

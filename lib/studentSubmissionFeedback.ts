@@ -21,10 +21,18 @@ export type StudentSubmissionFeedbackRow = {
   assignment_total_points: number | null;
 };
 
+/**
+ * When a submission was created relative to the active one. The submission history lets a student
+ * reactivate an older submission, so a non-active submission can be newer than the active one.
+ * `"other"` means there is no active submission to compare with.
+ */
+export type SubmissionRelationToActive = "active" | "earlier" | "newer" | "other";
+
 export type GradedSubmissionSummary = {
   submissionId: number;
   ordinal: number;
   isActive: boolean;
+  relationToActive: SubmissionRelationToActive;
   /** Hand-graded total the student sees for this submission, or null when no score is released. */
   score: number | null;
   releasedAt: string | null;
@@ -37,7 +45,10 @@ export type AssignmentFeedbackSummary = {
   active: { submissionId: number; ordinal: number; hasFeedback: boolean } | null;
   /** Every submission with released feedback, newest first by creation time. */
   graded: GradedSubmissionSummary[];
-  /** The newest graded submission that is not the active one, if any. */
+  /**
+   * The newest graded submission that is not the active one, if any. Despite the name, it can be
+   * newer than the active submission; read `relationToActive` before calling it "earlier".
+   */
   latestPriorGraded: GradedSubmissionSummary | null;
 };
 
@@ -94,6 +105,19 @@ export function summarizeStudentSubmissionFeedback(
       compareTimestamps(b.created_at, a.created_at) ||
       b.submission_id - a.submission_id
   );
+  // The active submission per assignment, so each graded row can say whether it came before or
+  // after it. Rows are sorted newest first, so a row seen before the active one is newer.
+  const activeByAssignment = new Map<number, StudentSubmissionFeedbackRow>();
+  for (const row of sorted) {
+    if (row.is_active && !activeByAssignment.has(row.assignment_id)) activeByAssignment.set(row.assignment_id, row);
+  }
+  const relationToActive = (row: StudentSubmissionFeedbackRow): SubmissionRelationToActive => {
+    const active = activeByAssignment.get(row.assignment_id);
+    if (!active) return "other";
+    if (active.submission_id === row.submission_id) return "active";
+    const order = compareTimestamps(row.created_at, active.created_at) || row.submission_id - active.submission_id;
+    return order < 0 ? "earlier" : "newer";
+  };
   for (const row of sorted) {
     let summary = byAssignment.get(row.assignment_id);
     if (!summary) {
@@ -118,6 +142,7 @@ export function summarizeStudentSubmissionFeedback(
         submissionId: row.submission_id,
         ordinal: row.ordinal,
         isActive: row.is_active,
+        relationToActive: relationToActive(row),
         score: gradingScore(row, privateProfileId),
         releasedAt: row.grading_released_at
       };
@@ -143,28 +168,100 @@ export function submissionHref(
 }
 
 /**
- * Hover text for the gradebook indicator shown when an earlier (non-active) submission has
- * released feedback. The gradebook score always comes from the active submission, so the text says
- * which submission the shown score belongs to and what the earlier one received.
+ * How to refer to a non-active submission with feedback: "earlier" or "newer" when it can be
+ * placed relative to the active submission, otherwise "other".
+ */
+export function otherSubmissionAdjective(submission: GradedSubmissionSummary): "earlier" | "newer" | "other" {
+  return submission.relationToActive === "earlier" || submission.relationToActive === "newer"
+    ? submission.relationToActive
+    : "other";
+}
+
+/**
+ * Feedback summary for a gradebook column, from the summaries of one student's assignments. Only a
+ * column that reports on exactly one assignment gets one: a column calculated from several
+ * assignments shows an aggregate score that belongs to no single submission.
+ */
+export function feedbackSummaryForColumn(
+  summaries: Map<number, AssignmentFeedbackSummary> | undefined,
+  assignmentIds: readonly number[]
+): AssignmentFeedbackSummary | undefined {
+  if (!summaries || assignmentIds.length !== 1) return undefined;
+  return summaries.get(assignmentIds[0]);
+}
+
+/**
+ * Where "View Submission" should point for a gradebook column. The feedback summary refreshes when a
+ * student resubmits or changes the active submission, while the gradebook's submission map is only
+ * loaded once, so the summary's active submission wins whenever there is one.
+ */
+export function activeSubmissionHref(
+  courseId: number | string,
+  feedback: AssignmentFeedbackSummary | undefined,
+  fallback: string | null
+): string | null {
+  if (feedback?.active) return submissionHref(courseId, feedback.assignmentId, feedback.active.submissionId);
+  return fallback;
+}
+
+/** What a gradebook cell is showing, as far as it decides whose score that is. */
+export type DisplayedScoreProvenance = {
+  /** A hypothetical What If value is shown. */
+  showingWhatIf: boolean;
+  /** An instructor's score override is shown. */
+  showingOverride: boolean;
+  /** The cell shows a numeric score, not a status such as "Submitted" or "Missing". */
+  showingNumericScore: boolean;
+  /** The column is calculated from other gradebook columns as well as the assignment. */
+  dependsOnOtherColumns: boolean;
+};
+
+/**
+ * Whether the score a gradebook cell shows is known to be the active submission's: a computed
+ * numeric score from a column that reports on the assignment alone.
+ */
+export function displayedScoreIsActiveSubmissions(provenance: DisplayedScoreProvenance): boolean {
+  return (
+    !provenance.showingWhatIf &&
+    !provenance.showingOverride &&
+    provenance.showingNumericScore &&
+    !provenance.dependsOnOtherColumns
+  );
+}
+
+/**
+ * Hover text for the gradebook indicator shown when a non-active submission has released
+ * feedback. It says what the other submission received and, when the caller knows the shown score
+ * is the active submission's, which submission the shown score belongs to.
+ *
+ * The RPC reports whether feedback was released, not whether grading happened, so an active
+ * submission without released feedback is described as such rather than as ungraded.
  */
 export function priorGradedSubmissionMessage(
   summary: AssignmentFeedbackSummary,
-  { showingWhatIf = false }: { showingWhatIf?: boolean } = {}
+  { scoreIsActiveSubmissions = false }: { scoreIsActiveSubmissions?: boolean } = {}
 ): string | null {
   const prior = summary.latestPriorGraded;
   if (!prior) return null;
   // The submission's own point total, not the gradebook column's maximum: a column that depends on
   // an assignment can be scaled to a different maximum.
   const outOf = summary.totalPoints != null ? `/${summary.totalPoints}` : "";
+  const which = `Your ${otherSubmissionAdjective(prior)} submission #${prior.ordinal}`;
   const priorPart =
     prior.score != null
-      ? `Your earlier submission #${prior.ordinal} was graded ${prior.score}${outOf}, and its feedback is available.`
-      : `Your earlier submission #${prior.ordinal} has feedback available.`;
+      ? `${which} was graded ${prior.score}${outOf}, and its feedback is available.`
+      : `${which} has feedback available.`;
   const active = summary.active;
-  // A What If value is hypothetical, so the shown score is not the active submission's.
-  if (!active || showingWhatIf) return priorPart;
-  const activePart = active.hasFeedback
-    ? `The score shown is for your active submission #${active.ordinal}.`
-    : `The score shown is for your active submission #${active.ordinal}, which has not been graded yet.`;
-  return `${priorPart} ${activePart}`;
+  if (!active) return priorPart;
+  let activePart: string | null;
+  if (scoreIsActiveSubmissions) {
+    activePart = active.hasFeedback
+      ? `The score shown is for your active submission #${active.ordinal}.`
+      : `The score shown is for your active submission #${active.ordinal}, which has no released feedback yet.`;
+  } else {
+    // The shown value may be an override, a What If value, a status, or a calculation over other
+    // columns, so say nothing about it; the active submission's release state is still accurate.
+    activePart = active.hasFeedback ? null : `Your active submission #${active.ordinal} has no released feedback yet.`;
+  }
+  return activePart ? `${priorPart} ${activePart}` : priorPart;
 }

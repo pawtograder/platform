@@ -224,14 +224,78 @@ It should list `owner` among the roles. A 401 means the token is wrong,
 expired or removed. Then open a workspace from an assignment page in a course
 with Cloud Workspaces on.
 
+### Alerts
+
+On every scrape, the `metrics` function asks Coder about the
+`CODER_API_TOKEN` its own pod holds and exports two gauges per pod:
+`pawtograder_coder_api_token_authenticated` (0 when the token is missing,
+expired or deleted) and `pawtograder_coder_api_token_expires_at_seconds`,
+labeled with `token_name`. If Coder doesn't answer, both are absent rather
+than 0. With `coder.enabled` and `monitoring.prometheusRules.enabled`, the
+chart alerts on them:
+
+| Alert                                  | Severity | Fires when                                                              |
+| -------------------------------------- | -------- | ----------------------------------------------------------------------- |
+| `PawtograderCoderApiTokenRejected`     | critical | Any functions pod's token has been rejected for 2m                      |
+| `PawtograderCoderApiTokenExpiringSoon` | warning  | Any pod's token expires in under 30 days                                |
+| `PawtograderCoderApiTokenExpiring`     | critical | Any pod's token expires in under 7 days                                 |
+| `PawtograderCoderTokenRotationFailed`  | warning  | The newest rotation Job failed (only with `coderTokenRotation.enabled`) |
+
+To read the gauges from one pod (staging's edge `/metrics` has no token):
+
+```bash
+kubectl -n "$NS" port-forward deploy/pawtograder-functions 18081:9000 >/dev/null & pf=$!
+sleep 3
+curl -fsS http://127.0.0.1:18081/metrics | grep '^pawtograder_coder_api_token'
+kill "$pf"
+```
+
 ### Rotate it
 
-The token expires on its own date, whatever the cap is, so put that date on a
-calendar. Rotate well before it: mint a new token (the block above, which
-dates the name), force the sync, restart both Deployments, run the check, and
-only then remove the old token, as the owner, under Account > Tokens in
-Coder's UI or with `coder tokens remove <old name>`. Removing it first breaks
-every workspace open until the restart finishes.
+With `coderTokenRotation.enabled`, CronJob `pawtograder-coder-token-rotation`
+rotates the token on the first of each month. It signs in as the owner from
+`pawtograder-coder-admin` and mints `pawtograder-edge-functions-<YYYYMMDDHHMM>`
+with the `coder.maxAdminTokenLifetime` lifetime. It checks that the new token
+authenticates as an owner and writes it to Secret `pawtograder-coder-api`.
+Then it restarts every functions Deployment and waits for each rollout. It
+checks the token again, and only then deletes the owner's other tokens whose
+names start with `pawtograder-edge-functions`. A failure at any step stops the
+Job before that deletion, so the old token keeps working. The Job's log names
+the step, and `PawtograderCoderTokenRotationFailed` fires. A token minted by a
+failed run is deleted by the next run that succeeds.
+
+The Job writes `pawtograder-coder-api` itself, so the ExternalSecret from
+[Mint and store it](#mint-and-store-it) must go first. ESO would put the
+OpenBao value back at its next refresh, so the Job refuses to run while
+anything owns the Secret. To switch, orphan the Secret (the functions keep
+their current token), upgrade with `coderTokenRotation.enabled: true`, and run
+the Job once by hand:
+
+```bash
+kubectl -n "$NS" delete externalsecret pawtograder-coder-api --cascade=orphan
+kubectl -n "$NS" get secret pawtograder-coder-api -o jsonpath='{.metadata.ownerReferences}'   # expect nothing
+```
+
+The OpenBao path `kv/apps/pawtograder/coder-api-<env>` isn't read after
+that. A namespace rebuilt without the Secret gets it from the first run.
+
+To rotate now, for example after a `PawtograderCoderApiTokenRejected` page or
+a leaked token, run the same Job by hand. Keep the name prefix: the failure
+alert matches on it, and a manual run that succeeds clears it.
+
+```bash
+job=pawtograder-coder-token-rotation-manual-$(date +%s)
+kubectl -n "$NS" create job "$job" --from=cronjob/pawtograder-coder-token-rotation
+kubectl -n "$NS" logs -f "job/$job"
+kubectl -n "$NS" wait "job/$job" --for=condition=complete --timeout=30m
+```
+
+Without the CronJob, the token expires on its own date, whatever the cap is,
+so put that date on a calendar. Rotate well before it: mint a new token (the
+block above, which dates the name), force the sync, restart both Deployments,
+run the check, and only then remove the old token, as the owner, under
+Account > Tokens in Coder's UI or with `coder tokens remove <old name>`.
+Removing it first breaks every workspace open until the restart finishes.
 
 ## Forgejo
 

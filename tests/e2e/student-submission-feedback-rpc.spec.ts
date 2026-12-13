@@ -157,11 +157,92 @@ test.describe("get_student_submission_feedback", () => {
     expect(rows.filter((r) => r.has_released_feedback)).toEqual([]);
   });
 
-  async function callAs(user: TestingUser, profileId: string) {
+  test("a group submission's page also lists the viewer's earlier individual submissions, not a partner's", async () => {
+    // The student was graded on an individual submission, then joined a group with a partner who
+    // also had an individual submission. Its own assignment and users, so the rows above are untouched.
+    const suffix = `${Date.now().toString(36)}-group`;
+    const groupAssignment = await insertAssignment({
+      class_id: classId,
+      due_date: addDays(new Date(), 1).toISOString(),
+      name: `E2E Feedback Group ${suffix}`,
+      assignment_slug: `e2e-feedback-group-${suffix}`
+    });
+    const [soloStudent, partner] = await Promise.all(
+      ["solo", "partner"].map((who) =>
+        createUserInClass({
+          role: "student",
+          class_id: classId,
+          name: `E2E Feedback ${who} ${suffix}`,
+          email: `e2e-feedback-${who}-${suffix}@pawtograder.net`
+        })
+      )
+    );
+    const soloIndividual = await insertPreBakedSubmission({
+      assignment_id: groupAssignment.id,
+      class_id: classId,
+      student_profile_id: soloStudent.private_profile_id,
+      repositorySuffix: `feedback-solo-${classId}`
+    });
+    await releaseGrading(soloIndividual.grading_review_id, 55);
+    const partnerIndividual = await insertPreBakedSubmission({
+      assignment_id: groupAssignment.id,
+      class_id: classId,
+      student_profile_id: partner.private_profile_id,
+      repositorySuffix: `feedback-partner-${classId}`
+    });
+    await releaseGrading(partnerIndividual.grading_review_id, 66);
+
+    const { data: group, error: groupError } = await supabase
+      .from("assignment_groups")
+      .insert({ assignment_id: groupAssignment.id, class_id: classId, name: `fb${suffix.slice(0, 8)}` })
+      .select("id")
+      .single();
+    if (groupError) throw new Error(`Failed to create group: ${groupError.message}`);
+    const { error: membersError } = await supabase.from("assignment_groups_members").insert(
+      [soloStudent, partner].map((m) => ({
+        assignment_group_id: group.id,
+        assignment_id: groupAssignment.id,
+        class_id: classId,
+        profile_id: m.private_profile_id,
+        added_by: instructor.private_profile_id
+      }))
+    );
+    if (membersError) throw new Error(`Failed to add group members: ${membersError.message}`);
+    const groupSubmission = await insertPreBakedSubmission({
+      assignment_id: groupAssignment.id,
+      class_id: classId,
+      assignment_group_id: group.id,
+      repositorySuffix: `feedback-group-${classId}`
+    });
+
+    // What the submission page asks for when a student views their group submission.
+    const viewerRows = await callAs(soloStudent, soloStudent.private_profile_id, {
+      p_assignment_id: groupAssignment.id,
+      p_assignment_group_id: group.id
+    });
+    expect(new Set(viewerRows.map((r) => r.submission_id))).toEqual(
+      new Set([groupSubmission.submission_id, soloIndividual.submission_id])
+    );
+    expect(viewerRows.find((r) => r.submission_id === groupSubmission.submission_id)?.is_active).toBe(true);
+
+    // Staff viewing the group submission pass the group only: the group's rows, no one's individual ones.
+    const staffRows = await callAs(instructor, null, {
+      p_assignment_id: groupAssignment.id,
+      p_assignment_group_id: group.id
+    });
+    expect(staffRows.map((r) => r.submission_id)).toEqual([groupSubmission.submission_id]);
+  });
+
+  async function callAs(
+    user: TestingUser,
+    profileId: string | null,
+    extra: { p_assignment_id?: number; p_assignment_group_id?: number } = {}
+  ) {
     const client = await createAuthenticatedClient(user);
     const { data, error } = await client.rpc("get_student_submission_feedback", {
       p_class_id: classId,
-      p_student_profile_id: profileId
+      ...(profileId ? { p_student_profile_id: profileId } : {}),
+      ...extra
     });
     if (error) throw new Error(`get_student_submission_feedback failed: ${error.message}`);
     return data ?? [];
