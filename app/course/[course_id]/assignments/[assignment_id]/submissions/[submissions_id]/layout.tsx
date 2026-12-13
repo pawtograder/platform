@@ -91,6 +91,7 @@ import {
 import SelfReviewDueDateInformation from "@/components/ui/self-review-due-date-information";
 import { SubmissionLandingContext } from "@/components/submissions/submission-landing-context";
 import { useStudentSubmissionFeedback } from "@/hooks/useStudentSubmissionFeedback";
+import { clickReplacesLanding, isSubmissionIndexPath, submissionLandingTab } from "@/lib/submissionLanding";
 import { submissionHref } from "@/lib/studentSubmissionFeedback";
 import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
 import { ElementType as ReactElementType, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -2078,24 +2079,20 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
   const feedbackSummary = feedbackByAssignment?.get(submission.assignment_id);
   const activeSubmission = feedbackSummary?.active;
   // Released feedback on the submission being viewed: its grading review, or released comments on
-  // any non-self review (a code walk). Students land on the Grade tab whenever there is some.
-  const viewedHasReleasedFeedback = Boolean(feedbackSummary?.graded.some((g) => g.submissionId === submission.id));
+  // any non-self review (a code walk). The Grade tab shows only the grading review, so students land
+  // there only when that is released; comment-only feedback lands on Files, which shows the comments.
+  const viewedFeedback = feedbackSummary?.graded.find((g) => g.submissionId === submission.id);
   const feedbackLoaded = feedbackByAssignment !== undefined;
-  const studentLandsOnGrade =
-    !isGraderOrInstructor && (Boolean(gradingReviewForDefault?.released) || viewedHasReleasedFeedback);
   // No-submission assignments (graded manually, no artifact) have no files or autograder output,
   // so those tabs don't exist. The Grade tab is the only relevant one and gets the full screen.
   const isNoSubmissionAssignment = assignment.repo_mode === "no_submission";
-  // Default tab: students land on the Grade tab when this submission has released feedback;
-  // otherwise (and always for graders/instructors, who grade from the rubric sidebar) autograder
-  // feedback if present, else files.
-  const defaultSubPage = isNoSubmissionAssignment
-    ? "grade"
-    : studentLandsOnGrade
-      ? "grade"
-      : hasGraderOutput
-        ? "results"
-        : "files";
+  const defaultSubPage = submissionLandingTab({
+    isStaff: isGraderOrInstructor,
+    isNoSubmissionAssignment,
+    gradingReleased: Boolean(gradingReviewForDefault?.released) || Boolean(viewedFeedback?.gradingReleased),
+    hasReleasedFeedback: viewedFeedback !== undefined,
+    hasGraderOutput
+  });
   // repo-analytics / checks / deployments / survey aren't returned by
   // getSubmissionFilesOrResultsTab; on those pages don't fall back to the default
   // core tab, or it would render a second highlighted tab alongside the real one.
@@ -2176,18 +2173,18 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
   }, [assignment, isGraderOrInstructor, submitter, submission]);
   // The index page's landing redirect may wait on the feedback lookup. Record any navigation the
   // user starts meanwhile (a tab, any link, including the switcher's portalled list, or Back) so
-  // that redirect never overrides it. Reset on arriving at the bare submission URL.
+  // that redirect never overrides it. Reset on arriving at the bare submission URL. Clicks that
+  // leave this tab where it is (new tab, download, external link) don't count, or the page would
+  // stay on the blank index route. The listener captures, because Next's Link cancels the default
+  // action of every click it handles, so `defaultPrevented` only reflects earlier capture handlers.
   const landingSuperseded = useRef(false);
-  const isIndexPath = SUBMISSION_INDEX_PATH.test(pathname);
+  const isIndexPath = isSubmissionIndexPath(pathname);
   useEffect(() => {
     if (isIndexPath) landingSuperseded.current = false;
   }, [isIndexPath, pathname]);
   useEffect(() => {
     const onClick = (event: MouseEvent) => {
-      const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
-      // A link to another submission's bare URL starts a fresh landing rather than overriding one.
-      if (link && !SUBMISSION_INDEX_PATH.test(new URL(link.getAttribute("href") ?? "", window.location.href).pathname))
-        landingSuperseded.current = true;
+      if (clickReplacesLanding(event, window.location)) landingSuperseded.current = true;
     };
     const onPopState = () => {
       landingSuperseded.current = true;
@@ -2202,10 +2199,10 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
   const landing = useMemo(
     () => ({
       ready: isGraderOrInstructor || Boolean(gradingReviewForDefault?.released) || feedbackLoaded,
-      landOnGrade: studentLandsOnGrade,
+      tab: defaultSubPage,
       superseded: landingSuperseded
     }),
-    [isGraderOrInstructor, gradingReviewForDefault?.released, feedbackLoaded, studentLandsOnGrade]
+    [isGraderOrInstructor, gradingReviewForDefault?.released, feedbackLoaded, defaultSubPage]
   );
   const submissionHistory = useSubmissionHistory(submission);
   const scoreProfileId = isGraderOrInstructor ? submission.profile_id : viewerProfileId;
@@ -2626,8 +2623,6 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
     </SubmissionLandingContext.Provider>
   );
 }
-
-const SUBMISSION_INDEX_PATH = /\/submissions\/\d+\/?$/;
 
 export default function SubmissionsLayoutWrapper({
   children,

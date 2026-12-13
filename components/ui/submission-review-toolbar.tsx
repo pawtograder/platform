@@ -741,43 +741,12 @@ function ReviewAssignmentActions({ showsPicker }: { showsPicker: boolean }) {
   if ((!activeReviewAssignment && !ignoreAssignedReview) || !activeSubmissionReview) {
     return null;
   }
-  // A completed assignment has nothing left to act on, so its completion line shows whichever
-  // review is on screen: a student reading their grading results still sees the self-review done.
-  if (activeReviewAssignment && activeReviewAssignment.completed_at) {
-    if (!activeReviewAssignment.completed_by) return null;
-    return (
-      <Text fontSize="sm" color="fg.muted">
-        {isStudent
-          ? `${rubric?.name ?? "Review"} completed on `
-          : `Your ${rubric?.name ?? ""} review was completed on `}
-        <span data-visual-test="transparent" data-visual-placeholder="review-status">
-          <TimeZoneAwareDate date={activeReviewAssignment.completed_at} format="Pp" />
-        </span>{" "}
-        by <PersonName uid={activeReviewAssignment.completed_by} showAvatar={false} />
-      </Text>
-    );
-  }
 
-  if (
-    activeReviewAssignment &&
-    !ignoreAssignedReview &&
-    activeReviewAssignment.submission_review_id !== activeSubmissionReview.id
-  ) {
-    return null;
-  }
-
-  return (
-    <HStack gap={2} flexWrap="wrap" justifyContent="flex-end">
-      {activeReviewAssignment && !showsPicker && (
-        <Text fontSize="sm" display="inline-flex" gap={1} flexWrap="wrap" aria-label="Your review">
-          <Text as="span" fontWeight="semibold">
-            {rubric?.name}
-          </Text>
-          <Text as="span" color="fg.muted" display="inline-flex" gap={1}>
-            <ReviewAssignmentStatus reviewAssignmentId={activeReviewAssignment.id} />
-          </Text>
-        </Text>
-      )}
+  // Leave the assigned parts to see or grade the whole rubric, and come back. Completing an assigned
+  // part does not lift that restriction (the rubric sidebar still shows only the assigned parts), so
+  // staff keep this after completion too.
+  const fullRubricToggle = (
+    <>
       {ignoreAssignedReview && (
         <Text fontSize="sm" color="fg.muted">
           Viewing the full rubric.
@@ -801,6 +770,53 @@ function ReviewAssignmentActions({ showsPicker }: { showsPicker: boolean }) {
           Return to Assigned Review
         </Button>
       )}
+    </>
+  );
+
+  // A completed assignment has nothing left to complete, so its completion line shows whichever
+  // review is on screen: a student reading their grading results still sees the self-review done.
+  if (activeReviewAssignment && activeReviewAssignment.completed_at) {
+    const completion = activeReviewAssignment.completed_by ? (
+      <Text fontSize="sm" color="fg.muted">
+        {isStudent
+          ? `${rubric?.name ?? "Review"} completed on `
+          : `Your ${rubric?.name ?? ""} review was completed on `}
+        <span data-visual-test="transparent" data-visual-placeholder="review-status">
+          <TimeZoneAwareDate date={activeReviewAssignment.completed_at} format="Pp" />
+        </span>{" "}
+        by <PersonName uid={activeReviewAssignment.completed_by} showAvatar={false} />
+      </Text>
+    ) : null;
+    if (isStudent) return completion;
+    return (
+      <HStack gap={2} flexWrap="wrap" justifyContent="flex-end">
+        {completion}
+        {fullRubricToggle}
+      </HStack>
+    );
+  }
+
+  if (
+    activeReviewAssignment &&
+    !ignoreAssignedReview &&
+    activeReviewAssignment.submission_review_id !== activeSubmissionReview.id
+  ) {
+    return null;
+  }
+
+  return (
+    <HStack gap={2} flexWrap="wrap" justifyContent="flex-end">
+      {activeReviewAssignment && !showsPicker && (
+        <Text fontSize="sm" display="inline-flex" gap={1} flexWrap="wrap" aria-label="Your review">
+          <Text as="span" fontWeight="semibold">
+            {rubric?.name}
+          </Text>
+          <Text as="span" color="fg.muted" display="inline-flex" gap={1}>
+            <ReviewAssignmentStatus reviewAssignmentId={activeReviewAssignment.id} />
+          </Text>
+        </Text>
+      )}
+      {fullRubricToggle}
       {!ignoreAssignedReview && activeReviewAssignment && <CompleteReviewAssignmentButton size="sm" />}
     </HStack>
   );

@@ -1,5 +1,6 @@
 "use client";
 
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { Button } from "@/components/ui/button";
 import { Tooltip } from "@/components/ui/tooltip";
 import { Box, HStack, Icon, Popover, Portal, Text } from "@chakra-ui/react";
@@ -10,6 +11,11 @@ export type SubmissionHeaderNotice = {
   id: string;
   tone: "warning" | "info";
   title: string;
+  /**
+   * Detail, such as another submission's grade. Every rendering of it (strip, tooltip, popover)
+   * sits under `ReportBlock`, because the bug reporter never string-matches grades. Keep grades
+   * out of `title` and `chipLabel`, which recordings keep.
+   */
   body?: React.ReactNode;
   action?: { label: string; href: string };
   /**
@@ -56,9 +62,11 @@ export function SubmissionNoticeStrip({ notices }: { notices: SubmissionHeaderNo
               {notice.title}
             </Text>
             {notice.body && (
-              <Text flex="1 1 320px" color="colorPalette.fg">
-                {notice.body}
-              </Text>
+              <ReportBlock>
+                <Text flex="1 1 320px" color="colorPalette.fg">
+                  {notice.body}
+                </Text>
+              </ReportBlock>
             )}
             {notice.action && (
               <Button asChild size="xs" variant="outline" colorPalette={tone.palette} bg="bg">
@@ -99,7 +107,12 @@ export function SubmissionNoticeChips({ notices }: { notices: SubmissionHeaderNo
               content={
                 <>
                   {notice.title}
-                  {notice.body ? <> {notice.body}</> : null}
+                  {notice.body ? (
+                    <>
+                      {" "}
+                      <ReportBlock>{notice.body}</ReportBlock>
+                    </>
+                  ) : null}
                 </>
               }
             >
@@ -128,7 +141,11 @@ export function SubmissionNoticeChips({ notices }: { notices: SubmissionHeaderNo
                   </Popover.Arrow>
                   <Popover.Body fontSize="sm">
                     <Text fontWeight="semibold">{notice.title}</Text>
-                    {notice.body && <Text color="fg.muted">{notice.body}</Text>}
+                    {notice.body && (
+                      <ReportBlock>
+                        <Text color="fg.muted">{notice.body}</Text>
+                      </ReportBlock>
+                    )}
                   </Popover.Body>
                 </Popover.Content>
               </Popover.Positioner>

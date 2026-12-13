@@ -1,6 +1,7 @@
 import {
   activeSubmissionHref,
   AssignmentFeedbackSummary,
+  displayedGradingScore,
   displayedScoreIsActiveSubmissions,
   feedbackSummaryForColumn,
   otherSubmissionAdjective,
@@ -376,5 +377,49 @@ describe("activeSubmissionHref", () => {
     expect(activeSubmissionHref(5, undefined, fallback)).toBe(fallback);
     expect(activeSubmissionHref(5, { ...summary, active: null }, fallback)).toBe(fallback);
     expect(activeSubmissionHref(5, undefined, null)).toBeNull();
+  });
+});
+
+describe("gradingReleased", () => {
+  it("tells a released grade apart from feedback that is only comments on another review", () => {
+    const summary = summarizeStudentSubmissionFeedback(
+      [
+        row({ submission_id: 2, ordinal: 2, has_released_feedback: true, grading_review_released: false }),
+        row({
+          submission_id: 1,
+          ordinal: 1,
+          created_at: "2026-11-01T00:00:00Z",
+          has_released_feedback: true,
+          grading_review_released: true,
+          grading_total_score: 80
+        })
+      ],
+      "student"
+    ).get(10)!;
+    expect(summary.graded.map((g) => [g.submissionId, g.gradingReleased])).toEqual([
+      [2, false],
+      [1, true]
+    ]);
+  });
+});
+
+describe("displayedGradingScore", () => {
+  const split = { total_score: 90, per_student_grading_totals: { a: 90, b: 70 }, individual_scores: null };
+
+  it("shows each student their own total from a split review", () => {
+    expect(displayedGradingScore(split, "b")).toBe(70);
+  });
+
+  it("shows no score for a split review when there is no one student", () => {
+    expect(displayedGradingScore(split, null)).toBeNull();
+    expect(
+      displayedGradingScore({ ...split, per_student_grading_totals: {}, individual_scores: { a: 3 } }, null)
+    ).toBeNull();
+  });
+
+  it("shows the shared total of an unsplit review when there is no one student", () => {
+    expect(
+      displayedGradingScore({ total_score: 85, per_student_grading_totals: {}, individual_scores: null }, null)
+    ).toBe(85);
   });
 });

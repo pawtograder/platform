@@ -9,9 +9,8 @@ import { useAssignmentController } from "@/hooks/useAssignment";
 import { useClassProfiles, useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
 import { useAssignmentDueDate, useCourse, useCourseController } from "@/hooks/useCourseController";
 import { activateSubmission } from "@/lib/edgeFunctions";
-import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
 import { graderResultIndicatesFailure } from "@/lib/graderResultStatus";
-import { submissionHref } from "@/lib/studentSubmissionFeedback";
+import { displayedGradingScore, submissionHref } from "@/lib/studentSubmissionFeedback";
 import type { BroadcastMessage } from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
 import {
@@ -27,7 +26,16 @@ import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import { FaBell, FaCheckCircle, FaChevronDown } from "react-icons/fa";
 
-export type SubmissionStatusChip = { key: string; label: string; colorPalette: string };
+export type SubmissionStatusChip = {
+  key: string;
+  label: string;
+  colorPalette: string;
+  /**
+   * The label carries a grade. The bug reporter never string-matches grades, so `StatusChips`
+   * renders such a chip under `ReportBlock`, which keeps it out of recordings.
+   */
+  hasGrade?: boolean;
+};
 
 type SubmissionLike = Pick<SubmissionWithGraderResultsAndReview, "id" | "is_active" | "is_not_graded"> & {
   submission_reviews?: SubmissionWithGraderResultsAndReview["submission_reviews"] | null;
@@ -59,12 +67,15 @@ export function submissionStatusChips(
   const rawReview = sub.submission_reviews ?? null;
   const review = opts.hideUnreleased && rawReview && !rawReview.released ? null : rawReview;
   if (review?.completed_at) {
-    const score = getDisplayedGradingTotalForStudent(review, opts.scoreProfileId ?? "") ?? review.total_score;
+    // Staff on a group submission have no one student (profile_id is null): a split-graded review
+    // then has no single score, so the chip says "Graded" without one.
+    const score = displayedGradingScore(review, opts.scoreProfileId);
     const total = opts.totalPoints ?? null;
     chips.push({
       key: "graded",
       label: score == null ? "Graded" : total == null ? `Graded ${score}` : `Graded ${score}/${total}`,
-      colorPalette: "blue"
+      colorPalette: "blue",
+      hasGrade: true
     });
     if (opts.isStaff && !review.released) {
       chips.push({ key: "unreleased", label: "Not released", colorPalette: "gray" });
@@ -81,11 +92,14 @@ export function submissionStatusChips(
 export function StatusChips({ chips, size = "md" }: { chips: SubmissionStatusChip[]; size?: "sm" | "md" }) {
   return (
     <>
-      {chips.map((chip) => (
-        <Badge key={chip.key} colorPalette={chip.colorPalette} variant="subtle" size={size} borderRadius="full">
-          {chip.label}
-        </Badge>
-      ))}
+      {chips.map((chip) => {
+        const badge = (
+          <Badge key={chip.key} colorPalette={chip.colorPalette} variant="subtle" size={size} borderRadius="full">
+            {chip.label}
+          </Badge>
+        );
+        return chip.hasGrade ? <ReportBlock key={chip.key}>{badge}</ReportBlock> : badge;
+      })}
     </>
   );
 }
