@@ -49,6 +49,41 @@ async function recompute(reviewId: number): Promise<ReviewRow> {
   return readReview(reviewId);
 }
 
+async function kickGradebookWorker(): Promise<void> {
+  try {
+    await supabase.rpc("invoke_gradebook_recalculation_background_task");
+  } catch (error) {
+    console.warn("Failed to invoke gradebook recalculation background RPC:", error);
+  }
+  const edgeSecret = process.env.EDGE_FUNCTION_SECRET || process.env.EDGE_FUNCTION_SECRET_OVERRIDE;
+  if (edgeSecret) {
+    await supabase.functions
+      .invoke("gradebook-column-recalculate", { headers: { "x-edge-function-secret": edgeSecret } })
+      .catch((error) => console.warn("Failed to invoke gradebook recalculation edge function:", error));
+  }
+}
+
+/** The student's private gradebook cell for the assignment's auto-created column. */
+async function readAssignmentCell(assignment: Assignment, studentProfileId: string): Promise<number | null> {
+  const { data: column, error: columnError } = await supabase
+    .from("gradebook_columns")
+    .select("id")
+    .eq("class_id", assignment.class_id)
+    .eq("slug", `assignment-${assignment.slug}`)
+    .single();
+  if (columnError) throw new Error(`gradebook column lookup failed: ${columnError.message}`);
+  const { data, error } = await supabase
+    .from("gradebook_column_students")
+    .select("score, score_override")
+    .eq("gradebook_column_id", column.id)
+    .eq("student_id", studentProfileId)
+    .eq("is_private", true)
+    .single();
+  if (error) throw new Error(`gradebook cell lookup failed: ${error.message}`);
+  const value = data.score_override ?? data.score;
+  return value === null ? null : Number(value);
+}
+
 /** Adds a part with one deduct-from-total criterion and one check; returns the check id. */
 async function addDeductPart(
   assignment: Assignment,
@@ -143,6 +178,27 @@ test.describe("per_student_grading_totals — submission without a group", () =>
     submissionId = submission.submission_id;
     reviewId = submission.grading_review_id;
     expect(reviewId).toBeGreaterThan(0);
+  });
+
+  test("completing a review nobody wrote to stores full credit without any other write", async () => {
+    // submissions_after_insert_hook creates the review with total_score 0 and no per-student
+    // lines. Before 20261213120100 recomputed on completion, a grader who completed it untouched
+    // left the student at 0.
+    const untouched = await readReview(reviewId);
+    expect(untouched.per_student_grading_totals ?? {}).not.toHaveProperty(student.private_profile_id);
+
+    const { error } = await supabase
+      .from("submission_reviews")
+      .update({ completed_at: new Date().toISOString(), completed_by: instructor.private_profile_id })
+      .eq("id", reviewId);
+    expect(error).toBeNull();
+
+    const completed = await readReview(reviewId);
+    // 8 (individual part) + 5 (assign-to-student part), plus whatever the default rubric awards.
+    expect(Number(completed.total_score)).toBeGreaterThanOrEqual(13);
+    expect(Number(completed.per_student_grading_totals![student.private_profile_id])).toBe(
+      Number(completed.total_score)
+    );
   });
 
   test("uncommented deduct-from-total parts count in full, so the student's line equals total_score", async () => {
@@ -298,7 +354,14 @@ test.describe("per_student_grading_totals — group submission", () => {
     expect(Number(lines[carol.private_profile_id])).toBe(Number(lines[bob.private_profile_id]));
   });
 
-  test("a student who leaves the group loses their line", async () => {
+  test("a student who leaves the group loses their line and their gradebook cell", async () => {
+    test.setTimeout(180_000);
+    const line = Number((await readReview(reviewId)).per_student_grading_totals![carol.private_profile_id]);
+    await expect(async () => {
+      await kickGradebookWorker();
+      expect(await readAssignmentCell(assignment, carol.private_profile_id)).toBe(line);
+    }).toPass({ timeout: 60_000 });
+
     const { error } = await supabase
       .from("assignment_groups_members")
       .delete()
@@ -308,6 +371,14 @@ test.describe("per_student_grading_totals — group submission", () => {
 
     const after = await readReview(reviewId);
     expect(after.per_student_grading_totals![carol.private_profile_id]).toBeUndefined();
+
+    // The review UPDATE enqueues gradebook rows by joining the current members, which no longer
+    // include carol; the membership trigger enqueues her row itself. Without it her cell kept the
+    // group's grade.
+    await expect(async () => {
+      await kickGradebookWorker();
+      expect(await readAssignmentCell(assignment, carol.private_profile_id)).not.toBe(line);
+    }).toPass({ timeout: 60_000 });
   });
 });
 

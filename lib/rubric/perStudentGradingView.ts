@@ -156,71 +156,107 @@ export type HandGradingReviewFields = {
   individual_scores?: unknown;
 };
 
+/** Which stored score the displayed total for a grade target comes from. */
+export type GradeLedgerSource =
+  /** The student's per_student_grading_totals line: shared base + their slice + their tweak. */
+  | "per_student_line"
+  /** A legacy individual_scores slice: hand grading only, no autograde and no tweaks. */
+  | "individual_slice"
+  /** The review's total_score: autograde + all hand grading + shared tweak + every per-student tweak. */
+  | "total_score";
+
 /**
- * The hand-grading share of the DB total for `target` (null = aggregate): the displayed total minus
- * the autograder score, the shared tweak, and the per-student tweak(s) folded into that total. Uses
- * the same source order as getDisplayedGradingTotalForStudent. Because the DB total is capped and
- * floored, so is this; it is the number that makes the grade ledger add up.
+ * The displayed total for one grade target and the ledger terms it is made of. The terms always add
+ * up to the total (auto + hand + tweak + individualTweak, with auto null counted as 0), because all
+ * of them are taken from the same stored score:
+ *   - per_student_line: the student's autograde, shared tweak and own per-student tweak; hand
+ *     grading is the rest of the line.
+ *   - individual_slice: the slice is hand grading alone, so there is no autograder or adjustment
+ *     term (auto is null). The gradebook reads the same slice in this case.
+ *   - total_score: total_score carries every per-student tweak, so individualTweak is their sum
+ *     even when a single student is viewed.
+ * Because the stored totals are capped and floored, so is `hand`; it is the remainder that makes the
+ * ledger add up.
  */
-export function handGradingContributionFromReview(
+export type GradeLedgerBreakdown = {
+  source: GradeLedgerSource;
+  total: number;
+  auto: number | null;
+  hand: number;
+  tweak: number;
+  individualTweak: number;
+};
+
+/**
+ * Picks the score source for `target` (null = aggregate) in the order the gradebook uses
+ * (per_student_grading_totals, then individual_scores, then total_score) and derives every ledger
+ * term from that one choice. `autoEarned` is the autograder amount the caller shows; it defaults to
+ * the review's total_autograde_score.
+ */
+export function gradeLedgerBreakdownFromReview(
   review: HandGradingReviewFields | null | undefined,
   target: string | null,
-  /**
-   * The autograder amount the caller shows next to this number. Defaults to the review's
-   * total_autograde_score; the Grade page passes its own so its ledger terms add up exactly.
-   */
   autoEarned?: number | null
-): number | null {
+): GradeLedgerBreakdown | null {
   if (!review) return null;
-  const auto = finiteNumber(autoEarned) ?? finiteNumber(review.total_autograde_score) ?? 0;
-  const tweak = finiteNumber(review.tweak) ?? 0;
   const perStudentTweaks = numberMap(review.per_student_tweaks);
   if (target != null) {
     const line = numberMap(review.per_student_grading_totals)[target];
-    if (line !== undefined) return round2(line - auto - tweak - (perStudentTweaks[target] ?? 0));
-    // individual_scores is already a hand-only slice (no autograde or tweaks).
+    if (line !== undefined) {
+      const auto = finiteNumber(autoEarned) ?? finiteNumber(review.total_autograde_score) ?? 0;
+      const tweak = finiteNumber(review.tweak) ?? 0;
+      const individualTweak = perStudentTweaks[target] ?? 0;
+      return {
+        source: "per_student_line",
+        total: line,
+        auto,
+        hand: round2(line - auto - tweak - individualTweak),
+        tweak,
+        individualTweak
+      };
+    }
     const individual = numberMap(review.individual_scores)[target];
-    if (individual !== undefined) return round2(individual);
+    if (individual !== undefined) {
+      return {
+        source: "individual_slice",
+        total: individual,
+        auto: null,
+        hand: round2(individual),
+        tweak: 0,
+        individualTweak: 0
+      };
+    }
   }
   const total = finiteNumber(review.total_score);
   if (total === null) return null;
-  const sumPerStudent = Object.values(perStudentTweaks).reduce((a, b) => a + b, 0);
-  return round2(total - auto - tweak - sumPerStudent);
+  const auto = finiteNumber(autoEarned) ?? finiteNumber(review.total_autograde_score) ?? 0;
+  const tweak = finiteNumber(review.tweak) ?? 0;
+  const individualTweak = round2(Object.values(perStudentTweaks).reduce((x, y) => x + y, 0));
+  return {
+    source: "total_score",
+    total,
+    auto,
+    hand: round2(total - auto - tweak - individualTweak),
+    tweak,
+    individualTweak
+  };
 }
 
-/**
- * The individual (per-student) adjustment folded into the total shown for `target`: that student's
- * entry in per_student_tweaks, or for the aggregate view (null) the sum of every entry, which is
- * what total_score carries. handGradingContributionFromReview subtracts exactly this amount, so a
- * ledger showing "auto + hand + tweak + individual adjustment" reconciles with the total.
- */
-export function perStudentTweakForTarget(
-  review: Pick<HandGradingReviewFields, "per_student_tweaks"> | null | undefined,
-  target: string | null
-): number {
-  if (!review) return 0;
-  const tweaks = numberMap(review.per_student_tweaks);
-  if (target != null) return tweaks[target] ?? 0;
-  return round2(Object.values(tweaks).reduce((a, b) => a + b, 0));
+/** The hand-grading term of gradeLedgerBreakdownFromReview. */
+export function handGradingContributionFromReview(
+  review: HandGradingReviewFields | null | undefined,
+  target: string | null,
+  autoEarned?: number | null
+): number | null {
+  return gradeLedgerBreakdownFromReview(review, target, autoEarned)?.hand ?? null;
 }
 
-/**
- * The total shown for `target`, in the source order handGradingContributionFromReview uses:
- * per_student_grading_totals, then individual_scores, then total_score. The aggregate view (null)
- * reads total_score.
- */
+/** The total of gradeLedgerBreakdownFromReview: the number the gradebook shows for `target`. */
 export function displayedTotalForTarget(
   review: HandGradingReviewFields | null | undefined,
   target: string | null
 ): number | null {
-  if (!review) return null;
-  if (target != null) {
-    const line = numberMap(review.per_student_grading_totals)[target];
-    if (line !== undefined) return line;
-    const individual = numberMap(review.individual_scores)[target];
-    if (individual !== undefined) return individual;
-  }
-  return finiteNumber(review.total_score);
+  return gradeLedgerBreakdownFromReview(review, target)?.total ?? null;
 }
 
 /**

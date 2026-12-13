@@ -9,12 +9,7 @@ import { useSubmission, useSubmissionReviewOrGradingReview } from "@/hooks/useSu
 import { useAssignmentData, useRubricCriteriaByRubric } from "@/hooks/useAssignment";
 import { useClassProfiles, useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
 import { useErrorPinMatches } from "@/hooks/useErrorPinMatches";
-import {
-  displayedTotalForTarget,
-  handGradingContributionFromReview,
-  perStudentTweakForTarget,
-  resolveHandGradingTarget
-} from "@/lib/rubric/perStudentGradingView";
+import { gradeLedgerBreakdownFromReview, resolveHandGradingTarget } from "@/lib/rubric/perStudentGradingView";
 import { submissionHasGraderOutput } from "@/lib/submissionHasGraderOutput";
 
 import GradeLedgerHeader from "@/components/grade/GradeLedgerHeader";
@@ -60,26 +55,26 @@ export default function GradePage() {
   const hasAutograder = submissionHasGraderOutput(graderResults);
   const hasHandGrading = (criteria?.length ?? 0) > 0;
 
-  // Ledger numbers. The authoritative displayed grade comes from the review; the
-  // contribution lines are derived so the header math is always internally consistent:
-  // total = autograder + hand grading + shared tweak + individual tweak. Whose total is shown follows
-  // the same rule as HandGradingSection (resolveHandGradingTarget), and hand grading is computed by
-  // the same helper, so the ledger and that section always show the same hand-grading number.
+  // Ledger numbers. The authoritative displayed grade comes from the review, and every breakdown
+  // term is taken from the same stored score as the total (gradeLedgerBreakdownFromReview), so
+  // total = autograder + hand grading + shared tweak + individual tweak for each score source. Whose
+  // total is shown follows the same rule as HandGradingSection (resolveHandGradingTarget), and hand
+  // grading is computed by the same helper, so the ledger and that section show the same number.
   const target = resolveHandGradingTarget({
     isStaffViewer,
     viewerProfileId: private_profile_id,
     submissionProfileId: submission.profile_id ?? null,
     isGroupSubmission: submission.assignment_group_id != null
   });
-  const total = displayedTotalForTarget(gradingReview, target);
-  const autoEarned = released ? (gradingReview?.total_autograde_score ?? graderResults?.score ?? null) : null;
+  const rawAutoEarned = released ? (gradingReview?.total_autograde_score ?? graderResults?.score ?? null) : null;
+  const ledger = gradeLedgerBreakdownFromReview(gradingReview, target, rawAutoEarned ?? 0);
+  const total = ledger?.total ?? null;
+  // A legacy individual_scores slice holds hand grading only: no autograder or adjustment term.
+  const autoEarned = released && ledger ? ledger.auto : rawAutoEarned;
   const autoMax = graderResults?.max_score ?? null;
-  const tweak = gradingReview?.tweak ?? 0;
-  const individualTweak = perStudentTweakForTarget(gradingReview, target);
-  const handContribution =
-    released && total !== null && hasHandGrading
-      ? handGradingContributionFromReview(gradingReview, target, autoEarned ?? 0)
-      : null;
+  const tweak = ledger?.tweak ?? gradingReview?.tweak ?? 0;
+  const individualTweak = ledger?.individualTweak ?? 0;
+  const handContribution = released && ledger && hasHandGrading ? ledger.hand : null;
   const totalPossible = assignment?.total_points ?? null;
 
   return (

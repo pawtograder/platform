@@ -47,6 +47,11 @@
 --    UPDATE to rubric_parts / rubric_criteria therefore still needs a manual recompute.
 --    Group membership and total_points use DEFERRED constraint triggers with a per-transaction
 --    claim, so a bulk group import recomputes each group once, at commit, after all rows land.
+--    The membership trigger also enqueues the gradebook rows of the students who joined or left:
+--    the review UPDATE only reaches current members, so a departed student kept the group's grade.
+--    A split-rubric review is also recomputed when it becomes completed or released, so one that
+--    nobody wrote to (only uncommented deduct-from-total criteria) stores full credit, not the
+--    insert hook's 0.
 --
 -- 4. Backfill: recompute every grading review whose stored per-student line can change --
 --    submissions without a group on a rubric with an individual-grading or assign-to-student part
@@ -567,6 +572,13 @@ REVOKE ALL ON FUNCTION public._deferred_recompute_claim(text) FROM PUBLIC, anon,
 -- every review round of the group's submissions, not only the grading review):
 -- a new member had no line (the gradebook then fell back to the group-wide total_score) and a
 -- departed one kept theirs.
+--
+-- The recompute's UPDATE enqueues gradebook rows through
+-- submission_review_recalculate_dependent_columns_statement, which finds a group's students by
+-- joining the CURRENT assignment_groups_members. A departed student is no longer there, so their
+-- gradebook row kept the group's grade although the review map dropped their line. So this
+-- trigger also enqueues the gradebook rows of OLD.profile_id (on delete or move) and
+-- NEW.profile_id (on insert or move) on the assignment's gradebook columns directly.
 CREATE OR REPLACE FUNCTION public._recompute_grading_reviews_after_group_membership_change()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -576,6 +588,7 @@ AS $function$
 DECLARE
   v_group_id bigint;
   r record;
+  v_member record;
 BEGIN
   FOR v_group_id IN
     SELECT DISTINCT g FROM unnest(ARRAY[
@@ -598,6 +611,43 @@ BEGIN
       PERFORM public._submission_review_recompute_scores(r.id);
     END LOOP;
   END LOOP;
+
+  -- Gradebook rows of the students whose membership changed. The departing student's row is the
+  -- one the review UPDATE above cannot reach; the joining student's is enqueued here too, so it
+  -- does not depend on the review map changing (a rubric without split parts has none).
+  FOR v_member IN
+    SELECT DISTINCT m.profile_id, m.assignment_id
+    FROM (
+      SELECT OLD.profile_id AS profile_id, OLD.assignment_id AS assignment_id
+      WHERE TG_OP = 'DELETE'
+         OR (TG_OP = 'UPDATE' AND (OLD.profile_id IS DISTINCT FROM NEW.profile_id
+                                   OR OLD.assignment_group_id IS DISTINCT FROM NEW.assignment_group_id
+                                   OR OLD.assignment_id IS DISTINCT FROM NEW.assignment_id))
+      UNION ALL
+      SELECT NEW.profile_id, NEW.assignment_id
+      WHERE TG_OP = 'INSERT'
+         OR (TG_OP = 'UPDATE' AND (OLD.profile_id IS DISTINCT FROM NEW.profile_id
+                                   OR OLD.assignment_group_id IS DISTINCT FROM NEW.assignment_group_id
+                                   OR OLD.assignment_id IS DISTINCT FROM NEW.assignment_id))
+    ) m
+    WHERE m.profile_id IS NOT NULL AND m.assignment_id IS NOT NULL
+  LOOP
+    CONTINUE WHEN NOT public._deferred_recompute_claim(
+      'group_member_gradebook:' || v_member.assignment_id || ':' || v_member.profile_id
+    );
+    FOR r IN
+      SELECT DISTINCT gcs.class_id, gcs.gradebook_id, gcs.student_id, gcs.is_private
+      FROM public.gradebook_columns gc
+      INNER JOIN public.gradebook_column_students gcs
+        ON gcs.gradebook_column_id = gc.id AND gcs.student_id = v_member.profile_id
+      WHERE gc.dependencies->'assignments' @> to_jsonb(ARRAY[v_member.assignment_id]::bigint[])
+    LOOP
+      PERFORM public.enqueue_gradebook_row_recalculation(
+        r.class_id, r.gradebook_id, r.student_id, r.is_private, 'group_membership_change', NULL
+      );
+    END LOOP;
+  END LOOP;
+
   RETURN NULL;
 END;
 $function$;
@@ -610,6 +660,58 @@ CREATE CONSTRAINT TRIGGER assignment_groups_members_recompute_grading_reviews
   DEFERRABLE INITIALLY DEFERRED
   FOR EACH ROW
   EXECUTE FUNCTION public._recompute_grading_reviews_after_group_membership_change();
+
+----------------------------------------------------------------------------------------------
+-- 3b'. Completion and release: recompute before the score is final.
+----------------------------------------------------------------------------------------------
+-- submissions_after_insert_hook creates a review with total_score = 0 and no per-student lines.
+-- On a hand-graded submission whose criteria are all deduct-from-total, a grader can complete and
+-- release the review without writing a comment, tweak or part assignment, so no recompute ever
+-- ran and the student was released 0 instead of full credit. Recomputing when the review becomes
+-- completed or released stores the real scores before anyone reads them as final. The recompute's
+-- own UPDATE sets only score columns, so it cannot fire this trigger again (UPDATE OF fires on the
+-- statement's column list, and the WHEN clause compares completed_at / released, which it leaves
+-- alone). It calls _submission_review_recompute_scores directly instead of
+-- submissionreviewrecompute, whose pg_trigger_depth() guard would skip a completion or release
+-- that arrives from another trigger (review assignment completion, release cascade).
+--
+-- Only reviews of a split rubric (an individual-grading or assign-to-student part) are
+-- recomputed: those are the reviews whose per-student lines the gradebook and the grading headline
+-- read, and that this migration changes. A rubric without split parts keeps its old behavior:
+-- several test fixtures and seeders complete or release a review and write total_score in the same
+-- UPDATE, and recomputing every review would overwrite that.
+CREATE OR REPLACE FUNCTION public._recompute_submission_review_on_complete_or_release()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'public', 'pg_temp'
+AS $function$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM public.rubric_parts rp
+    WHERE rp.rubric_id = NEW.rubric_id
+      AND (rp.is_individual_grading OR rp.is_assign_to_student)
+  ) THEN
+    PERFORM public._submission_review_recompute_scores(NEW.id);
+  END IF;
+  RETURN NULL;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public._recompute_submission_review_on_complete_or_release() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS submission_reviews_recompute_on_complete_or_release ON public.submission_reviews;
+CREATE TRIGGER submission_reviews_recompute_on_complete_or_release
+  AFTER UPDATE OF completed_at, released ON public.submission_reviews
+  FOR EACH ROW
+  WHEN (
+    (OLD.completed_at IS NULL AND NEW.completed_at IS NOT NULL)
+    OR (NOT coalesce(OLD.released, false) AND coalesce(NEW.released, false))
+  )
+  EXECUTE FUNCTION public._recompute_submission_review_on_complete_or_release();
+
+COMMENT ON TRIGGER submission_reviews_recompute_on_complete_or_release ON public.submission_reviews IS
+  'Recompute the scores of a split-rubric review when it becomes completed or released, so a review nobody wrote to (only uncommented deduct-from-total criteria) stores full credit and per-student lines instead of the insert hook''s 0.';
 
 ----------------------------------------------------------------------------------------------
 -- 3c. assignments.total_points: the cap of every capped grading review on the assignment.

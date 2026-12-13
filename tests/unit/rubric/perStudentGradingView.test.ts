@@ -3,9 +3,9 @@ import {
   commentInScope,
   criterionScopeForTarget,
   displayedTotalForTarget,
+  gradeLedgerBreakdownFromReview,
   handGradingContributionFromReview,
   isPerStudentLineCapped,
-  perStudentTweakForTarget,
   resolveHandGradingTarget,
   scopedHandGradingTotals
 } from "@/lib/rubric/perStudentGradingView";
@@ -220,22 +220,60 @@ describe("grade ledger reconciliation", () => {
     per_student_grading_totals: { [ALICE]: 16, [BOB]: 13 }
   };
 
+  /** auto + hand + tweak + individual adjustment, i.e. what the ledger's breakdown line adds up to. */
+  function sumOfTerms(b: NonNullable<ReturnType<typeof gradeLedgerBreakdownFromReview>>): number {
+    return Math.round(((b.auto ?? 0) + b.hand + b.tweak + b.individualTweak) * 100) / 100;
+  }
+
   it("separates the individual tweak from hand grading, so the terms add up to the total", () => {
-    const total = displayedTotalForTarget(review, ALICE);
-    const hand = handGradingContributionFromReview(review, ALICE, 5);
-    const individual = perStudentTweakForTarget(review, ALICE);
-    expect(total).toBe(16);
-    expect(hand).toBe(8);
-    expect(individual).toBe(2);
-    expect(5 + (hand as number) + review.tweak + individual).toBe(total);
+    const ledger = gradeLedgerBreakdownFromReview(review, ALICE, 5)!;
+    expect(ledger).toEqual({ source: "per_student_line", total: 16, auto: 5, hand: 8, tweak: 1, individualTweak: 2 });
+    expect(sumOfTerms(ledger)).toBe(16);
+    expect(displayedTotalForTarget(review, ALICE)).toBe(ledger.total);
+    expect(handGradingContributionFromReview(review, ALICE, 5)).toBe(ledger.hand);
   });
 
   it("uses the sum of per-student tweaks for the aggregate view", () => {
-    const total = displayedTotalForTarget(review, null);
-    const hand = handGradingContributionFromReview(review, null, 5);
-    const individual = perStudentTweakForTarget(review, null);
-    expect(individual).toBe(1);
-    expect(5 + (hand as number) + review.tweak + individual).toBe(total);
+    const ledger = gradeLedgerBreakdownFromReview(review, null, 5)!;
+    expect(ledger.source).toBe("total_score");
+    expect(ledger.individualTweak).toBe(1);
+    expect(sumOfTerms(ledger)).toBe(18);
+  });
+
+  it("shows a legacy individual_scores slice as hand grading alone, with no autograder or adjustment term", () => {
+    // Before, the headline was the slice (8) while the breakdown read 20 autograder + 8 hand grading.
+    const legacy = { total_score: 40, total_autograde_score: 20, tweak: 3, individual_scores: { [ALICE]: 8 } };
+    const ledger = gradeLedgerBreakdownFromReview(legacy, ALICE, 20)!;
+    expect(ledger).toEqual({ source: "individual_slice", total: 8, auto: null, hand: 8, tweak: 0, individualTweak: 0 });
+    expect(sumOfTerms(ledger)).toBe(displayedTotalForTarget(legacy, ALICE));
+    expect(handGradingContributionFromReview(legacy, ALICE, 20)).toBe(8);
+  });
+
+  it("counts every per-student tweak when a student without a line falls back to total_score", () => {
+    // total_score carries Alice's +2 and Bob's -1. Before, hand grading subtracted both while the
+    // individual adjustment term showed only Alice's +2, so the terms summed to 19, not 18.
+    const noLines = { ...review, per_student_grading_totals: null };
+    const ledger = gradeLedgerBreakdownFromReview(noLines, ALICE, 5)!;
+    expect(ledger.source).toBe("total_score");
+    expect(ledger.individualTweak).toBe(1);
+    expect(ledger.hand).toBe(11);
+    expect(sumOfTerms(ledger)).toBe(18);
+    expect(displayedTotalForTarget(noLines, ALICE)).toBe(18);
+  });
+
+  it("adds up for every score source", () => {
+    const sources = [
+      review,
+      { ...review, per_student_grading_totals: null, individual_scores: { [ALICE]: 7.5 } },
+      { ...review, per_student_grading_totals: null, individual_scores: null }
+    ];
+    for (const r of sources) {
+      for (const target of [ALICE, BOB, null]) {
+        const ledger = gradeLedgerBreakdownFromReview(r, target, 5)!;
+        expect(sumOfTerms(ledger)).toBe(ledger.total);
+        expect(displayedTotalForTarget(r, target)).toBe(ledger.total);
+      }
+    }
   });
 
   it("uses the caller's autograder amount when given", () => {
@@ -243,8 +281,8 @@ describe("grade ledger reconciliation", () => {
     expect(handGradingContributionFromReview({ ...review, total_autograde_score: null }, ALICE)).toBe(13);
   });
 
-  it("reads no tweak and no total from a missing review", () => {
-    expect(perStudentTweakForTarget(null, ALICE)).toBe(0);
+  it("reads nothing from a missing review", () => {
+    expect(gradeLedgerBreakdownFromReview(null, ALICE)).toBeNull();
     expect(displayedTotalForTarget(undefined, ALICE)).toBeNull();
   });
 });
