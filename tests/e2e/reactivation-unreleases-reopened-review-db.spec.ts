@@ -84,12 +84,12 @@ test.describe("reactivation unreleases the reopened grading review", () => {
     const { a, b, c } = await threeGradedSubmissions();
 
     const { data: promoted, error } = await supabase.rpc("submission_promote_to_active", {
-      _submission_id: a.submission_id
+      p_submission_id: a.submission_id
     });
     if (error) {
       throw new Error(`Failed to promote submission ${a.submission_id}: ${error.message}`);
     }
-    expect(promoted).toBe(true);
+    expect(promoted).toBe("promoted");
 
     await expectActive(a, b, c, a);
     expect(await reviewAssignmentSubmission(a, b, c)).toBe(a.submission_id);
@@ -99,10 +99,10 @@ test.describe("reactivation unreleases the reopened grading review", () => {
 
     // Idempotent: promoting the already-active row changes nothing.
     const { data: again, error: againError } = await supabase.rpc("submission_promote_to_active", {
-      _submission_id: a.submission_id
+      p_submission_id: a.submission_id
     });
     expect(againError).toBeNull();
-    expect(again).toBe(true);
+    expect(again).toBe("already_active");
     await expectActive(a, b, c, a);
   });
 
@@ -130,13 +130,15 @@ test.describe("reactivation unreleases the reopened grading review", () => {
 
     // github-repo-webhook restorePreviousThenRetire: restore C while the rejected row is still active,
     // so submission_promote_to_active demotes the rejected row and promotes C in one transaction.
+    // Conditional, as reactivatePreviousSubmission calls it: the rejected row is the expected active one.
     const { data: promoted, error } = await supabase.rpc("submission_promote_to_active", {
-      _submission_id: c.submission_id
+      p_submission_id: c.submission_id,
+      p_expected_active_submission_id: rejected.submission_id
     });
     if (error) {
       throw new Error(`Failed to restore submission ${c.submission_id}: ${error.message}`);
     }
-    expect(promoted).toBe(true);
+    expect(promoted).toBe("promoted");
     // Then retire the rejected row. It is already inactive, so no deactivation trigger runs again.
     const { error: retireError } = await supabase
       .from("submissions")
@@ -152,6 +154,83 @@ test.describe("reactivation unreleases the reopened grading review", () => {
     expect(await getReview(c.grading_review_id)).toEqual({ completed_at: null, released: false });
     expect(await getReview(a.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
     expect(await getReview(b.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
+  });
+
+  test("conditional restore fills an empty slot", async () => {
+    const { a, b, c } = await threeGradedSubmissions();
+    const { error: demoteError } = await supabase
+      .from("submissions")
+      .update({ is_active: false })
+      .eq("id", c.submission_id);
+    if (demoteError) {
+      throw new Error(`Failed to deactivate submission ${c.submission_id}: ${demoteError.message}`);
+    }
+    await expectActive(a, b, c, null);
+
+    // No rejected row to replace: reactivatePreviousSubmission passes the target's own id, which
+    // requires that nothing else be active.
+    const { data: promoted, error } = await supabase.rpc("submission_promote_to_active", {
+      p_submission_id: c.submission_id,
+      p_expected_active_submission_id: c.submission_id
+    });
+    if (error) {
+      throw new Error(`Failed to restore submission ${c.submission_id}: ${error.message}`);
+    }
+    expect(promoted).toBe("promoted");
+    await expectActive(a, b, c, c);
+  });
+
+  test("conditional restore refuses, without demoting, when a newer submission is already active", async () => {
+    const { a, b, c, rejected } = await rejectedPushOnTopOfThree();
+
+    // Another delivery inserts a newer push N after the webhook scanned for a candidate (C) but before
+    // it promotes. The insert hook makes N active and demotes the rejected row.
+    const newer = await insertPreBakedSubmission({
+      assignment_id: assignmentId,
+      class_id: classId,
+      student_profile_id: await ownerOf(c),
+      repositorySuffix: `reactivation-${studentCounter}-newer-${classId}`
+    });
+    await expectActive(a, b, c, newer, newer);
+    expect(await reviewAssignmentSubmission(a, b, c, newer)).toBe(newer.submission_id);
+
+    const { data: status, error } = await supabase.rpc("submission_promote_to_active", {
+      p_submission_id: c.submission_id,
+      p_expected_active_submission_id: rejected.submission_id
+    });
+    if (error) {
+      throw new Error(`Conditional restore of ${c.submission_id} failed: ${error.message}`);
+    }
+    expect(status).toBe("superseded");
+
+    // N stays active and keeps the review assignment; C's grade is untouched.
+    await expectActive(a, b, c, newer, newer);
+    const { data: rejectedRow } = await supabase
+      .from("submissions")
+      .select("is_active")
+      .eq("id", rejected.submission_id)
+      .single();
+    expect(rejectedRow?.is_active).toBe(false);
+    expect(await reviewAssignmentSubmission(a, b, c, newer)).toBe(newer.submission_id);
+    expect(await getReview(c.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
+
+    // Requiring an empty slot is refused the same way.
+    const { data: emptySlotStatus, error: emptySlotError } = await supabase.rpc("submission_promote_to_active", {
+      p_submission_id: c.submission_id,
+      p_expected_active_submission_id: c.submission_id
+    });
+    expect(emptySlotError).toBeNull();
+    expect(emptySlotStatus).toBe("superseded");
+    await expectActive(a, b, c, newer, newer);
+
+    // Unconditional (the force-push revert) still replaces it.
+    const { data: forced, error: forcedError } = await supabase.rpc("submission_promote_to_active", {
+      p_submission_id: c.submission_id
+    });
+    expect(forcedError).toBeNull();
+    expect(forced).toBe("promoted");
+    await expectActive(a, b, c, c, newer);
+    expect(await reviewAssignmentSubmission(a, b, c, newer)).toBe(c.submission_id);
   });
 
   test("retiring a rejected push before restoring leaves the restored submission released (the old order)", async () => {
@@ -173,12 +252,12 @@ test.describe("reactivation unreleases the reopened grading review", () => {
     expect(await getReview(c.grading_review_id)).toEqual({ completed_at: null, released: true });
 
     const { data: promoted, error } = await supabase.rpc("submission_promote_to_active", {
-      _submission_id: c.submission_id
+      p_submission_id: c.submission_id
     });
     if (error) {
       throw new Error(`Failed to restore submission ${c.submission_id}: ${error.message}`);
     }
-    expect(promoted).toBe(true);
+    expect(promoted).toBe("promoted");
     await expectActive(a, b, c, c, rejected);
     expect(await getReview(c.grading_review_id)).toEqual({ completed_at: null, released: true });
   });
@@ -188,7 +267,7 @@ test.describe("reactivation unreleases the reopened grading review", () => {
 
     const instructorClient = await createAuthenticatedClient(instructor);
     const { data, error } = await instructorClient.rpc("submission_promote_to_active", {
-      _submission_id: a.submission_id
+      p_submission_id: a.submission_id
     });
     expect(data).toBeNull();
     expect(error?.code).toBe("42501");
@@ -252,24 +331,30 @@ test.describe("reactivation unreleases the reopened grading review", () => {
     rejected: Submission;
   }> {
     const { a, b, c } = await threeGradedSubmissions();
-    const { data: owner, error: ownerError } = await supabase
-      .from("submissions")
-      .select("profile_id")
-      .eq("id", c.submission_id)
-      .single();
-    if (ownerError || !owner?.profile_id) {
-      throw new Error(`Failed to load the owner of submission ${c.submission_id}: ${ownerError?.message ?? "null"}`);
-    }
     const rejected = await insertPreBakedSubmission({
       assignment_id: assignmentId,
       class_id: classId,
-      student_profile_id: owner.profile_id,
+      student_profile_id: await ownerOf(c),
       repositorySuffix: `reactivation-${studentCounter}-rejected-${classId}`
     });
     await expectActive(a, b, c, rejected, rejected);
     expect(await reviewAssignmentSubmission(a, b, c, rejected)).toBe(rejected.submission_id);
     expect(await getReview(c.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
     return { a, b, c, rejected };
+  }
+
+  async function ownerOf(submission: Submission): Promise<string> {
+    const { data, error } = await supabase
+      .from("submissions")
+      .select("profile_id")
+      .eq("id", submission.submission_id)
+      .single();
+    if (error || !data?.profile_id) {
+      throw new Error(
+        `Failed to load the owner of submission ${submission.submission_id}: ${error?.message ?? "null"}`
+      );
+    }
+    return data.profile_id;
   }
 
   async function completeAndRelease(gradingReviewId: number, score: number) {

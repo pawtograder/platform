@@ -14160,8 +14160,11 @@ export type Database = {
         }[];
       };
       submission_promote_to_active: {
-        Args: { _submission_id: number };
-        Returns: boolean;
+        Args: {
+          p_expected_active_submission_id?: number;
+          p_submission_id: number;
+        };
+        Returns: string;
       };
       submission_set_active: {
         Args: { _submission_id: number };

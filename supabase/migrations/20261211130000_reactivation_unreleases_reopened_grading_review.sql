@@ -19,7 +19,8 @@
 --
 -- submission_promote_to_active gives github-repo-webhook one transaction for demote + promote, so the
 -- trigger picks the submission that actually becomes active. The webhook uses it for a force-push
--- revert and to restore the previous submission after a rejected push. The restore runs BEFORE the
+-- revert (unconditional) and to restore the previous submission after a rejected push (conditional:
+-- it never demotes a newer submission that another delivery made active in the meantime). The restore runs BEFORE the
 -- rejected row is retired, so the RPC demotes that row itself; retiring first commits the demote with
 -- nothing active, and a later promotion has nothing left to demote, so no deactivation trigger runs.
 --
@@ -270,34 +271,105 @@ and, when the replacement is active, unreleases its reopened grading review so t
 a total that is being regraded. An inferred inactive fallback keeps its release state.
 Does not move grading comments, file comments, or artifact comments; comments remain on the old submission.';
 
--- Force-push revert (github-repo-webhook promoteSubmissionForCurrentHead): demote the submitter's
--- active row and promote the requested one in ONE transaction. Done as two PostgREST requests, the
--- demote committed with nothing active, so the deferred deactivation trigger fell back to the newest
--- other submission and moved the graders' assignments there instead of onto the promoted one.
+-- Demote the submitter's active row and promote the requested one in ONE transaction. Done as two
+-- PostgREST requests, the demote committed with nothing active, so the deferred deactivation trigger
+-- fell back to the newest other submission and moved the graders' assignments there instead of onto
+-- the promoted one.
+--
+-- Two modes, chosen by p_expected_active_submission_id:
+--   * NULL: unconditional. Whatever is active is demoted. A force-push revert
+--     (promoteSubmissionForCurrentHead) means "the head is this commit", so it replaces anything.
+--   * set: conditional. Promote only if nothing is active other than that row (or the target
+--     itself). Rejection recovery (reactivatePreviousSubmission) passes the rejected row it expects
+--     to replace, or the target's own id to require an empty slot. It scans for a candidate before
+--     calling, so a newer submission inserted by another delivery in between must win; demoting it
+--     would restore an older submission over the student's latest push and move its review
+--     assignments away.
+--
+-- The check and the demote run under the submission_ordinal_counters row lock that
+-- submissions_insert_hook_optimized takes, so a concurrent insert either commits before the check
+-- (and is seen) or waits until this transaction commits (and then demotes the promoted row itself).
+--
+-- Returns a status rather than a boolean so recovery can tell "lost the race" (do nothing) from
+-- "candidate vanished" (retry):
+--   'promoted'       the target is now active.
+--   'already_active' the target was already active; nothing changed.
+--   'superseded'     conditional mode only: another submission is active; nothing changed.
+--   'not_promotable' the target is missing or NOT-GRADED; nothing changed.
 --
 -- Service role only. Callers decide WHETHER to promote (head check, due date, retained rejections);
 -- this only refuses rows that must never be active. Scoped exactly like the unique indexes
 -- submissions_one_active_group_per_group / submissions_one_active_individual_per_student.
-CREATE OR REPLACE FUNCTION public.submission_promote_to_active(_submission_id bigint)
-RETURNS boolean
+DROP FUNCTION IF EXISTS public.submission_promote_to_active(bigint);
+DROP FUNCTION IF EXISTS public.submission_promote_to_active(bigint, bigint);
+
+CREATE FUNCTION public.submission_promote_to_active(
+    p_submission_id bigint,
+    p_expected_active_submission_id bigint DEFAULT NULL
+)
+RETURNS text
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path TO public
 AS $$
 DECLARE
     target public.submissions%ROWTYPE;
+    counter_group_id bigint;
+    counter_profile_id uuid;
 BEGIN
+    -- Unlocked read for the submitter key only; those columns do not change. The row is locked
+    -- and re-read after the submitter lock, in the same order the insert hook takes them.
+    SELECT * INTO target FROM public.submissions WHERE id = p_submission_id;
+    IF NOT FOUND THEN
+        RETURN 'not_promotable';
+    END IF;
+
+    -- Same key as submissions_insert_hook_optimized.
+    IF target.assignment_group_id IS NOT NULL THEN
+        counter_group_id := target.assignment_group_id;
+        counter_profile_id := '00000000-0000-0000-0000-000000000000'::uuid;
+    ELSE
+        counter_group_id := 0;
+        counter_profile_id := target.profile_id;
+    END IF;
+    INSERT INTO public.submission_ordinal_counters
+        (assignment_id, assignment_group_id, profile_id, next_ordinal, updated_at)
+    VALUES (target.assignment_id, counter_group_id, counter_profile_id, 1, now())
+    ON CONFLICT (assignment_id, assignment_group_id, profile_id) DO NOTHING;
+    PERFORM 1
+    FROM public.submission_ordinal_counters
+    WHERE assignment_id = target.assignment_id
+      AND assignment_group_id = counter_group_id
+      AND profile_id = counter_profile_id
+    FOR UPDATE;
+
     SELECT * INTO target
     FROM public.submissions
-    WHERE id = _submission_id
+    WHERE id = p_submission_id
     FOR UPDATE;
 
     IF NOT FOUND OR target.is_not_graded THEN
-        RETURN false;
+        RETURN 'not_promotable';
     END IF;
 
     IF target.is_active THEN
-        RETURN true;
+        RETURN 'already_active';
+    END IF;
+
+    IF p_expected_active_submission_id IS NOT NULL AND EXISTS (
+        SELECT 1
+        FROM public.submissions s
+        WHERE s.assignment_id = target.assignment_id
+          AND s.is_active
+          AND s.id <> target.id
+          AND s.id <> p_expected_active_submission_id
+          AND (
+              (target.assignment_group_id IS NOT NULL AND s.assignment_group_id = target.assignment_group_id)
+              OR (target.assignment_group_id IS NULL AND s.assignment_group_id IS NULL
+                  AND s.profile_id = target.profile_id)
+          )
+    ) THEN
+        RETURN 'superseded';
     END IF;
 
     IF target.assignment_group_id IS NOT NULL THEN
@@ -321,14 +393,16 @@ BEGIN
     SET is_active = true
     WHERE id = target.id;
 
-    RETURN true;
+    RETURN 'promoted';
 END;
 $$;
 
-COMMENT ON FUNCTION public.submission_promote_to_active(bigint) IS
+COMMENT ON FUNCTION public.submission_promote_to_active(bigint, bigint) IS
 'Service-role only. Makes the given submission the submitter''s active one, demoting the current active row in the
-same transaction so the deferred deactivation trigger moves review assignments onto this submission. Returns false
-(and changes nothing) for a missing or NOT-GRADED submission.';
+same transaction so the deferred deactivation trigger moves review assignments onto this submission. With
+p_expected_active_submission_id set, promotes only when no submission other than that one (or the target) is active,
+and otherwise returns ''superseded'' without changing anything. Returns ''promoted'', ''already_active'', ''superseded''
+or ''not_promotable'' (missing or NOT-GRADED target).';
 
-REVOKE ALL ON FUNCTION public.submission_promote_to_active(bigint) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.submission_promote_to_active(bigint) TO service_role;
+REVOKE ALL ON FUNCTION public.submission_promote_to_active(bigint, bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.submission_promote_to_active(bigint, bigint) TO service_role;
