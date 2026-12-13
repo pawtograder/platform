@@ -24,7 +24,8 @@
 --                                   confirmed again, which happens if the user accepts an
 --                                   invitation they asked for (the "Sync GitHub Account" button,
 --                                   or the reconciliation the login callback runs) or an instructor
---                                   re-syncs them.
+--                                   re-syncs them. Also cleared when the user rejoins the org
+--                                   without the team, and when the class moves to another org.
 --
 -- What deliberately still re-invites a self-departed user: github-user-sync. It runs only for an
 -- action by the user (signing in, pressing "Sync GitHub Account") or by an instructor, and it is
@@ -295,9 +296,9 @@ $$;
 -- indefinitely, and the sweep, which used to add such a user to the team through reinviteToOrgTeam,
 -- would never look at it again.
 --
--- Called by github-repo-webhook on organization.member_added. Clears the marker on the user's live
--- enrollments in this org's classes and, for the classes in session, enqueues the same forced team
--- sync a removal does. The worker finds the user already active in the org and adds them to the
+-- Called by github-repo-webhook on organization.member_added. Clears the marker on all of the
+-- user's enrollments in this org's classes, disabled ones included, and, for the active enrollments
+-- in classes in session, enqueues the same forced team sync a removal does. The worker finds the user already active in the org and adds them to the
 -- team, and the membership webhook for that team confirms the enrollment. github_org_confirmed is
 -- not set here: org membership does not prove team membership, and a role confirmed too early drops
 -- out of the sweep and the stuck alert.
@@ -324,7 +325,8 @@ begin
      where c.id = ur.class_id
        and lower(c.github_org) = lower(p_org)
        and ur.user_id = p_user_id
-       and ur.disabled = false
+       -- Disabled enrollments too: the marker records a fact about the user and this org, and a
+       -- stale one would hide the row from the sweep and the alert if the enrollment is re-enabled.
        and ur.github_org_left_at is not null
     returning ur.id,
               ur.class_id,
@@ -333,7 +335,8 @@ begin
               c.github_org,
               c.slug,
               -- The same eligibility as the departure repair in clear_org_membership_and_repair.
-              (c.slug is not null
+              (ur.disabled = false
+               and c.slug is not null
                and u.github_username is not null
                and coalesce(c.is_demo, false) = false
                and not (c.github_org = 'pawtograder-playground' and c.slug like 'e2e-ignore-%')
@@ -360,3 +363,35 @@ $$;
 
 revoke all on function public.clear_org_self_departure_and_repair(uuid, text) from public, anon, authenticated;
 grant execute on function public.clear_org_self_departure_and_repair(uuid, text) to service_role;
+
+-- ---------------------------------------------------------------------------
+-- Moving a class to another GitHub org releases its markers.
+-- ---------------------------------------------------------------------------
+-- github_org_left_at records leaving the class's org as it was at the time. Once an instructor
+-- points the class at a different org, the departure says nothing about the new one, and keeping
+-- the marker would exclude those enrollments from the sweep and the stuck alert in the new org.
+-- The comparison is case-insensitive like every other org match here, so fixing the casing of the
+-- same org keeps the markers.
+create or replace function public.clear_github_org_left_at_on_class_org_change()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  update public.user_roles
+     set github_org_left_at = null
+   where class_id = new.id
+     and github_org_left_at is not null;
+  return new;
+end;
+$$;
+
+revoke all on function public.clear_github_org_left_at_on_class_org_change() from public, anon, authenticated;
+
+drop trigger if exists clear_github_org_left_at_on_class_org_change on public.classes;
+create trigger clear_github_org_left_at_on_class_org_change
+  after update of github_org on public.classes
+  for each row
+  when (lower(coalesce(old.github_org, '')) is distinct from lower(coalesce(new.github_org, '')))
+  execute function public.clear_github_org_left_at_on_class_org_change();
