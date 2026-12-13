@@ -39,6 +39,7 @@
     "typecheck:functions": "cd supabase/functions && deno install && echo 'Type checking Deno functions...' && deno check **/*.ts || echo 'Type checking completed with errors. See above for details.'",
     "test:functions": "cd supabase/functions && deno test --no-check --allow-read --allow-env --allow-net _shared/ course-import-sis/ assignment-group-instructor-move-student/ && cd gradebook-column-recalculate && deno test --allow-read --allow-env --allow-net expression/",
     "lint": "next lint && prettier --check .",
+    "lint:pii": "node -e \"console.log('lint:pii: main has no bug reporter (no ReportBlock or pii/pii-render rule), so there is nothing to ratchet. The real check lives on staging.')\"",
     "format": "prettier --write .",
     "cli": "npx tsx cli/index.ts",
     "cli:repos": "npm run cli -- repos",
