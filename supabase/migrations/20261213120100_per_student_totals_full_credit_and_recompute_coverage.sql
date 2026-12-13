@@ -52,8 +52,8 @@
 --    A split-rubric review is also recomputed when it becomes completed or released, so one that
 --    nobody wrote to (only uncommented deduct-from-total criteria) stores full credit, not the
 --    insert hook's 0. So is an untouched standard-rubric review with a deduct-from-total criterion
---    (total_score 0 and unchanged by the statement, no live comment), so switching a part to
---    Standard scores the same.
+--    (total_score 0 and unchanged by the statement, no live rubric-linked comment), so switching a
+--    part to Standard scores the same.
 --
 -- 4. Backfill: recompute every grading review whose stored per-student line can change --
 --    submissions without a group on a rubric with an individual-grading or assign-to-student part
@@ -687,9 +687,12 @@ CREATE CONSTRAINT TRIGGER assignment_groups_members_recompute_grading_reviews
 --   * Every review of a split rubric (an individual-grading or assign-to-student part): those are
 --     the reviews whose per-student lines the gradebook and the grading headline read.
 --   * An untouched review of a standard rubric that has a deduct-from-total criterion: total_score
---     is still 0, the statement did not change it, and the review has no live comment. The rubric
---     editor suggests switching individual-grading parts on an individual assignment to Standard,
---     so a standard rubric must award the same full credit the split one does.
+--     is still 0, the statement did not change it, and the review has no live rubric-linked
+--     comment. Only a comment with a rubric_check_id makes submissionreviewrecompute compute the
+--     score, so a free-form comment or file annotation does not count as evidence that the 0 is
+--     real. The rubric editor suggests switching individual-grading parts on an individual
+--     assignment to Standard, so a standard rubric must award the same full credit the split one
+--     does.
 -- Any other standard review keeps its old behavior: several test fixtures and seeders complete or
 -- release a review and write total_score in the same UPDATE, and a recompute would overwrite it.
 -- The standard-rubric conditions keep those writes intact: a statement that changes total_score is
@@ -719,14 +722,17 @@ BEGIN
     AND NOT EXISTS (
       SELECT 1 FROM public.submission_comments sc
       WHERE sc.submission_review_id = NEW.id AND sc.deleted_at IS NULL
+        AND sc.rubric_check_id IS NOT NULL
     )
     AND NOT EXISTS (
       SELECT 1 FROM public.submission_file_comments sfc
       WHERE sfc.submission_review_id = NEW.id AND sfc.deleted_at IS NULL
+        AND sfc.rubric_check_id IS NOT NULL
     )
     AND NOT EXISTS (
       SELECT 1 FROM public.submission_artifact_comments sac
       WHERE sac.submission_review_id = NEW.id AND sac.deleted_at IS NULL
+        AND sac.rubric_check_id IS NOT NULL
     )
   THEN
     PERFORM public._submission_review_recompute_scores(NEW.id);
@@ -748,7 +754,7 @@ CREATE TRIGGER submission_reviews_recompute_on_complete_or_release
   EXECUTE FUNCTION public._recompute_submission_review_on_complete_or_release();
 
 COMMENT ON TRIGGER submission_reviews_recompute_on_complete_or_release ON public.submission_reviews IS
-  'Recompute the scores of a review when it becomes completed or released, so a review nobody wrote to (only uncommented deduct-from-total criteria) stores full credit instead of the insert hook''s 0. Covers every split-rubric review, and a standard-rubric review whose total_score is 0, unchanged by the statement, with a deduct-from-total criterion and no live comment.';
+  'Recompute the scores of a review when it becomes completed or released, so a review nobody wrote to (only uncommented deduct-from-total criteria) stores full credit instead of the insert hook''s 0. Covers every split-rubric review, and a standard-rubric review whose total_score is 0, unchanged by the statement, with a deduct-from-total criterion and no live rubric-linked comment.';
 
 ----------------------------------------------------------------------------------------------
 -- 3c. assignments.total_points: the cap of every capped grading review on the assignment.
