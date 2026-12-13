@@ -196,32 +196,15 @@ auth:
   smtp:
     enabled: true
     senderName: "Pawtograder Staging"
-    # NU blocks outbound SMTP submission ports from cluster pods, so GoTrue
-    # can't reach Postmark directly. This dedicated socat relay forwards to a
-    # campus LXC listener that tunnels out to Postmark via a residential-ISP
-    # tailscale exit-node (mirror of apps/zammad/smtp-relay.yaml, but that
-    # one's LXC port ends at Dreamhost — Postmark needs its own LXC listener).
-    #
-    # Wiring (see README "Deploying staging" → SMTP):
-    #   - LXC smtp-egress (CTID 101, 10.201.13.218): socat :1588 →
-    #     autossh ssh -L → orion (home, off-NU) → smtp.postmarkapp.com:587
-    #   - CoreDNS: rewrite smtp.postmarkapp.com → pawtograder-smtp-relay svc
-    #   - smtp Secret: SMTP_HOST=smtp.postmarkapp.com (real host, for cert)
+    # Direct to smtp.postmarkapp.com (SMTP_HOST/SMTP_PORT from the Secret).
+    # Until 2026-12-03 staging needed the socat relay (auth.smtp.relay) plus a
+    # CoreDNS rewrite and a campus LXC tunnel, because NU's DPI dropped
+    # multi-segment post-quantum STARTTLS ClientHellos. Re-tested 2026-12-03:
+    # direct PQ STARTTLS from pods to Postmark :587/:2525 succeeds, so the
+    # relay is off and the rewrite is gone. The chart template stays available
+    # (default off) in case the filter comes back.
     relay:
-      enabled: true
-      # Listen port must match the smtp Secret's SMTP_PORT — GoTrue dials
-      # SMTP_HOST:SMTP_PORT, the CoreDNS rewrite lands that on this relay,
-      # which forwards to the LXC listener (1588 → smtp.postmarkapp.com:587).
-      # Port per hop is independent; STARTTLS terminates at Postmark.
-      port: 2525
-      downstream: "10.201.13.218:1588"
-      # Root cause of the old breakage: NU's DPI on STARTTLS submission ports
-      # silently drops multi-segment (post-quantum, X25519MLKEM768) TLS
-      # ClientHellos — NOT Cilium, NOT MTU. Fixed by routing through the
-      # dedicated smtp-egress LXC which autossh-tunnels to orion (off-NU).
-      # See k8s/apps/cilium/INTERMITTENT-POD-EGRESS-LOSS.md.
-      # NOTE: 10.201.13.218 is currently a DHCP lease — set a UniFi reservation
-      # for CTID 101's MAC so this pointer doesn't break on lease renewal.
+      enabled: false
 
 rest:
   replicas: 3

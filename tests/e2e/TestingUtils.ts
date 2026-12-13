@@ -722,7 +722,7 @@ export async function dismissTimeZonePreferenceModal(page: Page, timeoutMs = 100
 export async function gotoCourseUrlWhenHeadingVisible(
   page: Page,
   url: string,
-  headingName: string,
+  headingName: string | RegExp,
   options?: { navigationTimeoutMs?: number; assertTimeoutMs?: number }
 ): Promise<void> {
   const navTimeout = options?.navigationTimeoutMs ?? 60_000;

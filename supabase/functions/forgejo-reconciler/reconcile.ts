@@ -598,29 +598,74 @@ export async function reconcileForgejoStaffTeams(
   const result: StaffTeamResult = { synced: 0, failures: [] };
   for (const cls of classes ?? []) {
     try {
-      const teamId = await ops.ensureStaffTeam(config, cls.org, cls.team);
-      // Recorded as soon as the team exists, before the steps that can fail: the team outlives the repos
-      // that caused it (#1398 archives a deleted assignment's repos but leaves the team holding its
-      // grants), and its name must outlive the class's slug and forgejo_org. From then on the backlog lists
-      // the recorded org and team, so a TA dropped later loses the team that actually holds the grants.
-      // function-grants: service-role
-      const { error: recordError } = await supabase.rpc("record_forgejo_staff_team", {
-        p_class_id: cls.class_id,
-        p_instance_url: config.url,
-        p_org: cls.org,
-        p_team: cls.team,
-        p_team_id: teamId
-      });
-      if (recordError) throw recordError;
-      // Members first: a staff member removed from the class loses every repo at once.
-      await ops.syncTeamMembers(config, teamId, cls.logins);
-      await ops.grantTeamRepos(config, teamId, cls.org, cls.repositories);
+      await syncForgejoStaffTeam(supabase, config, cls, ops);
       result.synced++;
     } catch (failure) {
       result.failures.push({ classId: cls.class_id, error: failure });
     }
   }
   return result;
+}
+
+type StaffTeamRow = Database["public"]["Functions"]["forgejo_staff_teams"]["Returns"][number];
+
+async function syncForgejoStaffTeam(
+  supabase: SupabaseClient<Database>,
+  config: ForgejoConfig,
+  cls: StaffTeamRow,
+  ops: StaffTeamOps
+): Promise<void> {
+  const teamId = await ops.ensureStaffTeam(config, cls.org, cls.team);
+  // Recorded as soon as the team exists, before the steps that can fail: the team outlives the repos
+  // that caused it (#1398 archives a deleted assignment's repos but leaves the team holding its
+  // grants), and its name must outlive the class's slug and forgejo_org. From then on the backlog lists
+  // the recorded org and team, so a TA dropped later loses the team that actually holds the grants.
+  // function-grants: service-role
+  const { error: recordError } = await supabase.rpc("record_forgejo_staff_team", {
+    p_class_id: cls.class_id,
+    p_instance_url: config.url,
+    p_org: cls.org,
+    p_team: cls.team,
+    p_team_id: teamId
+  });
+  if (recordError) throw recordError;
+  // Members first: a staff member removed from the class loses every repo at once.
+  await ops.syncTeamMembers(config, teamId, cls.logins);
+  await ops.grantTeamRepos(config, teamId, cls.org, cls.repositories);
+}
+
+/**
+ * One class's staff teams, synced now rather than on the next pass: the same step as
+ * reconcileForgejoStaffTeams, for the rows forgejo_staff_teams lists for this class. Called by
+ * assignment-create-handout-repo once a new handout's template_repo is saved, so staff can open the handout
+ * as soon as the create call returns (#1441). Every team is tried; the first failure is then thrown.
+ */
+export async function syncForgejoStaffTeamsForClass(
+  supabase: SupabaseClient<Database>,
+  config: ForgejoConfig,
+  classId: number,
+  ops: StaffTeamOps = { ensureStaffTeam, syncTeamMembers, grantTeamRepos }
+): Promise<number> {
+  // function-grants: service-role
+  const { data: teams, error } = await supabase.rpc("forgejo_staff_teams", {
+    p_instance_url: config.url,
+    p_limit: MAX_STAFF_TEAMS_PER_PASS,
+    p_class_id: classId
+  });
+  if (error) throw error;
+  if (!teams?.length) throw new Error("forgejo_staff_teams listed no staff team for the class");
+  let synced = 0;
+  let firstFailure: unknown;
+  for (const cls of teams) {
+    try {
+      await syncForgejoStaffTeam(supabase, config, cls, ops);
+      synced++;
+    } catch (failure) {
+      firstFailure ??= failure;
+    }
+  }
+  if (firstFailure !== undefined) throw firstFailure;
+  return synced;
 }
 
 export const MAX_REVOCATIONS_PER_PASS = 100;

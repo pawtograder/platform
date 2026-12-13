@@ -7,6 +7,7 @@ import { Database } from "../_shared/SupabaseTypes.d.ts";
 import { serveWithSentryFlush } from "../_shared/SentryInit.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
+import { coderConfig, getOwnKey } from "../_shared/CoderWrapper.ts";
 
 /**
  * SCOPE: this handler serves only metrics that are cheap AND either per-pod or
@@ -368,6 +369,29 @@ ${queueDepths.map((q) => `pawtograder_queue_depth{queue="${escapeLabel(q.queue)}
         output += `pawtograder_office_hours_queues_active{${labels}} ${q.queues_active} ${timestamp}\n`;
         output += `pawtograder_office_hours_requests_waiting{${labels}} ${q.requests_waiting} ${timestamp}\n`;
         output += `pawtograder_office_hours_oldest_wait_minutes{${labels}} ${q.oldest_wait_minutes} ${timestamp}\n`;
+      }
+    }
+
+    // CODER_API_TOKEN (#1448), read per pod: each pod holds the token it started with, and a pod
+    // left on a deleted one fails its students' workspace opens. No CODER_URL means no Coder here.
+    if (Deno.env.get("CODER_URL")) {
+      const config = coderConfig();
+      try {
+        const key = config ? await withTimeout(getOwnKey(config), RPC_TIMEOUT_MS, "Coder API key lookup") : null;
+        output += `
+# HELP pawtograder_coder_api_token_authenticated Whether Coder accepts this pod's CODER_API_TOKEN (0 = missing, expired or deleted)
+# TYPE pawtograder_coder_api_token_authenticated gauge
+pawtograder_coder_api_token_authenticated ${key ? 1 : 0} ${timestamp}
+`;
+        if (key) {
+          output += `# HELP pawtograder_coder_api_token_expires_at_seconds When this pod's CODER_API_TOKEN expires, as a Unix timestamp
+# TYPE pawtograder_coder_api_token_expires_at_seconds gauge
+pawtograder_coder_api_token_expires_at_seconds{token_name="${escapeLabel(key.token_name)}"} ${Date.parse(key.expires_at) / 1000} ${timestamp}
+`;
+        }
+      } catch (e) {
+        // Coder unreachable says nothing about the token, so both gauges go absent rather than 0.
+        console.error("Error checking CODER_API_TOKEN:", e);
       }
     }
 

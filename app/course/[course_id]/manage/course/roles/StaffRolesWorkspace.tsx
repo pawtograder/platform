@@ -1,9 +1,11 @@
 "use client";
 
 import { Button } from "@/components/ui/button";
-import { PopoverArrow, PopoverBody, PopoverContent, PopoverRoot, PopoverTrigger } from "@/components/ui/popover";
+import { InputGroup } from "@/components/ui/input-group";
 import NextLink from "next/link";
 import { groupCapabilities } from "./capabilityCatalog";
+import { CapabilitySwitches } from "./CapabilitySwitches";
+import { StaffRolesGuide, useStaffRolesGuide } from "./StaffRolesGuide";
 import { useAnnouncer } from "@/components/ui/live-announcer";
 import { toaster } from "@/components/ui/toaster";
 import { useCapabilityOnceLoaded } from "@/hooks/useClassProfiles";
@@ -22,14 +24,13 @@ import { createClient } from "@/utils/supabase/client";
 import {
   Box,
   Container,
+  Field,
   Heading,
   HStack,
-  IconButton,
+  Input,
+  Link,
   NativeSelect,
   Skeleton,
-  Switch,
-  VisuallyHidden,
-  Tabs,
   Flex,
   Table,
   Text,
@@ -37,8 +38,8 @@ import {
 } from "@chakra-ui/react";
 import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FiEdit2, FiPlus, FiTrash2, FiInfo } from "react-icons/fi";
-import { DeleteRoleDialog, RoleNameDialog } from "./roleDialogs";
+import { FiEdit2, FiHelpCircle, FiPlus, FiSearch, FiTrash2, FiUsers } from "react-icons/fi";
+import { CreateRoleDialog, DeleteRoleDialog, RenameRoleDialog, type NewRole } from "./roleDialogs";
 import { heldKey, type ClassRole } from "./roleTypes";
 
 type OpenDialog = { kind: "create" } | { kind: "rename"; role: ClassRole } | { kind: "delete"; role: ClassRole };
@@ -109,7 +110,7 @@ export default function StaffRolesWorkspace() {
                 classRoleId: row.class_role_id!,
                 name: row.profiles?.name ?? "Unnamed grader"
               }))
-              .sort((a, b) => a.name.localeCompare(b.name)),
+              .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })),
             roleEnrollments: enrollments
               .filter((row) => row.class_role_id != null)
               .map((row) => ({
@@ -128,6 +129,10 @@ export default function StaffRolesWorkspace() {
   const [movingUserRoleIds, setMovingUserRoleIds] = useState<Set<number>>(new Set());
   const [pendingMoves, setPendingMoves] = useState<Map<number, number>>(new Map());
   const [dialog, setDialog] = useState<OpenDialog | undefined>();
+  const [guideOpen, setGuideOpen] = useStaffRolesGuide();
+  const [nameQuery, setNameQuery] = useState("");
+  // Someone just moved stays in view until the filter or search changes, so they don't vanish mid-edit.
+  const [justMoved, setJustMoved] = useState<number | undefined>();
 
   useEffect(() => {
     mountedRef.current = true;
@@ -178,13 +183,15 @@ export default function StaffRolesWorkspace() {
   const editRole = roles.find((role) => String(role.id) === editRoleId);
   const base = `/course/${classId}/manage/course/roles`;
   const view = pathname.endsWith("/capabilities") ? "capabilities" : pathname.endsWith("/staff") ? "staff" : "edit";
-  const memberCounts = useMemo(() => {
-    const counts = new Map<number, number>();
-    for (const grader of data?.graders ?? []) {
-      counts.set(grader.classRoleId, (counts.get(grader.classRoleId) ?? 0) + 1);
-    }
-    return counts;
-  }, [data]);
+  // What a new role starts with: the insert trigger copies the default grader role's capabilities.
+  const graderCapabilities = useMemo(() => {
+    const grader = roles.find((role) => role.default_for === "grader");
+    return new Set(
+      grader
+        ? (data?.capabilities ?? []).map((cap) => cap.name).filter((name) => data?.held.has(heldKey(grader.id, name)))
+        : []
+    );
+  }, [roles, data]);
 
   const toggleCapability = useCallback(
     async (role: ClassRole, capability: string, turnOn: boolean) => {
@@ -237,28 +244,92 @@ export default function StaffRolesWorkspace() {
   );
 
   const createRole = useCallback(
-    async (name: string) => {
-      const { data: written, error } = await createClient()
+    async ({ name, capabilities, userRoleIds }: NewRole) => {
+      const supabase = createClient();
+      const { data: written, error } = await supabase
         .from("class_roles")
         .insert({ class_id: classId, name })
         .select("id")
         .single();
       if (error) return roleChangeErrorMessage(error);
-      await refresh("classRoles", written!.id);
-      // The insert trigger copies the default grader's capabilities onto this role. One fetch for
-      // all of them, so a network failure shows one toast.
-      try {
-        await controller.roleCapabilities.refetchByIds(
-          capabilityRows.map((cap) => JSON.stringify([written!.id, cap.name]))
+      const roleId = written!.id;
+      // The insert trigger copied the Grader role's capabilities as they are now, which may differ
+      // from what this page loaded, so compare against what the new role actually holds. Ask for
+      // changed rows so a policy refusal is still detected.
+      const { data: copied, error: copiedError } = await supabase
+        .from("role_capabilities")
+        .select("capability")
+        .eq("role_id", roleId);
+      const held = new Set((copied ?? []).map((row) => row.capability));
+      const turnOn = [...capabilities].filter((capability) => !held.has(capability));
+      const turnOff = [...held].filter((capability) => !capabilities.has(capability));
+      const problems: string[] = [];
+      const [added, removed] = await Promise.all([
+        turnOn.length
+          ? supabase
+              .from("role_capabilities")
+              .insert(turnOn.map((capability) => ({ role_id: roleId, capability })))
+              .select("capability")
+          : undefined,
+        turnOff.length
+          ? supabase
+              .from("role_capabilities")
+              .delete()
+              .eq("role_id", roleId)
+              .in("capability", turnOff)
+              .select("capability")
+          : undefined
+      ]);
+      const capabilitiesSaved =
+        !copiedError &&
+        !(added && (added.error || (added.data?.length ?? 0) < turnOn.length)) &&
+        !(removed && (removed.error || (removed.data?.length ?? 0) < turnOff.length));
+      if (!capabilitiesSaved) problems.push("Some capability changes were not saved.");
+      // Move staff only once the role holds exactly what was chosen, so nobody gets a capability the
+      // instructor turned off.
+      const moved =
+        capabilitiesSaved && userRoleIds.length
+          ? await supabase.from("user_roles").update({ class_role_id: roleId }).in("id", userRoleIds).select("id")
+          : undefined;
+      const movedCount = moved?.data?.length ?? 0;
+      if (userRoleIds.length && movedCount < userRoleIds.length) {
+        problems.push(
+          capabilitiesSaved ? "Some staff members were not moved to this role." : "No staff members were moved."
         );
+      }
+      // One fetch per table, so a network failure shows one toast.
+      try {
+        await Promise.all([
+          controller.classRoles.invalidate(roleId),
+          controller.roleCapabilities.refetchByIds(capabilityRows.map((cap) => JSON.stringify([roleId, cap.name]))),
+          userRoleIds.length ? controller.userRolesWithProfiles.refetchByIds(userRoleIds) : undefined
+        ]);
       } catch {
         toaster.error({ title: "Staff roles could not be refreshed", description: "Reload the page to try again." });
       }
       if (!mountedRef.current) return undefined;
-      toaster.success({ title: `${name} created`, description: "It starts with everything a Grader can do." });
+      router.push(`${base}/capabilities?role=${roleId}`);
+      if (problems.length) {
+        toaster.warning({
+          title: `${name} created`,
+          description: `${problems.join(" ")} Review the role on this page.`,
+          meta: { reportable: false }
+        });
+      } else {
+        toaster.success({
+          title: `${name} created`,
+          description:
+            movedCount === 0
+              ? "No staff members are on this role yet."
+              : movedCount === 1
+                ? "1 staff member was moved to this role."
+                : `${movedCount} staff members were moved to this role.`
+        });
+      }
+      announce(`${name} created.`);
       return undefined;
     },
-    [classId, refresh, capabilityRows, controller]
+    [classId, capabilityRows, controller, router, base, announce]
   );
 
   const renameRole = useCallback(
@@ -316,6 +387,7 @@ export default function StaffRolesWorkspace() {
         showRefused(message);
         announce(`${graderName}'s role was not changed. ${message}`, { priority: "assertive" });
       } else {
+        toaster.success({ title: `${graderName} was moved to ${roleDisplayName(target)}` });
         announce(`${graderName} is now on ${roleDisplayName(target)}. Saved.`);
       }
       // Keep the saved selection until the controller confirms it.
@@ -339,7 +411,7 @@ export default function StaffRolesWorkspace() {
     return (
       <Container maxW="container.xl" py={4} aria-busy="true">
         <Heading size="lg" mb={4}>
-          Staff roles
+          Staff &amp; Roles
         </Heading>
         <Skeleton height="200px" />
       </Container>
@@ -350,9 +422,9 @@ export default function StaffRolesWorkspace() {
     return (
       <Container maxW="container.xl" py={4}>
         <Heading size="lg" mb={2}>
-          Staff roles
+          Staff &amp; Roles
         </Heading>
-        <Text>Only instructors can manage staff roles. Ask an instructor if your access needs to change.</Text>
+        <Text>Only instructors can manage staff roles. Contact your instructor if your access needs to change.</Text>
       </Container>
     );
   }
@@ -361,19 +433,40 @@ export default function StaffRolesWorkspace() {
     return (
       <Container maxW="container.xl" py={4}>
         <Heading size="lg" mb={2}>
-          Staff roles
+          Staff &amp; Roles
         </Heading>
         <Text role="alert" mb={3}>
-          The roles for this class couldn&apos;t be loaded: {loadError}
+          The roles for this class could not be loaded: {loadError}
         </Text>
         <Button onClick={() => window.location.reload()}>Try again</Button>
       </Container>
     );
   }
 
+  const roleName = (roleId: number) => {
+    const role = roles.find((r) => r.id === roleId);
+    return role ? roleDisplayName(role) : "";
+  };
+  const roleParam = view === "staff" ? search.get("role") : null;
+  // A role id that is gone (deleted, or an old link) falls back to all roles, as the select shows.
+  const staffFilter = roleParam && roles.some((role) => String(role.id) === roleParam) ? roleParam : "all";
+  const q = nameQuery.trim().toLowerCase();
+  const shownGraders = data.graders.filter(
+    (grader) =>
+      grader.userRoleId === justMoved ||
+      ((staffFilter === "all" || String(grader.classRoleId) === staffFilter) &&
+        (!q || grader.name.toLowerCase().includes(q)))
+  );
+  const selectedMembers = selectedRole ? data.graders.filter((grader) => grader.classRoleId === selectedRole.id) : [];
+  const staffCount = (n: number) => (n === 1 ? "1 staff member" : `${n} staff members`);
+  const openCreate = () => {
+    setGuideOpen(false);
+    setDialog({ kind: "create" });
+  };
+
   return (
     <Flex direction={{ base: "column", lg: "row" }} gap={4} pt={4}>
-      <Box as="nav" aria-label="Staff roles" minW={{ lg: "14rem" }}>
+      <Box as="nav" aria-label="Staff & Roles" minW={{ lg: "14rem" }}>
         <VStack align="stretch">
           {[
             ["edit", "", "Create / Edit Role"],
@@ -389,12 +482,21 @@ export default function StaffRolesWorkspace() {
         </VStack>
       </Box>
       <Box borderWidth="2px" borderColor="border.muted" borderRadius="md" p={4} flex="1" minW="0">
-        <Heading size="lg" mb={2}>
-          Staff roles
-        </Heading>
+        {guideOpen && <StaffRolesGuide onClose={() => setGuideOpen(false)} onCreate={openCreate} />}
+        <HStack justify="space-between" align="center" flexWrap="wrap" gap={2} mb={2}>
+          <Heading size="lg" id="staff-roles-title">
+            Staff &amp; Roles
+          </Heading>
+          {guideOpen === false && (
+            <Button size="sm" variant="ghost" onClick={() => setGuideOpen(true)}>
+              <FiHelpCircle aria-hidden="true" />
+              How to use Staff &amp; Roles
+            </Button>
+          )}
+        </HStack>
         <Text color="fg.muted" mb={6}>
-          Choose what each kind of TA can do. Changes save as you make them and apply the next time that person loads a
-          page. Instructors can always do everything.
+          Define what each staff role is allowed to do. Changes are saved automatically and take effect the next time a
+          staff member loads a page. Instructors always have full access.
         </Text>
         {view === "edit" && (
           <VStack align="stretch" gap={5}>
@@ -402,7 +504,7 @@ export default function StaffRolesWorkspace() {
               Create / Edit Role
             </Heading>
             <HStack gap={4} flexWrap="wrap">
-              <Button size="lg" colorPalette="green" onClick={() => setDialog({ kind: "create" })}>
+              <Button size="lg" colorPalette="green" onClick={openCreate}>
                 <FiPlus aria-hidden="true" />
                 Create a role
               </Button>
@@ -467,212 +569,193 @@ export default function StaffRolesWorkspace() {
             <Heading as="h2" size="md">
               Roles &amp; Capabilities
             </Heading>
-            <NativeSelect.Root maxW="sm">
-              <NativeSelect.Field
-                aria-label="Role capabilities"
-                value={selectedRole?.id ?? ""}
-                onChange={(e) => router.replace(`${base}/capabilities?role=${e.target.value}`)}
-              >
-                {roles.map((role) => (
-                  <option key={role.id} value={role.id}>
-                    {roleDisplayName(role)}
-                  </option>
-                ))}
-              </NativeSelect.Field>
-              <NativeSelect.Indicator />
-            </NativeSelect.Root>
-            {groups.length === 0 && <Text>There is nothing to turn on or off yet.</Text>}
-            {selectedRole &&
-              groups.map((group) => (
-                <Box as="section" aria-label={group.area} key={group.area} borderWidth="1px" borderRadius="md" p={4}>
-                  <Heading as="h3" size="md" mb={4}>
-                    {group.area}
-                  </Heading>
-                  {group.sections.map((section) => (
-                    <Box as="section" aria-label={section.name} key={section.name} mb={4}>
-                      <Heading as="h4" size="sm" mb={2}>
-                        {section.name}
-                      </Heading>
-                      {section.capabilities.map((capability) => {
-                        const key = heldKey(selectedRole.id, capability.name);
-                        const checked = pendingHeld.has(key) ? pendingHeld.get(key)! : data.held.has(key);
-                        return (
-                          <HStack
-                            key={key}
-                            justify="space-between"
-                            py={2}
-                            borderBottomWidth="1px"
-                            borderColor="border.muted"
-                          >
-                            <HStack>
-                              <Text>{capability.label}</Text>
-                              {/* A click-to-open toggletip, not a hover tooltip: it has to work on touch,
-                                  on click and from a screen reader. */}
-                              <PopoverRoot positioning={{ placement: "top" }}>
-                                <PopoverTrigger asChild>
-                                  <IconButton size="2xs" variant="ghost" aria-label={`About ${capability.label}`}>
-                                    <FiInfo />
-                                  </IconButton>
-                                </PopoverTrigger>
-                                <PopoverContent maxW="sm">
-                                  <PopoverArrow />
-                                  <PopoverBody>
-                                    <Text fontSize="sm">{capability.info}</Text>
-                                  </PopoverBody>
-                                </PopoverContent>
-                              </PopoverRoot>
-                              <VisuallyHidden id={`capability-info-${capability.name}`}>
-                                {capability.info}
-                              </VisuallyHidden>
-                            </HStack>
-                            <Switch.Root
-                              checked={checked}
-                              disabled={saving.has(key)}
-                              onCheckedChange={(details) =>
-                                toggleCapability(selectedRole, capability.name, details.checked)
-                              }
-                            >
-                              <Switch.HiddenInput
-                                role="switch"
-                                aria-label={`${roleDisplayName(selectedRole)}: ${capability.label}`}
-                                aria-describedby={`capability-info-${capability.name}`}
-                              />
-                              <Switch.Control>
-                                <Switch.Thumb />
-                              </Switch.Control>
-                            </Switch.Root>
-                          </HStack>
-                        );
-                      })}
-                    </Box>
+            <VStack align="stretch" gap={2}>
+              <NativeSelect.Root maxW="sm">
+                <NativeSelect.Field
+                  aria-label="Role capabilities"
+                  value={selectedRole?.id ?? ""}
+                  onChange={(e) => router.replace(`${base}/capabilities?role=${e.target.value}`)}
+                >
+                  {roles.map((role) => (
+                    <option key={role.id} value={role.id}>
+                      {roleDisplayName(role)}
+                    </option>
                   ))}
-                </Box>
-              ))}
+                </NativeSelect.Field>
+                <NativeSelect.Indicator />
+              </NativeSelect.Root>
+              {selectedRole && (
+                <HStack as="section" aria-label="Staff members on this role" gap={2} flexWrap="wrap" fontSize="sm">
+                  <HStack gap={1.5} fontWeight="semibold">
+                    <FiUsers aria-hidden="true" />
+                    <Text>
+                      {selectedMembers.length > 0 ? staffCount(selectedMembers.length) : "No staff members"} on{" "}
+                      {roleDisplayName(selectedRole)}
+                    </Text>
+                  </HStack>
+                  <Link asChild colorPalette="blue">
+                    <NextLink href={`${base}/staff?role=${selectedRole.id}`}>See in Staff &amp; Roles</NextLink>
+                  </Link>
+                </HStack>
+              )}
+            </VStack>
+            {groups.length === 0 && <Text>There is nothing to turn on or off yet.</Text>}
+            {selectedRole && (
+              <CapabilitySwitches
+                groups={groups}
+                roleName={roleDisplayName(selectedRole)}
+                idPrefix="capability"
+                isOn={(capability) => {
+                  const key = heldKey(selectedRole.id, capability);
+                  return pendingHeld.has(key) ? pendingHeld.get(key)! : data.held.has(key);
+                }}
+                isDisabled={(capability) => saving.has(heldKey(selectedRole.id, capability))}
+                onChange={(capability, turnOn) => toggleCapability(selectedRole, capability, turnOn)}
+              />
+            )}
           </VStack>
         )}
         {view === "staff" && (
-          <Tabs.Root defaultValue="staff">
-            <Heading as="h2" size="md" mb={3}>
-              Staff &amp; Roles
-            </Heading>
-            <Tabs.List>
-              <Tabs.Trigger value="staff">Staff</Tabs.Trigger>
-              <Tabs.Trigger value="roles">Roles</Tabs.Trigger>
-            </Tabs.List>
-            <Tabs.Content value="staff">
-              <Box as="section" aria-labelledby="staff-roles-people">
-                <Heading as="h2" size="md" id="staff-roles-people" mb={1}>
-                  People
-                </Heading>
-                <Text color="fg.muted" fontSize="sm" mb={3}>
-                  Put a grader on a role. To make someone a grader or an instructor, use Enrollments.
-                </Text>
-                {data.graders.length === 0 ? (
-                  <Text color="fg.muted">This class has no graders yet.</Text>
-                ) : (
-                  <Table.ScrollArea borderWidth="1px" borderRadius="md" maxW="2xl">
-                    <Table.Root size="sm" aria-labelledby="staff-roles-people">
-                      <Table.Header>
-                        <Table.Row>
-                          <Table.ColumnHeader scope="col">Grader</Table.ColumnHeader>
-                          <Table.ColumnHeader scope="col">Role</Table.ColumnHeader>
-                        </Table.Row>
-                      </Table.Header>
-                      <Table.Body>
-                        {data.graders.map((grader) => {
-                          const pendingRoleId = pendingMoves.get(grader.userRoleId);
-                          const selectedRoleId = pendingRoleId ?? grader.classRoleId;
-                          return (
-                            <Table.Row key={grader.userRoleId}>
-                              <Table.Cell as="th" scope="row" textAlign="start" fontWeight="normal">
-                                {grader.name}
-                              </Table.Cell>
-                              <Table.Cell>
-                                <NativeSelect.Root
-                                  size="sm"
-                                  maxW="16rem"
-                                  disabled={movingUserRoleIds.has(grader.userRoleId)}
-                                >
-                                  <NativeSelect.Field
-                                    aria-label={`Role for ${grader.name}`}
-                                    value={String(selectedRoleId)}
-                                    onChange={(event) =>
-                                      moveGrader(grader.userRoleId, grader.name, Number(event.target.value))
-                                    }
-                                  >
-                                    {roles.map((role) => (
-                                      <option key={role.id} value={String(role.id)}>
-                                        {roleDisplayName(role)}
-                                      </option>
-                                    ))}
-                                  </NativeSelect.Field>
-                                  <NativeSelect.Indicator />
-                                </NativeSelect.Root>
-                              </Table.Cell>
-                            </Table.Row>
+          <Box>
+            <Text color="fg.muted" fontSize="sm" mb={3}>
+              Assign each grader to a role. To make someone a grader or an instructor, use Course Settings &gt;
+              Enrollments.
+            </Text>
+            {data.graders.length === 0 ? (
+              <Text color="fg.muted">This class has no graders yet.</Text>
+            ) : (
+              <>
+                <HStack gap={4} align="flex-end" flexWrap="wrap" mb={3}>
+                  <Field.Root w="14rem" maxW="full">
+                    <Field.Label>Filter by role</Field.Label>
+                    <NativeSelect.Root size="sm">
+                      <NativeSelect.Field
+                        value={staffFilter}
+                        onChange={(e) => {
+                          setJustMoved(undefined);
+                          router.replace(
+                            e.target.value === "all" ? `${base}/staff` : `${base}/staff?role=${e.target.value}`
                           );
-                        })}
-                      </Table.Body>
-                    </Table.Root>
-                  </Table.ScrollArea>
-                )}
-              </Box>
-            </Tabs.Content>
-            <Tabs.Content value="roles">
-              <Table.Root aria-label="Role membership counts">
-                <Table.Header>
-                  <Table.Row>
-                    <Table.ColumnHeader>Role</Table.ColumnHeader>
-                    <Table.ColumnHeader>People</Table.ColumnHeader>
-                  </Table.Row>
-                </Table.Header>
-                <Table.Body>
-                  {roles.map((role) => {
-                    const count = memberCounts.get(role.id) ?? 0;
-                    const removed = membershipCountsForRole(data.roleEnrollments, role.id).disabled;
-                    return (
-                      <Table.Row key={role.id}>
-                        <Table.Cell>
-                          <NextLink href={`${base}/capabilities?role=${role.id}`}>{roleDisplayName(role)}</NextLink>
-                        </Table.Cell>
-                        <Table.Cell>
-                          {count === 1 ? "1 person" : `${count} people`}
-                          {removed > 0 && ` (${removed} removed)`}
-                        </Table.Cell>
+                        }}
+                      >
+                        <option value="all">All roles</option>
+                        {roles.map((role) => (
+                          <option key={role.id} value={String(role.id)}>
+                            {roleDisplayName(role)}
+                          </option>
+                        ))}
+                      </NativeSelect.Field>
+                      <NativeSelect.Indicator />
+                    </NativeSelect.Root>
+                  </Field.Root>
+                  <Field.Root flex="1" minW="12rem" maxW="20rem">
+                    <Field.Label>Search by name</Field.Label>
+                    <InputGroup startElement={<FiSearch aria-hidden="true" />} w="full">
+                      <Input
+                        size="sm"
+                        placeholder="Name"
+                        value={nameQuery}
+                        onChange={(e) => {
+                          setJustMoved(undefined);
+                          setNameQuery(e.target.value);
+                        }}
+                      />
+                    </InputGroup>
+                  </Field.Root>
+                </HStack>
+                <Table.ScrollArea borderWidth="1px" borderRadius="md" maxW="2xl">
+                  <Table.Root size="sm" aria-labelledby="staff-roles-title">
+                    <Table.Header>
+                      <Table.Row>
+                        <Table.ColumnHeader scope="col">Grader</Table.ColumnHeader>
+                        <Table.ColumnHeader scope="col">Role</Table.ColumnHeader>
                       </Table.Row>
-                    );
-                  })}
-                </Table.Body>
-              </Table.Root>
-            </Tabs.Content>
-          </Tabs.Root>
+                    </Table.Header>
+                    <Table.Body>
+                      {shownGraders.length === 0 && (
+                        <Table.Row>
+                          <Table.Cell colSpan={2} color="fg.muted">
+                            No one matches.
+                          </Table.Cell>
+                        </Table.Row>
+                      )}
+                      {shownGraders.map((grader) => {
+                        const pendingRoleId = pendingMoves.get(grader.userRoleId);
+                        const selectedRoleId = pendingRoleId ?? grader.classRoleId;
+                        return (
+                          <Table.Row key={grader.userRoleId}>
+                            <Table.Cell as="th" scope="row" textAlign="start" fontWeight="normal">
+                              {grader.name}
+                            </Table.Cell>
+                            <Table.Cell>
+                              <NativeSelect.Root
+                                size="sm"
+                                maxW="16rem"
+                                disabled={movingUserRoleIds.has(grader.userRoleId)}
+                              >
+                                <NativeSelect.Field
+                                  aria-label={`Role for ${grader.name}`}
+                                  value={String(selectedRoleId)}
+                                  onChange={(event) => {
+                                    setJustMoved(grader.userRoleId);
+                                    moveGrader(grader.userRoleId, grader.name, Number(event.target.value));
+                                  }}
+                                >
+                                  {roles.map((role) => (
+                                    <option key={role.id} value={String(role.id)}>
+                                      {roleDisplayName(role)}
+                                    </option>
+                                  ))}
+                                </NativeSelect.Field>
+                                <NativeSelect.Indicator />
+                              </NativeSelect.Root>
+                            </Table.Cell>
+                          </Table.Row>
+                        );
+                      })}
+                    </Table.Body>
+                  </Table.Root>
+                </Table.ScrollArea>
+              </>
+            )}
+          </Box>
         )}
       </Box>
       {dialog?.kind === "create" && (
-        <RoleNameDialog
-          mode="create"
+        <CreateRoleDialog
           existingRoles={data.roles}
+          groups={groups}
+          graderCapabilities={graderCapabilities}
+          graders={data.graders.map((grader) => ({
+            userRoleId: grader.userRoleId,
+            name: grader.name,
+            roleName: roleName(grader.classRoleId)
+          }))}
           onSave={createRole}
           onClose={() => setDialog(undefined)}
         />
       )}
       {dialog?.kind === "rename" && (
-        <RoleNameDialog
-          mode="rename"
+        <RenameRoleDialog
           role={dialog.role}
           existingRoles={data.roles}
           onSave={(name) => renameRole(dialog.role, name)}
           onClose={() => setDialog(undefined)}
         />
       )}
-      {dialog?.kind === "delete" && (
-        <DeleteRoleDialog
-          role={dialog.role}
-          copy={deleteRoleDialogCopy(membershipCountsForRole(data.roleEnrollments, dialog.role.id))}
-          onDelete={() => deleteRole(dialog.role)}
-          onClose={() => setDialog(undefined)}
-        />
-      )}
+      {dialog?.kind === "delete" &&
+        (() => {
+          const counts = membershipCountsForRole(data.roleEnrollments, dialog.role.id);
+          return (
+            <DeleteRoleDialog
+              role={dialog.role}
+              copy={deleteRoleDialogCopy(counts)}
+              staffHref={counts.active > 0 ? `${base}/staff?role=${dialog.role.id}` : undefined}
+              onDelete={() => deleteRole(dialog.role)}
+              onClose={() => setDialog(undefined)}
+            />
+          );
+        })()}
     </Flex>
   );
 }
