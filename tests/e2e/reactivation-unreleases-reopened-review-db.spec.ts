@@ -156,6 +156,60 @@ test.describe("reactivation unreleases the reopened grading review", () => {
     expect(await getReview(b.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
   });
 
+  test("recording a deadline rejection (inactive, NOT-GRADED) leaves the active grade untouched", async () => {
+    const { a, b, c } = await threeGradedSubmissions();
+    const { data: cRow, error: cError } = await supabase
+      .from("submissions")
+      .select("profile_id, repository, repository_id")
+      .eq("id", c.submission_id)
+      .single();
+    if (cError || !cRow) {
+      throw new Error(`Failed to load submission ${c.submission_id}: ${cError?.message ?? "missing"}`);
+    }
+
+    // The insert github-repo-webhook recordRejectedPush makes for a push after the deadline.
+    // submissions_insert_hook_optimized demotes nothing for a NOT-GRADED row, so C stays active and
+    // no deactivation trigger runs: its grade stays released and the review assignment stays on it.
+    const { data: rejected, error } = await supabase
+      .from("submissions")
+      .insert({
+        profile_id: cRow.profile_id,
+        assignment_id: assignmentId,
+        repository: cRow.repository,
+        repository_id: cRow.repository_id,
+        sha: `late${studentCounter}${suffix}`
+          .replace(/[^a-z0-9]/g, "")
+          .padEnd(40, "0")
+          .slice(0, 40),
+        run_number: 0,
+        run_attempt: 0,
+        class_id: classId,
+        submitted_via: "git",
+        is_not_graded: true,
+        is_active: false
+      })
+      .select("id")
+      .single();
+    if (error || !rejected) {
+      throw new Error(`Failed to insert the rejected push: ${error?.message ?? "missing"}`);
+    }
+
+    await expectActive(a, b, c, c);
+    // Re-read: RETURNING shows the row before the AFTER-INSERT hook links its grading review.
+    const { data: rejectedRow } = await supabase
+      .from("submissions")
+      .select("is_active, grading_review_id")
+      .eq("id", rejected.id)
+      .single();
+    expect(rejectedRow?.is_active).toBe(false);
+    // Still provisioned: a NULL grading_review_id is the webhook's incomplete marker.
+    expect(rejectedRow?.grading_review_id).not.toBeNull();
+    expect(await reviewAssignmentSubmission(a, b, c)).toBe(c.submission_id);
+    expect(await getReview(c.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
+    expect(await getReview(a.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
+    expect(await getReview(b.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
+  });
+
   test("conditional restore fills an empty slot", async () => {
     const { a, b, c } = await threeGradedSubmissions();
     const { error: demoteError } = await supabase

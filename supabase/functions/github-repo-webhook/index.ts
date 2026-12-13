@@ -535,11 +535,19 @@ async function createPushDirectSubmission(
       // A retained rejection is inactive by the time this branch sees it, but a worker that stopped
       // between restore and retire in restorePreviousThenRetire ("deactivate" mode) leaves it
       // inactive with its files still present: the restore demoted it, the retire never ran. Both
-      // paths below decline to promote it, so finish the retire here. deactivateRejectedSubmission
-      // is idempotent, and the row is already inactive, so no deactivation trigger runs.
+      // paths below decline to promote it, so finish the retire here.
+      //
+      // Files only. The row is already inactive, so there is nothing to deactivate, and the
+      // deactivation helper's failure path nulls grading_review_id. On a row that is already
+      // retired, that turns a transient storage or lookup failure into the incomplete marker: the
+      // next delivery bypasses the rejection check, deletes the row and re-ingests the push, which
+      // for a late redelivery can also spend automatic late tokens a duplicate would not.
       if (existingRejectionType) {
-        const retired = await deactivateRejectedSubmission(adminSupabase, existing.id, scope);
-        if (!retired) {
+        try {
+          await removeRejectedSubmissionFiles(adminSupabase, existing.id);
+        } catch (e) {
+          scope.setTag("rejected_submission_file_cleanup_failed", String(existing.id));
+          Sentry.captureException(e, scope);
           throw new Error(
             `Could not remove the files of rejected submission ${existing.id} for ${repoName}@${sha}; ` +
               `rejecting this delivery so GitHub retries it`
@@ -563,9 +571,9 @@ async function createPushDirectSubmission(
         );
         // Refusing to promote is not the same as having nothing to do, and this branch used to
         // return straight out. That made it a dead end for the redelivery a rejection asks for:
-        // recordRejectedPush inserts (demoting the student's previous submission), then restores the
-        // previous one and deactivates the rejected row even if the restore failed, so a transient
-        // restore failure leaves both inactive. The redelivery finds the rejected row here — inactive, review
+        // the oversized and empty rejections insert (demoting the student's previous submission),
+        // then restore the previous one and deactivate the rejected row even if the restore failed,
+        // so a transient restore failure leaves both inactive. The redelivery finds the rejected row here — inactive, review
         // intact, still late — and returned 200 without repairing anything, so the student was left
         // with no active submission at all, permanently. Excluding this row keeps the rejection from
         // being promoted; the probe inside makes it a no-op when something is already active.
@@ -701,7 +709,6 @@ async function createPushDirectSubmission(
       studentRepo,
       repoName,
       sha,
-      isNotGraded,
       errorType: "after_due_date",
       errorName:
         `Your submission at commit ${sha.slice(0, 7)} was not recorded: it was pushed after the deadline for this ` +
@@ -1251,21 +1258,27 @@ async function getRejectionErrorType(
  * returning early left the push looking accepted — no submission, no error, and a commit-history
  * entry indistinguishable from a successful one.
  *
- * The row is inserted with no files, its explanation attached, then deactivated, and the
- * submission the insert demoted is restored. Failures propagate: a row without its explanation is
- * the silent state this exists to remove, so that case deletes the row and asks for a redelivery.
+ * The row is inserted INACTIVE and NOT-GRADED, so it never displaces the active submission.
+ * submissions_insert_hook_optimized demotes the active row only when the new one is gradeable, and
+ * leaves NEW.is_active as given otherwise. Inserting a gradeable row and restoring the previous one
+ * afterwards was not equivalent: the restore runs the deactivation trigger, which reopens the
+ * restored submission's grading review and unreleases it, so a student could lose a published grade
+ * and its feedback just by pushing after the deadline, though nothing new was accepted.
+ *
+ * Failures propagate: a row without its explanation is the silent state this exists to remove, so
+ * that case deletes the row and asks for a redelivery. The row was never active, so the deletion
+ * touches nothing else.
  */
 async function recordRejectedPush(params: {
   adminSupabase: SupabaseClient<Database>;
   studentRepo: Database["public"]["Tables"]["repositories"]["Row"];
   repoName: string;
   sha: string;
-  isNotGraded: boolean;
   errorType: string;
   errorName: string;
   scope: Sentry.Scope;
 }): Promise<void> {
-  const { adminSupabase, studentRepo, repoName, sha, isNotGraded, errorType, errorName, scope } = params;
+  const { adminSupabase, studentRepo, repoName, sha, errorType, errorName, scope } = params;
   const { data: inserted, error: insertError } = await adminSupabase
     .from("submissions")
     .insert({
@@ -1279,7 +1292,8 @@ async function recordRejectedPush(params: {
       run_attempt: 0,
       class_id: studentRepo.class_id,
       submitted_via: "git",
-      is_not_graded: isNotGraded
+      is_not_graded: true,
+      is_active: false
     })
     .select("id")
     .single();
@@ -1310,18 +1324,10 @@ async function recordRejectedPush(params: {
   if (recordError) {
     scope.setTag("rejected_push_record_failed", "true");
     Sentry.captureException(recordError, scope);
-    await restorePreviousThenRetire(adminSupabase, studentRepo, inserted.id, scope, "cleanup");
+    await cleanupPushDirectSubmission(adminSupabase, inserted.id, scope);
     throw new Error(
       `Could not record the rejection for ${repoName}@${sha} (${recordError.message}); rejecting this delivery so ` +
         `GitHub retries it`
-    );
-  }
-  // The insert demoted whatever was active; the rejected row must not inherit that place.
-  const deactivated = await restorePreviousThenRetire(adminSupabase, studentRepo, inserted.id, scope, "deactivate");
-  if (!deactivated) {
-    throw new Error(
-      `Rejected submission ${inserted.id} for ${repoName}@${sha} could not be deactivated; rejecting this delivery ` +
-        `so GitHub retries it`
     );
   }
 }
@@ -1743,6 +1749,38 @@ async function markPushDirectSubmissionIncomplete(
 }
 
 /**
+ * Delete a rejected submission's files (storage blobs first, then the rows), leaving the
+ * submission row itself alone. Throws on any failure so the caller can ask for a redelivery.
+ * Never touches grading_review_id, so an already retired rejection keeps its markers.
+ */
+async function removeRejectedSubmissionFiles(
+  adminSupabase: SupabaseClient<Database>,
+  submissionId: number
+): Promise<void> {
+  const { data: bins, error: binsErr } = await adminSupabase
+    .from("submission_files")
+    .select("storage_key")
+    .eq("submission_id", submissionId)
+    .eq("is_binary", true);
+  // Destructuring only `data` turned a failed lookup into `bins === null`, which then
+  // skipped storage removal and deleted the rows anyway — orphaning blobs whose keys
+  // those rows were the only record of. Checking the removal result is not enough if
+  // the lookup that produced the keys is unchecked.
+  if (binsErr) throw binsErr;
+  const keys = (bins ?? []).map((b) => b.storage_key).filter((k): k is string => !!k);
+  if (keys.length > 0) {
+    // Check the result and abort BEFORE deleting the rows, as
+    // cleanupPushDirectSubmission does. The submission_files rows are the only record
+    // of these storage keys, so removing them after a failed storage delete orphans
+    // the blobs permanently with nothing left to find them by.
+    const { error: storageErr } = await adminSupabase.storage.from("submission-files").remove(keys);
+    if (storageErr) throw storageErr;
+  }
+  const { error: filesErr } = await adminSupabase.from("submission_files").delete().eq("submission_id", submissionId);
+  if (filesErr) throw filesErr;
+}
+
+/**
  * Retain a rejected push-direct submission as a visible, ungradeable record.
  *
  * Used for permanent rejections (an oversized repo or file) where the student needs to
@@ -1764,27 +1802,7 @@ async function deactivateRejectedSubmission(
   scope: Sentry.Scope
 ): Promise<boolean> {
   try {
-    const { data: bins, error: binsErr } = await adminSupabase
-      .from("submission_files")
-      .select("storage_key")
-      .eq("submission_id", submissionId)
-      .eq("is_binary", true);
-    // Destructuring only `data` turned a failed lookup into `bins === null`, which then
-    // skipped storage removal and deleted the rows anyway — orphaning blobs whose keys
-    // those rows were the only record of. Checking the removal result is not enough if
-    // the lookup that produced the keys is unchecked.
-    if (binsErr) throw binsErr;
-    const keys = (bins ?? []).map((b) => b.storage_key).filter((k): k is string => !!k);
-    if (keys.length > 0) {
-      // Check the result and abort BEFORE deleting the rows, as
-      // cleanupPushDirectSubmission does. The submission_files rows are the only record
-      // of these storage keys, so removing them after a failed storage delete orphans
-      // the blobs permanently with nothing left to find them by.
-      const { error: storageErr } = await adminSupabase.storage.from("submission-files").remove(keys);
-      if (storageErr) throw storageErr;
-    }
-    const { error: filesErr } = await adminSupabase.from("submission_files").delete().eq("submission_id", submissionId);
-    if (filesErr) throw filesErr;
+    await removeRejectedSubmissionFiles(adminSupabase, submissionId);
 
     const { error: deactivateErr } = await adminSupabase
       .from("submissions")
