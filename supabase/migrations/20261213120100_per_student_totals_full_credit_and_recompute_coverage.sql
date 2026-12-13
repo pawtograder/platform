@@ -49,11 +49,10 @@
 --    claim, so a bulk group import recomputes each group once, at commit, after all rows land.
 --    The membership trigger also enqueues the gradebook rows of the students who joined or left:
 --    the review UPDATE only reaches current members, so a departed student kept the group's grade.
---    A split-rubric review is also recomputed when it becomes completed or released, so one that
+--    Every non-survey review is also recomputed when it becomes completed or released, so one that
 --    nobody wrote to (only uncommented deduct-from-total criteria) stores full credit, not the
---    insert hook's 0. So is an untouched standard-rubric review with a deduct-from-total criterion
---    (total_score 0 and unchanged by the statement, no live rubric-linked comment), so switching a
---    part to Standard scores the same.
+--    insert hook's 0, for standard and split rubrics alike. Survey-type assignments are excluded
+--    because survey_apply_completion auto-credits them directly with assignments.total_points.
 --
 -- 4. Backfill: recompute every grading review whose stored per-student line can change --
 --    submissions without a group on a rubric with an individual-grading or assign-to-student part
@@ -683,21 +682,9 @@ CREATE CONSTRAINT TRIGGER assignment_groups_members_recompute_grading_reviews
 -- submissionreviewrecompute, whose pg_trigger_depth() guard would skip a completion or release
 -- that arrives from another trigger (review assignment completion, release cascade).
 --
--- Two kinds of review are recomputed:
---   * Every review of a split rubric (an individual-grading or assign-to-student part): those are
---     the reviews whose per-student lines the gradebook and the grading headline read.
---   * An untouched review of a standard rubric that has a deduct-from-total criterion: total_score
---     is still 0, the statement did not change it, and the review has no live rubric-linked
---     comment. Only a comment with a rubric_check_id makes submissionreviewrecompute compute the
---     score, so a free-form comment or file annotation does not count as evidence that the 0 is
---     real. The rubric editor suggests switching individual-grading parts on an individual
---     assignment to Standard, so a standard rubric must award the same full credit the split one
---     does.
--- Any other standard review keeps its old behavior: several test fixtures and seeders complete or
--- release a review and write total_score in the same UPDATE, and a recompute would overwrite it.
--- The standard-rubric conditions keep those writes intact: a statement that changes total_score is
--- never recomputed, and every fixture that writes a 0 does so on additive-only rubrics, where the
--- untouched score is 0 anyway.
+-- Recomputes ALL rubrics (standard and split alike) uniformly, except survey-type assignments,
+-- which survey_apply_completion auto-credits directly with assignments.total_points alongside
+-- completed_at/released without rubric comments or tweaks.
 CREATE OR REPLACE FUNCTION public._recompute_submission_review_on_complete_or_release()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -706,37 +693,15 @@ SET search_path TO 'public', 'pg_temp'
 AS $function$
 BEGIN
   IF EXISTS (
-    SELECT 1 FROM public.rubric_parts rp
-    WHERE rp.rubric_id = NEW.rubric_id
-      AND (rp.is_individual_grading OR rp.is_assign_to_student)
+    SELECT 1
+    FROM public.submissions s
+    INNER JOIN public.assignments a ON a.id = s.assignment_id
+    WHERE s.id = NEW.submission_id
+      AND a.assignment_type = 'survey'
   ) THEN
-    PERFORM public._submission_review_recompute_scores(NEW.id);
-  ELSIF NEW.total_score IS NOT DISTINCT FROM OLD.total_score
-    AND coalesce(NEW.total_score, 0) = 0
-    AND EXISTS (
-      SELECT 1 FROM public.rubric_criteria c
-      WHERE c.rubric_id = NEW.rubric_id
-        AND NOT c.is_additive
-        AND NOT coalesce(c.is_deduction_only, false)
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM public.submission_comments sc
-      WHERE sc.submission_review_id = NEW.id AND sc.deleted_at IS NULL
-        AND sc.rubric_check_id IS NOT NULL
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM public.submission_file_comments sfc
-      WHERE sfc.submission_review_id = NEW.id AND sfc.deleted_at IS NULL
-        AND sfc.rubric_check_id IS NOT NULL
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM public.submission_artifact_comments sac
-      WHERE sac.submission_review_id = NEW.id AND sac.deleted_at IS NULL
-        AND sac.rubric_check_id IS NOT NULL
-    )
-  THEN
-    PERFORM public._submission_review_recompute_scores(NEW.id);
+    RETURN NULL;
   END IF;
+  PERFORM public._submission_review_recompute_scores(NEW.id);
   RETURN NULL;
 END;
 $function$;
@@ -754,7 +719,7 @@ CREATE TRIGGER submission_reviews_recompute_on_complete_or_release
   EXECUTE FUNCTION public._recompute_submission_review_on_complete_or_release();
 
 COMMENT ON TRIGGER submission_reviews_recompute_on_complete_or_release ON public.submission_reviews IS
-  'Recompute the scores of a review when it becomes completed or released, so a review nobody wrote to (only uncommented deduct-from-total criteria) stores full credit instead of the insert hook''s 0. Covers every split-rubric review, and a standard-rubric review whose total_score is 0, unchanged by the statement, with a deduct-from-total criterion and no live rubric-linked comment.';
+  'Recompute the scores of a review when it becomes completed or released, so a review nobody wrote to (only uncommented deduct-from-total criteria) stores full credit instead of the insert hook''s 0. Covers standard and split rubrics alike; skips survey-type assignments auto-credited by survey_apply_completion.';
 
 ----------------------------------------------------------------------------------------------
 -- 3c. assignments.total_points: the cap of every capped grading review on the assignment.
