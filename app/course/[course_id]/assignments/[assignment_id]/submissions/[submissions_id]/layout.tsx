@@ -2184,7 +2184,7 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
   }, [isIndexPath, pathname]);
   useEffect(() => {
     const onClick = (event: MouseEvent) => {
-      if (clickReplacesLanding(event, window.location)) landingSuperseded.current = true;
+      if (clickReplacesLanding(event, window.location, window.location.pathname)) landingSuperseded.current = true;
     };
     const onPopState = () => {
       landingSuperseded.current = true;
@@ -2222,6 +2222,10 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
     [isGraderOrInstructor, viewerIsReadOnly, scoreProfileId, assignment.total_points, feedbackSubmissionIds]
   );
   const currentRow = submissionHistory.rows.find((row) => row.id === submission.id);
+  // The history refetches when another push becomes active; the submission detail does not. Gate on
+  // the refreshed row, or the page would offer Finalize (which acts on whichever submission is
+  // active, not this one) on a submission the switcher already shows as previous.
+  const isViewedSubmissionActive = currentRow ? currentRow.is_active : submission.is_active;
   // Until the history loads, show only what the submission row itself says, never "Not graded yet".
   const currentChips = currentRow
     ? chipsFor(currentRow)
@@ -2253,7 +2257,7 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
       body: "This submission was created with #NOT-GRADED in the commit message and cannot ever become active. It will not be graded. You can still see autograder feedback.",
       action: goToActive
     });
-  } else if (!submission.is_active) {
+  } else if (!isViewedSubmissionActive) {
     const activeGrade = activeRow ? chipsFor(activeRow).find((chip) => chip.key === "graded") : undefined;
     const owner = isGraderOrInstructor ? "The student's" : "Your";
     headerNotices.push({
@@ -2276,29 +2280,49 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
       body: "Grading checks will not transfer. Only begin grading this submission if you are certain that the student will not make new submissions."
     });
   }
+  // Every other submission with released feedback stays one click away. The feedback lookup
+  // covers both the student's individual and group submissions, while the switcher lists only one
+  // of the two, so pointing at the switcher could strand older individual feedback after a student
+  // joins a group. With several, the chip opens a popover (tooltips can't hold links) listing each.
   const otherFeedback = (feedbackSummary?.graded ?? []).filter((g) => g.submissionId !== submission.id);
   if (otherFeedback.length > 0) {
-    const newest = otherFeedback[0];
     const total = feedbackSummary?.totalPoints;
-    const detail =
-      newest.score != null
-        ? `#${newest.ordinal} was graded ${newest.score}${total != null ? `/${total}` : ""}.`
-        : `#${newest.ordinal} has released comments.`;
-    headerNotices.push({
-      id: "feedback-elsewhere",
-      tone: "info",
-      chipLabel:
-        otherFeedback.length === 1 ? `Feedback on #${newest.ordinal}` : `Feedback on ${otherFeedback.length} others`,
-      title:
-        otherFeedback.length === 1
-          ? `Feedback was released on submission #${newest.ordinal}`
-          : `Feedback was released on ${otherFeedback.length} other submissions`,
-      body: otherFeedback.length === 1 ? detail : `${detail} The submission list shows all of them.`,
-      action: {
-        label: `View feedback on #${newest.ordinal}`,
-        href: submissionHref(Number(course_id), submission.assignment_id, newest.submissionId, isStaffGradeRoute)
-      }
-    });
+    const feedbackDetail = (g: (typeof otherFeedback)[number]) =>
+      g.score != null ? `graded ${g.score}${total != null ? `/${total}` : ""}` : "released comments";
+    const feedbackHref = (g: (typeof otherFeedback)[number]) =>
+      submissionHref(Number(course_id), submission.assignment_id, g.submissionId, isStaffGradeRoute);
+    const newest = otherFeedback[0];
+    headerNotices.push(
+      otherFeedback.length === 1
+        ? {
+            id: "feedback-elsewhere",
+            tone: "info",
+            chipLabel: `Feedback on #${newest.ordinal}`,
+            title: `Feedback was released on submission #${newest.ordinal}`,
+            body:
+              newest.score != null
+                ? `#${newest.ordinal} was ${feedbackDetail(newest)}.`
+                : `#${newest.ordinal} has released comments.`,
+            action: { label: `View feedback on #${newest.ordinal}`, href: feedbackHref(newest) }
+          }
+        : {
+            id: "feedback-elsewhere",
+            tone: "info",
+            chipLabel: `Feedback on ${otherFeedback.length} others`,
+            title: `Feedback was released on ${otherFeedback.length} other submissions`,
+            body: (
+              <List.Root as="ul" variant="plain" gap={1} mt={1} data-testid="feedback-elsewhere-links">
+                {otherFeedback.map((g) => (
+                  <List.Item key={g.submissionId}>
+                    <Link href={feedbackHref(g)}>
+                      View feedback on #{g.ordinal} ({feedbackDetail(g)})
+                    </Link>
+                  </List.Item>
+                ))}
+              </List.Root>
+            )
+          }
+    );
   }
   return (
     <SubmissionLandingContext.Provider value={landing}>
@@ -2567,7 +2591,7 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
               </Box>
             )}
             {/* Finalizing acts on the active submission, so it is offered on that one only. */}
-            {!isGraderOrInstructor && submission.is_active && <SelfReviewDueDateInformation variant="compact" />}
+            {!isGraderOrInstructor && isViewedSubmissionActive && <SelfReviewDueDateInformation variant="compact" />}
           </HStack>
         </Box>
         {isNoSubmissionAssignment && !isSurveySubPage ? (

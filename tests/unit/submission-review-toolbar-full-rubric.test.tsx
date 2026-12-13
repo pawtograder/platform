@@ -5,6 +5,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import SubmissionReviewToolbar from "@/components/ui/submission-review-toolbar";
+import { ignoreAssignedReviewParams } from "@/lib/ignoreAssignedReviewParams";
 
 const mockState = {
   isStudent: false,
@@ -104,5 +105,40 @@ describe("SubmissionReviewToolbar on a completed part assignment", () => {
     renderToolbar();
     expect(screen.getByText(/Grading completed on/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "View + Grade Full Rubric" })).toBeNull();
+  });
+});
+
+describe("ignoreAssignedReviewParams: the Full Rubric round trip in the URL", () => {
+  const myAssignedReviews = [
+    { id: 4, completed_at: null },
+    { id: 5, completed_at: "2026-12-01T12:00:00Z" }
+  ];
+
+  it("returns to the completed assignment the grader picked, not another incomplete one", () => {
+    const start = new URLSearchParams("review_assignment_id=5&tab=files");
+    const full = ignoreAssignedReviewParams(start, true, { activeReviewAssignmentId: 5, myAssignedReviews });
+    expect(full.get("ignore_review")).toBe("true");
+    expect(full.get("review_assignment_id")).toBeNull();
+    expect(full.get("tab")).toBe("files");
+
+    const back = ignoreAssignedReviewParams(full, false, { activeReviewAssignmentId: undefined, myAssignedReviews });
+    expect(back.get("review_assignment_id")).toBe("5");
+    expect(back.get("ignore_review")).toBeNull();
+    expect(back.get("return_review_assignment_id")).toBeNull();
+    expect(back.get("tab")).toBe("files");
+  });
+
+  it("falls back to an incomplete assignment when the remembered one is gone or missing", () => {
+    const stale = new URLSearchParams("ignore_review=true&return_review_assignment_id=99&selected_review_id=7");
+    const back = ignoreAssignedReviewParams(stale, false, { activeReviewAssignmentId: undefined, myAssignedReviews });
+    expect(back.get("review_assignment_id")).toBe("4");
+    expect(back.get("selected_review_id")).toBeNull();
+
+    const none = ignoreAssignedReviewParams(new URLSearchParams("ignore_review=true"), false, {
+      activeReviewAssignmentId: undefined,
+      myAssignedReviews: [{ id: 5, completed_at: "2026-12-01T12:00:00Z" }]
+    });
+    expect(none.get("review_assignment_id")).toBeNull();
+    expect(none.get("ignore_review")).toBeNull();
   });
 });

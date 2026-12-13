@@ -224,4 +224,34 @@ describe("submission header notices (#1486)", () => {
     const tooltip = await waitFor(() => screen.getByRole("tooltip", { hidden: true }));
     expect(within(tooltip).getByText("#1 was graded 77/100.").closest(BLOCK)).not.toBeNull();
   });
+  it("lists a link to every other feedback-bearing submission in the popover, under ReportBlock", async () => {
+    render(
+      <ChakraProvider value={defaultSystem}>
+        <SubmissionNoticeChips
+          notices={[
+            {
+              ...notice,
+              title: "Feedback was released on 2 other submissions",
+              body: (
+                <ul>
+                  <li>
+                    <a href="/s/1">View feedback on #1 (graded 77/100)</a>
+                  </li>
+                  <li>
+                    <a href="/s/4">View feedback on #4 (released comments)</a>
+                  </li>
+                </ul>
+              )
+            }
+          ]}
+        />
+      </ChakraProvider>
+    );
+    fireEvent.click(screen.getByTestId("submission-notice-feedback-elsewhere"));
+    const first = await waitFor(() => screen.getByRole("link", { name: /#1 \(graded 77\/100\)/ }));
+    const second = screen.getByRole("link", { name: /#4/ });
+    expect(first.getAttribute("href")).toBe("/s/1");
+    expect(second.getAttribute("href")).toBe("/s/4");
+    expect(first.closest(BLOCK)).not.toBeNull();
+  });
 });

@@ -42,12 +42,15 @@ export function isSubmissionIndexPath(pathname: string): boolean {
  * Whether a click starts a navigation that replaces the current page and so should cancel the
  * pending landing redirect. Clicks that leave this tab where it is do not count: a link opened in
  * another tab or window (modifier keys, middle click, `target`), a download, a click a handler
- * already cancelled, or a link to another origin. A link to a submission's bare URL starts a fresh
- * landing rather than overriding one, so it does not count either.
+ * already cancelled, or a link to another origin. A link back to this submission's bare URL
+ * restarts the same landing rather than overriding it, so it does not count either. A link to a
+ * different submission's bare URL does count: that destination runs its own landing redirect, and
+ * this one must not override the user's choice if its lookup finishes while the navigation is pending.
  */
 export function clickReplacesLanding(
   event: Pick<MouseEvent, "defaultPrevented" | "button" | "metaKey" | "ctrlKey" | "shiftKey" | "altKey" | "target">,
-  location: { href: string; origin: string }
+  location: { href: string; origin: string },
+  currentPathname: string
 ): boolean {
   if (event.defaultPrevented || event.button !== 0) return false;
   if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return false;
@@ -63,5 +66,9 @@ export function clickReplacesLanding(
     return false;
   }
   if (url.origin !== location.origin) return false;
-  return !isSubmissionIndexPath(url.pathname);
+  return !(isSubmissionIndexPath(url.pathname) && trimSlash(url.pathname) === trimSlash(currentPathname));
+}
+
+function trimSlash(pathname: string): string {
+  return pathname.replace(/\/+$/, "");
 }

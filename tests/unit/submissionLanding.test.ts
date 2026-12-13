@@ -44,7 +44,8 @@ describe("isSubmissionIndexPath", () => {
 });
 
 describe("clickReplacesLanding", () => {
-  const location = { href: "http://localhost/course/1/assignments/2/submissions/3", origin: "http://localhost" };
+  const current = "/course/1/assignments/2/submissions/3";
+  const location = { href: `http://localhost${current}`, origin: "http://localhost" };
   const click = { defaultPrevented: false, button: 0, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false };
 
   function anchor(href: string, attrs: Record<string, string> = {}): Element {
@@ -59,32 +60,53 @@ describe("clickReplacesLanding", () => {
 
   it("counts a plain click on a same-origin link, including from inside the link", () => {
     expect(
-      clickReplacesLanding({ ...click, target: anchor("/course/1/assignments/2/submissions/3/files") }, location)
+      clickReplacesLanding(
+        { ...click, target: anchor("/course/1/assignments/2/submissions/3/files") },
+        location,
+        current
+      )
     ).toBe(true);
-    expect(clickReplacesLanding({ ...click, target: anchor("files", { target: "_self" }) }, location)).toBe(true);
+    expect(clickReplacesLanding({ ...click, target: anchor("files", { target: "_self" }) }, location, current)).toBe(
+      true
+    );
   });
 
   it("ignores clicks that open the link elsewhere", () => {
     const files = "/course/1/assignments/2/submissions/3/files";
     for (const modifier of ["metaKey", "ctrlKey", "shiftKey", "altKey"] as const) {
-      expect(clickReplacesLanding({ ...click, [modifier]: true, target: anchor(files) }, location)).toBe(false);
+      expect(clickReplacesLanding({ ...click, [modifier]: true, target: anchor(files) }, location, current)).toBe(
+        false
+      );
     }
-    expect(clickReplacesLanding({ ...click, button: 1, target: anchor(files) }, location)).toBe(false);
-    expect(clickReplacesLanding({ ...click, target: anchor(files, { target: "_blank" }) }, location)).toBe(false);
+    expect(clickReplacesLanding({ ...click, button: 1, target: anchor(files) }, location, current)).toBe(false);
+    expect(clickReplacesLanding({ ...click, target: anchor(files, { target: "_blank" }) }, location, current)).toBe(
+      false
+    );
   });
 
   it("ignores downloads, cancelled clicks, and other origins", () => {
-    expect(clickReplacesLanding({ ...click, target: anchor("/download", { download: "" }) }, location)).toBe(false);
-    expect(clickReplacesLanding({ ...click, defaultPrevented: true, target: anchor("/files") }, location)).toBe(false);
-    expect(clickReplacesLanding({ ...click, target: anchor("https://github.com/org/repo/commit/abc") }, location)).toBe(
+    expect(clickReplacesLanding({ ...click, target: anchor("/download", { download: "" }) }, location, current)).toBe(
       false
     );
+    expect(
+      clickReplacesLanding({ ...click, defaultPrevented: true, target: anchor("/files") }, location, current)
+    ).toBe(false);
+    expect(
+      clickReplacesLanding({ ...click, target: anchor("https://github.com/org/repo/commit/abc") }, location, current)
+    ).toBe(false);
   });
 
-  it("ignores clicks outside links and links to another submission's bare URL", () => {
-    expect(clickReplacesLanding({ ...click, target: document.body }, location)).toBe(false);
-    expect(clickReplacesLanding({ ...click, target: anchor("/course/1/assignments/2/submissions/4") }, location)).toBe(
-      false
-    );
+  it("ignores clicks outside links and links back to this submission's bare URL", () => {
+    expect(clickReplacesLanding({ ...click, target: document.body }, location, current)).toBe(false);
+    expect(clickReplacesLanding({ ...click, target: anchor(current) }, location, current)).toBe(false);
+    expect(clickReplacesLanding({ ...click, target: anchor(`${current}/`) }, location, `${current}/`)).toBe(false);
+    expect(clickReplacesLanding({ ...click, target: anchor(`${current}/`) }, location, current)).toBe(false);
+  });
+
+  it("counts a link to a different submission's bare URL, as the switcher renders", () => {
+    expect(
+      clickReplacesLanding({ ...click, target: anchor("/course/1/assignments/2/submissions/4") }, location, current)
+    ).toBe(true);
+    expect(clickReplacesLanding({ ...click, target: anchor("4") }, location, current)).toBe(true);
   });
 });
