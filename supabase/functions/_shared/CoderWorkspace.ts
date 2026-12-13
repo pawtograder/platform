@@ -459,6 +459,9 @@ async function deliverGitCredentials(
   const forgejo = requireForgejo(deps);
   const login = await db.getForgejoLogin(userId, forgejo.url);
   if (!login) {
+    // Answered with 200 like the other credential failures, so only this report makes it visible.
+    // forgejo-reconciler creates the account; a student who keeps landing here means its passes aren't reaching them.
+    deps.report?.(new Error("workspace-open: the student has no Forgejo account yet"));
     return credentialsUnavailable("Your Forgejo account isn't set up yet. Try again in a few minutes.");
   }
   const user = { id: coderUserId };

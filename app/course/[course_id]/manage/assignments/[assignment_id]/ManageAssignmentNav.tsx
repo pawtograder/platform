@@ -1,7 +1,7 @@
 "use client";
 
 import { useAssignmentController } from "@/hooks/useAssignment";
-import { useCapability, useIsGraderOrInstructor, useIsInstructor } from "@/hooks/useClassProfiles";
+import { useHasCapability, useIsGraderOrInstructor, useIsInstructor } from "@/hooks/useClassProfiles";
 import { useCourse } from "@/hooks/useCourseController";
 import { COURSE_FEATURES, courseFeatureEnabled, type CourseFeatureName } from "@/lib/courseFeatures";
 import { CourseWithFeatures } from "@/utils/supabase/DatabaseTypes";
@@ -45,8 +45,9 @@ type NavItem = {
   // courseFeatureEnabled, so a course with no entry falls back to the
   // feature's own default rather than being treated as enabled.
   feature?: CourseFeatureName;
-  // Shows the item from the capability tables instead of the app role (#1010).
-  capability?: string;
+  // Shows the item from the capability tables instead of the app role (#1010). A list means any
+  // one of them is enough. The page itself checks the same capability in its layout.
+  capability?: string | readonly string[];
 };
 
 const LinkItems = (courseId: number, assignmentId: number): NavItem[] => [
@@ -82,6 +83,7 @@ const LinkItems = (courseId: number, assignmentId: number): NavItem[] => [
     label: "Test Assignment",
     href: `/course/${courseId}/manage/assignments/${assignmentId}/test`,
     icon: FaPlay,
+    capability: ["manage_assignments", "grade_submissions"],
     types: ["code"]
   },
   {
@@ -96,7 +98,8 @@ const LinkItems = (courseId: number, assignmentId: number): NavItem[] => [
     label: "Repository Status",
     href: `/course/${courseId}/manage/assignments/${assignmentId}/repositories`,
     icon: FaCode,
-    capability: "manage_student_repositories",
+    // Same rule as the page: manage_assignments covers its Sync button.
+    capability: ["manage_student_repositories", "manage_assignments"],
     types: ["code"],
     repoOnly: true
   },
@@ -111,12 +114,14 @@ const LinkItems = (courseId: number, assignmentId: number): NavItem[] => [
   {
     label: "Manage Due Date Exceptions",
     href: `/course/${courseId}/manage/assignments/${assignmentId}/due-date-exceptions`,
+    // Readable by all staff; the actions on the page need grant_extensions.
     icon: FaCalendar
   },
   {
     label: "Grading Assignments",
     href: `/course/${courseId}/manage/assignments/${assignmentId}/reviews`,
     icon: FaSearch,
+    // Graders without manage_review_assignments see their own assignments here, read-only.
     instructorsOnly: "graderOrInstructor",
     types: ["code", "quiz", "exam"]
   },
@@ -124,13 +129,15 @@ const LinkItems = (courseId: number, assignmentId: number): NavItem[] => [
     label: "Manage Groups",
     href: `/course/${courseId}/manage/assignments/${assignmentId}/groups`,
     icon: FaUsers,
+    // Readable by all staff; editing needs manage_groups and publishing publish_groups.
     instructorsOnly: "graderOrInstructor",
     types: ["code"]
   },
   {
     label: "Manage Regrade Requests",
     href: `/course/${courseId}/manage/assignments/${assignmentId}/regrade-requests`,
-    icon: FaPooStorm
+    icon: FaPooStorm,
+    capability: "handle_regrades"
   },
   {
     label: "Security Audit",
@@ -144,7 +151,7 @@ const LinkItems = (courseId: number, assignmentId: number): NavItem[] => [
     label: "Test Insights",
     href: `/course/${courseId}/manage/assignments/${assignmentId}/test-insights`,
     icon: FaChartBar,
-    instructorsOnly: "graderOrInstructor",
+    capability: "manage_assignments",
     types: ["code"],
     repoOnly: true
   }
@@ -165,18 +172,7 @@ export function ManageAssignmentNav({
   const { course_id, assignment_id } = useParams();
   const isInstructor = useIsInstructor();
   const isGraderOrInstructor = useIsGraderOrInstructor();
-  const canManageAssignments = useCapability("manage_assignments");
-  const canManageRubrics = useCapability("manage_rubrics");
-  const canManageStudentRepositories = useCapability("manage_student_repositories");
-  // The capabilities nav items can name. One that isn't here hides its item.
-  const heldCapabilities: Record<string, boolean> = React.useMemo(
-    () => ({
-      manage_assignments: canManageAssignments,
-      manage_rubrics: canManageRubrics,
-      manage_student_repositories: canManageStudentRepositories
-    }),
-    [canManageAssignments, canManageRubrics, canManageStudentRepositories]
-  );
+  const hasCapability = useHasCapability();
   const pathname = usePathname();
   const router = useRouter();
   const { assignment } = useAssignmentController();
@@ -191,14 +187,17 @@ export function ManageAssignmentNav({
       LinkItems(parseInt(course_id as string), parseInt(assignment_id as string))
         .filter((item) => !item.types || item.types.includes(assignmentType))
         .filter((item) => {
-          // A capability the filter doesn't know hides the item rather than showing it to everyone.
-          if (item.capability) return heldCapabilities[item.capability] ?? false;
+          if (item.capability) {
+            const names: readonly string[] = typeof item.capability === "string" ? [item.capability] : item.capability;
+            // Instructors hold every capability; isInstructor keeps their items if the lookup fails.
+            return names.some(hasCapability) || isInstructor;
+          }
           if (!item.instructorsOnly) return true;
           if (item.instructorsOnly === "graderOrInstructor") return isGraderOrInstructor;
           return isInstructor;
         })
         .filter((item) => !item.feature || courseFeatureEnabled(courseFeatures, item.feature)),
-    [course_id, assignment_id, isGraderOrInstructor, isInstructor, heldCapabilities, assignmentType, courseFeatures]
+    [course_id, assignment_id, isGraderOrInstructor, isInstructor, hasCapability, assignmentType, courseFeatures]
   );
   // Mobile <Select> can't show disabled options, so omit repo-only items there.
   const selectOptions = React.useMemo(

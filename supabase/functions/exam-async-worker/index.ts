@@ -3,13 +3,22 @@ import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
 import type { Json } from "../_shared/SupabaseTypes.d.ts";
-import type { ExamAsyncEnvelope, FinalizeArgs, MatchArgs, ProcessPageArgs } from "../_shared/ExamAsyncTypes.ts";
+import type {
+  ExamAsyncEnvelope,
+  ExtractTemplateArgs,
+  FinalizeArgs,
+  MatchArgs,
+  ProcessPageArgs
+} from "../_shared/ExamAsyncTypes.ts";
 import { FINALIZE_ANSWER_REGION_SELECT } from "./finalizeQueries.ts";
 import {
   getExamVisionProvider,
   ProviderRateLimitError,
   ProviderTransientError,
+  TemplateExtractError,
+  templateExtractGroupCount,
   wordsInRegion,
+  type ExamVisionProvider,
   type NormRect,
   type PageImage
 } from "../_shared/examVision.ts";
@@ -18,6 +27,7 @@ import { mapRectToScan, wordsToTemplate } from "../_shared/examRegistration.ts";
 import { alignBatch, loadTemplates, ocrWords, requireAligned, toOcrData } from "./pageAlignment.ts";
 import { downloadImage, downloadImageCached } from "./storage.ts";
 import { holdLease, type Lease } from "../_shared/examWorkerLease.ts";
+import { EXTRACTION_JOBS, failExtractionJobOnGiveUp, releaseExtractionJob } from "./extractionJobFailure.ts";
 
 declare const EdgeRuntime: { waitUntil(promise: Promise<unknown>): void };
 
@@ -224,6 +234,8 @@ async function replace(admin: Admin, claim: Claim, next: ExamAsyncEnvelope, dela
 
 async function giveUp(admin: Admin, claim: Claim, env: ExamAsyncEnvelope, error: unknown): Promise<void> {
   const message = error instanceof Error ? error.message : String(error);
+  // Before either disposal path, so a failure that cannot be recorded does not lose the message.
+  await failExtractionJobOnGiveUp(admin, env, message);
   if (!claim.checked) {
     if (env.batch_id) await setBatchError(admin, env.batch_id, message);
     await deadLetter(admin, env, claim.msgId, error);
@@ -952,6 +964,166 @@ async function finalize(admin: Admin, classId: number, batchId: number, args: Fi
 // ---------------------------------------------------------------------------
 // Dispatch one message
 // ---------------------------------------------------------------------------
+
+/**
+ * Auto-extract, moved off the HTTP request (#1445). exam-extract-template ran Gemini inside the
+ * request and Kong cut it off at 60s, so the instructor saw a bare 504 instead of the function's
+ * own message. The work now lands here, where the dispatcher's retry budget and the dead-letter
+ * path already exist, and the result is stored so a closed tab does not lose it.
+ */
+async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise<void> {
+  const jobId = args.job_id;
+
+  // Claim the job atomically. A single extract_template message can outlast the queue's 120s
+  // visibility window -- one Gemini call alone may take GEMINI_TIMEOUT_MS, and a read of 5
+  // messages is handled one after another -- so the same job WILL be delivered twice under load.
+  // Without this the second delivery would start another paid Gemini run over a job already in
+  // flight. `eq("status", "queued")` is the whole guard: only one update can move the row out of
+  // 'queued', and the loser gets no row back.
+  const { data: claimed, error: claimErr } = await admin
+    .from(EXTRACTION_JOBS)
+    .update({ status: "running", started_at: new Date().toISOString() })
+    .eq("id", jobId)
+    .eq("status", "queued")
+    .select("id, exam_id, class_id")
+    .maybeSingle();
+  if (claimErr) throw new Error(`claim extraction job ${jobId} failed: ${claimErr.message}`);
+  if (!claimed) {
+    // Already running, already finished, or gone. Nothing to do, and nothing to retry: archiving
+    // this delivery is correct in every one of those cases.
+    log(`extract_template job=${jobId} already claimed or finished; skipping`);
+    return;
+  }
+
+  // Every write from here on is fenced on the job still being 'running'. A reclaim can decide this
+  // worker is dead while it is in fact still inside a Gemini call, and once the row is 'failed' the
+  // partial unique index stops covering it, so a second job for this exam may already exist. This
+  // worker lost; its writes must not land. Without the fence a late success here would flip a
+  // reclaimed row back to 'succeeded' and the exam would hold two live jobs at once.
+  const finish = async (fields: Record<string, unknown>) => {
+    const { error } = await admin
+      .from(EXTRACTION_JOBS)
+      .update({ ...fields, finished_at: new Date().toISOString() })
+      .eq("id", jobId)
+      .eq("status", "running");
+    if (error) throw new Error(`update extraction job ${jobId} failed: ${error.message}`);
+  };
+
+  // Put the job back where a retry can claim it. Used only for transient failures, where the
+  // dispatcher is about to requeue; without it the requeued message would find 'running' and the
+  // claim above would make it a no-op, so the retry budget would silently buy nothing.
+  const release = async () => {
+    // Nothing useful to throw at: the caller is already on its way out with the real error, and a
+    // retry would find 'running' and skip the job either way. Say so loudly, and let the stale
+    // reclaim pick the row up. releaseExtractionJob says why started_at survives a release.
+    const err = await releaseExtractionJob(admin, jobId);
+    if (err) log(`extract_template job=${jobId} could not be released: ${err.message}`);
+  };
+
+  const { data: pages, error: pagesErr } = await admin
+    .from("exam_template_pages")
+    .select("page_number, image_path, width, height")
+    .eq("exam_id", claimed.exam_id)
+    .order("page_number", { ascending: true });
+  if (pagesErr) {
+    await release();
+    throw new Error(`load template pages for exam ${claimed.exam_id} failed: ${pagesErr.message}`);
+  }
+  if (!pages || pages.length === 0) {
+    // enqueue_exam_template_extraction refuses this, so it means the pages were deleted after the
+    // job was queued. Terminal: a retry would read the same empty list.
+    try {
+      await finish({ status: "failed", error: "This exam has no template pages. Upload a template, then try again." });
+    } catch (err) {
+      // The terminal write is the only thing left to do, so a claim held past it helps nobody.
+      // Hand the job back and let the redelivery write the same message.
+      await release();
+      throw err;
+    }
+    return;
+  }
+
+  const { error: totalErr } = await admin
+    .from(EXTRACTION_JOBS)
+    .update({ groups_total: templateExtractGroupCount(pages.length), groups_done: 0 })
+    .eq("id", jobId)
+    .eq("status", "running");
+  if (totalErr) log(`extract_template job=${jobId} could not record groups_total: ${totalErr.message}`);
+
+  // Everything between the claim and the extractor runs under one release boundary. A throw in
+  // here left the row 'running' with nothing to redeliver: the requeued message re-claims on
+  // `status = 'queued'` and skips it, so the job sat until the 10 minute reclaim instead of
+  // failing now. Two paths reach it and neither is hypothetical. `arrayBuffer()` can reject on a
+  // page that downloaded, and `getExamVisionProvider()` throws when EXAM_VISION_PROVIDER or
+  // GOOGLE_API_KEY is unset, which is a misconfigured deploy rather than a bad exam and so fails
+  // every job until someone fixes the environment.
+  const images: PageImage[] = [];
+  let provider: ExamVisionProvider;
+  try {
+    for (const p of pages) {
+      const { data, error: dlErr } = await admin.storage.from("exam-templates").download(p.image_path);
+      // Fail loudly, as the HTTP function did: skipping a page silently would feed the extractor a
+      // partial template and drop that page's questions and regions.
+      if (dlErr || !data) {
+        throw new Error(`download template page ${p.image_path} failed: ${dlErr?.message ?? "no data"}`);
+      }
+      images.push({
+        name: p.image_path,
+        bytes: new Uint8Array(await data.arrayBuffer()),
+        width: p.width ?? 0,
+        height: p.height ?? 0
+      });
+    }
+    provider = getExamVisionProvider();
+  } catch (err) {
+    await release();
+    throw err;
+  }
+
+  try {
+    const tree = await provider.extractTemplate(images, async (progress) => {
+      await admin
+        .from(EXTRACTION_JOBS)
+        .update({ groups_done: progress.groupsDone, groups_total: progress.groupsTotal })
+        .eq("id", jobId)
+        .eq("status", "running")
+        // Groups settle under Promise.allSettled, so two reports can be in flight at once. The
+        // counter they carry only goes up, but the writes can land in either order, and without
+        // this a slower "1 of 3" arriving after "2 of 3" would walk the instructor's progress
+        // backwards. Only a write that raises the count lands.
+        .lt("groups_done", progress.groupsDone);
+    });
+    await finish({ status: "succeeded", result: tree as unknown as Json, error: null });
+    log(`extract_template job=${jobId} succeeded (${pages.length} page(s))`);
+  } catch (err) {
+    if (err instanceof TemplateExtractError) {
+      // extractTemplate wraps whatever failed a group, so the provider's own error is the cause
+      // rather than the throw. A rate limit or a transient provider failure is worth the
+      // dispatcher's budget; anything else (Gemini answered, but not with a question tree) fails
+      // the same way on every retry and each retry is paid for.
+      const cause = (err as { cause?: unknown }).cause;
+      if (cause instanceof ProviderRateLimitError || cause instanceof ProviderTransientError) {
+        await release();
+        throw cause;
+      }
+      try {
+        await finish({ status: "failed", error: err.message });
+      } catch (finishErr) {
+        // Same rule as the no-pages branch above: the terminal write is the only thing left, so a
+        // claim held past a failed one helps nobody. Without this the requeued delivery re-claims
+        // on `status = 'queued'`, finds 'running', archives the retry, and the editor waits out
+        // the ten minute reclaim for a failure we already know the reason for.
+        await release();
+        throw finishErr;
+      }
+      log(`extract_template job=${jobId} failed: ${err.message}`);
+      return;
+    }
+    await release();
+    throw err;
+  }
+}
+
 async function processMessage(admin: Admin, msg: QueueMessage, scope: Sentry.Scope, claim: Claim): Promise<void> {
   const env = msg.message;
   scope.setTag("exam_method", env.method);
@@ -978,6 +1150,8 @@ async function processMessage(admin: Admin, msg: QueueMessage, scope: Sentry.Sco
       if ((await doMatch(admin, env, env.args, claim)) === "replaced") return;
     } else if (env.method === "finalize") {
       await finalize(admin, env.class_id, env.batch_id, env.args);
+    } else if (env.method === "extract_template") {
+      await extractTemplate(admin, env.args);
     } else {
       throw new Error(`unknown method ${(env as { method: string }).method}`);
     }

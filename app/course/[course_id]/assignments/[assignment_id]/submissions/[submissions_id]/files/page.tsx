@@ -45,7 +45,8 @@ import {
   useRubricWithParts
 } from "@/hooks/useAssignment";
 import { artifactCheckMessage } from "@/lib/artifactCheckMessage";
-import { useIsGrader, useIsGraderOrInstructor, useIsInstructor } from "@/hooks/useClassProfiles";
+import { useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
+import { useGradingPermissions } from "@/hooks/useGradingPermissions";
 import { generateSimpleDiff } from "@/lib/diffUtils";
 import { useAssignmentGroupWithMembers, useCourseController } from "@/hooks/useCourseController";
 import {
@@ -517,8 +518,8 @@ function ArtifactCommentsForm({
   const finalSubmissionReviewId = reviewContext?.id ?? effectiveSubmissionReviewId;
   const releasedForWrite = finalSubmissionReviewId === reviewContext?.id ? Boolean(reviewContext?.released) : true;
   const isGraderOrInstructor = useIsGraderOrInstructor();
-  const isInstructor = useIsInstructor();
-  const isTaOnly = useIsGrader();
+  const { isLockedByRelease } = useGradingPermissions();
+  const lockedByRelease = isLockedByRelease(releasedForWrite);
   const [eventuallyVisible, setEventuallyVisible] = useState(true);
   const submissionController = useSubmissionController();
 
@@ -542,7 +543,7 @@ function ArtifactCommentsForm({
         toaster.error({
           title: "Could not save comment",
           description: getStudentFacingErrorMessage(error, {
-            releasedReviewGraderBlocked: isGraderOrInstructor && !isInstructor && isTaOnly && releasedForWrite
+            releasedReviewGraderBlocked: lockedByRelease
           })
         });
         throw error;
@@ -555,11 +556,19 @@ function ArtifactCommentsForm({
       releasedForWrite,
       eventuallyVisible,
       finalSubmissionReviewId,
-      isGraderOrInstructor,
-      isInstructor,
-      isTaOnly
+      lockedByRelease
     ]
   );
+
+  // Staff without release_grades can't comment on a released review (#1010).
+  if (lockedByRelease) {
+    return null;
+  }
+  // Staff comment only on a review they can write: the one they are assigned to, or a writable
+  // review. With neither, the grading review fallback would offer a save the database refuses.
+  if (isGraderOrInstructor && submissionReviewId === undefined) {
+    return null;
+  }
 
   return (
     <Box w="100%">
@@ -605,8 +614,8 @@ function ArtifactCheckPopover({
   const reviewContext = useSubmissionReviewOrGradingReview(effectiveSubmissionReviewId);
   const finalSubmissionReviewId = reviewContext?.id ?? effectiveSubmissionReviewId;
   const releasedForWrite = finalSubmissionReviewId === reviewContext?.id ? Boolean(reviewContext?.released) : true;
-  const isInstructor = useIsInstructor();
-  const isTaOnly = useIsGrader();
+  const { isLockedByRelease } = useGradingPermissions();
+  const lockedByRelease = isLockedByRelease(releasedForWrite);
   const rubric = useRubricWithParts(reviewContext?.rubric_id);
   const rubricCriteria = useRubricCriteriaByRubric(rubric?.id);
   const rubricChecks = useRubricChecksByRubric(rubric?.id);
@@ -668,6 +677,15 @@ function ArtifactCheckPopover({
     }
   }, [isOpen]);
 
+  // A selected check belongs to the review it was picked for. When the target review changes, or the
+  // release lock hides the popover, close it and drop the selection, so a check from one review's
+  // rubric is never saved to another review.
+  useEffect(() => {
+    setIsOpen(false);
+    setSelectedCheckOption(null);
+    setSelectedSubOption(null);
+  }, [finalSubmissionReviewId, lockedByRelease]);
+
   // Filter criteria that have annotation checks targeting artifacts
   const criteriaWithArtifactAnnotationChecks = useMemo(() => {
     if (!rubricCriteria || !rubricChecks) return [];
@@ -723,6 +741,12 @@ function ArtifactCheckPopover({
     })) as RubricCriteriaSelectGroupOption[];
   }, [criteriaWithArtifactAnnotationChecks, rubricChecks]);
 
+  // Staff annotate only a review they can write (see ArtifactCommentsForm), never the grading review
+  // as a fallback.
+  if (isGraderOrInstructor && submissionReviewId === undefined) {
+    return null;
+  }
+
   if (!criteriaOptions || criteriaOptions.length === 0) {
     const message = artifactCheckMessage({
       // reviewContext is undefined until the review loads, and stays undefined when the viewer can't
@@ -739,6 +763,11 @@ function ArtifactCheckPopover({
         {message}
       </Text>
     ) : null;
+  }
+
+  // Staff without release_grades can't annotate a released review (#1010).
+  if (lockedByRelease) {
+    return null;
   }
 
   const selectComponentsConfig: SelectComponentsConfig<
@@ -889,8 +918,7 @@ function ArtifactCheckPopover({
                       toaster.error({
                         title: "Could not save annotation",
                         description: getStudentFacingErrorMessage(error, {
-                          releasedReviewGraderBlocked:
-                            isGraderOrInstructor && !isInstructor && isTaOnly && releasedForWrite
+                          releasedReviewGraderBlocked: lockedByRelease
                         })
                       });
                     }

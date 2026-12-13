@@ -15,13 +15,7 @@ import {
 } from "@/components/ui/drawer";
 import Link from "@/components/ui/link";
 import SemesterText from "@/components/ui/semesterText";
-import {
-  useCapability,
-  useClassProfiles,
-  useHasCapability,
-  useIsGraderOrInstructor,
-  useIsInstructor
-} from "@/hooks/useClassProfiles";
+import { useClassProfiles, useHasCapability, useIsGraderOrInstructor, useIsInstructor } from "@/hooks/useClassProfiles";
 import { useCourse } from "@/hooks/useCourseController";
 import { COURSE_FEATURES, courseFeatureEnabled } from "@/lib/courseFeatures";
 import { Course, CourseWithFeatures } from "@/utils/supabase/DatabaseTypes";
@@ -51,6 +45,7 @@ import {
 } from "react-icons/fi";
 import { MdOutlineMail, MdOutlineSchool, MdOutlineScience } from "react-icons/md";
 import { TbCards } from "react-icons/tb";
+import { MANAGE_ASSIGNMENTS_CAPABILITIES } from "./manage/course/roles/capabilityCatalog";
 import UserMenu from "./UserMenu";
 import { NavigationProgressBar } from "@/components/ui/navigation-progress";
 
@@ -60,6 +55,9 @@ const LinkItems = (courseID: number) => [
     name: "Manage Assignments",
     icon: FiCompass,
     instructors_or_graders_only: true,
+    // Shown when the viewer holds any Manage Assignments capability (#1010), the same rule
+    // manage/assignments/layout.tsx uses.
+    capability: MANAGE_ASSIGNMENTS_CAPABILITIES,
     target: `/course/${courseID}/manage/assignments`
   },
   {
@@ -154,7 +152,7 @@ const LinkItems = (courseID: number) => [
         target: `/course/${courseID}/manage/course/enrollments`
       },
       {
-        name: "Staff Roles",
+        name: "Staff & Roles",
         icon: FiShield,
         instructors_only: true,
         target: `/course/${courseID}/manage/course/roles`
@@ -218,7 +216,8 @@ const LinkItems = (courseID: number) => [
       { name: "Grading Conflicts", icon: FiAlertCircle, target: `/course/${courseID}/manage/course/grading-conflicts` },
       {
         name: "Due Date Extensions",
-        instructors_only: true,
+        // Shown from the capability tables (#1010): graders hold grant_extensions by default.
+        capability: "grant_extensions",
         icon: FiClock,
         target: `/course/${courseID}/manage/course/due-date-extensions`
       },
@@ -302,7 +301,6 @@ export default function DynamicCourseNav() {
 
   const isInstructor = useIsInstructor();
   const isInstructorOrGrader = useIsGraderOrInstructor();
-  const canManageGradebook = useCapability("manage_gradebook");
   const hasCapability = useHasCapability();
   /**
    * Which responsive twin carries the landmark ids. Only the ids move with the
@@ -344,12 +342,13 @@ export default function DynamicCourseNav() {
         (!("instructor_only" in link && link.instructor_only) || isInstructor)
     )
     .filter((link) => {
-      // A capability this filter doesn't know hides the link rather than showing it to everyone.
-      const capability = "capability" in link ? link.capability : undefined;
+      const capability: string | readonly string[] | undefined = "capability" in link ? link.capability : undefined;
       if (!capability) return true;
-      // Instructors hold every capability. isInstructor keeps their link even if the capability
-      // lookup fails, since the provider stops retrying after a few failures.
-      return capability === "manage_gradebook" && (canManageGradebook || isInstructor);
+      // A list means any one of them is enough. Instructors hold every capability. isInstructor
+      // keeps their link even if the capability lookup fails, since the provider stops retrying
+      // after a few failures.
+      const names = typeof capability === "string" ? [capability] : capability;
+      return names.some(hasCapability) || isInstructor;
     })
     .filter((link) => {
       const featureFlag = "feature_flag" in link ? link.feature_flag : undefined;

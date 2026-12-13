@@ -3,7 +3,9 @@
  * (20261128120000_discussion_by_capability.sql). A default grader holds it and sees Pin, Mark
  * Duplicate and Edit on a student's post. A TA on a custom role with it turned off sees none of
  * them, but still sees the staff tools (Manage Error Pins), which stay on the staff check. Mark
- * Duplicate lists only the threads the database will merge with this one.
+ * Duplicate lists only the threads the database will merge with this one. A reply that is private
+ * on its own shows "Staff only" and can't be marked as the answer (#1478); a reply that is private
+ * only because its question is still can.
  */
 import { expect, test, type Page } from "@playwright/test";
 import {
@@ -113,6 +115,29 @@ test.describe("Discussion moderation controls follow moderate_discussion", () =>
       others[key] = { id: other!.id, subject: otherSubject };
     }
 
+    // Replies the reply box can't make, written directly. The database decides what a reply
+    // inherits when it is saved: a private reply in the public question is private on its own (staff
+    // only), and a reply in a private question is private with its thread.
+    for (const [root, body, instructors_only] of [
+      [rootId, "A staff-only reply", true],
+      [others.askerPrivate.id, "A reply in a private question", false]
+    ] as const) {
+      const { error } = await supabase.from("discussion_threads").insert({
+        subject: "Re",
+        body,
+        topic_id: topic!.id,
+        is_question: false,
+        instructors_only,
+        author: grader.private_profile_id,
+        class_id: course.id,
+        draft: false,
+        root_class_id: course.id,
+        parent: root,
+        root
+      });
+      expect(error).toBeNull();
+    }
+
     const { data: role, error: roleError } = await supabase
       .from("class_roles")
       .insert({ class_id: course.id, name: "No Moderation TA" })
@@ -165,10 +190,10 @@ test.describe("Discussion moderation controls follow moderate_discussion", () =>
 
   // The reply's own box: the innermost element holding both its text and its Reply link. Its Edit
   // control is a link with no address, so it has no link role and is found by its text.
-  const replyContainer = (page: Page) =>
+  const replyContainer = (page: Page, text = "Another student's reply") =>
     page
       .locator("div")
-      .filter({ hasText: "Another student's reply" })
+      .filter({ hasText: text })
       .filter({ has: page.getByText("Reply", { exact: true }) })
       .last();
   const replyEdit = (page: Page) => replyContainer(page).getByText("Edit", { exact: true });
@@ -204,6 +229,26 @@ test.describe("Discussion moderation controls follow moderate_discussion", () =>
       await expect(page.getByText("Another student's reply").first()).toBeVisible();
       await expect(markAnswer()).toHaveCount(sees ? 1 : 0);
     }
+  });
+
+  test("a staff-only reply shows Staff only and can't be marked as the answer (#1478)", async ({ page }) => {
+    const markAnswer = (text: string) =>
+      replyContainer(page, text).getByRole("button", { name: "Mark as Answer", exact: true });
+    const staffOnlyBadge = (text: string) => replyContainer(page, text).getByText("Staff only", { exact: true });
+
+    // A public question: the staff-only reply is labelled and offers no Mark as Answer; the public
+    // reply still offers it.
+    await openThread(page, grader);
+    // Check what is present first: a toHaveCount(0) passes before the replies' buttons have rendered.
+    await expect(staffOnlyBadge("A staff-only reply")).toBeVisible();
+    await expect(markAnswer("Another student's reply")).toBeVisible();
+    await expect(markAnswer("A staff-only reply")).toHaveCount(0);
+    await expect(staffOnlyBadge("Another student's reply")).toHaveCount(0);
+
+    // A private question: its reply is private with the thread, so no label and Mark as Answer works.
+    await openThread(page, grader, others.askerPrivate.id, others.askerPrivate.subject);
+    await expect(markAnswer("A reply in a private question")).toBeVisible();
+    await expect(staffOnlyBadge("A reply in a private question")).toHaveCount(0);
   });
 
   test("Mark Duplicate lists only threads the database will merge with this one", async ({ page }) => {

@@ -176,6 +176,13 @@ export function useLogIfChanged<T>(name: string, value: T) {
   }
 }
 
+// The database's answer rule (discussion_reply_can_answer, #1010): everyone who reads the question must
+// be able to read its answer. So a reply that is private on its own, not just because its thread is,
+// is staff only and can't be the answer.
+function isStaffOnlyReply(reply: Pick<DiscussionThreadType, "instructors_only" | "hidden_with_thread">) {
+  return reply.instructors_only && !reply.hidden_with_thread;
+}
+
 // Define the inner component that assumes thread and thread.root are valid
 const DiscussionThreadContent = memo(
   ({
@@ -295,8 +302,9 @@ const DiscussionThreadContent = memo(
 
     const isAnswered = root_thread?.answer !== undefined && root_thread?.answer !== null;
     // Marking an answer changes the question, so it's for the question's author and moderators,
-    // as the database allows (#1010); a reply's own author can't.
-    const canMarkAnswer = !!root_thread && (isOwnQuestion || canModerate);
+    // as the database allows (#1010); a reply's own author can't. A staff-only reply can't be one.
+    const staffOnly = isStaffOnlyReply(thread);
+    const canMarkAnswer = !!root_thread && (isOwnQuestion || canModerate) && !staffOnly;
     const descendant = thread.children.length > 0;
 
     return (
@@ -391,6 +399,11 @@ const DiscussionThreadContent = memo(
                         {authorProfile?.flair && (
                           <Badge ml="2" colorPalette={authorProfile?.flair_color}>
                             {authorProfile?.flair}
+                          </Badge>
+                        )}
+                        {staffOnly && (
+                          <Badge ml="2" colorPalette="blue">
+                            Staff only
                           </Badge>
                         )}
                       </HStack>

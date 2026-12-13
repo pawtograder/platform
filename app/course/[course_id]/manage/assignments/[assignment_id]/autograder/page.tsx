@@ -294,7 +294,10 @@ export default function AutograderPage() {
         // remaining rollback.
         let flagRollbackSkipped: AutograderRollbackSkipReason | null = null;
         let flagRollbackFailed = false;
-        if (priorHasAutograder !== undefined && priorHasAutograder !== nextHasAutograder) {
+        if (flagWriteLanded && priorHasAutograder === undefined) {
+          flagRollbackSkipped = "prior-unknown";
+          console.warn("Not rolling back has_autograder: the previous value is unknown.");
+        } else if (priorHasAutograder !== undefined && priorHasAutograder !== nextHasAutograder) {
           try {
             if (rowUpdatedAt !== null) {
               const { rolledBack, error: rollbackDbError } = await restoreAutograderFlag(supabase, {
@@ -336,6 +339,7 @@ export default function AutograderPage() {
         // combination that then drives real grading. So restore `config` alone, matched on the
         // row still holding the values this page loaded.
         const configOnlyRollback = !autograderRowWriteLanded;
+        let autograderRowRestoreConfirmed = true;
         if (autograderRowChanged && (autograderRowWriteLanded || graderConfigMayHaveChanged)) {
           try {
             // CONDITIONAL, like the assignment edit page's rollback. The GitHub work above takes
@@ -376,6 +380,7 @@ export default function AutograderPage() {
             const { data: rolledBack, error: rollbackDbError } = await rollbackQuery.select("id");
             if (rollbackDbError) throw rollbackDbError;
             if ((rolledBack ?? []).length === 0) {
+              autograderRowRestoreConfirmed = false;
               console.warn(
                 configOnlyRollback
                   ? "Not restoring the autograder config: the row no longer holds the values this page loaded, so " +
@@ -385,6 +390,7 @@ export default function AutograderPage() {
               );
             }
           } catch (rollbackError) {
+            autograderRowRestoreConfirmed = false;
             // Surface the original failure, but don't hide a failed rollback: the
             // row now holds values the instructor was told did not save.
             console.error("Failed to roll back the autograder row after a sync failure", rollbackError);
@@ -406,7 +412,9 @@ export default function AutograderPage() {
                 detail,
                 requestedHasAutograder: nextHasAutograder,
                 reason: flagRollbackSkipped,
-                otherChanges: "Other changes on this page were not saved."
+                otherChanges: autograderRowRestoreConfirmed
+                  ? "Other changes on this page were not saved."
+                  : "Other changes on this page (grader repository, submission limits) could not be confirmed as undone."
               },
               syncTarget
             );
