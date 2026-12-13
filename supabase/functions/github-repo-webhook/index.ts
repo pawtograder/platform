@@ -1643,6 +1643,48 @@ eventHandler.on("membership", async ({ payload }: { payload: MembershipEvent }) 
   }
 });
 
+/**
+ * Our user for the GitHub account an `organization` webhook names, or null if it is not one of ours.
+ * Errors THROW, so the delivery fails and GitHub redelivers it.
+ */
+async function resolveOrgMemberUser(
+  adminSupabase: SupabaseClient<Database>,
+  member: { login: string; id?: number | null }
+): Promise<{ user_id: string } | null> {
+  // By GitHub ACCOUNT ID first, falling back to the login. A user who renames their GitHub
+  // account and then leaves or rejoins arrives here under the new login while
+  // `users.github_username` may still hold the old one, so a login-only lookup finds nothing and the
+  // enrollment keeps a state that no longer matches GitHub. The account id is the stable identity,
+  // and it is the same one `reresolveMissingGitHubLogin` recovers renames from.
+  let userData: { user_id: string } | null = null;
+  if (member.id !== undefined && member.id !== null) {
+    const { data, error } = await adminSupabase
+      .from("users")
+      .select("user_id")
+      .eq("github_user_id", String(member.id))
+      .maybeSingle();
+    // Throw rather than capture-and-return. Every early return here looks to the dispatcher exactly
+    // like "handled", so it marks the delivery complete and GitHub never redelivers — and nothing
+    // else in the system corrects the row, so a transient database error would leave a departed
+    // member confirmed, or a rejoined one marked as departed. The organization handler's own catch
+    // captures with the org/user tags already on the scope.
+    if (error) throw error;
+    userData = data;
+  }
+  if (!userData) {
+    const { data, error } = await adminSupabase
+      .from("users")
+      .select("user_id")
+      // Case-insensitive: GitHub logins are, and `users.github_username` stores whatever casing was
+      // current when the account was linked.
+      .ilike("github_username", member.login)
+      .maybeSingle();
+    if (error) throw error;
+    userData = data;
+  }
+  return userData;
+}
+
 // Handle organization invitation events
 /**
  * A user left (or was removed from) a course's GitHub org.
@@ -1656,15 +1698,16 @@ eventHandler.on("membership", async ({ payload }: { payload: MembershipEvent }) 
  * membership reconciler otherwise.
  *
  * Only rows for classes IN THIS ORG are touched, and only live enrollments — a dropped student who
- * is removed from the org must stay removed.
+ * is removed from the org must stay removed. This is also the shape the instructor unlink flow
+ * produces (github-user-sync removes the member, then clears the link); clearing there is harmless
+ * because every re-invite path requires a non-null github_username.
  *
  * A member who LEFT on their own (`sender` is the removed member) is un-confirmed but not re-invited.
  * The RPC records the departure in `user_roles.github_org_left_at`, which keeps the hourly sweep and
- * the stuck-membership alert away from the row until the user rejoins. Re-inviting someone who
- * clicked "Leave organization" mails them an invitation they just declined, and it made the
- * reconciler report the class as stuck to Sentry for a day every week until the term ended. This is also the shape the instructor unlink flow
- * produces (github-user-sync removes the member, then clears the link); clearing there is harmless
- * because every re-invite path requires a non-null github_username.
+ * the stuck-membership alert away from the row until the user rejoins (handleOrgMemberAdded).
+ * Re-inviting someone who clicked "Leave organization" mails them an invitation they just declined,
+ * and it made the reconciler report the class as stuck to Sentry for a day every week until the term
+ * ended.
  */
 async function handleOrgMemberRemoved(
   adminSupabase: SupabaseClient<Database>,
@@ -1675,37 +1718,7 @@ async function handleOrgMemberRemoved(
 ) {
   const selfDeparted = isSelfDeparture(removedUser, sender);
   scope?.setTag("org_membership_self_departed", String(selfDeparted));
-  // Resolve by GitHub ACCOUNT ID first, falling back to the login. A user who renames their GitHub
-  // account and then leaves arrives here under the new login while `users.github_username` may
-  // still hold the old one, so a login-only lookup finds nothing and the enrollment stays falsely
-  // confirmed forever — the exact latch this handler exists to release. The account id is the
-  // stable identity, and it is the same one `reresolveMissingGitHubLogin` recovers renames from.
-  let userData: { user_id: string } | null = null;
-  if (removedUser.id !== undefined && removedUser.id !== null) {
-    const { data, error } = await adminSupabase
-      .from("users")
-      .select("user_id")
-      .eq("github_user_id", String(removedUser.id))
-      .maybeSingle();
-    // Throw rather than capture-and-return. Every early return here looks to the dispatcher exactly
-    // like "handled", so it marks the delivery complete and GitHub never redelivers — and nothing
-    // else in the system clears this latch, so a transient database error would leave the departed
-    // member confirmed until some unrelated role mutation. The organization handler's own catch
-    // captures with the org/user tags already on the scope.
-    if (error) throw error;
-    userData = data;
-  }
-  if (!userData) {
-    const { data, error } = await adminSupabase
-      .from("users")
-      .select("user_id")
-      // Case-insensitive: GitHub logins are, and `users.github_username` stores whatever casing was
-      // current when the account was linked.
-      .ilike("github_username", removedUser.login)
-      .maybeSingle();
-    if (error) throw error;
-    userData = data;
-  }
+  const userData = await resolveOrgMemberUser(adminSupabase, removedUser);
   if (!userData) {
     // Not one of ours (an org owner, a bot, someone added out of band). Not an error.
     return;
@@ -1729,6 +1742,45 @@ async function handleOrgMemberRemoved(
     `[github-repo-webhook] ${removedUser.login} ${selfDeparted ? "left" : "was removed from"} ${organizationName}; ` +
       `cleared github_org_confirmed for their live enrollments, enqueued ${enqueued ?? 0} repair(s)`
   );
+}
+
+/**
+ * A user joined a course's GitHub org: the counterpart of a self-departure.
+ *
+ * A self-departure (handleOrgMemberRemoved) sets `user_roles.github_org_left_at`, and every
+ * automated repair skips the row while it is set. Confirming the enrollment clears it (a trigger),
+ * but confirmation happens only when the user joins the class's TEAM. An owner can add the user back
+ * to the org without assigning the team, and before this handler the row then stayed marked as
+ * departed forever, out of reach of the sweep that would have added them to the team.
+ *
+ * So an org join clears the marker for the user's live enrollments in this org's classes and, for
+ * the classes in session, enqueues the same team sync a removal does. The worker finds the user
+ * already an active org member and adds them to the team directly, and the `membership` webhook for
+ * that team confirms the enrollment. Joining the org is not proof of team membership, so
+ * `github_org_confirmed` is left alone here.
+ *
+ * Enrollments with no marker are not touched, so an ordinary first join enqueues nothing.
+ */
+async function handleOrgMemberAdded(
+  adminSupabase: SupabaseClient<Database>,
+  organizationName: string,
+  addedUser: { login: string; id?: number | null },
+  scope: Sentry.Scope
+) {
+  const userData = await resolveOrgMemberUser(adminSupabase, addedUser);
+  if (!userData) return;
+  const { data: enqueued, error } = await adminSupabase.rpc("clear_org_self_departure_and_repair", {
+    p_user_id: userData.user_id,
+    p_org: organizationName
+  });
+  if (error) throw error;
+  scope?.setTag("org_membership_rejoin_repairs_enqueued", String(enqueued ?? 0));
+  if ((enqueued ?? 0) > 0) {
+    console.log(
+      `[github-repo-webhook] ${addedUser.login} rejoined ${organizationName} after leaving; ` +
+        `cleared the departure marker and enqueued ${enqueued} team repair(s)`
+    );
+  }
 }
 
 eventHandler.on("organization", async ({ payload }: { payload: OrganizationEvent }) => {
@@ -1765,6 +1817,20 @@ eventHandler.on("organization", async ({ payload }: { payload: OrganizationEvent
           organizationName,
           { login: removedUser.login, id: removedUser.id },
           payload.sender,
+          scope
+        );
+      }
+      return;
+    }
+
+    // A rejoin releases a self-departure marker, which nothing else clears without team membership.
+    if (payload.action === "member_added") {
+      const addedUser = "membership" in payload ? payload.membership?.user : undefined;
+      if (addedUser?.login && organizationName) {
+        await handleOrgMemberAdded(
+          adminSupabase,
+          organizationName,
+          { login: addedUser.login, id: addedUser.id },
           scope
         );
       }

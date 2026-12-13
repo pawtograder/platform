@@ -196,6 +196,17 @@ Deno.test("siblingInviteTeamSlugs: a dropped enrollment is never re-invited", ()
   assertEquals(siblingInviteTeamSlugs([enrollment({ disabled: true })], "org", 1, SIBLING_NOW), []);
 });
 
+Deno.test("siblingInviteTeamSlugs: a class the user left the org from is not carried", () => {
+  // Accepting would confirm that class through the membership webhook and clear its departure marker.
+  assertEquals(
+    siblingInviteTeamSlugs([enrollment({ github_org_left_at: "2026-09-20T00:00:00Z" })], "org", 1, SIBLING_NOW),
+    []
+  );
+  assertEquals(siblingInviteTeamSlugs([enrollment({ github_org_left_at: null })], "org", 1, SIBLING_NOW), [
+    "sibling-students"
+  ]);
+});
+
 Deno.test("siblingInviteTeamSlugs: confirmed, demo, slugless, and out-of-window classes are skipped", () => {
   assertEquals(
     siblingInviteTeamSlugs(

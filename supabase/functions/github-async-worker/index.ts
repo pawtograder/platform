@@ -831,8 +831,8 @@ function rewindInvitationDate(
 }
 
 /**
- * `additionalTeamSlugs` for reinviteToOrgTeam: the teams of this user's other live, unconfirmed
- * enrollments in classes sharing `org`, so a fresh invitation (notably one replacing a lapsed
+ * `additionalTeamSlugs` for reinviteToOrgTeam: the teams of this user's other live, unconfirmed,
+ * not self-departed enrollments in classes sharing `org`, so a fresh invitation (notably one replacing a lapsed
  * invitation that carried them) does not strand those enrollments. See siblingInviteTeamSlugs.
  *
  * A failed read THROWS, so the envelope retries. Answering "no siblings" would send a partial
@@ -852,10 +852,13 @@ function siblingTeamSlugs(
     const { data, error } = await adminSupabase
       .from("user_roles")
       .select(
-        "role, disabled, github_org_confirmed, classes!inner(id, slug, github_org, is_demo, archived, start_date, end_date)"
+        "role, disabled, github_org_confirmed, github_org_left_at, classes!inner(id, slug, github_org, is_demo, archived, start_date, end_date)"
       )
       .eq("user_id", userId)
       .eq("disabled", false)
+      // A sibling the user left themselves stays out, like the per-class lookups in processEnvelope.
+      // siblingInviteTeamSlugs checks the same marker, so the rule holds for any caller.
+      .is("github_org_left_at", null)
       .ilike("classes.github_org", org)
       .neq("class_id", classId);
     if (error) throw error;

@@ -285,3 +285,78 @@ as $$
      and coalesce(ur.invitation_date, ur.updated_at) < now() - make_interval(days => p_invitation_age_days)
    group by c.id, c.slug, c.github_org, c.start_date, c.end_date, c.archived
 $$;
+
+-- ---------------------------------------------------------------------------
+-- The join webhook: a rejoin releases the marker and repairs the team.
+-- ---------------------------------------------------------------------------
+-- The trigger above clears github_org_left_at only when the enrollment is confirmed, and
+-- confirmation needs the user to join the class's TEAM. An owner can add a departed user back to the
+-- org without assigning the team. Without this function the row would then stay marked as departed
+-- indefinitely, and the sweep, which used to add such a user to the team through reinviteToOrgTeam,
+-- would never look at it again.
+--
+-- Called by github-repo-webhook on organization.member_added. Clears the marker on the user's live
+-- enrollments in this org's classes and, for the classes in session, enqueues the same forced team
+-- sync a removal does. The worker finds the user already active in the org and adds them to the
+-- team, and the membership webhook for that team confirms the enrollment. github_org_confirmed is
+-- not set here: org membership does not prove team membership, and a role confirmed too early drops
+-- out of the sweep and the stuck alert.
+--
+-- Only rows that carry the marker are touched, so an ordinary first join enqueues nothing. Returns
+-- the number of syncs enqueued.
+create or replace function public.clear_org_self_departure_and_repair(
+  p_user_id uuid,
+  p_org text
+) returns integer
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  r record;
+  v_enqueued integer := 0;
+begin
+  for r in
+    update public.user_roles ur
+       set github_org_left_at = null
+      from public.classes c
+      join public.users u on u.user_id = p_user_id
+     where c.id = ur.class_id
+       and lower(c.github_org) = lower(p_org)
+       and ur.user_id = p_user_id
+       and ur.disabled = false
+       and ur.github_org_left_at is not null
+    returning ur.id,
+              ur.class_id,
+              ur.user_id,
+              ur.role,
+              c.github_org,
+              c.slug,
+              -- The same eligibility as the departure repair in clear_org_membership_and_repair.
+              (c.slug is not null
+               and u.github_username is not null
+               and coalesce(c.is_demo, false) = false
+               and not (c.github_org = 'pawtograder-playground' and c.slug like 'e2e-ignore-%')
+               and public.github_org_invite_window_open(c.archived, c.start_date, c.end_date)) as repairable
+  loop
+    if r.repairable then
+      -- No exception handler, as in clear_org_membership_and_repair: a failed enqueue rolls the
+      -- marker clear back too, and GitHub's redelivery retries both.
+      perform public.enqueue_github_org_reinvite(
+        r.class_id::bigint,
+        r.github_org,
+        r.slug,
+        r.user_id,
+        r.role in ('instructor', 'grader', 'admin'),
+        'rejoin-role-' || r.id || '-' || extract(epoch from now())::bigint
+      );
+      v_enqueued := v_enqueued + 1;
+    end if;
+  end loop;
+
+  return v_enqueued;
+end;
+$$;
+
+revoke all on function public.clear_org_self_departure_and_repair(uuid, text) from public, anon, authenticated;
+grant execute on function public.clear_org_self_departure_and_repair(uuid, text) to service_role;

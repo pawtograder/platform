@@ -182,6 +182,8 @@ export type EnrollmentForInvite = {
   role: "admin" | "instructor" | "grader" | "student";
   disabled: boolean;
   github_org_confirmed: boolean | null;
+  /** Set when the user left this enrollment's org themselves; see the 20261213120000 migration. */
+  github_org_left_at?: string | null;
   classes:
     | (ClassInviteWindow & { id: number; slug: string | null; github_org: string | null; is_demo?: boolean | null })
     | null;
@@ -191,9 +193,11 @@ export type EnrollmentForInvite = {
  * Team slugs for the user's OTHER enrollments in `org` that a fresh org invitation should also carry.
  *
  * The same eligibility the membership sweep applies (reconcile_stale_org_invitations): the enrollment
- * is live, not yet confirmed, in a real (non-demo) class with a slug, and inside that class's
- * invitation window. A dropped enrollment is excluded, so a replacement invitation never re-invites
- * a user to a class they left.
+ * is live, not yet confirmed, not self-departed, in a real (non-demo) class with a slug, and inside
+ * that class's invitation window. A dropped enrollment is excluded, so a replacement invitation never
+ * re-invites a user to a class they left. So is one whose user left the org themselves: accepting an
+ * invitation that carried its team would confirm it through the membership webhook and clear the
+ * departure marker, undoing a choice the user made in that class.
  */
 export function siblingInviteTeamSlugs(
   enrollments: EnrollmentForInvite[],
@@ -206,7 +210,7 @@ export function siblingInviteTeamSlugs(
     const cls = e.classes;
     // Case-insensitive, like GitHub and classes_unique_github_org_slug.
     if (!cls || cls.id === excludeClassId || cls.github_org?.toLowerCase() !== org.toLowerCase() || !cls.slug) continue;
-    if (e.disabled || e.github_org_confirmed === true || cls.is_demo === true) continue;
+    if (e.disabled || e.github_org_confirmed === true || e.github_org_left_at || cls.is_demo === true) continue;
     if (!isOrgInviteWindowOpen(cls, now)) continue;
     slugs.add(`${cls.slug}-${e.role === "student" ? "students" : "staff"}`);
   }
