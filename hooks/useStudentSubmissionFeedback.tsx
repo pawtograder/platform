@@ -3,6 +3,7 @@
 import { useCourseController } from "@/hooks/useCourseController";
 import {
   AssignmentFeedbackSummary,
+  feedbackSummaryForColumn,
   StudentSubmissionFeedbackRow,
   summarizeStudentSubmissionFeedback
 } from "@/lib/studentSubmissionFeedback";
@@ -123,13 +124,11 @@ export function StudentSubmissionFeedbackProvider({
   );
 }
 
-/** Feedback summary for the first of `assignmentIds` that has one, from the nearest provider. */
+/**
+ * Feedback summary for a gradebook column that reports on exactly one of `assignmentIds`, from the
+ * nearest provider. A column calculated from several assignments gets none, so its aggregate score
+ * is never described as one submission's.
+ */
 export function useAssignmentFeedbackSummary(assignmentIds: number[]): AssignmentFeedbackSummary | undefined {
-  const summary = useContext(StudentSubmissionFeedbackContext);
-  if (!summary) return undefined;
-  for (const id of assignmentIds) {
-    const found = summary.get(id);
-    if (found) return found;
-  }
-  return undefined;
+  return feedbackSummaryForColumn(useContext(StudentSubmissionFeedbackContext), assignmentIds);
 }

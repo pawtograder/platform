@@ -2373,10 +2373,16 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
   const { private_profile_id: viewerProfileId } = useClassProfiles();
   // Every submission of this student (or group) with released feedback, for the banner that points
   // a student who resubmitted back at their graded submission. A group submission's profile_id can
-  // be null, so group submissions are looked up by group.
+  // be null, so group submissions are looked up by group. A student viewing their group submission
+  // is also passed as themselves, so the individual submissions they made before joining the group
+  // are listed too (the RPC adds only that student's individual submissions, never another
+  // member's). Staff viewing a group submission have no one student to ask about, so they get the
+  // group's submissions only.
+  const feedbackStudentProfileId =
+    submission.assignment_group_id == null ? submission.profile_id : isGraderOrInstructor ? null : viewerProfileId;
   const feedbackByAssignment = useStudentSubmissionFeedback({
     classId: submission.class_id,
-    privateProfileId: submission.assignment_group_id == null ? submission.profile_id : null,
+    privateProfileId: feedbackStudentProfileId,
     assignmentGroupId: submission.assignment_group_id,
     assignmentId: submission.assignment_id,
     scoreProfileId: isGraderOrInstructor ? submission.profile_id : viewerProfileId

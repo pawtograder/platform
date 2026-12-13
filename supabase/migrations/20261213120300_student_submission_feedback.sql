@@ -19,7 +19,10 @@
 -- hides those rows.
 --
 -- p_assignment_group_id adds that group's submissions. The submission page passes it because a
--- group submission's profile_id can be NULL, so it may have no single student to ask about.
+-- group submission's profile_id can be NULL, so it may have no single student to ask about. A
+-- student viewing their group submission passes both: the group, and themselves, so individual
+-- submissions they made before joining the group are listed too. Individual submissions match only
+-- p_student_profile_id, so another member's individual submissions never come back.
 CREATE OR REPLACE FUNCTION public.get_student_submission_feedback(
   p_class_id bigint,
   p_student_profile_id uuid DEFAULT NULL,

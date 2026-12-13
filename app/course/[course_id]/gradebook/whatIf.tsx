@@ -1,5 +1,5 @@
 import Markdown from "@/components/ui/markdown";
-import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { REPORT_BLOCK_ATTRIBUTE, ReportBlock } from "@/components/bugReport/ReportBlock";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { useCourseFeature, useGradebookWhatIfFeatureEnabled } from "@/hooks/useCourseFeatures";
@@ -19,6 +19,7 @@ import {
 import { StudentSubmissionFeedbackProvider, useAssignmentFeedbackSummary } from "@/hooks/useStudentSubmissionFeedback";
 import {
   AssignmentFeedbackSummary,
+  otherSubmissionAdjective,
   priorGradedSubmissionMessage,
   submissionHref
 } from "@/lib/studentSubmissionFeedback";
@@ -244,10 +245,14 @@ function WhatIfScoreCell({
           SpokenValue below already reads the score as a phrase. */}
       {column.render_expression && <chakra.span aria-hidden="true">(</chakra.span>}
       {priorGradedMessage && (
-        // The gradebook score is the active submission's. When an earlier submission was graded,
-        // its score is one hover (or focus) away so a resubmission does not hide it.
-        <Tooltip content={priorGradedMessage} showArrow>
+        // The gradebook score is the active submission's. When another submission was graded, its
+        // score is one hover (or focus) away so a resubmission does not hide it. The message holds
+        // that score, and grades are kept out of bug reports structurally, so both the button
+        // (whose aria-label carries it) and the tooltip text are blocked. The text gets its own
+        // marker because tooltip content renders beside the button, or in a portal, not inside it.
+        <Tooltip content={<ReportBlock>{priorGradedMessage}</ReportBlock>} showArrow>
           <IconButton
+            {...{ [REPORT_BLOCK_ATTRIBUTE]: "" }}
             aria-label={priorGradedMessage}
             size="2xs"
             variant="ghost"
@@ -506,9 +511,10 @@ function GradebookCard({
                 fontSize="sm"
                 href={submissionHref(column.class_id, feedback.assignmentId, priorGraded.submissionId)}
                 target="_blank"
-                aria-label={`View feedback on earlier submission #${priorGraded.ordinal} for ${column.name}`}
+                aria-label={`View feedback on ${otherSubmissionAdjective(priorGraded)} submission #${priorGraded.ordinal} for ${column.name}`}
               >
-                <Icon as={LuHistory} /> View feedback on earlier submission #{priorGraded.ordinal}
+                <Icon as={LuHistory} />{" "}
+                {`View feedback on ${otherSubmissionAdjective(priorGraded)} submission #${priorGraded.ordinal}`}
               </Link>
             )}
           </VStack>

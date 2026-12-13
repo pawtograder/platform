@@ -1,4 +1,7 @@
 import {
+  AssignmentFeedbackSummary,
+  feedbackSummaryForColumn,
+  otherSubmissionAdjective,
   priorGradedSubmissionMessage,
   StudentSubmissionFeedbackRow,
   summarizeStudentSubmissionFeedback
@@ -218,5 +221,83 @@ describe("review follow-ups", () => {
     ).get(10)!;
     expect(summary.graded.map((g) => g.submissionId)).toEqual([8, 9]);
     expect(summary.latestPriorGraded?.submissionId).toBe(8);
+  });
+});
+
+describe("submissions newer than the active one", () => {
+  // The student switched the active submission back to #1 after #2 was graded.
+  const rows = [
+    row({ submission_id: 1, ordinal: 1, created_at: "2026-12-01T00:00:00Z", is_active: true }),
+    row({
+      submission_id: 2,
+      ordinal: 2,
+      created_at: "2026-12-02T00:00:00Z",
+      has_released_feedback: true,
+      grading_review_released: true,
+      grading_total_score: 85
+    })
+  ];
+
+  it("marks a graded submission created after the active one as newer, not earlier", () => {
+    const summary = summarizeStudentSubmissionFeedback(rows, "student").get(10)!;
+    expect(summary.latestPriorGraded).toMatchObject({ submissionId: 2, relationToActive: "newer" });
+    expect(otherSubmissionAdjective(summary.latestPriorGraded!)).toBe("newer");
+    expect(priorGradedSubmissionMessage(summary)).toBe(
+      "Your newer submission #2 was graded 85/100, and its feedback is available. The score shown is for your active submission #1, which has not been graded yet."
+    );
+  });
+
+  it("marks older submissions earlier and the active one active", () => {
+    const summary = summarizeStudentSubmissionFeedback(
+      [
+        row({ submission_id: 1, ordinal: 1, created_at: "2026-12-01T00:00:00Z", has_released_feedback: true }),
+        row({
+          submission_id: 2,
+          ordinal: 2,
+          created_at: "2026-12-02T00:00:00Z",
+          is_active: true,
+          has_released_feedback: true
+        }),
+        row({ submission_id: 3, ordinal: 3, created_at: "2026-12-03T00:00:00Z", has_released_feedback: true })
+      ],
+      "student"
+    ).get(10)!;
+    expect(summary.graded.map((g) => [g.submissionId, g.relationToActive])).toEqual([
+      [3, "newer"],
+      [2, "active"],
+      [1, "earlier"]
+    ]);
+  });
+
+  it("says other submission when there is no active submission to compare with", () => {
+    const summary = summarizeStudentSubmissionFeedback(
+      [row({ submission_id: 4, ordinal: 1, has_released_feedback: true })],
+      "student"
+    ).get(10)!;
+    expect(summary.latestPriorGraded?.relationToActive).toBe("other");
+    expect(priorGradedSubmissionMessage(summary)).toBe("Your other submission #1 has feedback available.");
+  });
+});
+
+describe("feedbackSummaryForColumn", () => {
+  const summaries = new Map<number, AssignmentFeedbackSummary>(
+    [10, 20].map((assignmentId) => [
+      assignmentId,
+      { assignmentId, totalPoints: 100, active: null, graded: [], latestPriorGraded: null }
+    ])
+  );
+
+  it("returns the summary for a column that reports on one assignment", () => {
+    expect(feedbackSummaryForColumn(summaries, [20])?.assignmentId).toBe(20);
+  });
+
+  it("returns nothing for a column calculated from several assignments", () => {
+    expect(feedbackSummaryForColumn(summaries, [10, 20])).toBeUndefined();
+    expect(feedbackSummaryForColumn(summaries, [30, 20])).toBeUndefined();
+  });
+
+  it("returns nothing for a column with no assignment, or before the summaries load", () => {
+    expect(feedbackSummaryForColumn(summaries, [])).toBeUndefined();
+    expect(feedbackSummaryForColumn(undefined, [10])).toBeUndefined();
   });
 });

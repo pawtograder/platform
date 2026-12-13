@@ -1,5 +1,6 @@
 "use client";
 
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { AssignmentFeedbackSummary, submissionHref } from "@/lib/studentSubmissionFeedback";
 import Link from "@/components/ui/link";
 import { Box, Heading, Icon, List, Text } from "@chakra-ui/react";
@@ -52,31 +53,35 @@ export function GradedSubmissionsBanner({
       <Text fontSize="xs" color="fg.muted">
         All submissions with released feedback:
       </Text>
-      <List.Root ps={5} fontSize="sm">
-        {graded.map((g) => {
-          const isCurrent = g.submissionId === currentSubmissionId;
-          const tags = [g.isActive ? "active" : null, isCurrent ? "viewing now" : null].filter(Boolean);
-          const score =
-            g.score != null ? ` — ${g.score}${summary.totalPoints != null ? `/${summary.totalPoints}` : ""}` : "";
-          const label = `Submission #${g.ordinal}${score}${tags.length > 0 ? ` (${tags.join(", ")})` : ""}`;
-          return (
-            <List.Item key={g.submissionId}>
-              {isCurrent ? (
-                <Text as="span" fontWeight="semibold">
-                  {label}
-                </Text>
-              ) : (
-                <Link
-                  colorPalette="blue"
-                  href={submissionHref(courseId, summary.assignmentId, g.submissionId, graderInterface)}
-                >
-                  {label}
-                </Link>
-              )}
-            </List.Item>
-          );
-        })}
-      </List.Root>
+      {/* Each label carries that submission's released score. The bug reporter never string-matches
+          grades, so the list is kept out of recordings structurally, like the layout's other grades. */}
+      <ReportBlock>
+        <List.Root ps={5} fontSize="sm">
+          {graded.map((g) => {
+            const isCurrent = g.submissionId === currentSubmissionId;
+            const tags = [g.isActive ? "active" : null, isCurrent ? "viewing now" : null].filter(Boolean);
+            const score =
+              g.score != null ? ` — ${g.score}${summary.totalPoints != null ? `/${summary.totalPoints}` : ""}` : "";
+            const label = `Submission #${g.ordinal}${score}${tags.length > 0 ? ` (${tags.join(", ")})` : ""}`;
+            return (
+              <List.Item key={g.submissionId}>
+                {isCurrent ? (
+                  <Text as="span" fontWeight="semibold">
+                    {label}
+                  </Text>
+                ) : (
+                  <Link
+                    colorPalette="blue"
+                    href={submissionHref(courseId, summary.assignmentId, g.submissionId, graderInterface)}
+                  >
+                    {label}
+                  </Link>
+                )}
+              </List.Item>
+            );
+          })}
+        </List.Root>
+      </ReportBlock>
     </Box>
   );
 }
