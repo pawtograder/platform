@@ -35,16 +35,40 @@ export function partAssignToStudentUnchosen(
 }
 
 /**
- * Assign-to-student parts that block completion: on a GROUP submission, every `is_assign_to_student`
- * part in scope where the grader has neither chosen a student nor chosen "Skip" (missing key or '').
+ * The grader's choice for this part is not a valid decision: no choice yet (key missing, or ''), or
+ * a student who is no longer one of `gradeTargets` (they left the group, so the part would award
+ * nobody in it). An explicit "Skip" (key present, value null) is always a decision. Pass
+ * `gradeTargets: null` when membership is not known yet; a stored student is then taken at face
+ * value rather than reported as unresolved. Mirrors `_unassigned_assign_to_student_parts`.
+ */
+export function partAssignToStudentUnresolved(
+  partId: number,
+  assignments: Record<string, string | null> | null | undefined,
+  gradeTargets: string[] | null
+): boolean {
+  if (partAssignToStudentUnchosen(partId, assignments)) {
+    return true;
+  }
+  const value = assignments![String(partId)];
+  if (value === null) {
+    return false;
+  }
+  return gradeTargets !== null && !gradeTargets.includes(value);
+}
+
+/**
+ * Assign-to-student parts that block completion: on a GROUP submission, in a staff review round
+ * (anything but `self-review`), every `is_assign_to_student` part in scope where the grader has
+ * neither chosen a current group member nor chosen "Skip" (see `partAssignToStudentUnresolved`).
  * An unnoticed part would otherwise silently award its points to no one; an explicit Skip says the
- * part applies to no one, so it does not block. On a non-group submission the
- * part belongs to the sole submitter, so nothing blocks. Mirrors `_unassigned_assign_to_student_parts`
+ * part applies to no one, so it does not block. On a non-group submission the part belongs to the
+ * sole submitter, so nothing blocks. A self-review's reviewer is a student who is not necessarily
+ * offered the choice, so that round never blocks on it. Mirrors `_unassigned_assign_to_student_parts`
  * on the server, which `validate_review_assignment_completion`, `_submission_review_is_completable`,
  * the auto-complete trigger and the submission_reviews completion trigger all consult.
  *
- * On a group submission the completion calculation below skips such a part's checks: they are not
- * listed as missing, because the grader has to pick the student first and this list says so.
+ * On a group submission the completion calculation below skips an unchosen part's checks: they are
+ * not listed as missing, because the grader has to pick the student first and this list says so.
  */
 export function unassignedAssignToStudentParts(input: {
   rubricParts: RubricPart[];
@@ -52,8 +76,12 @@ export function unassignedAssignToStudentParts(input: {
   isGroupSubmission: boolean;
   /** Same convention as `computeRubricGradingCompletion`: null = entire rubric. */
   rubricPartIdsInScope: number[] | null;
+  /** `rubrics.review_round` of the review's rubric. `self-review` never blocks. */
+  reviewRound: string | null | undefined;
+  /** Current group members, or null while membership is still loading. */
+  gradeTargets: string[] | null;
 }): RubricPart[] {
-  if (!input.isGroupSubmission) {
+  if (!input.isGroupSubmission || input.reviewRound === "self-review") {
     return [];
   }
   const scope = input.rubricPartIdsInScope === null ? null : new Set(input.rubricPartIdsInScope);
@@ -62,7 +90,7 @@ export function unassignedAssignToStudentParts(input: {
       (p) =>
         p.is_assign_to_student &&
         (scope === null || scope.has(p.id)) &&
-        partAssignToStudentUnchosen(p.id, input.rubricPartStudentAssignments)
+        partAssignToStudentUnresolved(p.id, input.rubricPartStudentAssignments, input.gradeTargets)
     )
     .sort((a, b) => a.ordinal - b.ordinal || a.id - b.id);
 }

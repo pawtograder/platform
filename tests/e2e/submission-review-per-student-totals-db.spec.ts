@@ -1,6 +1,6 @@
 /**
  * DB-level coverage for per_student_grading_totals in public._submission_review_recompute_scores,
- * and for the recompute triggers added alongside it (20261201120000).
+ * and for the recompute triggers added alongside it (20261213120100).
  *
  * The incident: a CS 3100 assignment (no groups) had a deduct-from-total part set to "Individual
  * grading". The per-student slice was built only from (student, criterion) pairs that had
@@ -421,7 +421,7 @@ test.describe("exam rubric sync recomputes graded reviews when it changes a crit
       .single();
     expect(Number(after!.total_points)).toBe(11);
 
-    // Before 20261201120000 nothing recomputed here, so the review kept the 10-point cap.
+    // Before 20261213120100 nothing recomputed here, so the review kept the 10-point cap.
     const afterSync = Number((await readReview(reviewId)).total_score);
     expect(afterSync - beforeSync).toBe(1);
   });

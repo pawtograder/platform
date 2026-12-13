@@ -2,9 +2,12 @@ import {
   assignToStudentPartOwner,
   commentInScope,
   criterionScopeForTarget,
+  displayedTotalForTarget,
   handGradingContributionFromReview,
   isPerStudentLineCapped,
-  resolveHandGradingTarget
+  perStudentTweakForTarget,
+  resolveHandGradingTarget,
+  scopedHandGradingTotals
 } from "@/lib/rubric/perStudentGradingView";
 
 const ALICE = "alice";
@@ -175,5 +178,73 @@ describe("isPerStudentLineCapped", () => {
     expect(isPerStudentLineCapped({ ...base, sharedBase: 80, individual: 15, perStudentTweak: 10, line: 100 })).toBe(
       true
     );
+  });
+});
+
+describe("scopedHandGradingTotals", () => {
+  const all = { kind: "all_comments" } as const;
+
+  it("keeps the maximum in the same scope as the earned total when a criterion's checks are hidden", () => {
+    // Two 5-point deduct-from-total criteria: one visible, one whose only checks are unapplied
+    // if_applied checks (hidden). The DB counts both (10 earned), so the maximum must be 10, not 5.
+    const totals = scopedHandGradingTotals([
+      { scope: all, visible: true, hasChecks: true, earned: 5, max: 5 },
+      { scope: all, visible: false, hasChecks: true, earned: 5, max: 5 }
+    ]);
+    expect(totals).toEqual({ totalEarned: 10, totalMax: 10, anyVisible: true });
+  });
+
+  it("leaves out another student's assign-to-student part and criteria without checks", () => {
+    const totals = scopedHandGradingTotals([
+      { scope: all, visible: true, hasChecks: true, earned: 3, max: 4 },
+      { scope: { kind: "excluded" }, visible: false, hasChecks: true, earned: 6, max: 6 },
+      { scope: all, visible: false, hasChecks: false, earned: 7, max: 7 }
+    ]);
+    expect(totals).toEqual({ totalEarned: 3, totalMax: 4, anyVisible: true });
+  });
+
+  it("reports nothing visible when no criterion is", () => {
+    expect(
+      scopedHandGradingTotals([{ scope: all, visible: false, hasChecks: true, earned: 2, max: 2 }]).anyVisible
+    ).toBe(false);
+  });
+});
+
+describe("grade ledger reconciliation", () => {
+  // 8 hand-graded points, a +2 individual tweak for Alice, 5 autograder points, +1 shared tweak.
+  const review = {
+    total_score: 18,
+    total_autograde_score: 5,
+    tweak: 1,
+    per_student_tweaks: { [ALICE]: 2, [BOB]: -1 },
+    per_student_grading_totals: { [ALICE]: 16, [BOB]: 13 }
+  };
+
+  it("separates the individual tweak from hand grading, so the terms add up to the total", () => {
+    const total = displayedTotalForTarget(review, ALICE);
+    const hand = handGradingContributionFromReview(review, ALICE, 5);
+    const individual = perStudentTweakForTarget(review, ALICE);
+    expect(total).toBe(16);
+    expect(hand).toBe(8);
+    expect(individual).toBe(2);
+    expect(5 + (hand as number) + review.tweak + individual).toBe(total);
+  });
+
+  it("uses the sum of per-student tweaks for the aggregate view", () => {
+    const total = displayedTotalForTarget(review, null);
+    const hand = handGradingContributionFromReview(review, null, 5);
+    const individual = perStudentTweakForTarget(review, null);
+    expect(individual).toBe(1);
+    expect(5 + (hand as number) + review.tweak + individual).toBe(total);
+  });
+
+  it("uses the caller's autograder amount when given", () => {
+    expect(handGradingContributionFromReview({ ...review, total_autograde_score: null }, ALICE, 5)).toBe(8);
+    expect(handGradingContributionFromReview({ ...review, total_autograde_score: null }, ALICE)).toBe(13);
+  });
+
+  it("reads no tweak and no total from a missing review", () => {
+    expect(perStudentTweakForTarget(null, ALICE)).toBe(0);
+    expect(displayedTotalForTarget(undefined, ALICE)).toBeNull();
   });
 });

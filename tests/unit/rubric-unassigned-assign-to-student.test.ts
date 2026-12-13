@@ -31,7 +31,9 @@ describe("unassignedAssignToStudentParts", () => {
         rubricParts: [shared, presentation],
         rubricPartStudentAssignments: {},
         isGroupSubmission: true,
-        rubricPartIdsInScope: null
+        rubricPartIdsInScope: null,
+        reviewRound: "grading-review",
+        gradeTargets: null
       }).map((p) => p.id)
     ).toEqual([20]);
   });
@@ -44,7 +46,9 @@ describe("unassignedAssignToStudentParts", () => {
           rubricParts: [presentation],
           rubricPartStudentAssignments: assignments,
           isGroupSubmission: true,
-          rubricPartIdsInScope: null
+          rubricPartIdsInScope: null,
+          reviewRound: "grading-review",
+          gradeTargets: null
         })
       ).toHaveLength(1);
     }
@@ -56,7 +60,9 @@ describe("unassignedAssignToStudentParts", () => {
         rubricParts: [presentation],
         rubricPartStudentAssignments: { "20": null },
         isGroupSubmission: true,
-        rubricPartIdsInScope: null
+        rubricPartIdsInScope: null,
+        reviewRound: "grading-review",
+        gradeTargets: null
       })
     ).toEqual([]);
   });
@@ -67,7 +73,9 @@ describe("unassignedAssignToStudentParts", () => {
         rubricParts: parts,
         rubricPartStudentAssignments: { "20": "student-a", "30": "student-b" },
         isGroupSubmission: true,
-        rubricPartIdsInScope: null
+        rubricPartIdsInScope: null,
+        reviewRound: "grading-review",
+        gradeTargets: ["student-a", "student-b"]
       })
     ).toEqual([]);
   });
@@ -78,7 +86,9 @@ describe("unassignedAssignToStudentParts", () => {
         rubricParts: parts,
         rubricPartStudentAssignments: {},
         isGroupSubmission: false,
-        rubricPartIdsInScope: null
+        rubricPartIdsInScope: null,
+        reviewRound: "grading-review",
+        gradeTargets: null
       })
     ).toEqual([]);
   });
@@ -89,7 +99,9 @@ describe("unassignedAssignToStudentParts", () => {
         rubricParts: parts,
         rubricPartStudentAssignments: {},
         isGroupSubmission: true,
-        rubricPartIdsInScope: [10, 30]
+        rubricPartIdsInScope: [10, 30],
+        reviewRound: "grading-review",
+        gradeTargets: null
       }).map((p) => p.id)
     ).toEqual([30]);
     expect(
@@ -97,7 +109,9 @@ describe("unassignedAssignToStudentParts", () => {
         rubricParts: parts,
         rubricPartStudentAssignments: {},
         isGroupSubmission: true,
-        rubricPartIdsInScope: [10]
+        rubricPartIdsInScope: [10],
+        reviewRound: "grading-review",
+        gradeTargets: null
       })
     ).toEqual([]);
   });
@@ -108,9 +122,77 @@ describe("unassignedAssignToStudentParts", () => {
         rubricParts: parts,
         rubricPartStudentAssignments: {},
         isGroupSubmission: true,
-        rubricPartIdsInScope: null
+        rubricPartIdsInScope: null,
+        reviewRound: "grading-review",
+        gradeTargets: null
       }).map((p) => p.name)
     ).toEqual(["Demo", "Presentation"]);
+  });
+  it("blocks a part assigned to a student who has left the group", () => {
+    expect(
+      unassignedAssignToStudentParts({
+        rubricParts: [presentation, demo],
+        rubricPartStudentAssignments: { "20": "departed", "30": "student-b" },
+        isGroupSubmission: true,
+        rubricPartIdsInScope: null,
+        reviewRound: "grading-review",
+        gradeTargets: ["student-a", "student-b"]
+      }).map((p) => p.id)
+    ).toEqual([20]);
+  });
+
+  it("keeps an explicit Skip as a decision whatever the membership", () => {
+    expect(
+      unassignedAssignToStudentParts({
+        rubricParts: [presentation],
+        rubricPartStudentAssignments: { "20": null },
+        isGroupSubmission: true,
+        rubricPartIdsInScope: null,
+        reviewRound: "grading-review",
+        gradeTargets: ["student-a"]
+      })
+    ).toEqual([]);
+  });
+
+  it("takes a stored student at face value while membership is still loading", () => {
+    expect(
+      unassignedAssignToStudentParts({
+        rubricParts: [presentation],
+        rubricPartStudentAssignments: { "20": "departed" },
+        isGroupSubmission: true,
+        rubricPartIdsInScope: null,
+        reviewRound: "grading-review",
+        gradeTargets: null
+      })
+    ).toEqual([]);
+  });
+
+  it("never blocks a self-review: its student reviewer may not be offered the choice", () => {
+    expect(
+      unassignedAssignToStudentParts({
+        rubricParts: parts,
+        rubricPartStudentAssignments: { "20": "departed" },
+        isGroupSubmission: true,
+        rubricPartIdsInScope: null,
+        reviewRound: "self-review",
+        gradeTargets: ["student-a"]
+      })
+    ).toEqual([]);
+  });
+
+  it("blocks in every staff round, code walks and meta-grading included", () => {
+    for (const reviewRound of ["grading-review", "meta-grading-review", "code-walk", null]) {
+      expect(
+        unassignedAssignToStudentParts({
+          rubricParts: [presentation],
+          rubricPartStudentAssignments: {},
+          isGroupSubmission: true,
+          rubricPartIdsInScope: null,
+          reviewRound,
+          gradeTargets: ["student-a"]
+        })
+      ).toHaveLength(1);
+    }
   });
 });
 

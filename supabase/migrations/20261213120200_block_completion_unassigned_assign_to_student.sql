@@ -14,7 +14,12 @@
 -- with a JSON null value. So:
 --   key missing, or ''   not decided yet          blocks completion
 --   key present, null    Skip: applies to no one  allowed; the part awards nobody, checks not required
---   key present, uuid    that student             allowed
+--   key present, uuid    that student             allowed while the student is a group member;
+--                                                 blocks once they leave the group (the part would
+--                                                 otherwise award nobody in the group)
+-- The rule applies to staff review rounds only (every round but `self-review`). A self-review's
+-- reviewer is a student who may not be offered the choice, and must not be left with a review they
+-- cannot complete; there the part keeps its old behavior (no decision = awards nobody).
 -- Before this, the dropdown displayed "Skip" when the key was missing, so a grader who meant to skip
 -- often never touched it. Prod (2026-11-30): 110 completed group reviews have a missing key, all from
 -- April-May 2026 and none with comments on the part; they are left as they are (the block applies
@@ -68,24 +73,38 @@ AS $$
     ARRAY[]::text[]
   )
   FROM public.submissions s
+  JOIN public.rubrics rb ON rb.id = p_rubric_id
   JOIN public.rubric_parts rp ON rp.rubric_id = p_rubric_id
   WHERE s.id = p_submission_id
     AND s.assignment_group_id IS NOT NULL
+    -- Staff rounds only. A self-review's reviewer is a student, and the sidebar offers the
+    -- member/Skip choice only to staff and to an assignee it lists, so a student could be left
+    -- with a review they cannot complete. The part simply awards nobody in that round.
+    AND rb.review_round IS DISTINCT FROM 'self-review'::public.review_round
     AND rp.is_assign_to_student
     AND (
       p_part_ids IS NULL
       OR COALESCE(array_length(p_part_ids, 1), 0) = 0
       OR rp.id = ANY (p_part_ids)
     )
-    -- Not decided: key missing, or ''. A JSON null value is an explicit Skip.
+    -- Not decided: key missing, or a value that is not a current group member ('' or a student
+    -- who has since left the group, whose part would otherwise award nobody). A JSON null value is
+    -- an explicit Skip.
     AND (
       NOT (COALESCE(p_assignments, '{}'::jsonb) ? rp.id::text)
-      OR COALESCE(p_assignments, '{}'::jsonb) ->> rp.id::text = ''
+      OR (
+        jsonb_typeof(p_assignments -> rp.id::text) <> 'null'
+        AND NOT EXISTS (
+          SELECT 1
+          FROM unnest(public._grade_targets_for_submission(s.id)) AS t(profile_id)
+          WHERE t.profile_id::text = p_assignments ->> rp.id::text
+        )
+      )
     );
 $$;
 
 COMMENT ON FUNCTION public._unassigned_assign_to_student_parts(bigint, bigint, jsonb, bigint[]) IS
-  'Names of is_assign_to_student rubric parts with no decision in the given rubric_part_student_assignments map (key missing or empty string; a JSON null value is an explicit Skip and does not count), for a group submission only (empty otherwise). p_part_ids NULL/empty = all parts of the rubric.';
+  'Names of is_assign_to_student rubric parts with no valid decision in the given rubric_part_student_assignments map (key missing, empty string, or a profile that is not a current group member; a JSON null value is an explicit Skip and does not count), for a group submission on a rubric outside the self-review round (empty otherwise). p_part_ids NULL/empty = all parts of the rubric.';
 
 REVOKE ALL ON FUNCTION public._unassigned_assign_to_student_parts(bigint, bigint, jsonb, bigint[]) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public._unassigned_assign_to_student_parts(bigint, bigint, jsonb, bigint[]) TO service_role;

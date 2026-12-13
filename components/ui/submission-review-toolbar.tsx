@@ -107,6 +107,7 @@ function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) 
   const rubricPartsList = useMemo(() => rubricPartsRaw ?? [], [rubricPartsRaw]);
   const allCriteriaRaw = useRubricCriteriaByRubric(reviewAssignment?.rubric_id);
   const allCriteriaForRubric = useMemo(() => allCriteriaRaw ?? [], [allCriteriaRaw]);
+  const reviewAssignmentRubric = useRubricById(reviewAssignment?.rubric_id);
   const allChecksRaw = useRubricChecksByRubric(reviewAssignment?.rubric_id);
   const allChecksForRubric = useMemo(() => allChecksRaw ?? [], [allChecksRaw]);
 
@@ -170,9 +171,19 @@ function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) 
         rubricParts: rubricPartsList,
         rubricPartStudentAssignments,
         isGroupSubmission: submission.assignment_group_id != null,
-        rubricPartIdsInScope
+        rubricPartIdsInScope,
+        reviewRound: reviewAssignmentRubric?.review_round,
+        gradeTargets: groupLoaded ? gradeTargets : null
       }),
-    [rubricPartsList, rubricPartStudentAssignments, submission.assignment_group_id, rubricPartIdsInScope]
+    [
+      rubricPartsList,
+      rubricPartStudentAssignments,
+      submission.assignment_group_id,
+      rubricPartIdsInScope,
+      reviewAssignmentRubric?.review_round,
+      groupLoaded,
+      gradeTargets
+    ]
   );
 
   return useMemo(() => {

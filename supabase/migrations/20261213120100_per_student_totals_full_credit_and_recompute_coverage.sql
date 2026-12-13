@@ -23,7 +23,7 @@
 --    the one submitter owns every individual-grading and assign-to-student part: a NULL comment
 --    target and an unassigned assign-to-student part both resolve to them, so their per-student
 --    line equals total_score. On a group submission an unassigned assign-to-student part still
---    awards nobody; 20261201120100 blocks completing a review in that state. total_score is
+--    awards nobody; 20261213120200 blocks completing a review in that state. total_score is
 --    computed exactly as before.
 --
 -- 2. enforce_rubric_comment_target_student: on a submission without a group, a NULL target on an
@@ -557,7 +557,8 @@ REVOKE ALL ON FUNCTION public._deferred_recompute_claim(text) FROM PUBLIC, anon,
 ----------------------------------------------------------------------------------------------
 -- 3b. Group membership: the grade targets of every submission of the group change.
 ----------------------------------------------------------------------------------------------
--- A student joining or leaving a group after grading kept the old per_student_grading_totals:
+-- A student joining or leaving a group after grading kept the old per_student_grading_totals (in
+-- every review round of the group's submissions, not only the grading review):
 -- a new member had no line (the gradebook then fell back to the group-wide total_score) and a
 -- departed one kept theirs.
 CREATE OR REPLACE FUNCTION public._recompute_grading_reviews_after_group_membership_change()
@@ -578,12 +579,15 @@ BEGIN
     WHERE g IS NOT NULL
   LOOP
     CONTINUE WHEN NOT public._deferred_recompute_claim('group:' || v_group_id);
+    -- Every review of the group's submissions, not only submissions.grading_review_id: the
+    -- recompute writes per-student totals in every round (code walks included), and each of them
+    -- reads the grade targets.
     FOR r IN
-      SELECT s.grading_review_id AS id
+      SELECT sr.id
       FROM public.submissions s
+      INNER JOIN public.submission_reviews sr ON sr.submission_id = s.id
       WHERE s.assignment_group_id = v_group_id
-        AND s.grading_review_id IS NOT NULL
-      ORDER BY s.grading_review_id
+      ORDER BY sr.id
     LOOP
       PERFORM public._submission_review_recompute_scores(r.id);
     END LOOP;

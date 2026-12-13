@@ -1839,12 +1839,21 @@ function AssignToStudentPart({
     canReleaseGrades || (!review?.released && (canGradeSubmissions || (assignedToReview && !review?.completed_at)));
   const assignments: RubricPartStudentAssignments =
     (review?.rubric_part_student_assignments as RubricPartStudentAssignments) ?? {};
-  // Three states, stored in one map key: missing (or '') = no decision yet, which blocks completing
-  // a group review; null = the grader chose Skip; a profile id = that student.
+  // Three states, stored in one map key: missing (or '') = no decision yet, which blocks completing a
+  // group review outside self-review; null = the grader chose Skip; a profile id = that student.
   const partKey = String(part.id);
   const storedValue = Object.prototype.hasOwnProperty.call(assignments, partKey) ? assignments[partKey] : undefined;
+  // A stored student who has since left the group is not a decision either (the server refuses to
+  // complete the review until someone picks again), so the dropdown asks for a choice.
+  const storedStudentLeftGroup =
+    typeof storedValue === "string" &&
+    storedValue !== "" &&
+    groupMembers.length > 0 &&
+    !groupMembers.some((m) => m.profile_id === storedValue);
   const assignedChoice: string =
-    storedValue === undefined || storedValue === "" ? UNDECIDED_CHOICE : (storedValue ?? SKIP_CHOICE);
+    storedValue === undefined || storedValue === "" || storedStudentLeftGroup
+      ? UNDECIDED_CHOICE
+      : (storedValue ?? SKIP_CHOICE);
   const [choice, setChoice] = useState<string>(assignedChoice);
   const choiceRef = useRef(choice);
   choiceRef.current = choice;

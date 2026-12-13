@@ -102,6 +102,28 @@ export function commentInScope(
   }
 }
 
+/**
+ * The hand-grading panel's earned / maximum, over the criteria the score SQL counts for the student
+ * being viewed: those with at least one check (the SQL joins rubric_checks) and not excluded (another
+ * student's assign-to-student part). Visibility does not narrow the sum: the DB headline counts
+ * criteria whose checks are hidden from the viewer, so the maximum must too, or the panel can show
+ * more earned than possible. `anyVisible` still reports whether there is anything to show.
+ */
+export function scopedHandGradingTotals(
+  criteria: { scope: CriterionScope; visible: boolean; hasChecks: boolean; earned: number; max: number }[]
+): { totalEarned: number; totalMax: number; anyVisible: boolean } {
+  let totalEarned = 0;
+  let totalMax = 0;
+  let anyVisible = false;
+  for (const c of criteria) {
+    if (c.visible) anyVisible = true;
+    if (c.scope.kind === "excluded" || !c.hasChecks) continue;
+    totalEarned += c.earned;
+    totalMax += c.max;
+  }
+  return { totalEarned: round2(totalEarned), totalMax: round2(totalMax), anyVisible };
+}
+
 function finiteNumber(raw: unknown): number | null {
   if (typeof raw === "number" && Number.isFinite(raw)) return raw;
   if (typeof raw === "string" && raw.trim() !== "") {
@@ -142,10 +164,15 @@ export type HandGradingReviewFields = {
  */
 export function handGradingContributionFromReview(
   review: HandGradingReviewFields | null | undefined,
-  target: string | null
+  target: string | null,
+  /**
+   * The autograder amount the caller shows next to this number. Defaults to the review's
+   * total_autograde_score; the Grade page passes its own so its ledger terms add up exactly.
+   */
+  autoEarned?: number | null
 ): number | null {
   if (!review) return null;
-  const auto = finiteNumber(review.total_autograde_score) ?? 0;
+  const auto = finiteNumber(autoEarned) ?? finiteNumber(review.total_autograde_score) ?? 0;
   const tweak = finiteNumber(review.tweak) ?? 0;
   const perStudentTweaks = numberMap(review.per_student_tweaks);
   if (target != null) {
@@ -159,6 +186,41 @@ export function handGradingContributionFromReview(
   if (total === null) return null;
   const sumPerStudent = Object.values(perStudentTweaks).reduce((a, b) => a + b, 0);
   return round2(total - auto - tweak - sumPerStudent);
+}
+
+/**
+ * The individual (per-student) adjustment folded into the total shown for `target`: that student's
+ * entry in per_student_tweaks, or for the aggregate view (null) the sum of every entry, which is
+ * what total_score carries. handGradingContributionFromReview subtracts exactly this amount, so a
+ * ledger showing "auto + hand + tweak + individual adjustment" reconciles with the total.
+ */
+export function perStudentTweakForTarget(
+  review: Pick<HandGradingReviewFields, "per_student_tweaks"> | null | undefined,
+  target: string | null
+): number {
+  if (!review) return 0;
+  const tweaks = numberMap(review.per_student_tweaks);
+  if (target != null) return tweaks[target] ?? 0;
+  return round2(Object.values(tweaks).reduce((a, b) => a + b, 0));
+}
+
+/**
+ * The total shown for `target`, in the source order handGradingContributionFromReview uses:
+ * per_student_grading_totals, then individual_scores, then total_score. The aggregate view (null)
+ * reads total_score.
+ */
+export function displayedTotalForTarget(
+  review: HandGradingReviewFields | null | undefined,
+  target: string | null
+): number | null {
+  if (!review) return null;
+  if (target != null) {
+    const line = numberMap(review.per_student_grading_totals)[target];
+    if (line !== undefined) return line;
+    const individual = numberMap(review.individual_scores)[target];
+    if (individual !== undefined) return individual;
+  }
+  return finiteNumber(review.total_score);
 }
 
 /**

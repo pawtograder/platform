@@ -19,6 +19,7 @@ import {
   criterionScopeForTarget,
   handGradingContributionFromReview,
   resolveHandGradingTarget,
+  scopedHandGradingTotals,
   type CriterionScope
 } from "@/lib/rubric/perStudentGradingView";
 import type {
@@ -70,7 +71,9 @@ const ALL_COMMENTS: CriterionScope = { kind: "all_comments" };
 // What a CheckRow reports up to its CriterionBlock.
 type CheckResolution = { visible: boolean; appliedSum: number };
 // What a CriterionBlock reports up to the section.
-type CriterionResolution = { visible: boolean; earned: number; max: number };
+// hasChecks: the criterion has at least one check, so the score SQL counts it (see
+// scopedHandGradingTotals).
+type CriterionResolution = { visible: boolean; earned: number; max: number; hasChecks: boolean };
 
 /**
  * Renders one applied check instance (a grader's comment): the check name, signed points, the
@@ -379,9 +382,10 @@ function CriterionBlock({
   );
 
   // Bubble criterion-level visibility + score up to the section header / emptiness check.
+  const hasChecks = (checks ?? []).length > 0;
   useEffect(() => {
-    onResolved(criteria.id, { visible: anyVisible, earned, max });
-  }, [criteria.id, anyVisible, earned, max, onResolved]);
+    onResolved(criteria.id, { visible: anyVisible, earned, max, hasChecks });
+  }, [criteria.id, anyVisible, earned, max, hasChecks, onResolved]);
 
   const checkRows = (checks ?? []).map((check) => (
     <CheckRow
@@ -457,7 +461,8 @@ export default function HandGradingSection({ reviewId, appliedOnly }: HandGradin
           existing &&
           existing.visible === resolution.visible &&
           existing.earned === resolution.earned &&
-          existing.max === resolution.max
+          existing.max === resolution.max &&
+          existing.hasChecks === resolution.hasChecks
         ) {
           return prev;
         }
@@ -513,20 +518,26 @@ export default function HandGradingSection({ reviewId, appliedOnly }: HandGradin
     [criteriaList]
   );
 
-  const { totalEarned, totalMax, anyVisible } = useMemo(() => {
-    let te = 0;
-    let tm = 0;
-    let any = false;
-    for (const c of sortedCriteria) {
-      const state = criterionState[c.id];
-      if (state?.visible) {
-        any = true;
-        te += state.earned;
-        tm += state.max;
-      }
-    }
-    return { totalEarned: te, totalMax: tm, anyVisible: any };
-  }, [sortedCriteria, criterionState]);
+  // Earned and maximum over the same criteria: every criterion the score SQL counts for this view
+  // (it has a check, and it is not another student's assign-to-student part), visible or not. The
+  // DB headline below includes criteria whose checks are all hidden, so a visible-only maximum
+  // could read e.g. "10 / 5".
+  const { totalEarned, totalMax, anyVisible } = useMemo(
+    () =>
+      scopedHandGradingTotals(
+        sortedCriteria.map((c) => {
+          const state = criterionState[c.id];
+          return {
+            scope: scopeByCriterionId.get(c.id) ?? ALL_COMMENTS,
+            visible: state?.visible ?? false,
+            hasChecks: state?.hasChecks ?? false,
+            earned: state?.earned ?? 0,
+            max: state?.max ?? 0
+          };
+        })
+      ),
+    [sortedCriteria, criterionState, scopeByCriterionId]
+  );
 
   // Headline from the DB, so autograde, tweaks, the cap and the 0 floor are accounted for exactly
   // as in the gradebook. The per-criterion sum is only a fallback before the first recompute.

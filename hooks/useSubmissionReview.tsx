@@ -6,6 +6,7 @@ import {
   useReviewAssignment,
   useRubricChecksByRubric,
   useRubricCriteriaByRubric,
+  useRubricById,
   useRubricParts
 } from "./useAssignment";
 import {
@@ -356,6 +357,7 @@ export function useMissingRubricChecksForActiveReview() {
   const allCriteria = useRubricCriteriaByRubric(activeSubmissionReview?.rubric_id);
   const rubricPartsRaw = useRubricParts(activeSubmissionReview?.rubric_id ?? null);
   const rubricParts = useMemo(() => rubricPartsRaw ?? [], [rubricPartsRaw]);
+  const reviewRubric = useRubricById(activeSubmissionReview?.rubric_id);
   const { group: groupRow, loaded: groupLoaded } = useAssignmentGroupWithMembersLoadState({
     assignment_group_id: submission.assignment_group_id ?? undefined
   });
@@ -396,9 +398,18 @@ export function useMissingRubricChecksForActiveReview() {
         rubricParts,
         rubricPartStudentAssignments,
         isGroupSubmission: submission.assignment_group_id != null,
-        rubricPartIdsInScope: null
+        rubricPartIdsInScope: null,
+        reviewRound: reviewRubric?.review_round,
+        gradeTargets: groupLoaded ? gradeTargets : null
       }),
-    [rubricParts, rubricPartStudentAssignments, submission.assignment_group_id]
+    [
+      rubricParts,
+      rubricPartStudentAssignments,
+      submission.assignment_group_id,
+      reviewRubric?.review_round,
+      groupLoaded,
+      gradeTargets
+    ]
   );
 
   return useMemo(() => {

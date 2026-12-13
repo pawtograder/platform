@@ -433,9 +433,12 @@ function InnerRubricPage() {
   // we're on the grading-review tab, else the DB-derived rubric. Both editors
   // (GUI + YAML) feed `rubricForSidebar` so the comparison updates in real time
   // when points, scoring mode, cap, or part mode changes.
+  // On an individual assignment the sole submitter receives every assign-to-student part (as the
+  // score recompute does), so the breakdown sums them instead of taking the largest.
+  const assignmentIsGroup = isGroupAssignment(assignmentDetails?.group_config);
   const gradingRubricBreakdown = useMemo<RubricPointsBreakdown | undefined>(() => {
     if (activeReviewRound === "grading-review" && rubricForSidebar) {
-      return computeRubricPointsBreakdown(rubricForSidebar);
+      return computeRubricPointsBreakdown(rubricForSidebar, { isGroupAssignment: assignmentIsGroup });
     }
 
     if (!gradingRubricFromDb) {
@@ -462,7 +465,14 @@ function InnerRubricPage() {
       assignToStudentParts: [],
       assignToStudentUnbalanced: false
     };
-  }, [activeReviewRound, rubricForSidebar, gradingRubricFromDb, gradingRubricCriteria, gradingRubricChecks]);
+  }, [
+    activeReviewRound,
+    rubricForSidebar,
+    gradingRubricFromDb,
+    gradingRubricCriteria,
+    gradingRubricChecks,
+    assignmentIsGroup
+  ]);
 
   const gradingRubricPoints = gradingRubricBreakdown?.total;
 
@@ -480,7 +490,6 @@ function InnerRubricPage() {
 
   // Group grading modes on an assignment that can't have groups. Computed from the live
   // rubric so it tracks both the GUI and the source editor.
-  const assignmentIsGroup = isGroupAssignment(assignmentDetails?.group_config);
   const ineffectivePartModes = useMemo(
     () => findIneffectivePartModes(rubricForSidebar, assignmentDetails?.group_config),
     [rubricForSidebar, assignmentDetails?.group_config]
@@ -2333,7 +2342,9 @@ function InnerRubricPage() {
                         {gradingRubricBreakdown.individual > 0 &&
                           ` + ${gradingRubricBreakdown.individual} from individual-grading parts (each student earns independently)`}
                         {gradingRubricBreakdown.assignToStudentParts.length > 0 &&
-                          ` + up to ${gradingRubricBreakdown.assignToStudentPerStudent} from assign-to-student parts (assuming each student is assigned at most one of the ${gradingRubricBreakdown.assignToStudentParts.length} such part${gradingRubricBreakdown.assignToStudentParts.length === 1 ? "" : "s"}, ${gradingRubricBreakdown.assignToStudentTotal} points total distributed across the group)`}
+                          (assignmentIsGroup
+                            ? ` + up to ${gradingRubricBreakdown.assignToStudentPerStudent} from assign-to-student parts (assuming each student is assigned at most one of the ${gradingRubricBreakdown.assignToStudentParts.length} such part${gradingRubricBreakdown.assignToStudentParts.length === 1 ? "" : "s"}, ${gradingRubricBreakdown.assignToStudentTotal} points total distributed across the group)`
+                            : ` + ${gradingRubricBreakdown.assignToStudentPerStudent} from assign-to-student parts (this is not a group assignment, so the one student receives all ${gradingRubricBreakdown.assignToStudentParts.length === 1 ? "of it" : `${gradingRubricBreakdown.assignToStudentParts.length} parts`})`)}
                         .
                       </Text>
                     )}
