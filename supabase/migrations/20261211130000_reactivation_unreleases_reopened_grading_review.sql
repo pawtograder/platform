@@ -409,3 +409,266 @@ or ''not_promotable'' (missing, NOT-GRADED or incomplete target, i.e. NULL gradi
 
 REVOKE ALL ON FUNCTION public.submission_promote_to_active(bigint, bigint) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.submission_promote_to_active(bigint, bigint) TO service_role;
+
+-- Allow an authorized caller (record_rejected_push_submission below) to insert a submission row
+-- that starts INACTIVE without overloading is_not_graded = true.
+--
+-- Deadline rejections need a submission row so the student can read the attached workflow_run_error,
+-- and must never displace the active submission (which would run the deactivation trigger and reopen
+-- or unrelease the active submission's grading review). Setting is_not_graded = true avoided demotion
+-- but told the UI the commit carried #NOT-GRADED and could never become active — wrong for deadline
+-- rejections, which can be reprocessed once an extension is granted.
+--
+-- Body is 20260828120000_submissions_insert_hook_skip_already_inactive.sql verbatim plus the
+-- transaction-local GUC `pawtograder.insert_inactive_submission` check in both branches.
+CREATE OR REPLACE FUNCTION public.submissions_insert_hook_optimized()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  assigned_ordinal integer;
+  v_in_group boolean;
+  r RECORD;
+BEGIN
+  CASE TG_OP
+  WHEN 'INSERT' THEN
+    IF NEW.assignment_group_id IS NOT NULL THEN
+      INSERT INTO public.submission_ordinal_counters
+        (assignment_id, assignment_group_id, profile_id, next_ordinal, updated_at)
+      VALUES
+        (NEW.assignment_id::bigint,
+         NEW.assignment_group_id::bigint,
+         '00000000-0000-0000-0000-000000000000'::uuid,
+         2,
+         now())
+      ON CONFLICT (assignment_id, assignment_group_id, profile_id) DO UPDATE SET
+        next_ordinal = public.submission_ordinal_counters.next_ordinal + 1,
+        updated_at = now()
+      RETURNING (public.submission_ordinal_counters.next_ordinal - 1) INTO assigned_ordinal;
+
+      NEW.ordinal = assigned_ordinal;
+
+      IF NOT NEW.is_not_graded
+         AND current_setting('pawtograder.insert_inactive_submission', true) IS DISTINCT FROM 'on' THEN
+        NEW.is_active = true;
+        -- `AND is_active` added 20260828: without it this rewrote every prior
+        -- submission for the group, already-inactive ones included.
+        UPDATE public.submissions
+        SET is_active = false
+        WHERE assignment_id = NEW.assignment_id
+          AND assignment_group_id = NEW.assignment_group_id
+          AND is_active;
+
+        FOR r IN (
+          WITH demoted AS (
+            UPDATE public.submissions s
+            SET is_active = false
+            FROM public.assignment_groups_members agm
+            WHERE agm.assignment_id = NEW.assignment_id
+              AND agm.assignment_group_id = NEW.assignment_group_id
+              AND s.assignment_id = NEW.assignment_id
+              AND s.profile_id = agm.profile_id
+              AND s.assignment_group_id IS NULL
+              AND s.is_active = true
+            RETURNING s.profile_id
+          )
+          SELECT DISTINCT gcs.class_id, gcs.gradebook_id, gcs.student_id, gcs.is_private
+          FROM demoted d
+          JOIN public.gradebook_column_students gcs ON gcs.student_id = d.profile_id
+          JOIN public.gradebook_columns gc
+            ON gc.id = gcs.gradebook_column_id
+           AND gc.dependencies->'assignments' @> to_jsonb(ARRAY[NEW.assignment_id]::bigint[])
+        ) LOOP
+          PERFORM public.enqueue_gradebook_row_recalculation(
+            r.class_id, r.gradebook_id, r.student_id, r.is_private, 'group_submission_demote_individual', NULL
+          );
+        END LOOP;
+      ELSIF current_setting('pawtograder.insert_inactive_submission', true) = 'on' THEN
+        NEW.is_active = false;
+      END IF;
+    ELSE
+      IF NEW.profile_id IS NOT NULL THEN
+        SELECT EXISTS (
+          SELECT 1
+          FROM public.assignment_groups_members
+          WHERE assignment_id = NEW.assignment_id
+            AND profile_id = NEW.profile_id
+        ) INTO v_in_group;
+        IF v_in_group THEN
+          RAISE EXCEPTION
+            'Cannot create individual submission for profile % on assignment %: student is in an assignment group; submissions must go through the group repository.',
+            NEW.profile_id, NEW.assignment_id
+            USING ERRCODE = 'check_violation';
+        END IF;
+      END IF;
+
+      INSERT INTO public.submission_ordinal_counters
+        (assignment_id, assignment_group_id, profile_id, next_ordinal, updated_at)
+      VALUES
+        (NEW.assignment_id::bigint, 0::bigint, NEW.profile_id::uuid, 2, now())
+      ON CONFLICT (assignment_id, assignment_group_id, profile_id) DO UPDATE SET
+        next_ordinal = public.submission_ordinal_counters.next_ordinal + 1,
+        updated_at = now()
+      RETURNING (public.submission_ordinal_counters.next_ordinal - 1) INTO assigned_ordinal;
+
+      NEW.ordinal = assigned_ordinal;
+
+      IF NOT NEW.is_not_graded
+         AND current_setting('pawtograder.insert_inactive_submission', true) IS DISTINCT FROM 'on' THEN
+        NEW.is_active = true;
+        -- `AND is_active` added 20260828: this is the hot one. Without it every
+        -- insert rewrote the student's entire submission history for the
+        -- assignment (1,483 rows for a single insert at the worst measured).
+        UPDATE public.submissions
+        SET is_active = false
+        WHERE assignment_id = NEW.assignment_id
+          AND profile_id = NEW.profile_id
+          AND is_active;
+      ELSIF current_setting('pawtograder.insert_inactive_submission', true) = 'on' THEN
+        NEW.is_active = false;
+      END IF;
+    END IF;
+
+    RETURN NEW;
+  ELSE
+    RAISE EXCEPTION 'Unexpected TG_OP: "%". Should not occur!', TG_OP;
+  END CASE;
+END;
+$$;
+
+COMMENT ON FUNCTION public.submissions_insert_hook_optimized() IS
+  'Assigns ordinals, manages is_active, rejects individual INSERT when the student is in a group, demotes straggler individual rows on new group submission and enqueues gradebook row recalc for demoted students. Deactivation UPDATEs are predicated on is_active so an insert does not rewrite already-inactive history (20260828). When transaction-local GUC pawtograder.insert_inactive_submission is ''on'', leaves NEW.is_active = false and demotes nothing (20261211).';
+
+-- Record a push-direct rejection (e.g. after_due_date) atomically without displacing the submitter's
+-- active submission or overloading is_not_graded:
+--   1. Sets transaction-local GUC pawtograder.insert_inactive_submission = 'on' so
+--      submissions_insert_hook_optimized leaves the new row inactive and demotes nothing.
+--   2. Inserts the public.submissions row with the true p_is_not_graded flag (false for normal
+--      pushes, true only when the commit message actually carried #NOT-GRADED) and is_active = false.
+--      Duplicate-SHA (23505) and in-group check violations (23514) roll back the subtransaction and
+--      return { status: 'skipped', code: SQLSTATE, submission_id: null }.
+--   3. Upserts the public.workflow_run_error row in the SAME transaction, outside the exception
+--      handler, so any failure writing the error rolls back the submission insert too (no orphan row).
+--
+-- SET search_path = public, pg_temp (rather than '') because AFTER INSERT triggers on
+-- public.submissions and public.submission_reviews (e.g. create_submission_channels) have no
+-- per-function search_path and resolve unqualified table names against the caller's search_path.
+-- All references inside this function are still explicitly schema-qualified.
+DROP FUNCTION IF EXISTS public.record_rejected_push_submission(
+    bigint, bigint, bigint, text, text, text, jsonb, uuid, bigint, boolean
+);
+
+CREATE FUNCTION public.record_rejected_push_submission(
+    p_assignment_id bigint,
+    p_class_id bigint,
+    p_repository_id bigint,
+    p_repository text,
+    p_sha text,
+    p_error_name text,
+    p_error_data jsonb,
+    p_profile_id uuid DEFAULT NULL,
+    p_assignment_group_id bigint DEFAULT NULL,
+    p_is_not_graded boolean DEFAULT false
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_submission_id bigint;
+BEGIN
+    BEGIN
+        PERFORM pg_catalog.set_config('pawtograder.insert_inactive_submission', 'on', true);
+
+        INSERT INTO public.submissions (
+            profile_id,
+            assignment_group_id,
+            assignment_id,
+            repository,
+            repository_id,
+            sha,
+            run_number,
+            run_attempt,
+            class_id,
+            submitted_via,
+            is_not_graded,
+            is_active
+        ) VALUES (
+            p_profile_id,
+            p_assignment_group_id,
+            p_assignment_id,
+            p_repository,
+            p_repository_id,
+            p_sha,
+            0,
+            0,
+            p_class_id,
+            'git',
+            COALESCE(p_is_not_graded, false),
+            false
+        )
+        RETURNING id INTO v_submission_id;
+
+        PERFORM pg_catalog.set_config('pawtograder.insert_inactive_submission', '', true);
+    EXCEPTION
+        WHEN unique_violation THEN
+            RETURN pg_catalog.jsonb_build_object(
+                'status', 'skipped',
+                'code', SQLSTATE,
+                'submission_id', NULL
+            );
+        WHEN check_violation THEN
+            RETURN pg_catalog.jsonb_build_object(
+                'status', 'skipped',
+                'code', SQLSTATE,
+                'submission_id', NULL
+            );
+    END;
+
+    INSERT INTO public.workflow_run_error (
+        repository_id,
+        class_id,
+        submission_id,
+        run_number,
+        run_attempt,
+        name,
+        is_private,
+        data
+    ) VALUES (
+        p_repository_id,
+        p_class_id,
+        v_submission_id,
+        0,
+        0,
+        p_error_name,
+        false,
+        p_error_data
+    )
+    ON CONFLICT (repository_id, run_number, run_attempt, name) DO UPDATE SET
+        class_id = EXCLUDED.class_id,
+        submission_id = EXCLUDED.submission_id,
+        is_private = EXCLUDED.is_private,
+        data = EXCLUDED.data;
+
+    RETURN pg_catalog.jsonb_build_object(
+        'status', 'recorded',
+        'code', NULL,
+        'submission_id', v_submission_id
+    );
+END;
+$$;
+
+COMMENT ON FUNCTION public.record_rejected_push_submission(
+    bigint, bigint, bigint, text, text, text, jsonb, uuid, bigint, boolean
+) IS
+'Service-role only. Atomically records a rejected push-direct submission (is_active = false, true p_is_not_graded) and its workflow_run_error without displacing the active submission or moving review assignments. Returns { status: ''recorded'', submission_id, code: null } or { status: ''skipped'', submission_id: null, code: ''23505'' | ''23514'' }.';
+
+REVOKE ALL ON FUNCTION public.record_rejected_push_submission(
+    bigint, bigint, bigint, text, text, text, jsonb, uuid, bigint, boolean
+) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.record_rejected_push_submission(
+    bigint, bigint, bigint, text, text, text, jsonb, uuid, bigint, boolean
+) TO service_role;

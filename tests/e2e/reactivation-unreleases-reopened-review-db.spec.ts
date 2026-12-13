@@ -156,58 +156,158 @@ test.describe("reactivation unreleases the reopened grading review", () => {
     expect(await getReview(b.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
   });
 
-  test("recording a deadline rejection (inactive, NOT-GRADED) leaves the active grade untouched", async () => {
+  test("record_rejected_push_submission records a deadline rejection atomically without displacing the active grade", async () => {
     const { a, b, c } = await threeGradedSubmissions();
     const { data: cRow, error: cError } = await supabase
       .from("submissions")
       .select("profile_id, repository, repository_id")
       .eq("id", c.submission_id)
       .single();
-    if (cError || !cRow) {
+    if (cError || !cRow || !cRow.profile_id || !cRow.repository || !cRow.repository_id) {
       throw new Error(`Failed to load submission ${c.submission_id}: ${cError?.message ?? "missing"}`);
     }
 
-    // The insert github-repo-webhook recordRejectedPush makes for a push after the deadline.
-    // submissions_insert_hook_optimized demotes nothing for a NOT-GRADED row, so C stays active and
-    // no deactivation trigger runs: its grade stays released and the review assignment stays on it.
-    const { data: rejected, error } = await supabase
-      .from("submissions")
-      .insert({
-        profile_id: cRow.profile_id,
-        assignment_id: assignmentId,
-        repository: cRow.repository,
-        repository_id: cRow.repository_id,
-        sha: `late${studentCounter}${suffix}`
-          .replace(/[^a-z0-9]/g, "")
-          .padEnd(40, "0")
-          .slice(0, 40),
-        run_number: 0,
-        run_attempt: 0,
-        class_id: classId,
-        submitted_via: "git",
-        is_not_graded: true,
-        is_active: false
-      })
-      .select("id")
-      .single();
-    if (error || !rejected) {
-      throw new Error(`Failed to insert the rejected push: ${error?.message ?? "missing"}`);
+    const lateSha = `late${studentCounter}${suffix}`
+      .replace(/[^a-z0-9]/g, "")
+      .padEnd(40, "0")
+      .slice(0, 40);
+    const errorName = `Your submission at commit ${lateSha.slice(0, 7)} was not recorded: pushed after the deadline.`;
+    const errorData = {
+      repository_name: cRow.repository,
+      sha: lateSha,
+      error_type: "after_due_date"
+    };
+
+    // Calls the same RPC github-repo-webhook recordRejectedPush uses. Sets the transaction-local
+    // GUC so submissions_insert_hook_optimized leaves is_active = false and demotes nothing,
+    // keeping is_not_graded = false and creating the workflow_run_error in the same transaction.
+    const { data: recordedRaw, error } = await supabase.rpc("record_rejected_push_submission", {
+      p_assignment_id: assignmentId,
+      p_class_id: classId,
+      p_repository_id: cRow.repository_id,
+      p_repository: cRow.repository,
+      p_sha: lateSha,
+      p_error_name: errorName,
+      p_error_data: errorData,
+      p_profile_id: cRow.profile_id,
+      p_is_not_graded: false
+    });
+    if (error) {
+      throw new Error(`record_rejected_push_submission failed: ${error.message}`);
     }
+    const recorded = recordedRaw as { status: string; code: string | null; submission_id: number | null };
+    expect(recorded).toEqual({
+      status: "recorded",
+      code: null,
+      submission_id: expect.any(Number)
+    });
+    const rejectedId = recorded.submission_id!;
 
     await expectActive(a, b, c, c);
-    // Re-read: RETURNING shows the row before the AFTER-INSERT hook links its grading review.
     const { data: rejectedRow } = await supabase
       .from("submissions")
-      .select("is_active, grading_review_id")
-      .eq("id", rejected.id)
+      .select("is_active, is_not_graded, grading_review_id")
+      .eq("id", rejectedId)
       .single();
     expect(rejectedRow?.is_active).toBe(false);
+    // Deadline rejections are NOT #NOT-GRADED commits (they can be reprocessed after an extension).
+    expect(rejectedRow?.is_not_graded).toBe(false);
     // Still provisioned: a NULL grading_review_id is the webhook's incomplete marker.
     expect(rejectedRow?.grading_review_id).not.toBeNull();
+
+    // workflow_run_error was created atomically with the submission.
+    const { data: runErrors, error: runErrError } = await supabase
+      .from("workflow_run_error")
+      .select("submission_id, name, is_private, data")
+      .eq("submission_id", rejectedId);
+    expect(runErrError).toBeNull();
+    expect(runErrors).toHaveLength(1);
+    expect(runErrors?.[0]).toMatchObject({
+      submission_id: rejectedId,
+      name: errorName,
+      is_private: false,
+      data: errorData
+    });
+
+    // Active submission C and all released/completed grading reviews are completely untouched.
     expect(await reviewAssignmentSubmission(a, b, c)).toBe(c.submission_id);
     expect(await getReview(c.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
     expect(await getReview(a.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
     expect(await getReview(b.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
+
+    // Duplicate SHA returns skipped (23505) without disturbing anything.
+    const { data: dupRaw, error: dupError } = await supabase.rpc("record_rejected_push_submission", {
+      p_assignment_id: assignmentId,
+      p_class_id: classId,
+      p_repository_id: cRow.repository_id,
+      p_repository: cRow.repository,
+      p_sha: lateSha,
+      p_error_name: errorName,
+      p_error_data: errorData,
+      p_profile_id: cRow.profile_id,
+      p_is_not_graded: false
+    });
+    expect(dupError).toBeNull();
+    expect(dupRaw).toEqual({
+      status: "skipped",
+      code: "23505",
+      submission_id: null
+    });
+
+    // Genuine #NOT-GRADED flag is preserved when explicitly true.
+    const notGradedSha = `ng${studentCounter}${suffix}`
+      .replace(/[^a-z0-9]/g, "")
+      .padEnd(40, "1")
+      .slice(0, 40);
+    const { data: ngRaw, error: ngError } = await supabase.rpc("record_rejected_push_submission", {
+      p_assignment_id: assignmentId,
+      p_class_id: classId,
+      p_repository_id: cRow.repository_id,
+      p_repository: cRow.repository,
+      p_sha: notGradedSha,
+      p_error_name: `Your submission at commit ${notGradedSha.slice(0, 7)} was not recorded: pushed after the deadline.`,
+      p_error_data: { repository_name: cRow.repository, sha: notGradedSha, error_type: "after_due_date" },
+      p_profile_id: cRow.profile_id,
+      p_is_not_graded: true
+    });
+    expect(ngError).toBeNull();
+    const ngResult = ngRaw as { status: string; submission_id: number | null };
+    expect(ngResult.status).toBe("recorded");
+    const { data: ngRow } = await supabase
+      .from("submissions")
+      .select("is_active, is_not_graded")
+      .eq("id", ngResult.submission_id!)
+      .single();
+    expect(ngRow).toEqual({ is_active: false, is_not_graded: true });
+
+    // Atomicity: a workflow_run_error constraint violation (empty name violates length >= 1)
+    // fails the RPC and rolls back the submission insert so no orphan row is left behind.
+    const failedSha = `fail${studentCounter}${suffix}`
+      .replace(/[^a-z0-9]/g, "")
+      .padEnd(40, "2")
+      .slice(0, 40);
+    const { data: failedRaw, error: failedError } = await supabase.rpc("record_rejected_push_submission", {
+      p_assignment_id: assignmentId,
+      p_class_id: classId,
+      p_repository_id: cRow.repository_id,
+      p_repository: cRow.repository,
+      p_sha: failedSha,
+      p_error_name: "",
+      p_error_data: { repository_name: cRow.repository, sha: failedSha, error_type: "after_due_date" },
+      p_profile_id: cRow.profile_id,
+      p_is_not_graded: false
+    });
+    expect(failedRaw).toBeNull();
+    expect(failedError).not.toBeNull();
+    const { data: orphanRows } = await supabase
+      .from("submissions")
+      .select("id")
+      .eq("repository", cRow.repository)
+      .eq("sha", failedSha);
+    expect(orphanRows).toEqual([]);
+
+    await expectActive(a, b, c, c);
+    expect(await reviewAssignmentSubmission(a, b, c)).toBe(c.submission_id);
   });
 
   test("conditional restore fills an empty slot", async () => {
@@ -339,8 +439,16 @@ test.describe("reactivation unreleases the reopened grading review", () => {
     expect(await getReview(c.grading_review_id)).toEqual({ completed_at: null, released: true });
   });
 
-  test("submission_promote_to_active is not callable by signed-in users", async () => {
+  test("submission_promote_to_active and record_rejected_push_submission are not callable by signed-in users", async () => {
     const { a, b, c } = await threeGradedSubmissions();
+    const { data: cRow, error: cError } = await supabase
+      .from("submissions")
+      .select("profile_id, repository, repository_id")
+      .eq("id", c.submission_id)
+      .single();
+    if (cError || !cRow || !cRow.profile_id || !cRow.repository || !cRow.repository_id) {
+      throw new Error(`Failed to load submission ${c.submission_id}: ${cError?.message ?? "missing"}`);
+    }
 
     const instructorClient = await createAuthenticatedClient(instructor);
     const { data, error } = await instructorClient.rpc("submission_promote_to_active", {
@@ -348,6 +456,24 @@ test.describe("reactivation unreleases the reopened grading review", () => {
     });
     expect(data).toBeNull();
     expect(error?.code).toBe("42501");
+
+    const { data: rejData, error: rejError } = await instructorClient.rpc("record_rejected_push_submission", {
+      p_assignment_id: assignmentId,
+      p_class_id: classId,
+      p_repository_id: cRow.repository_id,
+      p_repository: cRow.repository,
+      p_sha: `unauth${studentCounter}${suffix}`
+        .replace(/[^a-z0-9]/g, "")
+        .padEnd(40, "9")
+        .slice(0, 40),
+      p_error_name: "unauthorized test",
+      p_error_data: { error_type: "after_due_date" },
+      p_profile_id: cRow.profile_id,
+      p_is_not_graded: false
+    });
+    expect(rejData).toBeNull();
+    expect(rejError?.code).toBe("42501");
+
     await expectActive(a, b, c, c);
   });
 

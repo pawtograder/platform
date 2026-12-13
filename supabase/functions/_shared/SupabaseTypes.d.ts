@@ -13993,6 +13993,21 @@ export type Database = {
         Args: { p_error_data: Json; p_method: string; p_org: string };
         Returns: undefined;
       };
+      record_rejected_push_submission: {
+        Args: {
+          p_assignment_group_id?: number;
+          p_assignment_id: number;
+          p_class_id: number;
+          p_error_data: Json;
+          p_error_name: string;
+          p_is_not_graded?: boolean;
+          p_profile_id?: string;
+          p_repository: string;
+          p_repository_id: number;
+          p_sha: string;
+        };
+        Returns: Json;
+      };
       refresh_realtime_subscription: {
         Args: {
           p_channel: string;
