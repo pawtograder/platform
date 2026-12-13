@@ -10,10 +10,17 @@ import {
 } from "@/tests/e2e/TestingUtils";
 import type { TestingUser } from "@/tests/e2e/TestingUtils";
 
+type Submission = Awaited<ReturnType<typeof insertPreBakedSubmission>>;
+
 // Reactivating an older submission moves the grader's review assignment onto it and reopens
 // its grading review (completed_at cleared). The review used to stay released, so the student
 // kept seeing a total that staff were regrading; the student lists show any released grading
-// total (PR #1494). The deactivation trigger now unreleases the reopened grading review.
+// total (PR #1494). The deactivation trigger now unreleases the reopened grading review, but only
+// when the replacement is actually active at commit. With nothing active it falls back to the
+// newest other submission, which is a guess, so release is left alone there.
+//
+// Three submissions throughout, A < B < C with C active: with two, the fallback and the real
+// successor are the same row and the tests cannot tell them apart.
 test.describe("reactivation unreleases the reopened grading review", () => {
   test.describe.configure({ timeout: 180_000 });
 
@@ -21,10 +28,11 @@ test.describe("reactivation unreleases the reopened grading review", () => {
   let assignmentId: number;
   let gradingRubricId: number;
   let instructor: TestingUser;
-  let student: TestingUser;
+  let suffix: string;
+  let studentCounter = 0;
 
   test.beforeAll(async () => {
-    const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     const course = await createClass({ name: `E2E Reactivation Unrelease ${suffix}` });
     classId = course.id;
     instructor = await createUserInClass({
@@ -32,12 +40,6 @@ test.describe("reactivation unreleases the reopened grading review", () => {
       class_id: classId,
       name: `E2E Reactivation Instructor ${suffix}`,
       email: `e2e-reactivation-instructor-${suffix}@pawtograder.net`
-    });
-    student = await createUserInClass({
-      role: "student",
-      class_id: classId,
-      name: `E2E Reactivation Student ${suffix}`,
-      email: `e2e-reactivation-student-${suffix}@pawtograder.net`
     });
     const assignment = await insertAssignment({
       class_id: classId,
@@ -57,56 +59,128 @@ test.describe("reactivation unreleases the reopened grading review", () => {
     gradingRubricId = data.grading_rubric_id;
   });
 
-  test("reopened grading review is unreleased; a review that is not reopened keeps its release", async () => {
-    const older = await insertPreBakedSubmission({
-      assignment_id: assignmentId,
-      class_id: classId,
-      student_profile_id: student.private_profile_id,
-      repositorySuffix: `reactivation-older-${classId}`
-    });
-    await completeAndRelease(older.grading_review_id, 70);
+  test("staff reactivation (submission_set_active) unreleases the target, not the newest inactive row", async () => {
+    const { a, b, c } = await threeGradedSubmissions();
 
-    const latest = await insertPreBakedSubmission({
-      assignment_id: assignmentId,
-      class_id: classId,
-      student_profile_id: student.private_profile_id,
-      repositorySuffix: `reactivation-latest-${classId}`
+    const instructorClient = await createAuthenticatedClient(instructor);
+    const { data: activated, error } = await instructorClient.rpc("submission_set_active", {
+      _submission_id: a.submission_id
     });
-    await completeAndRelease(latest.grading_review_id, 90);
+    if (error) {
+      throw new Error(`Failed to activate submission ${a.submission_id}: ${error.message}`);
+    }
+    expect(activated).toBe(true);
 
-    // The grader's assignment is on the latest (active) submission; reactivating the older one
-    // moves it there and reopens the older submission's grading review.
+    await expectActive(a, b, c, a);
+    expect(await reviewAssignmentSubmission(a, b, c)).toBe(a.submission_id);
+    expect(await getReview(a.grading_review_id)).toEqual({ completed_at: null, released: false });
+    // B was never the successor: untouched.
+    expect(await getReview(b.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
+    // The deactivated submission's review was not reopened, so its release is untouched.
+    expect(await getReview(c.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
+  });
+
+  test("force-push revert (submission_promote_to_active) unreleases the promoted submission only", async () => {
+    const { a, b, c } = await threeGradedSubmissions();
+
+    const { data: promoted, error } = await supabase.rpc("submission_promote_to_active", {
+      _submission_id: a.submission_id
+    });
+    if (error) {
+      throw new Error(`Failed to promote submission ${a.submission_id}: ${error.message}`);
+    }
+    expect(promoted).toBe(true);
+
+    await expectActive(a, b, c, a);
+    expect(await reviewAssignmentSubmission(a, b, c)).toBe(a.submission_id);
+    expect(await getReview(a.grading_review_id)).toEqual({ completed_at: null, released: false });
+    expect(await getReview(b.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
+    expect(await getReview(c.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
+
+    // Idempotent: promoting the already-active row changes nothing.
+    const { data: again, error: againError } = await supabase.rpc("submission_promote_to_active", {
+      _submission_id: a.submission_id
+    });
+    expect(againError).toBeNull();
+    expect(again).toBe(true);
+    await expectActive(a, b, c, a);
+  });
+
+  test("a demote committed with nothing active keeps the fallback's release (rejected push-direct path)", async () => {
+    const { a, b, c } = await threeGradedSubmissions();
+
+    // What deactivateRejectedSubmission does in github-repo-webhook: deactivate on its own and only
+    // later (maybe never) promote a previous row. At commit nothing is active, so the trigger falls
+    // back to B, the newest other submission. It still moves and reopens (pre-existing behaviour) but
+    // must not withdraw B's released grade on a guess.
+    const { error } = await supabase.from("submissions").update({ is_active: false }).eq("id", c.submission_id);
+    if (error) {
+      throw new Error(`Failed to deactivate submission ${c.submission_id}: ${error.message}`);
+    }
+
+    await expectActive(a, b, c, null);
+    expect(await reviewAssignmentSubmission(a, b, c)).toBe(b.submission_id);
+    expect(await getReview(b.grading_review_id)).toEqual({ completed_at: null, released: true });
+    expect(await getReview(a.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
+    expect(await getReview(c.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
+  });
+
+  test("submission_promote_to_active is not callable by signed-in users", async () => {
+    const { a, b, c } = await threeGradedSubmissions();
+
+    const instructorClient = await createAuthenticatedClient(instructor);
+    const { data, error } = await instructorClient.rpc("submission_promote_to_active", {
+      _submission_id: a.submission_id
+    });
+    expect(data).toBeNull();
+    expect(error?.code).toBe("42501");
+    await expectActive(a, b, c, c);
+  });
+
+  /**
+   * A fresh student with submissions A < B < C, each graded, completed and released, C active, and
+   * the instructor's grading review assignment on C.
+   */
+  async function threeGradedSubmissions(): Promise<{ a: Submission; b: Submission; c: Submission }> {
+    studentCounter++;
+    const student = await createUserInClass({
+      role: "student",
+      class_id: classId,
+      name: `E2E Reactivation Student ${studentCounter} ${suffix}`,
+      email: `e2e-reactivation-student-${studentCounter}-${suffix}@pawtograder.net`
+    });
+    const submissions: Submission[] = [];
+    for (const [label, score] of [
+      ["a", 60],
+      ["b", 70],
+      ["c", 90]
+    ] as const) {
+      const submission = await insertPreBakedSubmission({
+        assignment_id: assignmentId,
+        class_id: classId,
+        student_profile_id: student.private_profile_id,
+        repositorySuffix: `reactivation-${studentCounter}-${label}-${classId}`
+      });
+      await completeAndRelease(submission.grading_review_id, score);
+      submissions.push(submission);
+    }
+    const [a, b, c] = submissions;
+
     const { error: raError } = await supabase.from("review_assignments").insert({
       assignee_profile_id: instructor.private_profile_id,
       assignment_id: assignmentId,
       class_id: classId,
       due_date: addDays(new Date(), 1).toISOString(),
       rubric_id: gradingRubricId,
-      submission_id: latest.submission_id,
-      submission_review_id: latest.grading_review_id
+      submission_id: c.submission_id,
+      submission_review_id: c.grading_review_id
     });
     if (raError) {
       throw new Error(`Failed to create review assignment: ${raError.message}`);
     }
-
-    const instructorClient = await createAuthenticatedClient(instructor);
-    const { data: activated, error: activateError } = await instructorClient.rpc("submission_set_active", {
-      _submission_id: older.submission_id
-    });
-    if (activateError) {
-      throw new Error(`Failed to activate submission ${older.submission_id}: ${activateError.message}`);
-    }
-    expect(activated).toBe(true);
-
-    const reopened = await getReview(older.grading_review_id);
-    expect(reopened.completed_at).toBeNull();
-    expect(reopened.released).toBe(false);
-
-    // The deactivated submission's review was not reopened, so its release is untouched.
-    const left = await getReview(latest.grading_review_id);
-    expect(left.released).toBe(true);
-    expect(left.completed_at).not.toBeNull();
-  });
+    await expectActive(a, b, c, c);
+    return { a, b, c };
+  }
 
   async function completeAndRelease(gradingReviewId: number, score: number) {
     const { error } = await supabase
@@ -121,6 +195,33 @@ test.describe("reactivation unreleases the reopened grading review", () => {
     if (error) {
       throw new Error(`Failed to complete grading review ${gradingReviewId}: ${error.message}`);
     }
+  }
+
+  async function expectActive(a: Submission, b: Submission, c: Submission, active: Submission | null) {
+    const { data, error } = await supabase
+      .from("submissions")
+      .select("id, is_active")
+      .in("id", [a.submission_id, b.submission_id, c.submission_id]);
+    if (error || !data) {
+      throw new Error(`Failed to load submissions: ${error?.message ?? "missing"}`);
+    }
+    const activeIds = data.filter((s) => s.is_active).map((s) => s.id);
+    expect(activeIds).toEqual(active ? [active.submission_id] : []);
+  }
+
+  /** Which of A, B, C now holds the instructor's grading review assignment (created on C). */
+  async function reviewAssignmentSubmission(a: Submission, b: Submission, c: Submission): Promise<number> {
+    const { data, error } = await supabase
+      .from("review_assignments")
+      .select("submission_id")
+      .eq("assignee_profile_id", instructor.private_profile_id)
+      .eq("rubric_id", gradingRubricId)
+      .in("submission_id", [a.submission_id, b.submission_id, c.submission_id])
+      .single();
+    if (error || !data) {
+      throw new Error(`Failed to load the review assignment: ${error?.message ?? "missing"}`);
+    }
+    return data.submission_id;
   }
 
   async function getReview(id: number) {

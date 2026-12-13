@@ -14159,6 +14159,10 @@ export type Database = {
           superseded: boolean;
         }[];
       };
+      submission_promote_to_active: {
+        Args: { _submission_id: number };
+        Returns: boolean;
+      };
       submission_set_active: {
         Args: { _submission_id: number };
         Returns: boolean;

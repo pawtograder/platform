@@ -1419,30 +1419,25 @@ async function promoteSubmissionForCurrentHead(
     return;
   }
 
-  // Demote the current active row for this submitter first. Scoped exactly like the unique
-  // indexes: the group for a group repo, the individual otherwise.
-  let demote = adminSupabase
-    .from("submissions")
-    .update({ is_active: false })
-    .eq("assignment_id", studentRepo.assignment_id)
-    .eq("is_active", true)
-    .neq("id", existing.id);
-  demote = studentRepo.assignment_group_id
-    ? demote.eq("assignment_group_id", studentRepo.assignment_group_id)
-    : demote.eq("profile_id", studentRepo.profile_id!).is("assignment_group_id", null);
-  const { error: demoteErr } = await demote;
-  if (demoteErr) throw demoteErr;
-
-  const { error: promoteErr } = await adminSupabase
-    .from("submissions")
-    .update({ is_active: true })
-    .eq("id", existing.id);
+  // Demote the submitter's active row and promote this one in ONE transaction (the RPC scopes the
+  // demote like the unique indexes). Two separate requests committed the demote with nothing active,
+  // so the deferred deactivation trigger moved the graders' review assignments to whichever other
+  // submission was newest, not to this one, and reopened that submission's grading review instead.
+  const { data: promoted, error: promoteErr } = await adminSupabase.rpc("submission_promote_to_active", {
+    _submission_id: existing.id
+  });
   if (promoteErr) {
-    // Nothing is active now, since the demotion succeeded. Throwing asks GitHub to redeliver,
-    // and this branch is idempotent, so the retry re-promotes.
+    // Nothing changed: the demote and promote roll back together. Throwing asks GitHub to
+    // redeliver, and this branch is idempotent, so the retry re-promotes.
     scope.setTag("force_push_promote_failed", "true");
     Sentry.captureException(promoteErr, scope);
     throw promoteErr;
+  }
+  if (promoted !== true) {
+    // Missing or NOT-GRADED by the time the RPC locked the row; is_not_graded was checked above,
+    // so this is a race with a delete or an update. Nothing was demoted.
+    scope.setTag("force_push_promote_skipped", "rpc_refused");
+    return;
   }
   scope.setTag("force_push_promoted_submission", String(existing.id));
   console.log(`Re-activated submission ${existing.id}: ${repoName} was force-pushed back to ${sha}`);

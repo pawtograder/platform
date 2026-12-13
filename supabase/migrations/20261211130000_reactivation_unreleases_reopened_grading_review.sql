@@ -7,6 +7,18 @@
 --
 -- Body is 20260303120000_issue_618_keep_grading_comments_on_old_submission.sql (identical to
 -- prod as of 2026-12-11) plus the unrelease step and its log counter.
+--
+-- The unrelease applies only when the replacement is ACTIVE when the trigger fires. The trigger is
+-- deferred to commit, so a single-transaction activation (submission_set_active, the submissions
+-- insert hook, submission_promote_to_active below) always finds the real successor active. When
+-- nothing is active at commit, the trigger falls back to the newest other submission, which is a
+-- guess: a demote committed on its own (a rejected push-direct submission being retired, or a
+-- force-push revert that used to demote and promote in separate requests) would otherwise withdraw
+-- the released grade of whichever submission happened to be newest, not the one that ends up
+-- active. The fallback keeps its pre-existing behaviour (move and reopen) and leaves release alone.
+--
+-- submission_promote_to_active gives the github-repo-webhook force-push path one transaction for
+-- demote + promote, so the trigger picks the submission the student actually reverted to.
 
 CREATE OR REPLACE FUNCTION public.update_review_assignments_on_submission_deactivation()
 RETURNS trigger
@@ -16,6 +28,7 @@ SET search_path TO public
 AS $$
 DECLARE
     new_active_submission_id bigint;
+    successor_is_active boolean := false;
     moved_rubric_ids bigint[] := '{}'::bigint[];
     blocking_conflicts_count integer := 0;
     deleted_conflicting_assignments integer := 0;
@@ -38,6 +51,7 @@ BEGIN
               AND id != OLD.id
             ORDER BY created_at DESC, id DESC
             LIMIT 1;
+            successor_is_active := new_active_submission_id IS NOT NULL;
 
             IF new_active_submission_id IS NULL THEN
                 SELECT id INTO new_active_submission_id
@@ -57,6 +71,7 @@ BEGIN
               AND id != OLD.id
             ORDER BY created_at DESC, id DESC
             LIMIT 1;
+            successor_is_active := new_active_submission_id IS NOT NULL;
 
             IF new_active_submission_id IS NULL THEN
                 SELECT id INTO new_active_submission_id
@@ -206,21 +221,26 @@ BEGIN
                 -- student until staff release it again. Otherwise the student keeps seeing (and
                 -- the gradebook keeps counting) the total of a review that is being redone.
                 -- Only the grading review: self-review and other rounds keep their release state.
-                UPDATE public.submission_reviews AS sr
-                SET released = false
-                FROM public.submissions AS s
-                WHERE s.id = new_active_submission_id
-                  AND sr.id = s.grading_review_id
-                  AND sr.rubric_id = ANY(moved_rubric_ids)
-                  AND sr.released;
-                GET DIAGNOSTICS unreleased_grading_reviews_count = ROW_COUNT;
+                -- Only an active successor: the inactive fallback is inferred, not chosen, so it
+                -- may not be the submission that ends up active (see the header).
+                IF successor_is_active THEN
+                    UPDATE public.submission_reviews AS sr
+                    SET released = false
+                    FROM public.submissions AS s
+                    WHERE s.id = new_active_submission_id
+                      AND sr.id = s.grading_review_id
+                      AND sr.rubric_id = ANY(moved_rubric_ids)
+                      AND sr.released;
+                    GET DIAGNOSTICS unreleased_grading_reviews_count = ROW_COUNT;
+                END IF;
             END IF;
 
             -- Keep comments pinned to the old submission/submission_review.
             -- No comment tables are updated here by design.
-            RAISE LOG 'Updated submission % -> %: deleted % conflicting assignments, moved % assignments, updated % submission_review links, reset % submission_reviews, unreleased % grading reviews. Comments intentionally left on old submission.',
+            RAISE LOG 'Updated submission % -> % (successor active: %): deleted % conflicting assignments, moved % assignments, updated % submission_review links, reset % submission_reviews, unreleased % grading reviews. Comments intentionally left on old submission.',
                 OLD.id,
                 new_active_submission_id,
+                successor_is_active,
                 deleted_conflicting_assignments,
                 updated_assignments_count,
                 updated_links_count,
@@ -238,5 +258,69 @@ $$;
 COMMENT ON FUNCTION public.update_review_assignments_on_submission_deactivation() IS
 'Updates review_assignments to follow the newly active submission when a submission is deactivated.
 Always reopens moved review assignments and related submission_reviews by clearing completion fields,
-and unreleases the reopened grading review so the student does not see a total that is being regraded.
+and, when the replacement is active, unreleases its reopened grading review so the student does not see
+a total that is being regraded. An inferred inactive fallback keeps its release state.
 Does not move grading comments, file comments, or artifact comments; comments remain on the old submission.';
+
+-- Force-push revert (github-repo-webhook promoteSubmissionForCurrentHead): demote the submitter's
+-- active row and promote the requested one in ONE transaction. Done as two PostgREST requests, the
+-- demote committed with nothing active, so the deferred deactivation trigger fell back to the newest
+-- other submission and moved the graders' assignments there instead of onto the promoted one.
+--
+-- Service role only. Callers decide WHETHER to promote (head check, due date, retained rejections);
+-- this only refuses rows that must never be active. Scoped exactly like the unique indexes
+-- submissions_one_active_group_per_group / submissions_one_active_individual_per_student.
+CREATE OR REPLACE FUNCTION public.submission_promote_to_active(_submission_id bigint)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO public
+AS $$
+DECLARE
+    target public.submissions%ROWTYPE;
+BEGIN
+    SELECT * INTO target
+    FROM public.submissions
+    WHERE id = _submission_id
+    FOR UPDATE;
+
+    IF NOT FOUND OR target.is_not_graded THEN
+        RETURN false;
+    END IF;
+
+    IF target.is_active THEN
+        RETURN true;
+    END IF;
+
+    IF target.assignment_group_id IS NOT NULL THEN
+        UPDATE public.submissions
+        SET is_active = false
+        WHERE assignment_id = target.assignment_id
+          AND assignment_group_id = target.assignment_group_id
+          AND is_active = true
+          AND id != target.id;
+    ELSE
+        UPDATE public.submissions
+        SET is_active = false
+        WHERE assignment_id = target.assignment_id
+          AND profile_id = target.profile_id
+          AND assignment_group_id IS NULL
+          AND is_active = true
+          AND id != target.id;
+    END IF;
+
+    UPDATE public.submissions
+    SET is_active = true
+    WHERE id = target.id;
+
+    RETURN true;
+END;
+$$;
+
+COMMENT ON FUNCTION public.submission_promote_to_active(bigint) IS
+'Service-role only. Makes the given submission the submitter''s active one, demoting the current active row in the
+same transaction so the deferred deactivation trigger moves review assignments onto this submission. Returns false
+(and changes nothing) for a missing or NOT-GRADED submission.';
+
+REVOKE ALL ON FUNCTION public.submission_promote_to_active(bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.submission_promote_to_active(bigint) TO service_role;
