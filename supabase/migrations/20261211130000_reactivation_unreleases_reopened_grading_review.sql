@@ -17,8 +17,16 @@
 -- the released grade of whichever submission happened to be newest, not the one that ends up
 -- active. The fallback keeps its pre-existing behaviour (move and reopen) and leaves release alone.
 --
--- submission_promote_to_active gives the github-repo-webhook force-push path one transaction for
--- demote + promote, so the trigger picks the submission the student actually reverted to.
+-- submission_promote_to_active gives github-repo-webhook one transaction for demote + promote, so the
+-- trigger picks the submission that actually becomes active. The webhook uses it for a force-push
+-- revert and to restore the previous submission after a rejected push. The restore runs BEFORE the
+-- rejected row is retired, so the RPC demotes that row itself; retiring first commits the demote with
+-- nothing active, and a later promotion has nothing left to demote, so no deactivation trigger runs.
+--
+-- Promotion alone does not unrelease. A grading review that is released but not completed is also
+-- what a manual early release looks like, and nothing records that a fallback reopened it. A
+-- fallback left by a retire that committed without its restore (a failed restore, repaired by a
+-- redelivery) therefore keeps its release when it is later promoted.
 
 CREATE OR REPLACE FUNCTION public.update_review_assignments_on_submission_deactivation()
 RETURNS trigger

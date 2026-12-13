@@ -494,7 +494,9 @@ async function createPushDirectSubmission(
     console.log(
       `Found an incomplete push-direct submission ${existing.id} for ${repoName}@${sha} (no grading review); removing it and retrying`
     );
-    const removed = await cleanupPushDirectSubmission(adminSupabase, existing.id, scope);
+    const removed = await restorePreviousThenRetire(adminSupabase, studentRepo, existing.id, scope, () =>
+      cleanupPushDirectSubmission(adminSupabase, existing.id, scope)
+    );
     if (!removed) {
       // Still cannot clear it — throw so GitHub retries rather than silently
       // leaving the student with a permanently fileless submission.
@@ -503,7 +505,6 @@ async function createPushDirectSubmission(
           `rejecting this delivery so GitHub retries it`
       );
     }
-    await reactivatePreviousSubmission(adminSupabase, studentRepo, scope, existing.id);
   } else if (existing) {
     scope.setTag("push_direct_submission_skipped", "already_exists");
     console.log(`Push-direct submission already exists for ${repoName}@${sha} (id=${existing.id}); skipping`);
@@ -523,14 +524,15 @@ async function createPushDirectSubmission(
         `Reprocessing ${repoName}@${sha}: its earlier rejection was for the deadline, which the current deadline ` +
           `check now passes`
       );
-      const removed = await cleanupPushDirectSubmission(adminSupabase, existing.id, scope);
+      const removed = await restorePreviousThenRetire(adminSupabase, studentRepo, existing.id, scope, () =>
+        cleanupPushDirectSubmission(adminSupabase, existing.id, scope)
+      );
       if (!removed) {
         throw new Error(
           `Could not remove the stale deadline rejection ${existing.id} for ${repoName}@${sha}; rejecting this ` +
             `delivery so GitHub retries it`
         );
       }
-      await reactivatePreviousSubmission(adminSupabase, studentRepo, scope, existing.id);
       // Deliberately does NOT return: the push is ingested fresh below, as though it had just
       // arrived, which is what the extension makes it.
     } else if (existing.is_active === false) {
@@ -551,9 +553,9 @@ async function createPushDirectSubmission(
         );
         // Refusing to promote is not the same as having nothing to do, and this branch used to
         // return straight out. That made it a dead end for the redelivery a rejection asks for:
-        // recordRejectedPush inserts (demoting the student's previous submission), deactivates the
-        // rejected row and only THEN restores the previous one, so a transient failure of that last
-        // step leaves both inactive. The redelivery finds the rejected row here — inactive, review
+        // recordRejectedPush inserts (demoting the student's previous submission), then restores the
+        // previous one and deactivates the rejected row even if the restore failed, so a transient
+        // restore failure leaves both inactive. The redelivery finds the rejected row here — inactive, review
         // intact, still late — and returned 200 without repairing anything, so the student was left
         // with no active submission at all, permanently. Excluding this row keeps the rejection from
         // being promoted; the probe inside makes it a no-op when something is already active.
@@ -589,8 +591,9 @@ async function createPushDirectSubmission(
       // row is the durable marker that makes this recognisable.
       scope.setTag("push_direct_retry_failed_deactivation", String(existing.id));
       console.log(`Retrying the deactivation of rejected submission ${existing.id} for ${repoName}@${sha}`);
-      const deactivated = await deactivateRejectedSubmission(adminSupabase, existing.id, scope);
-      await reactivatePreviousSubmission(adminSupabase, studentRepo, scope, existing.id);
+      const deactivated = await restorePreviousThenRetire(adminSupabase, studentRepo, existing.id, scope, () =>
+        deactivateRejectedSubmission(adminSupabase, existing.id, scope)
+      );
       if (!deactivated) {
         throw new Error(
           `Rejected submission ${existing.id} for ${repoName}@${sha} is still active and could not be deactivated; ` +
@@ -913,17 +916,19 @@ async function createPushDirectSubmission(
         // with an unexplained row, then ask for a redelivery.
         scope.setTag("empty_record_failed", "true");
         Sentry.captureException(emptyRecordError, scope);
-        await cleanupPushDirectSubmission(adminSupabase, submissionId, scope);
-        await reactivatePreviousSubmission(adminSupabase, studentRepo, scope, submissionId);
+        await restorePreviousThenRetire(adminSupabase, studentRepo, submissionId, scope, () =>
+          cleanupPushDirectSubmission(adminSupabase, submissionId, scope)
+        );
         throw new Error(
           `Could not record the empty-submission rejection for ${repoName}@${sha} (${emptyRecordError.message}); ` +
             `rejecting this delivery so GitHub retries it`
         );
       }
-      // Strips the files and deactivates, leaving the review attached so the row stays visible.
-      const deactivated = await deactivateRejectedSubmission(adminSupabase, submissionId, scope);
-      // The insert demoted the student's previous submission; put it back.
-      await reactivatePreviousSubmission(adminSupabase, studentRepo, scope, submissionId);
+      // The insert demoted the student's previous submission; put it back, then strip the files and
+      // deactivate, leaving the review attached so the row stays visible.
+      const deactivated = await restorePreviousThenRetire(adminSupabase, studentRepo, submissionId, scope, () =>
+        deactivateRejectedSubmission(adminSupabase, submissionId, scope)
+      );
       if (!deactivated) {
         scope.setTag("push_direct_retry_reason", "empty_deactivation_incomplete");
         throw new Error(
@@ -1028,13 +1033,33 @@ async function createPushDirectSubmission(
         // without an explanation.
         scope.setTag("too_large_record_failed", "true");
         Sentry.captureException(recordError, scope);
-        await cleanupPushDirectSubmission(adminSupabase, submissionId, scope);
-        await reactivatePreviousSubmission(adminSupabase, studentRepo, scope, submissionId);
+        await restorePreviousThenRetire(adminSupabase, studentRepo, submissionId, scope, () =>
+          cleanupPushDirectSubmission(adminSupabase, submissionId, scope)
+        );
         throw new Error(
           `Could not record the oversized-submission error for ${repoName}@${sha} (${recordError.message}); ` +
             `rejecting this delivery so GitHub retries it`
         );
       }
+    }
+    // Restore the previous submission BEFORE retiring this row (see restorePreviousThenRetire).
+    // Restoration now throws on failure. Capture it separately so it neither masks
+    // ingestErr in Sentry nor silently turns a permanent rejection into a success:
+    // a failed restoration must force a retry even for too_large, because the
+    // student is otherwise left with no active submission. Redelivery converges —
+    // the rejected row is retired below either way, so each retry re-runs the path and
+    // gets another chance to restore, and stops retrying once restoration succeeds.
+    let reactivateErr: unknown;
+    try {
+      await reactivatePreviousSubmission(adminSupabase, studentRepo, scope, submissionId);
+    } catch (e) {
+      reactivateErr = e;
+      // `e`, not `ingestErr`. The comment above says to capture the restoration failure
+      // "separately so it neither masks ingestErr", and reporting ingestErr here did the
+      // opposite: it filed a second copy of the clone error (already captured for the
+      // too_large branch) and threw away the only record of WHY the student's previous
+      // submission could not be restored.
+      Sentry.captureException(e, scope);
     }
     // For an oversized push we KEEP the submission row, deactivated, so the student
     // has something to see. Deleting it left them with no history entry, no failing
@@ -1049,24 +1074,6 @@ async function createPushDirectSubmission(
     const removed = isTooLarge
       ? await deactivateRejectedSubmission(adminSupabase, submissionId, scope)
       : await cleanupPushDirectSubmission(adminSupabase, submissionId, scope);
-    // Restoration now throws on failure. Capture it separately so it neither masks
-    // ingestErr in Sentry nor silently turns a permanent rejection into a success:
-    // a failed restoration must force a retry even for too_large, because the
-    // student is otherwise left with no active submission. Redelivery converges —
-    // the rejected row is already gone, so each retry re-runs the path and gets
-    // another chance to restore, and stops retrying once restoration succeeds.
-    let reactivateErr: unknown;
-    try {
-      await reactivatePreviousSubmission(adminSupabase, studentRepo, scope, submissionId);
-    } catch (e) {
-      reactivateErr = e;
-      // `e`, not `ingestErr`. The comment above says to capture the restoration failure
-      // "separately so it neither masks ingestErr", and reporting ingestErr here did the
-      // opposite: it filed a second copy of the clone error (already captured for the
-      // too_large branch) and threw away the only record of WHY the student's previous
-      // submission could not be restored.
-      Sentry.captureException(e, scope);
-    }
     if (!removed) {
       // Returning 200 here gave GitHub no reason to redeliver, so the incomplete row
       // stayed forever. The incomplete marker is only useful if something comes back
@@ -1294,16 +1301,18 @@ async function recordRejectedPush(params: {
   if (recordError) {
     scope.setTag("rejected_push_record_failed", "true");
     Sentry.captureException(recordError, scope);
-    await cleanupPushDirectSubmission(adminSupabase, inserted.id, scope);
-    await reactivatePreviousSubmission(adminSupabase, studentRepo, scope, inserted.id);
+    await restorePreviousThenRetire(adminSupabase, studentRepo, inserted.id, scope, () =>
+      cleanupPushDirectSubmission(adminSupabase, inserted.id, scope)
+    );
     throw new Error(
       `Could not record the rejection for ${repoName}@${sha} (${recordError.message}); rejecting this delivery so ` +
         `GitHub retries it`
     );
   }
-  const deactivated = await deactivateRejectedSubmission(adminSupabase, inserted.id, scope);
   // The insert demoted whatever was active; the rejected row must not inherit that place.
-  await reactivatePreviousSubmission(adminSupabase, studentRepo, scope, inserted.id);
+  const deactivated = await restorePreviousThenRetire(adminSupabase, studentRepo, inserted.id, scope, () =>
+    deactivateRejectedSubmission(adminSupabase, inserted.id, scope)
+  );
   if (!deactivated) {
     throw new Error(
       `Rejected submission ${inserted.id} for ${repoName}@${sha} could not be deactivated; rejecting this delivery ` +
@@ -1568,11 +1577,19 @@ async function reactivatePreviousSubmission(
     // guarantee at most one, so leave it alone).
     if (!newest || newest.is_active) return;
 
-    const { error: promoteErr } = await adminSupabase
-      .from("submissions")
-      .update({ is_active: true })
-      .eq("id", newest.id);
+    // The RPC demotes whatever else is active for this submitter in the same transaction, which
+    // includes the rejected row when the caller has not retired it yet (restorePreviousThenRetire).
+    // A bare `is_active = true` update demoted nothing, so no deactivation trigger saw this row
+    // become the successor.
+    const { data: promoted, error: promoteErr } = await adminSupabase.rpc("submission_promote_to_active", {
+      _submission_id: newest.id
+    });
     if (promoteErr) throw promoteErr;
+    if (promoted !== true) {
+      // Deleted or marked NOT-GRADED between the scan and the lock. Nothing was demoted; throw so a
+      // redelivery scans again rather than leaving the student with nothing active.
+      throw new Error(`Submission ${newest.id} could not be promoted: it is missing or NOT-GRADED`);
+    }
     scope.setTag("reactivated_previous_submission", String(newest.id));
     console.log(`Re-activated submission ${newest.id} after rejecting a push-direct submission`);
   } catch (e) {
@@ -1586,6 +1603,44 @@ async function reactivatePreviousSubmission(
     Sentry.captureException(e, scope);
     throw e;
   }
+}
+
+/**
+ * Restore the submitter's previous submission, then retire the rejected row with `retire`
+ * (deactivateRejectedSubmission or cleanupPushDirectSubmission). Returns what `retire` returns.
+ *
+ * Restore FIRST. While the rejected row is still active, submission_promote_to_active demotes it and
+ * promotes the previous submission in one transaction, so the deferred deactivation trigger finds that
+ * submission active: it moves the graders' review assignments back onto it, reopens its grading review
+ * and unreleases it, because a reopened review is a regrade the student must not see the old total of.
+ * Retiring first committed the demote with nothing active, so the trigger fell back to the newest other
+ * submission, reopened that review but (correctly, for a guess) kept it released; the promotion that
+ * followed was a separate statement no trigger looks at, so the restored submission showed the student
+ * a released total on a review staff had reopened. The fallback could also be an older retained
+ * rejection rather than the submission being restored.
+ *
+ * `retire` runs even when the restore throws, so a rejected row is never left active; the restore
+ * error is rethrown afterwards so GitHub redelivers. When the row was already inactive (a redelivery
+ * after a partial failure), there is nothing to demote and the trigger already ran on its fallback.
+ */
+async function restorePreviousThenRetire(
+  adminSupabase: SupabaseClient<Database>,
+  studentRepo: Database["public"]["Tables"]["repositories"]["Row"],
+  rejectedSubmissionId: number,
+  scope: Sentry.Scope,
+  retire: () => Promise<boolean>
+): Promise<boolean> {
+  let restoreFailed = false;
+  let restoreErr: unknown;
+  try {
+    await reactivatePreviousSubmission(adminSupabase, studentRepo, scope, rejectedSubmissionId);
+  } catch (e) {
+    restoreFailed = true;
+    restoreErr = e;
+  }
+  const retired = await retire();
+  if (restoreFailed) throw restoreErr;
+  return retired;
 }
 
 /**
