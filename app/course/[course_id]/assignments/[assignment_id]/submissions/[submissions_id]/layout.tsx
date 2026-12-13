@@ -26,6 +26,7 @@ import UploadSubmissionDialog from "@/components/submissions/upload-submission-d
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { DataListItem, DataListRoot } from "@/components/ui/data-list";
 import Link from "@/components/ui/link";
+import { GroupMembersPopover } from "@/components/submissions/group-members-popover";
 import AssignmentGradingToolbar from "@/components/ui/assignment-grading-toolbar";
 import { AssignmentDueDate } from "@/components/ui/assignment-due-date";
 import PersonName from "@/components/ui/person-name";
@@ -2173,16 +2174,16 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
   }, [assignment, isGraderOrInstructor, submitter, submission]);
   // The index page's landing redirect may wait on the feedback lookup. Record any navigation the
   // user starts meanwhile (a tab, any link, including the switcher's portalled list, or Back) so
-  // that redirect never overrides it. Reset on arriving at the bare submission URL. Clicks that
-  // leave this tab where it is (new tab, download, external link) don't count, or the page would
-  // stay on the blank index route. The listener captures, because Next's Link cancels the default
-  // action of every click it handles, so `defaultPrevented` only reflects earlier capture handlers.
+  // that redirect never overrides it. Only while on the bare submission URL: the cleanup clears
+  // the flag on the way out, so a later return to that URL (the switcher from the Files tab, say)
+  // starts uncancelled, before the index page's effect reads it. Clicks that leave this tab where
+  // it is (new tab, download, external link) don't count, or the page would stay on the blank
+  // index route. The listener captures, because Next's Link cancels the default action of every
+  // click it handles, so `defaultPrevented` only reflects earlier capture handlers.
   const landingSuperseded = useRef(false);
   const isIndexPath = isSubmissionIndexPath(pathname);
   useEffect(() => {
-    if (isIndexPath) landingSuperseded.current = false;
-  }, [isIndexPath, pathname]);
-  useEffect(() => {
+    if (!isIndexPath) return;
     const onClick = (event: MouseEvent) => {
       if (clickReplacesLanding(event, window.location, window.location.pathname)) landingSuperseded.current = true;
     };
@@ -2194,8 +2195,9 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
     return () => {
       document.removeEventListener("click", onClick, true);
       window.removeEventListener("popstate", onPopState);
+      landingSuperseded.current = false;
     };
-  }, []);
+  }, [isIndexPath]);
   const landing = useMemo(
     () => ({
       ready: isGraderOrInstructor || Boolean(gradingReviewForDefault?.released) || feedbackLoaded,
@@ -2368,6 +2370,12 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
             {isGraderOrInstructor && (
               <>
                 <AssignmentGradingToolbar />
+                {assignmentGroupWithMembers && (
+                  <GroupMembersPopover
+                    group={assignmentGroupWithMembers}
+                    courseId={parseInt(course_id as string, 10)}
+                  />
+                )}
                 {!assignmentGroupWithMembers && submission.profile_id && (
                   <StudentSummaryTrigger
                     student_id={submission.profile_id}

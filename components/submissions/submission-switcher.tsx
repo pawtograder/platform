@@ -105,9 +105,42 @@ export function StatusChips({ chips, size = "md" }: { chips: SubmissionStatusChi
 }
 
 /**
+ * Refetches the submission history when the grading review of any of `ids` changes (issue #598).
+ * Each id opens its own realtime channels, so callers keep the list short.
+ */
+function useRefetchOnReviewChange(ids: readonly number[]) {
+  const invalidate = useInvalidate();
+  const courseController = useCourseController();
+  const idsKey = ids.join(",");
+  useEffect(() => {
+    const realtime = courseController?.classRealTimeController;
+    const keyIds = idsKey ? idsKey.split(",").map(Number) : [];
+    if (!realtime || keyIds.length === 0) return;
+    const unsubscribers = keyIds.map((id) =>
+      realtime.subscribeToTableForSubmission("submission_reviews", id, (message: BroadcastMessage) => {
+        if (message.operation === "INSERT" || message.operation === "UPDATE" || message.operation === "BULK_UPDATE") {
+          invalidate({ resource: "submissions", invalidates: ["list"] });
+        }
+      })
+    );
+    return () => unsubscribers.forEach((unsubscribe) => unsubscribe());
+  }, [courseController, idsKey, invalidate]);
+}
+
+/** Keeps the other listed submissions live while the switcher is open, and catches up on opening. */
+function HistoryReviewSubscriptions({ ids }: { ids: readonly number[] }) {
+  const invalidate = useInvalidate();
+  useEffect(() => {
+    invalidate({ resource: "submissions", invalidates: ["list"] });
+  }, [invalidate]);
+  useRefetchOnReviewChange(ids);
+  return null;
+}
+
+/**
  * Every submission this student (or group) made for the submission's assignment, newest first,
- * with its grading review. Refetches when a listed submission's review changes (issue #598) and
- * reports when a different submission becomes active (a new push arrived while this page is open).
+ * with its grading review. Refetches when the viewed or active submission's review changes (issue
+ * #598; the switcher covers the rest while it is open) and reports when a different submission becomes active (a new push arrived while this page is open).
  */
 export function useSubmissionHistory(submission: SubmissionWithGraderResultsAndFiles) {
   const groupOrProfileFilter: CrudFilter = submission.assignment_group_id
@@ -127,21 +160,13 @@ export function useSubmissionHistory(submission: SubmissionWithGraderResultsAndF
     pagination: { pageSize: 1000 }
   });
   const rows = useMemo(() => data?.data ?? [], [data?.data]);
-  const submissionIdsKey = rows.map((s) => s.id).join(",");
-
-  useEffect(() => {
-    const realtime = courseController?.classRealTimeController;
-    const ids = submissionIdsKey ? submissionIdsKey.split(",").map(Number) : [];
-    if (!realtime || ids.length === 0) return;
-    const unsubscribers = ids.map((id) =>
-      realtime.subscribeToTableForSubmission("submission_reviews", id, (message: BroadcastMessage) => {
-        if (message.operation === "INSERT" || message.operation === "UPDATE" || message.operation === "BULK_UPDATE") {
-          invalidate({ resource: "submissions", invalidates: ["list"] });
-        }
-      })
-    );
-    return () => unsubscribers.forEach((unsubscribe) => unsubscribe());
-  }, [courseController, submissionIdsKey, invalidate]);
+  // Only the viewed and the active submission stay live while the switcher is closed. The rest
+  // subscribe while it is open (see SubmissionSwitcher), since each subscription opens its own
+  // realtime channels and a student can have hundreds of submissions.
+  const activeId = rows.find((s) => s.is_active)?.id;
+  useRefetchOnReviewChange(
+    activeId === undefined || activeId === submission.id ? [submission.id] : [submission.id, activeId]
+  );
 
   useEffect(() => {
     if (!courseController?.classRealTimeController) return;
@@ -219,6 +244,11 @@ export function SubmissionSwitcher({
     studentPrivateProfileId: submission.profile_id || undefined,
     assignmentGroupId: submission.assignment_group_id || undefined
   });
+  // Rows the history hook does not already keep live (it covers the viewed and the active one).
+  const otherRowIds = useMemo(
+    () => rows.filter((r) => r.id !== submission.id && !r.is_active).map((r) => r.id),
+    [rows, submission.id]
+  );
   const pastDue = Boolean(dueDate && TZDate.tz(tz).getTime() > dueDate.getTime());
   // Students choose their graded submission only until the due date; staff can at any time.
   const canActivate = isStaff || (!pastDue && !isReadOnly);
@@ -251,6 +281,7 @@ export function SubmissionSwitcher({
       positioning={{ placement: "bottom-start" }}
       lazyMount
     >
+      {open && <HistoryReviewSubscriptions ids={otherRowIds} />}
       <PopoverTrigger asChild>
         <Button
           variant="outline"

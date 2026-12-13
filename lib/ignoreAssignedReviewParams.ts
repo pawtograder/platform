@@ -7,6 +7,9 @@ export const RETURN_REVIEW_ASSIGNMENT_PARAM = "return_review_assignment_id";
  * Leaving for the full rubric drops `review_assignment_id` (an active assignment restricts the
  * sidebar to its parts) but remembers it in `return_review_assignment_id`, so returning restores
  * the exact assignment the grader came from, even a completed one picked in the review picker.
+ * It also pins `selected_review_id` to that assignment's submission review: without it the
+ * provider falls back to the grading review, so Full Rubric on an assigned code walk would
+ * switch reviews instead of widening the rubric of the same one.
  * Without a remembered one that still belongs to this submission, returning falls back to an
  * incomplete assignment, if any.
  */
@@ -18,7 +21,7 @@ export function ignoreAssignedReviewParams(
     myAssignedReviews
   }: {
     activeReviewAssignmentId: number | undefined;
-    myAssignedReviews: readonly { id: number; completed_at: string | null }[];
+    myAssignedReviews: readonly { id: number; completed_at: string | null; submission_review_id?: number | null }[];
   }
 ): URLSearchParams {
   const params = new URLSearchParams(current.toString());
@@ -27,6 +30,8 @@ export function ignoreAssignedReviewParams(
     params.delete("review_assignment_id");
     if (activeReviewAssignmentId !== undefined) {
       params.set(RETURN_REVIEW_ASSIGNMENT_PARAM, String(activeReviewAssignmentId));
+      const reviewId = myAssignedReviews.find((r) => r.id === activeReviewAssignmentId)?.submission_review_id;
+      if (reviewId != null) params.set("selected_review_id", String(reviewId));
     } else {
       params.delete(RETURN_REVIEW_ASSIGNMENT_PARAM);
     }

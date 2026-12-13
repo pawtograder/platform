@@ -2,7 +2,10 @@
 
 import SubmissionAuthorNames from "@/app/course/[course_id]/assignments/[assignment_id]/submissions/submission-author-names";
 import Link from "@/components/ui/link";
-import { useMyReviewAssignments } from "@/hooks/useAssignment";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { useAssignmentGroup, useMyReviewAssignments } from "@/hooks/useAssignment";
+import { useSubmissionMaybe } from "@/hooks/useSubmission";
+import { useUserProfile } from "@/hooks/useUserProfiles";
 import {
   type ReviewSubmissionOption,
   type SubmissionOption,
@@ -10,7 +13,7 @@ import {
   useMyReviewSubmissionOptions,
   useSubmissionNavigation
 } from "@/hooks/useNextIncompleteReview";
-import { Box, HStack, Text } from "@chakra-ui/react";
+import { Box, HStack, Skeleton, Text } from "@chakra-ui/react";
 import { Select } from "chakra-react-select";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useMemo } from "react";
@@ -25,12 +28,37 @@ type SubmissionSelectOption = ReviewSubmissionOption & {
   outsideQueue?: boolean;
 };
 
+/** The submission being viewed when it is not in the picker's list (an older, inactive one). */
+type SelectorOption = SubmissionOption & { outsideList?: boolean };
+
 type ReviewToolbarStats = {
   totalReviews: number;
   completedReviews: number;
   completionPercent: number;
   allComplete: boolean;
 };
+
+/**
+ * The author of the submission being viewed, read from the page's already-loaded submission.
+ * Used for the picker's fallback option when that submission is not in the list (an inactive
+ * one). `SubmissionAuthorNames` would look it up through the assignment's active-submissions
+ * controller, whose by-id fetch adds the row unfiltered, and the inactive submission would then
+ * show up in the picker and in Previous / Next.
+ */
+function ViewedSubmissionAuthorName() {
+  const submission = useSubmissionMaybe();
+  const authorProfile = useUserProfile(submission?.profile_id);
+  const group = useAssignmentGroup(submission?.assignment_group_id);
+  if (authorProfile) return <Text>{authorProfile.name}</Text>;
+  if (group) {
+    return (
+      <ReportBlock>
+        <Text>{group.name}</Text>
+      </ReportBlock>
+    );
+  }
+  return <Skeleton />;
+}
 
 // Wraps the shared grouping with the currently selected option for the selector.
 function useGroupedSubmissionData() {
@@ -42,7 +70,7 @@ function useGroupedSubmissionData() {
     // A submission outside the list (an older, inactive one) still shows whose it is.
     const selectedOption =
       (currentSubmissionId && groups.flatMap((g) => g.options).find((o) => o.value === currentSubmissionId)) ||
-      (currentSubmissionId ? ({ value: currentSubmissionId } as SubmissionOption) : null);
+      (currentSubmissionId ? ({ value: currentSubmissionId, outsideList: true } as SelectorOption) : null);
     return { groups, selectedOption, placeholder: "Select any submission to view..." };
   }, [groups, submissions_id]);
 }
@@ -75,8 +103,8 @@ function SubmissionSelector() {
   const { startNavigation } = useNavigationProgress();
 
   const handleSubmissionSelect = useCallback(
-    (option: SubmissionOption | null) => {
-      if (option) {
+    (option: SelectorOption | null) => {
+      if (option && !option.outsideList) {
         // urlFor carries no review params, so a stale review assignment never follows a generic jump.
         startNavigation();
         router.push(urlFor(option.value));
@@ -97,7 +125,7 @@ function SubmissionSelector() {
 
   return (
     <Box flex="0 1 280px" minW="200px" data-testid="grading-submission-picker">
-      <Select<SubmissionOption>
+      <Select<SelectorOption>
         aria-label="Submission to view"
         placeholder={placeholder}
         options={groups}
@@ -105,10 +133,14 @@ function SubmissionSelector() {
         onChange={handleSubmissionSelect}
         size="sm"
         isSearchable={true}
-        formatOptionLabel={(option: SubmissionOption) => (
+        formatOptionLabel={(option: SelectorOption) => (
           <HStack justifyContent="space-between" w="100%">
             <HStack>
-              <SubmissionAuthorNames submission_id={option.value} />
+              {option.outsideList ? (
+                <ViewedSubmissionAuthorName />
+              ) : (
+                <SubmissionAuthorNames submission_id={option.value} />
+              )}
             </HStack>
           </HStack>
         )}
@@ -211,7 +243,11 @@ export default function AssignmentGradingToolbar() {
           isSearchable={false}
           formatOptionLabel={(option: SubmissionSelectOption) => (
             <HStack justifyContent="space-between" w="100%" gap={2}>
-              <SubmissionAuthorNames submission_id={option.submissionId} />
+              {option.outsideQueue ? (
+                <ViewedSubmissionAuthorName />
+              ) : (
+                <SubmissionAuthorNames submission_id={option.submissionId} />
+              )}
               {!option.outsideQueue && (
                 <HStack gap={1} flex="none">
                   {option.allReviewsComplete ? (

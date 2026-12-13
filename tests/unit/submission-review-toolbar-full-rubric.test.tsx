@@ -141,4 +141,24 @@ describe("ignoreAssignedReviewParams: the Full Rubric round trip in the URL", ()
     expect(none.get("review_assignment_id")).toBeNull();
     expect(none.get("ignore_review")).toBeNull();
   });
+
+  it("keeps the assigned review selected when two writable reviews exist", () => {
+    // Review 30 is the grading review; 31 is an assigned code walk. Both are writable.
+    const assigned = [
+      { id: 8, completed_at: null, submission_review_id: 30 },
+      { id: 9, completed_at: null, submission_review_id: 31 }
+    ];
+    const start = new URLSearchParams("review_assignment_id=9");
+    const full = ignoreAssignedReviewParams(start, true, { activeReviewAssignmentId: 9, myAssignedReviews: assigned });
+    expect(full.get("review_assignment_id")).toBeNull();
+    expect(full.get("selected_review_id")).toBe("31");
+    expect(full.get("return_review_assignment_id")).toBe("9");
+
+    const back = ignoreAssignedReviewParams(full, false, {
+      activeReviewAssignmentId: undefined,
+      myAssignedReviews: assigned
+    });
+    expect(back.get("review_assignment_id")).toBe("9");
+    expect(back.get("selected_review_id")).toBeNull();
+  });
 });
