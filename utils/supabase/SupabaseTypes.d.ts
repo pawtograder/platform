@@ -15054,15 +15054,15 @@ export type Database = {
           p_student_profile_id?: string;
         };
         Returns: {
-          assignment_group_id: number;
+          assignment_group_id: number | null;
           assignment_id: number;
-          assignment_total_points: number;
+          assignment_total_points: number | null;
           created_at: string;
           grading_individual_scores: Json;
           grading_per_student_grading_totals: Json;
-          grading_released_at: string;
+          grading_released_at: string | null;
           grading_review_released: boolean;
-          grading_total_score: number;
+          grading_total_score: number | null;
           has_released_feedback: boolean;
           is_active: boolean;
           ordinal: number;
@@ -16120,6 +16120,10 @@ export type Database = {
           stored: boolean;
           superseded: boolean;
         }[];
+      };
+      submission_review_rubric_id_for_released_comment: {
+        Args: { p_submission_id: number; p_submission_review_id: number };
+        Returns: number;
       };
       submission_set_active: {
         Args: { _submission_id: number };
