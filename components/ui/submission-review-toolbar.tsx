@@ -95,13 +95,18 @@ function ActiveReviewPicker() {
 /**
  * Hook to check missing rubric checks for a specific review assignment.
  * Only checks the rubric parts assigned to the review assignment, not the entire rubric.
+ *
+ * Comments and the per-student part map come from the review that owns the assignment
+ * (`reviewAssignment.submission_review_id`), not the active review: the review picker changes only
+ * the selected review and leaves the assignment active, so reading the active review would check
+ * one rubric's scope against another review's comments and student assignments.
  */
-function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) {
+export function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) {
   const reviewAssignment = useReviewAssignment(reviewAssignmentId);
   const reviewAssignmentRubricParts = useReviewAssignmentRubricParts(reviewAssignmentId);
-  const activeSubmissionReview = useActiveSubmissionReview();
+  const assignmentSubmissionReview = useSubmissionReview(reviewAssignment?.submission_review_id);
   const submission = useSubmission();
-  const comments = useAllCommentsForReview(activeSubmissionReview?.id);
+  const comments = useAllCommentsForReview(assignmentSubmissionReview?.id);
 
   const rubricPartsRaw = useRubricParts(reviewAssignment?.rubric_id);
   const rubricPartsList = useMemo(() => rubricPartsRaw ?? [], [rubricPartsRaw]);
@@ -153,7 +158,7 @@ function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) 
   );
 
   const rubricPartStudentAssignments =
-    (activeSubmissionReview?.rubric_part_student_assignments as Record<string, string | null> | null) ?? null;
+    (assignmentSubmissionReview?.rubric_part_student_assignments as Record<string, string | null> | null) ?? null;
 
   const gradeTargetsBlocked = perStudentEvaluationBlocked({
     rubricParts: rubricPartsInScope,
@@ -191,7 +196,7 @@ function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) 
     // steady state (the assignment-creation trigger inserts empty grading and self-review rubrics),
     // so it must not be reported as "cannot evaluate" — callers turn that into a button that is
     // disabled forever.
-    if (!reviewAssignment || !activeSubmissionReview) {
+    if (!reviewAssignment || !assignmentSubmissionReview) {
       return {
         missing_required_checks: [],
         missing_optional_checks: [],
@@ -247,7 +252,7 @@ function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) 
     };
   }, [
     reviewAssignment,
-    activeSubmissionReview,
+    assignmentSubmissionReview,
     allChecksForRubric,
     allCriteriaForRubric,
     rubricPartsList,
@@ -471,7 +476,8 @@ export function CompleteReviewAssignmentButton() {
     gradeTargetsLoaded,
     unassigned_assign_to_student_parts
   } = useMissingRubricChecksForReviewAssignment(activeReviewAssignmentId);
-  const activeSubmissionReview = useActiveSubmissionReview();
+  // The review this assignment completes, which need not be the one the picker has selected.
+  const assignmentSubmissionReview = useSubmissionReview(reviewAssignment?.submission_review_id);
   const [isLoading, setIsLoading] = useState(false);
   const { canGoToNext, afterCompletion } = useAfterCompletion();
 
@@ -526,7 +532,7 @@ export function CompleteReviewAssignmentButton() {
           reviewAssignment={reviewAssignment}
           missing_required_checks={missing_required_checks}
           missing_required_criteria={missing_required_criteria}
-          isReleased={Boolean(activeSubmissionReview?.released)}
+          isReleased={Boolean(assignmentSubmissionReview?.released)}
           isLoading={isLoading}
           setIsLoading={setIsLoading}
           canGoToNext={canGoToNext}

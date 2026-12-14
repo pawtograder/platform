@@ -824,10 +824,14 @@ begin
   end if;
 
   -- Fingerprint every input of the score sums before syncing; see the recompute at the end.
+  -- Checks are fingerprinted by id and points, not counted: swapping an auto-scored check for a
+  -- manual one with the same points leaves the count and total_points unchanged while graded
+  -- reviews still reference the removed check. The after-sync fingerprint must match this one.
   select md5(coalesce(string_agg(
       concat_ws(':', c.id, c.total_points, c.is_additive, c.is_deduction_only, c.rubric_part_id,
                 rp.is_individual_grading, rp.is_assign_to_student,
-                (select count(*) from public.rubric_checks ch where ch.rubric_criteria_id = c.id)),
+                (select coalesce(string_agg(concat_ws('=', ch.id, ch.points), ';' order by ch.id), '')
+                   from public.rubric_checks ch where ch.rubric_criteria_id = c.id)),
       ',' order by c.id), ''))
     from public.rubric_criteria c
     left join public.rubric_parts rp on rp.id = c.rubric_part_id
@@ -1053,7 +1057,8 @@ begin
   select md5(coalesce(string_agg(
       concat_ws(':', c.id, c.total_points, c.is_additive, c.is_deduction_only, c.rubric_part_id,
                 rp.is_individual_grading, rp.is_assign_to_student,
-                (select count(*) from public.rubric_checks ch where ch.rubric_criteria_id = c.id)),
+                (select coalesce(string_agg(concat_ws('=', ch.id, ch.points), ';' order by ch.id), '')
+                   from public.rubric_checks ch where ch.rubric_criteria_id = c.id)),
       ',' order by c.id), ''))
     from public.rubric_criteria c
     left join public.rubric_parts rp on rp.id = c.rubric_part_id
