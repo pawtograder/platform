@@ -286,9 +286,16 @@ Does not move grading comments, file comments, or artifact comments; comments re
 --     would restore an older submission over the student's latest push and move its review
 --     assignments away.
 --
--- The check and the demote run under the submission_ordinal_counters row lock that
--- submissions_insert_hook_optimized takes, so a concurrent insert either commits before the check
--- (and is seen) or waits until this transaction commits (and then demotes the promoted row itself).
+-- Lock order (total order across all writers, preventing deadlocks):
+--   1. promote_push_direct_submission's per-submitter advisory lock (serializes with force-push
+--      promotions, which acquire this lock before locking submissions rows).
+--   2. submission_ordinal_counters row lock (serializes with submissions_insert_hook_optimized,
+--      which acquires this row lock before updating submissions).
+--   3. target submissions row FOR UPDATE.
+-- In conditional mode, the demotion UPDATE is also restricted strictly to
+-- p_expected_active_submission_id (never demoting any other active row) and wrapped in a
+-- subtransaction catching unique_violation (23505) to return 'superseded' — protecting against
+-- concurrent staff activations via submission_set_active, which takes no submitter lock.
 --
 -- Returns a status rather than a boolean so recovery can tell "lost the race" (do nothing) from
 -- "candidate vanished" (retry):
@@ -314,15 +321,24 @@ SET search_path TO public
 AS $$
 DECLARE
     target public.submissions%ROWTYPE;
+    v_submitter text;
     counter_group_id bigint;
     counter_profile_id uuid;
 BEGIN
     -- Unlocked read for the submitter key only; those columns do not change. The row is locked
-    -- and re-read after the submitter lock, in the same order the insert hook takes them.
+    -- and re-read after the submitter locks, in the same order promote_push_direct_submission and
+    -- submissions_insert_hook_optimized take them.
     SELECT * INTO target FROM public.submissions WHERE id = p_submission_id;
     IF NOT FOUND THEN
         RETURN 'not_promotable';
     END IF;
+
+    -- Same advisory lock key as promote_push_direct_submission (20261124120000), acquired first
+    -- so force-push promotion and rejection restoration serialize without deadlocking.
+    v_submitter := coalesce('g' || target.assignment_group_id::text, 'p' || target.profile_id::text);
+    PERFORM pg_advisory_xact_lock(
+        hashtextextended('promote_push_direct_submission:' || target.assignment_id::text || ':' || v_submitter, 0)
+    );
 
     -- Same key as submissions_insert_hook_optimized.
     IF target.assignment_group_id IS NOT NULL THEN
@@ -361,20 +377,55 @@ BEGIN
         RETURN 'already_active';
     END IF;
 
-    IF p_expected_active_submission_id IS NOT NULL AND EXISTS (
-        SELECT 1
-        FROM public.submissions s
-        WHERE s.assignment_id = target.assignment_id
-          AND s.is_active
-          AND s.id <> target.id
-          AND s.id <> p_expected_active_submission_id
-          AND (
-              (target.assignment_group_id IS NOT NULL AND s.assignment_group_id = target.assignment_group_id)
-              OR (target.assignment_group_id IS NULL AND s.assignment_group_id IS NULL
-                  AND s.profile_id = target.profile_id)
-          )
-    ) THEN
-        RETURN 'superseded';
+    IF p_expected_active_submission_id IS NOT NULL THEN
+        IF EXISTS (
+            SELECT 1
+            FROM public.submissions s
+            WHERE s.assignment_id = target.assignment_id
+              AND s.is_active
+              AND s.id <> target.id
+              AND s.id <> p_expected_active_submission_id
+              AND (
+                  (target.assignment_group_id IS NOT NULL AND s.assignment_group_id = target.assignment_group_id)
+                  OR (target.assignment_group_id IS NULL AND s.assignment_group_id IS NULL
+                      AND s.profile_id = target.profile_id)
+              )
+        ) THEN
+            RETURN 'superseded';
+        END IF;
+
+        -- Conditional mode: demote ONLY p_expected_active_submission_id (never any other active
+        -- row), and catch unique_violation (23505) from the one-active unique indexes in case a
+        -- lockless writer (e.g. submission_set_active) activated another submission concurrently.
+        BEGIN
+            IF p_expected_active_submission_id <> target.id THEN
+                IF target.assignment_group_id IS NOT NULL THEN
+                    UPDATE public.submissions
+                    SET is_active = false
+                    WHERE id = p_expected_active_submission_id
+                      AND assignment_id = target.assignment_id
+                      AND assignment_group_id = target.assignment_group_id
+                      AND is_active = true;
+                ELSE
+                    UPDATE public.submissions
+                    SET is_active = false
+                    WHERE id = p_expected_active_submission_id
+                      AND assignment_id = target.assignment_id
+                      AND profile_id = target.profile_id
+                      AND assignment_group_id IS NULL
+                      AND is_active = true;
+                END IF;
+            END IF;
+
+            UPDATE public.submissions
+            SET is_active = true
+            WHERE id = target.id;
+        EXCEPTION
+            WHEN unique_violation THEN
+                RETURN 'superseded';
+        END;
+
+        RETURN 'promoted';
     END IF;
 
     IF target.assignment_group_id IS NOT NULL THEN
