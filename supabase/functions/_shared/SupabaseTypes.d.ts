@@ -11896,6 +11896,7 @@ export type Database = {
           class_section_id: number | null;
           disabled: boolean;
           github_org_confirmed: boolean | null;
+          github_org_left_at: string | null;
           id: number;
           invitation_date: string | null;
           invitation_id: number | null;
@@ -11914,6 +11915,7 @@ export type Database = {
           class_section_id?: number | null;
           disabled?: boolean;
           github_org_confirmed?: boolean | null;
+          github_org_left_at?: string | null;
           id?: number;
           invitation_date?: string | null;
           invitation_id?: number | null;
@@ -11932,6 +11934,7 @@ export type Database = {
           class_section_id?: number | null;
           disabled?: boolean;
           github_org_confirmed?: boolean | null;
+          github_org_left_at?: string | null;
           id?: number;
           invitation_date?: string | null;
           invitation_id?: number | null;
@@ -13238,6 +13241,7 @@ export type Database = {
         Args: { p_check_ids: number[]; p_class_id: number; p_rubric_id: number };
         Returns: Json;
       };
+      _deferred_recompute_claim: { Args: { p_key: string }; Returns: boolean };
       _due_date_lookup_allowed: {
         Args: {
           p_assignment_group_id: number;
@@ -13296,6 +13300,19 @@ export type Database = {
       _submission_review_recompute_scores: {
         Args: { p_submission_review_id: number };
         Returns: undefined;
+      };
+      _unassigned_assign_to_student_message: {
+        Args: { p_part_names: string[] };
+        Returns: string;
+      };
+      _unassigned_assign_to_student_parts: {
+        Args: {
+          p_assignments: Json;
+          p_part_ids: number[];
+          p_rubric_id: number;
+          p_submission_id: number;
+        };
+        Returns: string[];
       };
       _validate_rubric_report_filter: {
         Args: { p_depth: number; p_node: Json };
@@ -13980,7 +13997,11 @@ export type Database = {
         Returns: Json;
       };
       clear_org_membership_and_repair: {
-        Args: { p_org: string; p_user_id: string };
+        Args: { p_org: string; p_self_departed?: boolean; p_user_id: string };
+        Returns: number;
+      };
+      clear_org_self_departure_and_repair: {
+        Args: { p_max_left_at?: string; p_org: string; p_user_id: string };
         Returns: number;
       };
       clear_unfinished_review_assignments: {

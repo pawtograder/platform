@@ -831,8 +831,8 @@ function rewindInvitationDate(
 }
 
 /**
- * `additionalTeamSlugs` for reinviteToOrgTeam: the teams of this user's other live, unconfirmed
- * enrollments in classes sharing `org`, so a fresh invitation (notably one replacing a lapsed
+ * `additionalTeamSlugs` for reinviteToOrgTeam: the teams of this user's other live, unconfirmed,
+ * not self-departed enrollments in classes sharing `org`, so a fresh invitation (notably one replacing a lapsed
  * invitation that carried them) does not strand those enrollments. See siblingInviteTeamSlugs.
  *
  * A failed read THROWS, so the envelope retries. Answering "no siblings" would send a partial
@@ -852,10 +852,13 @@ function siblingTeamSlugs(
     const { data, error } = await adminSupabase
       .from("user_roles")
       .select(
-        "role, disabled, github_org_confirmed, classes!inner(id, slug, github_org, is_demo, archived, start_date, end_date)"
+        "role, disabled, github_org_confirmed, github_org_left_at, classes!inner(id, slug, github_org, is_demo, archived, start_date, end_date)"
       )
       .eq("user_id", userId)
       .eq("disabled", false)
+      // A sibling the user left themselves stays out, like the per-class lookups in processEnvelope.
+      // siblingInviteTeamSlugs checks the same marker, so the rule holds for any caller.
+      .is("github_org_left_at", null)
       .ilike("classes.github_org", org)
       .neq("class_id", classId);
     if (error) throw error;
@@ -1104,6 +1107,11 @@ export async function processEnvelope(
             // which excluded any student who had ever been invited; the staleness branch matches
             // precisely those students instead. Matches the staff path.
             .eq("disabled", false)
+            // Nor anyone who left the org themselves (user_roles.github_org_left_at). An envelope
+            // queued before they left, or a sync from an unrelated role change, would otherwise mail
+            // them an invitation they just declined. github-user-sync, which runs only when the user
+            // or an instructor asks, is how they come back; confirming again clears the marker.
+            .is("github_org_left_at", null)
             .maybeSingle();
           if (error) throw error;
           if (
@@ -1164,6 +1172,8 @@ export async function processEnvelope(
             .eq("role", "student")
             // Same as the pre-reconcile lookup above: a dropped student must not be reinvited.
             .eq("disabled", false)
+            // Same as the first student lookup: never re-invite a self-departed member.
+            .is("github_org_left_at", null)
             // maybeSingle (not single): with the disabled filter — and on a role DELETE, where the
             // trigger still routes the removed user's id here — no row is the normal case rather
             // than an error. This lookup's errors are swallowed by the `!error &&` guard anyway.
@@ -1248,6 +1258,8 @@ export async function processEnvelope(
             // Never reinvite a disabled staff member: the disable-triggered sync routes their id here,
             // and reconcile removes them from the team — reinviting would immediately undo that.
             .eq("disabled", false)
+            // Same as the first student lookup: never re-invite a self-departed member.
+            .is("github_org_left_at", null)
             .maybeSingle();
           if (error) throw error;
           if (
@@ -1307,6 +1319,8 @@ export async function processEnvelope(
             // Same as the pre-reconcile lookup: skip disabled staff so we don't reinvite someone the
             // reconcile just removed.
             .eq("disabled", false)
+            // Same as the first student lookup: never re-invite a self-departed member.
+            .is("github_org_left_at", null)
             .maybeSingle();
           if (
             !error &&

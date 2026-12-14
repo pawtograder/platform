@@ -2143,6 +2143,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "user_roles.class_section_id": "none",
   "user_roles.disabled": "none",
   "user_roles.github_org_confirmed": "none",
+  "user_roles.github_org_left_at": "none",
   "user_roles.id": "none",
   "user_roles.invitation_date": "none",
   "user_roles.invitation_id": "none",
@@ -2278,6 +2279,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].bare_regrade_requests[*].assignee_email": "email"
   },
   // DRAFT: new entry, review and remove this comment
+  // boolean: whether this transaction already ran a deferred recompute for the key
+  _deferred_recompute_claim: "none",
   _due_date_lookup_allowed: "none",
   _eval_rubric_report_filter: "none",
   _grade_targets_for_submission: "none",
@@ -2287,6 +2290,10 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _rubric_report_cohort_member_ids: "none",
   _submission_review_is_completable: "none",
   _submission_review_recompute_scores: "none",
+  // rubric part names (course content) in a fixed error message
+  _unassigned_assign_to_student_message: "none",
+  // rubric part names (course content)
+  _unassigned_assign_to_student_parts: "none",
   _validate_rubric_report_filter: "none",
   acquire_assignment_due_date_exception_lock: "none",
   admin_bind_lti_context: { $table: "lti_context_links" },
@@ -2494,6 +2501,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // UNCERTAIN: $.error is SQLERRM from a WHEN OTHERS handler and is marked free_text to be safe.
   clear_incomplete_assignments_for_user: { $: "none", "$.error": "free_text" },
   clear_org_membership_and_repair: "none",
+  clear_org_self_departure_and_repair: "none",
   // UNCERTAIN: $.error is SQLERRM from a WHEN OTHERS handler and is marked free_text to be safe. Its raised messages contain only ids.
   clear_unfinished_review_assignments: { $: "none", "$.error": "free_text" },
   cli_import_submission_comments_batch: "none",
