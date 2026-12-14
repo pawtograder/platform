@@ -78,6 +78,7 @@ import { StaffCommitHistory } from "@/components/submissions/staff-commit-histor
 import { activateSubmission } from "@/lib/edgeFunctions";
 import { formatGradingReviewScoreLines } from "@/lib/formatGradingReviewForMarkdown";
 import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
+import { isPerStudentLineCapped } from "@/lib/rubric/perStudentGradingView";
 import { graderResultsHasAutograderTestsOrOutput, submissionHasGraderOutput } from "@/lib/submissionHasGraderOutput";
 import { createClient } from "@/utils/supabase/client";
 import { GraderResultTestExtraData } from "@/utils/supabase/DatabaseTypes";
@@ -2011,12 +2012,16 @@ function PerStudentGradingTotalsDisplay({
   totals,
   individualScores,
   sharedBase,
-  maxPoints
+  perStudentTweaks,
+  maxPoints,
+  capsToAssignmentPoints
 }: {
   totals: IndividualScores;
   individualScores: IndividualScores | null;
   sharedBase: number | null | undefined;
+  perStudentTweaks: unknown;
   maxPoints: number | null;
+  capsToAssignmentPoints: boolean;
 }) {
   const { private_profile_id } = useClassProfiles();
   const isGraderOrInstructor = useIsGraderOrInstructor();
@@ -2050,6 +2055,7 @@ function PerStudentGradingTotalsDisplay({
   });
 
   const resolvedSharedBase = sharedBase != null && Number.isFinite(Number(sharedBase)) ? Number(sharedBase) : null;
+  const tweakByProfile = parseProfileIdToNumberMap(perStudentTweaks);
 
   return (
     <Box w="100%" p={2} borderWidth="1px" borderRadius="md" borderColor="border.info" bg="bg.subtle">
@@ -2068,8 +2074,14 @@ function PerStudentGradingTotalsDisplay({
           const rawInd = individualScores?.[profileId];
           const individualNum = typeof rawInd === "number" && Number.isFinite(rawInd) ? rawInd : 0;
           const sharedNum = resolvedSharedBase != null ? resolvedSharedBase : totalScore - individualNum;
-          const isCapped =
-            maxPoints != null && resolvedSharedBase != null && totalScore + 1e-6 < resolvedSharedBase + individualNum;
+          const isCapped = isPerStudentLineCapped({
+            capsToAssignmentPoints,
+            line: totalScore,
+            maxPoints,
+            sharedBase: resolvedSharedBase,
+            individual: individualNum,
+            perStudentTweak: tweakByProfile[profileId] ?? 0
+          });
           const totalLabel = maxPoints != null ? `${totalScore}/${maxPoints}` : String(totalScore);
 
           return (
@@ -2210,6 +2222,7 @@ function RubricView({
     throw new Error("No grading review ID found");
   }
   const gradingReview = useSubmissionReviewOrGradingReview(reviewId);
+  const gradingRubric = useRubricById(gradingReview?.rubric_id);
   const { assignment } = useAssignmentController();
 
   const showPerStudentGradingTotals =
@@ -2299,7 +2312,9 @@ function RubricView({
                 : null
             }
             sharedBase={gradingReview.per_student_grading_shared_base}
+            perStudentTweaks={gradingReview.per_student_tweaks}
             maxPoints={assignment.total_points}
+            capsToAssignmentPoints={Boolean(gradingRubric?.cap_score_to_assignment_points)}
           />
         )}
         {!showPerStudentGradingTotals &&

@@ -278,6 +278,42 @@ describe("computeRubricPointsBreakdown — assign-to-student diagnostics", () =>
     ]);
     expect(computeRubricPointsBreakdown(r).assignToStudentUnbalanced).toBe(false);
   });
+
+  it("sums every assign-to-student part on an individual assignment (the sole submitter gets them all)", () => {
+    const r = rubric([
+      part({ rubric_criteria: [criterion({ total_points: 20, rubric_checks: [check(20)] })] }),
+      part({
+        is_assign_to_student: true,
+        name: "A",
+        rubric_criteria: [criterion({ total_points: 5, rubric_checks: [check(5)] })]
+      }),
+      part({
+        is_assign_to_student: true,
+        name: "B",
+        rubric_criteria: [criterion({ total_points: 5, rubric_checks: [check(5)] })]
+      })
+    ]);
+    const solo = computeRubricPointsBreakdown(r, { isGroupAssignment: false });
+    expect(solo.assignToStudentPerStudent).toBe(10);
+    expect(solo.assignToStudentTotal).toBe(10);
+    expect(solo.total).toBe(30);
+    // The group default is unchanged: each student gets at most one part.
+    expect(computeRubricPointsBreakdown(r).total).toBe(25);
+    expect(computeRubricPointsBreakdown(r, { isGroupAssignment: true }).total).toBe(25);
+  });
+
+  it("never reports unbalanced parts on an individual assignment", () => {
+    const r = rubric([
+      part({
+        is_assign_to_student: true,
+        rubric_criteria: [criterion({ total_points: 10, rubric_checks: [check(10)] })]
+      }),
+      part({ is_assign_to_student: true, rubric_criteria: [criterion({ total_points: 4, rubric_checks: [check(4)] })] })
+    ]);
+    const solo = computeRubricPointsBreakdown(r, { isGroupAssignment: false });
+    expect(solo.assignToStudentUnbalanced).toBe(false);
+    expect(solo.total).toBe(14);
+  });
 });
 
 describe("hasSplitGradingParts", () => {
