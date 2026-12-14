@@ -11,7 +11,9 @@
 --     inner-joined: a rubric the caller cannot read (private, or on an archived assignment) gives
 --     no review_round to check, so its comments do not count. That can miss a comment on a hidden
 --     non-self rubric, but never shows a self-review as feedback. The assignment's
---     self_review_rubric_id is checked too, as a second guard.
+--     self_review_rubric_id is checked too, as a second guard. A comment can be released while its
+--     review is not; submission_reviews RLS then hides the review from the student, so the
+--     rubric_id comes from submission_review_rubric_id_for_released_comment (below) instead.
 --
 -- Grading-review score fields come back only when that review is released, so an instructor who
 -- calls this for a student sees exactly what the student would see. The function is SECURITY
@@ -23,6 +25,69 @@
 -- student viewing their group submission passes both: the group, and themselves, so individual
 -- submissions they made before joining the group are listed too. Individual submissions match only
 -- p_student_profile_id, so another member's individual submissions never come back.
+-- submission_review_rubric_id_for_released_comment returns a review's rubric_id when the caller may
+-- know it but submission_reviews RLS hides the row. Staff can release one comment on a code walk (or
+-- any other review) while the review itself stays unreleased; comment RLS then shows the comment to
+-- the student, but the parent review stays hidden from a student who is not its assignee. Without
+-- the rubric_id, get_student_submission_feedback cannot tell a code-walk comment from a self-review
+-- comment and drops it.
+--
+-- It returns only the rubric_id, and only to a class grader/instructor, or to a student who owns
+-- the submission (directly or through its group) when the review is released or has at least one
+-- released, undeleted comment. p_submission_id must match the review's submission, so a caller
+-- cannot probe reviews on submissions they do not own. Anyone else gets NULL.
+CREATE OR REPLACE FUNCTION public.submission_review_rubric_id_for_released_comment(
+  p_submission_review_id bigint,
+  p_submission_id bigint
+)
+RETURNS bigint
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT sr.rubric_id
+  FROM public.submission_reviews sr
+  WHERE sr.id = p_submission_review_id
+    AND sr.submission_id = p_submission_id
+    AND (
+      public.authorizeforclassgrader(sr.class_id)
+      OR (
+        public.authorize_for_submission(sr.submission_id)
+        AND (
+          sr.released
+          OR EXISTS (
+            SELECT 1 FROM public.submission_comments c
+            WHERE c.submission_review_id = sr.id
+              AND c.submission_id = sr.submission_id
+              AND c.released
+              AND c.deleted_at IS NULL
+          )
+          OR EXISTS (
+            SELECT 1 FROM public.submission_file_comments c
+            WHERE c.submission_review_id = sr.id
+              AND c.submission_id = sr.submission_id
+              AND c.released
+              AND c.deleted_at IS NULL
+          )
+          OR EXISTS (
+            SELECT 1 FROM public.submission_artifact_comments c
+            WHERE c.submission_review_id = sr.id
+              AND c.submission_id = sr.submission_id
+              AND c.released
+              AND c.deleted_at IS NULL
+          )
+        )
+      )
+    );
+$$;
+
+COMMENT ON FUNCTION public.submission_review_rubric_id_for_released_comment(bigint, bigint) IS
+  'rubric_id of a submission review, for a class grader or for a student who owns the submission when the review is released or has a released comment; NULL otherwise. Lets get_student_submission_feedback classify released comments whose parent review is still unreleased.';
+
+REVOKE ALL ON FUNCTION public.submission_review_rubric_id_for_released_comment(bigint, bigint) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.submission_review_rubric_id_for_released_comment(bigint, bigint) TO authenticated, service_role;
+
 CREATE OR REPLACE FUNCTION public.get_student_submission_feedback(
   p_class_id bigint,
   p_student_profile_id uuid DEFAULT NULL,
@@ -86,35 +151,44 @@ AS $$
         OR EXISTS (
           SELECT 1
           FROM public.submission_comments c
-          JOIN public.submission_reviews r ON r.id = c.submission_review_id
-          JOIN public.rubrics ru ON ru.id = r.rubric_id
+          LEFT JOIN public.submission_reviews r ON r.id = c.submission_review_id
+          JOIN public.rubrics ru ON ru.id = COALESCE(
+            r.rubric_id,
+            public.submission_review_rubric_id_for_released_comment(c.submission_review_id, s.id)
+          )
           WHERE c.submission_id = s.id
             AND c.released
             AND c.deleted_at IS NULL
             AND ru.review_round IS DISTINCT FROM 'self-review'
-            AND r.rubric_id IS DISTINCT FROM s.self_review_rubric_id
+            AND ru.id IS DISTINCT FROM s.self_review_rubric_id
         )
         OR EXISTS (
           SELECT 1
           FROM public.submission_file_comments c
-          JOIN public.submission_reviews r ON r.id = c.submission_review_id
-          JOIN public.rubrics ru ON ru.id = r.rubric_id
+          LEFT JOIN public.submission_reviews r ON r.id = c.submission_review_id
+          JOIN public.rubrics ru ON ru.id = COALESCE(
+            r.rubric_id,
+            public.submission_review_rubric_id_for_released_comment(c.submission_review_id, s.id)
+          )
           WHERE c.submission_id = s.id
             AND c.released
             AND c.deleted_at IS NULL
             AND ru.review_round IS DISTINCT FROM 'self-review'
-            AND r.rubric_id IS DISTINCT FROM s.self_review_rubric_id
+            AND ru.id IS DISTINCT FROM s.self_review_rubric_id
         )
         OR EXISTS (
           SELECT 1
           FROM public.submission_artifact_comments c
-          JOIN public.submission_reviews r ON r.id = c.submission_review_id
-          JOIN public.rubrics ru ON ru.id = r.rubric_id
+          LEFT JOIN public.submission_reviews r ON r.id = c.submission_review_id
+          JOIN public.rubrics ru ON ru.id = COALESCE(
+            r.rubric_id,
+            public.submission_review_rubric_id_for_released_comment(c.submission_review_id, s.id)
+          )
           WHERE c.submission_id = s.id
             AND c.released
             AND c.deleted_at IS NULL
             AND ru.review_round IS DISTINCT FROM 'self-review'
-            AND r.rubric_id IS DISTINCT FROM s.self_review_rubric_id
+            AND ru.id IS DISTINCT FROM s.self_review_rubric_id
         )
       ) AS has_feedback
     FROM subs s

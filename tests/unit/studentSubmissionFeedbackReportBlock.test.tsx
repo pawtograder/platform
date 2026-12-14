@@ -96,7 +96,7 @@ describe("gradebook prior-feedback indicator", () => {
         <WhatIf private_profile_id="student" whatIfEnabled={false} />
       </ChakraProvider>
     );
-    const indicator = screen.getByTestId("prior-graded-indicator-1");
+    const indicator = screen.getByRole("button", { name: /Your earlier submission #1 was graded 77\/100/ });
     expect(indicator.getAttribute("aria-label")).toContain("77/100");
     expect(indicator.closest(BLOCK)).not.toBeNull();
   });
@@ -109,7 +109,7 @@ describe("gradebook prior-feedback indicator", () => {
     );
     // Ark opens a tooltip on focus only when focus is keyboard-visible.
     fireEvent.keyDown(document.body, { key: "Tab" });
-    fireEvent.focus(screen.getByTestId("prior-graded-indicator-1"));
+    fireEvent.focus(screen.getByRole("button", { name: /Your earlier submission #1 was graded 77\/100/ }));
     const tooltip = await waitFor(() => screen.getByRole("tooltip", { hidden: true }));
     const text = within(tooltip).getByText(/77\/100/);
     expect(text.closest(BLOCK)).not.toBeNull();

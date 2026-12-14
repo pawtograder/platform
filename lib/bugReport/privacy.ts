@@ -3198,6 +3198,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   soft_delete_survey: "none",
   store_discord_channel_if_current: { "$[*].stored": "none", "$[*].superseded": "none" },
   store_discord_role_if_current: { "$[*].stored": "none", "$[*].superseded": "none" },
+  submission_review_rubric_id_for_released_comment: "none",
   submission_set_active: "none",
   submit_ai_help_feedback: "none",
   survey_allows_response_editing: "none",

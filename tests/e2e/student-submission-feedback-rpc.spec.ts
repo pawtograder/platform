@@ -233,6 +233,144 @@ test.describe("get_student_submission_feedback", () => {
     expect(staffRows.map((r) => r.submission_id)).toEqual([groupSubmission.submission_id]);
   });
 
+  test.describe("a released comment whose review is still unreleased", () => {
+    // Staff can release one comment on a code walk while leaving the review itself unreleased.
+    // Comment RLS shows the comment to the student; submission_reviews RLS hides the review. The
+    // earlier, inactive submission has no other feedback, so it is listed only if the comment counts.
+    async function setUp(label: string, rubricOptions: { is_private?: boolean } = {}) {
+      const suffix = `${Date.now().toString(36)}-${label}`;
+      const assignment = await insertAssignment({
+        class_id: classId,
+        due_date: addDays(new Date(), 1).toISOString(),
+        name: `E2E Feedback ${label} ${suffix}`,
+        assignment_slug: `e2e-feedback-${label}-${suffix}`
+      });
+      const earlier = await insertPreBakedSubmission({
+        assignment_id: assignment.id,
+        class_id: classId,
+        student_profile_id: student.private_profile_id,
+        repositorySuffix: `feedback-${label}-earlier-${classId}`
+      });
+      await insertPreBakedSubmission({
+        assignment_id: assignment.id,
+        class_id: classId,
+        student_profile_id: student.private_profile_id,
+        repositorySuffix: `feedback-${label}-later-${classId}`
+      });
+      const { data: rubric, error } = await supabase
+        .from("rubrics")
+        .insert({
+          class_id: classId,
+          assignment_id: assignment.id,
+          name: `Code walk ${label}`,
+          review_round: "code-walk",
+          ...rubricOptions
+        })
+        .select("id")
+        .single();
+      if (error) throw new Error(`Failed to create code-walk rubric: ${error.message}`);
+      return { assignmentId: assignment.id, submissionId: earlier.submission_id, rubricId: rubric.id };
+    }
+
+    test("counts as feedback, without a grading release", async () => {
+      const { assignmentId: aId, submissionId, rubricId } = await setUp("unreleased-review");
+      const reviewId = await addReleasedReviewComment(submissionId, rubricId, "code walk note", {
+        reviewReleased: false
+      });
+      await addReleasedFileComment(submissionId, reviewId, "code walk file note");
+
+      // Precondition: the student cannot read the parent review, so the fallback is what counts it.
+      const studentClient = await createAuthenticatedClient(student);
+      const { data: visibleReviews, error } = await studentClient
+        .from("submission_reviews")
+        .select("id")
+        .eq("id", reviewId);
+      if (error) throw new Error(`Failed to read reviews as student: ${error.message}`);
+      expect(visibleReviews).toEqual([]);
+
+      const rows = (await callAs(student, student.private_profile_id)).filter((r) => r.assignment_id === aId);
+      const earlier = rows.find((r) => r.submission_id === submissionId);
+      expect(earlier).toMatchObject({
+        is_active: false,
+        has_released_feedback: true,
+        grading_review_released: false,
+        grading_total_score: null
+      });
+    });
+
+    test("does not count on a private rubric", async () => {
+      const { assignmentId: aId, submissionId, rubricId } = await setUp("private-rubric", { is_private: true });
+      await addReleasedReviewComment(submissionId, rubricId, "private code walk note", { reviewReleased: false });
+
+      const rows = (await callAs(student, student.private_profile_id)).filter((r) => r.assignment_id === aId);
+      expect(rows.find((r) => r.submission_id === submissionId)).toBeUndefined();
+      expect(rows.filter((r) => r.has_released_feedback)).toEqual([]);
+    });
+
+    test("submission_review_rubric_id_for_released_comment returns NULL unless a comment on the review is released", async () => {
+      const { submissionId, rubricId } = await setUp("helper");
+      // Adding the rubric already created a review for this submission; make sure it is unreleased.
+      const { data: review, error: reviewError } = await supabase
+        .from("submission_reviews")
+        .upsert(
+          {
+            class_id: classId,
+            submission_id: submissionId,
+            rubric_id: rubricId,
+            name: "unreleased code walk",
+            released: false,
+            total_score: 0,
+            total_autograde_score: 0,
+            tweak: 0
+          },
+          { onConflict: "submission_id,rubric_id" }
+        )
+        .select("id")
+        .single();
+      if (reviewError) throw new Error(`Failed to create review: ${reviewError.message}`);
+
+      const lookup = async (user: TestingUser, submission: number) => {
+        const client = await createAuthenticatedClient(user);
+        const { data, error } = await client.rpc("submission_review_rubric_id_for_released_comment", {
+          p_submission_review_id: review.id,
+          p_submission_id: submission
+        });
+        if (error) throw new Error(`submission_review_rubric_id_for_released_comment failed: ${error.message}`);
+        return data;
+      };
+
+      // Unreleased review, no released comments: nothing for the owning student.
+      expect(await lookup(student, submissionId)).toBeNull();
+      // An unreleased comment does not change that.
+      const { error: draftError } = await supabase.from("submission_comments").insert({
+        class_id: classId,
+        submission_id: submissionId,
+        submission_review_id: review.id,
+        author: instructor.private_profile_id,
+        comment: "draft",
+        released: false
+      });
+      if (draftError) throw new Error(`Failed to create draft comment: ${draftError.message}`);
+      expect(await lookup(student, submissionId)).toBeNull();
+      // Staff always get it.
+      expect(await lookup(instructor, submissionId)).toBe(rubricId);
+
+      const { error: releaseError } = await supabase.from("submission_comments").insert({
+        class_id: classId,
+        submission_id: submissionId,
+        submission_review_id: review.id,
+        author: instructor.private_profile_id,
+        comment: "released",
+        released: true
+      });
+      if (releaseError) throw new Error(`Failed to create released comment: ${releaseError.message}`);
+      expect(await lookup(student, submissionId)).toBe(rubricId);
+      // Another student, or a mismatched submission id, still gets nothing.
+      expect(await lookup(otherStudent, submissionId)).toBeNull();
+      expect(await lookup(student, activeSubmissionId)).toBeNull();
+    });
+  });
+
   async function callAs(
     user: TestingUser,
     profileId: string | null,
@@ -276,7 +414,12 @@ test.describe("get_student_submission_feedback", () => {
     if (error) throw new Error(`Failed to release grading review ${gradingReviewId}: ${error.message}`);
   }
 
-  async function addReleasedReviewComment(submissionId: number, rubricId: number, text: string) {
+  async function addReleasedReviewComment(
+    submissionId: number,
+    rubricId: number,
+    text: string,
+    { reviewReleased = true }: { reviewReleased?: boolean } = {}
+  ) {
     // Submission creation already makes a review per rubric (e.g. the self-review), so reuse it.
     const { data: review, error: reviewError } = await supabase
       .from("submission_reviews")
@@ -286,7 +429,7 @@ test.describe("get_student_submission_feedback", () => {
           submission_id: submissionId,
           rubric_id: rubricId,
           name: text,
-          released: true,
+          released: reviewReleased,
           total_score: 0,
           total_autograde_score: 0,
           tweak: 0
@@ -305,5 +448,27 @@ test.describe("get_student_submission_feedback", () => {
       released: true
     });
     if (error) throw new Error(`Failed to create comment: ${error.message}`);
+    return review.id;
+  }
+
+  async function addReleasedFileComment(submissionId: number, reviewId: number, text: string) {
+    const { data: file, error: fileError } = await supabase
+      .from("submission_files")
+      .select("id")
+      .eq("submission_id", submissionId)
+      .limit(1)
+      .single();
+    if (fileError) throw new Error(`Failed to find a submission file: ${fileError.message}`);
+    const { error } = await supabase.from("submission_file_comments").insert({
+      class_id: classId,
+      submission_id: submissionId,
+      submission_file_id: file.id,
+      submission_review_id: reviewId,
+      author: instructor.private_profile_id,
+      comment: text,
+      line: 1,
+      released: true
+    });
+    if (error) throw new Error(`Failed to create file comment: ${error.message}`);
   }
 });
