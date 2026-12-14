@@ -38,21 +38,39 @@
 -- ---------------------------------------------------------------------------------------------
 
 ALTER TABLE public.gradebook_columns
-  ADD COLUMN scale jsonb,
-  ADD COLUMN optional_for_completeness boolean NOT NULL DEFAULT false,
-  ADD COLUMN pin_order smallint,
-  ADD COLUMN is_locked boolean NOT NULL DEFAULT false;
+  ADD COLUMN IF NOT EXISTS scale jsonb,
+  ADD COLUMN IF NOT EXISTS optional_for_completeness boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS pin_order smallint,
+  ADD COLUMN IF NOT EXISTS is_locked boolean NOT NULL DEFAULT false;
 
-ALTER TABLE public.gradebook_columns
-  ADD CONSTRAINT gradebook_columns_scale_check CHECK (
-    scale IS NULL
-    OR (
-      jsonb_typeof(scale) = 'object'
-      AND (scale->'version') = '1'::jsonb
-      AND jsonb_typeof(scale->'entries') = 'array'
-    ) IS TRUE
-  ),
-  ADD CONSTRAINT gradebook_columns_pin_order_check CHECK (pin_order IS NULL OR pin_order >= 0);
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'gradebook_columns_scale_check'
+      AND conrelid = 'public.gradebook_columns'::regclass
+  ) THEN
+    ALTER TABLE public.gradebook_columns
+      ADD CONSTRAINT gradebook_columns_scale_check CHECK (
+        scale IS NULL
+        OR (
+          jsonb_typeof(scale) = 'object'
+          AND (scale->'version') = '1'::jsonb
+          AND jsonb_typeof(scale->'entries') = 'array'
+        ) IS TRUE
+      );
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'gradebook_columns_pin_order_check'
+      AND conrelid = 'public.gradebook_columns'::regclass
+  ) THEN
+    ALTER TABLE public.gradebook_columns
+      ADD CONSTRAINT gradebook_columns_pin_order_check CHECK (pin_order IS NULL OR pin_order >= 0);
+  END IF;
+END
+$$;
 
 COMMENT ON COLUMN public.gradebook_columns.scale IS
   'Categorical scale: {version: 1, entries: [{value, label, short_label?, tone}]}. A score shows the label of the highest entry at or below it. NULL = numeric column. Validated by parseColumnScale in lib/gradebookGradingPolicy.ts.';
@@ -68,20 +86,38 @@ COMMENT ON COLUMN public.gradebook_columns.is_locked IS
 -- ---------------------------------------------------------------------------------------------
 
 ALTER TABLE public.gradebook_column_groups
-  ADD COLUMN summary_column_id bigint,
-  ADD COLUMN collapsed_mode text NOT NULL DEFAULT 'auto';
+  ADD COLUMN IF NOT EXISTS summary_column_id bigint,
+  ADD COLUMN IF NOT EXISTS collapsed_mode text NOT NULL DEFAULT 'auto';
 
-ALTER TABLE public.gradebook_column_groups
-  ADD CONSTRAINT gradebook_column_groups_collapsed_mode_check
-    CHECK (collapsed_mode IN ('auto', 'summary_column', 'counts', 'latest')),
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'gradebook_column_groups_collapsed_mode_check'
+      AND conrelid = 'public.gradebook_column_groups'::regclass
+  ) THEN
+    ALTER TABLE public.gradebook_column_groups
+      ADD CONSTRAINT gradebook_column_groups_collapsed_mode_check
+        CHECK (collapsed_mode IN ('auto', 'summary_column', 'counts', 'latest'));
+  END IF;
+
   -- The summary column must belong to the group's own gradebook (target: the
   -- gradebook_columns_id_gradebook_id_key from 20261110130000). Deleting the column clears only
   -- summary_column_id; the group keeps its gradebook_id.
-  ADD CONSTRAINT gradebook_column_groups_summary_column_fkey
-    FOREIGN KEY (summary_column_id, gradebook_id) REFERENCES public.gradebook_columns (id, gradebook_id)
-    ON DELETE SET NULL (summary_column_id);
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'gradebook_column_groups_summary_column_fkey'
+      AND conrelid = 'public.gradebook_column_groups'::regclass
+  ) THEN
+    ALTER TABLE public.gradebook_column_groups
+      ADD CONSTRAINT gradebook_column_groups_summary_column_fkey
+        FOREIGN KEY (summary_column_id, gradebook_id) REFERENCES public.gradebook_columns (id, gradebook_id)
+        ON DELETE SET NULL (summary_column_id);
+  END IF;
+END
+$$;
 
-CREATE INDEX gradebook_column_groups_summary_column_id_idx
+CREATE INDEX IF NOT EXISTS gradebook_column_groups_summary_column_id_idx
   ON public.gradebook_column_groups (summary_column_id) WHERE summary_column_id IS NOT NULL;
 
 COMMENT ON COLUMN public.gradebook_column_groups.summary_column_id IS
@@ -97,17 +133,27 @@ GRANT UPDATE (summary_column_id, collapsed_mode) ON public.gradebook_column_grou
 -- 3. gradebooks.grading_policy
 -- ---------------------------------------------------------------------------------------------
 
-ALTER TABLE public.gradebooks ADD COLUMN grading_policy jsonb;
+ALTER TABLE public.gradebooks ADD COLUMN IF NOT EXISTS grading_policy jsonb;
 
-ALTER TABLE public.gradebooks
-  ADD CONSTRAINT gradebooks_grading_policy_check CHECK (
-    grading_policy IS NULL
-    OR (
-      jsonb_typeof(grading_policy) = 'object'
-      AND (grading_policy->'version') = '1'::jsonb
-      AND jsonb_typeof(grading_policy->'tiers') = 'array'
-    ) IS TRUE
-  );
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'gradebooks_grading_policy_check'
+      AND conrelid = 'public.gradebooks'::regclass
+  ) THEN
+    ALTER TABLE public.gradebooks
+      ADD CONSTRAINT gradebooks_grading_policy_check CHECK (
+        grading_policy IS NULL
+        OR (
+          jsonb_typeof(grading_policy) = 'object'
+          AND (grading_policy->'version') = '1'::jsonb
+          AND jsonb_typeof(grading_policy->'tiers') = 'array'
+        ) IS TRUE
+      );
+  END IF;
+END
+$$;
 
 COMMENT ON COLUMN public.gradebooks.grading_policy IS
   'Letter ladder, modifiers and retake budgets: {version: 1, tiers: [...], modifiers: [...], ...}. NULL = no ladder. Validated and evaluated by lib/gradebookGradingPolicy.ts.';
@@ -253,7 +299,7 @@ END;
 $$;
 
 -- Invalidate the cached gradebook row. Subscribers read the new policy through their own RLS.
-CREATE FUNCTION public.broadcast_gradebook_policy_change() RETURNS trigger
+CREATE OR REPLACE FUNCTION public.broadcast_gradebook_policy_change() RETURNS trigger
   LANGUAGE plpgsql SECURITY DEFINER
   SET search_path = public, pg_temp
 AS $$
@@ -276,6 +322,7 @@ $$;
 
 REVOKE ALL ON FUNCTION public.broadcast_gradebook_policy_change() FROM PUBLIC, anon, authenticated;
 
+DROP TRIGGER IF EXISTS broadcast_gradebook_policy_change ON public.gradebooks;
 CREATE TRIGGER broadcast_gradebook_policy_change
   AFTER UPDATE OF grading_policy ON public.gradebooks
   FOR EACH ROW WHEN (OLD.grading_policy IS DISTINCT FROM NEW.grading_policy)
