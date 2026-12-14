@@ -255,6 +255,24 @@ export function useSubmissionIDForColumn(column_id: number, student_id: string) 
   }, [gradebookController.assignments_table.rows, gradebookController.studentSubmissions, column_id, student_id]);
   return submissionID;
 }
+/**
+ * Assignments a column reports on: its declared assignment dependencies, or else the assignment
+ * whose own gradebook column it is. Same resolution order as {@link useLinkToAssignment}.
+ */
+export function useAssignmentIdsForColumn(column_id: number): number[] {
+  const gradebookController = useGradebookController();
+  const column = useGradebookColumn(column_id);
+  const dependencies = column?.dependencies as { assignments?: number[] } | null | undefined;
+  const rows = gradebookController.assignments_table.rows;
+  return useMemo(() => {
+    const ids = [...(dependencies?.assignments ?? [])];
+    if (ids.length === 0) {
+      const row = rows.find((r) => r.gradebook_column_id === column_id);
+      if (row?.id != null) ids.push(row.id);
+    }
+    return ids;
+  }, [dependencies, rows, column_id]);
+}
 export function useLinkToAssignment(column_id: number, student_id: string) {
   const gradebookController = useGradebookController();
   const column = useGradebookColumn(column_id);

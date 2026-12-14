@@ -86,6 +86,13 @@ function makeTriggerFilledColumnsOptional(content: string) {
 // function returns as non-null, whatever the SQL does.
 const NULLABLE_FUNCTION_RETURN_COLUMNS: Record<string, string[]> = {
   forgejo_group_repo_revocations_needed: ["repository_id"], // returns the nullable table column
+  // NULL for an unreleased grading review (CASE ... END), and LEFT JOINed assignment / group columns
+  get_student_submission_feedback: [
+    "assignment_group_id",
+    "assignment_total_points",
+    "grading_released_at",
+    "grading_total_score"
+  ],
   office_hours_queue_health: ["unstaffed_seconds"] // NULL while a shift is running (CASE ... ELSE NULL)
 };
 

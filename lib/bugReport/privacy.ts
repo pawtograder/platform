@@ -2912,6 +2912,21 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].term_start": "none",
     "$[*].window_open": "none"
   },
+  get_student_submission_feedback: {
+    "$[*].assignment_group_id": "none",
+    "$[*].assignment_id": "none",
+    "$[*].assignment_total_points": "none",
+    "$[*].created_at": "none",
+    "$[*].grading_individual_scores": "grade",
+    "$[*].grading_per_student_grading_totals": "grade",
+    "$[*].grading_released_at": "none",
+    "$[*].grading_review_released": "none",
+    "$[*].grading_total_score": "grade",
+    "$[*].has_released_feedback": "none",
+    "$[*].is_active": "none",
+    "$[*].ordinal": "none",
+    "$[*].submission_id": "none"
+  },
   get_student_summary: {
     $: "none",
     "$.help_requests[*].request": "free_text",
@@ -3191,6 +3206,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   soft_delete_survey: "none",
   store_discord_channel_if_current: { "$[*].stored": "none", "$[*].superseded": "none" },
   store_discord_role_if_current: { "$[*].stored": "none", "$[*].superseded": "none" },
+  submission_review_rubric_id_for_released_comment: "none",
   submission_set_active: "none",
   submit_ai_help_feedback: "none",
   survey_allows_response_editing: "none",
