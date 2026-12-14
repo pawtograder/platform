@@ -90,6 +90,7 @@ class WhatIfStore {
 let whatIfStore: WhatIfStore;
 
 const controller = {
+  class_id: 1,
   get columns() {
     return fx.columns;
   },
@@ -114,9 +115,16 @@ jest.mock("@/hooks/useGradebook", () => ({
   useGradebookColumn: (id: number) => fx.columns.find((c) => c.id === id),
   useGradebookColumnStudent: (columnId: number, studentId: string) => fx.grades.get(gradeKey(columnId, studentId)),
   useGradebookController: () => controller,
+  useAssignmentIdsForColumn: () => [],
   useLinkToAssignment: () => null,
   useSubmissionIDForColumn: () => ({ status: "not-an-assignment" }),
   useStudentDetailView: () => ({ view: null, setView: () => {} })
+}));
+
+// The feedback provider fetches over Supabase and listens on realtime; these tests cover rendering only.
+jest.mock("@/hooks/useStudentSubmissionFeedback", () => ({
+  StudentSubmissionFeedbackProvider: ({ children }: { children?: ReactNode }) => children,
+  useAssignmentFeedbackSummary: () => undefined
 }));
 
 jest.mock("@/hooks/useCourseFeatures", () => ({

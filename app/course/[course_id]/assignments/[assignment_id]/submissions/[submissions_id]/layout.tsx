@@ -78,6 +78,7 @@ import { StaffCommitHistory } from "@/components/submissions/staff-commit-histor
 import { activateSubmission } from "@/lib/edgeFunctions";
 import { formatGradingReviewScoreLines } from "@/lib/formatGradingReviewForMarkdown";
 import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
+import { isPerStudentLineCapped } from "@/lib/rubric/perStudentGradingView";
 import { graderResultsHasAutograderTestsOrOutput, submissionHasGraderOutput } from "@/lib/submissionHasGraderOutput";
 import { createClient } from "@/utils/supabase/client";
 import { GraderResultTestExtraData } from "@/utils/supabase/DatabaseTypes";
@@ -87,6 +88,9 @@ import { CrudFilter, useInvalidate, useList } from "@refinedev/core";
 import * as Sentry from "@sentry/nextjs";
 import { format, formatRelative, isAfter } from "date-fns";
 import NextLink from "next/link";
+import { GradedSubmissionsBanner } from "@/components/submissions/graded-submissions-banner";
+import { useStudentSubmissionFeedback } from "@/hooks/useStudentSubmissionFeedback";
+import { submissionHref } from "@/lib/studentSubmissionFeedback";
 import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
 import { ElementType as ReactElementType, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BsFileEarmarkCodeFill, BsThreeDots } from "react-icons/bs";
@@ -2011,12 +2015,16 @@ function PerStudentGradingTotalsDisplay({
   totals,
   individualScores,
   sharedBase,
-  maxPoints
+  perStudentTweaks,
+  maxPoints,
+  capsToAssignmentPoints
 }: {
   totals: IndividualScores;
   individualScores: IndividualScores | null;
   sharedBase: number | null | undefined;
+  perStudentTweaks: unknown;
   maxPoints: number | null;
+  capsToAssignmentPoints: boolean;
 }) {
   const { private_profile_id } = useClassProfiles();
   const isGraderOrInstructor = useIsGraderOrInstructor();
@@ -2050,6 +2058,7 @@ function PerStudentGradingTotalsDisplay({
   });
 
   const resolvedSharedBase = sharedBase != null && Number.isFinite(Number(sharedBase)) ? Number(sharedBase) : null;
+  const tweakByProfile = parseProfileIdToNumberMap(perStudentTweaks);
 
   return (
     <Box w="100%" p={2} borderWidth="1px" borderRadius="md" borderColor="border.info" bg="bg.subtle">
@@ -2068,8 +2077,14 @@ function PerStudentGradingTotalsDisplay({
           const rawInd = individualScores?.[profileId];
           const individualNum = typeof rawInd === "number" && Number.isFinite(rawInd) ? rawInd : 0;
           const sharedNum = resolvedSharedBase != null ? resolvedSharedBase : totalScore - individualNum;
-          const isCapped =
-            maxPoints != null && resolvedSharedBase != null && totalScore + 1e-6 < resolvedSharedBase + individualNum;
+          const isCapped = isPerStudentLineCapped({
+            capsToAssignmentPoints,
+            line: totalScore,
+            maxPoints,
+            sharedBase: resolvedSharedBase,
+            individual: individualNum,
+            perStudentTweak: tweakByProfile[profileId] ?? 0
+          });
           const totalLabel = maxPoints != null ? `${totalScore}/${maxPoints}` : String(totalScore);
 
           return (
@@ -2210,6 +2225,7 @@ function RubricView({
     throw new Error("No grading review ID found");
   }
   const gradingReview = useSubmissionReviewOrGradingReview(reviewId);
+  const gradingRubric = useRubricById(gradingReview?.rubric_id);
   const { assignment } = useAssignmentController();
 
   const showPerStudentGradingTotals =
@@ -2299,7 +2315,9 @@ function RubricView({
                 : null
             }
             sharedBase={gradingReview.per_student_grading_shared_base}
+            perStudentTweaks={gradingReview.per_student_tweaks}
             maxPoints={assignment.total_points}
+            capsToAssignmentPoints={Boolean(gradingRubric?.cap_score_to_assignment_points)}
           />
         )}
         {!showPerStudentGradingTotals &&
@@ -2367,6 +2385,25 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
   const isGraderOrInstructor = useIsGraderOrInstructor();
   const { assignment } = useAssignmentController();
   const repoHost = useRepoWebHost(assignment.git_provider);
+  const { private_profile_id: viewerProfileId } = useClassProfiles();
+  // Every submission of this student (or group) with released feedback, for the banner that points
+  // a student who resubmitted back at their graded submission. A group submission's profile_id can
+  // be null, so group submissions are looked up by group. A student viewing their group submission
+  // is also passed as themselves, so the individual submissions they made before joining the group
+  // are listed too (the RPC adds only that student's individual submissions, never another
+  // member's). Staff viewing a group submission have no one student to ask about, so they get the
+  // group's submissions only.
+  const feedbackStudentProfileId =
+    submission.assignment_group_id == null ? submission.profile_id : isGraderOrInstructor ? null : viewerProfileId;
+  const feedbackByAssignment = useStudentSubmissionFeedback({
+    classId: submission.class_id,
+    privateProfileId: feedbackStudentProfileId,
+    assignmentGroupId: submission.assignment_group_id,
+    assignmentId: submission.assignment_id,
+    scoreProfileId: isGraderOrInstructor ? submission.profile_id : viewerProfileId
+  });
+  const feedbackSummary = feedbackByAssignment?.get(submission.assignment_id);
+  const activeSubmission = feedbackSummary?.active;
   // No-submission assignments (graded manually, no artifact) have no files or autograder output,
   // so those tabs don't exist. The Grade tab is the only relevant one and gets the full screen.
   const isNoSubmissionAssignment = assignment.repo_mode === "no_submission";
@@ -2604,9 +2641,33 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
             <Text fontSize="xs">
               Use the submission history to view or change the active submission. The active submission is the one that
               will be graded.
+              {activeSubmission && activeSubmission.submissionId !== submission.id && (
+                <>
+                  {" "}
+                  <Link
+                    color="white"
+                    variant="underline"
+                    fontWeight="semibold"
+                    href={submissionHref(
+                      Number(course_id),
+                      submission.assignment_id,
+                      activeSubmission.submissionId,
+                      isStaffGradeRoute
+                    )}
+                  >
+                    Go to the active submission (#{activeSubmission.ordinal})
+                  </Link>
+                </>
+              )}
             </Text>
           </Box>
         )}
+        <GradedSubmissionsBanner
+          summary={feedbackSummary}
+          currentSubmissionId={submission.id}
+          courseId={Number(course_id)}
+          graderInterface={isStaffGradeRoute}
+        />
         {/* Wraps so submission actions reflow at narrow/zoomed widths (WCAG 1.4.10). */}
         <HStack flexWrap="wrap">
           <AskForHelpButton />

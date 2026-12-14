@@ -1,5 +1,5 @@
 import Markdown from "@/components/ui/markdown";
-import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { REPORT_BLOCK_ATTRIBUTE, ReportBlock } from "@/components/bugReport/ReportBlock";
 import { ScalePill, TonePill } from "@/components/gradebook/TonePill";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
@@ -30,9 +30,19 @@ import {
   useGradebookTopics,
   useGradebookColumnStudent,
   useGradebookController,
+  useAssignmentIdsForColumn,
   useLinkToAssignment,
   useSubmissionIDForColumn
 } from "@/hooks/useGradebook";
+import { StudentSubmissionFeedbackProvider, useAssignmentFeedbackSummary } from "@/hooks/useStudentSubmissionFeedback";
+import {
+  activeSubmissionHref,
+  AssignmentFeedbackSummary,
+  displayedScoreIsActiveSubmissions,
+  otherSubmissionAdjective,
+  priorGradedSubmissionMessage,
+  submissionHref
+} from "@/lib/studentSubmissionFeedback";
 import {
   GradebookWhatIfProvider,
   IncompleteValuesAdvice,
@@ -43,6 +53,7 @@ import { columnScaleOrNull } from "@/lib/gradebookGradingPolicy";
 import { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
 import {
   Accordion,
+  Badge,
   Box,
   Button,
   Card,
@@ -69,7 +80,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 const COLUMN_DESCRIPTION_STYLE: CSSProperties = { fontSize: "0.8rem" };
 import { FaExclamationTriangle, FaMagic } from "react-icons/fa";
 import { FaPencil } from "react-icons/fa6";
-import { LuChevronDown, LuChevronRight, LuExternalLink, LuInfo } from "react-icons/lu";
+import { LuChevronDown, LuChevronRight, LuExternalLink, LuHistory, LuInfo, LuMessageSquareText } from "react-icons/lu";
 import { StudentGradeLadder } from "./StudentGradeLadder";
 import { ResetSimulationButton, StudentModifiersBar } from "./StudentModifiersBar";
 import { StudentStandingStrip } from "./StudentStandingStrip";
@@ -165,13 +176,15 @@ function WhatIfScoreCell({
   private_profile_id,
   isEditing,
   setIsEditing,
-  whatIfEnabled
+  whatIfEnabled,
+  feedback
 }: {
   column: GradebookColumn;
   private_profile_id: string;
   isEditing: boolean;
   setIsEditing: (isEditing: boolean) => void;
   whatIfEnabled: boolean;
+  feedback?: AssignmentFeedbackSummary;
 }) {
   const renderer = useGradebookController().getRendererForColumn(column.id);
   const studentGrade = useGradebookColumnStudent(column.id, private_profile_id);
@@ -293,6 +306,16 @@ function WhatIfScoreCell({
   const scaleEntry = hasNumericScore && rawScore !== null ? resolveScaleEntry(scale, rawScore) : null;
   const hasMax = column.max_score != null && showMaxPreference;
   const showMaxScore = hasNumericScore && hasMax;
+  const priorGradedMessage = feedback
+    ? priorGradedSubmissionMessage(feedback, {
+        scoreIsActiveSubmissions: displayedScoreIsActiveSubmissions({
+          showingWhatIf: isShowingWhatIf,
+          showingOverride: studentGrade?.score_override != null,
+          showingNumericScore: studentGrade?.score != null,
+          dependsOnOtherColumns: dependsOnGradebookColumns(column)
+        })
+      })
+    : null;
   // Screen readers get the value in words. "5/100" is at best ambiguous read as
   // "5 slash 100"; a status word paired with a max is actively wrong, so the max
   // moves to a "worth N points" clause where it is still available but no longer
@@ -316,6 +339,26 @@ function WhatIfScoreCell({
           <Float placement="top-end" offset={2}>
             <Icon as={FaPencil} color="fg.warning" size="xs" />
           </Float>
+        </Tooltip>
+      )}
+      {priorGradedMessage && (
+        // The gradebook score is the active submission's. When another submission was graded, its
+        // score is one hover (or focus) away so a resubmission does not hide it. The message holds
+        // that score, and grades are kept out of bug reports structurally, so both the button
+        // (whose aria-label carries it) and the tooltip text are blocked. The text gets its own
+        // marker because tooltip content renders beside the button, or in a portal, not inside it.
+        <Tooltip content={<ReportBlock>{priorGradedMessage}</ReportBlock>} showArrow>
+          <IconButton
+            {...{ [REPORT_BLOCK_ATTRIBUTE]: "" }}
+            aria-label={priorGradedMessage}
+            size="2xs"
+            variant="ghost"
+            colorPalette="blue"
+            mr={1}
+            data-testid={`prior-graded-indicator-${column.id}`}
+          >
+            <Icon as={LuHistory} aria-hidden="true" />
+          </IconButton>
         </Tooltip>
       )}
       {scaleEntry ? (
@@ -396,13 +439,18 @@ function WhatIfScoreCell({
 }
 
 function canEditColumn(column: GradebookColumn) {
+  return !dependsOnGradebookColumns(column);
+}
+
+/** Whether a column is calculated from other gradebook columns. */
+function dependsOnGradebookColumns(column: GradebookColumn) {
   const deps = column.dependencies;
-  return !(
+  return Boolean(
     deps &&
-    typeof deps === "object" &&
-    "gradebook_columns" in deps &&
-    Array.isArray((deps as { gradebook_columns?: number[] }).gradebook_columns) &&
-    (deps as { gradebook_columns?: number[] }).gradebook_columns!.length > 0
+      typeof deps === "object" &&
+      "gradebook_columns" in deps &&
+      Array.isArray((deps as { gradebook_columns?: number[] }).gradebook_columns) &&
+      (deps as { gradebook_columns?: number[] }).gradebook_columns!.length > 0
   );
 }
 
@@ -561,7 +609,12 @@ function GradebookCard({
   const whatIfIncompleteValues = whatIfController.getIncompleteValues(column.id);
   const incompleteValues = whatIfIncompleteValues ?? studentGrade?.incomplete_values;
   const hasIncompleteValues = incompleteValues && Object.keys(incompleteValues).length > 0;
-  const linkToAssignment = useLinkToAssignment(column.id, private_profile_id);
+  const initialLinkToAssignment = useLinkToAssignment(column.id, private_profile_id);
+  const assignmentIds = useAssignmentIdsForColumn(column.id);
+  const feedback = useAssignmentFeedbackSummary(assignmentIds);
+  // The gradebook's submission map is loaded once; the feedback summary follows resubmissions.
+  const linkToAssignment = activeSubmissionHref(column.class_id, feedback, initialLinkToAssignment);
+  const priorGraded = feedback?.latestPriorGraded;
   const hasDescription = !!column.description?.trim();
   const descriptionId = `grade-description-${column.id}`;
 
@@ -584,6 +637,23 @@ function GradebookCard({
       aria-label={`View submission for ${column.name}`}
     >
       <Icon as={LuExternalLink} /> View Submission
+    </Link>
+  );
+  const feedbackBadge = feedback?.active?.hasFeedback && (
+    <Badge ml={compact ? 0 : 2} colorPalette="green" variant="surface" data-testid={`feedback-available-${column.id}`}>
+      <Icon as={LuMessageSquareText} aria-hidden="true" /> Feedback available
+    </Badge>
+  );
+  const priorGradedLink = priorGraded && feedback && (
+    <Link
+      ml={compact ? 0 : 2}
+      fontSize="sm"
+      href={submissionHref(column.class_id, feedback.assignmentId, priorGraded.submissionId)}
+      target="_blank"
+      aria-label={`View feedback on ${otherSubmissionAdjective(priorGraded)} submission #${priorGraded.ordinal} for ${column.name}`}
+    >
+      <Icon as={LuHistory} />{" "}
+      {`View feedback on ${otherSubmissionAdjective(priorGraded)} submission #${priorGraded.ordinal}`}
     </Link>
   );
 
@@ -659,11 +729,15 @@ function GradebookCard({
                 </IconButton>
               )}
               {link}
+              {feedbackBadge}
+              {priorGradedLink}
             </HStack>
           ) : (
             <VStack align="start" w="100%">
               {heading}
               {link}
+              {feedbackBadge}
+              {priorGradedLink}
             </VStack>
           )}
         </Card.Header>
@@ -674,6 +748,7 @@ function GradebookCard({
             isEditing={isEditing}
             setIsEditing={setIsEditing}
             whatIfEnabled={whatIfEnabled}
+            feedback={feedback}
           />
         </Card.Body>
       </HStack>
@@ -914,6 +989,7 @@ function rollupFor(
 type GradebookView = "topics" | "groups";
 
 export function WhatIf({ private_profile_id, whatIfEnabled }: { private_profile_id: string; whatIfEnabled: boolean }) {
+  const classId = useGradebookController().class_id;
   const columns = useGradebookColumns();
   const columnGroupsEnabled = useCourseFeature(COURSE_FEATURES.GRADEBOOK_COLUMN_GROUPS, true);
   const columnGroups = useGradebookColumnGroups();
@@ -1173,99 +1249,106 @@ export function WhatIf({ private_profile_id, whatIfEnabled }: { private_profile_
 
   if (!enhanced) {
     return (
-      <StudentGradebookProvider
-        policy={null}
-        columns={columns}
-        private_profile_id={private_profile_id}
-        whatIfEnabled={whatIfEnabled}
-      >
-        <VStack w="100%" maxW="3xl" align="flex-start" role="region" aria-label="Student Gradebook" gap={0}>
-          {!whatIfEnabled && (
-            <Text fontSize="sm" color="fg.muted" px={2} py={2} w="100%">
-              Grade simulations (What If) are not enabled for this course. You can still view released grades below.
-            </Text>
-          )}
-          {/* Expand/Collapse All Buttons */}
-          {expandCollapse && (
-            <Box w="100%" px={2} py={2}>
-              {expandCollapse}
-            </Box>
-          )}
-          {renderedItems}
-        </VStack>
-      </StudentGradebookProvider>
+      <StudentSubmissionFeedbackProvider classId={classId} privateProfileId={private_profile_id}>
+        <StudentGradebookProvider
+          policy={null}
+          columns={columns}
+          private_profile_id={private_profile_id}
+          whatIfEnabled={whatIfEnabled}
+        >
+          <VStack w="100%" maxW="3xl" align="flex-start" role="region" aria-label="Student Gradebook" gap={0}>
+            {!whatIfEnabled && (
+              <Text fontSize="sm" color="fg.muted" px={2} py={2} w="100%">
+                Grade simulations (What If) are not enabled for this course. You can still view released grades below.
+              </Text>
+            )}
+            {/* Expand/Collapse All Buttons */}
+            {expandCollapse && (
+              <Box w="100%" px={2} py={2}>
+                {expandCollapse}
+              </Box>
+            )}
+            {renderedItems}
+          </VStack>
+        </StudentGradebookProvider>
+      </StudentSubmissionFeedbackProvider>
     );
   }
 
   const hasModifiersBar = !!policy && policy.modifiers.length > 0;
   return (
-    <StudentGradebookProvider
-      policy={policy}
-      columns={columns}
-      private_profile_id={private_profile_id}
-      whatIfEnabled={whatIfEnabled}
-    >
-      <VStack w="100%" maxW="5xl" align="stretch" role="region" aria-label="Student Gradebook" gap={3} py={2}>
-        {!whatIfEnabled && (
-          <Text fontSize="sm" color="fg.muted">
-            Grade simulations (What If) are not enabled for this course. You can still view released grades below.
-          </Text>
-        )}
-        <StudentStandingStrip />
-        <StudentModifiersBar />
-        <StudentGradeLadder />
-        <Flex justify="space-between" align="center" gap={2} wrap="wrap">
-          <HStack gap={2}>
-            {canSwitchView && (
-              <HStack
-                role="group"
-                aria-label="Arrange gradebook"
-                gap={0.5}
-                p={0.5}
-                bg="bg.muted"
-                borderWidth="1px"
-                borderColor="border.muted"
-                borderRadius="md"
-              >
-                {(
-                  [
-                    ["topics", "By Band / Topics"],
-                    ["groups", "By Milestone / Groups"]
-                  ] as const
-                ).map(([id, label]) => (
-                  <Button
-                    key={id}
-                    size="2xs"
-                    variant={view === id ? "surface" : "ghost"}
-                    colorPalette={view === id ? "blue" : "gray"}
-                    aria-pressed={view === id}
-                    onClick={() => switchView(id)}
-                    fontWeight="semibold"
-                  >
-                    {label}
-                  </Button>
-                ))}
-              </HStack>
-            )}
-            {!hasModifiersBar && <ResetSimulationButton />}
-          </HStack>
-          {expandCollapse}
-        </Flex>
-        <VStack
-          align="stretch"
-          gap={0}
-          w="100%"
-          borderWidth="1px"
-          borderColor="border.muted"
-          borderRadius="md"
-          overflow="hidden"
-          css={{
-            "& > *:not(:first-of-type)": { borderTopWidth: "1px", borderTopColor: "var(--chakra-colors-border-muted)" }
-          }}
-        >
-          {renderedItems}
+    <StudentSubmissionFeedbackProvider classId={classId} privateProfileId={private_profile_id}>
+      <StudentGradebookProvider
+        policy={policy}
+        columns={columns}
+        private_profile_id={private_profile_id}
+        whatIfEnabled={whatIfEnabled}
+      >
+        <VStack w="100%" maxW="5xl" align="stretch" role="region" aria-label="Student Gradebook" gap={3} py={2}>
+          {!whatIfEnabled && (
+            <Text fontSize="sm" color="fg.muted">
+              Grade simulations (What If) are not enabled for this course. You can still view released grades below.
+            </Text>
+          )}
+          <StudentStandingStrip />
+          <StudentModifiersBar />
+          <StudentGradeLadder />
+          <Flex justify="space-between" align="center" gap={2} wrap="wrap">
+            <HStack gap={2}>
+              {canSwitchView && (
+                <HStack
+                  role="group"
+                  aria-label="Arrange gradebook"
+                  gap={0.5}
+                  p={0.5}
+                  bg="bg.muted"
+                  borderWidth="1px"
+                  borderColor="border.muted"
+                  borderRadius="md"
+                >
+                  {(
+                    [
+                      ["topics", "By Band / Topics"],
+                      ["groups", "By Milestone / Groups"]
+                    ] as const
+                  ).map(([id, label]) => (
+                    <Button
+                      key={id}
+                      size="2xs"
+                      variant={view === id ? "surface" : "ghost"}
+                      colorPalette={view === id ? "blue" : "gray"}
+                      aria-pressed={view === id}
+                      onClick={() => switchView(id)}
+                      fontWeight="semibold"
+                    >
+                      {label}
+                    </Button>
+                  ))}
+                </HStack>
+              )}
+              {!hasModifiersBar && <ResetSimulationButton />}
+            </HStack>
+            {expandCollapse}
+          </Flex>
+          <VStack
+            align="stretch"
+            gap={0}
+            w="100%"
+            borderWidth="1px"
+            borderColor="border.muted"
+            borderRadius="md"
+            overflow="hidden"
+            css={{
+              "& > *:not(:first-of-type)": {
+                borderTopWidth: "1px",
+                borderTopColor: "var(--chakra-colors-border-muted)"
+              }
+            }}
+          >
+            {renderedItems}
+          </VStack>
         </VStack>
-      </VStack>
-    </StudentGradebookProvider>
+      </StudentGradebookProvider>
+    </StudentSubmissionFeedbackProvider>
   );
 }

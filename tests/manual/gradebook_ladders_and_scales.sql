@@ -76,7 +76,7 @@ BEGIN
 END;
 $$;
 
-\i supabase/migrations/20261212120000_gradebook_ladders_and_scales.down.sql.txt
+\i supabase/migrations/20261214120000_gradebook_ladders_and_scales.down.sql.txt
 
 DO $$
 BEGIN

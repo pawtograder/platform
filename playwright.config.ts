@@ -37,6 +37,10 @@ export default defineConfig({
   forbidOnly: !!process.env.CI,
   /* Retry on CI only */
   retries: process.env.CI ? 2 : 0,
+  /* On CI, stop the run once 25 tests have failed (after their retries). A badly broken branch then
+     fails early, instead of running into the job's time limit while it retries every failing test.
+     0 means no limit. */
+  maxFailures: process.env.CI ? 25 : 0,
   /* Opt out of parallel tests on CI. */
   workers: process.env.CI ? 6 : 4,
 
