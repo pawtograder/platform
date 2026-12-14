@@ -13987,7 +13987,7 @@ export type Database = {
         Returns: number;
       };
       clear_org_self_departure_and_repair: {
-        Args: { p_org: string; p_user_id: string };
+        Args: { p_max_left_at?: string; p_org: string; p_user_id: string };
         Returns: number;
       };
       clear_unfinished_review_assignments: {

@@ -322,9 +322,14 @@ $$;
 --
 -- Only rows that carry the marker are touched, so an ordinary first join enqueues nothing. Returns
 -- the number of syncs enqueued.
+--
+-- p_max_left_at is the newest marker the caller saw before it asked GitHub whether the user is an
+-- active member. A self-departure committed while that API call was in flight carries a later
+-- timestamp, and this function leaves it alone. NULL clears every marker.
 create or replace function public.clear_org_self_departure_and_repair(
   p_user_id uuid,
-  p_org text
+  p_org text,
+  p_max_left_at timestamptz default null
 ) returns integer
 language plpgsql
 security definer
@@ -345,6 +350,7 @@ begin
        -- Disabled enrollments too: the marker records a fact about the user and this org, and a
        -- stale one would hide the row from the sweep and the alert if the enrollment is re-enabled.
        and ur.github_org_left_at is not null
+       and (p_max_left_at is null or ur.github_org_left_at <= p_max_left_at)
     returning ur.id,
               ur.class_id,
               ur.user_id,
@@ -378,8 +384,8 @@ begin
 end;
 $$;
 
-revoke all on function public.clear_org_self_departure_and_repair(uuid, text) from public, anon, authenticated;
-grant execute on function public.clear_org_self_departure_and_repair(uuid, text) to service_role;
+revoke all on function public.clear_org_self_departure_and_repair(uuid, text, timestamptz) from public, anon, authenticated;
+grant execute on function public.clear_org_self_departure_and_repair(uuid, text, timestamptz) to service_role;
 
 -- ---------------------------------------------------------------------------
 -- Moving a class to another GitHub org releases its markers.

@@ -1581,18 +1581,17 @@ eventHandler.on("membership", async ({ payload }: { payload: MembershipEvent }) 
     const classId = classData.id;
 
     scope?.setTag("class_id", classId.toString());
-    // Find the user by GitHub username
-    const { data: userData, error: userError } = await adminSupabase
-      .from("users")
-      .select("user_id")
-      .ilike("github_username", memberGithubUsername)
-      .single();
+    // Find the user by GitHub account id, falling back to the login only for users with no recorded
+    // account id. A login matched on its own could belong to a different account that took over a
+    // released login, and confirming would then mark the original student as a team member and
+    // clear their departure marker.
+    const userData = await resolveOrgMemberUser(adminSupabase, {
+      login: memberGithubUsername,
+      id: payload.member?.id
+    });
 
-    if (userError || !userData) {
+    if (!userData) {
       scope?.setTag("github_username", memberGithubUsername);
-      if (userError) {
-        Sentry.captureException(userError, scope);
-      }
       Sentry.captureMessage(`User not found for GitHub username`, scope);
       return;
     }
@@ -1636,11 +1635,14 @@ eventHandler.on("membership", async ({ payload }: { payload: MembershipEvent }) 
     }
 
     if (isCorrectTeam) {
-      // Update github_org_confirmed to true
-      const { error: updateError } = await adminSupabase
-        .from("user_roles")
-        .update({ github_org_confirmed: true })
-        .eq("id", userRoleData.id);
+      // Update github_org_confirmed to true. For a row marked as departed, confirm only while the
+      // marker is the one read above: a self-departure recorded during the GitHub API call carries a
+      // later timestamp, and confirming would clear it through the trigger.
+      let confirm = adminSupabase.from("user_roles").update({ github_org_confirmed: true }).eq("id", userRoleData.id);
+      if (userRoleData.github_org_left_at) {
+        confirm = confirm.lte("github_org_left_at", userRoleData.github_org_left_at);
+      }
+      const { error: updateError } = await confirm;
 
       if (updateError) {
         Sentry.captureException(updateError, scope);
@@ -1745,6 +1747,22 @@ async function handleOrgMemberRemoved(
     return;
   }
 
+  // GitHub does not order webhook deliveries. A self-departure delivered after the user rejoined
+  // would mark them as departed while they are a member again, and nothing would release the marker
+  // until they left and rejoined once more. If GitHub has the account as an active member now, this
+  // delivery is stale.
+  if (selfDeparted) {
+    const membership = await getOrgMembershipIfExists(organizationName, removedUser.login);
+    if (isActiveOrgMembershipOf(membership, removedUser.id)) {
+      scope?.setTag("org_membership_departure_skipped", "active_org_member");
+      console.log(
+        `[github-repo-webhook] ${removedUser.login} left ${organizationName} but is an active member again; ` +
+          `ignoring the stale departure`
+      );
+      return;
+    }
+  }
+
   // One RPC for the whole repair: it clears the confirmation for the user's live enrollments in
   // this org's classes and, for the classes actually in session, enqueues a forced re-invite. The
   // enqueue matters — clearing alone would leave the student waiting for the sweep, which only
@@ -1816,15 +1834,20 @@ async function handleOrgMemberAdded(
 
   // Nothing to release unless an enrollment in this org carries the marker, so an ordinary join
   // makes no GitHub API call and no update.
+  // The newest marker is read BEFORE the GitHub API call and bounds what the RPC clears, so a
+  // self-departure committed while the call is in flight keeps its marker.
   const { data: marked, error: markedError } = await adminSupabase
     .from("user_roles")
-    .select("id, classes!inner(github_org)")
+    .select("id, github_org_left_at, classes!inner(github_org)")
     .eq("user_id", userData.user_id)
     .ilike("classes.github_org", organizationName)
     .not("github_org_left_at", "is", null)
+    .order("github_org_left_at", { ascending: false })
     .limit(1);
   if (markedError) throw markedError;
   if (!marked || marked.length === 0) return;
+  const maxLeftAt = marked[0].github_org_left_at;
+  if (!maxLeftAt) return;
 
   // GitHub does not order webhook deliveries. A join delivered after a newer departure would clear
   // the marker the departure just set and queue an invitation the user declined. Only release it
@@ -1859,7 +1882,8 @@ async function handleOrgMemberAdded(
 
   const { data: enqueued, error } = await adminSupabase.rpc("clear_org_self_departure_and_repair", {
     p_user_id: userData.user_id,
-    p_org: organizationName
+    p_org: organizationName,
+    p_max_left_at: maxLeftAt
   });
   if (error) throw error;
   scope?.setTag("org_membership_rejoin_repairs_enqueued", String(enqueued ?? 0));
