@@ -3142,6 +3142,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   record_forgejo_repo_token: "none",
   record_forgejo_staff_team: "none",
   record_github_async_error: "none",
+  // Service-role only. Returns { status, code, submission_id } (status word, SQLSTATE, bigint id).
+  record_rejected_push_submission: "none",
   recount_discussion_thread_children: "none",
   refresh_realtime_subscription: "none",
   register_realtime_subscription: "none",
@@ -3183,6 +3185,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   soft_delete_survey: "none",
   store_discord_channel_if_current: { "$[*].stored": "none", "$[*].superseded": "none" },
   store_discord_role_if_current: { "$[*].stored": "none", "$[*].superseded": "none" },
+  // Service-role only. Returns a status word: "promoted", "already_active", "superseded", or "not_promotable".
+  submission_promote_to_active: "none",
   submission_set_active: "none",
   submit_ai_help_feedback: "none",
   survey_allows_response_editing: "none",
