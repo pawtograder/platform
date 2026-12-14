@@ -2687,6 +2687,7 @@ export default function GradebookTable() {
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
   const [isAutoLayouting, setIsAutoLayouting] = useState(false);
   const [exportWithRenderExpressions, setExportWithRenderExpressions] = useState(false);
+  const [isExportingCsv, setIsExportingCsv] = useState(false);
   const [activeDragColumnId, setActiveDragColumnId] = useState<string | null>(null);
   const [activeDropGapIndex, setActiveDropGapIndex] = useState<number | null>(null);
   const [isReorderingColumns, setIsReorderingColumns] = useState(false);
@@ -2895,10 +2896,22 @@ export default function GradebookTable() {
     }
   }, [errorRole, gradebookController]);
 
-  const downloadGradebookCsv = useCallback(() => {
-    const csv = gradebookController.exportGradebook(courseController, {
-      useRenderExpressions: exportWithRenderExpressions
-    });
+  const downloadGradebookCsv = useCallback(async () => {
+    setIsExportingCsv(true);
+    let csv: Awaited<ReturnType<typeof gradebookController.exportGradebook>>;
+    try {
+      csv = await gradebookController.exportGradebook(courseController, {
+        useRenderExpressions: exportWithRenderExpressions
+      });
+    } catch (error) {
+      toaster.error({
+        title: "Could not export gradebook",
+        description: getUserFacingErrorMessage(error)
+      });
+      return;
+    } finally {
+      setIsExportingCsv(false);
+    }
     const csvText = csv
       .map((row) =>
         row
@@ -4190,7 +4203,13 @@ export default function GradebookTable() {
                       >
                         Use render expressions in CSV
                       </Checkbox>
-                      <Button size="sm" variant="subtle" colorPalette="green" onClick={downloadGradebookCsv}>
+                      <Button
+                        size="sm"
+                        variant="subtle"
+                        colorPalette="green"
+                        loading={isExportingCsv}
+                        onClick={downloadGradebookCsv}
+                      >
                         Download CSV
                       </Button>
                     </VStack>
