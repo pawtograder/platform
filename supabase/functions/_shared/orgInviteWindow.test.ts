@@ -13,6 +13,7 @@ import {
   INVITE_STALE_DAYS,
   INVITE_WINDOW_LEAD_DAYS,
   INVITE_WINDOW_TRAIL_DAYS,
+  isActiveOrgMembershipOf,
   isInvitationStale,
   isOrgInviteWindowKnownClosed,
   isOrgInviteWindowOpen,
@@ -258,4 +259,21 @@ Deno.test("isSelfDeparture: an unattributable removal is NOT a departure, so it 
   assertEquals(isSelfDeparture({ login: "student", id: 1 }, null), false);
   assertEquals(isSelfDeparture(undefined, { login: "student", id: 1 }), false);
   assertEquals(isSelfDeparture({ login: null }, { login: null }), false);
+});
+
+Deno.test("isActiveOrgMembershipOf: only an active membership of the same account counts", () => {
+  assertEquals(isActiveOrgMembershipOf({ state: "active", user: { id: 7 } }, 7), true);
+  // A delayed join after a newer departure: GitHub no longer has them (404 -> null).
+  assertEquals(isActiveOrgMembershipOf(null, 7), false);
+  assertEquals(isActiveOrgMembershipOf(undefined, 7), false);
+  // A pending invitation is not membership.
+  assertEquals(isActiveOrgMembershipOf({ state: "pending", user: { id: 7 } }, 7), false);
+  // The login now belongs to a different account.
+  assertEquals(isActiveOrgMembershipOf({ state: "active", user: { id: 8 } }, 7), false);
+});
+
+Deno.test("isActiveOrgMembershipOf: without an account id from the webhook, active is enough", () => {
+  assertEquals(isActiveOrgMembershipOf({ state: "active", user: { id: 8 } }, undefined), true);
+  assertEquals(isActiveOrgMembershipOf({ state: "active" }, null), true);
+  assertEquals(isActiveOrgMembershipOf({ state: "pending" }, null), false);
 });

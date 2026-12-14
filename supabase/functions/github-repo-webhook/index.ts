@@ -20,6 +20,7 @@ import {
   getDefaultBranchHeadSha,
   getFileFromRepo,
   getOctoKit,
+  getOrgMembershipIfExists,
   SecondaryRateLimitError,
   PrimaryRateLimitError,
   repoHasFileAtRef
@@ -51,7 +52,7 @@ import { classifyUnreadyRepoPush } from "../_shared/unreadyRepoPush.ts";
 import { sentryIdentity } from "../_shared/SentryContext.ts";
 import { serveWithSentryFlush } from "../_shared/SentryInit.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
-import { isSelfDeparture } from "../_shared/orgInviteWindow.ts";
+import { isActiveOrgMembershipOf, isSelfDeparture } from "../_shared/orgInviteWindow.ts";
 import {
   acceptStudentRepoPush,
   assignmentHasRepository,
@@ -1601,7 +1602,7 @@ eventHandler.on("membership", async ({ payload }: { payload: MembershipEvent }) 
     // Find the user's role in this class
     const { data: userRoleData, error: userRoleError } = await adminSupabase
       .from("user_roles")
-      .select("id, role")
+      .select("id, role, github_org_left_at")
       .eq("user_id", userId)
       .eq("class_id", classId)
       .single();
@@ -1618,6 +1619,21 @@ eventHandler.on("membership", async ({ payload }: { payload: MembershipEvent }) 
     const isCorrectTeam =
       (teamType === "staff" && (userRole === "admin" || userRole === "instructor" || userRole === "grader")) ||
       (teamType === "student" && userRole === "student");
+
+    if (isCorrectTeam && userRoleData.github_org_left_at) {
+      // Confirming clears the self-departure marker (a trigger). A delayed team event can arrive
+      // after a newer departure from the org, so confirm a departed row only while GitHub still has
+      // the account as an active org member. Rows without a marker skip the API call.
+      const membership = await getOrgMembershipIfExists(orgName, memberGithubUsername);
+      if (!isActiveOrgMembershipOf(membership, payload.member?.id)) {
+        scope?.setTag("github_org_confirm_skipped", "not_active_org_member");
+        console.log(
+          `[github-repo-webhook] ${memberGithubUsername} joined ${teamSlug} but is not an active member of ${orgName} ` +
+            `now; leaving the self-departure marker in place`
+        );
+        return;
+      }
+    }
 
     if (isCorrectTeam) {
       // Update github_org_confirmed to true
@@ -1650,17 +1666,18 @@ eventHandler.on("membership", async ({ payload }: { payload: MembershipEvent }) 
 async function resolveOrgMemberUser(
   adminSupabase: SupabaseClient<Database>,
   member: { login: string; id?: number | null }
-): Promise<{ user_id: string } | null> {
+): Promise<{ user_id: string; github_username: string | null; github_user_id: string | null } | null> {
   // By GitHub ACCOUNT ID first, falling back to the login. A user who renames their GitHub
   // account and then leaves or rejoins arrives here under the new login while
   // `users.github_username` may still hold the old one, so a login-only lookup finds nothing and the
   // enrollment keeps a state that no longer matches GitHub. The account id is the stable identity,
   // and it is the same one `reresolveMissingGitHubLogin` recovers renames from.
-  let userData: { user_id: string } | null = null;
-  if (member.id !== undefined && member.id !== null) {
+  let userData: { user_id: string; github_username: string | null; github_user_id: string | null } | null = null;
+  const hasAccountId = member.id !== undefined && member.id !== null;
+  if (hasAccountId) {
     const { data, error } = await adminSupabase
       .from("users")
-      .select("user_id")
+      .select("user_id, github_username, github_user_id")
       .eq("github_user_id", String(member.id))
       .maybeSingle();
     // Throw rather than capture-and-return. Every early return here looks to the dispatcher exactly
@@ -1672,13 +1689,17 @@ async function resolveOrgMemberUser(
     userData = data;
   }
   if (!userData) {
-    const { data, error } = await adminSupabase
+    let query = adminSupabase
       .from("users")
-      .select("user_id")
+      .select("user_id, github_username, github_user_id")
       // Case-insensitive: GitHub logins are, and `users.github_username` stores whatever casing was
       // current when the account was linked.
-      .ilike("github_username", member.login)
-      .maybeSingle();
+      .ilike("github_username", member.login);
+    // With an account id in hand, the login fallback may only match a user whose account id we never
+    // recorded. A login can be released and taken by another account, and a user stored with a
+    // different id is that other account's previous owner, not this member.
+    if (hasAccountId) query = query.is("github_user_id", null);
+    const { data, error } = await query.maybeSingle();
     if (error) throw error;
     userData = data;
   }
@@ -1730,11 +1751,34 @@ async function handleOrgMemberRemoved(
   // reconsiders an enrollment whose invitation is a staleness period old, so someone removed days
   // after accepting would have no repository access for the rest of that period. The window check
   // and the org's case-insensitive match live in SQL alongside the predicate they share.
-  const { data: enqueued, error: repairError } = await adminSupabase.rpc("clear_org_membership_and_repair", {
+  let { data: enqueued, error: repairError } = await adminSupabase.rpc("clear_org_membership_and_repair", {
     p_user_id: userData.user_id,
     p_org: organizationName,
     p_self_departed: selfDeparted
   });
+  // PGRST202: the database does not have the three-argument function yet, which happens while this
+  // function is deployed ahead of the 20261213120000 migration. A removal by someone else can use
+  // the two-argument function, which does the same thing. A self-departure must not: the old
+  // function re-invites, which mails the user an invitation they just declined. Throwing fails the
+  // delivery, and GitHub's redelivery records the departure once the migration is in.
+  if (repairError?.code === "PGRST202") {
+    if (selfDeparted) {
+      console.error(
+        `[github-repo-webhook] clear_org_membership_and_repair(p_self_departed) is not deployed yet; ` +
+          `not falling back for the self-departure of ${removedUser.login} from ${organizationName}, which would re-invite them`
+      );
+      throw repairError;
+    }
+    ({ data: enqueued, error: repairError } = await adminSupabase.rpc(
+      "clear_org_membership_and_repair",
+      // The generated types only know the new signature.
+      { p_user_id: userData.user_id, p_org: organizationName } as {
+        p_user_id: string;
+        p_org: string;
+        p_self_departed?: boolean;
+      }
+    ));
+  }
   if (repairError) throw repairError;
   scope?.setTag("org_membership_repairs_enqueued", String(enqueued ?? 0));
   scope?.setTag("org_membership_cleared", "true");
@@ -1769,6 +1813,50 @@ async function handleOrgMemberAdded(
 ) {
   const userData = await resolveOrgMemberUser(adminSupabase, addedUser);
   if (!userData) return;
+
+  // Nothing to release unless an enrollment in this org carries the marker, so an ordinary join
+  // makes no GitHub API call and no update.
+  const { data: marked, error: markedError } = await adminSupabase
+    .from("user_roles")
+    .select("id, classes!inner(github_org)")
+    .eq("user_id", userData.user_id)
+    .ilike("classes.github_org", organizationName)
+    .not("github_org_left_at", "is", null)
+    .limit(1);
+  if (markedError) throw markedError;
+  if (!marked || marked.length === 0) return;
+
+  // GitHub does not order webhook deliveries. A join delivered after a newer departure would clear
+  // the marker the departure just set and queue an invitation the user declined. Only release it
+  // while GitHub has this account as an active member.
+  const membership = await getOrgMembershipIfExists(organizationName, addedUser.login);
+  if (!isActiveOrgMembershipOf(membership, addedUser.id)) {
+    scope?.setTag("org_membership_rejoin_skipped", "not_active_org_member");
+    console.log(
+      `[github-repo-webhook] ${addedUser.login} joined ${organizationName} but is not an active member now ` +
+        `(a newer departure, or a reused login); keeping the departure marker`
+    );
+    return;
+  }
+
+  // The repair runs in the async worker, which invites `users.github_username`. A user matched by
+  // account id may still have a login from before a rename, and that login may now belong to someone
+  // else, so record the login GitHub just sent before queueing it. If the write fails, queue nothing.
+  if (addedUser.login !== userData.github_username) {
+    let rename = adminSupabase
+      .from("users")
+      .update({ github_username: addedUser.login })
+      .eq("user_id", userData.user_id);
+    rename = userData.github_user_id
+      ? rename.eq("github_user_id", userData.github_user_id)
+      : rename.is("github_user_id", null);
+    const { data: renamed, error: renameError } = await rename.select("user_id");
+    if (renameError) throw renameError;
+    if (!renamed || renamed.length === 0) {
+      throw new Error(`users row for ${userData.user_id} changed its GitHub account id while handling member_added`);
+    }
+  }
+
   const { data: enqueued, error } = await adminSupabase.rpc("clear_org_self_departure_and_repair", {
     p_user_id: userData.user_id,
     p_org: organizationName

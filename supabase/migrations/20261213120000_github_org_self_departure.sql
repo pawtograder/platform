@@ -92,14 +92,31 @@ as $$
 declare
   r record;
   v_enqueued integer := 0;
+  v_class_ids bigint[];
 begin
+  -- Serialize with a concurrent move of a class to another org. That UPDATE clears the class's
+  -- markers in an AFTER trigger, and without this lock a departure that read the old org could stamp
+  -- a marker after the trigger ran, leaving it on a class that is no longer in p_org. FOR SHARE (not
+  -- FOR KEY SHARE, which a non-key UPDATE does not wait for) blocks until the move commits, and READ
+  -- COMMITTED then re-checks the org against the committed row, so a moved class drops out here.
+  -- In id order, so two callers lock in the same order.
+  select array_agg(id order by id) into v_class_ids
+    from (
+      select c.id
+        from public.classes c
+       -- Case-insensitive: GitHub reports its canonical casing while the column holds whatever an
+       -- instructor typed.
+       where lower(c.github_org) = lower(p_org)
+       order by c.id
+         for share
+    ) locked;
+
   update public.user_roles ur
      set github_org_confirmed = false,
          github_org_left_at = case when p_self_departed then now() else null end
     from public.classes c
    where c.id = ur.class_id
-     -- Case-insensitive: GitHub reports its canonical casing while the column holds whatever an
-     -- instructor typed.
+     and c.id = any(v_class_ids)
      and lower(c.github_org) = lower(p_org)
      and ur.user_id = p_user_id
      -- A dropped student removed from the org must stay removed.

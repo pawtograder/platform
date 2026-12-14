@@ -239,3 +239,22 @@ export function isSelfDeparture(member: GitHubActor, sender: GitHubActor): boole
   if (!member.login || !sender.login) return false;
   return member.login.toLowerCase() === sender.login.toLowerCase();
 }
+
+/** The fields of GitHub's `GET /orgs/{org}/memberships/{username}` response that the rejoin checks read. */
+export type OrgMembershipSnapshot = { state?: string | null; user?: { id?: number | null } | null } | null | undefined;
+
+/**
+ * Is the account an ACTIVE member of the org right now, according to GitHub?
+ *
+ * The rejoin paths (organization.member_added, and a team `membership.added` on a row marked as
+ * departed) clear a self-departure marker. Webhooks can arrive out of order, so a delayed join can
+ * land after a newer departure. Clearing the marker then would hand the user back to the sweep that
+ * re-invites them. The live membership is the tie-breaker. A pending invitation is not membership.
+ * When the webhook carried an account id, the membership must belong to that same account: a login
+ * can be released and taken by someone else.
+ */
+export function isActiveOrgMembershipOf(membership: OrgMembershipSnapshot, expectedAccountId?: number | null): boolean {
+  if (!membership || membership.state !== "active") return false;
+  if (typeof expectedAccountId === "number") return membership.user?.id === expectedAccountId;
+  return true;
+}
