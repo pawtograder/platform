@@ -249,13 +249,28 @@ test.describe("get_student_submission_feedback", () => {
   }
 
   async function releaseGrading(gradingReviewId: number, score: number) {
+    // Set tweak relative to the recomputed baseline (e.g. pre-baked autograder points) so
+    // score recomputation triggers on completion/release preserve the exact target score.
+    const { error: baseErr } = await supabase.from("submission_reviews").update({ tweak: 0 }).eq("id", gradingReviewId);
+    if (baseErr) throw new Error(`Failed to initialize score for review ${gradingReviewId}: ${baseErr.message}`);
+    const { data: baseRow, error: readErr } = await supabase
+      .from("submission_reviews")
+      .select("total_score")
+      .eq("id", gradingReviewId)
+      .single();
+    if (readErr || !baseRow) {
+      throw new Error(
+        `Failed to read baseline score for review ${gradingReviewId}: ${readErr?.message ?? "missing row"}`
+      );
+    }
+    const tweak = Math.round((score - Number(baseRow.total_score ?? 0)) * 1e6) / 1e6;
     const { error } = await supabase
       .from("submission_reviews")
       .update({
         completed_at: new Date().toISOString(),
         completed_by: instructor.private_profile_id,
         released: true,
-        total_score: score
+        tweak
       })
       .eq("id", gradingReviewId);
     if (error) throw new Error(`Failed to release grading review ${gradingReviewId}: ${error.message}`);
