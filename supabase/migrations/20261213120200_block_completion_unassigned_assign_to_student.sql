@@ -723,6 +723,10 @@ BEGIN
   completing_user_id := NEW.completed_by;
   completing_review_assignment_id := NEW.id;
 
+  -- Acquire the review row lock before the advisory lock, matching direct submission_reviews
+  -- UPDATEs (which fire _recompute_submission_review_on_complete_or_release) and
+  -- lock_submission_review_for_comment so concurrent completion and grading cannot deadlock.
+  PERFORM 1 FROM public.submission_reviews WHERE id = target_submission_review_id FOR UPDATE;
   PERFORM pg_advisory_xact_lock(target_submission_review_id);
 
   SELECT rubric_id INTO target_rubric_id

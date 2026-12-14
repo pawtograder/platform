@@ -3055,7 +3055,14 @@ export async function updateSubmissionReviewWithTargetScore(
   if (verifyErr || !finalRow) {
     throw new Error(`Failed to read recomputed score for review ${reviewId}: ${verifyErr?.message ?? "missing row"}`);
   }
-  return Number(finalRow.total_score ?? 0);
+  const actualScore = Number(finalRow.total_score ?? 0);
+  if (Math.abs(actualScore - targetScore) > 1e-4) {
+    throw new Error(
+      `updateSubmissionReviewWithTargetScore(${reviewId}, ${targetScore}) landed on ${actualScore} ` +
+        `(tweak=${tweak}); check assignment score cap or zero floor`
+    );
+  }
+  return actualScore;
 }
 
 /**
