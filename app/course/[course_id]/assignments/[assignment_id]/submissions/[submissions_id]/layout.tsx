@@ -2208,12 +2208,12 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
     }),
     [isGraderOrInstructor, gradingReviewForDefault?.released, feedbackLoaded, defaultSubPage]
   );
-  const submissionHistory = useSubmissionHistory(submission);
-  const scoreProfileId = isGraderOrInstructor ? submission.profile_id : viewerProfileId;
-  const feedbackSubmissionIds = useMemo(
-    () => new Set((feedbackSummary?.graded ?? []).map((g) => g.submissionId)),
+  const feedbackBySubmissionId = useMemo(
+    () => new Map((feedbackSummary?.graded ?? []).map((g) => [g.submissionId, g])),
     [feedbackSummary]
   );
+  const submissionHistory = useSubmissionHistory(submission, feedbackBySubmissionId);
+  const scoreProfileId = isGraderOrInstructor ? submission.profile_id : viewerProfileId;
   const chipsFor = useCallback(
     (sub: Parameters<typeof submissionStatusChips>[0]) =>
       submissionStatusChips(sub, {
@@ -2221,9 +2221,9 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
         hideUnreleased: Boolean(viewerIsReadOnly),
         scoreProfileId,
         totalPoints: assignment.total_points,
-        feedbackSubmissionIds
+        feedback: feedbackBySubmissionId
       }),
-    [isGraderOrInstructor, viewerIsReadOnly, scoreProfileId, assignment.total_points, feedbackSubmissionIds]
+    [isGraderOrInstructor, viewerIsReadOnly, scoreProfileId, assignment.total_points, feedbackBySubmissionId]
   );
   const currentRow = submissionHistory.rows.find((row) => row.id === submission.id);
   // The history refetches when another push becomes active; the submission detail does not. Gate on

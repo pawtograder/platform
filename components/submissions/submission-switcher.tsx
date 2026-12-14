@@ -10,7 +10,7 @@ import { useClassProfiles, useIsGraderOrInstructor } from "@/hooks/useClassProfi
 import { useAssignmentDueDate, useCourse, useCourseController } from "@/hooks/useCourseController";
 import { activateSubmission } from "@/lib/edgeFunctions";
 import { graderResultIndicatesFailure } from "@/lib/graderResultStatus";
-import { displayedGradingScore, submissionHref } from "@/lib/studentSubmissionFeedback";
+import { displayedGradingScore, GradedSubmissionSummary, submissionHref } from "@/lib/studentSubmissionFeedback";
 import type { BroadcastMessage } from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
 import {
@@ -23,7 +23,7 @@ import { CrudFilter, useInvalidate, useList } from "@refinedev/core";
 import * as Sentry from "@sentry/nextjs";
 import { formatRelative } from "date-fns";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { FaBell, FaCheckCircle, FaChevronDown } from "react-icons/fa";
 
 export type SubmissionStatusChip = {
@@ -76,6 +76,10 @@ type SubmissionLike = Pick<SubmissionHeaderRow, "id" | "is_active" | "is_not_gra
  * and completed states are checked independently: a student only ever receives released reviews
  * (RLS), while staff also see completed reviews that are not released yet. An instructor viewing
  * as a student reads through staff RLS, so `hideUnreleased` withholds unreleased reviews.
+ *
+ * `feedback` is the released-feedback lookup, which polls and so can learn of a grading release
+ * before the header's query refetches. A released grading review there wins over a stale header
+ * row, so the chips never say "Not graded yet" beside "Feedback" for a graded submission.
  */
 export function submissionStatusChips(
   sub: SubmissionLike,
@@ -84,8 +88,8 @@ export function submissionStatusChips(
     hideUnreleased: boolean;
     scoreProfileId: string | null | undefined;
     totalPoints: number | null | undefined;
-    /** Submissions with released feedback (grading or comments on any non-self review). */
-    feedbackSubmissionIds?: ReadonlySet<number>;
+    /** Submissions with released feedback (grading or comments on any non-self review), by id. */
+    feedback?: ReadonlyMap<number, Pick<GradedSubmissionSummary, "gradingReleased" | "score">>;
   }
 ): SubmissionStatusChip[] {
   const chips: SubmissionStatusChip[] = [];
@@ -96,10 +100,19 @@ export function submissionStatusChips(
   }
   const rawReview = sub.submission_reviews ?? null;
   const review = opts.hideUnreleased && rawReview && !rawReview.released ? null : rawReview;
-  if (review && (review.released || review.completed_at)) {
+  const feedback = opts.feedback?.get(sub.id);
+  const releasedPerFeedback = Boolean(feedback?.gradingReleased);
+  if ((review && (review.released || review.completed_at)) || releasedPerFeedback) {
     // Staff on a group submission have no one student (profile_id is null): a split-graded review
-    // then has no single score, so the chip says "Graded" without one.
-    const score = displayedGradingScore(review, opts.scoreProfileId);
+    // then has no single score, so the chip says "Graded" without one. A header row that has not
+    // caught up with the release takes its score from the feedback lookup instead.
+    const headerReleased = Boolean(review?.released);
+    const score =
+      releasedPerFeedback && !headerReleased
+        ? (feedback?.score ?? null)
+        : review
+          ? displayedGradingScore(review, opts.scoreProfileId)
+          : null;
     const total = opts.totalPoints ?? null;
     chips.push({
       key: "graded",
@@ -107,12 +120,12 @@ export function submissionStatusChips(
       colorPalette: "blue",
       hasGrade: true
     });
-    if (opts.isStaff && !review.released) {
+    if (opts.isStaff && !headerReleased && !releasedPerFeedback) {
       chips.push({ key: "unreleased", label: "Not released", colorPalette: "gray" });
     }
   } else {
     chips.push({ key: "ungraded", label: "Not graded yet", colorPalette: "gray" });
-    if (opts.feedbackSubmissionIds?.has(sub.id)) {
+    if (feedback) {
       chips.push({ key: "feedback", label: "Feedback", colorPalette: "purple" });
     }
   }
@@ -210,7 +223,24 @@ export function classifySubmissionActivationBroadcast(
  * review changes (issue #598) or when any matching submission becomes active, and reports when a
  * different submission becomes active (a new push arrived while this page is open).
  */
-export function useSubmissionHistory(submission: SubmissionWithGraderResultsAndFiles) {
+/**
+ * Header rows whose grading review the feedback lookup already reports as released. The lookup
+ * polls, so it can see a release whose realtime message this page missed.
+ */
+export function submissionIdsBehindFeedback(
+  rows: readonly Pick<SubmissionHeaderRow, "id" | "submission_reviews">[],
+  feedback: ReadonlyMap<number, Pick<GradedSubmissionSummary, "gradingReleased">> | undefined
+): number[] {
+  if (!feedback) return [];
+  return rows
+    .filter((row) => feedback.get(row.id)?.gradingReleased && !row.submission_reviews?.released)
+    .map((row) => row.id);
+}
+
+export function useSubmissionHistory(
+  submission: SubmissionWithGraderResultsAndFiles,
+  feedback?: ReadonlyMap<number, Pick<GradedSubmissionSummary, "gradingReleased">>
+) {
   const groupOrProfileFilter = ownerFilterForSubmission(submission);
   const invalidate = useInvalidate();
   const courseController = useCourseController();
@@ -247,6 +277,21 @@ export function useSubmissionHistory(submission: SubmissionWithGraderResultsAndF
   useRefetchOnReviewChange(
     activeId === undefined || activeId === submission.id ? [submission.id] : [submission.id, activeId]
   );
+
+  // Catch up with a release the feedback lookup saw first. Once per submission, so a row the
+  // refetch still returns unreleased (RLS, or a review unreleased again) cannot loop.
+  const refetchedForFeedback = useRef(new Set<number>());
+  const behindKey = submissionIdsBehindFeedback(rows, feedback).join(",");
+  useEffect(() => {
+    if (!behindKey) return;
+    const pending = behindKey
+      .split(",")
+      .map(Number)
+      .filter((id) => !refetchedForFeedback.current.has(id));
+    if (pending.length === 0) return;
+    pending.forEach((id) => refetchedForFeedback.current.add(id));
+    invalidate({ resource: "submissions", invalidates: ["list"] });
+  }, [behindKey, invalidate]);
 
   useEffect(() => {
     if (!courseController?.classRealTimeController) return;

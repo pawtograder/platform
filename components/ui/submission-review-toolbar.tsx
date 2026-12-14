@@ -35,6 +35,7 @@ import {
   useSubmission,
   useSubmissionController,
   useSubmissionReview,
+  useSubmissionReviews,
   useWritableSubmissionReviews
 } from "@/hooks/useSubmission";
 import {
@@ -846,16 +847,29 @@ function AssignedReviewHistory({ review_assignment_id }: { review_assignment_id:
   );
 }
 
-function CompletedReviewHistory({ excludeReviewAssignmentId }: { excludeReviewAssignmentId?: number }) {
+/**
+ * The viewer's review assignments on this submission whose reviews are complete. Students lose a
+ * completed self-review from the writable reviews, so without `review_assignment_id` in the URL
+ * this is the only thing left for the toolbar to show.
+ */
+function useCompletedReviewAssignmentIds(): number[] {
   const submission = useSubmission();
   const myAssignedReviews = useMyReviewAssignments(submission?.id);
+  const submissionReviews = useSubmissionReviews();
+  return useMemo(() => {
+    const completedReviewIds = new Set(
+      (submissionReviews ?? []).filter((r) => r.completed_at && r.completed_by).map((r) => r.id)
+    );
+    return myAssignedReviews.filter((ra) => completedReviewIds.has(ra.submission_review_id)).map((ra) => ra.id);
+  }, [myAssignedReviews, submissionReviews]);
+}
+
+function CompletedReviewHistory({ reviewAssignmentIds }: { reviewAssignmentIds: number[] }) {
   return (
     <>
-      {myAssignedReviews
-        .filter((ra) => ra.id !== excludeReviewAssignmentId)
-        .map((ra) => {
-          return <AssignedReviewHistory key={ra.id} review_assignment_id={ra.id} />;
-        })}
+      {reviewAssignmentIds.map((id) => (
+        <AssignedReviewHistory key={id} review_assignment_id={id} />
+      ))}
     </>
   );
 }
@@ -873,8 +887,14 @@ export default function SubmissionReviewToolbar() {
   const activeReviewAssignment = useReviewAssignment(activeReviewAssignmentId);
   const hasActiveIncompleteReview = activeReviewAssignment && !activeReviewAssignment.completed_at;
   const showsPicker = Boolean(writableReviews && writableReviews.length > 1);
+  const completedReviewAssignmentIds = useCompletedReviewAssignmentIds();
+  const historyIds = hasActiveIncompleteReview
+    ? []
+    : completedReviewAssignmentIds.filter(
+        (id) => !(activeReviewAssignment?.completed_at && id === activeReviewAssignmentId)
+      );
 
-  if (!ignoreAssignedReview && !showsPicker && !activeReviewAssignmentId) {
+  if (!ignoreAssignedReview && !showsPicker && !activeReviewAssignmentId && historyIds.length === 0) {
     return null;
   }
 
@@ -882,13 +902,7 @@ export default function SubmissionReviewToolbar() {
     <HStack gap={3} flexWrap="wrap" justifyContent="flex-end" data-testid="submission-review-controls">
       {showsPicker && <ActiveReviewPicker />}
       <ReviewAssignmentActions showsPicker={showsPicker} />
-      {!hasActiveIncompleteReview && (
-        <CompletedReviewHistory
-          excludeReviewAssignmentId={
-            activeReviewAssignment && activeReviewAssignment.completed_at ? activeReviewAssignmentId : undefined
-          }
-        />
-      )}
+      <CompletedReviewHistory reviewAssignmentIds={historyIds} />
     </HStack>
   );
 }

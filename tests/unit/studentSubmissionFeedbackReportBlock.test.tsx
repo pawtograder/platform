@@ -13,7 +13,11 @@ import {
   SubmissionNoticeChips,
   SubmissionNoticeStrip
 } from "@/components/submissions/submission-header-notices";
-import { StatusChips, submissionStatusChips } from "@/components/submissions/submission-switcher";
+import {
+  StatusChips,
+  submissionIdsBehindFeedback,
+  submissionStatusChips
+} from "@/components/submissions/submission-switcher";
 import { AssignmentFeedbackSummary } from "@/lib/studentSubmissionFeedback";
 import type { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
 
@@ -236,12 +240,66 @@ describe("submission header status chips (#1486)", () => {
         hideUnreleased: false,
         scoreProfileId: "a",
         totalPoints: 100,
-        feedbackSubmissionIds: new Set([7])
+        feedback: new Map([[7, { gradingReleased: false, score: null }]])
       }
     );
     expect(chips.find((c) => c.key === "graded")).toBeUndefined();
     expect(chips.find((c) => c.key === "ungraded")?.label).toBe("Not graded yet");
     expect(chips.find((c) => c.key === "feedback")?.label).toBe("Feedback");
+  });
+
+  it("trusts a grading release the feedback lookup saw before the header refetched (#1486 R5)", () => {
+    const staleUnreleased = {
+      completed_at: null,
+      released: false,
+      total_score: 0,
+      per_student_grading_totals: null,
+      individual_scores: null
+    } as unknown as SubmissionStatusChipsReview;
+    const feedback = new Map([[7, { gradingReleased: true, score: 88 }]]);
+    const sub = { id: 7, is_active: true, is_not_graded: false, submission_reviews: staleUnreleased };
+
+    const studentChips = submissionStatusChips(sub, {
+      isStaff: false,
+      hideUnreleased: false,
+      scoreProfileId: "a",
+      totalPoints: 100,
+      feedback
+    });
+    expect(studentChips.map((c) => c.key)).toEqual(["active", "graded"]);
+    expect(studentChips.find((c) => c.key === "graded")).toMatchObject({ label: "Graded 88/100", hasGrade: true });
+
+    const staffChips = submissionStatusChips(
+      { ...sub, submission_reviews: { ...staleUnreleased, completed_at: "2026-12-01T00:00:00Z", total_score: 88 } },
+      { isStaff: true, hideUnreleased: false, scoreProfileId: "a", totalPoints: 100, feedback }
+    );
+    expect(staffChips.find((c) => c.key === "unreleased")).toBeUndefined();
+
+    // No header row at all yet (a review the header query hasn't returned).
+    const noReviewChips = submissionStatusChips(
+      { id: 7, is_active: false, is_not_graded: false, submission_reviews: null },
+      { isStaff: false, hideUnreleased: false, scoreProfileId: "a", totalPoints: null, feedback }
+    );
+    expect(noReviewChips.map((c) => c.label)).toEqual(["Graded 88"]);
+  });
+
+  it("lists header rows that lag a release the feedback lookup reports", () => {
+    const review = (released: boolean) =>
+      ({ released, completed_at: null, total_score: 0 }) as unknown as SubmissionStatusChipsReview;
+    const rows = [
+      { id: 1, submission_reviews: review(false) },
+      { id: 2, submission_reviews: review(true) },
+      { id: 3, submission_reviews: null },
+      { id: 4, submission_reviews: review(false) }
+    ];
+    const feedback = new Map([
+      [1, { gradingReleased: true }],
+      [2, { gradingReleased: true }],
+      [3, { gradingReleased: true }],
+      [4, { gradingReleased: false }]
+    ]);
+    expect(submissionIdsBehindFeedback(rows, feedback)).toEqual([1, 3]);
+    expect(submissionIdsBehindFeedback(rows, undefined)).toEqual([]);
   });
 
   it("blocks the graded chip and leaves the others readable", () => {

@@ -10,6 +10,10 @@ import { ignoreAssignedReviewParams } from "@/lib/ignoreAssignedReviewParams";
 const mockState = {
   isStudent: false,
   ignore: false,
+  activeReviewAssignmentId: 5 as number | undefined,
+  writableReviews: [{ id: 11, rubric_id: 9 }] as { id: number; rubric_id: number }[],
+  myReviewAssignments: [] as { id: number; rubric_id: number; submission_review_id: number }[],
+  submissionReviews: [] as { id: number; completed_at: string | null; completed_by: string | null }[],
   setIgnore: jest.fn((value: boolean) => {
     mockState.ignore = value;
   })
@@ -30,8 +34,9 @@ const mockNoReviews: never[] = [];
 
 jest.mock("@/hooks/useAssignment", () => ({
   useAssignmentController: () => ({}),
-  useMyReviewAssignments: () => mockNoReviews,
-  useReviewAssignment: (id?: number) => (id === 5 ? mockReviewAssignment : undefined),
+  useMyReviewAssignments: () => mockState.myReviewAssignments,
+  useReviewAssignment: (id?: number) =>
+    id === 5 ? mockReviewAssignment : mockState.myReviewAssignments.find((ra) => ra.id === id),
   useReviewAssignmentRubricParts: () => mockParts,
   useRubricById: () => mockRubric,
   useRubricChecksByRubric: () => mockNoReviews,
@@ -52,11 +57,12 @@ jest.mock("@/hooks/useSubmission", () => ({
   useAllCommentsForReview: () => mockNoReviews,
   useSubmission: () => mockSubmission,
   useSubmissionController: () => ({}),
-  useSubmissionReview: () => undefined,
-  useWritableSubmissionReviews: () => [mockActiveReview]
+  useSubmissionReview: (id?: number) => mockState.submissionReviews.find((r) => r.id === id),
+  useSubmissionReviews: () => mockState.submissionReviews,
+  useWritableSubmissionReviews: () => mockState.writableReviews
 }));
 jest.mock("@/hooks/useSubmissionReview", () => ({
-  useActiveReviewAssignmentId: () => 5,
+  useActiveReviewAssignmentId: () => mockState.activeReviewAssignmentId,
   useActiveSubmissionReview: () => mockActiveReview,
   useActiveSubmissionReviewId: () => 11,
   useIgnoreAssignedReview: () => mockState.ignore,
@@ -81,6 +87,10 @@ function renderToolbar() {
 beforeEach(() => {
   mockState.isStudent = false;
   mockState.ignore = false;
+  mockState.activeReviewAssignmentId = 5;
+  mockState.writableReviews = [mockActiveReview];
+  mockState.myReviewAssignments = [];
+  mockState.submissionReviews = [];
   mockState.setIgnore.mockClear();
 });
 
@@ -105,6 +115,31 @@ describe("SubmissionReviewToolbar on a completed part assignment", () => {
     renderToolbar();
     expect(screen.getByText(/Grading completed on/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "View + Grade Full Rubric" })).toBeNull();
+  });
+});
+
+describe("SubmissionReviewToolbar without review_assignment_id in the URL (#1486 R5)", () => {
+  beforeEach(() => {
+    // A student back on their submission after completing the self-review: no active assignment,
+    // and the completed self-review is no longer writable, so there is no picker.
+    mockState.isStudent = true;
+    mockState.activeReviewAssignmentId = undefined;
+    mockState.writableReviews = [];
+  });
+
+  it("still shows the completed self-review", () => {
+    mockState.myReviewAssignments = [{ id: 21, rubric_id: 9, submission_review_id: 31 }];
+    mockState.submissionReviews = [{ id: 31, completed_at: "2026-12-01T12:00:00Z", completed_by: "student-profile" }];
+    renderToolbar();
+    expect(screen.getByTestId("submission-review-controls")).toBeTruthy();
+    expect(screen.getByText(/Grading completed on/)).toBeTruthy();
+  });
+
+  it("renders nothing when there is no completed review to show", () => {
+    mockState.myReviewAssignments = [{ id: 21, rubric_id: 9, submission_review_id: 31 }];
+    mockState.submissionReviews = [{ id: 31, completed_at: null, completed_by: null }];
+    renderToolbar();
+    expect(screen.queryByTestId("submission-review-controls")).toBeNull();
   });
 });
 
