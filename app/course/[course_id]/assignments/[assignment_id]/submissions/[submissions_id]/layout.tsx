@@ -2212,8 +2212,11 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
     () => new Map((feedbackSummary?.graded ?? []).map((g) => [g.submissionId, g])),
     [feedbackSummary]
   );
-  const submissionHistory = useSubmissionHistory(submission, feedbackBySubmissionId);
   const scoreProfileId = isGraderOrInstructor ? submission.profile_id : viewerProfileId;
+  const submissionHistory = useSubmissionHistory(submission, feedbackBySubmissionId, {
+    scoreProfileId,
+    feedbackActive: activeSubmission
+  });
   const chipsFor = useCallback(
     (sub: Parameters<typeof submissionStatusChips>[0]) =>
       submissionStatusChips(sub, {
@@ -2226,22 +2229,38 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
     [isGraderOrInstructor, viewerIsReadOnly, scoreProfileId, assignment.total_points, feedbackBySubmissionId]
   );
   const currentRow = submissionHistory.rows.find((row) => row.id === submission.id);
+  // If the polled feedback lookup already reports a different active submission for the same
+  // student/group, do not treat this submission as active (or offer Finalize Submission Early)
+  // while the header history query catches up.
+  const feedbackActiveForSameOwner =
+    activeSubmission && (activeSubmission.assignmentGroupId ?? null) === (submission.assignment_group_id ?? null)
+      ? activeSubmission
+      : null;
+  const feedbackReportsDifferentActive = Boolean(
+    feedbackActiveForSameOwner && feedbackActiveForSameOwner.submissionId !== submission.id
+  );
   // The history refetches when another push becomes active; the submission detail does not. Gate on
-  // the refreshed row, or the page would offer Finalize (which acts on whichever submission is
-  // active, not this one) on a submission the switcher already shows as previous.
-  const isViewedSubmissionActive = currentRow ? currentRow.is_active : submission.is_active;
+  // the refreshed row and the feedback lookup, or the page would offer Finalize (which acts on
+  // whichever submission is active, not this one) on a submission that is no longer active.
+  const isViewedSubmissionActive =
+    !feedbackReportsDifferentActive && (currentRow ? currentRow.is_active : submission.is_active);
   // Until the history loads, show only what the submission row itself says, never "Not graded yet".
   const currentChips = currentRow
-    ? chipsFor(currentRow)
-    : chipsFor({ id: submission.id, is_active: submission.is_active, is_not_graded: submission.is_not_graded }).filter(
-        (chip) => chip.key === "active" || chip.key === "not-graded"
-      );
+    ? chipsFor(feedbackReportsDifferentActive ? { ...currentRow, is_active: false } : currentRow)
+    : chipsFor({
+        id: submission.id,
+        is_active: isViewedSubmissionActive,
+        is_not_graded: submission.is_not_graded
+      }).filter((chip) => chip.key === "active" || chip.key === "not-graded");
   const activeRow = submissionHistory.rows.find((row) => row.is_active);
-  const activeRef = activeRow
-    ? { id: activeRow.id, ordinal: activeRow.ordinal }
-    : activeSubmission
-      ? { id: activeSubmission.submissionId, ordinal: activeSubmission.ordinal }
-      : null;
+  const activeRef =
+    feedbackReportsDifferentActive && (!activeRow || activeRow.id === submission.id)
+      ? { id: feedbackActiveForSameOwner!.submissionId, ordinal: feedbackActiveForSameOwner!.ordinal }
+      : activeRow
+        ? { id: activeRow.id, ordinal: activeRow.ordinal }
+        : activeSubmission
+          ? { id: activeSubmission.submissionId, ordinal: activeSubmission.ordinal }
+          : null;
   const goToActive =
     activeRef && activeRef.id !== submission.id
       ? {
@@ -2262,7 +2281,10 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
       action: goToActive
     });
   } else if (!isViewedSubmissionActive) {
-    const activeGrade = activeRow ? chipsFor(activeRow).find((chip) => chip.key === "graded") : undefined;
+    const activeGrade =
+      activeRow && activeRow.id === activeRef?.id
+        ? chipsFor(activeRow).find((chip) => chip.key === "graded")
+        : undefined;
     const owner = isGraderOrInstructor ? "The student's" : "Your";
     headerNotices.push({
       id: "previous",

@@ -51,7 +51,7 @@ describe("summarizeStudentSubmissionFeedback", () => {
       ],
       "student"
     ).get(10)!;
-    expect(summary.active).toEqual({ submissionId: 3, ordinal: 3, hasFeedback: false });
+    expect(summary.active).toEqual({ submissionId: 3, ordinal: 3, hasFeedback: false, assignmentGroupId: null });
     expect(summary.graded.map((g) => g.ordinal)).toEqual([2, 1]);
     expect(summary.latestPriorGraded).toMatchObject({ submissionId: 2, score: 80 });
   });

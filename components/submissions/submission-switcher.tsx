@@ -105,14 +105,13 @@ export function submissionStatusChips(
   if ((review && (review.released || review.completed_at)) || releasedPerFeedback) {
     // Staff on a group submission have no one student (profile_id is null): a split-graded review
     // then has no single score, so the chip says "Graded" without one. A header row that has not
-    // caught up with the release takes its score from the feedback lookup instead.
+    // caught up with a release or score update takes its score from the feedback lookup instead.
     const headerReleased = Boolean(review?.released);
+    const headerScore = review ? displayedGradingScore(review, opts.scoreProfileId) : null;
     const score =
-      releasedPerFeedback && !headerReleased
+      releasedPerFeedback && (!headerReleased || (feedback?.score != null && feedback.score !== headerScore))
         ? (feedback?.score ?? null)
-        : review
-          ? displayedGradingScore(review, opts.scoreProfileId)
-          : null;
+        : headerScore;
     const total = opts.totalPoints ?? null;
     chips.push({
       key: "graded",
@@ -224,30 +223,48 @@ export function classifySubmissionActivationBroadcast(
  * different submission becomes active (a new push arrived while this page is open).
  */
 /**
- * Header rows whose grading review the feedback lookup already reports as released. The lookup
- * polls, so it can see a release whose realtime message this page missed.
+ * Header rows whose grading review lags the feedback lookup (newly released, or released score
+ * updated after a missed realtime message).
  */
 export function submissionIdsBehindFeedback(
   rows: readonly Pick<SubmissionHeaderRow, "id" | "submission_reviews">[],
-  feedback: ReadonlyMap<number, Pick<GradedSubmissionSummary, "gradingReleased">> | undefined
+  feedback:
+    | ReadonlyMap<number, Pick<GradedSubmissionSummary, "gradingReleased"> & { score?: number | null }>
+    | undefined,
+  scoreProfileId?: string | null
 ): number[] {
   if (!feedback) return [];
   return rows
-    .filter((row) => feedback.get(row.id)?.gradingReleased && !row.submission_reviews?.released)
+    .filter((row) => {
+      const entry = feedback.get(row.id);
+      if (!entry?.gradingReleased) return false;
+      if (!row.submission_reviews?.released) return true;
+      if (entry.score == null) return false;
+      return displayedGradingScore(row.submission_reviews, scoreProfileId) !== entry.score;
+    })
     .map((row) => row.id);
 }
 
 export function useSubmissionHistory(
   submission: SubmissionWithGraderResultsAndFiles,
-  feedback?: ReadonlyMap<number, Pick<GradedSubmissionSummary, "gradingReleased">>
+  feedback?: ReadonlyMap<number, Pick<GradedSubmissionSummary, "gradingReleased" | "score">>,
+  options?: {
+    scoreProfileId?: string | null;
+    feedbackActive?: { submissionId: number; assignmentGroupId?: number | null } | null;
+  }
 ) {
   const groupOrProfileFilter = ownerFilterForSubmission(submission);
   const invalidate = useInvalidate();
   const courseController = useCourseController();
   const [hasNewSubmission, setHasNewSubmission] = useState(false);
 
+  const refetchedForFeedback = useRef(new Set<string>());
+  const refetchedForActive = useRef(new Set<number>());
+
   useEffect(() => {
     setHasNewSubmission(false);
+    refetchedForFeedback.current.clear();
+    refetchedForActive.current.clear();
   }, [submission.id]);
 
   const { data, isLoading } = useList<SubmissionHeaderRow>({
@@ -278,20 +295,37 @@ export function useSubmissionHistory(
     activeId === undefined || activeId === submission.id ? [submission.id] : [submission.id, activeId]
   );
 
-  // Catch up with a release the feedback lookup saw first. Once per submission, so a row the
-  // refetch still returns unreleased (RLS, or a review unreleased again) cannot loop.
-  const refetchedForFeedback = useRef(new Set<number>());
-  const behindKey = submissionIdsBehindFeedback(rows, feedback).join(",");
+  // Catch up with a release or score correction the feedback lookup saw first. Once per
+  // (submission, score) pair, so a row the refetch still returns stale cannot loop.
+  const behindTokens = submissionIdsBehindFeedback(rows, feedback, options?.scoreProfileId)
+    .map((id) => `${id}:${feedback?.get(id)?.score ?? "null"}`)
+    .join(",");
   useEffect(() => {
-    if (!behindKey) return;
-    const pending = behindKey
-      .split(",")
-      .map(Number)
-      .filter((id) => !refetchedForFeedback.current.has(id));
+    if (!behindTokens) return;
+    const pending = behindTokens.split(",").filter((token) => !refetchedForFeedback.current.has(token));
     if (pending.length === 0) return;
-    pending.forEach((id) => refetchedForFeedback.current.add(id));
+    pending.forEach((token) => refetchedForFeedback.current.add(token));
     invalidate({ resource: "submissions", invalidates: ["list"] });
-  }, [behindKey, invalidate]);
+  }, [behindTokens, invalidate]);
+
+  // Catch up when the feedback lookup discovers a different active submission for the same owner
+  // after a missed realtime activation broadcast.
+  const feedbackActiveSameOwner =
+    options?.feedbackActive &&
+    (options.feedbackActive.assignmentGroupId ?? null) === (submission.assignment_group_id ?? null)
+      ? options.feedbackActive
+      : null;
+  const feedbackActiveId = feedbackActiveSameOwner?.submissionId;
+  useEffect(() => {
+    if (isLoading || feedbackActiveId == null) return;
+    if (activeId === feedbackActiveId) return;
+    if (refetchedForActive.current.has(feedbackActiveId)) return;
+    refetchedForActive.current.add(feedbackActiveId);
+    if (activeId === submission.id && feedbackActiveId !== submission.id) {
+      setHasNewSubmission(true);
+    }
+    invalidate({ resource: "submissions", invalidates: ["list"] });
+  }, [isLoading, feedbackActiveId, activeId, submission.id, invalidate]);
 
   useEffect(() => {
     if (!courseController?.classRealTimeController) return;

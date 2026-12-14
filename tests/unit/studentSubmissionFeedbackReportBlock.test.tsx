@@ -18,6 +18,7 @@ import {
   submissionIdsBehindFeedback,
   submissionStatusChips
 } from "@/components/submissions/submission-switcher";
+import { submissionUrl } from "@/app/course/[course_id]/assignments/[assignment_id]/submissions/[submissions_id]/utils";
 import { AssignmentFeedbackSummary } from "@/lib/studentSubmissionFeedback";
 import type { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
 
@@ -300,6 +301,55 @@ describe("submission header status chips (#1486)", () => {
     ]);
     expect(submissionIdsBehindFeedback(rows, feedback)).toEqual([1, 3]);
     expect(submissionIdsBehindFeedback(rows, undefined)).toEqual([]);
+  });
+
+  it("reconciles a corrected released score when the feedback lookup is newer than the header (#1486 R6)", () => {
+    const staleReleased = {
+      completed_at: "2026-12-01T00:00:00Z",
+      released: true,
+      total_score: 70,
+      per_student_grading_totals: null,
+      individual_scores: null
+    } as unknown as SubmissionStatusChipsReview;
+    const feedback = new Map([[7, { gradingReleased: true, score: 85 }]]);
+    const sub = { id: 7, is_active: true, is_not_graded: false, submission_reviews: staleReleased };
+
+    const chips = submissionStatusChips(sub, {
+      isStaff: false,
+      hideUnreleased: false,
+      scoreProfileId: "a",
+      totalPoints: 100,
+      feedback
+    });
+    expect(chips.find((c) => c.key === "graded")).toMatchObject({ label: "Graded 85/100", hasGrade: true });
+    expect(submissionIdsBehindFeedback([{ id: 7, submission_reviews: staleReleased }], feedback, "a")).toEqual([7]);
+
+    const matchingFeedback = new Map([[7, { gradingReleased: true, score: 70 }]]);
+    expect(submissionIdsBehindFeedback([{ id: 7, submission_reviews: staleReleased }], matchingFeedback, "a")).toEqual(
+      []
+    );
+  });
+
+  it("preserves the staff /grade/assignments route in submissionUrl when graderInterface is true (#1486 R6)", () => {
+    expect(
+      submissionUrl({
+        courseId: 10,
+        assignmentId: 20,
+        submissionId: 30,
+        subPage: "files",
+        reviewAssignmentId: 40,
+        graderInterface: true
+      })
+    ).toBe("/course/10/grade/assignments/20/submissions/30/files?review_assignment_id=40");
+    expect(
+      submissionUrl({
+        courseId: 10,
+        assignmentId: 20,
+        submissionId: 30,
+        subPage: null,
+        graderInterface: false
+      })
+    ).toBe("/course/10/assignments/20/submissions/30");
   });
 
   it("blocks the graded chip and leaves the others readable", () => {

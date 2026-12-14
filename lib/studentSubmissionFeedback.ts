@@ -50,7 +50,7 @@ export type AssignmentFeedbackSummary = {
   assignmentId: number;
   /** The assignment's point total, the denominator for a submission's grading score. */
   totalPoints: number | null;
-  active: { submissionId: number; ordinal: number; hasFeedback: boolean } | null;
+  active: { submissionId: number; ordinal: number; hasFeedback: boolean; assignmentGroupId?: number | null } | null;
   /** Every submission with released feedback, newest first by creation time. */
   graded: GradedSubmissionSummary[];
   /**
@@ -153,7 +153,8 @@ export function summarizeStudentSubmissionFeedback(
       summary.active = {
         submissionId: row.submission_id,
         ordinal: row.ordinal,
-        hasFeedback: row.has_released_feedback
+        hasFeedback: row.has_released_feedback,
+        assignmentGroupId: row.assignment_group_id
       };
     }
     if (row.has_released_feedback) {
