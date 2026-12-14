@@ -5102,6 +5102,32 @@ export async function isUserInOrg(github_username: string, org: string) {
   }
 }
 
+/**
+ * The account's membership in `org` as GitHub reports it now, or null when GitHub has none (404).
+ * Unlike {@link isUserInOrg}, this returns the membership `state` (active or pending) and the
+ * account id, so a caller can tell a pending invitation from a membership, and tell when a reused
+ * login belongs to a different account. Other errors throw.
+ */
+export async function getOrgMembershipIfExists(
+  org: string,
+  github_username: string
+): Promise<{ state?: string | null; user?: { id?: number | null } | null } | null> {
+  const octokit = await getOctoKit(org);
+  if (!octokit) {
+    throw new Error("No octokit found for organization " + org);
+  }
+  try {
+    const { data } = await octokit.request("GET /orgs/{org}/memberships/{username}", {
+      org,
+      username: github_username
+    });
+    return { state: data.state, user: data.user ? { id: Number(data.user.id) } : null };
+  } catch (error: unknown) {
+    if ((error as { status?: number })?.status === 404) return null;
+    throw error;
+  }
+}
+
 export async function enqueueSyncRepoPermissions({
   class_id,
   course_slug,

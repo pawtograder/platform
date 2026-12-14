@@ -2143,6 +2143,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "user_roles.class_section_id": "none",
   "user_roles.disabled": "none",
   "user_roles.github_org_confirmed": "none",
+  "user_roles.github_org_left_at": "none",
   "user_roles.id": "none",
   "user_roles.invitation_date": "none",
   "user_roles.invitation_id": "none",
@@ -2494,6 +2495,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // UNCERTAIN: $.error is SQLERRM from a WHEN OTHERS handler and is marked free_text to be safe.
   clear_incomplete_assignments_for_user: { $: "none", "$.error": "free_text" },
   clear_org_membership_and_repair: "none",
+  clear_org_self_departure_and_repair: "none",
   // UNCERTAIN: $.error is SQLERRM from a WHEN OTHERS handler and is marked free_text to be safe. Its raised messages contain only ids.
   clear_unfinished_review_assignments: { $: "none", "$.error": "free_text" },
   cli_import_submission_comments_batch: "none",
