@@ -4,7 +4,7 @@
  * RecoverEmptyRejections.ts - re-ingest push-direct submissions that were wrongly rejected as
  * "identical to the starter code".
  *
- * Why this exists: the push-direct path (github-repo-webhook, repo-only assignments) decides
+ * Why this exists: the push-direct path (PushDirectSubmission.ts, repo-only assignments) decides
  * emptiness by hashing only the files matched by the autograder's `submissionFiles` globs and
  * comparing that against `assignment_handout_file_hashes`. When those globs do not cover the files
  * students actually edit (e.g. the template default of java/arr/py/md on a TypeScript project), every
@@ -21,19 +21,25 @@
  *      (the grader-repo push only reseeds the latest one); with --apply, stale rows are rewritten.
  *   3. With --apply, re-ingests each non-empty one into the SAME submission row, so its ordinal,
  *      created_at (the original push time) and grading review are preserved, then clears
- *      is_empty_submission and deletes the rejection marker. Genuinely empty pushes stay rejected.
+ *      is_empty_submission and ingestion_pending. Genuinely empty pushes stay rejected.
  *   4. With --apply, makes each affected submitter's newest gradeable push the active one, which is
  *      what the webhook would have done had the pushes been accepted. This also replaces a rejected,
  *      fileless row that someone activated by hand, and a fileless "grade anyway" stub. The swap
- *      runs in one transaction (submission_set_active_service), so the review-assignment trigger
- *      follows it to the new row.
+ *      runs in one transaction through `submission_promote_to_active` (with conditional CAS against
+ *      the observed active row so concurrent newer pushes or manual activations are never
+ *      overwritten, and so the deferred review-assignment deactivation trigger moves/reopens
+ *      review assignments and unreleases any reopened grading review). Individual activation is
+ *      skipped if the student has since moved into an assignment group.
+ *   5. Only after activation reconciliation succeeds does it delete the recovered rows'
+ *      `empty_submission` rejection markers, so any failure or interruption before completion leaves
+ *      the submitter discoverable on re-run.
  *
  * Deadlines are not re-checked: the webhook applies its deadline gate before inserting, so every
  * row this script touches was already on time when it was pushed.
  *
- * Safe to re-run. The rejection marker is removed only after ingestion succeeds, and files left by
- * an interrupted run are cleared before re-ingesting, so a second run picks up where the first
- * stopped.
+ * Safe to re-run. Rejection markers are removed only after both ingestion and activation succeed,
+ * and files left by an interrupted run are cleared before re-ingesting, so a second run picks up
+ * where the first stopped.
  *
  * Usage:
  *   # Dry run (default): report what would be recovered, write nothing
@@ -60,31 +66,30 @@ import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import micromatch from "npm:micromatch";
 import { Buffer } from "node:buffer";
-import { Open as openZip } from "npm:unzipper";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 import { PawtograderConfig } from "../_shared/PawtograderYml.d.ts";
 import { cloneRepository } from "../_shared/GitHubWrapper.ts";
 import {
-  computeCombinedHashFromFileHashes,
   computeHandoutFileHashesForCommit,
   describeHandoutSeedResult,
   HandoutHashCaches,
-  seedHandoutFileHashes,
-  sha256Hex
+  seedHandoutFileHashes
 } from "../_shared/handoutFileHashes.ts";
 import {
+  computeEmptyCheckHashFromZip,
   ingestSubmissionFilesFromZip,
   SubmissionFileTooLargeError,
-  SubmissionTooLargeError
+  SubmissionTooLargeError,
+  type ZipSizeLimits
 } from "../_shared/SubmissionIngestion.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
 
 /* eslint-disable no-console */
 
-/** Mirrors REJECTION_ERROR_TYPES in github-repo-webhook: rows carrying these are never promoted. */
+/** Mirrors REJECTION_ERROR_TYPES in PushDirectSubmission.ts: rows carrying these are never promoted. */
 const REJECTION_ERROR_TYPES = new Set(["file_too_large", "submission_too_large", "empty_submission", "after_due_date"]);
 
-type Submission = Pick<
+export type Submission = Pick<
   Database["public"]["Tables"]["submissions"]["Row"],
   | "id"
   | "class_id"
@@ -101,25 +106,43 @@ type Submission = Pick<
 /** PostgREST caps every response at max_rows (1000), silently. Page anything that can exceed it. */
 const PAGE_SIZE = 1000;
 
-type Outcome = "recovered" | "would_recover" | "still_empty" | "unknown" | "too_large" | "error";
+export type Outcome = "recovered" | "would_recover" | "still_empty" | "unknown" | "too_large" | "error";
 
-function parseArgs(argv: string[]) {
+export type ParsedArgs = { assignmentId: number; apply: boolean; repo?: string };
+
+export function parseArgs(argv: string[]): ParsedArgs {
   const opts: { assignmentId?: number; apply: boolean; repo?: string } = { apply: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "--apply") opts.apply = true;
-    else if (arg === "--repo") opts.repo = argv[++i];
-    else if (opts.assignmentId === undefined && /^\d+$/.test(arg)) opts.assignmentId = Number(arg);
-    else throw new Error(`Unrecognized argument: ${arg}`);
+    if (arg === "--apply") {
+      opts.apply = true;
+    } else if (arg === "--repo" || arg.startsWith("--repo=")) {
+      if (opts.repo !== undefined) {
+        throw new Error("Duplicate --repo argument");
+      }
+      const value = arg === "--repo" ? argv[++i] : arg.slice("--repo=".length);
+      if (!value || value.trim() === "" || value.startsWith("-")) {
+        throw new Error("--repo requires a non-empty <owner>/<repo> value");
+      }
+      opts.repo = value;
+    } else if (opts.assignmentId === undefined && /^\d+$/.test(arg)) {
+      const id = Number(arg);
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        throw new Error(`Invalid assignment_id: ${arg}`);
+      }
+      opts.assignmentId = id;
+    } else {
+      throw new Error(`Unrecognized argument: ${arg}`);
+    }
   }
   if (opts.assignmentId === undefined) {
     throw new Error("Usage: RecoverEmptyRejections.ts <assignment_id> [--repo owner/name] [--apply]");
   }
-  return opts as { assignmentId: number; apply: boolean; repo?: string };
+  return opts as ParsedArgs;
 }
 
 /** Submitter key, scoped exactly like the one-active-submission unique indexes. */
-function submitterKey(s: Pick<Submission, "assignment_group_id" | "profile_id">): string {
+export function submitterKey(s: Pick<Submission, "assignment_group_id" | "profile_id">): string {
   return s.assignment_group_id ? `group:${s.assignment_group_id}` : `profile:${s.profile_id}`;
 }
 
@@ -165,23 +188,6 @@ async function loadRejections(supabase: SupabaseClient<Database>, ids: number[])
   return out;
 }
 
-/**
- * The emptiness hash exactly as ingestSubmissionFilesFromZip computes it (zipball top directory
- * stripped, per-file sha256, narrowed to the submissionFiles globs), without writing anything.
- * Returns null when the narrowed set is empty, which ingestion reports as "not empty".
- */
-async function narrowedHash(zipBuffer: Buffer, matcher: (p: string) => boolean): Promise<string | null> {
-  const zip = await openZip.buffer(zipBuffer);
-  const hashes: Record<string, string> = {};
-  for (const f of zip.files as { path: string; type: string; buffer: () => Promise<Buffer> }[]) {
-    if (f.type !== "File") continue;
-    const rel = f.path.split("/").slice(1).join("/");
-    if (rel === "" || !matcher(rel)) continue;
-    hashes[rel] = sha256Hex(await f.buffer());
-  }
-  return Object.keys(hashes).length === 0 ? null : computeCombinedHashFromFileHashes(hashes);
-}
-
 /** Remove a submission's files (storage blobs first, since the rows are the only record of the keys). */
 async function clearFiles(supabase: SupabaseClient<Database>, submissionId: number) {
   const bins = await fetchAll((from, to) =>
@@ -203,24 +209,50 @@ async function clearFiles(supabase: SupabaseClient<Database>, submissionId: numb
   if (error) throw error;
 }
 
-async function recoverOne(
+/** Delete `empty_submission` rejection markers for recovered rows in chunks. */
+export async function clearEmptySubmissionMarkers(
+  supabase: SupabaseClient<Database>,
+  submissionIds: number[]
+): Promise<void> {
+  for (let i = 0; i < submissionIds.length; i += 100) {
+    const chunk = submissionIds.slice(i, i + 100);
+    const { error } = await supabase
+      .from("workflow_run_error")
+      .delete()
+      .in("submission_id", chunk)
+      .eq("data->>error_type", "empty_submission");
+    if (error) throw error;
+  }
+}
+
+export type RecoverOneContext = {
+  assignmentId: number;
+  matcher: (p: string) => boolean;
+  handoutHashes: Set<string>;
+  apply: boolean;
+  cloneRepo?: (repo: string, sha: string, scope: Sentry.Scope) => Promise<Buffer>;
+  zipLimits?: ZipSizeLimits;
+};
+
+export async function recoverOne(
   supabase: SupabaseClient<Database>,
   sub: Submission,
-  ctx: {
-    assignmentId: number;
-    matcher: (p: string) => boolean;
-    handoutHashes: Set<string>;
-    apply: boolean;
-  }
+  ctx: RecoverOneContext
 ): Promise<Outcome> {
   const scope = new Sentry.Scope();
   scope.setTag("script", "RecoverEmptyRejections");
   scope.setTag("submission_id", String(sub.id));
-  const zipBuffer = await cloneRepository(sub.repository!, sub.sha!, scope);
+  const clone = ctx.cloneRepo ?? cloneRepository;
+  const zipBuffer = await clone(sub.repository!, sub.sha!, scope);
 
   if (!ctx.apply) {
-    const hash = await narrowedHash(zipBuffer, ctx.matcher);
-    return hash !== null && ctx.handoutHashes.has(hash) ? "still_empty" : "would_recover";
+    try {
+      const hash = await computeEmptyCheckHashFromZip(zipBuffer, ctx.matcher, ctx.zipLimits);
+      return hash !== null && ctx.handoutHashes.has(hash) ? "still_empty" : "would_recover";
+    } catch (e) {
+      if (e instanceof SubmissionTooLargeError || e instanceof SubmissionFileTooLargeError) return "too_large";
+      throw e;
+    }
   }
 
   // Leftovers from an interrupted run would collide with the re-ingest.
@@ -250,37 +282,59 @@ async function recoverOne(
     return isEmpty === true ? "still_empty" : "unknown";
   }
 
-  const { error: flagErr } = await supabase.from("submissions").update({ is_empty_submission: false }).eq("id", sub.id);
+  // Mark the row complete and non-empty. Its `empty_submission` workflow_run_error marker is
+  // intentionally retained until activation reconciliation succeeds so a transient activation
+  // failure or crash still leaves this submitter discoverable on re-run.
+  const { error: flagErr } = await supabase
+    .from("submissions")
+    .update({ is_empty_submission: false, ingestion_pending: false })
+    .eq("id", sub.id);
   if (flagErr) throw flagErr;
-  // Last, so an interruption before this point leaves the row a recognisable rejection that the
-  // next run picks up again.
-  const { error: markerErr } = await supabase
-    .from("workflow_run_error")
-    .delete()
-    .eq("submission_id", sub.id)
-    .eq("data->>error_type", "empty_submission");
-  if (markerErr) throw markerErr;
   return "recovered";
 }
 
 /**
- * Make the submitter's newest gradeable push active. Gradeable = no rejection marker and not
- * #NOT-GRADED. Only real pushes (a sha) qualify: a "grade anyway" stub from
- * create_manual_submission_internal is fileless but always has the highest ordinal, so counting it
- * would leave exactly the students this incident stranded graded on nothing.
+ * Make the submitter's newest gradeable push active. Gradeable = no rejection marker, not
+ * #NOT-GRADED, and not ingestion_pending. Only real pushes (a sha) qualify: a "grade anyway" stub
+ * from create_manual_submission_internal is fileless but always has the highest ordinal, so
+ * counting it would leave exactly the students this incident stranded graded on nothing.
+ *
+ * Uses `submission_promote_to_active` in conditional mode (`p_expected_active_submission_id`):
+ * - demotes the observed active row and promotes `desired` in one transaction under the full
+ *   submitter lock order, so the deferred deactivation trigger sees the active successor (moving
+ *   and reopening review assignments and unreleasing any reopened grading review);
+ * - refuses with `'superseded'` if a newer push or concurrent activation took the active slot
+ *   after our scan, avoiding rolling a student back to older code.
+ *
+ * Skips individual activation if the student has since joined an assignment group (where
+ * `trg_guard_individual_active_when_in_group` forbids activating an individual row).
  */
-async function reconcileActive(
+export async function reconcileActive(
   supabase: SupabaseClient<Database>,
   assignmentId: number,
   sample: Submission,
   apply: boolean,
-  /** Dry run only: ids that --apply would recover, treated as no longer rejected. */
+  /** Ids recovered in this run (dry-run or apply before marker cleanup), treated as no longer rejected. */
   assumeRecovered: Set<number>
 ): Promise<string> {
+  if (!sample.assignment_group_id && sample.profile_id) {
+    const { data: membership, error: memberErr } = await supabase
+      .from("assignment_groups_members")
+      .select("assignment_group_id")
+      .eq("assignment_id", assignmentId)
+      .eq("profile_id", sample.profile_id)
+      .limit(1)
+      .maybeSingle();
+    if (memberErr) throw memberErr;
+    if (membership) {
+      return `skipped individual activation (student is now in group ${membership.assignment_group_id})`;
+    }
+  }
+
   const rows = await fetchAll((from, to) => {
     const q = supabase
       .from("submissions")
-      .select("id, ordinal, is_active, is_not_graded, sha")
+      .select("id, ordinal, is_active, is_not_graded, ingestion_pending, sha")
       .eq("assignment_id", assignmentId);
     const scoped = sample.assignment_group_id
       ? q.eq("assignment_group_id", sample.assignment_group_id)
@@ -293,7 +347,9 @@ async function reconcileActive(
   );
   for (const id of assumeRecovered) rejections.delete(id);
   const current = rows.find((r) => r.is_active);
-  const desired = rows.find((r) => r.sha && !r.is_not_graded && !rejections.has(r.id));
+  const desired = rows.find(
+    (r) => r.sha && !r.is_not_graded && (!r.ingestion_pending || assumeRecovered.has(r.id)) && !rejections.has(r.id)
+  );
 
   const describe = (r?: { id: number; ordinal: number; sha: string | null }) =>
     r ? `#${r.ordinal} (${r.id}${rejections.has(r.id) ? ", rejected" : ""}${r.sha ? "" : ", manual stub"})` : "none";
@@ -302,11 +358,74 @@ async function reconcileActive(
   const change = `active ${describe(current)} -> ${describe(desired)}`;
   if (!apply) return `would set ${change}`;
 
-  // One transaction: two PostgREST updates would commit the demote alone, and the deferred
-  // review-assignment trigger would then move the reviews to whatever row it falls back to.
-  const { error } = await supabase.rpc("submission_set_active_service", { p_submission_id: desired.id });
-  if (error) throw new Error(`set active failed, ${change}: ${error.message}`);
-  return `set ${change}`;
+  // Conditional promotion via submission_promote_to_active: passing `current.id` demotes only that
+  // row, and passing `desired.id` when nothing is active requires an empty active slot. Any
+  // concurrent push or manual activation that took the active slot wins ('superseded').
+  const { data: status, error } = await supabase.rpc("submission_promote_to_active", {
+    p_submission_id: desired.id,
+    p_expected_active_submission_id: current ? current.id : desired.id
+  });
+  if (error) {
+    if (!sample.assignment_group_id && error.code === "23514") {
+      return `skipped individual activation (student joined a group concurrently)`;
+    }
+    throw new Error(`set active failed, ${change}: ${error.message}`);
+  }
+  if (status === "promoted") return `set ${change}`;
+  if (status === "already_active") return `active already ${describe(desired)}`;
+  if (status === "superseded") return `skipped ${change} (superseded by concurrent activation)`;
+  throw new Error(`set active refused (${status ?? "unknown"}), ${change}`);
+}
+
+export async function processSubmitter(
+  supabase: SupabaseClient<Database>,
+  rows: Submission[],
+  ctx: RecoverOneContext,
+  tally: Record<Outcome, number>
+): Promise<void> {
+  let anyError = false;
+  const recoveredIds = new Set<number>();
+  // Oldest first, so an interruption leaves history recovered as a prefix.
+  for (const sub of rows) {
+    let outcome: Outcome;
+    try {
+      outcome = await recoverOne(supabase, sub, ctx);
+    } catch (e) {
+      outcome = "error";
+      console.error(`  #${sub.ordinal} ${sub.id} ${sub.sha!.slice(0, 7)}: ${e instanceof Error ? e.message : e}`);
+    }
+    tally[outcome]++;
+    if (outcome === "error") anyError = true;
+    if (outcome === "recovered" || outcome === "would_recover") recoveredIds.add(sub.id);
+    console.log(`  #${sub.ordinal} ${sub.id} ${sub.sha!.slice(0, 7)} pushed ${sub.created_at}: ${outcome}`);
+  }
+
+  if (anyError) {
+    console.error("  deferring activation and marker cleanup until errors above are resolved");
+    return;
+  }
+
+  // Also run when nothing was recovered but a rejected row is active (activated by hand).
+  if (recoveredIds.size > 0 || rows.some((r) => r.is_active)) {
+    try {
+      console.log(`  ${await reconcileActive(supabase, ctx.assignmentId, rows[0], ctx.apply, recoveredIds)}`);
+    } catch (e) {
+      tally.error++;
+      console.error(`  activation: ${e instanceof Error ? e.message : e}`);
+      return;
+    }
+  }
+
+  // Remove empty_submission markers last, only after activation reconciliation succeeded, so a
+  // transient activation error or interruption leaves the submitter discoverable on re-run.
+  if (ctx.apply && recoveredIds.size > 0) {
+    try {
+      await clearEmptySubmissionMarkers(supabase, [...recoveredIds]);
+    } catch (e) {
+      tally.error++;
+      console.error(`  marker cleanup: ${e instanceof Error ? e.message : e}`);
+    }
+  }
 }
 
 /**
@@ -324,10 +443,13 @@ async function currentHandoutHashes(
 ): Promise<Set<string>> {
   const { data: assignment, error: assignmentErr } = await supabase
     .from("assignments")
-    .select("template_repo, class_id")
+    .select("template_repo, class_id, git_provider")
     .eq("id", assignmentId)
     .single();
   if (assignmentErr) throw assignmentErr;
+  if (assignment.git_provider === "forgejo") {
+    throw new Error(`Assignment ${assignmentId} uses Forgejo; handout hash recovery supports GitHub repos only`);
+  }
   if (!assignment.template_repo) throw new Error(`Assignment ${assignmentId} has no template_repo`);
 
   const stored = await fetchAll((from, to) =>
@@ -410,7 +532,8 @@ async function main() {
       .eq("assignment_id", opts.assignmentId)
       .eq("run_number", 0)
       .eq("run_attempt", 0)
-      .not("repository", "is", null);
+      .not("repository", "is", null)
+      .not("sha", "is", null);
     return (opts.repo ? q.eq("repository", opts.repo) : q)
       .order("ordinal", { ascending: true })
       .order("id", { ascending: true })
@@ -443,35 +566,13 @@ async function main() {
   };
   for (const [key, rows] of bySubmitter) {
     console.log(`\n${rows[0].repository} (${key})`);
-    let anyRecovered = false;
-    const wouldRecover = new Set<number>();
-    // Oldest first, so an interruption leaves history recovered as a prefix.
-    for (const sub of rows) {
-      let outcome: Outcome;
-      try {
-        outcome = await recoverOne(supabase, sub, { ...opts, handoutHashes, matcher });
-      } catch (e) {
-        outcome = "error";
-        console.error(`  #${sub.ordinal} ${sub.id} ${sub.sha!.slice(0, 7)}: ${e instanceof Error ? e.message : e}`);
-      }
-      tally[outcome]++;
-      if (outcome === "recovered" || outcome === "would_recover") anyRecovered = true;
-      if (outcome === "would_recover") wouldRecover.add(sub.id);
-      console.log(`  #${sub.ordinal} ${sub.id} ${sub.sha!.slice(0, 7)} pushed ${sub.created_at}: ${outcome}`);
-    }
-    // Also run when nothing was recovered but a rejected row is active (activated by hand).
-    if (anyRecovered || rows.some((r) => r.is_active)) {
-      try {
-        console.log(`  ${await reconcileActive(supabase, opts.assignmentId, rows[0], opts.apply, wouldRecover)}`);
-      } catch (e) {
-        tally.error++;
-        console.error(`  activation: ${e instanceof Error ? e.message : e}`);
-      }
-    }
+    await processSubmitter(supabase, rows, { ...opts, handoutHashes, matcher }, tally);
   }
 
   console.log(`\nSummary: ${JSON.stringify(tally)}`);
   if (tally.error > 0) Deno.exit(1);
 }
 
-await main();
+if (import.meta.main) {
+  await main();
+}

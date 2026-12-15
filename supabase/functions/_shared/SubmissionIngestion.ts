@@ -429,6 +429,99 @@ export function collectTextFilesFromZipBuffer(zipBuffer: Buffer): Promise<Record
   })();
 }
 
+export type ZipSizeLimits = {
+  maxZipBytes?: number;
+  maxUnzippedBytes?: number;
+  maxFileBytes?: number;
+};
+
+/**
+ * Compute the narrowed empty-check hash for a zipball without writing to the database or storage,
+ * enforcing the exact same zip-size, total-uncompressed-size, and per-file-size limits as
+ * `ingestSubmissionFilesFromZip`.
+ *
+ * Streams every file entry (including entries outside `emptyHashFilter`, because full-tree
+ * ingestion enforces `MAX_FILE_SIZE` on every file) so dry-run classification matches `--apply`
+ * and cannot OOM on a pathological archive or spoofed zip header.
+ *
+ * Returns `null` when `emptyHashFilter` matches no files (which `ingestSubmissionFilesFromZip`
+ * reports as `isEmpty = false`).
+ */
+export async function computeEmptyCheckHashFromZip(
+  zipBuffer: Buffer,
+  emptyHashFilter: (relativePath: string) => boolean,
+  limits?: ZipSizeLimits
+): Promise<string | null> {
+  const maxZipBytes = limits?.maxZipBytes ?? MAX_SUBMISSION_ZIP_BYTES;
+  const maxUnzippedBytes = limits?.maxUnzippedBytes ?? MAX_SUBMISSION_UNZIPPED_BYTES;
+  const maxFileBytes = limits?.maxFileBytes ?? MAX_FILE_SIZE;
+  const maxZipMb = limits?.maxZipBytes !== undefined ? Math.ceil(maxZipBytes / (1024 * 1024)) : MAX_SUBMISSION_ZIP_MB;
+  const maxUnzippedMb =
+    limits?.maxUnzippedBytes !== undefined ? Math.ceil(maxUnzippedBytes / (1024 * 1024)) : MAX_SUBMISSION_UNZIPPED_MB;
+
+  if (zipBuffer.length > maxZipBytes) {
+    throw new SubmissionTooLargeError("download", Math.ceil(zipBuffer.length / (1024 * 1024)), maxZipMb);
+  }
+
+  const zip = await openZip.buffer(zipBuffer);
+
+  const declaredUncompressedBytes = zip.files.reduce(
+    (sum: number, f: { uncompressedSize?: number }) => sum + (f.uncompressedSize ?? 0),
+    0
+  );
+  if (declaredUncompressedBytes > maxUnzippedBytes) {
+    throw new SubmissionTooLargeError("extracted", Math.ceil(declaredUncompressedBytes / (1024 * 1024)), maxUnzippedMb);
+  }
+
+  const stripTopDir = (str: string) => str.split("/").slice(1).join("/");
+  const narrowedHashes: Record<string, string> = {};
+  let totalInflatedBytes = 0;
+
+  for (const zipEntry of zip.files as {
+    path: string;
+    type: string;
+    uncompressedSize?: number;
+    stream: () => AsyncIterable<Uint8Array> & { destroy?: () => void };
+  }[]) {
+    if (zipEntry.type !== "File") continue;
+    const rel = stripTopDir(zipEntry.path);
+    if (rel === "") continue;
+
+    if ((zipEntry.uncompressedSize ?? 0) > maxFileBytes) {
+      throw new SubmissionFileTooLargeError(rel, zipEntry.uncompressedSize!);
+    }
+
+    const matched = emptyHashFilter(rel);
+    const hash = matched ? createHash("sha256") : null;
+    let fileBytes = 0;
+    const stream = zipEntry.stream();
+    try {
+      for await (const chunk of stream) {
+        const len = chunk.byteLength;
+        fileBytes += len;
+        totalInflatedBytes += len;
+        if (fileBytes > maxFileBytes) {
+          stream.destroy?.();
+          throw new SubmissionFileTooLargeError(rel, fileBytes);
+        }
+        if (totalInflatedBytes > maxUnzippedBytes) {
+          stream.destroy?.();
+          throw new SubmissionTooLargeError("extracted", Math.ceil(totalInflatedBytes / (1024 * 1024)), maxUnzippedMb);
+        }
+        hash?.update(chunk);
+      }
+    } finally {
+      stream.destroy?.();
+    }
+
+    if (hash) {
+      narrowedHashes[rel] = hash.digest("hex");
+    }
+  }
+
+  return Object.keys(narrowedHashes).length === 0 ? null : combinedHashFromPerFileHexHashes(narrowedHashes);
+}
+
 /**
  * Write the files from an already-downloaded zipball into submission_files.
  *

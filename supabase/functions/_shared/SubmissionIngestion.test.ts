@@ -41,11 +41,13 @@ Deno.env.set("GITHUB_PRIVATE_KEY_STRING", await generateDummyPkcs8Pem());
 Deno.env.set("GITHUB_APP_ID", "1");
 
 const {
+  computeEmptyCheckHashFromZip,
   ingestSubmissionFilesFromZip,
   ingestSubmissionFilesFromRepo,
   collectTextFilesFromZipBuffer,
   ForgejoIngestionNotConfiguredError,
   MAX_SUBMISSION_ZIP_MB,
+  SubmissionFileTooLargeError,
   SubmissionTooLargeError
 } = await import("./SubmissionIngestion.ts");
 
@@ -726,5 +728,46 @@ Deno.test("ingestSubmissionFilesFromRepo: an archive error status fails the inge
         "archive download failed: 404"
       );
     }
+  );
+});
+
+Deno.test("computeEmptyCheckHashFromZip: computes narrowed hash matching ingestSubmissionFilesFromZip", async () => {
+  const zip = new JSZip();
+  zip.file("repo-main/src/index.ts", "export const x = 1;\n");
+  zip.file("repo-main/README.md", "# starter\n");
+  const zipBuf = Buffer.from(await zip.generateAsync({ type: "uint8array" }));
+
+  const hash = await computeEmptyCheckHashFromZip(zipBuf, (p) => p.endsWith(".ts"));
+  assertEquals(
+    hash,
+    combinedHash({
+      "src/index.ts": sha256Hex(Buffer.from("export const x = 1;\n", "utf-8"))
+    })
+  );
+
+  const unmatched = await computeEmptyCheckHashFromZip(zipBuf, (p) => p.endsWith(".java"));
+  assertEquals(unmatched, null);
+});
+
+Deno.test("computeEmptyCheckHashFromZip: enforces zip, uncompressed, and per-file size limits", async () => {
+  const zip = new JSZip();
+  zip.file("repo-main/src/index.ts", "const a = 1;\n");
+  // Unmatched file that exceeds per-file limit (must still fail because full-tree ingest rejects it).
+  zip.file("repo-main/big.bin", new Uint8Array(200));
+  const zipBuf = Buffer.from(await zip.generateAsync({ type: "uint8array" }));
+
+  await assertRejects(
+    () => computeEmptyCheckHashFromZip(zipBuf, (p) => p.endsWith(".ts"), { maxZipBytes: zipBuf.length - 1 }),
+    SubmissionTooLargeError
+  );
+
+  await assertRejects(
+    () => computeEmptyCheckHashFromZip(zipBuf, (p) => p.endsWith(".ts"), { maxUnzippedBytes: 150 }),
+    SubmissionTooLargeError
+  );
+
+  await assertRejects(
+    () => computeEmptyCheckHashFromZip(zipBuf, (p) => p.endsWith(".ts"), { maxFileBytes: 100 }),
+    SubmissionFileTooLargeError
   );
 });
