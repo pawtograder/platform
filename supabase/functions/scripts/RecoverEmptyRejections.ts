@@ -198,8 +198,10 @@ async function chunkedIn<T>(ids: number[], fetch: (chunk: number[]) => Promise<T
   return out;
 }
 
+type WorkflowErrorId = Database["public"]["Tables"]["workflow_run_error"]["Row"]["id"];
+
 type WorkflowErrorRow = {
-  id: number;
+  id: WorkflowErrorId;
   submission_id: number | null;
   data: Json | null;
 };
@@ -293,7 +295,7 @@ function extractCandidateInfo(rows: WorkflowErrorRow[]): CandidateMarkerInfo | n
 }
 
 type RecoveryClaim = {
-  rowId: number;
+  rowId: WorkflowErrorId;
   runId: string;
   claimedAtMs: number;
   baseData: Record<string, Json | undefined>;
@@ -415,6 +417,18 @@ async function renewRecoveryClaimIfNeeded(
   claim.claimedAtMs = nowMs;
 }
 
+/** Verify that this run still owns `claim` in `workflow_run_error` before running destructive rollback. */
+async function stillOwnsRecoveryClaim(supabase: SupabaseClient<Database>, claim: RecoveryClaim): Promise<boolean> {
+  const { data, error } = await supabase
+    .from("workflow_run_error")
+    .select("id")
+    .eq("id", claim.rowId)
+    .eq("data->>error_type", EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE)
+    .eq("data->>recovery_run_id", claim.runId)
+    .limit(1);
+  return !error && Array.isArray(data) && data.length === 1;
+}
+
 /** Finalize or restore a claimed marker row, conditioned on still owning `claim.runId`. */
 async function releaseRecoveryClaim(
   supabase: SupabaseClient<Database>,
@@ -439,22 +453,29 @@ async function releaseRecoveryClaim(
   }
 }
 
+type PendingMarkerClaimResult =
+  | { status: "claimed"; expectedActiveId: number }
+  | { status: "already_reconciled" }
+  | { status: "contended" };
+
 /**
  * Conditionally verify and record `expected_active_submission_id` on an unreconciled
- * `empty_submission_recovery_pending` marker for `submissionId`. Returns the authoritative expected
- * active id to pass to `submission_promote_to_active`, or `null` if the marker is already gone or
- * already marked `reconciliation_completed = true` (indicating another run already reconciled it).
+ * `empty_submission_recovery_pending` marker for `submissionId`.
+ * - `"claimed"`: this run recorded/verified `expectedActiveId` on a live unreconciled marker.
+ * - `"already_reconciled"`: the marker is already gone or has `reconciliation_completed = true`.
+ * - `"contended"`: another live run modified the still-unreconciled marker concurrently; defer
+ *   cleanup rather than deleting the marker before the winning run completes its promotion RPC.
  */
 async function claimPendingMarkerForReconciliation(
   supabase: SupabaseClient<Database>,
   submissionId: number,
   proposedExpectedActiveId: number
-): Promise<number | null> {
+): Promise<PendingMarkerClaimResult> {
   const rows = await loadWorkflowErrorRows(supabase, [submissionId]);
   const pendingRow = rows.find((r) => asDataObject(r.data).error_type === EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE);
-  if (!pendingRow) return null;
+  if (!pendingRow) return { status: "already_reconciled" };
   const existingData = asDataObject(pendingRow.data);
-  if (existingData.reconciliation_completed === true) return null;
+  if (existingData.reconciliation_completed === true) return { status: "already_reconciled" };
 
   const existingExpected =
     typeof existingData.expected_active_submission_id === "number" ? existingData.expected_active_submission_id : null;
@@ -472,10 +493,19 @@ async function claimPendingMarkerForReconciliation(
       : q.is("data->>expected_active_submission_id", null);
   const { data: updated, error } = await q.select("id");
   if (error) throw error;
-  if (!updated || updated.length !== 1) {
-    return null;
+  if (updated && updated.length === 1) {
+    return { status: "claimed", expectedActiveId: expectedToUse };
   }
-  return expectedToUse;
+
+  // Re-read to distinguish a completed reconciliation from another live run winning the CAS.
+  const refreshed = await loadWorkflowErrorRows(supabase, [submissionId]);
+  const stillPending = refreshed.find(
+    (r) => asDataObject(r.data).error_type === EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE
+  );
+  if (!stillPending || asDataObject(stillPending.data).reconciliation_completed === true) {
+    return { status: "already_reconciled" };
+  }
+  return { status: "contended" };
 }
 
 /** Update fields on `empty_submission_recovery_pending` markers for a set of submissions. */
@@ -622,6 +652,7 @@ export async function recoverOne(
       detectEmptyForAssignmentId: ctx.assignmentId,
       emptyHashFilter: ctx.matcher,
       onBeforeFileWrite: () => renewRecoveryClaimIfNeeded(supabase, claim, nowFn(), claimRenewMs),
+      canRollback: () => stillOwnsRecoveryClaim(supabase, claim),
       scope
     }));
   } catch (e) {
@@ -751,13 +782,34 @@ export async function reconcileActive(
   if (current?.id === desired.id) return { deferred: false, message: `active already ${describe(desired)}` };
 
   // Preserve an existing valid gradeable activation (e.g. a force-push revert to an earlier
-  // accepted commit, or a manual staff selection) when the newest gradeable push was already
-  // accepted before this recovery ran.
-  if (current && isGradeable(current) && !assumeRecovered.has(desired.id)) {
-    return {
-      deferred: false,
-      message: `active stays ${describe(current)} (preserving existing gradeable activation over older recovered history)`
-    };
+  // accepted commit, or a manual staff selection):
+  //   1. If the newest gradeable push was already accepted before recovery ran, keep `current`.
+  //   2. If the newest recovered push recorded which submission it originally displaced
+  //      (`displaced_submission_id`) and `current.id` is a DIFFERENT valid gradeable submission
+  //      (not that displaced submission), an intentional revert or manual selection happened AFTER
+  //      the rejection — preserve `current` rather than overwriting it.
+  if (current && isGradeable(current)) {
+    if (!assumeRecovered.has(desired.id)) {
+      return {
+        deferred: false,
+        message: `active stays ${describe(current)} (preserving existing gradeable activation over older recovered history)`
+      };
+    }
+    const desiredErrors = await loadWorkflowErrorRows(supabase, [desired.id]);
+    let displacedId: number | null = null;
+    for (const r of desiredErrors) {
+      const d = asDataObject(r.data);
+      if (typeof d.displaced_submission_id === "number") {
+        displacedId = d.displaced_submission_id;
+        break;
+      }
+    }
+    if (displacedId !== null && current.id !== displacedId) {
+      return {
+        deferred: false,
+        message: `active stays ${describe(current)} (preserving intentional activation made after #${desired.ordinal} displaced ${displacedId})`
+      };
+    }
   }
 
   const change = `active ${describe(current)} -> ${describe(desired)}`;
@@ -766,20 +818,26 @@ export async function reconcileActive(
   // Reuse the expected active id persisted specifically for `desired.id` on an earlier interrupted
   // attempt, and require a live unreconciled `empty_submission_recovery_pending` marker for
   // `desired.id` when `desired` is a recovered row so a concurrent run's stale snapshot cannot
-  // overwrite an intervening manual activation after the first run already finished reconciliation.
+  // overwrite an intervening manual activation or delete a marker another run is still promoting.
   const persistedForDesired = persistedExpectedBySubId?.get(desired.id);
   const proposedExpectedActiveId =
     persistedForDesired !== undefined ? persistedForDesired : current ? current.id : desired.id;
   let expectedActiveId = proposedExpectedActiveId;
   if (assumeRecovered.has(desired.id)) {
-    const claimedExpected = await claimPendingMarkerForReconciliation(supabase, desired.id, proposedExpectedActiveId);
-    if (claimedExpected === null) {
+    const claimed = await claimPendingMarkerForReconciliation(supabase, desired.id, proposedExpectedActiveId);
+    if (claimed.status === "already_reconciled") {
       return {
         deferred: false,
         message: `skipped ${change} (recovery marker already reconciled or removed concurrently)`
       };
     }
-    expectedActiveId = claimedExpected;
+    if (claimed.status === "contended") {
+      return {
+        deferred: true,
+        message: `deferred ${change} (another recovery run is actively reconciling this marker)`
+      };
+    }
+    expectedActiveId = claimed.expectedActiveId;
   }
 
   // Conditional promotion via submission_promote_to_active: passing `expectedActiveId` demotes only

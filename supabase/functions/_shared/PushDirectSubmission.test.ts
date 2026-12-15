@@ -119,7 +119,7 @@ Deno.test(
       ],
       workflow_run_error: [
         {
-          id: 1,
+          id: "err-1",
           submission_id: 42,
           data: { error_type: EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE }
         }
@@ -137,7 +137,8 @@ Deno.test(
           deletedSubmissionFiles = true;
           throw new Error("must not touch submission_files during recovery");
         }
-        const q = baseClient.from(table);
+        // deno-lint-ignore no-explicit-any
+        const q = (baseClient as any).from(table);
         // PushDirectSubmission uses `.neq("submitted_via", "pr")` on the idempotency lookup.
         return Object.assign(q, { neq: () => q });
       }
@@ -175,7 +176,7 @@ Deno.test(
 Deno.test(
   "withEmptySubmissionCleanupLease: serializes cleanup against recovery claim and skips after recovery completes",
   async () => {
-    function makeLeaseClient(rows: { id: number; submission_id: number; data: Record<string, unknown> }[]) {
+    function makeLeaseClient(rows: { id: string; submission_id: number; data: Record<string, unknown> }[]) {
       const state = rows.map((r) => ({ ...r, data: { ...r.data } }));
       const client = {
         from(table: string) {
@@ -192,7 +193,7 @@ Deno.test(
           let patch: Record<string, unknown> = {};
           const eqFilters: [string, unknown][] = [];
           const isFilters: [string, unknown][] = [];
-          const matchRow = (r: { id: number; submission_id: number; data: Record<string, unknown> }) => {
+          const matchRow = (r: { id: string; submission_id: number; data: Record<string, unknown> }) => {
             for (const [col, val] of eqFilters) {
               if (col.startsWith("data->>")) {
                 if (r.data[col.slice("data->>".length)] !== val) return false;
@@ -247,7 +248,7 @@ Deno.test(
     // 1. Recovery already claimed the row -> throws retryable error without running cleanup.
     let ran = false;
     const recovering = makeLeaseClient([
-      { id: 1, submission_id: 99, data: { error_type: EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE } }
+      { id: "err-1", submission_id: 99, data: { error_type: EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE } }
     ]);
     await assertRejects(
       () =>
@@ -261,7 +262,7 @@ Deno.test(
 
     // 2. Recovery already finished -> skips cleanup cleanly without touching files.
     const pending = makeLeaseClient([
-      { id: 1, submission_id: 99, data: { error_type: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE } }
+      { id: "err-1", submission_id: 99, data: { error_type: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE } }
     ]);
     const resPending = await withEmptySubmissionCleanupLease(pending.client, 99, async () => {
       ran = true;
@@ -270,7 +271,7 @@ Deno.test(
     assertEquals(ran, false);
 
     // 3. Unclaimed empty_submission -> acquires lease during fn and releases afterward.
-    const normal = makeLeaseClient([{ id: 1, submission_id: 99, data: { error_type: "empty_submission" } }]);
+    const normal = makeLeaseClient([{ id: "err-1", submission_id: 99, data: { error_type: "empty_submission" } }]);
     let leaseDuringFn: unknown = null;
     const resNormal = await withEmptySubmissionCleanupLease(normal.client, 99, async () => {
       leaseDuringFn = normal.state[0].data.cleanup_lease_id;

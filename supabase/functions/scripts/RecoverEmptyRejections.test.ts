@@ -74,7 +74,7 @@ type FakeSubmissionRow = {
 };
 
 type FakeErrorRow = {
-  id: number;
+  id: string;
   submission_id: number;
   is_private?: boolean;
   data: Record<string, unknown>;
@@ -97,6 +97,9 @@ function makeFakeSupabase(opts: {
   }[];
   handoutHashes?: Set<string>;
   failHandoutLookup?: boolean;
+  failSecondFileInsert?: (onBeforeFail?: () => void) => boolean;
+  onSecondFileInsertFail?: () => void;
+  failNextMarkerUpdate?: () => void;
   groupMemberships?: { assignment_id: number; profile_id: string; assignment_group_id: number }[];
   promoteHandler?: (args: { p_submission_id: number; p_expected_active_submission_id?: number }) => {
     data: string | null;
@@ -112,6 +115,7 @@ function makeFakeSupabase(opts: {
   const rpcCalls: RpcCall[] = [];
   const operationLog: string[] = [];
   let nextFileId = submissionFiles.reduce((max, f) => Math.max(max, f.id), 0) + 1;
+  let fileInsertCount = 0;
 
   function matchesGeneric(
     row: Record<string, unknown>,
@@ -253,6 +257,11 @@ function makeFakeSupabase(opts: {
           },
           insert(row: { submission_id: number; name: string; is_binary: boolean; storage_key?: string | null }) {
             mode = "insert";
+            fileInsertCount++;
+            if (fileInsertCount === 2 && opts.failSecondFileInsert?.()) {
+              opts.onSecondFileInsertFail?.();
+              return Promise.resolve({ error: { message: "transient DB insert error" } });
+            }
             operationLog.push(`insert_file:${row.submission_id}:${row.name}`);
             submissionFiles.push({
               id: nextFileId++,
@@ -306,6 +315,7 @@ function makeFakeSupabase(opts: {
         const isFilters: [string, unknown][] = [];
         const inFilters: [string, unknown[]][] = [];
         const applyUpdate = () => {
+          opts.failNextMarkerUpdate?.();
           const matched = errors.filter((e) =>
             matchesGeneric(e as unknown as Record<string, unknown>, eqFilters, isFilters, inFilters)
           );
@@ -349,6 +359,12 @@ function makeFakeSupabase(opts: {
           },
           order() {
             return q;
+          },
+          limit(n: number) {
+            const rows = errors.filter((e) =>
+              matchesGeneric(e as unknown as Record<string, unknown>, eqFilters, isFilters, inFilters)
+            );
+            return Promise.resolve({ data: rows.slice(0, n), error: null });
           },
           range(from: number, to: number) {
             const rows = errors.filter((e) =>
@@ -579,7 +595,7 @@ Deno.test("recoverOne: rejects candidate with ingestion_pending = true without t
   };
   const fake = makeFakeSupabase({
     submissions: [sub],
-    errors: [{ id: 1, submission_id: 150, data: { error_type: "empty_submission" } }]
+    errors: [{ id: "err-1", submission_id: 150, data: { error_type: "empty_submission" } }]
   });
   await assertRejects(
     () =>
@@ -644,7 +660,7 @@ Deno.test(
       submissionFiles: [{ id: 1, submission_id: 160, name: "src/main.ts", is_binary: false, storage_key: null }],
       errors: [
         {
-          id: 1,
+          id: "err-1",
           submission_id: 160,
           is_private: true,
           data: {
@@ -682,7 +698,7 @@ Deno.test(
       submissionFiles: [{ id: 1, submission_id: 160, name: "src/main.ts", is_binary: false, storage_key: null }],
       errors: [
         {
-          id: 1,
+          id: "err-1",
           submission_id: 160,
           data: {
             error_type: "empty_submission",
@@ -712,7 +728,7 @@ Deno.test(
       submissions: [{ ...sub, is_active: false, is_empty_submission: true }],
       errors: [
         {
-          id: 1,
+          id: "err-1",
           submission_id: 160,
           is_private: true,
           data: {
@@ -772,7 +788,7 @@ Deno.test(
     };
     const fake = makeFakeSupabase({
       submissions: [oldActive, subRow],
-      errors: [{ id: 1, submission_id: 202, data: { error_type: "empty_submission", sha: subRow.sha } }]
+      errors: [{ id: "err-1", submission_id: 202, data: { error_type: "empty_submission", sha: subRow.sha } }]
     });
     const zipBuf = await makeZip({ "src/main.ts": "export const ok = true;\n" });
     const tally = emptyTally();
@@ -830,7 +846,7 @@ Deno.test("processSubmitter: retains private recovery_pending marker when activa
   };
   const fake = makeFakeSupabase({
     submissions: [subRow],
-    errors: [{ id: 1, submission_id: 302, data: { error_type: "empty_submission" } }],
+    errors: [{ id: "err-1", submission_id: 302, data: { error_type: "empty_submission" } }],
     promoteHandler: () => ({ data: null, error: { message: "transient connection reset" } })
   });
   const zipBuf = await makeZip({ "src/main.ts": "export const ok = true;\n" });
@@ -893,7 +909,7 @@ Deno.test(
       submissionFiles: [{ id: 9001, submission_id: 350, name: "src/main.ts", is_binary: false, storage_key: null }],
       errors: [
         {
-          id: 1,
+          id: "err-1",
           submission_id: 350,
           is_private: true,
           data: {
@@ -973,7 +989,7 @@ Deno.test(
       submissions: [manualC, recoveredB],
       errors: [
         {
-          id: 1,
+          id: "err-1",
           submission_id: 362,
           is_private: true,
           data: {
@@ -1042,8 +1058,8 @@ Deno.test("processSubmitter: defers activation and marker cleanup if any push re
   const fake = makeFakeSupabase({
     submissions: [sub1, sub2],
     errors: [
-      { id: 1, submission_id: 401, data: { error_type: "empty_submission" } },
-      { id: 2, submission_id: 402, data: { error_type: "empty_submission" } }
+      { id: "err-1", submission_id: 401, data: { error_type: "empty_submission" } },
+      { id: "err-2", submission_id: 402, data: { error_type: "empty_submission" } }
     ],
     failHandoutLookup: true
   });
@@ -1103,7 +1119,7 @@ Deno.test(
     };
     const fake = makeFakeSupabase({
       submissions: [inFlightActive, olderRejected],
-      errors: [{ id: 1, submission_id: 450, data: { error_type: "empty_submission" } }]
+      errors: [{ id: "err-1", submission_id: 450, data: { error_type: "empty_submission" } }]
     });
     const zipBuf = await makeZip({ "src/main.ts": "export const ok = true;\n" });
     const tally = emptyTally();
@@ -1168,7 +1184,7 @@ Deno.test(
     };
     const fake = makeFakeSupabase({
       submissions: [subA, subB, subC],
-      errors: [{ id: 1, submission_id: 461, data: { error_type: "empty_submission" } }]
+      errors: [{ id: "err-1", submission_id: 461, data: { error_type: "empty_submission" } }]
     });
     const zipBuf = await makeZip({ "src/main.ts": "export const ok = true;\n" });
     const tally = emptyTally();
@@ -1222,7 +1238,7 @@ Deno.test("reconcileActive: respects superseded status and skips inactive ingest
   };
   const fake = makeFakeSupabase({
     submissions: [pendingNewer, recovered],
-    errors: [{ id: 1, submission_id: 502, data: { error_type: "empty_submission" } }],
+    errors: [{ id: "err-1", submission_id: 502, data: { error_type: "empty_submission" } }],
     promoteHandler: () => ({ data: "superseded", error: null })
   });
   const zipBuf = await makeZip({ "src/main.ts": "export const ok = true;\n" });
@@ -1272,7 +1288,7 @@ Deno.test("reconcileActive: throws when submission_promote_to_active returns not
     submissions: [row],
     errors: [
       {
-        id: 1,
+        id: "err-1",
         submission_id: 601,
         is_private: true,
         data: { error_type: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE }
@@ -1308,7 +1324,7 @@ Deno.test("processSubmitter: skips individual activation when student is now in 
   };
   const fake = makeFakeSupabase({
     submissions: [indiv],
-    errors: [{ id: 1, submission_id: 701, data: { error_type: "empty_submission" } }],
+    errors: [{ id: "err-1", submission_id: 701, data: { error_type: "empty_submission" } }],
     groupMemberships: [{ assignment_id: 7, profile_id: "p-in-group", assignment_group_id: 99 }]
   });
   const zipBuf = await makeZip({ "src/main.ts": "export const ok = true;\n" });
@@ -1354,7 +1370,7 @@ Deno.test("reconcileActive: handles concurrent 23514 group-transition error grac
     submissions: [indiv],
     errors: [
       {
-        id: 1,
+        id: "err-1",
         submission_id: 702,
         is_private: true,
         data: { error_type: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE }
@@ -1401,7 +1417,7 @@ Deno.test(
     // 1. Advancing clock past claimRenewMs triggers a heartbeat update on workflow_run_error.
     const fake = makeFakeSupabase({
       submissions: [sub],
-      errors: [{ id: 1, submission_id: 801, data: { error_type: "empty_submission" } }]
+      errors: [{ id: "err-1", submission_id: 801, data: { error_type: "empty_submission" } }]
     });
     let clock = Date.parse("2026-10-01T12:00:00Z");
     const outcome = await recoverOne(fake.client, sub, {
@@ -1468,7 +1484,7 @@ Deno.test(
       handoutHashes: new Set([handoutHash]),
       errors: [
         {
-          id: 1,
+          id: "err-1",
           submission_id: 812,
           is_private: true,
           data: {
@@ -1477,7 +1493,7 @@ Deno.test(
             expected_active_submission_id: 811
           }
         },
-        { id: 2, submission_id: 813, data: { error_type: "empty_submission" } }
+        { id: "err-2", submission_id: 813, data: { error_type: "empty_submission" } }
       ]
     });
     const tally = emptyTally();
@@ -1539,7 +1555,7 @@ Deno.test(
     };
     const fake = makeFakeSupabase({
       submissions: [recovered],
-      errors: [{ id: 1, submission_id: 821, data: { error_type: "empty_submission" } }],
+      errors: [{ id: "err-1", submission_id: 821, data: { error_type: "empty_submission" } }],
       promoteHandler: () => {
         // Simulate a brand new push arriving and taking the active slot with ingestion_pending = true
         // right before the promotion RPC ran.
@@ -1609,7 +1625,7 @@ Deno.test(
     });
     const fake = makeFakeSupabase({
       submissions: [sub],
-      errors: [{ id: 1, submission_id: 831, data: { error_type: "empty_submission" } }]
+      errors: [{ id: "err-1", submission_id: 831, data: { error_type: "empty_submission" } }]
     });
     let clock = Date.parse("2026-10-01T12:00:00Z");
     let nowCalls = 0;
@@ -1720,7 +1736,7 @@ Deno.test(
       submissions: [subA, subB, subC],
       errors: [
         {
-          id: 1,
+          id: "err-1",
           submission_id: 852,
           is_private: true,
           data: {
@@ -1728,7 +1744,7 @@ Deno.test(
             expected_active_submission_id: 851
           }
         },
-        { id: 2, submission_id: 853, data: { error_type: "empty_submission" } }
+        { id: "err-2", submission_id: 853, data: { error_type: "empty_submission" } }
       ]
     });
     const zipBuf = await makeZip({ "src/main.ts": "export const c = 3;\n" });
@@ -1769,5 +1785,192 @@ Deno.test(
     ]);
     assertEquals(fake.submissions.find((s) => s.id === 853)?.is_active, true);
     assertEquals(fake.errors.length, 0);
+  }
+);
+
+Deno.test(
+  "processSubmitter: preserves intentional activation of A made after C displaced B (displaced_submission_id)",
+  async () => {
+    const subA: FakeSubmissionRow = {
+      id: 861,
+      class_id: 1,
+      assignment_id: 7,
+      profile_id: "p-1",
+      assignment_group_id: null,
+      repository: "org/repo",
+      sha: "1111111abcdef",
+      ordinal: 1,
+      is_active: true,
+      is_not_graded: false,
+      is_empty_submission: false,
+      ingestion_pending: false,
+      created_at: "2026-09-30T00:00:00Z"
+    };
+    const subB: FakeSubmissionRow = {
+      ...subA,
+      id: 862,
+      sha: "2222222abcdef",
+      ordinal: 2,
+      is_active: false
+    };
+    const subC: FakeSubmissionRow = {
+      ...subA,
+      id: 863,
+      sha: "3333333abcdef",
+      ordinal: 3,
+      is_active: false,
+      is_empty_submission: true
+    };
+    const fake = makeFakeSupabase({
+      submissions: [subA, subB, subC],
+      errors: [
+        {
+          id: "err-863",
+          submission_id: 863,
+          data: { error_type: "empty_submission", displaced_submission_id: 862 }
+        }
+      ]
+    });
+    const zipBuf = await makeZip({ "src/main.ts": "export const c = 3;\n" });
+    const tally = emptyTally();
+
+    await processSubmitter(
+      fake.client,
+      [subC],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set(),
+        apply: true,
+        cloneRepo: () => Promise.resolve(zipBuf)
+      },
+      tally
+    );
+
+    assertEquals(tally.recovered, 1);
+    assertEquals(tally.error, 0);
+    // C displaced B (862), but A (861) is now active -> preserve A instead of promoting C!
+    assertEquals(fake.rpcCalls.length, 0);
+    assertEquals(fake.submissions.find((s) => s.id === 861)?.is_active, true);
+    assertEquals(fake.errors.length, 0);
+  }
+);
+
+Deno.test("processSubmitter: defers marker cleanup when another recovery run wins the pending-marker CAS", async () => {
+  const recovered: FakeSubmissionRow = {
+    id: 871,
+    class_id: 1,
+    assignment_id: 7,
+    profile_id: "p-1",
+    assignment_group_id: null,
+    repository: "org/repo",
+    sha: "1111111abcdef",
+    ordinal: 1,
+    is_active: false,
+    is_not_graded: false,
+    is_empty_submission: false,
+    ingestion_pending: false,
+    created_at: "2026-09-30T00:00:00Z"
+  };
+  let simulatedRace = false;
+  const fake = makeFakeSupabase({
+    submissions: [recovered],
+    errors: [
+      {
+        id: "err-871",
+        submission_id: 871,
+        is_private: true,
+        data: { error_type: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE }
+      }
+    ],
+    failNextMarkerUpdate: () => {
+      if (!simulatedRace) {
+        simulatedRace = true;
+        // Another live run wrote expected_active_submission_id first (still unreconciled!).
+        fake.errors[0].data = {
+          error_type: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE,
+          expected_active_submission_id: 871
+        };
+      }
+    }
+  });
+  const tally = emptyTally();
+  const markerInfo = new Map<number, CandidateMarkerInfo>([
+    [871, { state: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE, reconciliationCompleted: false }]
+  ]);
+
+  await processSubmitter(
+    fake.client,
+    [recovered],
+    {
+      assignmentId: 7,
+      matcher: (p) => p.endsWith(".ts"),
+      handoutHashes: new Set(),
+      apply: true,
+      cloneRepo: () => Promise.reject(new Error("must not clone"))
+    },
+    tally,
+    markerInfo
+  );
+
+  assertEquals(tally.error, 1);
+  assertEquals(fake.rpcCalls.length, 0);
+  // Marker MUST NOT be deleted or marked reconciliation_completed before the winning run promotes!
+  assertEquals(fake.errors.length, 1);
+  assertEquals(fake.errors[0].data.reconciliation_completed, undefined);
+});
+
+Deno.test(
+  "recoverOne: ordinary write error after claim expiration skips rollback so successor files are preserved",
+  async () => {
+    const sub: FakeSubmissionRow = {
+      id: 881,
+      class_id: 1,
+      assignment_id: 7,
+      profile_id: "p-1",
+      assignment_group_id: null,
+      repository: "org/repo",
+      sha: "aaaaaaa111111",
+      ordinal: 1,
+      is_active: false,
+      is_not_graded: false,
+      is_empty_submission: true,
+      ingestion_pending: false,
+      created_at: "2026-09-30T00:00:00Z"
+    };
+    const zipBuf = await makeZip({
+      "src/a.ts": "export const a = 1;\n",
+      "src/b.ts": "export const b = 2;\n"
+    });
+    const fake = makeFakeSupabase({
+      submissions: [sub],
+      errors: [{ id: "err-881", submission_id: 881, data: { error_type: "empty_submission" } }],
+      failSecondFileInsert: () => true,
+      onSecondFileInsertFail: () => {
+        // Simulate another run having taken over the expired claim while file 2 insert stalled.
+        fake.errors[0].data = {
+          error_type: EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE,
+          recovery_run_id: "successor-run",
+          recovery_claimed_at: new Date().toISOString()
+        };
+      }
+    });
+
+    await assertRejects(
+      () =>
+        recoverOne(fake.client, sub, {
+          assignmentId: 7,
+          matcher: (p) => p.endsWith(".ts"),
+          handoutHashes: new Set(),
+          apply: true,
+          runId: "expired-run",
+          cloneRepo: () => Promise.resolve(zipBuf)
+        }),
+      Error,
+      "transient DB insert error"
+    );
+    // Because `stillOwnsRecoveryClaim` returned false, rollback skipped deleting `src/a.ts`!
+    assertEquals(fake.submissionFiles.length, 1);
+    assertEquals(fake.submissionFiles[0].name, "src/a.ts");
   }
 );

@@ -334,6 +334,12 @@ export type IngestScope = {
    * distributed recovery lease and abort if ownership was lost).
    */
   onBeforeFileWrite?: () => Promise<void>;
+  /**
+   * Optional guard checked before best-effort rollback deletes storage blobs or `submission_files`
+   * rows after a write failure. Returning `false` skips rollback so an expired worker cannot remove
+   * files written by a successor under the same submission id and paths.
+   */
+  canRollback?: () => Promise<boolean>;
   scope?: Sentry.Scope;
 };
 
@@ -558,6 +564,7 @@ export async function ingestSubmissionFilesFromZip(params: IngestFromZipParams):
     detectEmptyForAssignmentId,
     emptyHashFilter,
     onBeforeFileWrite,
+    canRollback,
     scope
   } = params;
 
@@ -672,10 +679,13 @@ export async function ingestSubmissionFilesFromZip(params: IngestFromZipParams):
       }
     }
   } catch (err) {
-    // If the worker lost its exclusive ownership lease, abort WITHOUT deleting storage objects or
-    // DB rows: another worker may already have taken over this submission_id and written files
-    // under the same paths.
+    // If the worker lost its exclusive ownership lease (explicitly or after an ordinary error once
+    // the lease expired), abort WITHOUT deleting storage objects or DB rows: another worker may
+    // already have taken over this submission_id and written files under the same paths.
     if (err instanceof IngestionOwnershipLostError) {
+      throw err;
+    }
+    if (canRollback && !(await canRollback().catch(() => false))) {
       throw err;
     }
     // Best-effort rollback of everything written so far, then re-throw the original error so the
