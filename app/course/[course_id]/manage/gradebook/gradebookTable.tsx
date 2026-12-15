@@ -2657,7 +2657,7 @@ function CollapsedGroupRollupCell({
     }
     return (
       <ReportBlock as="div">
-        <WrappedTooltip portalled content={summary.text}>
+        <WrappedTooltip portalled content={<ReportBlock>{summary.text}</ReportBlock>}>
           <Box overflow="hidden" maxW="100%" minW={0}>
             <TonePill tone={summary.tone} maxW="100%" overflow="hidden" display="inline-flex">
               <Text as="span" truncate>

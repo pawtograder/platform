@@ -135,7 +135,7 @@ export function inferScaleFromRenderExpression(
   renderExpression: string | null | undefined
 ): GradebookColumnScaleV1 | null {
   if (!renderExpression) return null;
-  const match = renderExpression.match(/customLabel\s*\(\s*score\s*,\s*\[([\s\S]*)\]\s*\)/);
+  const match = renderExpression.trim().match(/^customLabel\s*\(\s*score\s*,\s*\[([\s\S]*)\]\s*\)$/);
   if (!match) return null;
   const rows = match[1]
     .split(";")

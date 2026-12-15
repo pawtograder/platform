@@ -27,9 +27,10 @@ export function StudentColumnValue({ column, size = "sm" }: { column: GradebookC
   const v = valueOf(column.id);
 
   if (v.score === null) {
-    const label = v.is_missing ? "Missing" : v.is_excused ? "Excused" : "Upcoming";
+    const isClosedMissing = !v.is_excused && (v.is_missing || column.is_locked);
+    const label = v.is_excused ? "Excused" : isClosedMissing ? "Missing" : "Upcoming";
     return (
-      <TonePill tone={v.is_missing ? "danger" : "neutral"} size={size}>
+      <TonePill tone={isClosedMissing ? "danger" : "neutral"} size={size}>
         {label}
       </TonePill>
     );

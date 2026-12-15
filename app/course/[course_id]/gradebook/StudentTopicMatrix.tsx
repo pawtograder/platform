@@ -41,14 +41,15 @@ function MatrixCell({
   const scale = scaleForColumn(column);
   const v = valueOf(column.id);
   const entry = resolveScaleEntry(scale, v.score);
-  const tone = entry?.tone ?? (v.is_missing ? "danger" : "neutral");
+  const isClosedMissing = v.score === null && !v.is_excused && (v.is_missing || column.is_locked);
+  const tone = entry?.tone ?? (isClosedMissing ? "danger" : "neutral");
   const showMax = column.show_max_score !== false && column.max_score != null;
   const numericLabel = v.score !== null ? (showMax ? `${v.score}/${column.max_score}` : String(v.score)) : null;
   const glyph =
-    v.score === null ? (v.is_missing ? "✗" : v.is_excused ? "E" : "·") : entry ? entryGlyph(entry) : numericLabel!;
+    v.score === null ? (v.is_excused ? "E" : isClosedMissing ? "✗" : "·") : entry ? entryGlyph(entry) : numericLabel!;
   const label =
     entry?.label ??
-    (v.score === null ? (v.is_missing ? "Missing" : v.is_excused ? "Excused" : "Upcoming") : numericLabel!);
+    (v.score === null ? (v.is_excused ? "Excused" : isClosedMissing ? "Missing" : "Upcoming") : numericLabel!);
   const baseEditable = whatIfEnabled && !hasColumnDependencies(column) && !v.isOverridden && !v.is_excused;
   const discrete = isDiscreteScale(scale, column.max_score);
   const editableDiscrete = baseEditable && discrete;

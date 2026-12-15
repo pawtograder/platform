@@ -185,7 +185,9 @@ cross-check of every tier against the prototype found two differences, both on p
 
 ## Down path
 
-Run by hand: `supabase/migrations/20261214120000_gradebook_ladders_and_scales.down.sql.txt`. It
-drops the new columns and restores the table-level UPDATE grant on `gradebooks`. Grades are never
-touched. Columns marked `optional_for_completeness` count as incomplete again at their next
-recalculation.
+Run by hand in reverse order:
+
+1. `supabase/migrations/20261214130000_gradebook_config_audit.down.sql.txt` (drops the audit triggers, RPC, and table).
+2. `supabase/migrations/20261214120000_gradebook_ladders_and_scales.down.sql.txt` (drops the new columns and restores the table-level UPDATE grant on `gradebooks`).
+
+Grades are never touched. Columns marked `optional_for_completeness` count as incomplete again at their next recalculation.
