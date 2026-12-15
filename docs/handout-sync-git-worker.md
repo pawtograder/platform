@@ -78,7 +78,10 @@ existing failure handling. When a job hits its 15-minute deadline, its `AbortCon
 any git child and aborts/refuses REST requests (including `getScopedInstallationToken()`, PR
 lookups/creation, and auto-merge) and limiter waits; if an in-flight request does not settle
 within the short settle window, the worker fences the job's database client and stops its
-heartbeat so the message becomes visible again after one VT and converges on redelivery.
+heartbeat so the message becomes visible again after one VT and converges on redelivery. The
+fenced attempt stays counted against `free_slots` until it returns (so concurrency never grows
+unboundedly); if every concurrency slot on a pod becomes permanently fenced, `/healthz` fails
+unhealthy so Kubernetes' liveness probe replaces the pod.
 
 On SIGTERM the worker stops reading and waits up to `HANDOUT_SYNC_SHUTDOWN_GRACE_SECONDS`
 (240 s) for in-flight jobs. It then aborts their git children and exits without archiving them.
@@ -294,13 +297,14 @@ TREE=$(git write-tree)
   finished and this attempt's timed out (§6.1). So before reporting blocked, if `X` exists and
   passes the §5.8 ownership check, reconcile it: a PR merged at `X` (targeting `main`) is
   reported as merged (§5.9). Otherwise, **delete `B` first under a compare-and-swap lease on `X`**
-  (`--force-with-lease=refs/heads/B:X`), and close an open PR at `X` only if that leased delete
-  succeeds. Deleting under the lease first protects concurrent attempts: if another delivery
-  already moved `B` to `Y` and reused the open PR, the lease rejects, nothing is deleted, and the
-  active delivery keeps its PR open. (If `B` was already auto-deleted on merge, still check closed
-  PRs into `main` before reporting blocked so an earlier merged partial PR is recovered.) A
-  foreign `X` is left alone. Otherwise the blocked result would leave an open PR offering a file
-  the row says was left to the student.
+  (`--force-with-lease=refs/heads/B:X`). If the leased delete fails (another delivery already moved
+  `B` to `Y` and reused the PR), leave the branch and active PR open. If the leased delete
+  succeeds, re-check the PR at `X` targeting `main` before closing/reporting blocked: if a merge
+  landed in the window between the initial PR check and the leased delete, return the merged
+  result with its `merge_sha`; otherwise close the open PR (if still open) and return blocked.
+  (If `B` was already auto-deleted on merge, still check closed PRs into `main` before reporting
+  blocked so an earlier merged partial PR is recovered.) A foreign `X` is left alone. Otherwise
+  the blocked result would leave an open PR offering a file the row says was left to the student.
 
 ### 5.7 Commit (deterministic)
 
