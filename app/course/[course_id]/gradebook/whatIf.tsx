@@ -213,7 +213,7 @@ function WhatIfScoreCell({
     whatIfVal?.what_if !== null &&
     whatIfVal?.what_if !== score;
   if (isEditing && whatIfEnabled && !isExcused) {
-    if (isDiscreteScale(scale)) {
+    if (isDiscreteScale(scale, column.max_score)) {
       return (
         <ReportBlock as="div">
           <ScaleWhatIfEditor

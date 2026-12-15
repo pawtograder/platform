@@ -19,7 +19,7 @@ import {
   inferScaleFromRenderExpression,
   type GradebookGradingPolicyV1
 } from "@/lib/gradebookGradingPolicy";
-import { triageFiltersFor, type TriageFilterId } from "@/lib/gradebookPolicyDisplay";
+import { isDiscreteScale, triageFiltersFor, type TriageFilterId } from "@/lib/gradebookPolicyDisplay";
 import type { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import { act, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
@@ -635,6 +635,169 @@ describe("topic matrix", () => {
     });
     expect(whatIfStore.getGrade(walkD4)).toBeUndefined();
   });
+
+  test("breakpoint-scaled and large-scale matrix cells open inline numeric What-If inputs", () => {
+    const breakpointScale = {
+      version: 1 as const,
+      entries: [
+        { value: 50, label: "Passing", tone: "success" as const },
+        { value: 0, label: "Not passing", tone: "danger" as const }
+      ]
+    };
+    const sixEntryScale = {
+      version: 1 as const,
+      entries: [
+        { value: 5, label: "Level 5", tone: "success" as const },
+        { value: 4, label: "Level 4", tone: "success" as const },
+        { value: 3, label: "Level 3", tone: "info" as const },
+        { value: 2, label: "Level 2", tone: "warning" as const },
+        { value: 1, label: "Level 1", tone: "warning" as const },
+        { value: 0, label: "Level 0", tone: "danger" as const }
+      ]
+    };
+    expect(isDiscreteScale(breakpointScale, 100)).toBe(false);
+    expect(isDiscreteScale(breakpointScale, 50)).toBe(true);
+    expect(isDiscreteScale(breakpointScale)).toBe(true);
+    expect(isDiscreteScale(sixEntryScale, 5)).toBe(false);
+
+    const groups = [
+      { id: 201, name: "M1: Midterm" },
+      { id: 202, name: "M2: Final" }
+    ];
+    const columns = makeColumns([
+      {
+        slug: "exam-m1",
+        name: "Midterm exam",
+        max_score: 100,
+        scale: breakpointScale as unknown as GradebookColumn["scale"],
+        group_id: 201,
+        topic_id: 1,
+        attempt_number: 1
+      },
+      {
+        slug: "exam-m2",
+        name: "Final exam",
+        max_score: 100,
+        scale: breakpointScale as unknown as GradebookColumn["scale"],
+        group_id: 202,
+        topic_id: 1,
+        attempt_number: 2
+      },
+      {
+        slug: "rubric-m1",
+        name: "Midterm rubric",
+        max_score: 5,
+        scale: sixEntryScale as unknown as GradebookColumn["scale"],
+        group_id: 201,
+        topic_id: 2,
+        attempt_number: 1
+      },
+      {
+        slug: "rubric-m2",
+        name: "Final rubric",
+        max_score: 5,
+        scale: sixEntryScale as unknown as GradebookColumn["scale"],
+        group_id: 202,
+        topic_id: 2,
+        attempt_number: 2
+      }
+    ]);
+    fx = {
+      columns,
+      groups,
+      topics: [
+        { id: 1, name: "Exams", standing_column_id: null, standing_rule: null },
+        { id: 2, name: "Rubric levels", standing_column_id: null, standing_rule: null }
+      ],
+      policy: { policy: null, raw: null, error: null },
+      grades: new Map(),
+      features: true
+    };
+    setGrades(STUDENT, columns, { "exam-m1": 40, "exam-m2": 60, "rubric-m1": 2, "rubric-m2": 3 });
+    renderStudent(true);
+
+    const table = screen.getByRole("table");
+    const examM1 = columns.find((c) => c.slug === "exam-m1")!;
+    const examBtn = within(table).getByRole("button", {
+      name: "Exams, M1: Midterm: Not passing. Click to simulate a score"
+    });
+    fireEvent.click(examBtn);
+    const examInput = within(table).getByRole("spinbutton", { name: "Simulate score for Exams, M1: Midterm" });
+    fireEvent.change(examInput, { target: { value: "85" } });
+    fireEvent.keyDown(examInput, { key: "Enter" });
+    expect(whatIfStore.getGrade(examM1.id)).toEqual({ what_if: 85 });
+
+    const rubricM1 = columns.find((c) => c.slug === "rubric-m1")!;
+    const rubricBtn = within(table).getByRole("button", {
+      name: "Rubric levels, M1: Midterm: Level 2. Click to simulate a score"
+    });
+    fireEvent.click(rubricBtn);
+    const rubricInput = within(table).getByRole("spinbutton", {
+      name: "Simulate score for Rubric levels, M1: Midterm"
+    });
+    fireEvent.change(rubricInput, { target: { value: "4" } });
+    fireEvent.keyDown(rubricInput, { key: "Enter" });
+    expect(whatIfStore.getGrade(rubricM1.id)).toEqual({ what_if: 4 });
+  });
+});
+
+test("breakpoint-scaled numeric column opens the numeric What-If input in WhatIf instead of 0/50 buttons", () => {
+  const breakpointScale = {
+    version: 1 as const,
+    entries: [
+      { value: 50, label: "Passing", tone: "success" as const },
+      { value: 0, label: "Not passing", tone: "danger" as const }
+    ]
+  };
+  const columns = makeColumns([
+    {
+      slug: "exam-1",
+      name: "Midterm exam",
+      max_score: 100,
+      is_locked: true,
+      scale: breakpointScale as unknown as GradebookColumn["scale"]
+    }
+  ]);
+  const policy: GradebookGradingPolicyV1 = {
+    version: 1,
+    bonus_projection_mode: "assume_available",
+    modifiers: [],
+    tiers: [
+      {
+        grade: "A",
+        requirements: [
+          { kind: "count_at_least", targets: ["exam-1"], threshold: { op: ">=", value: 80 }, min_count: 1 }
+        ]
+      },
+      {
+        grade: "B",
+        requirements: [
+          { kind: "count_at_least", targets: ["exam-1"], threshold: { op: ">=", value: 50 }, min_count: 1 }
+        ]
+      },
+      { grade: "C", requirements: [] }
+    ]
+  };
+  fx = {
+    columns,
+    groups: [],
+    topics: [],
+    policy: { policy, raw: policy, error: null },
+    grades: new Map(),
+    features: false
+  };
+  setGrades(STUDENT, columns, { "exam-1": 40 });
+  renderStudent(true);
+
+  expect(standingHeadline()).toHaveTextContent("C");
+  fireEvent.click(screen.getByRole("button", { name: "Edit hypothetical grade for Midterm exam" }));
+  expect(screen.queryByRole("group", { name: "Hypothetical result for Midterm exam" })).toBeNull();
+  const input = screen.getByRole("spinbutton", { name: "Hypothetical grade for Midterm exam" });
+  fireEvent.change(input, { target: { value: "85" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+
+  expect(whatIfStore.getGrade(columns[0].id)).toEqual({ what_if: 85 });
+  expect(standingHeadline()).toHaveTextContent("A");
 });
 
 // =============================================================================================

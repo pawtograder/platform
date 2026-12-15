@@ -50,8 +50,9 @@ function MatrixCell({
     entry?.label ??
     (v.score === null ? (v.is_missing ? "Missing" : v.is_excused ? "Excused" : "Upcoming") : numericLabel!);
   const baseEditable = whatIfEnabled && !hasColumnDependencies(column) && !v.isOverridden && !v.is_excused;
-  const editableDiscrete = baseEditable && isDiscreteScale(scale);
-  const editableNumeric = baseEditable && !scale;
+  const discrete = isDiscreteScale(scale, column.max_score);
+  const editableDiscrete = baseEditable && discrete;
+  const editableNumeric = baseEditable && !discrete;
   const palette = TONE_PALETTE[tone];
   const style = {
     minW: "2rem",

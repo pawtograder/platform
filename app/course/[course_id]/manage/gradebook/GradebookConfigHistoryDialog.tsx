@@ -344,15 +344,17 @@ export function GradebookConfigHistoryDialog() {
                       Loading history…
                     </Text>
                   </HStack>
-                ) : filtered.length === 0 ? (
-                  <Text fontSize="sm" color="fg.muted" py={6} textAlign="center">
-                    No matching configuration changes recorded yet.
-                  </Text>
                 ) : (
                   <VStack align="stretch" gap={2}>
-                    {filtered.map((row) => (
-                      <AuditRowCard key={`${row.id}-${row.created_at}`} row={row} />
-                    ))}
+                    {filtered.length === 0 ? (
+                      <Text fontSize="sm" color="fg.muted" py={6} textAlign="center">
+                        {hasMore
+                          ? `No matching changes in the latest ${rows.length} recorded edits.`
+                          : "No matching configuration changes recorded yet."}
+                      </Text>
+                    ) : (
+                      filtered.map((row) => <AuditRowCard key={`${row.id}-${row.created_at}`} row={row} />)
+                    )}
                     {hasMore && (
                       <Button
                         size="sm"

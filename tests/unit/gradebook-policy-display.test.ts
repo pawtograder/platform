@@ -287,4 +287,28 @@ describe("triageFiltersFor", () => {
     const ev = evaluateGradingPolicy(withUnknown, [], {});
     expect(ev.unknownSlugs).toContain("does-not-exist-*");
   });
+
+  test("rejects ambiguous custom triage column_count conditions mixing status, op/value, and tone", () => {
+    const base = createCS2100PolicyTemplate();
+    for (const when of [
+      { status: "missing", op: ">=", value: 1 },
+      { status: "missing", tone: "danger" },
+      { op: ">=", value: 1, tone: "danger" }
+    ]) {
+      const parsed = parseGradingPolicy({
+        ...base,
+        triage_filters: [
+          {
+            kind: "column_count",
+            id: "ambiguous",
+            label: "Ambiguous",
+            targets: ["topic-*"],
+            when,
+            min_count: 1
+          }
+        ]
+      });
+      expect(parsed.ok).toBe(false);
+    }
+  });
 });

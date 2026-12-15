@@ -2593,4 +2593,421 @@ describe("reachability and guaranteed grades", () => {
       earnedGrade: "A"
     });
   });
+
+  test("modifier source predicates are checked jointly with tier requirements on the same open column", () => {
+    const openCols: GradingPolicyColumn[] = [
+      { slug: "locked", name: "Locked", max_score: 2, is_locked: true },
+      { slug: "x", name: "X", max_score: 2, is_locked: false, scale: SKILL_SCALE }
+    ];
+
+    // Open 0/1/2 column with bonus_step at x == 1 and B requiring x >= 2.
+    // Exhaustive final grades for x = 0, 1, 2 are C, B, B — A is never attainable.
+    const stepConflictPolicy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [
+        { id: "step", kind: "bonus_step", label: "Step", source_column_slug: "x", steps: 1, earned_value: 1 }
+      ],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_least", targets: ["locked"], threshold: { op: ">=", value: 2 }, min_count: 1 }
+          ]
+        },
+        {
+          grade: "B",
+          requirements: [{ kind: "count_at_least", targets: ["x"], threshold: { op: ">=", value: 2 }, min_count: 1 }]
+        },
+        { grade: "C", requirements: [] }
+      ]
+    };
+    const upcomingEv = evaluateGradingPolicy(stepConflictPolicy, openCols, { locked: 0, x: null });
+    expect(upcomingEv).toMatchObject({ headlineGrade: "B", baseHeadlineGrade: "B", earnedGrade: "C" });
+    expect(tier(upcomingEv, "A").status).toBe("unreachable");
+
+    // Naturally earned on open x = 1 still cannot pair with x >= 2 to reach A (under either mode).
+    expect(evaluateGradingPolicy(stepConflictPolicy, openCols, { locked: 0, x: 1 })).toMatchObject({
+      headlineGrade: "B",
+      baseHeadlineGrade: "B",
+      earnedGrade: "C"
+    });
+    expect(
+      evaluateGradingPolicy(stepConflictPolicy, openCols, { locked: 0, x: 1 }, { projectionMode: "base_only" })
+    ).toMatchObject({
+      headlineGrade: "B",
+      baseHeadlineGrade: "B"
+    });
+
+    // Explicit modifier override decouples the simulated bonus from x and projects A.
+    expect(
+      evaluateGradingPolicy(
+        stepConflictPolicy,
+        openCols,
+        { locked: 0, x: null },
+        { modifierOverrides: { step: "earned" } }
+      ).headlineGrade
+    ).toBe("A");
+
+    // Dropping an incompatible modifier on open x still lets the student reach a higher direct tier (A at x = 2).
+    const dropBonusForDirectA: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [
+        { id: "step", kind: "bonus_step", label: "Step", source_column_slug: "x", steps: 1, earned_value: 1 }
+      ],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [{ kind: "count_at_least", targets: ["x"], threshold: { op: ">=", value: 2 }, min_count: 1 }]
+        },
+        {
+          grade: "B",
+          requirements: [
+            { kind: "count_at_least", targets: ["locked"], threshold: { op: ">=", value: 2 }, min_count: 1 }
+          ]
+        },
+        { grade: "C", requirements: [] }
+      ]
+    };
+    expect(evaluateGradingPolicy(dropBonusForDirectA, openCols, { locked: 0, x: null }).headlineGrade).toBe("A");
+    expect(evaluateGradingPolicy(dropBonusForDirectA, openCols, { locked: 0, x: 1 }).headlineGrade).toBe("A");
+
+    // bonus_dimension at x == 1 (+1 to pts) cannot combine with weighted_sum x >= 2 (+2 pts) to reach 3.
+    const dimConflictPolicy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [
+        {
+          id: "dim",
+          kind: "bonus_dimension",
+          label: "Dim",
+          source_column_slug: "x",
+          target_dimension_id: "pts",
+          delta: 1,
+          earned_value: 1
+        }
+      ],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            {
+              kind: "weighted_sum_at_least",
+              dimension_id: "pts",
+              terms: [{ slug: "x", points: 2, when: { op: ">=", value: 2 } }],
+              min_total: 3
+            }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const dimEv = evaluateGradingPolicy(dimConflictPolicy, openCols, { locked: 0, x: null });
+    expect(dimEv.headlineGrade).toBe("B");
+    expect(tier(dimEv, "A").status).toBe("unreachable");
+
+    // rescue at x == 1 (lifting locked y = 0 -> 2) cannot combine with x >= 2 in the same tier.
+    const rescueConflictPolicy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [
+        {
+          id: "rescue",
+          kind: "rescue",
+          label: "Rescue",
+          source_column_slug: "x",
+          target_slug: "locked",
+          lifts_from_op: "==",
+          lifts_from_value: 0,
+          lifts_to_value: 2,
+          earned_value: 1
+        }
+      ],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_least", targets: ["locked"], threshold: { op: ">=", value: 2 }, min_count: 1 },
+            { kind: "count_at_least", targets: ["x"], threshold: { op: ">=", value: 2 }, min_count: 1 }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const rescueEv = evaluateGradingPolicy(rescueConflictPolicy, openCols, { locked: 0, x: null });
+    expect(rescueEv.headlineGrade).toBe("B");
+    expect(tier(rescueEv, "A").status).toBe("unreachable");
+
+    // Monotone modifier (x >= 2) vs non-monotone requirement (count_at_most x == 2, max 0).
+    const monotoneModConflict: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [
+        {
+          id: "step",
+          kind: "bonus_step",
+          label: "Step",
+          source_column_slug: "x",
+          steps: 1,
+          earned_op: ">=",
+          earned_value: 2
+        }
+      ],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_least", targets: ["locked"], threshold: { op: ">=", value: 2 }, min_count: 1 }
+          ]
+        },
+        {
+          grade: "B",
+          requirements: [{ kind: "count_at_most", targets: ["x"], threshold: { op: "==", value: 2 }, max_count: 0 }]
+        },
+        { grade: "C", requirements: [] }
+      ]
+    };
+    const monoEv = evaluateGradingPolicy(monotoneModConflict, openCols, { locked: 0, x: null });
+    expect(monoEv.headlineGrade).toBe("B");
+    expect(tier(monoEv, "A").status).toBe("unreachable");
+
+    // Unscaled continuous x with exact equality modifier x == 1 (rounding: none) and weighted_avg >= 100%
+    // pins x to 1, so A is definitively unreachable (not indeterminate).
+    const continuousCols: GradingPolicyColumn[] = [
+      { slug: "locked", name: "Locked", max_score: 2, is_locked: true },
+      { slug: "x", name: "X", max_score: 2, is_locked: false }
+    ];
+    const continuousExactConflict: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [
+        { id: "step", kind: "bonus_step", label: "Step", source_column_slug: "x", steps: 1, earned_value: 1 }
+      ],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_least", targets: ["locked"], threshold: { op: ">=", value: 2 }, min_count: 1 }
+          ]
+        },
+        {
+          grade: "B",
+          requirements: [{ kind: "weighted_avg_at_least", items: [{ slug: "x", weight: 1 }], min_pct: 100 }]
+        },
+        { grade: "C", requirements: [] }
+      ]
+    };
+    const contEv = evaluateGradingPolicy(continuousExactConflict, continuousCols, { locked: 0, x: null });
+    expect(contEv.headlineGrade).toBe("B");
+    expect(tier(contEv, "A").status).toBe("unreachable");
+  });
+
+  test("earned rescue floor evaluates effective scores across all attainable target scores", () => {
+    const makeRescuePolicy = (liftsFromOp: "==" | "<=", liftsFromValue: number): GradebookGradingPolicyV1 => ({
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [
+        {
+          id: "rescue",
+          kind: "rescue",
+          label: "Rescue",
+          source_column_slug: "src",
+          target_slug: "x",
+          lifts_from_op: liftsFromOp,
+          lifts_from_value: liftsFromValue,
+          lifts_to_value: 2,
+          earned_value: 1
+        }
+      ],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [{ kind: "count_at_least", targets: ["x"], threshold: { op: ">=", value: 2 }, min_count: 1 }]
+        },
+        {
+          grade: "B",
+          requirements: [{ kind: "count_at_least", targets: ["x"], threshold: { op: ">=", value: 1 }, min_count: 1 }]
+        },
+        { grade: "C", requirements: [] }
+      ]
+    });
+    const openDiscreteCols: GradingPolicyColumn[] = [
+      { slug: "src", name: "Source", max_score: 1, is_locked: true },
+      { slug: "x", name: "Target", max_score: 2, is_locked: false, scale: SKILL_SCALE }
+    ];
+    const lockedDiscreteCols: GradingPolicyColumn[] = [
+      { slug: "src", name: "Source", max_score: 1, is_locked: true },
+      { slug: "x", name: "Target", max_score: 2, is_locked: true, scale: SKILL_SCALE }
+    ];
+    const twoLevelScale = {
+      version: 1 as const,
+      entries: [
+        { value: 2, label: "Pass", tone: "success" as const },
+        { value: 0, label: "Fail", tone: "danger" as const }
+      ]
+    };
+    const openTwoLevelCols: GradingPolicyColumn[] = [
+      { slug: "src", name: "Source", max_score: 1, is_locked: true },
+      { slug: "x", name: "Target", max_score: 2, is_locked: false, scale: twoLevelScale }
+    ];
+    const openContinuousCols: GradingPolicyColumn[] = [
+      { slug: "src", name: "Source", max_score: 1, is_locked: true },
+      { slug: "x", name: "Target", max_score: 2, is_locked: false }
+    ];
+
+    // Open 0/1/2 target at 0 with rescue == 0 -> 2: improving target to 1 drops rescue, so floor is B (not A).
+    const eqOpenAt0 = evaluateGradingPolicy(makeRescuePolicy("==", 0), openDiscreteCols, { src: 1, x: 0 });
+    expect(eqOpenAt0).toMatchObject({ headlineGrade: "A", earnedGrade: "B" });
+    expect(tier(eqOpenAt0, "A").status).not.toBe("locked_in");
+    expect(tier(eqOpenAt0, "B").status).toBe("locked_in");
+    // Improving target to 1 preserves floor B (monotonicity).
+    expect(evaluateGradingPolicy(makeRescuePolicy("==", 0), openDiscreteCols, { src: 1, x: 1 })).toMatchObject({
+      headlineGrade: "A",
+      earnedGrade: "B"
+    });
+
+    // Locked target at 0 with rescue == 0 -> 2 still guarantees A.
+    expect(evaluateGradingPolicy(makeRescuePolicy("==", 0), lockedDiscreteCols, { src: 1, x: 0 })).toMatchObject({
+      headlineGrade: "A",
+      earnedGrade: "A"
+    });
+
+    // Open 0/1/2 target at 0 with rescue <= 1 -> 2 covers every lower score, so effective score is always 2 -> A.
+    expect(evaluateGradingPolicy(makeRescuePolicy("<=", 1), openDiscreteCols, { src: 1, x: 0 })).toMatchObject({
+      headlineGrade: "A",
+      earnedGrade: "A"
+    });
+
+    // Open [0, 2] target at 0 with rescue == 0 -> 2 has no intermediate score -> effective is always 2 -> A.
+    expect(evaluateGradingPolicy(makeRescuePolicy("==", 0), openTwoLevelCols, { src: 1, x: 0 })).toMatchObject({
+      headlineGrade: "A",
+      earnedGrade: "A"
+    });
+
+    // Continuous [0, 2] open target at 0:
+    // - rescue == 0 -> 2 leaves (0, 2) unlifted (infimum 0) -> floor C.
+    expect(evaluateGradingPolicy(makeRescuePolicy("==", 0), openContinuousCols, { src: 1, x: 0 })).toMatchObject({
+      headlineGrade: "A",
+      earnedGrade: "C"
+    });
+    // - rescue <= 1 -> 2 leaves (1, 2) unlifted (infimum 1) -> guarantees B (>= 1), not A (>= 2).
+    expect(evaluateGradingPolicy(makeRescuePolicy("<=", 1), openContinuousCols, { src: 1, x: 0 })).toMatchObject({
+      headlineGrade: "A",
+      earnedGrade: "B"
+    });
+  });
+
+  test("joint assignment reports exact minimum joint retakes needed across conflicting requirements", () => {
+    const makePolicy = (maxUpgrades: number, secondOp: "==" | ">=", secondValue: number): GradebookGradingPolicyV1 => ({
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      shared_retake_budgets: [
+        { id: "retakes", label: "Retakes", target_slugs: ["skill-*"], max_upgrades: maxUpgrades }
+      ],
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            {
+              kind: "count_at_least",
+              label: "Exact 1",
+              targets: ["skill-*"],
+              threshold: { op: "==", value: 1 },
+              min_count: 1,
+              retake_budget_id: "retakes"
+            },
+            {
+              kind: "count_at_least",
+              label: "Second",
+              targets: ["skill-*"],
+              threshold: { op: secondOp, value: secondValue },
+              min_count: 1,
+              retake_budget_id: "retakes"
+            }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    });
+    const cols: GradingPolicyColumn[] = [
+      { slug: "skill-1", name: "Skill 1", max_score: 2, is_locked: false, scale: SKILL_SCALE },
+      { slug: "skill-2", name: "Skill 2", max_score: 2, is_locked: false, scale: SKILL_SCALE }
+    ];
+
+    // Two open skills at 0 needing one == 1 and one == 2 necessarily require 2 retakes.
+    const cap2 = evaluateGradingPolicy(makePolicy(2, "==", 2), cols, { "skill-1": 0, "skill-2": 0 });
+    expect(cap2.headlineGrade).toBe("A");
+    expect(tier(cap2, "A").retakesNeeded).toEqual({ retakes: 2 });
+    expect(texts(tier(cap2, "A"))).toContain("Retakes: uses 2 of 2");
+
+    // Capacity 1 is insufficient.
+    const cap1 = evaluateGradingPolicy(makePolicy(1, "==", 2), cols, { "skill-1": 0, "skill-2": 0 });
+    expect(cap1.headlineGrade).toBe("B");
+    expect(tier(cap1, "A").status).toBe("unreachable");
+
+    // Compatible requirements (== 1 and >= 1) still report the exact minimum of 1 retake, not 2.
+    const compatible = evaluateGradingPolicy(makePolicy(2, ">=", 1), cols, { "skill-1": 0, "skill-2": 0 });
+    expect(compatible.headlineGrade).toBe("A");
+    expect(tier(compatible, "A").retakesNeeded).toEqual({ retakes: 1 });
+    expect(texts(tier(compatible, "A"))).toContain("Retakes: uses 1 of 2");
+  });
+
+  test("joint assignment only charges retake budgets referenced by requirements targeting that column", () => {
+    const cols: GradingPolicyColumn[] = [
+      { slug: "x", name: "X", max_score: 2, is_locked: false, scale: SKILL_SCALE },
+      { slug: "y", name: "Y", max_score: 2, is_locked: true, scale: SKILL_SCALE }
+    ];
+    const singleUnbudgeted: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      shared_retake_budgets: [{ id: "zero", label: "Zero retakes", target_slugs: ["x", "y"], max_upgrades: 0 }],
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [{ kind: "count_at_least", targets: ["x"], threshold: { op: "==", value: 1 }, min_count: 1 }]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const withRedundantUnbudgeted: GradebookGradingPolicyV1 = {
+      ...singleUnbudgeted,
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_least", targets: ["x"], threshold: { op: "==", value: 1 }, min_count: 1 },
+            { kind: "count_at_least", targets: ["x"], threshold: { op: ">=", value: 1 }, min_count: 1 }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const withBudgetedOtherColumn: GradebookGradingPolicyV1 = {
+      ...singleUnbudgeted,
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_least", targets: ["x"], threshold: { op: "==", value: 1 }, min_count: 1 },
+            { kind: "count_at_least", targets: ["x"], threshold: { op: ">=", value: 1 }, min_count: 1 },
+            {
+              kind: "count_at_least",
+              targets: ["y"],
+              threshold: { op: ">=", value: 2 },
+              min_count: 1,
+              retake_budget_id: "zero"
+            }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+
+    expect(evaluateGradingPolicy(singleUnbudgeted, cols, { x: 0, y: 2 }).headlineGrade).toBe("A");
+    expect(evaluateGradingPolicy(withRedundantUnbudgeted, cols, { x: 0, y: 2 }).headlineGrade).toBe("A");
+    expect(evaluateGradingPolicy(withBudgetedOtherColumn, cols, { x: 0, y: 2 }).headlineGrade).toBe("A");
+  });
 });

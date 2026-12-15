@@ -38,9 +38,23 @@ export function scaleForColumn(column: ScaledColumnLike): GradebookColumnScaleV1
   return columnScaleOrNull(column.scale) ?? inferScaleFromRenderExpression(column.render_expression);
 }
 
-/** A scale small enough to pick from with buttons (What-If, the topic matrix). */
-export function isDiscreteScale(scale: GradebookColumnScaleV1 | null | undefined): scale is GradebookColumnScaleV1 {
-  return !!scale && scale.entries.length >= 2 && scale.entries.length <= 5;
+const BREAKPOINT_EPS = 1e-9;
+
+/**
+ * A scale small enough to pick from with buttons (What-If, the topic matrix). Breakpoint-scaled
+ * numeric columns — where `max_score` extends above the highest scale entry (e.g. a 100-point exam
+ * with labels at 0 and 50) — return `false` so What-If offers a numeric editor across the full range.
+ */
+export function isDiscreteScale(
+  scale: GradebookColumnScaleV1 | null | undefined,
+  maxScore?: number | null
+): scale is GradebookColumnScaleV1 {
+  if (!scale || scale.entries.length < 2 || scale.entries.length > 5) return false;
+  if (maxScore != null && Number.isFinite(maxScore)) {
+    const maxEntry = Math.max(...scale.entries.map((entry) => entry.value));
+    if (maxScore > maxEntry + BREAKPOINT_EPS) return false;
+  }
+  return true;
 }
 
 /** Chakra color palette for each tone. Pair `${palette}.subtle` with `${palette}.fg` for contrast in both modes. */

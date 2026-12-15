@@ -368,9 +368,9 @@ const TriageBuiltinFilterSchema = z.object({
 });
 
 const TriageColumnConditionSchema = z.union([
-  z.object({ op: z.enum([">=", "<=", "==", ">", "<"]), value: finiteNumber }),
-  z.object({ status: z.enum(["missing", "blank", "closed_blank", "excused", "scored"]) }),
-  z.object({ tone: z.enum(SCALE_TONES) })
+  z.object({ op: z.enum([">=", "<=", "==", ">", "<"]), value: finiteNumber }).strict(),
+  z.object({ status: z.enum(["missing", "blank", "closed_blank", "excused", "scored"]) }).strict(),
+  z.object({ tone: z.enum(SCALE_TONES) }).strict()
 ]);
 
 const TriageColumnCountFilterSchema = z
@@ -724,12 +724,16 @@ type ItemValue = {
   scale: GradebookColumnScaleV1 | null;
 };
 
+type LiftingModifier = Exclude<GradebookModifierV1, z.infer<typeof CapSchema>>;
+
 type Scenario = {
   name: "projection" | "base" | "earned";
   activeModifierIds: Set<string>;
   rescues: Set<string>;
   dimensionDeltas: Map<string, number>;
   steps: { id: string; steps: number; maxIndex: number }[];
+  /** Active unoverridden lifting modifiers grouped by open source column slug. */
+  sourceConstraints: Map<string, LiftingModifier[]>;
 };
 
 type Context = {
@@ -1615,15 +1619,91 @@ type TierScenarioResult = {
   lockedIn: boolean;
 };
 
-function applyRescues(ctx: Context, rescueIds: Set<string>): Map<string, ItemValue> {
+function modifierThresholdsFor(modifier: LiftingModifier): number[] {
+  const rounding = modifier.kind === "rescue" ? "none" : (modifier.rounding ?? "none");
+  return rounding === "nearest"
+    ? [modifier.earned_value - 0.5, modifier.earned_value, modifier.earned_value + 0.5]
+    : [modifier.earned_value];
+}
+
+function modifierMatchesScore(modifier: LiftingModifier, score: number): boolean {
+  const earnedOp = modifier.kind === "rescue" ? "==" : (modifier.earned_op ?? "==");
+  const rounding = modifier.kind === "rescue" ? "none" : (modifier.rounding ?? "none");
+  const normalized = rounding === "nearest" ? Math.round(score + EPS) : score;
+  return compare(normalized, earnedOp, modifier.earned_value);
+}
+
+function applyRescues(ctx: Context, rescueIds: Set<string>, forFloor = false): Map<string, ItemValue> {
   if (rescueIds.size === 0) return ctx.baseItems;
   const items = new Map(ctx.baseItems);
+  const rescuesByTarget = new Map<string, z.infer<typeof RescueSchema>[]>();
   for (const modifier of ctx.policy.modifiers) {
     if (modifier.kind !== "rescue" || !rescueIds.has(modifier.id)) continue;
-    const target = items.get(modifier.target_slug);
+    const list = rescuesByTarget.get(modifier.target_slug) ?? [];
+    list.push(modifier);
+    rescuesByTarget.set(modifier.target_slug, list);
+  }
+  for (const [targetSlug, rescues] of rescuesByTarget) {
+    const target = items.get(targetSlug);
     if (!target || target.score === null || target.status === "excused") continue;
-    if (compare(target.score, modifier.lifts_from_op, modifier.lifts_from_value)) {
-      items.set(modifier.target_slug, { ...target, score: modifier.lifts_to_value });
+    const applyToScore = (raw: number): { score: number; lifted: boolean } => {
+      let score = raw;
+      let lifted = false;
+      for (const r of rescues) {
+        if (compare(score, r.lifts_from_op, r.lifts_from_value)) {
+          score = r.lifts_to_value;
+          lifted = true;
+        }
+      }
+      return { score, lifted };
+    };
+    if (!forFloor || target.status !== "improvable") {
+      const { score, lifted } = applyToScore(target.score);
+      if (lifted) items.set(targetSlug, { ...target, score });
+      continue;
+    }
+    // For the guaranteed floor on an open target, evaluate effective(v) across every attainable
+    // raw score v >= target.score so an improvement that leaves the rescue window cannot drop
+    // below the reported floor.
+    const thresholds = rescues.flatMap((r) => [r.lifts_from_value, r.lifts_to_value]);
+    const rawCandidates = improvableScores(target, thresholds);
+    let minEffective = Number.POSITIVE_INFINITY;
+    let maxEffective = Number.NEGATIVE_INFINITY;
+    for (const v of rawCandidates) {
+      const eff = applyToScore(v).score;
+      if (eff < minEffective) minEffective = eff;
+      if (eff > maxEffective) maxEffective = eff;
+    }
+    if (isContinuousItem(target)) {
+      const upper = itemMaxScore(target);
+      const minScore = target.score;
+      const entryValues = target.scale ? target.scale.entries.map((entry) => entry.value) : [];
+      const boundaries = dedupeNumbers([
+        minScore,
+        upper,
+        ...[...thresholds, ...entryValues].filter((v) => Number.isFinite(v) && v > minScore + EPS && v < upper - EPS)
+      ]);
+      for (let i = 0; i + 1 < boundaries.length; i++) {
+        const a = boundaries[i];
+        const b = boundaries[i + 1];
+        if (b - a <= EPS) continue;
+        const mid = (a + b) / 2;
+        const { score: midEffective, lifted } = applyToScore(mid);
+        if (lifted) {
+          minEffective = Math.min(minEffective, midEffective);
+          maxEffective = Math.max(maxEffective, midEffective);
+        } else {
+          // On (a, b) no rescue matches, so effective(v) = v with infimum a and supremum b.
+          minEffective = Math.min(minEffective, a);
+          maxEffective = Math.max(maxEffective, b);
+        }
+      }
+    }
+    if (!Number.isFinite(minEffective)) continue;
+    if (maxEffective - minEffective <= EPS) {
+      items.set(targetSlug, { ...target, status: "locked", score: minEffective });
+    } else {
+      items.set(targetSlug, { ...target, score: minEffective });
     }
   }
   return items;
@@ -1705,21 +1785,33 @@ function evalTierRequirements(
 
 type JointAssignmentResult = "ok" | "impossible" | "indeterminate_limit" | "indeterminate_sample";
 
+type JointAssignmentOutcome = {
+  status: JointAssignmentResult;
+  retakesNeeded?: Record<string, number>;
+  approximateBudgets?: Set<string>;
+};
+
 /**
- * When multiple requirements in one tier constrain the same open item and at least one constraint
- * is non-monotone (e.g. `== 1` and `== 2`), verify that a single score assignment per contested
- * item satisfies every requirement and retake budget simultaneously.
+ * When multiple requirements (or active lifting modifiers + requirements) in one tier constrain
+ * the same open item and at least one constraint is non-monotone (e.g. `== 1` and `== 2`),
+ * verify that a single score assignment per contested item satisfies every requirement, active
+ * modifier source predicate, and retake budget simultaneously, and compute the minimum retakes
+ * required across feasible joint assignments.
  */
 function checkJointScoreAssignment(
   ctx: Context,
   tier: GradebookTierV1,
   items: Map<string, ItemValue>,
-  scenario: Scenario
-): JointAssignmentResult {
+  scenario: Scenario,
+  baseRetakesNeeded: Record<string, number>,
+  baseApproximateBudgets: ReadonlySet<string>
+): JointAssignmentOutcome {
   const refCounts = new Map<string, number>();
   const nonMonotone = new Set<string>();
   const slugThresholds = new Map<string, number[]>();
   const slugReqs = new Map<string, GradebookRequirementV1[]>();
+  const slugBudgets = new Map<string, Set<string>>();
+  const tierBudgetIds = new Set<string>();
   const continuousAggregateSlugs = new Set<string>();
   const addThreshold = (slug: string, value: number) => {
     const arr = slugThresholds.get(slug) ?? [];
@@ -1727,6 +1819,9 @@ function checkJointScoreAssignment(
     slugThresholds.set(slug, arr);
   };
   for (const req of tier.requirements) {
+    const reqBudgetId = "retake_budget_id" in req && req.retake_budget_id ? req.retake_budget_id : undefined;
+    const reqBudget = reqBudgetId ? ctx.budgets.get(reqBudgetId) : undefined;
+    if (reqBudgetId && reqBudget) tierBudgetIds.add(reqBudgetId);
     const slugs = ctx.expand(requirementPatterns(req)).slugs;
     const groupRefs = new Map<string, number>();
     for (const group of req.kind === "count_at_most" ? (req.shared_groups ?? []) : []) {
@@ -1739,6 +1834,11 @@ function checkJointScoreAssignment(
       const reqs = slugReqs.get(slug) ?? [];
       reqs.push(req);
       slugReqs.set(slug, reqs);
+      if (reqBudgetId && reqBudget?.targets.has(slug)) {
+        const set = slugBudgets.get(slug) ?? new Set<string>();
+        set.add(reqBudgetId);
+        slugBudgets.set(slug, set);
+      }
       const maxVal = itemMaxScore(item);
       if (req.kind === "count_at_least") {
         addThreshold(slug, req.threshold.value);
@@ -1769,15 +1869,45 @@ function checkJointScoreAssignment(
       }
     }
   }
+  for (const [slug, modifiers] of scenario.sourceConstraints) {
+    if ((refCounts.get(slug) ?? 0) === 0) continue;
+    const item = items.get(slug);
+    if (!item || (item.status !== "upcoming" && item.status !== "improvable")) continue;
+    refCounts.set(slug, (refCounts.get(slug) ?? 0) + modifiers.length);
+    const maxVal = itemMaxScore(item);
+    for (const modifier of modifiers) {
+      for (const threshold of modifierThresholdsFor(modifier)) addThreshold(slug, threshold);
+      if (!modifierMatchesScore(modifier, maxVal)) nonMonotone.add(slug);
+    }
+  }
   const contested = [...nonMonotone].filter((slug) => (refCounts.get(slug) ?? 0) >= 2);
-  if (contested.length === 0) return "ok";
+  if (contested.length === 0) return { status: "ok" };
+
+  const pinnedByExactModifier = (slug: string): boolean =>
+    (scenario.sourceConstraints.get(slug) ?? []).some(
+      (m) =>
+        (m.kind === "rescue" || (m.earned_op ?? "==") === "==") &&
+        (m.kind === "rescue" || (m.rounding ?? "none") === "none")
+    );
 
   const candidateLists = contested.map((slug) => {
     const item = items.get(slug)!;
-    const raw = improvableScores(item, slugThresholds.get(slug) ?? []);
-    const unique = [...new Set(raw)].sort((a, b) => b - a);
+    const sourceMods = scenario.sourceConstraints.get(slug) ?? [];
+    const thresholds = slugThresholds.get(slug) ?? [];
+    const raw =
+      !item.scale && item.maxScore <= 0 && sourceMods.length > 0
+        ? numericDomainCandidates(
+            item.status === "improvable" && item.score !== null ? item.score : 0,
+            Math.max(item.status === "improvable" && item.score !== null ? item.score : 0, ...thresholds) + 1,
+            thresholds
+          )
+        : improvableScores(item, thresholds);
+    const filtered =
+      sourceMods.length > 0 ? raw.filter((v) => sourceMods.every((m) => modifierMatchesScore(m, v))) : raw;
+    const unique = [...new Set(filtered)].sort((a, b) => b - a);
     return { slug, item, values: unique };
   });
+  if (candidateLists.some((entry) => entry.values.length === 0)) return { status: "impossible" };
 
   const satisfiesAllPredicates = (slug: string, val: number): boolean => {
     for (const req of slugReqs.get(slug) ?? []) {
@@ -1794,21 +1924,30 @@ function checkJointScoreAssignment(
   };
 
   let sawIndeterminate = false;
-  const verifyAssignment = (assigned: Map<string, ItemValue>, usedByBudget: Map<string, number>): boolean => {
+  const evaluateAssignment = (
+    assigned: Map<string, ItemValue>,
+    usedByBudget: Map<string, number>
+  ): { ok: true; totals: Map<string, number>; approx: Set<string> } | { ok: false } => {
     const residual = new Map<string, number>();
-    for (const [budgetId, budget] of ctx.budgets) {
+    for (const budgetId of tierBudgetIds) {
+      const budget = ctx.budgets.get(budgetId);
+      if (!budget) continue;
       const remaining = budget.capacity - (usedByBudget.get(budgetId) ?? 0);
-      if (remaining < 0) return false;
+      if (remaining < 0) return { ok: false };
       residual.set(budgetId, remaining);
     }
     const check = evalTierRequirements(ctx, tier, assigned, scenario, residual);
-    if (!check.requirementsOk) return false;
-    if (check.budgetDefinitivelyExceeded) return false;
+    if (!check.requirementsOk || check.budgetDefinitivelyExceeded) return { ok: false };
     if (check.indeterminateBudgets.size > 0) {
       sawIndeterminate = true;
-      return false;
+      return { ok: false };
     }
-    return check.budgetOk;
+    if (!check.budgetOk) return { ok: false };
+    const totals = new Map<string, number>();
+    for (const budgetId of tierBudgetIds) {
+      totals.set(budgetId, (usedByBudget.get(budgetId) ?? 0) + (check.retakesNeeded[budgetId] ?? 0));
+    }
+    return { ok: true, totals, approx: check.approximateBudgets };
   };
 
   const countUpgrades = (assigned: Map<string, ItemValue>): Map<string, number> => {
@@ -1822,64 +1961,151 @@ function checkJointScoreAssignment(
         val !== undefined &&
         val > item.score + EPS
       ) {
-        for (const [budgetId, budget] of ctx.budgets) {
-          if (budget.targets.has(slug)) used.set(budgetId, (used.get(budgetId) ?? 0) + 1);
+        for (const budgetId of slugBudgets.get(slug) ?? []) {
+          used.set(budgetId, (used.get(budgetId) ?? 0) + 1);
         }
       }
     }
     return used;
   };
 
-  // O(N) fast path: pick the highest candidate per contested slug that satisfies every predicate
-  // on that slug (e.g. `== 0` and `>= 0` over 12+ items both pass at 0 without exponential search).
-  const preferred = new Map(items);
-  let allHaveShared = true;
-  for (const { slug, item, values } of candidateLists) {
-    const shared = values.find((v) => satisfiesAllPredicates(slug, v));
-    if (shared !== undefined) preferred.set(slug, { ...item, status: "locked", score: shared });
-    else allHaveShared = false;
-  }
-  if (allHaveShared && verifyAssignment(preferred, countUpgrades(preferred))) return "ok";
-
   let totalCombinations = 1;
+  let exceedsLimit = false;
   for (const entry of candidateLists) {
     totalCombinations *= entry.values.length;
-    if (totalCombinations > 2048) return "indeterminate_limit";
+    if (totalCombinations > 2048) {
+      exceedsLimit = true;
+      break;
+    }
   }
+
+  let foundFeasible = false;
+  const bestTotals = new Map<string, number>();
+  const bestApprox = new Set<string>();
+  const recordFeasible = (totals: Map<string, number>, approx: Set<string>) => {
+    if (!foundFeasible) {
+      foundFeasible = true;
+      for (const [budgetId, total] of totals) {
+        bestTotals.set(budgetId, total);
+        if (approx.has(budgetId)) bestApprox.add(budgetId);
+      }
+      return;
+    }
+    for (const [budgetId, total] of totals) {
+      const prev = bestTotals.get(budgetId) ?? Number.POSITIVE_INFINITY;
+      if (total < prev) {
+        bestTotals.set(budgetId, total);
+        if (approx.has(budgetId)) bestApprox.add(budgetId);
+        else bestApprox.delete(budgetId);
+      } else if (total === prev && !approx.has(budgetId)) {
+        bestApprox.delete(budgetId);
+      }
+    }
+  };
+  const hitsAllLowerBounds = (): boolean => {
+    if (!foundFeasible) return false;
+    for (const budgetId of tierBudgetIds) {
+      const lb = baseRetakesNeeded[budgetId] ?? 0;
+      if ((bestTotals.get(budgetId) ?? Number.POSITIVE_INFINITY) > lb) return false;
+      if (bestApprox.has(budgetId) && !baseApproximateBudgets.has(budgetId)) return false;
+    }
+    return true;
+  };
+  const toOutcome = (markUnprovenApprox = false): JointAssignmentOutcome => {
+    const retakesNeeded: Record<string, number> = {};
+    const approximateBudgets = new Set(bestApprox);
+    for (const [budgetId, total] of bestTotals) {
+      retakesNeeded[budgetId] = total;
+      if (markUnprovenApprox && total > (baseRetakesNeeded[budgetId] ?? 0)) {
+        approximateBudgets.add(budgetId);
+      }
+    }
+    return { status: "ok", retakesNeeded, approximateBudgets };
+  };
+
+  // O(N) fast path: pick a candidate per contested slug that satisfies every predicate on that
+  // slug (e.g. `== 0` and `>= 0` over 12+ items both pass at 0 without exponential search).
+  const tryPreferred = (preferNoUpgrade: boolean) => {
+    const preferred = new Map(items);
+    let allHaveShared = true;
+    for (const { slug, item, values } of candidateLists) {
+      let shared: number | undefined;
+      if (preferNoUpgrade && item.status === "improvable" && item.score !== null && slugBudgets.has(slug)) {
+        shared = values.find((v) => v <= item.score! + EPS && satisfiesAllPredicates(slug, v));
+      }
+      if (shared === undefined) shared = values.find((v) => satisfiesAllPredicates(slug, v));
+      if (shared !== undefined) preferred.set(slug, { ...item, status: "locked", score: shared });
+      else allHaveShared = false;
+    }
+    if (!allHaveShared) return;
+    const res = evaluateAssignment(preferred, countUpgrades(preferred));
+    if (res.ok) recordFeasible(res.totals, res.approx);
+  };
+
+  if (tierBudgetIds.size > 0) tryPreferred(true);
+  if (!hitsAllLowerBounds()) tryPreferred(false);
+  if (foundFeasible && (tierBudgetIds.size === 0 || hitsAllLowerBounds())) return toOutcome(false);
+  if (exceedsLimit) {
+    if (foundFeasible) return toOutcome(true);
+    return { status: "indeterminate_limit" };
+  }
+
   const assigned = new Map(items);
-  const search = (idx: number, usedByBudget: Map<string, number>): boolean => {
+  let done = false;
+  const search = (idx: number, usedByBudget: Map<string, number>): void => {
+    if (done) return;
     if (idx === candidateLists.length) {
-      return verifyAssignment(assigned, usedByBudget);
+      const res = evaluateAssignment(assigned, usedByBudget);
+      if (res.ok) {
+        recordFeasible(res.totals, res.approx);
+        if (tierBudgetIds.size === 0 || hitsAllLowerBounds()) done = true;
+      }
+      return;
     }
     const { slug, item, values } = candidateLists[idx];
     for (const val of values) {
+      if (done) break;
       assigned.set(slug, { ...item, status: "locked", score: val });
       const upgraded = item.status === "improvable" && item.score !== null && val > item.score + EPS;
       let budgetOverflow = false;
       const nextUsed = upgraded ? new Map(usedByBudget) : usedByBudget;
       if (upgraded) {
-        for (const [budgetId, budget] of ctx.budgets) {
-          if (budget.targets.has(slug)) {
-            const count = (nextUsed.get(budgetId) ?? 0) + 1;
-            if (count > budget.capacity) {
-              budgetOverflow = true;
-              break;
-            }
-            nextUsed.set(budgetId, count);
+        for (const budgetId of slugBudgets.get(slug) ?? []) {
+          const budget = ctx.budgets.get(budgetId);
+          if (!budget) continue;
+          const count = (nextUsed.get(budgetId) ?? 0) + 1;
+          if (count > budget.capacity) {
+            budgetOverflow = true;
+            break;
           }
+          nextUsed.set(budgetId, count);
         }
       }
-      if (!budgetOverflow && search(idx + 1, nextUsed)) return true;
+      if (budgetOverflow) continue;
+      if (foundFeasible && tierBudgetIds.size > 0) {
+        let canImproveAny = false;
+        for (const budgetId of tierBudgetIds) {
+          const best = bestTotals.get(budgetId) ?? Number.POSITIVE_INFINITY;
+          if ((nextUsed.get(budgetId) ?? 0) < best || bestApprox.has(budgetId)) {
+            canImproveAny = true;
+            break;
+          }
+        }
+        if (!canImproveAny) continue;
+      }
+      search(idx + 1, nextUsed);
     }
     assigned.set(slug, item);
-    return false;
   };
-  if (search(0, new Map())) return "ok";
-  if (sawIndeterminate) return "indeterminate_limit";
+  search(0, new Map());
+  if (foundFeasible) return toOutcome(sawIndeterminate);
+  if (sawIndeterminate) return { status: "indeterminate_limit" };
   // When an unscaled continuous item participates in an average or linear-sum requirement, an
   // unsampled interior score could still satisfy all constraints; preserve uncertainty.
-  if (contested.some((slug) => continuousAggregateSlugs.has(slug))) return "indeterminate_sample";
-  return "impossible";
+  if (contested.some((slug) => continuousAggregateSlugs.has(slug) && !pinnedByExactModifier(slug))) {
+    return { status: "indeterminate_sample" };
+  }
+  return { status: "impossible" };
 }
 
 function evaluateTierInScenario(
@@ -1897,9 +2123,22 @@ function evaluateTierInScenario(
     approximateBudgets,
     requirementsOk: rawRequirementsOk
   } = evalTierRequirements(ctx, tier, items, scenario);
-  const joint = rawRequirementsOk && budgetOk ? checkJointScoreAssignment(ctx, tier, items, scenario) : "ok";
-  const requirementsOk = rawRequirementsOk && joint === "ok";
-  const jointIndeterminate = joint === "indeterminate_limit" || joint === "indeterminate_sample";
+  const joint: JointAssignmentOutcome =
+    rawRequirementsOk && budgetOk
+      ? checkJointScoreAssignment(ctx, tier, items, scenario, retakesNeeded, approximateBudgets)
+      : { status: "ok" };
+  if (joint.status === "ok" && joint.retakesNeeded) {
+    for (const [budgetId, needed] of Object.entries(joint.retakesNeeded)) {
+      if (needed > 0 || Object.prototype.hasOwnProperty.call(retakesNeeded, budgetId)) {
+        retakesNeeded[budgetId] = Math.max(retakesNeeded[budgetId] ?? 0, needed);
+      }
+    }
+    for (const budgetId of joint.approximateBudgets ?? []) {
+      approximateBudgets.add(budgetId);
+    }
+  }
+  const requirementsOk = rawRequirementsOk && joint.status === "ok";
+  const jointIndeterminate = joint.status === "indeterminate_limit" || joint.status === "indeterminate_sample";
   return {
     requirements: requirements.map(({ retakes: _retakes, ...result }) => result),
     retakesNeeded,
@@ -1910,7 +2149,7 @@ function evaluateTierInScenario(
     requirementsOk,
     jointIndeterminate,
     jointIndeterminateReason:
-      joint === "indeterminate_sample" ? "sample" : joint === "indeterminate_limit" ? "limit" : undefined,
+      joint.status === "indeterminate_sample" ? "sample" : joint.status === "indeterminate_limit" ? "limit" : undefined,
     direct: requirementsOk && budgetOk,
     lockedIn: requirements.every((r) => r.lockedIn)
   };
@@ -1932,7 +2171,7 @@ function landingIndex(index: number, steps: Scenario["steps"]): number {
 }
 
 function runScenario(ctx: Context, scenario: Scenario, useLockedIn: boolean): ScenarioResult {
-  const items = applyRescues(ctx, scenario.rescues);
+  const items = applyRescues(ctx, scenario.rescues, useLockedIn);
   const tiers = ctx.policy.tiers.map((tier) => evaluateTierInScenario(ctx, tier, items, scenario));
   const directIndex = tiers.findIndex((t) => (useLockedIn ? t.lockedIn : t.direct));
   const steppedIndex = directIndex === -1 ? -1 : landingIndex(directIndex, scenario.steps);
@@ -2031,20 +2270,6 @@ function evaluateStudentPolicy(
   }
 
   // ---- resolve modifiers
-  type LiftingModifier = Exclude<GradebookModifierV1, z.infer<typeof CapSchema>>;
-  const modifierThresholdsFor = (modifier: LiftingModifier): number[] => {
-    const rounding = modifier.kind === "rescue" ? "none" : (modifier.rounding ?? "none");
-    return rounding === "nearest"
-      ? [modifier.earned_value - 0.5, modifier.earned_value, modifier.earned_value + 0.5]
-      : [modifier.earned_value];
-  };
-  const modifierMatchesScore = (modifier: LiftingModifier, score: number): boolean => {
-    const earnedOp = modifier.kind === "rescue" ? "==" : (modifier.earned_op ?? "==");
-    const rounding = modifier.kind === "rescue" ? "none" : (modifier.rounding ?? "none");
-    const normalized = rounding === "nearest" ? Math.round(score + EPS) : score;
-    return compare(normalized, earnedOp, modifier.earned_value);
-  };
-
   const earnedGuaranteedById = new Map<string, boolean>();
   const resolved: ResolvedModifier[] = policy.modifiers.map((modifier) => {
     const sourceColumn = columnBySlug.get(modifier.source_column_slug);
@@ -2191,10 +2416,11 @@ function evaluateStudentPolicy(
       activeModifierIds: new Set(ids),
       rescues: new Set(),
       dimensionDeltas: new Map(),
-      steps: []
+      steps: [],
+      sourceConstraints: new Map()
     };
     for (const modifier of policy.modifiers) {
-      if (!ids.has(modifier.id)) continue;
+      if (!ids.has(modifier.id) || modifier.kind === "cap") continue;
       if (modifier.kind === "rescue") scenario.rescues.add(modifier.id);
       else if (modifier.kind === "bonus_dimension") {
         scenario.dimensionDeltas.set(
@@ -2207,6 +2433,14 @@ function evaluateStudentPolicy(
           steps: modifier.steps,
           maxIndex: modifier.max_grade ? (tierIndex.get(modifier.max_grade) ?? 0) : 0
         });
+      }
+      if (name === "projection" && !resolvedById.get(modifier.id)?.overridden) {
+        const source = baseItems.get(modifier.source_column_slug);
+        if (source && (source.status === "upcoming" || source.status === "improvable")) {
+          const list = scenario.sourceConstraints.get(modifier.source_column_slug) ?? [];
+          list.push(modifier);
+          scenario.sourceConstraints.set(modifier.source_column_slug, list);
+        }
       }
     }
     return scenario;
@@ -2223,7 +2457,15 @@ function evaluateStudentPolicy(
     s === "earned" || (projectionMode === "assume_available" && s === "available");
 
   // Modifiers sharing a source_column_slug can stack in the projection only when a single
-  // attainable score on that source satisfies all of them simultaneously.
+  // attainable score on that source satisfies all of them simultaneously. When an open source
+  // column is also referenced by tier requirements, also keep attainable subsets (including
+  // dropping the modifier) so requirements and modifiers are evaluated jointly.
+  const requirementSlugs = new Set<string>();
+  for (const tier of policy.tiers) {
+    for (const req of tier.requirements) {
+      for (const slug of ctx.expand(requirementPatterns(req)).slugs) requirementSlugs.add(slug);
+    }
+  }
   const buildProjectionScenarios = (): { scenarios: Scenario[]; truncated: boolean } => {
     const activeLifting = policy.modifiers.filter(
       (modifier): modifier is LiftingModifier =>
@@ -2238,21 +2480,19 @@ function evaluateStudentPolicy(
     const fixedIds = new Set<string>();
     const choiceGroups: LiftingModifier[][][] = [];
     for (const [sourceSlug, group] of bySource) {
-      if (group.length === 1) {
-        fixedIds.add(group[0].id);
-        continue;
-      }
+      const sourceColumn = columnBySlug.get(sourceSlug);
+      const source = baseItems.get(sourceSlug);
+      const sourceIsOpen = Boolean(source && (source.status === "upcoming" || source.status === "improvable"));
+      const sourceInReq = sourceIsOpen && requirementSlugs.has(sourceSlug);
       const allOverridden = group.every((m) => resolvedById.get(m.id)!.overridden);
       const allNaturallyEarned = group.every((m) => {
         const r = resolvedById.get(m.id)!;
         return !r.overridden && r.state === "earned";
       });
-      if (allOverridden || allNaturallyEarned) {
+      if (allOverridden || (!sourceInReq && (group.length === 1 || allNaturallyEarned))) {
         for (const m of group) fixedIds.add(m.id);
         continue;
       }
-      const sourceColumn = columnBySlug.get(sourceSlug);
-      const source = baseItems.get(sourceSlug);
       const forcedEarned = group.filter((m) => {
         const r = resolvedById.get(m.id)!;
         return r.overridden && r.state === "earned";
@@ -2283,24 +2523,33 @@ function evaluateStudentPolicy(
       const subsetMap = new Map<string, LiftingModifier[]>();
       for (const s of validCandidates) {
         const matched = group.filter((m) => modifierMatchesScore(m, s));
-        if (matched.length === 0) continue;
+        if (matched.length === 0 && !sourceInReq) continue;
         const key = matched.map((m) => m.id).join("\0");
         if (!subsetMap.has(key)) subsetMap.set(key, matched);
       }
+      if (
+        sourceInReq &&
+        forcedEarned.length > 0 &&
+        candidates.some((s) => group.every((m) => forcedEarned.includes(m) || !modifierMatchesScore(m, s)))
+      ) {
+        const key = forcedEarned.map((m) => m.id).join("\0");
+        if (!subsetMap.has(key)) subsetMap.set(key, forcedEarned);
+      }
       const subsets = [...subsetMap.values()];
-      if (subsets.some((subset) => subset.length === group.length)) {
+      if (!sourceInReq && subsets.some((subset) => subset.length === group.length)) {
         for (const m of group) fixedIds.add(m.id);
         continue;
       }
       const hasRescue = group.some((m) => m.kind === "rescue");
-      const pruned = hasRescue
-        ? subsets
-        : subsets.filter((subset) => {
-            const ids = new Set(subset.map((m) => m.id));
-            return !subsets.some(
-              (other) => other.length > subset.length && [...ids].every((id) => other.some((o) => o.id === id))
-            );
-          });
+      const pruned =
+        hasRescue || sourceInReq
+          ? subsets
+          : subsets.filter((subset) => {
+              const ids = new Set(subset.map((m) => m.id));
+              return !subsets.some(
+                (other) => other.length > subset.length && [...ids].every((id) => other.some((o) => o.id === id))
+              );
+            });
       if (pruned.length === 0) {
         for (const m of forcedEarned) fixedIds.add(m.id);
       } else if (pruned.length === 1) {
@@ -2309,7 +2558,9 @@ function evaluateStudentPolicy(
         const availCount = (subset: LiftingModifier[]) =>
           subset.filter((m) => resolvedById.get(m.id)?.state === "available").length;
         const firstOrder = (subset: LiftingModifier[]) =>
-          Math.min(...subset.map((m) => policy.modifiers.findIndex((p) => p.id === m.id)));
+          subset.length === 0
+            ? Infinity
+            : Math.min(...subset.map((m) => policy.modifiers.findIndex((p) => p.id === m.id)));
         pruned.sort((a, b) => availCount(a) - availCount(b) || b.length - a.length || firstOrder(a) - firstOrder(b));
         choiceGroups.push(pruned);
       }

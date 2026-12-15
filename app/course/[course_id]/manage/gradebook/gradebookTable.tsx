@@ -1375,6 +1375,17 @@ function FilterSelectAllNoneToolbar({
   );
 }
 
+function useOnlyShowGradesFor(): string {
+  const courseController = useCourseController();
+  const [onlyShowGradesFor, setOnlyShowGradesFor] = useState(courseController.onlyShowGradesFor);
+  useEffect(() => {
+    const unsubscribe = courseController.subscribeOnlyShowGradesFor(setOnlyShowGradesFor);
+    setOnlyShowGradesFor(courseController.onlyShowGradesFor);
+    return unsubscribe;
+  }, [courseController]);
+  return onlyShowGradesFor;
+}
+
 // New component for filtering a gradebook column
 function GradebookColumnFilter({
   columnName,
@@ -1395,11 +1406,14 @@ function GradebookColumnFilter({
 }) {
   const column = useGradebookColumn(column_id);
   const gradebookController = useGradebookController();
+  const isObfuscated = useObfuscatedGradesMode();
+  const onlyShowGradesFor = useOnlyShowGradesFor();
   const renderer = useMemo(() => gradebookController.getRendererForColumn(column_id), [gradebookController, column_id]);
 
   const uniqueValues = useMemo(() => {
-    return [...new Set(values.map((grade) => String(grade.score_override ?? grade.score ?? "")))];
-  }, [values]);
+    const visibleValues = isObfuscated ? values.filter((grade) => grade.student_id === onlyShowGradesFor) : values;
+    return [...new Set(visibleValues.map((grade) => String(grade.score_override ?? grade.score ?? "")))];
+  }, [values, isObfuscated, onlyShowGradesFor]);
 
   const formatFilterLabel = useCallback(
     (rawNumeric: string) => {
@@ -1901,6 +1915,11 @@ function GradebookColumnHeader({
   const allGrades = useGradebookColumnGrades(column_id);
   const scale = useMemo(() => scaleForColumn(column), [column]);
   const isObfuscated = useObfuscatedGradesMode();
+  const onlyShowGradesFor = useOnlyShowGradesFor();
+  const visibleFilterGrades = useMemo(
+    () => (isObfuscated ? allGrades.filter((grade) => grade.student_id === onlyShowGradesFor) : allGrades),
+    [allGrades, isObfuscated, onlyShowGradesFor]
+  );
   const { policy: gradingPolicy } = useGradebookGradingPolicy();
   const showHeaderDistributions = resolveInstructorDisplay(gradingPolicy).show_header_distributions;
   // Class-wide counts per label ("13✓ · 2✗") for a scaled column.
@@ -1930,6 +1949,11 @@ function GradebookColumnHeader({
   const [isDeleting, setIsDeleting] = useState(false);
   const [isConvertingMissing, setIsConvertingMissing] = useState(false);
   const [showFilter, setShowFilter] = useState(false);
+  useEffect(() => {
+    if (isObfuscated) {
+      setShowFilter(false);
+    }
+  }, [isObfuscated]);
   const [isMovingLeft, setIsMovingLeft] = useState(false);
   const [isMovingRight, setIsMovingRight] = useState(false);
   const [isChoosingGroup, setIsChoosingGroup] = useState(false);
@@ -2248,7 +2272,14 @@ function GradebookColumnHeader({
               </IconButton>
             </MenuTrigger>
             <MenuContent minW="160px">
-              <MenuItem value="filter" onClick={() => setShowFilter(!showFilter)}>
+              <MenuItem
+                value="filter"
+                onClick={() => {
+                  if (!isObfuscated) setShowFilter(!showFilter);
+                }}
+                disabled={isObfuscated}
+                _disabled={{ opacity: 0.5, cursor: "not-allowed" }}
+              >
                 <Icon as={FiFilter} boxSize={3} mr={2} />
                 {showFilter ? "Hide Filter" : "Show Filter"}
               </MenuItem>
@@ -2378,13 +2409,13 @@ function GradebookColumnHeader({
               {column.name}
             </Text>
           </WrappedTooltip>
-          {showFilter && (
+          {showFilter && !isObfuscated && (
             <GradebookColumnFilter
               columnName={column.name}
               column_id={column_id}
-              values={allGrades}
+              values={visibleFilterGrades}
               columnModel={columnModel}
-              isOpen={showFilter}
+              isOpen={showFilter && !isObfuscated}
               onClose={() => setShowFilter(false)}
               triggerRef={headerRef}
             />
@@ -2463,7 +2494,7 @@ function GradebookColumnHeader({
                 </Text>
               )
             )}
-            {columnModel?.getIsFiltered() && (
+            {!isObfuscated && columnModel?.getIsFiltered() && (
               <WrappedTooltip portalled content="Clear filter">
                 <IconButton variant="ghost" colorPalette="gray" size="sm" onClick={() => setShowFilter(true)}>
                   <Icon as={TbFilter} />
@@ -2899,12 +2930,7 @@ export default function GradebookTable() {
   const { policy: gradingPolicy } = useGradebookGradingPolicy();
   const instructorDisplay = useMemo(() => resolveInstructorDisplay(gradingPolicy), [gradingPolicy]);
   const isObfuscated = useObfuscatedGradesMode();
-  const [onlyShowGradesFor, setOnlyShowGradesForState] = useState(courseController.onlyShowGradesFor);
-  useEffect(() => {
-    const unsubscribe = courseController.subscribeOnlyShowGradesFor(setOnlyShowGradesForState);
-    setOnlyShowGradesForState(courseController.onlyShowGradesFor);
-    return unsubscribe;
-  }, [courseController]);
+  const onlyShowGradesFor = useOnlyShowGradesFor();
   const gradeVisibilityRef = useRef({ isObfuscated, onlyShowGradesFor });
   gradeVisibilityRef.current = { isObfuscated, onlyShowGradesFor };
   const scales = useGradebookScales(gradebookColumns);
@@ -3302,6 +3328,12 @@ export default function GradebookTable() {
       }
     ];
 
+    const matchesVisibleGradeFilter = (studentId: string, colId: number, filterValue: unknown) => {
+      if (gradeVisibilityRef.current.isObfuscated) return true;
+      const fv = scoreMapsRef.current.filterVal.get(studentId)?.get(colId) ?? null;
+      return gradebookScoreFilterMatches(filterValue, gradebookScoreToFilterRawString(fv));
+    };
+
     // Pinned standing columns, frozen right of the student name.
     pinnedIdList.forEach((colId, pinnedIndex) => {
       cols.push({
@@ -3318,10 +3350,7 @@ export default function GradebookTable() {
           />
         ),
         enableColumnFilter: true,
-        filterFn: (row, columnId, filterValue) => {
-          const fv = scoreMapsRef.current.filterVal.get(row.original.id)?.get(colId) ?? null;
-          return gradebookScoreFilterMatches(filterValue, gradebookScoreToFilterRawString(fv));
-        },
+        filterFn: (row, _columnId, filterValue) => matchesVisibleGradeFilter(row.original.id, colId, filterValue),
         enableSorting: true,
         meta: { pinnedIndex }
       });
@@ -3408,10 +3437,7 @@ export default function GradebookTable() {
             );
           },
           enableColumnFilter: true,
-          filterFn: (row, columnId, filterValue) => {
-            const fv = scoreMapsRef.current.filterVal.get(row.original.id)?.get(col.id) ?? null;
-            return gradebookScoreFilterMatches(filterValue, gradebookScoreToFilterRawString(fv));
-          },
+          filterFn: (row, _columnId, filterValue) => matchesVisibleGradeFilter(row.original.id, col.id, filterValue),
           enableSorting: true
         });
       } else {
@@ -3457,10 +3483,8 @@ export default function GradebookTable() {
                 />
               ),
               enableColumnFilter: true,
-              filterFn: (row, columnId, filterValue) => {
-                const fv = scoreMapsRef.current.filterVal.get(row.original.id)?.get(summaryCol.id) ?? null;
-                return gradebookScoreFilterMatches(filterValue, gradebookScoreToFilterRawString(fv));
-              },
+              filterFn: (row, _columnId, filterValue) =>
+                matchesVisibleGradeFilter(row.original.id, summaryCol.id, filterValue),
               enableSorting: true,
               meta: {
                 groupName: group.groupName,
@@ -3533,10 +3557,8 @@ export default function GradebookTable() {
                 />
               ),
               enableColumnFilter: true,
-              filterFn: (row, columnId, filterValue) => {
-                const fv = scoreMapsRef.current.filterVal.get(row.original.id)?.get(repCol.id) ?? null;
-                return gradebookScoreFilterMatches(filterValue, gradebookScoreToFilterRawString(fv));
-              },
+              filterFn: (row, _columnId, filterValue) =>
+                matchesVisibleGradeFilter(row.original.id, repCol.id, filterValue),
               enableSorting: true,
               meta: {
                 groupName: group.groupName,
@@ -3564,10 +3586,8 @@ export default function GradebookTable() {
                 );
               },
               enableColumnFilter: true,
-              filterFn: (row, columnId, filterValue) => {
-                const fv = scoreMapsRef.current.filterVal.get(row.original.id)?.get(col.id) ?? null;
-                return gradebookScoreFilterMatches(filterValue, gradebookScoreToFilterRawString(fv));
-              },
+              filterFn: (row, _columnId, filterValue) =>
+                matchesVisibleGradeFilter(row.original.id, col.id, filterValue),
               enableSorting: true,
               meta: {
                 groupName: group.groupName,
@@ -3651,17 +3671,53 @@ export default function GradebookTable() {
     }
   });
 
-  // Clear any active grade/summary/rollup/pinned sort when masking starts so rows do not remain
-  // ordered by previously-visible grades.
+  // Clear any active grade/summary/rollup/pinned sort and filters when masking starts so rows do
+  // not remain ordered or filtered by previously-visible grades. Preserves roster filters/sorts.
   useEffect(() => {
     if (!isObfuscated) return;
-    table.setSorting((prev) => {
-      const hasGradeSort = prev.some((s) => s.id.startsWith("grade_") || s.id.startsWith(PINNED_PREFIX));
-      if (!hasGradeSort) return prev;
-      const nonGrade = prev.filter((s) => !s.id.startsWith("grade_") && !s.id.startsWith(PINNED_PREFIX));
-      return nonGrade.length > 0 ? nonGrade : [{ id: "student_name", desc: false }];
-    });
+    const isGradeColId = (id: string) => id.startsWith("grade_") || id.startsWith(PINNED_PREFIX);
+    if (table.getState().sorting.some((s) => isGradeColId(s.id))) {
+      table.setSorting((prev) => {
+        if (!prev.some((s) => isGradeColId(s.id))) return prev;
+        const nonGrade = prev.filter((s) => !isGradeColId(s.id));
+        return nonGrade.length > 0 ? nonGrade : [{ id: "student_name", desc: false }];
+      });
+    }
+    if (table.getState().columnFilters.some((f) => isGradeColId(f.id))) {
+      table.setColumnFilters((prev) => {
+        if (!prev.some((f) => isGradeColId(f.id))) return prev;
+        return prev.filter((f) => !isGradeColId(f.id));
+      });
+    }
   }, [isObfuscated, table]);
+
+  const activeColumnIdsKey = useMemo(
+    () =>
+      columns
+        .map((c) => c.id)
+        .filter((id): id is string => typeof id === "string")
+        .join("\0"),
+    [columns]
+  );
+
+  // Prune any active column filters or sorting that reference columns no longer present in
+  // `columns` (e.g. expanding a collapsed summary/rollup group, collapsing members, or unpinning).
+  useEffect(() => {
+    const activeIds = new Set(activeColumnIdsKey ? activeColumnIdsKey.split("\0") : []);
+    if (table.getState().columnFilters.some((f) => !activeIds.has(f.id))) {
+      table.setColumnFilters((prev) => {
+        if (prev.every((f) => activeIds.has(f.id))) return prev;
+        return prev.filter((f) => activeIds.has(f.id));
+      });
+    }
+    if (table.getState().sorting.some((s) => !activeIds.has(s.id))) {
+      table.setSorting((prev) => {
+        if (prev.every((s) => activeIds.has(s.id))) return prev;
+        const next = prev.filter((s) => activeIds.has(s.id));
+        return next.length > 0 ? next : [{ id: "student_name", desc: false }];
+      });
+    }
+  }, [activeColumnIdsKey, table]);
 
   const headerGroups = table.getHeaderGroups();
   const rowModel = table.getRowModel();
