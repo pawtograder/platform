@@ -58,6 +58,23 @@ export type Database = {
         };
         Returns: string;
       };
+      handout_worker_ack: {
+        Args: { p_msg_id: number; p_read_ct: number };
+        Returns: string;
+      };
+      handout_worker_dead_letter: {
+        Args: { p_message: Json; p_msg_id: number; p_read_ct: number };
+        Returns: string;
+      };
+      handout_worker_requeue: {
+        Args: {
+          p_delay: number;
+          p_message: Json;
+          p_msg_id: number;
+          p_read_ct: number;
+        };
+        Returns: string;
+      };
       pop: {
         Args: { queue_name: string };
         Returns: unknown[];
@@ -5719,7 +5736,7 @@ export type Database = {
       handout_sync_shadow_results: {
         Row: {
           created_at: string;
-          error: string | null;
+          error: Pii<"free_text", string> | null;
           from_sha: string | null;
           id: number;
           msg_id: number;
@@ -5728,7 +5745,7 @@ export type Database = {
           repository_id: number;
           synced_repo_sha: string | null;
           to_sha: string;
-          unresolved: Json | null;
+          unresolved: Pii<"free_text", Json> | null;
         };
         Insert: {
           created_at?: string;
