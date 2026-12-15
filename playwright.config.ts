@@ -9,6 +9,59 @@ import { defineConfig, devices } from "@playwright/test";
 // dotenv.config({ path: path.resolve(__dirname, '.env') });
 
 /**
+ * Pure DB / RPC / Edge-Function / webhook specs that never open a browser page or context.
+ * They run once (browserless) under the `chromium` project and are excluded from `webkit` so CI
+ * doesn't execute ~860 identical Postgres/API tests twice. Guarded by
+ * `tests/unit/playwright-webkit-ignore.test.ts` so no browser test can be listed here by accident.
+ */
+export const NON_BROWSER_TEST_PATTERNS = [
+  "**/*-db.spec.ts",
+  "**/*-rpc.spec.ts",
+  "**/assessment-types.spec.ts",
+  "**/assignments-placeholder-flag.test.tsx",
+  "**/auto-apply-late-tokens.test.tsx",
+  "**/bulk-invite-import.test.tsx",
+  "**/dashboard-active-submission-score.spec.ts",
+  "**/deployment-status-webhook.test.tsx",
+  "**/deployments-ingestion.test.tsx",
+  "**/discord-check-bot-installation.test.tsx",
+  "**/discord-enrollment.test.tsx",
+  "**/discord-guild-claim.test.tsx",
+  "**/enrollment-dedup.test.tsx",
+  "**/exam-finalize-provider-retry.spec.ts",
+  "**/exam-scan-authorization.spec.ts",
+  "**/fork-from-prior-assignment.test.tsx",
+  "**/github-check-app-installation.test.tsx",
+  "**/llm-hint.test.tsx",
+  "**/no-repo-submission-flow.test.tsx",
+  "**/no-submission-manual-grading.test.tsx",
+  "**/pr-base-tree-cache.test.tsx",
+  "**/pr-link-confirm.test.tsx",
+  "**/pr-submission-mode.test.tsx",
+  "**/pr-submission-surfaces.test.tsx",
+  "**/pr-webhook-ingest.test.tsx",
+  "**/push-no-autograder.test.tsx",
+  "**/regrade-deadline.test.tsx",
+  "**/regrade-unapplied-and-dangling.test.tsx",
+  "**/repo-config-enqueue.spec.ts",
+  "**/rubric-dashboard-view.spec.ts",
+  "**/rubric-report-stats.spec.ts",
+  "**/sis-import.test.tsx",
+  "**/student-summary-unreleased-score.spec.ts",
+  "**/submission-review-completion-policy.spec.ts",
+  "**/suggested-due-date-advisory.spec.ts",
+  "**/table-controller-refused-writes.spec.ts"
+];
+
+const DEFAULT_TEST_IGNORE = [
+  "**/lti/**",
+  "**/*.canvas.spec.ts",
+  "**/sso/**",
+  "**/*.forgejo-coder.spec.ts",
+  "**/*.vision.spec.ts"
+];
+
+/**
  * See https://playwright.dev/docs/test-configuration.
  */
 export default defineConfig({
@@ -18,7 +71,7 @@ export default defineConfig({
      out of the default/per-PR E2E run. The *.vision.spec.ts suites call the real
      Google Vision + Gemini APIs and run in exam-vision-e2e.yml via
      playwright.vision.config.ts. */
-  testIgnore: ["**/lti/**", "**/*.canvas.spec.ts", "**/sso/**", "**/*.forgejo-coder.spec.ts", "**/*.vision.spec.ts"],
+  testIgnore: DEFAULT_TEST_IGNORE,
   /* One-time gate before any worker spawns: probe PostgREST until its
      schema cache is loaded. Deployed previews don't admit traffic until
      this finishes, so test setup never races a partial cache. See
@@ -117,6 +170,8 @@ export default defineConfig({
 
     {
       name: "webkit",
+      // Project-level testIgnore replaces the top-level testIgnore, so include DEFAULT_TEST_IGNORE.
+      testIgnore: [...DEFAULT_TEST_IGNORE, ...NON_BROWSER_TEST_PATTERNS],
       use: { ...devices["Desktop Safari"] }
     }
 

@@ -179,7 +179,7 @@ async function graderProcesses(a: CourseA, batchId: number) {
         await runExamWorker();
         return (await batch(batchId)).status;
       },
-      { timeout: 60_000, intervals: [1000, 2000, 3000] }
+      { timeout: 60_000, intervals: [200, 500, 1000] }
     )
     .toMatch(/^(review|error)$/);
   return batch(batchId);
@@ -425,7 +425,7 @@ test.describe("Exam scan ownership (#1078)", () => {
             .eq("class_id", a.classId);
           return (await batch(batchId)).status === "error" || (count ?? 0) > 0;
         },
-        { timeout: 60_000, intervals: [1000, 2000, 3000] }
+        { timeout: 60_000, intervals: [200, 500, 1000] }
       )
       .toBe(true);
     const hashes = await courseASubmissionFileHashes(a);
@@ -571,7 +571,7 @@ test.describe("Exam scan ownership (#1078)", () => {
             .eq("class_id", a.classId);
           return (await batch(batchId)).status === "error" || (count ?? 0) > 0;
         },
-        { timeout: 60_000, intervals: [1000, 2000, 3000] }
+        { timeout: 60_000, intervals: [200, 500, 1000] }
       )
       .toBe(true);
     const hashes = await courseASubmissionFileHashes(a);
@@ -704,7 +704,7 @@ test.describe("Exam scan ownership: legitimate finalization (#1078, needs #1075)
           await runExamWorker();
           return (await batch(batchId)).status;
         },
-        { timeout: 60_000, intervals: [1000, 2000, 3000] }
+        { timeout: 60_000, intervals: [200, 500, 1000] }
       )
       .toBe("completed");
     const hashes = await courseASubmissionFileHashes(a);
@@ -759,7 +759,7 @@ test.describe("Exam scan ownership: legitimate finalization (#1078, needs #1075)
           await runExamWorker();
           return (await batch(batchId)).status;
         },
-        { timeout: 60_000, intervals: [1000, 2000, 3000] }
+        { timeout: 60_000, intervals: [200, 500, 1000] }
       )
       .toBe("completed");
     const { data: subs } = await supabase
@@ -846,7 +846,7 @@ test.describe("Exam scan ownership: legitimate finalization (#1078, needs #1075)
           await runExamWorker();
           return (await batch(batchId)).status;
         },
-        { timeout: 60_000, intervals: [1000, 2000, 3000] }
+        { timeout: 60_000, intervals: [200, 500, 1000] }
       )
       .toBe("error");
     expect((await batch(batchId)).error ?? "").toMatch(/refusing to read it/);
@@ -868,7 +868,7 @@ test.describe("Exam scan ownership: legitimate finalization (#1078, needs #1075)
           await runExamWorker();
           return (await batch(batchId)).status;
         },
-        { timeout: 60_000, intervals: [1000, 2000, 3000] }
+        { timeout: 60_000, intervals: [200, 500, 1000] }
       )
       .toBe("completed");
     const after = await courseRowIds(a.classId);
@@ -914,7 +914,7 @@ async function drainThrough(sentinelPageId: number): Promise<void> {
         const { data } = await supabase.from("exam_scan_pages").select("ocr_data").eq("id", sentinelPageId).single();
         return data?.ocr_data != null;
       },
-      { timeout: 60_000, intervals: [1000, 2000, 3000] }
+      { timeout: 60_000, intervals: [200, 500, 1000] }
     )
     .toBe(true);
   for (let i = 0; i < 2; i++) {
@@ -1168,7 +1168,7 @@ test.describe("Exam worker: queued work that no longer matches its batch (#1078)
           await runExamWorker();
           return (await batch(b!.id)).status;
         },
-        { timeout: 60_000, intervals: [1000, 2000, 3000] }
+        { timeout: 60_000, intervals: [200, 500, 1000] }
       )
       .toMatch(/^(error|review)$/);
     const state = await batch(b!.id);
@@ -1273,7 +1273,7 @@ test.describe("Exam worker: queued work that no longer matches its batch (#1078)
               await runExamWorker();
               return (await batch(x.batchId)).status;
             },
-            { timeout: 60_000, intervals: [1000, 2000, 3000] }
+            { timeout: 60_000, intervals: [200, 500, 1000] }
           )
           .toBe("review");
         const { data: scanned } = await supabase
@@ -1370,7 +1370,7 @@ test.describe("Exam scan pages: only matching changes which exam a page belongs 
           await runExamWorker();
           return (await batch(batchId)).status;
         },
-        { timeout: 60_000, intervals: [1000, 2000, 3000] }
+        { timeout: 60_000, intervals: [200, 500, 1000] }
       )
       .toBe("completed");
   }

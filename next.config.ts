@@ -41,15 +41,20 @@ const disableSentryReleaseDeploy = process.env.SENTRY_DISABLE_RELEASE_DEPLOY ===
 // handing the plugin a value it reads as "set, but falsy". The published type
 // admits an options object and nothing else, hence the cast.
 const suppressedSentryDeploy = null as unknown as undefined;
-const disableSentrySourcemaps = process.env.SENTRY_DISABLE_SOURCEMAPS === "1";
+const disableSentrySourcemaps =
+  process.env.SENTRY_DISABLE_SOURCEMAPS === "1" || (useFastSentryBuildProfile && !process.env.SENTRY_AUTH_TOKEN);
 const useSentryRunAfterProductionCompileHook = process.env.SENTRY_USE_RUN_AFTER_PRODUCTION_COMPILE === "1";
 
 const optimizePackageImports = [
   "@chakra-ui/react",
+  "@ark-ui/react",
   "@monaco-editor/react",
   "recharts",
   "@tabler/icons-react",
   "react-icons",
+  "lucide-react",
+  "date-fns",
+  "lodash-es",
   "@uiw/react-md-editor",
   "react-markdown"
 ];
@@ -301,7 +306,8 @@ const sentryConfig = {
         }
       }
     : {}),
-  disableLogger: true
+  disableLogger: true,
+  telemetry: false
 };
 
 const sentryPluginEnabled = hasSentryDsn && !disableSentryBundlingPlugin;

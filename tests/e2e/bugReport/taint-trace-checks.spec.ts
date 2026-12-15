@@ -78,6 +78,7 @@ test("I2: a key the schema lacks, added to a live response, fails the unmodified
   });
   const tracer = new TaintTracer({ registry });
   await tracer.attachContext(context);
+  let userRolesPatched = false;
   await context.route("**/rest/v1/user_roles?*", async (route) => {
     const response = await route.fetch();
     let body: unknown;
@@ -89,10 +90,12 @@ test("I2: a key the schema lacks, added to a live response, fails the unmodified
     const add = (row: unknown) =>
       row && typeof row === "object" ? { ...(row as object), i2_probe_column: probe.text } : row;
     const patched = Array.isArray(body) ? body.map(add) : add(body);
+    userRolesPatched = true;
     await route.fulfill({ response, json: patched });
   });
-  await loginAsUser(page, seed.instructor, seed.course);
+  await loginAsUser(page, seed.instructor, seed.course, true, { navigateTo: false });
   await page.goto(seed.routes.manageEnrollments);
+  await expect.poll(() => userRolesPatched, { timeout: 20_000 }).toBe(true);
   await page.waitForLoadState("networkidle").catch(() => {});
   await tracer.flush();
   const failures = checkObserved(tracer.observedFlows()).map((f) => f.message);
