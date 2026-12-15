@@ -388,7 +388,9 @@ test.describe("Staff & Roles page", () => {
     page,
     browser
   }) => {
-    await loginAsUser(page, instructor, course, true, { navigateTo: false });
+    // Navigate to the course page first so CourseController's initial bulk GET /rest/v1/user_roles
+    // completes before we start recording single-row `id=` enrollment reads below.
+    await loginAsUser(page, instructor, course);
     await openRolesPage(page);
     const enrollmentReads: URL[] = [];
     page.on("request", (request) => {

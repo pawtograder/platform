@@ -145,6 +145,22 @@ jobs:
             npm-${{ runner.os }}-${{ env.CACHE_SCOPE }}-node-22-
             npm-${{ runner.os }}-trunk-node-22-
 
+      # Restore-only, with a separate conditional save in `save-next-cache` below,
+      # so that no PR run writes a cache a later trusted build would restore —
+      # CodeQL actions/cache-poisoning. Under the old `pull_request` trigger a
+      # fork's cache was isolated to the `refs/pull/N/merge` scope; under
+      # pull_request_target a run resolves to the DEFAULT branch instead, which
+      # is where the concern comes from.
+      #
+      # Belt and braces, deliberately: GitHub already refuses this write.
+      # `pull_request_target` is not in the set of triggers permitted to create
+      # or overwrite caches in the default branch's scope (only push,
+      # workflow_dispatch, repository_dispatch, delete, registry_package,
+      # page_build and schedule are), so PR runs get read-only cache access and
+      # a save attempt "fails but the step and the job do not" — it is a
+      # warning in the log. In practice only the `push` trigger populates these
+      # caches now; PRs restore and keep the speed-up. Keep the guard: it costs
+      # nothing and does not depend on GitHub keeping that restriction.
       - name: Restore next.js build
         id: next-cache
         uses: actions/cache/restore@v4
@@ -305,38 +321,47 @@ jobs:
     permissions:
       contents: read
     env:
-      # Per-run, per-shard project name so concurrent jobs/shards never clobber
-      # each other's Supabase containers or Docker volumes.
+      # Per-run, per-shard project name so that concurrent jobs or shards running
+      # on different refs (or different runners in the same pool) don't clobber
+      # each other's Supabase containers / Docker volumes. The Supabase CLI takes
+      # this from `supabase/config.toml` `project_id`, so we sed-edit the
+      # checkout copy below before any `supabase` invocation.
       SUPABASE_PROJECT: pawtograder-platform-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.id }}
+      # Supabase local-dev keys are deterministic (signed with the public
+      # "supabase-demo" JWT secret). Hardcoding lets us write .env.local before
+      # `supabase start` finishes.
       LOCAL_SUPABASE_URL: http://127.0.0.1:54321
       LOCAL_SUPABASE_ANON_KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6ImFub24iLCJleHAiOjE5ODM4MTI5OTZ9.CRXP1A7WOeoJeXxjNni43kdQwgnWNReilDMblYTn_I0
       LOCAL_SUPABASE_SERVICE_ROLE_KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImV4cCI6MTk4MzgxMjk5Nn0.EGIM96RAZx35lJzdJsyH-qQwv8Hdp7fsn3W0YpN81IU
+      # Per-run, per-shard scratch dir for PID / log files. /tmp persists across
+      # jobs on self-hosted runners, so namespacing on run_id+attempt+shard
+      # prevents the cleanup `kill $(cat ...pid)` from targeting a stale PID that
+      # the OS has since recycled to an unrelated process.
       RUN_TMP: /tmp/e2e-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.id }}
     steps:
       - uses: actions/checkout@v4
         with:
+          # Explicit: under pull_request_target a bare checkout is the BASE
+          # branch, which would test the wrong code and pass silently.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Fork code under pull_request_target is admitted by the trust gate
+          # (_trust-gate.yml: write access or a ci-approval reviewer), which every
+          # job doing this depends on. actions/checkout refuses it without this flag.
           allow-unsafe-pr-checkout: true
           persist-credentials: false
 
+      # Restore-only (populated by `e2e-build` on push): never write caches from
+      # a shard job that checks out PR code — CodeQL actions/cache-poisoning.
       - name: Restore npm dependencies
         uses: actions/cache/restore@v4
         with:
           path: ~/.npm
           key: npm-${{ runner.os }}-${{ env.CACHE_SCOPE }}-node-22-${{ hashFiles('package-lock.json') }}
+          # Own namespace first, then trunk. A push run's CACHE_SCOPE is
+          # `trunk`, so its list is trunk-only and cannot reach a `pr-*` entry.
           restore-keys: |
             npm-${{ runner.os }}-${{ env.CACHE_SCOPE }}-node-22-
             npm-${{ runner.os }}-trunk-node-22-
-
-      - name: Restore Playwright browsers
-        id: pw-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: pw-${{ runner.os }}-${{ env.CACHE_SCOPE }}-${{ matrix.project }}-${{ hashFiles('package-lock.json') }}
-          restore-keys: |
-            pw-${{ runner.os }}-${{ env.CACHE_SCOPE }}-${{ matrix.project }}-
-            pw-${{ runner.os }}-trunk-${{ matrix.project }}-
 
       - uses: actions/setup-node@v4
         with:
@@ -507,7 +532,10 @@ jobs:
           ' > "$RUN_TMP/supabase-start.log" 2>&1 &
           echo $! > "$RUN_TMP/supabase-start.pid"
 
-      # Background the browser install (only the single browser this shard runs).
+      # Background the browser install (~30-45s for a single browser, overlapped
+      # with `supabase start`). Intentionally uncached: never write caches from
+      # a job that checked out PR code (CodeQL actions/cache-poisoning), and the
+      # single-browser install finishes before `supabase start` anyway.
       - name: Install Playwright Browsers (background)
         env:
           PW_BROWSER: ${{ matrix.project }}
@@ -538,13 +566,6 @@ jobs:
             cat $RUN_TMP/playwright-install.log || true
             exit 1
           fi
-
-      - name: Save Playwright browsers cache
-        if: github.event_name == 'push' && matrix.shard == 1 && steps.pw-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: pw-${{ runner.os }}-${{ env.CACHE_SCOPE }}-${{ matrix.project }}-${{ hashFiles('package-lock.json') }}
 
       - name: Wait for Supabase + finalize schema
         run: |
@@ -617,7 +638,10 @@ jobs:
             "SELECT public.audit_maintain_partitions();"
 
       # Jest integration tests that hit the local Supabase API directly
-      # (no Next.js / edge-functions needed). Run once on chromium-1.
+      # (no Next.js / edge-functions needed). Convention: files named
+      # tests/unit/issue*.test.ts gate on RUN_SUPABASE_INTEGRATION_TESTS=true
+      # and self-skip otherwise — set the env var here so they actually run.
+      # Run once on chromium-1.
       - name: Run Jest integration tests
         if: matrix.argos_index == 1
         env:
@@ -628,12 +652,20 @@ jobs:
         run: npx jest --runInBand --testPathPatterns "tests/unit/issue"
 
       # Functions created by migrations get no EXECUTE for anon/authenticated by default (see
-      # 20261015120000_lock_down_security_definer_functions.sql). Run once on chromium-1.
+      # 20261015120000_lock_down_security_definer_functions.sql). Fails when an RLS policy, view,
+      # column default or CHECK constraint uses a function the roles reaching
+      # it cannot execute, or service_role loses a pgmq_public function; warns (annotation only)
+      # on .rpc() calls from user clients to functions authenticated cannot execute.
+      # Run once on chromium-1.
       - name: Check function grants
         if: matrix.argos_index == 1
         run: npm run check:function-grants
 
-      # Foreign keys into repositories and submissions are NO ACTION, not CASCADE. Run once on chromium-1.
+      # Foreign keys into repositories and submissions are NO ACTION, not CASCADE, so a delete
+      # path that misses a child table fails with 23503 instead of destroying graded work. Fails
+      # when a foreign key into either table is new or changed, when a registered SQL delete path
+      # does not clear a NO ACTION child table, or when anything else deletes those rows directly.
+      # Run once on chromium-1.
       - name: Check delete paths
         if: matrix.argos_index == 1
         run: npm run check:delete-paths
@@ -661,6 +693,9 @@ jobs:
           nohup npx supabase functions serve --env-file .env.local \
             > $RUN_TMP/edge-functions.log 2>&1 &
           echo $! > $RUN_TMP/edge-functions.pid
+          # Wait until the gateway answers. `curl -s -w %{http_code}` prints
+          # `000` on connect-refused, so check the exit status (or filter
+          # `000`) — otherwise the loop breaks on the first tick.
           ready=0
           for i in $(seq 1 60); do
             code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:54321/functions/v1/ || true)
@@ -678,7 +713,9 @@ jobs:
           set -euo pipefail
           # CSP is served in report-only mode for E2E so Playwright's
           # page.evaluate / waitForFunction (string-eval via CDP) is not
-          # blocked by `script-src` strict-dynamic.
+          # blocked by `script-src` strict-dynamic. The header is still
+          # emitted, so tests can still assert its shape; enforcement
+          # ships in prod via the default `Content-Security-Policy`.
           nohup env PORT=3001 CSP_REPORT_ONLY=1 npm run start > $RUN_TMP/next-server.log 2>&1 &
           echo $! > $RUN_TMP/next-server.pid
           ready=0
@@ -693,21 +730,86 @@ jobs:
           fi
 
       # Must come after `supabase start`: the mock joins the Supabase Docker
-      # network so the Edge Functions runtime can resolve `discord-mock`.
+      # network so the Edge Functions runtime can resolve `discord-mock`, and
+      # that network does not exist until the stack is up.
+      #
+      # Without this step the Discord specs skip rather than fail -- they check
+      # that the mock is reachable and that DISCORD_API_BASE_URL points at it, so
+      # that a developer who has not started it gets a skip instead of a run
+      # against real Discord. That is the right default locally and the wrong one
+      # here, where a silent skip would report coverage this job never executed.
       - name: Start the mocked Discord API
         run: |
           set -euo pipefail
           ./scripts/start-discord-mock.sh
+          # Prove it before the suite runs, so a failure here is attributed to
+          # the mock rather than surfacing as 136 skipped tests.
           curl -sf http://127.0.0.1:8788/__mock/health
 
       - name: Run Playwright tests (${{ matrix.id }})
         env:
           BASE_URL: http://localhost:3001
+          # A skipped Discord spec here would report coverage that never ran, which is exactly how
+          # `e2e-local` went green with 136 of them silently skipped. With this set they fail instead.
           DISCORD_MOCK_REQUIRED: "1"
           SUPABASE_URL: ${{ env.LOCAL_SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ env.LOCAL_SUPABASE_ANON_KEY }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ env.LOCAL_SUPABASE_SERVICE_ROLE_KEY }}
+          # EDGE_FUNCTION_SECRET / END_TO_END_SECRET are sourced from .env.local
+          # (written above) via the test-runner's dotenv load — single source
+          # of truth so the two values can't drift.
+          #
+          # TEST_PASSWORD is gone: every call site already falls back to
+          # "change-it", which is what the seeder writes, so the secret was only
+          # ever restating the default.
+          #
+          # ARGOS_TOKEN is passed, and tokenless is the FALLBACK rather than
+          # the primary path. Dropping the token entirely was the previous
+          # shape of this block, on the reasoning that the job should hold no
+          # secret at all — but `argos/platform` is a required status check,
+          # and that change moved it onto an auth path this repo has never
+          # exercised, in the same commit that added
+          # `ignoreUploadFailures: true` to playwright.config.ts. Together
+          # those made a rejected tokenless claim look like a pass: e2e-local
+          # green with nothing uploaded, and every affected PR parked at
+          # "Expected — Waiting for status" with the cause buried in a
+          # 75-minute log. This lane also runs on `push: [main, staging]`,
+          # which is where the Argos BASELINE comes from, so the same failure
+          # would have frozen the reference build while PR diffs compared
+          # against stale snapshots.
+          #
+          # The secret is no longer the thing keeping fork code away from it:
+          # the trust gate admits only write-holders and now FAILS rather than
+          # skipping when it cannot tell. Prove tokenless works on a real fork
+          # PR before removing the token again — the config keeps
+          # `process.env.ARGOS_TOKEN || ""`, so unsetting it here is still the
+          # one-line switch.
           ARGOS_TOKEN: ${{ secrets.ARGOS_TOKEN }}
+          #
+          # Tokenless needs @argos-ci/playwright >= 6.6.4 (core >= 5.3.1) to
+          # work from a fork, which is why this PR bumps it. Up to core 4.0.2
+          # the tokenless claim was built from
+          # `payload.pull_request.head.repo.full_name` — the FORK — so a fork PR
+          # authenticated as `<forkowner>/platform`, a repo with no Argos
+          # project. The reporter returns `{status:"failed"}` on an upload
+          # error and Playwright propagates that to the exit code, so the job
+          # would go red with 100% of tests passing, on exactly the fork PRs the
+          # gate above exists to admit. core 5.3.1 split the two meanings:
+          # `repository` stays the fork for build metadata, `originalRepository`
+          # (= GITHUB_REPOSITORY, i.e. the repo the run actually lives in)
+          # carries the auth claim. The same release also fixed `commit` under
+          # pull_request_target, which previously reported GITHUB_SHA — the BASE
+          # sha — instead of the PR head, mis-attributing every visual build.
+          # Do not float this dependency back below that floor.
+          #
+          # A previous version of this comment claimed playwright-standalone.yml
+          # already uploaded tokenlessly. It did not; that workflow used Percy,
+          # never Argos, and has been deleted along with its Coolify-era
+          # tooling. The Argos capability is real, the cited precedent was not.
+          #
+          # OIDC is the third option and would need `id-token: write` plus
+          # enabling it in the Argos project settings.
+          #
           # @argos-ci/playwright auto-detects Playwright's --shard=i/N (N > 1) and uses
           # ARGOS_PARALLEL_TOTAL / ARGOS_PARALLEL_INDEX to merge all 4 project-split shards
           # into a single `argos/platform` visual build keyed by ARGOS_PARALLEL_NONCE.
@@ -728,20 +830,24 @@ jobs:
         run: |
           kill "$(cat $RUN_TMP/edge-functions.pid 2>/dev/null)" 2>/dev/null || true
           kill "$(cat $RUN_TMP/next-server.pid 2>/dev/null)" 2>/dev/null || true
-          # Capture container logs in parallel while the stack is still up.
+          # Capture full Supabase container logs in parallel while the stack is still up.
           mkdir -p server-logs
           for c in $(docker ps --filter "label=com.supabase.cli.project=${SUPABASE_PROJECT}" --format '{{.Names}}'); do
             docker logs "$c" > "server-logs/${c}.log" 2>&1 &
           done
           docker logs discord-mock > server-logs/discord-mock.log 2>&1 &
           wait || true
+          # This runner is self-hosted and /tmp persists, so a leaked container
+          # would hold port 8788 and stay joined to a Supabase network that the
+          # `supabase stop` below is about to delete.
           ./scripts/start-discord-mock.sh --stop || true
           cp -f $RUN_TMP/edge-functions.log server-logs/edge-functions.log 2>/dev/null || true
           cp -f $RUN_TMP/next-server.log    server-logs/next-server.log    2>/dev/null || true
           npx supabase stop --no-backup || true
 
       - name: Upload server logs
-        # Use always() (not !cancelled()) so timeout-cancelled runs still upload.
+        # Use always() (not !cancelled()) so timeout-cancelled runs — exactly
+        # the case where these logs are most useful — still upload.
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -756,10 +862,13 @@ jobs:
           path: playwright-report/
           retention-days: 30
 
-  # Required status check context (`e2e-local`) in branch-protection rulesets.
-  # Runs on a throwaway GitHub-hosted VM (never touches the self-hosted pool) so
-  # an untrusted PR or any failed build/shard turns `e2e-local` red instead of
-  # skipped-green.
+  # NOT `if: needs.gate.outputs.trusted == 'true'`. `e2e-local` is a REQUIRED
+  # status context in both rulesets and GitHub reports a SKIPPED job as Success,
+  # so gating the job let an untrusted PR satisfy it having run nothing. The job
+  # runs either way on a throwaway GitHub-hosted VM (never touches the
+  # self-hosted E2E pool) and fails immediately if the trust gate failed/refused
+  # the ref OR if `e2e-build` / any `e2e-shard` failed. `!cancelled()` so that a
+  # gate which FAILED (an API it could not resolve) is red too.
   e2e-local:
     needs: [gate, e2e-build, e2e-shard]
     if: ${{ !cancelled() }}

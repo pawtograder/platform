@@ -94,8 +94,13 @@ export default defineConfig({
      fails early, instead of running into the job's time limit while it retries every failing test.
      0 means no limit. */
   maxFailures: process.env.CI ? 25 : 0,
-  /* Opt out of parallel tests on CI. */
-  workers: process.env.CI ? 6 : 4,
+  /* Opt out of parallel tests on CI. PLAYWRIGHT_WORKERS lets shard workflows match
+     worker concurrency to the runner's CPU allocation (e.g. 4 on smaller WebKit pods). */
+  workers: process.env.PLAYWRIGHT_WORKERS
+    ? Number.parseInt(process.env.PLAYWRIGHT_WORKERS, 10)
+    : process.env.CI
+      ? 6
+      : 4,
 
   timeout: 60_000,
 
