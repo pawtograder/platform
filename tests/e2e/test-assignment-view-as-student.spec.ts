@@ -292,9 +292,9 @@ test.describe("Test Assignment student preview", () => {
     const banner = page.getByRole("alert", { name: "Viewing as student" });
     await expect(banner).toBeVisible();
     await expect(banner).toContainText("Previewing your own submission as a student");
-    await expect(page.getByRole("button", { name: "Submission History" })).toBeVisible();
+    await expect(page.getByTestId("submission-switcher")).toBeVisible();
     await expect(page.getByRole("button", { name: "Commit History" })).toHaveCount(0);
-    await expect(page.getByText("Student's Due Date:")).toHaveCount(0);
+    await expect(page.getByTestId("staff-student-due-date")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Course Settings menu" })).toHaveCount(0);
     await expect(page.getByRole("heading", { name: /Overall Score/ })).toHaveCount(0);
     await expect(page.getByText("Released to student")).toHaveCount(0);
@@ -325,7 +325,7 @@ test.describe("Test Assignment student preview", () => {
       new RegExp(`/course/${course.id}/assignments/${assignmentId}/submissions/${submissionId}/results`)
     );
     await expect(page.getByRole("button", { name: "Commit History" })).toBeVisible();
-    await expect(page.getByText("Student's Due Date:")).toBeVisible();
+    await expect(page.getByTestId("staff-student-due-date")).toBeVisible();
     await expect(page.getByRole("heading", { name: /Overall Score \(/ })).toBeVisible();
     await expect(page.getByText("Instructor View")).toBeVisible();
     await expect(page.getByText("Hidden staff-only regression").first()).toBeVisible();
@@ -366,7 +366,7 @@ test.describe("Test Assignment student preview", () => {
     );
     // Staff chrome the student preview hides, so this is the grading view and not a student one.
     await expect(page.getByRole("button", { name: "Commit History" })).toBeVisible();
-    await expect(page.getByText("Student's Due Date:")).toBeVisible();
+    await expect(page.getByTestId("staff-student-due-date")).toBeVisible();
     await expect(page.getByRole("alert", { name: "Viewing as student" })).toHaveCount(0);
   });
 
@@ -425,6 +425,11 @@ test.describe("Test Assignment student preview", () => {
     await page.locator(`a[href="/course/${course.id}/assignments"]`).filter({ visible: true }).first().click();
 
     await expect(page).toHaveURL(new RegExp(`/course/${course.id}/manage/assignments`));
+    // Wait for the streamed Manage Assignments table to land before navigating away: on WebKit,
+    // calling `page.goto` while the redirected route's RSC stream is still in flight aborts that
+    // fetch and triggers Next's MPA fallback (`location.href = .../manage/assignments`), which
+    // interrupts the next navigation.
+    await expect(page.locator(`a[href="/course/${course.id}/manage/assignments/${assignmentId}"]`)).toBeVisible();
     await expect(page.getByRole("alert", { name: "Viewing as student" })).toHaveCount(0);
     await expect(page.getByText("No upcoming deadlines available")).toHaveCount(0);
 

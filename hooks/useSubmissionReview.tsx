@@ -24,6 +24,7 @@ import {
   perStudentEvaluationBlocked,
   unassignedAssignToStudentParts
 } from "@/lib/rubricGradingCompletion";
+import { ignoreAssignedReviewParams, RETURN_REVIEW_ASSIGNMENT_PARAM } from "@/lib/ignoreAssignedReviewParams";
 
 export type SubmissionReviewContextType = {
   activeReviewAssignmentId: number | undefined;
@@ -258,6 +259,7 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
     }
     // When selecting a review assignment, clear ignore and selected_review_id to avoid conflicts
     params.delete("ignore_review");
+    params.delete(RETURN_REVIEW_ASSIGNMENT_PARAM);
     params.delete("selected_review_id");
     const qs = params.toString();
     startNavigation();
@@ -290,6 +292,7 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
       params.set("review_assignment_id", String(ra.id));
       params.delete("selected_review_id");
       params.delete("ignore_review");
+      params.delete(RETURN_REVIEW_ASSIGNMENT_PARAM);
     } else {
       params.set("selected_review_id", String(id));
       // Only set ignore_review=true if there ARE assigned reviews that we're choosing to ignore
@@ -307,19 +310,10 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
   };
 
   const setIgnoreAssignedReview = (ignore: boolean) => {
-    const params = new URLSearchParams(searchParams.toString());
-    if (ignore) {
-      params.set("ignore_review", "true");
-      params.delete("review_assignment_id");
-    } else {
-      params.delete("ignore_review");
-      // If possible, restore to an incomplete assigned review for this submission
-      const incomplete = myAssignedReviews.find((r) => !r.completed_at);
-      if (incomplete) {
-        params.set("review_assignment_id", String(incomplete.id));
-        params.delete("selected_review_id");
-      }
-    }
+    const params = ignoreAssignedReviewParams(new URLSearchParams(searchParams.toString()), ignore, {
+      activeReviewAssignmentId,
+      myAssignedReviews
+    });
     const qs = params.toString();
     startNavigation();
     router.push(qs ? `${pathname}?${qs}` : pathname);

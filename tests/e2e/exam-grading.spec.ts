@@ -331,7 +331,14 @@ test.describe("Exam grading OCR pipeline", () => {
     await expect(page.getByText(`sis-${otherSis}`)).toHaveCount(0);
     await expect(page.getByText(/Error downloading artifact/)).toHaveCount(0);
 
-    await page.getByRole("checkbox", { name: /Item 1/ }).check({ force: true });
+    // Click the check's visible root (its label): a forced .check() on Chakra's hidden input does
+    // not toggle it on WebKit.
+    await page
+      .locator('[data-scope="checkbox"][data-part="root"]')
+      .filter({ hasText: /Item 1/ })
+      .first()
+      .click();
+    await expect(page.getByRole("checkbox", { name: /Item 1/ })).toBeChecked();
     await page.getByLabel("Points for Item 1").fill("3");
     await page.getByRole("button", { name: "Add Check" }).click();
     await expect
