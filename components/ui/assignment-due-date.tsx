@@ -10,7 +10,7 @@ import {
   useLateTokens
 } from "@/hooks/useCourseController";
 import { Assignment } from "@/utils/supabase/DatabaseTypes";
-import { Dialog, Heading, HStack, Icon, Text } from "@chakra-ui/react";
+import { Box, Dialog, Heading, HStack, Icon, Text } from "@chakra-ui/react";
 import { LuInfo } from "react-icons/lu";
 import { DueDateDisplay } from "@/components/ui/due-date-display";
 import { TZDate } from "@date-fns/tz";
@@ -50,11 +50,23 @@ function LateTokenButton({ assignment, compact = false }: { assignment: Assignme
   const deadlineNounTitle = showSuggested ? "Resubmission Deadline" : "Due Date";
 
   // Why the student cannot extend. In a header (`compact`) the sentence would wrap the row, so it
-  // becomes an info icon with the sentence as its tooltip and accessible name.
+  // becomes an info icon with the sentence as its tooltip and accessible name. Chakra's `<Icon>`
+  // renders `<svg aria-hidden="true">` by default, so focusability and the accessible name go on a
+  // wrapper span rather than the `<svg>` itself (WCAG `aria-hidden-focus`).
   const note = (message: string) =>
     compact ? (
       <Tooltip content={message}>
-        <Icon as={LuInfo} boxSize={3.5} color="fg.muted" tabIndex={0} aria-label={message} role="img" />
+        <Box
+          as="span"
+          display="inline-flex"
+          alignItems="center"
+          color="fg.muted"
+          tabIndex={0}
+          aria-label={message}
+          role="img"
+        >
+          <Icon as={LuInfo} boxSize={3.5} aria-hidden />
+        </Box>
       </Tooltip>
     ) : (
       <Text fontSize="sm" color="fg.muted">

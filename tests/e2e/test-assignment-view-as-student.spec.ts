@@ -425,6 +425,11 @@ test.describe("Test Assignment student preview", () => {
     await page.locator(`a[href="/course/${course.id}/assignments"]`).filter({ visible: true }).first().click();
 
     await expect(page).toHaveURL(new RegExp(`/course/${course.id}/manage/assignments`));
+    // Wait for the streamed Manage Assignments table to land before navigating away: on WebKit,
+    // calling `page.goto` while the redirected route's RSC stream is still in flight aborts that
+    // fetch and triggers Next's MPA fallback (`location.href = .../manage/assignments`), which
+    // interrupts the next navigation.
+    await expect(page.locator(`a[href="/course/${course.id}/manage/assignments/${assignmentId}"]`)).toBeVisible();
     await expect(page.getByRole("alert", { name: "Viewing as student" })).toHaveCount(0);
     await expect(page.getByText("No upcoming deadlines available")).toHaveCount(0);
 
