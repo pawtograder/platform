@@ -13,7 +13,7 @@ import { useSuggestedDueDateEmphasisEnabled } from "@/hooks/useCourseFeatures";
 import { useIdentity } from "@/hooks/useIdentities";
 import { createClient } from "@/utils/supabase/client";
 import { AssignmentGroup, AssignmentGroupMember, Repo } from "@/utils/supabase/DatabaseTypes";
-import { Database } from "@/utils/supabase/SupabaseTypes";
+import { type AssignmentsForStudentDashboard, formatLatestSubmissionLabel } from "@/lib/studentGradeLabels";
 import { InputGroup } from "@/components/ui/input-group";
 import { Box, EmptyState, Heading, Icon, Input, Skeleton, Stack, Table, Text } from "@chakra-ui/react";
 import { useEffect, useState } from "react";
@@ -46,26 +46,6 @@ type AssignmentUnit = {
   submission_link?: string;
   group: string;
 };
-
-export type AssignmentsForStudentDashboard =
-  Database["public"]["Functions"]["get_assignments_for_student_dashboard"]["Returns"][number];
-
-function formatLatestSubmissionLabel(assignment: AssignmentsForStudentDashboard): string {
-  if (!assignment.submission_id) {
-    return "Have not submitted yet";
-  }
-  const ordinal = assignment.submission_ordinal ?? 0;
-  const gradingComplete =
-    assignment.grading_submission_review_completed_at != null &&
-    assignment.grading_total_score != null &&
-    assignment.total_points != null;
-  if (gradingComplete) {
-    return `#${ordinal} (${assignment.grading_total_score}/${assignment.total_points})`;
-  }
-  const agScore = assignment.grader_result_score ?? 0;
-  const agMax = assignment.grader_result_max_score ?? 0;
-  return `#${ordinal} (${agScore}/${agMax})`;
-}
 
 export default function StudentAssignmentsList() {
   const { identities } = useIdentity();
