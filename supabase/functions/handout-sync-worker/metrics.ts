@@ -26,7 +26,8 @@
  * | `pawtograder_handout_sync_work_bytes` | gauge | |
  * | `pawtograder_handout_sync_work_limit_bytes` | gauge | |
  *
- * `outcome` is `ok` (archived), `failed` (processEnvelope returned false: requeued, dead-lettered
+ * `outcome` is `ok` (archived), `ok_not_owner` (finished, but another reader held the message by
+ * the time of the claim-checked ack, so it was left to that holder), `failed` (processEnvelope returned false: requeued, dead-lettered
  * or left for redelivery), `error` (the job threw), or
  * `aborted_deadline`, `aborted_lost`, `aborted_shutdown` when the worker aborted it.
  */

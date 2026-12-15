@@ -454,6 +454,15 @@ async function retireReplacedMessage(
   return false;
 }
 
+/** The copy a requeue sends: the envelope, patched, with `retry_count` bumped unless told not to. */
+function replacementEnvelope(envelope: GitHubAsyncEnvelope, opts: RequeueOptions): GitHubAsyncEnvelope {
+  return {
+    ...envelope,
+    ...(opts.patch ?? {}),
+    retry_count: (envelope.retry_count ?? 0) + (opts.incrementRetryCount === false ? 0 : 1)
+  };
+}
+
 /**
  * Send a delayed copy of this envelope, and say whether it actually went.
  *
@@ -473,11 +482,7 @@ async function requeueWithDelay(
   queueName: string = "async_calls",
   opts: RequeueOptions = {}
 ): Promise<boolean> {
-  const newEnvelope: GitHubAsyncEnvelope = {
-    ...envelope,
-    ...(opts.patch ?? {}),
-    retry_count: (envelope.retry_count ?? 0) + (opts.incrementRetryCount === false ? 0 : 1)
-  };
+  const newEnvelope = replacementEnvelope(envelope, opts);
   const result = await adminSupabase.schema("pgmq_public").rpc("send", {
     queue_name: queueName,
     message: newEnvelope as unknown as Json,
@@ -501,6 +506,176 @@ export function deadLetterQueueFor(queueName: string | undefined): "async_calls_
   return queueName === HANDOUT_SYNC_QUEUE ? "handout_sync_dlq" : "async_calls_dlq";
 }
 
+/**
+ * A `handout_sync` delivery, named by the `read_ct` its read gave it. Every ack, requeue and
+ * dead-letter of such a message goes through the claim-checked `pgmq_public.handout_worker_*`
+ * functions (migration 20261109120000), which act only while the message still has this
+ * `read_ct`. A worker that stalled past its VT and lost the message to another reader therefore
+ * cannot archive, requeue or dead-letter the new holder's delivery.
+ */
+export interface HandoutClaim {
+  msg_id: number;
+  read_ct: number;
+}
+
+/**
+ * The claim to check, or null for every other queue (and for a `handout_sync` message without a
+ * `read_ct`, which only a caller outside the worker could produce): those keep the unclaimed
+ * `archive` / `send` calls exactly as before.
+ */
+export function handoutClaimFor(queueName: string, meta: { msg_id: number; read_ct?: number }): HandoutClaim | null {
+  return queueName === HANDOUT_SYNC_QUEUE && typeof meta.read_ct === "number"
+    ? { msg_id: meta.msg_id, read_ct: meta.read_ct }
+    : null;
+}
+
+function logClaimLost(action: "ack" | "requeue" | "dead-letter", claim: HandoutClaim, scope: Sentry.Scope): void {
+  console.warn(
+    `[pgmq] ${action} skipped for msg_id=${claim.msg_id} queue=${HANDOUT_SYNC_QUEUE}: read_ct=${claim.read_ct} no ` +
+      `longer holds it (another reader claimed it, or it left the queue); leaving it to its holder`
+  );
+  scope.setTag("handout_claim_lost", action);
+}
+
+/**
+ * Archives a `handout_sync` message with `pgmq_public.handout_worker_ack`, only while `claim`
+ * still holds it. Retried like `archiveMessage` on a failed call; a retry after an ack whose
+ * response was lost answers `not_owner`, which is the truth (the message is archived).
+ *
+ * `"not_owner"` is not an error: another reader holds the message, or it was archived or
+ * cancelled elsewhere, and whoever did that owns what happens next.
+ */
+export async function ackHandoutMessage(
+  adminSupabase: SupabaseClient<Database>,
+  claim: HandoutClaim,
+  scope: Sentry.Scope
+): Promise<"acked" | "not_owner" | "failed"> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= PGMQ_ARCHIVE_MAX_ATTEMPTS; attempt++) {
+    try {
+      const { data, error } = await adminSupabase.schema("pgmq_public").rpc("handout_worker_ack", {
+        p_msg_id: claim.msg_id,
+        p_read_ct: claim.read_ct
+      });
+      if (error) {
+        lastError = error;
+        console.warn(
+          `[pgmq] handout_worker_ack attempt ${attempt}/${PGMQ_ARCHIVE_MAX_ATTEMPTS} failed msg_id=${claim.msg_id}: ${error.message}`
+        );
+      } else if (data === "not_owner") {
+        logClaimLost("ack", claim, scope);
+        return "not_owner";
+      } else {
+        console.log(`[pgmq] archived msg_id=${claim.msg_id} queue=${HANDOUT_SYNC_QUEUE} read_ct=${claim.read_ct}`);
+        return "acked";
+      }
+    } catch (error) {
+      lastError = error;
+      console.warn(
+        `[pgmq] handout_worker_ack attempt ${attempt}/${PGMQ_ARCHIVE_MAX_ATTEMPTS} threw msg_id=${claim.msg_id}:`,
+        error
+      );
+    }
+    if (attempt < PGMQ_ARCHIVE_MAX_ATTEMPTS) {
+      await new Promise((r) => setTimeout(r, 150 * Math.pow(3, attempt - 1)));
+    }
+  }
+  const errMsg =
+    lastError instanceof Error ? lastError.message : String((lastError as { message?: unknown })?.message ?? lastError);
+  console.error(`[pgmq] handout_worker_ack FAILED msg_id=${claim.msg_id}: ${errMsg}`);
+  scope.setContext("archive_error", {
+    msg_id: claim.msg_id,
+    read_ct: claim.read_ct,
+    queue_name: HANDOUT_SYNC_QUEUE,
+    attempts: PGMQ_ARCHIVE_MAX_ATTEMPTS,
+    error_message: errMsg
+  });
+  scope.setTag("pgmq_archive_failed", "true");
+  Sentry.captureException(lastError instanceof Error ? lastError : new Error(errMsg), scope);
+  return "failed";
+}
+
+/**
+ * Archives a message `processEnvelope` is finished with: claim-checked on `handout_sync`
+ * (`ackHandoutMessage`), `archiveMessage` everywhere else.
+ */
+async function ackMessage(
+  adminSupabase: SupabaseClient<Database>,
+  meta: { msg_id: number; read_ct?: number },
+  scope: Sentry.Scope,
+  queueName: string
+): Promise<void> {
+  const claim = handoutClaimFor(queueName, meta);
+  if (claim) await ackHandoutMessage(adminSupabase, claim, scope);
+  else await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
+}
+
+/**
+ * Sends a delayed replacement and archives the original, the pattern every retry path uses.
+ * Without a claim: `requeueWithDelay`, then `archiveMessage` only if the send went (see
+ * `requeueWithDelay`). With one: `pgmq_public.handout_worker_requeue`, which does both in one
+ * transaction while the claim still holds the message, and neither otherwise.
+ *
+ * Either way the original is no longer the caller's to archive, so a `processEnvelope` path that
+ * calls this returns false.
+ */
+async function requeueAndArchive(
+  adminSupabase: SupabaseClient<Database>,
+  envelope: GitHubAsyncEnvelope,
+  delaySeconds: number,
+  scope: Sentry.Scope,
+  queueName: string,
+  meta: { msg_id: number; read_ct?: number },
+  opts: RequeueOptions = {}
+): Promise<void> {
+  const claim = handoutClaimFor(queueName, meta);
+  if (!claim) {
+    if (await requeueWithDelay(adminSupabase, envelope, delaySeconds, scope, queueName, opts)) {
+      await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
+    }
+    return;
+  }
+  const { data, error } = await adminSupabase.schema("pgmq_public").rpc("handout_worker_requeue", {
+    p_msg_id: claim.msg_id,
+    p_read_ct: claim.read_ct,
+    p_message: replacementEnvelope(envelope, opts) as unknown as Json,
+    p_delay: delaySeconds
+  });
+  if (error) {
+    // Nothing changed: the original redelivers after its VT, as an unarchived one always has.
+    scope.setContext("requeue_error", { error_message: error.message, delay_seconds: delaySeconds });
+    scope.setTag("requeue_failed", "true");
+    Sentry.captureException(error, scope);
+    return;
+  }
+  if (data === "not_owner") logClaimLost("requeue", claim, scope);
+}
+
+/**
+ * Dead-letters a message and archives it. Without a claim: `sendToDeadLetterQueue`, then
+ * `archiveMessage` only if that worked. With one: `handout_worker_dead_letter`, atomic and
+ * claim-checked (see `deadLetter`). Returns `"failed"` only when the original is still on the queue
+ * because the dead-letter did not happen; the caller logs that.
+ */
+async function deadLetterAndArchive(
+  adminSupabase: SupabaseClient<Database>,
+  envelope: GitHubAsyncEnvelope,
+  meta: { msg_id: number; enqueued_at: string; read_ct?: number; queue_name?: string },
+  error: unknown,
+  scope: Sentry.Scope,
+  queueName: string
+): Promise<"dead_lettered" | "failed" | "not_owner"> {
+  const claim = handoutClaimFor(queueName, meta);
+  if (!claim) {
+    const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
+    if (!dlqSuccess) return "failed";
+    await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
+    return "dead_lettered";
+  }
+  const outcome = await deadLetter(adminSupabase, envelope, meta, error, scope, claim);
+  return outcome === "sent" ? "dead_lettered" : outcome;
+}
+
 async function sendToDeadLetterQueue(
   adminSupabase: SupabaseClient<Database>,
   envelope: GitHubAsyncEnvelope,
@@ -508,17 +683,52 @@ async function sendToDeadLetterQueue(
   error: unknown,
   scope: Sentry.Scope
 ): Promise<boolean> {
+  return (await deadLetter(adminSupabase, envelope, meta, error, scope, null)) === "sent";
+}
+
+/**
+ * `sendToDeadLetterQueue`'s body. With a `claim` (a `handout_sync` message read by the
+ * handout-sync worker), the queue send is `pgmq_public.handout_worker_dead_letter`, which sends to
+ * `handout_sync_dlq` AND archives the original in one transaction, and only while the message
+ * still has the claim's `read_ct`. So:
+ *
+ * - `"not_owner"`: another reader holds the message now, or it left the queue. Nothing was sent
+ *   or archived, and the tracking row is not written.
+ * - `"sent"` with a claim: the message is dead-lettered and already archived. A tracking-row
+ *   failure is still reported, but no longer turns the result into `"failed"`: the original is
+ *   gone, so leaving it "unarchived" for a retry is no longer possible.
+ * - `"failed"`: nothing changed on the queue (or, without a claim, as before: the send or the
+ *   tracking row failed and the caller leaves the original unarchived).
+ */
+async function deadLetter(
+  adminSupabase: SupabaseClient<Database>,
+  envelope: GitHubAsyncEnvelope,
+  meta: { msg_id: number; enqueued_at: string; queue_name?: string },
+  error: unknown,
+  scope: Sentry.Scope,
+  claim: HandoutClaim | null
+): Promise<"sent" | "failed" | "not_owner"> {
   const errorMessage = error instanceof Error ? error.message : String(error);
   const errorType = error instanceof Error ? error.constructor.name : "Unknown";
   const retryCount = envelope.retry_count ?? 0;
 
   // Send to DLQ queue
   try {
-    const dlqResult = await adminSupabase.schema("pgmq_public").rpc("send", {
-      queue_name: deadLetterQueueFor(meta.queue_name),
-      message: envelope as unknown as Json,
-      sleep_seconds: 0
-    });
+    const dlqResult = claim
+      ? await adminSupabase.schema("pgmq_public").rpc("handout_worker_dead_letter", {
+          p_msg_id: claim.msg_id,
+          p_read_ct: claim.read_ct,
+          p_message: envelope as unknown as Json
+        })
+      : await adminSupabase.schema("pgmq_public").rpc("send", {
+          queue_name: deadLetterQueueFor(meta.queue_name),
+          message: envelope as unknown as Json,
+          sleep_seconds: 0
+        });
+    if (claim && !dlqResult.error && dlqResult.data === "not_owner") {
+      logClaimLost("dead-letter", claim, scope);
+      return "not_owner";
+    }
     if (dlqResult.error) {
       scope.setContext("dlq_send_error", {
         error_message: dlqResult.error.message,
@@ -550,7 +760,7 @@ async function sendToDeadLetterQueue(
           }
         }
       );
-      return false;
+      return "failed";
     }
   } catch (e) {
     scope.setContext("dlq_send_exception", {
@@ -583,7 +793,7 @@ async function sendToDeadLetterQueue(
         }
       }
     );
-    return false;
+    return "failed";
   }
 
   // Record in DLQ tracking table
@@ -638,7 +848,7 @@ async function sendToDeadLetterQueue(
           }
         }
       );
-      return false;
+      return claim ? "sent" : "failed";
     }
   } catch (e) {
     scope.setContext("dlq_table_insert_exception", {
@@ -671,7 +881,7 @@ async function sendToDeadLetterQueue(
         }
       }
     );
-    return false;
+    return claim ? "sent" : "failed";
   }
 
   // Log to Sentry with comprehensive context
@@ -698,7 +908,7 @@ async function sendToDeadLetterQueue(
     }
   });
 
-  return true;
+  return "sent";
 }
 
 async function recordGitHubAsyncError(
@@ -993,6 +1203,12 @@ export async function processEnvelope(
      * Unset keeps the edge worker's `read_ct >= PGMQ_MAX_READ_CT`.
      */
     max_read_ct?: number;
+    /**
+     * This delivery attempt's abort signal. The handout-sync worker passes the signal of the
+     * `AbortController` it made for this one read, and the git path stops on it (§3.1). Unset on
+     * the edge worker.
+     */
+    signal?: AbortSignal;
   },
   _scope: Sentry.Scope
 ): Promise<boolean> {
@@ -1018,7 +1234,7 @@ export async function processEnvelope(
     const s = scope.clone();
     s.setLevel("warning");
     Sentry.captureMessage("processEnvelope received a shadow message; refused and archived", s);
-    await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
+    await ackMessage(adminSupabase, meta, scope, queueName);
     return false;
   }
 
@@ -1037,16 +1253,15 @@ export async function processEnvelope(
     );
     scope.setTag("poison_message", "true");
     Sentry.captureException(error, scope);
-    if (envelope.method === "sync_repo_to_handout") {
+    // Dead-letter first, and write the row only if this worker's claim did it: a worker that lost
+    // the message to another reader must not describe the new holder's delivery on the row.
+    const dlqOutcome = await deadLetterAndArchive(adminSupabase, envelope, meta, error, scope, queueName);
+    if (dlqOutcome === "dead_lettered" && envelope.method === "sync_repo_to_handout") {
       try {
         await recordHandoutSyncDeadLetter(adminSupabase, envelope.args as SyncRepoToHandoutArgs, meta, scope);
       } catch (e) {
         Sentry.captureException(e, scope);
       }
-    }
-    const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
-    if (dlqSuccess) {
-      await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
     }
     return false;
   }
@@ -1083,10 +1298,7 @@ export async function processEnvelope(
         Sentry.captureException(e, scope);
       }
     }
-    const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
-    if (dlqSuccess) {
-      await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-    }
+    await deadLetterAndArchive(adminSupabase, envelope, meta, error, scope, queueName);
     return false;
   }
   // Circuit breaker: check both org-level and method-specific circuits
@@ -1127,10 +1339,8 @@ export async function processEnvelope(
           const currentRetryCount = envelope.retry_count ?? 0;
           if (currentRetryCount >= 5) {
             const error = new Error(`Circuit breaker open for org ${org} after ${currentRetryCount} retries`);
-            const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
-            if (dlqSuccess) {
-              await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-            } else {
+            const dlqOutcome = await deadLetterAndArchive(adminSupabase, envelope, meta, error, scope, queueName);
+            if (dlqOutcome === "failed") {
               console.error(`Failed to send message ${meta.msg_id} to DLQ, leaving unarchived`);
               scope.setContext("dlq_archive_skipped", {
                 msg_id: meta.msg_id,
@@ -1148,9 +1358,7 @@ export async function processEnvelope(
           // Archived only if the replacement really went: see requeueWithDelay. An
           // unarchived original redelivers after the visibility timeout, which is the
           // safe outcome; archiving one that was never replaced loses the job.
-          if (await requeueWithDelay(adminSupabase, envelope, delaySeconds, scope, queueName)) {
-            await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-          }
+          await requeueAndArchive(adminSupabase, envelope, delaySeconds, scope, queueName, meta);
           return false;
         }
       }
@@ -1168,10 +1376,8 @@ export async function processEnvelope(
           const currentRetryCount = envelope.retry_count ?? 0;
           if (currentRetryCount >= 5) {
             const error = new Error(`Circuit breaker open for ${envelope.method} after ${currentRetryCount} retries`);
-            const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
-            if (dlqSuccess) {
-              await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-            } else {
+            const dlqOutcome = await deadLetterAndArchive(adminSupabase, envelope, meta, error, scope, queueName);
+            if (dlqOutcome === "failed") {
               console.error(`Failed to send message ${meta.msg_id} to DLQ, leaving unarchived`);
               scope.setContext("dlq_archive_skipped", {
                 msg_id: meta.msg_id,
@@ -1190,9 +1396,7 @@ export async function processEnvelope(
           // Archived only if the replacement really went: see requeueWithDelay. An
           // unarchived original redelivers after the visibility timeout, which is the
           // safe outcome; archiving one that was never replaced loses the job.
-          if (await requeueWithDelay(adminSupabase, envelope, delaySeconds, scope, queueName)) {
-            await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-          }
+          await requeueAndArchive(adminSupabase, envelope, delaySeconds, scope, queueName, meta);
           return false;
         }
       }
@@ -2142,13 +2346,14 @@ export async function processEnvelope(
               );
               return true;
             }
-            return await requeueWithDelay(
-              adminSupabase,
-              envelope,
-              computeBackoffSeconds(30, currentRetryCount),
-              scope,
-              queueName
-            );
+            const backoffSeconds = computeBackoffSeconds(30, currentRetryCount);
+            // On handout_sync the claim-checked requeue also archives the original, so there is
+            // nothing left for the caller to ack: false, or it would try to archive it again.
+            if (handoutClaimFor(queueName, meta)) {
+              await requeueAndArchive(adminSupabase, envelope, backoffSeconds, scope, queueName, meta);
+              return false;
+            }
+            return await requeueWithDelay(adminSupabase, envelope, backoffSeconds, scope, queueName);
           }
           if (direction === "stale") {
             Sentry.addBreadcrumb({
@@ -2282,7 +2487,9 @@ export async function processEnvelope(
            *
            * Returns true when the message itself is done, because a requeued copy is a new
            * message -- and false when a requeue was needed but its send failed, which leaves
-           * the original unarchived so pgmq redelivers it rather than losing the work.
+           * the original unarchived so pgmq redelivers it rather than losing the work. On
+           * handout_sync a requeue is claim-checked and archives the original itself, so it
+           * returns false there too.
            * `retry_count` bounds the requeues at the same 5 the circuit breaker uses, and
            * pgmq's read_ct bounds it again if this path is ever reached without requeueing.
            */
@@ -2344,6 +2551,14 @@ export async function processEnvelope(
             // archiving the only copy of a job whose replacement never went loses the revision
             // outright -- the row stays on the competing job's state with nothing scheduled to
             // fix it. Unarchived, pgmq redelivers after the visibility timeout.
+            //
+            // On handout_sync the claim-checked requeue archives the original itself, in the same
+            // transaction as the send, so this returns false there: true would have the worker
+            // ack a message that is already gone.
+            if (handoutClaimFor(queueName, meta)) {
+              await requeueAndArchive(adminSupabase, envelope, 30, scope, queueName, meta);
+              return false;
+            }
             return await requeueWithDelay(adminSupabase, envelope, 30, scope, queueName);
           };
 
@@ -2486,7 +2701,8 @@ export async function processEnvelope(
                   ...syncParams,
                   repositoryId: repository_id,
                   retryCount: envelope.retry_count ?? 0,
-                  jobId: String(meta.msg_id)
+                  jobId: String(meta.msg_id),
+                  signal: meta.signal
                 })
               : await syncRepositoryToHandout(syncParams);
 
@@ -3613,10 +3829,8 @@ export async function processEnvelope(
           },
           scope
         );
-        const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
-        if (dlqSuccess) {
-          await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-        } else {
+        const dlqOutcome = await deadLetterAndArchive(adminSupabase, envelope, meta, error, scope, queueName);
+        if (dlqOutcome === "failed") {
           console.error(`Failed to send terminal sync message ${meta.msg_id} to DLQ, leaving unarchived`);
           Sentry.captureMessage(`Terminal sync message ${meta.msg_id} not archived due to DLQ failure`, {
             level: "error"
@@ -3743,10 +3957,8 @@ export async function processEnvelope(
           },
           scope
         );
-        const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
-        if (dlqSuccess) {
-          await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-        } else {
+        const dlqOutcome = await deadLetterAndArchive(adminSupabase, envelope, meta, error, scope, queueName);
+        if (dlqOutcome === "failed") {
           console.error(`Failed to send non-retryable message ${meta.msg_id} to DLQ, leaving unarchived`);
           Sentry.captureMessage(`Non-retryable message ${meta.msg_id} not archived due to DLQ failure`, {
             level: "error"
@@ -3820,10 +4032,8 @@ export async function processEnvelope(
         // Check retry count - if >= 5, send to DLQ instead of requeuing
         const currentRetryCount = envelope.retry_count ?? 0;
         if (currentRetryCount >= 5) {
-          const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
-          if (dlqSuccess) {
-            await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-          } else {
+          const dlqOutcome = await deadLetterAndArchive(adminSupabase, envelope, meta, error, scope, queueName);
+          if (dlqOutcome === "failed") {
             console.error(`Failed to send message ${meta.msg_id} to DLQ, leaving unarchived`);
             scope.setContext("dlq_archive_skipped", {
               msg_id: meta.msg_id,
@@ -3845,10 +4055,8 @@ export async function processEnvelope(
           // Archived only if the replacement really went: see requeueWithDelay. An
           // unarchived original redelivers after the visibility timeout, which is the
           // safe outcome; archiving one that was never replaced loses the job.
-          if (await requeueWithDelay(adminSupabase, envelope, 28800, scope, queueName)) {
-            // 8 hours
-            await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-          }
+          // 8 hours
+          await requeueAndArchive(adminSupabase, envelope, 28800, scope, queueName, meta);
           return false;
         }
 
@@ -3856,9 +4064,7 @@ export async function processEnvelope(
         // Archived only if the replacement really went: see requeueWithDelay. An
         // unarchived original redelivers after the visibility timeout, which is the
         // safe outcome; archiving one that was never replaced loses the job.
-        if (await requeueWithDelay(adminSupabase, envelope, delay, scope, queueName)) {
-          await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-        }
+        await requeueAndArchive(adminSupabase, envelope, delay, scope, queueName, meta);
         return false;
       }
 
@@ -3895,10 +4101,8 @@ export async function processEnvelope(
         // Check retry count - if >= 5, send to DLQ instead of requeuing
         const currentRetryCount = envelope.retry_count ?? 0;
         if (currentRetryCount >= 5) {
-          const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
-          if (dlqSuccess) {
-            await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-          } else {
+          const dlqOutcome = await deadLetterAndArchive(adminSupabase, envelope, meta, error, scope, queueName);
+          if (dlqOutcome === "failed") {
             console.error(`Failed to send message ${meta.msg_id} to DLQ, leaving unarchived`);
             scope.setContext("dlq_archive_skipped", {
               msg_id: meta.msg_id,
@@ -3918,10 +4122,8 @@ export async function processEnvelope(
           // Archived only if the replacement really went: see requeueWithDelay. An
           // unarchived original redelivers after the visibility timeout, which is the
           // safe outcome; archiving one that was never replaced loses the job.
-          if (await requeueWithDelay(adminSupabase, envelope, 28800, scope, queueName)) {
-            // 8 hours
-            await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-          }
+          // 8 hours
+          await requeueAndArchive(adminSupabase, envelope, 28800, scope, queueName, meta);
           return false;
         }
 
@@ -3929,10 +4131,8 @@ export async function processEnvelope(
         // Archived only if the replacement really went: see requeueWithDelay. An
         // unarchived original redelivers after the visibility timeout, which is the
         // safe outcome; archiving one that was never replaced loses the job.
-        if (await requeueWithDelay(adminSupabase, envelope, 30, scope, queueName)) {
-          // 30 seconds
-          await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-        }
+        // 30 seconds
+        await requeueAndArchive(adminSupabase, envelope, 30, scope, queueName, meta);
         return false;
       }
 
@@ -3959,10 +4159,8 @@ export async function processEnvelope(
       // Check retry count - if >= 5, send to DLQ instead of requeuing
       const currentRetryCount = envelope.retry_count ?? 0;
       if (currentRetryCount >= 5) {
-        const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
-        if (dlqSuccess) {
-          await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-        } else {
+        const dlqOutcome = await deadLetterAndArchive(adminSupabase, envelope, meta, error, scope, queueName);
+        if (dlqOutcome === "failed") {
           console.error(`Failed to send message ${meta.msg_id} to DLQ, leaving unarchived`);
           scope.setContext("dlq_archive_skipped", {
             msg_id: meta.msg_id,
@@ -3988,10 +4186,8 @@ export async function processEnvelope(
       // Archived only if the replacement really went: see requeueWithDelay. An
       // unarchived original redelivers after the visibility timeout, which is the
       // safe outcome; archiving one that was never replaced loses the job.
-      if (await requeueWithDelay(adminSupabase, envelope, 120, scope, queueName)) {
-        // 2 minutes
-        await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-      }
+      // 2 minutes
+      await requeueAndArchive(adminSupabase, envelope, 120, scope, queueName, meta);
       return false;
     } catch (e) {
       console.error("error", e);

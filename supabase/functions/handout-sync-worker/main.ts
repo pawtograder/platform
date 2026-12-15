@@ -51,7 +51,7 @@ import {
   type ShadowPrediction
 } from "../_shared/gitSync/syncEntry.ts";
 import { directorySizeBytes, TemplateCache } from "../_shared/gitSync/templateCache.ts";
-import { archiveMessage, processEnvelope } from "../github-async-worker/index.ts";
+import { ackHandoutMessage, processEnvelope } from "../github-async-worker/index.ts";
 import { WorkerMetrics } from "./metrics.ts";
 
 // ---------------------------------------------------------------------------------------------
@@ -296,10 +296,12 @@ export class HandoutSyncWorker {
   readonly #templateCache: TemplateCache;
   readonly #jobsDir: string;
   readonly #scope: Sentry.Scope;
-  /** Every active job attempt, tracked per attempt so a redelivered `msg_id` never overwrites a fenced attempt. */
+  /**
+   * Every active job attempt, tracked per attempt so a redelivered `msg_id` never overwrites a
+   * fenced attempt. Each attempt hands its own `controller.signal` to the git path, so nothing
+   * here is keyed by `msg_id`.
+   */
   readonly #jobs = new Set<RunningJob>();
-  /** Latest active attempt per `msg_id`, for `signalFor(jobId)` lookup. */
-  readonly #latestByMsgId = new Map<number, RunningJob>();
   readonly #stop = new AbortController();
   #wake = new AbortController();
   #lastTickMs = 0;
@@ -361,13 +363,25 @@ export class HandoutSyncWorker {
     });
   }
 
-  /** `/healthz`: started, not stopping, and the loop has turned recently. */
+  /**
+   * `/healthz`: started, not stopping, the loop has turned recently, and at least one slot can
+   * still take work. A fenced job keeps its slot until it returns (see the deadline in
+   * `#startJob`), so a request that never settles holds that slot for good. Once every slot is
+   * held that way the pod reads no more messages and never will; failing here lets the liveness
+   * probe restart it instead of leaving it healthy and idle.
+   */
   healthy(): { ok: boolean; reason: string } {
     if (!this.#started) return { ok: false, reason: "starting" };
     if (this.#stop.signal.aborted) return { ok: false, reason: "shutting down" };
     const age = Date.now() - this.#lastTickMs;
     const limit = Math.max(HEALTH_STALE_MS, 6 * this.#config.idlePollMs);
     if (age > limit) return { ok: false, reason: `poll loop last turned ${Math.round(age / 1000)}s ago` };
+    if (this.#jobs.size >= this.#config.concurrency && [...this.#jobs].every((j) => j.fenced)) {
+      return {
+        ok: false,
+        reason: `all ${this.#jobs.size}/${this.#config.concurrency} slots permanently fenced`
+      };
+    }
     return { ok: true, reason: `ok, ${this.#jobs.size}/${this.#config.concurrency} jobs` };
   }
 
@@ -391,7 +405,6 @@ export class HandoutSyncWorker {
         remote: this.testOnly.remote,
         maxMergeBytes: this.#config.maxMergeBytes,
         maxRepoKib: this.#config.maxRepoKib,
-        signalFor: (jobId) => this.#latestByMsgId.get(Number(jobId))?.controller.signal,
         // runGit's own line per call, plus the per-op counters on /metrics.
         gitLog: (entry) => {
           this.metrics.gitCall(entry);
@@ -469,7 +482,6 @@ export class HandoutSyncWorker {
   #startJob(message: PgmqMessageRecord<Envelope>, readStartedAt: number): void {
     const job = new RunningJob(message, readStartedAt);
     this.#jobs.add(job);
-    this.#latestByMsgId.set(message.msg_id, job);
     const shadow = message.message?.shadow === true;
     this.#log({ msg: "job started", msg_id: message.msg_id, read_ct: message.read_ct, shadow });
 
@@ -526,7 +538,6 @@ export class HandoutSyncWorker {
 
   #releaseJob(job: RunningJob): void {
     this.#jobs.delete(job);
-    if (this.#latestByMsgId.get(job.message.msg_id) === job) this.#latestByMsgId.delete(job.message.msg_id);
     job.release();
     this.#wake.abort();
     void this.#evictIfNeeded();
@@ -620,7 +631,10 @@ export class HandoutSyncWorker {
         enqueued_at: envelope?.original_enqueued_at ?? message.enqueued_at,
         read_ct: message.read_ct,
         queue_name: HANDOUT_SYNC_QUEUE,
-        max_read_ct: this.#config.maxReadCount
+        max_read_ct: this.#config.maxReadCount,
+        // This attempt's own signal, not one looked up by msg_id: a redelivery of the same message
+        // running beside a fenced attempt must not lend it a live signal.
+        signal: job.controller.signal
       },
       scope
     );
@@ -631,9 +645,28 @@ export class HandoutSyncWorker {
       // No renewal may start (or land) once the archive does: a set_vt_if_claimed that finds the
       // message archived returns false, reads as "lost" and would relabel a finished job aborted.
       job.stopHeartbeat();
-      await archiveMessage(client, message.msg_id, scope, HANDOUT_SYNC_QUEUE);
+      if ((await this.#ack(job, client, scope)) === "not_owner") return "ok_not_owner";
     }
     return ok ? "ok" : "failed";
+  }
+
+  /**
+   * Archives the job's message with `pgmq_public.handout_worker_ack`, only while it still has the
+   * `read_ct` this worker's read gave it. `not_owner` means another reader claimed it after its VT
+   * lapsed (or it was archived or cancelled elsewhere): that holder owns it, so it is logged and
+   * left alone, never retried.
+   */
+  async #ack(
+    job: RunningJob,
+    client: SupabaseClient<Database>,
+    scope: Sentry.Scope
+  ): Promise<"acked" | "not_owner" | "failed"> {
+    const { msg_id, read_ct } = job.message;
+    const result = await ackHandoutMessage(client, { msg_id, read_ct }, scope);
+    if (result === "not_owner") {
+      this.#log({ msg: "ack skipped: message no longer claimed by this read", msg_id, read_ct });
+    }
+    return result;
   }
 
   /**
@@ -680,6 +713,7 @@ export class HandoutSyncWorker {
         repositoryId: args.repository_id,
         retryCount: envelope.retry_count ?? 0,
         jobId: String(message.msg_id),
+        signal: job.controller.signal,
         scope
       });
     }
@@ -716,7 +750,7 @@ export class HandoutSyncWorker {
   async #archiveShadow(job: RunningJob, client: SupabaseClient<Database>, scope: Sentry.Scope): Promise<void> {
     if (job.fenced) return;
     job.stopHeartbeat();
-    await archiveMessage(client, job.message.msg_id, scope, HANDOUT_SYNC_QUEUE);
+    await this.#ack(job, client, scope);
   }
 
   /**

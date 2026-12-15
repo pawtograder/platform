@@ -1,7 +1,9 @@
 /**
- * The worker's heartbeat against a stubbed PostgREST (`WorkerTestHooks.fetch`): what it sends to
- * `pgmq_public.set_vt_if_claimed`, and what it does with each answer. No Supabase stack; git runs
- * only for the startup check. The end-to-end cases are in tests/manual/handout_sync_worker/.
+ * The worker against a stubbed PostgREST (`WorkerTestHooks.fetch`): what it sends to
+ * `pgmq_public.set_vt_if_claimed` and `pgmq_public.handout_worker_ack`, and what it does with each
+ * answer; that each delivery attempt runs on its own abort signal; and `/healthz` once every slot
+ * is fenced. No Supabase stack; git runs only for the startup check. The end-to-end cases are in
+ * tests/manual/handout_sync_worker/.
  */
 import { assert, assertEquals } from "jsr:@std/assert@^1";
 
@@ -52,7 +54,7 @@ function config(workDir: string): WorkerConfig {
  * accepts everything else. The job's plan is held at the solution-repo check until `release`
  * fires (or 10 s pass), then fails, so the job's length is the test's to decide.
  */
-async function runOneJob(answers: Answer[], releaseAfterBeats: number) {
+async function runOneJob(answers: Answer[], releaseAfterBeats: number, ackAnswer: string = "acked") {
   const workDir = await Deno.makeTempDir({ prefix: "hsw-heartbeat-" });
   const calls: Call[] = [];
   let reads = 0;
@@ -100,6 +102,7 @@ async function runOneJob(answers: Answer[], releaseAfterBeats: number) {
         ? json(answer.status, { code: "XX000", message: answer.error, details: null, hint: null })
         : json(200, answer.data);
     }
+    if (path.endsWith("/rpc/handout_worker_ack")) return json(200, ackAnswer);
     return json(200, []);
   };
 
@@ -129,6 +132,14 @@ async function runOneJob(answers: Answer[], releaseAfterBeats: number) {
 }
 
 const heartbeatCalls = (calls: Call[]) => calls.filter((c) => c.path.endsWith("/rpc/set_vt_if_claimed"));
+const ackCalls = (calls: Call[]) => calls.filter((c) => c.path.endsWith("/rpc/handout_worker_ack"));
+/** The unclaimed queue calls the worker must never make on `handout_sync`. */
+const UNCLAIMED = ["/rpc/archive", "/rpc/send", "/rpc/delete", "/rpc/set_vt"];
+const assertNoUnclaimedCalls = (calls: Call[]) => {
+  for (const suffix of UNCLAIMED) {
+    assert(!calls.some((c) => c.path.endsWith(suffix)), `no unclaimed ${suffix}`);
+  }
+};
 const metric = (metrics: string, series: string): number => {
   const line = metrics.split("\n").find((l) => l.startsWith(`${series} `));
   return line ? Number(line.split(" ")[1]) : 0;
@@ -144,9 +155,13 @@ Deno.test("heartbeat: set_vt_if_claimed carries the read's read_ct; true renews 
   assert(!calls.some((c) => c.path.endsWith("/rpc/set_vt")), "the unclaimed set_vt is never called");
   assertEquals(metric(metrics, 'pawtograder_handout_sync_heartbeats_total{result="lost"}'), 0);
   assert(metric(metrics, 'pawtograder_handout_sync_heartbeats_total{result="ok"}') >= 2);
-  // Not fenced: the prediction is recorded and the message archived.
+  // Not fenced: the prediction is recorded and the message archived, claim-checked.
   assert(calls.some((c) => c.path.endsWith("/handout_sync_shadow_results")));
-  assert(calls.some((c) => c.path.endsWith("/rpc/archive")));
+  assertEquals(
+    ackCalls(calls).map((c) => c.body),
+    [{ p_msg_id: MSG_ID, p_read_ct: READ_CT }]
+  );
+  assertNoUnclaimedCalls(calls);
   assertEquals(metric(metrics, 'pawtograder_handout_sync_jobs_total{kind="shadow",outcome="recorded"}'), 1);
 });
 
@@ -169,7 +184,8 @@ for (const [label, data] of [
     assertEquals(metric(metrics, 'pawtograder_handout_sync_jobs_total{kind="shadow",outcome="aborted_lost"}'), 1);
     // Fenced: neither the prediction nor the archive reached the database.
     assert(!calls.some((c) => c.path.endsWith("/handout_sync_shadow_results")), "no write after the fence");
-    assert(!calls.some((c) => c.path.endsWith("/rpc/archive")), "no archive after the fence");
+    assertEquals(ackCalls(calls), [], "no ack after the fence");
+    assertNoUnclaimedCalls(calls);
   });
 }
 
@@ -178,10 +194,8 @@ Deno.test("heartbeat: an error answer is counted and retried while the VT still 
   assert(heartbeatCalls(calls).length >= 2);
   assertEquals(metric(metrics, 'pawtograder_handout_sync_heartbeats_total{result="error"}'), 1);
   assertEquals(metric(metrics, 'pawtograder_handout_sync_heartbeats_total{result="lost"}'), 0);
-  assert(
-    calls.some((c) => c.path.endsWith("/rpc/archive")),
-    "not fenced: the job archived its message"
-  );
+  assertEquals(ackCalls(calls).length, 1, "not fenced: the job acked its message");
+  assertNoUnclaimedCalls(calls);
 });
 
 Deno.test("concurrency: a same-worker redelivery of a fenced msg_id keeps both slots counted", async () => {
@@ -370,6 +384,394 @@ Deno.test("heartbeat: a slow read counts against initial VT expiry when the firs
     assertEquals(metric(metrics, 'pawtograder_handout_sync_heartbeats_total{result="error"}'), 1);
     assertEquals(metric(metrics, 'pawtograder_handout_sync_jobs_total{kind="shadow",outcome="aborted_vt_lapsing"}'), 1);
   } finally {
+    await Deno.remove(workDir, { recursive: true });
+  }
+});
+
+Deno.test("ack: a not_owner answer to the shadow ack is final; nothing else touches the message", async () => {
+  const { calls, metrics } = await runOneJob([{ data: true }], 1, "not_owner");
+  assertEquals(
+    ackCalls(calls).map((c) => c.body),
+    [{ p_msg_id: MSG_ID, p_read_ct: READ_CT }],
+    "acked once with this read's read_ct, and not retried"
+  );
+  assertNoUnclaimedCalls(calls);
+  assert(!calls.some((c) => /handout_worker_(requeue|dead_letter)$/.test(c.path)));
+  assertEquals(metric(metrics, 'pawtograder_handout_sync_jobs_total{kind="shadow",outcome="recorded"}'), 1);
+});
+
+/**
+ * A non-shadow message whose repository row is gone: `processEnvelope` returns true at once (the
+ * dropped-repository branch), so the worker's own success ack is all that is left.
+ */
+async function runOneSyncAck(ackAnswer: string) {
+  const workDir = await Deno.makeTempDir({ prefix: "hsw-sync-ack-" });
+  const calls: Call[] = [];
+  let reads = 0;
+  const json = (status: number, body: unknown) =>
+    new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+  const fetchStub: typeof fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const path = new URL(request.url).pathname;
+    const text = request.method === "GET" ? "" : await request.text();
+    calls.push({ path, body: text ? JSON.parse(text) : null });
+    if (path.endsWith("/rpc/read")) {
+      reads++;
+      if (reads > 1) return json(200, []);
+      return json(200, [
+        {
+          msg_id: MSG_ID,
+          read_ct: READ_CT,
+          enqueued_at: new Date().toISOString(),
+          vt: new Date(Date.now() + VT_SECONDS * 1000).toISOString(),
+          message: {
+            method: "sync_repo_to_handout",
+            retry_count: 0,
+            class_id: 9,
+            args: {
+              repository_id: 7,
+              repository_full_name: "org/student-a",
+              template_repo: "org/handout",
+              from_sha: null,
+              to_sha: "a".repeat(40),
+              assignment_title: "hw"
+            }
+          }
+        }
+      ]);
+    }
+    if (path.endsWith("/rpc/handout_worker_ack")) return json(200, ackAnswer);
+    if (path.endsWith("/rpc/set_vt_if_claimed")) return json(200, true);
+    return json(200, []);
+  };
+  const worker = new HandoutSyncWorker(config(workDir), { fetch: fetchStub });
+  try {
+    await worker.start();
+    const running = worker.run();
+    const deadline = Date.now() + 15_000;
+    while (!worker.renderMetrics().includes("pawtograder_handout_sync_jobs_total{")) {
+      assert(Date.now() < deadline, "the job never finished");
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    worker.stop();
+    await running;
+    return { calls, metrics: worker.renderMetrics() };
+  } finally {
+    await Deno.remove(workDir, { recursive: true });
+  }
+}
+
+for (const [ackAnswer, outcome] of [
+  ["acked", "ok"],
+  ["not_owner", "ok_not_owner"]
+] as const) {
+  Deno.test(`ack: a finished sync is acked with handout_worker_ack; ${ackAnswer} counts as ${outcome}`, async () => {
+    const { calls, metrics } = await runOneSyncAck(ackAnswer);
+    assertEquals(
+      ackCalls(calls).map((c) => c.body),
+      [{ p_msg_id: MSG_ID, p_read_ct: READ_CT }]
+    );
+    assertNoUnclaimedCalls(calls);
+    assertEquals(metric(metrics, `pawtograder_handout_sync_jobs_total{kind="sync",outcome="${outcome}"}`), 1);
+  });
+}
+
+/**
+ * Finding: a signal looked up by msg_id after the token mint. Attempt 1 (read_ct 1) is held in its
+ * first `getScopedToken` while attempt 2 of the same msg_id (read_ct 2) starts on the same worker
+ * and is held in its own. The heartbeat then reports attempt 1's claim gone, which aborts it. When
+ * attempt 1's mint returns, it must stop on its OWN aborted signal: no octokit for its token, and
+ * no second mint. Attempt 2, still live, goes on to GitHub with its own token.
+ */
+for (const shadow of [false, true]) {
+  Deno.test(
+    `signal: an attempt aborted during its token mint stops on its own signal beside a live redelivery (${shadow ? "shadow" : "sync"})`,
+    async () => {
+      const workDir = await Deno.makeTempDir({ prefix: "hsw-attempt-signal-" });
+      let reads = 0;
+      const json = (status: number, body: unknown) =>
+        new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+      const toSha = "a".repeat(40);
+      const makeMsg = (readCt: number) => ({
+        msg_id: MSG_ID,
+        read_ct: readCt,
+        enqueued_at: new Date().toISOString(),
+        vt: new Date(Date.now() + VT_SECONDS * 1000).toISOString(),
+        message: {
+          method: "sync_repo_to_handout",
+          ...(shadow ? { shadow: true } : {}),
+          retry_count: 0,
+          class_id: 9,
+          args: {
+            repository_id: 7,
+            repository_full_name: "org/student-a",
+            template_repo: "org/handout",
+            from_sha: null,
+            to_sha: toSha,
+            synced_repo_sha: null,
+            assignment_title: "hw"
+          }
+        }
+      });
+      const fetchStub: typeof fetch = async (input, init) => {
+        const request = new Request(input, init);
+        const path = new URL(request.url).pathname;
+        const text = request.method === "GET" ? "" : await request.text();
+        const body = text ? JSON.parse(text) : null;
+        if (path.endsWith("/rpc/read")) {
+          reads++;
+          if (reads === 1) return json(200, [makeMsg(1)]);
+          if (reads === 2) return json(200, [makeMsg(2)]);
+          return json(200, []);
+        }
+        // Attempt 1's claim is gone (attempt 2 holds read_ct 2); attempt 2's renews.
+        if (path.endsWith("/rpc/set_vt_if_claimed")) return json(200, body?.read_ct === 2);
+        if (path.endsWith("/repositories") && request.method === "GET") {
+          // The sync handler's first read: a row that has never been synced and wants toSha.
+          return json(200, [
+            {
+              synced_handout_sha: null,
+              synced_repo_sha: null,
+              desired_handout_sha: toSha,
+              sync_data: {},
+              git_provider: "github",
+              assignments: { latest_template_sha: toSha }
+            }
+          ]);
+        }
+        if (path.endsWith("/repositories") && request.method === "PATCH") return json(200, [{ id: 7 }]);
+        if (/handout_worker_(ack|requeue|dead_letter)$/.test(path)) return json(200, "not_owner");
+        return json(200, []);
+      };
+
+      const mints: string[] = [];
+      const octokitTokens: string[] = [];
+      let releaseMint1!: () => void;
+      const mint1Released = new Promise<void>((resolve) => (releaseMint1 = resolve));
+      let releaseMint2!: () => void;
+      const mint2Released = new Promise<void>((resolve) => (releaseMint2 = resolve));
+      let mint2Started!: () => void;
+      const mint2StartedPromise = new Promise<void>((resolve) => (mint2Started = resolve));
+
+      const worker = new HandoutSyncWorker(
+        { ...config(workDir), concurrency: 2 },
+        {
+          fetch: fetchStub,
+          gitDeps: {
+            loadSolutionRepos: async () => ({ graderRepos: [], solutionTemplateRepo: null }),
+            getScopedToken: async () => {
+              const n = mints.push(`tok-${mints.length + 1}`);
+              if (n === 1) await mint1Released;
+              if (n === 2) {
+                mint2Started();
+                await mint2Released;
+              }
+              return { token: `tok-${n}`, expiresAt: new Date(Date.now() + 3_600_000).toISOString() };
+            },
+            octokitForToken: (token: string) => {
+              octokitTokens.push(token);
+              return {
+                request: () => Promise.reject(new Error(`stub: GitHub request with ${token} stopped by the test`))
+              } as never;
+            }
+          }
+        }
+      );
+      const waitFor = async (what: string, cond: () => boolean) => {
+        const deadline = Date.now() + 10_000;
+        while (!cond()) {
+          assert(Date.now() < deadline, `timed out waiting for ${what}`);
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+      };
+      const kind = shadow ? "shadow" : "sync";
+      try {
+        await worker.start();
+        const running = worker.run();
+        await Promise.race([
+          mint2StartedPromise,
+          new Promise((_, reject) => setTimeout(() => reject(new Error("attempt 2 never minted")), 10_000))
+        ]);
+        // Both attempts of the same msg_id are in their first mint; now attempt 1 loses its claim.
+        await waitFor("attempt 1's lost heartbeat", () =>
+          worker.renderMetrics().includes('pawtograder_handout_sync_heartbeats_total{result="lost"} 1')
+        );
+        assertEquals(mints.length, 2);
+        assertEquals(worker.healthy().reason, "ok, 2/2 jobs");
+        releaseMint1();
+        await waitFor("attempt 1 to finish", () =>
+          worker
+            .renderMetrics()
+            .includes(`pawtograder_handout_sync_jobs_total{kind="${kind}",outcome="aborted_lost"} 1`)
+        );
+        assertEquals(octokitTokens, [], "attempt 1 never built an octokit, so it never reached GitHub");
+        assertEquals(mints.length, 2, "attempt 1 never minted its second token");
+        releaseMint2();
+        await waitFor("attempt 2 to reach GitHub", () => octokitTokens.length > 0);
+        assertEquals(octokitTokens[0], "tok-2", "attempt 2's own signal is live, so it went on");
+        assert(!octokitTokens.includes("tok-1"));
+        await waitFor("attempt 2 to finish", () => worker.healthy().reason === "ok, 0/2 jobs");
+        worker.stop();
+        await running;
+      } finally {
+        releaseMint1();
+        releaseMint2();
+        await Deno.remove(workDir, { recursive: true });
+      }
+    }
+  );
+}
+
+/**
+ * Finding: a fenced job keeps its slot until it returns, so jobs wedged in requests that never
+ * settle can hold every slot for good. `/healthz` must fail then, so the liveness probe restarts
+ * the pod.
+ */
+for (const concurrency of [1, 2]) {
+  Deno.test(`healthz: fails once all ${concurrency}/${concurrency} slots are permanently fenced`, async () => {
+    const workDir = await Deno.makeTempDir({ prefix: "hsw-fenced-slots-" });
+    let reads = 0;
+    let started = 0;
+    const json = (status: number, body: unknown) =>
+      new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+    const fetchStub: typeof fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const path = new URL(request.url).pathname;
+      if (path.endsWith("/rpc/read")) {
+        reads++;
+        if (reads > concurrency) return json(200, []);
+        return json(200, [
+          {
+            msg_id: MSG_ID + reads,
+            read_ct: 1,
+            enqueued_at: new Date().toISOString(),
+            vt: new Date(Date.now() + VT_SECONDS * 1000).toISOString(),
+            message: {
+              method: "sync_repo_to_handout",
+              shadow: true,
+              retry_count: 0,
+              args: {
+                repository_id: 7,
+                repository_full_name: "org/student-a",
+                template_repo: "org/handout",
+                from_sha: null,
+                to_sha: "a".repeat(40),
+                synced_repo_sha: null
+              }
+            }
+          }
+        ]);
+      }
+      if (path.endsWith("/rpc/set_vt_if_claimed")) return json(200, true);
+      return json(200, []);
+    };
+    // A request that ignores the abort and never settles, until the test lets it go.
+    let unwedge!: () => void;
+    const unwedged = new Promise<void>((resolve) => (unwedge = resolve));
+    const worker = new HandoutSyncWorker(
+      { ...config(workDir), concurrency, jobDeadlineSeconds: 0.1, deadlineSettleMs: 100 },
+      {
+        fetch: fetchStub,
+        gitDeps: {
+          loadSolutionRepos: async () => {
+            started++;
+            await unwedged;
+            throw new Error("stub: unwedged by the test");
+          }
+        }
+      }
+    );
+    try {
+      await worker.start();
+      const running = worker.run();
+      const deadline = Date.now() + 10_000;
+      while (started < concurrency) {
+        assert(Date.now() < deadline, "jobs never started");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      while (worker.healthy().ok) {
+        assert(Date.now() < deadline, `/healthz never failed: ${worker.healthy().reason}`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assertEquals(worker.healthy(), {
+        ok: false,
+        reason: `all ${concurrency}/${concurrency} slots permanently fenced`
+      });
+      // Once a wedged job returns, its slot is free and the pod is healthy again.
+      unwedge();
+      while (!worker.healthy().ok) {
+        assert(Date.now() < deadline, `/healthz never recovered: ${worker.healthy().reason}`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      worker.stop();
+      await running;
+    } finally {
+      unwedge();
+      await Deno.remove(workDir, { recursive: true });
+    }
+  });
+}
+
+Deno.test("healthz: a partly fenced pod with a free slot stays healthy", async () => {
+  const workDir = await Deno.makeTempDir({ prefix: "hsw-partly-fenced-" });
+  let reads = 0;
+  let started = 0;
+  const json = (status: number, body: unknown) =>
+    new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+  const fetchStub: typeof fetch = async (input, init) => {
+    const path = new URL(new Request(input, init).url).pathname;
+    if (path.endsWith("/rpc/read")) {
+      reads++;
+      if (reads > 1) return json(200, []);
+      return json(200, [
+        {
+          msg_id: MSG_ID,
+          read_ct: 1,
+          enqueued_at: new Date().toISOString(),
+          vt: new Date(Date.now() + VT_SECONDS * 1000).toISOString(),
+          message: {
+            method: "sync_repo_to_handout",
+            shadow: true,
+            retry_count: 0,
+            args: { repository_id: 7, repository_full_name: "org/a", template_repo: "org/h", to_sha: "a".repeat(40) }
+          }
+        }
+      ]);
+    }
+    if (path.endsWith("/rpc/set_vt_if_claimed")) return json(200, true);
+    return json(200, []);
+  };
+  let unwedge!: () => void;
+  const unwedged = new Promise<void>((resolve) => (unwedge = resolve));
+  const worker = new HandoutSyncWorker(
+    { ...config(workDir), concurrency: 2, jobDeadlineSeconds: 0.1, deadlineSettleMs: 100 },
+    {
+      fetch: fetchStub,
+      gitDeps: {
+        loadSolutionRepos: async () => {
+          started++;
+          await unwedged;
+          throw new Error("stub: unwedged");
+        }
+      }
+    }
+  );
+  try {
+    await worker.start();
+    const running = worker.run();
+    const deadline = Date.now() + 10_000;
+    while (started < 1) {
+      assert(Date.now() < deadline);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    // Past the deadline and the settle window: the one job is fenced, one slot is free.
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assertEquals(worker.healthy(), { ok: true, reason: "ok, 1/2 jobs" });
+    unwedge();
+    worker.stop();
+    await running;
+  } finally {
+    unwedge();
     await Deno.remove(workDir, { recursive: true });
   }
 });

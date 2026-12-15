@@ -115,7 +115,20 @@ export interface SyncRepositoryToHandoutGitParams {
   retryCount: number;
   /** Names the job's directory and its log lines. The pgmq message id. */
   jobId: string;
+  /**
+   * This delivery attempt's abort signal (§3.1): the deadline, a lost claim, or shutdown. The
+   * handout-sync worker passes the signal of the `AbortController` it created for this one read,
+   * so two attempts of the same `msg_id` never share or swap signals. Unset falls back to
+   * `HandoutSyncGitRuntime.signalFor(jobId)`, then to no deadline.
+   */
+  signal?: AbortSignal;
 }
+
+/** `planRepositoryToHandoutGit`'s parameters: a sync's, less the fields only a push uses. */
+export type PlanRepositoryToHandoutGitParams = Omit<
+  SyncRepositoryToHandoutGitParams,
+  "autoMerge" | "waitBeforeMerge" | "diffStrategy"
+>;
 
 /** Where jobs run. One per process, because the template cache's mutex must be process-wide. */
 export interface HandoutSyncGitRuntime {
@@ -126,10 +139,10 @@ export interface HandoutSyncGitRuntime {
   maxMergeBytes?: number;
   maxRepoKib: number;
   /**
-   * The job's deadline signal (§3.1), keyed by the `jobId` the handler passes in, which is the
-   * pgmq msg_id as a string. `processEnvelope` cannot carry an `AbortSignal`, so the worker
-   * answers this from the `AbortController` it created for that message, and the engine kills
-   * the job's git children when it fires. Undefined means no deadline.
+   * A fallback for the job's abort signal (§3.1), keyed by the `jobId` the handler passes in,
+   * which is the pgmq msg_id as a string. Used only when the caller passed no `signal`. A msg_id
+   * does not name one delivery attempt, so the handout-sync worker does not set this: it passes
+   * each attempt's own signal in the params. Undefined means no deadline.
    */
   signalFor?: (jobId: string) => AbortSignal | undefined;
   /** Every git call's log entry. The worker counts them for `/metrics`; unset, runGit logs them. */
@@ -560,6 +573,7 @@ async function prepareGitJob(
     | "adminSupabase"
     | "repositoryId"
     | "jobId"
+    | "signal"
   >,
   studentPermissions: github.InstallationTokenPermissions,
   deps: GitSyncDeps,
@@ -600,13 +614,19 @@ async function prepareGitJob(
   // another org's class still syncs. The read-only template side goes first: a template that
   // is too large stops the job before a token that can write to the student repo exists.
   const runtime = deps.runtime();
+  // The attempt's own signal from the params, or the runtime's lookup by jobId, resolved before
+  // the token mint. Looking it up by msg_id after the mint read whatever attempt held that msg_id
+  // by then, so an attempt fenced during the mint could pick up its redelivery's live signal (or
+  // none) and go on to mutate GitHub. Checked on both sides of each mint, since a mint can stall.
+  const signal = params.signal ?? runtime.signalFor?.(String(jobId));
+  throwIfAborted(signal, "before the token mint");
   const { token: templateToken } = await deps.getScopedToken(
     templateOrg,
     [templateName],
     TEMPLATE_TOKEN_PERMISSIONS,
     scope
   );
-  const signal = runtime.signalFor?.(String(jobId));
+  throwIfAborted(signal, "after the template token mint");
   const templateOctokit = abortableOctokit(deps.octokitForToken(templateToken, scope), signal);
   await assertRepoWithinSizeLimit(templateOctokit, template, runtime.maxRepoKib, scope);
   // The webhook stores a 7-character `synced_handout_sha` when an older sync PR merges after
@@ -617,7 +637,9 @@ async function prepareGitJob(
     fromSha !== null && fromShaIsAbbreviated
       ? await resolveAbbreviatedHandoutSha(templateOctokit, template, fromSha, scope)
       : fromSha;
+  throwIfAborted(signal, "before the student token mint");
   const { token } = await deps.getScopedToken(org, [repoName], studentPermissions, scope);
+  throwIfAborted(signal, "after the student token mint");
   const octokit = abortableOctokit(deps.octokitForToken(token, scope), signal);
   await assertRepoWithinSizeLimit(octokit, repo, runtime.maxRepoKib, scope);
   const identity = await resolveBotIdentity(octokit, deps, scope);
@@ -674,7 +696,7 @@ export interface ShadowPrediction {
  * is not retried.
  */
 export async function planRepositoryToHandoutGit(
-  params: Omit<SyncRepositoryToHandoutGitParams, "autoMerge" | "waitBeforeMerge" | "diffStrategy">,
+  params: PlanRepositoryToHandoutGitParams,
   deps: GitSyncDeps = defaultGitSyncDeps()
 ): Promise<ShadowPrediction> {
   const { toSha, syncedRepoSha, scope, retryCount } = params;

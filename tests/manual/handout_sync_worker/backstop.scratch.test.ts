@@ -99,10 +99,25 @@ Deno.test(
       const admin = createClient<Database>(Deno.env.get("WP5_API_URL")!, Deno.env.get("WP5_SERVICE_ROLE_KEY")!, {
         auth: { persistSession: false, autoRefreshToken: false }
       });
-      const ok = await processEnvelope(
+      // A stale claim first: the message has never been read (read_ct 0), so a call that says it
+      // holds read 1 does not, and the claim-checked ack must leave the message alone.
+      const stale = await processEnvelope(
         admin,
         envelope as GitHubAsyncEnvelope,
         { msg_id: msgId, enqueued_at: new Date().toISOString(), read_ct: 1, queue_name: "handout_sync" },
+        new Sentry.Scope()
+      );
+      assertEquals(stale, false);
+      assertEquals(await sql(`select count(*) from pgmq.a_handout_sync where msg_id = ${msgId}`), "0", "not archived");
+      assertEquals(await sql(`select read_ct from pgmq.q_handout_sync where msg_id = ${msgId}`), "0", "untouched");
+
+      // Now a real claim: read it, and refuse it under that read's read_ct.
+      const readCt = Number(await sql(`select read_ct from pgmq.read('handout_sync', 30, 1) where msg_id = ${msgId}`));
+      assertEquals(readCt, 1);
+      const ok = await processEnvelope(
+        admin,
+        envelope as GitHubAsyncEnvelope,
+        { msg_id: msgId, enqueued_at: new Date().toISOString(), read_ct: readCt, queue_name: "handout_sync" },
         new Sentry.Scope()
       );
 

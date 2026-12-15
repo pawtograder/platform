@@ -49,10 +49,22 @@ const config: WorkerConfig = {
 /**
  * While `ctrl/hang-set-vt` (or `ctrl/hang-read`) exists, the worker's
  * pgmq_public.set_vt_if_claimed (or read) requests never answer; they end only when the caller's AbortSignal fires. While
- * `ctrl/slow-archive` exists, an archive's answer is held back for that many seconds.
+ * `ctrl/slow-archive` exists, a `handout_worker_ack`'s answer is held back for that many seconds.
+ *
+ * While `ctrl/hold-claimed` exists, a claim-checked `handout_worker_ack`, `_requeue` or
+ * `_dead_letter` is held BEFORE it is sent: the harness appends the function's name to
+ * `ctrl/claimed-held` and waits for `hold-claimed` to go. A case steals the claim in between, as
+ * a second reader would after the VT lapsed, to show the call then answers `not_owner` and
+ * changes nothing.
  */
+const CLAIMED = /\/rpc\/(handout_worker_(?:ack|requeue|dead_letter))(?:\?|$)/;
 const hangingFetch: typeof fetch = async (input, init) => {
   const url = input instanceof Request ? input.url : String(input);
+  const claimed = new URL(url).pathname.match(CLAIMED);
+  if (claimed && (await exists(`${ctrl}/hold-claimed`))) {
+    await Deno.writeTextFile(`${ctrl}/claimed-held`, `${claimed[1]}\n`, { append: true });
+    while (await exists(`${ctrl}/hold-claimed`)) await new Promise((r) => setTimeout(r, 100));
+  }
   for (const [rpc, flag] of [
     ["/rpc/set_vt_if_claimed", "hang-set-vt"],
     ["/rpc/read", "hang-read"]
@@ -71,9 +83,9 @@ const hangingFetch: typeof fetch = async (input, init) => {
     }
   }
   const response = await fetch(input, init);
-  // `ctrl/slow-archive`: the archive lands, and its answer comes back seconds later.
+  // `ctrl/slow-archive`: the ack lands, and its answer comes back seconds later.
   if (
-    url.includes("/rpc/archive") &&
+    url.includes("/rpc/handout_worker_ack") &&
     (await Deno.lstat(`${ctrl}/slow-archive`).then(
       () => true,
       () => false
@@ -84,6 +96,13 @@ const hangingFetch: typeof fetch = async (input, init) => {
   }
   return response;
 };
+
+async function exists(path: string): Promise<boolean> {
+  return await Deno.lstat(path).then(
+    () => true,
+    () => false
+  );
+}
 
 const code = await runWorker(config, {
   gitDeps: harnessGitDeps(fixtureRoot, ctrl),

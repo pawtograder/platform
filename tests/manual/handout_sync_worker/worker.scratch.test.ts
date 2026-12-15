@@ -1282,3 +1282,129 @@ Deno.test(
     }
   }
 );
+
+// ---------------------------------------------------------------------------------------------
+// Claim-checked retirement: a worker that lost its claim changes nothing
+// ---------------------------------------------------------------------------------------------
+
+/** What a second reader's pgmq read does once the VT lapsed: read_ct + 1 and its own VT. */
+async function stealClaim(msgId: number): Promise<QueueRow> {
+  await sql(
+    `update pgmq.q_handout_sync set read_ct = read_ct + 1, vt = now() + interval '10 minutes' where msg_id = ${msgId}`
+  );
+  const [stolen] = await queued("handout_sync", `msg_id = ${msgId}`);
+  return stolen;
+}
+
+/** Waits for the harness to hold a claim-checked call (`ctrl/hold-claimed`) and names it. */
+async function heldClaimedCall(c: Case): Promise<string> {
+  await waitFor("a claim-checked call to be held", 90_000, () => exists(`${c.ctrl}/claimed-held`));
+  return (await Deno.readTextFile(`${c.ctrl}/claimed-held`)).trim();
+}
+
+Deno.test(
+  "a claim stolen before the success ack: handout_worker_ack answers not_owner and archives nothing",
+  NO_SANITIZE,
+  async () => {
+    const name = "org/student-ack-stolen";
+    const c = await setUp([name], { recorded: false });
+    const s = c.students.get(name)!;
+    await Deno.writeTextFile(`${c.ctrl}/hold-claimed`, "");
+    const msgId = await send("handout_sync", envelope(s.id, name, null, c.H));
+    const w = await startWorker(c, { HANDOUT_SYNC_VISIBILITY_TIMEOUT_SECONDS: 10, HANDOUT_SYNC_HEARTBEAT_SECONDS: 2 });
+    try {
+      assertEquals(await heldClaimedCall(c), "handout_worker_ack", "the sync finished and only the ack is left");
+      const stolen = await stealClaim(msgId);
+      await Deno.remove(`${c.ctrl}/hold-claimed`);
+      await waitFor("the job to be counted", 30_000, async () =>
+        (await rawScrape(w.port, false)).body.includes("jobs_total{")
+      );
+      const metrics = (await rawScrape(w.port, false)).body;
+      assert(metrics.includes('pawtograder_handout_sync_jobs_total{kind="sync",outcome="ok_not_owner"} 1'), metrics);
+      const skipped = events(w, "ack skipped: message no longer claimed by this read");
+      assertEquals(
+        skipped.map((e) => [e.msg_id, e.read_ct]),
+        [[msgId, 1]]
+      );
+      // The new holder's delivery is untouched: same read_ct, same VT, not archived.
+      const [q] = await queued("handout_sync", `msg_id = ${msgId}`);
+      assertEquals([q.read_ct, q.vt], [2, stolen.vt]);
+      assertEquals((await archived("handout_sync")).length, 0);
+    } finally {
+      await stopWorker(w);
+      await tearDown(c);
+    }
+  }
+);
+
+Deno.test(
+  "a claim stolen before the generic-path requeue: handout_worker_requeue sends no copy and archives nothing",
+  NO_SANITIZE,
+  async () => {
+    const name = "org/student-requeue-stolen";
+    const c = await setUp([name], { recorded: false });
+    const s = c.students.get(name)!;
+    await Deno.writeTextFile(
+      `${c.ctrl}/push-fail`,
+      "error: RPC failed; curl 56 Recv failure: Connection reset by peer\n"
+    );
+    await Deno.writeTextFile(`${c.ctrl}/hold-claimed`, "");
+    const msgId = await send("handout_sync", envelope(s.id, name, null, c.H));
+    const w = await startWorker(c, { HANDOUT_SYNC_VISIBILITY_TIMEOUT_SECONDS: 10, HANDOUT_SYNC_HEARTBEAT_SECONDS: 2 });
+    try {
+      assertEquals(await heldClaimedCall(c), "handout_worker_requeue");
+      const stolen = await stealClaim(msgId);
+      await Deno.remove(`${c.ctrl}/hold-claimed`);
+      await waitFor("the job to finish", 30_000, async () => events(w, "job finished").length === 1);
+      assertEquals(events(w, "job finished")[0].ok, false, "processEnvelope left the message to the requeue");
+      // No replacement on the queue, and the original is still the new holder's.
+      assertEquals(
+        (await queued("handout_sync")).map((m) => [m.msg_id, m.read_ct, m.vt]),
+        [[msgId, 2, stolen.vt]]
+      );
+      assertEquals((await archived("handout_sync")).length, 0);
+      // Exactly one claim-checked call, and no ack after it.
+      assertEquals((await Deno.readTextFile(`${c.ctrl}/claimed-held`)).trim(), "handout_worker_requeue");
+    } finally {
+      await stopWorker(w);
+      await tearDown(c);
+    }
+  }
+);
+
+Deno.test(
+  "a claim stolen before the read-cap dead-letter: nothing reaches handout_sync_dlq, nothing archived or written",
+  NO_SANITIZE,
+  async () => {
+    const name = "org/student-dlq-stolen";
+    const c = await setUp([name], { recorded: false });
+    const s = c.students.get(name)!;
+    await Deno.writeTextFile(`${c.ctrl}/hold-claimed`, "");
+    const msgId = await send("handout_sync", envelope(s.id, name, null, c.H));
+    // Five earlier reads: this one is the sixth, over the cap.
+    await sql(`update pgmq.q_handout_sync set read_ct = 5 where msg_id = ${msgId}`);
+    const before = await repoRow(s.id);
+    const w = await startWorker(c, { HANDOUT_SYNC_VISIBILITY_TIMEOUT_SECONDS: 10, HANDOUT_SYNC_HEARTBEAT_SECONDS: 2 });
+    try {
+      assertEquals(await heldClaimedCall(c), "handout_worker_dead_letter");
+      const stolen = await stealClaim(msgId);
+      await Deno.remove(`${c.ctrl}/hold-claimed`);
+      await waitFor("the job to finish", 30_000, async () => events(w, "job finished").length === 1);
+      assertEquals((await queued("handout_sync_dlq")).length, 0, "no dead letter for a claim this worker lost");
+      assertEquals(
+        (await queued("handout_sync")).map((m) => [m.msg_id, m.read_ct, m.vt]),
+        [[msgId, 7, stolen.vt]]
+      );
+      assertEquals((await archived("handout_sync")).length, 0);
+      assertEquals(await repoRow(s.id), before, "the row is not told about a dead letter that did not happen");
+      assertEquals(
+        Number(await sql(`select count(*) from public.async_worker_dlq_messages where original_msg_id = ${msgId}`)),
+        0
+      );
+      assertEquals(await pushStarted(c), false);
+    } finally {
+      await stopWorker(w);
+      await tearDown(c);
+    }
+  }
+);
