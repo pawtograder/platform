@@ -1899,8 +1899,8 @@ export async function withEmptySubmissionCleanupLease<T>(
       ? ({ ...(emptyRow.data as Record<string, unknown>) } as Record<string, unknown>)
       : {};
   const prevLeaseId = typeof existingData.cleanup_lease_id === "string" ? existingData.cleanup_lease_id : null;
-  const prevLeasedAt =
-    typeof existingData.cleanup_leased_at === "string" ? Date.parse(existingData.cleanup_leased_at) : NaN;
+  const prevLeasedAtStr = typeof existingData.cleanup_leased_at === "string" ? existingData.cleanup_leased_at : null;
+  const prevLeasedAt = prevLeasedAtStr ? Date.parse(prevLeasedAtStr) : NaN;
   if (prevLeaseId && Number.isFinite(prevLeasedAt) && Date.now() - prevLeasedAt < INGESTION_STALE_MS) {
     throw new Error(`Submission ${submissionId} empty_submission cleanup already in progress; retry delivery later`);
   }
@@ -1919,6 +1919,9 @@ export async function withEmptySubmissionCleanupLease<T>(
   claimQuery = prevLeaseId
     ? claimQuery.eq("data->>cleanup_lease_id", prevLeaseId)
     : claimQuery.is("data->>cleanup_lease_id", null);
+  claimQuery = prevLeasedAtStr
+    ? claimQuery.eq("data->>cleanup_leased_at", prevLeasedAtStr)
+    : claimQuery.is("data->>cleanup_leased_at", null);
   const { data: claimed, error: claimErr } = await claimQuery.select("id");
   if (claimErr) throw claimErr;
   if (!claimed || claimed.length !== 1) {

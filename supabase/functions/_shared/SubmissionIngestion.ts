@@ -278,6 +278,18 @@ export class SubmissionFileTooLargeError extends Error {
   }
 }
 
+/**
+ * Raised by `onBeforeFileWrite` when a distributed worker loses its ownership lease over the
+ * submission. `ingestSubmissionFilesFromZip` rethrows this WITHOUT running its best-effort
+ * rollback so a displaced worker never deletes files written by its successor.
+ */
+export class IngestionOwnershipLostError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "IngestionOwnershipLostError";
+  }
+}
+
 export type IngestScope = {
   adminSupabase: SupabaseClient<Database>;
   submissionId: number;
@@ -660,6 +672,12 @@ export async function ingestSubmissionFilesFromZip(params: IngestFromZipParams):
       }
     }
   } catch (err) {
+    // If the worker lost its exclusive ownership lease, abort WITHOUT deleting storage objects or
+    // DB rows: another worker may already have taken over this submission_id and written files
+    // under the same paths.
+    if (err instanceof IngestionOwnershipLostError) {
+      throw err;
+    }
     // Best-effort rollback of everything written so far, then re-throw the original error so the
     // caller still sees the failure — but without a half-written submission_files set left behind.
     if (createdStorageKeys.length > 0) {

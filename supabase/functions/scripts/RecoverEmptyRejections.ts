@@ -84,6 +84,7 @@ import {
 } from "../_shared/PushDirectSubmission.ts";
 import {
   computeEmptyCheckHashFromZip,
+  IngestionOwnershipLostError,
   ingestSubmissionFilesFromZip,
   SubmissionFileTooLargeError,
   SubmissionTooLargeError,
@@ -325,15 +326,16 @@ async function claimForRecovery(
   const currentType = existingData.error_type as string;
 
   const prevLeaseId = typeof existingData.cleanup_lease_id === "string" ? existingData.cleanup_lease_id : null;
-  const prevLeasedAt =
-    typeof existingData.cleanup_leased_at === "string" ? Date.parse(existingData.cleanup_leased_at) : NaN;
+  const prevLeasedAtStr = typeof existingData.cleanup_leased_at === "string" ? existingData.cleanup_leased_at : null;
+  const prevLeasedAt = prevLeasedAtStr ? Date.parse(prevLeasedAtStr) : NaN;
   if (prevLeaseId && Number.isFinite(prevLeasedAt) && nowMs - prevLeasedAt < RECOVERY_CLAIM_STALE_MS) {
     throw new Error(`Submission ${submissionId} is currently held by webhook cleanup; retry after cleanup completes`);
   }
 
   const prevRunId = typeof existingData.recovery_run_id === "string" ? existingData.recovery_run_id : null;
-  const prevClaimedAt =
-    typeof existingData.recovery_claimed_at === "string" ? Date.parse(existingData.recovery_claimed_at) : NaN;
+  const prevClaimedAtStr =
+    typeof existingData.recovery_claimed_at === "string" ? existingData.recovery_claimed_at : null;
+  const prevClaimedAt = prevClaimedAtStr ? Date.parse(prevClaimedAtStr) : NaN;
   if (
     currentType === EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE &&
     prevRunId !== runId &&
@@ -366,7 +368,11 @@ async function claimForRecovery(
     .eq("id", candidate.id)
     .eq("data->>error_type", currentType);
   q = prevLeaseId ? q.eq("data->>cleanup_lease_id", prevLeaseId) : q.is("data->>cleanup_lease_id", null);
+  q = prevLeasedAtStr ? q.eq("data->>cleanup_leased_at", prevLeasedAtStr) : q.is("data->>cleanup_leased_at", null);
   q = prevRunId ? q.eq("data->>recovery_run_id", prevRunId) : q.is("data->>recovery_run_id", null);
+  q = prevClaimedAtStr
+    ? q.eq("data->>recovery_claimed_at", prevClaimedAtStr)
+    : q.is("data->>recovery_claimed_at", null);
 
   const { data: updated, error } = await q.select("id");
   if (error) throw error;
@@ -402,7 +408,9 @@ async function renewRecoveryClaimIfNeeded(
     .select("id");
   if (error) throw error;
   if (!updated || updated.length !== 1) {
-    throw new Error(`Lost recovery claim on workflow_run_error ${claim.rowId} during file ingestion`);
+    throw new IngestionOwnershipLostError(
+      `Lost recovery claim on workflow_run_error ${claim.rowId} during file ingestion`
+    );
   }
   claim.claimedAtMs = nowMs;
 }
@@ -429,6 +437,45 @@ async function releaseRecoveryClaim(
   if (!updated || updated.length !== 1) {
     throw new Error(`Lost recovery claim on workflow_run_error ${claim.rowId} before transitioning to ${toType}`);
   }
+}
+
+/**
+ * Conditionally verify and record `expected_active_submission_id` on an unreconciled
+ * `empty_submission_recovery_pending` marker for `submissionId`. Returns the authoritative expected
+ * active id to pass to `submission_promote_to_active`, or `null` if the marker is already gone or
+ * already marked `reconciliation_completed = true` (indicating another run already reconciled it).
+ */
+async function claimPendingMarkerForReconciliation(
+  supabase: SupabaseClient<Database>,
+  submissionId: number,
+  proposedExpectedActiveId: number
+): Promise<number | null> {
+  const rows = await loadWorkflowErrorRows(supabase, [submissionId]);
+  const pendingRow = rows.find((r) => asDataObject(r.data).error_type === EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE);
+  if (!pendingRow) return null;
+  const existingData = asDataObject(pendingRow.data);
+  if (existingData.reconciliation_completed === true) return null;
+
+  const existingExpected =
+    typeof existingData.expected_active_submission_id === "number" ? existingData.expected_active_submission_id : null;
+  const expectedToUse = existingExpected ?? proposedExpectedActiveId;
+
+  let q = supabase
+    .from("workflow_run_error")
+    .update({ data: { ...existingData, expected_active_submission_id: expectedToUse } })
+    .eq("id", pendingRow.id)
+    .eq("data->>error_type", EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE)
+    .is("data->>reconciliation_completed", null);
+  q =
+    existingExpected !== null
+      ? q.eq("data->>expected_active_submission_id", String(existingExpected))
+      : q.is("data->>expected_active_submission_id", null);
+  const { data: updated, error } = await q.select("id");
+  if (error) throw error;
+  if (!updated || updated.length !== 1) {
+    return null;
+  }
+  return expectedToUse;
 }
 
 /** Update fields on `empty_submission_recovery_pending` markers for a set of submissions. */
@@ -639,8 +686,8 @@ export async function reconcileActive(
   apply: boolean,
   /** Ids recovered in this run (dry-run or apply before marker cleanup). */
   assumeRecovered: Set<number>,
-  /** Expected active submission id persisted from an earlier interrupted attempt, if any. */
-  persistedExpectedActiveId?: number | null
+  /** Expected active submission ids persisted from earlier interrupted attempts, keyed by target submission id. */
+  persistedExpectedBySubId?: Map<number, number>
 ): Promise<ReconcileResult> {
   if (!sample.assignment_group_id && sample.profile_id) {
     const { data: membership, error: memberErr } = await supabase
@@ -716,18 +763,23 @@ export async function reconcileActive(
   const change = `active ${describe(current)} -> ${describe(desired)}`;
   if (!apply) return { deferred: false, message: `would set ${change}` };
 
-  // Reuse the expected active id persisted on an earlier interrupted attempt so a retry cannot
-  // overwrite an intervening manual activation. Otherwise persist it now before invoking the RPC.
-  const expectedActiveId =
-    persistedExpectedActiveId !== undefined && persistedExpectedActiveId !== null
-      ? persistedExpectedActiveId
-      : current
-        ? current.id
-        : desired.id;
-  if (persistedExpectedActiveId === undefined && assumeRecovered.has(desired.id)) {
-    await patchRecoveryPendingMarkers(supabase, [desired.id], {
-      expected_active_submission_id: expectedActiveId
-    });
+  // Reuse the expected active id persisted specifically for `desired.id` on an earlier interrupted
+  // attempt, and require a live unreconciled `empty_submission_recovery_pending` marker for
+  // `desired.id` when `desired` is a recovered row so a concurrent run's stale snapshot cannot
+  // overwrite an intervening manual activation after the first run already finished reconciliation.
+  const persistedForDesired = persistedExpectedBySubId?.get(desired.id);
+  const proposedExpectedActiveId =
+    persistedForDesired !== undefined ? persistedForDesired : current ? current.id : desired.id;
+  let expectedActiveId = proposedExpectedActiveId;
+  if (assumeRecovered.has(desired.id)) {
+    const claimedExpected = await claimPendingMarkerForReconciliation(supabase, desired.id, proposedExpectedActiveId);
+    if (claimedExpected === null) {
+      return {
+        deferred: false,
+        message: `skipped ${change} (recovery marker already reconciled or removed concurrently)`
+      };
+    }
+    expectedActiveId = claimedExpected;
   }
 
   // Conditional promotion via submission_promote_to_active: passing `expectedActiveId` demotes only
@@ -820,11 +872,11 @@ export async function processSubmitter(
   );
   const needsReconcile = needsReconcileIds.size > 0 || hasUnreconciledActiveRejected;
 
-  let persistedExpectedActiveId: number | null | undefined = undefined;
+  const persistedExpectedBySubId = new Map<number, number>();
   for (const r of rows) {
     if (!needsReconcileIds.has(r.id)) continue;
     const persisted = markerInfo?.get(r.id)?.expectedActiveSubmissionId;
-    if (typeof persisted === "number") persistedExpectedActiveId = persisted;
+    if (typeof persisted === "number") persistedExpectedBySubId.set(r.id, persisted);
   }
 
   if (needsReconcile) {
@@ -836,7 +888,7 @@ export async function processSubmitter(
         rows[0],
         ctx.apply,
         needsReconcileIds,
-        persistedExpectedActiveId
+        persistedExpectedBySubId
       );
     } catch (e) {
       tally.error++;

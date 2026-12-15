@@ -123,7 +123,7 @@ function makeFakeSupabase(opts: {
       if (col.includes("->>")) {
         const [jsonCol, key] = col.split("->>");
         const obj = (row[jsonCol] ?? {}) as Record<string, unknown>;
-        if (obj[key] !== val) return false;
+        if (obj[key] === undefined || obj[key] === null || String(obj[key]) !== String(val)) return false;
       } else if (row[col] !== val) {
         return false;
       }
@@ -1270,6 +1270,14 @@ Deno.test("reconcileActive: throws when submission_promote_to_active returns not
   };
   const fake = makeFakeSupabase({
     submissions: [row],
+    errors: [
+      {
+        id: 1,
+        submission_id: 601,
+        is_private: true,
+        data: { error_type: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE }
+      }
+    ],
     promoteHandler: () => ({ data: "not_promotable", error: null })
   });
 
@@ -1344,6 +1352,14 @@ Deno.test("reconcileActive: handles concurrent 23514 group-transition error grac
   };
   const fake = makeFakeSupabase({
     submissions: [indiv],
+    errors: [
+      {
+        id: 1,
+        submission_id: 702,
+        is_private: true,
+        data: { error_type: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE }
+      }
+    ],
     promoteHandler: () => ({
       data: null,
       error: { message: "Cannot activate individual submission: student is in an assignment group", code: "23514" }
@@ -1566,5 +1582,192 @@ Deno.test(
     // Marker MUST be kept (not deleted) so rerun verifies after 822 finishes ingesting!
     assertEquals(fake.errors.length, 1);
     assertEquals(fake.errors[0].data.error_type, EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE);
+  }
+);
+
+Deno.test(
+  "recoverOne: losing recovery claim during ingestion aborts WITHOUT rolling back successor's files",
+  async () => {
+    const sub: FakeSubmissionRow = {
+      id: 831,
+      class_id: 1,
+      assignment_id: 7,
+      profile_id: "p-1",
+      assignment_group_id: null,
+      repository: "org/repo",
+      sha: "aaaaaaa111111",
+      ordinal: 1,
+      is_active: false,
+      is_not_graded: false,
+      is_empty_submission: true,
+      ingestion_pending: false,
+      created_at: "2026-09-30T00:00:00Z"
+    };
+    const zipBuf = await makeZip({
+      "src/a.ts": "export const a = 1;\n",
+      "src/b.ts": "export const b = 2;\n"
+    });
+    const fake = makeFakeSupabase({
+      submissions: [sub],
+      errors: [{ id: 1, submission_id: 831, data: { error_type: "empty_submission" } }]
+    });
+    let clock = Date.parse("2026-10-01T12:00:00Z");
+    let nowCalls = 0;
+
+    await assertRejects(
+      () =>
+        recoverOne(fake.client, sub, {
+          assignmentId: 7,
+          matcher: (p) => p.endsWith(".ts"),
+          handoutHashes: new Set(),
+          apply: true,
+          runId: "displaced-run",
+          claimRenewMs: 1000,
+          now: () => {
+            nowCalls++;
+            if (nowCalls === 3) {
+              fake.errors[0].data = {
+                error_type: EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE,
+                recovery_run_id: "successor-run",
+                recovery_claimed_at: new Date(clock + 1500).toISOString()
+              };
+            }
+            clock += 2000;
+            return clock;
+          },
+          cloneRepo: () => Promise.resolve(zipBuf)
+        }),
+      Error,
+      "Lost recovery claim"
+    );
+    assertEquals(fake.submissionFiles.length, 1);
+    assertEquals(fake.submissionFiles[0].name, "src/a.ts");
+  }
+);
+
+Deno.test(
+  "reconcileActive: refuses promotion when pending marker was already removed or reconciled concurrently",
+  async () => {
+    const manualA: FakeSubmissionRow = {
+      id: 841,
+      class_id: 1,
+      assignment_id: 7,
+      profile_id: "p-1",
+      assignment_group_id: null,
+      repository: "org/repo",
+      sha: "1111111abcdef",
+      ordinal: 1,
+      is_active: true,
+      is_not_graded: false,
+      is_empty_submission: false,
+      ingestion_pending: false,
+      created_at: "2026-09-30T00:00:00Z"
+    };
+    const recoveredB: FakeSubmissionRow = {
+      ...manualA,
+      id: 842,
+      sha: "2222222abcdef",
+      ordinal: 2,
+      is_active: false
+    };
+    const fake = makeFakeSupabase({
+      submissions: [manualA, recoveredB],
+      errors: []
+    });
+
+    const res = await reconcileActive(fake.client, 7, recoveredB, true, new Set([842]));
+    assertEquals(res.deferred, false);
+    assertEquals(res.message.includes("already reconciled or removed concurrently"), true);
+    assertEquals(fake.rpcCalls.length, 0);
+    assertEquals(fake.submissions.find((s) => s.id === 841)?.is_active, true);
+  }
+);
+
+Deno.test(
+  "processSubmitter: target-scoped persisted expected_active_submission_id lets newer recovered C promote over active B",
+  async () => {
+    const subA: FakeSubmissionRow = {
+      id: 851,
+      class_id: 1,
+      assignment_id: 7,
+      profile_id: "p-1",
+      assignment_group_id: null,
+      repository: "org/repo",
+      sha: "1111111abcdef",
+      ordinal: 1,
+      is_active: false,
+      is_not_graded: false,
+      is_empty_submission: false,
+      ingestion_pending: false,
+      created_at: "2026-09-30T00:00:00Z"
+    };
+    const subB: FakeSubmissionRow = {
+      ...subA,
+      id: 852,
+      sha: "2222222abcdef",
+      ordinal: 2,
+      is_active: true
+    };
+    const subC: FakeSubmissionRow = {
+      ...subA,
+      id: 853,
+      sha: "3333333abcdef",
+      ordinal: 3,
+      is_active: false,
+      is_empty_submission: true
+    };
+    const fake = makeFakeSupabase({
+      submissions: [subA, subB, subC],
+      errors: [
+        {
+          id: 1,
+          submission_id: 852,
+          is_private: true,
+          data: {
+            error_type: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE,
+            expected_active_submission_id: 851
+          }
+        },
+        { id: 2, submission_id: 853, data: { error_type: "empty_submission" } }
+      ]
+    });
+    const zipBuf = await makeZip({ "src/main.ts": "export const c = 3;\n" });
+    const tally = emptyTally();
+    const markerInfo = new Map<number, CandidateMarkerInfo>([
+      [
+        852,
+        {
+          state: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE,
+          reconciliationCompleted: false,
+          expectedActiveSubmissionId: 851
+        }
+      ],
+      [853, { state: "empty_submission", reconciliationCompleted: false }]
+    ]);
+
+    await processSubmitter(
+      fake.client,
+      [subB, subC],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set(),
+        apply: true,
+        cloneRepo: () => Promise.resolve(zipBuf)
+      },
+      tally,
+      markerInfo
+    );
+
+    assertEquals(tally.recovered, 2);
+    assertEquals(tally.error, 0);
+    assertEquals(fake.rpcCalls, [
+      {
+        fn: "submission_promote_to_active",
+        args: { p_submission_id: 853, p_expected_active_submission_id: 852 }
+      }
+    ]);
+    assertEquals(fake.submissions.find((s) => s.id === 853)?.is_active, true);
+    assertEquals(fake.errors.length, 0);
   }
 );
