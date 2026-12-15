@@ -6,13 +6,15 @@
  *
  * Run from supabase/functions:  deno test --no-check --allow-read --allow-env --allow-net _shared/PushDirectSubmission.test.ts
  */
-import { assertEquals } from "jsr:@std/assert@^1";
+import { assertEquals, assertRejects } from "jsr:@std/assert@^1";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { fakeSupabase, repositoryRow } from "./RepoPushFakeClient.ts";
 
 // PushDirectSubmission imports GitHubWrapper, which builds a GitHub App at import time and needs a non-empty key.
 Deno.env.set("GITHUB_PRIVATE_KEY_STRING", Deno.env.get("GITHUB_PRIVATE_KEY_STRING") || "test-placeholder-key");
-const { resolvePusherStanding } = await import("./PushDirectSubmission.ts");
+const { createPushDirectSubmission, EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE, resolvePusherStanding } = await import(
+  "./PushDirectSubmission.ts"
+);
 
 const FORGEJO_URL = "https://git.example.edu";
 
@@ -89,3 +91,79 @@ Deno.test("resolvePusherStanding: staff pushing to their own repository are its 
     isOwnerStaff: true
   });
 });
+
+Deno.test(
+  "createPushDirectSubmission: rejects redelivery without stripping files while recovery is in progress",
+  async () => {
+    const repo = repositoryRow({ git_provider: "github", profile_id: "student-profile" });
+    let deletedSubmissionFiles = false;
+    const baseClient = fakeSupabase({
+      submissions: [
+        {
+          id: 42,
+          repository_id: repo.id,
+          repository: repo.repository,
+          sha: "deadbeef1234567",
+          run_number: 0,
+          run_attempt: 0,
+          submitted_via: "git",
+          is_active: false,
+          is_not_graded: false,
+          ingestion_pending: false,
+          created_at: "2026-09-30T00:00:00Z"
+        }
+      ],
+      workflow_run_error: [
+        {
+          id: 1,
+          submission_id: 42,
+          data: { error_type: EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE }
+        }
+      ]
+    }).client;
+    const client = {
+      rpc: (fn: string) => {
+        if (fn === "calculate_final_due_date") {
+          return Promise.resolve({ data: "2099-01-01T00:00:00Z", error: null });
+        }
+        return Promise.resolve({ data: null, error: null });
+      },
+      from: (table: string) => {
+        if (table === "submission_files") {
+          deletedSubmissionFiles = true;
+          throw new Error("must not touch submission_files during recovery");
+        }
+        const q = baseClient.from(table);
+        // PushDirectSubmission uses `.neq("submitted_via", "pr")` on the idempotency lookup.
+        return Object.assign(q, { neq: () => q });
+      }
+    };
+    const scope = new Sentry.Scope();
+    await assertRejects(
+      () =>
+        createPushDirectSubmission(
+          // deno-lint-ignore no-explicit-any
+          client as any,
+          {
+            provider: "github",
+            repoName: repo.repository,
+            sha: "deadbeef1234567",
+            headCommitMessage: "work",
+            pushedAt: new Date("2026-09-30T00:00:00Z"),
+            getHeadSha: () => Promise.resolve("deadbeef1234567")
+          },
+          repo,
+          {
+            allowNotGradedSubmissions: false,
+            permitEmptySubmissions: false,
+            lateTokenPolicy: { maxLateTokens: 0, requireTokensBeforeDueDate: true, classLateTokensPerStudent: 0 },
+            scope
+          }
+        ),
+      Error,
+      "is currently being recovered"
+    );
+    assertEquals(deletedSubmissionFiles, false);
+    assertEquals(scope.getScopeData().tags.push_direct_submission_skipped, "recovery_in_progress");
+  }
+);

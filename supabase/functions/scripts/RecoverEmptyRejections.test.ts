@@ -2,7 +2,7 @@
  * Unit tests for RecoverEmptyRejections.ts.
  *
  * Run from supabase/functions:
- *   deno test --allow-env scripts/RecoverEmptyRejections.test.ts
+ *   deno test --no-check --allow-env scripts/RecoverEmptyRejections.test.ts
  */
 import { assertEquals, assertRejects, assertThrows } from "jsr:@std/assert@^1";
 import { Buffer } from "node:buffer";
@@ -24,9 +24,15 @@ async function generateDummyPkcs8Pem(): Promise<string> {
 Deno.env.set("GITHUB_PRIVATE_KEY_STRING", await generateDummyPkcs8Pem());
 Deno.env.set("GITHUB_APP_ID", "1");
 
-const { parseArgs, processSubmitter, reconcileActive, recoverOne } = await import("./RecoverEmptyRejections.ts");
+const { classifyCandidateMarker, parseArgs, processSubmitter, reconcileActive, recoverOne } = await import(
+  "./RecoverEmptyRejections.ts"
+);
+const { EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE, EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE } = await import(
+  "../_shared/PushDirectSubmission.ts"
+);
 type Submission = import("./RecoverEmptyRejections.ts").Submission;
 type Outcome = import("./RecoverEmptyRejections.ts").Outcome;
+type RecoveryMarkerState = import("./RecoverEmptyRejections.ts").RecoveryMarkerState;
 
 function sha256Hex(buf: Uint8Array): string {
   return createHash("sha256").update(buf).digest("hex");
@@ -71,7 +77,8 @@ type FakeSubmissionRow = {
 type FakeErrorRow = {
   id: number;
   submission_id: number;
-  data: { error_type?: string };
+  is_private?: boolean;
+  data: Record<string, unknown>;
 };
 
 type RpcCall = {
@@ -82,7 +89,15 @@ type RpcCall = {
 function makeFakeSupabase(opts: {
   submissions: FakeSubmissionRow[];
   errors?: FakeErrorRow[];
+  submissionFiles?: {
+    id: number;
+    submission_id: number;
+    name: string;
+    is_binary: boolean;
+    storage_key: string | null;
+  }[];
   handoutHashes?: Set<string>;
+  failHandoutLookup?: boolean;
   groupMemberships?: { assignment_id: number; profile_id: string; assignment_group_id: number }[];
   promoteHandler?: (args: { p_submission_id: number; p_expected_active_submission_id?: number }) => {
     data: string | null;
@@ -91,19 +106,13 @@ function makeFakeSupabase(opts: {
   failMarkerDelete?: boolean;
 }) {
   const submissions = opts.submissions.map((s) => ({ ...s }));
-  const errors = (opts.errors ?? []).map((e) => ({ ...e }));
+  const errors = (opts.errors ?? []).map((e) => ({ is_private: false, ...e, data: { ...e.data } }));
   const handoutHashes = opts.handoutHashes ?? new Set<string>();
   const groupMemberships = opts.groupMemberships ?? [];
-  const submissionFiles: {
-    id: number;
-    submission_id: number;
-    name: string;
-    is_binary: boolean;
-    storage_key: string | null;
-  }[] = [];
+  const submissionFiles = (opts.submissionFiles ?? []).map((f) => ({ ...f }));
   const rpcCalls: RpcCall[] = [];
   const operationLog: string[] = [];
-  let nextFileId = 1;
+  let nextFileId = submissionFiles.reduce((max, f) => Math.max(max, f.id), 0) + 1;
 
   const client = {
     storage: {
@@ -191,6 +200,9 @@ function makeFakeSupabase(opts: {
             return q;
           },
           maybeSingle() {
+            if (opts.failHandoutLookup) {
+              return Promise.resolve({ data: null, error: { message: "statement timeout" } });
+            }
             const matched = handoutHashes.has(String(filters.combined_hash ?? ""));
             return Promise.resolve({ data: matched ? { id: 1 } : null, error: null });
           }
@@ -212,6 +224,7 @@ function makeFakeSupabase(opts: {
           },
           insert(row: { submission_id: number; name: string; is_binary: boolean; storage_key?: string | null }) {
             mode = "insert";
+            operationLog.push(`insert_file:${row.submission_id}:${row.name}`);
             submissionFiles.push({
               id: nextFileId++,
               submission_id: row.submission_id,
@@ -242,6 +255,7 @@ function makeFakeSupabase(opts: {
           },
           then(resolve: (v: { error: null }) => void) {
             if (mode === "delete") {
+              operationLog.push(`delete_files:${filters.submission_id}`);
               for (let i = submissionFiles.length - 1; i >= 0; i--) {
                 const f = submissionFiles[i];
                 if (filters.submission_id !== undefined && f.submission_id !== filters.submission_id) continue;
@@ -257,7 +271,8 @@ function makeFakeSupabase(opts: {
       }
 
       if (table === "workflow_run_error") {
-        let mode: "select" | "delete" = "select";
+        let mode: "select" | "delete" | "update" = "select";
+        let patch: Record<string, unknown> = {};
         const filters: Record<string, unknown> = {};
         const q = {
           select() {
@@ -266,6 +281,11 @@ function makeFakeSupabase(opts: {
           },
           delete() {
             mode = "delete";
+            return q;
+          },
+          update(p: Record<string, unknown>) {
+            mode = "update";
+            patch = p;
             return q;
           },
           eq(col: string, val: unknown) {
@@ -281,19 +301,35 @@ function makeFakeSupabase(opts: {
           },
           range(from: number, to: number) {
             const inIds = filters["in:submission_id"] as number[] | undefined;
-            const rows = errors.filter((e) => !inIds || inIds.includes(e.submission_id));
+            const eqSubId = filters.submission_id as number | undefined;
+            const rows = errors.filter((e) => {
+              if (inIds && !inIds.includes(e.submission_id)) return false;
+              if (eqSubId !== undefined && e.submission_id !== eqSubId) return false;
+              return true;
+            });
             return Promise.resolve({ data: rows.slice(from, to + 1), error: null });
           },
           then(resolve: (v: { error: { message: string } | null }) => void) {
+            if (mode === "update") {
+              const id = filters.id as number;
+              const row = errors.find((e) => e.id === id);
+              if (row) {
+                Object.assign(row, patch);
+                operationLog.push(
+                  `update_marker:${row.submission_id}:${(row.data as { error_type?: string }).error_type}:private=${row.is_private}`
+                );
+              }
+              return Promise.resolve({ error: null }).then(resolve);
+            }
             if (mode === "delete") {
               const inIds = filters["in:submission_id"] as number[] | undefined;
               const eqId = filters.submission_id as number | undefined;
               const targetIds = inIds ?? (eqId !== undefined ? [eqId] : []);
-              operationLog.push(`delete_markers:${targetIds.join(",")}`);
+              const errType = filters["data->>error_type"] as string | undefined;
+              operationLog.push(`delete_markers:${targetIds.join(",")}:${errType ?? "*"}`);
               if (opts.failMarkerDelete) {
                 return Promise.resolve({ error: { message: "marker delete failed" } }).then(resolve);
               }
-              const errType = filters["data->>error_type"] as string | undefined;
               for (let i = errors.length - 1; i >= 0; i--) {
                 const e = errors[i];
                 if (!targetIds.includes(e.submission_id)) continue;
@@ -386,7 +422,7 @@ function makeFakeSupabase(opts: {
   };
 }
 
-// ---- parseArgs -----------------------------------------------------------
+// ---- parseArgs & candidate classification --------------------------------
 
 Deno.test("parseArgs: accepts valid combinations", () => {
   assertEquals(parseArgs(["42"]), { assignmentId: 42, apply: false });
@@ -411,6 +447,20 @@ Deno.test("parseArgs: fails closed when --repo operand is missing, empty, flag-l
   assertThrows(() => parseArgs(["42", "--repo", "org/a", "--repo", "org/b"]), Error, "Duplicate --repo");
   assertThrows(() => parseArgs(["0"]), Error, "Invalid assignment_id");
   assertThrows(() => parseArgs(["--apply"]), Error, "Usage:");
+});
+
+Deno.test("classifyCandidateMarker: identifies recovery stages and excludes other permanent rejections", () => {
+  assertEquals(classifyCandidateMarker(new Set(["empty_submission"])), "empty_submission");
+  assertEquals(
+    classifyCandidateMarker(new Set([EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE])),
+    EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE
+  );
+  assertEquals(
+    classifyCandidateMarker(new Set([EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE])),
+    EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE
+  );
+  assertEquals(classifyCandidateMarker(new Set(["empty_submission", "after_due_date"])), null);
+  assertEquals(classifyCandidateMarker(new Set(["file_too_large"])), null);
 });
 
 // ---- Dry-run size limits -------------------------------------------------
@@ -468,10 +518,10 @@ Deno.test("recoverOne (dry-run): reports too_large when zip exceeds ingestion si
   assertEquals(emptyOutcome, "still_empty");
 });
 
-// ---- P1: Preserve activation work for retries ----------------------------
+// ---- Marker state machine & P1 crash/retry safety ------------------------
 
 Deno.test(
-  "processSubmitter: deletes empty_submission markers ONLY after submission_promote_to_active succeeds",
+  "processSubmitter: transitions marker empty_submission -> recovering -> recovery_pending -> deleted after promotion",
   async () => {
     const subRow: FakeSubmissionRow = {
       id: 202,
@@ -498,7 +548,7 @@ Deno.test(
     };
     const fake = makeFakeSupabase({
       submissions: [oldActive, subRow],
-      errors: [{ id: 1, submission_id: 202, data: { error_type: "empty_submission" } }]
+      errors: [{ id: 1, submission_id: 202, data: { error_type: "empty_submission", sha: subRow.sha } }]
     });
     const zipBuf = await makeZip({ "src/main.ts": "export const ok = true;\n" });
     const tally = emptyTally();
@@ -518,10 +568,19 @@ Deno.test(
 
     assertEquals(tally.recovered, 1);
     assertEquals(tally.error, 0);
-    // RPC happened BEFORE marker deletion, passing expected active id = 201.
+    const recoveringIdx = fake.operationLog.indexOf(
+      `update_marker:202:${EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE}:private=true`
+    );
+    const insertIdx = fake.operationLog.indexOf("insert_file:202:src/main.ts");
+    const pendingIdx = fake.operationLog.indexOf(
+      `update_marker:202:${EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE}:private=true`
+    );
     const rpcIdx = fake.operationLog.indexOf("rpc:submission_promote_to_active:202:201");
-    const delIdx = fake.operationLog.indexOf("delete_markers:202");
-    assertEquals(rpcIdx >= 0, true);
+    const delIdx = fake.operationLog.indexOf(`delete_markers:202:${EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE}`);
+    assertEquals(recoveringIdx >= 0, true);
+    assertEquals(insertIdx > recoveringIdx, true);
+    assertEquals(pendingIdx > insertIdx, true);
+    assertEquals(rpcIdx > pendingIdx, true);
     assertEquals(delIdx > rpcIdx, true);
     assertEquals(fake.errors.length, 0);
     assertEquals(fake.submissions.find((s) => s.id === 202)?.is_active, true);
@@ -529,7 +588,7 @@ Deno.test(
   }
 );
 
-Deno.test("processSubmitter: retains empty_submission markers when activation fails transiently", async () => {
+Deno.test("processSubmitter: retains private recovery_pending marker when activation fails transiently", async () => {
   const subRow: FakeSubmissionRow = {
     id: 302,
     class_id: 1,
@@ -568,10 +627,10 @@ Deno.test("processSubmitter: retains empty_submission markers when activation fa
 
   assertEquals(tally.recovered, 1);
   assertEquals(tally.error, 1);
-  // Marker MUST still exist so a rerun discovers and activates 302.
+  // Marker stays in private recovery_pending so rerun discovers it without deleting files.
   assertEquals(fake.errors.length, 1);
-  assertEquals(fake.errors[0].submission_id, 302);
-  // When nothing was active, conditional RPC required empty slot (expected = desired.id).
+  assertEquals(fake.errors[0].is_private, true);
+  assertEquals(fake.errors[0].data.error_type, EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE);
   assertEquals(fake.rpcCalls, [
     {
       fn: "submission_promote_to_active",
@@ -580,7 +639,67 @@ Deno.test("processSubmitter: retains empty_submission markers when activation fa
   ]);
 });
 
-Deno.test("processSubmitter: defers activation and marker cleanup if any push for the submitter errors", async () => {
+Deno.test(
+  "processSubmitter: retry on completed recovery_pending row skips clearFiles/re-ingest and preserves file IDs",
+  async () => {
+    const activeRecovered: FakeSubmissionRow = {
+      id: 350,
+      class_id: 1,
+      assignment_id: 7,
+      profile_id: "p-1",
+      assignment_group_id: null,
+      repository: "org/repo",
+      sha: "3333333abcdef",
+      ordinal: 1,
+      is_active: true,
+      is_not_graded: false,
+      is_empty_submission: false,
+      ingestion_pending: false,
+      created_at: "2026-09-30T00:00:00Z"
+    };
+    const fake = makeFakeSupabase({
+      submissions: [activeRecovered],
+      submissionFiles: [{ id: 9001, submission_id: 350, name: "src/main.ts", is_binary: false, storage_key: null }],
+      errors: [
+        {
+          id: 1,
+          submission_id: 350,
+          is_private: true,
+          data: { error_type: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE }
+        }
+      ]
+    });
+    const tally = emptyTally();
+    const markerStates = new Map<number, RecoveryMarkerState>([[350, EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE]]);
+
+    await processSubmitter(
+      fake.client,
+      [activeRecovered],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set(),
+        apply: true,
+        cloneRepo: () => Promise.reject(new Error("must not clone already-ingested row"))
+      },
+      tally,
+      markerStates
+    );
+
+    assertEquals(tally.recovered, 1);
+    assertEquals(tally.error, 0);
+    // Existing file row and its ID are untouched.
+    assertEquals(fake.submissionFiles.length, 1);
+    assertEquals(fake.submissionFiles[0].id, 9001);
+    assertEquals(
+      fake.operationLog.some((op) => op.startsWith("delete_files:")),
+      false
+    );
+    assertEquals(fake.errors.length, 0);
+  }
+);
+
+Deno.test("processSubmitter: defers activation and marker cleanup if any push returns error or unknown", async () => {
   const sub1: FakeSubmissionRow = {
     id: 401,
     class_id: 1,
@@ -602,7 +721,8 @@ Deno.test("processSubmitter: defers activation and marker cleanup if any push fo
     errors: [
       { id: 1, submission_id: 401, data: { error_type: "empty_submission" } },
       { id: 2, submission_id: 402, data: { error_type: "empty_submission" } }
-    ]
+    ],
+    failHandoutLookup: true
   });
   const zipBuf = await makeZip({ "src/main.ts": "export const ok = true;\n" });
   const tally = emptyTally();
@@ -615,20 +735,150 @@ Deno.test("processSubmitter: defers activation and marker cleanup if any push fo
       matcher: (p) => p.endsWith(".ts"),
       handoutHashes: new Set(),
       apply: true,
-      cloneRepo: (_repo, sha) => (sha === sub2.sha ? Promise.reject(new Error("GitHub 502")) : Promise.resolve(zipBuf))
+      cloneRepo: () => Promise.resolve(zipBuf)
     },
     tally
   );
 
-  assertEquals(tally.recovered, 1);
-  assertEquals(tally.error, 1);
+  assertEquals(tally.unknown, 2);
   assertEquals(fake.rpcCalls.length, 0);
+  // Both markers restored back to public empty_submission for retry.
   assertEquals(fake.errors.length, 2);
+  assertEquals(
+    fake.errors.every((e) => e.data.error_type === "empty_submission" && e.is_private === false),
+    true
+  );
 });
+
+// ---- P1: Do not demote active ingestion_pending push ---------------------
+
+Deno.test(
+  "processSubmitter: defers activation and preserves markers when current active push is ingestion_pending",
+  async () => {
+    const inFlightActive: FakeSubmissionRow = {
+      id: 451,
+      class_id: 1,
+      assignment_id: 7,
+      profile_id: "p-1",
+      assignment_group_id: null,
+      repository: "org/repo",
+      sha: "fffffff999999",
+      ordinal: 2,
+      is_active: true,
+      is_not_graded: false,
+      is_empty_submission: false,
+      ingestion_pending: true,
+      created_at: "2026-09-30T00:05:00Z"
+    };
+    const olderRejected: FakeSubmissionRow = {
+      ...inFlightActive,
+      id: 450,
+      sha: "eeeeeee888888",
+      ordinal: 1,
+      is_active: false,
+      is_empty_submission: true,
+      ingestion_pending: false
+    };
+    const fake = makeFakeSupabase({
+      submissions: [inFlightActive, olderRejected],
+      errors: [{ id: 1, submission_id: 450, data: { error_type: "empty_submission" } }]
+    });
+    const zipBuf = await makeZip({ "src/main.ts": "export const ok = true;\n" });
+    const tally = emptyTally();
+
+    await processSubmitter(
+      fake.client,
+      [olderRejected],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set(),
+        apply: true,
+        cloneRepo: () => Promise.resolve(zipBuf)
+      },
+      tally
+    );
+
+    assertEquals(tally.recovered, 1);
+    assertEquals(tally.error, 1);
+    // Must NOT call submission_promote_to_active to demote 451.
+    assertEquals(fake.rpcCalls.length, 0);
+    assertEquals(fake.submissions.find((s) => s.id === 451)?.is_active, true);
+    // Marker stays as recovery_pending for retry once 451 finishes ingesting.
+    assertEquals(fake.errors.length, 1);
+    assertEquals(fake.errors[0].data.error_type, EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE);
+  }
+);
+
+// ---- P1: Preserve intentional activation of earlier accepted commit ------
+
+Deno.test(
+  "processSubmitter: preserves active force-push revert B over higher-ordinal C when recovering older rejected A",
+  async () => {
+    const subA: FakeSubmissionRow = {
+      id: 461,
+      class_id: 1,
+      assignment_id: 7,
+      profile_id: "p-1",
+      assignment_group_id: null,
+      repository: "org/repo",
+      sha: "aaaaaaa111111",
+      ordinal: 1,
+      is_active: false,
+      is_not_graded: false,
+      is_empty_submission: true,
+      ingestion_pending: false,
+      created_at: "2026-09-30T00:01:00Z"
+    };
+    const subB: FakeSubmissionRow = {
+      ...subA,
+      id: 462,
+      sha: "bbbbbbb222222",
+      ordinal: 2,
+      is_active: true,
+      is_empty_submission: false
+    };
+    const subC: FakeSubmissionRow = {
+      ...subA,
+      id: 463,
+      sha: "ccccccc333333",
+      ordinal: 3,
+      is_active: false,
+      is_empty_submission: false
+    };
+    const fake = makeFakeSupabase({
+      submissions: [subA, subB, subC],
+      errors: [{ id: 1, submission_id: 461, data: { error_type: "empty_submission" } }]
+    });
+    const zipBuf = await makeZip({ "src/main.ts": "export const ok = true;\n" });
+    const tally = emptyTally();
+
+    await processSubmitter(
+      fake.client,
+      [subA],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set(),
+        apply: true,
+        cloneRepo: () => Promise.resolve(zipBuf)
+      },
+      tally
+    );
+
+    assertEquals(tally.recovered, 1);
+    assertEquals(tally.error, 0);
+    // Must NOT demote B or switch grading to C.
+    assertEquals(fake.rpcCalls.length, 0);
+    assertEquals(fake.submissions.find((s) => s.id === 462)?.is_active, true);
+    // Marker on recovered historical row A is still cleaned up.
+    assertEquals(fake.errors.length, 0);
+  }
+);
 
 // ---- P2: Concurrent activation ('superseded') & ingestion_pending --------
 
-Deno.test("reconcileActive: respects superseded status and skips ingestion_pending rows", async () => {
+Deno.test("reconcileActive: respects superseded status and skips inactive ingestion_pending rows", async () => {
   const pendingNewer: FakeSubmissionRow = {
     id: 503,
     class_id: 1,
@@ -675,14 +925,12 @@ Deno.test("reconcileActive: respects superseded status and skips ingestion_pendi
 
   assertEquals(tally.recovered, 1);
   assertEquals(tally.error, 0);
-  // Picked 502 (skipping ingestion_pending 503) and passed conditional expected id = 502.
   assertEquals(fake.rpcCalls, [
     {
       fn: "submission_promote_to_active",
       args: { p_submission_id: 502, p_expected_active_submission_id: 502 }
     }
   ]);
-  // Superseded is non-fatal: marker on recovered historical row 502 is still cleaned up.
   assertEquals(fake.errors.length, 0);
 });
 
@@ -756,7 +1004,6 @@ Deno.test("processSubmitter: skips individual activation when student is now in 
   assertEquals(tally.recovered, 1);
   assertEquals(tally.error, 0);
   assertEquals(fake.rpcCalls.length, 0);
-  // Historical submission is recovered and its error marker cleared cleanly.
   assertEquals(fake.errors.length, 0);
   assertEquals(fake.submissions[0].is_active, false);
 });
@@ -785,6 +1032,9 @@ Deno.test("reconcileActive: handles concurrent 23514 group-transition error grac
     })
   });
 
-  const msg = await reconcileActive(fake.client, 7, indiv, true, new Set([702]));
-  assertEquals(msg, "skipped individual activation (student joined a group concurrently)");
+  const res = await reconcileActive(fake.client, 7, indiv, true, new Set([702]));
+  assertEquals(res, {
+    deferred: false,
+    message: "skipped individual activation (student joined a group concurrently)"
+  });
 });

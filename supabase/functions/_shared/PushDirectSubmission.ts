@@ -221,6 +221,15 @@ export async function createPushDirectSubmission(
   // the branches further down, and it costs one query either way.
   const existingRejectionType =
     existing && !existingIsIncomplete ? await getRejectionErrorType(adminSupabase, existing.id) : null;
+  if (existing && existingRejectionType === EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE) {
+    // RecoverEmptyRejections.ts is actively rewriting this submission's files. Do not strip them
+    // or promote a half-written row; ask the host to redeliver once recovery finishes.
+    scope.setTag("push_direct_submission_skipped", "recovery_in_progress");
+    throw new Error(
+      `Push-direct submission ${existing.id} for ${repoName}@${sha} is currently being recovered; ` +
+        `rejecting this delivery so it is retried once recovery completes`
+    );
+  }
 
   // The automatic late-token spend, AFTER the idempotency lookup rather than before it.
   //
@@ -1122,7 +1131,7 @@ async function getRejectionErrorType(
   if (error) throw error;
   for (const e of rejectionErrors ?? []) {
     const errorType = (e.data as { error_type?: string } | null)?.error_type;
-    if (errorType && REJECTION_ERROR_TYPES.has(errorType)) return errorType;
+    if (errorType && NON_PROMOTABLE_ERROR_TYPES.has(errorType)) return errorType;
   }
   return null;
 }
@@ -1436,6 +1445,21 @@ async function findDisplacedSubmissionId(
 const INGESTION_STALE_MS = 10 * 60 * 1000;
 
 /**
+ * Private `workflow_run_error.data.error_type` written by `RecoverEmptyRejections.ts` while it is
+ * actively re-ingesting a previously rejected `empty_submission` row. The webhook neither strips
+ * its files nor promotes it while recovery ingestion is in progress.
+ */
+export const EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE = "empty_submission_recovering";
+
+/**
+ * Private `workflow_run_error.data.error_type` written by `RecoverEmptyRejections.ts` once
+ * re-ingestion is complete and `is_empty_submission` has been cleared, while activation
+ * reconciliation and final marker cleanup are pending. Deliberately outside
+ * `NON_PROMOTABLE_ERROR_TYPES` so webhook redeliveries neither strip its files nor deactivate it.
+ */
+export const EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE = "empty_submission_recovery_pending";
+
+/**
  * `data.error_type` values that mark a submission as REJECTED and retained for visibility only.
  *
  * Such a row is deliberately inactive and fileless, so it must never be promoted — not by the
@@ -1444,6 +1468,9 @@ const INGESTION_STALE_MS = 10 * 60 * 1000;
  * have drifted.
  */
 const REJECTION_ERROR_TYPES = new Set(["file_too_large", "submission_too_large", "empty_submission", "after_due_date"]);
+
+/** Rejection markers plus in-progress recovery markers that must never be promoted. */
+const NON_PROMOTABLE_ERROR_TYPES = new Set([...REJECTION_ERROR_TYPES, EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE]);
 
 /** Page size for the paginated candidate scan in reactivatePreviousSubmission. */
 const PAGE_SIZE = 50;
@@ -1625,7 +1652,7 @@ async function reactivatePreviousSubmission(
       if (rejectionErr) throw rejectionErr;
       const rejectedIds = new Set(
         (rejectionErrors ?? [])
-          .filter((e) => REJECTION_ERROR_TYPES.has((e.data as { error_type?: string } | null)?.error_type ?? ""))
+          .filter((e) => NON_PROMOTABLE_ERROR_TYPES.has((e.data as { error_type?: string } | null)?.error_type ?? ""))
           .map((e) => e.submission_id)
       );
       newest = candidates.find((c) => !rejectedIds.has(c.id));
