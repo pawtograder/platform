@@ -166,10 +166,11 @@ describe("routePolicy matching", () => {
 
   it("applies the same resolution to the test policy", () => {
     process.env.BUG_REPORT_E2E = "true";
-    policy([{ pattern: "/course/[course_id]/manage/office-hours/request/[request_id]", level: "structure" }]);
-    expect(recordingLevelFor("/course/1/manage/office-hours/request/5")).toBe("structure");
-    expect(routePolicyEntryFor("/course/1/manage/office-hours/request/5")?.pattern).toBe(
-      "/course/[course_id]/manage/office-hours/request/[request_id]"
+    expect(recordingLevelFor("/course/1/manage/polls/5/responses")).toBeNull();
+    policy([{ pattern: "/course/[course_id]/manage/polls/[poll_id]/responses", level: "structure" }]);
+    expect(recordingLevelFor("/course/1/manage/polls/5/responses")).toBe("structure");
+    expect(routePolicyEntryFor("/course/1/manage/polls/5/responses")?.pattern).toBe(
+      "/course/[course_id]/manage/polls/[poll_id]/responses"
     );
     // A test entry for a pattern that isn't a real page matches nothing.
     policy([{ pattern: "/course/[course_id]/[anything]", level: "structure" }]);
