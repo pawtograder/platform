@@ -60,25 +60,71 @@ the edge-functions pod follows from those two facts:
 {{- if hasKey ($w.resources.requests | default dict) "ephemeral-storage" -}}
 {{- fail (printf "handoutSyncWorker.resources.requests.ephemeral-storage is computed by the chart from workSizeLimit + tmpSizeLimit; remove it (got %v). A hand-set value drifts from the emptyDir sizes the moment either changes, and too small a request lets the scheduler place the pod on a node that cannot hold /work." (index $w.resources.requests "ephemeral-storage")) -}}
 {{- end -}}
+{{- $managedEnv := list
+      "SUPABASE_URL"
+      "HANDOUT_SYNC_CONCURRENCY"
+      "HANDOUT_SYNC_VISIBILITY_TIMEOUT_SECONDS"
+      "HANDOUT_SYNC_HEARTBEAT_SECONDS"
+      "HANDOUT_SYNC_JOB_DEADLINE_SECONDS"
+      "HANDOUT_SYNC_SHUTDOWN_GRACE_SECONDS"
+      "HANDOUT_SYNC_MAX_READ_COUNT"
+      "HANDOUT_SYNC_MAX_REPO_KIB"
+      "HANDOUT_SYNC_WORK_DIR"
+      "HANDOUT_SYNC_WORK_LIMIT_BYTES"
+      "HANDOUT_SYNC_WORK_EVICT_PERCENT"
+      "HANDOUT_SYNC_METRICS_PORT"
+      "ENVIRONMENT"
+      "DEPLOY_KIND"
+      "RELEASE_VERSION"
+      "DEPLOY_BRANCH"
+      "DEPLOY_PR"
+      "GIT_COMMIT_SHA"
+      "SUPABASE_SERVICE_ROLE_KEY"
+      "GITHUB_APP_ID"
+      "GITHUB_PRIVATE_KEY_STRING"
+      "GITHUB_APP_SLUG"
+      "SENTRY_DSN"
+      "REDIS_URL"
+      "UPSTASH_REDIS_REST_URL"
+      "UPSTASH_REDIS_REST_TOKEN" -}}
 {{- range $e := $w.extraEnv -}}
 {{- if has $e.name (list "INJECT_DLQ_FAILURE" "NODE_ENV") -}}
 {{- fail (printf "handoutSyncWorker.extraEnv must not set %s. processEnvelope() injects artificial failures that drive messages into the DLQ when NODE_ENV is not \"production\" and INJECT_DLQ_FAILURE=1; the chart pins NODE_ENV=production and refuses both here, because a duplicate env name's later entry wins." $e.name) -}}
 {{- end -}}
+{{- if has $e.name $managedEnv -}}
+{{- fail (printf "handoutSyncWorker.extraEnv must not set chart-managed %s. extraEnv is appended after chart-managed variables, so a duplicate name silently overrides the value validated by the chart's coherence checks; configure the dedicated handoutSyncWorker.* value instead." $e.name) -}}
+{{- end -}}
 {{- end -}}
 {{- $workLimit := $w.workSizeLimit | toString -}}
 {{- $workKib := 0 -}}
-{{- if hasSuffix "Gi" $workLimit -}}{{- $workKib = mul (trimSuffix "Gi" $workLimit | int) 1048576 -}}
-{{- else if hasSuffix "Mi" $workLimit -}}{{- $workKib = mul (trimSuffix "Mi" $workLimit | int) 1024 -}}
+{{- if and (regexMatch "^[1-9][0-9]*(Gi|Mi)$" $workLimit) (hasSuffix "Gi" $workLimit) -}}{{- $workKib = mul (trimSuffix "Gi" $workLimit | int) 1048576 -}}
+{{- else if and (regexMatch "^[1-9][0-9]*(Gi|Mi)$" $workLimit) (hasSuffix "Mi" $workLimit) -}}{{- $workKib = mul (trimSuffix "Mi" $workLimit | int) 1024 -}}
 {{- else -}}
-{{- fail (printf "handoutSyncWorker.workSizeLimit=%q must be a whole number of Gi or Mi. It is passed to the worker as bytes for its eviction threshold, and the chart does not guess at other units." $workLimit) -}}
+{{- fail (printf "handoutSyncWorker.workSizeLimit=%q must be a positive whole number of Gi or Mi. It is passed to the worker as bytes for its eviction threshold, and the chart does not guess at fractional or other units." $workLimit) -}}
 {{- end -}}
 {{- $tmpLimit := $w.tmpSizeLimit | toString -}}
 {{- $tmpMi := 0 -}}
-{{- if hasSuffix "Gi" $tmpLimit -}}{{- $tmpMi = mul (trimSuffix "Gi" $tmpLimit | int) 1024 -}}
-{{- else if hasSuffix "Mi" $tmpLimit -}}{{- $tmpMi = trimSuffix "Mi" $tmpLimit | int -}}
+{{- if and (regexMatch "^[1-9][0-9]*(Gi|Mi)$" $tmpLimit) (hasSuffix "Gi" $tmpLimit) -}}{{- $tmpMi = mul (trimSuffix "Gi" $tmpLimit | int) 1024 -}}
+{{- else if and (regexMatch "^[1-9][0-9]*(Gi|Mi)$" $tmpLimit) (hasSuffix "Mi" $tmpLimit) -}}{{- $tmpMi = trimSuffix "Mi" $tmpLimit | int -}}
 {{- else -}}
-{{- fail (printf "handoutSyncWorker.tmpSizeLimit=%q must be a whole number of Gi or Mi; the chart adds it to workSizeLimit for the ephemeral-storage request." $tmpLimit) -}}
+{{- fail (printf "handoutSyncWorker.tmpSizeLimit=%q must be a positive whole number of Gi or Mi; the chart adds it to workSizeLimit for the ephemeral-storage request." $tmpLimit) -}}
 {{- end -}}
+{{- $maxRepoStr := "" -}}
+{{- if kindIs "string" $w.maxRepoKib -}}
+{{- $maxRepoStr = $w.maxRepoKib -}}
+{{- else if or (kindIs "int" $w.maxRepoKib) (kindIs "int64" $w.maxRepoKib) -}}
+{{- $maxRepoStr = printf "%d" $w.maxRepoKib -}}
+{{- else if kindIs "float64" $w.maxRepoKib -}}
+{{- if eq (float64 (int64 $w.maxRepoKib)) $w.maxRepoKib -}}
+{{- $maxRepoStr = printf "%d" (int64 $w.maxRepoKib) -}}
+{{- else -}}
+{{- $maxRepoStr = printf "%g" $w.maxRepoKib -}}
+{{- end -}}
+{{- end -}}
+{{- if not (regexMatch "^[1-9][0-9]*$" $maxRepoStr) -}}
+{{- fail (printf "handoutSyncWorker.maxRepoKib=%v must be a positive integer. Zero, negative, or non-integer values invalidate the disk budget or reject every non-empty repository as repo_too_large." $w.maxRepoKib) -}}
+{{- end -}}
+{{- $maxRepoKib := int64 $maxRepoStr -}}
 {{- /* The ephemeral-storage request is exactly what the two emptyDirs may hold,
        so the scheduler only places the pod where that disk exists. */ -}}
 {{- $ephemeralMi := add (div $workKib 1024) $tmpMi -}}
@@ -91,10 +137,10 @@ the edge-functions pod follows from those two facts:
        template mutex serializes only fetches of the SAME template, so
        `concurrency` jobs can each be pulling a different one). So:
          concurrency x 2 x maxRepoKib <= workSizeLimit x (100 - workEvictPercent)%  */ -}}
-{{- $jobsKib := mul (int64 $w.maxRepoKib) 2 (int64 $w.concurrency) -}}
+{{- $jobsKib := mul $maxRepoKib 2 (int64 $w.concurrency) -}}
 {{- $headroomKib := div (mul $workKib (sub 100 $evict)) 100 -}}
 {{- if gt $jobsKib $headroomKib -}}
-{{- fail (printf "handoutSyncWorker.concurrency=%d x 2 x maxRepoKib=%d (%d MiB) does not fit in the %d%% of workSizeLimit=%s (%d MiB) left above the cache eviction mark (workEvictPercent=%d). Each in-flight job may hold a student repo and a newly fetched template, both at the ceiling; together they would fill /work, and the kubelet would evict the pod with every other job on it. Raise workSizeLimit, lower workEvictPercent, lower maxRepoKib, or lower concurrency (and add replicas)." (int $w.concurrency) (int64 $w.maxRepoKib) (div $jobsKib 1024) (sub 100 $evict) $workLimit (div $headroomKib 1024) $evict) -}}
+{{- fail (printf "handoutSyncWorker.concurrency=%d x 2 x maxRepoKib=%d (%d MiB) does not fit in the %d%% of workSizeLimit=%s (%d MiB) left above the cache eviction mark (workEvictPercent=%d). Each in-flight job may hold a student repo and a newly fetched template, both at the ceiling; together they would fill /work, and the kubelet would evict the pod with every other job on it. Raise workSizeLimit, lower workEvictPercent, lower maxRepoKib, or lower concurrency (and add replicas)." (int $w.concurrency) $maxRepoKib (div $jobsKib 1024) (sub 100 $evict) $workLimit (div $headroomKib 1024) $evict) -}}
 {{- end -}}
 
 {{- $secretFor := dict

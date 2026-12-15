@@ -1126,6 +1126,28 @@ assert_refused "worker refuses INJECT_DLQ_FAILURE in extraEnv" \
   "handoutSyncWorker.extraEnv must not set INJECT_DLQ_FAILURE" \
   "${HSW[@]}" --set 'handoutSyncWorker.extraEnv[0].name=INJECT_DLQ_FAILURE' \
   --set-string 'handoutSyncWorker.extraEnv[0].value=1'
+# Codex R2 (PR #1181): extraEnv cannot override chart-managed vars validated by
+# coherence checks, storage sizes must be positive whole Gi/Mi, and maxRepoKib
+# must be a positive integer.
+assert_refused "worker refuses chart-managed HANDOUT_SYNC_CONCURRENCY in extraEnv" \
+  "handoutSyncWorker.extraEnv must not set chart-managed HANDOUT_SYNC_CONCURRENCY" \
+  "${HSW[@]}" --set 'handoutSyncWorker.extraEnv[0].name=HANDOUT_SYNC_CONCURRENCY' \
+  --set-string 'handoutSyncWorker.extraEnv[0].value=8'
+assert_refused "worker refuses fractional tmpSizeLimit (0.5Gi)" \
+  "handoutSyncWorker.tmpSizeLimit=\"0.5Gi\" must be a positive whole number of Gi or Mi" \
+  "${HSW[@]}" --set handoutSyncWorker.tmpSizeLimit=0.5Gi
+assert_refused "worker refuses fractional workSizeLimit (20.5Gi)" \
+  "handoutSyncWorker.workSizeLimit=\"20.5Gi\" must be a positive whole number of Gi or Mi" \
+  "${HSW[@]}" --set handoutSyncWorker.workSizeLimit=20.5Gi
+assert_refused "worker refuses zero maxRepoKib" \
+  "handoutSyncWorker.maxRepoKib=0 must be a positive integer" \
+  "${HSW[@]}" --set handoutSyncWorker.maxRepoKib=0
+assert_refused "worker refuses negative maxRepoKib" \
+  "handoutSyncWorker.maxRepoKib=-1 must be a positive integer" \
+  "${HSW[@]}" --set handoutSyncWorker.maxRepoKib=-1
+assert_refused "worker refuses non-numeric maxRepoKib" \
+  "handoutSyncWorker.maxRepoKib=abc must be a positive integer" \
+  "${HSW[@]}" --set-string handoutSyncWorker.maxRepoKib=abc
 echo "== edge-function envFrom Secrets are never mandatory =="
 assert_edge_envfrom_optional "edge-functions deployment envFrom is optional" \
   templates/edge-functions.yaml
