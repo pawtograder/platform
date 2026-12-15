@@ -1,5 +1,5 @@
 -- Disposable-database fixture for cli_gradebook_schema_apply
--- (supabase/migrations/20261206140000_cli_gradebook_schema_apply.sql).
+-- (supabase/migrations/20261214020100_cli_gradebook_schema_apply.sql).
 --
 -- Run against a fully migrated, disposable Supabase database, never production:
 --   psql "$DISPOSABLE_DB_URL" -v ON_ERROR_STOP=1 -f tests/sql/cli-gradebook-schema-apply.sql
