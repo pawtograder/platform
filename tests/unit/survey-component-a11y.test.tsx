@@ -18,7 +18,7 @@
  *      uncontrolled and get written back imperatively, that silently replaced
  *      whatever the user had typed into the focused field.
  */
-import { render, fireEvent } from "@testing-library/react";
+import { render, fireEvent, screen } from "@testing-library/react";
 import SurveyComponent from "@/components/Survey";
 
 // The component only needs a color mode; the real hook pulls in next-themes.
@@ -122,6 +122,37 @@ describe("SurveyComponent (issue #881)", () => {
     expect(document.activeElement).toBe(input);
   });
 
+  it("becoming read-only does not change the model's data", () => {
+    // Complete sets readOnly while the submit is in flight. That temporary lock must leave
+    // typed answers in place; re-applying initialData here was wiping them back to the draft.
+    const { container, rerender } = render(
+      <SurveyComponent surveyJson={SURVEY_JSON} initialData={{ q1: "Draft A" }} />
+    );
+    const input = q1Input(container);
+    fireEvent.change(input, { target: { value: "Typed B" } });
+    expect(input.value).toBe("Typed B");
+
+    rerender(<SurveyComponent surveyJson={SURVEY_JSON} initialData={{ q1: "Draft A" }} readOnly />);
+
+    expect(q1Input(container).value).toBe("Typed B");
+  });
+
+  it("keeps typed answers when a different stale draft arrives read-only", () => {
+    // The previous case re-renders with the same draft key, so the value-equal
+    // early-return fires and never reaches hasLocalEditsRef. A different draft
+    // under readOnly is what actually exercises that guard.
+    const { container, rerender } = render(
+      <SurveyComponent surveyJson={SURVEY_JSON} initialData={{ q1: "Draft A" }} />
+    );
+    const input = q1Input(container);
+    fireEvent.change(input, { target: { value: "Typed B" } });
+    expect(input.value).toBe("Typed B");
+
+    rerender(<SurveyComponent surveyJson={SURVEY_JSON} initialData={{ q1: "Draft C" }} readOnly />);
+
+    expect(q1Input(container).value).toBe("Typed B");
+  });
+
   it("applies a genuinely different draft when the user has not edited anything", () => {
     // The guard protects in-progress answers, not every later assignment: a
     // viewer swapping between saved responses must still update.
@@ -149,5 +180,48 @@ describe("SurveyComponent (issue #881)", () => {
 
     expect(onValueChanged).toHaveBeenCalled();
     expect(document.activeElement).toBe(input);
+  });
+});
+
+// #914: NVDA's browse-mode read made the survey's controls sound unnamed, but each one is named in
+// the accessibility tree. axe skips SurveyJS (DEFAULT_EXCLUDES in tests/e2e/axeStudentA11y.ts), so
+// these are what would catch a SurveyJS upgrade or a wrapper change that drops the names.
+describe("SurveyComponent control names (issue #914)", () => {
+  const NAMED_SURVEY_JSON = {
+    pages: [
+      {
+        name: "page1",
+        elements: [
+          ...SURVEY_JSON.pages[0].elements,
+          { type: "checkbox", name: "q3", title: "Which topics were hardest?", choices: ["Graphs", "DP", "Systems"] },
+          { type: "comment", name: "q4", title: "Any other feedback?" }
+        ]
+      }
+    ]
+  };
+
+  it.each([
+    ["radio", "Too slow"],
+    ["radio", "Just right"],
+    ["radio", "Too fast"],
+    ["checkbox", "Graphs"],
+    ["checkbox", "DP"],
+    ["checkbox", "Systems"]
+  ] as const)("names each %s by its choice text: %s", (role, name) => {
+    render(<SurveyComponent surveyJson={NAMED_SURVEY_JSON} />);
+    expect(screen.getByRole(role, { name })).toBeInTheDocument();
+  });
+
+  it.each(["What is your name?", "Any other feedback?"])("names a text question by its title: %s", (name) => {
+    render(<SurveyComponent surveyJson={NAMED_SURVEY_JSON} />);
+    expect(screen.getByRole("textbox", { name })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["radiogroup", "How is the course pace?"],
+    ["group", "Which topics were hardest?"]
+  ] as const)("names each choice %s by its question", (role, name) => {
+    render(<SurveyComponent surveyJson={NAMED_SURVEY_JSON} />);
+    expect(screen.getByRole(role, { name })).toBeInTheDocument();
   });
 });

@@ -16,6 +16,8 @@ import { configureMonacoYaml } from "monaco-yaml";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as YAML from "yaml";
 import { configureMonacoWorkers } from "@/lib/monacoWorkers";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
 
 type RepoFileEditorProps = {
   courseId: number;
@@ -29,6 +31,8 @@ type RepoFileEditorProps = {
    */
   paths?: { label: string; path: string }[];
   onSaved?: (newSha: string | undefined) => void;
+  /** The repository's host. Omitted means GitHub. */
+  gitProvider?: "github" | "forgejo";
 };
 
 const PAWTOGRADER_SCHEMA_URI = "https://pawtograder.com/schemas/pawtograder.yml.json";
@@ -104,7 +108,16 @@ function isKnownSchemaUrl(url: string, kind: "pawtograder" | "workflow"): boolea
  * - Saves via repository-write-file using the loaded sha for optimistic concurrency; on a
  *   stale-sha conflict it re-fetches and warns.
  */
-export default function RepoFileEditor({ courseId, orgName, repoName, path, paths, onSaved }: RepoFileEditorProps) {
+export default function RepoFileEditor({
+  courseId,
+  orgName,
+  repoName,
+  path,
+  paths,
+  onSaved,
+  gitProvider
+}: RepoFileEditorProps) {
+  const errorRole = useViewerErrorRole();
   const { colorMode } = useColorMode();
   const monacoRef = useRef<Monaco | null>(null);
   const editorRef = useRef<import("monaco-editor").editor.IStandaloneCodeEditor | null>(null);
@@ -162,7 +175,7 @@ export default function RepoFileEditor({ courseId, orgName, repoName, path, path
       // skipRetryOnNotFound: a not-yet-created file is a valid "create new file" starting point
       // here, so fail fast instead of letting the function sleep 15s + retry before returning 404.
       const res = await repositoryGetFile(
-        { courseId, orgName, repoName, path: currentPath, skipRetryOnNotFound: true },
+        { courseId, orgName, repoName, path: currentPath, skipRetryOnNotFound: true, gitProvider },
         supabase
       );
       setContent(res.content ?? "");
@@ -170,7 +183,8 @@ export default function RepoFileEditor({ courseId, orgName, repoName, path, path
       setDirty(false);
       setCommitMessage(`Update ${currentPath} via Pawtograder`);
     } catch (err) {
-      const message = err instanceof EdgeFunctionError || err instanceof Error ? err.message : String(err);
+      // The raw message and details pick the branch. The mapper only words what the user sees.
+      const message = err instanceof Error ? err.message : "";
       const details = err instanceof EdgeFunctionError ? err.details : "";
       // A genuinely-missing file is an editable starting point (create-on-save). But other
       // 404-shaped errors serialize to the same message "Not Found" with the specifics in
@@ -183,12 +197,12 @@ export default function RepoFileEditor({ courseId, orgName, repoName, path, path
         setDirty(false);
         setCommitMessage(`Create ${currentPath} via Pawtograder`);
       } else {
-        setLoadError(details || message);
+        setLoadError(getUserFacingErrorMessage(err, { role: errorRole }));
       }
     } finally {
       setLoading(false);
     }
-  }, [courseId, orgName, repoName, currentPath]);
+  }, [courseId, orgName, repoName, currentPath, gitProvider, errorRole]);
 
   useEffect(() => {
     loadFile();
@@ -334,7 +348,7 @@ export default function RepoFileEditor({ courseId, orgName, repoName, path, path
     try {
       parsed = YAML.parse(content);
     } catch (err) {
-      return `Invalid YAML: ${err instanceof Error ? err.message : String(err)}`;
+      return `Invalid YAML: ${getUserFacingErrorMessage(err, { role: errorRole })}`;
     }
     if (isPawtograderYml(currentPath)) {
       const result = validatePawtograderConfig(parsed);
@@ -343,7 +357,7 @@ export default function RepoFileEditor({ courseId, orgName, repoName, path, path
       }
     }
     return undefined;
-  }, [content, currentPath, loading, loadError]);
+  }, [content, currentPath, loading, loadError, errorRole]);
 
   const blockingErrors = useMemo(() => {
     const errs = [...markerErrors];
@@ -359,7 +373,7 @@ export default function RepoFileEditor({ courseId, orgName, repoName, path, path
     const supabase = createClient();
     try {
       const res = await repositoryWriteFile(
-        { courseId, orgName, repoName, path: currentPath, content, message: commitMessage.trim(), sha },
+        { courseId, orgName, repoName, path: currentPath, content, message: commitMessage.trim(), sha, gitProvider },
         supabase
       );
       setSha(res.content_sha);
@@ -371,21 +385,38 @@ export default function RepoFileEditor({ courseId, orgName, repoName, path, path
       });
       onSaved?.(res.content_sha);
     } catch (err) {
-      const message = err instanceof EdgeFunctionError || err instanceof Error ? err.message : String(err);
+      const message = err instanceof Error ? err.message : "";
       if (message.includes("changed since you loaded")) {
         toaster.create({
-          title: "File changed on GitHub",
+          title: gitProvider === "forgejo" ? "File changed on Forgejo" : "File changed on GitHub",
           description: "Reloading the latest version. Re-apply your edits and save again.",
           type: "warning"
         });
         await loadFile();
       } else {
-        toaster.create({ title: "Failed to save file", description: message, type: "error" });
+        toaster.create({
+          title: "Failed to save file",
+          description: getUserFacingErrorMessage(err, { role: errorRole }),
+          type: "error"
+        });
       }
     } finally {
       setSaving(false);
     }
-  }, [canSave, courseId, orgName, repoName, currentPath, content, commitMessage, sha, onSaved, loadFile]);
+  }, [
+    canSave,
+    courseId,
+    orgName,
+    repoName,
+    currentPath,
+    content,
+    commitMessage,
+    sha,
+    onSaved,
+    loadFile,
+    gitProvider,
+    errorRole
+  ]);
 
   return (
     <VStack align="stretch" gap={3} data-testid="repo-file-editor">

@@ -45,6 +45,19 @@ export type Database = {
         Args: { message_id: number; queue_name: string };
         Returns: boolean;
       };
+      exam_worker_ack: {
+        Args: { p_msg_id: number; p_read_ct: number };
+        Returns: string;
+      };
+      exam_worker_requeue: {
+        Args: {
+          p_delay: number;
+          p_message: Json;
+          p_msg_id: number;
+          p_read_ct: number;
+        };
+        Returns: string;
+      };
       pop: {
         Args: { queue_name: string };
         Returns: unknown[];
@@ -94,6 +107,15 @@ export type Database = {
           isOneToOne: false;
           isSetofReturn: true;
         };
+      };
+      set_vt_if_claimed: {
+        Args: {
+          msg_id: number;
+          queue_name: string;
+          read_ct: number;
+          vt: number;
+        };
+        Returns: boolean;
       };
     };
     Enums: {
@@ -2084,6 +2106,7 @@ export type Database = {
           archived: boolean | null;
           course_title: string | null;
           created_at: string;
+          default_git_provider: string | null;
           deployment_channel: string;
           description: string | null;
           discord_channel_group_id: string | null;
@@ -2102,6 +2125,7 @@ export type Database = {
           late_tokens_per_student: number;
           name: string | null;
           office_hours_description: string | null;
+          office_hours_health_thresholds: Json;
           office_hours_ics_url: string | null;
           slug: string | null;
           solution_template_repo: string | null;
@@ -2113,6 +2137,7 @@ export type Database = {
           archived?: boolean | null;
           course_title?: string | null;
           created_at?: string;
+          default_git_provider?: string | null;
           deployment_channel?: string;
           description?: string | null;
           discord_channel_group_id?: string | null;
@@ -2131,6 +2156,7 @@ export type Database = {
           late_tokens_per_student?: number;
           name?: string | null;
           office_hours_description?: string | null;
+          office_hours_health_thresholds?: Json;
           office_hours_ics_url?: string | null;
           slug?: string | null;
           solution_template_repo?: string | null;
@@ -2142,6 +2168,7 @@ export type Database = {
           archived?: boolean | null;
           course_title?: string | null;
           created_at?: string;
+          default_git_provider?: string | null;
           deployment_channel?: string;
           description?: string | null;
           discord_channel_group_id?: string | null;
@@ -2160,6 +2187,7 @@ export type Database = {
           late_tokens_per_student?: number;
           name?: string | null;
           office_hours_description?: string | null;
+          office_hours_health_thresholds?: Json;
           office_hours_ics_url?: string | null;
           slug?: string | null;
           solution_template_repo?: string | null;
@@ -2181,6 +2209,179 @@ export type Database = {
             isOneToOne: false;
             referencedRelation: "gradebooks";
             referencedColumns: ["id"];
+          }
+        ];
+      };
+      coder_accounts: {
+        Row: {
+          coder_user_id: string;
+          coder_username: Pii<"handle", string>;
+          created_at: string;
+          id: number;
+          instance_url: string;
+          user_id: string | null;
+        };
+        Insert: {
+          coder_user_id: string;
+          coder_username: string;
+          created_at?: string;
+          id?: never;
+          instance_url: string;
+          user_id?: string | null;
+        };
+        Update: {
+          coder_user_id?: string;
+          coder_username?: string;
+          created_at?: string;
+          id?: never;
+          instance_url?: string;
+          user_id?: string | null;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "coder_accounts_user_id_fkey";
+            columns: ["user_id"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          }
+        ];
+      };
+      coder_workspaces: {
+        Row: {
+          assignment_archived_seen_at: string | null;
+          assignment_deleted_seen_at: string | null;
+          assignment_id: number | null;
+          class_archived_seen_at: string | null;
+          class_id: number | null;
+          cleanup_attempts: number;
+          cleanup_last_error: Pii<"free_text", string> | null;
+          cleanup_status: string;
+          coder_user_id: string;
+          coder_workspace_id: string | null;
+          coder_workspace_name: string;
+          created_at: string;
+          id: number;
+          instance_url: string;
+          profile_id: string | null;
+          repo_url: Pii<"handle", string>;
+          repository_id: number;
+          restart_phase: string | null;
+          restart_started_at: string | null;
+          restart_token: string | null;
+          student_inactive_seen_at: string | null;
+          superseded_at: string | null;
+          updated_at: string;
+          user_id: string | null;
+        };
+        Insert: {
+          assignment_archived_seen_at?: string | null;
+          assignment_deleted_seen_at?: string | null;
+          assignment_id?: number | null;
+          class_archived_seen_at?: string | null;
+          class_id?: number | null;
+          cleanup_attempts?: number;
+          cleanup_last_error?: string | null;
+          cleanup_status?: string;
+          coder_user_id: string;
+          coder_workspace_id?: string | null;
+          coder_workspace_name: string;
+          created_at?: string;
+          id?: never;
+          instance_url: string;
+          profile_id?: string | null;
+          repo_url: string;
+          repository_id: number;
+          restart_phase?: string | null;
+          restart_started_at?: string | null;
+          restart_token?: string | null;
+          student_inactive_seen_at?: string | null;
+          superseded_at?: string | null;
+          updated_at?: string;
+          user_id?: string | null;
+        };
+        Update: {
+          assignment_archived_seen_at?: string | null;
+          assignment_deleted_seen_at?: string | null;
+          assignment_id?: number | null;
+          class_archived_seen_at?: string | null;
+          class_id?: number | null;
+          cleanup_attempts?: number;
+          cleanup_last_error?: string | null;
+          cleanup_status?: string;
+          coder_user_id?: string;
+          coder_workspace_id?: string | null;
+          coder_workspace_name?: string;
+          created_at?: string;
+          id?: never;
+          instance_url?: string;
+          profile_id?: string | null;
+          repo_url?: string;
+          repository_id?: number;
+          restart_phase?: string | null;
+          restart_started_at?: string | null;
+          restart_token?: string | null;
+          student_inactive_seen_at?: string | null;
+          superseded_at?: string | null;
+          updated_at?: string;
+          user_id?: string | null;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "coder_workspaces_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignment_overview";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "coder_workspaces_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignments";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "coder_workspaces_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignments_with_effective_due_dates";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "coder_workspaces_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_and_regression_test";
+            referencedColumns: ["assignment_id"];
+          },
+          {
+            foreignKeyName: "coder_workspaces_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "coder_workspaces_profile_id_fkey";
+            columns: ["profile_id"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "coder_workspaces_profile_id_fkey";
+            columns: ["profile_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_nice";
+            referencedColumns: ["student_private_profile_id"];
+          },
+          {
+            foreignKeyName: "coder_workspaces_user_id_fkey";
+            columns: ["user_id"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
           }
         ];
       };
@@ -2525,6 +2726,7 @@ export type Database = {
           author_name: Pii<"name", string>;
           body: Pii<"free_text", string> | null;
           class_id: number;
+          comment_id: number | null;
           created_at: string;
           id: number;
           msg_id: number | null;
@@ -2541,6 +2743,7 @@ export type Database = {
           author_name: string;
           body?: string | null;
           class_id: number;
+          comment_id?: number | null;
           created_at?: string;
           id?: number;
           msg_id?: number | null;
@@ -2557,6 +2760,7 @@ export type Database = {
           author_name?: string;
           body?: string | null;
           class_id?: number;
+          comment_id?: number | null;
           created_at?: string;
           id?: number;
           msg_id?: number | null;
@@ -2667,32 +2871,6 @@ export type Database = {
           }
         ];
       };
-      discussion_thread_ordinal_counters: {
-        Row: {
-          class_id: number;
-          next_ordinal: number;
-          updated_at: string;
-        };
-        Insert: {
-          class_id: number;
-          next_ordinal?: number;
-          updated_at?: string;
-        };
-        Update: {
-          class_id?: number;
-          next_ordinal?: number;
-          updated_at?: string;
-        };
-        Relationships: [
-          {
-            foreignKeyName: "discussion_thread_ordinal_counters_class_id_fkey";
-            columns: ["class_id"];
-            isOneToOne: true;
-            referencedRelation: "classes";
-            referencedColumns: ["id"];
-          }
-        ];
-      };
       discussion_thread_read_status: {
         Row: {
           created_at: string;
@@ -2742,35 +2920,6 @@ export type Database = {
             isOneToOne: false;
             referencedRelation: "users";
             referencedColumns: ["user_id"];
-          }
-        ];
-      };
-      discussion_thread_watcher_cache: {
-        Row: {
-          discussion_thread_root_id: number;
-          exists: boolean;
-          updated_at: string;
-          user_id: string;
-        };
-        Insert: {
-          discussion_thread_root_id: number;
-          exists?: boolean;
-          updated_at?: string;
-          user_id: string;
-        };
-        Update: {
-          discussion_thread_root_id?: number;
-          exists?: boolean;
-          updated_at?: string;
-          user_id?: string;
-        };
-        Relationships: [
-          {
-            foreignKeyName: "discussion_thread_watcher_cache_root_id_fkey";
-            columns: ["discussion_thread_root_id"];
-            isOneToOne: false;
-            referencedRelation: "discussion_threads";
-            referencedColumns: ["id"];
           }
         ];
       };
@@ -2840,6 +2989,7 @@ export type Database = {
           duplicate_marked_by_user_id: string | null;
           duplicate_original_subject: Pii<"free_text", string> | null;
           edited_at: string | null;
+          hidden_with_thread: boolean;
           id: number;
           instructors_only: boolean;
           is_question: boolean;
@@ -2866,6 +3016,7 @@ export type Database = {
           duplicate_marked_by_user_id?: string | null;
           duplicate_original_subject?: string | null;
           edited_at?: string | null;
+          hidden_with_thread?: boolean;
           id?: number;
           instructors_only?: boolean;
           is_question?: boolean;
@@ -2892,6 +3043,7 @@ export type Database = {
           duplicate_marked_by_user_id?: string | null;
           duplicate_original_subject?: string | null;
           edited_at?: string | null;
+          hidden_with_thread?: boolean;
           id?: number;
           instructors_only?: boolean;
           is_question?: boolean;
@@ -3509,20 +3661,6 @@ export type Database = {
             referencedColumns: ["id", "class_id"];
           },
           {
-            foreignKeyName: "exam_question_regions_exam_id_fkey";
-            columns: ["exam_id"];
-            isOneToOne: false;
-            referencedRelation: "exams";
-            referencedColumns: ["id"];
-          },
-          {
-            foreignKeyName: "exam_question_regions_exam_question_id_fkey";
-            columns: ["exam_question_id"];
-            isOneToOne: false;
-            referencedRelation: "exam_questions";
-            referencedColumns: ["id"];
-          },
-          {
             foreignKeyName: "exam_question_regions_question_exam_fkey";
             columns: ["exam_question_id", "exam_id"];
             isOneToOne: false;
@@ -3596,13 +3734,6 @@ export type Database = {
             referencedColumns: ["id", "class_id"];
           },
           {
-            foreignKeyName: "exam_questions_exam_id_fkey";
-            columns: ["exam_id"];
-            isOneToOne: false;
-            referencedRelation: "exams";
-            referencedColumns: ["id"];
-          },
-          {
             foreignKeyName: "exam_questions_parent_id_fkey";
             columns: ["parent_id"];
             isOneToOne: false;
@@ -3662,13 +3793,6 @@ export type Database = {
             isOneToOne: false;
             referencedRelation: "exams";
             referencedColumns: ["id", "class_id"];
-          },
-          {
-            foreignKeyName: "exam_scan_batches_exam_id_fkey";
-            columns: ["exam_id"];
-            isOneToOne: false;
-            referencedRelation: "exams";
-            referencedColumns: ["id"];
           }
         ];
       };
@@ -3722,13 +3846,6 @@ export type Database = {
             isOneToOne: false;
             referencedRelation: "exam_scan_batches";
             referencedColumns: ["id", "class_id"];
-          },
-          {
-            foreignKeyName: "exam_scan_pages_batch_id_fkey";
-            columns: ["batch_id"];
-            isOneToOne: false;
-            referencedRelation: "exam_scan_batches";
-            referencedColumns: ["id"];
           },
           {
             foreignKeyName: "exam_scan_pages_class_id_fkey";
@@ -3804,11 +3921,11 @@ export type Database = {
         };
         Relationships: [
           {
-            foreignKeyName: "exam_scanned_submissions_batch_id_fkey";
-            columns: ["batch_id"];
+            foreignKeyName: "exam_scanned_submissions_batch_scope_fkey";
+            columns: ["batch_id", "exam_id", "class_id"];
             isOneToOne: false;
             referencedRelation: "exam_scan_batches";
-            referencedColumns: ["id"];
+            referencedColumns: ["id", "exam_id", "class_id"];
           },
           {
             foreignKeyName: "exam_scanned_submissions_class_id_fkey";
@@ -3823,13 +3940,6 @@ export type Database = {
             isOneToOne: false;
             referencedRelation: "exams";
             referencedColumns: ["id", "class_id"];
-          },
-          {
-            foreignKeyName: "exam_scanned_submissions_exam_id_fkey";
-            columns: ["exam_id"];
-            isOneToOne: false;
-            referencedRelation: "exams";
-            referencedColumns: ["id"];
           },
           {
             foreignKeyName: "exam_scanned_submissions_matched_profile_id_fkey";
@@ -3875,6 +3985,73 @@ export type Database = {
           }
         ];
       };
+      exam_template_extraction_jobs: {
+        Row: {
+          class_id: number;
+          created_at: string;
+          created_by: string | null;
+          error: Pii<"free_text", string> | null;
+          exam_id: number;
+          finished_at: string | null;
+          groups_done: number;
+          groups_total: number | null;
+          id: number;
+          result: Pii<"free_text", Json> | null;
+          started_at: string | null;
+          status: string;
+        };
+        Insert: {
+          class_id: number;
+          created_at?: string;
+          created_by?: string | null;
+          error?: string | null;
+          exam_id: number;
+          finished_at?: string | null;
+          groups_done?: number;
+          groups_total?: number | null;
+          id?: number;
+          result?: Json | null;
+          started_at?: string | null;
+          status?: string;
+        };
+        Update: {
+          class_id?: number;
+          created_at?: string;
+          created_by?: string | null;
+          error?: string | null;
+          exam_id?: number;
+          finished_at?: string | null;
+          groups_done?: number;
+          groups_total?: number | null;
+          id?: number;
+          result?: Json | null;
+          started_at?: string | null;
+          status?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "exam_template_extraction_jobs_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "exam_template_extraction_jobs_created_by_fkey";
+            columns: ["created_by"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          },
+          {
+            foreignKeyName: "exam_template_extraction_jobs_exam_id_fkey";
+            columns: ["exam_id"];
+            isOneToOne: false;
+            referencedRelation: "exams";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
       exam_template_pages: {
         Row: {
           class_id: number;
@@ -3883,6 +4060,7 @@ export type Database = {
           height: number;
           id: number;
           image_path: string;
+          ocr_data: Json | null;
           page_number: number;
           width: number;
         };
@@ -3893,6 +4071,7 @@ export type Database = {
           height: number;
           id?: number;
           image_path: string;
+          ocr_data?: Json | null;
           page_number: number;
           width: number;
         };
@@ -3903,6 +4082,7 @@ export type Database = {
           height?: number;
           id?: number;
           image_path?: string;
+          ocr_data?: Json | null;
           page_number?: number;
           width?: number;
         };
@@ -3920,13 +4100,6 @@ export type Database = {
             isOneToOne: false;
             referencedRelation: "exams";
             referencedColumns: ["id", "class_id"];
-          },
-          {
-            foreignKeyName: "exam_template_pages_exam_id_fkey";
-            columns: ["exam_id"];
-            isOneToOne: false;
-            referencedRelation: "exams";
-            referencedColumns: ["id"];
           }
         ];
       };
@@ -3991,34 +4164,6 @@ export type Database = {
             isOneToOne: false;
             referencedRelation: "assignments_with_effective_due_dates";
             referencedColumns: ["id", "class_id"];
-          },
-          {
-            foreignKeyName: "exams_assignment_id_fkey";
-            columns: ["assignment_id"];
-            isOneToOne: true;
-            referencedRelation: "assignment_overview";
-            referencedColumns: ["id"];
-          },
-          {
-            foreignKeyName: "exams_assignment_id_fkey";
-            columns: ["assignment_id"];
-            isOneToOne: true;
-            referencedRelation: "assignments";
-            referencedColumns: ["id"];
-          },
-          {
-            foreignKeyName: "exams_assignment_id_fkey";
-            columns: ["assignment_id"];
-            isOneToOne: true;
-            referencedRelation: "assignments_with_effective_due_dates";
-            referencedColumns: ["id"];
-          },
-          {
-            foreignKeyName: "exams_assignment_id_fkey";
-            columns: ["assignment_id"];
-            isOneToOne: true;
-            referencedRelation: "submissions_with_grades_for_assignment_and_regression_test";
-            referencedColumns: ["assignment_id"];
           },
           {
             foreignKeyName: "exams_class_id_fkey";
@@ -4207,6 +4352,192 @@ export type Database = {
           }
         ];
       };
+      forgejo_class_staff_teams: {
+        Row: {
+          class_id: number;
+          created_at: string;
+          instance_url: string;
+          org: string;
+          team: string;
+          team_id: number | null;
+        };
+        Insert: {
+          class_id: number;
+          created_at?: string;
+          instance_url: string;
+          org: string;
+          team: string;
+          team_id?: number | null;
+        };
+        Update: {
+          class_id?: number;
+          created_at?: string;
+          instance_url?: string;
+          org?: string;
+          team?: string;
+          team_id?: number | null;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "forgejo_class_staff_teams_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
+      forgejo_group_repo_revocations: {
+        Row: {
+          assignment_group_id: number;
+          claim_id: number | null;
+          claimed_at: string | null;
+          created_at: string;
+          first_revoked_at: string | null;
+          id: number;
+          instance_url: string;
+          login: Pii<"handle", string>;
+          profile_id: string;
+          repository: Pii<"handle", string>;
+          repository_id: number | null;
+        };
+        Insert: {
+          assignment_group_id: number;
+          claim_id?: number | null;
+          claimed_at?: string | null;
+          created_at?: string;
+          first_revoked_at?: string | null;
+          id?: never;
+          instance_url: string;
+          login: string;
+          profile_id: string;
+          repository: string;
+          repository_id?: number | null;
+        };
+        Update: {
+          assignment_group_id?: number;
+          claim_id?: number | null;
+          claimed_at?: string | null;
+          created_at?: string;
+          first_revoked_at?: string | null;
+          id?: never;
+          instance_url?: string;
+          login?: string;
+          profile_id?: string;
+          repository?: string;
+          repository_id?: number | null;
+        };
+        Relationships: [];
+      };
+      forgejo_repo_archives: {
+        Row: {
+          archived_as: Pii<"free_text", string> | null;
+          archived_at: string | null;
+          claimed_at: string | null;
+          class_id: number;
+          id: number;
+          queued_at: string;
+          repository: Pii<"free_text", string>;
+        };
+        Insert: {
+          archived_as?: string | null;
+          archived_at?: string | null;
+          claimed_at?: string | null;
+          class_id: number;
+          id?: never;
+          queued_at?: string;
+          repository: string;
+        };
+        Update: {
+          archived_as?: string | null;
+          archived_at?: string | null;
+          claimed_at?: string | null;
+          class_id?: number;
+          id?: never;
+          queued_at?: string;
+          repository?: string;
+        };
+        Relationships: [];
+      };
+      forgejo_repo_tokens: {
+        Row: {
+          id: number;
+          instance_url: string;
+          recorded_at: string;
+          repository_id: number;
+          revoke_claim_id: number | null;
+          revoke_claimed_at: string | null;
+          user_id: string;
+        };
+        Insert: {
+          id?: never;
+          instance_url: string;
+          recorded_at?: string;
+          repository_id: number;
+          revoke_claim_id?: number | null;
+          revoke_claimed_at?: string | null;
+          user_id: string;
+        };
+        Update: {
+          id?: never;
+          instance_url?: string;
+          recorded_at?: string;
+          repository_id?: number;
+          revoke_claim_id?: number | null;
+          revoke_claimed_at?: string | null;
+          user_id?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "forgejo_repo_tokens_user_id_fkey";
+            columns: ["user_id"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          }
+        ];
+      };
+      git_accounts: {
+        Row: {
+          claimed_at: string;
+          created_at: string;
+          id: number;
+          instance_url: string;
+          login: Pii<"handle", string> | null;
+          provider: string;
+          remote_user_id: Pii<"handle", number> | null;
+          user_id: string;
+        };
+        Insert: {
+          claimed_at?: string;
+          created_at?: string;
+          id?: never;
+          instance_url: string;
+          login?: string | null;
+          provider: string;
+          remote_user_id?: number | null;
+          user_id: string;
+        };
+        Update: {
+          claimed_at?: string;
+          created_at?: string;
+          id?: never;
+          instance_url?: string;
+          login?: string | null;
+          provider?: string;
+          remote_user_id?: number | null;
+          user_id?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "git_accounts_user_id_fkey";
+            columns: ["user_id"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          }
+        ];
+      };
       github_async_errors: {
         Row: {
           created_at: string;
@@ -4381,6 +4712,41 @@ export type Database = {
         };
         Relationships: [];
       };
+      gradebook_column_groups: {
+        Row: {
+          class_id: number;
+          created_at: string;
+          gradebook_id: number;
+          id: number;
+          name: string;
+          updated_at: string;
+        };
+        Insert: {
+          class_id: number;
+          created_at?: string;
+          gradebook_id: number;
+          id?: number;
+          name: string;
+          updated_at?: string;
+        };
+        Update: {
+          class_id?: number;
+          created_at?: string;
+          gradebook_id?: number;
+          id?: number;
+          name?: string;
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "gradebook_column_groups_gradebook_class_fkey";
+            columns: ["gradebook_id", "class_id"];
+            isOneToOne: false;
+            referencedRelation: "gradebooks";
+            referencedColumns: ["id", "class_id"];
+          }
+        ];
+      };
       gradebook_column_students: {
         Row: {
           class_id: number;
@@ -4493,12 +4859,14 @@ export type Database = {
       };
       gradebook_columns: {
         Row: {
+          attempt_number: number | null;
           class_id: number;
           created_at: string;
           dependencies: Json | null;
           description: string | null;
           external_data: Pii<"free_text", Json> | null;
           gradebook_id: number;
+          group_id: number | null;
           id: number;
           instructor_only: boolean;
           max_score: number | null;
@@ -4510,15 +4878,18 @@ export type Database = {
           show_max_score: boolean;
           slug: string;
           sort_order: number | null;
+          topic_id: number | null;
           updated_at: string;
         };
         Insert: {
+          attempt_number?: number | null;
           class_id: number;
           created_at?: string;
           dependencies?: Json | null;
           description?: string | null;
           external_data?: Json | null;
           gradebook_id: number;
+          group_id?: number | null;
           id?: number;
           instructor_only?: boolean;
           max_score?: number | null;
@@ -4530,15 +4901,18 @@ export type Database = {
           show_max_score?: boolean;
           slug: string;
           sort_order?: number | null;
+          topic_id?: number | null;
           updated_at?: string;
         };
         Update: {
+          attempt_number?: number | null;
           class_id?: number;
           created_at?: string;
           dependencies?: Json | null;
           description?: string | null;
           external_data?: Json | null;
           gradebook_id?: number;
+          group_id?: number | null;
           id?: number;
           instructor_only?: boolean;
           max_score?: number | null;
@@ -4550,6 +4924,7 @@ export type Database = {
           show_max_score?: boolean;
           slug?: string;
           sort_order?: number | null;
+          topic_id?: number | null;
           updated_at?: string;
         };
         Relationships: [
@@ -4566,6 +4941,20 @@ export type Database = {
             isOneToOne: false;
             referencedRelation: "gradebooks";
             referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "gradebook_columns_group_fkey";
+            columns: ["group_id", "gradebook_id"];
+            isOneToOne: false;
+            referencedRelation: "gradebook_column_groups";
+            referencedColumns: ["id", "gradebook_id"];
+          },
+          {
+            foreignKeyName: "gradebook_columns_topic_fkey";
+            columns: ["topic_id", "gradebook_id"];
+            isOneToOne: false;
+            referencedRelation: "gradebook_topics";
+            referencedColumns: ["id", "gradebook_id"];
           }
         ];
       };
@@ -4601,6 +4990,54 @@ export type Database = {
           version?: number;
         };
         Relationships: [];
+      };
+      gradebook_topics: {
+        Row: {
+          class_id: number;
+          created_at: string;
+          gradebook_id: number;
+          id: number;
+          name: string;
+          standing_column_id: number | null;
+          standing_rule: string | null;
+          updated_at: string;
+        };
+        Insert: {
+          class_id: number;
+          created_at?: string;
+          gradebook_id: number;
+          id?: number;
+          name: string;
+          standing_column_id?: number | null;
+          standing_rule?: string | null;
+          updated_at?: string;
+        };
+        Update: {
+          class_id?: number;
+          created_at?: string;
+          gradebook_id?: number;
+          id?: number;
+          name?: string;
+          standing_column_id?: number | null;
+          standing_rule?: string | null;
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "gradebook_topics_gradebook_class_fkey";
+            columns: ["gradebook_id", "class_id"];
+            isOneToOne: false;
+            referencedRelation: "gradebooks";
+            referencedColumns: ["id", "class_id"];
+          },
+          {
+            foreignKeyName: "gradebook_topics_standing_column_fkey";
+            columns: ["standing_column_id", "gradebook_id"];
+            isOneToOne: false;
+            referencedRelation: "gradebook_columns";
+            referencedColumns: ["id", "gradebook_id"];
+          }
+        ];
       };
       gradebooks: {
         Row: {
@@ -5462,6 +5899,82 @@ export type Database = {
           }
         ];
       };
+      help_request_escalations: {
+        Row: {
+          class_id: number;
+          created_at: string;
+          escalated_by: string;
+          help_request_id: number;
+          id: number;
+          note: Pii<"free_text", string>;
+          previous_assignee: string | null;
+          source: Database["public"]["Enums"]["help_request_escalation_source"];
+        };
+        Insert: {
+          class_id: number;
+          created_at?: string;
+          escalated_by: string;
+          help_request_id: number;
+          id?: number;
+          note: string;
+          previous_assignee?: string | null;
+          source: Database["public"]["Enums"]["help_request_escalation_source"];
+        };
+        Update: {
+          class_id?: number;
+          created_at?: string;
+          escalated_by?: string;
+          help_request_id?: number;
+          id?: number;
+          note?: string;
+          previous_assignee?: string | null;
+          source?: Database["public"]["Enums"]["help_request_escalation_source"];
+        };
+        Relationships: [
+          {
+            foreignKeyName: "help_request_escalations_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "help_request_escalations_escalated_by_fkey";
+            columns: ["escalated_by"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "help_request_escalations_escalated_by_fkey";
+            columns: ["escalated_by"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_nice";
+            referencedColumns: ["student_private_profile_id"];
+          },
+          {
+            foreignKeyName: "help_request_escalations_help_request_id_fkey";
+            columns: ["help_request_id"];
+            isOneToOne: false;
+            referencedRelation: "help_requests";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "help_request_escalations_previous_assignee_fkey";
+            columns: ["previous_assignee"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "help_request_escalations_previous_assignee_fkey";
+            columns: ["previous_assignee"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_nice";
+            referencedColumns: ["student_private_profile_id"];
+          }
+        ];
+      };
       help_request_feedback: {
         Row: {
           class_id: number;
@@ -6110,14 +6623,17 @@ export type Database = {
       help_requests: {
         Row: {
           assignee: string | null;
+          check_in_expires_at: string | null;
           class_id: number;
           created_at: string;
           created_by: string | null;
+          escalation_count: number;
           followup_to: number | null;
           help_queue: number;
           id: number;
           is_private: boolean;
           is_video_live: boolean;
+          last_escalated_at: string | null;
           location_type: Database["public"]["Enums"]["location_type"];
           referenced_submission_id: number | null;
           request: Pii<"free_text", string>;
@@ -6131,14 +6647,17 @@ export type Database = {
         };
         Insert: {
           assignee?: string | null;
+          check_in_expires_at?: string | null;
           class_id: number;
           created_at?: string;
           created_by?: string | null;
+          escalation_count?: number;
           followup_to?: number | null;
           help_queue: number;
           id?: number;
           is_private?: boolean;
           is_video_live?: boolean;
+          last_escalated_at?: string | null;
           location_type?: Database["public"]["Enums"]["location_type"];
           referenced_submission_id?: number | null;
           request: string;
@@ -6152,14 +6671,17 @@ export type Database = {
         };
         Update: {
           assignee?: string | null;
+          check_in_expires_at?: string | null;
           class_id?: number;
           created_at?: string;
           created_by?: string | null;
+          escalation_count?: number;
           followup_to?: number | null;
           help_queue?: number;
           id?: number;
           is_private?: boolean;
           is_video_live?: boolean;
+          last_escalated_at?: string | null;
           location_type?: Database["public"]["Enums"]["location_type"];
           referenced_submission_id?: number | null;
           request?: string;
@@ -7506,6 +8028,53 @@ export type Database = {
           updated_at?: string;
         };
         Relationships: [];
+      };
+      push_direct_promotion_versions: {
+        Row: {
+          assignment_id: number;
+          submitter: string;
+          version: number;
+        };
+        Insert: {
+          assignment_id: number;
+          submitter: string;
+          version?: number;
+        };
+        Update: {
+          assignment_id?: number;
+          submitter?: string;
+          version?: number;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "push_direct_promotion_versions_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignment_overview";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "push_direct_promotion_versions_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignments";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "push_direct_promotion_versions_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignments_with_effective_due_dates";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "push_direct_promotion_versions_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_and_regression_test";
+            referencedColumns: ["assignment_id"];
+          }
+        ];
       };
       realtime_channel_subscriptions: {
         Row: {
@@ -10719,6 +11288,7 @@ export type Database = {
           grading_review_id: number | null;
           head_sha: string | null;
           id: number;
+          ingestion_pending: boolean;
           is_active: boolean;
           is_empty_submission: boolean;
           is_not_graded: boolean;
@@ -10744,6 +11314,7 @@ export type Database = {
           grading_review_id?: number | null;
           head_sha?: string | null;
           id?: number;
+          ingestion_pending?: boolean;
           is_active?: boolean;
           is_empty_submission?: boolean;
           is_not_graded?: boolean;
@@ -10769,6 +11340,7 @@ export type Database = {
           grading_review_id?: number | null;
           head_sha?: string | null;
           id?: number;
+          ingestion_pending?: boolean;
           is_active?: boolean;
           is_empty_submission?: boolean;
           is_not_graded?: boolean;
@@ -10943,6 +11515,8 @@ export type Database = {
         Row: {
           created_at: string;
           deleted_at: string | null;
+          draft_seq: number | null;
+          draft_session: string | null;
           id: string;
           is_submitted: boolean;
           profile_id: string;
@@ -10954,6 +11528,8 @@ export type Database = {
         Insert: {
           created_at?: string;
           deleted_at?: string | null;
+          draft_seq?: number | null;
+          draft_session?: string | null;
           id?: string;
           is_submitted?: boolean;
           profile_id: string;
@@ -10965,6 +11541,8 @@ export type Database = {
         Update: {
           created_at?: string;
           deleted_at?: string | null;
+          draft_seq?: number | null;
+          draft_session?: string | null;
           id?: string;
           is_submitted?: boolean;
           profile_id?: string;
@@ -11374,6 +11952,7 @@ export type Database = {
           class_section_id: number | null;
           disabled: boolean;
           github_org_confirmed: boolean | null;
+          github_org_left_at: string | null;
           id: number;
           invitation_date: string | null;
           invitation_id: number | null;
@@ -11392,6 +11971,7 @@ export type Database = {
           class_section_id?: number | null;
           disabled?: boolean;
           github_org_confirmed?: boolean | null;
+          github_org_left_at?: string | null;
           id?: number;
           invitation_date?: string | null;
           invitation_id?: number | null;
@@ -11410,6 +11990,7 @@ export type Database = {
           class_section_id?: number | null;
           disabled?: boolean;
           github_org_confirmed?: boolean | null;
+          github_org_left_at?: string | null;
           id?: number;
           invitation_date?: string | null;
           invitation_id?: number | null;
@@ -11493,6 +12074,24 @@ export type Database = {
             referencedColumns: ["user_id"];
           }
         ];
+      };
+      user_whats_new_seen: {
+        Row: {
+          item: string;
+          seen_at: string;
+          user_id: string;
+        };
+        Insert: {
+          item: string;
+          seen_at?: string;
+          user_id?: string;
+        };
+        Update: {
+          item?: string;
+          seen_at?: string;
+          user_id?: string;
+        };
+        Relationships: [];
       };
       users: {
         Row: {
@@ -12694,6 +13293,11 @@ export type Database = {
         Args: { p_file_name: string; p_submission_id: number };
         Returns: number;
       };
+      _collect_rubric_check_usage: {
+        Args: { p_check_ids: number[]; p_class_id: number; p_rubric_id: number };
+        Returns: Json;
+      };
+      _deferred_recompute_claim: { Args: { p_key: string }; Returns: boolean };
       _due_date_lookup_allowed: {
         Args: {
           p_assignment_group_id: number;
@@ -12752,6 +13356,19 @@ export type Database = {
       _submission_review_recompute_scores: {
         Args: { p_submission_review_id: number };
         Returns: undefined;
+      };
+      _unassigned_assign_to_student_message: {
+        Args: { p_part_names: string[] };
+        Returns: string;
+      };
+      _unassigned_assign_to_student_parts: {
+        Args: {
+          p_assignments: Json;
+          p_part_ids: number[];
+          p_rubric_id: number;
+          p_submission_id: number;
+        };
+        Returns: string[];
       };
       _validate_rubric_report_filter: {
         Args: { p_depth: number; p_node: Json };
@@ -13095,6 +13712,10 @@ export type Database = {
           isSetofReturn: false;
         };
       };
+      answer_help_request_check_in: {
+        Args: { p_fixed: boolean; p_help_request_id: number; p_note?: string };
+        Returns: undefined;
+      };
       apply_late_token_extension: {
         Args: {
           p_assignment_group_id: number;
@@ -13292,6 +13913,10 @@ export type Database = {
         Args: { p_class_id: number; p_followup_to: number };
         Returns: boolean;
       };
+      can_manage_survey_in_class: {
+        Args: { p_class_id: number; p_survey_id: string };
+        Returns: boolean;
+      };
       can_respond_to_survey: {
         Args: { p_profile_id: string; p_survey_id: string };
         Returns: boolean;
@@ -13371,6 +13996,30 @@ export type Database = {
           winning_invite_url: string;
         }[];
       };
+      claim_forgejo_group_repo_revocation: {
+        Args: { p_id: number; p_stale_minutes: number };
+        Returns: number;
+      };
+      claim_forgejo_repo_archive: {
+        Args: {
+          p_id: number;
+          p_require_no_destination?: boolean;
+          p_stale_minutes: number;
+        };
+        Returns: string;
+      };
+      claim_forgejo_repo_token_revocation: {
+        Args: { p_id: number; p_stale_minutes: number };
+        Returns: number;
+      };
+      claim_git_account: {
+        Args: {
+          p_instance_url: string;
+          p_stale_minutes: number;
+          p_user_id: string;
+        };
+        Returns: boolean;
+      };
       class_team_member_usernames: {
         Args: { p_class_id: number; p_kind: string };
         Returns: string[];
@@ -13404,7 +14053,11 @@ export type Database = {
         Returns: Json;
       };
       clear_org_membership_and_repair: {
-        Args: { p_org: string; p_user_id: string };
+        Args: { p_org: string; p_self_departed?: boolean; p_user_id: string };
+        Returns: number;
+      };
+      clear_org_self_departure_and_repair: {
+        Args: { p_max_left_at?: string; p_org: string; p_user_id: string };
         Returns: number;
       };
       clear_unfinished_review_assignments: {
@@ -13436,8 +14089,34 @@ export type Database = {
         };
         Returns: Json;
       };
+      cli_import_submission_comments_batch_unreleased: {
+        Args: {
+          p_artifact_comments: Json;
+          p_assignment_id: number;
+          p_authors_by_submission: Json;
+          p_class_id: number;
+          p_default_author: string;
+          p_dry_run: boolean;
+          p_file_comments: Json;
+          p_mode: string;
+          p_run_sync_only?: boolean;
+          p_skip_sync?: boolean;
+          p_submission_comments: Json;
+          p_sync_submission_ids: number[];
+        };
+        Returns: Json;
+      };
+      cloud_workspaces_enabled: { Args: { p_features: Json }; Returns: boolean };
+      coder_workspace_deletion_date: {
+        Args: { p_workspace_id: number };
+        Returns: string;
+      };
       complete_eligible_grading_reviews: {
         Args: { p_assignment_id: number };
+        Returns: number;
+      };
+      convert_gradebook_column_missing_to_zero: {
+        Args: { p_column_id: number };
         Returns: number;
       };
       copy_groups_from_assignment: {
@@ -13698,6 +14377,18 @@ export type Database = {
         Args: { p_class_id: number };
         Returns: boolean;
       };
+      discussion_private_post_readers: {
+        Args: { p_thread_id: number };
+        Returns: string[];
+      };
+      discussion_reply_can_answer: {
+        Args: { p_question: number; p_reply: number };
+        Returns: boolean;
+      };
+      discussion_threads_readable_by: {
+        Args: { p_thread_ids: number[]; p_user_id: string };
+        Returns: number[];
+      };
       dual_active_invariants_version: { Args: never; Returns: number };
       enqueue_autograder_reruns: {
         Args: {
@@ -13767,10 +14458,15 @@ export type Database = {
         Args: { p_batch_id: number };
         Returns: number;
       };
+      enqueue_exam_template_extraction: {
+        Args: { p_exam_id: number };
+        Returns: number;
+      };
       enqueue_github_archive_repo: {
         Args: {
           p_class_id: number;
           p_debug_id?: string;
+          p_git_provider?: string;
           p_org: string;
           p_repo: string;
         };
@@ -13867,6 +14563,10 @@ export type Database = {
         Args: { p_repo_id: number };
         Returns: undefined;
       };
+      escalate_help_request: {
+        Args: { p_help_request_id: number; p_note: string };
+        Returns: undefined;
+      };
       evaluate_error_pin_rule: {
         Args: {
           p_grader_result_id: number;
@@ -13892,7 +14592,18 @@ export type Database = {
         Returns: number;
       };
       exam_create_submission: {
-        Args: { p_scanned_submission_id: number };
+        Args: {
+          p_expected_profile_id?: string;
+          p_scanned_submission_id: number;
+        };
+        Returns: number;
+      };
+      exam_link_scan_groups: {
+        Args: { p_batch_id: number; p_groups: Json };
+        Returns: Json;
+      };
+      exam_reclaim_stale_extraction_jobs: {
+        Args: { p_exam_id: number };
         Returns: number;
       };
       exam_sync_rubric_from_questions: {
@@ -13903,13 +14614,178 @@ export type Database = {
         Args: { p_exam_id: number; p_questions: Json; p_regions: Json };
         Returns: undefined;
       };
+      exam_worker_give_up: {
+        Args: {
+          p_batch_id?: number;
+          p_class_id?: number;
+          p_debug_id?: string;
+          p_envelope: Json;
+          p_error_message: string;
+          p_error_type: string;
+          p_method: string;
+          p_msg_id: number;
+          p_read_ct: number;
+          p_retry_count: number;
+        };
+        Returns: string;
+      };
+      exam_worker_link_scan_groups: {
+        Args: {
+          p_batch_id: number;
+          p_groups: Json;
+          p_msg_id: number;
+          p_read_ct: number;
+        };
+        Returns: Json;
+      };
+      exam_worker_set_batch_status: {
+        Args: {
+          p_batch_id: number;
+          p_from: string[];
+          p_msg_id: number;
+          p_read_ct: number;
+          p_status: string;
+        };
+        Returns: string;
+      };
+      exam_worker_set_match_suggestion: {
+        Args: {
+          p_detected_name?: string;
+          p_detected_sis_id?: string;
+          p_match_confidence: number;
+          p_match_status: string;
+          p_matched_profile_id?: string;
+          p_msg_id: number;
+          p_read_ct: number;
+          p_scanned_id: number;
+        };
+        Returns: string;
+      };
       finalize_submission_early: {
         Args: { this_assignment_id: number; this_profile_id: string };
         Returns: Json;
       };
+      finish_forgejo_group_repo_revocation: {
+        Args: {
+          p_assignment_group_id: number;
+          p_claim_id: number;
+          p_id: number;
+          p_profile_id: string;
+        };
+        Returns: undefined;
+      };
+      finish_help_request: {
+        Args: { p_end_ticket?: boolean; p_help_request_id: number };
+        Returns: undefined;
+      };
       fix_assignment_repo_permissions: {
         Args: { p_assignment_id: number; p_class_id: number };
         Returns: Json;
+      };
+      forgejo_accounts_needed: {
+        Args: {
+          p_instance_url: string;
+          p_limit: number;
+          p_stale_minutes: number;
+        };
+        Returns: {
+          email: string;
+          name: string;
+          user_id: string;
+        }[];
+      };
+      forgejo_group_member_logins: {
+        Args: { p_assignment_group_id: number; p_instance_url: string };
+        Returns: {
+          login: string;
+        }[];
+      };
+      forgejo_group_members_left: {
+        Args: { p_group_ids: number[]; p_profile_ids: string[] };
+        Returns: undefined;
+      };
+      forgejo_group_members_rejoined: {
+        Args: { p_group_ids: number[]; p_profile_ids: string[] };
+        Returns: undefined;
+      };
+      forgejo_group_repo_revocations_needed: {
+        Args: {
+          p_instance_url: string;
+          p_limit: number;
+          p_stale_minutes: number;
+        };
+        Returns: {
+          assignment_group_id: number;
+          id: number;
+          login: string;
+          profile_id: string;
+          repository: string;
+          repository_id: number | null;
+        }[];
+      };
+      forgejo_group_repos_needed: {
+        Args: { p_instance_url: string; p_limit: number };
+        Returns: {
+          all_members_have_logins: boolean;
+          assignment_group_id: number;
+          assignment_id: number;
+          class_id: number;
+          logins: string[];
+          name: string;
+          owner: string;
+          template_repo: string;
+        }[];
+      };
+      forgejo_groups_need_grants: {
+        Args: { p_group_ids: number[] };
+        Returns: undefined;
+      };
+      forgejo_repo_archives_due: {
+        Args: { p_limit: number; p_stale_minutes: number };
+        Returns: {
+          class_id: number;
+          id: number;
+          repository: string;
+        }[];
+      };
+      forgejo_repo_token_revocable: {
+        Args: { p_repository_id: number; p_user_id: string };
+        Returns: boolean;
+      };
+      forgejo_repo_tokens_to_revoke: {
+        Args: {
+          p_instance_url: string;
+          p_limit: number;
+          p_stale_minutes: number;
+        };
+        Returns: {
+          id: number;
+          login: string;
+          repository_id: number;
+          user_id: string;
+        }[];
+      };
+      forgejo_repos_needed: {
+        Args: { p_instance_url: string; p_limit: number };
+        Returns: {
+          assignment_id: number;
+          class_id: number;
+          login: string;
+          name: string;
+          owner: string;
+          profile_id: string;
+          template_repo: string;
+        }[];
+      };
+      forgejo_staff_teams: {
+        Args: { p_class_id?: number; p_instance_url: string; p_limit: number };
+        Returns: {
+          class_id: number;
+          logins: string[];
+          org: string;
+          repositories: string[];
+          team: string;
+        }[];
       };
       generate_anon_name: { Args: never; Returns: string };
       get_all_class_metrics: { Args: never; Returns: Json };
@@ -14247,6 +15123,29 @@ export type Database = {
           window_open: boolean;
         }[];
       };
+      get_student_submission_feedback: {
+        Args: {
+          p_assignment_group_id?: number;
+          p_assignment_id?: number;
+          p_class_id: number;
+          p_student_profile_id?: string;
+        };
+        Returns: {
+          assignment_group_id: number | null;
+          assignment_id: number;
+          assignment_total_points: number | null;
+          created_at: string;
+          grading_individual_scores: Json;
+          grading_per_student_grading_totals: Json;
+          grading_released_at: string | null;
+          grading_review_released: boolean;
+          grading_total_score: number | null;
+          has_released_feedback: boolean;
+          is_active: boolean;
+          ordinal: number;
+          submission_id: number;
+        }[];
+      };
       get_student_summary: {
         Args: { p_class_id: number; p_student_profile_id: string };
         Returns: Json;
@@ -14473,15 +15372,29 @@ export type Database = {
         Args: { p_gradebook_id: number };
         Returns: undefined;
       };
+      gradebook_auto_layout_inner: {
+        Args: { p_gradebook_id: number };
+        Returns: undefined;
+      };
+      gradebook_column_family_display_name: {
+        Args: { p_family: string };
+        Returns: string;
+      };
+      gradebook_column_group_create: {
+        Args: { p_column_ids: number[]; p_gradebook_id: number; p_name: string };
+        Returns: number;
+      };
       gradebook_column_move_left: {
         Args: { p_column_id: number };
         Returns: {
+          attempt_number: number | null;
           class_id: number;
           created_at: string;
           dependencies: Json | null;
           description: string | null;
           external_data: Json | null;
           gradebook_id: number;
+          group_id: number | null;
           id: number;
           instructor_only: boolean;
           max_score: number | null;
@@ -14493,6 +15406,7 @@ export type Database = {
           show_max_score: boolean;
           slug: string;
           sort_order: number | null;
+          topic_id: number | null;
           updated_at: string;
         };
         SetofOptions: {
@@ -14505,12 +15419,14 @@ export type Database = {
       gradebook_column_move_right: {
         Args: { p_column_id: number };
         Returns: {
+          attempt_number: number | null;
           class_id: number;
           created_at: string;
           dependencies: Json | null;
           description: string | null;
           external_data: Json | null;
           gradebook_id: number;
+          group_id: number | null;
           id: number;
           instructor_only: boolean;
           max_score: number | null;
@@ -14522,6 +15438,7 @@ export type Database = {
           show_max_score: boolean;
           slug: string;
           sort_order: number | null;
+          topic_id: number | null;
           updated_at: string;
         };
         SetofOptions: {
@@ -14531,9 +15448,94 @@ export type Database = {
           isSetofReturn: false;
         };
       };
+      gradebook_column_slug_family: {
+        Args: { p_slug: string };
+        Returns: string;
+      };
+      gradebook_columns_auto_group: {
+        Args: { p_gradebook_id: number };
+        Returns: number;
+      };
+      gradebook_columns_auto_group_plan: {
+        Args: { p_gradebook_id: number };
+        Returns: Json;
+      };
+      gradebook_columns_auto_group_preview: {
+        Args: { p_gradebook_id: number };
+        Returns: Json;
+      };
+      gradebook_columns_compact_groups: {
+        Args: { p_gradebook_id: number };
+        Returns: undefined;
+      };
       gradebook_columns_reorder: {
         Args: { p_ordered_column_ids: number[] };
         Returns: undefined;
+      };
+      gradebook_columns_reorder_inner: {
+        Args: { p_ordered_column_ids: number[] };
+        Returns: undefined;
+      };
+      gradebook_columns_set_group: {
+        Args: { p_column_ids: number[]; p_group_id: number };
+        Returns: undefined;
+      };
+      gradebook_columns_set_topic: {
+        Args: {
+          p_attempt_number: number;
+          p_column_id: number;
+          p_topic_id: number;
+        };
+        Returns: undefined;
+      };
+      gradebook_common_name_prefix: {
+        Args: { p_names: string[] };
+        Returns: string;
+      };
+      gradebook_common_prefix_length: {
+        Args: { p_a: string; p_b: string };
+        Returns: number;
+      };
+      gradebook_enable_column_groups: {
+        Args: { p_class_id: number };
+        Returns: number;
+      };
+      gradebook_pluralize: { Args: { p_text: string }; Returns: string };
+      gradebook_require_instructor: {
+        Args: { p_gradebook_id: number };
+        Returns: number;
+      };
+      gradebook_topic_create: {
+        Args: { p_gradebook_id: number; p_name: string };
+        Returns: number;
+      };
+      gradebook_topic_regenerate_standing: {
+        Args: { p_topic_id: number };
+        Returns: undefined;
+      };
+      gradebook_topic_set_standing: {
+        Args: {
+          p_rule: string;
+          p_standing_column_id: number;
+          p_topic_id: number;
+        };
+        Returns: number;
+      };
+      gradebook_topic_standing_expression: {
+        Args: { p_topic_id: number };
+        Returns: string;
+      };
+      gradebook_topics_apply_suggestion: {
+        Args: { p_gradebook_id: number; p_suggestion: Json };
+        Returns: number;
+      };
+      gradebook_topics_suggest: {
+        Args: { p_gradebook_id: number };
+        Returns: Json;
+      };
+      help_request_caller_profile: {
+        Args: { p_class_id: number };
+        Returns: string;
       };
       help_request_is_private: {
         Args: { p_help_request_id: number };
@@ -14584,11 +15586,11 @@ export type Database = {
         };
         Returns: undefined;
       };
-      invoke_calendar_sync_background_task: { Args: never; Returns: undefined };
       invoke_bug_report_retention_purge_background_task: {
         Args: never;
         Returns: undefined;
       };
+      invoke_calendar_sync_background_task: { Args: never; Returns: undefined };
       invoke_discord_async_worker_background_task: {
         Args: never;
         Returns: undefined;
@@ -14606,6 +15608,10 @@ export type Database = {
         Returns: undefined;
       };
       invoke_exam_async_worker_background_task: {
+        Args: never;
+        Returns: undefined;
+      };
+      invoke_forgejo_reconciler_background_task: {
         Args: never;
         Returns: undefined;
       };
@@ -14644,6 +15650,15 @@ export type Database = {
         Args: { _person_id: string; _student_id: string };
         Returns: boolean;
       };
+      kick_forgejo_reconciler: { Args: never; Returns: undefined };
+      leave_forgejo_assignment_group: {
+        Args: { p_membership_id: number };
+        Returns: boolean;
+      };
+      lock_submission_review_for_comment: {
+        Args: { p_submission_review_id: number };
+        Returns: undefined;
+      };
       log_api_gateway_call: {
         Args: {
           p_class_id?: number;
@@ -14663,6 +15678,15 @@ export type Database = {
           p_deck_id: number;
           p_duration_on_card_ms: number;
           p_student_id: string;
+        };
+        Returns: undefined;
+      };
+      log_help_request_activity: {
+        Args: {
+          p_activity_type: Database["public"]["Enums"]["student_help_activity_type"];
+          p_class_id: number;
+          p_description: string;
+          p_help_request_id: number;
         };
         Returns: undefined;
       };
@@ -14704,6 +15728,17 @@ export type Database = {
         Args: { p_class_id?: number };
         Returns: number;
       };
+      metrics_office_hours_queue_health: {
+        Args: never;
+        Returns: {
+          class_id: number;
+          oldest_wait_minutes: number;
+          queues_active: number;
+          queues_red: number;
+          queues_unstaffed: number;
+          requests_waiting: number;
+        }[];
+      };
       metrics_workflow_errors_by_category: {
         Args: { window_hours?: number };
         Returns: {
@@ -14743,6 +15778,20 @@ export type Database = {
           class_id: string;
           conclusion: string;
           count: number;
+        }[];
+      };
+      office_hours_queue_health: {
+        Args: { p_class_id: number };
+        Returns: {
+          helping: number;
+          median_wait_seconds_today: number;
+          oldest_wait_seconds: number;
+          queue_id: number;
+          queue_name: string;
+          resolved_today: number;
+          staffed_tas: number;
+          unstaffed_seconds: number | null;
+          waiting: number;
         }[];
       };
       only_calendar_or_discord_ids_changed: {
@@ -14818,6 +15867,10 @@ export type Database = {
         Args: never;
         Returns: Record<string, unknown>[];
       };
+      prepare_forgejo_repo_archive: {
+        Args: { p_repository: string };
+        Returns: boolean;
+      };
       preview_error_pin_matches: {
         Args: {
           p_assignment_id: number;
@@ -14827,10 +15880,26 @@ export type Database = {
         };
         Returns: Json;
       };
+      preview_rubric_check_deletions: {
+        Args: { p_removed_check_ids: number[]; p_rubric_id: number };
+        Returns: Json;
+      };
       process_calendar_announcements: { Args: never; Returns: Json };
+      promote_push_direct_submission: {
+        Args: {
+          p_expected_promotion_version: number;
+          p_newer_than_submission_id: number;
+          p_submission_id: number;
+        };
+        Returns: string;
+      };
       promote_whatif_grader_result: {
         Args: { p_class_id: number; p_grader_result_id: number };
         Returns: Json;
+      };
+      prune_discussion_thread_read_status: {
+        Args: { p_root: number };
+        Returns: undefined;
       };
       publish_assignment_group_changes: {
         Args: {
@@ -14841,6 +15910,18 @@ export type Database = {
         };
         Returns: Json;
       };
+      push_direct_promotion_version: {
+        Args: { p_submission_id: number };
+        Returns: number;
+      };
+      queue_discussion_discord_deletes: {
+        Args: { p_delay_seconds?: number; p_thread_id?: number };
+        Returns: number;
+      };
+      queue_forgejo_repo_archives: {
+        Args: { p_class_ids: number[]; p_repositories: string[] };
+        Returns: number;
+      };
       queue_repository_syncs: {
         Args: { p_force?: boolean; p_repository_ids: number[] };
         Returns: Json;
@@ -14849,10 +15930,6 @@ export type Database = {
       quiz_get_for_student: { Args: { p_assignment_id: number }; Returns: Json };
       quiz_submit: {
         Args: { p_answers: Json; p_assignment_id: number };
-        Returns: number;
-      };
-      recalculate_discussion_thread_children_counts: {
-        Args: { target_class_id?: number };
         Returns: number;
       };
       recalculate_gradebook_columns_in_range: {
@@ -14900,8 +15977,30 @@ export type Database = {
         };
         Returns: undefined;
       };
+      record_forgejo_repo_token: {
+        Args: {
+          p_instance_url: string;
+          p_repository_id: number;
+          p_user_id: string;
+        };
+        Returns: undefined;
+      };
+      record_forgejo_staff_team: {
+        Args: {
+          p_class_id: number;
+          p_instance_url: string;
+          p_org: string;
+          p_team: string;
+          p_team_id: number;
+        };
+        Returns: undefined;
+      };
       record_github_async_error: {
         Args: { p_error_data: Json; p_method: string; p_org: string };
+        Returns: undefined;
+      };
+      recount_discussion_thread_children: {
+        Args: { p_roots: number[] };
         Returns: undefined;
       };
       refresh_realtime_subscription: {
@@ -15024,6 +16123,15 @@ export type Database = {
         Args: { p_error_pin: Json; p_rules: Json };
         Returns: Json;
       };
+      save_forgejo_group_repo: {
+        Args: {
+          p_assignment_group_id: number;
+          p_granted: string[];
+          p_instance_url: string;
+          p_repository: string;
+        };
+        Returns: boolean;
+      };
       seed_default_class_roles: {
         Args: { p_class_id: number };
         Returns: undefined;
@@ -15089,6 +16197,10 @@ export type Database = {
           stored: boolean;
           superseded: boolean;
         }[];
+      };
+      submission_review_rubric_id_for_released_comment: {
+        Args: { p_submission_id: number; p_submission_review_id: number };
+        Returns: number;
       };
       submission_set_active: {
         Args: { _submission_id: number };
@@ -15269,6 +16381,16 @@ export type Database = {
         Returns: boolean;
       };
       update_rubric_full: { Args: { p_rubric: Json }; Returns: string };
+      update_rubric_full_with_report: {
+        Args: {
+          p_confirm_delete_check_ids?: number[];
+          p_expected_active_comment_count?: number;
+          p_expected_active_item_keys?: string[];
+          p_previewed_at?: string;
+          p_rubric: Json;
+        };
+        Returns: Json;
+      };
       update_sis_sync_status: {
         Args: {
           p_course_id: number;
@@ -15389,6 +16511,7 @@ export type Database = {
         | "fetch_repo_analytics";
       help_queue_type: "text" | "video" | "in_person";
       help_request_creation_notification: "all" | "only_active_queue" | "none";
+      help_request_escalation_source: "staff" | "student";
       help_request_resolution_status: "self_solved" | "staff_helped" | "peer_helped" | "no_time" | "other";
       help_request_status: "open" | "in_progress" | "resolved" | "closed";
       location_type: "remote" | "in_person" | "hybrid";
@@ -15412,7 +16535,8 @@ export type Database = {
         | "message_sent"
         | "request_resolved"
         | "video_joined"
-        | "video_left";
+        | "video_left"
+        | "request_escalated";
       submission_mode: "push" | "pr";
       survey_status: "draft" | "published" | "closed";
       survey_type: "assign_all" | "specific" | "peer";
@@ -15601,6 +16725,7 @@ export const Constants = {
       ],
       help_queue_type: ["text", "video", "in_person"],
       help_request_creation_notification: ["all", "only_active_queue", "none"],
+      help_request_escalation_source: ["staff", "student"],
       help_request_resolution_status: ["self_solved", "staff_helped", "peer_helped", "no_time", "other"],
       help_request_status: ["open", "in_progress", "resolved", "closed"],
       location_type: ["remote", "in_person", "hybrid"],
@@ -15625,7 +16750,8 @@ export const Constants = {
         "message_sent",
         "request_resolved",
         "video_joined",
-        "video_left"
+        "video_left",
+        "request_escalated"
       ],
       submission_mode: ["push", "pr"],
       survey_status: ["draft", "published", "closed"],

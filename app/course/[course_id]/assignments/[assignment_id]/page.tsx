@@ -1,4 +1,6 @@
 "use client";
+import RepoLink from "@/components/ui/link";
+import { repoWebUrl, useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import LinkAccount from "@/components/github/link-account";
 import ResendOrgInvitation from "@/components/github/resend-org-invitation";
@@ -12,11 +14,12 @@ import { SurveyStatusBanner } from "@/components/ui/survey-status-banner";
 import { useAssignmentController } from "@/hooks/useAssignment";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { isOwnRepositoryForAssignment } from "@/lib/ownRepositoryForAssignment";
-import { useCourseController } from "@/hooks/useCourseController";
+import { useCourse, useCourseController } from "@/hooks/useCourseController";
 import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
 import { useFindTableControllerValue, useListTableControllerValues } from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
 import {
+  CourseWithFeatures,
   Repository,
   SelfReviewSettings,
   SubmissionWithGraderResultsAndReview,
@@ -35,6 +38,13 @@ import { CommitHistoryDialog } from "./commitHistory";
 import ManageGroupWidget from "./manageGroupWidget";
 import PrSubmissionPanel from "./prSubmissionPanel";
 import { graderResultIndicatesFailure } from "@/lib/graderResultStatus";
+import { WorkspaceStatus } from "@/components/workspace/WorkspaceStatus";
+import {
+  createWorkspaceClient,
+  isWorkspaceGitProvider,
+  shouldShowWorkspace,
+  workspaceRepoKey
+} from "@/lib/workspaceStatus";
 
 /**
  * Autograder-score label for one row of the submission history.
@@ -97,6 +107,7 @@ export default function AssignmentPage() {
   const { private_profile_id, isReadOnly } = useClassProfiles();
   const { role: enrollment } = useClassProfiles();
   const { assignment } = useAssignmentController();
+  const repoHost = useRepoWebHost(assignment.git_provider);
   const { repositories: repositoriesController, assignmentGroupsWithMembers, course } = useCourseController();
   const autograderData = useRef<Database["public"]["Functions"]["get_submissions_limits"]["Returns"] | null>(null);
   type AssignmentGroup = (typeof assignmentGroupsWithMembers.rows)[number];
@@ -170,6 +181,22 @@ export default function AssignmentPage() {
   const submissions = submissionsData?.data;
   const autograder = autograderData.current;
 
+  // Open in Coder (#1095): a student's Forgejo or GitHub repository, in a course with Cloud
+  // Workspaces on. workspace-open checks enrollment and the repository on the server; this only
+  // decides whether to offer it. Not while staff view as a student: the requests would carry the
+  // staff session and act on the staff member's own repository, not the student's.
+  const workspaceClient = useMemo(() => createWorkspaceClient(createClient()), []);
+  // useCourse(), not the controller's course: it re-renders when the flag changes.
+  const liveCourse = useCourse() as CourseWithFeatures;
+  const repoKey = workspaceRepoKey(repositories);
+  const showWorkspace = shouldShowWorkspace({
+    isReadOnly,
+    role: enrollment?.role,
+    assignmentGitProvider: assignment?.git_provider,
+    features: liveCourse.features,
+    repoKey
+  });
+
   const review_settings = assignment.assignment_self_review_settings;
   const timeZone = course?.time_zone || "America/New_York";
 
@@ -202,19 +229,20 @@ export default function AssignmentPage() {
     isPrMode;
   return (
     <Box p={4}>
-      <LinkAccount />
-      <ResendOrgInvitation />
+      <LinkAccount assignmentGitProvider={assignment.git_provider} />
+      <ResendOrgInvitation assignmentGitProvider={assignment.git_provider} />
       <Grid
         templateColumns={assignment.show_leaderboard ? { base: "1fr", lg: "1fr 320px" } : { base: "1fr", lg: "1fr" }}
         gap={4}
       >
-        <GridItem>
+        {/* minWidth 0 lets the title and due date wrap at 320px instead of widening the page. */}
+        <GridItem minWidth={0}>
           <Flex width="100%" alignItems={"center"}>
-            <Box>
+            <Box minWidth={0}>
               <Heading as="h1" size="lg">
                 {assignment.title}
               </Heading>
-              <HStack>
+              <HStack minWidth={0} flexWrap="wrap">
                 <AssignmentDueDate
                   assignment={assignment}
                   showLateTokenButton={true}
@@ -275,6 +303,16 @@ export default function AssignmentPage() {
               }
             />
           </Box>
+          {showWorkspace && (
+            <Box m={4}>
+              <WorkspaceStatus
+                key={repoKey}
+                assignmentId={Number(assignment_id)}
+                client={workspaceClient}
+                gitProvider={isWorkspaceGitProvider(assignment.git_provider) ? assignment.git_provider : undefined}
+              />
+            </Box>
+          )}
           <SelfReviewNotice
             review_settings={review_settings ?? ({} as SelfReviewSettings)}
             assignment={assignment}
@@ -374,10 +412,10 @@ export default function AssignmentPage() {
                   </Table.Cell>
                   <Table.Cell>
                     {submission.submitted_via === "pr" && submission.repository && submission.pr_number ? (
-                      <Link href={`https://github.com/${submission.repository}/pull/${submission.pr_number}`}>
+                      <RepoLink href={repoWebUrl(repoHost, submission.repository, `/pull/${submission.pr_number}`)}>
                         #{submission.pr_number}
                         {submission.sha ? ` (${submission.sha.slice(0, 7)})` : ""}
-                      </Link>
+                      </RepoLink>
                     ) : submission.submitted_via !== "manual" &&
                       submission.submitted_via !== "upload" &&
                       submission.sha &&
@@ -388,9 +426,9 @@ export default function AssignmentPage() {
                       // link that 404s. Excluding the known non-git channels rather than
                       // requiring via === "git" keeps legacy rows -- real pushes recorded before
                       // submitted_via existed, so NULL with a genuine sha -- still linking.
-                      <Link href={`https://github.com/${submission.repository}/commit/${submission.sha}`}>
+                      <RepoLink href={repoWebUrl(repoHost, submission.repository, `/commit/${submission.sha}`)}>
                         {submission.sha.slice(0, 7)}
-                      </Link>
+                      </RepoLink>
                     ) : submission.submitted_via === "manual" ? (
                       <span>Manual</span>
                     ) : (
