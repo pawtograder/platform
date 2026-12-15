@@ -2,14 +2,19 @@ import {
   createCS2000PolicyTemplate,
   createCS2100PolicyTemplate,
   createCS4130PolicyTemplate,
-  type GradebookColumnScaleV1
+  evaluateGradingPolicy,
+  parseGradingPolicy,
+  type GradebookColumnScaleV1,
+  type GradebookGradingPolicyV1
 } from "@/lib/gradebookGradingPolicy";
 import {
   buildTopicMatrix,
   collapsedRollupFor,
   distributionText,
   summarizeStatusCounts,
-  triageFiltersFor
+  triageFiltersFor,
+  type PolicyColumnLike,
+  type StudentTriage
 } from "@/lib/gradebookPolicyDisplay";
 
 const MET: GradebookColumnScaleV1 = {
@@ -146,5 +151,140 @@ describe("triageFiltersFor", () => {
     expect(cs2100).toContain("bonus_forfeited");
     expect(cs2100).not.toContain("capped");
     expect(cs2100).not.toContain("rescue_eligible");
+  });
+
+  test("evaluates custom JSON triage_filters (builtin override, column_count, grade_at_most, modifier_state)", () => {
+    const base = createCS2100PolicyTemplate();
+    const policy: GradebookGradingPolicyV1 = {
+      ...base,
+      triage_filters: [
+        { kind: "builtin", id: "base_top_unreachable", label: "Off track for A" },
+        { kind: "builtin", id: "danger", enabled: false },
+        {
+          kind: "column_count",
+          id: "two-low-topics",
+          label: "2+ topics below 70",
+          targets: ["topic-*"],
+          when: { op: "<", value: 70 },
+          min_count: 2
+        },
+        {
+          kind: "grade_at_most",
+          id: "c-or-below",
+          label: "Projected C or below",
+          metric: "headline",
+          grade: "C"
+        },
+        {
+          kind: "modifier_state",
+          id: "bump-earned",
+          label: "Lecture bump earned",
+          modifier_id: "lecture-activity-bump",
+          state: "earned"
+        }
+      ]
+    };
+    const parsed = parseGradingPolicy(policy);
+    expect(parsed.ok).toBe(true);
+
+    const cols: PolicyColumnLike[] = [
+      { id: 1, slug: "hw-1", name: "HW 1", max_score: 100, is_locked: true, scale: null, render_expression: null },
+      { id: 2, slug: "lab-1", name: "Lab 1", max_score: 100, is_locked: true, scale: null, render_expression: null },
+      {
+        id: 3,
+        slug: "codewalk-1",
+        name: "Codewalk 1",
+        max_score: 100,
+        is_locked: true,
+        scale: null,
+        render_expression: null
+      },
+      {
+        id: 4,
+        slug: "topic-1",
+        name: "Topic 1",
+        max_score: 100,
+        is_locked: true,
+        scale: null,
+        render_expression: null
+      },
+      {
+        id: 5,
+        slug: "topic-2",
+        name: "Topic 2",
+        max_score: 100,
+        is_locked: true,
+        scale: null,
+        render_expression: null
+      },
+      {
+        id: 6,
+        slug: "lecture-activities",
+        name: "Lecture Activities",
+        max_score: 100,
+        is_locked: true,
+        scale: null,
+        render_expression: null
+      }
+    ];
+    const filters = triageFiltersFor(policy, cols);
+    expect(filters.map((f) => f.id)).toEqual([
+      "all",
+      "base_top_unreachable",
+      "two-low-topics",
+      "c-or-below",
+      "bump-earned"
+    ]);
+    expect(filters[1].label).toBe("Off track for A");
+
+    const evalA = evaluateGradingPolicy(
+      policy,
+      cols.map((c) => ({ slug: c.slug!, name: c.name, max_score: c.max_score, is_locked: c.is_locked })),
+      { "hw-1": 65, "lab-1": 65, "codewalk-1": 65, "topic-1": 60, "topic-2": 68, "lecture-activities": 85 }
+    );
+    const student: StudentTriage = {
+      evaluation: evalA,
+      scaledDanger: false,
+      scaledWarning: false,
+      missing: false,
+      valuesBySlug: new Map([
+        ["topic-1", { score: 60 }],
+        ["topic-2", { score: 68 }]
+      ])
+    };
+    expect(filters.find((f) => f.id === "two-low-topics")!.test(student)).toBe(true);
+    expect(filters.find((f) => f.id === "c-or-below")!.test(student)).toBe(true);
+    expect(filters.find((f) => f.id === "bump-earned")!.test(student)).toBe(true);
+  });
+
+  test("rejects invalid custom triage_filters in parseGradingPolicy and reports unknown target globs", () => {
+    const base = createCS2100PolicyTemplate();
+    expect(
+      parseGradingPolicy({
+        ...base,
+        triage_filters: [{ kind: "grade_at_most", id: "bad", label: "Bad", grade: "Z" }]
+      }).ok
+    ).toBe(false);
+    expect(
+      parseGradingPolicy({
+        ...base,
+        triage_filters: [{ kind: "modifier_state", id: "bad-mod", label: "Bad", modifier_id: "nope", state: "earned" }]
+      }).ok
+    ).toBe(false);
+    const withUnknown: GradebookGradingPolicyV1 = {
+      ...base,
+      triage_filters: [
+        {
+          kind: "column_count",
+          id: "ghost",
+          label: "Ghost",
+          targets: ["does-not-exist-*"],
+          when: { status: "missing" },
+          min_count: 1
+        }
+      ]
+    };
+    const ev = evaluateGradingPolicy(withUnknown, [], {});
+    expect(ev.unknownSlugs).toContain("does-not-exist-*");
   });
 });

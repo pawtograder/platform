@@ -348,6 +348,102 @@ export function resolveInstructorDisplay(
   };
 }
 
+export const BUILTIN_TRIAGE_FILTER_IDS = [
+  "base_top_unreachable",
+  "modifier_dependent",
+  "capped",
+  "bonus_forfeited",
+  "rescue_eligible",
+  "danger",
+  "warning",
+  "missing_closed"
+] as const;
+export type BuiltinTriageFilterId = (typeof BUILTIN_TRIAGE_FILTER_IDS)[number];
+
+const TriageBuiltinFilterSchema = z.object({
+  kind: z.literal("builtin"),
+  id: z.enum(BUILTIN_TRIAGE_FILTER_IDS),
+  label: nonBlank.optional(),
+  enabled: z.boolean().optional()
+});
+
+const TriageColumnConditionSchema = z.union([
+  z.object({ op: z.enum([">=", "<=", "==", ">", "<"]), value: finiteNumber }),
+  z.object({ status: z.enum(["missing", "blank", "closed_blank", "excused", "scored"]) }),
+  z.object({ tone: z.enum(SCALE_TONES) })
+]);
+
+const TriageColumnCountFilterSchema = z
+  .object({
+    kind: z.literal("column_count"),
+    id: nonBlank,
+    label: nonBlank,
+    targets: z.array(slugPattern).min(1),
+    when: TriageColumnConditionSchema,
+    min_count: z.number().int().min(0).optional(),
+    max_count: z.number().int().min(0).optional(),
+    enabled: z.boolean().optional()
+  })
+  .superRefine((filter, ctx) => {
+    if (filter.id === "all") {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["id"], message: '"all" is reserved' });
+    }
+    if (filter.min_count === undefined && filter.max_count === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["min_count"],
+        message: "Provide min_count, max_count, or both"
+      });
+    }
+    if (filter.min_count !== undefined && filter.max_count !== undefined && filter.min_count > filter.max_count) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["min_count"],
+        message: "min_count cannot exceed max_count"
+      });
+    }
+  });
+
+const TriageGradeThresholdFilterSchema = z
+  .object({
+    kind: z.enum(["grade_at_most", "grade_at_least"]),
+    id: nonBlank,
+    label: nonBlank,
+    /** Which evaluated grade to compare. Default `"headline"`. */
+    metric: z.enum(["headline", "base", "earned"]).optional(),
+    grade: nonBlank,
+    enabled: z.boolean().optional()
+  })
+  .superRefine((filter, ctx) => {
+    if (filter.id === "all") {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["id"], message: '"all" is reserved' });
+    }
+  });
+
+const TriageModifierStateFilterSchema = z
+  .object({
+    kind: z.literal("modifier_state"),
+    id: nonBlank,
+    label: nonBlank,
+    modifier_id: nonBlank,
+    state: z.enum(["earned", "available", "forfeited"]),
+    enabled: z.boolean().optional()
+  })
+  .superRefine((filter, ctx) => {
+    if (filter.id === "all") {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["id"], message: '"all" is reserved' });
+    }
+  });
+
+export const GradebookTriageFilterV1Schema = z.union([
+  TriageBuiltinFilterSchema,
+  TriageColumnCountFilterSchema,
+  TriageGradeThresholdFilterSchema,
+  TriageModifierStateFilterSchema
+]);
+
+export type GradebookTriageFilterV1 = z.infer<typeof GradebookTriageFilterV1Schema>;
+
 export const GradebookGradingPolicyV1Schema = z
   .object({
     version: z.literal(1),
@@ -356,6 +452,11 @@ export const GradebookGradingPolicyV1Schema = z
     fallback_grade: nonBlank.optional(),
     /** Optional instructor table presentation preferences. */
     instructor_display: GradebookInstructorDisplayV1Schema.optional(),
+    /**
+     * Optional instructor triage chip configuration. When omitted, chips derive automatically
+     * from the policy's modifiers and the gradebook's column scales.
+     */
+    triage_filters: z.array(GradebookTriageFilterV1Schema).optional(),
     shared_retake_budgets: z.array(RetakeBudgetSchema).optional(),
     modifiers: z.array(GradebookModifierV1Schema),
     tiers: z.array(TierSchema).min(1)
@@ -415,6 +516,32 @@ export const GradebookGradingPolicyV1Schema = z
           code: z.ZodIssueCode.custom,
           path: ["modifiers", i, "target_dimension_id"],
           message: `no requirement has dimension_id "${modifier.target_dimension_id}"`
+        });
+      }
+    });
+    const fallbackGrade = policy.fallback_grade ?? "F";
+    const triageIds = new Set<string>();
+    (policy.triage_filters ?? []).forEach((filter, i) => {
+      if (triageIds.has(filter.id)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["triage_filters", i, "id"], message: "duplicate id" });
+      }
+      triageIds.add(filter.id);
+      if (
+        (filter.kind === "grade_at_most" || filter.kind === "grade_at_least") &&
+        !grades.has(filter.grade) &&
+        filter.grade !== fallbackGrade
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["triage_filters", i, "grade"],
+          message: `"${filter.grade}" is not a tier grade or fallback grade`
+        });
+      }
+      if (filter.kind === "modifier_state" && !modifierIds.has(filter.modifier_id)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["triage_filters", i, "modifier_id"],
+          message: `unknown modifier "${filter.modifier_id}"`
         });
       }
     });
@@ -624,6 +751,26 @@ function globToRegExp(pattern: string): RegExp {
     else re += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
   }
   return new RegExp(`^${re}$`);
+}
+
+/** Expand exact slugs and `*` globs against a list of known column slugs. */
+export function expandSlugPatterns(
+  patterns: readonly string[],
+  knownSlugs: readonly string[]
+): { slugs: string[]; unknown: string[] } {
+  const known = new Set(knownSlugs);
+  const slugs = new Set<string>();
+  const unknown = new Set<string>();
+  for (const pattern of patterns) {
+    const matching = isGlob(pattern)
+      ? knownSlugs.filter((slug) => globToRegExp(pattern).test(slug))
+      : known.has(pattern)
+        ? [pattern]
+        : [];
+    for (const slug of matching) slugs.add(slug);
+    if (!matching.length) unknown.add(pattern);
+  }
+  return { slugs: [...slugs], unknown: [...unknown] };
 }
 
 function makeSlugExpander(columns: GradingPolicyColumn[]): Context["expand"] {
@@ -1783,6 +1930,11 @@ function evaluateStudentPolicy(
   const { policy, baseItems, budgets } = ctx;
   const projectionMode = options.projectionMode ?? policy.bonus_projection_mode;
   const fallback = policy.fallback_grade ?? "F";
+  for (const filter of policy.triage_filters ?? []) {
+    if (filter.kind === "column_count") {
+      for (const u of ctx.expand(filter.targets).unknown) ctx.unknown.add(u);
+    }
+  }
 
   // ---- resolve modifiers
   const earnedEligibleById = new Map<string, boolean>();

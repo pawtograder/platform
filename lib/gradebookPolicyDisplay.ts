@@ -5,12 +5,15 @@
  */
 import {
   columnScaleOrNull,
+  expandSlugPatterns,
   inferScaleFromRenderExpression,
   resolveScaleEntry,
+  type BuiltinTriageFilterId,
   type GradebookColumnScaleEntry,
   type GradebookColumnScaleV1,
   type GradebookGradingPolicyV1,
   type GradebookModifierV1,
+  type GradebookTriageFilterV1,
   type GradingPolicyColumn,
   type GradingPolicyEvaluation,
   type GradingPolicyStudentValue,
@@ -406,18 +409,11 @@ export type StudentTriage = {
   scaledWarning: boolean;
   /** Some column is marked missing. */
   missing: boolean;
+  /** Per-slug cell values, used by custom `column_count` triage filters. */
+  valuesBySlug?: ReadonlyMap<string, StudentCellValue>;
 };
 
-export type TriageFilterId =
-  | "all"
-  | "base_top_unreachable"
-  | "modifier_dependent"
-  | "capped"
-  | "bonus_forfeited"
-  | "rescue_eligible"
-  | "danger"
-  | "warning"
-  | "missing_closed";
+export type TriageFilterId = "all" | BuiltinTriageFilterId | (string & {});
 
 export type TriageFilter = {
   id: TriageFilterId;
@@ -474,6 +470,139 @@ export const TRIAGE_FILTERS: TriageFilter[] = [
   }
 ];
 
+const BUILTIN_FILTER_BY_ID = new Map<string, TriageFilter>(TRIAGE_FILTERS.map((f) => [f.id, f]));
+
+/** The built-in triage filter specs that apply automatically to a policy (excluding `"all"`). */
+export function defaultTriageFilterSpecs(policy: GradebookGradingPolicyV1): GradebookTriageFilterV1[] {
+  const mods = policy.modifiers;
+  const hasCap = mods.some((m) => m.kind === "cap");
+  const hasRescue = mods.some((m) => m.kind === "rescue");
+  const hasBonus = mods.some((m) => m.kind === "bonus_step" || m.kind === "bonus_dimension");
+  const hasLifting = hasBonus || hasRescue;
+  return TRIAGE_FILTERS.filter((f) => {
+    if (f.id === "all") return false;
+    if (!f.needsPolicy) return true;
+    if (f.id === "capped") return hasCap;
+    if (f.id === "rescue_eligible") return hasRescue;
+    if (f.id === "bonus_forfeited") return hasBonus;
+    if (f.id === "modifier_dependent") return hasLifting;
+    return true;
+  }).map((f) => ({ kind: "builtin" as const, id: f.id as BuiltinTriageFilterId }));
+}
+
+function compareScore(score: number, op: ">=" | "<=" | "==" | ">" | "<", value: number): boolean {
+  switch (op) {
+    case ">=":
+      return score >= value;
+    case "<=":
+      return score <= value;
+    case "==":
+      return score === value;
+    case ">":
+      return score > value;
+    case "<":
+      return score < value;
+  }
+}
+
+function compileConfiguredTriageFilter(
+  spec: GradebookTriageFilterV1,
+  policy: GradebookGradingPolicyV1,
+  columns: readonly PolicyColumnLike[] | undefined
+): TriageFilter | null {
+  if (spec.enabled === false) return null;
+  if (spec.kind === "builtin") {
+    const base = BUILTIN_FILTER_BY_ID.get(spec.id);
+    if (!base) return null;
+    return spec.label ? { ...base, label: spec.label } : base;
+  }
+  if (spec.kind === "modifier_state") {
+    return {
+      id: spec.id,
+      label: spec.label,
+      needsPolicy: true,
+      test: (t) => !!t.evaluation?.modifiers.some((m) => m.id === spec.modifier_id && m.state === spec.state)
+    };
+  }
+  if (spec.kind === "grade_at_most" || spec.kind === "grade_at_least") {
+    const ladder = [...policy.tiers.map((tier) => tier.grade), policy.fallback_grade ?? "F"];
+    const targetRank = ladder.indexOf(spec.grade);
+    const metric = spec.metric ?? "headline";
+    return {
+      id: spec.id,
+      label: spec.label,
+      needsPolicy: true,
+      test: (t) => {
+        if (!t.evaluation || targetRank === -1) return false;
+        const actual =
+          metric === "base"
+            ? t.evaluation.baseHeadlineGrade
+            : metric === "earned"
+              ? t.evaluation.earnedGrade
+              : t.evaluation.headlineGrade;
+        const actualRank = ladder.indexOf(actual);
+        if (actualRank === -1) return false;
+        // Lower rank index = better grade (0 is top tier).
+        return spec.kind === "grade_at_most" ? actualRank >= targetRank : actualRank <= targetRank;
+      }
+    };
+  }
+  if (spec.kind !== "column_count") return null;
+  const slugList = (columns ?? []).map((c) => c.slug).filter((s): s is string => !!s);
+  const colBySlug = new Map(
+    (columns ?? [])
+      .filter((c): c is PolicyColumnLike & { slug: string } => !!c.slug)
+      .map((c) => [c.slug, { col: c, scale: scaleForColumn(c) }])
+  );
+  const matchedSlugs = expandSlugPatterns(spec.targets, slugList).slugs;
+  return {
+    id: spec.id,
+    label: spec.label,
+    needsPolicy: false,
+    test: (t) => {
+      if (!t.valuesBySlug) return false;
+      let count = 0;
+      for (const slug of matchedSlugs) {
+        const entry = colBySlug.get(slug);
+        if (!entry) continue;
+        const v = t.valuesBySlug.get(slug);
+        const isExcused = !!v?.is_excused;
+        const score = v?.score ?? null;
+        if ("status" in spec.when) {
+          switch (spec.when.status) {
+            case "excused":
+              if (isExcused) count++;
+              break;
+            case "missing":
+              if (!isExcused && (v?.is_missing || (entry.col.is_locked && score == null))) count++;
+              break;
+            case "closed_blank":
+              if (!isExcused && entry.col.is_locked && score == null) count++;
+              break;
+            case "blank":
+              if (!isExcused && score == null) count++;
+              break;
+            case "scored":
+              if (!isExcused && score != null) count++;
+              break;
+          }
+        } else if ("tone" in spec.when) {
+          if (!isExcused && score != null && resolveScaleEntry(entry.scale, score)?.tone === spec.when.tone) {
+            count++;
+          }
+        } else {
+          if (!isExcused && !v?.is_missing && score != null && compareScore(score, spec.when.op, spec.when.value)) {
+            count++;
+          }
+        }
+      }
+      if (spec.min_count !== undefined && count < spec.min_count) return false;
+      if (spec.max_count !== undefined && count > spec.max_count) return false;
+      return true;
+    }
+  };
+}
+
 export type CollapsedRollup<C> = { kind: "column"; column: C } | { kind: "counts" } | { kind: "graded" } | null;
 
 /**
@@ -510,16 +639,27 @@ export function collapsedRollupFor<C extends ScaledColumnLike & { id: number }>(
 }
 
 /**
- * The filters to offer. Passing the active policy automatically hides modifier-specific chips
- * (such as Capped or Rescue eligible) when the policy does not define that modifier kind;
- * passing a boolean preserves the legacy all-or-scale-only filter list.
+ * The filters to offer. When `policy.triage_filters` is configured, renders `"all"` plus those
+ * filters (supporting built-in overrides and custom `column_count`, `grade_at_most`,
+ * `grade_at_least`, and `modifier_state` chips). Otherwise hides modifier-specific built-in chips
+ * absent from the active policy; passing a boolean preserves the legacy all-or-scale-only list.
  */
-export function triageFiltersFor(policyOrHasPolicy: boolean | GradebookGradingPolicyV1 | null): TriageFilter[] {
+export function triageFiltersFor(
+  policyOrHasPolicy: boolean | GradebookGradingPolicyV1 | null,
+  columns?: readonly PolicyColumnLike[]
+): TriageFilter[] {
   if (typeof policyOrHasPolicy === "boolean") {
     return TRIAGE_FILTERS.filter((f) => policyOrHasPolicy || !f.needsPolicy);
   }
   if (!policyOrHasPolicy) {
     return TRIAGE_FILTERS.filter((f) => !f.needsPolicy);
+  }
+  if (policyOrHasPolicy.triage_filters !== undefined) {
+    const all = TRIAGE_FILTERS[0];
+    const configured = policyOrHasPolicy.triage_filters
+      .map((spec) => compileConfiguredTriageFilter(spec, policyOrHasPolicy, columns))
+      .filter((f): f is TriageFilter => f !== null);
+    return [all, ...configured];
   }
   const mods = policyOrHasPolicy.modifiers;
   const hasCap = mods.some((m) => m.kind === "cap");

@@ -15,9 +15,10 @@ import {
   type TopicMatrix
 } from "@/lib/gradebookPolicyDisplay";
 import type { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
-import { Box, chakra, Heading, HStack, Table, Text } from "@chakra-ui/react";
-import { useStudentGradebook } from "./studentGradebookContext";
+import { Box, chakra, Heading, HStack, Input, Table, Text } from "@chakra-ui/react";
+import { useState } from "react";
 import { StudentColumnValue } from "./studentColumnValue";
+import { useStudentGradebook } from "./studentGradebookContext";
 
 function hasColumnDependencies(column: GradebookColumn) {
   const deps = column.dependencies as { gradebook_columns?: number[] } | null;
@@ -35,6 +36,8 @@ function MatrixCell({
 }) {
   const { valueOf, whatIfEnabled } = useStudentGradebook();
   const whatIf = useGradebookWhatIf();
+  const [editingNumeric, setEditingNumeric] = useState(false);
+  const [draft, setDraft] = useState("");
   const scale = scaleForColumn(column);
   const v = valueOf(column.id);
   const entry = resolveScaleEntry(scale, v.score);
@@ -46,8 +49,9 @@ function MatrixCell({
   const label =
     entry?.label ??
     (v.score === null ? (v.is_missing ? "Missing" : v.is_excused ? "Excused" : "Upcoming") : numericLabel!);
-  const editable =
-    whatIfEnabled && isDiscreteScale(scale) && !hasColumnDependencies(column) && !v.isOverridden && !v.is_excused;
+  const baseEditable = whatIfEnabled && !hasColumnDependencies(column) && !v.isOverridden && !v.is_excused;
+  const editableDiscrete = baseEditable && isDiscreteScale(scale);
+  const editableNumeric = baseEditable && !scale;
   const palette = TONE_PALETTE[tone];
   const style = {
     minW: "2rem",
@@ -62,7 +66,72 @@ function MatrixCell({
   } as const;
   const name = `${topicName}, ${groupName}: ${label}${v.isWhatIf ? " (simulated)" : ""}`;
 
-  if (!editable || !scale) {
+  if (editableNumeric) {
+    const commit = (raw: string) => {
+      setEditingNumeric(false);
+      const trimmed = raw.trim();
+      if (trimmed === "") {
+        whatIf.clearGrade(column.id);
+        return;
+      }
+      const parsed = Number(trimmed);
+      if (!Number.isFinite(parsed)) return;
+      if (v.actual !== null && parsed === v.actual) {
+        whatIf.clearGrade(column.id);
+      } else {
+        whatIf.setWhatIfGrade(column.id, parsed, null);
+      }
+    };
+    if (editingNumeric) {
+      return (
+        <ReportBlock>
+          <Input
+            type="number"
+            size="2xs"
+            w="4.5rem"
+            textAlign="center"
+            value={draft}
+            autoFocus
+            aria-label={`Simulate score for ${topicName}, ${groupName}`}
+            onChange={(e) => setDraft(e.target.value)}
+            onBlur={(e) => commit(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                commit(draft);
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                setEditingNumeric(false);
+              }
+            }}
+          />
+        </ReportBlock>
+      );
+    }
+    return (
+      <ReportBlock>
+        <chakra.button
+          type="button"
+          cursor="pointer"
+          borderWidth="1px"
+          borderColor="transparent"
+          _hover={{ borderColor: `${palette}.emphasized` }}
+          _focusVisible={{ outline: "2px solid", outlineColor: "blue.focusRing", outlineOffset: "1px" }}
+          title={`${column.name}: ${label}. Click to simulate a score.`}
+          aria-label={`${name}. Click to simulate a score`}
+          onClick={() => {
+            setDraft(v.score != null ? String(v.score) : "");
+            setEditingNumeric(true);
+          }}
+          {...style}
+        >
+          <chakra.span aria-hidden="true">{glyph}</chakra.span>
+        </chakra.button>
+      </ReportBlock>
+    );
+  }
+
+  if (!editableDiscrete || !scale) {
     return (
       <ReportBlock>
         <chakra.span display="inline-block" textAlign="center" title={column.name} {...style}>
@@ -119,12 +188,15 @@ function StandingCell({ standing, attempts }: { standing: GradebookColumn | null
 }
 
 /**
- * Topics that recur across milestone groups (a code walk at every milestone), as one compact
- * table: a row per topic, a column per milestone, and the topic's standing last. With What-If on,
- * a cell can be clicked through the column's scale.
+ * Topics that recur across groups (e.g. a code walk at every milestone, or exam attempts across
+ * sessions), as one compact table: a row per topic, a column per group/attempt, and the topic's
+ * standing last. With What-If on, both scaled and numeric attempt cells can be simulated directly.
  */
 export function StudentTopicMatrix({ matrix }: { matrix: TopicMatrix<GradebookColumn> }) {
   const { whatIfEnabled } = useStudentGradebook();
+  const hasScaledAttempt = matrix.rows.some((r) => r.attempts.some((a) => scaleForColumn(a) !== null));
+  const heading = hasScaledAttempt ? "Recurring requirements" : "Topic attempts";
+  const subtitle = hasScaledAttempt ? "Topic × milestone" : "Topic × attempt";
   return (
     <Box
       as="section"
@@ -147,10 +219,11 @@ export function StudentTopicMatrix({ matrix }: { matrix: TopicMatrix<GradebookCo
         flexWrap="wrap"
       >
         <Heading as="h2" size="xs" id="gradebook-topic-matrix-heading">
-          Recurring requirements
+          {heading}
         </Heading>
         <Text fontSize="xs" color="fg.muted">
-          Topic × milestone{whatIfEnabled ? " · click a cell to simulate" : ""}
+          {subtitle}
+          {whatIfEnabled ? " · click a cell to simulate" : ""}
         </Text>
       </HStack>
       <Box overflowX="auto">
@@ -194,7 +267,9 @@ export function StudentTopicMatrix({ matrix }: { matrix: TopicMatrix<GradebookCo
                           <chakra.span color="fg.muted" aria-hidden="true">
                             —
                           </chakra.span>
-                          <chakra.span srOnly>Not part of this milestone</chakra.span>
+                          <chakra.span srOnly>
+                            {hasScaledAttempt ? "Not part of this milestone" : "Not part of this group"}
+                          </chakra.span>
                         </>
                       ) : (
                         <HStack gap={1} justify="center">

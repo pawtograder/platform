@@ -122,14 +122,14 @@ import {
   LuGripVertical,
   LuGroup,
   LuLayers,
-  LuLayoutGrid,
   LuPencil,
   LuSparkles,
   LuTrash,
   LuX
 } from "react-icons/lu";
 import { TbEye, TbEyeOff, TbFilter } from "react-icons/tb";
-import { GradingPolicyDialog } from "./GradingPolicyDialog";
+import { GradebookConfigHistoryDialog } from "./GradebookConfigHistoryDialog";
+import { GradingPolicyDialog, type GradingPolicyDialogTab } from "./GradingPolicyDialog";
 import { InstructorTriageBar, useGradebookScales, useStudentTriage } from "./InstructorTriageBar";
 import { StudentProgressInspector } from "./StudentProgressInspector";
 import { ExpressionBuilder, shouldBlockSave } from "@/app/course/[course_id]/manage/gradebook/expressionBuilder";
@@ -2364,10 +2364,10 @@ function GradebookColumnHeader({
           <HStack gap={2} mt={0.5} justifyContent="space-between" w="100%" minW="fit-content">
             <HStack>
               {column.external_data && (
-                <Box position="relative" zIndex={100}>
+                <Box position="relative" zIndex={1}>
                   <Tooltip.Root lazyMount>
                     <Tooltip.Trigger asChild>
-                      <Box position="relative" zIndex={100}>
+                      <Box position="relative" zIndex={1}>
                         <Icon as={LuFile} size="sm" color="fg.info" />
                       </Box>
                     </Tooltip.Trigger>
@@ -2382,13 +2382,13 @@ function GradebookColumnHeader({
                 </Box>
               )}
               {column.instructor_only ? (
-                <Box position="relative" zIndex={10000}>
+                <Box position="relative" zIndex={1}>
                   <WrappedTooltip portalled content="Staff-only: hidden from students until released">
                     <Icon as={LucideInfo} size="sm" color="purple.500" />
                   </WrappedTooltip>
                 </Box>
               ) : column.score_expression ? (
-                <Box position="relative" zIndex={10000}>
+                <Box position="relative" zIndex={1}>
                   <WrappedTooltip
                     portalled
                     content="Visibility: Students see this value calculated based on released dependencies"
@@ -2397,19 +2397,19 @@ function GradebookColumnHeader({
                   </WrappedTooltip>
                 </Box>
               ) : hasMixedReleaseStatus ? (
-                <Box position="relative" zIndex={100}>
+                <Box position="relative" zIndex={1}>
                   <WrappedTooltip portalled content="Some students have released grades, others don't">
                     <Icon as={LucideInfo} size="sm" color="red.500" />
                   </WrappedTooltip>
                 </Box>
               ) : column.released ? (
-                <Box position="relative" zIndex={100}>
+                <Box position="relative" zIndex={1}>
                   <WrappedTooltip portalled content="Released to students">
                     <Icon as={FaLockOpen} size="sm" color="green.500" />
                   </WrappedTooltip>
                 </Box>
               ) : (
-                <Box position="relative" zIndex={100}>
+                <Box position="relative" zIndex={1}>
                   <WrappedTooltip portalled content="Not released to students">
                     <Icon as={FaLock} size="sm" color="orange.500" />
                   </WrappedTooltip>
@@ -2867,7 +2867,6 @@ function StudentNameCell({ uid }: { uid: string }) {
 }
 const MemoizedStudentNameCell = React.memo(StudentNameCell);
 export default function GradebookTable() {
-  const errorRole = useStaffErrorRole();
   const { course_id } = useParams();
   const students = useAllStudentRoles();
   const courseController = useCourseController();
@@ -2963,7 +2962,6 @@ export default function GradebookTable() {
 
   // State for collapsible groups - use base group name as key for stability
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
-  const [isAutoLayouting, setIsAutoLayouting] = useState(false);
   const [exportWithRenderExpressions, setExportWithRenderExpressions] = useState(false);
   const [isExportingCsv, setIsExportingCsv] = useState(false);
   const [activeDragColumnId, setActiveDragColumnId] = useState<string | null>(null);
@@ -3168,33 +3166,6 @@ export default function GradebookTable() {
     [forceRecalculation]
   );
 
-  const autoLayout = useCallback(async () => {
-    const supabase = createClient();
-
-    setIsAutoLayouting(true);
-    try {
-      const { error } = await supabase.rpc("gradebook_auto_layout", {
-        p_gradebook_id: gradebookController.gradebook_id
-      });
-
-      if (error) throw error;
-
-      toaster.create({
-        title: "Auto-layout complete",
-        description: "Successfully reorganized gradebook columns",
-        type: "success"
-      });
-    } catch (error) {
-      toaster.create({
-        title: "Auto-layout failed",
-        description: getUserFacingErrorMessage(error, { role: errorRole }),
-        type: "error"
-      });
-    } finally {
-      setIsAutoLayouting(false);
-    }
-  }, [errorRole, gradebookController]);
-
   const downloadGradebookCsv = useCallback(async () => {
     setIsExportingCsv(true);
     let csv: Awaited<ReturnType<typeof gradebookController.exportGradebook>>;
@@ -3335,7 +3306,7 @@ export default function GradebookTable() {
         cell: ({ row }) => {
           const name = profileIdToSectionData[row.original.id]?.classSection?.name ?? "No Section";
           return (
-            <WrappedTooltip content={name}>
+            <WrappedTooltip portalled content={name}>
               <Text fontSize="sm" truncate>
                 {name}
               </Text>
@@ -3364,7 +3335,7 @@ export default function GradebookTable() {
         cell: ({ row }) => {
           const name = profileIdToSectionData[row.original.id]?.labSection?.name ?? "No Lab Section";
           return (
-            <WrappedTooltip content={name}>
+            <WrappedTooltip portalled content={name}>
               <Text fontSize="sm" truncate>
                 {name}
               </Text>
@@ -3611,7 +3582,12 @@ export default function GradebookTable() {
     enabled: showTriage
   });
   const [triageFilterChoice, setTriageFilter] = useState<TriageFilterId>("all");
-  const activeTriageFilters = useMemo(() => triageFiltersFor(gradingPolicy), [gradingPolicy]);
+  const [policyDialogOpen, setPolicyDialogOpen] = useState(false);
+  const [policyDialogTab, setPolicyDialogTab] = useState<GradingPolicyDialogTab>("policy");
+  const activeTriageFilters = useMemo(
+    () => triageFiltersFor(gradingPolicy, gradebookColumns),
+    [gradingPolicy, gradebookColumns]
+  );
   const triageFilter: TriageFilterId =
     showTriage && activeTriageFilters.some((f) => f.id === triageFilterChoice) ? triageFilterChoice : "all";
   const studentProfiles = useMemo(() => {
@@ -4314,8 +4290,17 @@ export default function GradebookTable() {
           triage={triage}
           hasPolicy={gradingPolicy !== null}
           policy={gradingPolicy}
+          columns={gradebookColumns}
           active={triageFilter}
           onChange={setTriageFilter}
+          onConfigure={
+            canManageGradebook
+              ? () => {
+                  setPolicyDialogTab("triage");
+                  setPolicyDialogOpen(true);
+                }
+              : undefined
+          }
         />
       )}
       <GradebookPopoverProvider>
@@ -4409,7 +4394,7 @@ export default function GradebookTable() {
                         {colIdx === 0 && (collapsibleGroupKeys.length > 0 || topics.length > 0) && (
                           <HStack gap={1} justifyContent="flex-end" position="absolute" top={1} right={1} zIndex={22}>
                             {topicsEnabled && topics.length > 0 && (
-                              <WrappedTooltip content={topicView ? "Show groups" : "Show topics"}>
+                              <WrappedTooltip portalled content={topicView ? "Show groups" : "Show topics"}>
                                 <IconButton
                                   variant={topicView ? "subtle" : "ghost"}
                                   size="sm"
@@ -4422,23 +4407,8 @@ export default function GradebookTable() {
                                 </IconButton>
                               </WrappedTooltip>
                             )}
-                            {canManageGradebook && (
-                              <WrappedTooltip content="Auto-layout columns">
-                                <IconButton
-                                  variant="ghost"
-                                  size="sm"
-                                  onClick={autoLayout}
-                                  colorPalette="blue"
-                                  aria-label="Auto-layout columns"
-                                  disabled={isAutoLayouting}
-                                  _disabled={{ opacity: 0.5, cursor: "not-allowed" }}
-                                >
-                                  {isAutoLayouting ? <Spinner size="xs" /> : <Icon as={LuLayoutGrid} boxSize={3} />}
-                                </IconButton>
-                              </WrappedTooltip>
-                            )}
 
-                            <WrappedTooltip content="Expand all groups">
+                            <WrappedTooltip portalled content="Expand all groups">
                               <IconButton
                                 variant="ghost"
                                 size="sm"
@@ -4449,7 +4419,7 @@ export default function GradebookTable() {
                                 <Icon as={LuChevronDown} boxSize={3} />
                               </IconButton>
                             </WrappedTooltip>
-                            <WrappedTooltip content="Collapse all groups">
+                            <WrappedTooltip portalled content="Collapse all groups">
                               <IconButton
                                 variant="ghost"
                                 size="sm"
@@ -4889,7 +4859,15 @@ export default function GradebookTable() {
                     <Icon as={LuSparkles} mr={2} /> Suggest Topics
                   </Button>
                 )}
-                <GradingPolicyDialog />
+                <GradingPolicyDialog
+                  open={policyDialogOpen}
+                  onOpenChange={(next) => {
+                    setPolicyDialogOpen(next);
+                    if (!next) setPolicyDialogTab("policy");
+                  }}
+                  initialTab={policyDialogTab}
+                />
+                <GradebookConfigHistoryDialog />
                 <ImportGradebookColumn />
                 <AddColumnDialog />
               </>

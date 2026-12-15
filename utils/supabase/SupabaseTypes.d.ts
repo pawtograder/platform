@@ -15476,6 +15476,18 @@ export type Database = {
         Args: { p_a: string; p_b: string };
         Returns: number;
       };
+      gradebook_config_audit_history: {
+        Args: { p_before?: string; p_gradebook_id: number; p_limit?: number };
+        Returns: {
+          actor_name: string | null;
+          created_at: string;
+          id: number;
+          new: Json | null;
+          old: Json | null;
+          table_name: string;
+          user_id: string | null;
+        }[];
+      };
       gradebook_enable_column_groups: {
         Args: { p_class_id: number };
         Returns: number;

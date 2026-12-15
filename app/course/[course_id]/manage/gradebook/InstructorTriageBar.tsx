@@ -17,8 +17,9 @@ import {
   type TriageFilterId
 } from "@/lib/gradebookPolicyDisplay";
 import type { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
-import { Button, chakra, HStack, Text } from "@chakra-ui/react";
+import { Button, chakra, HStack, Icon, Text } from "@chakra-ui/react";
 import { useMemo } from "react";
+import { LuSlidersHorizontal } from "react-icons/lu";
 
 export type GradebookScales = ReadonlyMap<number, GradebookColumnScaleV1 | null>;
 
@@ -105,8 +106,10 @@ export function useStudentTriage({
         let scaledDanger = false;
         let scaledWarning = false;
         let missing = false;
+        const valuesBySlug = new Map<string, StudentCellValue>();
         for (const column of columns) {
           const value = values.get(column.id);
+          if (column.slug && value) valuesBySlug.set(column.slug, value);
           if (value?.is_excused) continue;
           if (value?.is_missing || (column.is_locked && value?.score == null)) {
             missing = true;
@@ -116,7 +119,7 @@ export function useStudentTriage({
           if (tone === "danger") scaledDanger = true;
           if (tone === "warning") scaledWarning = true;
         }
-        const triage = { evaluation, scaledDanger, scaledWarning, missing };
+        const triage = { evaluation, scaledDanger, scaledWarning, missing, valuesBySlug };
         cache.set(sid, { values, triage });
         result.set(sid, triage);
       }
@@ -142,17 +145,22 @@ export function InstructorTriageBar({
   triage,
   hasPolicy,
   policy,
+  columns,
   active,
-  onChange
+  onChange,
+  onConfigure
 }: {
   triage: Map<string, StudentTriage>;
   hasPolicy: boolean;
-  /** When supplied, hides modifier-specific chips (e.g. Capped, Rescue eligible) absent from the policy. */
+  /** When supplied, hides modifier-specific chips absent from the policy or uses `policy.triage_filters`. */
   policy?: GradebookGradingPolicyV1 | null;
+  columns?: GradebookColumn[];
   active: TriageFilterId;
   onChange: (id: TriageFilterId) => void;
+  /** When provided (gradebook managers), renders a Configure button to edit triage filter JSON. */
+  onConfigure?: () => void;
 }) {
-  const filters = triageFiltersFor(policy !== undefined ? policy : hasPolicy);
+  const filters = triageFiltersFor(policy !== undefined ? policy : hasPolicy, columns);
   const all = [...triage.values()];
   return (
     <HStack role="group" aria-label="Triage filters" gap={1.5} flexWrap="wrap" py={2} px={2}>
@@ -180,6 +188,19 @@ export function InstructorTriageBar({
           </Button>
         );
       })}
+      {onConfigure && (
+        <Button
+          size="2xs"
+          variant="ghost"
+          colorPalette="gray"
+          ms="auto"
+          onClick={onConfigure}
+          aria-label="Configure triage filters"
+        >
+          <Icon as={LuSlidersHorizontal} mr={1} />
+          Configure
+        </Button>
+      )}
     </HStack>
   );
 }

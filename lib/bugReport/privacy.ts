@@ -3041,6 +3041,15 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   gradebook_columns_set_topic: "none",
   gradebook_common_name_prefix: "none",
   gradebook_common_prefix_length: "none",
+  gradebook_config_audit_history: {
+    "$[*].id": "none",
+    "$[*].created_at": "none",
+    "$[*].table_name": "none",
+    "$[*].user_id": "none",
+    "$[*].actor_name": "name",
+    "$[*].old": "free_text",
+    "$[*].new": "free_text"
+  },
   gradebook_enable_column_groups: "none",
   gradebook_pluralize: "none",
   gradebook_require_instructor: "none",
