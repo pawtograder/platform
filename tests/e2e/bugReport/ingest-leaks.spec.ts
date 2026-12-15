@@ -205,6 +205,27 @@ test("D1 + D2: groups page, with the mentor alias embed", async ({ page }) => {
 
 test("D4: a help request created during recording arrives as a full-row broadcast", async ({ page }) => {
   await openRecorded(page, seed.instructor, seed.routes.manageOfficeHours);
+  // Wait for initial office-hours hydration (so RequestRow is mounted rather than the queue
+  // dashboard), the WebSocket subscriptions, AND the server-side DB leases that safe_broadcast
+  // checks before emitting (RealtimeChannelManager registers leases asynchronously after join).
+  const seededRequest = canariesOf("help_requests.request")[0];
+  await expect(page.getByText(seededRequest).filter({ visible: true }).first()).toBeVisible({ timeout: 30_000 });
+  await expect(
+    page.getByRole("img", { name: "Realtime connection status: All realtime connections active" })
+  ).toBeVisible({ timeout: 30_000 });
+  await expect
+    .poll(
+      async () => {
+        const { data } = await supabase
+          .from("realtime_channel_subscriptions")
+          .select("channel")
+          .in("channel", [`class:${seed.course.id}:staff`, `help_queues:${seed.course.id}`])
+          .gt("lease_expires_at", new Date().toISOString());
+        return new Set((data ?? []).map((r) => r.channel)).size;
+      },
+      { timeout: 30_000 }
+    )
+    .toBe(2);
   await settle(page);
   const before = await taintStats(page);
   const request = canarySentence();
@@ -220,6 +241,7 @@ test("D4: a help request created during recording arrives as a full-row broadcas
     anchors: [request.anchor]
   });
   await page.waitForFunction((v) => window.__bugReportTaint!.has(v), request.text, { timeout: 30_000 });
+  await expect(page.getByText(request.text).filter({ visible: true }).first()).toBeVisible({ timeout: 30_000 });
   const after = await taintStats(page);
   expect(after.ingest.broadcasts + after.ingest.responses).toBeGreaterThan(
     before.ingest.broadcasts + before.ingest.responses
