@@ -739,6 +739,13 @@ class Job implements SyncJob {
   async #mergeFile(change: HandoutChange, tags: SyncTags): Promise<string | null> {
     const student = this.#student.get(change.path);
     if (student?.type !== "blob" || !change.oldOid || !change.newOid) return null;
+    // Never text-merge across a symlink/regular-file boundary: if the student replaced a regular
+    // file with a symlink whose target matches the old handout bytes (or vice versa), a textual
+    // 3-way merge would silently turn regular file content into a symlink target (or vice versa).
+    const studentIsSymlink = student.mode === "120000";
+    if (studentIsSymlink !== (change.oldMode === "120000") || studentIsSymlink !== (change.newMode === "120000")) {
+      return null;
+    }
     const max = this.ctx.maxMergeBytes ?? DEFAULT_MAX_MERGE_BYTES;
     for (const oid of [student.sha, change.oldOid, change.newOid]) {
       const r = await runGitChecked({ op: "cat-file", gitDir: this.gitDir, object: oid, mode: "size" }, this.git);

@@ -1086,3 +1086,32 @@ gitTest("readLocalRef reads a packed ref as well as a loose one", async () => {
     await assertRejects(() => readLocalRef(repo.gitDir, "refs/remotes/student/other"), GitSyncError);
   });
 });
+
+gitTest("§5.1: an incomplete cached commit without its completion marker is re-fetched", async () => {
+  await GitFixture.with(async (fx) => {
+    const w = await world(fx, { before: { "a.txt": "a\n" }, after: { "a.txt": "b\n" } });
+    const cache = new TemplateCache(fx.templatesDir);
+    const cacheDir = cache.dirFor(T);
+    // Simulate a fetch killed after writing H's commit object loosely, before unpacking its tree
+    // or writing the completion marker.
+    await Deno.mkdir(cacheDir, { recursive: true });
+    const init = await runGit({ op: "init", gitDir: cacheDir }, { home: fx.root, remote: fx.remote(), log: () => {} });
+    assertEquals(init.code, 0);
+    const fanout = w.H.slice(0, 2);
+    const rest = w.H.slice(2);
+    await Deno.mkdir(`${cacheDir}/objects/${fanout}`, { recursive: true });
+    await Deno.copyFile(`${w.template.gitDir}/objects/${fanout}/${rest}`, `${cacheDir}/objects/${fanout}/${rest}`);
+    // Control: cat-file -e H^{commit} succeeds, yet H's tree is absent.
+    const exists = await runGit(
+      { op: "cat-file", gitDir: cacheDir, object: w.H, mode: "exists", peel: "commit" },
+      { home: fx.root, remote: fx.remote(), log: () => {} }
+    );
+    assertEquals(exists.code, 0);
+    // ensureCommits must NOT treat the unmarked commit as complete; analyze must recover and diff cleanly.
+    const analysis = await analyze(fx, w.input, { templateCache: cache });
+    assertEquals(verdicts(analysis.files), { "a.txt": "modified - write" });
+    // Now that the marker is written, a second call is a cache hit.
+    const second = await cache.ensureCommits(T, [w.H], { home: fx.root, remote: fx.remote(), log: () => {} });
+    assertEquals(second.outcomes.get(w.H), "present");
+  });
+});

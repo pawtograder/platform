@@ -995,6 +995,25 @@ gitTest("a handout-owned workflow is not written through a student's file at its
   });
 });
 
+gitTest("a student symlink replacing a regular file is not text-merged into a new symlink target", async () => {
+  await GitFixture.with(async (fx) => {
+    // Student replaced regular file `ref.txt` with a symlink whose target bytes happen to equal
+    // the previous handout's blob. Updating `ref.txt` in the handout must leave the symlink alone
+    // rather than merging the new regular-file content into a mode-120000 symlink target.
+    const w = await world(fx, {
+      before: { "ref.txt": "target/path", "other.txt": "1\n" },
+      after: { "ref.txt": "updated file contents\n", "other.txt": "2\n" },
+      student: (b) => ({ ...b, "ref.txt": { content: "target/path", mode: "120000" } })
+    });
+    const p = commitPlan((await sync(fx, w.input)).plan);
+    const tree = await w.student.lsTree(p.commit);
+    assertEquals(tree["ref.txt"]?.split(" ").slice(0, 2), ["120000", "blob"]);
+    assertEquals(await w.student.show(p.commit, "ref.txt"), "target/path");
+    assertEquals(await w.student.show(p.commit, "other.txt"), "2\n");
+    assertEquals(p.unresolved, [{ path: "ref.txt", reason: "content_differs" }]);
+  });
+});
+
 /** A student edit that merges cleanly with the handout's change to `t.txt`. */
 async function mergeWorld(fx: GitFixture): Promise<World> {
   return await world(fx, {
