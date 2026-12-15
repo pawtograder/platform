@@ -351,6 +351,9 @@ function hostileRequests(gitDir: string, bad: string): Array<[string, GitRequest
     ["push.commit", { op: "push", gitDir, repo: GOOD_REPO, commit: bad, branch: GOOD_BRANCH, expect: null }],
     ["push.branch", { op: "push", gitDir, repo: GOOD_REPO, commit: SHA_A, branch: bad, expect: null }],
     ["push.expect", { op: "push", gitDir, repo: GOOD_REPO, commit: SHA_A, branch: GOOD_BRANCH, expect: bad }],
+    ["push-delete.repo", { op: "push", gitDir, repo: bad, commit: null, branch: GOOD_BRANCH, expect: SHA_A }],
+    ["push-delete.branch", { op: "push", gitDir, repo: GOOD_REPO, commit: null, branch: bad, expect: SHA_A }],
+    ["push-delete.expect", { op: "push", gitDir, repo: GOOD_REPO, commit: null, branch: GOOD_BRANCH, expect: bad }],
     ["diff-tree.from", { op: "diff-tree", gitDir, from: bad, to: SHA_A, format: "raw" }],
     ["diff-tree.to", { op: "diff-tree", gitDir, from: SHA_A, to: bad, format: "numstat" }],
     ["ls-tree.treeish", { op: "ls-tree", gitDir, treeish: bad }],
@@ -433,6 +436,8 @@ Deno.test("runGit rejects hostile input in every request field without spawning"
     { op: "commit-tree", gitDir: "/j", tree: SHA_A, parents: [], message: "m", identity: ID, date: "@86400 +0000" },
     { op: "commit-tree", gitDir: "/j", tree: SHA_A, parents: [], message: "a\0b", identity: ID, date: DATE },
     { op: "fetch", gitDir: "/j", repo: GOOD_REPO, target: { kind: "sha", sha: SHA_A }, depth: 0 },
+    // A delete with no lease would remove whatever the branch holds; it cannot be spelled.
+    { op: "push", gitDir: "/j", repo: GOOD_REPO, commit: null, branch: GOOD_BRANCH, expect: null as unknown as string },
     { op: "fetch", gitDir: "/j", repo: GOOD_REPO, target: { kind: "sha", sha: SHA_A }, timeoutMs: -1 }
   ];
   for (const req of others) {
@@ -1257,6 +1262,39 @@ Deno.test(
   }
 );
 
+Deno.test(
+  {
+    name: "real git: a leased delete removes the branch only while it is at the expected head",
+    ignore: SKIP_REAL_GIT
+  },
+  async () => {
+    await withTempDir(async (root) => {
+      const [first, second] = await makeRemote(root, "org/student", [{ "a.txt": "one\n" }, { "a.txt": "two\n" }]);
+      const job = `${root}/jobs/1.git`;
+      await Deno.mkdir(`${root}/jobs`, { recursive: true });
+      const { ctx } = fileContext(root, `${root}/jobs`);
+      await runGitChecked({ op: "init", gitDir: job }, ctx);
+      await runGitChecked({ op: "fetch", gitDir: job, repo: "org/student", target: { kind: "sha", sha: second } }, ctx);
+      const base = { op: "push" as const, gitDir: job, repo: "org/student", branch: GOOD_BRANCH };
+      const head = () => lsRemoteSyncBranch({ gitDir: job, repo: "org/student", branch: GOOD_BRANCH }, ctx);
+      await runGitChecked({ ...base, commit: second, expect: null }, ctx);
+
+      // Someone moved the branch to `second` after we read `first`: the delete loses.
+      const stale = await runGit({ ...base, commit: null, expect: first }, ctx);
+      assertEquals(classifyGitFailure(stale)?.kind, "lease_rejected");
+      assertEquals(await head(), { sha: second }, "the branch is untouched");
+
+      // The true head: deleted.
+      await runGitChecked({ ...base, commit: null, expect: second }, ctx);
+      assertEquals(await head(), null);
+
+      // Already gone: also a lease rejection, not a silent success.
+      const gone = await runGit({ ...base, commit: null, expect: second }, ctx);
+      assertEquals(classifyGitFailure(gone)?.kind, "lease_rejected");
+    });
+  }
+);
+
 /**
  * The `.gitattributes` canary (spec §8.1, WP1 acceptance). The handout's tree names `evil` merge,
  * diff and filter drivers for every path. Driver definitions that would create the canary are
@@ -1527,15 +1565,19 @@ Deno.test("positionals follow -- in network argv, and the lease is spelled as th
     await runGit({ op: "push", gitDir: dir, repo: GOOD_REPO, commit: SHA_A, branch: GOOD_BRANCH, expect: SHA_B }, ctx);
     await runGit({ op: "fetch", gitDir: dir, repo: GOOD_REPO, target: { kind: "sha", sha: SHA_A }, depth: 1 }, ctx);
     await lsRemoteSyncBranch({ gitDir: dir, repo: GOOD_REPO, branch: GOOD_BRANCH }, ctx);
+    await runGit({ op: "push", gitDir: dir, repo: GOOD_REPO, commit: null, branch: GOOD_BRANCH, expect: SHA_B }, ctx);
     const tails = spawns.map((argv) => argv.slice(argv.indexOf("--")));
     assertEquals(tails, [
       ["--", url, `${SHA_A}:refs/heads/${GOOD_BRANCH}`],
       ["--", url, `${SHA_A}:refs/heads/${GOOD_BRANCH}`],
       ["--", url, SHA_A],
-      ["--", url, `refs/heads/${GOOD_BRANCH}`]
+      ["--", url, `refs/heads/${GOOD_BRANCH}`],
+      ["--", url, `:refs/heads/${GOOD_BRANCH}`]
     ]);
     assert(spawns[0].includes(`--force-with-lease=refs/heads/${GOOD_BRANCH}:`));
     assert(spawns[1].includes(`--force-with-lease=refs/heads/${GOOD_BRANCH}:${SHA_B}`));
+    // The delete is leased on the head it removes.
+    assert(spawns[4].includes(`--force-with-lease=refs/heads/${GOOD_BRANCH}:${SHA_B}`));
     // Production default: https only, built from owner/repo.
     const prod: GitContext = {
       home: dir,

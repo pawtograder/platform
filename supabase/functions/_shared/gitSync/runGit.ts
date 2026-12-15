@@ -165,14 +165,31 @@ interface LsRemoteRequest extends RequestBase {
   branch: string;
 }
 
-/** `push --force-with-lease` of one commit to one sync branch (§5.8). */
-export interface PushRequest extends RequestBase {
+/**
+ * `push --force-with-lease` of one commit to one sync branch (§5.8), or the deletion of that
+ * branch when `commit` is `null`.
+ */
+export type PushRequest = PushCommitRequest | PushDeleteRequest;
+
+interface PushCommitRequest extends RequestBase {
   op: "push";
   repo: string;
   commit: string;
   branch: string;
   /** Current branch head the push replaces, or `null` for "the branch must not exist". */
   expect: string | null;
+}
+
+/**
+ * Deletes `branch` only while it is still at `expect`. There is no unleased delete: a student
+ * commit pushed onto the branch after the caller read it makes git refuse with `lease_rejected`.
+ */
+interface PushDeleteRequest extends RequestBase {
+  op: "push";
+  repo: string;
+  commit: null;
+  branch: string;
+  expect: string;
 }
 
 /** `diff-tree -r -z --no-renames` between two tree-ish SHAs (§5.3). */
@@ -584,8 +601,13 @@ function buildInvocation(req: AnyGitRequest, ctx: GitContext): Invocation {
     case "push": {
       const url = remoteUrl(req.repo, remote);
       const branch = validateSyncBranch(req.branch);
-      const commit = validateSha(req.commit, "push commit");
-      const expect = validateLeaseExpectation(req.expect) ?? "";
+      // A delete (`:refs/heads/<branch>`) must name the head it removes; `null` there would be
+      // "delete only if absent", which git accepts and which means nothing.
+      const commit = req.commit === null ? "" : validateSha(req.commit, "push commit");
+      const expect =
+        req.commit === null
+          ? validateSha(req.expect, "push delete lease expectation")
+          : (validateLeaseExpectation(req.expect) ?? "");
       args = inRepo(
         "push",
         "--no-verify",
