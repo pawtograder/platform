@@ -118,8 +118,10 @@ git -C $TCACHE cat-file -e $H^{commit} || git -C $TCACHE fetch --depth=1 --no-ta
   nothing is shared, which is fine. Because the mutex is the only writer, any `*.lock` file found
   in a cache dir while holding the mutex was left by a killed git. Delete it before fetching.
   Otherwise one SIGKILL leaves that template unfetchable until the pod restarts.
-- A cache dir is evicted by LRU when `/work` passes 70 % of `sizeLimit`. A pod restart wipes
-  it, which is also fine.
+- A cache dir is evicted by LRU when `/work` passes 60 % of `sizeLimit`. A pod restart wipes
+  it, which is also fine. The other 40 % holds in-flight jobs: each may need a student repo and
+  a newly fetched template, both up to the size ceiling (§8.4), so the chart refuses
+  `concurrency × 2 × HANDOUT_SYNC_MAX_REPO_KIB` above it (2 × 2 × 2 GiB = 8 GiB of 20 GiB).
 - If `F` can't be fetched (history rewritten and GC'd), the job is retryable, and terminal
   `handout_base_missing` once `retry_count` reaches 5. It does not fall back to the empty tree.
   Today a missing `F` also fails the sync (`getRepoTree` throws), and falling back would open a

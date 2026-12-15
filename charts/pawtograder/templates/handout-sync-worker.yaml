@@ -84,10 +84,17 @@ the edge-functions pod follows from those two facts:
 {{- $ephemeralMi := add (div $workKib 1024) $tmpMi -}}
 {{- $resources := deepCopy $w.resources -}}
 {{- $_ := set $resources "requests" (merge (dict "ephemeral-storage" (printf "%dMi" $ephemeralMi)) ($resources.requests | default dict)) -}}
-{{- /* Two repos at the ceiling must fit with the cache already at the eviction
-       mark; otherwise the size check passes a job that then fills /work. */ -}}
-{{- if gt (mul (int64 $w.maxRepoKib) 2) (div (mul $workKib (sub 100 $evict)) 100) -}}
-{{- fail (printf "handoutSyncWorker.maxRepoKib=%v x 2 does not fit in the %d%% of workSizeLimit (%s) left above the cache eviction mark. A student repo and a template both at the ceiling would fill /work, and the kubelet would evict the pod with every other job on it. Raise workSizeLimit or lower maxRepoKib." $w.maxRepoKib (sub 100 $evict) $workLimit) -}}
+{{- /* Every in-flight job at the ceiling must fit with the cache already at the
+       eviction mark; otherwise the size check passes jobs that together fill
+       /work. Per job that is 2 x maxRepoKib: the student repo fetched into the
+       job's bare repo, plus its template fetched into the cache (the per-
+       template mutex serializes only fetches of the SAME template, so
+       `concurrency` jobs can each be pulling a different one). So:
+         concurrency x 2 x maxRepoKib <= workSizeLimit x (100 - workEvictPercent)%  */ -}}
+{{- $jobsKib := mul (int64 $w.maxRepoKib) 2 (int64 $w.concurrency) -}}
+{{- $headroomKib := div (mul $workKib (sub 100 $evict)) 100 -}}
+{{- if gt $jobsKib $headroomKib -}}
+{{- fail (printf "handoutSyncWorker.concurrency=%d x 2 x maxRepoKib=%d (%d MiB) does not fit in the %d%% of workSizeLimit=%s (%d MiB) left above the cache eviction mark (workEvictPercent=%d). Each in-flight job may hold a student repo and a newly fetched template, both at the ceiling; together they would fill /work, and the kubelet would evict the pod with every other job on it. Raise workSizeLimit, lower workEvictPercent, lower maxRepoKib, or lower concurrency (and add replicas)." (int $w.concurrency) (int64 $w.maxRepoKib) (div $jobsKib 1024) (sub 100 $evict) $workLimit (div $headroomKib 1024) $evict) -}}
 {{- end -}}
 
 {{- $secretFor := dict

@@ -269,13 +269,16 @@ accident, because maintenance.active defaults to false.
 {{- end -}}
 {{- end -}}
 {{- if $stateCM -}}
+{{- /* Mirrors maintenance.sh's STABLE_WRITERS; tests/render-guardrails.sh fails
+     when the two lists drift. */ -}}
 {{- $stable := list
       (dict "on" .Values.web.enabled "kind" "Deployment" "component" "web")
       (dict "on" .Values.rest.enabled "kind" "Deployment" "component" "rest")
       (dict "on" .Values.auth.enabled "kind" "Deployment" "component" "auth")
       (dict "on" .Values.storage.enabled "kind" "Deployment" "component" "storage")
       (dict "on" .Values.realtime.enabled "kind" "StatefulSet" "component" "realtime")
-      (dict "on" .Values.edgeFunctions.enabled "kind" "Deployment" "component" "functions") -}}
+      (dict "on" .Values.edgeFunctions.enabled "kind" "Deployment" "component" "functions")
+      (dict "on" .Values.handoutSyncWorker.enabled "kind" "Deployment" "component" "handout-sync-worker") -}}
 {{- range $w := $stable -}}
 {{- if $w.on -}}
 {{- $n := include "pawtograder.componentName" (dict "ctx" $ "component" $w.component) -}}

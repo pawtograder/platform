@@ -1950,9 +1950,13 @@ handoutSyncWorker:
   # disk. Exceeding sizeLimit evicts THIS pod only (its jobs redeliver after the
   # visibility timeout). The worker evicts cached templates by LRU above
   # workEvictPercent of this size (spec §5.1), so the gap between that and 100%
-  # is the headroom for in-flight job scratch.
+  # is the headroom for in-flight job scratch. Each job may hold a student repo
+  # and a newly fetched template, both up to maxRepoKib, so the chart refuses
+  #   concurrency x 2 x maxRepoKib > workSizeLimit x (100 - workEvictPercent)%
+  # Shipped: 2 x 2 x 2 GiB = 8 GiB against 40% of 20Gi = 8 GiB. Raising
+  # concurrency needs a larger workSizeLimit (or more replicas instead).
   workSizeLimit: 20Gi
-  workEvictPercent: 70
+  workEvictPercent: 60
   # /tmp is HOME for the Deno process. git children get the job directory as
   # HOME instead (spec §8.2), so this only needs room for Deno's own scratch.
   tmpSizeLimit: 256Mi
@@ -2004,7 +2008,7 @@ handoutSyncWorker:
   # HTTPS to public addresses (GitHub), nothing else. Ingress: the metrics port
   # from networkPolicy.monitoringNamespaceSelector when monitoring.enabled,
   # nothing otherwise. Independent of the release-wide networkPolicy.enabled,
-  # whose same-release rule excludes this pod. Requires a CNI that enforces
+  # whose allow rules exclude this pod only while this policy is enabled. Requires a CNI that enforces
   # NetworkPolicy.
   networkPolicy:
     enabled: true
@@ -2014,6 +2018,9 @@ handoutSyncWorker:
     # anything in externalCIDRs except these". An empty list would let the 443
     # rule reach every in-cluster HTTPS endpoint, so the chart refuses it.
     clusterCIDRs: []
+    # Catch-alls only: "0.0.0.0/0" and/or "::/0". Kubernetes rejects the policy
+    # if a private/cluster exception falls outside its parent CIDR, so the chart
+    # refuses a narrow range here; use cilium.enabled or extraEgress instead.
     externalCIDRs: ["0.0.0.0/0"]
     dns:
       namespace: kube-system
@@ -2759,6 +2766,7 @@ monitoring:
     handoutSyncDrainMessagesPerMinute: 0.5
     # Growth in handout_sync_dlq over an hour above which PawtograderHandoutSyncDLQGrowing
     # fires. Each message is a student repo that did not receive a handout update.
+    # 0 is honoured (alert on any new dead letter).
     handoutSyncDlqGrowthPerHour: 3
     # Fraction of handoutSyncWorker.workSizeLimit above which PawtograderHandoutSyncWorkDiskHigh
     # fires. Must sit above handoutSyncWorker.workEvictPercent, where the worker starts
