@@ -1,9 +1,10 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
-import { assertUserIsInstructorOrServiceRole, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
+import { assertUserHasCapabilityOrServiceRole, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 import { AssignmentCreateSolutionRepoRequest } from "../_shared/FunctionTypes.d.ts";
-import { createRepo, getFileFromRepo, syncRepoPermissions } from "../_shared/GitHubWrapper.ts";
+import { getFileFromRepo } from "../_shared/GitHubWrapper.ts";
+import { getGitProvider } from "../_shared/GitProvider.ts";
 import { resolveTemplateRepos } from "../_shared/GitHubSyncHelpers.ts";
 import { shouldSkipRealGithubForE2eFixture } from "../_shared/e2eGithubGuard.ts";
 import { parse } from "jsr:@std/yaml";
@@ -18,8 +19,8 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
   scope?.setTag("assignment_id", assignment_id.toString());
   scope?.setTag("class_id", class_id.toString());
 
-  // Allow both instructor users and service role (for admin scripts)
-  await assertUserIsInstructorOrServiceRole(class_id, req.headers.get("Authorization"));
+  // Allow holders of manage_assignments (instructors, and graders on a role that has it) and service role (for admin scripts)
+  await assertUserHasCapabilityOrServiceRole(class_id, "manage_assignments", req.headers.get("Authorization"));
 
   const adminSupabase = createClient<Database>(
     Deno.env.get("SUPABASE_URL")!,
@@ -29,7 +30,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
 
   const { data: assignment } = await adminSupabase
     .from("assignments")
-    .select("slug,classes(slug,github_org)")
+    .select("slug,git_provider,classes(slug,github_org)")
     .eq("id", assignment_id)
     .eq("class_id", class_id)
     .single();
@@ -37,6 +38,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
   if (!assignment) {
     throw new UserVisibleError("Assignment not found");
   }
+  // A Forgejo assignment keeps its grader repo on GitHub (D6), so it is created here like any other.
   if (!assignment.classes.slug) {
     throw new UserVisibleError("Class does not have a slug");
   }
@@ -45,12 +47,13 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
   if (!solutionRepoOrg) {
     throw new UserVisibleError("Class does not have a GitHub organization");
   }
-  await adminSupabase
-    .from("autograder")
-    .update({
-      grader_repo: `${solutionRepoOrg}/${solutionRepoName}`
-    })
-    .eq("id", assignment_id);
+  const { error: reservationError } = await adminSupabase.rpc("reserve_github_staff_repo", {
+    p_assignment_id: assignment_id,
+    p_class_id: class_id,
+    p_repository: `${solutionRepoOrg}/${solutionRepoName}`,
+    p_is_grader: true
+  });
+  if (reservationError) throw new UserVisibleError(reservationError.message, 400);
   const { solution: solutionTemplateRepo } = await resolveTemplateRepos(adminSupabase, class_id);
   scope.setTag("solution_template_repo", solutionTemplateRepo);
 
@@ -68,8 +71,8 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
     return { repo_name: solutionRepoName, org_name: solutionRepoOrg, skipped: true };
   }
 
-  await createRepo(solutionRepoOrg, solutionRepoName, solutionTemplateRepo, {}, scope);
-  await syncRepoPermissions(solutionRepoOrg, solutionRepoName, assignment.classes.slug, [], scope);
+  await getGitProvider().createRepo(solutionRepoOrg, solutionRepoName, solutionTemplateRepo, {}, scope);
+  await getGitProvider().syncRepoPermissions(solutionRepoOrg, solutionRepoName, assignment.classes.slug, [], scope);
   const graderConfig = await getFileFromRepo(`${solutionRepoOrg}/${solutionRepoName}`, "pawtograder.yml");
   const asObj = (await parse(graderConfig.content)) as Json;
   const { error: configError } = await adminSupabase
@@ -98,6 +101,11 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
   //
   // Reports rather than throwing: the rows are re-derivable from GitHub and the next handout
   // push recomputes them, so they must not fail solution-repo creation.
+  if (assignment.git_provider === "forgejo") {
+    // seedHandoutFileHashes reads the handout through GitHub's API, and this handout is on Forgejo.
+    console.log(`Not seeding handout file hashes for assignment ${assignment_id}: the handout is on Forgejo`);
+    return { repo_name: solutionRepoName, org_name: solutionRepoOrg };
+  }
   const { data: handoutTarget } = await adminSupabase
     .from("assignments")
     .select("template_repo, latest_template_sha")

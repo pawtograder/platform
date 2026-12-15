@@ -11,6 +11,7 @@ import type {
   UpdateMessageArgs,
   CreateChannelArgs,
   DeleteChannelArgs,
+  DeleteMessageArgs,
   CreateRoleArgs,
   DeleteRoleArgs,
   AddMemberRoleArgs,
@@ -28,6 +29,7 @@ import {
   DISCORD_UNKNOWN_GUILD
 } from "../_shared/DiscordErrorClassification.ts";
 import { freshMembershipHintAgeMs } from "../_shared/DiscordMembershipHint.ts";
+import { discussionMessageAfterSend, discussionThreadStillPostable } from "../_shared/DiscordDiscussionDelivery.ts";
 import { discordApiBase, isDiscordApiMocked } from "../_shared/DiscordApiBase.ts";
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
 import { waitUntilWithSentryFlush } from "../_shared/SentryInit.ts";
@@ -332,6 +334,17 @@ const DISCORD_UNKNOWN_MEMBER = 10007;
 
 /** Attempts for the membership-status write, which the caller has no way to retry. */
 const STATUS_WRITE_ATTEMPTS = 3;
+
+/**
+ * How many requeues a rate-limited envelope must survive before the limit is reported to Sentry.
+ *
+ * Below this, the backoff is doing its job and the operation still completes, so a report says only
+ * "Discord applied backpressure once" — which was 3776 events and the project's largest issue. At or
+ * above it, the limit has outlived several backoffs and is worth a human knowing about. Must stay
+ * under the `>= 5` dead-letter threshold, or a sustained limit would dead-letter without ever being
+ * reported.
+ */
+const RATE_LIMIT_REPORT_AFTER_RETRIES = 3;
 
 /**
  * Store a freshly created Discord invite, and return the URL the student will actually be given.
@@ -822,7 +835,7 @@ async function channelStillTrackedForClass(
  * Whether a channel-scoped message envelope is still safe to deliver.
  *
  * send_message and update_message carry no guild, only a channel id, and that id comes from one of TWO
- * places -- which is why this cannot simply be "is it in discord_channels":
+ * places -- which is why this cannot simply be "is it in discord_channels" (plus a third for updates):
  *
  *   - `discord_channels`, for the channels the worker created (office hours, regrades, scheduling,
  *     operations). clear_discord_tracking_for_class deletes these on a move, disconnect or archive.
@@ -830,6 +843,9 @@ async function channelStillTrackedForClass(
  *     settings page. Nothing tracks or clears it, so a discussion notification's channel is routinely
  *     absent from discord_channels. Dropping on tracked-ness alone would silently stop every
  *     discussion notification on the platform.
+ *   - for an update only (`messageId`), `discord_messages`: a message the class posted and still tracks,
+ *     whose topic was since unlinked from Discord (#1010). clear_discord_tracking_for_class deletes
+ *     these too.
  *
  * So the guard is the class's CURRENT SERVER first. That is the condition that actually matters: a
  * disconnect or an archive nulls discord_server_id and the guild becomes claimable by another course
@@ -837,7 +853,7 @@ async function channelStillTrackedForClass(
  * server this course does not control. The window is not a few seconds -- an envelope parked by the
  * circuit breaker can wake up to six hours later.
  *
- * A channel referenced by neither table is dropped as well: it belongs to a guild the class has left.
+ * A channel referenced by none of these is dropped as well: it belongs to a guild the class has left.
  * A move is only partly covered, because an instructor-typed discussion channel id survives one --
  * that is the same unvalidated-free-text problem the guild claim flow replaced for discord_server_id,
  * and it needs its own fix rather than a silent drop here.
@@ -848,7 +864,8 @@ async function channelStillTrackedForClass(
 async function messageEnvelopeStillDeliverable(
   adminSupabase: SupabaseClient<Database>,
   classId: number,
-  channelId: string
+  channelId: string,
+  messageId?: string
 ): Promise<boolean | null> {
   const { data: classRow, error: classError } = await adminSupabase
     .from("classes")
@@ -880,7 +897,136 @@ async function messageEnvelopeStillDeliverable(
     );
     return null;
   }
-  return topic !== null;
+  if (topic || !messageId) return topic !== null;
+
+  const { data: message, error: messageError } = await adminSupabase
+    .from("discord_messages")
+    .select("id")
+    .eq("class_id", classId)
+    .eq("discord_channel_id", channelId)
+    .eq("discord_message_id", messageId)
+    .maybeSingle();
+  if (messageError) {
+    console.warn(
+      `[messageEnvelopeStillDeliverable] Could not read tracked messages for class ${classId}:`,
+      messageError
+    );
+    return null;
+  }
+  return message !== null;
+}
+
+/**
+ * A discussion thread, read again for its queued Discord work (#1010): whether it is still a public,
+ * published question (the database queues only those, but the thread can change while the envelope
+ * waits), and when it last changed. Throws if it can't be read, so the envelope is retried instead of
+ * acting on a guess.
+ */
+async function readDiscussionThreadForDiscord(
+  adminSupabase: SupabaseClient<Database>,
+  threadId: number
+): Promise<{ postable: boolean; updated_at: string | null }> {
+  const { data, error } = await adminSupabase
+    .from("discussion_threads")
+    .select("instructors_only, draft, parent, updated_at")
+    .eq("id", threadId)
+    .maybeSingle();
+  if (error) throw new Error(`Could not read discussion thread ${threadId}: ${error.message}`, { cause: error });
+  return { postable: discussionThreadStillPostable(data), updated_at: data?.updated_at ?? null };
+}
+
+/**
+ * Whether a send or update for a discussion thread is dropped (#1010): the thread was made private,
+ * turned into a draft, merged or deleted while it waited.
+ */
+async function discussionEnvelopeDropped(
+  adminSupabase: SupabaseClient<Database>,
+  method: string,
+  resourceType: string | undefined,
+  resourceId: number | undefined
+): Promise<boolean> {
+  if (resourceType !== "discussion_thread" || !resourceId) return false;
+  if ((await readDiscussionThreadForDiscord(adminSupabase, resourceId)).postable) return false;
+  console.log(
+    `[processEnvelope] Dropping ${method} for discussion thread ${resourceId}; it is no longer a public question`
+  );
+  return true;
+}
+
+/**
+ * Delete a Discord message and its tracking row (#1010). A message already gone counts as deleted.
+ * Throws if either fails, so the caller retries the whole delete.
+ */
+async function deleteTrackedMessage(
+  adminSupabase: SupabaseClient<Database>,
+  message: { channel_id: string; message_id: string },
+  scope: Sentry.Scope
+): Promise<void> {
+  try {
+    await discord.deleteMessage(message, scope);
+  } catch (error) {
+    if (!isResourceGone(error)) throw error;
+    console.log(`[deleteTrackedMessage] Message ${message.message_id} is already gone`);
+  }
+  const { error } = await adminSupabase
+    .from("discord_messages")
+    .delete()
+    .eq("discord_message_id", message.message_id)
+    .eq("discord_channel_id", message.channel_id);
+  if (error) throw new Error(`Could not remove the tracking of message ${message.message_id}`, { cause: error });
+}
+
+/**
+ * Settle a discussion thread's message that is already on Discord (#1010). It is kept if it is the
+ * thread's tracked message and the thread is still a public question; otherwise it is deleted with its
+ * tracking row. Then the thread is queued again: the database updates the kept message, or posts the
+ * thread anew if it is a public question with no message (it may have been made public while this
+ * ran). Every step is safe to repeat, so on any failure the caller retries the whole check.
+ * `keep` is given when the caller already knows (right after a send); otherwise this reads it.
+ */
+async function recheckDiscussionMessage(
+  adminSupabase: SupabaseClient<Database>,
+  classId: number,
+  threadId: number,
+  message: { channel_id: string; message_id: string },
+  scope: Sentry.Scope,
+  keep?: boolean
+): Promise<"kept" | "deleted"> {
+  let kept = keep ?? false;
+  if (keep === undefined && (await readDiscussionThreadForDiscord(adminSupabase, threadId)).postable) {
+    const { data: own, error } = await adminSupabase
+      .from("discord_messages")
+      .select("id")
+      .eq("class_id", classId)
+      .eq("resource_type", "discussion_thread")
+      .eq("resource_id", threadId)
+      .eq("discord_message_id", message.message_id)
+      .maybeSingle();
+    if (error) throw new Error(`Could not read the tracking of message ${message.message_id}`, { cause: error });
+    kept = own !== null;
+  }
+  if (!kept) await deleteTrackedMessage(adminSupabase, message, scope);
+  const action = kept ? "updated" : "created";
+  const { error } = await adminSupabase.rpc("enqueue_discord_discussion_thread_message", {
+    p_thread_id: threadId,
+    p_action: action
+  });
+  if (error) throw new Error(`Could not queue the ${action} message for thread ${threadId}`, { cause: error });
+  return kept ? "kept" : "deleted";
+}
+
+/**
+ * Thrown when the work to retry is another envelope than the one that failed (#1010). After a
+ * discussion thread's message is sent, a failed check retries the check: retrying the send would post
+ * the message twice. processEnvelope's catch retries `envelope` in place of the one it was handling.
+ */
+class RetryInsteadError extends Error {
+  constructor(
+    readonly envelope: DiscordAsyncEnvelope,
+    cause: unknown
+  ) {
+    super(`Retrying ${envelope.method} in place of the failed envelope`, { cause });
+  }
 }
 
 /** The guild an envelope's work lands in, or undefined when it is not guild-scoped. */
@@ -1946,6 +2092,12 @@ export async function processEnvelope(
           }
         }
 
+        if (
+          await discussionEnvelopeDropped(adminSupabase, "send_message", envelope.resource_type, envelope.resource_id)
+        ) {
+          return true;
+        }
+
         // Check if a message already exists for this resource (handles race conditions)
         // If so, convert to an update operation instead of creating a duplicate
         if (envelope.resource_type && envelope.resource_id && envelope.class_id) {
@@ -2207,12 +2359,50 @@ export async function processEnvelope(
         const result = await discord.sendMessage(args, scope);
         console.log(`[processEnvelope] Successfully sent message, id=${result.id}, channel_id=${result.channel_id}`);
 
-        // Store message in discord_messages table if resource tracking is provided
-        // Uses RPC with upsert to handle both insert and update cases
-        console.log(
-          `[processEnvelope] Resource tracking check: resource_type=${envelope.resource_type}, resource_id=${envelope.resource_id}, class_id=${envelope.class_id}`
-        );
-        if (envelope.resource_type && envelope.resource_id && envelope.class_id) {
+        // A discussion thread's message is recorded, then checked against what happened to the thread
+        // during the send (#1010): made private, merged, edited, or another send for it recorded its
+        // own message first. If that fails, the check is retried, never the send: the message is out.
+        if (envelope.resource_type === "discussion_thread" && envelope.resource_id && envelope.class_id) {
+          const threadId = envelope.resource_id;
+          const classId = envelope.class_id;
+          const sent = { channel_id: result.channel_id, message_id: result.id };
+          try {
+            // A plain insert, not insert_discord_message's upsert: the thread's unique tracking row
+            // tells a second send in flight that it lost (23505).
+            const { error: trackError } = await adminSupabase.from("discord_messages").insert({
+              class_id: classId,
+              discord_message_id: sent.message_id,
+              discord_channel_id: sent.channel_id,
+              resource_type: "discussion_thread",
+              resource_id: threadId
+            });
+            if (trackError && trackError.code !== "23505") {
+              console.error(`[processEnvelope] Could not record the message for thread ${threadId}:`, trackError);
+              Sentry.captureException(trackError, scope);
+            }
+            const thread = trackError ? null : await readDiscussionThreadForDiscord(adminSupabase, threadId);
+            // queued_at survives requeues; the queue's own enqueued_at restarts with each one.
+            const next = discussionMessageAfterSend(thread, envelope.queued_at ?? meta.enqueued_at);
+            const outcome =
+              next === "keep"
+                ? "kept"
+                : await recheckDiscussionMessage(adminSupabase, classId, threadId, sent, scope, next === "update");
+            console.log(`[processEnvelope] Discussion thread ${threadId} after the send: ${outcome}`);
+          } catch (e) {
+            throw new RetryInsteadError(
+              {
+                method: "delete_message",
+                args: sent,
+                class_id: classId,
+                resource_type: "discussion_thread",
+                resource_id: threadId
+              },
+              e
+            );
+          }
+        } else if (envelope.resource_type && envelope.resource_id && envelope.class_id) {
+          // Store message in discord_messages table if resource tracking is provided
+          // Uses RPC with upsert to handle both insert and update cases
           console.log(
             `[processEnvelope] Storing message tracking via RPC: resource_type=${envelope.resource_type}, resource_id=${envelope.resource_id}, discord_message_id=${result.id}`
           );
@@ -2269,7 +2459,12 @@ export async function processEnvelope(
         // Only dropped on a definite `false`. `null` means the lookup itself failed, and swallowing a
         // notification on a database blip would be the worse error.
         if (envelope.class_id && args.channel_id) {
-          const deliverable = await messageEnvelopeStillDeliverable(adminSupabase, envelope.class_id, args.channel_id);
+          const deliverable = await messageEnvelopeStillDeliverable(
+            adminSupabase,
+            envelope.class_id,
+            args.channel_id,
+            args.message_id
+          );
           if (deliverable === false) {
             console.log(
               `[processEnvelope] Dropping update_message for channel ${args.channel_id}; class ${envelope.class_id} no longer uses the server it belongs to`
@@ -2293,7 +2488,7 @@ export async function processEnvelope(
               .single();
 
             if (!lookupError && messageRecord) {
-              resourceType = messageRecord.resource_type as "help_request" | "regrade_request";
+              resourceType = messageRecord.resource_type as "help_request" | "regrade_request" | "discussion_thread";
               resourceId = messageRecord.resource_id;
               classId = messageRecord.class_id;
               console.log(
@@ -2303,6 +2498,11 @@ export async function processEnvelope(
           } catch (e) {
             console.warn(`[processEnvelope] Could not look up message record for deep link:`, e);
           }
+        }
+
+        // A thread made private has its message deleted instead (#1010).
+        if (await discussionEnvelopeDropped(adminSupabase, "update_message", resourceType, resourceId)) {
+          return true;
         }
 
         // Add deep link URL to embed if we have resource tracking info
@@ -2367,8 +2567,44 @@ export async function processEnvelope(
           }
         }
 
-        await discord.updateMessage(args, scope);
+        try {
+          await discord.updateMessage(args, scope);
+        } catch (error) {
+          // A discussion thread's message deleted from Discord (#1010), by hand or by a delete whose
+          // tracking cleanup failed: its tracking goes and the thread is posted again if it is public.
+          if (!(resourceType === "discussion_thread" && resourceId && classId && isResourceGone(error))) throw error;
+          await recheckDiscussionMessage(adminSupabase, classId, resourceId, args, scope, false);
+        }
         console.log(`[processEnvelope] update_message completed successfully`);
+        return true;
+      }
+
+      case "delete_message": {
+        // A discussion thread's message (#1010): the thread was made private (queue_discussion_discord_deletes),
+        // or a check after a send failed. A discussion message is rechecked (recheckDiscussionMessage).
+        const args = envelope.args as DeleteMessageArgs;
+        console.log(
+          `[processEnvelope] Processing delete_message: message_id=${args.message_id}, channel_id=${args.channel_id}`
+        );
+        Sentry.addBreadcrumb({
+          message: `Deleting Discord message ${args.message_id} in channel ${args.channel_id}`,
+          level: "info"
+        });
+
+        if (envelope.resource_type === "discussion_thread" && envelope.resource_id && envelope.class_id) {
+          const outcome = await recheckDiscussionMessage(
+            adminSupabase,
+            envelope.class_id,
+            envelope.resource_id,
+            args,
+            scope
+          );
+          console.log(`[processEnvelope] Message ${args.message_id}: ${outcome}`);
+        } else {
+          await deleteTrackedMessage(adminSupabase, args, scope);
+        }
+
+        console.log(`[processEnvelope] delete_message completed successfully`);
         return true;
       }
 
@@ -3173,7 +3409,13 @@ export async function processEnvelope(
         );
       }
     }
-  } catch (error) {
+  } catch (caught) {
+    // An envelope named by RetryInsteadError is retried in this one's place; its cause decides how.
+    let error = caught;
+    if (caught instanceof RetryInsteadError) {
+      envelope = caught.envelope;
+      error = caught.cause;
+    }
     console.error(`[processEnvelope] Error processing envelope:`, error);
     console.trace(error);
 
@@ -3221,18 +3463,52 @@ export async function processEnvelope(
     const rt = detectRateLimit(error);
     console.log(`[processEnvelope] Rate limit detected: ${rt.isRateLimit}, retry_after: ${rt.retryAfter}`);
     scope.setTag("rate_limit", rt.isRateLimit ? "true" : "false");
-    // A rate limit that reaches here is backpressure, not a fault: the envelope is requeued below and
-    // the operation still happens. Filing it at `error` put a self-correcting 429 in the same bucket
-    // as a lost message and made the Discord worker look like it was failing when it was waiting.
-    // Still captured -- a sustained limit is worth seeing, and DiscordWrapper only propagates the ones
-    // too long to wait out -- but at a level that does not page.
-    if (rt.isRateLimit) scope.setLevel("warning");
-    const errorId = Sentry.captureException(error, scope);
-    console.log(`[processEnvelope] Recorded error with Sentry ID: ${errorId}`);
 
-    // Check retry count - if >= 5, send to DLQ instead of requeuing
+    // Needed before the capture decision below, so read it here rather than after.
     const currentRetryCount = envelope.retry_count ?? 0;
     console.log(`[processEnvelope] Current retry count: ${currentRetryCount}`);
+
+    // A rate limit that reaches here is backpressure, not a fault: the envelope is requeued below and
+    // the operation still happens. Filing it at `error` put a self-correcting 429 in the same bucket
+    // as a lost message and made the Discord worker look like it was failing when it was waiting, so
+    // it was dropped to `warning`.
+    //
+    // That was not enough. Reporting every 429 made this the single largest issue in the project —
+    // 3776 events, more than the next two combined — which is not "visible", it is the thing you
+    // scroll past to find real failures. The intent behind capturing was that a *sustained* limit is
+    // worth seeing, and a single 429 that the next requeue clears is not sustained by any reading.
+    //
+    // So capture on the same signal the code already uses to mean "this is not resolving itself":
+    // the envelope has come back at least RATE_LIMIT_REPORT_AFTER_RETRIES times and is still limited.
+    // A genuine sustained limit crosses that within minutes and is still reported, with retry_count
+    // in the payload saying how long it has been going. A one-off never is.
+    const sustainedRateLimit = rt.isRateLimit && currentRetryCount >= RATE_LIMIT_REPORT_AFTER_RETRIES;
+    if (!rt.isRateLimit || sustainedRateLimit) {
+      // A CLONE for the rate-limit framing, never `scope` itself. `scope` is handed to
+      // sendToDeadLetterQueue / archiveMessage / deleteMessage further down, and each of those
+      // reports its own failures through it. Setting the rate-limit fingerprint on the shared scope
+      // would file "the DLQ write failed" — which means repeated delivery or lost cleanup — under
+      // the benign `discord-rate-limit-sustained` issue, hiding a storage fault inside a
+      // backpressure bucket.
+      const reportScope = rt.isRateLimit ? scope.clone() : scope;
+      if (rt.isRateLimit) {
+        reportScope.setLevel("warning");
+        reportScope.setContext("rate_limit_report", {
+          retry_count: currentRetryCount,
+          reported_after_retries: RATE_LIMIT_REPORT_AFTER_RETRIES,
+          sustained: sustainedRateLimit
+        });
+        // One issue for "Discord is rate limiting us", not one per endpoint/snowflake.
+        reportScope.setFingerprint(["discord-rate-limit-sustained"]);
+      }
+      const errorId = Sentry.captureException(error, reportScope);
+      console.log(`[processEnvelope] Recorded error with Sentry ID: ${errorId}`);
+    } else {
+      console.log(
+        `[processEnvelope] Rate limited (retry ${currentRetryCount}/${RATE_LIMIT_REPORT_AFTER_RETRIES}), ` +
+          `not reporting to Sentry until sustained`
+      );
+    }
 
     if (currentRetryCount >= 5) {
       console.log(`[processEnvelope] Retry count >= 5, sending to DLQ`);

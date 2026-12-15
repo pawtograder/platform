@@ -1,4 +1,5 @@
 "use client";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import Link from "@/components/ui/link";
 import { toaster } from "@/components/ui/toaster";
@@ -38,6 +39,8 @@ import { Select as ReactSelect } from "chakra-react-select";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FaSort, FaSortDown, FaSortUp } from "react-icons/fa";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 interface SelectOption {
   label: string;
@@ -50,6 +53,7 @@ type WhatIfGraderResult = Pick<
 >;
 
 function SubmissionGraderTable({ autograder_repo }: { autograder_repo: string }) {
+  const errorRole = useStaffErrorRole();
   const { assignment_id, course_id } = useParams();
   const { role } = useClassProfiles();
   const course = role.classes;
@@ -95,13 +99,13 @@ function SubmissionGraderTable({ autograder_repo }: { autograder_repo: string })
       } catch (error) {
         toaster.error({
           title: "Failed to promote",
-          description: error instanceof Error ? error.message : "Unknown error"
+          description: getUserFacingErrorMessage(error, { role: errorRole })
         });
       } finally {
         setPromotingResults((prev) => ({ ...prev, [graderResultId]: false }));
       }
     },
-    [course.id, supabase, tableController]
+    [errorRole, course.id, supabase, tableController]
   );
 
   const openHistory = useCallback(
@@ -957,7 +961,7 @@ function SubmissionGraderTable({ autograder_repo }: { autograder_repo: string })
               } catch (error) {
                 toaster.error({
                   title: "Error regrading",
-                  description: error instanceof Error ? error.message : "Unknown error"
+                  description: getUserFacingErrorMessage(error, { role: errorRole })
                 });
               } finally {
                 setRegrading(false);
@@ -1008,7 +1012,9 @@ function SubmissionGraderTable({ autograder_repo }: { autograder_repo: string })
                       return (
                         <Table.Row key={result.id}>
                           <Table.Cell>{dateValue}</Table.Cell>
-                          <Table.Cell>{result.score == null ? "Unknown" : result.score}</Table.Cell>
+                          <ReportBlock>
+                            <Table.Cell>{result.score == null ? "Unknown" : result.score}</Table.Cell>
+                          </ReportBlock>
                           <Table.Cell>{result.grader_sha ? result.grader_sha.slice(0, 7) : "Unknown"}</Table.Cell>
                           <Table.Cell>
                             {result.grader_action_sha ? result.grader_action_sha.slice(0, 7) : "Unknown"}
@@ -1039,9 +1045,21 @@ export default function RerunAutograderPage() {
   if (isAssignmentLoading) {
     return <Skeleton height="100px" />;
   }
-  if (!assignment?.data?.autograder?.grader_repo) {
+  if (!assignment?.data) {
     return <Text>Assignment not found</Text>;
   }
+  if (!assignment.data.autograder?.grader_repo) {
+    return (
+      <Box>
+        <Heading size="md">Rerun Autograder</Heading>
+        <Text data-testid="rerun-autograder-no-grader-repo">
+          This assignment has no grader repository yet, so there is no autograder to rerun. Set one on the{" "}
+          <Link href={`/course/${course_id}/manage/assignments/${assignment_id}/autograder`}>Autograder</Link> page.
+        </Text>
+      </Box>
+    );
+  }
+  const isForgejo = assignment.data.git_provider === "forgejo";
   return (
     <Box>
       <Heading size="md">Rerun Autograder</Heading>
@@ -1052,10 +1070,20 @@ export default function RerunAutograderPage() {
       </Text>
       <Text fontSize="sm" color="fg.muted">
         Re-running the autograder can be a time-consuming process, and it will occur asynchronously. After you select
-        &quot;Regrade selected&quot;, the rows will be updated to show that a re-run was requested. Once it has been
-        received by GitHub, it will no longer show as &quot;Requested&quot; here, but you will be able to see the queued
-        workflow runs begin to appear in the{" "}
-        <Link href={`/course/${course_id}/manage/workflow-runs`}>Workflow Runs Table</Link>.
+        &quot;Regrade selected&quot;, the rows will be updated to show that a re-run was requested.{" "}
+        {isForgejo ? (
+          <>
+            Once Forgejo has started the run, it will no longer show as &quot;Requested&quot; here. Each run happens in
+            Forgejo Actions in the student&apos;s repository, so you can follow it in that repository&apos;s Actions
+            tab.
+          </>
+        ) : (
+          <>
+            Once it has been received by GitHub, it will no longer show as &quot;Requested&quot; here, but you will be
+            able to see the queued workflow runs begin to appear in the{" "}
+            <Link href={`/course/${course_id}/manage/workflow-runs`}>Workflow Runs Table</Link>.
+          </>
+        )}
       </Text>
       <Text fontSize="sm" color="fg.muted">
         If auto-promote is off, the new scores appear under the &quot;What-if&quot; columns and can be promoted manually
@@ -1079,7 +1107,8 @@ export default function RerunAutograderPage() {
           </List.Item>
           <List.Item>
             Check the detailed output of running the autograder on those test submissions by viewing the GitHub Actions
-            logs for your new commit.
+            logs for your new commit
+            {isForgejo ? " in the grader repository, which stays on GitHub for a Forgejo assignment" : ""}.
           </List.Item>
           <List.Item>Refresh and check this table to compare the new autograder scores to the old one.</List.Item>
           <List.Item>

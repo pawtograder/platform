@@ -1,4 +1,5 @@
 "use client";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { AdjustDueDateDialog } from "@/app/course/[course_id]/manage/assignments/[assignment_id]/due-date-exceptions/page";
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import {
@@ -17,7 +18,7 @@ import {
 } from "@/lib/TableController";
 import type { Assignment, AssignmentGroupWithMembersAndMentor, LabSection } from "@/utils/supabase/DatabaseTypes";
 import type { Database } from "@/utils/supabase/SupabaseTypes";
-import { useClassProfiles } from "@/hooks/useClassProfiles";
+import { useCapability, useClassProfiles } from "@/hooks/useClassProfiles";
 import { Badge, Box, Button, Card, HStack, Heading, Separator, Skeleton, Table, Text, VStack } from "@chakra-ui/react";
 import { Select as ChakraReactSelect, OptionBase } from "chakra-react-select";
 import Link from "next/link";
@@ -101,6 +102,9 @@ export default function StudentPage() {
   const controller = useCourseController();
   const { client, gradebookColumns, assignmentGroupsWithMembers } = controller;
   const { realRole, isViewingAsStudent, enterViewAs } = useClassProfiles();
+  // The gradebook's private grades follow manage_gradebook (#1010); get_student_summary leaves them
+  // out otherwise. Instructors hold every capability; realRole keeps their card if the lookup fails.
+  const canManageGradebook = useCapability("manage_gradebook") || realRole === "instructor";
   const [studentSummary, setStudentSummary] = useState<StudentSummary | null>(null);
   const columns = useTableControllerTableValues(gradebookColumns);
   const [isLoading, setIsLoading] = useState<boolean>(true);
@@ -430,7 +434,9 @@ export default function StudentPage() {
                         <Table.Cell fontSize="xs" verticalAlign="top">
                           {group ? (
                             <VStack align="start" gap={0.5}>
-                              <Text fontWeight="medium">{group.name}</Text>
+                              <ReportBlock>
+                                <Text fontWeight="medium">{group.name}</Text>
+                              </ReportBlock>
                               {mateNames.length > 0 && <Text color="fg.muted">With: {mateNames.join(", ")}</Text>}
                               {mentorName && <Text color="fg.muted">Mentor: {mentorName}</Text>}
                             </VStack>
@@ -466,28 +472,32 @@ export default function StudentPage() {
                             "—"
                           )}
                         </Table.Cell>
-                        <Table.Cell textAlign="right">
-                          {a.submission_id ? (
-                            <Link
-                              href={`/course/${course_id}/assignments/${a.assignment_id}/submissions/${a.submission_id}`}
-                            >
-                              {a.autograder_score ?? "—"}
-                            </Link>
-                          ) : (
-                            (a.autograder_score ?? "—")
-                          )}
-                        </Table.Cell>
-                        <Table.Cell textAlign="right">
-                          {a.submission_id ? (
-                            <Link
-                              href={`/course/${course_id}/assignments/${a.assignment_id}/submissions/${a.submission_id}`}
-                            >
-                              {a.total_score ?? "—"} / {a.total_points ?? "—"}
-                            </Link>
-                          ) : (
-                            (a.total_score ?? "—")
-                          )}
-                        </Table.Cell>
+                        <ReportBlock>
+                          <Table.Cell textAlign="right">
+                            {a.submission_id ? (
+                              <Link
+                                href={`/course/${course_id}/assignments/${a.assignment_id}/submissions/${a.submission_id}`}
+                              >
+                                {a.autograder_score ?? "—"}
+                              </Link>
+                            ) : (
+                              (a.autograder_score ?? "—")
+                            )}
+                          </Table.Cell>
+                        </ReportBlock>
+                        <ReportBlock>
+                          <Table.Cell textAlign="right">
+                            {a.submission_id ? (
+                              <Link
+                                href={`/course/${course_id}/assignments/${a.assignment_id}/submissions/${a.submission_id}`}
+                              >
+                                {a.total_score ?? "—"} / {a.total_points ?? "—"}
+                              </Link>
+                            ) : (
+                              (a.total_score ?? "—")
+                            )}
+                          </Table.Cell>
+                        </ReportBlock>
                         <Table.Cell>
                           {a.effective_due_date ? (
                             a.submission_id ? (
@@ -561,7 +571,9 @@ export default function StudentPage() {
                         textOverflow="ellipsis"
                         whiteSpace="nowrap"
                       >
-                        <Link href={`/course/${course_id}/manage/office-hours/request/${req.id}`}>{req.request}</Link>
+                        <ReportBlock>
+                          <Link href={`/course/${course_id}/manage/office-hours/request/${req.id}`}>{req.request}</Link>
+                        </ReportBlock>
                       </Table.Cell>
                       <Table.Cell>{req.assignee ?? "—"}</Table.Cell>
                       <Table.Cell>
@@ -613,7 +625,7 @@ export default function StudentPage() {
                       </Table.Cell>
                       <Table.Cell>{new Date(msg.created_at).toLocaleString()}</Table.Cell>
                       <Table.Cell>{msg.author}</Table.Cell>
-                      <Table.Cell maxW={{ base: 56, md: 96 }} overflow="hidden" textOverflow="ellipsis" whiteSpace="nowrap">{msg.message}</Table.Cell>
+                      <ReportBlock><Table.Cell maxW={{ base: 56, md: 96 }} overflow="hidden" textOverflow="ellipsis" whiteSpace="nowrap">{msg.message}</Table.Cell></ReportBlock>
                       <Table.Cell>{msg.instructors_only ? "Yes" : "No"}</Table.Cell>
                       <Table.Cell>
                         <Link href={`/course/${course_id}/manage/office-hours/request/${msg.help_request_id}`}>#{msg.help_request_id}</Link>
@@ -664,7 +676,9 @@ export default function StudentPage() {
                         textOverflow="ellipsis"
                         whiteSpace="nowrap"
                       >
-                        <Link href={`/course/${course_id}/discussion/${post.id}`}>{post.subject}</Link>
+                        <ReportBlock>
+                          <Link href={`/course/${course_id}/discussion/${post.id}`}>{post.subject}</Link>
+                        </ReportBlock>
                       </Table.Cell>
                       <Table.Cell>{post.instructors_only ? "Yes" : "No"}</Table.Cell>
                       <Table.Cell>{post.topic_id}</Table.Cell>
@@ -715,7 +729,9 @@ export default function StudentPage() {
                         textOverflow="ellipsis"
                         whiteSpace="nowrap"
                       >
-                        <Link href={`/course/${course_id}/discussion/${reply.root}`}>{reply.body}</Link>
+                        <ReportBlock>
+                          <Link href={`/course/${course_id}/discussion/${reply.root}`}>{reply.body}</Link>
+                        </ReportBlock>
                       </Table.Cell>
                       <Table.Cell>{reply.instructors_only ? "Yes" : "No"}</Table.Cell>
                       <Table.Cell>{reply.root}</Table.Cell>
@@ -731,44 +747,48 @@ export default function StudentPage() {
         </Card.Body>
       </Card.Root>
 
-      <Card.Root>
-        <Card.Header>
-          <Heading size="md">Grades</Heading>
-        </Card.Header>
-        <Separator />
-        <Card.Body>
-          {isLoading ? (
-            <Skeleton height="180px" />
-          ) : studentSummary && studentSummary.grades_private.length > 0 ? (
-            <Box role="region" aria-label="Private grades table" overflowX="auto">
-              <Table.Root variant="outline" size="sm" width="100%">
-                <Table.Header>
-                  <Table.Row>
-                    <Table.ColumnHeader>Column</Table.ColumnHeader>
-                    <Table.ColumnHeader textAlign="right">Score</Table.ColumnHeader>
-                    <Table.ColumnHeader textAlign="right">Max</Table.ColumnHeader>
-                    <Table.ColumnHeader>Released</Table.ColumnHeader>
-                  </Table.Row>
-                </Table.Header>
-                <Table.Body>
-                  {sortedPrivateGrades.map((g) => (
-                    <Table.Row key={`${g.gradebook_column_id}`}>
-                      <Table.Cell>{columnsById.get(g.gradebook_column_id)?.name ?? g.gradebook_column_id}</Table.Cell>
-                      <Table.Cell textAlign="right">{g.score_override ?? g.score ?? "—"}</Table.Cell>
-                      <Table.Cell textAlign="right">
-                        {columnsById.get(g.gradebook_column_id)?.max_score ?? "—"}
-                      </Table.Cell>
-                      <Table.Cell>{g.released ? "Yes" : "No"}</Table.Cell>
+      {canManageGradebook && (
+        <Card.Root>
+          <Card.Header>
+            <Heading size="md">Grades</Heading>
+          </Card.Header>
+          <Separator />
+          <Card.Body>
+            {isLoading ? (
+              <Skeleton height="180px" />
+            ) : studentSummary && studentSummary.grades_private.length > 0 ? (
+              <Box role="region" aria-label="Private grades table" overflowX="auto">
+                <Table.Root variant="outline" size="sm" width="100%">
+                  <Table.Header>
+                    <Table.Row>
+                      <Table.ColumnHeader>Column</Table.ColumnHeader>
+                      <Table.ColumnHeader textAlign="right">Score</Table.ColumnHeader>
+                      <Table.ColumnHeader textAlign="right">Max</Table.ColumnHeader>
+                      <Table.ColumnHeader>Released</Table.ColumnHeader>
                     </Table.Row>
-                  ))}
-                </Table.Body>
-              </Table.Root>
-            </Box>
-          ) : (
-            renderEmptyState("private grades")
-          )}
-        </Card.Body>
-      </Card.Root>
+                  </Table.Header>
+                  <Table.Body>
+                    {sortedPrivateGrades.map((g) => (
+                      <Table.Row key={`${g.gradebook_column_id}`}>
+                        <Table.Cell>{columnsById.get(g.gradebook_column_id)?.name ?? g.gradebook_column_id}</Table.Cell>
+                        <ReportBlock>
+                          <Table.Cell textAlign="right">{g.score_override ?? g.score ?? "—"}</Table.Cell>
+                        </ReportBlock>
+                        <Table.Cell textAlign="right">
+                          {columnsById.get(g.gradebook_column_id)?.max_score ?? "—"}
+                        </Table.Cell>
+                        <Table.Cell>{g.released ? "Yes" : "No"}</Table.Cell>
+                      </Table.Row>
+                    ))}
+                  </Table.Body>
+                </Table.Root>
+              </Box>
+            ) : (
+              renderEmptyState("private grades")
+            )}
+          </Card.Body>
+        </Card.Root>
+      )}
     </VStack>
   );
 }

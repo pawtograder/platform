@@ -24,7 +24,8 @@
  */
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
-import { cloneRepository, END_TO_END_REPO_PREFIX, getRepoToCloneConsideringE2E } from "../_shared/GitHubWrapper.ts";
+import { END_TO_END_REPO_PREFIX, getRepoToCloneConsideringE2E } from "../_shared/GitHubWrapper.ts";
+import { getGitProvider } from "../_shared/GitProvider.ts";
 import { assertUserIsInCourse, SecurityError, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
 import { collectTextFilesFromZipBuffer } from "../_shared/SubmissionIngestion.ts";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
@@ -91,7 +92,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<GetPrBa
   // assignments embed is ambiguous: assignment_id also FKs a view).
   const { data: assignment } = await adminSupabase
     .from("assignments")
-    .select("upstream_repo")
+    .select("upstream_repo, git_provider")
     .eq("id", submission.assignment_id)
     .maybeSingle();
 
@@ -100,6 +101,10 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<GetPrBa
   // Not a pr submission (or not yet snapshotted): nothing to diff against.
   if (!upstreamRepo || !baseSha) {
     return { files: {} };
+  }
+  // The base tree is cloned from GitHub, where a Forgejo repo's owner/name may be someone else's repo.
+  if (assignment?.git_provider !== "github") {
+    throw new UserVisibleError("Pull request submissions are only supported for GitHub assignments", 400);
   }
   scope?.setTag("upstream_repo", upstreamRepo);
   scope?.setTag("base_sha", baseSha);
@@ -131,7 +136,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<GetPrBa
       // runs work. For E2E the base_sha is synthetic (won't exist in the fixture),
       // so clone at HEAD — mirroring the autograder's `isE2ERun ? "HEAD" : sha`.
       const isE2E = upstreamRepo.startsWith(END_TO_END_REPO_PREFIX);
-      const zipBuffer = await cloneRepository(
+      const zipBuffer = await getGitProvider().cloneRepository(
         getRepoToCloneConsideringE2E(upstreamRepo),
         isE2E ? "HEAD" : baseSha,
         scope

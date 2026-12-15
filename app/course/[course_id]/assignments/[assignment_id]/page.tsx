@@ -1,4 +1,7 @@
 "use client";
+import RepoLink from "@/components/ui/link";
+import { repoWebUrl, useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import LinkAccount from "@/components/github/link-account";
 import ResendOrgInvitation from "@/components/github/resend-org-invitation";
 import { ActiveSubmissionIcon } from "@/components/ui/active-submission-icon";
@@ -11,11 +14,13 @@ import { SurveyStatusBanner } from "@/components/ui/survey-status-banner";
 import { useAssignmentController } from "@/hooks/useAssignment";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { isOwnRepositoryForAssignment } from "@/lib/ownRepositoryForAssignment";
-import { useCourseController } from "@/hooks/useCourseController";
+import { useCourse, useCourseController } from "@/hooks/useCourseController";
 import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
+import { formatPointsMaximum, shouldShowGradingTotal } from "@/lib/studentGradeLabels";
 import { useFindTableControllerValue, useListTableControllerValues } from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
 import {
+  CourseWithFeatures,
   Repository,
   SelfReviewSettings,
   SubmissionWithGraderResultsAndReview,
@@ -34,6 +39,13 @@ import { CommitHistoryDialog } from "./commitHistory";
 import ManageGroupWidget from "./manageGroupWidget";
 import PrSubmissionPanel from "./prSubmissionPanel";
 import { graderResultIndicatesFailure } from "@/lib/graderResultStatus";
+import { WorkspaceStatus } from "@/components/workspace/WorkspaceStatus";
+import {
+  createWorkspaceClient,
+  isWorkspaceGitProvider,
+  shouldShowWorkspace,
+  workspaceRepoKey
+} from "@/lib/workspaceStatus";
 
 /**
  * Autograder-score label for one row of the submission history.
@@ -96,6 +108,7 @@ export default function AssignmentPage() {
   const { private_profile_id, isReadOnly } = useClassProfiles();
   const { role: enrollment } = useClassProfiles();
   const { assignment } = useAssignmentController();
+  const repoHost = useRepoWebHost(assignment.git_provider);
   const { repositories: repositoriesController, assignmentGroupsWithMembers, course } = useCourseController();
   const autograderData = useRef<Database["public"]["Functions"]["get_submissions_limits"]["Returns"] | null>(null);
   type AssignmentGroup = (typeof assignmentGroupsWithMembers.rows)[number];
@@ -169,6 +182,22 @@ export default function AssignmentPage() {
   const submissions = submissionsData?.data;
   const autograder = autograderData.current;
 
+  // Open in Coder (#1095): a student's Forgejo or GitHub repository, in a course with Cloud
+  // Workspaces on. workspace-open checks enrollment and the repository on the server; this only
+  // decides whether to offer it. Not while staff view as a student: the requests would carry the
+  // staff session and act on the staff member's own repository, not the student's.
+  const workspaceClient = useMemo(() => createWorkspaceClient(createClient()), []);
+  // useCourse(), not the controller's course: it re-renders when the flag changes.
+  const liveCourse = useCourse() as CourseWithFeatures;
+  const repoKey = workspaceRepoKey(repositories);
+  const showWorkspace = shouldShowWorkspace({
+    isReadOnly,
+    role: enrollment?.role,
+    assignmentGitProvider: assignment?.git_provider,
+    features: liveCourse.features,
+    repoKey
+  });
+
   const review_settings = assignment.assignment_self_review_settings;
   const timeZone = course?.time_zone || "America/New_York";
 
@@ -188,6 +217,12 @@ export default function AssignmentPage() {
   // (#895), whose push submissions never get grader_results — without it the
   // score column would sit at "In Progress" forever.
   const isPrMode = assignment.submission_mode === "pr";
+  // Only 'code' assignments have a git repository or a file-upload submission. quiz/exam/survey
+  // are pinned to repo_mode 'none' at creation, and 'none' is exactly the value that selects the
+  // generic <UploadSubmission> branch below -- so without this gate a quiz would offer students
+  // an unrelated file upload, and an accidental upload would create an active grading submission
+  // alongside the real quiz/exam/survey flow.
+  const isCodeAssignment = (assignment.assignment_type ?? "code") === "code";
   const noAutograder =
     assignment.has_autograder === false ||
     assignment.repo_mode === "none" ||
@@ -195,19 +230,20 @@ export default function AssignmentPage() {
     isPrMode;
   return (
     <Box p={4}>
-      <LinkAccount />
-      <ResendOrgInvitation />
+      <LinkAccount assignmentGitProvider={assignment.git_provider} />
+      <ResendOrgInvitation assignmentGitProvider={assignment.git_provider} />
       <Grid
         templateColumns={assignment.show_leaderboard ? { base: "1fr", lg: "1fr 320px" } : { base: "1fr", lg: "1fr" }}
         gap={4}
       >
-        <GridItem>
+        {/* minWidth 0 lets the title and due date wrap at 320px instead of widening the page. */}
+        <GridItem minWidth={0}>
           <Flex width="100%" alignItems={"center"}>
-            <Box>
+            <Box minWidth={0}>
               <Heading as="h1" size="lg">
                 {assignment.title}
               </Heading>
-              <HStack>
+              <HStack minWidth={0} flexWrap="wrap">
                 <AssignmentDueDate
                   assignment={assignment}
                   showLateTokenButton={true}
@@ -229,7 +265,9 @@ export default function AssignmentPage() {
             />
           )}
 
-          {isPrMode ? (
+          {!isCodeAssignment ? (
+            <></>
+          ) : isPrMode ? (
             <></>
           ) : assignment.repo_mode === "none" ? (
             <UploadSubmission assignmentId={Number(assignment_id)} onUploaded={() => refetchSubmissions()} />
@@ -259,10 +297,23 @@ export default function AssignmentPage() {
               assignment={assignment}
               repositories={repositories ?? []}
               showRepositories={
-                !isPrMode && assignment.repo_mode !== "none" && assignment.repo_mode !== "no_submission"
+                isCodeAssignment &&
+                !isPrMode &&
+                assignment.repo_mode !== "none" &&
+                assignment.repo_mode !== "no_submission"
               }
             />
           </Box>
+          {showWorkspace && (
+            <Box m={4}>
+              <WorkspaceStatus
+                key={repoKey}
+                assignmentId={Number(assignment_id)}
+                client={workspaceClient}
+                gitProvider={isWorkspaceGitProvider(assignment.git_provider) ? assignment.git_provider : undefined}
+              />
+            </Box>
+          )}
           <SelfReviewNotice
             review_settings={review_settings ?? ({} as SelfReviewSettings)}
             assignment={assignment}
@@ -273,6 +324,20 @@ export default function AssignmentPage() {
           />
           {enrollment?.role === "student" && (
             <SurveyStatusBanner assignmentId={Number(assignment_id)} courseId={Number(course_id)} />
+          )}
+          {enrollment?.role === "student" && assignment?.assignment_type === "quiz" && (
+            <Box w="100%" maxW="4xl">
+              <Alert.Root status="info" flexDirection="column">
+                <Alert.Title>This is an in-app quiz</Alert.Title>
+                <Alert.Description>
+                  Answer the questions and submit. Objective questions are graded automatically.
+                  <br />
+                  <Link href={`/course/${course_id}/assignments/${assignment_id}/quiz`} fontWeight="bold">
+                    Take the quiz →
+                  </Link>
+                </Alert.Description>
+              </Alert.Root>
+            </Box>
           )}
           {/* Submission limits throttle autograder runs, so they are meaningless
               without an autograder — and the `autograder` row is auto-created with
@@ -348,55 +413,68 @@ export default function AssignmentPage() {
                   </Table.Cell>
                   <Table.Cell>
                     {submission.submitted_via === "pr" && submission.repository && submission.pr_number ? (
-                      <Link href={`https://github.com/${submission.repository}/pull/${submission.pr_number}`}>
+                      <RepoLink href={repoWebUrl(repoHost, submission.repository, `/pull/${submission.pr_number}`)}>
                         #{submission.pr_number}
                         {submission.sha ? ` (${submission.sha.slice(0, 7)})` : ""}
-                      </Link>
-                    ) : submission.sha && submission.repository ? (
-                      <Link href={`https://github.com/${submission.repository}/commit/${submission.sha}`}>
+                      </RepoLink>
+                    ) : submission.submitted_via !== "manual" &&
+                      submission.submitted_via !== "upload" &&
+                      submission.sha &&
+                      submission.repository ? (
+                      // Only build a commit URL for a channel that actually has one. This branch
+                      // sits BEFORE the manual branch below, so any row carrying a synthetic
+                      // sha/repository (quiz, scanned exam, survey) used to render a github.com
+                      // link that 404s. Excluding the known non-git channels rather than
+                      // requiring via === "git" keeps legacy rows -- real pushes recorded before
+                      // submitted_via existed, so NULL with a genuine sha -- still linking.
+                      <RepoLink href={repoWebUrl(repoHost, submission.repository, `/commit/${submission.sha}`)}>
                         {submission.sha.slice(0, 7)}
-                      </Link>
+                      </RepoLink>
                     ) : submission.submitted_via === "manual" ? (
                       <span>Manual</span>
                     ) : (
                       <span>Upload</span>
                     )}
                   </Table.Cell>
-                  <Table.Cell>
-                    <Link href={`/course/${course_id}/assignments/${assignment_id}/submissions/${submission.id}`}>
-                      {autograderScoreLabel(submission, noAutograder)}
-                    </Link>
-                  </Table.Cell>
-                  <Table.Cell>
-                    {(() => {
-                      // View-as-student: a real student's RLS hides unreleased reviews, so the
-                      // embedded review comes back null and the score reads "Pending"/"—". An
-                      // instructor masquerading reads the review via the staff RLS path, so mirror
-                      // RLS here and withhold the unreleased grade.
-                      const review =
-                        isReadOnly && submission.submission_reviews && !submission.submission_reviews.released
-                          ? null
-                          : submission.submission_reviews;
-                      const gradeLabel = review?.completed_at
-                        ? `${getDisplayedGradingTotalForStudent(review, private_profile_id) ?? review.total_score ?? "—"}/${assignment.total_points}`
-                        : submission.is_active
-                          ? "Pending"
-                          : submission.is_not_graded
-                            ? "Not for grading"
-                            : "—";
-                      return (
-                        <Link
-                          href={`/course/${course_id}/assignments/${assignment_id}/submissions/${submission.id}`}
-                          // Only fall back to a synthetic accessible name when the visible
-                          // label is the dash placeholder — otherwise the visible text is
-                          // already the link's name (and tests / screen readers expect it).
-                          aria-label={gradeLabel === "—" ? `Submission #${submission.ordinal} grade` : undefined}
-                        >
-                          {gradeLabel}
-                        </Link>
-                      );
-                    })()}
-                  </Table.Cell>
+                  <ReportBlock>
+                    <Table.Cell>
+                      <Link href={`/course/${course_id}/assignments/${assignment_id}/submissions/${submission.id}`}>
+                        {autograderScoreLabel(submission, noAutograder)}
+                      </Link>
+                    </Table.Cell>
+                  </ReportBlock>
+                  <ReportBlock>
+                    <Table.Cell>
+                      {(() => {
+                        // View-as-student: a real student's RLS hides unreleased reviews, so the
+                        // embedded review comes back null and the score reads "Pending"/"—". An
+                        // instructor masquerading reads the review via the staff RLS path, so mirror
+                        // RLS here and withhold the unreleased grade.
+                        const review =
+                          isReadOnly && submission.submission_reviews && !submission.submission_reviews.released
+                            ? null
+                            : submission.submission_reviews;
+                        const gradeLabel = shouldShowGradingTotal(review)
+                          ? `${getDisplayedGradingTotalForStudent(review, private_profile_id) ?? review.total_score ?? "—"}/${formatPointsMaximum(assignment.total_points)}`
+                          : submission.is_active
+                            ? "Pending"
+                            : submission.is_not_graded
+                              ? "Not for grading"
+                              : "—";
+                        return (
+                          <Link
+                            href={`/course/${course_id}/assignments/${assignment_id}/submissions/${submission.id}`}
+                            // Only fall back to a synthetic accessible name when the visible
+                            // label is the dash placeholder — otherwise the visible text is
+                            // already the link's name (and tests / screen readers expect it).
+                            aria-label={gradeLabel === "—" ? `Submission #${submission.ordinal} grade` : undefined}
+                          >
+                            {gradeLabel}
+                          </Link>
+                        );
+                      })()}
+                    </Table.Cell>
+                  </ReportBlock>
                 </Table.Row>
               ))}
             </Table.Body>

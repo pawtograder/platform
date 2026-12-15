@@ -1,4 +1,5 @@
 "use client";
+import { repoWebUrl, useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 
 import { Alert } from "@/components/ui/alert";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -14,8 +15,10 @@ import DownloadLink from "@/components/ui/download-link";
 import { GroupMemberSelectOption } from "@/components/ui/group-member-select-option";
 import Link from "@/components/ui/link";
 import Markdown from "@/components/ui/markdown";
-import MarkdownFilePreview, { isMarkdownFile } from "@/components/ui/markdown-file-preview";
+import MarkdownFilePreview from "@/components/ui/markdown-file-preview";
 import BinaryFilePreview from "@/components/ui/binary-file-preview";
+import ExamSubmissionRenderer from "@/components/ui/exam-submission-renderer";
+import { isMarkdownFile, pickDefaultView } from "@/lib/submissionFiles";
 import MessageInput from "@/components/ui/message-input";
 import NotFound from "@/components/ui/not-found";
 import PersonAvatar from "@/components/ui/person-avatar";
@@ -41,7 +44,9 @@ import {
   useRubricParts,
   useRubricWithParts
 } from "@/hooks/useAssignment";
-import { useIsGrader, useIsGraderOrInstructor, useIsInstructor } from "@/hooks/useClassProfiles";
+import { artifactCheckMessage } from "@/lib/artifactCheckMessage";
+import { useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
+import { useGradingPermissions } from "@/hooks/useGradingPermissions";
 import { generateSimpleDiff } from "@/lib/diffUtils";
 import { useAssignmentGroupWithMembers, useCourseController } from "@/hooks/useCourseController";
 import {
@@ -59,12 +64,16 @@ import {
   useSubmissionReviewOrGradingReview,
   useWritableSubmissionReviews
 } from "@/hooks/useSubmission";
-import { useActiveReviewAssignmentId, useActiveRubricId } from "@/hooks/useSubmissionReview";
+import { useActiveReviewAssignmentId, useActiveRubricId, useScrollToExamQuestion } from "@/hooks/useSubmissionReview";
 import { useStableDesktop } from "@/hooks/useStableDesktop";
 import { useUserProfile } from "@/hooks/useUserProfiles";
 import { getPrBaseFiles } from "@/lib/edgeFunctions";
 import { getStudentFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
-import { useFindTableControllerValue } from "@/lib/TableController";
+import {
+  useFindTableControllerValue,
+  useIsTableControllerReady,
+  useTableControllerTableValues
+} from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
 import {
   HydratedRubricCriteria,
@@ -100,6 +109,7 @@ import { useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { FaCheckCircle, FaColumns, FaDownload, FaEyeSlash, FaTimes, FaTimesCircle } from "react-icons/fa";
 import { Group, Panel, Separator as PanelSeparator } from "react-resizable-panels";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 
 // Module-stable style — `<Markdown>` is `memo`-wrapped (see
 // `components/ui/markdown.tsx`); inline literals defeat the memo.
@@ -339,7 +349,9 @@ function ArtifactAnnotation({
                 }}
               />
             ) : (
-              <Markdown>{comment.comment}</Markdown>
+              <ReportBlock as="div">
+                <Markdown>{comment.comment}</Markdown>
+              </ReportBlock>
             )}
           </Box>
         </VStack>
@@ -424,7 +436,9 @@ function ArtifactComment({
                 }}
               />
             ) : (
-              <Markdown>{comment.comment}</Markdown>
+              <ReportBlock as="div">
+                <Markdown>{comment.comment}</Markdown>
+              </ReportBlock>
             )}
           </Box>
         </VStack>
@@ -504,8 +518,8 @@ function ArtifactCommentsForm({
   const finalSubmissionReviewId = reviewContext?.id ?? effectiveSubmissionReviewId;
   const releasedForWrite = finalSubmissionReviewId === reviewContext?.id ? Boolean(reviewContext?.released) : true;
   const isGraderOrInstructor = useIsGraderOrInstructor();
-  const isInstructor = useIsInstructor();
-  const isTaOnly = useIsGrader();
+  const { isLockedByRelease } = useGradingPermissions();
+  const lockedByRelease = isLockedByRelease(releasedForWrite);
   const [eventuallyVisible, setEventuallyVisible] = useState(true);
   const submissionController = useSubmissionController();
 
@@ -529,7 +543,7 @@ function ArtifactCommentsForm({
         toaster.error({
           title: "Could not save comment",
           description: getStudentFacingErrorMessage(error, {
-            releasedReviewGraderBlocked: isGraderOrInstructor && !isInstructor && isTaOnly && releasedForWrite
+            releasedReviewGraderBlocked: lockedByRelease
           })
         });
         throw error;
@@ -542,11 +556,19 @@ function ArtifactCommentsForm({
       releasedForWrite,
       eventuallyVisible,
       finalSubmissionReviewId,
-      isGraderOrInstructor,
-      isInstructor,
-      isTaOnly
+      lockedByRelease
     ]
   );
+
+  // Staff without release_grades can't comment on a released review (#1010).
+  if (lockedByRelease) {
+    return null;
+  }
+  // Staff comment only on a review they can write: the one they are assigned to, or a writable
+  // review. With neither, the grading review fallback would offer a save the database refuses.
+  if (isGraderOrInstructor && submissionReviewId === undefined) {
+    return null;
+  }
 
   return (
     <Box w="100%">
@@ -592,12 +614,23 @@ function ArtifactCheckPopover({
   const reviewContext = useSubmissionReviewOrGradingReview(effectiveSubmissionReviewId);
   const finalSubmissionReviewId = reviewContext?.id ?? effectiveSubmissionReviewId;
   const releasedForWrite = finalSubmissionReviewId === reviewContext?.id ? Boolean(reviewContext?.released) : true;
-  const isInstructor = useIsInstructor();
-  const isTaOnly = useIsGrader();
+  const { isLockedByRelease } = useGradingPermissions();
+  const lockedByRelease = isLockedByRelease(releasedForWrite);
   const rubric = useRubricWithParts(reviewContext?.rubric_id);
   const rubricCriteria = useRubricCriteriaByRubric(rubric?.id);
   const rubricChecks = useRubricChecksByRubric(rubric?.id);
   const rubricParts = useRubricParts(reviewContext?.rubric_id ?? null);
+  const assignmentController = useAssignmentController();
+  const rubricChecksReady = useIsTableControllerReady(assignmentController.rubricChecksController);
+  // For the line shown when the popover has nothing to offer (#1269). Read straight from the loaded
+  // controller and keyed on the review's own rubric_id: useRubricWithParts and useRubricChecksByRubric
+  // update in effects, so for a render or two after the review arrives they still describe "no rubric".
+  const reviewRubricId = reviewContext?.rubric_id ?? null;
+  const allRubricChecks = useTableControllerTableValues(assignmentController.rubricChecksController);
+  const reviewChecks = useMemo(
+    () => (reviewRubricId == null ? [] : allRubricChecks.filter((c) => c.rubric_id === reviewRubricId)),
+    [allRubricChecks, reviewRubricId]
+  );
   const assignmentGroupWithMembers = useAssignmentGroupWithMembers({
     assignment_group_id: submission.assignment_group_id ?? undefined
   });
@@ -643,6 +676,15 @@ function ArtifactCheckPopover({
       setSelectedSubOption(null);
     }
   }, [isOpen]);
+
+  // A selected check belongs to the review it was picked for. When the target review changes, or the
+  // release lock hides the popover, close it and drop the selection, so a check from one review's
+  // rubric is never saved to another review.
+  useEffect(() => {
+    setIsOpen(false);
+    setSelectedCheckOption(null);
+    setSelectedSubOption(null);
+  }, [finalSubmissionReviewId, lockedByRelease]);
 
   // Filter criteria that have annotation checks targeting artifacts
   const criteriaWithArtifactAnnotationChecks = useMemo(() => {
@@ -699,12 +741,33 @@ function ArtifactCheckPopover({
     })) as RubricCriteriaSelectGroupOption[];
   }, [criteriaWithArtifactAnnotationChecks, rubricChecks]);
 
+  // Staff annotate only a review they can write (see ArtifactCommentsForm), never the grading review
+  // as a fallback.
+  if (isGraderOrInstructor && submissionReviewId === undefined) {
+    return null;
+  }
+
   if (!criteriaOptions || criteriaOptions.length === 0) {
-    return (
+    const message = artifactCheckMessage({
+      // reviewContext is undefined until the review loads, and stays undefined when the viewer can't
+      // see the review (a student before release); then nothing is shown.
+      ready: reviewContext !== undefined && rubricChecksReady,
+      isStaff: isGraderOrInstructor,
+      hasRubric: reviewRubricId != null,
+      checkCount: reviewChecks.length,
+      hasArtifactChecks: reviewChecks.some((c) => c.is_annotation && c.annotation_target === "artifact"),
+      isExamArtifact: (artifact.data as { format?: string } | null)?.format === "exam_v1"
+    });
+    return message ? (
       <Text fontSize="sm" color="fg.muted">
-        No rubric checks available for this artifact.
+        {message}
       </Text>
-    );
+    ) : null;
+  }
+
+  // Staff without release_grades can't annotate a released review (#1010).
+  if (lockedByRelease) {
+    return null;
   }
 
   const selectComponentsConfig: SelectComponentsConfig<
@@ -855,8 +918,7 @@ function ArtifactCheckPopover({
                       toaster.error({
                         title: "Could not save annotation",
                         description: getStudentFacingErrorMessage(error, {
-                          releasedReviewGraderBlocked:
-                            isGraderOrInstructor && !isInstructor && isTaOnly && releasedForWrite
+                          releasedReviewGraderBlocked: lockedByRelease
                         })
                       });
                     }
@@ -896,6 +958,28 @@ function ArtifactWithComments({
     </Box>
   );
 }
+/**
+ * A paper exam's answer crops, each with a way to bring its rubric check into view in the grading
+ * sidebar (#1268), which scrolls on its own. Only questions the grading rubric has a check for get
+ * one: an auto-scored question has nothing to show.
+ */
+function ExamArtifact({ artifact }: { artifact: SubmissionArtifact }) {
+  const { assignment } = useAssignmentController();
+  const checks = useRubricChecksByRubric(assignment.grading_rubric_id);
+  const { setScrollToExamQuestionId } = useScrollToExamQuestion();
+  const checkedQuestionIds = useMemo(
+    () => new Set(checks.flatMap((c) => (c.exam_question_id == null ? [] : [c.exam_question_id]))),
+    [checks]
+  );
+  return (
+    <ExamSubmissionRenderer
+      artifact={artifact}
+      checkedQuestionIds={checkedQuestionIds}
+      onShowRubricCheck={setScrollToExamQuestionId}
+    />
+  );
+}
+
 function RenderedArtifact({ artifact, artifactKey }: { artifact: SubmissionArtifact; artifactKey: string }) {
   const [siteUrl, setSiteUrl] = useState<string | null>(null);
   const [signedUrl, setSignedUrl] = useState<string | null>(null);
@@ -1052,17 +1136,39 @@ function RenderedArtifact({ artifact, artifactKey }: { artifact: SubmissionArtif
       );
     }
     return <Spinner />;
+  } else if (artifact.data.format === "exam_v1") {
+    return <ExamArtifact artifact={artifact} />;
   } else {
     return <>No preview available for artifacts of type {artifact.data.format}.</>;
   }
 }
 
-function ArtifactView({ artifact }: { artifact: SubmissionArtifact }) {
+/**
+ * Whether this artifact is backed by a file in the `submission-artifacts` bucket.
+ *
+ * `plaintext`, `markdown`, `zip` and `png` all describe a stored file, and RenderedArtifact
+ * downloads it to render. `exam_v1` does not: `finalize` in the exam worker inserts the
+ * submission_artifacts row and there is no code path anywhere that uploads a file for one.
+ * Everything a grader sees comes from `artifact.data` plus the page images, which
+ * ExamSubmissionRenderer signs itself out of the separate `submission-files` bucket.
+ *
+ * Signing a key that cannot exist is what made every finalized exam render
+ * "Error downloading artifact: Object not found" instead of the answer crops (#1076).
+ */
+function artifactHasStoredFile(artifact: SubmissionArtifact): boolean {
+  return (artifact.data as { format?: string } | null)?.format !== "exam_v1";
+}
+
+export function ArtifactView({ artifact }: { artifact: SubmissionArtifact }) {
   const artifactKey = `classes/${artifact.class_id}/profiles/${artifact.profile_id ? artifact.profile_id : artifact.assignment_group_id}/submissions/${artifact.submission_id}/${artifact.id}`;
   // Load the artifact data from supabase
   const [downloadLink, setDownloadLink] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const hasStoredFile = artifactHasStoredFile(artifact);
   useEffect(() => {
+    // Nothing to sign for a data-backed artifact, and asking would fail. downloadLink stays
+    // null, which the render path below already handles: the Download link is conditional.
+    if (!hasStoredFile) return;
     let isMounted = true;
     async function loadArtifact() {
       const client = createClient();
@@ -1080,7 +1186,7 @@ function ArtifactView({ artifact }: { artifact: SubmissionArtifact }) {
     return () => {
       isMounted = false;
     };
-  }, [artifactKey]);
+  }, [artifactKey, hasStoredFile]);
   if (downloadError) {
     return <Text color="fg.error">{downloadError}</Text>;
   }
@@ -1150,7 +1256,7 @@ const DIFF_STATUS_META: Record<FileDiffStatus, { label: string; palette: string 
 function DiffBlock({ fileDiff }: { fileDiff: FileDiff }) {
   const meta = DIFF_STATUS_META[fileDiff.status];
   return (
-    <Box borderWidth="1px" borderColor="border.muted" borderRadius="md" overflow="hidden">
+    <Box borderWidth="1px" borderColor="border.muted" borderRadius="md" overflow="hidden" flexShrink={0}>
       <HStack bg="bg.muted" px={2} py={1} gap={2}>
         <Tag.Root colorPalette={meta.palette} size="sm">
           <Tag.Label>{meta.label}</Tag.Label>
@@ -1188,7 +1294,20 @@ function DiffBlock({ fileDiff }: { fileDiff: FileDiff }) {
  * GitHub compare link stays as the header and as the fallback when the base
  * fetch is empty or errors (e.g. the upstream clone failed).
  */
-function PrDiffNotice({ submission }: { submission: SubmissionWithGraderResultsAndFiles }) {
+function PrDiffNotice({
+  submission,
+  children
+}: {
+  submission: SubmissionWithGraderResultsAndFiles;
+  /**
+   * The file navigator + editor. When given (desktop), the notice lays out the diff and the
+   * editor as a vertical resizable split so the diff can never take the editor's height away;
+   * the editor panel stays mounted as the diff is toggled. When omitted (mobile, where the page
+   * itself scrolls), the diff renders inline below the notice.
+   */
+  children?: ReactNode;
+}) {
+  const repoHost = useRepoWebHost(useAssignmentController().assignment.git_provider);
   const base = submission.base_sha;
   const head = submission.head_sha;
   const submissionId = submission.id;
@@ -1197,6 +1316,9 @@ function PrDiffNotice({ submission }: { submission: SubmissionWithGraderResultsA
   const [baseFiles, setBaseFiles] = useState<Record<string, string> | null>(null);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  // Collapsed by default: this notice shares a fixed-height column with the file tree and editor,
+  // so an expanded diff must never be allowed to take that space away.
+  const [showDiff, setShowDiff] = useState(false);
 
   // Only fetch for PR submissions that have both endpoints of the diff.
   const isPrSubmission = !!base && !!head;
@@ -1229,52 +1351,84 @@ function PrDiffNotice({ submission }: { submission: SubmissionWithGraderResultsA
   const fileDiffs = useMemo(() => (baseFiles ? computeFileDiffs(baseFiles, headFiles) : []), [baseFiles, headFiles]);
 
   if (!isPrSubmission) {
-    return null;
+    return children ? (
+      <Box flex="1" minH={0}>
+        {children}
+      </Box>
+    ) : null;
   }
   const baseShort = base!.substring(0, 7);
   const headShort = head!.substring(0, 7);
   const compareUrl = submission.repository
-    ? `https://github.com/${submission.repository}/compare/${base}...${head}`
+    ? repoWebUrl(repoHost, submission.repository, `/compare/${base}...${head}`)
     : null;
   // No diff to show inline: either the base fetch failed, returned nothing
   // (e.g. the upstream isn't fetchable / E2E mock), or there are simply no text
   // changes. Fall back to the compare-link notice.
   const hasInlineDiff = !fetchError && baseFiles !== null && Object.keys(baseFiles).length > 0 && fileDiffs.length > 0;
 
+  const diffList = (
+    <VStack align="stretch" gap={2} h="100%" maxH={children ? undefined : "50vh"} overflowY="auto" pb={2}>
+      <Heading size="sm">Changed files ({fileDiffs.length})</Heading>
+      {fileDiffs.map((fd) => (
+        <DiffBlock key={fd.path} fileDiff={fd} />
+      ))}
+    </VStack>
+  );
+  const diffOpen = hasInlineDiff && showDiff;
+
   return (
-    <Box mb={3}>
-      <Alert status="info" title="Pull request submission">
-        <VStack align="start" gap={1}>
-          <Text fontSize="sm">
-            This submission is a pull request: the diff below is the base ({baseShort}) → head ({headShort}) change.
+    <>
+      <Box flexShrink={0}>
+        <Alert status="info" title="Pull request submission">
+          <VStack align="start" gap={1}>
+            <Text fontSize="sm">
+              This submission is a pull request: the diff below is the base ({baseShort}) → head ({headShort}) change.
+            </Text>
+            {compareUrl && (
+              <Link href={compareUrl} target="_blank">
+                View the {baseShort}…{headShort} diff on GitHub
+              </Link>
+            )}
+          </VStack>
+        </Alert>
+        {isLoading ? (
+          <HStack mt={2} gap={2} color="fg.muted">
+            <Spinner size="sm" />
+            <Text fontSize="sm">Loading base→head diff…</Text>
+          </HStack>
+        ) : hasInlineDiff ? (
+          <Button mt={2} size="xs" variant="outline" onClick={() => setShowDiff((v) => !v)} aria-expanded={showDiff}>
+            {showDiff ? "Hide" : "Show"} changed files ({fileDiffs.length})
+          </Button>
+        ) : baseFiles !== null ? (
+          <Text fontSize="sm" color="fg.muted" mt={2}>
+            {fetchError
+              ? "Could not load the base tree for an inline diff; use the GitHub compare link above for the authoritative diff."
+              : "No text changes to display inline; use the GitHub compare link above for the full diff."}
           </Text>
-          {compareUrl && (
-            <Link href={compareUrl} target="_blank">
-              View the {baseShort}…{headShort} diff on GitHub
-            </Link>
-          )}
-        </VStack>
-      </Alert>
-      {isLoading ? (
-        <HStack mt={2} gap={2} color="fg.muted">
-          <Spinner size="sm" />
-          <Text fontSize="sm">Loading base→head diff…</Text>
-        </HStack>
-      ) : hasInlineDiff ? (
-        <VStack align="stretch" gap={2} mt={2}>
-          <Heading size="sm">Changed files ({fileDiffs.length})</Heading>
-          {fileDiffs.map((fd) => (
-            <DiffBlock key={fd.path} fileDiff={fd} />
-          ))}
-        </VStack>
-      ) : baseFiles !== null ? (
-        <Text fontSize="sm" color="fg.muted" mt={2}>
-          {fetchError
-            ? "Could not load the base tree for an inline diff; use the GitHub compare link above for the authoritative diff."
-            : "No text changes to display inline; use the GitHub compare link above for the full diff."}
-        </Text>
-      ) : null}
-    </Box>
+        ) : null}
+      </Box>
+      {children ? (
+        <Box flex="1" minH={0}>
+          <Group orientation="vertical" style={{ height: "100%" }}>
+            {diffOpen && (
+              <>
+                <Panel defaultSize="40" minSize="15">
+                  {diffList}
+                </Panel>
+                <PanelSeparator>
+                  <Box h="6px" w="100%" bg="bg.muted" _hover={{ bg: "border.emphasized" }} cursor="row-resize" />
+                </PanelSeparator>
+              </>
+            )}
+            <Panel minSize="25">{children}</Panel>
+          </Group>
+        </Box>
+      ) : (
+        diffOpen && diffList
+      )}
+    </>
   );
 }
 
@@ -1446,19 +1600,8 @@ export default function FilesView() {
       ? selectedArtifactId
       : null;
 
-  // Default to a source-code file rather than whatever happens to be first: the embedded
-  // submission_files arrive in an unspecified order, and opening a markdown file shows its rendered
-  // *preview* (no code lines) — graders want to land on code. Pick deterministically by name so the
-  // default is stable across loads, preferring code over markdown/binary, falling back to the
-  // name-first file when there is no code file.
-  const filesByName = useMemo(
-    () => [...submissionFiles].sort((a: SubmissionFile, b: SubmissionFile) => a.name.localeCompare(b.name)),
-    [submissionFiles]
-  );
-  const defaultFileId =
-    (filesByName.find((file: SubmissionFile) => !file.is_binary && !isMarkdownFile(file.name)) ?? filesByName[0])?.id ??
-    null;
-  const defaultArtifactId = submissionArtifacts[0]?.id ?? null;
+  // With nothing in the URL: a paper exam's crops, else a code file, else the first artifact.
+  const defaultView = pickDefaultView(submissionFiles, submissionArtifacts);
   // Prefer file when both file_id and artifact_id are valid in the URL — checking
   // artifact first would null out the file and then artifact suppression would null both.
   const effectiveFileId =
@@ -1466,17 +1609,13 @@ export default function FilesView() {
       ? normalizedSelectedFileId
       : normalizedSelectedArtifactId !== null
         ? null
-        : defaultFileId !== null
-          ? defaultFileId
-          : null;
+        : defaultView.fileId;
   const effectiveArtifactId =
     normalizedSelectedFileId !== null
       ? null
       : normalizedSelectedArtifactId !== null
         ? normalizedSelectedArtifactId
-        : defaultFileId === null && defaultArtifactId !== null
-          ? defaultArtifactId
-          : null;
+        : defaultView.artifactId;
 
   const curFileIndex = submissionFiles.findIndex((file: SubmissionFile) => file.id === (effectiveFileId ?? -1));
   const selectedFile =
@@ -2029,8 +2168,7 @@ export default function FilesView() {
 
   return (
     <Flex direction="column" h="100%" minH={0} gap={2}>
-      <PrDiffNotice submission={submission} />
-      <Box flex="1" minH={0}>
+      <PrDiffNotice submission={submission}>
         <Group orientation="horizontal" style={{ height: "100%" }}>
           <Panel defaultSize="20" minSize="12" maxSize="40">
             {fileNavigator}
@@ -2044,7 +2182,7 @@ export default function FilesView() {
             </Box>
           </Panel>
         </Group>
-      </Box>
+      </PrDiffNotice>
     </Flex>
   );
 }
