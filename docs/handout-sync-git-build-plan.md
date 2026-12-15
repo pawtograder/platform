@@ -355,13 +355,15 @@ These are spec §9.3, run with the git engine actually pushing for one staging c
    - `/proc/<git pid>/environ` holds no Supabase or App keys.
    - The student token's `GET /installation/repositories` lists only the student repo, and the
      template token's lists only the template repo. A push with the template token is rejected.
-   - **Egress check (aligned with D2):** non-whitelisted in-cluster services and non-443 egress are
+   - **Egress check (aligned with D2):** non-whitelisted in-cluster services and non-443 egress
+     (other than the whitelisted services: cluster DNS on TCP/UDP 53, Kong, and Redis) are
      blocked, and Deno JS cannot reach non-GitHub external hosts (`--allow-net`). If D2 selected
      `CiliumNetworkPolicy` (`cilium.enabled=true`), verify that a raw pod/git TCP 443 attempt to
      a non-GitHub external host is also blocked at the network layer; if D2 selected plain
-     `NetworkPolicy`, external TCP 443 to non-GitHub hosts is permitted by design (only private /
-     cluster CIDRs and non-443 ports are blocked at the network layer, while Deno JS remains
-     restricted by `--allow-net`).
+     `NetworkPolicy`, external TCP 443 to non-GitHub hosts is permitted by design (only non-
+     whitelisted private/cluster CIDRs and non-whitelisted non-443 ports are blocked at the
+     network layer, while DNS on 53, Kong, and Redis remain permitted and Deno JS stays restricted
+     by `--allow-net`).
    - A template set to a grader repo is refused with `template_is_solution_repo`.
 
 ### S4. Prod shadow **[Jon]**

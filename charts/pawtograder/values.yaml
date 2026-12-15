@@ -2071,13 +2071,19 @@ handoutSyncWorker:
         - codeload.github.com
       # Hosts outside GitHub the worker must still reach over 443, such as the
       # Sentry/Bugsink DSN host or Upstash. Without them those calls fail closed.
+      # Private/CGNAT/link-local/loopback off-cluster IPs remain denied on TCP 443
+      # via egressDeny even if an allowed hostname resolves to one; use
+      # cilium.extraEgress for explicit private endpoints.
       extraFQDNs: []
       # DNS names the Cilium DNS proxy lets through. "*" resolves anything (the
       # FQDN rule still gates connections); narrowing it also blocks data
       # exfiltration through DNS queries, but every search-domain expansion the
       # resolver tries must then match.
       dnsMatchPatterns: ["*"]
-      # Extra CiliumNetworkPolicy egress rules.
+      # Extra CiliumNetworkPolicy egress rules (e.g. an in-cluster toEndpoints
+      # Sentry/Bugsink or a specific off-cluster private CIDR; private CIDRs
+      # explicitly allowed on TCP 443 here are carved out of the TCP 443
+      # private-address egressDeny automatically).
       extraEgress: []
   # Pod placement, same semantics as the other components.
   priorityClassName: ""

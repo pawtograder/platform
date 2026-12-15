@@ -817,18 +817,14 @@ directions, and neither is visible from the rendered rule.
 {{- fail (printf "monitoring.prometheusRules.handoutSyncDrainMessagesPerMinute=%s must be above 0. At 0 the drain guard suppresses PawtograderHandoutSyncQueueAging for any queue that is moving at all, which hides a worker that is crawling rather than stopped." $v) -}}
 {{- end -}}
 {{- end -}}
-{{- if hasKey $pr "handoutSyncWorkUsageRatio" -}}
-{{- $v := $pr.handoutSyncWorkUsageRatio | toString -}}
-{{- if ne $v "" -}}
-{{- $r := $v | float64 -}}
+{{- $hsWorkRatioRaw := include "pawtograder.handoutSyncWorkUsageRatio" . -}}
+{{- $r := $hsWorkRatioRaw | float64 -}}
 {{- if or (le $r 0.0) (gt $r 1.0) -}}
-{{- fail (printf "monitoring.prometheusRules.handoutSyncWorkUsageRatio=%s must be in (0, 1]. It is a fraction of handoutSyncWorker.workSizeLimit: above 1 the alert can never fire (the kubelet evicts the pod at 1), and 0 fires permanently." $v) -}}
+{{- fail (printf "monitoring.prometheusRules.handoutSyncWorkUsageRatio=%s must be in (0, 1]. It is a fraction of handoutSyncWorker.workSizeLimit: above 1 the alert can never fire (the kubelet evicts the pod at 1), and 0 fires permanently." $hsWorkRatioRaw) -}}
 {{- end -}}
 {{- $evict := divf (.Values.handoutSyncWorker.workEvictPercent | float64) 100.0 -}}
 {{- if and .Values.handoutSyncWorker.enabled (le $r $evict) -}}
-{{- fail (printf "monitoring.prometheusRules.handoutSyncWorkUsageRatio=%s is not above handoutSyncWorker.workEvictPercent (%v%%). The worker evicts cached templates only once /work passes that mark, so usage sits at or just under it whenever the cache is full, and the alert would fire on a cache doing its job." $v .Values.handoutSyncWorker.workEvictPercent) -}}
-{{- end -}}
-{{- end -}}
+{{- fail (printf "monitoring.prometheusRules.handoutSyncWorkUsageRatio=%s is not above handoutSyncWorker.workEvictPercent (%v%%). The worker evicts cached templates only once /work passes that mark, so usage sits at or just under it whenever the cache is full, and the alert would fire on a cache doing its job." $hsWorkRatioRaw .Values.handoutSyncWorker.workEvictPercent) -}}
 {{- end -}}
 {{- $hw := $pr.handoutSyncOldestSeconds | default 1800 | toString | float64 -}}
 {{- $hc := $pr.handoutSyncOldestCriticalSeconds | default 5400 | toString | float64 -}}

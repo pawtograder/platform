@@ -33,9 +33,12 @@ Two forms, never both (decision D2 in docs/handout-sync-git-build-plan.md):
       outside clusterCIDRs". That stops lateral movement inside the cluster
       but not exfiltration to an arbitrary internet host on 443.
   CiliumNetworkPolicy (cilium.enabled)
-      Same rules, with HTTPS narrowed by toFQDNs to the GitHub hosts. Allow
-      rules from different policies are a union, so the plain policy is NOT
-      rendered alongside it: its wide 443 rule would cancel the narrowing.
+      Same rules, with HTTPS narrowed by toFQDNs to the GitHub hosts, plus an
+      egressDeny on TCP 443 for the same private, CGNAT, link-local, loopback
+      and IPv6 ULA ranges so off-cluster DNS answers for allowed hostnames
+      cannot admit private addresses. Allow rules from different policies are a
+      union, so the plain policy is NOT rendered alongside it: its wide 443
+      rule would cancel the narrowing.
 
 Kong and Redis are matched on pod labels and the POD port, not the Service
 port: both Cilium and Calico evaluate egress after the ClusterIP is translated
@@ -156,6 +159,163 @@ spec:
     {{- toYaml . | nindent 4 }}
     {{- end }}
 {{- else }}
+{{- /* Combined FQDN allowlist must be non-empty and contain no blank entries:
+       an empty toFQDNs list renders `toFQDNs: null`, which Kubernetes strips
+       and Cilium interprets as destination-unrestricted TCP 443 egress. */ -}}
+{{- $ciliumFQDNs := list -}}
+{{- range $raw := ($np.cilium.fqdns | default (list)) -}}
+{{- $fqdn := toString $raw | trim -}}
+{{- if eq $fqdn "" -}}
+{{- fail "handoutSyncWorker.networkPolicy.cilium.fqdns contains an empty or whitespace-only entry. Remove it or provide a valid hostname." -}}
+{{- end -}}
+{{- $ciliumFQDNs = append $ciliumFQDNs $fqdn -}}
+{{- end -}}
+{{- range $raw := ($np.cilium.extraFQDNs | default (list)) -}}
+{{- $fqdn := toString $raw | trim -}}
+{{- if eq $fqdn "" -}}
+{{- fail "handoutSyncWorker.networkPolicy.cilium.extraFQDNs contains an empty or whitespace-only entry. Remove it or provide a valid hostname." -}}
+{{- end -}}
+{{- $ciliumFQDNs = append $ciliumFQDNs $fqdn -}}
+{{- end -}}
+{{- if empty $ciliumFQDNs -}}
+{{- fail "handoutSyncWorker.networkPolicy.cilium.fqdns and cilium.extraFQDNs are both empty. An empty toFQDNs list renders `toFQDNs: null`, which Kubernetes strips and Cilium interprets as unrestricted TCP 443 egress to every destination. List at least one allowed hostname (default: github.com, api.github.com, codeload.github.com)." -}}
+{{- end -}}
+{{- /* Collect any off-cluster private CIDRs explicitly allowed on TCP 443 by
+       cilium.extraEgress so they can be carved out of egressDeny below.
+       Cilium egressDeny always overrides egress allow rules, so without this
+       carve-out an explicit private off-cluster HTTPS rule in cilium.extraEgress
+       would be silently dropped. */ -}}
+{{- $denyExcept := dict -}}
+{{- $denySkipped := dict -}}
+{{- range $rule := ($np.cilium.extraEgress | default (list)) -}}
+  {{- $allows443 := false -}}
+  {{- if or (not (hasKey $rule "toPorts")) (empty $rule.toPorts) -}}
+    {{- $allows443 = true -}}
+  {{- else -}}
+    {{- range $tp := $rule.toPorts -}}
+      {{- if or (not (hasKey $tp "ports")) (empty $tp.ports) -}}
+        {{- $allows443 = true -}}
+      {{- else -}}
+        {{- range $p := $tp.ports -}}
+          {{- $proto := upper (toString ($p.protocol | default "ANY")) -}}
+          {{- if has $proto (list "" "ANY" "TCP") -}}
+            {{- $portStr := toString ($p.port | default "") | trim -}}
+            {{- if or (eq $portStr "") (eq $portStr "0") -}}
+              {{- $allows443 = true -}}
+            {{- else if regexMatch "^[0-9]+$" $portStr -}}
+              {{- $start := atoi $portStr -}}
+              {{- $end := $start -}}
+              {{- if and (hasKey $p "endPort") (ne (toString $p.endPort) "") (regexMatch "^[0-9]+$" (toString $p.endPort)) (gt (atoi (toString $p.endPort)) 0) -}}
+                {{- $end = atoi (toString $p.endPort) -}}
+              {{- end -}}
+              {{- if and (le $start 443) (ge $end 443) -}}
+                {{- $allows443 = true -}}
+              {{- end -}}
+            {{- end -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if $allows443 -}}
+    {{- $candidates := list -}}
+    {{- range $entry := ($rule.toCIDR | default (list)) -}}
+      {{- $candidates = append $candidates (dict "cidr" (toString $entry | trim) "hasExcept" false) -}}
+    {{- end -}}
+    {{- range $entry := ($rule.toCIDRSet | default (list)) -}}
+      {{- if hasKey $entry "cidr" -}}
+        {{- $candidates = append $candidates (dict "cidr" (toString $entry.cidr | trim) "hasExcept" (not (empty $entry.except))) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- range $cand := $candidates -}}
+      {{- $cidr := $cand.cidr -}}
+      {{- $hasExcept := $cand.hasExcept -}}
+      {{- $cParts := splitList "/" $cidr -}}
+      {{- if and (eq (len $cParts) 2) (regexMatch "^(0|[1-9][0-9]{0,2})$" (last $cParts)) -}}
+        {{- $cAddr := first $cParts -}}
+        {{- $cMask := atoi (last $cParts) -}}
+        {{- if and (le $cMask 32) (regexMatch "^((0|[1-9][0-9]{0,2})[.]){3}(0|[1-9][0-9]{0,2})$" $cAddr) -}}
+          {{- $cNum := 0 -}}
+          {{- $validV4 := true -}}
+          {{- range (splitList "." $cAddr) -}}
+            {{- $oct := atoi . -}}
+            {{- if gt $oct 255 -}}{{- $validV4 = false -}}{{- end -}}
+            {{- $cNum = add (mul $cNum 256) $oct -}}
+          {{- end -}}
+          {{- if $validV4 -}}
+            {{- range $priv := $privateV4 -}}
+              {{- $pParts := splitList "/" $priv -}}
+              {{- $pMask := atoi (last $pParts) -}}
+              {{- $pNum := 0 -}}
+              {{- range (splitList "." (first $pParts)) -}}
+                {{- $pNum = add (mul $pNum 256) (atoi .) -}}
+              {{- end -}}
+              {{- $blockSize := 1 -}}
+              {{- range until (int (sub 32 (min $cMask $pMask))) -}}
+                {{- $blockSize = mul $blockSize 2 -}}
+              {{- end -}}
+              {{- if eq (div $cNum $blockSize) (div $pNum $blockSize) -}}
+                {{- if lt $cMask $pMask -}}
+                  {{- fail (printf "handoutSyncWorker.networkPolicy.cilium.extraEgress CIDR %q is broader than private range %s and cannot be safely excepted from the TCP 443 private-address egressDeny. Specify narrow subnets inside %s instead." $cidr $priv $priv) -}}
+                {{- end -}}
+                {{- if $hasExcept -}}
+                  {{- fail (printf "handoutSyncWorker.networkPolicy.cilium.extraEgress toCIDRSet entry %q inside private range %s must not combine `except` with TCP 443 access; list the explicit allowed subnets instead so egressDeny stays exact." $cidr $priv) -}}
+                {{- end -}}
+                {{- if eq $cMask $pMask -}}
+                  {{- $_ := set $denySkipped $priv true -}}
+                {{- else -}}
+                  {{- $cur := index $denyExcept $priv | default (list) -}}
+                  {{- $_ := set $denyExcept $priv (append $cur $cidr) -}}
+                {{- end -}}
+              {{- end -}}
+            {{- end -}}
+          {{- end -}}
+        {{- else if and (contains ":" $cAddr) (le $cMask 128) -}}
+          {{- $lowerAddr := lower $cAddr -}}
+          {{- if and (regexMatch "^f[cd][0-9a-f]{2}:" $lowerAddr) (ge $cMask 7) -}}
+            {{- if $hasExcept -}}
+              {{- fail (printf "handoutSyncWorker.networkPolicy.cilium.extraEgress toCIDRSet entry %q inside private range fc00::/7 must not combine `except` with TCP 443 access; list the explicit allowed subnets instead so egressDeny stays exact." $cidr) -}}
+            {{- end -}}
+            {{- if eq $cMask 7 -}}
+              {{- $_ := set $denySkipped "fc00::/7" true -}}
+            {{- else -}}
+              {{- $cur := index $denyExcept "fc00::/7" | default (list) -}}
+              {{- $_ := set $denyExcept "fc00::/7" (append $cur $cidr) -}}
+            {{- end -}}
+          {{- else if and (regexMatch "^fe[89ab][0-9a-f]:" $lowerAddr) (ge $cMask 10) -}}
+            {{- if $hasExcept -}}
+              {{- fail (printf "handoutSyncWorker.networkPolicy.cilium.extraEgress toCIDRSet entry %q inside private range fe80::/10 must not combine `except` with TCP 443 access; list the explicit allowed subnets instead so egressDeny stays exact." $cidr) -}}
+            {{- end -}}
+            {{- if eq $cMask 10 -}}
+              {{- $_ := set $denySkipped "fe80::/10" true -}}
+            {{- else -}}
+              {{- $cur := index $denyExcept "fe80::/10" | default (list) -}}
+              {{- $_ := set $denyExcept "fe80::/10" (append $cur $cidr) -}}
+            {{- end -}}
+          {{- else if and (or (eq $lowerAddr "::1") (regexMatch "^(0{1,4}:){7}0{0,3}1$" $lowerAddr)) (eq $cMask 128) -}}
+            {{- if $hasExcept -}}
+              {{- fail (printf "handoutSyncWorker.networkPolicy.cilium.extraEgress toCIDRSet entry %q inside private range ::1/128 must not combine `except` with TCP 443 access." $cidr) -}}
+            {{- end -}}
+            {{- $_ := set $denySkipped "::1/128" true -}}
+          {{- else if or (eq $cMask 0) (and (lt $cMask 128) (or (regexMatch "^(:|0)+$" $lowerAddr) (eq $lowerAddr "::1") (regexMatch "^(0{1,4}:){7}0{0,3}1$" $lowerAddr))) (and (lt $cMask 7) (regexMatch "^[89a-f][0-9a-f]{3}:" $lowerAddr)) (and (ge $cMask 7) (lt $cMask 10) (regexMatch "^fe[0-9a-f]{2}:" $lowerAddr)) -}}
+            {{- fail (printf "handoutSyncWorker.networkPolicy.cilium.extraEgress CIDR %q is broader than an IPv6 private range (fc00::/7, fe80::/10, or ::1/128) and cannot be safely excepted from the TCP 443 private-address egressDeny. Specify narrow subnets inside the private range instead." $cidr) -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $denyCIDRSet := list -}}
+{{- range $priv := (concat $privateV4 $privateV6) -}}
+  {{- if not (index $denySkipped $priv) -}}
+    {{- $ex := index $denyExcept $priv | default (list) | uniq -}}
+    {{- if empty $ex -}}
+      {{- $denyCIDRSet = append $denyCIDRSet (dict "cidr" $priv) -}}
+    {{- else -}}
+      {{- $denyCIDRSet = append $denyCIDRSet (dict "cidr" $priv "except" $ex) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -228,7 +388,7 @@ spec:
             - { port: {{ $redisPort | quote }}, protocol: TCP }
     {{- end }}
     - toFQDNs:
-        {{- range (concat $np.cilium.fqdns $np.cilium.extraFQDNs) }}
+        {{- range $ciliumFQDNs }}
         - matchName: {{ . | quote }}
         {{- end }}
       toPorts:
@@ -237,5 +397,19 @@ spec:
     {{- with $np.cilium.extraEgress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+  {{- if not (empty $denyCIDRSet) }}
+  # Cilium's toFQDNs admits any off-cluster IP an allowed hostname resolves to,
+  # including private/LAN/metadata ranges. Deny those ranges on TCP 443 (the
+  # only port opened by toFQDNs) to match the plain policy's private-address
+  # boundary while preserving explicit DNS (53), Kong, Redis and in-cluster
+  # toEndpoints access. Off-cluster private CIDRs explicitly authorized on TCP
+  # 443 in cilium.extraEgress are carved out via `except` above.
+  egressDeny:
+    - toCIDRSet:
+        {{- toYaml $denyCIDRSet | nindent 8 }}
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+  {{- end }}
 {{- end }}
 {{- end }}
