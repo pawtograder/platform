@@ -17,7 +17,7 @@
  * 3. Mint two installation tokens (§8.2): first a template token from the template org's
  *    installation that can only read the template, then a student token for the student repo
  *    that can write. Read each repo's size with its own token (§8.4), the template's before the
- *    student token exists.
+ *    student token exists. An abbreviated `F` is resolved to its full id with the template token.
  * 4. Plan. Before pushing, return early if a PR on the branch was already merged at this commit,
  *    or if main already holds the handout's content at every path the update touches. Otherwise
  *    push with a compare-and-swap (§5.8). When nothing survived, first reconcile a sync branch an
@@ -60,7 +60,7 @@ import {
   type SyncJobContext,
   withSyncJob
 } from "./engine.ts";
-import { GitSyncError, GitSyncTerminalError } from "./errors.ts";
+import { GitSyncError, GitSyncRetryableError, GitSyncTerminalError } from "./errors.ts";
 import type { GitIdentity, RemoteConfig } from "./runGit.ts";
 import { TemplateCache } from "./templateCache.ts";
 import { syncBranchFor, validateRepoFullName, validateSha } from "./validate.ts";
@@ -326,7 +326,9 @@ export async function syncRepositoryToHandoutGit(
     const repo = validateRepoFullName(repositoryFullName, "repository");
     const template = validateRepoFullName(templateRepo, "template repo");
     validateSha(toSha, "to sha");
-    if (fromSha !== null) validateSha(fromSha, "from sha");
+    // An abbreviated `F` is resolved over REST in step 3; until then only its shape is checked.
+    const fromShaIsAbbreviated = fromSha !== null && isAbbreviatedSha(fromSha);
+    if (fromSha !== null && !fromShaIsAbbreviated) validateSha(fromSha, "from sha");
     if (syncedRepoSha !== null) validateSha(syncedRepoSha, "synced repo sha");
     const [org, repoName] = repo.split("/");
     const [templateOrg, templateName] = template.split("/");
@@ -361,6 +363,13 @@ export async function syncRepositoryToHandoutGit(
     );
     const templateOctokit = deps.octokitForToken(templateToken, scope);
     await assertRepoWithinSizeLimit(templateOctokit, template, runtime.maxRepoKib, scope);
+    // The webhook stores a 7-character `synced_handout_sha` when an older sync PR merges after
+    // the desired revision moved on, and that column comes back here as `F`. Git needs the full
+    // id, which only the template can give, so ask it with the read-only token.
+    const resolvedFromSha =
+      fromSha !== null && fromShaIsAbbreviated
+        ? await resolveAbbreviatedHandoutSha(templateOctokit, template, fromSha, scope)
+        : fromSha;
     const { token } = await deps.getScopedToken(org, [repoName], SYNC_TOKEN_PERMISSIONS, scope);
     const octokit = deps.octokitForToken(token, scope);
     await assertRepoWithinSizeLimit(octokit, repo, runtime.maxRepoKib, scope);
@@ -379,7 +388,13 @@ export async function syncRepositoryToHandoutGit(
       ...deps.engineContext
     };
     const outcome = await withSyncJob(ctx, async (job): Promise<SyncResult | Pushed> => {
-      const plan = await job.plan({ templateRepo: template, fromSha, toSha, syncedRepoSha, repoFullName: repo });
+      const plan = await job.plan({
+        templateRepo: template,
+        fromSha: resolvedFromSha,
+        toSha,
+        syncedRepoSha,
+        repoFullName: repo
+      });
       for (const [tag, value] of Object.entries(plan.analysis.tags)) scope?.setTag(tag, value);
       scope?.setTag("baseline_sha", plan.analysis.baselineSha);
       if (plan.kind === "no_changes") return { success: true, no_changes: true };
@@ -450,7 +465,7 @@ export async function syncRepositoryToHandoutGit(
           octokit,
           repo,
           pushed: outcome,
-          fromSha,
+          fromSha: resolvedFromSha,
           toSha,
           syncedRepoSha,
           autoMerge,
@@ -517,6 +532,59 @@ function jobIdFor(jobId: string): string {
 // ---------------------------------------------------------------------------------------------
 // Pre-checks
 // ---------------------------------------------------------------------------------------------
+
+const FULL_SHA_RE = /^[0-9a-f]{40}$/;
+
+/** 7 to 39 hex characters, either case: a commit id as `git log --abbrev` or the webhook writes it. */
+const ABBREVIATED_SHA_RE = /^[0-9a-f]{7,39}$/i;
+
+/** True for an abbreviated commit id. A full 40-character id is not one; `validateSha` checks those. */
+export function isAbbreviatedSha(value: string): boolean {
+  return ABBREVIATED_SHA_RE.test(value);
+}
+
+function httpStatusOf(error: unknown): number | undefined {
+  if (error && typeof error === "object" && "status" in error) {
+    const status = (error as { status: unknown }).status;
+    if (typeof status === "number") return status;
+  }
+  return undefined;
+}
+
+/**
+ * The full id of the template commit `abbreviated` names, lowercased. A 404 or 422 means the
+ * template no longer has such a commit, the same state as a full `F` git cannot fetch, so it
+ * throws `HandoutBaseUnfetchableError` and follows that error's retry policy (§7). So does an
+ * answer that is not a commit starting with `abbreviated`: GitHub also resolves branch and tag
+ * names here, and a branch named like a hex string is not the revision the row recorded.
+ */
+async function resolveAbbreviatedHandoutSha(
+  templateOctokit: GitSyncOctokit,
+  template: string,
+  abbreviated: string,
+  scope?: Sentry.Scope
+): Promise<string> {
+  const [owner, repo] = template.split("/");
+  const prefix = abbreviated.toLowerCase();
+  let sha: unknown;
+  try {
+    const { data } = await templateOctokit.request("GET /repos/{owner}/{repo}/commits/{ref}", {
+      owner,
+      repo,
+      ref: prefix
+    });
+    sha = data.sha;
+  } catch (error) {
+    const status = httpStatusOf(error);
+    if (status === 404 || status === 422) throw new HandoutBaseUnfetchableError(template, abbreviated);
+    throw error;
+  }
+  const full = typeof sha === "string" ? sha.toLowerCase() : "";
+  if (!full.startsWith(prefix)) throw new HandoutBaseUnfetchableError(template, abbreviated);
+  validateSha(full, "resolved from sha");
+  scope?.setTag("from_sha_resolved", full);
+  return full;
+}
 
 /** §8.4: GitHub's `size` (KiB, roughly the packed size) against the ceiling, before any fetch. */
 async function assertRepoWithinSizeLimit(
@@ -780,7 +848,10 @@ async function closePullRequest(octokit: GitSyncOctokit, repoFullName: string, p
  * §5.6 with §6.1: before a `nothing_survived` job reports blocked, deal with what an earlier
  * attempt at this revision left on `sync-to-${H:0:7}`, read as `X` with ls-remote.
  *
- * - No branch: nothing to do.
+ * - No branch: GitHub deletes a sync branch when its PR merges, so look for that merge. The newest
+ *   PR from the branch into `main` that was merged is reported with `mergedResult` if its head
+ *   passes the §5.8 ownership check against the baseline. A head holding someone else's commits,
+ *   or one GitHub can no longer compare, is left alone and the job goes on to the blocked recheck.
  * - `X` fails the §5.8 ownership check against the baseline: it holds someone else's commits.
  *   The branch and any PR on it stay exactly as they are.
  * - `X` is ours and a PR from it into `main` was merged at `X`: the earlier attempt delivered the
@@ -803,7 +874,7 @@ async function reconcileEarlierSyncBranch(args: {
   const { job, octokit, repo, analysis, unresolvedPaths, scope } = args;
   const branch = syncBranchFor(analysis.input.toSha);
   const head = await job.readSyncBranch(repo, branch);
-  if (head === null) return undefined;
+  if (head === null) return await findMergedDeletedSyncBranch(octokit, repo, branch, analysis, unresolvedPaths, scope);
   // At the baseline the branch carries no commit at all, so there is nothing to inspect.
   if (head !== analysis.baselineSha) {
     try {
@@ -836,6 +907,66 @@ async function reconcileEarlierSyncBranch(args: {
     }
   }
   return undefined;
+}
+
+/**
+ * The `reconcileEarlierSyncBranch` case of a branch that is gone: the result for the newest PR
+ * from `branch` into `main` that was merged, when its head is ours, else undefined.
+ */
+async function findMergedDeletedSyncBranch(
+  octokit: GitSyncOctokit,
+  repo: string,
+  branch: string,
+  analysis: SyncAnalysis,
+  unresolvedPaths: readonly string[],
+  scope?: Sentry.Scope
+): Promise<SyncResult | undefined> {
+  const merged = (await listSyncPullRequests(octokit, repo, branch)).find((pr) => pr.merged_at !== null);
+  if (!merged || !merged.merge_commit_sha || !FULL_SHA_RE.test(merged.head.sha)) return undefined;
+  const head = merged.head.sha;
+  if (head !== analysis.baselineSha) {
+    try {
+      await confirmResetSafe(octokit, repo, branch, analysis.baselineSha, head, scope);
+    } catch (error) {
+      const status = httpStatusOf(error);
+      if (!(error instanceof SyncBranchNotOursError) && status !== 404 && status !== 422) throw error;
+      scope?.setTag("earlier_sync_pr_unverified", error instanceof SyncBranchNotOursError ? "foreign" : "uncomparable");
+      scope?.addBreadcrumb({
+        message: `Merged PR #${merged.number} from the deleted ${branch} in ${repo} cannot be shown to be ours`,
+        category: "sync",
+        level: "info"
+      });
+      return undefined;
+    }
+  }
+  return mergedResult(merged, repo, head, scope, unresolvedPaths);
+}
+
+/**
+ * Throws a retryable `branch_moved_before_pr` unless `commit` is in `main`'s history. GitHub's
+ * compare reads `main...commit` as `identical` or `behind` exactly when it is. `ahead` or
+ * `diverged` means the commit never reached main: the branch moved between the push and the PR.
+ */
+async function assertCommitInMain(
+  octokit: GitSyncOctokit,
+  repoFullName: string,
+  branchName: string,
+  commit: string,
+  scope?: Sentry.Scope
+): Promise<void> {
+  const [owner, repo] = repoFullName.split("/");
+  const { data } = await octokit.request("GET /repos/{owner}/{repo}/compare/{basehead}", {
+    owner,
+    repo,
+    basehead: `main...${commit}`
+  });
+  if (data.status === "identical" || data.status === "behind") return;
+  scope?.setTag("sync_branch_moved_before_pr", String(data.status));
+  throw new GitSyncRetryableError(
+    `GitHub found no commits between main and ${branchName}, but the pushed commit ${commit.substring(0, 7)} ` +
+      `is not in main (compare status: ${String(data.status)}); the branch moved after the push`,
+    "branch_moved_before_pr"
+  );
 }
 
 /** `attemptAutoMerge` with the merge pinned to `expectedHead`, the commit this job pushed. */
@@ -942,7 +1073,12 @@ async function deliverPullRequest(args: {
     toSha,
     fromSha,
     baselineSha: pushed.analysis.baselineSha,
-    baselineWasRecorded: !!syncedRepoSha,
+    // Recorded only when the job really built on `S`. When `S` was unreachable the engine fell
+    // back to the head of main, and the body has to say so.
+    baselineWasRecorded:
+      syncedRepoSha !== null &&
+      !pushed.analysis.tags.sync_baseline_unreachable &&
+      !pushed.analysis.tags.sync_baseline_from_head,
     changedFiles: pushed.analysis.files.map((f) => f.change),
     unresolved,
     effectiveAutoMerge
@@ -982,15 +1118,19 @@ async function deliverPullRequest(args: {
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       if (errorMessage.includes("No commits between")) {
+        // GitHub compared the branch as it stands now, not the commit this job pushed. If the
+        // branch was reset to main since the push, the refusal says nothing about our commit,
+        // and recording the repo as synced would lose the update. Ask about the commit itself.
+        await assertCommitInMain(octokit, repo, branch, commit, scope);
         scope?.addBreadcrumb({
           message: `No commits between branches - repository already up to date`,
           category: "sync",
           level: "info"
         });
-        // GitHub refuses because this commit is already in main's history, so it is the commit
-        // that delivered the update and the baseline to record with it. Not the head of main,
-        // which may hold later student commits that must stay outside the baseline (§6.2).
-        // The branch goes only while it is still at that commit; the caller deletes it.
+        // This commit is in main's history, so it is the commit that delivered the update and the
+        // baseline to record with it. Not the head of main, which may hold later student commits
+        // that must stay outside the baseline (§6.2). The branch goes only while it is still at
+        // that commit; the caller deletes it.
         return {
           result: { success: true, no_changes: true, repo_head_sha: commit },
           deleteBranch: { branch, expect: commit }
