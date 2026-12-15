@@ -1113,9 +1113,6 @@ export function gh001Path(stderr: string): string | undefined {
  */
 export function classifyGitStderr(op: string, stderr: string): GitSyncError | null {
   const detail = tail(stderr.trim(), 2000);
-  if (DISK_FULL_RE.test(stderr)) {
-    return new GitSyncRetryableError(`git ${op}: disk full: ${detail}`, "disk_full");
-  }
   if (op === "push" && GH001_RE.test(stderr)) {
     const path = gh001Path(stderr);
     return new GitSyncTerminalError(
@@ -1123,6 +1120,9 @@ export function classifyGitStderr(op: string, stderr: string): GitSyncError | nu
       "file_too_large",
       path
     );
+  }
+  if (DISK_FULL_RE.test(stderr)) {
+    return new GitSyncRetryableError(`git ${op}: disk full: ${detail}`, "disk_full");
   }
   if (op === "push" && LEASE_RE.test(stderr)) {
     return new GitSyncRetryableError(`git ${op}: branch lease rejected: ${detail}`, "lease_rejected");

@@ -1563,17 +1563,24 @@ async function exists(path: string): Promise<boolean> {
 // ---------------------------------------------------------------------------------------------
 
 /**
- * True while `pid` exists. SIGCONT is harmless to a running process and fails with ESRCH once the
- * pid is gone. (Deno requires `--allow-all` to read `/proc/<pid>`.) An orphan is reparented and
- * reaped within milliseconds, so the zombie window does not matter to `gone()`.
+ * True while `pid` is still running (not gone and not a zombie). SIGCONT fails with ESRCH once
+ * gone, and on containerized CI where PID 1 does not reap orphans a killed grandchild can linger as
+ * a zombie (`Z`), which `ps -o stat=` distinguishes from a live process.
  */
-function alive(pid: number): Promise<boolean> {
+async function alive(pid: number): Promise<boolean> {
   try {
     Deno.kill(pid, "SIGCONT");
-    return Promise.resolve(true);
   } catch {
-    return Promise.resolve(false);
+    return false;
   }
+  const out = await new Deno.Command("ps", {
+    args: ["-o", "stat=", "-p", String(pid)],
+    stdout: "piped",
+    stderr: "null"
+  }).output();
+  if (!out.success) return false;
+  const stat = new TextDecoder().decode(out.stdout).trim();
+  return stat.length > 0 && !stat.startsWith("Z");
 }
 
 /** Waits up to `ms` for `pid` to be gone. Returns whether it is gone. */
