@@ -403,6 +403,16 @@ spec:
             - name: GIT_COMMIT_SHA
               value: {{ . | quote }}
             {{- end }}
+            {{- with $ctx.Values.edgeFunctions.sentry }}
+            {{- with .dsn }}
+            - name: SENTRY_DSN
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .environment }}
+            - name: SENTRY_ENVIRONMENT
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
             {{- $emailEnabled := $ctx.Values.edgeFunctions.email.enabled }}
             {{- if or (kindIs "bool" $emailEnabled) $emailEnabled }}
             # Explicit switch for notification email, consumed by

@@ -3677,6 +3677,36 @@ else echo "ok   [$label]"; fi
 
 echo
 
+echo "== Sentry overrides (edgeFunctions.sentry / web.sentry) =="
+assert_rendered_lacks "sentry: edgeFunctions omits SENTRY_DSN by default" \
+  templates/edge-functions.yaml "name: SENTRY_DSN"
+assert_rendered_lacks "sentry: edgeFunctions omits SENTRY_ENVIRONMENT by default" \
+  templates/edge-functions.yaml "name: SENTRY_ENVIRONMENT"
+assert_rendered_lacks "sentry: web omits SENTRY_ENVIRONMENT by default" \
+  templates/web.yaml "name: SENTRY_ENVIRONMENT"
+assert_rendered_contains "sentry: edgeFunctions.sentry.dsn renders SENTRY_DSN" \
+  templates/edge-functions.yaml 'value: "https://key@sentry.example.com/1"' \
+  --set-string 'edgeFunctions.sentry.dsn=https://key@sentry.example.com/1'
+assert_rendered_contains "sentry: edgeFunctions.sentry.environment renders SENTRY_ENVIRONMENT" \
+  templates/edge-functions.yaml 'value: "preview"' \
+  --set-string 'edgeFunctions.sentry.environment=preview'
+assert_rendered_contains "sentry: edgeFunctions.sentry preserves extraEnv entries" \
+  templates/edge-functions.yaml "name: CUSTOM_EDGE_VAR" \
+  --set-string 'edgeFunctions.sentry.dsn=https://key@sentry.example.com/1' \
+  --set-string 'edgeFunctions.sentry.environment=preview' \
+  --set-string 'edgeFunctions.extraEnv[0].name=CUSTOM_EDGE_VAR' \
+  --set-string 'edgeFunctions.extraEnv[0].value=kept'
+assert_rendered_contains "sentry: web.sentry.environment renders SENTRY_ENVIRONMENT" \
+  templates/web.yaml 'value: "preview"' \
+  --set-string 'web.sentry.environment=preview'
+assert_rendered_contains "sentry: web.sentry preserves extraEnv entries" \
+  templates/web.yaml "name: CUSTOM_WEB_VAR" \
+  --set-string 'web.sentry.environment=preview' \
+  --set-string 'web.extraEnv[0].name=CUSTOM_WEB_VAR' \
+  --set-string 'web.extraEnv[0].value=kept'
+
+echo
+
 if [ "$FAILED" -ne 0 ]; then
   echo "GUARD-RAIL TESTS FAILED"
   exit 1

@@ -232,6 +232,12 @@ spec:
             - name: OAUTH_FIRST_PARTY_REDIRECT_URIS
               value: {{ . | quote }}
             {{- end }}
+            {{- with $ctx.Values.web.sentry }}
+            {{- with .environment }}
+            - name: SENTRY_ENVIRONMENT
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
             {{- with $cfg.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

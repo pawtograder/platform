@@ -1282,6 +1282,14 @@ edgeFunctions:
   extraEnv: []
   # - name: MALLOC_ARENA_MAX
   #   value: "2"
+  # Optional Sentry overrides rendered as plain env vars before extraEnv (so
+  # CI can wire preview deploys via --set-string without clobbering any
+  # edgeFunctions.extraEnv entries a PR defines in values-preview.yaml, and an
+  # explicit extraEnv entry still wins on conflict). Leave empty on staging and
+  # production where SENTRY_DSN comes from envFromSecrets (pawtograder-sentry).
+  sentry:
+    dsn: ""
+    environment: ""
   email:
     # "true" | "false" | "" (unset). Rendered as EMAIL_ENABLED, consumed by
     # supabase/functions/_shared/emailTransportConfig.ts.
@@ -2165,6 +2173,13 @@ web:
   extraEnv: []
   # - name: FOO
   #   value: "bar"
+
+  # Optional Sentry environment override rendered as SENTRY_ENVIRONMENT before
+  # extraEnv (so CI can tag server-side web events in previews without
+  # clobbering web.extraEnv entries in values-preview.yaml). Browser events
+  # read the build-time NEXT_PUBLIC_SENTRY_ENVIRONMENT arg instead.
+  sentry:
+    environment: ""
 
   # Reference Secrets that should be mounted via envFrom. Use for ESO-managed
   # bundles (GitHub App key, Canvas, Discord, LLM, etc.).
