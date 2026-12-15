@@ -183,3 +183,193 @@ Deno.test("heartbeat: an error answer is counted and retried while the VT still 
     "not fenced: the job archived its message"
   );
 });
+
+Deno.test("concurrency: a same-worker redelivery of a fenced msg_id keeps both slots counted", async () => {
+  const workDir = await Deno.makeTempDir({ prefix: "hsw-redeliver-" });
+  let reads = 0;
+  let activePlans = 0;
+  let maxConcurrentPlans = 0;
+  let releaseFirst!: () => void;
+  const firstReleased = new Promise<void>((resolve) => (releaseFirst = resolve));
+  let releaseSecond!: () => void;
+  const secondReleased = new Promise<void>((resolve) => (releaseSecond = resolve));
+  let secondStarted!: () => void;
+  const secondStartedPromise = new Promise<void>((resolve) => (secondStarted = resolve));
+  const readBatchSizes: number[] = [];
+  const json = (status: number, body: unknown) =>
+    new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+  const makeMsg = (readCt: number) => ({
+    msg_id: MSG_ID,
+    read_ct: readCt,
+    enqueued_at: new Date().toISOString(),
+    vt: new Date(Date.now() + 5_000).toISOString(),
+    message: {
+      method: "sync_repo_to_handout",
+      shadow: true,
+      retry_count: 0,
+      args: {
+        repository_id: 7,
+        repository_full_name: "org/student-a",
+        template_repo: "org/handout",
+        from_sha: null,
+        to_sha: "a".repeat(40),
+        synced_repo_sha: null
+      }
+    }
+  });
+
+  const fetchStub: typeof fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const path = new URL(request.url).pathname;
+    const text = request.method === "GET" ? "" : await request.text();
+    const body = text ? JSON.parse(text) : null;
+    if (path.endsWith("/rpc/read")) {
+      reads++;
+      readBatchSizes.push(body?.n);
+      if (reads === 1) return json(200, [makeMsg(1)]);
+      if (reads === 2) return json(200, [makeMsg(2)]);
+      return json(200, []);
+    }
+    if (path.endsWith("/rpc/set_vt_if_claimed")) return json(200, true);
+    return json(200, []);
+  };
+
+  let planCalls = 0;
+  const worker = new HandoutSyncWorker(
+    {
+      ...config(workDir),
+      concurrency: 2,
+      jobDeadlineSeconds: 0.1,
+      deadlineSettleMs: 100
+    },
+    {
+      fetch: fetchStub,
+      gitDeps: {
+        loadSolutionRepos: async () => {
+          const idx = ++planCalls;
+          activePlans++;
+          maxConcurrentPlans = Math.max(maxConcurrentPlans, activePlans);
+          try {
+            if (idx === 1) {
+              await firstReleased;
+            } else {
+              secondStarted();
+              await secondReleased;
+            }
+            throw new Error(`stub plan ${idx}`);
+          } finally {
+            activePlans--;
+          }
+        }
+      }
+    }
+  );
+  try {
+    await worker.start();
+    const running = worker.run();
+    // Wait until both attempt 1 (fenced after deadline+settle) and redelivery attempt 2 are active.
+    await Promise.race([
+      secondStartedPromise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("second attempt never started")), 10_000))
+    ]);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    // With concurrency=2 and both attempts active, #jobs.size must be 2 so no 3rd read is issued!
+    assertEquals(worker.healthy().reason, "ok, 2/2 jobs");
+    assertEquals(reads, 2, `must not read a 3rd time while 2/2 slots are occupied (read sizes: ${readBatchSizes})`);
+    assertEquals(maxConcurrentPlans, 2);
+    releaseFirst();
+    releaseSecond();
+    const deadline = Date.now() + 10_000;
+    while (worker.healthy().reason !== "ok, 0/2 jobs") {
+      assert(Date.now() < deadline, "jobs never drained");
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    worker.stop();
+    await running;
+  } finally {
+    await Deno.remove(workDir, { recursive: true });
+  }
+});
+
+Deno.test("heartbeat: a slow read counts against initial VT expiry when the first renewal fails", async () => {
+  const workDir = await Deno.makeTempDir({ prefix: "hsw-slow-read-" });
+  let reads = 0;
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  const json = (status: number, body: unknown) =>
+    new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+  const fetchStub: typeof fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const path = new URL(request.url).pathname;
+    if (path.endsWith("/rpc/read")) {
+      reads++;
+      if (reads > 1) return json(200, []);
+      // Simulate a 1.6 s delayed read response against a 3 s VT + 1 s heartbeat:
+      // readStartedAt + 3000 is only 1.4 s after the response returns, so a failed first beat at
+      // +1 s leaves < (beatMs + rpcTimeoutMs) and must fence as vt_lapsing immediately.
+      await new Promise((resolve) => setTimeout(resolve, 1_600));
+      return json(200, [
+        {
+          msg_id: MSG_ID,
+          read_ct: READ_CT,
+          enqueued_at: new Date().toISOString(),
+          vt: new Date(Date.now() + 1_400).toISOString(),
+          message: {
+            method: "sync_repo_to_handout",
+            shadow: true,
+            retry_count: 0,
+            args: {
+              repository_id: 7,
+              repository_full_name: "org/student-a",
+              template_repo: "org/handout",
+              from_sha: null,
+              to_sha: "a".repeat(40),
+              synced_repo_sha: null
+            }
+          }
+        }
+      ]);
+    }
+    if (path.endsWith("/rpc/set_vt_if_claimed")) {
+      release();
+      return json(500, { code: "XX000", message: "transient failure", details: null, hint: null });
+    }
+    return json(200, []);
+  };
+
+  const worker = new HandoutSyncWorker(
+    {
+      ...config(workDir),
+      visibilityTimeoutSeconds: 3,
+      heartbeatSeconds: 1,
+      rpcTimeoutMs: 500
+    },
+    {
+      fetch: fetchStub,
+      gitDeps: {
+        loadSolutionRepos: async () => {
+          await Promise.race([released, new Promise((resolve) => setTimeout(resolve, 10_000))]);
+          throw new Error("stub: plan stopped");
+        }
+      }
+    }
+  );
+  try {
+    await worker.start();
+    const running = worker.run();
+    const deadline = Date.now() + 10_000;
+    while (!worker.renderMetrics().includes("pawtograder_handout_sync_jobs_total{")) {
+      assert(Date.now() < deadline, "the job never finished");
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    worker.stop();
+    await running;
+    const metrics = worker.renderMetrics();
+    assertEquals(metric(metrics, 'pawtograder_handout_sync_heartbeats_total{result="error"}'), 1);
+    assertEquals(metric(metrics, 'pawtograder_handout_sync_jobs_total{kind="shadow",outcome="aborted_vt_lapsing"}'), 1);
+  } finally {
+    await Deno.remove(workDir, { recursive: true });
+  }
+});

@@ -243,7 +243,11 @@ class RunningJob {
   /** Resolves when `processEnvelope` (or the shadow plan) has returned. */
   settled: Promise<void> = Promise.resolve();
 
-  constructor(readonly message: PgmqMessageRecord<Envelope>) {
+  constructor(
+    readonly message: PgmqMessageRecord<Envelope>,
+    /** Wall-clock timestamp taken just BEFORE `pgmq_public.read` was issued. */
+    readonly readStartedAt: number
+  ) {
     this.released = new Promise((resolve) => (this.#release = resolve));
   }
 
@@ -292,7 +296,10 @@ export class HandoutSyncWorker {
   readonly #templateCache: TemplateCache;
   readonly #jobsDir: string;
   readonly #scope: Sentry.Scope;
-  readonly #jobs = new Map<number, RunningJob>();
+  /** Every active job attempt, tracked per attempt so a redelivered `msg_id` never overwrites a fenced attempt. */
+  readonly #jobs = new Set<RunningJob>();
+  /** Latest active attempt per `msg_id`, for `signalFor(jobId)` lookup. */
+  readonly #latestByMsgId = new Map<number, RunningJob>();
   readonly #stop = new AbortController();
   #wake = new AbortController();
   #lastTickMs = 0;
@@ -384,7 +391,7 @@ export class HandoutSyncWorker {
         remote: this.testOnly.remote,
         maxMergeBytes: this.#config.maxMergeBytes,
         maxRepoKib: this.#config.maxRepoKib,
-        signalFor: (jobId) => this.#jobs.get(Number(jobId))?.controller.signal,
+        signalFor: (jobId) => this.#latestByMsgId.get(Number(jobId))?.controller.signal,
         // runGit's own line per call, plus the per-op counters on /metrics.
         gitLog: (entry) => {
           this.metrics.gitCall(entry);
@@ -432,6 +439,10 @@ export class HandoutSyncWorker {
   }
 
   async #readAndStart(free: number): Promise<number> {
+    // Capture the time BEFORE issuing `read`: PostgreSQL sets `vt = now() + vt` during the RPC,
+    // so `readStartedAt + vtMs` is a conservative lower bound on the true lease expiry with no
+    // cross-host clock-skew assumption.
+    const readStartedAt = Date.now();
     // Bounded, so a hung read cannot stop the loop (and /healthz) from turning.
     const { data, error } = await this.#admin
       .schema("pgmq_public")
@@ -450,14 +461,15 @@ export class HandoutSyncWorker {
         this.#log({ msg: "read after stop; leaving message for redelivery", msg_id: message.msg_id });
         continue;
       }
-      this.#startJob(message);
+      this.#startJob(message, readStartedAt);
     }
     return messages.length;
   }
 
-  #startJob(message: PgmqMessageRecord<Envelope>): void {
-    const job = new RunningJob(message);
-    this.#jobs.set(message.msg_id, job);
+  #startJob(message: PgmqMessageRecord<Envelope>, readStartedAt: number): void {
+    const job = new RunningJob(message, readStartedAt);
+    this.#jobs.add(job);
+    this.#latestByMsgId.set(message.msg_id, job);
     const shadow = message.message?.shadow === true;
     this.#log({ msg: "job started", msg_id: message.msg_id, read_ct: message.read_ct, shadow });
 
@@ -470,7 +482,7 @@ export class HandoutSyncWorker {
       // its slot until it actually returns: releasing it early would let this pod run more jobs
       // than HANDOUT_SYNC_CONCURRENCY while the stuck one still holds memory and a request.
       setTimeout(() => {
-        if (this.#jobs.get(message.msg_id) !== job) return;
+        if (!this.#jobs.has(job)) return;
         this.#log({
           msg: "job did not settle after its deadline; fencing it, slot held until it returns",
           msg_id: message.msg_id
@@ -513,7 +525,8 @@ export class HandoutSyncWorker {
   }
 
   #releaseJob(job: RunningJob): void {
-    if (this.#jobs.get(job.message.msg_id) === job) this.#jobs.delete(job.message.msg_id);
+    this.#jobs.delete(job);
+    if (this.#latestByMsgId.get(job.message.msg_id) === job) this.#latestByMsgId.delete(job.message.msg_id);
     job.release();
     this.#wake.abort();
     void this.#evictIfNeeded();
@@ -533,8 +546,9 @@ export class HandoutSyncWorker {
     const msgId = job.message.msg_id;
     const beatMs = this.#config.heartbeatSeconds * 1000;
     const vtMs = this.#config.visibilityTimeoutSeconds * 1000;
-    // The read set the VT; each renewal moves it out again.
-    let vtExpiresAt = Date.now() + vtMs;
+    // The read set the VT when PostgreSQL claimed the message, no earlier than readStartedAt;
+    // each successful renewal moves it out from before that renewal RPC was sent.
+    let vtExpiresAt = job.readStartedAt + vtMs;
     while (!job.heartbeatSignal.aborted) {
       await sleep(beatMs, job.heartbeatSignal);
       if (job.heartbeatSignal.aborted) return;

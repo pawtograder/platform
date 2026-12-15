@@ -1050,12 +1050,15 @@ export async function processEnvelope(
     }
     return false;
   }
-  // Poison-pill protection: if this message has been read too many times without
-  // ever being archived or successfully requeued, send it to the DLQ so it stops
-  // monopolizing worker capacity. This catches the "isolate dies mid-handler"
-  // failure mode where neither the success path (which archives) nor the failure
-  // path (which writes sync_data + throws) ever runs to completion.
-  if (typeof meta.read_ct === "number" && meta.read_ct >= PGMQ_MAX_READ_CT) {
+  // Poison-pill protection for queues without an explicit max_read_ct: if this message has been
+  // read too many times without ever being archived or successfully requeued, send it to the DLQ
+  // so it stops monopolizing worker capacity. Handout-sync worker messages pass meta.max_read_ct
+  // and are governed solely by the guarded branch above, even when max_read_ct >= PGMQ_MAX_READ_CT.
+  if (
+    !(queueName === HANDOUT_SYNC_QUEUE && meta.max_read_ct !== undefined) &&
+    typeof meta.read_ct === "number" &&
+    meta.read_ct >= PGMQ_MAX_READ_CT
+  ) {
     const error = new Error(
       `pgmq read_ct=${meta.read_ct} exceeded max=${PGMQ_MAX_READ_CT} without archive — DLQing as poison message`
     );

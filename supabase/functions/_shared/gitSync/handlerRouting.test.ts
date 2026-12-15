@@ -87,7 +87,10 @@ function fakeSupabase(toSha: string) {
   return { client, queries, rpcs };
 }
 
-async function runWithQueue(queueName: string | undefined) {
+async function runWithQueue(
+  queueName: string | undefined,
+  metaOverrides: { read_ct?: number; max_read_ct?: number } = {}
+) {
   const toSha = "1".repeat(40);
   const { client, queries } = fakeSupabase(toSha);
   const fetched: string[] = [];
@@ -119,7 +122,13 @@ async function runWithQueue(queueName: string | undefined) {
         class_id: 9,
         retry_count: 0
       },
-      { msg_id: 555, enqueued_at: new Date().toISOString(), read_ct: 1, queue_name: queueName },
+      {
+        msg_id: 555,
+        enqueued_at: new Date().toISOString(),
+        read_ct: metaOverrides.read_ct ?? 1,
+        queue_name: queueName,
+        ...(metaOverrides.max_read_ct !== undefined ? { max_read_ct: metaOverrides.max_read_ct } : {})
+      },
       new Sentry.Scope()
     );
   } finally {
@@ -171,4 +180,15 @@ Deno.test("a poison message dead-letters to its own queue's DLQ", () => {
   assertEquals(deadLetterQueueFor("async_calls"), "async_calls_dlq");
   assertEquals(deadLetterQueueFor("async_calls_low_priority"), "async_calls_dlq");
   assertEquals(deadLetterQueueFor(undefined), "async_calls_dlq");
+});
+
+Deno.test({
+  name: "handout_sync max_read_ct >= 10 replaces the edge PGMQ_MAX_READ_CT cap instead of falling through",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const { gitPathRead, reachedEngine } = await runWithQueue("handout_sync", { read_ct: 10, max_read_ct: 12 });
+    assert(reachedEngine, "read_ct=10 with max_read_ct=12 must NOT be prematurely DLQ'd by PGMQ_MAX_READ_CT=10");
+    assert(gitPathRead, "should reach the git engine");
+  }
 });
