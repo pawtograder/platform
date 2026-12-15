@@ -389,6 +389,184 @@ begin
   perform pg_temp.expect('6 gone message: set_vt_if_claimed returns false', 'false', v_ok::text);
 end $$;
 
+\echo '=== 6b. claim-checked ack / requeue / dead-letter on handout_sync ==='
+-- Each finishing call carries the read_ct the job claimed with. A worker whose lease lapsed and
+-- whose message another pod re-read must get not_owner and leave the message where it is.
+do $$
+declare
+  v_role text;
+  v_fn text;
+  v_call text;
+  v_outcome text;
+  v_msg bigint;
+  v_read_ct integer;
+  v_ret text;
+begin
+  -- Permissions: service_role only.
+  perform pg_temp.reset();
+  v_msg := (select pgmq.send('handout_sync', '{"method": "sync_repo_to_handout"}'::jsonb));
+  foreach v_fn in array array[
+    'pgmq_public.handout_worker_ack(bigint,integer)',
+    'pgmq_public.handout_worker_requeue(bigint,integer,jsonb,integer)',
+    'pgmq_public.handout_worker_dead_letter(bigint,integer,jsonb)'] loop
+    v_call := case split_part(v_fn, '(', 1)
+      when 'pgmq_public.handout_worker_ack' then format('select pgmq_public.handout_worker_ack(%s, 0)', v_msg)
+      when 'pgmq_public.handout_worker_requeue' then format('select pgmq_public.handout_worker_requeue(%s, 0, ''{}''::jsonb, 0)', v_msg)
+      else format('select pgmq_public.handout_worker_dead_letter(%s, 0, ''{}''::jsonb)', v_msg)
+    end;
+    foreach v_role in array array['anon', 'authenticated'] loop
+      perform pg_temp.expect('6b ' || v_role || ': has EXECUTE on ' || v_fn, 'false',
+        has_function_privilege(v_role, v_fn, 'execute')::text);
+      begin
+        perform set_config('role', v_role, true);
+        execute v_call;
+        v_outcome := 'allowed';
+      exception when others then
+        v_outcome := sqlstate;
+      end;
+      perform set_config('role', 'postgres', true);
+      perform pg_temp.expect('6b ' || v_role || ': calling ' || v_fn || ' is refused with 42501', '42501', v_outcome);
+    end loop;
+    perform pg_temp.expect('6b PUBLIC: has EXECUTE on ' || v_fn, 'false',
+      exists (select 1 from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+               where p.oid = v_fn::regprocedure and a.grantee = 0 and a.privilege_type = 'EXECUTE')::text);
+    perform pg_temp.expect('6b service_role: has EXECUTE on ' || v_fn, 'true',
+      has_function_privilege('service_role', v_fn, 'execute')::text);
+  end loop;
+  perform pg_temp.expect('6b refused calls left the message on handout_sync', '1',
+    (select count(*)::text from pgmq.q_handout_sync where msg_id = v_msg));
+
+  -- ack ------------------------------------------------------------------------------------------
+  -- Worker A claims, stalls past its lease, worker B re-reads (read_ct goes up by one).
+  perform pg_temp.reset();
+  v_msg := (select pgmq.send('handout_sync', '{"method": "sync_repo_to_handout"}'::jsonb));
+  select read_ct into v_read_ct from pgmq.read('handout_sync', 30, 1);
+  update pgmq.q_handout_sync set vt = clock_timestamp() - interval '1 second' where msg_id = v_msg;
+  perform pgmq.read('handout_sync', 30, 1);
+
+  perform set_config('role', 'service_role', true);
+  v_ret := pgmq_public.handout_worker_ack(v_msg, v_read_ct);
+  perform set_config('role', 'postgres', true);
+  perform pg_temp.expect('6b ack stale read_ct: returns not_owner', 'not_owner', v_ret);
+  perform pg_temp.expect('6b ack stale read_ct: message still on handout_sync', '1',
+    (select count(*)::text from pgmq.q_handout_sync where msg_id = v_msg));
+  perform pg_temp.expect('6b ack stale read_ct: nothing archived', '0',
+    (select count(*)::text from pgmq.a_handout_sync where msg_id = v_msg));
+
+  perform set_config('role', 'service_role', true);
+  v_ret := pgmq_public.handout_worker_ack(v_msg, v_read_ct + 1);
+  perform set_config('role', 'postgres', true);
+  perform pg_temp.expect('6b ack matching read_ct: returns acked', 'acked', v_ret);
+  perform pg_temp.expect('6b ack matching read_ct: message gone from handout_sync', '0',
+    (select count(*)::text from pgmq.q_handout_sync where msg_id = v_msg));
+  perform pg_temp.expect('6b ack matching read_ct: message archived', '1',
+    (select count(*)::text from pgmq.a_handout_sync where msg_id = v_msg));
+
+  perform set_config('role', 'service_role', true);
+  v_ret := pgmq_public.handout_worker_ack(v_msg, v_read_ct + 1);
+  perform set_config('role', 'postgres', true);
+  perform pg_temp.expect('6b ack on an archived message: returns not_owner', 'not_owner', v_ret);
+
+  -- requeue --------------------------------------------------------------------------------------
+  perform pg_temp.reset();
+  v_msg := (select pgmq.send('handout_sync', '{"method": "sync_repo_to_handout", "n": 1}'::jsonb));
+  select read_ct into v_read_ct from pgmq.read('handout_sync', 30, 1);
+  update pgmq.q_handout_sync set vt = clock_timestamp() - interval '1 second' where msg_id = v_msg;
+  perform pgmq.read('handout_sync', 30, 1);
+
+  perform set_config('role', 'service_role', true);
+  v_ret := pgmq_public.handout_worker_requeue(v_msg, v_read_ct, '{"method": "sync_repo_to_handout", "n": 2}'::jsonb, 5);
+  perform set_config('role', 'postgres', true);
+  perform pg_temp.expect('6b requeue stale read_ct: returns not_owner', 'not_owner', v_ret);
+  perform pg_temp.expect('6b requeue stale read_ct: no replacement sent', '1',
+    (select count(*)::text from pgmq.q_handout_sync));
+  perform pg_temp.expect('6b requeue stale read_ct: original still on handout_sync', '1',
+    (select count(*)::text from pgmq.q_handout_sync where msg_id = v_msg));
+  perform pg_temp.expect('6b requeue stale read_ct: nothing archived', '0',
+    (select count(*)::text from pgmq.a_handout_sync where msg_id = v_msg));
+
+  perform set_config('role', 'service_role', true);
+  v_ret := pgmq_public.handout_worker_requeue(v_msg, v_read_ct + 1, '{"method": "sync_repo_to_handout", "n": 2}'::jsonb, 5);
+  perform set_config('role', 'postgres', true);
+  perform pg_temp.expect('6b requeue matching read_ct: returns requeued', 'requeued', v_ret);
+  perform pg_temp.expect('6b requeue matching read_ct: original archived', '1',
+    (select count(*)::text from pgmq.a_handout_sync where msg_id = v_msg));
+  perform pg_temp.expect('6b requeue matching read_ct: original gone from handout_sync', '0',
+    (select count(*)::text from pgmq.q_handout_sync where msg_id = v_msg));
+  perform pg_temp.expect('6b requeue matching read_ct: one replacement with the new body', '1',
+    (select count(*)::text from pgmq.q_handout_sync
+      where msg_id <> v_msg and message = '{"method": "sync_repo_to_handout", "n": 2}'::jsonb and read_ct = 0));
+  perform pg_temp.expect('6b requeue matching read_ct: replacement delayed', 'true',
+    (select bool_and(vt > clock_timestamp()) from pgmq.q_handout_sync where msg_id <> v_msg)::text);
+
+  -- A negative delay is refused before anything moves.
+  perform pg_temp.reset();
+  v_msg := (select pgmq.send('handout_sync', '{"method": "sync_repo_to_handout"}'::jsonb));
+  select read_ct into v_read_ct from pgmq.read('handout_sync', 30, 1);
+  begin
+    perform set_config('role', 'service_role', true);
+    perform pgmq_public.handout_worker_requeue(v_msg, v_read_ct, '{}'::jsonb, -1);
+    v_outcome := 'allowed';
+  exception when others then
+    v_outcome := sqlerrm;
+  end;
+  perform set_config('role', 'postgres', true);
+  perform pg_temp.expect('6b requeue negative delay: raises', 'handout_worker_requeue: a message and a delay >= 0 are required', v_outcome);
+  begin
+    perform set_config('role', 'service_role', true);
+    perform pgmq_public.handout_worker_requeue(v_msg, v_read_ct, null, 0);
+    v_outcome := 'allowed';
+  exception when others then
+    v_outcome := sqlerrm;
+  end;
+  perform set_config('role', 'postgres', true);
+  perform pg_temp.expect('6b requeue null message: raises', 'handout_worker_requeue: a message and a delay >= 0 are required', v_outcome);
+  perform pg_temp.expect('6b requeue refused: message still on handout_sync, alone', '1',
+    (select count(*)::text from pgmq.q_handout_sync));
+
+  -- dead-letter ----------------------------------------------------------------------------------
+  perform pg_temp.reset();
+  perform pgmq.purge_queue('handout_sync_dlq');
+  v_msg := (select pgmq.send('handout_sync', '{"method": "sync_repo_to_handout", "poison": true}'::jsonb));
+  select read_ct into v_read_ct from pgmq.read('handout_sync', 30, 1);
+  update pgmq.q_handout_sync set vt = clock_timestamp() - interval '1 second' where msg_id = v_msg;
+  perform pgmq.read('handout_sync', 30, 1);
+
+  perform set_config('role', 'service_role', true);
+  v_ret := pgmq_public.handout_worker_dead_letter(v_msg, v_read_ct, '{"method": "sync_repo_to_handout", "poison": true}'::jsonb);
+  perform set_config('role', 'postgres', true);
+  perform pg_temp.expect('6b dead_letter stale read_ct: returns not_owner', 'not_owner', v_ret);
+  perform pg_temp.expect('6b dead_letter stale read_ct: message still on handout_sync', '1',
+    (select count(*)::text from pgmq.q_handout_sync where msg_id = v_msg));
+  perform pg_temp.expect('6b dead_letter stale read_ct: nothing on handout_sync_dlq', '0',
+    (select count(*)::text from pgmq.q_handout_sync_dlq));
+  perform pg_temp.expect('6b dead_letter stale read_ct: nothing archived', '0',
+    (select count(*)::text from pgmq.a_handout_sync where msg_id = v_msg));
+
+  perform set_config('role', 'service_role', true);
+  v_ret := pgmq_public.handout_worker_dead_letter(v_msg, v_read_ct + 1, '{"method": "sync_repo_to_handout", "poison": true}'::jsonb);
+  perform set_config('role', 'postgres', true);
+  perform pg_temp.expect('6b dead_letter matching read_ct: returns dead_lettered', 'dead_lettered', v_ret);
+  perform pg_temp.expect('6b dead_letter matching read_ct: one message on handout_sync_dlq, visible now', '1',
+    (select count(*)::text from pgmq.q_handout_sync_dlq
+      where message = '{"method": "sync_repo_to_handout", "poison": true}'::jsonb and vt <= clock_timestamp()));
+  perform pg_temp.expect('6b dead_letter matching read_ct: original archived', '1',
+    (select count(*)::text from pgmq.a_handout_sync where msg_id = v_msg));
+  perform pg_temp.expect('6b dead_letter matching read_ct: handout_sync empty', '0',
+    (select count(*)::text from pgmq.q_handout_sync));
+
+  begin
+    perform set_config('role', 'service_role', true);
+    perform pgmq_public.handout_worker_dead_letter(v_msg, v_read_ct + 1, null);
+    v_outcome := 'allowed';
+  exception when others then
+    v_outcome := sqlerrm;
+  end;
+  perform set_config('role', 'postgres', true);
+  perform pg_temp.expect('6b dead_letter null message: raises', 'handout_worker_dead_letter: a message is required', v_outcome);
+  perform pgmq.purge_queue('handout_sync_dlq');
+end $$;
+
 \echo '=== 7. handout_sync_shadow_results: service_role only ==='
 do $$
 declare

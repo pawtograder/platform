@@ -14,8 +14,8 @@
 -- WHAT THIS MIGRATION ADDS.
 --
 --   1. pgmq queues handout_sync and handout_sync_dlq.
---   2. No new RPC for the worker heartbeat: it uses pgmq_public.set_vt_if_claimed from
---      20261203120000 (section 2 below).
+--   2. Claim-checked ack, requeue and dead-letter RPCs for the worker. The heartbeat needs no new
+--      RPC: it uses pgmq_public.set_vt_if_claimed from 20261203120000 (section 2 below).
 --   3. The system_settings row handout_sync_engine, seeded as {"engine": "rest", "shadow": false}.
 --   4. queue_repository_syncs routing on that row, with its in-flight claim widened to the new queue.
 --   5. delete_assignment_with_all_data cancelling and refusing on handout_sync messages as well,
@@ -68,7 +68,7 @@ grant insert, select, delete, update on table pgmq.q_handout_sync_dlq to service
 grant insert, select, delete, update on table pgmq.a_handout_sync_dlq to service_role;
 
 -- ---------------------------------------------------------------------------------------------
--- 2. Worker heartbeat: pgmq_public.set_vt_if_claimed
+-- 2. Worker heartbeat and claim-checked ack / requeue / dead-letter
 -- ---------------------------------------------------------------------------------------------
 -- A job holds its message invisible for 120 s and renews that every 45 s while it runs (§3.1), so
 -- a pod that dies hands its message back within two minutes. The renewal calls
@@ -77,6 +77,87 @@ grant insert, select, delete, update on table pgmq.a_handout_sync_dlq to service
 -- matches, so a stalled worker whose lease lapsed and whose message another pod re-read gets
 -- false and cannot extend the new holder's lease. This migration adds no VT function of its own.
 --
+-- The worker finishes a message with one of the three functions below, the handout_sync copies of
+-- exam_worker_ack and exam_worker_requeue (20261203120000) plus a dead-letter variant. Each locks
+-- the message row only while read_ct still matches the one the job claimed with and returns
+-- 'not_owner' otherwise. Without the check, a worker that stalled past its lease right before
+-- finishing would call pgmq_public.archive after another pod had re-read the message, and archive
+-- the new holder's message out from under it. The send and the archive also share one
+-- transaction, where they used to be two requests.
+
+-- Acknowledge: archive the message, only while the caller holds it.
+create or replace function pgmq_public.handout_worker_ack(p_msg_id bigint, p_read_ct integer)
+returns text
+language plpgsql
+set search_path to ''
+as $function$
+begin
+  perform 1 from pgmq.q_handout_sync q where q.msg_id = p_msg_id and q.read_ct = p_read_ct for update;
+  if not found then
+    return 'not_owner';
+  end if;
+  perform pgmq.archive('handout_sync', p_msg_id);
+  return 'acked';
+end;
+$function$;
+
+-- Re-queue: send the replacement and archive this message in one transaction, only while the caller
+-- holds it.
+create or replace function pgmq_public.handout_worker_requeue(p_msg_id bigint, p_read_ct integer, p_message jsonb, p_delay integer)
+returns text
+language plpgsql
+set search_path to ''
+as $function$
+begin
+  if p_message is null or p_delay is null or p_delay < 0 then
+    raise exception 'handout_worker_requeue: a message and a delay >= 0 are required';
+  end if;
+  perform 1 from pgmq.q_handout_sync q where q.msg_id = p_msg_id and q.read_ct = p_read_ct for update;
+  if not found then
+    return 'not_owner';
+  end if;
+  perform pgmq.send('handout_sync', p_message, p_delay);
+  perform pgmq.archive('handout_sync', p_msg_id);
+  return 'requeued';
+end;
+$function$;
+
+-- Dead-letter: send the message to handout_sync_dlq and archive it in one transaction, only while
+-- the caller holds it.
+create or replace function pgmq_public.handout_worker_dead_letter(p_msg_id bigint, p_read_ct integer, p_message jsonb)
+returns text
+language plpgsql
+set search_path to ''
+as $function$
+begin
+  if p_message is null then
+    raise exception 'handout_worker_dead_letter: a message is required';
+  end if;
+  perform 1 from pgmq.q_handout_sync q where q.msg_id = p_msg_id and q.read_ct = p_read_ct for update;
+  if not found then
+    return 'not_owner';
+  end if;
+  perform pgmq.send('handout_sync_dlq', p_message, 0);
+  perform pgmq.archive('handout_sync', p_msg_id);
+  return 'dead_lettered';
+end;
+$function$;
+
+comment on function pgmq_public.handout_worker_ack(bigint, integer) is
+  'Archives a handout_sync message if read_ct still matches the caller''s claim. Returns acked or not_owner.';
+comment on function pgmq_public.handout_worker_requeue(bigint, integer, jsonb, integer) is
+  'Sends a replacement onto handout_sync and archives the message in one transaction if read_ct still matches the caller''s claim. Returns requeued or not_owner.';
+comment on function pgmq_public.handout_worker_dead_letter(bigint, integer, jsonb) is
+  'Sends the message to handout_sync_dlq and archives it in one transaction if read_ct still matches the caller''s claim. Returns dead_lettered or not_owner.';
+
+-- Grants: nothing for the browser roles; service_role only, as for the other worker queue functions.
+revoke all on function pgmq_public.handout_worker_ack(bigint, integer) from public, anon, authenticated;
+revoke all on function pgmq_public.handout_worker_requeue(bigint, integer, jsonb, integer) from public, anon, authenticated;
+revoke all on function pgmq_public.handout_worker_dead_letter(bigint, integer, jsonb) from public, anon, authenticated;
+grant execute on function pgmq_public.handout_worker_ack(bigint, integer) to service_role;
+grant execute on function pgmq_public.handout_worker_requeue(bigint, integer, jsonb, integer) to service_role;
+grant execute on function pgmq_public.handout_worker_dead_letter(bigint, integer, jsonb) to service_role;
+
 -- ---------------------------------------------------------------------------------------------
 -- 3. The routing switch
 -- ---------------------------------------------------------------------------------------------
