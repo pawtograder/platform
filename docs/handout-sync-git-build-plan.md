@@ -262,7 +262,7 @@ Size: medium. Depends on WP3 and WP4.
 ### WP6. Image and chart (spec §3.1, §8.5)
 
 Build `charts/pawtograder/images/handout-sync-worker/Dockerfile` (Deno and a pinned git
-≥ 2.46, non-root UID, no shell tools beyond what git needs) and add it to
+≥ 2.51 when §5.4 `cat-file %(objectmode)` is adopted, or ≥ 2.45 while WP2 uses `ls-tree -r`, non-root UID, no shell tools beyond what git needs) and add it to
 `release-images.yml`. The chart gets:
 
 - a Deployment with the §8.5 security context, the `emptyDir` with `sizeLimit`,
@@ -355,7 +355,15 @@ These are spec §9.3, run with the git engine actually pushing for one staging c
    - `/proc/<git pid>/environ` holds no Supabase or App keys.
    - The student token's `GET /installation/repositories` lists only the student repo, and the
      template token's lists only the template repo. A push with the template token is rejected.
-   - An egress attempt to a non-GitHub external host fails.
+   - **Egress check (aligned with D2):** non-whitelisted in-cluster services and non-443 egress
+     (other than the whitelisted services: cluster DNS on TCP/UDP 53, Kong, and Redis) are
+     blocked, and Deno JS cannot reach non-GitHub external hosts (`--allow-net`). If D2 selected
+     `CiliumNetworkPolicy` (`cilium.enabled=true`), verify that a raw pod/git TCP 443 attempt to
+     a non-GitHub external host is also blocked at the network layer; if D2 selected plain
+     `NetworkPolicy`, external TCP 443 to non-GitHub hosts is permitted by design (only non-
+     whitelisted private/cluster CIDRs and non-whitelisted non-443 ports are blocked at the
+     network layer, while DNS on 53, Kong, and Redis remain permitted and Deno JS stays restricted
+     by `--allow-net`).
    - A template set to a grader repo is refused with `template_is_solution_repo`.
 
 ### S4. Prod shadow **[Jon]**
@@ -414,22 +422,22 @@ Acceptance:
 
 ## Spec changes from the PR #1178 review not yet in the WP branches
 
-The spec now asks for the following, which the WP branches as of 2026-12-15 do not implement:
+The spec now asks for the following, which remain deferred in the WP branches as of 2026-12-15:
 
 - WP2: bounded `cat-file --batch-check` lookups replace the full-tree `ls-tree` (spec §5.4).
-  `%(objectmode)` needs git 2.46, so WP6's `GIT_MIN_VERSION` (2.45) and WP1's `MIN_GIT_VERSION`
-  (2.43) move to 2.46.
+  `%(objectmode)` was introduced in Git 2.51 (not 2.46), so adopting it will require raising
+  WP6's `GIT_MIN_VERSION` (2.45), WP1's `MIN_GIT_VERSION` (2.43), and CI's Git version (currently
+  Ubuntu 24.04's Git 2.43) to ≥ 2.51.
 - WP1/WP2: an output-cap hit is terminal `git_output_too_large`, not retryable (spec §7, §8.4).
-- WP2: a `merge-file` exit 255 with a job-level stderr fails the job instead of skipping the file
-  (spec §5.5).
-- WP3: a blocked result first reconciles an earlier attempt's branch and PR (spec §5.6).
-- WP3: the grader-repo check covers every `autograder.grader_repo`, not just the assignment's
-  (spec §8.3).
-- WP5: the per-job disk reservation (spec §8.5).
-- WP4: the migration's ordering after the #1425 Forgejo migration (WP4 above).
+- WP5: the per-job disk reservation ledger (spec §8.5; the chart enforces the static
+  `concurrency × 2 × maxRepoKib` disk budget in WP6).
 
-Already implemented and now described by the spec: per-delivery job directories, cache leases,
-`gc.auto=0`, retryable 404s, DNS egress and the ephemeral-storage request.
+Already implemented in the WP branches and now described by the spec: per-delivery job
+directories, cache leases, `gc.auto=0`, retryable 404s, DNS egress, ephemeral-storage request,
+`merge-file` exit 255 job-level failure propagation (WP2), blocked-result branch/PR reconciliation
+with leased delete before PR close (WP3), cross-assignment `autograder.grader_repo` check (WP3),
+`findBlockingAncestor` mode check (WP2), claim-checked heartbeat (`set_vt_if_claimed`) and
+ack/requeue/DLQ (WP4/WP5), and WP4's rebase onto the `#1425` Forgejo migration.
 
 ## Follow-ups outside this project
 
