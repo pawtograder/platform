@@ -4959,13 +4959,20 @@ export async function mergeForkUpstream(
   repoFullName: string,
   branch: string,
   expectedUpstreamFullName: string | null,
-  scope?: Sentry.Scope
+  scope?: Sentry.Scope,
+  signal?: AbortSignal
 ): Promise<
   | { kind: "synced"; mergedSha: string; message: string }
   | { kind: "already_up_to_date"; mergedSha: string; message: string }
   | { kind: "dirty"; message: string }
   | { kind: "not_a_fork"; reason: string }
 > {
+  const checkAborted = (stage: string) => {
+    if (signal?.aborted) {
+      throw new Error(`mergeForkUpstream aborted (${stage}): ${String(signal.reason ?? "cancelled")}`);
+    }
+  };
+  checkAborted("before start");
   scope?.setTag("github_operation", "merge_fork_upstream");
   scope?.setTag("repository", repoFullName);
   scope?.setTag("branch", branch);
@@ -5001,9 +5008,11 @@ export async function mergeForkUpstream(
     throw new Error("No octokit found for organization " + org);
   }
 
+  checkAborted("before preflight");
+  const reqOpts = signal ? { request: { signal } } : {};
   // Pre-flight: confirm GitHub still considers this a fork of the expected upstream.
   // If not, abort so the caller can fall back to the PR-based sync.
-  const repoMeta = await octokit.request("GET /repos/{owner}/{repo}", { owner: org, repo });
+  const repoMeta = await octokit.request("GET /repos/{owner}/{repo}", { owner: org, repo, ...reqOpts });
   if (!repoMeta.data.fork) {
     return { kind: "not_a_fork", reason: `${repoFullName} is not a fork` };
   }
@@ -5022,11 +5031,13 @@ export async function mergeForkUpstream(
   const targetBranch = repoMeta.data.default_branch || branch;
   scope?.setTag("merge_target_branch", targetBranch);
 
+  checkAborted("before merge-upstream");
   try {
     const res = await octokit.request("POST /repos/{owner}/{repo}/merge-upstream", {
       owner: org,
       repo,
-      branch: targetBranch
+      branch: targetBranch,
+      ...reqOpts
     });
     // The response doesn't include the resulting SHA directly. Fetch the branch
     // tip so callers can persist synced_repo_sha / synced_handout_sha.

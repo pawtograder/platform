@@ -2608,7 +2608,8 @@ export async function processEnvelope(
               repository_full_name,
               "main",
               upstream_repo_full_name ?? null,
-              scope
+              scope,
+              meta.signal
             );
             if (merge.kind === "synced" || merge.kind === "already_up_to_date") {
               const applied = await applyRepositoryUpdate(

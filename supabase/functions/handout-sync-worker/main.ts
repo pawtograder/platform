@@ -645,7 +645,9 @@ export class HandoutSyncWorker {
       // No renewal may start (or land) once the archive does: a set_vt_if_claimed that finds the
       // message archived returns false, reads as "lost" and would relabel a finished job aborted.
       job.stopHeartbeat();
-      if ((await this.#ack(job, client, scope)) === "not_owner") return "ok_not_owner";
+      const ack = await this.#ack(job, client, scope);
+      if (ack === "not_owner") return "ok_not_owner";
+      if (ack === "failed") return "ack_failed";
     }
     return ok ? "ok" : "failed";
   }
@@ -689,8 +691,7 @@ export class HandoutSyncWorker {
     ) {
       this.metrics.shadow("rejected");
       this.#log({ msg: "malformed shadow message; archived without a prediction", msg_id: message.msg_id });
-      await this.#archiveShadow(job, client, scope);
-      return "rejected";
+      return (await this.#archiveShadow(job, client, scope)) === "failed" ? "ack_failed" : "rejected";
     }
     let prediction: ShadowPrediction;
     if (args.sync_strategy === "fork_merge_upstream") {
@@ -738,19 +739,21 @@ export class HandoutSyncWorker {
         msg_id: message.msg_id,
         error: error.message
       });
-      await this.#archiveShadow(job, client, scope);
-      return "record_failed";
+      return (await this.#archiveShadow(job, client, scope)) === "failed" ? "ack_failed" : "record_failed";
     }
     this.metrics.shadow("recorded");
     this.#log({ msg: "shadow recorded", msg_id: message.msg_id, error: prediction.error });
-    await this.#archiveShadow(job, client, scope);
-    return "recorded";
+    return (await this.#archiveShadow(job, client, scope)) === "failed" ? "ack_failed" : "recorded";
   }
 
-  async #archiveShadow(job: RunningJob, client: SupabaseClient<Database>, scope: Sentry.Scope): Promise<void> {
-    if (job.fenced) return;
+  async #archiveShadow(
+    job: RunningJob,
+    client: SupabaseClient<Database>,
+    scope: Sentry.Scope
+  ): Promise<"acked" | "not_owner" | "failed" | "fenced"> {
+    if (job.fenced) return "fenced";
     job.stopHeartbeat();
-    await this.#ack(job, client, scope);
+    return await this.#ack(job, client, scope);
   }
 
   /**
