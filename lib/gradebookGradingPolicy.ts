@@ -1458,7 +1458,7 @@ function evalWeightedAvg(
           case "upcoming":
             return { pct: fill, weight };
           case "improvable":
-            return { pct: Math.max(forWorst ? floorPct(item) : pct(item), fill), weight };
+            return { pct: forWorst ? floorPct(item) : Math.max(pct(item), fill), weight };
           case "missing":
             return { pct: 0, weight };
           default:
@@ -1717,8 +1717,19 @@ function applyRescues(ctx: Context, rescueIds: Set<string>, forFloor = false): M
     const target = items.get(targetSlug);
     if (!target || target.score === null || target.status === "excused") continue;
     const { score: currentEffective, lifted: currentLifted } = applyRescuesToRawScore(target.score, rescues);
-    if (!forFloor || target.status !== "improvable") {
+    if (target.status !== "improvable") {
       if (currentLifted) items.set(targetSlug, { ...target, score: currentEffective });
+      continue;
+    }
+    if (!forFloor) {
+      // Preserve raw score & rescue list so preliminary requirement checks and joint assignment
+      // see every attainable post-rescue outcome (including raw improvements that exit the rescue).
+      items.set(targetSlug, {
+        ...target,
+        score: currentEffective,
+        floorRawScore: target.score,
+        floorRescues: rescues
+      });
       continue;
     }
     // For the guaranteed floor on an open target, retain the raw score and rescue list so count
@@ -2250,6 +2261,12 @@ function checkJointScoreAssignment(
   foundFeasible = boundedState.found;
   if (foundFeasible) return toOutcome("ok", bestTotals, bestApprox, sawIndeterminate);
   if (sawIndeterminate) return { status: "indeterminate_limit" };
+  // When an unscaled continuous item participates in an average or linear-sum requirement, an
+  // unsampled interior score could still satisfy all constraints without exceeding a budget;
+  // preserve uncertainty before concluding budget_exceeded or impossible.
+  if (contested.some((slug) => continuousAggregateSlugs.has(slug) && !pinnedByExactModifier(slug))) {
+    return { status: "indeterminate_sample" };
+  }
   // If every failure was due to retake budget capacity, compute the true minimum retakes needed
   // without capacity cutoffs so the tier reports blockedBy: "retake_budget" with the exact count.
   if (sawBudgetOverflow && tierBudgetIds.size > 0) {
@@ -2258,11 +2275,6 @@ function checkJointScoreAssignment(
     if (unboundedState.found) {
       return toOutcome("budget_exceeded", unboundedState.best, unboundedState.approxSet, sawIndeterminate);
     }
-  }
-  // When an unscaled continuous item participates in an average or linear-sum requirement, an
-  // unsampled interior score could still satisfy all constraints; preserve uncertainty.
-  if (contested.some((slug) => continuousAggregateSlugs.has(slug) && !pinnedByExactModifier(slug))) {
-    return { status: "indeterminate_sample" };
   }
   return { status: "impossible" };
 }
@@ -2282,10 +2294,9 @@ function evaluateTierInScenario(
     approximateBudgets,
     requirementsOk: rawRequirementsOk
   } = evalTierRequirements(ctx, tier, items, scenario);
-  const joint: JointAssignmentOutcome =
-    rawRequirementsOk && rawBudgetOk
-      ? checkJointScoreAssignment(ctx, tier, items, scenario, retakesNeeded, approximateBudgets)
-      : { status: "ok" };
+  const joint: JointAssignmentOutcome = rawRequirementsOk
+    ? checkJointScoreAssignment(ctx, tier, items, scenario, retakesNeeded, approximateBudgets)
+    : { status: "ok" };
   if ((joint.status === "ok" || joint.status === "budget_exceeded") && joint.retakesNeeded) {
     for (const [budgetId, needed] of Object.entries(joint.retakesNeeded)) {
       if (needed > 0 || Object.prototype.hasOwnProperty.call(retakesNeeded, budgetId)) {
@@ -2589,7 +2600,7 @@ function evaluateStudentPolicy(
         // the rescue's target.
         if ((name === "projection" || name === "base") && modifier.kind === "rescue") {
           const r = resolvedById.get(modifier.id);
-          if (r && !r.overridden && r.eligible) {
+          if (r && !r.overridden && r.eligible && r.applicable) {
             const source = baseItems.get(modifier.source_column_slug);
             if (source && (source.status === "upcoming" || source.status === "improvable")) {
               const list = scenario.sourceExclusions.get(modifier.source_column_slug) ?? [];

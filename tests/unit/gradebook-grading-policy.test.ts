@@ -10,6 +10,7 @@ import {
   parseGradingPolicy,
   resolveInstructorDisplay,
   resolveScaleEntry,
+  type GradebookColumnScaleV1,
   type GradebookGradingPolicyV1,
   type GradebookRequirementV1,
   type GradingPolicyColumn,
@@ -2942,12 +2943,18 @@ describe("reachability and guaranteed grades", () => {
     expect(tier(cap2, "A").retakesNeeded).toEqual({ retakes: 2 });
     expect(texts(tier(cap2, "A"))).toContain("Retakes: uses 2 of 2");
 
-    // Capacity 1 is insufficient: reports true joint minimum (2 retakes) and blockedBy retake_budget.
+    // Capacity 1 and capacity 0 are both insufficient: both report true joint minimum (2 retakes).
     const cap1 = evaluateGradingPolicy(makePolicy(1, "==", 2), cols, { "skill-1": 0, "skill-2": 0 });
     expect(cap1.headlineGrade).toBe("B");
     expect(tier(cap1, "A").status).toBe("unreachable");
     expect(tier(cap1, "A").retakesNeeded).toEqual({ retakes: 2 });
     expect(tier(cap1, "A").blockedBy).toBe("retake_budget");
+
+    const cap0 = evaluateGradingPolicy(makePolicy(0, "==", 2), cols, { "skill-1": 0, "skill-2": 0 });
+    expect(cap0.headlineGrade).toBe("B");
+    expect(tier(cap0, "A").status).toBe("unreachable");
+    expect(tier(cap0, "A").retakesNeeded).toEqual({ retakes: 2 });
+    expect(tier(cap0, "A").blockedBy).toBe("retake_budget");
 
     // Compatible requirements (== 1 and >= 1) still report the exact minimum of 1 retake, not 2.
     const compatible = evaluateGradingPolicy(makePolicy(2, ">=", 1), cols, { "skill-1": 0, "skill-2": 0 });
@@ -3097,6 +3104,25 @@ describe("reachability and guaranteed grades", () => {
     const ev = evaluateGradingPolicy(policy, openCols, { x: null, z: 0 });
     expect(ev.headlineGrade).toBe("B");
     expect(tier(ev, "A").status).toBe("unreachable");
+
+    // Inapplicable rescue (locked z is already 2, so z == 0 -> 2 cannot affect z) must NOT
+    // exclude x == 1 when A requires x == 1 and z == 2.
+    const inapplicablePolicy: GradebookGradingPolicyV1 = {
+      ...policy,
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_least", targets: ["x"], threshold: { op: "==", value: 1 }, min_count: 1 },
+            { kind: "count_at_least", targets: ["z"], threshold: { op: "==", value: 2 }, min_count: 1 }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const inapplicableEv = evaluateGradingPolicy(inapplicablePolicy, openCols, { x: null, z: 2 });
+    expect(inapplicableEv.headlineGrade).toBe("A");
+    expect(tier(inapplicableEv, "A").status).toBe("reachable");
   });
 
   test("a modifier cannot bypass a binding retake budget when earning it requires upgrading a budgeted column", () => {
@@ -3105,7 +3131,15 @@ describe("reachability and guaranteed grades", () => {
       bonus_projection_mode: "assume_available",
       shared_retake_budgets: [{ id: "zero", label: "Retakes", target_slugs: ["x"], max_upgrades: 0 }],
       modifiers: [
-        { id: "bonus", kind: "bonus_step", label: "Bonus", source_column_slug: "x", steps: 1, earned_value: 2 }
+        {
+          id: "bonus",
+          kind: "bonus_step",
+          label: "Bonus",
+          source_column_slug: "x",
+          steps: 1,
+          earned_value: 2,
+          available_value: 1
+        }
       ],
       tiers: [
         {
@@ -3205,5 +3239,148 @@ describe("reachability and guaranteed grades", () => {
     const halfEv = evaluateGradingPolicy(halfStepPolicy, discreteCols, { exam: 0, oral: 1 });
     expect(halfEv.earnedGrade).toBe("B");
     expect(tier(halfEv, "A").status).toBe("reachable");
+  });
+
+  test("continuous interior uncertainty takes precedence over unbounded budget_exceeded", () => {
+    const policy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      shared_retake_budgets: [{ id: "zero", label: "Retakes", target_slugs: ["y"], max_upgrades: 0 }],
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_most", targets: ["x"], threshold: { op: ">=", value: 80 }, max_count: 0 },
+            {
+              kind: "count_at_most",
+              targets: ["y"],
+              threshold: { op: "==", value: 2 },
+              max_count: 0,
+              retake_budget_id: "zero"
+            },
+            {
+              kind: "weighted_sum_at_least",
+              terms: [
+                { slug: "x", points: 100 },
+                { slug: "y", points: 100 }
+              ],
+              min_total: 70
+            }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const cols: GradingPolicyColumn[] = [
+      { slug: "x", name: "X", max_score: 100, is_locked: false },
+      { slug: "y", name: "Y", max_score: 2, is_locked: false, scale: SKILL_SCALE }
+    ];
+    // Assigning x = 75, y = 0 satisfies all requirements with 0 retakes; must NOT report unreachable/budget_exceeded.
+    const ev = evaluateGradingPolicy(policy, cols, { x: null, y: 0 });
+    expect(tier(ev, "A").status).not.toBe("unreachable");
+  });
+
+  test("preliminary evaluation preserves raw improvement path out of an active rescue on an open target", () => {
+    const policy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [
+        {
+          id: "rescue-x",
+          kind: "rescue",
+          label: "Rescue X",
+          source_column_slug: "r",
+          target_slug: "x",
+          lifts_from_op: "==",
+          lifts_from_value: 0,
+          lifts_to_value: 2,
+          earned_value: 1
+        },
+        {
+          id: "bonus-x",
+          kind: "bonus_step",
+          label: "Bonus X",
+          source_column_slug: "x",
+          steps: 1,
+          earned_op: ">=",
+          earned_value: 1
+        }
+      ],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [{ kind: "count_at_least", targets: ["y"], threshold: { op: ">=", value: 2 }, min_count: 1 }]
+        },
+        {
+          grade: "B",
+          requirements: [{ kind: "count_at_least", targets: ["x"], threshold: { op: "==", value: 1 }, min_count: 1 }]
+        },
+        { grade: "C", requirements: [] }
+      ]
+    };
+    const cols: GradingPolicyColumn[] = [
+      { slug: "x", name: "X", max_score: 2, is_locked: false, scale: SKILL_SCALE },
+      { slug: "r", name: "R", max_score: 1, is_locked: true },
+      { slug: "y", name: "Y", max_score: 2, is_locked: true, scale: SKILL_SCALE }
+    ];
+    // Scoring raw x = 1 exits the 0 -> 2 rescue, satisfies B (x == 1) and earns bonus-x (x >= 1) -> A.
+    const ev = evaluateGradingPolicy(policy, cols, { x: 0, r: 1, y: 0 });
+    expect(ev.headlineGrade).toBe("A");
+  });
+
+  test("weighted average floor does not clamp negative rescued floors up to zero", () => {
+    const signedScale: GradebookColumnScaleV1 = {
+      version: 1,
+      entries: [
+        { value: 2, label: "High", tone: "success" },
+        { value: 1, label: "Mid", tone: "info" },
+        { value: 0, label: "Zero", tone: "neutral" },
+        { value: -1, label: "Low", tone: "warning" },
+        { value: -2, label: "Lowest", tone: "danger" }
+      ]
+    };
+    const policy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [
+        {
+          id: "lift-neg",
+          kind: "rescue",
+          label: "Lift -2",
+          source_column_slug: "r",
+          target_slug: "x",
+          lifts_from_op: "==",
+          lifts_from_value: -2,
+          lifts_to_value: 2,
+          earned_value: 1
+        }
+      ],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            {
+              kind: "weighted_avg_at_least",
+              items: [
+                { slug: "x", weight: 1 },
+                { slug: "y", weight: 1 }
+              ],
+              min_pct: 40
+            }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const cols: GradingPolicyColumn[] = [
+      { slug: "x", name: "X", max_score: 2, is_locked: false, scale: signedScale },
+      { slug: "y", name: "Y", max_score: 2, is_locked: true, scale: signedScale },
+      { slug: "r", name: "R", max_score: 1, is_locked: true }
+    ];
+    // Raw improvement to -1 yields (-50% + 100%) / 2 = 25% < 40%, so A is NOT guaranteed in the floor.
+    const ev = evaluateGradingPolicy(policy, cols, { x: -2, y: 2, r: 1 });
+    expect(ev.earnedGrade).toBe("B");
+    expect(tier(ev, "A").status).toBe("reachable");
   });
 });
