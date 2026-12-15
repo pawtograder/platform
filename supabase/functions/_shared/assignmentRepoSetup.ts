@@ -59,7 +59,7 @@ export type AssignmentRepoSetupResult = {
   state: "ready" | "skipped";
   repo_full_name: string | null;
   /** Why a `skipped` result created nothing. */
-  skip_reason?: "assignment_not_found" | "no_repositories" | "e2e_fixture";
+  skip_reason?: "assignment_not_found" | "no_repositories" | "e2e_fixture" | "forgejo_handout";
   /** The edge functions' historical response body, which the CLI and scripts parse. */
   response: Record<string, unknown>;
 };
@@ -84,6 +84,19 @@ export type AssignmentRepoSetupOptions = {
   scheduleCreate?: <T>(org: string, fn: () => Promise<T>) => Promise<T>;
   /** Handout only: create from this repository instead of the course's configured template. */
   templateRepoOverride?: string;
+  /**
+   * Handout only: Forgejo handout creator passed by assignment-create-handout-repo. Kept as a
+   * callback so _shared/assignmentRepoSetup.ts (and github-async-worker) stays decoupled from
+   * ForgejoWrapper and forgejo-reconciler.
+   */
+  createForgejoHandout?: (assignment: {
+    id: number;
+    class_id: number;
+    slug: string | null;
+    repo_mode: string;
+    has_autograder: boolean | null;
+    classes: { slug: string | null; forgejo_org: string | null };
+  }) => Promise<{ repo_name: string; org_name: string; repo_mode: string }>;
   /** The GitHub calls, replaceable in unit tests. Defaults to GitHubWrapper's. */
   github?: Partial<SetupGitHubCalls>;
 };
@@ -114,7 +127,7 @@ async function loadAssignment(opts: AssignmentRepoSetupOptions) {
     .from("assignments")
     // `*` rather than an explicit column list: a long list overflows postgrest-js's select-string
     // type parser and collapses the row to GenericStringError.
-    .select("*, classes(slug,github_org)")
+    .select("*, classes(slug,github_org,forgejo_org)")
     .eq("id", opts.assignmentId);
   if (opts.classId !== undefined) query = query.eq("class_id", opts.classId);
   const { data, error } = await query.maybeSingle();
@@ -125,6 +138,7 @@ async function loadAssignment(opts: AssignmentRepoSetupOptions) {
 /** The assignment fields a setup job's plan depends on. */
 type RepoConfigSnapshot = {
   repo_mode: string | null;
+  git_provider: string | null;
   source_assignment_id: number | null;
   has_autograder: boolean | null;
   slug: string | null;
@@ -134,6 +148,7 @@ type RepoConfigSnapshot = {
 function snapshotOf(row: Record<string, unknown>): RepoConfigSnapshot {
   return {
     repo_mode: (row.repo_mode as string | null) ?? null,
+    git_provider: (row.git_provider as string | null) ?? null,
     source_assignment_id: (row.source_assignment_id as number | null) ?? null,
     has_autograder: (row.has_autograder as boolean | null) ?? null,
     slug: (row.slug as string | null) ?? null,
@@ -213,7 +228,12 @@ export async function setupHandoutRepo(opts: AssignmentRepoSetupOptions): Promis
     throw new AssignmentSetupConfigError("This course has no slug, so its repositories cannot be named.");
   }
   const handoutRepoOrg = assignment.classes.github_org;
-  if (!handoutRepoOrg && assignment.repo_mode !== "none" && assignment.repo_mode !== "no_submission") {
+  if (
+    !handoutRepoOrg &&
+    assignment.git_provider !== "forgejo" &&
+    assignment.repo_mode !== "none" &&
+    assignment.repo_mode !== "no_submission"
+  ) {
     throw new AssignmentSetupConfigError(
       "This course has no GitHub organization configured, so its repositories cannot be created."
     );
@@ -272,6 +292,33 @@ export async function setupHandoutRepo(opts: AssignmentRepoSetupOptions): Promis
       repo_full_name: null,
       skip_reason: "no_repositories",
       response: { repo_name: null, org_name: null, skipped: true, repo_mode: assignment.repo_mode }
+    };
+  }
+
+  if (assignment.git_provider === "forgejo") {
+    if (opts.createForgejoHandout) {
+      const res = await opts.createForgejoHandout(assignment);
+      return {
+        state: "ready",
+        repo_full_name: `${res.org_name}/${res.repo_name}`,
+        response: res
+      };
+    }
+    // Called from github-async-worker (e.g. a job queued before the assignment switched to
+    // Forgejo). Never create a GitHub handout for a Forgejo assignment.
+    if (assignment.template_repo) {
+      const [org, repo] = assignment.template_repo.split("/");
+      return {
+        state: "ready",
+        repo_full_name: assignment.template_repo,
+        response: { repo_name: repo ?? null, org_name: org ?? null, repo_mode: assignment.repo_mode }
+      };
+    }
+    return {
+      state: "skipped",
+      repo_full_name: null,
+      skip_reason: "forgejo_handout",
+      response: { repo_name: null, org_name: null, skipped: true, git_provider: "forgejo" }
     };
   }
 
@@ -447,18 +494,22 @@ export async function setupHandoutRepo(opts: AssignmentRepoSetupOptions): Promis
   //
   // On an assignment whose release date has passed, this write is also what creates the student
   // repositories: check_assignment_for_repo_creation fires on template_repo going NULL -> value.
+  // The reservation checks the assignment is still on GitHub and freezes its provider in one
+  // locked transaction, writing all three pointer fields in the same statement. If it was
+  // switched to Forgejo during creation, this fails and the new GitHub repo stays unreferenced.
   if ((await recheckRepoConfig(opts, planned)) === "disabled")
     return { ...NO_LONGER_WANTED, repo_full_name: handoutFullName };
-  const { error: pointerError } = await adminSupabase
-    .from("assignments")
-    .update({
-      template_repo: handoutFullName,
-      ...(handoutHeadSha ? { latest_template_sha: handoutHeadSha } : {}),
-      ...(assignment.submission_mode === "pr" ? { upstream_repo: handoutFullName } : {})
-    })
-    .eq("id", assignmentId);
+  const { error: pointerError } = await adminSupabase.rpc("reserve_github_staff_repo", {
+    p_assignment_id: assignmentId,
+    p_class_id: assignment.class_id,
+    p_repository: handoutFullName,
+    p_is_grader: false,
+    p_latest_template_sha: handoutHeadSha || undefined,
+    p_upstream_repo: assignment.submission_mode === "pr" ? handoutFullName : undefined
+  });
   if (pointerError) {
     Sentry.captureException(pointerError, scope);
+    if (pointerError.code === "23514") throw new AssignmentSetupConfigError(pointerError.message);
     throw pointerError;
   }
 
@@ -596,13 +647,18 @@ export async function setupSolutionRepo(opts: AssignmentRepoSetupOptions): Promi
   // Seed the handout's file hashes now that submissionFiles is known. Needs the handout's
   // template_repo and latest_template_sha too; if the handout job has not finished, this skips
   // and the handout job seeds instead when it does.
-  const { data: handoutTarget, error: handoutTargetError } = await adminSupabase
-    .from("assignments")
-    .select("template_repo, latest_template_sha")
-    .eq("id", assignmentId)
-    .maybeSingle();
-  if (handoutTargetError) throw handoutTargetError;
-  await seedHashes(opts, handoutTarget?.template_repo ?? null, handoutTarget?.latest_template_sha ?? undefined);
+  if (assignment.git_provider === "forgejo") {
+    // seedHandoutFileHashes reads the handout through GitHub's API, and this handout is on Forgejo.
+    console.log(`Not seeding handout file hashes for assignment ${assignmentId}: the handout is on Forgejo`);
+  } else {
+    const { data: handoutTarget, error: handoutTargetError } = await adminSupabase
+      .from("assignments")
+      .select("template_repo, latest_template_sha")
+      .eq("id", assignmentId)
+      .maybeSingle();
+    if (handoutTargetError) throw handoutTargetError;
+    await seedHashes(opts, handoutTarget?.template_repo ?? null, handoutTarget?.latest_template_sha ?? undefined);
+  }
 
   return {
     state: "ready",
@@ -777,7 +833,12 @@ async function resultFromFinishedRow(
   return {
     state: row.state,
     repo_full_name: row.repo_full_name,
-    response: { repo_name: repo || null, org_name: org || null, completed_by_other_runner: true }
+    response: {
+      repo_name: repo || null,
+      org_name: org || null,
+      ...(row.state === "skipped" ? { skipped: true } : {}),
+      completed_by_other_runner: true
+    }
   };
 }
 

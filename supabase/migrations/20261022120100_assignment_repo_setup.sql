@@ -203,13 +203,14 @@ as $$
 declare
   v_class_id bigint;
   v_repo_mode text;
+  v_git_provider text;
   v_org text;
   v_method public.github_async_method;
   v_log_id bigint;
   v_msg_id bigint;
 begin
-  select a.class_id, a.repo_mode::text, nullif(c.github_org, '')
-    into v_class_id, v_repo_mode, v_org
+  select a.class_id, a.repo_mode::text, a.git_provider, nullif(c.github_org, '')
+    into v_class_id, v_repo_mode, v_git_provider, v_org
     from public.assignments a
     join public.classes c on c.id = a.class_id
    where a.id = p_assignment_id;
@@ -225,7 +226,33 @@ begin
     return null;
   end if;
 
+  -- Forgejo handouts live on Forgejo, not GitHub, and are created directly by
+  -- assignment-create-handout-repo rather than github-async-worker. Never queue them on
+  -- async_calls or overwrite an existing Forgejo handout setup row.
+  if v_git_provider = 'forgejo' and p_kind = 'handout' then
+    return null;
+  end if;
+
   if v_org is null then
+    -- A Forgejo-only course legitimately has no GitHub organization (#1438, #1442); its grader
+    -- repository stays on GitHub and is configured on the Autograder page instead of failing setup.
+    if v_git_provider = 'forgejo' then
+      insert into public.assignment_repo_setup (
+        assignment_id, class_id, kind, state, completed_at, last_error, last_error_at
+      )
+      values (
+        p_assignment_id, v_class_id, p_kind, 'skipped', now(),
+        'This course has no GitHub organization configured, so no grader repository was created automatically. Set a GitHub grader repository on the Autograder page, or configure a GitHub organization on the course and use Retry.',
+        null
+      )
+      on conflict (assignment_id, kind) do update
+         set state = 'skipped',
+             completed_at = now(),
+             last_error = excluded.last_error,
+             last_error_at = null;
+      return null;
+    end if;
+
     insert into public.assignment_repo_setup (assignment_id, class_id, kind, state, last_error, last_error_at)
     values (p_assignment_id, v_class_id, p_kind, 'failed',
             'This course has no GitHub organization configured, so its repositories cannot be created. Set the organization on the course, then use Retry.',
@@ -464,7 +491,11 @@ begin
     on conflict (assignment_id, kind) do nothing;
     return new;
   end if;
-  perform public.enqueue_assignment_repo_setup(new.id, 'handout');
+  -- Forgejo handouts are created directly on Forgejo by assignment-create-handout-repo, not on
+  -- github-async-worker; a Forgejo assignment's grader/solution repo still lives on GitHub (D6).
+  if new.git_provider <> 'forgejo' then
+    perform public.enqueue_assignment_repo_setup(new.id, 'handout');
+  end if;
   perform public.enqueue_assignment_repo_setup(new.id, 'solution');
   return new;
 end;
@@ -493,6 +524,9 @@ declare
 begin
   if v_new_needs and not v_old_needs and not new.skip_repo_setup then
     foreach v_kind in array enum_range(null::public.assignment_repo_kind) loop
+      if new.git_provider = 'forgejo' and v_kind = 'handout' then
+        continue;
+      end if;
       -- A repository that already exists from before the switch stays as it is. Anything else
       -- starts a fresh automatic budget: attempts spent under the old mode say nothing about this
       -- one, and carrying them over could park the row at the ceiling on its first failure.
@@ -543,20 +577,35 @@ create or replace function public.mark_assignment_repo_setup_ready_from_pointer(
   p_repo_full_name text
 )
 returns void
-language sql
+language plpgsql
 security definer
 set search_path = public
 as $$
-  update public.assignment_repo_setup
+declare
+  v_class_id bigint;
+  v_repo_mode text;
+begin
+  select a.class_id, a.repo_mode::text
+    into v_class_id, v_repo_mode
+    from public.assignments a
+   where a.id = p_assignment_id;
+  if not found or v_repo_mode in ('none', 'no_submission') then
+    return;
+  end if;
+
+  insert into public.assignment_repo_setup (
+    assignment_id, class_id, kind, state, repo_full_name, completed_at
+  )
+  values (p_assignment_id, v_class_id, p_kind, 'ready', p_repo_full_name, now())
+  on conflict (assignment_id, kind) do update
      set state = 'ready',
-         repo_full_name = p_repo_full_name,
-         completed_at = coalesce(completed_at, now()),
+         repo_full_name = excluded.repo_full_name,
+         completed_at = coalesce(public.assignment_repo_setup.completed_at, now()),
          last_error = null,
          last_error_at = null
-   where assignment_id = p_assignment_id
-     and kind = p_kind
-     and state in ('queued', 'failed')
-     and (claimed_until is null or claimed_until < now());
+   where public.assignment_repo_setup.state in ('queued', 'failed', 'skipped')
+     and (public.assignment_repo_setup.claimed_until is null or public.assignment_repo_setup.claimed_until < now());
+end;
 $$;
 
 revoke all on function public.mark_assignment_repo_setup_ready_from_pointer(bigint, public.assignment_repo_kind, text)
@@ -618,14 +667,27 @@ set search_path = public
 as $$
 declare
   v_class_id bigint;
+  v_git_provider text;
   v_msg_id bigint;
 begin
-  select class_id into v_class_id from public.assignments where id = p_assignment_id;
+  select class_id, git_provider into v_class_id, v_git_provider
+    from public.assignments where id = p_assignment_id;
   if not found then
     raise exception 'Assignment % not found', p_assignment_id;
   end if;
-  if not public.authorizeforclassinstructor(v_class_id) then
-    raise exception 'Not authorized to retry repository setup for this class';
+  -- Admins of any course, or holders of manage_assignments in this class (#1010): every default
+  -- instructor role holds manage_assignments, and Head TAs granted it can already create/edit
+  -- assignments and invoke assignment-create-*-repo.
+  if not (
+    exists (select 1 from public.user_privileges up where up.user_id = auth.uid() and up.role = 'admin')
+    or v_class_id in (select public.user_class_ids_with_capability('manage_assignments'))
+  ) then
+    raise exception 'Not authorized to retry repository setup for this class'
+      using errcode = 'insufficient_privilege';
+  end if;
+
+  if v_git_provider = 'forgejo' and p_kind = 'handout' then
+    raise exception 'Forgejo handout repositories are created directly on Forgejo, not through the GitHub worker.';
   end if;
 
   if exists (
@@ -715,15 +777,33 @@ begin
      and coalesce(s.last_attempt_at, s.created_at) < now() - make_interval(
            mins => p_stale_minutes * (2 ^ least(s.attempts, v_max_backoff_doublings))::int);
 
+  -- Park a Forgejo handout row whose synchronous runner died mid-flight without reporting (its
+  -- claim lapsed). Forgejo handouts never run on github-async-worker, so re-enqueueing them here
+  -- would do nothing; parking as failed surfaces the Retry button on the assignment page.
+  update public.assignment_repo_setup s
+     set state = 'failed',
+         last_error = coalesce(s.last_error,
+           'Forgejo handout repository setup did not finish. Use Retry on the assignment page to try again.'),
+         last_error_at = coalesce(s.last_error_at, now())
+    from public.assignments a
+   where a.id = s.assignment_id
+     and a.git_provider = 'forgejo'
+     and s.kind = 'handout'
+     and s.state in ('queued', 'in_progress')
+     and (s.claimed_until is null or s.claimed_until < now())
+     and coalesce(s.started_at, s.created_at) < now() - make_interval(mins => p_stale_minutes);
+
   -- Re-enqueue a row that is still owed a job but has none in any queue: the message was lost,
   -- or archived without the row being updated.
   for r in
     select s.assignment_id, s.kind
       from public.assignment_repo_setup s
+      join public.assignments a on a.id = s.assignment_id
      where s.state in ('queued', 'in_progress')
+       and not (a.git_provider = 'forgejo' and s.kind = 'handout')
        and s.attempts < v_max_attempts
        and (s.assignment_id || ':' || s.kind) <> all (v_in_flight)
-     and (s.claimed_until is null or s.claimed_until < now())  -- a live holder is not lost
+       and (s.claimed_until is null or s.claimed_until < now())  -- a live holder is not lost
        and coalesce(s.last_attempt_at, s.created_at) < now() - make_interval(
              mins => p_stale_minutes * (2 ^ least(greatest(s.attempts - 1, 0), v_max_backoff_doublings))::int)
   loop
@@ -742,6 +822,7 @@ begin
        and a.created_at < now() - make_interval(mins => p_stale_minutes)
        and a.repo_mode::text not in ('none', 'no_submission')
        and not a.skip_repo_setup
+       and not (a.git_provider = 'forgejo' and k.kind = 'handout')
        and not exists (
              select 1 from public.assignment_repo_setup s
               where s.assignment_id = a.id and s.kind = k.kind)
@@ -779,7 +860,7 @@ declare
   v_ag record;
   v_hashes_seeded boolean;
 begin
-  select a.id, a.class_id, a.repo_mode::text as repo_mode, a.has_autograder, a.template_repo,
+  select a.id, a.class_id, a.repo_mode::text as repo_mode, a.git_provider, a.has_autograder, a.template_repo,
          a.latest_template_sha, a.release_date
     into v_a
     from public.assignments a
@@ -804,6 +885,7 @@ begin
 
   return jsonb_build_object(
     'repo_mode', v_a.repo_mode,
+    'git_provider', v_a.git_provider,
     'has_autograder', coalesce(v_a.has_autograder, true),
     'release_date', v_a.release_date,
     'template_repo', v_a.template_repo,
@@ -907,17 +989,32 @@ insert into public.assignment_repo_setup (
 select a.id,
        a.class_id,
        'solution',
-       case when ag.grader_repo is not null and ag.config is not null then 'ready' else 'failed' end::public.assignment_repo_setup_state,
-       ag.grader_repo,
-       case when ag.grader_repo is not null and ag.config is not null then a.created_at end,
        case
+         when ag.grader_repo is not null and ag.config is not null then 'ready'
+         when a.git_provider = 'forgejo' and nullif(c.github_org, '') is null then 'skipped'
+         else 'failed'
+       end::public.assignment_repo_setup_state,
+       ag.grader_repo,
+       case
+         when ag.grader_repo is not null and ag.config is not null then a.created_at
+         when a.git_provider = 'forgejo' and nullif(c.github_org, '') is null then now()
+       end,
+       case
+         when ag.grader_repo is not null and ag.config is not null then null
+         when a.git_provider = 'forgejo' and nullif(c.github_org, '') is null then
+           'This course has no GitHub organization configured, so no grader repository was created automatically. Set a GitHub grader repository on the Autograder page, or configure a GitHub organization on the course and use Retry.'
          when ag.grader_repo is null then
            'No solution repository is recorded for this assignment. It was created before repository setup moved to the server; use Retry to create it.'
          when ag.config is null then
            format('A solution repository (%s) is recorded but its pawtograder.yml was never read, so the old setup may have stopped part-way: it recorded the repository before creating it. If the repository exists, pushing to it records the config; otherwise use Retry.', ag.grader_repo)
        end,
-       case when ag.grader_repo is null or ag.config is null then now() end
+       case
+         when ag.grader_repo is not null and ag.config is not null then null
+         when a.git_provider = 'forgejo' and nullif(c.github_org, '') is null then null
+         else now()
+       end
   from public.assignments a
+  join public.classes c on c.id = a.class_id
   left join public.autograder ag on ag.id = a.id
  where a.repo_mode::text not in ('none', 'no_submission')
 on conflict (assignment_id, kind) do nothing;

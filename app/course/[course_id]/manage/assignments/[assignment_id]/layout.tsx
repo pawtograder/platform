@@ -58,7 +58,7 @@ export default async function ManageAssignmentLayout({
   const client = await createClientWithCaching({ tags: classScopedTableTags("assignments", courseId) });
   const { data: assignment } = await client
     .from("assignments")
-    .select("title")
+    .select("title, assignment_type")
     .eq("id", assignmentId)
     .eq("class_id", courseId)
     .single();
@@ -72,7 +72,7 @@ export default async function ManageAssignmentLayout({
       {/* Repository setup runs server-side after the assignment is created; the alert keeps a
           missing handout or solution repo in front of staff on every tab until it is fixed. */}
       <AssignmentRepoSetupProvider assignmentId={assignmentId}>
-        <ManageAssignmentNav assignmentTitle={assignment.title}>
+        <ManageAssignmentNav assignmentTitle={assignment.title} assignmentType={assignment.assignment_type ?? "code"}>
           <AssignmentRepoSetupAlert />
           {children}
         </ManageAssignmentNav>

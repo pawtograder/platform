@@ -1,4 +1,5 @@
 "use client";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { Button } from "@/components/ui/button";
@@ -12,11 +13,14 @@ import { Checkbox, Dialog, Heading, HStack, Icon, Input, Portal, Table, Text, VS
 
 import { FaEdit, FaPlus, FaTrash } from "react-icons/fa";
 import AddExtensionModal, { AddExtensionDefaults } from "../modals/addExtensionModal";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 /**
  * Table of student-wide extensions (applies to all assignments), with dialog to add/edit/delete.
  */
 export default function StudentExtensionsTable() {
+  const errorRole = useStaffErrorRole();
   const extensions = useStudentDeadlineExtensions();
   const students = useAllStudentProfiles();
   const { studentDeadlineExtensions } = useCourseController();
@@ -43,7 +47,7 @@ export default function StudentExtensionsTable() {
       });
       editOpen.closeModal();
     } catch (err) {
-      toaster.error({ title: "Update failed", description: err instanceof Error ? err.message : "Unknown error" });
+      toaster.error({ title: "Update failed", description: getUserFacingErrorMessage(err, { role: errorRole }) });
     }
   };
 
@@ -63,7 +67,7 @@ export default function StudentExtensionsTable() {
         type: "info"
       });
     } catch (err) {
-      toaster.error({ title: "Delete failed", description: err instanceof Error ? err.message : "Unknown error" });
+      toaster.error({ title: "Delete failed", description: getUserFacingErrorMessage(err, { role: errorRole }) });
     }
   };
 
@@ -91,7 +95,9 @@ export default function StudentExtensionsTable() {
           {(extensions || []).map((row) => (
             <Table.Row key={row.id}>
               <Table.Cell>{studentName(row.student_id)}</Table.Cell>
-              <Table.Cell>{row.hours}</Table.Cell>
+              <ReportBlock>
+                <Table.Cell>{row.hours}</Table.Cell>
+              </ReportBlock>
               <Table.Cell>{row.includes_lab ? "Yes" : "No"}</Table.Cell>
               <Table.Cell>
                 <TimeZoneAwareDate date={row.created_at} format="compact" />

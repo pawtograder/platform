@@ -3,7 +3,7 @@
 import PersonAvatar from "@/components/ui/person-avatar";
 import { PopConfirm } from "@/components/ui/popconfirm";
 import { toaster } from "@/components/ui/toaster";
-import { useIsInstructor } from "@/hooks/useClassProfiles";
+import { useCapability, useClassProfiles } from "@/hooks/useClassProfiles";
 import { useAllProfilesForClass } from "@/hooks/useCourseController";
 import { useOfficeHoursController, useWorkSessionsForRequest } from "@/hooks/useOfficeHoursRealtime";
 import { Box, Collapsible, HStack, Icon, IconButton, Separator, Stack, Text } from "@chakra-ui/react";
@@ -11,15 +11,21 @@ import { useMemo, useState } from "react";
 import { BsClock, BsPencil, BsPeople, BsTrash } from "react-icons/bs";
 import { LuChevronDown, LuChevronRight } from "react-icons/lu";
 import { formatDuration, formatDateTime } from "@/utils/time-formatting";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 interface WorkSessionHistoryProps {
   help_request_id: number;
 }
 
 export default function WorkSessionHistory({ help_request_id }: WorkSessionHistoryProps) {
+  const errorRole = useStaffErrorRole();
   const sessions = useWorkSessionsForRequest(help_request_id);
   const profiles = useAllProfilesForClass();
-  const isInstructor = useIsInstructor();
+  const { private_profile_id, public_profile_id } = useClassProfiles();
+  // UPDATE: own session OR manage_office_hours; DELETE: manage_office_hours only.
+  const canManageOfficeHours = useCapability("manage_office_hours");
   const controller = useOfficeHoursController();
   const [deletingSessionId, setDeletingSessionId] = useState<number | null>(null);
 
@@ -57,7 +63,7 @@ export default function WorkSessionHistory({ help_request_id }: WorkSessionHisto
     } catch (error) {
       toaster.error({
         title: "Error",
-        description: `Failed to delete session: ${error instanceof Error ? error.message : "Unknown error"}`
+        description: `Failed to delete session: ${getUserFacingErrorMessage(error, { role: errorRole })}`
       });
     } finally {
       setDeletingSessionId(null);
@@ -101,6 +107,9 @@ export default function WorkSessionHistory({ help_request_id }: WorkSessionHisto
         <Stack spaceY={3} mt={2}>
           {sessionsWithDuration.map((session, index) => {
             const isActive = !session.ended_at;
+            const isOwnSession =
+              session.ta_profile_id === private_profile_id || session.ta_profile_id === public_profile_id;
+            const canEditSession = isOwnSession || canManageOfficeHours;
 
             return (
               <Box
@@ -159,50 +168,56 @@ export default function WorkSessionHistory({ help_request_id }: WorkSessionHisto
 
                     {session.notes && (
                       <Box mt={2} p={2} bg="bg.emphasized" borderRadius="md">
-                        <Text fontSize="sm" fontStyle="italic">
-                          {session.notes}
-                        </Text>
+                        <ReportBlock>
+                          <Text fontSize="sm" fontStyle="italic">
+                            {session.notes}
+                          </Text>
+                        </ReportBlock>
                       </Box>
                     )}
                   </Stack>
 
-                  {isInstructor && (
+                  {(canEditSession || canManageOfficeHours) && (
                     <HStack gap={1}>
-                      <IconButton
-                        aria-label="Edit session"
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => {
-                          // TODO: Implement edit modal
-                          toaster.info({
-                            title: "Edit session",
-                            description: "Edit functionality coming soon"
-                          });
-                        }}
-                      >
-                        <Icon as={BsPencil} />
-                      </IconButton>
-                      <PopConfirm
-                        triggerLabel="Delete session"
-                        trigger={
-                          <IconButton
-                            aria-label="Delete session"
-                            size="sm"
-                            variant="ghost"
-                            colorPalette="red"
-                            disabled={deletingSessionId === session.id}
-                            loading={deletingSessionId === session.id}
-                          >
-                            <Icon as={BsTrash} />
-                          </IconButton>
-                        }
-                        confirmHeader="Delete Work Session"
-                        confirmText="Are you sure you want to delete this work session? This action cannot be undone."
-                        onConfirm={async () => {
-                          await handleDelete(session.id);
-                        }}
-                        placement="bottom-end"
-                      />
+                      {canEditSession && (
+                        <IconButton
+                          aria-label="Edit session"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => {
+                            // TODO: Implement edit modal
+                            toaster.info({
+                              title: "Edit session",
+                              description: "Edit functionality coming soon"
+                            });
+                          }}
+                        >
+                          <Icon as={BsPencil} />
+                        </IconButton>
+                      )}
+                      {canManageOfficeHours && (
+                        <PopConfirm
+                          triggerLabel="Delete session"
+                          trigger={
+                            <IconButton
+                              aria-label="Delete session"
+                              size="sm"
+                              variant="ghost"
+                              colorPalette="red"
+                              disabled={deletingSessionId === session.id}
+                              loading={deletingSessionId === session.id}
+                            >
+                              <Icon as={BsTrash} />
+                            </IconButton>
+                          }
+                          confirmHeader="Delete Work Session"
+                          confirmText="Are you sure you want to delete this work session? This action cannot be undone."
+                          onConfirm={async () => {
+                            await handleDelete(session.id);
+                          }}
+                          placement="bottom-end"
+                        />
+                      )}
                     </HStack>
                   )}
                 </HStack>

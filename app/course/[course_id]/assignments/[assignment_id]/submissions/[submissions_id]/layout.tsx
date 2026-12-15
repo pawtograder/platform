@@ -1,11 +1,7 @@
 "use client";
+import { repoWebUrl, useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 import { Button } from "@/components/ui/button";
-import { PopoverArrow, PopoverBody, PopoverContent, PopoverRoot, PopoverTrigger } from "@/components/ui/popover";
-import {
-  IndividualScores,
-  SubmissionWithGraderResultsAndFiles,
-  SubmissionWithGraderResultsAndReview
-} from "@/utils/supabase/DatabaseTypes";
+import { IndividualScores, SubmissionWithGraderResultsAndFiles } from "@/utils/supabase/DatabaseTypes";
 import { Database } from "@/utils/supabase/SupabaseTypes";
 import {
   Box,
@@ -16,9 +12,9 @@ import {
   HStack,
   List,
   Skeleton,
-  Table,
   Text,
   Textarea,
+  VisuallyHidden,
   VStack
 } from "@chakra-ui/react";
 import { Group, Panel, Separator as PanelSeparator } from "react-resizable-panels";
@@ -28,11 +24,11 @@ import { AdjustDueDateDialog } from "@/app/course/[course_id]/manage/assignments
 import { ErrorPinCallout } from "@/components/discussion/ErrorPinCallout";
 import UploadSubmissionDialog from "@/components/submissions/upload-submission-dialog";
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
-import { ActiveSubmissionIcon } from "@/components/ui/active-submission-icon";
-import { Alert } from "@/components/ui/alert";
-import AskForHelpButton from "@/components/ui/ask-for-help-button";
 import { DataListItem, DataListRoot } from "@/components/ui/data-list";
 import Link from "@/components/ui/link";
+import { GroupMembersPopover } from "@/components/submissions/group-members-popover";
+import AssignmentGradingToolbar from "@/components/ui/assignment-grading-toolbar";
+import { AssignmentDueDate } from "@/components/ui/assignment-due-date";
 import PersonName from "@/components/ui/person-name";
 import SubmissionRegradeRequestsPanel from "@/components/regrade-requests/SubmissionRegradeRequestsPanel";
 import { ListOfRubricsInSidebar, RubricCheckComment } from "@/components/ui/rubric-sidebar";
@@ -49,11 +45,10 @@ import {
   useRubricById,
   useRubricParts
 } from "@/hooks/useAssignment";
-import { useClassProfiles, useIsGraderOrInstructor, useIsInstructor } from "@/hooks/useClassProfiles";
+import { useCapability, useClassProfiles, useIsGraderOrInstructor, useIsInstructor } from "@/hooks/useClassProfiles";
 import {
   useAssignmentDueDate,
   useAssignmentGroupWithMembers,
-  useCourse,
   useCourseController,
   useIsDroppedStudent
 } from "@/hooks/useCourseController";
@@ -74,22 +69,39 @@ import { useUserProfile } from "@/hooks/useUserProfiles";
 import { generateSimpleDiff } from "@/lib/diffUtils";
 import { useTableControllerTableValues } from "@/lib/TableController";
 import { StaffCommitHistory } from "@/components/submissions/staff-commit-history";
-import { activateSubmission } from "@/lib/edgeFunctions";
 import { formatGradingReviewScoreLines } from "@/lib/formatGradingReviewForMarkdown";
-import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
+import { isPerStudentLineCapped } from "@/lib/rubric/perStudentGradingView";
 import { graderResultsHasAutograderTestsOrOutput, submissionHasGraderOutput } from "@/lib/submissionHasGraderOutput";
 import { createClient } from "@/utils/supabase/client";
 import { GraderResultTestExtraData } from "@/utils/supabase/DatabaseTypes";
 import { Icon } from "@chakra-ui/react";
 import { TZDate } from "@date-fns/tz";
-import { CrudFilter, useInvalidate, useList } from "@refinedev/core";
 import * as Sentry from "@sentry/nextjs";
 import { format, formatRelative, isAfter } from "date-fns";
 import NextLink from "next/link";
+import {
+  otherFeedbackDetail,
+  otherFeedbackSentence,
+  SubmissionHeaderNotice,
+  SubmissionNoticeChips,
+  SubmissionNoticeStrip
+} from "@/components/submissions/submission-header-notices";
+import {
+  StatusChips,
+  SubmissionSwitcher,
+  submissionStatusChips,
+  useSubmissionHistory
+} from "@/components/submissions/submission-switcher";
+import SelfReviewDueDateInformation from "@/components/ui/self-review-due-date-information";
+import { SubmissionLandingContext } from "@/components/submissions/submission-landing-context";
+import { useStudentSubmissionFeedback } from "@/hooks/useStudentSubmissionFeedback";
+import { clickReplacesLanding, isSubmissionIndexPath, submissionLandingTab } from "@/lib/submissionLanding";
+import { submissionHref } from "@/lib/studentSubmissionFeedback";
 import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
 import { ElementType as ReactElementType, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BsFileEarmarkCodeFill, BsThreeDots } from "react-icons/bs";
 import {
+  FaArrowLeft,
   FaBell,
   FaCheckCircle,
   FaClipboardList,
@@ -114,7 +126,7 @@ import {
   getSubmissionFilesOrResultsTab,
   linkToSubPage
 } from "@/app/course/[course_id]/assignments/[assignment_id]/submissions/[submissions_id]/utils";
-import { graderResultIndicatesFailure } from "@/lib/graderResultStatus";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 
 // Create a mapping of icon names to their components
 const iconMap: { [key: string]: ReactElementType } = {
@@ -176,7 +188,9 @@ function SubmissionReviewScoreTweak({ showSplitStudentTotals }: { showSplitStude
     throw new Error("No grading review ID found");
   }
   const review = useSubmissionReviewOrGradingReview(reviewId);
-  const isInstructor = useIsInstructor();
+  // #1010: editing score tweaks follows release_grades, so a TA who holds it can fix a released
+  // grade (#1353). Instructors hold it, so they keep the editor; default graders still don't see it.
+  const canEditTweaks = useCapability("release_grades");
   const { private_profile_id } = useClassProfiles();
   const assignmentGroupWithMembers = useAssignmentGroupWithMembers({
     assignment_group_id: submission.assignment_group_id
@@ -358,7 +372,7 @@ function SubmissionReviewScoreTweak({ showSplitStudentTotals }: { showSplitStude
   const hasSharedTweak = sharedTweakNum !== 0;
   const sharedNote = review.tweak_note?.trim();
 
-  if (!isInstructor) {
+  if (!canEditTweaks) {
     if (showSplitStudentTotals && groupMemberIds.length > 0) {
       const myId = private_profile_id;
       const myT = myId ? perT[myId] : undefined;
@@ -373,15 +387,25 @@ function SubmissionReviewScoreTweak({ showSplitStudentTotals }: { showSplitStude
           </Text>
           {hasSharedTweak && (
             <Text fontSize="sm">
-              Shared tweak (whole group): {sharedTweakNum}
-              {sharedNote ? ` — ${sharedNote}` : ""}
+              Shared tweak (whole group):{" "}
+              <ReportBlock>
+                {sharedTweakNum}
+                {sharedNote ? ` — ${sharedNote}` : ""}
+              </ReportBlock>
             </Text>
           )}
-          {!hasSharedTweak && sharedNote && <Text fontSize="sm">Instructor note (shared): {sharedNote}</Text>}
+          {!hasSharedTweak && sharedNote && (
+            <Text fontSize="sm">
+              Instructor note (shared): <ReportBlock>{sharedNote}</ReportBlock>
+            </Text>
+          )}
           {myId && (myT !== undefined || myN) && (
             <Text fontSize="sm" mt={1}>
-              Your additional tweak: {myT ?? 0}
-              {myN ? ` — ${myN}` : ""}
+              Your additional tweak:{" "}
+              <ReportBlock>
+                {myT ?? 0}
+                {myN ? ` — ${myN}` : ""}
+              </ReportBlock>
             </Text>
           )}
         </Box>
@@ -390,9 +414,17 @@ function SubmissionReviewScoreTweak({ showSplitStudentTotals }: { showSplitStude
     if (hasSharedTweak || sharedNote) {
       return (
         <Text fontSize="sm" mt={2}>
-          {hasSharedTweak && <>Includes instructor&apos;s tweak {sharedTweakNum}</>}
+          {hasSharedTweak && (
+            <>
+              Includes instructor&apos;s tweak <ReportBlock>{sharedTweakNum}</ReportBlock>
+            </>
+          )}
           {hasSharedTweak && sharedNote && " "}
-          {sharedNote && <>({sharedNote})</>}
+          {sharedNote && (
+            <>
+              (<ReportBlock>{sharedNote}</ReportBlock>)
+            </>
+          )}
         </Text>
       );
     }
@@ -417,21 +449,23 @@ function SubmissionReviewScoreTweak({ showSplitStudentTotals }: { showSplitStude
             <VStack align="stretch" gap={2}>
               <HStack align="center" gap={2} flexWrap="wrap">
                 <Text fontSize="sm">Points:</Text>
-                <input
-                  type="number"
-                  step="any"
-                  value={tweakValue ?? ""}
-                  onChange={handleTweakChange}
-                  onKeyDown={handleSharedKeyDown}
-                  style={{
-                    width: "100px",
-                    padding: "4px 8px",
-                    border: "1px solid #ccc",
-                    borderRadius: "4px",
-                    fontSize: "14px"
-                  }}
-                  aria-label="Shared tweak score"
-                />
+                <ReportBlock>
+                  <input
+                    type="number"
+                    step="any"
+                    value={tweakValue ?? ""}
+                    onChange={handleTweakChange}
+                    onKeyDown={handleSharedKeyDown}
+                    style={{
+                      width: "100px",
+                      padding: "4px 8px",
+                      border: "1px solid #ccc",
+                      borderRadius: "4px",
+                      fontSize: "14px"
+                    }}
+                    aria-label="Shared tweak score"
+                  />
+                </ReportBlock>
                 <Button size="sm" variant="surface" onClick={() => void saveSharedTweak()} loading={isSaving}>
                   Save
                 </Button>
@@ -443,33 +477,37 @@ function SubmissionReviewScoreTweak({ showSplitStudentTotals }: { showSplitStude
                 <Text fontSize="xs" color="text.muted" mb={1}>
                   Note (optional, staff-visible)
                 </Text>
-                <Textarea
-                  size="sm"
-                  rows={2}
-                  value={tweakNoteDraft}
-                  onChange={(e) => setTweakNoteDraft(e.target.value)}
-                  placeholder="Why this tweak? Who should know?"
-                />
+                <ReportBlock>
+                  <Textarea
+                    size="sm"
+                    rows={2}
+                    value={tweakNoteDraft}
+                    onChange={(e) => setTweakNoteDraft(e.target.value)}
+                    placeholder="Why this tweak? Who should know?"
+                  />
+                </ReportBlock>
               </Box>
             </VStack>
           ) : (
             <VStack align="stretch" gap={1}>
               <HStack>
                 <Text fontSize="sm">Tweak:</Text>
-                <Text
-                  as="span"
-                  cursor="pointer"
-                  color="blue.500"
-                  textDecoration="underline"
-                  fontSize="sm"
-                  onClick={() => setIsEditingShared(true)}
-                >
-                  {hasSharedTweak ? sharedTweakNum : "0 (click to edit)"}
-                </Text>
+                <ReportBlock>
+                  <Text
+                    as="span"
+                    cursor="pointer"
+                    color="blue.500"
+                    textDecoration="underline"
+                    fontSize="sm"
+                    onClick={() => setIsEditingShared(true)}
+                  >
+                    {hasSharedTweak ? sharedTweakNum : "0 (click to edit)"}
+                  </Text>
+                </ReportBlock>
               </HStack>
               {sharedNote && (
                 <Text fontSize="xs" color="text.muted">
-                  Note: {sharedNote}
+                  Note: <ReportBlock>{sharedNote}</ReportBlock>
                 </Text>
               )}
               <Button size="xs" variant="outline" alignSelf="flex-start" onClick={() => setIsEditingShared(true)}>
@@ -497,20 +535,24 @@ function SubmissionReviewScoreTweak({ showSplitStudentTotals }: { showSplitStude
                   <VStack align="stretch" gap={2}>
                     <HStack align="center" gap={2} flexWrap="wrap">
                       <Text fontSize="sm">Extra points:</Text>
-                      <input
-                        type="number"
-                        step="any"
-                        value={perStudentTweakDrafts[studentId] ?? ""}
-                        onChange={(e) => setPerStudentTweakDrafts((prev) => ({ ...prev, [studentId]: e.target.value }))}
-                        style={{
-                          width: "100px",
-                          padding: "4px 8px",
-                          border: "1px solid #ccc",
-                          borderRadius: "4px",
-                          fontSize: "14px"
-                        }}
-                        aria-label={`Extra tweak points for this student`}
-                      />
+                      <ReportBlock>
+                        <input
+                          type="number"
+                          step="any"
+                          value={perStudentTweakDrafts[studentId] ?? ""}
+                          onChange={(e) =>
+                            setPerStudentTweakDrafts((prev) => ({ ...prev, [studentId]: e.target.value }))
+                          }
+                          style={{
+                            width: "100px",
+                            padding: "4px 8px",
+                            border: "1px solid #ccc",
+                            borderRadius: "4px",
+                            fontSize: "14px"
+                          }}
+                          aria-label={`Extra tweak points for this student`}
+                        />
+                      </ReportBlock>
                       <Button
                         size="sm"
                         variant="surface"
@@ -540,21 +582,27 @@ function SubmissionReviewScoreTweak({ showSplitStudentTotals }: { showSplitStude
                       <Text fontSize="xs" color="text.muted" mb={1}>
                         Note (optional)
                       </Text>
-                      <Textarea
-                        size="sm"
-                        rows={2}
-                        value={perStudentNoteDrafts[studentId] ?? ""}
-                        onChange={(e) => setPerStudentNoteDrafts((prev) => ({ ...prev, [studentId]: e.target.value }))}
-                        placeholder="Reason for this student-only adjustment"
-                      />
+                      <ReportBlock>
+                        <Textarea
+                          size="sm"
+                          rows={2}
+                          value={perStudentNoteDrafts[studentId] ?? ""}
+                          onChange={(e) =>
+                            setPerStudentNoteDrafts((prev) => ({ ...prev, [studentId]: e.target.value }))
+                          }
+                          placeholder="Reason for this student-only adjustment"
+                        />
+                      </ReportBlock>
                     </Box>
                   </VStack>
                 ) : (
                   <VStack align="stretch" gap={0}>
-                    <Text fontSize="sm">Extra tweak: {savedT !== undefined ? savedT : "—"}</Text>
+                    <Text fontSize="sm">
+                      Extra tweak: <ReportBlock>{savedT !== undefined ? savedT : "—"}</ReportBlock>
+                    </Text>
                     {savedN && (
                       <Text fontSize="xs" color="text.muted">
-                        Note: {savedN}
+                        Note: <ReportBlock>{savedN}</ReportBlock>
                       </Text>
                     )}
                   </VStack>
@@ -581,22 +629,24 @@ function SubmissionReviewScoreTweak({ showSplitStudentTotals }: { showSplitStude
         <VStack align="stretch" gap={2}>
           <HStack align="center" gap={2} flexWrap="wrap">
             <Text fontSize="sm">Points:</Text>
-            <input
-              type="number"
-              step="any"
-              value={tweakValue ?? ""}
-              onChange={handleTweakChange}
-              onKeyDown={handleSharedKeyDown}
-              autoFocus
-              style={{
-                width: "100px",
-                padding: "4px 8px",
-                border: "1px solid #ccc",
-                borderRadius: "4px",
-                fontSize: "14px"
-              }}
-              aria-label="Tweak score"
-            />
+            <ReportBlock>
+              <input
+                type="number"
+                step="any"
+                value={tweakValue ?? ""}
+                onChange={handleTweakChange}
+                onKeyDown={handleSharedKeyDown}
+                autoFocus
+                style={{
+                  width: "100px",
+                  padding: "4px 8px",
+                  border: "1px solid #ccc",
+                  borderRadius: "4px",
+                  fontSize: "14px"
+                }}
+                aria-label="Tweak score"
+              />
+            </ReportBlock>
             <Button size="sm" variant="surface" onClick={() => void saveSharedTweak()} loading={isSaving}>
               Save
             </Button>
@@ -608,13 +658,15 @@ function SubmissionReviewScoreTweak({ showSplitStudentTotals }: { showSplitStude
             <Text fontSize="xs" color="text.muted" mb={1}>
               Note (optional, staff-visible)
             </Text>
-            <Textarea
-              size="sm"
-              rows={3}
-              value={tweakNoteDraft}
-              onChange={(e) => setTweakNoteDraft(e.target.value)}
-              placeholder="Why this tweak? Who should know?"
-            />
+            <ReportBlock>
+              <Textarea
+                size="sm"
+                rows={3}
+                value={tweakNoteDraft}
+                onChange={(e) => setTweakNoteDraft(e.target.value)}
+                placeholder="Why this tweak? Who should know?"
+              />
+            </ReportBlock>
           </Box>
         </VStack>
         {error && (
@@ -634,16 +686,18 @@ function SubmissionReviewScoreTweak({ showSplitStudentTotals }: { showSplitStude
       <HStack align="center" gap={2} flexWrap="wrap">
         <Text fontSize="sm">Points:</Text>
         {review.tweak !== null && review.tweak !== undefined && review.tweak !== 0 ? (
-          <Text
-            as="span"
-            cursor="pointer"
-            color="blue.500"
-            textDecoration="underline"
-            onClick={() => setIsEditingShared(true)}
-            aria-label="Click to edit tweak"
-          >
-            {review.tweak}
-          </Text>
+          <ReportBlock>
+            <Text
+              as="span"
+              cursor="pointer"
+              color="blue.500"
+              textDecoration="underline"
+              onClick={() => setIsEditingShared(true)}
+              aria-label="Click to edit tweak"
+            >
+              {review.tweak}
+            </Text>
+          </ReportBlock>
         ) : (
           <Text
             as="span"
@@ -659,7 +713,7 @@ function SubmissionReviewScoreTweak({ showSplitStudentTotals }: { showSplitStude
       </HStack>
       {sharedNote && (
         <Text fontSize="xs" color="text.muted" mt={1}>
-          Note: {sharedNote}
+          Note: <ReportBlock>{sharedNote}</ReportBlock>
         </Text>
       )}
       <Button size="xs" variant="outline" mt={1} onClick={() => setIsEditingShared(true)}>
@@ -693,7 +747,8 @@ function generateSubmissionMarkdown(
   submissions: FullSubmissionData[],
   assignmentTitle: string,
   studentName: string,
-  groupName?: string
+  groupName?: string,
+  repoHost?: string
 ): string {
   const lines: string[] = [];
 
@@ -739,7 +794,8 @@ function generateSubmissionMarkdown(
     if (sub.sha && sub.repository) {
       lines.push(`- **Commit:** \`${sub.sha}\``);
       lines.push(`- **Commit Message:** ${sub.repository_check_runs?.commit_message || "No message"}`);
-      lines.push(`- **GitHub Link:** [View Commit](https://github.com/${sub.repository}/commit/${sub.sha})`);
+      const commitUrl = repoWebUrl(repoHost, sub.repository, `/commit/${sub.sha}`);
+      if (commitUrl) lines.push(`- **Repository Link:** [View Commit](${commitUrl})`);
     } else {
       lines.push(`- **Submitted via:** ${sub.submitted_via === "manual" ? "Manual (instructor)" : "File upload"}`);
     }
@@ -957,6 +1013,7 @@ function generateSubmissionMarkdown(
 }
 
 function ExportSubmissionMetadataButton({ submission }: { submission: SubmissionWithGraderResultsAndFiles }) {
+  const repoHost = useRepoWebHost(useAssignmentController().assignment.git_provider);
   const [isExporting, setIsExporting] = useState(false);
   const { assignment } = useAssignmentController();
   const supabase = useMemo(() => createClient(), []);
@@ -1027,7 +1084,8 @@ function ExportSubmissionMetadataButton({ submission }: { submission: Submission
         submissions as FullSubmissionData[],
         assignment.title || "Untitled Assignment",
         studentName,
-        groupName
+        groupName,
+        repoHost
       );
 
       // Create and download the file
@@ -1059,7 +1117,7 @@ function ExportSubmissionMetadataButton({ submission }: { submission: Submission
     } finally {
       setIsExporting(false);
     }
-  }, [assignment, submission, supabase, submitterProfile, assignmentGroupWithMembers, isInstructor]);
+  }, [assignment, submission, supabase, submitterProfile, assignmentGroupWithMembers, isInstructor, repoHost]);
 
   return (
     <Tooltip content="Export all submission history, grader results, and diffs to markdown">
@@ -1077,381 +1135,72 @@ function ExportSubmissionMetadataButton({ submission }: { submission: Submission
   );
 }
 
-function SubmissionHistoryContents({ submission }: { submission: SubmissionWithGraderResultsAndFiles }) {
-  const { private_profile_id, isReadOnly } = useClassProfiles();
-  const groupOrProfileFilter: CrudFilter = submission.assignment_group_id
-    ? {
-        field: "assignment_group_id",
-        operator: "eq",
-        value: submission.assignment_group_id
-      }
-    : {
-        field: "profile_id",
-        operator: "eq",
-        value: submission.profile_id
-      };
-  const invalidate = useInvalidate();
-  const { assignment } = useAssignmentController();
-  const { data, isLoading } = useList<SubmissionWithGraderResultsAndReview>({
-    resource: "submissions",
-    meta: {
-      select:
-        "*, grader_results!grader_results_submission_id_fkey(*), submission_reviews!submissions_grading_review_id_fkey(*)"
-    },
-    filters: [
-      {
-        field: "assignment_id",
-        operator: "eq",
-        value: submission.assignment_id
-      },
-      groupOrProfileFilter
-    ],
-    sorters: [
-      {
-        field: "created_at",
-        order: "desc"
-      }
-    ],
-    pagination: {
-      pageSize: 1000
-    }
-  });
-  const courseController = useCourseController();
-
-  // Refresh the history when a submission_review changes — e.g. when grading is
-  // completed on the active (or a reactivated older) submission. Issue #598: the
-  // "Total Score" column reflects submission_reviews data, but the only realtime
-  // listener here fires on `submissions` is_active changes, not on review
-  // completion, so the manually-graded total stayed stale until a manual reload.
-  // We listen on each listed submission's review channel and invalidate the list.
-  const submissionIds = useMemo(() => (data?.data ?? []).map((s) => s.id), [data?.data]);
-  const submissionIdsKey = submissionIds.join(",");
-  useEffect(() => {
-    const realtime = courseController?.classRealTimeController;
-    if (!realtime || submissionIds.length === 0) return;
-
-    const unsubscribers = submissionIds.map((id) =>
-      realtime.subscribeToTableForSubmission(
-        "submission_reviews",
-        id,
-        (message: import("@/lib/TableController").BroadcastMessage) => {
-          if (message.operation === "INSERT" || message.operation === "UPDATE" || message.operation === "BULK_UPDATE") {
-            invalidate({ resource: "submissions", invalidates: ["list"] });
-          }
-        }
-      )
-    );
-
-    return () => {
-      unsubscribers.forEach((unsubscribe) => unsubscribe());
-    };
-    // submissionIdsKey is a stable string derived from submissionIds; depending on
-    // the array directly would re-subscribe on every refetch even when ids are equal.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [courseController, submissionIdsKey, invalidate]);
-
-  const router = useRouter();
-  const { time_zone } = useCourse();
-  const [isActivating, setIsActivating] = useState(false);
-  const pathname = usePathname();
-  const isGraderInterface = pathname.includes("/grade");
-  const { dueDate } = useAssignmentDueDate(assignment, {
-    studentPrivateProfileId: submission.profile_id || undefined,
-    assignmentGroupId: submission.assignment_group_id || undefined
-  });
-  const isStaff = useIsGraderOrInstructor();
-  const now = TZDate.tz(time_zone ?? "America/New_York").getTime();
-  const disableActivationButton = Boolean(dueDate && now > dueDate.getTime() && !isStaff);
-  if (isLoading) {
-    return <Skeleton height="100px" />;
-  }
-  return (
-    <>
-      <Text>Submission History</Text>
-      <Box
-        maxHeight="400px"
-        overflowY="auto"
-        css={{
-          "&::-webkit-scrollbar": {
-            width: "8px"
-          },
-          "&::-webkit-scrollbar-track": {
-            background: "#f1f1f1",
-            borderRadius: "4px"
-          },
-          "&::-webkit-scrollbar-thumb": {
-            background: "#888",
-            borderRadius: "4px"
-          },
-          "&::-webkit-scrollbar-thumb:hover": {
-            background: "#555"
-          }
-        }}
-      >
-        <Table.Root>
-          <Table.Header>
-            <Table.Row>
-              <Table.ColumnHeader>#</Table.ColumnHeader>
-              <Table.ColumnHeader>Date</Table.ColumnHeader>
-              <Table.ColumnHeader>Auto Grader Score</Table.ColumnHeader>
-              <Table.ColumnHeader>Total Score</Table.ColumnHeader>
-              <Table.ColumnHeader>Actions</Table.ColumnHeader>
-            </Table.Row>
-          </Table.Header>
-          <Table.Body>
-            {data?.data.map((historical_submission) => {
-              const link = isGraderInterface
-                ? `/course/${historical_submission.class_id}/grade/assignments/${historical_submission.assignment_id}/submissions/${historical_submission.id}`
-                : `/course/${historical_submission.class_id}/assignments/${historical_submission.assignment_id}/submissions/${historical_submission.id}`;
-              return (
-                <Table.Row key={historical_submission.id} bg={pathname.startsWith(link) ? "bg.emphasized" : undefined}>
-                  <Table.Cell>
-                    <Link href={link}>
-                      {historical_submission.is_active && <ActiveSubmissionIcon />}
-                      {historical_submission.ordinal}
-                    </Link>
-                  </Table.Cell>
-                  <Table.Cell>
-                    <Link href={link}>
-                      {formatRelative(
-                        new TZDate(
-                          historical_submission.created_at || new Date().toUTCString(),
-                          time_zone || "America/New_York"
-                        ),
-                        TZDate.tz(time_zone || "America/New_York")
-                      )}
-                    </Link>
-                  </Table.Cell>
-                  <Table.Cell>
-                    <Link href={link}>
-                      {assignment?.repo_mode === "none" || assignment?.repo_mode === "no_submission"
-                        ? "N/A"
-                        : !historical_submission.grader_results
-                          ? "In Progress"
-                          : graderResultIndicatesFailure(historical_submission.grader_results.errors)
-                            ? "Error"
-                            : `${historical_submission.grader_results?.score}/${historical_submission.grader_results?.max_score}`}
-                    </Link>
-                  </Table.Cell>
-                  <Table.Cell>
-                    <Link href={link}>
-                      {(() => {
-                        // View-as-student: a real student's RLS hides unreleased reviews, so
-                        // the embedded review is null and no total shows. An instructor
-                        // masquerading reads it via the staff RLS path, so mirror RLS here and
-                        // withhold the unreleased grade. Real staff still see it.
-                        const review =
-                          isReadOnly &&
-                          historical_submission.submission_reviews &&
-                          !historical_submission.submission_reviews.released
-                            ? null
-                            : historical_submission.submission_reviews;
-                        return (
-                          review?.completed_at &&
-                          (getDisplayedGradingTotalForStudent(review, private_profile_id) ??
-                            review.total_score ??
-                            "—") +
-                            "/" +
-                            (assignment?.total_points ?? <Skeleton height="20px" />)
-                        );
-                      })()}
-                    </Link>
-                  </Table.Cell>
-                  <Table.Cell>
-                    {historical_submission.is_active ? (
-                      <>This submission is active</>
-                    ) : historical_submission.is_not_graded ? (
-                      <>Not for grading</>
-                    ) : (
-                      <Button
-                        colorPalette="blue"
-                        size="xs"
-                        disabled={disableActivationButton}
-                        loading={isActivating}
-                        onClick={async () => {
-                          setIsActivating(true);
-                          try {
-                            const supabase = createClient();
-                            await activateSubmission({ submission_id: historical_submission.id }, supabase);
-                            invalidate({ resource: "submissions", invalidates: ["list"] });
-                            toaster.create({
-                              title: "Active submission changed",
-                              type: "success"
-                            });
-                            router.push(link);
-                          } catch (error) {
-                            const errorId = Sentry.captureException(error);
-                            toaster.create({
-                              title: "Error activating submission",
-                              description: `We have recorded this error with trace ID: ${errorId}`,
-                              type: "error"
-                            });
-                          } finally {
-                            setIsActivating(false);
-                          }
-                        }}
-                      >
-                        <Icon as={FaCheckCircle} />
-                        Activate
-                      </Button>
-                    )}
-                  </Table.Cell>
-                </Table.Row>
-              );
-            })}
-          </Table.Body>
-        </Table.Root>
-      </Box>
-    </>
-  );
-}
+/**
+ * Staff-only git commit history for a repo-backed submission. Moving between submissions (and
+ * changing the active one) is the header's SubmissionSwitcher, for staff and students alike.
+ */
 function SubmissionHistory({ submission }: { submission: SubmissionWithGraderResultsAndFiles }) {
-  const invalidate = useInvalidate();
-  const [hasNewSubmission, setHasNewSubmission] = useState<boolean>(false);
   const [isStaffDialogOpen, setIsStaffDialogOpen] = useState(false);
-  const courseController = useCourseController();
   const isStaff = useIsGraderOrInstructor();
   const { assignment } = useAssignmentController();
   const { course_id } = useParams();
   const courseId = Number(course_id);
-  // No-repo assignments have no git history; staff get the submission list
-  // (with a "make active" affordance) instead, same as students.
   const noRepo = assignment?.repo_mode === "none" || assignment?.repo_mode === "no_submission";
-
-  // TODO: Remove this once we migrate to TableController for submissions tracking
-  // Listen for submission broadcasts to detect when a new active submission appears
-  useEffect(() => {
-    if (!courseController?.classRealTimeController) return;
-
-    const unsubscribe = courseController.classRealTimeController.subscribe(
-      { table: "submissions" },
-      (message: import("@/lib/TableController").BroadcastMessage) => {
-        // Check if this is a new/updated submission for the same student/group
-        if (
-          (message.operation === "INSERT" || message.operation === "UPDATE") &&
-          message.data &&
-          typeof message.data === "object" &&
-          "is_active" in message.data &&
-          message.data.is_active === true &&
-          "id" in message.data &&
-          message.data.id !== submission.id &&
-          "assignment_id" in message.data &&
-          message.data.assignment_id === submission.assignment_id
-        ) {
-          // Check if it's for the same student (individual) or group
-          const isSameStudent =
-            "profile_id" in message.data &&
-            message.data.profile_id === submission.profile_id &&
-            !message.data.assignment_group_id &&
-            !submission.assignment_group_id;
-
-          const isSameGroup =
-            "assignment_group_id" in message.data &&
-            message.data.assignment_group_id === submission.assignment_group_id &&
-            message.data.assignment_group_id !== null;
-
-          if (isSameStudent || isSameGroup) {
-            // A new active submission appeared for this student/group
-            setHasNewSubmission(true);
-            // Invalidate to refetch the submission list
-            invalidate({ resource: "submissions", invalidates: ["list"] });
-          }
-        }
-      }
-    );
-
-    return () => {
-      unsubscribe();
-    };
-  }, [
-    courseController,
-    submission.id,
-    submission.assignment_id,
-    submission.profile_id,
-    submission.assignment_group_id,
-    invalidate
-  ]);
-
-  if (isStaff) {
-    return (
-      <Dialog.Root
-        open={isStaffDialogOpen}
-        onOpenChange={(details) => setIsStaffDialogOpen(details.open)}
-        size="cover"
-        lazyMount
-        unmountOnExit
-      >
-        <Dialog.Trigger asChild>
-          <Button
-            variant={hasNewSubmission ? "solid" : "outline"}
-            colorPalette={hasNewSubmission ? "yellow" : "default"}
-          >
-            <Icon as={FaHistory} />
-            {noRepo ? "Submission History" : "Commit History"}
-            {hasNewSubmission && <Icon as={FaBell} />}
-          </Button>
-        </Dialog.Trigger>
-        <Dialog.Backdrop />
-        <Dialog.Positioner>
-          <Dialog.Content p={3}>
-            <Dialog.Header p={0}>
-              <Flex justify="space-between" align="center" gap={4}>
-                <Box>
-                  <Dialog.Title>{noRepo ? "Submission History" : "Commit History"}</Dialog.Title>
-                  {!noRepo && (
-                    <Text fontSize="sm" color="fg.muted">
-                      {submission.repository}
-                    </Text>
-                  )}
-                </Box>
-                <Dialog.CloseTrigger asChild>
-                  <CloseButton bg="bg" size="sm" />
-                </Dialog.CloseTrigger>
-              </Flex>
-            </Dialog.Header>
-            <Dialog.Body p={0} pt={3}>
-              {noRepo ? (
-                <SubmissionHistoryContents submission={submission} />
-              ) : submission.repository_id !== null && submission.repository !== null ? (
-                <StaffCommitHistory
-                  courseId={courseId}
-                  assignmentId={submission.assignment_id}
-                  repositoryId={submission.repository_id}
-                  repositoryFullName={submission.repository}
-                  profileId={submission.profile_id}
-                  assignmentGroupId={submission.assignment_group_id}
-                  currentSubmissionId={submission.id}
-                />
-              ) : (
-                <Text fontSize="sm" color="fg.muted">
-                  {submission.submitted_via === "manual"
-                    ? "No commit history available for manually-graded submissions."
-                    : "No commit history available for upload submissions."}
-                </Text>
-              )}
-            </Dialog.Body>
-          </Dialog.Content>
-        </Dialog.Positioner>
-      </Dialog.Root>
-    );
-  }
-
+  if (!isStaff || noRepo) return null;
   return (
-    <PopoverRoot lazyMount unmountOnExit>
-      <PopoverTrigger asChild>
-        <Button variant={hasNewSubmission ? "solid" : "outline"} colorPalette={hasNewSubmission ? "yellow" : "default"}>
-          <Icon as={FaHistory} />
-          Submission History
-          {hasNewSubmission && <Icon as={FaBell} />}
+    <Dialog.Root
+      open={isStaffDialogOpen}
+      onOpenChange={(details) => setIsStaffDialogOpen(details.open)}
+      size="cover"
+      lazyMount
+      unmountOnExit
+    >
+      <Dialog.Trigger asChild>
+        {/* Labelled, beside the switcher: the long form of its list, every commit with metadata. */}
+        <Button variant="outline" size="sm" title="Every commit to the repository, with its submission (if any)">
+          <Icon as={FaHistory} aria-hidden />
+          Commit History
         </Button>
-      </PopoverTrigger>
-      <PopoverContent minWidth={{ base: "none", md: "lg" }}>
-        <PopoverArrow />
-        <PopoverBody>
-          <SubmissionHistoryContents submission={submission} />
-        </PopoverBody>
-      </PopoverContent>
-    </PopoverRoot>
+      </Dialog.Trigger>
+      <Dialog.Backdrop />
+      <Dialog.Positioner>
+        <Dialog.Content p={3}>
+          <Dialog.Header p={0}>
+            <Flex justify="space-between" align="center" gap={4}>
+              <Box>
+                <Dialog.Title>Commit History</Dialog.Title>
+                <Text fontSize="sm" color="fg.muted">
+                  {submission.repository}
+                </Text>
+              </Box>
+              <Dialog.CloseTrigger asChild>
+                <CloseButton bg="bg" size="sm" />
+              </Dialog.CloseTrigger>
+            </Flex>
+          </Dialog.Header>
+          <Dialog.Body p={0} pt={3}>
+            {submission.repository_id !== null && submission.repository !== null ? (
+              <StaffCommitHistory
+                courseId={courseId}
+                assignmentId={submission.assignment_id}
+                repositoryId={submission.repository_id}
+                repositoryFullName={submission.repository}
+                profileId={submission.profile_id}
+                assignmentGroupId={submission.assignment_group_id}
+                currentSubmissionId={submission.id}
+                gitProvider={assignment.git_provider}
+              />
+            ) : (
+              <Text fontSize="sm" color="fg.muted">
+                {submission.submitted_via === "manual"
+                  ? "No commit history available for manually-graded submissions."
+                  : "No commit history available for upload submissions."}
+              </Text>
+            )}
+          </Dialog.Body>
+        </Dialog.Content>
+      </Dialog.Positioner>
+    </Dialog.Root>
   );
 }
 
@@ -1550,7 +1299,11 @@ function TestResults() {
   return (
     <Box>
       <Heading as="h2" size="md" mt={2}>
-        Automated Check Results ({totalScore}/{totalMaxScore})
+        Automated Check Results (
+        <ReportBlock>
+          {totalScore}/{totalMaxScore}
+        </ReportBlock>
+        )
       </Heading>
       {testResults?.map((test) => {
         let icon;
@@ -1577,7 +1330,7 @@ function TestResults() {
                 old link-wrapping-heading markup sat inline. */}
             <Heading as="h3" size="sm" display="inline">
               <Link href={linkToSubPage(pathname, "results") + `#test-${test.id}`}>
-                {test.name} {showScore ? test.score + "/" + test.max_score : ""}
+                {test.name} {showScore ? <ReportBlock>{test.score + "/" + test.max_score}</ReportBlock> : ""}
               </Link>
             </Heading>
             {testMatches.length > 0 && <ErrorPinCallout matches={testMatches} />}
@@ -1626,13 +1379,14 @@ function ReviewStats() {
   const mostRecentGrader = allRubricInstances.find(
     (instance) => Date.parse(instance.created_at) === mostRecentCreationOrEdit
   )?.author;
-  const isInstructor = useIsInstructor();
+  // #1010: releasing and unreleasing a review follows release_grades.
+  const canReleaseGrades = useCapability("release_grades");
   if (!review) {
     return <Skeleton height="20px" />;
   }
   return (
     <DataListRoot orientation="horizontal">
-      {isInstructor && (
+      {canReleaseGrades && (
         <DataListItem
           label="Released to student"
           value={
@@ -1642,7 +1396,7 @@ function ReviewStats() {
           }
         />
       )}
-      {!isInstructor && <DataListItem label="Released to student" value={review.released ? "Yes" : "No"} />}
+      {!canReleaseGrades && <DataListItem label="Released to student" value={review.released ? "Yes" : "No"} />}
       {completed_by && <DataListItem label="Completed by" value={<PersonName size="2xs" uid={completed_by} />} />}
       {completed_at && (
         <DataListItem
@@ -1818,19 +1572,22 @@ function ReviewActions() {
     throw new Error("No grading review ID found");
   }
   const review = useSubmissionReviewOrGradingReview(reviewId);
-  const isInstructor = useIsInstructor();
+  // #1010: completing a review follows grade_submissions; release_grades (instructors) may also
+  // complete one whose rubric parts are assigned to others, as instructors could before.
+  const canReleaseGrades = useCapability("release_grades");
+  const canGradeSubmissions = useCapability("grade_submissions");
 
   const activeReviewAssignmentId = useActiveReviewAssignmentId();
   const activeReviewAssignment = useReviewAssignment(activeReviewAssignmentId);
   const assignedRubricParts = useReviewAssignmentRubricParts(activeReviewAssignmentId);
-  const isInstructorOrGrader = useIsGraderOrInstructor();
   // One completion control at a time. While the viewer is working an incomplete review assignment,
   // its "Complete Review Assignment" button in the toolbar is the control (completing the last
   // assignment completes the submission review in the database). This sidebar button is for staff
   // grading without an assignment, or after "View + Grade Full Rubric".
   const workingAssignedReview = Boolean(activeReviewAssignment && !activeReviewAssignment.completed_at);
   const showCompletionActions =
-    !workingAssignedReview && (isInstructor || (assignedRubricParts.length == 0 && isInstructorOrGrader));
+    !workingAssignedReview &&
+    (canReleaseGrades || (assignedRubricParts.length == 0 && (canGradeSubmissions || canReleaseGrades)));
   if (!review) {
     return <Skeleton height="20px" />;
   }
@@ -1950,12 +1707,16 @@ function PerStudentGradingTotalsDisplay({
   totals,
   individualScores,
   sharedBase,
-  maxPoints
+  perStudentTweaks,
+  maxPoints,
+  capsToAssignmentPoints
 }: {
   totals: IndividualScores;
   individualScores: IndividualScores | null;
   sharedBase: number | null | undefined;
+  perStudentTweaks: unknown;
   maxPoints: number | null;
+  capsToAssignmentPoints: boolean;
 }) {
   const { private_profile_id } = useClassProfiles();
   const isGraderOrInstructor = useIsGraderOrInstructor();
@@ -1989,6 +1750,7 @@ function PerStudentGradingTotalsDisplay({
   });
 
   const resolvedSharedBase = sharedBase != null && Number.isFinite(Number(sharedBase)) ? Number(sharedBase) : null;
+  const tweakByProfile = parseProfileIdToNumberMap(perStudentTweaks);
 
   return (
     <Box w="100%" p={2} borderWidth="1px" borderRadius="md" borderColor="border.info" bg="bg.subtle">
@@ -2007,8 +1769,14 @@ function PerStudentGradingTotalsDisplay({
           const rawInd = individualScores?.[profileId];
           const individualNum = typeof rawInd === "number" && Number.isFinite(rawInd) ? rawInd : 0;
           const sharedNum = resolvedSharedBase != null ? resolvedSharedBase : totalScore - individualNum;
-          const isCapped =
-            maxPoints != null && resolvedSharedBase != null && totalScore + 1e-6 < resolvedSharedBase + individualNum;
+          const isCapped = isPerStudentLineCapped({
+            capsToAssignmentPoints,
+            line: totalScore,
+            maxPoints,
+            sharedBase: resolvedSharedBase,
+            individual: individualNum,
+            perStudentTweak: tweakByProfile[profileId] ?? 0
+          });
           const totalLabel = maxPoints != null ? `${totalScore}/${maxPoints}` : String(totalScore);
 
           return (
@@ -2029,14 +1797,16 @@ function PerStudentGradingTotalsDisplay({
                 )}
               </HStack>
               <DataListRoot orientation="horizontal" size="sm">
-                <DataListItem label="Shared" value={String(sharedNum)} />
-                <DataListItem label="Individual" value={String(individualNum)} />
+                <DataListItem label="Shared" value={<ReportBlock>{String(sharedNum)}</ReportBlock>} />
+                <DataListItem label="Individual" value={<ReportBlock>{String(individualNum)}</ReportBlock>} />
                 <DataListItem
                   label="Total"
                   value={
-                    <Text as="span" fontWeight={isMe && !isGraderOrInstructor ? "bold" : "normal"} fontSize="sm">
-                      {totalLabel}
-                    </Text>
+                    <ReportBlock>
+                      <Text as="span" fontWeight={isMe && !isGraderOrInstructor ? "bold" : "normal"} fontSize="sm">
+                        {totalLabel}
+                      </Text>
+                    </ReportBlock>
                   }
                 />
               </DataListRoot>
@@ -2107,9 +1877,11 @@ function IndividualScoresDisplay({ individualScores }: { individualScores: Indiv
                   </Text>
                 )}
               </HStack>
-              <Text fontWeight={isMe && !isGraderOrInstructor ? "bold" : "normal"} fontSize="sm">
-                {score}
-              </Text>
+              <ReportBlock>
+                <Text fontWeight={isMe && !isGraderOrInstructor ? "bold" : "normal"} fontSize="sm">
+                  {score}
+                </Text>
+              </ReportBlock>
             </HStack>
           );
         })}
@@ -2145,11 +1917,16 @@ function RubricView({
     throw new Error("No grading review ID found");
   }
   const gradingReview = useSubmissionReviewOrGradingReview(reviewId);
+  const gradingRubric = useRubricById(gradingReview?.rubric_id);
   const { assignment } = useAssignmentController();
 
   const showPerStudentGradingTotals =
     gradingReview?.per_student_grading_totals &&
     isNonEmptyPerStudentGradingTotals(gradingReview.per_student_grading_totals);
+  // An exam is graded question by question from the rubric, so it comes straight after the score
+  // instead of after the tweak, release and automated check blocks, where it started below the
+  // fold and a grader scrolled for every answer (#1268). Other assignments keep the order they had.
+  const rubricFirst = assignment.assignment_type === "exam";
 
   return (
     <Box
@@ -2214,7 +1991,11 @@ function RubricView({
           gradingReview.total_score !== null &&
           gradingReview.total_score !== undefined && (
             <Heading as="h2" size="xl">
-              Overall Score ({gradingReview.total_score}/{assignment.total_points})
+              Overall Score (
+              <ReportBlock>
+                {gradingReview.total_score}/{assignment.total_points}
+              </ReportBlock>
+              )
             </Heading>
           )}
         {showPerStudentGradingTotals && (
@@ -2226,7 +2007,9 @@ function RubricView({
                 : null
             }
             sharedBase={gradingReview.per_student_grading_shared_base}
+            perStudentTweaks={gradingReview.per_student_tweaks}
             maxPoints={assignment.total_points}
+            capsToAssignmentPoints={Boolean(gradingRubric?.cap_score_to_assignment_points)}
           />
         )}
         {!showPerStudentGradingTotals &&
@@ -2234,12 +2017,13 @@ function RubricView({
           isIndividualScores(gradingReview.individual_scores) && (
             <IndividualScoresDisplay individualScores={gradingReview.individual_scores} />
           )}
+        {rubricFirst && <ListOfRubricsInSidebar scrollRootRef={scrollRootRef} />}
         <SubmissionReviewScoreTweak showSplitStudentTotals={Boolean(showPerStudentGradingTotals)} />
         {!activeReviewAssignmentId && !gradingReview && <UnGradedGradingSummary />}
         {isGraderOrInstructor && <ReviewActions />}
         <TestResults />
         <SubmissionRegradeRequestsPanel submissionId={submission.id} />
-        <ListOfRubricsInSidebar scrollRootRef={scrollRootRef} />
+        {!rubricFirst && <ListOfRubricsInSidebar scrollRootRef={scrollRootRef} />}
         <Comments />
       </VStack>
     </Box>
@@ -2292,19 +2076,41 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
   const gradingReviewForDefault = useSubmissionReviewOrGradingReview(submission.grading_review_id ?? undefined);
   const isGraderOrInstructor = useIsGraderOrInstructor();
   const { assignment } = useAssignmentController();
+  const repoHost = useRepoWebHost(assignment.git_provider);
+  const { private_profile_id: viewerProfileId, isReadOnly: viewerIsReadOnly } = useClassProfiles();
+  // Every submission of this student (or group) with released feedback, for the banner that points
+  // a student who resubmitted back at their graded submission. A group submission's profile_id can
+  // be null, so group submissions are looked up by group. A student viewing their group submission
+  // is also passed as themselves, so the individual submissions they made before joining the group
+  // are listed too (the RPC adds only that student's individual submissions, never another
+  // member's). Staff viewing a group submission have no one student to ask about, so they get the
+  // group's submissions only.
+  const feedbackStudentProfileId =
+    submission.assignment_group_id == null ? submission.profile_id : isGraderOrInstructor ? null : viewerProfileId;
+  const feedbackByAssignment = useStudentSubmissionFeedback({
+    classId: submission.class_id,
+    privateProfileId: feedbackStudentProfileId,
+    assignmentGroupId: submission.assignment_group_id,
+    assignmentId: submission.assignment_id,
+    scoreProfileId: isGraderOrInstructor ? submission.profile_id : viewerProfileId
+  });
+  const feedbackSummary = feedbackByAssignment?.get(submission.assignment_id);
+  const activeSubmission = feedbackSummary?.active;
+  // Released feedback on the submission being viewed: its grading review, or released comments on
+  // any non-self review (a code walk). The Grade tab shows only the grading review, so students land
+  // there only when that is released; comment-only feedback lands on Files, which shows the comments.
+  const viewedFeedback = feedbackSummary?.graded.find((g) => g.submissionId === submission.id);
+  const feedbackLoaded = feedbackByAssignment !== undefined;
   // No-submission assignments (graded manually, no artifact) have no files or autograder output,
   // so those tabs don't exist. The Grade tab is the only relevant one and gets the full screen.
   const isNoSubmissionAssignment = assignment.repo_mode === "no_submission";
-  // Default tab: students land on the released grade summary if available; otherwise (and always
-  // for graders/instructors, who grade from the rubric sidebar) autograder feedback if present,
-  // else files.
-  const defaultSubPage = isNoSubmissionAssignment
-    ? "grade"
-    : !isGraderOrInstructor && gradingReviewForDefault?.released
-      ? "grade"
-      : hasGraderOutput
-        ? "results"
-        : "files";
+  const defaultSubPage = submissionLandingTab({
+    isStaff: isGraderOrInstructor,
+    isNoSubmissionAssignment,
+    gradingReleased: Boolean(gradingReviewForDefault?.released) || Boolean(viewedFeedback?.gradingReleased),
+    hasReleasedFeedback: viewedFeedback !== undefined,
+    hasGraderOutput
+  });
   // repo-analytics / checks / deployments / survey aren't returned by
   // getSubmissionFilesOrResultsTab; on those pages don't fall back to the default
   // core tab, or it would render a second highlighted tab alongside the real one.
@@ -2383,329 +2189,502 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
       document.title = `${assignment?.title} - Submission #${submission.ordinal} - Pawtograder`;
     }
   }, [assignment, isGraderOrInstructor, submitter, submission]);
+  // The index page's landing redirect may wait on the feedback lookup. Record any navigation the
+  // user starts meanwhile (a tab, any link, including the switcher's portalled list, or Back) so
+  // that redirect never overrides it. Only while on the bare submission URL: the cleanup clears
+  // the flag on the way out, so a later return to that URL (the switcher from the Files tab, say)
+  // starts uncancelled, before the index page's effect reads it. Clicks that leave this tab where
+  // it is (new tab, download, external link) don't count, or the page would stay on the blank
+  // index route. The listener captures, because Next's Link cancels the default action of every
+  // click it handles, so `defaultPrevented` only reflects earlier capture handlers.
+  const landingSuperseded = useRef(false);
+  const isIndexPath = isSubmissionIndexPath(pathname);
+  useEffect(() => {
+    if (!isIndexPath) return;
+    const onClick = (event: MouseEvent) => {
+      if (clickReplacesLanding(event, window.location, window.location.pathname)) landingSuperseded.current = true;
+    };
+    const onPopState = () => {
+      landingSuperseded.current = true;
+    };
+    document.addEventListener("click", onClick, true);
+    window.addEventListener("popstate", onPopState);
+    return () => {
+      document.removeEventListener("click", onClick, true);
+      window.removeEventListener("popstate", onPopState);
+      landingSuperseded.current = false;
+    };
+  }, [isIndexPath]);
+  const landing = useMemo(
+    () => ({
+      ready: isGraderOrInstructor || Boolean(gradingReviewForDefault?.released) || feedbackLoaded,
+      tab: defaultSubPage,
+      superseded: landingSuperseded
+    }),
+    [isGraderOrInstructor, gradingReviewForDefault?.released, feedbackLoaded, defaultSubPage]
+  );
+  const feedbackBySubmissionId = useMemo(
+    () => new Map((feedbackSummary?.graded ?? []).map((g) => [g.submissionId, g])),
+    [feedbackSummary]
+  );
+  const scoreProfileId = isGraderOrInstructor ? submission.profile_id : viewerProfileId;
+  const submissionHistory = useSubmissionHistory(submission, feedbackBySubmissionId, {
+    scoreProfileId,
+    feedbackActive: activeSubmission
+  });
+  const chipsFor = useCallback(
+    (sub: Parameters<typeof submissionStatusChips>[0]) =>
+      submissionStatusChips(sub, {
+        isStaff: isGraderOrInstructor,
+        hideUnreleased: Boolean(viewerIsReadOnly),
+        scoreProfileId,
+        totalPoints: assignment.total_points,
+        feedback: feedbackBySubmissionId
+      }),
+    [isGraderOrInstructor, viewerIsReadOnly, scoreProfileId, assignment.total_points, feedbackBySubmissionId]
+  );
+  const currentRow = submissionHistory.rows.find((row) => row.id === submission.id);
+  // If the polled feedback lookup already reports a different active submission for the same
+  // student/group, do not treat this submission as active (or offer Finalize Submission Early)
+  // while the header history query catches up.
+  const feedbackActiveForSameOwner =
+    activeSubmission && (activeSubmission.assignmentGroupId ?? null) === (submission.assignment_group_id ?? null)
+      ? activeSubmission
+      : null;
+  const feedbackReportsDifferentActive = Boolean(
+    feedbackActiveForSameOwner && feedbackActiveForSameOwner.submissionId !== submission.id
+  );
+  // The history refetches when another push becomes active; the submission detail does not. Gate on
+  // the refreshed row and the feedback lookup, or the page would offer Finalize (which acts on
+  // whichever submission is active, not this one) on a submission that is no longer active.
+  const isViewedSubmissionActive =
+    !feedbackReportsDifferentActive && (currentRow ? currentRow.is_active : submission.is_active);
+  // Until the history loads, show only what the submission row itself says, never "Not graded yet".
+  const currentChips = currentRow
+    ? chipsFor(feedbackReportsDifferentActive ? { ...currentRow, is_active: false } : currentRow)
+    : chipsFor({
+        id: submission.id,
+        is_active: isViewedSubmissionActive,
+        is_not_graded: submission.is_not_graded
+      }).filter((chip) => chip.key === "active" || chip.key === "not-graded");
+  const activeRow = submissionHistory.rows.find((row) => row.is_active);
+  const activeRef =
+    feedbackReportsDifferentActive && (!activeRow || activeRow.id === submission.id)
+      ? { id: feedbackActiveForSameOwner!.submissionId, ordinal: feedbackActiveForSameOwner!.ordinal }
+      : activeRow
+        ? { id: activeRow.id, ordinal: activeRow.ordinal }
+        : activeSubmission
+          ? { id: activeSubmission.submissionId, ordinal: activeSubmission.ordinal }
+          : null;
+  const goToActive =
+    activeRef && activeRef.id !== submission.id
+      ? {
+          label: `Go to the active submission (#${activeRef.ordinal})`,
+          href: submissionHref(Number(course_id), submission.assignment_id, activeRef.id, isStaffGradeRoute)
+        }
+      : undefined;
+  // Most important first. Prominent ones (a previous or not-for-grading submission) are a strip
+  // under the header row; the rest are chips in it.
+  const headerNotices: SubmissionHeaderNotice[] = [];
+  if (submission.is_not_graded) {
+    headerNotices.push({
+      id: "not-for-grading",
+      tone: "warning",
+      prominent: true,
+      title: "Viewing a not-for-grading submission.",
+      body: "This submission was created with #NOT-GRADED in the commit message and cannot ever become active. It will not be graded. You can still see autograder feedback.",
+      action: goToActive
+    });
+  } else if (!isViewedSubmissionActive) {
+    const activeGrade =
+      activeRow && activeRow.id === activeRef?.id
+        ? chipsFor(activeRow).find((chip) => chip.key === "graded")
+        : undefined;
+    const owner = isGraderOrInstructor ? "The student's" : "Your";
+    headerNotices.push({
+      id: "previous",
+      tone: "warning",
+      prominent: true,
+      title: "Viewing a previous submission.",
+      body: activeRef
+        ? `${owner} active submission is #${activeRef.ordinal}${activeGrade ? ` (${activeGrade.label.toLowerCase()})` : ""}. Only the active submission is graded.`
+        : "Only the active submission is graded.",
+      action: goToActive
+    });
+  }
+  if (isGraderOrInstructor && canStillSubmit) {
+    headerNotices.push({
+      id: "can-still-submit",
+      tone: "warning",
+      chipLabel: "Can still submit",
+      title: "The student can still make a new submission.",
+      body: "Grading checks will not transfer. Only begin grading this submission if you are certain that the student will not make new submissions."
+    });
+  }
+  // Every other submission with released feedback stays one click away. The feedback lookup
+  // covers both the student's individual and group submissions, while the switcher lists only one
+  // of the two, so pointing at the switcher could strand older individual feedback after a student
+  // joins a group. With several, the chip opens a popover (tooltips can't hold links) listing each.
+  const otherFeedback = (feedbackSummary?.graded ?? []).filter((g) => g.submissionId !== submission.id);
+  if (otherFeedback.length > 0) {
+    const total = feedbackSummary?.totalPoints;
+    const feedbackHref = (g: (typeof otherFeedback)[number]) =>
+      submissionHref(Number(course_id), submission.assignment_id, g.submissionId, isStaffGradeRoute);
+    const newest = otherFeedback[0];
+    headerNotices.push(
+      otherFeedback.length === 1
+        ? {
+            id: "feedback-elsewhere",
+            tone: "info",
+            chipLabel: `Feedback on #${newest.ordinal}`,
+            title: `Feedback was released on submission #${newest.ordinal}`,
+            body: otherFeedbackSentence(newest, total),
+            action: { label: `View feedback on #${newest.ordinal}`, href: feedbackHref(newest) }
+          }
+        : {
+            id: "feedback-elsewhere",
+            tone: "info",
+            chipLabel: `Feedback on ${otherFeedback.length} others`,
+            title: `Feedback was released on ${otherFeedback.length} other submissions`,
+            body: (
+              <List.Root as="ul" variant="plain" gap={1} mt={1} data-testid="feedback-elsewhere-links">
+                {otherFeedback.map((g) => (
+                  <List.Item key={g.submissionId}>
+                    <Link href={feedbackHref(g)}>
+                      View feedback on #{g.ordinal} ({otherFeedbackDetail(g, total)})
+                    </Link>
+                  </List.Item>
+                ))}
+              </List.Root>
+            )
+          }
+    );
+  }
   return (
-    <Flex direction="column" minW="0px">
-      {isGraderOrInstructor && dueDate && (
-        <Box border={hasExtension ? "1px solid" : "none"} borderColor="border.warning" p={2} borderRadius="md">
-          Student&apos;s Due Date: <TimeZoneAwareDate date={dueDate} format="MMM d, h:mm a" />
-          <AdjustDueDateDialog
-            student_id={submission.profile_id || ""}
-            group={assignmentGroupWithMembers || undefined}
-            assignment={assignment}
-          />
-          {Boolean(hasExtension) && ` (${hoursExtended}-hour extension applied)`}
-          {canStillSubmit && (
-            <Alert status="warning">
-              The student can still make a new submission, grading checks will not transfer. Only begin grading this
-              submission if you are certain that the student will not make new submissions.
-            </Alert>
-          )}
-        </Box>
-      )}
-      <SubmissionReviewToolbar />
-      <Flex px={4} py={2} gap="2" alignItems="center" justify="space-between" align="center" wrap="wrap">
-        <Box>
-          <VStack align="flex-start">
-            {/* Semantic page title (WCAG 1.3.1/2.4.6): the submission header is the page's h1 so
-                screen-reader users can orient with heading navigation. Font styles pinned to the
-                surrounding text so the visual layout is unchanged. */}
-            <HStack gap={1} as="h1" fontSize="md" fontWeight="normal" m={0}>
-              {submission.is_active && <ActiveSubmissionIcon />}
+    <SubmissionLandingContext.Provider value={landing}>
+      <Flex direction="column" minW="0px">
+        <VStack px={4} pt={2} pb={2} gap={2} align="stretch">
+          <HStack gap={2} flexWrap="wrap" alignItems="center" data-testid="submission-header-row">
+            {/* Breadcrumb: the assignment this submission belongs to (the way back). */}
+            <HStack as="nav" aria-label="Breadcrumb" gap={2} flex="none">
+              <Link
+                href={
+                  isGraderOrInstructor
+                    ? `/course/${course_id}/manage/assignments/${assignment.id}`
+                    : `/course/${course_id}/assignments/${assignment.id}`
+                }
+                fontWeight="semibold"
+                fontSize="sm"
+                color="fg"
+                display="inline-flex"
+                alignItems="center"
+                gap={2}
+              >
+                <Icon as={FaArrowLeft} aria-hidden />
+                {assignment.title}
+              </Link>
+              <Text color="fg.muted" aria-hidden>
+                /
+              </Text>
+            </HStack>
+            {/* Semantic page title (WCAG 1.3.1/2.4.6). Who and which submission are shown by the
+              grading picker and the switcher beside it, so the heading is for screen readers. */}
+            <VisuallyHidden as="h1">
               {assignmentGroupWithMembers ? (
-                <HStack gap={1} flexWrap="wrap" alignItems="baseline">
-                  <HStack gap={1}>
-                    Group {assignmentGroupWithMembers.name} (
-                    {[...assignmentGroupWithMembers.assignment_groups_members]
-                      .sort((a, b) => a.id - b.id)
-                      .map((member) => (
-                        <HStack key={member.id} gap={1}>
-                          {isGraderOrInstructor ? (
-                            <StudentSummaryTrigger
-                              student_id={member.profile_id}
-                              course_id={parseInt(course_id as string, 10)}
-                            >
-                              <PersonName uid={member.profile_id} showAvatar={false} />
-                            </StudentSummaryTrigger>
-                          ) : (
-                            <PersonName uid={member.profile_id} showAvatar={false} />
-                          )}
-                        </HStack>
-                      ))}
-                    )
-                  </HStack>
-                  {assignmentGroupWithMembers.mentor_profile_id && (
-                    <Text fontSize="sm" color="fg.muted">
-                      Mentor: <PersonName uid={assignmentGroupWithMembers.mentor_profile_id} showAvatar={false} />
-                    </Text>
+                <>
+                  Group <ReportBlock>{assignmentGroupWithMembers.name}</ReportBlock> -{" "}
+                </>
+              ) : isGraderOrInstructor && submitter?.name ? (
+                <>
+                  <ReportBlock>{submitter.name}</ReportBlock> -{" "}
+                </>
+              ) : null}
+              Submission #{submission.ordinal}
+            </VisuallyHidden>
+            {isGraderOrInstructor && (
+              <>
+                <AssignmentGradingToolbar />
+                {assignmentGroupWithMembers && (
+                  <GroupMembersPopover
+                    group={assignmentGroupWithMembers}
+                    courseId={parseInt(course_id as string, 10)}
+                  />
+                )}
+                {!assignmentGroupWithMembers && submission.profile_id && (
+                  <StudentSummaryTrigger
+                    student_id={submission.profile_id}
+                    course_id={parseInt(course_id as string, 10)}
+                  />
+                )}
+                <Text color="fg.muted" aria-hidden>
+                  /
+                </Text>
+              </>
+            )}
+            {isDroppedStudent && (
+              <Text color="fg.inverted" bg="bg.inverted" px={1} fontSize="sm">
+                (Dropped)
+              </Text>
+            )}
+            <SubmissionSwitcher
+              submission={submission}
+              hasNewSubmission={submissionHistory.hasNewSubmission}
+              chipsFor={chipsFor}
+              graderInterface={isStaffGradeRoute}
+            />
+            <SubmissionHistory submission={submission} />
+            <HStack gap={1} flexWrap="wrap" data-testid="submission-status-chips">
+              <StatusChips chips={currentChips} />
+            </HStack>
+            <SubmissionNoticeChips notices={headerNotices.filter((notice) => !notice.prominent)} />
+            <HStack gap={2} fontSize="sm" color="fg.muted" flexWrap="wrap">
+              {submission.sha && submission.repository && (
+                <HStack gap={1}>
+                  <Link href={repoWebUrl(repoHost, submission.repository, `/commit/${submission.sha}`)} target="_blank">
+                    {isGraderOrInstructor ? submission.sha.substring(0, 7) : `Commit ${submission.sha.substring(0, 7)}`}
+                  </Link>
+                  {repoHost && (
+                    <Link
+                      href={repoWebUrl(repoHost, submission.repository, `/archive/${submission.sha}.zip`)}
+                      target="_blank"
+                      aria-label={
+                        isGraderOrInstructor ? `Download commit ${submission.sha.substring(0, 7)}` : undefined
+                      }
+                    >
+                      {isGraderOrInstructor ? <Icon as={FiDownloadCloud} aria-hidden /> : "(Download)"}
+                    </Link>
                   )}
                 </HStack>
-              ) : (
-                <>
-                  {isGraderOrInstructor && submission.profile_id ? (
-                    <StudentSummaryTrigger
-                      student_id={submission.profile_id}
-                      course_id={parseInt(course_id as string, 10)}
-                    >
-                      <Text>{submitter?.name}</Text>
-                    </StudentSummaryTrigger>
-                  ) : (
-                    <Text>{submitter?.name}</Text>
-                  )}{" "}
-                </>
               )}
-              - Submission #{submission.ordinal}
-              {isDroppedStudent && (
-                <Text color="fg.inverted" bg="bg.inverted">
-                  (Dropped)
-                </Text>
-              )}
-            </HStack>
-            {/* Commit/download when present; timestamp always on the same row (#103b). */}
-            <HStack gap={1} flexWrap="wrap">
-              {submission.sha && submission.repository && (
-                <>
-                  <Link href={`https://github.com/${submission.repository}/commit/${submission.sha}`} target="_blank">
-                    Commit {submission.sha.substring(0, 7)}
-                  </Link>
-                  <Link
-                    href={`https://github.com/${submission.repository}/archive/${submission.sha}.zip`}
-                    target="_blank"
-                  >
-                    (Download)
-                  </Link>
-                </>
-              )}
+              {/* The submission time, without opening the switcher's list (#103b). */}
               <Tooltip content={<TimeZoneAwareDate date={submission.created_at} format="MMM d, h:mm a" />}>
-                <Text color="fg.muted" data-visual-test="blackout">
+                <Text color="fg.muted" data-visual-test="transparent">
                   · Submitted {formatRelative(new TZDate(submission.created_at, safeTimeZone), TZDate.tz(safeTimeZone))}
                 </Text>
               </Tooltip>
-            </HStack>
-            {/* Read-only grading signal: when the assignment requires an open PR, surface whether
+              {/* Read-only grading signal: when the assignment requires an open PR, surface whether
                 this submission's PR is currently open. Derived entirely from already-loaded fields
                 (submission.pr_state + assignment.require_pr_open) — does NOT change grade computation. */}
-            {isGraderOrInstructor && assignment?.submission_mode === "pr" && assignment?.require_pr_open && (
-              <RequiredPrOpenIndicator prState={submission.pr_state} />
+              {isGraderOrInstructor && assignment?.submission_mode === "pr" && assignment?.require_pr_open && (
+                <RequiredPrOpenIndicator prState={submission.pr_state} />
+              )}
+            </HStack>
+            <Box flex="1" />
+            {isGraderOrInstructor && dueDate && (
+              <HStack
+                gap={1}
+                fontSize="sm"
+                borderWidth={hasExtension ? "1px" : 0}
+                borderColor="border.warning"
+                borderRadius="md"
+                px={hasExtension ? 2 : 0}
+                data-testid="staff-student-due-date"
+              >
+                <Tooltip content="The student's own due date, including any extension">
+                  <Text whiteSpace="nowrap">
+                    Due <TimeZoneAwareDate date={dueDate} format="MMM d, h:mm a" />
+                    {Boolean(hasExtension) && ` (+${hoursExtended}h)`}
+                  </Text>
+                </Tooltip>
+                <AdjustDueDateDialog
+                  student_id={submission.profile_id || ""}
+                  group={assignmentGroupWithMembers || undefined}
+                  assignment={assignment}
+                  compact
+                />
+              </HStack>
             )}
-          </VStack>
-        </Box>
-        {submission.is_not_graded && (
-          <Box
-            flexShrink={1}
-            maxW="lg"
-            rounded="sm"
-            colorPalette="orange"
-            bg="colorPalette.solid"
-            color="white"
-            p={2}
-            textAlign="center"
-            m={0}
-          >
-            <Heading as="h2" size="md">
-              Viewing a not-for-grading submission.
-            </Heading>
-            <Text fontSize="xs">
-              This submission was created with #NOT-GRADED in the commit message and cannot ever become active. It will
-              not be graded. You can still see autograder feedback.
-            </Text>
-          </Box>
-        )}
-        {!submission.is_active && !submission.is_not_graded && (
-          <Box
-            rounded="sm"
-            colorPalette="red"
-            bg="colorPalette.solid"
-            color="white"
-            px={6}
-            py={2}
-            textAlign="center"
-            m={0}
-          >
-            <Heading as="h2" size="md">
-              Viewing a previous submission.
-            </Heading>
-            <Text fontSize="xs">
-              Use the submission history to view or change the active submission. The active submission is the one that
-              will be graded.
-            </Text>
-          </Box>
-        )}
-        {/* Wraps so submission actions reflow at narrow/zoomed widths (WCAG 1.4.10). */}
-        <HStack flexWrap="wrap">
-          <AskForHelpButton />
-          <SubmissionHistory submission={submission} />
-          {assignment.repo_mode === "none" && (
-            <UploadSubmissionDialog
-              assignmentId={assignment.id}
-              // Staff submit on behalf of the submission's owner/group; the
-              // student (viewing their own submission) submits for themselves.
-              target={
-                isGraderOrInstructor
-                  ? submission.assignment_group_id
-                    ? { assignment_group_id: submission.assignment_group_id }
-                    : submission.profile_id
-                      ? { profile_id: submission.profile_id }
-                      : undefined
-                  : undefined
-              }
-              triggerLabel={isGraderOrInstructor ? "Upload submission for student" : "Upload new submission"}
-              helperText={
-                isGraderOrInstructor
-                  ? "Upload the file(s) this student submitted. They will become the student's active submission."
-                  : "Upload file(s) for a new submission. This will become your active submission."
-              }
-              buttonLabel={isGraderOrInstructor ? "Create submission" : "Upload submission"}
-              onUploaded={(id) => router.push(`/course/${course_id}/assignments/${assignment.id}/submissions/${id}`)}
-            />
-          )}
-          {/* ExportSubmissionMetadataButton is instructor-only: UI gate + RLS policies enforce instructor-only access */}
-          {isInstructor && <ExportSubmissionMetadataButton submission={submission} />}
-        </HStack>
-      </Flex>
+            {/* Exams, quizzes and surveys are repo_mode 'none' too, but their submission is the scan,
+              the quiz or the survey. An upload here would become the active submission and push the
+              graded one aside (#1459), so only code assignments offer it, as on the assignment page. */}
+            {assignment.repo_mode === "none" && (assignment.assignment_type ?? "code") === "code" && (
+              <UploadSubmissionDialog
+                assignmentId={assignment.id}
+                // Staff submit on behalf of the submission's owner/group; the
+                // student (viewing their own submission) submits for themselves.
+                target={
+                  isGraderOrInstructor
+                    ? submission.assignment_group_id
+                      ? { assignment_group_id: submission.assignment_group_id }
+                      : submission.profile_id
+                        ? { profile_id: submission.profile_id }
+                        : undefined
+                    : undefined
+                }
+                triggerLabel={isGraderOrInstructor ? "Upload submission for student" : "Upload new submission"}
+                helperText={
+                  isGraderOrInstructor
+                    ? "Upload the file(s) this student submitted. They will become the student's active submission."
+                    : "Upload file(s) for a new submission. This will become your active submission."
+                }
+                buttonLabel={isGraderOrInstructor ? "Create submission" : "Upload submission"}
+                onUploaded={(id) => router.push(`/course/${course_id}/assignments/${assignment.id}/submissions/${id}`)}
+              />
+            )}
+            {/* ExportSubmissionMetadataButton is instructor-only: UI gate + RLS policies enforce instructor-only access */}
+            {isInstructor && <ExportSubmissionMetadataButton submission={submission} />}
+          </HStack>
 
-      <Box
-        as="nav"
-        aria-label="Submission tabs"
-        id="submission-tabs"
-        p={0}
-        m={0}
-        borderBottomColor="border.emphasized"
-        borderBottomWidth="2px"
-        bg="bg.muted"
-        display="flex"
-        flexWrap="wrap"
-      >
-        {/* Button asChild renders ONE styled <a>: a <button> nested inside a link
+          <SubmissionNoticeStrip notices={headerNotices.filter((notice) => notice.prominent)} />
+        </VStack>
+
+        <Box
+          as="nav"
+          aria-label="Submission tabs"
+          id="submission-tabs"
+          p={0}
+          m={0}
+          borderBottomColor="border.emphasized"
+          borderBottomWidth="2px"
+          bg="bg.muted"
+          display="flex"
+          flexWrap="wrap"
+        >
+          {/* Button asChild renders ONE styled <a>: a <button> nested inside a link
             is invalid (nested-interactive) and gives keyboard users two tab stops
             per tab (WCAG 2.4.3 / 4.1.2). */}
-        <Button asChild variant={activeSubPage === "grade" ? "solid" : "ghost"}>
-          <NextLink
-            // The staff-prefixed route has no "/grade" sub-page (see isStaffGradeRoute above) --
-            // appending one 404s. That route's Grade tab is already the current page whenever it's
-            // shown active, so link back to exactly where we are instead of a URL that doesn't exist.
-            href={
-              isStaffGradeRoute
-                ? `${pathname}${searchParams.toString() ? `?${searchParams.toString()}` : ""}`
-                : linkToSubPage(pathname, "grade", searchParams)
-            }
-            aria-current={activeSubPage === "grade" ? "page" : undefined}
-          >
-            <Icon as={FaCheckCircle} />
-            Grade
-          </NextLink>
-        </Button>
-        {/* No-submission assignments (graded manually, no artifact) have no files or autograder
+          <Button asChild variant={activeSubPage === "grade" ? "solid" : "ghost"}>
+            <NextLink
+              // The staff-prefixed route has no "/grade" sub-page (see isStaffGradeRoute above) --
+              // appending one 404s. That route's Grade tab is already the current page whenever it's
+              // shown active, so link back to exactly where we are instead of a URL that doesn't exist.
+              href={
+                isStaffGradeRoute
+                  ? `${pathname}${searchParams.toString() ? `?${searchParams.toString()}` : ""}`
+                  : linkToSubPage(pathname, "grade", searchParams)
+              }
+              aria-current={activeSubPage === "grade" ? "page" : undefined}
+            >
+              <Icon as={FaCheckCircle} />
+              Grade
+            </NextLink>
+          </Button>
+          {/* No-submission assignments (graded manually, no artifact) have no files or autograder
             output, so these tabs would just be empty shells. Hide them and let Grade take the
             full screen (see #944). */}
-        {!isNoSubmissionAssignment && (
-          <>
-            <Button asChild variant={activeSubPage === "results" ? "solid" : "ghost"}>
+          {!isNoSubmissionAssignment && (
+            <>
+              <Button asChild variant={activeSubPage === "results" ? "solid" : "ghost"}>
+                <NextLink
+                  href={linkToSubPage(pathname, "results", searchParams)}
+                  aria-current={activeSubPage === "results" ? "page" : undefined}
+                >
+                  <Icon as={FaRobot} />
+                  Autograder Detail
+                </NextLink>
+              </Button>
+              <Button asChild variant={activeSubPage === "files" ? "solid" : "ghost"}>
+                <NextLink
+                  href={linkToSubPage(pathname, "files", searchParams)}
+                  aria-current={activeSubPage === "files" ? "page" : undefined}
+                >
+                  <Icon as={FaFile} />
+                  Files
+                </NextLink>
+              </Button>
+            </>
+          )}
+          {isPrSubmission && (
+            <>
+              <Button asChild variant={pathname.includes("/checks") ? "solid" : "ghost"}>
+                <NextLink href={linkToSubPage(pathname, "checks", searchParams)}>
+                  <Icon as={FaTasks} />
+                  Checks
+                </NextLink>
+              </Button>
+              <Button asChild variant={pathname.includes("/deployments") ? "solid" : "ghost"}>
+                <NextLink href={linkToSubPage(pathname, "deployments", searchParams)}>
+                  <Icon as={FaRocket} />
+                  Deployments
+                </NextLink>
+              </Button>
+            </>
+          )}
+          {hasLinkedSurveys && (
+            <Button asChild variant={isSurveySubPage ? "solid" : "ghost"}>
               <NextLink
-                href={linkToSubPage(pathname, "results", searchParams)}
-                aria-current={activeSubPage === "results" ? "page" : undefined}
+                href={linkToSubPage(pathname, "survey", searchParams)}
+                aria-current={isSurveySubPage ? "page" : undefined}
+                data-testid="submission-survey-tab"
               >
-                <Icon as={FaRobot} />
-                Autograder Detail
+                <Icon as={FaClipboardList} />
+                Survey
               </NextLink>
             </Button>
-            <Button asChild variant={activeSubPage === "files" ? "solid" : "ghost"}>
-              <NextLink
-                href={linkToSubPage(pathname, "files", searchParams)}
-                aria-current={activeSubPage === "files" ? "page" : undefined}
-              >
-                <Icon as={FaFile} />
-                Files
+          )}
+          {isGraderOrInstructor && assignment.enable_repo_analytics && (
+            <Button asChild variant={pathname.includes("/repo-analytics") ? "solid" : "ghost"}>
+              <NextLink href={linkToSubPage(pathname, "repo-analytics", searchParams)}>
+                <Icon as={FaGithub} />
+                Repo Analytics
               </NextLink>
             </Button>
-          </>
-        )}
-        {isPrSubmission && (
-          <>
-            <Button asChild variant={pathname.includes("/checks") ? "solid" : "ghost"}>
-              <NextLink href={linkToSubPage(pathname, "checks", searchParams)}>
-                <Icon as={FaTasks} />
-                Checks
-              </NextLink>
-            </Button>
-            <Button asChild variant={pathname.includes("/deployments") ? "solid" : "ghost"}>
-              <NextLink href={linkToSubPage(pathname, "deployments", searchParams)}>
-                <Icon as={FaRocket} />
-                Deployments
-              </NextLink>
-            </Button>
-          </>
-        )}
-        {hasLinkedSurveys && (
-          <Button asChild variant={isSurveySubPage ? "solid" : "ghost"}>
-            <NextLink
-              href={linkToSubPage(pathname, "survey", searchParams)}
-              aria-current={isSurveySubPage ? "page" : undefined}
-              data-testid="submission-survey-tab"
-            >
-              <Icon as={FaClipboardList} />
-              Survey
-            </NextLink>
-          </Button>
-        )}
-        {isGraderOrInstructor && assignment.enable_repo_analytics && (
-          <Button asChild variant={pathname.includes("/repo-analytics") ? "solid" : "ghost"}>
-            <NextLink href={linkToSubPage(pathname, "repo-analytics", searchParams)}>
-              <Icon as={FaGithub} />
-              Repo Analytics
-            </NextLink>
-          </Button>
-        )}
-      </Box>
-      {isNoSubmissionAssignment && !isSurveySubPage ? (
-        // No-submission assignments have no files/autograder content worth rendering, and their
-        // only tab (Grade) points at a read-only ledger page, not the editable rubric. Show the
-        // real grading UI (RubricView) directly, full width, regardless of which sub-route the URL
-        // happens to be on (stale links and bookmarks can still point at /files) --
-        // that sub-route's own page component is never mounted here for this assignment type.
-        // Survey is exempt (see the redirect effect above) -- it falls through to the normal
-        // content + rubric layout below so the linked survey actually renders.
-        <Box w="100%">
-          <RubricView standalone />
-        </Box>
-      ) : useGradingShell ? (
-        // Fixed-height, resizable content | rubric shell (Files tab, large screens). The editor column
-        // (children -> FilesView) further splits into tree | code internally.
-        <Box h="calc(100vh - 12rem)" minH="32rem">
-          <Group orientation="horizontal" style={{ height: "100%" }}>
-            <Panel minSize="40">
-              <Box h="100%" minW={0} overflow="hidden" key={pathname}>
-                {children}
+          )}
+          <Box flex="1" />
+          {/* What to work on and by when, at the end of the tab row: the review picker and the
+            active review assignment's actions; for students also the deadlines and Finalize. */}
+          <HStack gap={3} px={2} py={1} flexWrap="wrap" justifyContent="flex-end" alignItems="center">
+            <SubmissionReviewToolbar />
+            {!isGraderOrInstructor && (
+              <Box fontSize="sm" data-testid="student-due-date">
+                <AssignmentDueDate assignment={assignment} showLateTokenButton={true} showDue={true} compact />
               </Box>
-            </Panel>
-            <PanelSeparator>
-              <Box w="6px" h="100%" bg="bg.muted" _hover={{ bg: "border.emphasized" }} cursor="col-resize" />
-            </PanelSeparator>
-            <Panel defaultSize="26" minSize="15" maxSize="45">
-              {/* The aside (RubricView) is the single scroll container here, so the wrapper must NOT
+            )}
+            {/* Finalizing acts on the active submission, so it is offered on that one only. */}
+            {!isGraderOrInstructor && isViewedSubmissionActive && <SelfReviewDueDateInformation variant="compact" />}
+          </HStack>
+        </Box>
+        {isNoSubmissionAssignment && !isSurveySubPage ? (
+          // No-submission assignments have no files/autograder content worth rendering, and their
+          // only tab (Grade) points at a read-only ledger page, not the editable rubric. Show the
+          // real grading UI (RubricView) directly, full width, regardless of which sub-route the URL
+          // happens to be on (stale links and bookmarks can still point at /files) --
+          // that sub-route's own page component is never mounted here for this assignment type.
+          // Survey is exempt (see the redirect effect above) -- it falls through to the normal
+          // content + rubric layout below so the linked survey actually renders.
+          <Box w="100%">
+            <RubricView standalone />
+          </Box>
+        ) : useGradingShell ? (
+          // Fixed-height, resizable content | rubric shell (Files tab, large screens). The editor column
+          // (children -> FilesView) further splits into tree | code internally.
+          <Box h="calc(100vh - 12rem)" minH="32rem">
+            <Group orientation="horizontal" style={{ height: "100%" }}>
+              <Panel minSize="40">
+                <Box h="100%" minW={0} overflow="hidden" key={pathname}>
+                  {children}
+                </Box>
+              </Panel>
+              <PanelSeparator>
+                <Box w="6px" h="100%" bg="bg.muted" _hover={{ bg: "border.emphasized" }} cursor="col-resize" />
+              </PanelSeparator>
+              <Panel defaultSize="26" minSize="15" maxSize="45">
+                {/* The aside (RubricView) is the single scroll container here, so the wrapper must NOT
                   also scroll — nesting two overflow:auto boxes made auto-focus/scrollIntoView fight
                   the rubric's own scroll machinery, leaving inline controls perpetually unstable. */}
-              <Box h="100%" minW={0} overflow="hidden" pl={2}>
-                <RubricView inGradingShell />
-              </Box>
-            </Panel>
-          </Group>
-        </Box>
-      ) : (
-        <Flex flexDirection={{ base: "column", lg: "row" }} wrap="wrap">
-          <Box flex={{ base: "1 1 100%", lg: "1 1 0" }} minWidth={0} pr={{ base: 0, lg: 4 }} key={pathname}>
-            {children}
+                <Box h="100%" minW={0} overflow="hidden" pl={2}>
+                  <RubricView inGradingShell />
+                </Box>
+              </Panel>
+            </Group>
           </Box>
-          {/* The Grade tab is its own self-contained ledger — don't duplicate the grading sidebar there.
+        ) : (
+          <Flex flexDirection={{ base: "column", lg: "row" }} wrap="wrap">
+            <Box flex={{ base: "1 1 100%", lg: "1 1 0" }} minWidth={0} pr={{ base: 0, lg: 4 }} key={pathname}>
+              {children}
+            </Box>
+            {/* The Grade tab is its own self-contained ledger — don't duplicate the grading sidebar there.
               On other tabs keep the full rubric sidebar: students rely on it to perform self-review,
               so we must NOT collapse it to applied-only here. */}
-          {activeSubPage !== "grade" && (
-            <Box flex={{ base: "1 1 100%", lg: "0 0 28rem" }} minWidth={0}>
-              <RubricView />
-            </Box>
-          )}
-        </Flex>
-      )}
-    </Flex>
+            {activeSubPage !== "grade" && (
+              <Box flex={{ base: "1 1 100%", lg: "0 0 28rem" }} minWidth={0}>
+                <RubricView />
+              </Box>
+            )}
+          </Flex>
+        )}
+      </Flex>
+    </SubmissionLandingContext.Provider>
   );
 }
 

@@ -32,7 +32,7 @@ const { NonRetryableGitHubError } = await import("./GitHubWrapper.ts");
 type Row = Record<string, unknown>;
 type Write = { table: string; op: "update" | "upsert"; values: Row; filters: [string, unknown][] };
 
-/** Assignment row shape the jobs read (`*, classes(slug,github_org)`). */
+/** Assignment row shape the jobs read (`*, classes(slug,github_org,forgejo_org)`). */
 function assignmentRow(overrides: Row = {}): Row {
   return {
     id: 7,
@@ -40,13 +40,14 @@ function assignmentRow(overrides: Row = {}): Row {
     slug: "hw1",
     title: "HW 1",
     repo_mode: "template_only_staff",
+    git_provider: "github",
     has_autograder: true,
     source_assignment_id: null,
     template_repo: null,
     latest_template_sha: null,
     submission_mode: "push",
     protect_block_force_push: true,
-    classes: { slug: "fa26", github_org: "neu-org" },
+    classes: { slug: "fa26", github_org: "neu-org", forgejo_org: null },
     ...overrides
   };
 }
@@ -126,6 +127,19 @@ function fakeSupabase(opts: {
         data: [{ handout_template_repo: "tpl/handout", solution_template_repo: "tpl/solution" }],
         error: null
       });
+    }
+    if (name === "reserve_github_staff_repo") {
+      const a = (args ?? {}) as Record<string, unknown>;
+      const values: Row = {
+        template_repo: a.p_repository,
+        ...(a.p_latest_template_sha ? { latest_template_sha: a.p_latest_template_sha } : {}),
+        ...(a.p_upstream_repo ? { upstream_repo: a.p_upstream_repo } : {})
+      };
+      writes.push({ table: "assignments", op: "update", values, filters: [["id", a.p_assignment_id]] });
+      log.push("update:assignments");
+      const error =
+        opts.failUpdateOn === "assignments" ? { message: "reserve_github_staff_repo failed", code: "XX000" } : null;
+      return Promise.resolve({ data: null, error });
     }
     return Promise.resolve({ data: null, error: null });
   };
@@ -544,4 +558,92 @@ Deno.test("handout: a failed head lookup falls back to the sha createRepo return
   await setupHandoutRepo({ adminSupabase: db.client, assignmentId: 7, scope: scope(), github: gh.github });
   const pointer = db.writes.find((w) => w.table === "assignments")!;
   assertEquals(pointer.values.latest_template_sha, "head-sha-1");
+});
+
+Deno.test("handout: Forgejo assignment skips in worker without touching GitHub even without a github_org", async () => {
+  const db = fakeSupabase({
+    assignment: assignmentRow({
+      git_provider: "forgejo",
+      classes: { slug: "fa26", github_org: null, forgejo_org: "cs3100" }
+    })
+  });
+  const gh = fakeGithub(db.log);
+  const result = await setupHandoutRepo({
+    adminSupabase: db.client,
+    assignmentId: 7,
+    scope: scope(),
+    github: gh.github
+  });
+  assertEquals(result.state, "skipped");
+  assertEquals(result.skip_reason, "forgejo_handout");
+  assertEquals(gh.calls, []);
+  assertEquals(db.writes, []);
+});
+
+Deno.test("handout: Forgejo assignment delegates to createForgejoHandout callback when provided", async () => {
+  const db = fakeSupabase({
+    assignment: assignmentRow({
+      git_provider: "forgejo",
+      classes: { slug: "fa26", github_org: null, forgejo_org: "cs3100" }
+    })
+  });
+  const gh = fakeGithub(db.log);
+  let calledWithId: number | null = null;
+  const result = await setupHandoutRepo({
+    adminSupabase: db.client,
+    assignmentId: 7,
+    scope: scope(),
+    github: gh.github,
+    createForgejoHandout: async (assignment) => {
+      calledWithId = assignment.id;
+      return { org_name: "cs3100", repo_name: "fa26-handout-hw1", repo_mode: assignment.repo_mode };
+    }
+  });
+  assertEquals(calledWithId, 7);
+  assertEquals(result.state, "ready");
+  assertEquals(result.repo_full_name, "cs3100/fa26-handout-hw1");
+  assertEquals(gh.calls, []);
+});
+
+Deno.test(
+  "handout: switching git_provider to forgejo mid-job retries instead of writing a GitHub pointer",
+  async () => {
+    const row = assignmentRow();
+    const db = fakeSupabase({ assignment: row });
+    const gh = fakeGithub(db.log, {
+      createRepo: () => {
+        row.git_provider = "forgejo";
+        return "head-sha-1";
+      }
+    });
+    await assertRejects(
+      () => setupHandoutRepo({ adminSupabase: db.client, assignmentId: 7, scope: scope(), github: gh.github }),
+      AssignmentRepoConfigChangedError
+    );
+    assertEquals(db.writes, []);
+  }
+);
+
+Deno.test("solution: Forgejo assignment creates GitHub grader repo and skips GitHub handout-hash seeding", async () => {
+  const db = fakeSupabase({
+    assignment: assignmentRow({
+      git_provider: "forgejo",
+      template_repo: "cs3100/fa26-handout-hw1",
+      latest_template_sha: "forgejo-sha"
+    })
+  });
+  const gh = fakeGithub(db.log);
+  const result = await setupSolutionRepo({
+    adminSupabase: db.client,
+    assignmentId: 7,
+    scope: scope(),
+    github: gh.github
+  });
+  assertEquals(result.state, "ready");
+  assertEquals(result.repo_full_name, "neu-org/fa26-solution-hw1");
+  assertEquals(
+    db.writes.filter((w) => w.table === "assignment_handout_file_hashes"),
+    [],
+    "Forgejo handouts are not fetched through the GitHub API"
+  );
 });

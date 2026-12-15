@@ -3,6 +3,7 @@
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { useAssignmentController, useMyReviewAssignments } from "@/hooks/useAssignment";
 import { useCourseController } from "@/hooks/useCourseController";
+import { useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 import { CourseFeatureGate } from "@/components/course/course-feature-gate";
 import { COURSE_FEATURES } from "@/lib/courseFeatures";
 import TableController from "@/lib/TableController";
@@ -74,6 +75,8 @@ export default function AssignmentHome() {
   const { assignment_id } = useParams();
   const isInstructor = useIsInstructor();
   const supabase = useMemo(() => createClient(), []);
+  const handoutHost = useRepoWebHost(assignment?.git_provider);
+  const graderRepo = repoSetup.checks?.grader_repo;
 
   const [tableController, setTableController] = useState<TableController<"submissions"> | null>(null);
 
@@ -149,15 +152,23 @@ export default function AssignmentHome() {
                       Copied from a prior assignment
                     </Text>
                   ) : assignment.template_repo ? (
-                    <Link href={`https://github.com/${assignment.template_repo}`} target="_blank">
-                      {assignment.template_repo}
-                    </Link>
+                    handoutHost ? (
+                      <Link href={`${handoutHost}/${assignment.template_repo}`} target="_blank">
+                        {assignment.template_repo}
+                      </Link>
+                    ) : (
+                      <Text>{assignment.template_repo}</Text>
+                    )
                   ) : assignment.repo_mode === "none" || assignment.repo_mode === "no_submission" ? (
                     <Text fontStyle="italic" color="fg.muted">
                       No handout repository
                     </Text>
-                  ) : (
+                  ) : repoSetup.rows.handout ? (
                     <RepoSetupStateBadge row={repoSetup.rows.handout} />
+                  ) : (
+                    <Text fontStyle="italic" color="fg.muted">
+                      No handout repository
+                    </Text>
                   )}
                 </DataList.ItemValue>
               </DataList.Item>
@@ -167,13 +178,19 @@ export default function AssignmentHome() {
                   <DataList.ItemValue>
                     {/* The recorded pointer, not a name built from the naming convention: the
                         convention names a repository whether or not it was ever created, which is
-                        how a missing solution repo used to show up only as a GitHub 404. */}
-                    {repoSetup.checks?.grader_repo ? (
-                      <Link href={`https://github.com/${repoSetup.checks.grader_repo}`} target="_blank">
-                        {repoSetup.checks.grader_repo}
+                        how a missing solution repo used to show up only as a GitHub 404.
+                        The grader stays on GitHub, for Forgejo assignments too (D6). */}
+                    {graderRepo ? (
+                      <Link href={`https://github.com/${graderRepo}`} target="_blank">
+                        {graderRepo}
                       </Link>
                     ) : (
-                      <RepoSetupStateBadge row={repoSetup.rows.solution} />
+                      <HStack gap={2}>
+                        <Text fontStyle="italic" color="fg.muted">
+                          No grader repository
+                        </Text>
+                        {repoSetup.rows.solution && <RepoSetupStateBadge row={repoSetup.rows.solution} />}
+                      </HStack>
                     )}
                   </DataList.ItemValue>
                 </DataList.Item>

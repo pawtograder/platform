@@ -2,7 +2,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { AssignmentCreateSolutionRepoRequest } from "../_shared/FunctionTypes.d.ts";
-import { assertUserIsInstructorOrServiceRole, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
+import { assertUserHasCapabilityOrServiceRole, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 import {
   AssignmentSetupBusyError,
@@ -15,10 +15,11 @@ import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions
  * Create an assignment's solution (grader) repository synchronously.
  *
  * The web app no longer calls this: inserting an assignment queues the same work on
- * github-async-worker (see public.enqueue_assignment_repo_setup), which retries it. This stays for
- * the callers that need the repository before they continue -- the CLI's assignment copy, the
- * seeding scripts and the e2e tests. The work itself lives in _shared/assignmentRepoSetup.ts and
- * reports to public.assignment_repo_setup either way.
+ * github-async-worker (see public.enqueue_assignment_repo_setup), which retries it (including
+ * GitHub grader repos for Forgejo assignments whose course has a GitHub organization, D6). This
+ * stays for the callers that need the repository before they continue -- the CLI's assignment
+ * copy, the seeding scripts and the e2e tests. The work itself lives in
+ * _shared/assignmentRepoSetup.ts and reports to public.assignment_repo_setup either way.
  */
 async function handleRequest(req: Request, scope: Sentry.Scope) {
   const { assignment_id, class_id } = (await req.json()) as AssignmentCreateSolutionRepoRequest;
@@ -26,8 +27,8 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
   scope?.setTag("assignment_id", assignment_id.toString());
   scope?.setTag("class_id", class_id.toString());
 
-  // Allow both instructor users and service role (for admin scripts)
-  await assertUserIsInstructorOrServiceRole(class_id, req.headers.get("Authorization"));
+  // Allow holders of manage_assignments (instructors, and graders on a role that has it) and service role (for admin scripts)
+  await assertUserHasCapabilityOrServiceRole(class_id, "manage_assignments", req.headers.get("Authorization"));
 
   const adminSupabase = createClient<Database>(
     Deno.env.get("SUPABASE_URL")!,

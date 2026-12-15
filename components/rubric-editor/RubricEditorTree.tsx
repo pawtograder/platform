@@ -27,6 +27,8 @@ type RubricEditorTreeProps = {
   assignmentMaxPoints: number;
   autograderPoints: number;
   referenceContext?: ReferenceEditorContext;
+  /** False when the assignment can't have group submissions; forwarded to each PartCard. */
+  isGroupAssignment?: boolean;
 };
 
 function newBlankPart(ordinal: number): HydratedRubricPart {
@@ -34,6 +36,7 @@ function newBlankPart(ordinal: number): HydratedRubricPart {
     id: -1,
     name: `Part ${ordinal + 1}`,
     description: null,
+    exam_question_id: null,
     ordinal,
     rubric_id: 0,
     class_id: 0,
@@ -53,7 +56,8 @@ export function RubricEditorTree({
   validationWarnings = [],
   assignmentMaxPoints,
   autograderPoints,
-  referenceContext
+  referenceContext,
+  isGroupAssignment = true
 }: RubricEditorTreeProps) {
   const handleHeaderChange = (next: HydratedRubric) => onChange(next);
 
@@ -123,6 +127,7 @@ export function RubricEditorTree({
                 pathPrefix={`parts[${idx}]`}
                 currentRubricReviewRound={rubric.review_round}
                 referenceContext={referenceContext}
+                isGroupAssignment={isGroupAssignment}
               />
             )}
           />

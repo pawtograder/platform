@@ -9,12 +9,15 @@
  * it updates as the job runs) and the readiness checklist from get_assignment_repo_setup_checks.
  * The alert shows on every assignment tab; the panel sits on the overview page.
  */
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { Alert } from "@/components/ui/alert";
 import { toaster } from "@/components/ui/toaster";
 import { useAssignmentController } from "@/hooks/useAssignment";
-import { useIsInstructor } from "@/hooks/useClassProfiles";
+import { useCapability } from "@/hooks/useClassProfiles";
 import { useCourseController } from "@/hooks/useCourseController";
+import { useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
+import { assignmentCreateHandoutRepo } from "@/lib/edgeFunctions";
 import TableController, { useTableControllerTableValues } from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
 import type { Database } from "@/utils/supabase/SupabaseTypes";
@@ -30,6 +33,7 @@ type SetupState = Database["public"]["Enums"]["assignment_repo_setup_state"];
 /** The shape get_assignment_repo_setup_checks returns. */
 export type RepoSetupChecks = {
   repo_mode: string;
+  git_provider?: string | null;
   has_autograder: boolean;
   release_date: string | null;
   template_repo: string | null;
@@ -146,21 +150,42 @@ export function RepoSetupStateBadge({ row }: { row: SetupRow | undefined }) {
   }
 }
 
-function RetrySetupButton({ assignmentId, kind }: { assignmentId: number; kind: SetupKind }) {
+function RetrySetupButton({
+  assignmentId,
+  classId,
+  kind,
+  gitProvider
+}: {
+  assignmentId: number;
+  classId: number;
+  kind: SetupKind;
+  gitProvider?: string | null;
+}) {
   const { controller } = useAssignmentRepoSetup();
   const [busy, setBusy] = useState(false);
+  const isForgejoHandout = gitProvider === "forgejo" && kind === "handout";
   const retry = useCallback(async () => {
     setBusy(true);
     try {
-      const { error } = await createClient().rpc("retry_assignment_repo_setup", {
-        p_assignment_id: assignmentId,
-        p_kind: kind
-      });
-      if (error) throw error;
-      toaster.success({
-        title: "Setup re-queued",
-        description: `The ${KIND_LABEL[kind].toLowerCase()} will be created in the background. This page updates on its own.`
-      });
+      const client = createClient();
+      if (isForgejoHandout) {
+        // Forgejo handouts are created directly on Forgejo rather than queued on github-async-worker.
+        await assignmentCreateHandoutRepo({ assignment_id: assignmentId, class_id: classId }, client);
+        toaster.success({
+          title: "Handout repository created",
+          description: "The handout repository has been created on Forgejo."
+        });
+      } else {
+        const { error } = await client.rpc("retry_assignment_repo_setup", {
+          p_assignment_id: assignmentId,
+          p_kind: kind
+        });
+        if (error) throw error;
+        toaster.success({
+          title: "Setup re-queued",
+          description: `The ${KIND_LABEL[kind].toLowerCase()} will be created in the background. This page updates on its own.`
+        });
+      }
       await controller?.refetchAll();
     } catch (e) {
       toaster.error({
@@ -170,7 +195,7 @@ function RetrySetupButton({ assignmentId, kind }: { assignmentId: number; kind: 
     } finally {
       setBusy(false);
     }
-  }, [assignmentId, kind, controller]);
+  }, [assignmentId, classId, kind, isForgejoHandout, controller]);
   return (
     <Button size="xs" variant="outline" colorPalette="orange" onClick={retry} loading={busy}>
       <Icon as={RefreshCw} />
@@ -222,7 +247,11 @@ export function AssignmentRepoSetupAlert() {
   if (status === "info" && allPending) {
     return (
       <Alert status="info" title={`Setting up the ${what}`} mb={2}>
-        <Text fontSize="sm">GitHub repositories are being created in the background. This updates on its own.</Text>
+        <Text fontSize="sm">
+          {assignment.git_provider === "forgejo"
+            ? "The solution repository is being created on GitHub in the background. This updates on its own."
+            : "GitHub repositories are being created in the background. This updates on its own."}
+        </Text>
       </Alert>
     );
   }
@@ -257,9 +286,28 @@ function CheckItem({ ok, label, pending }: { ok: boolean; label: string; pending
   );
 }
 
-function SetupRowView({ assignmentId, kind, canRetry }: { assignmentId: number; kind: SetupKind; canRetry: boolean }) {
+function SetupRowView({
+  assignmentId,
+  classId,
+  kind,
+  canRetry,
+  gitProvider,
+  repoHost,
+  missingForgejoHandout
+}: {
+  assignmentId: number;
+  classId: number;
+  kind: SetupKind;
+  canRetry: boolean;
+  gitProvider?: string | null;
+  repoHost: string | undefined;
+  missingForgejoHandout?: boolean;
+}) {
   const { rows } = useAssignmentRepoSetup();
   const row = rows[kind];
+  const showRetry =
+    canRetry &&
+    (row?.state === "failed" || (row?.state === "skipped" && !row.repo_full_name) || (!row && !!missingForgejoHandout));
   return (
     <VStack align="stretch" gap={1} p={3} borderWidth="1px" borderRadius="md">
       <HStack justify="space-between">
@@ -267,15 +315,19 @@ function SetupRowView({ assignmentId, kind, canRetry }: { assignmentId: number; 
           <Text fontWeight="semibold">{KIND_LABEL[kind]}</Text>
           <RepoSetupStateBadge row={row} />
         </HStack>
-        {canRetry && (row?.state === "failed" || (row?.state === "skipped" && !row.repo_full_name)) && (
-          <RetrySetupButton assignmentId={assignmentId} kind={kind} />
+        {showRetry && (
+          <RetrySetupButton assignmentId={assignmentId} classId={classId} kind={kind} gitProvider={gitProvider} />
         )}
       </HStack>
-      {row?.repo_full_name && (row.state === "ready" || row.state === "skipped") && (
-        <Link href={`https://github.com/${row.repo_full_name}`} target="_blank" fontSize="sm">
-          {row.repo_full_name}
-        </Link>
-      )}
+      {row?.repo_full_name &&
+        (row.state === "ready" || row.state === "skipped") &&
+        (repoHost ? (
+          <Link href={`${repoHost}/${row.repo_full_name}`} target="_blank" fontSize="sm">
+            {row.repo_full_name}
+          </Link>
+        ) : (
+          <Text fontSize="sm">{row.repo_full_name}</Text>
+        ))}
       {row && (row.attempts > 0 || row.failures > 0) && (
         <Text fontSize="xs" color="fg.muted">
           {row.attempts} job{row.attempts === 1 ? "" : "s"} queued · {row.failures} failed attempt
@@ -295,15 +347,19 @@ function SetupRowView({ assignmentId, kind, canRetry }: { assignmentId: number; 
         </Text>
       )}
       {row?.last_error && row.state === "skipped" && (
-        <Text fontSize="sm" color="fg.muted">
-          {row.last_error}
-        </Text>
+        <ReportBlock>
+          <Text fontSize="sm" color="fg.muted">
+            {row.last_error}
+          </Text>
+        </ReportBlock>
       )}
       {row?.last_error && row.state !== "ready" && row.state !== "skipped" && (
-        <Text fontSize="sm" color={row.state === "failed" ? "red.fg" : "orange.fg"} whiteSpace="pre-wrap">
-          {row.state === "failed" ? "" : "Last attempt failed: "}
-          {row.last_error}
-        </Text>
+        <ReportBlock>
+          <Text fontSize="sm" color={row.state === "failed" ? "red.fg" : "orange.fg"} whiteSpace="pre-wrap">
+            {row.state === "failed" ? "" : "Last attempt failed: "}
+            {row.last_error}
+          </Text>
+        </ReportBlock>
       )}
     </VStack>
   );
@@ -313,8 +369,10 @@ function SetupRowView({ assignmentId, kind, canRetry }: { assignmentId: number; 
 export function AssignmentRepoSetupPanel() {
   const { assignment } = useAssignmentController();
   const { checks } = useAssignmentRepoSetup();
-  const isInstructor = useIsInstructor();
+  const canManageAssignments = useCapability("manage_assignments");
+  const handoutHost = useRepoWebHost(assignment?.git_provider);
   if (!assignment || NO_REPO_MODES.has(assignment.repo_mode ?? "")) return null;
+  const isForgejo = assignment.git_provider === "forgejo";
   const hasAutograder = assignment.has_autograder !== false;
   const handoutPending = !checks?.template_repo;
   const solutionPending = !checks?.grader_repo;
@@ -326,10 +384,25 @@ export function AssignmentRepoSetupPanel() {
       </Heading>
       <HStack align="stretch" gap={3} flexWrap="wrap">
         <Box flex="1" minW="280px">
-          <SetupRowView assignmentId={assignment.id} kind="handout" canRetry={isInstructor} />
+          <SetupRowView
+            assignmentId={assignment.id}
+            classId={assignment.class_id}
+            kind="handout"
+            canRetry={canManageAssignments}
+            gitProvider={assignment.git_provider}
+            repoHost={handoutHost}
+            missingForgejoHandout={isForgejo && !assignment.template_repo}
+          />
         </Box>
         <Box flex="1" minW="280px">
-          <SetupRowView assignmentId={assignment.id} kind="solution" canRetry={isInstructor} />
+          <SetupRowView
+            assignmentId={assignment.id}
+            classId={assignment.class_id}
+            kind="solution"
+            canRetry={canManageAssignments}
+            gitProvider={assignment.git_provider}
+            repoHost="https://github.com"
+          />
         </Box>
       </HStack>
       {checks && (
@@ -347,7 +420,7 @@ export function AssignmentRepoSetupPanel() {
             <>
               <CheckItem
                 ok={checks.workflow_sha_set}
-                pending={handoutPending}
+                pending={handoutPending || isForgejo}
                 label="Grading workflow hash recorded (submissions are checked against it)"
               />
               <CheckItem ok={!!checks.grader_repo} label="Solution repository recorded" />
@@ -365,11 +438,13 @@ export function AssignmentRepoSetupPanel() {
                 pending={solutionPending}
                 label="Grader revision recorded"
               />
-              <CheckItem
-                ok={checks.handout_hashes_seeded}
-                pending={handoutPending || solutionPending}
-                label="Starter-code fingerprints recorded (unchanged starter code is recognised as an empty submission)"
-              />
+              {!isForgejo && (
+                <CheckItem
+                  ok={checks.handout_hashes_seeded}
+                  pending={handoutPending || solutionPending}
+                  label="Starter-code fingerprints recorded (unchanged starter code is recognised as an empty submission)"
+                />
+              )}
             </>
           )}
           {hasAutograder && checks.config_present && checks.graded_parts_count === 0 && (
