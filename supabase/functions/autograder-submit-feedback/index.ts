@@ -464,7 +464,7 @@ function isConflictError(response: { error: { code?: string; message?: string } 
     Boolean(response.error.message?.includes("grader_results_submission_id_key_uniq"))
   );
 }
-async function handleRequest(req: Request, scope: Sentry.Scope): Promise<GradeResponse> {
+export async function handleRequest(req: Request, scope: Sentry.Scope): Promise<GradeResponse> {
   scope?.setTag("function", "autograder-submit-feedback");
   const token = req.headers.get("Authorization");
   const requestBody = (await req.json()) as GradingScriptResult;
@@ -476,7 +476,8 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<GradeRe
   if (!token) {
     throw new UserVisibleError("No token provided", 400);
   }
-  const decoded = await validateOIDCTokenOrAllowE2E(token);
+  // Either host. assertJobTokenMatchesRepository below ties the token to a repository on its own host.
+  const decoded = await validateOIDCTokenOrAllowE2E(token, ["github", "forgejo"]);
   const isE2ERun = decoded.repository.startsWith(END_TO_END_REPO_PREFIX); //Don't write back to GitHub for E2E runs, just pull
   // Find the corresponding submission
   const adminSupabase = createClient<Database>(
@@ -490,7 +491,8 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<GradeRe
   scope?.setTag("run_id", run_id);
   scope?.setTag("run_attempt", run_attempt);
   // One click from any event this request reports to the run that caused it.
-  attachWorkflowRunLink(scope, { repository, run_id, run_attempt });
+  // The link is GitHub's Actions URL; a Forgejo run gets none rather than a link to the wrong host.
+  if (decoded.provider === "github") attachWorkflowRunLink(scope, { repository, run_id, run_attempt });
   await assertJobTokenMatchesRepository(adminSupabase, decoded, scope);
   scope?.setTag("autograder_regression_test_id", autograder_regression_test_id?.toString() || "(null)");
   let class_id: number | null = null;
@@ -557,14 +559,38 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<GradeRe
     if (!submission_id || isRegressionRerun || isE2ERun || !checkRun) {
       return;
     }
-    const newStatus: CheckRunStatus = {
-      ...(checkRun.status as CheckRunStatus),
-      completed_at: new Date().toISOString()
-    };
-    const { error: checkRunError } = await adminSupabase
-      .from("repository_check_runs")
-      .update({ status: newStatus })
-      .eq("id", checkRun.id);
+    // The status loaded with the submission may be stale: the Forgejo webhook records the run's
+    // id, URL and conclusion in it while grading runs. So merge completed_at into the row as it is
+    // now, written as a compare-and-swap on the status that was read.
+    const completedAt = new Date().toISOString();
+    let checkRunError: unknown = null;
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      const { data: current, error: readError } = await adminSupabase
+        .from("repository_check_runs")
+        .select("status")
+        .eq("id", checkRun.id)
+        .maybeSingle();
+      if (readError || !current) {
+        checkRunError = readError ?? new Error(`check run ${checkRun.id} not found`);
+        break;
+      }
+      const newStatus: CheckRunStatus = { ...((current.status ?? {}) as CheckRunStatus), completed_at: completedAt };
+      const { data: written, error: updateError } = await adminSupabase
+        .from("repository_check_runs")
+        .update({ status: newStatus })
+        .eq("id", checkRun.id)
+        .eq("status", JSON.stringify(current.status))
+        .select("id");
+      if (updateError) {
+        checkRunError = updateError;
+        break;
+      }
+      if ((written ?? []).length > 0) {
+        checkRunError = null;
+        break;
+      }
+      checkRunError = new Error(`check run ${checkRun.id} status kept changing; completed_at not written`);
+    }
     // Reported, not discarded: a dropped update leaves completed_at null and the GitHub check
     // spinning for the rest of the run's life, which is precisely the state this helper exists to
     // avoid. Not fatal -- the feedback itself is already written -- so report and carry on.
@@ -577,6 +603,12 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<GradeRe
   let repository_id: number | null = null;
   if (autograder_regression_test_id) {
     //It's a regression test run
+    // Grader repos stay on GitHub (D6) and have no repositories row, so only a GitHub token may name one.
+    if (decoded.provider !== "github") {
+      throw new SecurityError(
+        `Regression test run not found: ${autograder_regression_test_id}, grader repo: ${repository}`
+      );
+    }
     const { data: regressionTestRun } = await adminSupabase
       .from("autograder_regression_test")
       .select("*,autograder(assignments(id, class_id))")
@@ -597,9 +629,26 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<GradeRe
     class_id = regressionTestRun.autograder.assignments.class_id;
     assignment_id = regressionTestRun.autograder.assignments.id;
   } else {
+    // The same owner/name can exist on GitHub and on Forgejo, so find this provider's repository first and
+    // match the submission by it.
+    const { data: repositoryRow, error: repositoryError } = await adminSupabase
+      .from("repositories")
+      .select("id")
+      .eq("repository", repository)
+      .eq("git_provider", decoded.provider)
+      .maybeSingle();
+    if (repositoryError) {
+      console.error(repositoryError);
+      Sentry.captureException(repositoryError, scope);
+      throw new UserVisibleError(`Internal error: Failed to load repository: ${repositoryError.message}`);
+    }
+    if (!repositoryRow) {
+      throw new SecurityError(`Repository not found: ${repository}`);
+    }
     const { data: submission, error: submissionError } = await adminSupabase
       .from("submissions")
       .select("*, repository_check_runs!submissions_repository_check_run_id_fkey(*)")
+      .eq("repository_id", repositoryRow.id)
       .eq("repository", repository)
       .eq("sha", sha)
       .eq("run_attempt", Number.parseInt(decoded.run_attempt))
@@ -611,15 +660,6 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<GradeRe
       throw new UserVisibleError(`Internal error: Failed to load submission: ${submissionError.message}`);
     }
     if (!submission) {
-      const { data: repositoryRow } = await adminSupabase
-        .from("repositories")
-        .select("id")
-        .eq("repository", repository)
-        .maybeSingle();
-      if (!repositoryRow) {
-        throw new SecurityError(`Repository not found: ${repository}`);
-      }
-
       const { data: rerunCheckRun, error: rerunCheckRunError } = await adminSupabase
         .from("repository_check_runs")
         .select("*")
@@ -1177,9 +1217,12 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<GradeRe
   }
 }
 
-Deno.serve(async (req) => {
-  return await wrapRequestHandler(req, handleRequest, {
-    recordUserVisibleErrors: false,
-    recordSecurityErrors: false
+// Imported by tests, which call handleRequest directly.
+if (import.meta.main) {
+  Deno.serve(async (req) => {
+    return await wrapRequestHandler(req, handleRequest, {
+      recordUserVisibleErrors: false,
+      recordSecurityErrors: false
+    });
   });
-});
+}

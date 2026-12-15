@@ -86,15 +86,13 @@ print(add(2, 3))
 
   await gradeSubmission(submission.grading_review_id, graderProfileId, true, {
     checkApplyChance: 1,
-    pointsRandomizer: () => 0.5,
-    totalScoreOverride: 88,
-    totalAutogradeScoreOverride: 5
+    pointsRandomizer: () => 0.5
   });
 
   await requireNoError(
     await supabase
       .from("submission_reviews")
-      .update({ released: false, total_score: 88, total_autograde_score: 5 })
+      .update({ released: false })
       .eq("id", submission.grading_review_id)
       .select("id"),
     "failed to keep test submission review unreleased"
