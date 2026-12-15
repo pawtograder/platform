@@ -48,6 +48,21 @@ to a pod address.
 {{- if and (not $np.cilium.enabled) (empty $np.clusterCIDRs) }}
 {{- fail "handoutSyncWorker.networkPolicy.clusterCIDRs is empty. The HTTPS rule is \"443 to externalCIDRs EXCEPT the cluster's own ranges\", so with no exceptions the worker could reach every in-cluster HTTPS endpoint (the Kubernetes API, Studio, other tenants). List the pod and service CIDRs (and the node range if in-cluster services answer there), or use the CiliumNetworkPolicy form (handoutSyncWorker.networkPolicy.cilium.enabled), which needs no CIDRs, or set handoutSyncWorker.networkPolicy.enabled=false to run without egress restrictions." }}
 {{- end }}
+{{- /* Kubernetes rejects a NetworkPolicy whose ipBlock.except entry is not
+       strictly inside its cidr, and every 443 ipBlock carries the private and
+       cluster ranges as exceptions. Only the catch-all of each family contains
+       all of them, so that is all the plain form accepts. (An empty list is
+       worse: a rule with no `to` peers allows 443 to EVERY destination.) */ -}}
+{{- if not $np.cilium.enabled }}
+{{- if empty $np.externalCIDRs }}
+{{- fail "handoutSyncWorker.networkPolicy.externalCIDRs is empty. The HTTPS rule would render with no `to` peers, which NetworkPolicy reads as \"443 to every destination\", cluster and private ranges included. Use [\"0.0.0.0/0\"] (add \"::/0\" for IPv6)." }}
+{{- end }}
+{{- range $ext := $np.externalCIDRs }}
+{{- if not (has $ext (list "0.0.0.0/0" "::/0")) }}
+{{- fail (printf "handoutSyncWorker.networkPolicy.externalCIDRs entry %q is not 0.0.0.0/0 or ::/0. The plain NetworkPolicy excepts the private and cluster ranges from each entry, and Kubernetes rejects the whole policy when an exception is not inside its parent CIDR, so a narrow range (e.g. GitHub's 140.82.112.0/20) cannot be expressed here. To narrow HTTPS to GitHub use handoutSyncWorker.networkPolicy.cilium.enabled (toFQDNs); to allow an extra destination, add a rule to handoutSyncWorker.networkPolicy.extraEgress." $ext) }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- $kongLabels := include "pawtograder.componentSelectorLabels" (dict "ctx" . "component" "kong") | fromYaml -}}
 {{- $workerLabels := include "pawtograder.componentSelectorLabels" (dict "ctx" . "component" "handout-sync-worker") | fromYaml -}}
 {{- /* Not values: see the header. IPv4 and IPv6 private, CGNAT, link-local,
@@ -119,7 +134,8 @@ spec:
     {{- end }}
     # GitHub (and Upstash or an external Sentry when used), by elimination:
     # public addresses only. An ipBlock's `except` must lie inside its `cidr`,
-    # so each external range carries only the ranges of its own address family.
+    # so each external range (a catch-all, enforced above) carries only the
+    # ranges of its own address family.
     - to:
         {{- range $ext := $np.externalCIDRs }}
         {{- $v6 := contains ":" $ext }}

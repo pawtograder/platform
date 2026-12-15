@@ -127,10 +127,13 @@ git -C $TCACHE cat-file -e $H^{commit} || git -C $TCACHE fetch --depth=1 --no-ta
   in a cache dir while holding the mutex was left by a killed git. Delete it before fetching.
   Otherwise one SIGKILL leaves that template unfetchable until the pod restarts.
 - A job takes a lease on its template's cache before fetching and releases it in its
-  `finally`. A cache dir is evicted by LRU when `/work` passes 70 % of `sizeLimit`, but only if
+  `finally`. A cache dir is evicted by LRU when `/work` passes 60 % of `sizeLimit`, but only if
   it has no lease. Eviction checks the lease and deletes under the same per-template mutex that
   fetches hold, so a job's fetch either recreates a cache that was just evicted or finds it
-  intact. A pod restart wipes the caches, which is also fine.
+  intact. A pod restart wipes the caches, which is also fine. The other 40 % holds in-flight
+  jobs: each may need a student repo and a newly fetched template, both up to the size ceiling
+  (§8.4), so the chart refuses `concurrency × 2 × HANDOUT_SYNC_MAX_REPO_KIB` above it
+  (2 × 2 × 2 GiB = 8 GiB of 20 GiB).
 - Nothing prunes objects inside a cache. `gc.auto=0` and `maintenance.auto=false` (§3.1) keep
   every fetched `F` and `H` until the whole directory is evicted, which the lease prevents while
   any job reads it.

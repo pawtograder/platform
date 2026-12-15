@@ -996,8 +996,20 @@ assert_refused "worker refuses a heartbeat that cannot miss a beat" \
   "must be at least 5 and at most half of visibilityTimeoutSeconds" \
   "${HSW[@]}" --set handoutSyncWorker.heartbeatSeconds=90
 assert_refused "worker refuses a size ceiling /work cannot hold twice" \
-  "does not fit in the 30% of workSizeLimit" \
+  "does not fit in the 40% of workSizeLimit=10Gi" \
   "${HSW[@]}" --set handoutSyncWorker.workSizeLimit=10Gi
+# Codex R1 (PR #1181). The budget is per in-flight job: concurrency x (student
+# repo + template) x maxRepoKib. The pre-fix check counted one job, so 8 jobs
+# passed against the 6 GiB a 20Gi /work leaves above a 70% eviction mark.
+assert_refused "worker disk budget scales with concurrency" \
+  "handoutSyncWorker.concurrency=8 x 2 x maxRepoKib=2097152 (32768 MiB) does not fit" \
+  "${HSW[@]}" --set handoutSyncWorker.concurrency=8
+assert_refused "worker disk budget refuses the old 70% mark at the shipped concurrency" \
+  "(8192 MiB) does not fit in the 30% of workSizeLimit=20Gi (6144 MiB)" \
+  "${HSW[@]}" --set handoutSyncWorker.workEvictPercent=70
+assert_renders "worker disk budget: 8 jobs fit once /work is sized for them" \
+  "${HSW[@]}" --set handoutSyncWorker.concurrency=8 --set handoutSyncWorker.workSizeLimit=80Gi
+# (The shipped examples are checked against it after MAINT_PROD_PINS, below.)
 assert_refused "worker refuses a floating image tag in production" \
   "handoutSyncWorker.image.tag=\"main-latest\" is a floating tag" \
   "${HSW[@]}" --set handoutSyncWorker.image.tag=main-latest
@@ -1016,6 +1028,20 @@ assert_rendered_contains "cilium egress policy narrows 443 to GitHub by FQDN" "$
 assert_rendered_lacks "cilium mode renders no plain NetworkPolicy beside it" "$HSW_NP" \
   "kind: NetworkPolicy" --set handoutSyncWorker.enabled=true \
   --set handoutSyncWorker.networkPolicy.cilium.enabled=true
+# Codex R1 (PR #1181). Every 443 ipBlock carries the private and cluster ranges
+# as `except`, and the API server rejects an exception outside its parent CIDR,
+# so the plain form accepts only the per-family catch-alls.
+assert_refused "plain egress refuses a narrow externalCIDRs entry" \
+  'externalCIDRs entry "140.82.112.0/20" is not 0.0.0.0/0 or ::/0' \
+  "${HSW[@]}" --set 'handoutSyncWorker.networkPolicy.externalCIDRs={140.82.112.0/20}'
+assert_refused "plain egress refuses an empty externalCIDRs (no peers = every destination)" \
+  "handoutSyncWorker.networkPolicy.externalCIDRs is empty" \
+  "${HSW[@]}" --set 'handoutSyncWorker.networkPolicy.externalCIDRs=null'
+assert_rendered_contains "plain egress accepts both catch-alls" "$HSW_NP" \
+  "cidr: ::/0" "${HSW[@]}" --set 'handoutSyncWorker.networkPolicy.externalCIDRs={0.0.0.0/0,::/0}'
+assert_renders "cilium form ignores externalCIDRs" \
+  --set handoutSyncWorker.enabled=true --set handoutSyncWorker.networkPolicy.cilium.enabled=true \
+  --set 'handoutSyncWorker.networkPolicy.externalCIDRs={140.82.112.0/20}'
 
 # --allow-net (WP5 review item 7): the chart, not the image, grants the worker's
 # JavaScript its network access, host by host. In a cluster whose CNI does not
@@ -1077,6 +1103,17 @@ else
   echo "FAIL [release-wide same-release and monitoring rules leave the worker out]: expected the NotIn exclusion on both"
   FAILED=1
 fi
+# Codex R1 (PR #1181). With the worker's own policy off, nothing else admits
+# Prometheus, so the release-wide rules must select the worker again.
+if helm template t "$CHART" "${BASE[@]}" --set networkPolicy.enabled=true "${HSW[@]}" "${MON[@]}" \
+     --set handoutSyncWorker.networkPolicy.enabled=false \
+     --show-only templates/networkpolicy.yaml >"$OUTFILE" 2>"$ERRFILE" \
+   && ! grep -q 'handout-sync-worker' "$OUTFILE" && grep -q 'allow-monitoring' "$OUTFILE"; then
+  echo "ok   [worker policy off: release-wide rules no longer exclude the worker]"
+else
+  echo "FAIL [worker policy off: release-wide rules no longer exclude the worker]: exclusion still rendered, or render failed"
+  FAILED=1
+fi
 assert_rendered_contains "cilium worker policy restricts ingress to the monitoring namespace" "$HSW_NP" \
   "k8s:io.cilium.k8s.namespace.labels.kubernetes.io/metadata.name" \
   --set handoutSyncWorker.enabled=true --set handoutSyncWorker.networkPolicy.cilium.enabled=true "${MON[@]}"
@@ -1088,12 +1125,19 @@ assert_refused "worker ingress refuses an empty monitoring namespace selector" \
 assert_refused "a zero handout_sync drain floor is refused" \
   "handoutSyncDrainMessagesPerMinute=0 must be above 0" \
   "${MON[@]}" --set monitoring.prometheusRules.handoutSyncDrainMessagesPerMinute=0
+# Codex R1 (PR #1181): `default 3` read a deliberate 0 as unset.
+assert_rendered_contains "a zero handout_sync DLQ growth threshold is kept" templates/prometheus-rules.yaml \
+  'queue="handout_sync_dlq"})[1h:5m]) > 0' \
+  "${MON[@]}" --set monitoring.prometheusRules.handoutSyncDlqGrowthPerHour=0
+assert_rendered_contains "handout_sync DLQ growth threshold defaults to 3 when unset" templates/prometheus-rules.yaml \
+  'queue="handout_sync_dlq"})[1h:5m]) > 3' \
+  "${MON[@]}" --set monitoring.prometheusRules.handoutSyncDlqGrowthPerHour=null
 assert_refused "a zero /work usage ratio is refused" \
   "handoutSyncWorkUsageRatio=0 must be in (0, 1]" \
   "${MON[@]}" --set monitoring.prometheusRules.handoutSyncWorkUsageRatio=0
 assert_refused "a /work usage ratio at or below the cache eviction mark is refused" \
   "is not above handoutSyncWorker.workEvictPercent" \
-  "${HSW[@]}" "${MON[@]}" --set monitoring.prometheusRules.handoutSyncWorkUsageRatio=0.7
+  "${HSW[@]}" "${MON[@]}" --set monitoring.prometheusRules.handoutSyncWorkUsageRatio=0.6
 assert_rendered_contains "worker ephemeral-storage request is derived from /work + /tmp" "$HSW_T" \
   "ephemeral-storage: 20736Mi" "${HSW[@]}"
 assert_refused "a hand-set ephemeral-storage request is refused" \
@@ -1108,6 +1152,28 @@ assert_refused "worker refuses INJECT_DLQ_FAILURE in extraEnv" \
   "handoutSyncWorker.extraEnv must not set INJECT_DLQ_FAILURE" \
   "${HSW[@]}" --set 'handoutSyncWorker.extraEnv[0].name=INJECT_DLQ_FAILURE' \
   --set-string 'handoutSyncWorker.extraEnv[0].value=1'
+# Codex R2 (PR #1181): extraEnv cannot override chart-managed vars validated by
+# coherence checks, storage sizes must be positive whole Gi/Mi, and maxRepoKib
+# must be a positive integer.
+assert_refused "worker refuses chart-managed HANDOUT_SYNC_CONCURRENCY in extraEnv" \
+  "handoutSyncWorker.extraEnv must not set chart-managed HANDOUT_SYNC_CONCURRENCY" \
+  "${HSW[@]}" --set 'handoutSyncWorker.extraEnv[0].name=HANDOUT_SYNC_CONCURRENCY' \
+  --set-string 'handoutSyncWorker.extraEnv[0].value=8'
+assert_refused "worker refuses fractional tmpSizeLimit (0.5Gi)" \
+  "handoutSyncWorker.tmpSizeLimit=\"0.5Gi\" must be a positive whole number of Gi or Mi" \
+  "${HSW[@]}" --set handoutSyncWorker.tmpSizeLimit=0.5Gi
+assert_refused "worker refuses fractional workSizeLimit (20.5Gi)" \
+  "handoutSyncWorker.workSizeLimit=\"20.5Gi\" must be a positive whole number of Gi or Mi" \
+  "${HSW[@]}" --set handoutSyncWorker.workSizeLimit=20.5Gi
+assert_refused "worker refuses zero maxRepoKib" \
+  "handoutSyncWorker.maxRepoKib=0 must be a positive integer" \
+  "${HSW[@]}" --set handoutSyncWorker.maxRepoKib=0
+assert_refused "worker refuses negative maxRepoKib" \
+  "handoutSyncWorker.maxRepoKib=-1 must be a positive integer" \
+  "${HSW[@]}" --set handoutSyncWorker.maxRepoKib=-1
+assert_refused "worker refuses non-numeric maxRepoKib" \
+  "handoutSyncWorker.maxRepoKib=abc must be a positive integer" \
+  "${HSW[@]}" --set-string handoutSyncWorker.maxRepoKib=abc
 echo "== edge-function envFrom Secrets are never mandatory =="
 assert_edge_envfrom_optional "edge-functions deployment envFrom is optional" \
   templates/edge-functions.yaml
@@ -2843,6 +2909,34 @@ MAINT_PROD_OVERLAY="$CHART/../../../prod-charts/values/values-prod.yaml"
 if [ -f "$MAINT_PROD_OVERLAY" ]; then
   assert_maintenance_posture "posture: prod-charts overlay (real production values)" \
     -f "$MAINT_PROD_OVERLAY" "${MAINT_PROD_PINS[@]}"
+fi
+
+# Codex R1 (PR #1181): the shipped overlays, with the worker on, must pass the
+# worker's concurrency-scaled disk budget (templates/handout-sync-worker.yaml).
+for vf in values-staging.yaml values-prod.yaml; do
+  pins=(); [ "$vf" = values-prod.yaml ] && pins=("${MAINT_PROD_PINS[@]}")
+  if helm template pawtograder "$CHART" -n pawtograder-prod -f "$CHART/examples/$vf" "${pins[@]}" \
+      --set handoutSyncWorker.enabled=true --show-only "$HSW_T" >"$OUTFILE" 2>"$ERRFILE" \
+     && grep -q 'name: HANDOUT_SYNC_CONCURRENCY' "$OUTFILE"; then
+    echo "ok   [shipped examples/$vf passes the worker disk budget]"
+  else
+    echo "FAIL [shipped examples/$vf passes the worker disk budget]: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"
+    FAILED=1
+  fi
+done
+# Codex R1 (PR #1181). validations.yaml refuses an in-window upgrade that would
+# CREATE a writer `down` never recorded (it would come up at 0 and `up` would not
+# restore it). That guard uses lookup, which `helm template` cannot exercise, so
+# pin its writer list to the script's instead: a tier in STABLE_WRITERS but not
+# in $stable (handout-sync-worker was) can be first enabled inside the window.
+VALIDATIONS_STABLE="$(awk '/\$stable := list/{p=1} p{print} p&&/-}}/{exit}' "$CHART/templates/validations.yaml" \
+  | grep -oE '"component" "[^"]+"' | awk -F'"' '{print $4}' | sort | tr '\n' ' ')"
+MAINT_STABLE="$(printf '%s\n' "${MAINT_WRITERS[@]}" | sort | tr '\n' ' ')"
+if [ -n "$MAINT_STABLE" ] && [ "$VALIDATIONS_STABLE" = "$MAINT_STABLE" ]; then
+  echo "ok   [validations.yaml \$stable writers match maintenance.sh STABLE_WRITERS]"
+else
+  echo "FAIL [validations.yaml \$stable writers match maintenance.sh STABLE_WRITERS]: chart=[$VALIDATIONS_STABLE] script=[$MAINT_STABLE]"
+  FAILED=1
 fi
 
 # Off is off: no marker, the HPA back, nothing suspended. (Byte-identity of the
