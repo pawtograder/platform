@@ -1,4 +1,7 @@
-import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
+import {
+  getDisplayedGradingTotalForStudent,
+  SubmissionReviewGradingDisplayFields
+} from "@/lib/getDisplayedGradingTotalForStudent";
 
 /**
  * One row of `get_student_submission_feedback`: a student's active submission for an assignment, or
@@ -33,6 +36,11 @@ export type GradedSubmissionSummary = {
   ordinal: number;
   isActive: boolean;
   relationToActive: SubmissionRelationToActive;
+  /**
+   * Whether the grading review is released. False means the feedback is only released comments on
+   * another review (a code walk), which the Grade tab does not show.
+   */
+  gradingReleased: boolean;
   /** Hand-graded total the student sees for this submission, or null when no score is released. */
   score: number | null;
   releasedAt: string | null;
@@ -42,7 +50,7 @@ export type AssignmentFeedbackSummary = {
   assignmentId: number;
   /** The assignment's point total, the denominator for a submission's grading score. */
   totalPoints: number | null;
-  active: { submissionId: number; ordinal: number; hasFeedback: boolean } | null;
+  active: { submissionId: number; ordinal: number; hasFeedback: boolean; assignmentGroupId?: number | null } | null;
   /** Every submission with released feedback, newest first by creation time. */
   graded: GradedSubmissionSummary[];
   /**
@@ -57,22 +65,33 @@ function isEmptyMap(value: unknown): boolean {
 }
 
 /**
- * The grading total to show. With a student, this is that student's total. Without one (staff
- * viewing a group submission whose profile_id is null), only an unsplit review has a single total
- * that applies to everyone; a split-graded review has no one score to show.
+ * The grading total to show for a review. With a student, this is that student's total. Without one
+ * (staff viewing a group submission whose profile_id is null), only an unsplit review has a single
+ * total that applies to everyone; a split-graded review has no one score to show, so this is null.
  */
-function gradingScore(row: StudentSubmissionFeedbackRow, privateProfileId: string | null | undefined): number | null {
-  if (!row.grading_review_released) return null;
-  const review = {
-    total_score: row.grading_total_score,
-    per_student_grading_totals: row.grading_per_student_grading_totals,
-    individual_scores: row.grading_individual_scores
-  };
+export function displayedGradingScore(
+  review: SubmissionReviewGradingDisplayFields | null | undefined,
+  privateProfileId: string | null | undefined
+): number | null {
+  if (!review) return null;
   if (privateProfileId) return getDisplayedGradingTotalForStudent(review, privateProfileId);
   if (isEmptyMap(review.per_student_grading_totals) && isEmptyMap(review.individual_scores)) {
     return typeof review.total_score === "number" && Number.isFinite(review.total_score) ? review.total_score : null;
   }
   return null;
+}
+
+/** The grading total to show for an RPC row, or null while its grading review is unreleased. */
+function gradingScore(row: StudentSubmissionFeedbackRow, privateProfileId: string | null | undefined): number | null {
+  if (!row.grading_review_released) return null;
+  return displayedGradingScore(
+    {
+      total_score: row.grading_total_score,
+      per_student_grading_totals: row.grading_per_student_grading_totals,
+      individual_scores: row.grading_individual_scores
+    },
+    privateProfileId
+  );
 }
 
 /**
@@ -134,7 +153,8 @@ export function summarizeStudentSubmissionFeedback(
       summary.active = {
         submissionId: row.submission_id,
         ordinal: row.ordinal,
-        hasFeedback: row.has_released_feedback
+        hasFeedback: row.has_released_feedback,
+        assignmentGroupId: row.assignment_group_id
       };
     }
     if (row.has_released_feedback) {
@@ -143,6 +163,7 @@ export function summarizeStudentSubmissionFeedback(
         ordinal: row.ordinal,
         isActive: row.is_active,
         relationToActive: relationToActive(row),
+        gradingReleased: row.grading_review_released,
         score: gradingScore(row, privateProfileId),
         releasedAt: row.grading_released_at
       };
