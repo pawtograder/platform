@@ -350,7 +350,16 @@ export async function createPushDirectSubmission(
       // duplicate would not.
       if (existingRejectionType) {
         try {
-          await removeRejectedSubmissionFiles(adminSupabase, existing.id);
+          if (existingRejectionType === "empty_submission") {
+            await withEmptySubmissionCleanupLease(
+              adminSupabase,
+              existing.id,
+              () => removeRejectedSubmissionFiles(adminSupabase, existing.id),
+              { skipIfNoFiles: true }
+            );
+          } else {
+            await removeRejectedSubmissionFiles(adminSupabase, existing.id);
+          }
         } catch (e) {
           scope.setTag("rejected_submission_file_cleanup_failed", String(existing.id));
           Sentry.captureException(e, scope);
@@ -420,7 +429,14 @@ export async function createPushDirectSubmission(
       // row is the durable marker that makes this recognisable.
       scope.setTag("push_direct_retry_failed_deactivation", String(existing.id));
       console.log(`Retrying the deactivation of rejected submission ${existing.id} for ${repoName}@${sha}`);
-      const deactivated = await restorePreviousThenRetire(adminSupabase, studentRepo, existing.id, scope, "deactivate");
+      const deactivated =
+        existingRejectionType === "empty_submission"
+          ? ((
+              await withEmptySubmissionCleanupLease(adminSupabase, existing.id, () =>
+                restorePreviousThenRetire(adminSupabase, studentRepo, existing.id, scope, "deactivate")
+              )
+            ).value ?? true)
+          : await restorePreviousThenRetire(adminSupabase, studentRepo, existing.id, scope, "deactivate");
       if (!deactivated) {
         throw new Error(
           `Rejected submission ${existing.id} for ${repoName}@${sha} is still active and could not be deactivated; ` +
@@ -1826,6 +1842,103 @@ async function markPushDirectSubmissionIncomplete(
     return false;
   }
   return true;
+}
+
+/**
+ * Serialize destructive `empty_submission` webhook cleanup with `RecoverEmptyRejections.ts` via a
+ * conditional CAS lease on the submission's `workflow_run_error` row.
+ *
+ * Both the webhook and the recovery script conditionally update the same `workflow_run_error` row
+ * (Postgres row-level lock), so cleanup and recovery cannot interleave:
+ * - if recovery claimed the row (`empty_submission_recovering`), the CAS matches 0 rows and this
+ *   throws a retryable error without touching `submission_files`;
+ * - if recovery already finished (`empty_submission_recovery_pending` or marker removed), this
+ *   returns `{ ran: false }` without deleting recovered files or deactivating the submission;
+ * - if this lease wins, recovery's CAS sees `cleanup_lease_id` set and refuses to start until the
+ *   lease is released (or expires after `INGESTION_STALE_MS`).
+ */
+export async function withEmptySubmissionCleanupLease<T>(
+  adminSupabase: SupabaseClient<Database>,
+  submissionId: number,
+  fn: () => Promise<T>,
+  opts?: { skipIfNoFiles?: boolean }
+): Promise<{ ran: boolean; value?: T }> {
+  if (opts?.skipIfNoFiles) {
+    const { data: existingFiles, error: fileCheckErr } = await adminSupabase
+      .from("submission_files")
+      .select("id")
+      .eq("submission_id", submissionId)
+      .limit(1);
+    if (fileCheckErr) throw fileCheckErr;
+    if (!existingFiles || existingFiles.length === 0) {
+      return { ran: false };
+    }
+  }
+
+  const { data: errRows, error: errLookup } = await adminSupabase
+    .from("workflow_run_error")
+    .select("id, data")
+    .eq("submission_id", submissionId);
+  if (errLookup) throw errLookup;
+
+  const emptyRow = (errRows ?? []).find(
+    (r) => (r.data as { error_type?: string } | null)?.error_type === "empty_submission"
+  );
+  if (!emptyRow) {
+    const recovering = (errRows ?? []).some(
+      (r) => (r.data as { error_type?: string } | null)?.error_type === EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE
+    );
+    if (recovering) {
+      throw new Error(`Submission ${submissionId} is currently being recovered; retry delivery later`);
+    }
+    return { ran: false };
+  }
+
+  const existingData =
+    emptyRow.data && typeof emptyRow.data === "object" && !Array.isArray(emptyRow.data)
+      ? ({ ...(emptyRow.data as Record<string, unknown>) } as Record<string, unknown>)
+      : {};
+  const prevLeaseId = typeof existingData.cleanup_lease_id === "string" ? existingData.cleanup_lease_id : null;
+  const prevLeasedAt =
+    typeof existingData.cleanup_leased_at === "string" ? Date.parse(existingData.cleanup_leased_at) : NaN;
+  if (prevLeaseId && Number.isFinite(prevLeasedAt) && Date.now() - prevLeasedAt < INGESTION_STALE_MS) {
+    throw new Error(`Submission ${submissionId} empty_submission cleanup already in progress; retry delivery later`);
+  }
+
+  const leaseId = crypto.randomUUID();
+  const leasedData = {
+    ...existingData,
+    cleanup_lease_id: leaseId,
+    cleanup_leased_at: new Date().toISOString()
+  };
+  let claimQuery = adminSupabase
+    .from("workflow_run_error")
+    .update({ data: leasedData as Database["public"]["Tables"]["workflow_run_error"]["Update"]["data"] })
+    .eq("id", emptyRow.id)
+    .eq("data->>error_type", "empty_submission");
+  claimQuery = prevLeaseId
+    ? claimQuery.eq("data->>cleanup_lease_id", prevLeaseId)
+    : claimQuery.is("data->>cleanup_lease_id", null);
+  const { data: claimed, error: claimErr } = await claimQuery.select("id");
+  if (claimErr) throw claimErr;
+  if (!claimed || claimed.length !== 1) {
+    throw new Error(`Submission ${submissionId} marker changed concurrently before cleanup; retry delivery later`);
+  }
+
+  try {
+    const value = await fn();
+    return { ran: true, value };
+  } finally {
+    const releasedData = { ...existingData };
+    delete releasedData.cleanup_lease_id;
+    delete releasedData.cleanup_leased_at;
+    await adminSupabase
+      .from("workflow_run_error")
+      .update({ data: releasedData as Database["public"]["Tables"]["workflow_run_error"]["Update"]["data"] })
+      .eq("id", emptyRow.id)
+      .eq("data->>error_type", "empty_submission")
+      .eq("data->>cleanup_lease_id", leaseId);
+  }
 }
 
 /**

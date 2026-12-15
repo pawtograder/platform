@@ -12,9 +12,13 @@ import { fakeSupabase, repositoryRow } from "./RepoPushFakeClient.ts";
 
 // PushDirectSubmission imports GitHubWrapper, which builds a GitHub App at import time and needs a non-empty key.
 Deno.env.set("GITHUB_PRIVATE_KEY_STRING", Deno.env.get("GITHUB_PRIVATE_KEY_STRING") || "test-placeholder-key");
-const { createPushDirectSubmission, EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE, resolvePusherStanding } = await import(
-  "./PushDirectSubmission.ts"
-);
+const {
+  createPushDirectSubmission,
+  EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE,
+  EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE,
+  resolvePusherStanding,
+  withEmptySubmissionCleanupLease
+} = await import("./PushDirectSubmission.ts");
 
 const FORGEJO_URL = "https://git.example.edu";
 
@@ -165,5 +169,115 @@ Deno.test(
     );
     assertEquals(deletedSubmissionFiles, false);
     assertEquals(scope.getScopeData().tags.push_direct_submission_skipped, "recovery_in_progress");
+  }
+);
+
+Deno.test(
+  "withEmptySubmissionCleanupLease: serializes cleanup against recovery claim and skips after recovery completes",
+  async () => {
+    function makeLeaseClient(rows: { id: number; submission_id: number; data: Record<string, unknown> }[]) {
+      const state = rows.map((r) => ({ ...r, data: { ...r.data } }));
+      const client = {
+        from(table: string) {
+          if (table === "submission_files") {
+            const q = {
+              select: () => q,
+              eq: () => q,
+              limit: () => Promise.resolve({ data: [{ id: 1 }], error: null })
+            };
+            return q;
+          }
+          if (table !== "workflow_run_error") throw new Error(`unexpected table ${table}`);
+          let mode: "select" | "update" = "select";
+          let patch: Record<string, unknown> = {};
+          const eqFilters: [string, unknown][] = [];
+          const isFilters: [string, unknown][] = [];
+          const matchRow = (r: { id: number; submission_id: number; data: Record<string, unknown> }) => {
+            for (const [col, val] of eqFilters) {
+              if (col.startsWith("data->>")) {
+                if (r.data[col.slice("data->>".length)] !== val) return false;
+              } else if ((r as Record<string, unknown>)[col] !== val) return false;
+            }
+            for (const [col, val] of isFilters) {
+              if (col.startsWith("data->>")) {
+                const k = col.slice("data->>".length);
+                if (val === null && r.data[k] !== undefined && r.data[k] !== null) return false;
+              }
+            }
+            return true;
+          };
+          const q = {
+            select() {
+              if (mode === "update") {
+                const matched = state.filter(matchRow);
+                for (const r of matched) Object.assign(r, patch);
+                return Promise.resolve({ data: matched.map((r) => ({ id: r.id })), error: null });
+              }
+              return q;
+            },
+            update(p: Record<string, unknown>) {
+              mode = "update";
+              patch = p;
+              return q;
+            },
+            eq(col: string, val: unknown) {
+              eqFilters.push([col, val]);
+              return q;
+            },
+            is(col: string, val: unknown) {
+              isFilters.push([col, val]);
+              return q;
+            },
+            then(resolve: (v: { data: unknown[]; error: null }) => void) {
+              if (mode === "update") {
+                const matched = state.filter(matchRow);
+                for (const r of matched) Object.assign(r, patch);
+                return Promise.resolve({ data: matched, error: null }).then(resolve);
+              }
+              return Promise.resolve({ data: state.filter(matchRow), error: null }).then(resolve);
+            }
+          };
+          return q;
+        }
+      };
+      // deno-lint-ignore no-explicit-any
+      return { client: client as any, state };
+    }
+
+    // 1. Recovery already claimed the row -> throws retryable error without running cleanup.
+    let ran = false;
+    const recovering = makeLeaseClient([
+      { id: 1, submission_id: 99, data: { error_type: EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE } }
+    ]);
+    await assertRejects(
+      () =>
+        withEmptySubmissionCleanupLease(recovering.client, 99, async () => {
+          ran = true;
+        }),
+      Error,
+      "currently being recovered"
+    );
+    assertEquals(ran, false);
+
+    // 2. Recovery already finished -> skips cleanup cleanly without touching files.
+    const pending = makeLeaseClient([
+      { id: 1, submission_id: 99, data: { error_type: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE } }
+    ]);
+    const resPending = await withEmptySubmissionCleanupLease(pending.client, 99, async () => {
+      ran = true;
+    });
+    assertEquals(resPending.ran, false);
+    assertEquals(ran, false);
+
+    // 3. Unclaimed empty_submission -> acquires lease during fn and releases afterward.
+    const normal = makeLeaseClient([{ id: 1, submission_id: 99, data: { error_type: "empty_submission" } }]);
+    let leaseDuringFn: unknown = null;
+    const resNormal = await withEmptySubmissionCleanupLease(normal.client, 99, async () => {
+      leaseDuringFn = normal.state[0].data.cleanup_lease_id;
+      return "cleaned";
+    });
+    assertEquals(resNormal, { ran: true, value: "cleaned" });
+    assertEquals(typeof leaseDuringFn, "string");
+    assertEquals(normal.state[0].data.cleanup_lease_id, undefined);
   }
 );

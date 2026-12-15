@@ -14,30 +14,32 @@
  * `empty_submission` row as final, and it skips any push that is no longer the branch head.
  *
  * What it does, for one assignment:
- *   1. Finds every push-direct submission (run_number = run_attempt = 0) carrying an
+ *   1. Finds every completed push-direct submission (run_number = run_attempt = 0) carrying an
  *      `empty_submission` rejection (or an interrupted recovery marker from an earlier run),
- *      grouped by submitter and ordered by ordinal (= push order).
+ *      grouped by submitter and ordered by ordinal (= push order). Rows with `ingestion_pending`
+ *      still true are deferred until their original webhook delivery settles.
  *   2. Re-evaluates each against the CURRENT `submissionFiles` and handout hashes. Fix the config
  *      before running this. Every recorded handout revision is rehashed under the current globs
  *      (the grader-repo push only reseeds the latest one); with --apply, stale rows are rewritten.
- *   3. With --apply, verifies the zip in memory (size limits + handout hash), transitions the
- *      rejection marker to private `empty_submission_recovering` (so concurrent webhook deliveries
- *      neither strip files nor promote mid-ingest), re-ingests into the SAME submission row
- *      (preserving ordinal, created_at and grading review), clears `is_empty_submission` and
- *      `ingestion_pending`, and advances the marker to private `empty_submission_recovery_pending`
- *      (so webhook deliveries treat the row as complete and a retry never clears completed files).
+ *   3. With --apply, verifies the zip in memory (size limits + handout hash), acquires an exclusive
+ *      conditional CAS claim on the `workflow_run_error` row (`empty_submission_recovering`,
+ *      mutually exclusive with concurrent recovery runs and webhook cleanup leases), re-ingests into
+ *      the SAME submission row (preserving ordinal, created_at and grading review), clears
+ *      `is_empty_submission` (asserting `ingestion_pending = false`), and advances the marker to
+ *      private `empty_submission_recovery_pending` (so webhook deliveries treat the row as complete
+ *      and a retry never clears completed files).
  *   4. With --apply, makes each affected submitter's newest gradeable push active when recovery
  *      uncovers a newer push or replaces a non-gradeable active row (none, rejected, or fileless
  *      manual stub), while preserving intentional activations of earlier accepted commits (e.g. a
  *      force-push revert or manual staff selection) and deferring if an active push is currently
- *      `ingestion_pending`. The swap runs in one transaction through `submission_promote_to_active`
- *      (with conditional CAS against the observed active row so concurrent newer pushes or manual
- *      activations are never overwritten, and so the deferred deactivation trigger moves/reopens
- *      review assignments and unreleases any reopened grading review). Individual activation is
- *      skipped if the student has since moved into an assignment group.
- *   5. Only after activation reconciliation succeeds does it delete the private
- *      `empty_submission_recovery_pending` markers, so any failure or interruption before
- *      completion leaves the submitter discoverable on re-run without re-deleting completed files.
+ *      `ingestion_pending`. The swap persists its expected active submission id before running in
+ *      one transaction through `submission_promote_to_active` (conditional CAS under the full
+ *      submitter lock order, firing the deferred deactivation trigger with `successor_is_active`
+ *      to move/reopen review assignments and unrelease any reopened grading review). Individual
+ *      activation is skipped if the student has since moved into an assignment group.
+ *   5. Marks `reconciliation_completed` on the recovery-pending markers and deletes them only after
+ *      reconciliation succeeds, so retrying failed marker cleanup never re-runs activation or
+ *      overwrites an intervening manual activation.
  *
  * Deadlines are not re-checked: the webhook applies its deadline gate before inserting, so every
  * row this script touches was already on time when it was pushed.
@@ -96,10 +98,19 @@ const REJECTION_ERROR_TYPES = new Set(["file_too_large", "submission_too_large",
 const NON_EMPTY_REJECTION_TYPES = new Set(["file_too_large", "submission_too_large", "after_due_date"]);
 const BLOCKING_ERROR_TYPES = new Set([...REJECTION_ERROR_TYPES, EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE]);
 
+/** Matches INGESTION_STALE_MS in PushDirectSubmission.ts: live claims/leases younger than this are not stolen. */
+export const RECOVERY_CLAIM_STALE_MS = 10 * 60 * 1000;
+
 export type RecoveryMarkerState =
   | "empty_submission"
   | typeof EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE
   | typeof EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE;
+
+export type CandidateMarkerInfo = {
+  state: RecoveryMarkerState;
+  reconciliationCompleted: boolean;
+  expectedActiveSubmissionId?: number | null;
+};
 
 export type Submission = Pick<
   Database["public"]["Tables"]["submissions"]["Row"],
@@ -113,7 +124,9 @@ export type Submission = Pick<
   | "is_active"
   | "is_not_graded"
   | "created_at"
->;
+> & {
+  ingestion_pending?: boolean;
+};
 
 /** PostgREST caps every response at max_rows (1000), silently. Page anything that can exceed it. */
 const PAGE_SIZE = 1000;
@@ -182,9 +195,20 @@ async function chunkedIn<T>(ids: number[], fetch: (chunk: number[]) => Promise<T
   return out;
 }
 
-/** Map of submission id -> set of workflow_run_error `data.error_type` values on that submission. */
-async function loadErrorTypes(supabase: SupabaseClient<Database>, ids: number[]): Promise<Map<number, Set<string>>> {
-  const rows = await chunkedIn(ids, (chunk) =>
+type WorkflowErrorRow = {
+  id: number;
+  submission_id: number | null;
+  data: Json | null;
+};
+
+function asDataObject(data: Json | null): Record<string, Json | undefined> {
+  return data && typeof data === "object" && !Array.isArray(data)
+    ? ({ ...(data as Record<string, Json | undefined>) } as Record<string, Json | undefined>)
+    : {};
+}
+
+async function loadWorkflowErrorRows(supabase: SupabaseClient<Database>, ids: number[]): Promise<WorkflowErrorRow[]> {
+  return await chunkedIn(ids, (chunk) =>
     fetchAll((from, to) =>
       supabase
         .from("workflow_run_error")
@@ -194,10 +218,18 @@ async function loadErrorTypes(supabase: SupabaseClient<Database>, ids: number[])
         .range(from, to)
     )
   );
+}
+
+/** Map of submission id -> set of blocking error types (rejections or in-progress recovery). */
+async function loadBlockingErrors(
+  supabase: SupabaseClient<Database>,
+  ids: number[]
+): Promise<Map<number, Set<string>>> {
+  const rows = await loadWorkflowErrorRows(supabase, ids);
   const out = new Map<number, Set<string>>();
   for (const r of rows) {
     const t = (r.data as { error_type?: string } | null)?.error_type;
-    if (!r.submission_id || !t) continue;
+    if (!r.submission_id || !t || !BLOCKING_ERROR_TYPES.has(t)) continue;
     let set = out.get(r.submission_id);
     if (!set) {
       set = new Set();
@@ -208,27 +240,13 @@ async function loadErrorTypes(supabase: SupabaseClient<Database>, ids: number[])
   return out;
 }
 
-/** Map of submission id -> set of blocking error types (rejections or in-progress recovery). */
-async function loadBlockingErrors(
-  supabase: SupabaseClient<Database>,
-  ids: number[]
-): Promise<Map<number, Set<string>>> {
-  const all = await loadErrorTypes(supabase, ids);
-  const out = new Map<number, Set<string>>();
-  for (const [subId, types] of all) {
-    const blocking = new Set([...types].filter((t) => BLOCKING_ERROR_TYPES.has(t)));
-    if (blocking.size > 0) out.set(subId, blocking);
-  }
-  return out;
-}
-
 function hasBlockingError(errors: Map<number, Set<string>>, submissionId: number): boolean {
   const set = errors.get(submissionId);
   return set !== undefined && set.size > 0;
 }
 
 /**
- * Determine whether a submission's workflow_run_error types make it a recovery candidate, and which
+ * Determine whether a submission's workflow_run_error rows make it a recovery candidate, and which
  * stage it is in. Rows carrying another permanent rejection (e.g. `after_due_date`, `too_large`)
  * are excluded.
  */
@@ -243,31 +261,157 @@ export function classifyCandidateMarker(types: Set<string> | undefined): Recover
   return null;
 }
 
-/** Transition matching `workflow_run_error` rows for a submission to a new `data.error_type` and privacy flag. */
-async function transitionMarkerState(
+function extractCandidateInfo(rows: WorkflowErrorRow[]): CandidateMarkerInfo | null {
+  const types = new Set<string>();
+  let reconciliationCompleted = true;
+  let hasPendingRow = false;
+  let expectedActiveSubmissionId: number | null | undefined = undefined;
+  for (const r of rows) {
+    const d = asDataObject(r.data);
+    const t = typeof d.error_type === "string" ? d.error_type : undefined;
+    if (!t) continue;
+    types.add(t);
+    if (t === EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE) {
+      hasPendingRow = true;
+      if (d.reconciliation_completed !== true) reconciliationCompleted = false;
+      if (typeof d.expected_active_submission_id === "number") {
+        expectedActiveSubmissionId = d.expected_active_submission_id;
+      }
+    }
+  }
+  const state = classifyCandidateMarker(types);
+  if (!state) return null;
+  return {
+    state,
+    reconciliationCompleted:
+      state === EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE && hasPendingRow && reconciliationCompleted,
+    expectedActiveSubmissionId
+  };
+}
+
+type RecoveryClaim = {
+  rowId: number;
+  runId: string;
+  baseData: Record<string, Json | undefined>;
+};
+
+/**
+ * Acquire an exclusive conditional CAS claim on the submission's `workflow_run_error` row before
+ * modifying files. Serializes against both concurrent `--apply` runs and `PushDirectSubmission.ts`
+ * webhook cleanup leases (`cleanup_lease_id`) through Postgres's row lock on `workflow_run_error`.
+ */
+async function claimForRecovery(
   supabase: SupabaseClient<Database>,
   submissionId: number,
-  fromTypes: ReadonlySet<string>,
-  toType: RecoveryMarkerState,
-  isPrivate: boolean
-): Promise<void> {
+  runId: string,
+  nowMs: number
+): Promise<RecoveryClaim> {
   const rows = await fetchAll((from, to) =>
     supabase.from("workflow_run_error").select("id, data").eq("submission_id", submissionId).order("id").range(from, to)
   );
+  const candidate = rows.find((r) => {
+    const t = asDataObject(r.data).error_type;
+    return t === "empty_submission" || t === EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE;
+  });
+  if (!candidate) {
+    throw new Error(
+      `Submission ${submissionId} has no claimable empty_submission marker (already recovered or changed concurrently)`
+    );
+  }
+  const existingData = asDataObject(candidate.data);
+  const currentType = existingData.error_type as string;
+
+  const prevLeaseId = typeof existingData.cleanup_lease_id === "string" ? existingData.cleanup_lease_id : null;
+  const prevLeasedAt =
+    typeof existingData.cleanup_leased_at === "string" ? Date.parse(existingData.cleanup_leased_at) : NaN;
+  if (prevLeaseId && Number.isFinite(prevLeasedAt) && nowMs - prevLeasedAt < RECOVERY_CLAIM_STALE_MS) {
+    throw new Error(`Submission ${submissionId} is currently held by webhook cleanup; retry after cleanup completes`);
+  }
+
+  const prevRunId = typeof existingData.recovery_run_id === "string" ? existingData.recovery_run_id : null;
+  const prevClaimedAt =
+    typeof existingData.recovery_claimed_at === "string" ? Date.parse(existingData.recovery_claimed_at) : NaN;
+  if (
+    currentType === EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE &&
+    prevRunId !== runId &&
+    Number.isFinite(prevClaimedAt) &&
+    nowMs - prevClaimedAt < RECOVERY_CLAIM_STALE_MS
+  ) {
+    throw new Error(
+      `Submission ${submissionId} recovery claim is held by another live run (${prevRunId ?? "unknown"})`
+    );
+  }
+
+  const baseData: Record<string, Json | undefined> = { ...existingData };
+  delete baseData.cleanup_lease_id;
+  delete baseData.cleanup_leased_at;
+  delete baseData.recovery_run_id;
+  delete baseData.recovery_claimed_at;
+  delete baseData.reconciliation_completed;
+  delete baseData.expected_active_submission_id;
+
+  const claimedData: Record<string, Json | undefined> = {
+    ...baseData,
+    error_type: EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE,
+    recovery_run_id: runId,
+    recovery_claimed_at: new Date(nowMs).toISOString()
+  };
+
+  let q = supabase
+    .from("workflow_run_error")
+    .update({ is_private: true, data: claimedData })
+    .eq("id", candidate.id)
+    .eq("data->>error_type", currentType);
+  q = prevLeaseId ? q.eq("data->>cleanup_lease_id", prevLeaseId) : q.is("data->>cleanup_lease_id", null);
+  q = prevRunId ? q.eq("data->>recovery_run_id", prevRunId) : q.is("data->>recovery_run_id", null);
+
+  const { data: updated, error } = await q.select("id");
+  if (error) throw error;
+  if (!updated || updated.length !== 1) {
+    throw new Error(`Submission ${submissionId} marker changed concurrently before recovery claim succeeded`);
+  }
+  return { rowId: candidate.id, runId, baseData };
+}
+
+/** Finalize or restore a claimed marker row, conditioned on still owning `claim.runId`. */
+async function releaseRecoveryClaim(
+  supabase: SupabaseClient<Database>,
+  claim: RecoveryClaim,
+  toType: "empty_submission" | typeof EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE,
+  isPrivate: boolean
+): Promise<void> {
+  const nextData: Record<string, Json | undefined> = {
+    ...claim.baseData,
+    error_type: toType
+  };
+  const { data: updated, error } = await supabase
+    .from("workflow_run_error")
+    .update({ is_private: isPrivate, data: nextData })
+    .eq("id", claim.rowId)
+    .eq("data->>error_type", EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE)
+    .eq("data->>recovery_run_id", claim.runId)
+    .select("id");
+  if (error) throw error;
+  if (!updated || updated.length !== 1) {
+    throw new Error(`Lost recovery claim on workflow_run_error ${claim.rowId} before transitioning to ${toType}`);
+  }
+}
+
+/** Update fields on `empty_submission_recovery_pending` markers for a set of submissions. */
+async function patchRecoveryPendingMarkers(
+  supabase: SupabaseClient<Database>,
+  submissionIds: number[],
+  patch: Record<string, Json>
+): Promise<void> {
+  const rows = await loadWorkflowErrorRows(supabase, submissionIds);
   for (const row of rows) {
-    const existingData =
-      row.data && typeof row.data === "object" && !Array.isArray(row.data)
-        ? (row.data as Record<string, Json | undefined>)
-        : {};
-    const currentType = typeof existingData.error_type === "string" ? existingData.error_type : undefined;
-    if (!currentType || !fromTypes.has(currentType)) continue;
+    const existingData = asDataObject(row.data);
+    if (existingData.error_type !== EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE) continue;
     const { error } = await supabase
       .from("workflow_run_error")
-      .update({
-        is_private: isPrivate,
-        data: { ...existingData, error_type: toType }
-      })
-      .eq("id", row.id);
+      .update({ data: { ...existingData, ...patch } })
+      .eq("id", row.id)
+      .eq("data->>error_type", EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE);
     if (error) throw error;
   }
 }
@@ -314,12 +458,11 @@ export type RecoverOneContext = {
   matcher: (p: string) => boolean;
   handoutHashes: Set<string>;
   apply: boolean;
+  runId?: string;
+  now?: () => number;
   cloneRepo?: (repo: string, sha: string, scope: Sentry.Scope) => Promise<Buffer>;
   zipLimits?: ZipSizeLimits;
 };
-
-const INGESTIBLE_MARKER_TYPES = new Set(["empty_submission", EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE]);
-const RECOVERING_MARKER_TYPES = new Set([EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE]);
 
 export async function recoverOne(
   supabase: SupabaseClient<Database>,
@@ -327,6 +470,14 @@ export async function recoverOne(
   ctx: RecoverOneContext,
   markerState: RecoveryMarkerState = "empty_submission"
 ): Promise<Outcome> {
+  // Never recover a row whose original push-direct ingestion/retirement is still pending:
+  // PushDirectSubmission writes the error before retiring and may still delete/unlink the row.
+  if (sub.ingestion_pending) {
+    throw new Error(
+      `Submission ${sub.id} still has ingestion_pending = true; wait for original push-direct delivery to settle`
+    );
+  }
+
   // Already completely re-ingested in an earlier interrupted run (awaiting activation or marker
   // cleanup). Resume without deleting or rewriting files, preserving file IDs and never leaving an
   // already-activated submission fileless.
@@ -339,22 +490,26 @@ export async function recoverOne(
   scope.setTag("submission_id", String(sub.id));
   const clone = ctx.cloneRepo ?? cloneRepository;
   const zipBuffer = await clone(sub.repository!, sub.sha!, scope);
+  const runId = ctx.runId ?? crypto.randomUUID();
+  const nowMs = (ctx.now ?? Date.now)();
 
-  // Pre-classify in memory with the exact ingestion size limits before touching DB state.
+  // Pre-classify in memory with the exact ingestion size limits before claiming or touching DB.
   try {
     const hash = await computeEmptyCheckHashFromZip(zipBuffer, ctx.matcher, ctx.zipLimits);
     if (hash !== null && ctx.handoutHashes.has(hash)) {
       if (ctx.apply && markerState === EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE) {
+        const claim = await claimForRecovery(supabase, sub.id, runId, nowMs);
         await clearFiles(supabase, sub.id);
-        await transitionMarkerState(supabase, sub.id, RECOVERING_MARKER_TYPES, "empty_submission", false);
+        await releaseRecoveryClaim(supabase, claim, "empty_submission", false);
       }
       return "still_empty";
     }
   } catch (e) {
     if (e instanceof SubmissionTooLargeError || e instanceof SubmissionFileTooLargeError) {
       if (ctx.apply && markerState === EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE) {
+        const claim = await claimForRecovery(supabase, sub.id, runId, nowMs);
         await clearFiles(supabase, sub.id);
-        await transitionMarkerState(supabase, sub.id, RECOVERING_MARKER_TYPES, "empty_submission", false);
+        await releaseRecoveryClaim(supabase, claim, "empty_submission", false);
       }
       return "too_large";
     }
@@ -365,17 +520,9 @@ export async function recoverOne(
     return "would_recover";
   }
 
-  // Mark recovery in progress BEFORE rewriting files so concurrent PushDirectSubmission deliveries
-  // neither call removeRejectedSubmissionFiles nor promote a half-written row.
-  if (markerState !== EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE) {
-    await transitionMarkerState(
-      supabase,
-      sub.id,
-      INGESTIBLE_MARKER_TYPES,
-      EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE,
-      true
-    );
-  }
+  // Acquire exclusive CAS claim BEFORE clearing or writing files. Fails closed if another live
+  // recovery run, webhook cleanup lease, or completed recovery already touched this marker.
+  const claim = await claimForRecovery(supabase, sub.id, runId, nowMs);
 
   // Leftovers from an interrupted run would collide with the re-ingest.
   await clearFiles(supabase, sub.id);
@@ -396,7 +543,7 @@ export async function recoverOne(
     // Ingestion rolls back its own partial writes on failure; restore the rejection marker on
     // size-limit rejections so the row remains an explained rejection.
     if (e instanceof SubmissionTooLargeError || e instanceof SubmissionFileTooLargeError) {
-      await transitionMarkerState(supabase, sub.id, RECOVERING_MARKER_TYPES, "empty_submission", false);
+      await releaseRecoveryClaim(supabase, claim, "empty_submission", false);
       return "too_large";
     }
     throw e;
@@ -404,26 +551,27 @@ export async function recoverOne(
   if (isEmpty !== false) {
     // Still identical to the handout (or the lookup failed): back to a fileless rejection.
     await clearFiles(supabase, sub.id);
-    await transitionMarkerState(supabase, sub.id, RECOVERING_MARKER_TYPES, "empty_submission", false);
+    await releaseRecoveryClaim(supabase, claim, "empty_submission", false);
     return isEmpty === true ? "still_empty" : "unknown";
   }
 
-  const { error: flagErr } = await supabase
+  // Only clear `is_empty_submission` when `ingestion_pending` is still false; never clear an
+  // incomplete marker that a concurrent webhook wrote.
+  const { data: updatedSub, error: flagErr } = await supabase
     .from("submissions")
-    .update({ is_empty_submission: false, ingestion_pending: false })
-    .eq("id", sub.id);
+    .update({ is_empty_submission: false })
+    .eq("id", sub.id)
+    .eq("ingestion_pending", false)
+    .select("id");
   if (flagErr) throw flagErr;
+  if (!updatedSub || updatedSub.length !== 1) {
+    throw new Error(`Submission ${sub.id} became ingestion_pending concurrently during recovery`);
+  }
 
   // Advance to private `empty_submission_recovery_pending`: webhooks no longer see a rejection
   // (so redeliveries never strip files or deactivate the row), while retries still discover the
   // submitter and resume directly at activation / marker cleanup without clearing completed files.
-  await transitionMarkerState(
-    supabase,
-    sub.id,
-    RECOVERING_MARKER_TYPES,
-    EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE,
-    true
-  );
+  await releaseRecoveryClaim(supabase, claim, EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE, true);
   return "recovered";
 }
 
@@ -440,11 +588,9 @@ export async function recoverOne(
  * - If the currently active submission is already a valid gradeable push and the newest gradeable
  *   push was NOT recovered by this script, keep the existing active submission untouched (preserves
  *   force-push reverts to earlier accepted commits and manual staff activations).
- * - Uses `submission_promote_to_active` in conditional mode (`p_expected_active_submission_id`) so
- *   demote + promote commit atomically under the full submitter lock order (firing the deferred
- *   deactivation trigger with `successor_is_active = true` to move/reopen review assignments and
- *   unrelease any reopened grading review) while refusing with `'superseded'` if a concurrent push
- *   or activation won the active slot after our scan.
+ * - Uses `submission_promote_to_active` in conditional mode (`p_expected_active_submission_id`),
+ *   persisting the expected active submission id before invoking the RPC so retries cannot undo an
+ *   intervening manual activation.
  * - Skips individual activation if the student has since moved into an assignment group (where
  *   `trg_guard_individual_active_when_in_group` forbids activating an individual row).
  */
@@ -454,7 +600,9 @@ export async function reconcileActive(
   sample: Submission,
   apply: boolean,
   /** Ids recovered in this run (dry-run or apply before marker cleanup). */
-  assumeRecovered: Set<number>
+  assumeRecovered: Set<number>,
+  /** Expected active submission id persisted from an earlier interrupted attempt, if any. */
+  persistedExpectedActiveId?: number | null
 ): Promise<ReconcileResult> {
   if (!sample.assignment_group_id && sample.profile_id) {
     const { data: membership, error: memberErr } = await supabase
@@ -503,7 +651,7 @@ export async function reconcileActive(
       : "none";
 
   // Never demote an active submission whose push-direct ingestion is still in progress.
-  if (current?.ingestion_pending && !assumeRecovered.has(current.id)) {
+  if (current?.ingestion_pending) {
     return {
       deferred: apply,
       message: `${apply ? "deferred" : "would defer"} activation (current active ${describe(current)} has ingestion_pending = true)`
@@ -511,10 +659,7 @@ export async function reconcileActive(
   }
 
   const isGradeable = (r: (typeof rows)[number]) =>
-    Boolean(r.sha) &&
-    !r.is_not_graded &&
-    (!r.ingestion_pending || assumeRecovered.has(r.id)) &&
-    !hasBlockingError(rejections, r.id);
+    Boolean(r.sha) && !r.is_not_graded && !r.ingestion_pending && !hasBlockingError(rejections, r.id);
 
   const desired = rows.find(isGradeable);
   if (!desired) return { deferred: false, message: `no gradeable push; active stays ${describe(current)}` };
@@ -533,12 +678,26 @@ export async function reconcileActive(
   const change = `active ${describe(current)} -> ${describe(desired)}`;
   if (!apply) return { deferred: false, message: `would set ${change}` };
 
-  // Conditional promotion via submission_promote_to_active: passing `current.id` demotes only that
-  // row, and passing `desired.id` when nothing is active requires an empty active slot. Any
-  // concurrent push or manual activation that took the active slot wins ('superseded').
+  // Reuse the expected active id persisted on an earlier interrupted attempt so a retry cannot
+  // overwrite an intervening manual activation. Otherwise persist it now before invoking the RPC.
+  const expectedActiveId =
+    persistedExpectedActiveId !== undefined && persistedExpectedActiveId !== null
+      ? persistedExpectedActiveId
+      : current
+        ? current.id
+        : desired.id;
+  if (persistedExpectedActiveId === undefined && assumeRecovered.has(desired.id)) {
+    await patchRecoveryPendingMarkers(supabase, [desired.id], {
+      expected_active_submission_id: expectedActiveId
+    });
+  }
+
+  // Conditional promotion via submission_promote_to_active: passing `expectedActiveId` demotes only
+  // that row (or requires an empty active slot when equal to `desired.id`). Any concurrent push or
+  // manual activation that took the active slot wins ('superseded').
   const { data: status, error } = await supabase.rpc("submission_promote_to_active", {
     p_submission_id: desired.id,
-    p_expected_active_submission_id: current ? current.id : desired.id
+    p_expected_active_submission_id: expectedActiveId
   });
   if (error) {
     if (!sample.assignment_group_id && error.code === "23514") {
@@ -562,7 +721,7 @@ export async function processSubmitter(
   rows: Submission[],
   ctx: RecoverOneContext,
   tally: Record<Outcome, number>,
-  markerStates?: Map<number, RecoveryMarkerState>
+  markerInfo?: Map<number, CandidateMarkerInfo>
 ): Promise<void> {
   let anyRetryableFailure = false;
   const recoveredIds = new Set<number>();
@@ -570,7 +729,8 @@ export async function processSubmitter(
   for (const sub of rows) {
     let outcome: Outcome;
     try {
-      outcome = await recoverOne(supabase, sub, ctx, markerStates?.get(sub.id) ?? "empty_submission");
+      const state = markerInfo?.get(sub.id)?.state ?? "empty_submission";
+      outcome = await recoverOne(supabase, sub, ctx, state);
     } catch (e) {
       outcome = "error";
       console.error(`  #${sub.ordinal} ${sub.id} ${sub.sha!.slice(0, 7)}: ${e instanceof Error ? e.message : e}`);
@@ -586,11 +746,32 @@ export async function processSubmitter(
     return;
   }
 
+  // If every candidate for this submitter already completed reconciliation in an earlier run and
+  // is only retrying failed marker cleanup, skip reconciliation so an intervening manual activation
+  // cannot be overwritten.
+  const onlyCleanupRetry =
+    rows.length > 0 &&
+    recoveredIds.size === rows.length &&
+    rows.every((r) => markerInfo?.get(r.id)?.reconciliationCompleted === true);
+
+  let persistedExpectedActiveId: number | null | undefined = undefined;
+  for (const r of rows) {
+    const persisted = markerInfo?.get(r.id)?.expectedActiveSubmissionId;
+    if (typeof persisted === "number") persistedExpectedActiveId = persisted;
+  }
+
   // Also run when nothing was recovered but a rejected row is active (activated by hand).
-  if (recoveredIds.size > 0 || rows.some((r) => r.is_active)) {
+  if (!onlyCleanupRetry && (recoveredIds.size > 0 || rows.some((r) => r.is_active))) {
     let result: ReconcileResult;
     try {
-      result = await reconcileActive(supabase, ctx.assignmentId, rows[0], ctx.apply, recoveredIds);
+      result = await reconcileActive(
+        supabase,
+        ctx.assignmentId,
+        rows[0],
+        ctx.apply,
+        recoveredIds,
+        persistedExpectedActiveId
+      );
     } catch (e) {
       tally.error++;
       console.error(`  activation: ${e instanceof Error ? e.message : e}`);
@@ -601,12 +782,17 @@ export async function processSubmitter(
       tally.error++;
       return;
     }
+  } else if (onlyCleanupRetry) {
+    console.log("  reconciliation already completed; retrying marker cleanup only");
   }
 
-  // Delete `empty_submission_recovery_pending` markers last, only after activation reconciliation
-  // succeeded, so any transient error or deferral leaves the submitter discoverable on re-run.
+  // Persist `reconciliation_completed` before deleting so a failed delete never re-runs activation
+  // on retry, then delete the private `empty_submission_recovery_pending` markers.
   if (ctx.apply && recoveredIds.size > 0) {
     try {
+      if (!onlyCleanupRetry) {
+        await patchRecoveryPendingMarkers(supabase, [...recoveredIds], { reconciliation_completed: true });
+      }
       await clearRecoveryPendingMarkers(supabase, [...recoveredIds]);
     } catch (e) {
       tally.error++;
@@ -688,6 +874,7 @@ async function currentHandoutHashes(
 
 async function main() {
   const opts = parseArgs(Deno.args);
+  const runId = crypto.randomUUID();
   const supabase = createClient<Database>(
     Deno.env.get("SUPABASE_URL") || "",
     Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "",
@@ -714,7 +901,7 @@ async function main() {
     const q = supabase
       .from("submissions")
       .select(
-        "id, class_id, profile_id, assignment_group_id, repository, sha, ordinal, is_active, is_not_graded, created_at"
+        "id, class_id, profile_id, assignment_group_id, repository, sha, ordinal, is_active, is_not_graded, ingestion_pending, created_at"
       )
       .eq("assignment_id", opts.assignmentId)
       .eq("run_number", 0)
@@ -726,16 +913,24 @@ async function main() {
       .order("id", { ascending: true })
       .range(from, to);
   });
-  const errorTypesBySub = await loadErrorTypes(
+  const errorRows = await loadWorkflowErrorRows(
     supabase,
     subs.map((s) => s.id)
   );
-  const markerStates = new Map<number, RecoveryMarkerState>();
+  const errorRowsBySub = new Map<number, WorkflowErrorRow[]>();
+  for (const r of errorRows) {
+    if (!r.submission_id) continue;
+    const list = errorRowsBySub.get(r.submission_id);
+    if (list) list.push(r);
+    else errorRowsBySub.set(r.submission_id, [r]);
+  }
+
+  const markerInfo = new Map<number, CandidateMarkerInfo>();
   const candidates: Submission[] = [];
   for (const s of subs) {
-    const state = classifyCandidateMarker(errorTypesBySub.get(s.id));
-    if (state) {
-      markerStates.set(s.id, state);
+    const info = extractCandidateInfo(errorRowsBySub.get(s.id) ?? []);
+    if (info) {
+      markerInfo.set(s.id, info);
       candidates.push(s);
     }
   }
@@ -761,7 +956,7 @@ async function main() {
   };
   for (const [key, rows] of bySubmitter) {
     console.log(`\n${rows[0].repository} (${key})`);
-    await processSubmitter(supabase, rows, { ...opts, handoutHashes, matcher }, tally, markerStates);
+    await processSubmitter(supabase, rows, { ...opts, runId, handoutHashes, matcher }, tally, markerInfo);
   }
 
   console.log(`\nSummary: ${JSON.stringify(tally)}`);
