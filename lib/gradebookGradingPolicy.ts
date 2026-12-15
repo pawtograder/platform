@@ -726,6 +726,7 @@ type ItemValue = {
 
 type Scenario = {
   name: "projection" | "base" | "earned";
+  activeModifierIds: Set<string>;
   rescues: Set<string>;
   dimensionDeltas: Map<string, number>;
   steps: { id: string; steps: number; maxIndex: number }[];
@@ -881,24 +882,52 @@ function thresholdLabel(item: ItemValue | undefined, op: string, value: number):
   return `≤ ${shown}`;
 }
 
+function dedupeNumbers(values: number[]): number[] {
+  const sorted = [...values].sort((a, b) => a - b);
+  const out: number[] = [];
+  for (const value of sorted) {
+    if (out.length === 0 || value - out[out.length - 1] > EPS) {
+      out.push(value);
+    }
+  }
+  return out;
+}
+
 /**
- * Candidate points for an unscaled continuous numeric range `[lower, upper]`: the endpoints,
+ * True when a scaled column's `max_score` extends above its highest scale entry (e.g. a 0–100
+ * numeric column with breakpoint labels at 0 and 50), so scores span the numeric range `[0, max_score]`.
+ * Discrete scales where `max_score <= max entry` (e.g. 0/1/2 skills) keep their exact entry values.
+ */
+function isBreakpointScaled(item: ItemValue): boolean {
+  if (!item.scale) return false;
+  const maxEntry = Math.max(...item.scale.entries.map((entry) => entry.value));
+  return item.maxScore > maxEntry + EPS;
+}
+
+function isContinuousItem(item: ItemValue): boolean {
+  return !item.scale || isBreakpointScaled(item);
+}
+
+function itemMaxScore(item: ItemValue): number {
+  const baseMax = item.scale
+    ? Math.max(item.maxScore, ...item.scale.entries.map((entry) => entry.value))
+    : Math.max(0, item.maxScore);
+  if (item.status === "improvable" && item.score !== null) return Math.max(baseMax, item.score);
+  return baseMax;
+}
+
+/**
+ * Candidate points for a continuous numeric range `[lower, upper]`: the endpoints,
  * every in-range predicate threshold, and one midpoint per open interval between consecutive
  * boundaries so overlapping exclusions (e.g. `!= 0` and `!= 1` on `[0, 1]`) find interior scores.
  */
 function numericDomainCandidates(lower: number, upper: number, thresholds: number[]): number[] {
   if (upper <= lower + EPS) return [lower];
-  const boundaries = [
+  const deduped = dedupeNumbers([
     lower,
     upper,
     ...thresholds.filter((value) => Number.isFinite(value) && value > lower + EPS && value < upper - EPS)
-  ].sort((a, b) => a - b);
-  const deduped: number[] = [];
-  for (const value of boundaries) {
-    if (deduped.length === 0 || value - deduped[deduped.length - 1] > EPS) {
-      deduped.push(value);
-    }
-  }
+  ]);
   const result = [...deduped];
   for (let i = 0; i + 1 < deduped.length; i++) {
     const a = deduped[i];
@@ -908,29 +937,38 @@ function numericDomainCandidates(lower: number, upper: number, thresholds: numbe
   return result;
 }
 
-/** Endpoints, equality boundaries, and interior midpoints for unscaled numeric items; scale entries for scaled items. */
+/**
+ * Endpoints, equality boundaries, and interior midpoints for numeric items (including scaled
+ * columns whose `max_score` extends above their scale entries); scale entries for discrete scaled items.
+ */
 function possibleScores(item: ItemValue, thresholds: number[]): number[] {
-  if (item.scale) return item.scale.entries.map((entry) => entry.value);
-  const max = Math.max(0, item.maxScore);
-  return numericDomainCandidates(0, max, thresholds);
+  if (item.scale && !isBreakpointScaled(item)) {
+    return item.scale.entries.map((entry) => entry.value);
+  }
+  const entryValues = item.scale ? item.scale.entries.map((entry) => entry.value) : [];
+  const max = Math.max(0, item.maxScore, ...entryValues);
+  const candidates = numericDomainCandidates(0, max, [...thresholds, ...entryValues]);
+  const belowZero = entryValues.filter((value) => value < -EPS);
+  return belowZero.length > 0 ? dedupeNumbers([...belowZero, ...candidates]) : candidates;
 }
 
 /** Candidate scores for an open item: an improvable item keeps its current score at worst. */
 function improvableScores(item: ItemValue, thresholds: number[]): number[] {
-  if (item.scale) {
+  if (item.scale && !isBreakpointScaled(item)) {
     const candidates = item.scale.entries.map((entry) => entry.value);
     if (item.status === "improvable" && item.score !== null) {
       const minScore = item.score;
-      return [minScore, ...candidates.filter((score) => score >= minScore - EPS)];
+      return dedupeNumbers([minScore, ...candidates.filter((score) => score >= minScore - EPS)]);
     }
     return candidates;
   }
-  const max = Math.max(0, item.maxScore);
+  const entryValues = item.scale ? item.scale.entries.map((entry) => entry.value) : [];
+  const max = Math.max(0, item.maxScore, ...entryValues);
   if (item.status === "improvable" && item.score !== null) {
     const minScore = item.score;
-    return numericDomainCandidates(minScore, Math.max(minScore, max), thresholds);
+    return numericDomainCandidates(minScore, Math.max(minScore, max), [...thresholds, ...entryValues]);
   }
-  return numericDomainCandidates(0, max, thresholds);
+  return possibleScores(item, thresholds);
 }
 
 type RetakeConstraint = {
@@ -1047,6 +1085,7 @@ function evalCountAtLeast(
   const { slugs } = ctx.expand(req.targets);
   let lockedMeets = 0;
   let improvableMeets = 0;
+  let guaranteedImprovableMeets = 0;
   let upcoming = 0;
   let freeUpgrades = 0;
   const budgetedUpgrades: string[] = [];
@@ -1055,10 +1094,14 @@ function evalCountAtLeast(
   for (const slug of slugs) {
     const item = items.get(slug)!;
     const meets = item.score !== null && compare(item.score, req.threshold.op, req.threshold.value);
-    const canMeet = () =>
-      improvableScores(item, [req.threshold.value]).some((score) =>
-        compare(score, req.threshold.op, req.threshold.value)
+    const scores = () => improvableScores(item, [req.threshold.value]);
+    const canMeet = () => scores().some((score) => compare(score, req.threshold.op, req.threshold.value));
+    const alwaysMeets = () => {
+      const candidates = scores();
+      return (
+        candidates.length > 0 && candidates.every((score) => compare(score, req.threshold.op, req.threshold.value))
       );
+    };
     switch (item.status) {
       case "excused":
         break;
@@ -1072,8 +1115,10 @@ function evalCountAtLeast(
         if (meets) lockedMeets++;
         break;
       case "improvable":
-        if (meets) improvableMeets++;
-        else if (canMeet()) {
+        if (meets) {
+          improvableMeets++;
+          if (alwaysMeets()) guaranteedImprovableMeets++;
+        } else if (canMeet()) {
           if (budgetTargets?.has(slug)) budgetedUpgrades.push(slug);
           else freeUpgrades++;
         }
@@ -1081,7 +1126,7 @@ function evalCountAtLeast(
     }
   }
   const current = lockedMeets + improvableMeets;
-  const worst = current;
+  const worst = lockedMeets + guaranteedImprovableMeets;
   const freeBest = current + upcoming + freeUpgrades;
   const best = freeBest + budgetedUpgrades.length;
   const upgradesNeeded = Math.max(0, req.min_count - freeBest);
@@ -1100,6 +1145,12 @@ function evalCountAtLeast(
     prescription = {
       tone: "danger",
       text: `✗ ${label}: at most ${best} of ${target} can reach ${meetsLabel}`,
+      source: "requirement"
+    };
+  } else if (current >= target) {
+    prescription = {
+      tone: "info",
+      text: `${label}: ${current}/${target} at ${meetsLabel} (not yet locked)`,
       source: "requirement"
     };
   } else {
@@ -1174,12 +1225,16 @@ function evalCountAtMost(
       }
       const scores = () => improvableScores(item, [value]);
       if (item.status === "upcoming") {
-        if (scores().some((score) => compare(score, op, value))) open++;
+        // Closing an upcoming item blank makes it missing, which always fails the slot.
+        open++;
         if (scores().every((score) => compare(score, op, value))) slot.fixedFail = true;
         continue;
       }
       const fails = compare(item.score!, op, value);
       if (!fails) {
+        if (item.status === "improvable" && scores().some((score) => compare(score, op, value))) {
+          open++;
+        }
         continue;
       }
       if (item.status === "locked" || scores().every((score) => compare(score, op, value))) slot.fixedFail = true;
@@ -1439,12 +1494,43 @@ function evalWeightedSum(
     const now = item.status === "missing" || item.score === null ? 0 : valueOf(item.score);
     const open = item.status === "upcoming" || item.status === "improvable";
     const thresholds = terms.flatMap((term) => (term.when ? [term.when.value] : []));
-    const best = open ? Math.max(now, ...improvableScores(item, thresholds).map(valueOf)) : now;
-    return { item, when: terms.length === 1 ? terms[0].when : undefined, now, gain: best - now };
+    let best = now;
+    let worst = now;
+    if (open) {
+      const candidateValues = improvableScores(item, thresholds).map(valueOf);
+      best = Math.max(now, ...candidateValues);
+      worst = item.status === "upcoming" ? Math.min(0, ...candidateValues) : Math.min(now, ...candidateValues);
+      if (item.status === "improvable" && item.score !== null && isContinuousItem(item)) {
+        // On any open interval (a, b) between sorted boundaries, `==` predicates do not hold and
+        // linear terms approach their infimum as score -> a+.
+        const upper = itemMaxScore(item);
+        const minScore = item.score;
+        const entryValues = item.scale ? item.scale.entries.map((entry) => entry.value) : [];
+        const boundaries = dedupeNumbers([
+          minScore,
+          upper,
+          ...[...thresholds, ...entryValues].filter((v) => Number.isFinite(v) && v > minScore + EPS && v < upper - EPS)
+        ]);
+        for (let i = 0; i + 1 < boundaries.length; i++) {
+          const a = boundaries[i];
+          const b = boundaries[i + 1];
+          if (b - a <= EPS) continue;
+          const rightLimit = terms.reduce((total, term) => {
+            if (term.when) {
+              if (term.when.op === ">=") return total + (a >= term.when.value - EPS ? term.points : 0);
+              return total;
+            }
+            return total + (term.points * a) / (item.maxScore > 0 ? item.maxScore : 1);
+          }, 0);
+          worst = Math.min(worst, rightLimit);
+        }
+      }
+    }
+    return { item, when: terms.length === 1 ? terms[0].when : undefined, now, worst, gain: best - now };
   });
   const current = contributions.reduce((a, t) => a + t.now, 0) + delta;
   const best = current + contributions.reduce((a, t) => a + t.gain, 0);
-  const worst = current;
+  const worst = contributions.reduce((a, t) => a + t.worst, 0) + delta;
   const target = req.min_total;
   const reachable = best >= target - EPS;
   const lockedIn = worst >= target - EPS;
@@ -1462,6 +1548,12 @@ function evalWeightedSum(
     prescription = {
       tone: "danger",
       text: `✗ ${label}: max ${formatMaxBelowTarget(best, target)} (need ${fmtNumber(target)})`,
+      source: "requirement"
+    };
+  } else if (current >= target - EPS) {
+    prescription = {
+      tone: "info",
+      text: `${label}: ${fmtNumber(current)}/${fmtNumber(target)} (not yet locked)`,
       source: "requirement"
     };
   } else {
@@ -1647,7 +1739,7 @@ function checkJointScoreAssignment(
       const reqs = slugReqs.get(slug) ?? [];
       reqs.push(req);
       slugReqs.set(slug, reqs);
-      const maxVal = item.scale ? Math.max(...item.scale.entries.map((e) => e.value)) : Math.max(0, item.maxScore);
+      const maxVal = itemMaxScore(item);
       if (req.kind === "count_at_least") {
         addThreshold(slug, req.threshold.value);
         if (req.threshold.op !== ">=" && !compare(maxVal, req.threshold.op, req.threshold.value)) {
@@ -1665,12 +1757,12 @@ function checkJointScoreAssignment(
           if (term.when) {
             addThreshold(slug, term.when.value);
             if (term.when.op === "==" && !compare(maxVal, "==", term.when.value)) nonMonotone.add(slug);
-          } else if (!item.scale && item.maxScore > 0 && ctx.expand([term.slug]).slugs.includes(slug)) {
+          } else if (isContinuousItem(item) && item.maxScore > 0 && ctx.expand([term.slug]).slugs.includes(slug)) {
             continuousAggregateSlugs.add(slug);
           }
         }
       } else if (req.kind === "weighted_avg_at_least") {
-        if (!item.scale && item.maxScore > 0) {
+        if (isContinuousItem(item) && item.maxScore > 0) {
           addThreshold(slug, (req.min_pct / 100) * item.maxScore);
           continuousAggregateSlugs.add(slug);
         }
@@ -1705,7 +1797,9 @@ function checkJointScoreAssignment(
   const verifyAssignment = (assigned: Map<string, ItemValue>, usedByBudget: Map<string, number>): boolean => {
     const residual = new Map<string, number>();
     for (const [budgetId, budget] of ctx.budgets) {
-      residual.set(budgetId, budget.capacity - (usedByBudget.get(budgetId) ?? 0));
+      const remaining = budget.capacity - (usedByBudget.get(budgetId) ?? 0);
+      if (remaining < 0) return false;
+      residual.set(budgetId, remaining);
     }
     const check = evalTierRequirements(ctx, tier, assigned, scenario, residual);
     if (!check.requirementsOk) return false;
@@ -1937,7 +2031,21 @@ function evaluateStudentPolicy(
   }
 
   // ---- resolve modifiers
-  const earnedEligibleById = new Map<string, boolean>();
+  type LiftingModifier = Exclude<GradebookModifierV1, z.infer<typeof CapSchema>>;
+  const modifierThresholdsFor = (modifier: LiftingModifier): number[] => {
+    const rounding = modifier.kind === "rescue" ? "none" : (modifier.rounding ?? "none");
+    return rounding === "nearest"
+      ? [modifier.earned_value - 0.5, modifier.earned_value, modifier.earned_value + 0.5]
+      : [modifier.earned_value];
+  };
+  const modifierMatchesScore = (modifier: LiftingModifier, score: number): boolean => {
+    const earnedOp = modifier.kind === "rescue" ? "==" : (modifier.earned_op ?? "==");
+    const rounding = modifier.kind === "rescue" ? "none" : (modifier.rounding ?? "none");
+    const normalized = rounding === "nearest" ? Math.round(score + EPS) : score;
+    return compare(normalized, earnedOp, modifier.earned_value);
+  };
+
+  const earnedGuaranteedById = new Map<string, boolean>();
   const resolved: ResolvedModifier[] = policy.modifiers.map((modifier) => {
     const sourceColumn = columnBySlug.get(modifier.source_column_slug);
     if (!sourceColumn) ctx.unknown.add(modifier.source_column_slug);
@@ -1950,6 +2058,7 @@ function evaluateStudentPolicy(
     let applicable = true;
     let eligible = true;
     let earnedEligible = true;
+    let sourceRemainsEarned = false;
 
     if (modifier.kind === "cap") {
       triggered = sourceScore !== null && compare(sourceScore, modifier.threshold_op, modifier.threshold_value);
@@ -1958,7 +2067,9 @@ function evaluateStudentPolicy(
         source.status !== "excused" &&
         !sourceColumn?.is_locked &&
         ((!source.scale && sourceColumn?.max_score == null && modifier.threshold_op.startsWith(">")) ||
-          possibleScores(source, []).some((score) => compare(score, modifier.threshold_op, modifier.threshold_value)));
+          possibleScores(source, [modifier.threshold_value]).some((score) =>
+            compare(score, modifier.threshold_op, modifier.threshold_value)
+          ));
       state = triggered ? "forfeited" : canTrigger ? "available" : "earned";
       if (!triggered && sourceScore !== null) {
         const v = sourceScore;
@@ -1979,11 +2090,10 @@ function evaluateStudentPolicy(
       const sourceHasBounds = Boolean(
         source && (source.scale || (sourceColumn?.max_score != null && sourceColumn.max_score > 0))
       );
+      const modifierThresholds = modifierThresholdsFor(modifier);
       const sourceCanReachEarned =
         !sourceHasBounds ||
-        improvableScores(source!, [modifier.earned_value]).some((s) =>
-          compare(normalizeSource(s), earnedOp, modifier.earned_value)
-        );
+        improvableScores(source!, modifierThresholds).some((s) => modifierMatchesScore(modifier, s));
       if (sourceScore !== null) {
         const effectiveSource = normalizeSource(sourceScore);
         if (compare(effectiveSource, earnedOp, modifier.earned_value)) state = "earned";
@@ -2001,6 +2111,13 @@ function evaluateStudentPolicy(
       } else {
         state = sourceClosed || !sourceCanReachEarned ? "forfeited" : "available";
       }
+      sourceRemainsEarned =
+        state === "earned" &&
+        (!source ||
+          source.status !== "improvable" ||
+          (!sourceHasBounds
+            ? earnedOp !== "=="
+            : improvableScores(source, modifierThresholds).every((s) => modifierMatchesScore(modifier, s))));
       if (modifier.kind === "rescue") {
         const target = baseItems.get(modifier.target_slug);
         if (!target) ctx.unknown.add(modifier.target_slug);
@@ -2042,8 +2159,9 @@ function evaluateStudentPolicy(
     if (override) {
       state = override;
       if (modifier.kind === "cap") triggered = override === "forfeited";
+      else sourceRemainsEarned = override === "earned";
     }
-    earnedEligibleById.set(modifier.id, earnedEligible);
+    earnedGuaranteedById.set(modifier.id, earnedEligible && sourceRemainsEarned);
     return {
       id: modifier.id,
       kind: modifier.kind,
@@ -2063,16 +2181,20 @@ function evaluateStudentPolicy(
 
   const lifts = (r: ResolvedModifier, include: (s: ModifierState) => boolean, forEarned = false) => {
     if (r.kind === "cap" || !include(r.state)) return false;
-    if (r.kind === "rescue")
-      return r.applicable && (forEarned ? (earnedEligibleById.get(r.id) ?? r.eligible) : r.eligible);
+    if (forEarned && !(earnedGuaranteedById.get(r.id) ?? false)) return false;
+    if (r.kind === "rescue") return r.applicable && r.eligible;
     return true;
   };
-  const buildScenario = (name: Scenario["name"], include: (s: ModifierState) => boolean): Scenario => {
-    const forEarned = name === "earned";
-    const scenario: Scenario = { name, rescues: new Set(), dimensionDeltas: new Map(), steps: [] };
+  const buildScenarioFromIds = (name: Scenario["name"], ids: ReadonlySet<string>): Scenario => {
+    const scenario: Scenario = {
+      name,
+      activeModifierIds: new Set(ids),
+      rescues: new Set(),
+      dimensionDeltas: new Map(),
+      steps: []
+    };
     for (const modifier of policy.modifiers) {
-      const r = resolvedById.get(modifier.id)!;
-      if (!lifts(r, include, forEarned)) continue;
+      if (!ids.has(modifier.id)) continue;
       if (modifier.kind === "rescue") scenario.rescues.add(modifier.id);
       else if (modifier.kind === "bonus_dimension") {
         scenario.dimensionDeltas.set(
@@ -2089,10 +2211,151 @@ function evaluateStudentPolicy(
     }
     return scenario;
   };
+  const buildScenario = (name: Scenario["name"], include: (s: ModifierState) => boolean): Scenario => {
+    const forEarned = name === "earned";
+    const ids = new Set<string>();
+    for (const modifier of policy.modifiers) {
+      if (lifts(resolvedById.get(modifier.id)!, include, forEarned)) ids.add(modifier.id);
+    }
+    return buildScenarioFromIds(name, ids);
+  };
   const includeProjection = (s: ModifierState) =>
     s === "earned" || (projectionMode === "assume_available" && s === "available");
 
-  const projection = runScenario(ctx, buildScenario("projection", includeProjection), false);
+  // Modifiers sharing a source_column_slug can stack in the projection only when a single
+  // attainable score on that source satisfies all of them simultaneously.
+  const buildProjectionScenarios = (): { scenarios: Scenario[]; truncated: boolean } => {
+    const activeLifting = policy.modifiers.filter(
+      (modifier): modifier is LiftingModifier =>
+        modifier.kind !== "cap" && lifts(resolvedById.get(modifier.id)!, includeProjection, false)
+    );
+    const bySource = new Map<string, LiftingModifier[]>();
+    for (const modifier of activeLifting) {
+      const list = bySource.get(modifier.source_column_slug) ?? [];
+      list.push(modifier);
+      bySource.set(modifier.source_column_slug, list);
+    }
+    const fixedIds = new Set<string>();
+    const choiceGroups: LiftingModifier[][][] = [];
+    for (const [sourceSlug, group] of bySource) {
+      if (group.length === 1) {
+        fixedIds.add(group[0].id);
+        continue;
+      }
+      const allOverridden = group.every((m) => resolvedById.get(m.id)!.overridden);
+      const allNaturallyEarned = group.every((m) => {
+        const r = resolvedById.get(m.id)!;
+        return !r.overridden && r.state === "earned";
+      });
+      if (allOverridden || allNaturallyEarned) {
+        for (const m of group) fixedIds.add(m.id);
+        continue;
+      }
+      const sourceColumn = columnBySlug.get(sourceSlug);
+      const source = baseItems.get(sourceSlug);
+      const forcedEarned = group.filter((m) => {
+        const r = resolvedById.get(m.id)!;
+        return r.overridden && r.state === "earned";
+      });
+      if (!source) {
+        for (const m of forcedEarned) fixedIds.add(m.id);
+        continue;
+      }
+      const thresholds = group.flatMap(modifierThresholdsFor);
+      const sourceHasBounds = Boolean(source.scale || (sourceColumn?.max_score != null && sourceColumn.max_score > 0));
+      const candidates = sourceHasBounds
+        ? source.status === "improvable"
+          ? improvableScores(source, thresholds)
+          : possibleScores(source, thresholds)
+        : numericDomainCandidates(
+            source.status === "improvable" && source.score !== null ? source.score : 0,
+            Math.max(source.status === "improvable" && source.score !== null ? source.score : 0, ...thresholds) + 1,
+            thresholds
+          );
+      const validCandidates =
+        forcedEarned.length > 0
+          ? candidates.filter((s) => forcedEarned.every((m) => modifierMatchesScore(m, s)))
+          : candidates;
+      if (validCandidates.length === 0) {
+        for (const m of forcedEarned) fixedIds.add(m.id);
+        continue;
+      }
+      const subsetMap = new Map<string, LiftingModifier[]>();
+      for (const s of validCandidates) {
+        const matched = group.filter((m) => modifierMatchesScore(m, s));
+        if (matched.length === 0) continue;
+        const key = matched.map((m) => m.id).join("\0");
+        if (!subsetMap.has(key)) subsetMap.set(key, matched);
+      }
+      const subsets = [...subsetMap.values()];
+      if (subsets.some((subset) => subset.length === group.length)) {
+        for (const m of group) fixedIds.add(m.id);
+        continue;
+      }
+      const hasRescue = group.some((m) => m.kind === "rescue");
+      const pruned = hasRescue
+        ? subsets
+        : subsets.filter((subset) => {
+            const ids = new Set(subset.map((m) => m.id));
+            return !subsets.some(
+              (other) => other.length > subset.length && [...ids].every((id) => other.some((o) => o.id === id))
+            );
+          });
+      if (pruned.length === 0) {
+        for (const m of forcedEarned) fixedIds.add(m.id);
+      } else if (pruned.length === 1) {
+        for (const m of pruned[0]) fixedIds.add(m.id);
+      } else {
+        const availCount = (subset: LiftingModifier[]) =>
+          subset.filter((m) => resolvedById.get(m.id)?.state === "available").length;
+        const firstOrder = (subset: LiftingModifier[]) =>
+          Math.min(...subset.map((m) => policy.modifiers.findIndex((p) => p.id === m.id)));
+        pruned.sort((a, b) => availCount(a) - availCount(b) || b.length - a.length || firstOrder(a) - firstOrder(b));
+        choiceGroups.push(pruned);
+      }
+    }
+    if (choiceGroups.length === 0) {
+      return { scenarios: [buildScenarioFromIds("projection", fixedIds)], truncated: false };
+    }
+    const MAX_MODIFIER_SCENARIOS = 128;
+    const scenarioIdSets: Set<string>[] = [];
+    let truncated = false;
+    const expandChoices = (idx: number, acc: Set<string>) => {
+      if (scenarioIdSets.length >= MAX_MODIFIER_SCENARIOS) {
+        truncated = true;
+        return;
+      }
+      if (idx === choiceGroups.length) {
+        scenarioIdSets.push(new Set(acc));
+        return;
+      }
+      for (const subset of choiceGroups[idx]) {
+        if (scenarioIdSets.length >= MAX_MODIFIER_SCENARIOS) {
+          truncated = true;
+          return;
+        }
+        const next = new Set(acc);
+        for (const m of subset) next.add(m.id);
+        expandChoices(idx + 1, next);
+      }
+    };
+    expandChoices(0, fixedIds);
+    return {
+      scenarios: scenarioIdSets.map((ids) => buildScenarioFromIds("projection", ids)),
+      truncated
+    };
+  };
+
+  const { scenarios: projectionScenarioSpecs, truncated: modifierSearchTruncated } = buildProjectionScenarios();
+  const projectionResults = projectionScenarioSpecs.map((spec) => runScenario(ctx, spec, false));
+  const availableLiftCount = (result: ScenarioResult) =>
+    [...result.scenario.activeModifierIds].filter((id) => resolvedById.get(id)?.state === "available").length;
+  const projection = projectionResults.reduce((best, candidate) => {
+    const bestIdx = best.steppedIndex === -1 ? Infinity : best.steppedIndex;
+    const candIdx = candidate.steppedIndex === -1 ? Infinity : candidate.steppedIndex;
+    if (candIdx !== bestIdx) return candIdx < bestIdx ? candidate : best;
+    return availableLiftCount(candidate) < availableLiftCount(best) ? candidate : best;
+  });
   const base = runScenario(
     ctx,
     buildScenario("base", () => false),
@@ -2105,7 +2368,7 @@ function evaluateStudentPolicy(
   );
 
   for (const r of resolved) {
-    r.applied = r.kind === "cap" ? r.triggered === true : lifts(r, includeProjection);
+    r.applied = r.kind === "cap" ? r.triggered === true : projection.scenario.activeModifierIds.has(r.id);
   }
 
   // ---- caps
@@ -2149,18 +2412,47 @@ function evaluateStudentPolicy(
     }
     return false;
   };
-  const nonStepLiftIds = resolved
-    .filter((r) => r.applied && (r.kind === "rescue" || r.kind === "bonus_dimension"))
-    .map((r) => r.id);
+  const scenarioIndeterminateForTier = (result: ScenarioResult, j: number): boolean =>
+    tierIsIndeterminate(result.tiers[j]) ||
+    viaIndeterminateStep(result, j) ||
+    (capIndex > 0 &&
+      j === capIndex &&
+      result.tiers.some((t, k) => k < capIndex && (tierIsIndeterminate(t) || viaIndeterminateStep(result, k))));
+
+  const selectProjectionForTier = (j: number): ScenarioResult => {
+    if (projectionResults.length === 1) return projection;
+    let best: ScenarioResult | null = null;
+    let bestRank = Infinity;
+    for (const candidate of projectionResults) {
+      const direct = candidate.tiers[j].direct;
+      const stepped = !direct && viaStep(candidate, j) !== -1;
+      const cappedFrom =
+        capIndex > 0 && j === capIndex && candidate.steppedIndex !== -1 && candidate.steppedIndex < capIndex;
+      const rank = direct ? 0 : stepped ? 1 : cappedFrom ? 2 : Infinity;
+      if (rank === Infinity) continue;
+      if (
+        best === null ||
+        rank < bestRank ||
+        (rank === bestRank && availableLiftCount(candidate) < availableLiftCount(best))
+      ) {
+        best = candidate;
+        bestRank = rank;
+      }
+    }
+    if (best) return best;
+    const indeterminate = projectionResults.find((candidate) => scenarioIndeterminateForTier(candidate, j));
+    return indeterminate ?? projection;
+  };
 
   const tiers: TierEvaluation[] = policy.tiers.map((tier, j) => {
-    const p = projection.tiers[j];
+    const pScenario = selectProjectionForTier(j);
+    const p = pScenario.tiers[j];
     const b = base.tiers[j];
-    const projectedStepFrom = p.direct ? -1 : viaStep(projection, j);
+    const projectedStepFrom = p.direct ? -1 : viaStep(pScenario, j);
     const earnedStepFrom = earned.tiers[j].lockedIn ? -1 : viaStep(earned, j, true);
     const cappedFromProjection =
-      capIndex > 0 && j === capIndex && projection.steppedIndex !== -1 && projection.steppedIndex < capIndex
-        ? projection.steppedIndex
+      capIndex > 0 && j === capIndex && pScenario.steppedIndex !== -1 && pScenario.steppedIndex < capIndex
+        ? pScenario.steppedIndex
         : -1;
     const cappedFromBase =
       capIndex > 0 && j === capIndex && base.steppedIndex !== -1 && base.steppedIndex < capIndex
@@ -2187,34 +2479,24 @@ function evaluateStudentPolicy(
       status = "reachable";
     } else if (reachableInProjection) {
       status = "reachable_via_modifier";
-      via = projection.scenario.steps.map((step) => step.id);
+      via = pScenario.scenario.steps.map((step) => step.id);
       const sourceIndex = ownProjectionReachable ? j : cappedFromProjection;
       const sourceTier = policy.tiers[sourceIndex];
-      if (projection.tiers[sourceIndex].direct) {
+      if (pScenario.tiers[sourceIndex].direct) {
+        const scenarioNonStepLiftIds = [...pScenario.scenario.activeModifierIds].filter((id) => {
+          const r = resolvedById.get(id);
+          return r && (r.kind === "rescue" || r.kind === "bonus_dimension");
+        });
         // Only the lifts this tier needs: those whose removal breaks it.
-        via = nonStepLiftIds.filter((id) => {
-          const without = buildScenario("projection", includeProjection);
-          without.rescues.delete(id);
-          const mod = policy.modifiers.find((m) => m.id === id);
-          if (mod?.kind === "bonus_dimension") {
-            without.dimensionDeltas.set(
-              mod.target_dimension_id,
-              (without.dimensionDeltas.get(mod.target_dimension_id) ?? 0) - mod.delta
-            );
-          }
+        via = scenarioNonStepLiftIds.filter((id) => {
+          const withoutIds = new Set(pScenario.scenario.activeModifierIds);
+          withoutIds.delete(id);
+          const without = buildScenarioFromIds("projection", withoutIds);
           return !evaluateTierInScenario(ctx, sourceTier, applyRescues(ctx, without.rescues), without).direct;
         });
-        if (via.length === 0) via = nonStepLiftIds;
+        if (via.length === 0) via = scenarioNonStepLiftIds;
       }
-    } else if (
-      tierIsIndeterminate(p) ||
-      viaIndeterminateStep(projection, j) ||
-      (capIndex > 0 &&
-        j === capIndex &&
-        projection.tiers.some(
-          (t, k) => k < capIndex && (tierIsIndeterminate(t) || viaIndeterminateStep(projection, k))
-        ))
-    ) {
+    } else if (modifierSearchTruncated || scenarioIndeterminateForTier(pScenario, j)) {
       status = "indeterminate";
     } else {
       status = "unreachable";
@@ -2223,7 +2505,7 @@ function evaluateStudentPolicy(
 
     // Prescriptions describe the tier the student would actually work toward: this one, a lower
     // tier lifted here by a bonus step, or a higher tier reduced here by an active cap.
-    const effectiveScenario = status === "locked_in" ? earned : projection;
+    const effectiveScenario = status === "locked_in" ? earned : pScenario;
     const viaCapSource =
       status === "locked_in"
         ? !ownEarnedLockedIn

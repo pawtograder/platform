@@ -72,17 +72,21 @@ CREATE TRIGGER audit_gradebook_topics_delete
 -- 2. Composite index for fast per-class gradebook config audit lookups
 -- ---------------------------------------------------------------------------------------------
 
-CREATE INDEX IF NOT EXISTS idx_audit_class_table_created
-  ON public.audit (class_id, "table", created_at DESC);
+DROP INDEX IF EXISTS public.idx_audit_class_table_created;
+CREATE INDEX idx_audit_class_table_created
+  ON public.audit (class_id, "table", created_at DESC, id DESC);
 
 -- ---------------------------------------------------------------------------------------------
 -- 3. Capability-gated RPC for instructors / gradebook managers to inspect config change history
 -- ---------------------------------------------------------------------------------------------
 
+DROP FUNCTION IF EXISTS public.gradebook_config_audit_history(bigint, integer, timestamptz);
+
 CREATE OR REPLACE FUNCTION public.gradebook_config_audit_history(
   p_gradebook_id bigint,
   p_limit integer DEFAULT 100,
-  p_before timestamptz DEFAULT NULL
+  p_before timestamptz DEFAULT NULL,
+  p_before_id bigint DEFAULT NULL
 )
 RETURNS TABLE (
   id bigint,
@@ -128,7 +132,11 @@ BEGIN
   LEFT JOIN public.users u ON u.user_id = a.user_id
   WHERE a.class_id = v_class_id
     AND a."table" IN ('gradebooks', 'gradebook_columns', 'gradebook_column_groups', 'gradebook_topics')
-    AND (p_before IS NULL OR a.created_at < p_before)
+    AND (
+      p_before IS NULL
+      OR a.created_at < p_before
+      OR (p_before_id IS NOT NULL AND a.created_at = p_before AND a.id < p_before_id)
+    )
     AND (
       (a."table" = 'gradebooks' AND COALESCE((a.new->>'id')::bigint, (a.old->>'id')::bigint) = p_gradebook_id)
       OR (a."table" <> 'gradebooks' AND COALESCE((a.new->>'gradebook_id')::bigint, (a.old->>'gradebook_id')::bigint) = p_gradebook_id)
@@ -138,8 +146,8 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.gradebook_config_audit_history(bigint, integer, timestamptz) FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION public.gradebook_config_audit_history(bigint, integer, timestamptz) TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public.gradebook_config_audit_history(bigint, integer, timestamptz, bigint) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.gradebook_config_audit_history(bigint, integer, timestamptz, bigint) TO authenticated, service_role;
 
-COMMENT ON FUNCTION public.gradebook_config_audit_history(bigint, integer, timestamptz) IS
+COMMENT ON FUNCTION public.gradebook_config_audit_history(bigint, integer, timestamptz, bigint) IS
   'Returns recent configuration audit log rows (gradebooks, gradebook_columns, gradebook_column_groups, gradebook_topics) for a gradebook. Requires manage_gradebook capability in the gradebook''s class.';

@@ -15477,7 +15477,12 @@ export type Database = {
         Returns: number;
       };
       gradebook_config_audit_history: {
-        Args: { p_before?: string; p_gradebook_id: number; p_limit?: number };
+        Args: {
+          p_before?: string;
+          p_before_id?: number;
+          p_gradebook_id: number;
+          p_limit?: number;
+        };
         Returns: {
           actor_name: string | null;
           created_at: string;

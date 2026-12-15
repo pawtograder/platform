@@ -3,8 +3,8 @@
  * 20261122110100_gradebook_view_by_capability.sql). Without it, the gradebook page sends a staff
  * member back to the course page, and the Gradebook link, the "Manage gradebook" search entry and
  * the Grades card on a student's page are hidden. A Head TA on a custom role with manage_gradebook
- * gets all of them and the gradebook's controls (Add Column, Import Columns, Auto-layout, the group
- * menus, Edit, Move, Release, Delete and Convert Missing to 0). Instructors see no change.
+ * gets all of them and the gradebook's controls (Add Column, Import Columns, Auto-group Columns, the
+ * group menus, Edit, Move, Release, Delete and Convert Missing to 0). Instructors see no change.
  *
  * The default instructor role holds manage_gradebook, the default grader role doesn't.
  *
@@ -71,7 +71,7 @@ test.describe("gradebook controls gated by manage_gradebook", () => {
       .single();
     expect(calculatedError).toBeNull();
     calculatedColumnId = calculated!.id;
-    // A group of two columns, so the header shows the group menu and Auto-layout.
+    // A group of two columns, so the header shows the group menu.
     const { error: groupError } = await supabase.rpc("gradebook_column_group_create", {
       p_gradebook_id: gradebook_id,
       p_name: GROUP,
@@ -155,7 +155,9 @@ test.describe("gradebook controls gated by manage_gradebook", () => {
     const count = visible ? 1 : 0;
     await expect(page.getByRole("button", { name: "Add Column" })).toHaveCount(count);
     await expect(page.getByRole("button", { name: "Import Columns" })).toHaveCount(count);
-    await expect(tableRegion(page).getByRole("button", { name: "Auto-layout columns" })).toHaveCount(count);
+    await expect(page.getByRole("button", { name: "Auto-group Columns" })).toHaveCount(count);
+    // Auto-layout columns was retired from the UI (the DB RPC remains covered by gradebook-by-capability-db.spec.ts).
+    await expect(tableRegion(page).getByRole("button", { name: "Auto-layout columns" })).toHaveCount(0);
     await expect(tableRegion(page).getByRole("button", { name: `Group options for ${GROUP}` })).toHaveCount(count);
 
     await openColumnMenu(page, STANDALONE);

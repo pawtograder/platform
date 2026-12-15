@@ -226,8 +226,8 @@ export function GradebookConfigHistoryDialog() {
   const [search, setSearch] = useState("");
 
   const loadHistory = useCallback(
-    async (before?: string) => {
-      if (before) setLoadingMore(true);
+    async (cursor?: { before: string; beforeId: number }) => {
+      if (cursor) setLoadingMore(true);
       else setLoading(true);
       setError(null);
       try {
@@ -235,12 +235,12 @@ export function GradebookConfigHistoryDialog() {
         const { data, error: rpcError } = await supabase.rpc("gradebook_config_audit_history", {
           p_gradebook_id: controller.gradebook_id,
           p_limit: PAGE_SIZE,
-          ...(before ? { p_before: before } : {})
+          ...(cursor ? { p_before: cursor.before, p_before_id: cursor.beforeId } : {})
         });
         if (rpcError) throw rpcError;
         const page = (data ?? []) as GradebookConfigAuditRow[];
         setHasMore(page.length === PAGE_SIZE);
-        setRows((prev) => (before ? [...prev, ...page] : page));
+        setRows((prev) => (cursor ? [...prev, ...page] : page));
       } catch (e) {
         setError(getUserFacingErrorMessage(e));
       } finally {
@@ -360,7 +360,7 @@ export function GradebookConfigHistoryDialog() {
                         loading={loadingMore}
                         onClick={() => {
                           const last = rows[rows.length - 1];
-                          if (last) void loadHistory(last.created_at);
+                          if (last) void loadHistory({ before: last.created_at, beforeId: last.id });
                         }}
                       >
                         Load older changes
