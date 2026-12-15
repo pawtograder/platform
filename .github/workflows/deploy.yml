@@ -89,7 +89,7 @@ jobs:
   e2e-build:
     needs: gate
     if: ${{ needs.gate.result == 'success' && needs.gate.outputs.trusted == 'true' }}
-    runs-on: pawtograder-e2e
+    runs-on: pawtograder-build
     timeout-minutes: 25
     permissions:
       contents: read
@@ -292,7 +292,7 @@ jobs:
   e2e-shard:
     needs: [gate, e2e-build]
     if: ${{ needs.gate.result == 'success' && needs.gate.outputs.trusted == 'true' && needs.e2e-build.result == 'success' }}
-    runs-on: pawtograder-e2e
+    runs-on: pawtograder-e2e-shard
     timeout-minutes: 45
     strategy:
       fail-fast: false

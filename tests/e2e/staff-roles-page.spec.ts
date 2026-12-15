@@ -388,17 +388,18 @@ test.describe("Staff & Roles page", () => {
     page,
     browser
   }) => {
-    // Navigate to the course page first so CourseController's initial bulk GET /rest/v1/user_roles
-    // completes before we start recording single-row `id=` enrollment reads below.
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openRolesPage(page);
+    await showStaff(page);
+    const select = page.getByRole("combobox", { name: `Role for ${grader.private_profile_name}` });
+    await expect(select).toBeVisible();
+    // Attach the listener only after the staff table has loaded so the initial bulk
+    // GET /rest/v1/user_roles from showStaff() is never misattributed to the dropdown update.
     const enrollmentReads: URL[] = [];
     page.on("request", (request) => {
       const url = new URL(request.url());
       if (request.method() === "GET" && url.pathname.endsWith("/rest/v1/user_roles")) enrollmentReads.push(url);
     });
-    await showStaff(page);
-    const select = page.getByRole("combobox", { name: `Role for ${grader.private_profile_name}` });
     await select.selectOption({ label: roleName });
     const roleId = await customRoleId(roleName);
     await expect
