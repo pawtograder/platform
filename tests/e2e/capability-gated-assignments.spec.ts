@@ -1,7 +1,7 @@
 /**
  * #1010 step 4b: creating and editing an assignment need manage_assignments. Without it, New
- * Assignment, the Edit Assignment nav item and the groups page's (Edit) link are hidden, and the
- * /new and /edit pages send you back to the assignment list. Instructors see no change.
+ * Assignment and the Edit Assignment nav item are hidden, and the /new and /edit pages say the
+ * viewer has no access, with a link to a page they can use. Instructors see no change.
  *
  * Default roles only: the instructor role holds manage_assignments, the grader role doesn't.
  */
@@ -15,6 +15,8 @@ import {
   loginAsUser,
   type TestingUser
 } from "./TestingUtils";
+
+const NO_ACCESS = "You do not have access to this page";
 
 test.describe.configure({ mode: "serial" });
 
@@ -58,24 +60,34 @@ test.describe("assignment create and edit gated by manage_assignments", () => {
     expect(page.getByRole("link", { name: "All regrade requests" })).toBeVisible({ timeout: 60_000 });
   const groupsLoaded = (page: Page) =>
     expect(page.getByRole("heading", { name: "Configure Groups" })).toBeVisible({ timeout: 60_000 });
+  const homeLoaded = (page: Page) =>
+    expect(page.getByRole("link", { name: "Assignment Home" }).first()).toBeVisible({ timeout: 60_000 });
 
-  test("a grader doesn't see New Assignment, Edit Assignment or the groups (Edit) link", async ({ page }) => {
+  test("a grader doesn't see New Assignment or Edit Assignment", async ({ page }) => {
     await loginAsUser(page, grader, course);
     await gotoWithCapabilities(page, listUrl(), listLoaded);
     await expect(page.getByRole("link", { name: "New Assignment" })).toHaveCount(0);
 
-    await gotoWithCapabilities(page, `${assignmentUrl()}/groups`, groupsLoaded);
-    await expect(page.getByRole("link", { name: "Manage Groups" }).first()).toBeVisible();
+    await gotoWithCapabilities(page, assignmentUrl(), homeLoaded);
+    await expect(page.locator('[data-capabilities-loaded="true"]').first()).toBeAttached();
     await expect(page.getByRole("link", { name: "Edit Assignment" })).toHaveCount(0);
-    await expect(page.getByRole("link", { name: "Edit", exact: true })).toHaveCount(0);
   });
 
-  test("a grader who opens /new or /edit is sent back to the assignment list", async ({ page }) => {
+  test("a grader who opens /new or /edit is told they have no access, with a way back", async ({ page }) => {
     await loginAsUser(page, grader, course);
-    for (const url of [`${listUrl()}/new`, `${assignmentUrl()}/edit`]) {
+    for (const [url, back, label] of [
+      [`${listUrl()}/new`, listUrl(), "Go to Manage Assignments"],
+      [`${assignmentUrl()}/edit`, assignmentUrl(), "Go to Assignment Home"]
+    ]) {
       await page.goto(url);
-      await expect(page, url).toHaveURL(new RegExp(`${listUrl()}$`));
-      await listLoaded(page);
+      await expect(page.getByRole("heading", { name: NO_ACCESS })).toBeVisible({
+        timeout: 60_000
+      });
+      await expect(page, url).toHaveURL(new RegExp(`${url}$`));
+      await expect(
+        page.getByRole("region", { name: NO_ACCESS }).getByText("Contact your instructor if you need access.")
+      ).toBeVisible();
+      await expect(page.getByRole("link", { name: label })).toHaveAttribute("href", back);
     }
   });
 

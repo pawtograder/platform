@@ -7,6 +7,7 @@ import {
 import { Assignment, Course, RubricCheck, RubricPart } from "@/utils/supabase/DatabaseTypes";
 import { Database } from "@/utils/supabase/SupabaseTypes";
 import { COLUMNS } from "@/lib/bugReport/privacy";
+import { ALL_WHATS_NEW_IDS, type WhatsNewId } from "@/lib/whatsNew/ids";
 import { TZDate } from "@date-fns/tz";
 import { expect, Page } from "@playwright/test";
 import { createClient } from "@supabase/supabase-js";
@@ -661,6 +662,37 @@ export async function ensureTimeZonePreferenceInitialized(
   );
 }
 
+/**
+ * A "What's new" walkthrough opens once per person on its page, and its dialog blocks every click
+ * behind it. Record every registered walkthrough (lib/whatsNew/ids.ts) as seen for this user in
+ * public.user_whats_new_seen before the app loads, except the ones in `except`. A test of a
+ * walkthrough logs in with `showWhatsNew`, which leaves it unseen instead.
+ */
+export async function markWhatsNewSeen(
+  testingUser: Pick<TestingUser, "user_id">,
+  { except = [] }: { except?: readonly WhatsNewId[] } = {}
+) {
+  const rows = ALL_WHATS_NEW_IDS.filter((item) => !except.includes(item)).map((item) => ({
+    user_id: testingUser.user_id,
+    item
+  }));
+  if (rows.length === 0) return;
+  const { error } = await supabase
+    .from("user_whats_new_seen")
+    .upsert(rows, { onConflict: "user_id,item", ignoreDuplicates: true });
+  if (error) throw new Error(`markWhatsNewSeen: ${error.message}`);
+}
+
+/** Removes the records of these walkthroughs so they open on the user's next visit, as on a first visit. */
+export async function clearWhatsNewSeen(testingUser: Pick<TestingUser, "user_id">, items: readonly WhatsNewId[]) {
+  const { error } = await supabase
+    .from("user_whats_new_seen")
+    .delete()
+    .eq("user_id", testingUser.user_id)
+    .in("item", [...items]);
+  if (error) throw new Error(`clearWhatsNewSeen: ${error.message}`);
+}
+
 export async function dismissTimeZonePreferenceModal(page: Page, timeoutMs = 10000): Promise<boolean> {
   const timezoneDialog = page.getByRole("dialog", { name: TIMEZONE_DIALOG_TITLE });
   const isVisible = await timezoneDialog.isVisible({ timeout: timeoutMs }).catch(() => false);
@@ -690,7 +722,7 @@ export async function dismissTimeZonePreferenceModal(page: Page, timeoutMs = 100
 export async function gotoCourseUrlWhenHeadingVisible(
   page: Page,
   url: string,
-  headingName: string,
+  headingName: string | RegExp,
   options?: { navigationTimeoutMs?: number; assertTimeoutMs?: number }
 ): Promise<void> {
   const navTimeout = options?.navigationTimeoutMs ?? 60_000;
@@ -821,10 +853,27 @@ export async function logMagicLink(users: (TestingUser | undefined)[]) {
   }
 }
 
-export async function loginAsUser(page: Page, testingUser: TestingUser, course?: Course, dismissTimezoneDialog = true) {
+export async function loginAsUser(
+  page: Page,
+  testingUser: TestingUser,
+  course?: Course,
+  dismissTimezoneDialog = true,
+  {
+    showWhatsNew = false
+  }: {
+    /**
+     * Which "What's new" walkthroughs stay unseen: true for all of them, or a list of ids from
+     * WHATS_NEW_IDS. By default every one is marked seen, so none blocks the test.
+     */
+    showWhatsNew?: boolean | readonly WhatsNewId[];
+  } = {}
+) {
   if (dismissTimezoneDialog) {
     await ensureTimeZonePreferenceInitialized(page);
   }
+  const unseen = showWhatsNew === true ? ALL_WHATS_NEW_IDS : showWhatsNew === false ? [] : showWhatsNew;
+  await markWhatsNewSeen(testingUser, { except: unseen });
+  if (unseen.length > 0) await clearWhatsNewSeen(testingUser, unseen);
 
   await page.goto("/");
   await signInWithMagicLinkAndRetry(page, testingUser);
@@ -1959,7 +2008,8 @@ export async function insertAssignment({
   protect_block_force_push,
   protect_require_pull_request,
   protect_required_reviewers,
-  assignment_type
+  assignment_type,
+  git_provider
 }: {
   due_date: string;
   suggested_due_date?: string;
@@ -2000,6 +2050,11 @@ export async function insertAssignment({
   protect_block_force_push?: boolean;
   protect_require_pull_request?: boolean;
   protect_required_reviewers?: number;
+  /**
+   * Defaults to undefined (DB default 'github'). 'forgejo' needs the class's cloud-workspaces flag
+   * on, and leaves template_repo null: the host is locked once a handout exists.
+   */
+  git_provider?: "github" | "forgejo";
 }): Promise<Assignment & { rubricParts: RubricPart[]; rubricChecks: RubricCheck[] }> {
   const currentAssignmentIdx = assignmentIdx.assignment;
   const title = name ?? `Assignment #${currentAssignmentIdx}Test`;
@@ -2054,7 +2109,7 @@ export async function insertAssignment({
     due_date: due_date,
     suggested_due_date: suggested_due_date ?? null,
     minutes_due_after_lab: lab_due_date_offset,
-    template_repo: noRepoMode ? null : TEST_HANDOUT_REPO,
+    template_repo: noRepoMode || git_provider === "forgejo" ? null : TEST_HANDOUT_REPO,
     autograder_points: 100,
     total_points: 100,
     max_late_tokens: 10,
@@ -2072,6 +2127,7 @@ export async function insertAssignment({
     grader_pseudonymous_mode: grader_pseudonymous_mode || false,
     show_leaderboard: show_leaderboard || false,
     ...(assignment_type !== undefined ? { assignment_type } : {}),
+    ...(git_provider !== undefined ? { git_provider } : {}),
     ...(repo_mode !== undefined ? { repo_mode } : {}),
     ...(repo_mode === "fork_from_prior_assignment" ? { source_assignment_id: source_assignment_id ?? null } : {}),
     ...protectionFields
@@ -2789,8 +2845,6 @@ export async function gradeSubmission(
     pointsRandomizer?: () => number; // Function to generate random points (0-1)
     fileSelectionRandomizer?: () => number; // Function to select file index (0-1)
     lineNumberRandomizer?: () => number; // Function to generate line numbers (returns 1-5)
-    totalScoreOverride?: number;
-    totalAutogradeScoreOverride?: number;
     rateLimitManager?: RateLimitManager;
   }
 ) {
@@ -2915,31 +2969,100 @@ export async function gradeSubmission(
     }
   }
 
-  // Update the submission review
-  const totalScore = options?.totalScoreOverride ?? (isCompleted ? Math.floor(Math.random() * 100) : 0);
-  const totalAutogradeScore = options?.totalAutogradeScoreOverride ?? Math.floor(Math.random() * 100);
-
+  // Update the submission review without writing total_score / total_autograde_score directly;
+  // the comment and completion/release recompute triggers compute the authoritative scores.
   const updateData = {
     grader: grader_profile_id,
-    total_score: totalScore,
     released: isCompleted,
     completed_by: isCompleted ? grader_profile_id : null,
-    completed_at: isCompleted ? new Date().toISOString() : null,
-    total_autograde_score: totalAutogradeScore
+    completed_at: isCompleted ? new Date().toISOString() : null
   };
 
-  const { data: reviewResult, error: updateError } = await supabase
+  const { error: updateError } = await supabase
     .from("submission_reviews")
     .update(updateData)
-    .eq("id", grading_review_id)
-    .select("*")
-    .single();
+    .eq("id", grading_review_id);
 
   if (updateError) {
     throw new Error(`Failed to update submission review: ${updateError.message}`);
   }
 
+  // Re-read after the UPDATE so the returned row includes scores written by AFTER UPDATE triggers.
+  const { data: reviewResult, error: readError } = await supabase
+    .from("submission_reviews")
+    .select("*")
+    .eq("id", grading_review_id)
+    .single();
+
+  if (readError || !reviewResult) {
+    throw new Error(`Failed to read updated submission review: ${readError?.message ?? "missing row"}`);
+  }
+
   return reviewResult;
+}
+
+/**
+ * Compute the `tweak` value needed for `_submission_review_recompute_scores` to land a review's
+ * `total_score` on `targetScore`. First forces a baseline recompute with `tweak = 0` so autograder
+ * tests and any existing rubric comments are summed into the baseline before computing the delta.
+ */
+export async function computeTweakForTargetScore(reviewId: number, targetScore: number): Promise<number> {
+  const { error: baseErr } = await supabase.from("submission_reviews").update({ tweak: 0 }).eq("id", reviewId);
+  if (baseErr) {
+    throw new Error(`Failed to recompute baseline score for review ${reviewId}: ${baseErr.message}`);
+  }
+  const { data: baseRow, error: readErr } = await supabase
+    .from("submission_reviews")
+    .select("total_score")
+    .eq("id", reviewId)
+    .single();
+  if (readErr || !baseRow) {
+    throw new Error(`Failed to read baseline score for review ${reviewId}: ${readErr?.message ?? "missing row"}`);
+  }
+  const baseScore = Number(baseRow.total_score ?? 0);
+  // Round to 6 decimal places to prevent binary floating-point drift on decimal scores.
+  return Math.round((targetScore - baseScore) * 1e6) / 1e6;
+}
+
+/**
+ * Update a `submission_reviews` row so its recomputed `total_score` equals `targetScore` via
+ * `tweak` (rather than writing `total_score` directly, which the complete/release recompute
+ * trigger overwrites). Returns the recomputed `total_score`.
+ */
+export async function updateSubmissionReviewWithTargetScore(
+  reviewId: number,
+  targetScore: number,
+  fields: {
+    completed_at?: string | null;
+    completed_by?: string | null;
+    released?: boolean;
+    grader?: string | null;
+  } = {}
+): Promise<number> {
+  const tweak = await computeTweakForTargetScore(reviewId, targetScore);
+  const { error: updateErr } = await supabase
+    .from("submission_reviews")
+    .update({ ...fields, tweak })
+    .eq("id", reviewId);
+  if (updateErr) {
+    throw new Error(`Failed to update submission review ${reviewId}: ${updateErr.message}`);
+  }
+  const { data: finalRow, error: verifyErr } = await supabase
+    .from("submission_reviews")
+    .select("total_score")
+    .eq("id", reviewId)
+    .single();
+  if (verifyErr || !finalRow) {
+    throw new Error(`Failed to read recomputed score for review ${reviewId}: ${verifyErr?.message ?? "missing row"}`);
+  }
+  const actualScore = Number(finalRow.total_score ?? 0);
+  if (Math.abs(actualScore - targetScore) > 1e-4) {
+    throw new Error(
+      `updateSubmissionReviewWithTargetScore(${reviewId}, ${targetScore}) landed on ${actualScore} ` +
+        `(tweak=${tweak}); check assignment score cap or zero floor`
+    );
+  }
+  return actualScore;
 }
 
 /**
@@ -2947,6 +3070,23 @@ export async function gradeSubmission(
  * @param options Configuration options for creating assignments and gradebook columns
  * @returns Object containing created assignments, gradebook columns, and other relevant data
  */
+/**
+ * Group a class's gradebook columns the way the slug heuristic used to show them. New classes
+ * store their own column groups (the gradebook-column-groups feature defaults on) and start with
+ * every column ungrouped, so fixtures that expect grouped headers call this once their columns exist.
+ */
+export async function autoGroupClassGradebook(class_id: number): Promise<void> {
+  const { data: classRow, error: classError } = await supabase
+    .from("classes")
+    .select("gradebook_id")
+    .eq("id", class_id)
+    .single();
+  if (classError) throw new Error(`Failed to read gradebook for class ${class_id}: ${classError.message}`);
+  if (!classRow?.gradebook_id) return;
+  const { error } = await supabase.rpc("gradebook_columns_auto_group", { p_gradebook_id: classRow.gradebook_id });
+  if (error) throw new Error(`Failed to auto-group gradebook columns for class ${class_id}: ${error.message}`);
+}
+
 export async function createAssignmentsAndGradebookColumns({
   class_id,
   numAssignments = 5,
@@ -3743,6 +3883,7 @@ export async function createAssignmentsAndGradebookColumns({
   });
 
   gradebookColumns.push(participationColumn, averageAssignmentsColumn, finalGradeColumn);
+  await autoGroupClassGradebook(class_id);
 
   // Get students for manual grading
   const { data: students } = await supabase

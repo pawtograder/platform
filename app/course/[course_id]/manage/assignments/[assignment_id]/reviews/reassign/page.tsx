@@ -38,7 +38,8 @@ import { FaArrowLeft } from "react-icons/fa";
 import { AssignmentResult, TAAssignmentSolver } from "../assignmentCalculator";
 import DragAndDropExample from "../dragAndDrop";
 import { DraftReviewAssignment, RubricWithParts, SubmissionWithGrading, UserRoleWithConflictsAndName } from "../page";
-import RequireManageReviews from "../RequireManageReviews";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 // Main Page Component
 export default function ReassignGradingPage() {
@@ -51,25 +52,24 @@ export default function ReassignGradingPage() {
   };
 
   return (
-    <RequireManageReviews>
-      <Container maxW="container.xl" py={4}>
-        <HStack justifyContent="space-between" mb={4}>
-          <VStack gap={2} align="flex-start">
-            <Heading size="lg">Reassign Grading by Grader</Heading>
-            <Link href={`/course/${course_id}/manage/assignments/${assignment_id}/reviews`}>
-              <FaArrowLeft style={{ marginRight: "8px" }} /> Back to Reviews
-            </Link>
-          </VStack>
-        </HStack>
-        <Separator mb={4} />
+    <Container maxW="container.xl" py={4}>
+      <HStack justifyContent="space-between" mb={4}>
+        <VStack gap={2} align="flex-start">
+          <Heading size="lg">Reassign Grading by Grader</Heading>
+          <Link href={`/course/${course_id}/manage/assignments/${assignment_id}/reviews`}>
+            <FaArrowLeft style={{ marginRight: "8px" }} /> Back to Reviews
+          </Link>
+        </VStack>
+      </HStack>
+      <Separator mb={4} />
 
-        <ReassignGradingForm handleReviewAssignmentChange={handleReviewAssignmentChange} />
-      </Container>
-    </RequireManageReviews>
+      <ReassignGradingForm handleReviewAssignmentChange={handleReviewAssignmentChange} />
+    </Container>
   );
 }
 
 function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAssignmentChange: () => void }) {
+  const errorRole = useStaffErrorRole();
   const { course_id, assignment_id } = useParams();
   const assignmentController = useAssignmentController();
   const allActiveSubmissions = useActiveSubmissions();
@@ -430,7 +430,7 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       Sentry.captureException(e);
       toaster.error({
         title: "Error drafting reviews",
-        description: e instanceof Error ? e.message : String(e)
+        description: getUserFacingErrorMessage(e, { role: errorRole })
       });
     } finally {
       setIsGeneratingReviews(false);

@@ -3,7 +3,7 @@ import NextLink from "next/link";
 import { forwardRef } from "react";
 
 type LinkProps = {
-  href: string;
+  href?: string;
   children: React.ReactNode;
   variant?: "underline" | "plain";
   colorPalette?:
@@ -40,12 +40,21 @@ const Link = forwardRef<HTMLAnchorElement, LinkProps>(function Link(
   { href, children, variant, colorPalette, prefetch, target, w, ...rest },
   ref
 ) {
-  return (
-    <NextLink href={href} passHref legacyBehavior prefetch={prefetch === undefined ? null : prefetch}>
-      <ChakraLink ref={ref} target={target} color={colorPalette} variant={variant} style={{ width: w }} {...rest}>
+  if (!href)
+    return (
+      <ChakraLink as="span" color={colorPalette} variant={variant} style={{ width: w }} {...rest}>
         {children}
       </ChakraLink>
-    </NextLink>
+    );
+
+  // Chakra's asChild hands its props and ref to NextLink, which forwards the ref to the anchor.
+  // This replaces the legacyBehavior pattern, which Next.js has deprecated.
+  return (
+    <ChakraLink asChild ref={ref} color={colorPalette} variant={variant} style={{ width: w }} {...rest}>
+      <NextLink href={href} prefetch={prefetch === undefined ? null : prefetch} target={target}>
+        {children}
+      </NextLink>
+    </ChakraLink>
   );
 });
 
