@@ -59,9 +59,11 @@ import {
 } from "./gitOutput.ts";
 import {
   classifyGitFailure,
+  classifyGitStderr,
   type GitContext,
   type GitIdentity,
   type GitLogger,
+  type GitResult,
   type GitTestHooks,
   type IndexInfoEntry,
   lsRemoteSyncBranch,
@@ -106,8 +108,18 @@ export interface SyncJobContext {
   templateCache: TemplateCache;
   /** Defaults to GitHub over https. Tests pass `file://` remotes (§9.1). */
   remote?: RemoteConfig;
-  /** Installation token for this job (§8.2). */
+  /**
+   * Installation token for the student side of this job (§8.2): the student fetch, `ls-remote`,
+   * the push and the job repo's local calls. Never sent to the template.
+   */
   token?: string;
+  /**
+   * Installation token for the template fetches into the template cache, from the template org's
+   * installation and scoped to the template repo with `contents: read`. A separate token keeps the
+   * student token, which can write, away from the template, and lets a handout in another org
+   * sync. Undefined means template fetches carry no credential; there is no fallback to `token`.
+   */
+  templateToken?: string;
   /** Fires at the job deadline and kills the running git child (§3.1). */
   signal?: AbortSignal;
   /** Author and committer of the sync commit (§5.7). */
@@ -343,8 +355,10 @@ export async function withSyncJob<T>(ctx: SyncJobContext, fn: (job: SyncJob) => 
   // process gets its own directory instead of deleting the other attempt's.
   const gitDir = `${jobsDir}/${ctx.jobId}.${crypto.randomUUID().slice(0, 8)}.git`;
   const releases: Array<() => void> = [];
-  await Deno.mkdir(gitDir, { recursive: true });
+  // One handler around the whole lifecycle, the job directory and `git init` included: a disk that
+  // fills while the job is being set up needs the eviction as much as one that fills mid-sync.
   try {
+    await Deno.mkdir(gitDir, { recursive: true });
     const git: GitContext = {
       home: gitDir,
       token: ctx.token,
@@ -354,19 +368,18 @@ export async function withSyncJob<T>(ctx: SyncJobContext, fn: (job: SyncJob) => 
       testOnly: ctx.testOnly?.git
     };
     await runGitChecked({ op: "init", gitDir }, git);
-    const job = new Job(ctx, gitDir, git, releases);
-    try {
-      return await fn(job);
-    } catch (e) {
-      // §7: on ENOSPC, free the space the next attempt needs. Caches in use by a running job
-      // are kept; everything else is re-fetchable.
-      if (e instanceof GitSyncError && e.kind === "disk_full") {
-        for (const release of releases.splice(0)) release();
-        const evicted = await ctx.templateCache.evictAllIdle().catch(() => []);
-        (ctx.log ?? defaultLog)({ msg: "template cache evicted after ENOSPC", job: ctx.jobId, evicted });
-      }
-      throw e;
+    return await fn(new Job(ctx, gitDir, git, releases));
+  } catch (e) {
+    // §7: on ENOSPC, free the space the next attempt needs. Caches in use by a running job are
+    // kept; everything else is re-fetchable. This job's own pin goes first so its cache is idle.
+    const diskFull = asDiskFullError(e);
+    if (diskFull) {
+      for (const release of releases.splice(0)) release();
+      const evicted = await ctx.templateCache.evictAllIdle().catch(() => []);
+      (ctx.log ?? defaultLog)({ msg: "template cache evicted after ENOSPC", job: ctx.jobId, evicted });
+      throw diskFull;
     }
+    throw e;
   } finally {
     for (const release of releases) release();
     await Deno.remove(gitDir, { recursive: true }).catch((e) => {
@@ -402,6 +415,23 @@ export async function sweepStaleJobDirs(jobsDir: string): Promise<string[]> {
     if (!(e instanceof Deno.errors.NotFound)) throw e;
   }
   return removed;
+}
+
+/**
+ * The `disk_full` error for a failure caused by a full disk, or null. A `GitSyncError` is
+ * believed by its kind, since `runGit` already classified git's stderr. Anything else is a raw
+ * filesystem error from the engine's own I/O (`Deno.mkdir`, the alternates write), which Deno
+ * reports with `code: "ENOSPC"` or the OS message; it becomes a retryable `disk_full`, so the
+ * caller retries it like any other ENOSPC instead of failing on an unknown error.
+ */
+export function asDiskFullError(e: unknown): GitSyncError | null {
+  if (e instanceof GitSyncError) return e.kind === "disk_full" ? e : null;
+  const code = (e as { code?: unknown } | null)?.code;
+  const message = e instanceof Error ? e.message : String(e);
+  if (code === "ENOSPC" || /no space left on device|\bENOSPC\b/i.test(message)) {
+    return new GitSyncRetryableError(`disk full: ${message.slice(0, 2000)}`, "disk_full");
+  }
+  return null;
 }
 
 function defaultLog(event: EngineEvent): void {
@@ -443,7 +473,9 @@ class Job implements SyncJob {
     const cache = this.ctx.templateCache;
     this.releases.push(cache.acquire(templateRepo));
     const wanted = fromSha ? [toSha, fromSha] : [toSha];
-    const { outcomes, staleLocksRemoved } = await cache.ensureCommits(templateRepo, wanted, this.git);
+    // The template's own credential, never the student token (§8.2).
+    const templateGit: GitContext = { ...this.git, token: this.ctx.templateToken };
+    const { outcomes, staleLocksRemoved } = await cache.ensureCommits(templateRepo, wanted, templateGit);
     if (staleLocksRemoved.length > 0) {
       tags.template_cache_stale_locks = String(staleLocksRemoved.length);
       this.#log({ msg: "removed stale template cache locks", templateRepo, locks: staleLocksRemoved });
@@ -457,12 +489,16 @@ class Job implements SyncJob {
     } else if (outcomes.get(fromSha) === "unfetchable") {
       throw new HandoutBaseUnfetchableError(templateRepo, fromSha);
     }
-    await Deno.mkdir(`${this.gitDir}/objects/info`, { recursive: true });
-    await Deno.writeTextFile(`${this.gitDir}/objects/info/alternates`, `${cache.dirFor(templateRepo)}/objects\n`);
 
     // §5.2: the student repo. `main` first: it is the fallback baseline, the push's exclusion
     // set and the blocked recheck's head, and a repo without it is terminal before anything
     // else is asked of it.
+    //
+    // All of it before the template's alternates exist. A student repo generated from the
+    // template shares commits with it, so with alternates in place a baseline the student
+    // force-pushed away and GitHub collected could still resolve out of the template cache, and
+    // the sync would build on a commit the student's repo no longer has instead of falling back
+    // to `main` (`sync_baseline_unreachable`). Only the student remote may vouch for `S`.
     const mainSha = await this.#fetchStudentMain(repo);
     let baselineSha: string;
     if (syncedRepoSha === null) {
@@ -485,6 +521,9 @@ class Job implements SyncJob {
         tags.sync_baseline_unreachable = "true";
       }
     }
+    // Now the template objects: read in place from the cache, never copied.
+    await Deno.mkdir(`${this.gitDir}/objects/info`, { recursive: true });
+    await Deno.writeTextFile(`${this.gitDir}/objects/info/alternates`, `${cache.dirFor(templateRepo)}/objects\n`);
     await this.#phaseDone("fetch");
 
     // §5.3: the handout diff, tree to tree.
@@ -614,8 +653,9 @@ class Job implements SyncJob {
             parents: [parent],
             message,
             identity: this.ctx.identity,
-            // The explicit epoch form: git refuses a bare `<secs> <tz>` outside ~1973-2100.
-            date: `@${analysis.handoutCommitDate}`
+            // Raw `<unix seconds> <+|-HHMM>`; `runGit` adds the `@` that makes git read it as an
+            // epoch whatever the year.
+            date: analysis.handoutCommitDate
           },
           this.git
         )
@@ -689,7 +729,9 @@ class Job implements SyncJob {
   /**
    * `git merge-file --object-id S:p F:p H:p` (§5.5). Returns the merged blob's id, or null when
    * the file has to be left to the student: a conflict, a blob over the merge cap, or a child that
-   * timed out, was killed or errored. None of those fails the sync.
+   * timed out, was killed or errored on this file's content. None of those fails the sync. A
+   * failure of the job rather than the file (the deadline, a full disk, an object store that
+   * cannot be written) throws; see `mergeFileJobFailure`.
    *
    * The cap exists because merge-file has no memory bound and the cgroup OOM killer picks its
    * victim by size, which can be the worker rather than the git child.
@@ -717,8 +759,9 @@ class Job implements SyncJob {
       },
       this.git
     );
-    // The job deadline is the job failing, not this file.
-    if (r.aborted) throw classifyGitFailure(r)!;
+    // The job deadline, a full disk or a broken object store is the job failing, not this file.
+    const jobFailure = mergeFileJobFailure(r);
+    if (jobFailure) throw jobFailure;
     // merge-file exits with the conflict count, capped at 127, and with 255 (its -1) on an error
     // such as binary content on the student's side.
     if (r.signal !== null || r.timedOut || r.outputCapExceeded || r.code >= 128) {
@@ -826,6 +869,49 @@ changes from the template repository.
 
 Changed files:
 ${changedFiles.map((path) => `- ${path}`).join("\n")}`;
+}
+
+/**
+ * What `merge-file` prints when the object store, not the file, is the problem: it could not
+ * write the merged blob (`error: Could not write object file`, after the cause), or could not read
+ * an input blob. Literal alternatives only, so matching stays linear in stderr's size.
+ */
+const MERGE_FILE_OBJECT_STORE_RE =
+  /Could not write object|unable to write|failed to write|failed to insert into database|insufficient permission|unable to create|cannot create|unable to read|out of memory|Input\/output error|Read-only file system/i;
+
+/**
+ * The error that fails the whole job for a `merge-file` result, or null when the result is about
+ * this one file (merged, conflicted, or degraded to the student).
+ *
+ * `merge-file` exits 255 for a deterministic refusal such as binary content, and also when it
+ * cannot write the merged blob. Leaving the file to the student is right for the first and wrong
+ * for the second: the disk is full or the store is broken, every later write fails the same way,
+ * and skipping the file would commit a partial sync while the ENOSPC eviction never runs. So the
+ * job-level causes throw, retryably, with `disk_full` when the disk is what failed:
+ *
+ * - the job deadline (`aborted`);
+ * - a pipe not read to EOF (`incompleteOutput`), since the blob id on stdout may be cut short;
+ * - stderr that `classifyGitStderr` recognizes (ENOSPC);
+ * - stderr naming an object-store write or read failure.
+ *
+ * A per-file timeout, the output cap and a signal (the OOM killer picks the child) stay per-file:
+ * the child was killed, its stderr is cut off, and a retry would meet the same file.
+ */
+export function mergeFileJobFailure(r: GitResult): GitSyncError | null {
+  if (r.aborted) return classifyGitFailure(r);
+  if (r.timedOut || r.outputCapExceeded || r.signal !== null) return null;
+  if (r.incompleteOutput) return classifyGitFailure(r);
+  if (r.code === 0) return null;
+  const classified = classifyGitStderr("merge-file", r.stderr);
+  if (classified) return classified;
+  if (MERGE_FILE_OBJECT_STORE_RE.test(r.stderr)) {
+    const detail = r.stderr.trim().slice(-2000);
+    return new GitSyncRetryableError(
+      `git merge-file could not use the object store (exit ${r.code}): ${detail}`,
+      "git_failed"
+    );
+  }
+  return null;
 }
 
 function bump(tags: SyncTags, tag: string): void {
@@ -941,8 +1027,8 @@ export function shapeOf(change: HandoutChange): ChangedFileShape {
 
 /**
  * The classification loop of `findStudentModifiedFiles`, over complete local listings: the
- * guard's verdict for each path, then the structural ancestor check unless the handout is
- * deleting the path. Returns only the paths that are the student's.
+ * structural ancestor check unless the handout is deleting the path, then the guard's verdict for
+ * the path itself. Returns only the paths that are the student's.
  *
  * Kept line for line with that loop so the two cannot drift while both exist. The truncated-tree
  * lookups around it are gone, because `ls-tree` is never truncated (§5.4).
@@ -956,14 +1042,15 @@ export function classifyPaths(
   const modified = new Map<string, UnresolvedReason>();
   for (const path of paths) {
     const verdict = classifyStudentFile(student.get(path), handout.get(path));
-    if (verdict !== "unmodified") {
-      modified.set(path, verdict);
+    // The ancestor check comes first for any path the handout still wants. A path whose parent
+    // is a file of the student's is absent on their side, so it reads as "unmodified" or as
+    // "deleted_in_your_repo", and the second is writable for a handout-owned path: writing
+    // `.github/workflows/grade.yml` over a student's `.github/workflows` FILE would replace it.
+    if (!removedPaths.has(path) && findBlockingAncestor(path, student, handout, removedPaths)) {
+      modified.set(path, "path_blocked_in_your_repo");
       continue;
     }
-    if (removedPaths.has(path)) continue;
-    if (findBlockingAncestor(path, student, handout)) {
-      modified.set(path, "path_blocked_in_your_repo");
-    }
+    if (verdict !== "unmodified") modified.set(path, verdict);
   }
   return modified;
 }

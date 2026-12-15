@@ -1,7 +1,7 @@
 /**
  * Entry point for the engine memory test (`enginePlan.test.ts`, "memory: …"). Run under
- * `/usr/bin/time -v`, with the fixture already built by the test process so its memory is not
- * counted.
+ * `/usr/bin/time -v`, or the python3 runner that reports the same figure where GNU time is not
+ * installed, with the fixture already built by the test process so its memory is not counted.
  *
  * Usage: deno run --allow-read --allow-write --allow-run --allow-env engineMemory.script.ts <config.json>
  *

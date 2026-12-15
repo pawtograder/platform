@@ -454,3 +454,28 @@ export function spawnsTo(ctx: { spawns: string[][] }, fx: GitFixture, fullName: 
   const url = `file://${fx.remotePath(fullName)}`;
   return ctx.spawns.filter((argv) => argv.includes(url) && (op === undefined || argv.includes(op)));
 }
+
+/**
+ * Writes a `testOnly.gitBinary` stand-in that runs `prelude` (POSIX sh, with the git argv in
+ * `"$@"`) and then execs the system git. `prelude` may `exit` to fail a call on purpose, which
+ * is how the tests put an ENOSPC or a broken object store under one op.
+ */
+export async function wrapGit(fx: GitFixture, name: string, prelude: string): Promise<string> {
+  const which = await new Deno.Command("sh", {
+    args: ["-c", "command -v git"],
+    clearEnv: true,
+    env: { PATH: "/usr/local/bin:/usr/bin:/bin" },
+    stdout: "piped"
+  }).output();
+  const git = new TextDecoder().decode(which.stdout).trim();
+  if (!which.success || !git.startsWith("/")) throw new Error("wrapGit: no git on PATH");
+  const path = `${fx.root}/${name}`;
+  await Deno.writeTextFile(path, `#!/bin/sh\n${prelude}\nexec '${git}' "$@"\n`);
+  await Deno.chmod(path, 0o755);
+  return path;
+}
+
+/** A shell test that is true when the wrapped git's argv contains `word`. */
+export function argvHas(word: string): string {
+  return `case " $* " in *" ${word} "*) true ;; *) false ;; esac`;
+}

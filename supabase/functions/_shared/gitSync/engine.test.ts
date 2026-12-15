@@ -12,6 +12,7 @@
 import { assert, assertEquals, assertInstanceOf, assertRejects } from "jsr:@std/assert@^1";
 import type { UnresolvedReason } from "../syncConflictGuard.ts";
 import {
+  asDiskFullError,
   HandoutBaseUnfetchableError,
   HandoutRevisionUnfetchableError,
   readLocalRef,
@@ -38,7 +39,9 @@ import {
   T,
   text,
   verdicts,
-  world
+  world,
+  wrapGit,
+  argvHas
 } from "./testFixtures.ts";
 import { EMPTY_TREE_SHA } from "./validate.ts";
 import { escapePath, parseCommitHeader, parseDiffTreeRaw, parseLsTree, parseNumstatBinary } from "./gitOutput.ts";
@@ -823,6 +826,97 @@ gitTest("ENOSPC evicts idle template caches and still throws", async () => {
   });
 });
 
+/** A template cache holding an idle cache for another template, so eviction is observable. */
+async function cacheWithIdleOther(fx: GitFixture): Promise<TemplateCache> {
+  const cache = new TemplateCache(fx.templatesDir);
+  const other = await fx.createRepo("org/other");
+  const O = await other.commitOn("main", { "o.txt": "o\n" });
+  await cache.ensureCommits("org/other", [O], { home: fx.root, remote: fx.remote(), log: () => {} });
+  return cache;
+}
+
+gitTest("ENOSPC from git init evicts idle template caches and throws disk_full", async () => {
+  await GitFixture.with(async (fx) => {
+    const cache = await cacheWithIdleOther(fx);
+    const gitBinary = await wrapGit(
+      fx,
+      "git-init-enospc",
+      `if ${argvHas("init")}; then
+  echo "fatal: cannot copy template files: No space left on device" >&2
+  exit 128
+fi`
+    );
+    const ctx = fx.jobContext({ templateCache: cache, testOnly: { git: { gitBinary } } });
+    let ran = false;
+    const e = await assertRejects(
+      () =>
+        withSyncJob(ctx, () => {
+          ran = true;
+          return Promise.resolve();
+        }),
+      GitSyncError
+    );
+    assertEquals([e.kind, e.retryable, ran], ["disk_full", true, false]);
+    await assertRejects(() => Deno.stat(cache.dirFor("org/other")), Deno.errors.NotFound);
+    assert(ctx.events.some((ev) => ev.msg === "template cache evicted after ENOSPC"));
+    assertEquals([...Deno.readDirSync(fx.jobsDir)], []);
+  });
+});
+
+gitTest("a raw OS ENOSPC becomes a retryable disk_full and evicts idle caches", async () => {
+  await GitFixture.with(async (fx) => {
+    const w = await world(fx, { before: { "a.txt": "a\n" }, after: { "a.txt": "b\n" } });
+    const cache = await cacheWithIdleOther(fx);
+    const ctx = fx.jobContext({ templateCache: cache });
+    const e = await assertRejects(
+      () =>
+        withSyncJob(ctx, async (job) => {
+          await job.analyze(w.input);
+          // What Deno throws when a write of the engine's own (an alternates file, a mkdir) hits
+          // a full disk: not a GitSyncError at all.
+          throw Object.assign(new Error("No space left on device (os error 28)"), { code: "ENOSPC" });
+        }),
+      GitSyncError
+    );
+    assertEquals([e.kind, e.retryable], ["disk_full", true]);
+    // Both caches: the other template's, and this job's own once its pin was released.
+    await assertRejects(() => Deno.stat(cache.dirFor("org/other")), Deno.errors.NotFound);
+    await assertRejects(() => Deno.stat(cache.dirFor(T)), Deno.errors.NotFound);
+  });
+});
+
+Deno.test("asDiskFullError recognizes ENOSPC by kind, code or message, and nothing else", () => {
+  const classified = new GitSyncError("git fetch: disk full", "disk_full", true);
+  assertEquals(asDiskFullError(classified), classified);
+  assertEquals(asDiskFullError(Object.assign(new Error("write failed"), { code: "ENOSPC" }))?.kind, "disk_full");
+  assertEquals(asDiskFullError(new Error("No space left on device (os error 28)"))?.retryable, true);
+  assertEquals(asDiskFullError(new Error("permission denied")), null);
+  // A classified failure is believed by its kind, even if its text mentions the disk.
+  assertEquals(asDiskFullError(new GitSyncTerminalError("ENOSPC in a path name", "non_utf8_path")), null);
+  assertEquals(asDiskFullError(undefined), null);
+});
+
+gitTest("a collected baseline the template still has falls back to main, not to the template's copy", async () => {
+  await GitFixture.with(async (fx) => {
+    const template = await fx.createRepo(T);
+    const F = await template.commitOn("main", { "a.txt": "a\n" }, { message: "handout v1\n" });
+    const H = await template.commitOn("main", { "a.txt": "b\n" }, { message: "handout v2\n" });
+    // The student repo once held F itself, so S = F exists in the template's cache too.
+    const student = await fx.createRepo(R);
+    await student.git(["fetch", "--no-tags", template.gitDir, "refs/heads/main:refs/heads/tmp"]);
+    await student.setRef("refs/heads/main", F);
+    await student.deleteRef("refs/heads/tmp");
+    // Force-push to unrelated history, and GitHub collects F.
+    const M = await student.commit({ "a.txt": "a\n", "mine.txt": "m\n" }, { message: "rewritten\n" });
+    await student.setRef("refs/heads/main", M);
+    await student.gc();
+    assertEquals(await student.hasObject(F), false);
+    const a = await analyze(fx, { templateRepo: T, fromSha: F, toSha: H, syncedRepoSha: F, repoFullName: R });
+    assertEquals(a.baselineSha, M);
+    assertEquals(a.tags.sync_baseline_unreachable, "true");
+  });
+});
+
 gitTest("evictToFit removes least recently used idle caches until under the high-water mark", async () => {
   await GitFixture.with(async (fx) => {
     const cache = new TemplateCache(fx.templatesDir);
@@ -956,6 +1050,28 @@ Deno.test("classifyPaths exempts removals from the ancestor check, as findStuden
     "foo/bar.ts": "path_blocked_in_your_repo"
   });
   assertEquals(Object.fromEntries(classifyPaths(["foo/bar.ts"], student, handout, new Set(["foo/bar.ts"]))), {});
+});
+
+Deno.test("classifyPaths checks ancestors before accepting deleted_in_your_repo", () => {
+  // The old handout had .github/workflows/grade.yml; the student replaced the directory with a
+  // file. The path alone reads as deleted, which a handout-owned path would write through.
+  const GRADE = ".github/workflows/grade.yml";
+  const student = new Map([
+    [".github", { sha: OID2, type: "tree" as const, mode: "040000" }],
+    [".github/workflows", { sha: OID1, type: "blob" as const, mode: "100644" }]
+  ]);
+  const handout = new Map([
+    [".github", { sha: OID1, type: "tree" as const, mode: "040000" }],
+    [".github/workflows", { sha: OID2, type: "tree" as const, mode: "040000" }],
+    [GRADE, { sha: OID1, type: "blob" as const, mode: "100644" }]
+  ]);
+  assertEquals(Object.fromEntries(classifyPaths([GRADE], student, handout, new Set())), {
+    [GRADE]: "path_blocked_in_your_repo"
+  });
+  // A deletion of it is already satisfied, and stays the student's deletion.
+  assertEquals(Object.fromEntries(classifyPaths([GRADE], student, handout, new Set([GRADE]))), {
+    [GRADE]: "deleted_in_your_repo"
+  });
 });
 
 gitTest("readLocalRef reads a packed ref as well as a loose one", async () => {

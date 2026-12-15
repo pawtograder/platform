@@ -376,7 +376,7 @@ function hostileRequests(gitDir: string, bad: string): Array<[string, GitRequest
 }
 
 const ID = { name: "pawtograder[bot]", email: "1+pawtograder[bot]@users.noreply.github.com" };
-const DATE = "@1700000000 +0000";
+const DATE = "1700000000 +0000";
 
 Deno.test("runGit rejects hostile input in every request field without spawning", async () => {
   const spawned: string[][] = [];
@@ -429,8 +429,8 @@ Deno.test("runGit rejects hostile input in every request field without spawning"
       date: DATE
     },
     { op: "commit-tree", gitDir: "/j", tree: SHA_A, parents: [], message: "m", identity: ID, date: "yesterday" },
-    // The raw form without `@`, which git parses heuristically and refuses outside ~1973-2100.
-    { op: "commit-tree", gitDir: "/j", tree: SHA_A, parents: [], message: "m", identity: ID, date: "86400 +0000" },
+    // `runGit` adds the `@` itself; a caller-supplied one would reach git as `@@...`.
+    { op: "commit-tree", gitDir: "/j", tree: SHA_A, parents: [], message: "m", identity: ID, date: "@86400 +0000" },
     { op: "commit-tree", gitDir: "/j", tree: SHA_A, parents: [], message: "a\0b", identity: ID, date: DATE },
     { op: "fetch", gitDir: "/j", repo: GOOD_REPO, target: { kind: "sha", sha: SHA_A }, depth: 0 },
     { op: "fetch", gitDir: "/j", repo: GOOD_REPO, target: { kind: "sha", sha: SHA_A }, timeoutMs: -1 }
@@ -1446,7 +1446,7 @@ Deno.test(
           parents: [S],
           message: `Sync handout updates to ${H.slice(0, 7)}\n\nbody\n`,
           identity: ID,
-          date: `@${hDate}`
+          date: hDate
         };
         const commit = text((await runGitChecked(commitReq, ctx)).stdout).trim();
         // Deterministic: the same inputs give the same commit.
@@ -1926,7 +1926,7 @@ Deno.test({
 });
 
 Deno.test({
-  name: "real git: commit-tree takes @-epoch dates the raw parser refuses, and normalizes -0000",
+  name: "real git: commit-tree accepts raw dates git's heuristic parser refuses, and normalizes -0000",
   ignore: SKIP_REAL_GIT,
   fn: async () => {
     await withTempDir(async (dir) => {
@@ -1953,10 +1953,10 @@ Deno.test({
       }).output();
       assert(!raw.success && new TextDecoder().decode(raw.stderr).includes("invalid date format"));
       for (const [date, header] of [
-        ["@86400 +0000", "86400 +0000"],
-        ["@99999999 +0000", "99999999 +0000"],
-        ["@4102444800 +0000", "4102444800 +0000"],
-        ["@1700000000 -0000", "1700000000 +0000"]
+        ["86400 +0000", "86400 +0000"],
+        ["99999999 +0000", "99999999 +0000"],
+        ["4102444800 +0000", "4102444800 +0000"],
+        ["1700000000 -0000", "1700000000 +0000"]
       ]) {
         const req = {
           op: "commit-tree",
