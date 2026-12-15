@@ -3680,22 +3680,27 @@ echo
 echo "== Sentry overrides (edgeFunctions.sentry / web.sentry) =="
 assert_rendered_lacks "sentry: edgeFunctions omits SENTRY_DSN by default" \
   templates/edge-functions.yaml "name: SENTRY_DSN"
-assert_rendered_lacks "sentry: edgeFunctions omits SENTRY_ENVIRONMENT by default" \
-  templates/edge-functions.yaml "name: SENTRY_ENVIRONMENT"
 assert_rendered_lacks "sentry: web omits SENTRY_ENVIRONMENT by default" \
   templates/web.yaml "name: SENTRY_ENVIRONMENT"
 assert_rendered_contains "sentry: edgeFunctions.sentry.dsn renders SENTRY_DSN" \
   templates/edge-functions.yaml 'value: "https://key@sentry.example.com/1"' \
   --set-string 'edgeFunctions.sentry.dsn=https://key@sentry.example.com/1'
-assert_rendered_contains "sentry: edgeFunctions.sentry.environment renders SENTRY_ENVIRONMENT" \
-  templates/edge-functions.yaml 'value: "preview"' \
-  --set-string 'edgeFunctions.sentry.environment=preview'
 assert_rendered_contains "sentry: edgeFunctions.sentry preserves extraEnv entries" \
   templates/edge-functions.yaml "name: CUSTOM_EDGE_VAR" \
   --set-string 'edgeFunctions.sentry.dsn=https://key@sentry.example.com/1' \
-  --set-string 'edgeFunctions.sentry.environment=preview' \
   --set-string 'edgeFunctions.extraEnv[0].name=CUSTOM_EDGE_VAR' \
   --set-string 'edgeFunctions.extraEnv[0].value=kept'
+label="sentry: edgeFunctions.extraEnv SENTRY_DSN wins without duplicate key"
+if ! helm template t "$CHART" "${BASE[@]}" \
+  --set-string 'edgeFunctions.sentry.dsn=https://key@sentry.example.com/1' \
+  --set-string 'edgeFunctions.extraEnv[0].name=SENTRY_DSN' \
+  --set-string 'edgeFunctions.extraEnv[0].value=https://override@sentry.example.com/2' \
+  --show-only templates/edge-functions.yaml >"$OUTFILE" 2>"$ERRFILE"; then
+  echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+elif [ "$(grep -cF "name: SENTRY_DSN" "$OUTFILE")" -ne 1 ] \
+  || ! grep -qF "https://override@sentry.example.com/2" "$OUTFILE"; then
+  echo "FAIL [$label]: expected a single SENTRY_DSN entry from extraEnv"; FAILED=1
+else echo "ok   [$label]"; fi
 assert_rendered_contains "sentry: web.sentry.environment renders SENTRY_ENVIRONMENT" \
   templates/web.yaml 'value: "preview"' \
   --set-string 'web.sentry.environment=preview'
@@ -3704,6 +3709,17 @@ assert_rendered_contains "sentry: web.sentry preserves extraEnv entries" \
   --set-string 'web.sentry.environment=preview' \
   --set-string 'web.extraEnv[0].name=CUSTOM_WEB_VAR' \
   --set-string 'web.extraEnv[0].value=kept'
+label="sentry: web.extraEnv SENTRY_ENVIRONMENT wins without duplicate key"
+if ! helm template t "$CHART" "${BASE[@]}" \
+  --set-string 'web.sentry.environment=preview' \
+  --set-string 'web.extraEnv[0].name=SENTRY_ENVIRONMENT' \
+  --set-string 'web.extraEnv[0].value=custom-env' \
+  --show-only templates/web.yaml >"$OUTFILE" 2>"$ERRFILE"; then
+  echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+elif [ "$(grep -cF "name: SENTRY_ENVIRONMENT" "$OUTFILE")" -ne 1 ] \
+  || ! grep -qF "custom-env" "$OUTFILE"; then
+  echo "FAIL [$label]: expected a single SENTRY_ENVIRONMENT entry from extraEnv"; FAILED=1
+else echo "ok   [$label]"; fi
 
 echo
 

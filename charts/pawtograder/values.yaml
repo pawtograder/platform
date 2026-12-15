@@ -1282,14 +1282,15 @@ edgeFunctions:
   extraEnv: []
   # - name: MALLOC_ARENA_MAX
   #   value: "2"
-  # Optional Sentry overrides rendered as plain env vars before extraEnv (so
+  # Optional Sentry DSN override rendered as SENTRY_DSN before extraEnv (so
   # CI can wire preview deploys via --set-string without clobbering any
-  # edgeFunctions.extraEnv entries a PR defines in values-preview.yaml, and an
-  # explicit extraEnv entry still wins on conflict). Leave empty on staging and
-  # production where SENTRY_DSN comes from envFromSecrets (pawtograder-sentry).
+  # edgeFunctions.extraEnv entries a PR defines in values-preview.yaml; skipped
+  # if extraEnv already defines SENTRY_DSN so no duplicate env key is emitted).
+  # Edge functions already get ENVIRONMENT / DEPLOY_KIND from global.environment.
+  # Leave empty on staging and production where SENTRY_DSN comes from
+  # envFromSecrets (pawtograder-sentry).
   sentry:
     dsn: ""
-    environment: ""
   email:
     # "true" | "false" | "" (unset). Rendered as EMAIL_ENABLED, consumed by
     # supabase/functions/_shared/emailTransportConfig.ts.
@@ -2176,8 +2177,9 @@ web:
 
   # Optional Sentry environment override rendered as SENTRY_ENVIRONMENT before
   # extraEnv (so CI can tag server-side web events in previews without
-  # clobbering web.extraEnv entries in values-preview.yaml). Browser events
-  # read the build-time NEXT_PUBLIC_SENTRY_ENVIRONMENT arg instead.
+  # clobbering web.extraEnv entries in values-preview.yaml; skipped if extraEnv
+  # already defines SENTRY_ENVIRONMENT so no duplicate env key is emitted).
+  # Browser events read the build-time NEXT_PUBLIC_SENTRY_ENVIRONMENT arg instead.
   sentry:
     environment: ""
 

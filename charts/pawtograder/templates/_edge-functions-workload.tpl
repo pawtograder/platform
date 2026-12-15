@@ -403,14 +403,14 @@ spec:
             - name: GIT_COMMIT_SHA
               value: {{ . | quote }}
             {{- end }}
-            {{- with $ctx.Values.edgeFunctions.sentry }}
-            {{- with .dsn }}
-            - name: SENTRY_DSN
-              value: {{ . | quote }}
+            {{- if and $ctx.Values.edgeFunctions.sentry $ctx.Values.edgeFunctions.sentry.dsn }}
+            {{- $hasSentryDsnInExtra := false }}
+            {{- range $ctx.Values.edgeFunctions.extraEnv }}
+            {{- if eq .name "SENTRY_DSN" }}{{- $hasSentryDsnInExtra = true }}{{- end }}
             {{- end }}
-            {{- with .environment }}
-            - name: SENTRY_ENVIRONMENT
-              value: {{ . | quote }}
+            {{- if not $hasSentryDsnInExtra }}
+            - name: SENTRY_DSN
+              value: {{ $ctx.Values.edgeFunctions.sentry.dsn | quote }}
             {{- end }}
             {{- end }}
             {{- $emailEnabled := $ctx.Values.edgeFunctions.email.enabled }}

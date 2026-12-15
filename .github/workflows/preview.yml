@@ -1243,12 +1243,12 @@ jobs:
           SAFE_BRANCH=$(printf '%s' "$DEPLOY_BRANCH" | tr -cd 'A-Za-z0-9._/-' | cut -c1-100)
           # Sentry wiring for previews, only when the dev-Sentry variables are set.
           # Uses dedicated chart values rather than positional extraEnv[i] flags so PR-defined
-          # extraEnv entries in values-preview.yaml are never clobbered.
+          # extraEnv entries in values-preview.yaml are never clobbered. Edge functions already
+          # receive ENVIRONMENT=preview from global.environment in values-preview.yaml.
           SENTRY_ARGS=()
           if [ -n "$PREVIEW_SENTRY_DSN_EDGE" ]; then
             SENTRY_ARGS+=(
               --set-string "edgeFunctions.sentry.dsn=$PREVIEW_SENTRY_DSN_EDGE"
-              --set-string 'edgeFunctions.sentry.environment=preview'
             )
           fi
           if [ -n "$PREVIEW_SENTRY_DSN_WEB" ]; then

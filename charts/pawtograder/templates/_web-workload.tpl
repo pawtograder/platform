@@ -232,10 +232,14 @@ spec:
             - name: OAUTH_FIRST_PARTY_REDIRECT_URIS
               value: {{ . | quote }}
             {{- end }}
-            {{- with $ctx.Values.web.sentry }}
-            {{- with .environment }}
+            {{- if and $ctx.Values.web.sentry $ctx.Values.web.sentry.environment }}
+            {{- $hasSentryEnvInExtra := false }}
+            {{- range $cfg.extraEnv }}
+            {{- if eq .name "SENTRY_ENVIRONMENT" }}{{- $hasSentryEnvInExtra = true }}{{- end }}
+            {{- end }}
+            {{- if not $hasSentryEnvInExtra }}
             - name: SENTRY_ENVIRONMENT
-              value: {{ . | quote }}
+              value: {{ $ctx.Values.web.sentry.environment | quote }}
             {{- end }}
             {{- end }}
             {{- with $cfg.extraEnv }}
