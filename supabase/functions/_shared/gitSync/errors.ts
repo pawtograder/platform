@@ -50,6 +50,9 @@
  *   the one the push would lease against, so the approval says nothing about the commit the push
  *   would overwrite. Raised by the engine before any push. Retryable: the next attempt re-reads
  *   the head and re-runs the check.
+ * - `branch_moved_before_pr`: GitHub refused the sync PR with "No commits between", but the commit
+ *   this job pushed is not in `main`, so the branch was moved (typically reset to `main`) after the
+ *   push. Raised by the sync entry, not by `runGit`. Retryable: the next attempt pushes again.
  */
 export type GitFailureKind =
   | "invalid_sync_input"
@@ -70,7 +73,8 @@ export type GitFailureKind =
   | "git_failed"
   | "student_repo_has_no_main"
   | "non_utf8_path"
-  | "reset_check_mismatch";
+  | "reset_check_mismatch"
+  | "branch_moved_before_pr";
 
 /** Terminal reasons this module can produce. They become `TerminalSyncError.reason` in WP3. */
 export type GitTerminalReason = "invalid_sync_input" | "file_too_large" | "student_repo_has_no_main" | "non_utf8_path";

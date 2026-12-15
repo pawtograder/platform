@@ -337,6 +337,15 @@ export interface SyncJob {
     analysis: SyncAnalysis,
     paths: readonly string[]
   ): Promise<{ headSha: string; stillDiffering: Map<string, UnresolvedReason> }>;
+  /** The head of `refs/heads/<branch>` in `repo`, read with `ls-remote`, or null when absent. */
+  readSyncBranch(repo: string, branch: string): Promise<string | null>;
+  /**
+   * Deletes `branch` in `repo` only while it is still at `expectSha` (a push of
+   * `:refs/heads/<branch>` with `--force-with-lease`). Returns true when it was deleted, and false
+   * when the lease was rejected: someone moved the branch, or it is already gone. In both cases the
+   * branch is left as it is. Transport and credential failures throw.
+   */
+  deleteBranch(repo: string, branch: string, expectSha: string): Promise<boolean>;
 }
 
 /**
@@ -712,6 +721,35 @@ class Job implements SyncJob {
     );
     await this.#phaseDone("push");
     return { pushed: true, previousHead: head?.sha ?? null };
+  }
+
+  async readSyncBranch(repo: string, branch: string): Promise<string | null> {
+    const head = await lsRemoteSyncBranch(
+      { gitDir: this.gitDir, repo: validateRepoFullName(repo, "repository"), branch },
+      this.git
+    );
+    return head?.sha ?? null;
+  }
+
+  async deleteBranch(repo: string, branch: string, expectSha: string): Promise<boolean> {
+    const result = await runGit(
+      {
+        op: "push",
+        gitDir: this.gitDir,
+        repo: validateRepoFullName(repo, "repository"),
+        commit: null,
+        branch,
+        expect: validateSha(expectSha, "delete lease expectation")
+      },
+      this.git
+    );
+    const error = classifyGitFailure(result);
+    if (error === null) return true;
+    if (error instanceof GitSyncError && error.kind === "lease_rejected") {
+      this.#log({ msg: "sync branch delete refused by its lease", job: this.ctx.jobId, branch, expectSha });
+      return false;
+    }
+    throw error;
   }
 
   /**
