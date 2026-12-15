@@ -26,6 +26,12 @@ import {
 } from "@/hooks/useCourseController";
 import { useTableControllerTable } from "@/hooks/useTableControllerTable";
 import { createManualSubmission } from "@/lib/edgeFunctions";
+import {
+  codeWalkColumnPrefix,
+  CodeWalkExportCell,
+  codeWalkExportCell,
+  fetchCodeWalkReviewStates
+} from "@/lib/codeWalkExportStatus";
 import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
 import TableController from "@/lib/TableController";
 import { PopConfirm } from "@/components/ui/popconfirm";
@@ -1819,6 +1825,7 @@ type ExportRow = {
   };
   rubricCheckIdToScore?: Map<number, number>;
   autograder_test_results?: GraderResultTest[];
+  code_walks?: { rubric_name: string; column_prefix: string; cell: CodeWalkExportCell }[];
 };
 
 async function exportGrades({
@@ -1831,6 +1838,7 @@ async function exportGrades({
   include_score_breakdown,
   include_submission_metadata,
   include_autograder_test_results,
+  include_code_walks,
   mode
 }: {
   assignment_id: number;
@@ -1842,6 +1850,7 @@ async function exportGrades({
   include_repo_metadata: boolean;
   include_submission_metadata: boolean;
   include_autograder_test_results: boolean;
+  include_code_walks: boolean;
   mode: "csv" | "json";
 }) {
   const { data: latestSubmissionsWithGrades } = await supabase
@@ -1938,6 +1947,18 @@ async function exportGrades({
     ? groupBySubmissionId(autograder_test_results)
     : new Map<number, GraderResultTest[]>();
 
+  const codeWalks = include_code_walks
+    ? await fetchCodeWalkReviewStates({
+        supabase,
+        assignment_id,
+        active_submission_ids: new Set(
+          latestSubmissionsWithGrades
+            .map((s) => s.activesubmissionid)
+            .filter((id): id is number => id !== null && id !== undefined)
+        )
+      })
+    : undefined;
+
   const exportRows: ExportRow[] = [];
   for (const submission of latestSubmissionsWithGrades) {
     const rosterRow = roster.find((r) => r.private_profile_id === submission.student_private_profile_id);
@@ -1969,7 +1990,18 @@ async function exportGrades({
         : new Map(),
       autograder_test_results: submission.activesubmissionid
         ? autograderTestResultsBySubmissionID.get(submission.activesubmissionid)
-        : []
+        : [],
+      code_walks: codeWalks?.rubrics.map((rubric) => ({
+        rubric_name: rubric.name,
+        column_prefix: codeWalkColumnPrefix(rubric, codeWalks.rubrics.length),
+        cell: codeWalkExportCell(
+          submission.activesubmissionid,
+          submission.activesubmissionid
+            ? codeWalks.reviews.get(`${rubric.id}:${submission.activesubmissionid}`)
+            : undefined,
+          (profile_id) => codeWalks.profileNames.get(profile_id) ?? profile_id
+        )
+      }))
     };
     exportRows.push(row);
   }
@@ -2006,6 +2038,14 @@ async function exportGrades({
         for (const rubricCheck of allRubricChecks) {
           record[rubricCheck.name] = row.rubricCheckIdToScore?.get(rubricCheck.id) ?? 0;
         }
+      }
+      for (const { column_prefix, cell } of row.code_walks ?? []) {
+        record[`${column_prefix}_status`] = cell.status;
+        record[`${column_prefix}_score`] = cell.score;
+        record[`${column_prefix}_released`] = cell.released;
+        record[`${column_prefix}_completed_by`] = cell.completed_by;
+        record[`${column_prefix}_completed_at`] = cell.completed_at;
+        record[`${column_prefix}_comment_authors`] = cell.comment_authors;
       }
       return record;
     });
@@ -2058,6 +2098,9 @@ async function exportGrades({
           };
         });
       }
+      if (row.code_walks) {
+        record.code_walks = row.code_walks.map(({ rubric_name, cell }) => ({ rubric_name, ...cell }));
+      }
       return record;
     });
     const json = JSON.stringify(jsonData, null, 2);
@@ -2080,6 +2123,8 @@ function ExportGradesButton({ assignment_id, class_id }: { assignment_id: number
   const [includeRepoMetadata, setIncludeRepoMetadata] = useState(false);
   const [includeSubmissionMetadata, setIncludeSubmissionMetadata] = useState(false);
   const [includeAutograderTestResults, setIncludeAutograderTestResults] = useState(true);
+  const hasCodeWalk = Boolean(useRubric("code-walk"));
+  const [includeCodeWalks, setIncludeCodeWalks] = useState(true);
   const [isExporting, setIsExporting] = useState<null | "csv" | "json">(null);
 
   const handleExport = useCallback(
@@ -2097,6 +2142,7 @@ function ExportGradesButton({ assignment_id, class_id }: { assignment_id: number
           include_repo_metadata: includeRepoMetadata,
           include_submission_metadata: includeSubmissionMetadata,
           include_autograder_test_results: includeAutograderTestResults,
+          include_code_walks: hasCodeWalk && includeCodeWalks,
           mode
         });
       } catch (error) {
@@ -2115,7 +2161,9 @@ function ExportGradesButton({ assignment_id, class_id }: { assignment_id: number
       assignment_id,
       class_id,
       repoHost,
+      hasCodeWalk,
       includeAutograderTestResults,
+      includeCodeWalks,
       includeRepoMetadata,
       includeRubricChecks,
       includeScoreBreakdown,
@@ -2174,6 +2222,15 @@ function ExportGradesButton({ assignment_id, class_id }: { assignment_id: number
               >
                 Include Submission Metadata
               </Checkbox>
+              {hasCodeWalk && (
+                <Checkbox
+                  checked={includeCodeWalks}
+                  disabled={isExporting !== null}
+                  onCheckedChange={(details) => setIncludeCodeWalks(details.checked === true)}
+                >
+                  Include Code Walk Status
+                </Checkbox>
+              )}
               <HStack w="100%" justifyContent="center" gap={2}>
                 <Button
                   size="sm"

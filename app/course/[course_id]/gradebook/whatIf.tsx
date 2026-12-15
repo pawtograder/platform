@@ -1,5 +1,5 @@
 import Markdown from "@/components/ui/markdown";
-import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { REPORT_BLOCK_ATTRIBUTE, ReportBlock } from "@/components/bugReport/ReportBlock";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { useCourseFeature, useGradebookWhatIfFeatureEnabled } from "@/hooks/useCourseFeatures";
@@ -12,9 +12,19 @@ import {
   useGradebookTopics,
   useGradebookColumnStudent,
   useGradebookController,
+  useAssignmentIdsForColumn,
   useLinkToAssignment,
   useSubmissionIDForColumn
 } from "@/hooks/useGradebook";
+import { StudentSubmissionFeedbackProvider, useAssignmentFeedbackSummary } from "@/hooks/useStudentSubmissionFeedback";
+import {
+  activeSubmissionHref,
+  AssignmentFeedbackSummary,
+  displayedScoreIsActiveSubmissions,
+  otherSubmissionAdjective,
+  priorGradedSubmissionMessage,
+  submissionHref
+} from "@/lib/studentSubmissionFeedback";
 import {
   GradebookWhatIfProvider,
   IncompleteValuesAdvice,
@@ -24,6 +34,7 @@ import {
 import { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
 import {
   Accordion,
+  Badge,
   Box,
   Button,
   Card,
@@ -51,7 +62,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 const COLUMN_DESCRIPTION_STYLE: CSSProperties = { fontSize: "0.8rem" };
 import { FaExclamationTriangle, FaMagic } from "react-icons/fa";
 import { FaPencil } from "react-icons/fa6";
-import { LuChevronDown, LuChevronRight, LuExternalLink } from "react-icons/lu";
+import { LuChevronDown, LuChevronRight, LuExternalLink, LuHistory, LuMessageSquareText } from "react-icons/lu";
 
 /**
  * Render a grade cell that displays the student's current score, status text, optional rendered expression, and an inline "What If" editor when enabled.
@@ -76,13 +87,15 @@ function WhatIfScoreCell({
   private_profile_id,
   isEditing,
   setIsEditing,
-  whatIfEnabled
+  whatIfEnabled,
+  feedback
 }: {
   column: GradebookColumn;
   private_profile_id: string;
   isEditing: boolean;
   setIsEditing: (isEditing: boolean) => void;
   whatIfEnabled: boolean;
+  feedback?: AssignmentFeedbackSummary;
 }) {
   const renderer = useGradebookController().getRendererForColumn(column.id);
   const studentGrade = useGradebookColumnStudent(column.id, private_profile_id);
@@ -173,6 +186,16 @@ function WhatIfScoreCell({
     hasNumericScore = true;
   }
   const showMaxScore = hasNumericScore && column.max_score != null;
+  const priorGradedMessage = feedback
+    ? priorGradedSubmissionMessage(feedback, {
+        scoreIsActiveSubmissions: displayedScoreIsActiveSubmissions({
+          showingWhatIf: isShowingWhatIf,
+          showingOverride: studentGrade?.score_override != null,
+          showingNumericScore: studentGrade?.score != null,
+          dependsOnOtherColumns: dependsOnGradebookColumns(column)
+        })
+      })
+    : null;
   // Screen readers get the value in words. "5/100" is at best ambiguous read as
   // "5 slash 100"; a status word paired with a max is actively wrong, so the max
   // moves to a "worth N points" clause where it is still available but no longer
@@ -230,6 +253,26 @@ function WhatIfScoreCell({
           score visually — spoken it is just "left paren" noise, and the
           SpokenValue below already reads the score as a phrase. */}
       {column.render_expression && <chakra.span aria-hidden="true">(</chakra.span>}
+      {priorGradedMessage && (
+        // The gradebook score is the active submission's. When another submission was graded, its
+        // score is one hover (or focus) away so a resubmission does not hide it. The message holds
+        // that score, and grades are kept out of bug reports structurally, so both the button
+        // (whose aria-label carries it) and the tooltip text are blocked. The text gets its own
+        // marker because tooltip content renders beside the button, or in a portal, not inside it.
+        <Tooltip content={<ReportBlock>{priorGradedMessage}</ReportBlock>} showArrow>
+          <IconButton
+            {...{ [REPORT_BLOCK_ATTRIBUTE]: "" }}
+            aria-label={priorGradedMessage}
+            size="2xs"
+            variant="ghost"
+            colorPalette="blue"
+            mr={1}
+            data-testid={`prior-graded-indicator-${column.id}`}
+          >
+            <Icon as={LuHistory} aria-hidden="true" />
+          </IconButton>
+        </Tooltip>
+      )}
       <ReportBlock>
         <Text fontSize="sm" whiteSpace="nowrap">
           <SpokenValue spoken={spokenScore}>
@@ -258,13 +301,18 @@ function WhatIfScoreCell({
 }
 
 function canEditColumn(column: GradebookColumn) {
+  return !dependsOnGradebookColumns(column);
+}
+
+/** Whether a column is calculated from other gradebook columns. */
+function dependsOnGradebookColumns(column: GradebookColumn) {
   const deps = column.dependencies;
-  return !(
+  return Boolean(
     deps &&
-    typeof deps === "object" &&
-    "gradebook_columns" in deps &&
-    Array.isArray((deps as { gradebook_columns?: number[] }).gradebook_columns) &&
-    (deps as { gradebook_columns?: number[] }).gradebook_columns!.length > 0
+      typeof deps === "object" &&
+      "gradebook_columns" in deps &&
+      Array.isArray((deps as { gradebook_columns?: number[] }).gradebook_columns) &&
+      (deps as { gradebook_columns?: number[] }).gradebook_columns!.length > 0
   );
 }
 
@@ -406,7 +454,12 @@ function GradebookCard({
   const whatIfIncompleteValues = whatIfController.getIncompleteValues(column.id);
   const incompleteValues = whatIfIncompleteValues ?? studentGrade?.incomplete_values;
   const hasIncompleteValues = incompleteValues && Object.keys(incompleteValues).length > 0;
-  const linkToAssignment = useLinkToAssignment(column.id, private_profile_id);
+  const initialLinkToAssignment = useLinkToAssignment(column.id, private_profile_id);
+  const assignmentIds = useAssignmentIdsForColumn(column.id);
+  const feedback = useAssignmentFeedbackSummary(assignmentIds);
+  // The gradebook's submission map is loaded once; the feedback summary follows resubmissions.
+  const linkToAssignment = activeSubmissionHref(column.class_id, feedback, initialLinkToAssignment);
+  const priorGraded = feedback?.latestPriorGraded;
 
   return (
     <Card.Root
@@ -463,6 +516,23 @@ function GradebookCard({
                 <Icon as={LuExternalLink} /> View Submission
               </Link>
             )}
+            {feedback?.active?.hasFeedback && (
+              <Badge ml={2} colorPalette="green" variant="surface" data-testid={`feedback-available-${column.id}`}>
+                <Icon as={LuMessageSquareText} aria-hidden="true" /> Feedback available
+              </Badge>
+            )}
+            {priorGraded && (
+              <Link
+                ml={2}
+                fontSize="sm"
+                href={submissionHref(column.class_id, feedback.assignmentId, priorGraded.submissionId)}
+                target="_blank"
+                aria-label={`View feedback on ${otherSubmissionAdjective(priorGraded)} submission #${priorGraded.ordinal} for ${column.name}`}
+              >
+                <Icon as={LuHistory} />{" "}
+                {`View feedback on ${otherSubmissionAdjective(priorGraded)} submission #${priorGraded.ordinal}`}
+              </Link>
+            )}
           </VStack>
         </Card.Header>
         <Card.Body p={0}>
@@ -472,6 +542,7 @@ function GradebookCard({
             isEditing={isEditing}
             setIsEditing={setIsEditing}
             whatIfEnabled={whatIfEnabled}
+            feedback={feedback}
           />
         </Card.Body>
       </HStack>
@@ -588,6 +659,7 @@ function CollapsedGroupColumn({
 }
 
 export function WhatIf({ private_profile_id, whatIfEnabled }: { private_profile_id: string; whatIfEnabled: boolean }) {
+  const classId = useGradebookController().class_id;
   const columns = useGradebookColumns();
   const columnGroupsEnabled = useCourseFeature(COURSE_FEATURES.GRADEBOOK_COLUMN_GROUPS, true);
   const columnGroups = useGradebookColumnGroups();
@@ -733,24 +805,26 @@ export function WhatIf({ private_profile_id, whatIfEnabled }: { private_profile_
   }, [groupedColumns, collapsedGroups, toggleGroup, private_profile_id, whatIfEnabled]);
 
   return (
-    <VStack w="100%" maxW="3xl" align="flex-start" role="region" aria-label="Student Gradebook" gap={0}>
-      {!whatIfEnabled && (
-        <Text fontSize="sm" color="fg.muted" px={2} py={2} w="100%">
-          Grade simulations (What If) are not enabled for this course. You can still view released grades below.
-        </Text>
-      )}
-      {/* Expand/Collapse All Buttons */}
-      {collapsibleGroupKeys.length > 0 && (
-        <HStack gap={2} justifyContent="flex-end" w="100%" px={2} py={2}>
-          <Button variant="ghost" size="sm" onClick={expandAll} colorPalette="blue">
-            <Icon as={LuChevronDown} mr={2} /> Expand All
-          </Button>
-          <Button variant="ghost" size="sm" onClick={collapseAll} colorPalette="blue">
-            <Icon as={LuChevronRight} mr={2} /> Collapse All
-          </Button>
-        </HStack>
-      )}
-      {renderedItems}
-    </VStack>
+    <StudentSubmissionFeedbackProvider classId={classId} privateProfileId={private_profile_id}>
+      <VStack w="100%" maxW="3xl" align="flex-start" role="region" aria-label="Student Gradebook" gap={0}>
+        {!whatIfEnabled && (
+          <Text fontSize="sm" color="fg.muted" px={2} py={2} w="100%">
+            Grade simulations (What If) are not enabled for this course. You can still view released grades below.
+          </Text>
+        )}
+        {/* Expand/Collapse All Buttons */}
+        {collapsibleGroupKeys.length > 0 && (
+          <HStack gap={2} justifyContent="flex-end" w="100%" px={2} py={2}>
+            <Button variant="ghost" size="sm" onClick={expandAll} colorPalette="blue">
+              <Icon as={LuChevronDown} mr={2} /> Expand All
+            </Button>
+            <Button variant="ghost" size="sm" onClick={collapseAll} colorPalette="blue">
+              <Icon as={LuChevronRight} mr={2} /> Collapse All
+            </Button>
+          </HStack>
+        )}
+        {renderedItems}
+      </VStack>
+    </StudentSubmissionFeedbackProvider>
   );
 }

@@ -6,6 +6,7 @@ import {
   useReviewAssignment,
   useRubricChecksByRubric,
   useRubricCriteriaByRubric,
+  useRubricById,
   useRubricParts
 } from "./useAssignment";
 import {
@@ -20,8 +21,10 @@ import { useAssignmentGroupWithMembersLoadState } from "@/hooks/useCourseControl
 import {
   computeRubricGradingCompletion,
   gradeTargetsForSubmission,
-  perStudentEvaluationBlocked
+  perStudentEvaluationBlocked,
+  unassignedAssignToStudentParts
 } from "@/lib/rubricGradingCompletion";
+import { ignoreAssignedReviewParams, RETURN_REVIEW_ASSIGNMENT_PARAM } from "@/lib/ignoreAssignedReviewParams";
 
 export type SubmissionReviewContextType = {
   activeReviewAssignmentId: number | undefined;
@@ -256,6 +259,7 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
     }
     // When selecting a review assignment, clear ignore and selected_review_id to avoid conflicts
     params.delete("ignore_review");
+    params.delete(RETURN_REVIEW_ASSIGNMENT_PARAM);
     params.delete("selected_review_id");
     const qs = params.toString();
     startNavigation();
@@ -288,6 +292,7 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
       params.set("review_assignment_id", String(ra.id));
       params.delete("selected_review_id");
       params.delete("ignore_review");
+      params.delete(RETURN_REVIEW_ASSIGNMENT_PARAM);
     } else {
       params.set("selected_review_id", String(id));
       // Only set ignore_review=true if there ARE assigned reviews that we're choosing to ignore
@@ -305,19 +310,10 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
   };
 
   const setIgnoreAssignedReview = (ignore: boolean) => {
-    const params = new URLSearchParams(searchParams.toString());
-    if (ignore) {
-      params.set("ignore_review", "true");
-      params.delete("review_assignment_id");
-    } else {
-      params.delete("ignore_review");
-      // If possible, restore to an incomplete assigned review for this submission
-      const incomplete = myAssignedReviews.find((r) => !r.completed_at);
-      if (incomplete) {
-        params.set("review_assignment_id", String(incomplete.id));
-        params.delete("selected_review_id");
-      }
-    }
+    const params = ignoreAssignedReviewParams(new URLSearchParams(searchParams.toString()), ignore, {
+      activeReviewAssignmentId,
+      myAssignedReviews
+    });
     const qs = params.toString();
     startNavigation();
     router.push(qs ? `${pathname}?${qs}` : pathname);
@@ -355,6 +351,7 @@ export function useMissingRubricChecksForActiveReview() {
   const allCriteria = useRubricCriteriaByRubric(activeSubmissionReview?.rubric_id);
   const rubricPartsRaw = useRubricParts(activeSubmissionReview?.rubric_id ?? null);
   const rubricParts = useMemo(() => rubricPartsRaw ?? [], [rubricPartsRaw]);
+  const reviewRubric = useRubricById(activeSubmissionReview?.rubric_id);
   const { group: groupRow, loaded: groupLoaded } = useAssignmentGroupWithMembersLoadState({
     assignment_group_id: submission.assignment_group_id ?? undefined
   });
@@ -387,6 +384,28 @@ export function useMissingRubricChecksForActiveReview() {
     rubricPartStudentAssignments
   });
 
+  // Group submission + assign-to-student part with nobody chosen: not completable (the server
+  // refuses it too). Known as soon as the review row is, so it is reported in every branch below.
+  const unassignedAtsParts = useMemo(
+    () =>
+      unassignedAssignToStudentParts({
+        rubricParts,
+        rubricPartStudentAssignments,
+        isGroupSubmission: submission.assignment_group_id != null,
+        rubricPartIdsInScope: null,
+        reviewRound: reviewRubric?.review_round,
+        gradeTargets: groupLoaded ? gradeTargets : null
+      }),
+    [
+      rubricParts,
+      rubricPartStudentAssignments,
+      submission.assignment_group_id,
+      reviewRubric?.review_round,
+      groupLoaded,
+      gradeTargets
+    ]
+  );
+
   return useMemo(() => {
     // `gradeTargetsBlocked` means "completeness cannot be evaluated", and callers turn it into a
     // permanently disabled button. It must therefore NOT be set for a rubric that simply has no
@@ -401,7 +420,8 @@ export function useMissingRubricChecksForActiveReview() {
         missing_required_criteria: [],
         missing_optional_criteria: [],
         gradeTargetsBlocked: true,
-        gradeTargetsLoaded: groupLoaded
+        gradeTargetsLoaded: groupLoaded,
+        unassigned_assign_to_student_parts: unassignedAtsParts
       };
     }
 
@@ -412,7 +432,8 @@ export function useMissingRubricChecksForActiveReview() {
         missing_required_criteria: [],
         missing_optional_criteria: [],
         gradeTargetsBlocked: false,
-        gradeTargetsLoaded: groupLoaded
+        gradeTargetsLoaded: groupLoaded,
+        unassigned_assign_to_student_parts: unassignedAtsParts
       };
     }
 
@@ -425,7 +446,8 @@ export function useMissingRubricChecksForActiveReview() {
         missing_required_criteria: [],
         missing_optional_criteria: [],
         gradeTargetsBlocked: true,
-        gradeTargetsLoaded: groupLoaded
+        gradeTargetsLoaded: groupLoaded,
+        unassigned_assign_to_student_parts: unassignedAtsParts
       };
     }
 
@@ -436,6 +458,7 @@ export function useMissingRubricChecksForActiveReview() {
         rubricParts: rubricParts ?? [],
         comments,
         rubricPartStudentAssignments,
+        isGroupSubmission: submission.assignment_group_id != null,
         gradeTargets,
         rubricPartIdsInScope: null
       });
@@ -446,7 +469,8 @@ export function useMissingRubricChecksForActiveReview() {
       missing_required_criteria,
       missing_optional_criteria,
       gradeTargetsBlocked: false,
-      gradeTargetsLoaded: groupLoaded
+      gradeTargetsLoaded: groupLoaded,
+      unassigned_assign_to_student_parts: unassignedAtsParts
     };
   }, [
     activeSubmissionReview,
@@ -457,7 +481,9 @@ export function useMissingRubricChecksForActiveReview() {
     rubricPartStudentAssignments,
     gradeTargets,
     gradeTargetsBlocked,
-    groupLoaded
+    groupLoaded,
+    unassignedAtsParts,
+    submission.assignment_group_id
   ]);
 }
 
