@@ -89,8 +89,20 @@ describe("routePolicy matching", () => {
 
   it("returns null for unlisted routes", () => {
     expect(recordingLevelFor("/course/1/manage/gradebook")).toBeNull();
+    expect(recordingLevelFor("/course/1/manage/discussion-engagement")).toBeNull();
+    expect(recordingLevelFor("/course/1/manage/polls/5/responses")).toBeNull();
     expect(recordingLevelFor("/")).toBeNull();
     expect(recordingLevelFor("/course/1/assignments")).toBeNull();
+  });
+
+  it("records staff manage/ and grade/ pages at structure level", () => {
+    expect(recordingLevelFor("/course/1/manage/assignments")).toBe("structure");
+    expect(recordingLevelFor("/course/1/manage/course/lti")).toBe("structure");
+    expect(recordingLevelFor("/course/1/manage/course/roles")).toBe("structure");
+    expect(recordingLevelFor("/course/1/manage/course/roles/capabilities")).toBe("structure");
+    expect(recordingLevelFor("/course/1/manage/course/roles/staff")).toBe("structure");
+    expect(recordingLevelFor("/course/1/grade/assignments/2/submissions/3")).toBe("structure");
+    expect(recordingLevelFor("/course/1/grade/assignments/2/submissions/3/files")).toBe("structure");
   });
 
   it("matches [param] to exactly one segment", () => {

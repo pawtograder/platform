@@ -118,7 +118,7 @@ test.describe("bug report recorder gating", () => {
   test("A2: not recording on an unlisted route; the buffer has no events from one", async ({ page }) => {
     const scripts = collectScripts(page);
     await loginAsUser(page, onInstructor, onCourse);
-    const unlisted = `/course/${onCourse.id}/manage/course/lti`;
+    const unlisted = `/course/${onCourse.id}/manage/discussion-engagement`;
     await page.goto(unlisted);
     await page.waitForLoadState("networkidle");
     expect(await recorderDefined(page)).toBe(false);
@@ -131,7 +131,7 @@ test.describe("bug report recorder gating", () => {
     const replayId = await page.evaluate(() => window.__bugReportRecorder!.getReplayId());
 
     // Back to an unlisted route by client navigation: recording pauses.
-    await clickNavLink(page, `/course/${onCourse.id}/manage/assignments`);
+    await clickNavLink(page, `/course/${onCourse.id}/manage/gradebook`);
     await waitForRecorderState(page, "paused");
     const pausedFrom = await page.evaluate(() => Date.now());
     // Activity on the unlisted page that would otherwise be recorded.
