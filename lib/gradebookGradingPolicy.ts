@@ -714,6 +714,8 @@ export type GradingPolicyEvaluation = {
 
 const EPS = 1e-9;
 
+type RescueModifier = z.infer<typeof RescueSchema>;
+
 type ItemValue = {
   slug: string;
   name: string;
@@ -722,6 +724,14 @@ type ItemValue = {
   score: number | null;
   maxScore: number;
   scale: GradebookColumnScaleV1 | null;
+  /**
+   * Floor-only metadata when an earned rescue targets an open `improvable` item: preserves the
+   * exact raw score and active rescues so floor evaluators can inspect the full effective score
+   * domain rather than collapsing it to a single minimum.
+   */
+  floorRawScore?: number;
+  floorRescues?: RescueModifier[];
+  floorMinScore?: number;
 };
 
 type LiftingModifier = Exclude<GradebookModifierV1, z.infer<typeof CapSchema>>;
@@ -734,6 +744,8 @@ type Scenario = {
   steps: { id: string; steps: number; maxIndex: number }[];
   /** Active unoverridden lifting modifiers grouped by open source column slug. */
   sourceConstraints: Map<string, LiftingModifier[]>;
+  /** Eligible unoverridden rescues excluded from this scenario, grouped by open source slug. */
+  sourceExclusions: Map<string, RescueModifier[]>;
 };
 
 type Context = {
@@ -1077,6 +1089,53 @@ function minimumRetakes(
   return { needed: best, exact: !hitLimit, indeterminate };
 }
 
+function applyRescuesToRawScore(raw: number, rescues: readonly RescueModifier[]): { score: number; lifted: boolean } {
+  let score = raw;
+  let lifted = false;
+  for (const r of rescues) {
+    if (compare(score, r.lifts_from_op, r.lifts_from_value)) {
+      score = r.lifts_to_value;
+      lifted = true;
+    }
+  }
+  return { score, lifted };
+}
+
+/**
+ * Attainable effective scores for an item, honoring `floorRescues` when an earned rescue targets
+ * an open `improvable` item so floor predicates test the true post-rescue image of every
+ * attainable raw score (including open-interval interior samples on continuous columns).
+ */
+function effectiveImprovableScores(item: ItemValue, thresholds: number[]): number[] {
+  if (!item.floorRescues?.length || item.status !== "improvable" || item.floorRawScore === undefined) {
+    return improvableScores(item, thresholds);
+  }
+  const rescues = item.floorRescues;
+  const rawItem: ItemValue = { ...item, score: item.floorRawScore, floorRescues: undefined, floorRawScore: undefined };
+  const rescueThresholds = rescues.flatMap((r) => [r.lifts_from_value, r.lifts_to_value]);
+  const allThresholds = [...thresholds, ...rescueThresholds];
+  const rawCandidates = improvableScores(rawItem, allThresholds);
+  const out: number[] = rawCandidates.map((v) => applyRescuesToRawScore(v, rescues).score);
+  if (isContinuousItem(rawItem)) {
+    const upper = itemMaxScore(rawItem);
+    const minScore = item.floorRawScore;
+    const entryValues = rawItem.scale ? rawItem.scale.entries.map((entry) => entry.value) : [];
+    const boundaries = dedupeNumbers([
+      minScore,
+      upper,
+      ...allThresholds.filter((v) => Number.isFinite(v) && v > minScore + EPS && v < upper - EPS),
+      ...entryValues.filter((v) => Number.isFinite(v) && v > minScore + EPS && v < upper - EPS)
+    ]);
+    for (let i = 0; i + 1 < boundaries.length; i++) {
+      const a = boundaries[i];
+      const b = boundaries[i + 1];
+      if (b - a <= EPS) continue;
+      out.push(applyRescuesToRawScore((a + b) / 2, rescues).score);
+    }
+  }
+  return dedupeNumbers(out);
+}
+
 // ---- count_at_least -----------------------------------------------------------------------------
 
 function evalCountAtLeast(
@@ -1098,7 +1157,7 @@ function evalCountAtLeast(
   for (const slug of slugs) {
     const item = items.get(slug)!;
     const meets = item.score !== null && compare(item.score, req.threshold.op, req.threshold.value);
-    const scores = () => improvableScores(item, [req.threshold.value]);
+    const scores = () => effectiveImprovableScores(item, [req.threshold.value]);
     const canMeet = () => scores().some((score) => compare(score, req.threshold.op, req.threshold.value));
     const alwaysMeets = () => {
       const candidates = scores();
@@ -1227,7 +1286,7 @@ function evalCountAtMost(
         slot.missing.push(slug);
         continue;
       }
-      const scores = () => improvableScores(item, [value]);
+      const scores = () => effectiveImprovableScores(item, [value]);
       if (item.status === "upcoming") {
         // Closing an upcoming item blank makes it missing, which always fails the slot.
         open++;
@@ -1380,6 +1439,8 @@ function evalWeightedAvg(
     }
   }
   const pct = (item: ItemValue) => (100 * (item.score ?? 0)) / (item.maxScore > 0 ? item.maxScore : 100);
+  const floorPct = (item: ItemValue) =>
+    (100 * (item.floorMinScore ?? item.score ?? 0)) / (item.maxScore > 0 ? item.maxScore : 100);
   const dropLowest = req.drop_lowest ?? 0;
   const average = (vals: { pct: number; weight: number }[]) => {
     if (vals.length === 0) return null;
@@ -1390,14 +1451,14 @@ function evalWeightedAvg(
     const adjusted = Math.min(100, raw + delta);
     return req.rounding === "nearest" ? Math.round(adjusted + EPS) : adjusted;
   };
-  const withFill = (fill: number) =>
+  const withFill = (fill: number, forWorst = false) =>
     average(
       entries.map(({ item, weight }) => {
         switch (item.status) {
           case "upcoming":
             return { pct: fill, weight };
           case "improvable":
-            return { pct: Math.max(pct(item), fill), weight };
+            return { pct: Math.max(forWorst ? floorPct(item) : pct(item), fill), weight };
           case "missing":
             return { pct: 0, weight };
           default:
@@ -1414,7 +1475,7 @@ function evalWeightedAvg(
       .map(({ item, weight }) => ({ pct: item.status === "missing" ? 0 : pct(item), weight }))
   );
   const best = withFill(100);
-  const worst = withFill(0);
+  const worst = withFill(0, true);
   const target = req.min_pct;
   const reachable = best >= target - EPS;
   const lockedIn = worst >= target - EPS;
@@ -1501,24 +1562,33 @@ function evalWeightedSum(
     let best = now;
     let worst = now;
     if (open) {
-      const candidateValues = improvableScores(item, thresholds).map(valueOf);
+      const candidateValues = effectiveImprovableScores(item, thresholds).map(valueOf);
       best = Math.max(now, ...candidateValues);
       worst = item.status === "upcoming" ? Math.min(0, ...candidateValues) : Math.min(now, ...candidateValues);
-      if (item.status === "improvable" && item.score !== null && isContinuousItem(item)) {
+      const minRawScore = item.floorRawScore ?? item.score;
+      if (item.status === "improvable" && minRawScore !== null && isContinuousItem(item)) {
         // On any open interval (a, b) between sorted boundaries, `==` predicates do not hold and
-        // linear terms approach their infimum as score -> a+.
+        // linear terms approach their infimum as score -> a+ (unless lifted by a floor rescue).
         const upper = itemMaxScore(item);
-        const minScore = item.score;
+        const rescueThresholds = (item.floorRescues ?? []).flatMap((r) => [r.lifts_from_value, r.lifts_to_value]);
         const entryValues = item.scale ? item.scale.entries.map((entry) => entry.value) : [];
         const boundaries = dedupeNumbers([
-          minScore,
+          minRawScore,
           upper,
-          ...[...thresholds, ...entryValues].filter((v) => Number.isFinite(v) && v > minScore + EPS && v < upper - EPS)
+          ...[...thresholds, ...rescueThresholds, ...entryValues].filter(
+            (v) => Number.isFinite(v) && v > minRawScore + EPS && v < upper - EPS
+          )
         ]);
         for (let i = 0; i + 1 < boundaries.length; i++) {
           const a = boundaries[i];
           const b = boundaries[i + 1];
           if (b - a <= EPS) continue;
+          const mid = (a + b) / 2;
+          const midRescue = item.floorRescues?.length ? applyRescuesToRawScore(mid, item.floorRescues) : null;
+          if (midRescue?.lifted) {
+            worst = Math.min(worst, valueOf(midRescue.score));
+            continue;
+          }
           const rightLimit = terms.reduce((total, term) => {
             if (term.when) {
               if (term.when.op === ">=") return total + (a >= term.when.value - EPS ? term.points : 0);
@@ -1636,7 +1706,7 @@ function modifierMatchesScore(modifier: LiftingModifier, score: number): boolean
 function applyRescues(ctx: Context, rescueIds: Set<string>, forFloor = false): Map<string, ItemValue> {
   if (rescueIds.size === 0) return ctx.baseItems;
   const items = new Map(ctx.baseItems);
-  const rescuesByTarget = new Map<string, z.infer<typeof RescueSchema>[]>();
+  const rescuesByTarget = new Map<string, RescueModifier[]>();
   for (const modifier of ctx.policy.modifiers) {
     if (modifier.kind !== "rescue" || !rescueIds.has(modifier.id)) continue;
     const list = rescuesByTarget.get(modifier.target_slug) ?? [];
@@ -1646,31 +1716,20 @@ function applyRescues(ctx: Context, rescueIds: Set<string>, forFloor = false): M
   for (const [targetSlug, rescues] of rescuesByTarget) {
     const target = items.get(targetSlug);
     if (!target || target.score === null || target.status === "excused") continue;
-    const applyToScore = (raw: number): { score: number; lifted: boolean } => {
-      let score = raw;
-      let lifted = false;
-      for (const r of rescues) {
-        if (compare(score, r.lifts_from_op, r.lifts_from_value)) {
-          score = r.lifts_to_value;
-          lifted = true;
-        }
-      }
-      return { score, lifted };
-    };
+    const { score: currentEffective, lifted: currentLifted } = applyRescuesToRawScore(target.score, rescues);
     if (!forFloor || target.status !== "improvable") {
-      const { score, lifted } = applyToScore(target.score);
-      if (lifted) items.set(targetSlug, { ...target, score });
+      if (currentLifted) items.set(targetSlug, { ...target, score: currentEffective });
       continue;
     }
-    // For the guaranteed floor on an open target, evaluate effective(v) across every attainable
-    // raw score v >= target.score so an improvement that leaves the rescue window cannot drop
-    // below the reported floor.
+    // For the guaranteed floor on an open target, retain the raw score and rescue list so count
+    // and sum evaluators inspect the exact effective score domain, while computing the true
+    // infimum `floorMinScore` for monotone averages.
     const thresholds = rescues.flatMap((r) => [r.lifts_from_value, r.lifts_to_value]);
     const rawCandidates = improvableScores(target, thresholds);
     let minEffective = Number.POSITIVE_INFINITY;
     let maxEffective = Number.NEGATIVE_INFINITY;
     for (const v of rawCandidates) {
-      const eff = applyToScore(v).score;
+      const eff = applyRescuesToRawScore(v, rescues).score;
       if (eff < minEffective) minEffective = eff;
       if (eff > maxEffective) maxEffective = eff;
     }
@@ -1688,12 +1747,11 @@ function applyRescues(ctx: Context, rescueIds: Set<string>, forFloor = false): M
         const b = boundaries[i + 1];
         if (b - a <= EPS) continue;
         const mid = (a + b) / 2;
-        const { score: midEffective, lifted } = applyToScore(mid);
+        const { score: midEffective, lifted } = applyRescuesToRawScore(mid, rescues);
         if (lifted) {
           minEffective = Math.min(minEffective, midEffective);
           maxEffective = Math.max(maxEffective, midEffective);
         } else {
-          // On (a, b) no rescue matches, so effective(v) = v with infimum a and supremum b.
           minEffective = Math.min(minEffective, a);
           maxEffective = Math.max(maxEffective, b);
         }
@@ -1703,7 +1761,13 @@ function applyRescues(ctx: Context, rescueIds: Set<string>, forFloor = false): M
     if (maxEffective - minEffective <= EPS) {
       items.set(targetSlug, { ...target, status: "locked", score: minEffective });
     } else {
-      items.set(targetSlug, { ...target, score: minEffective });
+      items.set(targetSlug, {
+        ...target,
+        score: currentEffective,
+        floorRawScore: target.score,
+        floorRescues: rescues,
+        floorMinScore: minEffective
+      });
     }
   }
   return items;
@@ -1783,7 +1847,7 @@ function evalTierRequirements(
   };
 }
 
-type JointAssignmentResult = "ok" | "impossible" | "indeterminate_limit" | "indeterminate_sample";
+type JointAssignmentResult = "ok" | "impossible" | "budget_exceeded" | "indeterminate_limit" | "indeterminate_sample";
 
 type JointAssignmentOutcome = {
   status: JointAssignmentResult;
@@ -1807,6 +1871,7 @@ function checkJointScoreAssignment(
   baseApproximateBudgets: ReadonlySet<string>
 ): JointAssignmentOutcome {
   const refCounts = new Map<string, number>();
+  const tierAllSlugs = new Set<string>();
   const nonMonotone = new Set<string>();
   const slugThresholds = new Map<string, number[]>();
   const slugReqs = new Map<string, GradebookRequirementV1[]>();
@@ -1828,6 +1893,7 @@ function checkJointScoreAssignment(
       for (const slug of ctx.expand(group.slugs).slugs) groupRefs.set(slug, (groupRefs.get(slug) ?? 0) + 1);
     }
     for (const slug of slugs) {
+      tierAllSlugs.add(slug);
       const item = items.get(slug);
       if (!item || (item.status !== "upcoming" && item.status !== "improvable")) continue;
       refCounts.set(slug, (refCounts.get(slug) ?? 0) + (groupRefs.get(slug) ?? 1));
@@ -1869,15 +1935,60 @@ function checkJointScoreAssignment(
       }
     }
   }
+  const scenarioRescuesByTarget = new Map<string, RescueModifier[]>();
+  for (const modifier of ctx.policy.modifiers) {
+    if (modifier.kind !== "rescue" || !scenario.rescues.has(modifier.id)) continue;
+    const list = scenarioRescuesByTarget.get(modifier.target_slug) ?? [];
+    list.push(modifier);
+    scenarioRescuesByTarget.set(modifier.target_slug, list);
+  }
+  const effectiveForScenario = (slug: string, rawVal: number): number => {
+    const targetRescues = scenarioRescuesByTarget.get(slug);
+    return targetRescues?.length ? applyRescuesToRawScore(rawVal, targetRescues).score : rawVal;
+  };
+
   for (const [slug, modifiers] of scenario.sourceConstraints) {
     if ((refCounts.get(slug) ?? 0) === 0) continue;
-    const item = items.get(slug);
-    if (!item || (item.status !== "upcoming" && item.status !== "improvable")) continue;
+    const baseItem = ctx.baseItems.get(slug);
+    if (!baseItem || (baseItem.status !== "upcoming" && baseItem.status !== "improvable")) continue;
     refCounts.set(slug, (refCounts.get(slug) ?? 0) + modifiers.length);
-    const maxVal = itemMaxScore(item);
+    const maxVal = itemMaxScore(baseItem);
     for (const modifier of modifiers) {
       for (const threshold of modifierThresholdsFor(modifier)) addThreshold(slug, threshold);
       if (!modifierMatchesScore(modifier, maxVal)) nonMonotone.add(slug);
+      // Earning a modifier on an improvable budgeted column requires an upgrade that must be
+      // charged against the tier's retake budget even when maxVal satisfies both predicates.
+      if (
+        baseItem.status === "improvable" &&
+        baseItem.score !== null &&
+        slugBudgets.has(slug) &&
+        !modifierMatchesScore(modifier, baseItem.score)
+      ) {
+        nonMonotone.add(slug);
+      }
+    }
+  }
+  const activeSourceExclusions = new Map<string, RescueModifier[]>();
+  for (const [slug, excluded] of scenario.sourceExclusions) {
+    if ((refCounts.get(slug) ?? 0) === 0) continue;
+    const relevant = excluded.filter((modifier) => tierAllSlugs.has(modifier.target_slug));
+    if (relevant.length === 0) continue;
+    const baseItem = ctx.baseItems.get(slug);
+    if (!baseItem || (baseItem.status !== "upcoming" && baseItem.status !== "improvable")) continue;
+    activeSourceExclusions.set(slug, relevant);
+    refCounts.set(slug, (refCounts.get(slug) ?? 0) + relevant.length);
+    const maxVal = itemMaxScore(baseItem);
+    for (const modifier of relevant) {
+      for (const threshold of modifierThresholdsFor(modifier)) addThreshold(slug, threshold);
+      if (modifierMatchesScore(modifier, maxVal)) nonMonotone.add(slug);
+      if (
+        baseItem.status === "improvable" &&
+        baseItem.score !== null &&
+        slugBudgets.has(slug) &&
+        modifierMatchesScore(modifier, baseItem.score)
+      ) {
+        nonMonotone.add(slug);
+      }
     }
   }
   const contested = [...nonMonotone].filter((slug) => (refCounts.get(slug) ?? 0) >= 2);
@@ -1892,22 +2003,33 @@ function checkJointScoreAssignment(
 
   const candidateLists = contested.map((slug) => {
     const item = items.get(slug)!;
+    const baseItem = ctx.baseItems.get(slug) ?? item;
     const sourceMods = scenario.sourceConstraints.get(slug) ?? [];
-    const thresholds = slugThresholds.get(slug) ?? [];
+    const excludedMods = activeSourceExclusions.get(slug) ?? [];
+    const targetRescues = scenarioRescuesByTarget.get(slug) ?? [];
+    const thresholds = [
+      ...(slugThresholds.get(slug) ?? []),
+      ...targetRescues.flatMap((r) => [r.lifts_from_value, r.lifts_to_value])
+    ];
+    const hasSourceMod = sourceMods.length > 0 || excludedMods.length > 0;
     const raw =
-      !item.scale && item.maxScore <= 0 && sourceMods.length > 0
+      !baseItem.scale && baseItem.maxScore <= 0 && hasSourceMod
         ? numericDomainCandidates(
-            item.status === "improvable" && item.score !== null ? item.score : 0,
-            Math.max(item.status === "improvable" && item.score !== null ? item.score : 0, ...thresholds) + 1,
+            baseItem.status === "improvable" && baseItem.score !== null ? baseItem.score : 0,
+            Math.max(baseItem.status === "improvable" && baseItem.score !== null ? baseItem.score : 0, ...thresholds) +
+              1,
             thresholds
           )
-        : improvableScores(item, thresholds);
-    const filtered =
-      sourceMods.length > 0 ? raw.filter((v) => sourceMods.every((m) => modifierMatchesScore(m, v))) : raw;
-    const unique = [...new Set(filtered)].sort((a, b) => b - a);
-    return { slug, item, values: unique };
+        : improvableScores(baseItem, thresholds);
+    const filtered = raw.filter(
+      (v) =>
+        sourceMods.every((m) => modifierMatchesScore(m, v)) && excludedMods.every((m) => !modifierMatchesScore(m, v))
+    );
+    const uniqueRaw = [...new Set(filtered)].sort((a, b) => b - a);
+    const options = uniqueRaw.map((rawVal) => ({ rawVal, effectiveVal: effectiveForScenario(slug, rawVal) }));
+    return { slug, item, baseItem, options };
   });
-  if (candidateLists.some((entry) => entry.values.length === 0)) return { status: "impossible" };
+  if (candidateLists.some((entry) => entry.options.length === 0)) return { status: "impossible" };
 
   const satisfiesAllPredicates = (slug: string, val: number): boolean => {
     for (const req of slugReqs.get(slug) ?? []) {
@@ -1924,25 +2046,41 @@ function checkJointScoreAssignment(
   };
 
   let sawIndeterminate = false;
+  let sawBudgetOverflow = false;
   const evaluateAssignment = (
     assigned: Map<string, ItemValue>,
-    usedByBudget: Map<string, number>
+    usedByBudget: Map<string, number>,
+    enforceBudget = true
   ): { ok: true; totals: Map<string, number>; approx: Set<string> } | { ok: false } => {
     const residual = new Map<string, number>();
     for (const budgetId of tierBudgetIds) {
       const budget = ctx.budgets.get(budgetId);
       if (!budget) continue;
+      if (!enforceBudget) {
+        residual.set(budgetId, Number.POSITIVE_INFINITY);
+        continue;
+      }
       const remaining = budget.capacity - (usedByBudget.get(budgetId) ?? 0);
-      if (remaining < 0) return { ok: false };
+      if (remaining < 0) {
+        sawBudgetOverflow = true;
+        return { ok: false };
+      }
       residual.set(budgetId, remaining);
     }
     const check = evalTierRequirements(ctx, tier, assigned, scenario, residual);
-    if (!check.requirementsOk || check.budgetDefinitivelyExceeded) return { ok: false };
+    if (!check.requirementsOk) return { ok: false };
+    if (check.budgetDefinitivelyExceeded) {
+      sawBudgetOverflow = true;
+      return { ok: false };
+    }
     if (check.indeterminateBudgets.size > 0) {
       sawIndeterminate = true;
       return { ok: false };
     }
-    if (!check.budgetOk) return { ok: false };
+    if (enforceBudget && !check.budgetOk) {
+      sawBudgetOverflow = true;
+      return { ok: false };
+    }
     const totals = new Map<string, number>();
     for (const budgetId of tierBudgetIds) {
       totals.set(budgetId, (usedByBudget.get(budgetId) ?? 0) + (check.retakesNeeded[budgetId] ?? 0));
@@ -1950,29 +2088,10 @@ function checkJointScoreAssignment(
     return { ok: true, totals, approx: check.approximateBudgets };
   };
 
-  const countUpgrades = (assigned: Map<string, ItemValue>): Map<string, number> => {
-    const used = new Map<string, number>();
-    for (const { slug, item } of candidateLists) {
-      const val = assigned.get(slug)?.score;
-      if (
-        item.status === "improvable" &&
-        item.score !== null &&
-        val !== null &&
-        val !== undefined &&
-        val > item.score + EPS
-      ) {
-        for (const budgetId of slugBudgets.get(slug) ?? []) {
-          used.set(budgetId, (used.get(budgetId) ?? 0) + 1);
-        }
-      }
-    }
-    return used;
-  };
-
   let totalCombinations = 1;
   let exceedsLimit = false;
   for (const entry of candidateLists) {
-    totalCombinations *= entry.values.length;
+    totalCombinations *= entry.options.length;
     if (totalCombinations > 2048) {
       exceedsLimit = true;
       break;
@@ -1982,28 +2101,33 @@ function checkJointScoreAssignment(
   let foundFeasible = false;
   const bestTotals = new Map<string, number>();
   const bestApprox = new Set<string>();
-  const recordFeasible = (totals: Map<string, number>, approx: Set<string>) => {
-    if (!foundFeasible) {
-      foundFeasible = true;
+  const recordFeasible = (
+    totals: Map<string, number>,
+    approx: Set<string>,
+    state: { found: boolean; best: Map<string, number>; approxSet: Set<string> }
+  ) => {
+    if (!state.found) {
+      state.found = true;
       for (const [budgetId, total] of totals) {
-        bestTotals.set(budgetId, total);
-        if (approx.has(budgetId)) bestApprox.add(budgetId);
+        state.best.set(budgetId, total);
+        if (approx.has(budgetId)) state.approxSet.add(budgetId);
       }
       return;
     }
     for (const [budgetId, total] of totals) {
-      const prev = bestTotals.get(budgetId) ?? Number.POSITIVE_INFINITY;
+      const prev = state.best.get(budgetId) ?? Number.POSITIVE_INFINITY;
       if (total < prev) {
-        bestTotals.set(budgetId, total);
-        if (approx.has(budgetId)) bestApprox.add(budgetId);
-        else bestApprox.delete(budgetId);
+        state.best.set(budgetId, total);
+        if (approx.has(budgetId)) state.approxSet.add(budgetId);
+        else state.approxSet.delete(budgetId);
       } else if (total === prev && !approx.has(budgetId)) {
-        bestApprox.delete(budgetId);
+        state.approxSet.delete(budgetId);
       }
     }
   };
+  const boundedState = { found: false, best: bestTotals, approxSet: bestApprox };
   const hitsAllLowerBounds = (): boolean => {
-    if (!foundFeasible) return false;
+    if (!boundedState.found) return false;
     for (const budgetId of tierBudgetIds) {
       const lb = baseRetakesNeeded[budgetId] ?? 0;
       if ((bestTotals.get(budgetId) ?? Number.POSITIVE_INFINITY) > lb) return false;
@@ -2011,95 +2135,130 @@ function checkJointScoreAssignment(
     }
     return true;
   };
-  const toOutcome = (markUnprovenApprox = false): JointAssignmentOutcome => {
+  const toOutcome = (
+    status: "ok" | "budget_exceeded",
+    totalsMap: Map<string, number>,
+    approxMap: Set<string>,
+    markUnprovenApprox = false
+  ): JointAssignmentOutcome => {
     const retakesNeeded: Record<string, number> = {};
-    const approximateBudgets = new Set(bestApprox);
-    for (const [budgetId, total] of bestTotals) {
+    const approximateBudgets = new Set(approxMap);
+    for (const [budgetId, total] of totalsMap) {
       retakesNeeded[budgetId] = total;
       if (markUnprovenApprox && total > (baseRetakesNeeded[budgetId] ?? 0)) {
         approximateBudgets.add(budgetId);
       }
     }
-    return { status: "ok", retakesNeeded, approximateBudgets };
+    return { status, retakesNeeded, approximateBudgets };
   };
 
   // O(N) fast path: pick a candidate per contested slug that satisfies every predicate on that
   // slug (e.g. `== 0` and `>= 0` over 12+ items both pass at 0 without exponential search).
   const tryPreferred = (preferNoUpgrade: boolean) => {
     const preferred = new Map(items);
+    const used = new Map<string, number>();
     let allHaveShared = true;
-    for (const { slug, item, values } of candidateLists) {
-      let shared: number | undefined;
-      if (preferNoUpgrade && item.status === "improvable" && item.score !== null && slugBudgets.has(slug)) {
-        shared = values.find((v) => v <= item.score! + EPS && satisfiesAllPredicates(slug, v));
+    for (const { slug, item, baseItem, options } of candidateLists) {
+      let shared: { rawVal: number; effectiveVal: number } | undefined;
+      if (preferNoUpgrade && baseItem.status === "improvable" && baseItem.score !== null && slugBudgets.has(slug)) {
+        shared = options.find((o) => o.rawVal <= baseItem.score! + EPS && satisfiesAllPredicates(slug, o.effectiveVal));
       }
-      if (shared === undefined) shared = values.find((v) => satisfiesAllPredicates(slug, v));
-      if (shared !== undefined) preferred.set(slug, { ...item, status: "locked", score: shared });
-      else allHaveShared = false;
+      if (shared === undefined) shared = options.find((o) => satisfiesAllPredicates(slug, o.effectiveVal));
+      if (shared !== undefined) {
+        preferred.set(slug, { ...item, status: "locked", score: shared.effectiveVal });
+        if (baseItem.status === "improvable" && baseItem.score !== null && shared.rawVal > baseItem.score + EPS) {
+          for (const budgetId of slugBudgets.get(slug) ?? []) {
+            used.set(budgetId, (used.get(budgetId) ?? 0) + 1);
+          }
+        }
+      } else {
+        allHaveShared = false;
+      }
     }
     if (!allHaveShared) return;
-    const res = evaluateAssignment(preferred, countUpgrades(preferred));
-    if (res.ok) recordFeasible(res.totals, res.approx);
+    const res = evaluateAssignment(preferred, used, true);
+    if (res.ok) recordFeasible(res.totals, res.approx, boundedState);
   };
 
   if (tierBudgetIds.size > 0) tryPreferred(true);
   if (!hitsAllLowerBounds()) tryPreferred(false);
-  if (foundFeasible && (tierBudgetIds.size === 0 || hitsAllLowerBounds())) return toOutcome(false);
+  foundFeasible = boundedState.found;
+  if (foundFeasible && (tierBudgetIds.size === 0 || hitsAllLowerBounds())) {
+    return toOutcome("ok", bestTotals, bestApprox, false);
+  }
   if (exceedsLimit) {
-    if (foundFeasible) return toOutcome(true);
+    if (foundFeasible) return toOutcome("ok", bestTotals, bestApprox, true);
     return { status: "indeterminate_limit" };
   }
 
-  const assigned = new Map(items);
-  let done = false;
-  const search = (idx: number, usedByBudget: Map<string, number>): void => {
-    if (done) return;
-    if (idx === candidateLists.length) {
-      const res = evaluateAssignment(assigned, usedByBudget);
-      if (res.ok) {
-        recordFeasible(res.totals, res.approx);
-        if (tierBudgetIds.size === 0 || hitsAllLowerBounds()) done = true;
-      }
-      return;
-    }
-    const { slug, item, values } = candidateLists[idx];
-    for (const val of values) {
-      if (done) break;
-      assigned.set(slug, { ...item, status: "locked", score: val });
-      const upgraded = item.status === "improvable" && item.score !== null && val > item.score + EPS;
-      let budgetOverflow = false;
-      const nextUsed = upgraded ? new Map(usedByBudget) : usedByBudget;
-      if (upgraded) {
-        for (const budgetId of slugBudgets.get(slug) ?? []) {
-          const budget = ctx.budgets.get(budgetId);
-          if (!budget) continue;
-          const count = (nextUsed.get(budgetId) ?? 0) + 1;
-          if (count > budget.capacity) {
-            budgetOverflow = true;
-            break;
-          }
-          nextUsed.set(budgetId, count);
+  const runSearch = (
+    enforceBudget: boolean,
+    state: { found: boolean; best: Map<string, number>; approxSet: Set<string> }
+  ) => {
+    const assigned = new Map(items);
+    let done = false;
+    const search = (idx: number, usedByBudget: Map<string, number>): void => {
+      if (done) return;
+      if (idx === candidateLists.length) {
+        const res = evaluateAssignment(assigned, usedByBudget, enforceBudget);
+        if (res.ok) {
+          recordFeasible(res.totals, res.approx, state);
+          if (tierBudgetIds.size === 0 || (enforceBudget && hitsAllLowerBounds())) done = true;
         }
+        return;
       }
-      if (budgetOverflow) continue;
-      if (foundFeasible && tierBudgetIds.size > 0) {
-        let canImproveAny = false;
-        for (const budgetId of tierBudgetIds) {
-          const best = bestTotals.get(budgetId) ?? Number.POSITIVE_INFINITY;
-          if ((nextUsed.get(budgetId) ?? 0) < best || bestApprox.has(budgetId)) {
-            canImproveAny = true;
-            break;
+      const { slug, item, baseItem, options } = candidateLists[idx];
+      for (const { rawVal, effectiveVal } of options) {
+        if (done) break;
+        assigned.set(slug, { ...item, status: "locked", score: effectiveVal });
+        const upgraded = baseItem.status === "improvable" && baseItem.score !== null && rawVal > baseItem.score + EPS;
+        let budgetOverflow = false;
+        const nextUsed = upgraded ? new Map(usedByBudget) : usedByBudget;
+        if (upgraded) {
+          for (const budgetId of slugBudgets.get(slug) ?? []) {
+            const budget = ctx.budgets.get(budgetId);
+            if (!budget) continue;
+            const count = (nextUsed.get(budgetId) ?? 0) + 1;
+            if (enforceBudget && count > budget.capacity) {
+              sawBudgetOverflow = true;
+              budgetOverflow = true;
+              break;
+            }
+            nextUsed.set(budgetId, count);
           }
         }
-        if (!canImproveAny) continue;
+        if (budgetOverflow) continue;
+        if (state.found && tierBudgetIds.size > 0) {
+          let canImproveAny = false;
+          for (const budgetId of tierBudgetIds) {
+            const best = state.best.get(budgetId) ?? Number.POSITIVE_INFINITY;
+            if ((nextUsed.get(budgetId) ?? 0) < best || state.approxSet.has(budgetId)) {
+              canImproveAny = true;
+              break;
+            }
+          }
+          if (!canImproveAny) continue;
+        }
+        search(idx + 1, nextUsed);
       }
-      search(idx + 1, nextUsed);
-    }
-    assigned.set(slug, item);
+      assigned.set(slug, item);
+    };
+    search(0, new Map());
   };
-  search(0, new Map());
-  if (foundFeasible) return toOutcome(sawIndeterminate);
+
+  runSearch(true, boundedState);
+  foundFeasible = boundedState.found;
+  if (foundFeasible) return toOutcome("ok", bestTotals, bestApprox, sawIndeterminate);
   if (sawIndeterminate) return { status: "indeterminate_limit" };
+  // If every failure was due to retake budget capacity, compute the true minimum retakes needed
+  // without capacity cutoffs so the tier reports blockedBy: "retake_budget" with the exact count.
+  if (sawBudgetOverflow && tierBudgetIds.size > 0) {
+    const unboundedState = { found: false, best: new Map<string, number>(), approxSet: new Set<string>() };
+    runSearch(false, unboundedState);
+    if (unboundedState.found) {
+      return toOutcome("budget_exceeded", unboundedState.best, unboundedState.approxSet, sawIndeterminate);
+    }
+  }
   // When an unscaled continuous item participates in an average or linear-sum requirement, an
   // unsampled interior score could still satisfy all constraints; preserve uncertainty.
   if (contested.some((slug) => continuousAggregateSlugs.has(slug) && !pinnedByExactModifier(slug))) {
@@ -2117,17 +2276,17 @@ function evaluateTierInScenario(
   const {
     requirements,
     retakesNeeded,
-    budgetOk,
-    budgetDefinitivelyExceeded,
+    budgetOk: rawBudgetOk,
+    budgetDefinitivelyExceeded: rawBudgetDefinitivelyExceeded,
     indeterminateBudgets,
     approximateBudgets,
     requirementsOk: rawRequirementsOk
   } = evalTierRequirements(ctx, tier, items, scenario);
   const joint: JointAssignmentOutcome =
-    rawRequirementsOk && budgetOk
+    rawRequirementsOk && rawBudgetOk
       ? checkJointScoreAssignment(ctx, tier, items, scenario, retakesNeeded, approximateBudgets)
       : { status: "ok" };
-  if (joint.status === "ok" && joint.retakesNeeded) {
+  if ((joint.status === "ok" || joint.status === "budget_exceeded") && joint.retakesNeeded) {
     for (const [budgetId, needed] of Object.entries(joint.retakesNeeded)) {
       if (needed > 0 || Object.prototype.hasOwnProperty.call(retakesNeeded, budgetId)) {
         retakesNeeded[budgetId] = Math.max(retakesNeeded[budgetId] ?? 0, needed);
@@ -2137,7 +2296,9 @@ function evaluateTierInScenario(
       approximateBudgets.add(budgetId);
     }
   }
-  const requirementsOk = rawRequirementsOk && joint.status === "ok";
+  const budgetOk = rawBudgetOk && joint.status !== "budget_exceeded";
+  const budgetDefinitivelyExceeded = rawBudgetDefinitivelyExceeded || joint.status === "budget_exceeded";
+  const requirementsOk = rawRequirementsOk && (joint.status === "ok" || joint.status === "budget_exceeded");
   const jointIndeterminate = joint.status === "indeterminate_limit" || joint.status === "indeterminate_sample";
   return {
     requirements: requirements.map(({ retakes: _retakes, ...result }) => result),
@@ -2417,10 +2578,28 @@ function evaluateStudentPolicy(
       rescues: new Set(),
       dimensionDeltas: new Map(),
       steps: [],
-      sourceConstraints: new Map()
+      sourceConstraints: new Map(),
+      sourceExclusions: new Map()
     };
     for (const modifier of policy.modifiers) {
-      if (!ids.has(modifier.id) || modifier.kind === "cap") continue;
+      if (modifier.kind === "cap") continue;
+      if (!ids.has(modifier.id)) {
+        // When a scenario drops an eligible unoverridden rescue whose source is open, prevent
+        // that open source from taking a score that would trigger the rescue on tiers that read
+        // the rescue's target.
+        if ((name === "projection" || name === "base") && modifier.kind === "rescue") {
+          const r = resolvedById.get(modifier.id);
+          if (r && !r.overridden && r.eligible) {
+            const source = baseItems.get(modifier.source_column_slug);
+            if (source && (source.status === "upcoming" || source.status === "improvable")) {
+              const list = scenario.sourceExclusions.get(modifier.source_column_slug) ?? [];
+              list.push(modifier);
+              scenario.sourceExclusions.set(modifier.source_column_slug, list);
+            }
+          }
+        }
+        continue;
+      }
       if (modifier.kind === "rescue") scenario.rescues.add(modifier.id);
       else if (modifier.kind === "bonus_dimension") {
         scenario.dimensionDeltas.set(
