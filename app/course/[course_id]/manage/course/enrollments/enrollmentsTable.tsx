@@ -1,5 +1,7 @@
 "use client";
 
+import { useTableControllerTableValues } from "@/lib/TableController";
+import { roleDisplayName } from "@/lib/classRoles";
 import { Button } from "@/components/ui/button";
 import InlineAddTag, { TagAddForm } from "@/components/ui/inline-add-tag";
 import InlineRemoveTag from "@/components/ui/inline-remove-tag";
@@ -7,12 +9,22 @@ import PersonTags from "@/components/ui/person-tags";
 import { toaster } from "@/components/ui/toaster";
 import { Tooltip } from "@/components/ui/tooltip";
 import useAuthState from "@/hooks/useAuthState";
-import { useClassSections, useCourse, useLabSections, useUserRolesWithProfiles } from "@/hooks/useCourseController";
+import { useCapability, useIsInstructor } from "@/hooks/useClassProfiles";
+import {
+  useClassSections,
+  useCourse,
+  useCourseController,
+  useLabSections,
+  useUserRolesWithProfiles
+} from "@/hooks/useCourseController";
 import { useDiscordMembershipStatus, type DiscordMembershipState } from "@/hooks/useDiscordMembershipStatus";
 import useModalManager from "@/hooks/useModalManager";
 import { useVirtualizedRowWindow } from "@/hooks/useVirtualizedRowWindow";
 import useTags from "@/hooks/useTags";
 import { createClient } from "@/utils/supabase/client";
+import { type ForgejoLogins, useForgejoLogins } from "@/hooks/useForgejoLogins";
+import { COURSE_FEATURES, courseFeatureEffectiveEnabled } from "@/lib/courseFeatures";
+import type { CourseWithFeatures } from "@/utils/supabase/DatabaseTypes";
 import { Tag, UserRoleWithPrivateProfileAndUser } from "@/utils/supabase/DatabaseTypes";
 import type { Database } from "@/utils/supabase/SupabaseTypes";
 import {
@@ -65,6 +77,9 @@ import ImportStudentsCSVModal from "./importStudentsCSVModal";
 import AddSingleCourseMember from "./addSingleCourseMember";
 import StudentSummaryTrigger from "@/components/ui/student-summary";
 import GitHubDiagnosticsModal from "@/app/course/[course_id]/manage/course/enrollments/githubDiagnosticsModal";
+import { selectionKey, setRowChecked } from "./rosterSelection";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 type EditProfileModalData = string; // userId
 type EditUserRoleModalData = {
@@ -149,14 +164,39 @@ function discordStatusLabel(
  * Provides filtering, pagination, bulk tag add/remove, and per-user actions
  * including editing profile, editing role, and removing users from the course.
  */
+function forgejoUsernameLabel(row: EnrollmentTableRow, logins: ForgejoLogins): string {
+  if (row.type === "invitation") return "N/A";
+  if (logins.error) return "Unavailable";
+  if (logins.loading) return "Loading…";
+  return logins.byUserId.get(row.user_id) ?? "Not created yet";
+}
+
 export default function EnrollmentsTable() {
+  const errorRole = useStaffErrorRole();
   const { course_id } = useParams();
   const { user: currentUser } = useAuthState();
   const supabase = createClient();
   const labSections = useLabSections();
   const classSections = useClassSections();
   const course = useCourse();
+  const hasGitHubOrg = Boolean(course?.github_org?.trim());
+  const controller = useCourseController();
+  const classRoles = useTableControllerTableValues(controller.classRoles);
+  const staffRoleName = useCallback(
+    (row: EnrollmentTableRow) => {
+      if (row.type !== "enrollment" || row.role !== "grader") return row.role;
+      const role = classRoles.find((role) => role.id === row.class_role_id);
+      return role ? roleDisplayName(role) : "Grader";
+    },
+    [classRoles]
+  );
   const discordServerConfigured = !!course?.discord_server_id;
+  const cloudWorkspacesEnabled = courseFeatureEffectiveEnabled(
+    (course as CourseWithFeatures | undefined)?.features,
+    COURSE_FEATURES.CLOUD_WORKSPACES,
+    false
+  );
+  const forgejoLogins = useForgejoLogins(cloudWorkspacesEnabled);
   const {
     byUserId: discordStateByUser,
     loading: discordStatusLoadingRaw,
@@ -167,18 +207,40 @@ export default function EnrollmentsTable() {
   // which is what happens for any caller authorizeforclassgrader rejects, or on a transient failure.
   const discordStatusUnknown = discordStatusLoadingRaw || discordStatusError !== null;
 
+  // #1010: instructors manage every enrollment. Anyone else with manage_roster, such as a Head TA,
+  // manages students only: remove, SIS sync override, cancel an invitation, add. The database
+  // enforces the same rule (20261122210500_enrollments_by_capability.sql).
+  const isInstructor = useIsInstructor();
+  const canManageRoster = useCapability("manage_roster");
+  const canManageRole = useCallback(
+    (role: string) => isInstructor || (canManageRoster && role === "student"),
+    [isInstructor, canManageRoster]
+  );
+
+  // When RLS refuses an update, PostgREST changes 0 rows and returns no error. Reading the changed
+  // rows back turns that into an error, so the page doesn't report a change that didn't happen.
   const setSisSyncOptOut = useCallback(
     async (userRoleId: number, sis_sync_opt_out: boolean) => {
-      const { error } = await supabase.from("user_roles").update({ sis_sync_opt_out }).eq("id", userRoleId);
+      const { data, error } = await supabase
+        .from("user_roles")
+        .update({ sis_sync_opt_out })
+        .eq("id", userRoleId)
+        .select("id");
       if (error) throw error;
+      if (!data?.length) throw new Error("You don't have permission to change this enrollment.");
     },
     [supabase]
   );
 
   const disableUserRole = useCallback(
     async (userRoleId: string) => {
-      const { error } = await supabase.from("user_roles").update({ disabled: true }).eq("id", parseInt(userRoleId));
+      const { data, error } = await supabase
+        .from("user_roles")
+        .update({ disabled: true })
+        .eq("id", parseInt(userRoleId))
+        .select("id");
       if (error) throw error;
+      if (!data?.length) throw new Error("You don't have permission to remove this person.");
     },
     [supabase]
   );
@@ -235,7 +297,7 @@ export default function EnrollmentsTable() {
       } catch (error) {
         toaster.create({
           title: "Error Removing User",
-          description: `Failed to remove user: ${error instanceof Error ? error.message : "Unknown error"}`,
+          description: `Failed to remove user: ${getUserFacingErrorMessage(error, { role: errorRole })}`,
           type: "error"
         });
         closeRemoveStudentModal();
@@ -243,17 +305,13 @@ export default function EnrollmentsTable() {
         setIsDeletingUserRole(false);
       }
     },
-    [disableUserRole, removingStudentData?.userName, closeRemoveStudentModal]
+    [errorRole, disableUserRole, removingStudentData?.userName, closeRemoveStudentModal]
   );
 
   const checkedBoxesRef = useRef(new Set<EnrollmentTableRow>());
 
   const handleSingleCheckboxChange = useCallback((row: EnrollmentTableRow, checked: boolean) => {
-    if (checked === true) {
-      checkedBoxesRef.current.add(row);
-    } else {
-      checkedBoxesRef.current.delete(row);
-    }
+    setRowChecked(checkedBoxesRef.current, row, checked);
     setCheckedBoxes(new Set(checkedBoxesRef.current));
   }, []);
 
@@ -291,19 +349,24 @@ export default function EnrollmentsTable() {
     } catch (error) {
       toaster.create({
         title: "Error fetching invitations",
-        description: error instanceof Error ? error.message : "Unknown error",
+        description: getUserFacingErrorMessage(error, { role: errorRole }),
         type: "error"
       });
     }
-  }, [course_id, supabase]);
+  }, [errorRole, course_id, supabase]);
 
   // Cancel invitation
   const cancelInvitation = useCallback(
     async (invitationId: number) => {
       try {
-        const { error } = await supabase.from("invitations").update({ status: "cancelled" }).eq("id", invitationId);
+        const { data, error } = await supabase
+          .from("invitations")
+          .update({ status: "cancelled" })
+          .eq("id", invitationId)
+          .select("id");
 
         if (error) throw error;
+        if (!data?.length) throw new Error("You don't have permission to cancel this invitation.");
 
         // Refresh invitations
         await fetchInvitations();
@@ -316,12 +379,12 @@ export default function EnrollmentsTable() {
       } catch (error) {
         toaster.create({
           title: "Error cancelling invitation",
-          description: error instanceof Error ? error.message : "Unknown error",
+          description: getUserFacingErrorMessage(error, { role: errorRole }),
           type: "error"
         });
       }
     },
-    [supabase, fetchInvitations]
+    [errorRole, supabase, fetchInvitations]
   );
 
   // Load invitations on mount
@@ -341,14 +404,8 @@ export default function EnrollmentsTable() {
         id: "checkbox",
         header: "",
         cell: ({ row }) => {
-          const isChecked =
-            Array.from(checkedBoxesRef.current).find((box) => {
-              if (row.original.type === "invitation") {
-                return box.type === "invitation" && box.id === row.original.id;
-              } else {
-                return box.type === "enrollment" && box.private_profile_id === row.original.private_profile_id;
-              }
-            }) !== undefined;
+          const key = selectionKey(row.original);
+          const isChecked = Array.from(checkedBoxesRef.current).some((box) => selectionKey(box) === key);
 
           return (
             <Checkbox.Root
@@ -482,7 +539,7 @@ export default function EnrollmentsTable() {
         header: "Role",
         accessorKey: "role",
         cell: ({ row }) => {
-          return row.original.role;
+          return staffRoleName(row.original);
         },
         filterFn: (row, id, filterValue) => {
           if (!filterValue || (Array.isArray(filterValue) && filterValue.length === 0)) return true;
@@ -644,6 +701,16 @@ export default function EnrollmentsTable() {
           return values.includes(username);
         }
       },
+      // Only for cloud-workspaces classes, where Pawtograder creates each person's Forgejo account.
+      ...(cloudWorkspacesEnabled
+        ? [
+            {
+              id: "forgejo_username",
+              header: "Forgejo Username",
+              accessorFn: (row: EnrollmentTableRow) => forgejoUsernameLabel(row, forgejoLogins)
+            }
+          ]
+        : []),
       {
         id: "github_org_confirmed",
         header: "GitHub Org Status",
@@ -772,6 +839,10 @@ export default function EnrollmentsTable() {
 
           const enrollment = row.original;
           const isChecked = enrollment.sis_sync_opt_out === true;
+          // The instructor policy leaves other instructors' rows alone, so their box stays disabled.
+          const canChange =
+            canManageRole(enrollment.role) &&
+            (enrollment.role !== "instructor" || enrollment.user_id === currentUser?.id);
 
           return (
             <Box
@@ -781,6 +852,7 @@ export default function EnrollmentsTable() {
             >
               <Checkbox.Root
                 checked={isChecked}
+                disabled={!canChange}
                 onCheckedChange={async (checked) => {
                   const next = checked.checked.valueOf() === true;
                   try {
@@ -795,7 +867,7 @@ export default function EnrollmentsTable() {
                   } catch (error) {
                     toaster.create({
                       title: "Failed to update SIS sync override",
-                      description: error instanceof Error ? error.message : "Unknown error",
+                      description: getUserFacingErrorMessage(error, { role: errorRole }),
                       type: "error"
                     });
                   }
@@ -869,7 +941,8 @@ export default function EnrollmentsTable() {
         cell: ({ row }) => {
           if (row.original.type === "invitation") {
             const invitation = row.original;
-            const canCancel = invitation.status === "pending";
+            const isPending = invitation.status === "pending";
+            const canCancel = isPending && canManageRole(invitation.role);
 
             return (
               <HStack gap={2} justifyContent="center">
@@ -899,7 +972,7 @@ export default function EnrollmentsTable() {
           const userRoleEntry = row.original;
           const isCurrentUserRow = currentUser?.id === userRoleEntry.user_id;
           const isTargetInstructor = userRoleEntry.role === "instructor";
-          const canDiagnoseGitHub = userRoleEntry.role === "student";
+          const canDiagnoseGitHub = hasGitHubOrg && userRoleEntry.role === "student";
 
           const canEditThisUserRole = !isCurrentUserRow && !isTargetInstructor;
           let editRoleTooltipContent = "Edit user role";
@@ -909,12 +982,14 @@ export default function EnrollmentsTable() {
             editRoleTooltipContent = "Instructors' roles cannot be changed";
           }
 
-          const canRemoveThisUser = !isCurrentUserRow && !isTargetInstructor;
+          const canRemoveThisUser = !isCurrentUserRow && !isTargetInstructor && canManageRole(userRoleEntry.role);
           let removeUserTooltipContent = "Remove user from course";
           if (isCurrentUserRow) {
             removeUserTooltipContent = "You cannot remove yourself";
           } else if (isTargetInstructor) {
             removeUserTooltipContent = "Instructors cannot be removed this way";
+          } else if (!canRemoveThisUser) {
+            removeUserTooltipContent = "Only instructors can remove staff";
           }
 
           return (
@@ -939,7 +1014,7 @@ export default function EnrollmentsTable() {
                   />
                 </Tooltip>
               )}
-              {profile && studentProfileId && (
+              {isInstructor && profile && studentProfileId && (
                 <Tooltip content="Edit student profile">
                   <Icon
                     as={FaEdit}
@@ -949,7 +1024,7 @@ export default function EnrollmentsTable() {
                   />
                 </Tooltip>
               )}
-              {userRoleEntry && userRoleEntry.id && userRoleEntry.role && (
+              {isInstructor && userRoleEntry && userRoleEntry.id && userRoleEntry.role && (
                 <Tooltip content={editRoleTooltipContent}>
                   <Icon
                     as={FaUserCog}
@@ -968,7 +1043,7 @@ export default function EnrollmentsTable() {
                   />
                 </Tooltip>
               )}
-              {userRoleEntry && userRoleEntry.id && (
+              {(isInstructor || canManageRoster) && userRoleEntry && userRoleEntry.id && (
                 <Tooltip content={removeUserTooltipContent}>
                   <Icon
                     as={FaTrash}
@@ -994,21 +1069,29 @@ export default function EnrollmentsTable() {
       }
     ],
     [
+      errorRole,
       currentUser,
       course_id,
       openEditProfileModal,
       openEditUserRoleModal,
       openGitHubDiagnosticsModal,
       openRemoveStudentModal,
+      staffRoleName,
       tagData,
       handleSingleCheckboxChange,
       cancelInvitation,
       classSections,
       labSections,
       setSisSyncOptOut,
+      hasGitHubOrg,
+      canManageRole,
+      isInstructor,
+      canManageRoster,
       discordServerConfigured,
       discordStateByUser,
-      discordStatusUnknown
+      discordStatusUnknown,
+      cloudWorkspacesEnabled,
+      forgejoLogins
     ]
   );
 
@@ -1043,9 +1126,19 @@ export default function EnrollmentsTable() {
     // definitions, so when the membership RPC resolves (or refresh() replaces the map) the Discord
     // Status filter kept selecting rows with the previous map: a student could render "In server"
     // while still listed under a "Cannot invite" filter until some unrelated table state changed.
-    // Returning a new array identity is what invalidates that model.
+    // Returning a new array identity is what invalidates that model. The Forgejo lookup is here for
+    // the same reason: rows cache the Forgejo Username accessor, so a lookup that resolves after the
+    // first render would otherwise leave "Loading…" on them.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [userRolesData, invitations, discordStateByUser, discordStatusUnknown]);
+  }, [
+    userRolesData,
+    invitations,
+    discordStateByUser,
+    discordStatusUnknown,
+    forgejoLogins.byUserId,
+    forgejoLogins.loading,
+    forgejoLogins.error
+  ]);
 
   // Create local table using react-table
   const table = useReactTable({
@@ -1110,6 +1203,7 @@ export default function EnrollmentsTable() {
       "Class Section",
       "Lab Section",
       "GitHub Username",
+      ...(cloudWorkspacesEnabled ? ["Forgejo Username"] : []),
       "GitHub Org Status",
       ...(discordServerConfigured ? ["Discord Status"] : []),
       "SIS User ID",
@@ -1219,6 +1313,7 @@ export default function EnrollmentsTable() {
         classSection,
         labSection,
         githubUsername,
+        ...(cloudWorkspacesEnabled ? [forgejoUsernameLabel(original, forgejoLogins)] : []),
         githubOrgStatus,
         ...(discordServerConfigured ? [discordStatus] : []),
         sisUserId,
@@ -1252,7 +1347,9 @@ export default function EnrollmentsTable() {
     course_id,
     discordServerConfigured,
     discordStateByUser,
-    discordStatusUnknown
+    discordStatusUnknown,
+    cloudWorkspacesEnabled,
+    forgejoLogins
   ]);
 
   return (
@@ -1261,8 +1358,8 @@ export default function EnrollmentsTable() {
         <Box p="2" borderTop="1px solid" borderColor="border.muted" width="100%" mt={4}>
           <HStack justifyContent="flex-end">
             {" "}
-            <ImportStudentsCSVModal />
-            <AddSingleCourseMember />
+            {isInstructor && <ImportStudentsCSVModal />}
+            {(isInstructor || canManageRoster) && <AddSingleCourseMember studentsOnly={!isInstructor} />}
             {/* Export Button */}
             <Button onClick={exportToCSV} variant="surface">
               <Icon as={FaFileExport} />
@@ -1301,7 +1398,7 @@ export default function EnrollmentsTable() {
                                       getRowModel()
                                         .rows.map((row) => row.original)
                                         .forEach((row) => {
-                                          checkedBoxesRef.current.add(row);
+                                          setRowChecked(checkedBoxesRef.current, row, true);
                                         });
                                       setCheckedBoxes(new Set(checkedBoxesRef.current));
                                     } else {
@@ -1592,7 +1689,7 @@ export default function EnrollmentsTable() {
               getRowModel()
                 .rows.map((row) => row.original)
                 .forEach((row) => {
-                  checkedBoxesRef.current.add(row);
+                  setRowChecked(checkedBoxesRef.current, row, true);
                 });
               setCheckedBoxes(new Set(checkedBoxesRef.current));
             }}
@@ -1638,7 +1735,7 @@ export default function EnrollmentsTable() {
                       } catch (error) {
                         toaster.error({
                           title: "Error adding tag(s)",
-                          description: error instanceof Error ? error.message : "Unknown error"
+                          description: getUserFacingErrorMessage(error, { role: errorRole })
                         });
                       }
                     }}
@@ -1724,7 +1821,7 @@ export default function EnrollmentsTable() {
                         .catch((error: unknown) => {
                           toaster.error({
                             title: "Error removing tags",
-                            description: error instanceof Error ? error.message : "Unknown error"
+                            description: getUserFacingErrorMessage(error, { role: errorRole })
                           });
                         });
                     }}

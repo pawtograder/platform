@@ -26,6 +26,8 @@ export function useMissingRubricChecksForActiveReview(): any {
     // Paired with gradeTargetsBlocked: the toolbar reads both to tell "group still loading" from
     // "group settled and empty", and an undefined value here would render the preview's Complete
     // Review button as a permanent spinner.
-    gradeTargetsLoaded: true
+    gradeTargetsLoaded: true,
+    // The toolbar reads `.length`; undefined would crash the preview's Complete Review button.
+    unassigned_assign_to_student_parts: []
   };
 }

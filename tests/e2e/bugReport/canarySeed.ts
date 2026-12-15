@@ -16,6 +16,7 @@ import {
   insertHelpRequest,
   insertPreBakedSubmission,
   supabase,
+  updateSubmissionReviewWithTargetScore,
   type TestingUser
 } from "../TestingUtils";
 import {
@@ -200,19 +201,11 @@ export async function seedCanaryClass({ studentCount = 3 }: { studentCount?: num
   comment.register(commentRow.id);
 
   const total = canaryGrade();
-  check(
-    "release review",
-    await supabase
-      .from("submission_reviews")
-      .update({
-        total_score: total.value,
-        released: true,
-        completed_by: grader.private_profile_id,
-        completed_at: new Date().toISOString()
-      })
-      .eq("id", submission.grading_review_id)
-      .select("id")
-  );
+  await updateSubmissionReviewWithTargetScore(submission.grading_review_id, total.value, {
+    released: true,
+    completed_by: grader.private_profile_id,
+    completed_at: new Date().toISOString()
+  });
   register(total.text, {
     kind: "grade",
     column: "submission_reviews.total_score",

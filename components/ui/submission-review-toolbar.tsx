@@ -51,7 +51,9 @@ import { useSubmissionNavigation } from "@/hooks/useNextIncompleteReview";
 import {
   computeRubricGradingCompletion,
   gradeTargetsForSubmission,
-  perStudentEvaluationBlocked
+  perStudentEvaluationBlocked,
+  unassignedAssignToStudentMessage,
+  unassignedAssignToStudentParts
 } from "@/lib/rubricGradingCompletion";
 import { useCallback, useMemo, useState } from "react";
 import { FaRegCheckCircle } from "react-icons/fa";
@@ -93,18 +95,24 @@ function ActiveReviewPicker() {
 /**
  * Hook to check missing rubric checks for a specific review assignment.
  * Only checks the rubric parts assigned to the review assignment, not the entire rubric.
+ *
+ * Comments and the per-student part map come from the review that owns the assignment
+ * (`reviewAssignment.submission_review_id`), not the active review: the review picker changes only
+ * the selected review and leaves the assignment active, so reading the active review would check
+ * one rubric's scope against another review's comments and student assignments.
  */
-function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) {
+export function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) {
   const reviewAssignment = useReviewAssignment(reviewAssignmentId);
   const reviewAssignmentRubricParts = useReviewAssignmentRubricParts(reviewAssignmentId);
-  const activeSubmissionReview = useActiveSubmissionReview();
+  const assignmentSubmissionReview = useSubmissionReview(reviewAssignment?.submission_review_id);
   const submission = useSubmission();
-  const comments = useAllCommentsForReview(activeSubmissionReview?.id);
+  const comments = useAllCommentsForReview(assignmentSubmissionReview?.id);
 
   const rubricPartsRaw = useRubricParts(reviewAssignment?.rubric_id);
   const rubricPartsList = useMemo(() => rubricPartsRaw ?? [], [rubricPartsRaw]);
   const allCriteriaRaw = useRubricCriteriaByRubric(reviewAssignment?.rubric_id);
   const allCriteriaForRubric = useMemo(() => allCriteriaRaw ?? [], [allCriteriaRaw]);
+  const reviewAssignmentRubric = useRubricById(reviewAssignment?.rubric_id);
   const allChecksRaw = useRubricChecksByRubric(reviewAssignment?.rubric_id);
   const allChecksForRubric = useMemo(() => allChecksRaw ?? [], [allChecksRaw]);
 
@@ -150,7 +158,7 @@ function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) 
   );
 
   const rubricPartStudentAssignments =
-    (activeSubmissionReview?.rubric_part_student_assignments as Record<string, string | null> | null) ?? null;
+    (assignmentSubmissionReview?.rubric_part_student_assignments as Record<string, string | null> | null) ?? null;
 
   const gradeTargetsBlocked = perStudentEvaluationBlocked({
     rubricParts: rubricPartsInScope,
@@ -159,19 +167,44 @@ function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) 
     rubricPartStudentAssignments
   });
 
+  // Same scope as the completion calculation: a group submission's assign-to-student part that this
+  // review assignment covers must name its student first. validate_review_assignment_completion
+  // refuses the completion otherwise.
+  const unassignedAtsParts = useMemo(
+    () =>
+      unassignedAssignToStudentParts({
+        rubricParts: rubricPartsList,
+        rubricPartStudentAssignments,
+        isGroupSubmission: submission.assignment_group_id != null,
+        rubricPartIdsInScope,
+        reviewRound: reviewAssignmentRubric?.review_round,
+        gradeTargets: groupLoaded ? gradeTargets : null
+      }),
+    [
+      rubricPartsList,
+      rubricPartStudentAssignments,
+      submission.assignment_group_id,
+      rubricPartIdsInScope,
+      reviewAssignmentRubric?.review_round,
+      groupLoaded,
+      gradeTargets
+    ]
+  );
+
   return useMemo(() => {
     // See the matching note in useMissingRubricChecksForActiveReview: a rubric with no checks is a
     // steady state (the assignment-creation trigger inserts empty grading and self-review rubrics),
     // so it must not be reported as "cannot evaluate" — callers turn that into a button that is
     // disabled forever.
-    if (!reviewAssignment || !activeSubmissionReview) {
+    if (!reviewAssignment || !assignmentSubmissionReview) {
       return {
         missing_required_checks: [],
         missing_optional_checks: [],
         missing_required_criteria: [],
         missing_optional_criteria: [],
         gradeTargetsBlocked: true,
-        gradeTargetsLoaded: groupLoaded
+        gradeTargetsLoaded: groupLoaded,
+        unassigned_assign_to_student_parts: unassignedAtsParts
       };
     }
 
@@ -182,7 +215,8 @@ function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) 
         missing_required_criteria: [],
         missing_optional_criteria: [],
         gradeTargetsBlocked: false,
-        gradeTargetsLoaded: groupLoaded
+        gradeTargetsLoaded: groupLoaded,
+        unassigned_assign_to_student_parts: unassignedAtsParts
       };
     }
 
@@ -196,7 +230,8 @@ function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) 
         missing_required_criteria: [],
         missing_optional_criteria: [],
         gradeTargetsBlocked: true,
-        gradeTargetsLoaded: groupLoaded
+        gradeTargetsLoaded: groupLoaded,
+        unassigned_assign_to_student_parts: unassignedAtsParts
       };
     }
 
@@ -207,15 +242,17 @@ function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) 
         rubricParts: rubricPartsList,
         comments,
         rubricPartStudentAssignments,
+        isGroupSubmission: submission.assignment_group_id != null,
         gradeTargets,
         rubricPartIdsInScope
       }),
       gradeTargetsBlocked: false,
-      gradeTargetsLoaded: groupLoaded
+      gradeTargetsLoaded: groupLoaded,
+      unassigned_assign_to_student_parts: unassignedAtsParts
     };
   }, [
     reviewAssignment,
-    activeSubmissionReview,
+    assignmentSubmissionReview,
     allChecksForRubric,
     allCriteriaForRubric,
     rubricPartsList,
@@ -224,7 +261,9 @@ function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) 
     gradeTargets,
     rubricPartIdsInScope,
     gradeTargetsBlocked,
-    groupLoaded
+    groupLoaded,
+    unassignedAtsParts,
+    submission.assignment_group_id
   ]);
 }
 
@@ -430,9 +469,15 @@ export function CompleteReviewAssignmentButton() {
   const activeReviewAssignmentId = useActiveReviewAssignmentId();
   const reviewAssignment = useReviewAssignment(activeReviewAssignmentId);
   // The optional lists are not consumed here — the dialog below renders only the required ones.
-  const { missing_required_checks, missing_required_criteria, gradeTargetsBlocked, gradeTargetsLoaded } =
-    useMissingRubricChecksForReviewAssignment(activeReviewAssignmentId);
-  const activeSubmissionReview = useActiveSubmissionReview();
+  const {
+    missing_required_checks,
+    missing_required_criteria,
+    gradeTargetsBlocked,
+    gradeTargetsLoaded,
+    unassigned_assign_to_student_parts
+  } = useMissingRubricChecksForReviewAssignment(activeReviewAssignmentId);
+  // The review this assignment completes, which need not be the one the picker has selected.
+  const assignmentSubmissionReview = useSubmissionReview(reviewAssignment?.submission_review_id);
   const [isLoading, setIsLoading] = useState(false);
   const { canGoToNext, afterCompletion } = useAfterCompletion();
 
@@ -446,6 +491,18 @@ export function CompleteReviewAssignmentButton() {
       <Button variant="surface" loading={!reviewAssignment?.completed_at}>
         {reviewAssignment?.completed_at ? "Review Assignment Completed" : "Complete Review Assignment"}
       </Button>
+    );
+  }
+
+  // Group submission with an in-scope assign-to-student part nobody was chosen for: the server
+  // refuses this completion, and the grader can fix it right here by picking the student.
+  if (unassigned_assign_to_student_parts.length > 0) {
+    return (
+      <Tooltip content={unassignedAssignToStudentMessage(unassigned_assign_to_student_parts)}>
+        <Button variant="surface" disabled>
+          Complete Review Assignment
+        </Button>
+      </Tooltip>
     );
   }
 
@@ -475,7 +532,7 @@ export function CompleteReviewAssignmentButton() {
           reviewAssignment={reviewAssignment}
           missing_required_checks={missing_required_checks}
           missing_required_criteria={missing_required_criteria}
-          isReleased={Boolean(activeSubmissionReview?.released)}
+          isReleased={Boolean(assignmentSubmissionReview?.released)}
           isLoading={isLoading}
           setIsLoading={setIsLoading}
           canGoToNext={canGoToNext}
@@ -500,7 +557,8 @@ export function CompleteReviewButton() {
     missing_required_criteria,
     missing_optional_criteria,
     gradeTargetsBlocked,
-    gradeTargetsLoaded
+    gradeTargetsLoaded,
+    unassigned_assign_to_student_parts
   } = useMissingRubricChecksForActiveReview();
   const activeSubmissionReview = useActiveSubmissionReview();
   const [isLoading, setIsLoading] = useState(false);
@@ -537,9 +595,13 @@ export function CompleteReviewButton() {
         afterCompletion(goToNext);
       } catch (error) {
         console.error("Error marking review as complete", error);
+        // The completion triggers raise actionable messages (e.g. which part needs a student).
         toaster.error({
           title: "Error marking review as complete",
-          description: "An error occurred while marking the review as complete."
+          description:
+            error instanceof Error && error.message
+              ? error.message
+              : "An error occurred while marking the review as complete."
         });
       } finally {
         setIsLoading(false);
@@ -560,6 +622,17 @@ export function CompleteReviewButton() {
       <Button variant="surface" loading disabled>
         Complete Review
       </Button>
+    );
+  }
+
+  // Same rule as CompleteReviewAssignmentButton, over the whole rubric.
+  if (unassigned_assign_to_student_parts.length > 0) {
+    return (
+      <Tooltip content={unassignedAssignToStudentMessage(unassigned_assign_to_student_parts)}>
+        <Button variant="surface" disabled>
+          Complete Review
+        </Button>
+      </Tooltip>
     );
   }
 
