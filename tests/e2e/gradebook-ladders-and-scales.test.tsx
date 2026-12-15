@@ -614,8 +614,11 @@ test.describe("Gradebook ladders: CS 2000 specs, Week 9", () => {
     await page.reload();
     await expect(tableRegion(page)).toBeVisible({ timeout: 60_000 });
     await expect(
-      page.getByRole("group", { name: "Triage filters" }).locator('[data-triage-filter="capped"]')
+      page.getByRole("group", { name: "Triage filters" }).locator('[data-triage-filter="modifier_dependent"]')
     ).toBeVisible();
+    await expect(
+      page.getByRole("group", { name: "Triage filters" }).locator('[data-triage-filter="capped"]')
+    ).toHaveCount(0);
     await page.getByRole("button", { name: "Grading Policy" }).click();
     await expect(json).toHaveValue(/"final-retakes"/);
     await expect(json).not.toHaveValue(/binding_from/);

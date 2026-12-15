@@ -141,15 +141,18 @@ export function useStudentTriage({
 export function InstructorTriageBar({
   triage,
   hasPolicy,
+  policy,
   active,
   onChange
 }: {
   triage: Map<string, StudentTriage>;
   hasPolicy: boolean;
+  /** When supplied, hides modifier-specific chips (e.g. Capped, Rescue eligible) absent from the policy. */
+  policy?: GradebookGradingPolicyV1 | null;
   active: TriageFilterId;
   onChange: (id: TriageFilterId) => void;
 }) {
-  const filters = triageFiltersFor(hasPolicy);
+  const filters = triageFiltersFor(policy !== undefined ? policy : hasPolicy);
   const all = [...triage.values()];
   return (
     <HStack role="group" aria-label="Triage filters" gap={1.5} flexWrap="wrap" py={2} px={2}>

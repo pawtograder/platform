@@ -395,17 +395,17 @@ const COLLAPSED_MODE_OPTIONS: { value: CollapsedMode; label: string; hint: strin
   {
     value: "auto",
     label: "Automatic",
-    hint: "Shows a visible summary column. Without one, students see status counts for labeled columns and the instructor table shows the latest graded column."
+    hint: "Shows the summary column when set. Without one, shows status counts (for labeled columns) or graded progress in ladder/scaled gradebooks, and the latest graded column otherwise."
   },
   {
     value: "summary_column",
     label: "Summary column",
-    hint: "Shows the chosen summary column where available and otherwise uses Automatic."
+    hint: "Shows the chosen summary column in both the student gradebook and the instructor table (even if the column lives outside the group or is pinned), falling back to Automatic if none is set."
   },
   {
     value: "counts",
     label: "Status counts",
-    hint: "Students see label counts or how many items are graded. The instructor table shows the latest graded column."
+    hint: "Shows label counts (e.g. 4/5 Met) or how many items are graded in both the student gradebook and the instructor table."
   },
   {
     value: "latest",
@@ -462,9 +462,8 @@ export function GroupSummaryDialog({ groupId, name, onClose }: { groupId: number
                     Summary column
                   </chakra.label>
                   <Text fontSize="xs" color="fg.muted" mb={1}>
-                    Students see it on the group&apos;s header. A column in this group also stands in for the group when
-                    it is collapsed here. For a summary column outside the group, the table shows the latest graded
-                    group column.
+                    Shown on the collapsed group header for students and in the collapsed group column of the instructor
+                    table, even if the summary column lives outside this group or is pinned.
                   </Text>
                   <NativeSelect.Root size="sm">
                     <NativeSelect.Field

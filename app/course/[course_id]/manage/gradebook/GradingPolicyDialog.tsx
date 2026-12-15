@@ -11,10 +11,12 @@ import {
   createCS4130PolicyTemplate,
   evaluateGradingPolicy,
   parseGradingPolicy,
-  type GradebookGradingPolicyV1
+  resolveInstructorDisplay,
+  type GradebookGradingPolicyV1,
+  type GradebookInstructorDisplayV1
 } from "@/lib/gradebookGradingPolicy";
 import { policyColumnsFrom } from "@/lib/gradebookPolicyDisplay";
-import { Box, Button, Dialog, HStack, Icon, Portal, Text, Textarea, VStack } from "@chakra-ui/react";
+import { Box, Button, Dialog, HStack, Icon, NativeSelect, Portal, Text, Textarea, VStack } from "@chakra-ui/react";
 import { useEffect, useMemo, useState } from "react";
 import { LuListChecks } from "react-icons/lu";
 
@@ -80,6 +82,14 @@ export function GradingPolicyDialog() {
     }
   };
 
+  const updatePolicyField = (updater: (current: GradebookGradingPolicyV1) => GradebookGradingPolicyV1) => {
+    if (check.state !== "valid") return;
+    setText(JSON.stringify(updater(check.policy), null, 2));
+  };
+
+  const validPolicy = check.state === "valid" ? check.policy : null;
+  const display = resolveInstructorDisplay(validPolicy);
+
   return (
     <Dialog.Root open={open} onOpenChange={(d) => setOpen(d.open)} size="lg" scrollBehavior="inside" lazyMount>
       <Dialog.Trigger asChild>
@@ -100,7 +110,8 @@ export function GradingPolicyDialog() {
                 <Text fontSize="sm" color="fg.muted">
                   The letter ladder students see on their gradebook page: tiers from best to worst, each with
                   requirements over column slugs (globs like <code>walk-*</code> work), plus bonuses, rescues, caps and
-                  retake budgets. It explains your calculated columns; it never changes a grade.
+                  retake budgets. It explains your calculated columns; it never changes a grade. Instructor triage chips
+                  are derived automatically from the modifiers and column scales defined here.
                 </Text>
                 {storedError && (
                   <Text fontSize="sm" color="fg.error">
@@ -122,6 +133,89 @@ export function GradingPolicyDialog() {
                     </Button>
                   ))}
                 </HStack>
+                {validPolicy && (
+                  <HStack
+                    gap={3}
+                    flexWrap="wrap"
+                    p={2.5}
+                    borderWidth="1px"
+                    borderColor="border.muted"
+                    borderRadius="md"
+                    bg="bg.subtle"
+                  >
+                    <Box>
+                      <Text fontSize="xs" color="fg.muted" mb={1}>
+                        Default student projection
+                      </Text>
+                      <NativeSelect.Root size="xs">
+                        <NativeSelect.Field
+                          aria-label="Default student bonus projection"
+                          value={validPolicy.bonus_projection_mode}
+                          onChange={(e) =>
+                            updatePolicyField((p) => ({
+                              ...p,
+                              bonus_projection_mode: e.target.value as GradebookGradingPolicyV1["bonus_projection_mode"]
+                            }))
+                          }
+                        >
+                          <option value="assume_available">Assume available bonuses/rescues</option>
+                          <option value="base_only">Earned only (base + upside)</option>
+                        </NativeSelect.Field>
+                        <NativeSelect.Indicator />
+                      </NativeSelect.Root>
+                    </Box>
+                    <Box>
+                      <Text fontSize="xs" color="fg.muted" mb={1}>
+                        Instructor cell style
+                      </Text>
+                      <NativeSelect.Root size="xs">
+                        <NativeSelect.Field
+                          aria-label="Instructor cell style"
+                          value={display.cell_style}
+                          onChange={(e) =>
+                            updatePolicyField((p) => ({
+                              ...p,
+                              instructor_display: {
+                                ...resolveInstructorDisplay(p),
+                                cell_style: e.target.value as GradebookInstructorDisplayV1["cell_style"]
+                              }
+                            }))
+                          }
+                        >
+                          <option value="pill">Colored pills</option>
+                          <option value="tint">Tinted cells</option>
+                          <option value="plain">Plain text</option>
+                        </NativeSelect.Field>
+                        <NativeSelect.Indicator />
+                      </NativeSelect.Root>
+                    </Box>
+                    <Box>
+                      <Text fontSize="xs" color="fg.muted" mb={1}>
+                        Instructor row style
+                      </Text>
+                      <NativeSelect.Root size="xs">
+                        <NativeSelect.Field
+                          aria-label="Instructor row style"
+                          value={display.row_style}
+                          onChange={(e) =>
+                            updatePolicyField((p) => ({
+                              ...p,
+                              instructor_display: {
+                                ...resolveInstructorDisplay(p),
+                                row_style: e.target.value as GradebookInstructorDisplayV1["row_style"]
+                              }
+                            }))
+                          }
+                        >
+                          <option value="borders">Subtle borders</option>
+                          <option value="zebra">Zebra stripes</option>
+                          <option value="clean">Clean</option>
+                        </NativeSelect.Field>
+                        <NativeSelect.Indicator />
+                      </NativeSelect.Root>
+                    </Box>
+                  </HStack>
+                )}
                 <Textarea
                   aria-label="Grading policy JSON"
                   value={text}

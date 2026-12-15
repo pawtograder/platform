@@ -1,5 +1,7 @@
 "use client";
 
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { TonePill } from "@/components/gradebook/TonePill";
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
@@ -30,11 +32,13 @@ import {
   useIsGradebookDataReady,
   useStudentDetailView
 } from "@/hooks/useGradebook";
-import { resolveInstructorDisplay } from "@/lib/gradebookGradingPolicy";
+import { columnScaleOrNull, resolveInstructorDisplay } from "@/lib/gradebookGradingPolicy";
 import {
   cleanGroupName,
+  collapsedRollupFor,
   distributionText,
   scaleForColumn,
+  summarizeStatusCounts,
   triageFiltersFor,
   type TriageFilterId
 } from "@/lib/gradebookPolicyDisplay";
@@ -2492,6 +2496,146 @@ function GradebookGapDropTarget({
 
 const COL_MIN_WIDTH = 60;
 const COL_MAX_WIDTH = 500;
+const ROLLUP_COL_WIDTH = 168;
+
+type CollapsedColumnMeta = {
+  groupName?: string;
+  groupKey?: string;
+  isCollapsed?: boolean;
+  /** When a collapsed group displays a summary or standing column (including external or pinned ones). */
+  displayColumnId?: number;
+  /** When a collapsed group displays a student-mirrored status counts or graded-progress rollup. */
+  rollupKind?: "counts" | "graded";
+};
+
+function CollapsedRollupColumnHeader({
+  kind,
+  isSorted,
+  toggleSorting,
+  clearSorting,
+  dragHandle
+}: {
+  kind: "counts" | "graded";
+  isSorted: false | "asc" | "desc";
+  toggleSorting: (desc?: boolean, isMulti?: boolean) => void;
+  clearSorting: () => void;
+  dragHandle?: React.ReactNode;
+}) {
+  const title = kind === "counts" ? "Status summary" : "Progress";
+  const subtitle = kind === "counts" ? "Status counts" : "Graded items";
+  const handleSort = () => {
+    if (isSorted === "asc") toggleSorting(true);
+    else if (isSorted === "desc") clearSorting();
+    else toggleSorting(false);
+  };
+  return (
+    <Box
+      display="flex"
+      flexDirection="column"
+      justifyContent="space-between"
+      w="100%"
+      h="100%"
+      p={1.5}
+      minW={0}
+      data-gradebook-rollup-header={kind}
+    >
+      <HStack gap={1} alignItems="center" justifyContent="space-between" minW={0}>
+        <HStack gap={1} minW={0}>
+          {dragHandle}
+          <Text fontWeight="semibold" fontSize="sm" truncate title={title}>
+            {title}
+          </Text>
+        </HStack>
+        <IconButton
+          variant="ghost"
+          size="2xs"
+          colorPalette={isSorted ? "blue" : "gray"}
+          aria-label={`Sort by ${title}`}
+          onClick={handleSort}
+          flexShrink={0}
+        >
+          <Icon as={isSorted === "desc" ? LuArrowDown : LuArrowUp} boxSize={3} />
+        </IconButton>
+      </HStack>
+      <Text fontSize="xs" color="fg.muted" truncate>
+        {subtitle}
+      </Text>
+    </Box>
+  );
+}
+
+function CollapsedGroupRollupCell({
+  kind,
+  groupColumns,
+  studentId
+}: {
+  kind: "counts" | "graded";
+  groupColumns: GradebookColumn[];
+  studentId: string;
+}) {
+  const controller = useGradebookController();
+  const canShowGradeFor = useCanShowGradeFor(studentId);
+  const [, setTick] = useState(0);
+  useEffect(
+    () => controller.subscribeColumnsForStudent(studentId, () => setTick((t) => t + 1)),
+    [controller, studentId]
+  );
+
+  if (!canShowGradeFor) {
+    return (
+      <Text fontSize="xs" color="fg.muted" truncate>
+        •••
+      </Text>
+    );
+  }
+
+  if (kind === "counts") {
+    const summary = summarizeStatusCounts(
+      groupColumns
+        .map((c) => {
+          const g = controller.getGradebookColumnStudent(c.id, studentId);
+          return { column: c, score: g?.score_override ?? g?.score ?? null };
+        })
+        .filter(({ column, score }) => !(column.optional_for_completeness && score === null))
+        .map(({ column, score }) => ({ scale: scaleForColumn(column), score }))
+    );
+    if (!summary) {
+      return (
+        <Text fontSize="xs" color="fg.muted" truncate>
+          —
+        </Text>
+      );
+    }
+    return (
+      <ReportBlock as="div">
+        <WrappedTooltip portalled content={summary.text}>
+          <Box overflow="hidden" maxW="100%" minW={0}>
+            <TonePill tone={summary.tone} maxW="100%" overflow="hidden" display="inline-flex">
+              <Text as="span" truncate>
+                {summary.text}
+              </Text>
+            </TonePill>
+          </Box>
+        </WrappedTooltip>
+      </ReportBlock>
+    );
+  }
+
+  let graded = 0;
+  for (const col of groupColumns) {
+    const g = controller.getGradebookColumnStudent(col.id, studentId);
+    if (g && (g.score_override != null || g.score != null || g.is_missing || g.is_excused)) graded++;
+  }
+  const text = `${graded}/${groupColumns.length} graded`;
+  return (
+    <ReportBlock as="div">
+      <Text fontSize="xs" color="fg.muted" truncate title={text}>
+        {text}
+      </Text>
+    </ReportBlock>
+  );
+}
+const MemoizedCollapsedGroupRollupCell = React.memo(CollapsedGroupRollupCell);
 
 function ColumnResizeHandle({
   columnId,
@@ -2620,9 +2764,18 @@ function DraggableGradebookHeaderBox({
     </Box>
   ) : undefined;
 
-  const headerBody = header.column.id.startsWith("grade_") ? (
+  const collapsedMeta = header.column.columnDef.meta as CollapsedColumnMeta | undefined;
+  const headerBody = collapsedMeta?.rollupKind ? (
+    <CollapsedRollupColumnHeader
+      kind={collapsedMeta.rollupKind}
+      isSorted={header.column.getIsSorted()}
+      toggleSorting={header.column.toggleSorting}
+      clearSorting={header.column.clearSorting}
+      dragHandle={dragHandleEl}
+    />
+  ) : header.column.id.startsWith("grade_") ? (
     <GradebookColumnHeader
-      column_id={Number(header.column.id.slice(6))}
+      column_id={collapsedMeta?.displayColumnId ?? Number(header.column.id.slice(6))}
       isSorted={header.column.getIsSorted()}
       toggleSorting={header.column.toggleSorting}
       clearSorting={header.column.clearSorting}
@@ -2728,6 +2881,15 @@ export default function GradebookTable() {
   const instructorDisplay = useMemo(() => resolveInstructorDisplay(gradingPolicy), [gradingPolicy]);
   const isObfuscated = useObfuscatedGradesMode();
   const scales = useGradebookScales(gradebookColumns);
+  const gradebookColumnsById = useMemo(() => new Map(gradebookColumns.map((c) => [c.id, c])), [gradebookColumns]);
+  // Same opt-in signal as the student gradebook (whatIf.tsx): courses with a grading ladder,
+  // stored scales, or pinned columns mirror student collapsed rollups in the instructor table.
+  const isEnhancedGradebook = useMemo(
+    () =>
+      gradingPolicy !== null ||
+      gradebookColumns.some((c) => c.pin_order != null || columnScaleOrNull(c.scale) !== null),
+    [gradingPolicy, gradebookColumns]
+  );
   const hasTriage = gradingPolicy !== null || [...scales.values()].some(Boolean);
   const showTriage = !isObfuscated && hasTriage;
   // Columns with a pin_order freeze right of the student name, in pin order. Keyed by id list so
@@ -3252,39 +3414,160 @@ export default function GradebookTable() {
           enableSorting: true
         });
       } else {
-        // Header group - handle collapsed state by unit key
+        // Header group - handle collapsed state by unit key. When collapsed, mirror the student
+        // gradebook's summary column (including external or pinned summaries) or counts/graded
+        // rollup while keeping the TanStack column id anchored to a group member so drag reorder
+        // and virtualization stay intact.
         const isCollapsed = collapsedGroups.has(groupKey);
-        const columnsToShow = isCollapsed ? [collapsedColumnFor(group, findBestColumnToShow)] : group.columns;
+        if (isCollapsed) {
+          const repCol = collapsedColumnFor(group, findBestColumnToShow);
+          const fullGroup = fullDisplayLayout[groupKey] ?? group;
+          const fullMemberColumns = fullGroup.columns
+            .map((c) => gradebookColumnsById.get(c.id))
+            .filter((c): c is GradebookColumn => !!c);
+          const rollup = collapsedRollupFor(
+            {
+              standingColumnId: fullGroup.standingColumnId,
+              summaryColumnId: fullGroup.summaryColumnId,
+              collapsedMode: fullGroup.collapsedMode,
+              topicId: fullGroup.topicId,
+              columns: fullMemberColumns
+            },
+            gradebookColumnsById,
+            isEnhancedGradebook
+          );
 
-        columnsToShow.forEach((col) => {
-          cols.push({
-            id: `grade_${col.id}`,
-            header: col.name,
-            accessorFn: (row) => scoreMapsRef.current.sortVal.get(row.id)?.get(col.id) ?? null,
-            sortingFn: (rowA, rowB, columnId) =>
-              compareGradeColumnSortValues(rowA.getValue(columnId), rowB.getValue(columnId)),
-            cell: ({ row }) => {
-              return (
+          if (rollup?.kind === "column") {
+            const summaryCol = rollup.column;
+            cols.push({
+              id: `grade_${repCol.id}`,
+              header: summaryCol.name,
+              accessorFn: (row) => scoreMapsRef.current.sortVal.get(row.id)?.get(summaryCol.id) ?? null,
+              sortingFn: (rowA, rowB, columnId) =>
+                compareGradeColumnSortValues(rowA.getValue(columnId), rowB.getValue(columnId)),
+              cell: ({ row }) => (
                 <MemoizedGradebookCell
-                  columnId={col.id}
+                  columnId={summaryCol.id}
                   studentId={row.original.id}
                   cellStyle={instructorDisplay.cell_style}
                 />
-              );
-            },
-            enableColumnFilter: true,
-            filterFn: (row, columnId, filterValue) => {
-              const fv = scoreMapsRef.current.filterVal.get(row.original.id)?.get(col.id) ?? null;
-              return gradebookScoreFilterMatches(filterValue, gradebookScoreToFilterRawString(fv));
-            },
-            enableSorting: true,
-            meta: {
-              groupName: group.groupName,
-              groupKey: groupKey,
-              isCollapsed: isCollapsed
-            }
+              ),
+              enableColumnFilter: true,
+              filterFn: (row, columnId, filterValue) => {
+                const fv = scoreMapsRef.current.filterVal.get(row.original.id)?.get(summaryCol.id) ?? null;
+                return gradebookScoreFilterMatches(filterValue, gradebookScoreToFilterRawString(fv));
+              },
+              enableSorting: true,
+              meta: {
+                groupName: group.groupName,
+                groupKey: groupKey,
+                isCollapsed: true,
+                displayColumnId: summaryCol.id
+              } satisfies CollapsedColumnMeta
+            });
+          } else if (rollup?.kind === "counts" || rollup?.kind === "graded") {
+            const rollupKind = rollup.kind;
+            cols.push({
+              id: `grade_${repCol.id}`,
+              header: rollupKind === "counts" ? `${group.groupName} summary` : `${group.groupName} progress`,
+              accessorFn: (row) => {
+                if (rollupKind === "counts") {
+                  let good = 0;
+                  for (const c of fullMemberColumns) {
+                    const g = gradebookController.getGradebookColumnStudent(c.id, row.id);
+                    const s = g?.score_override ?? g?.score ?? null;
+                    if (s == null) continue;
+                    const scale = scaleForColumn(c);
+                    if (scale && scale.entries.length > 0) {
+                      const top = [...scale.entries].sort((a, b) => b.value - a.value)[0];
+                      if (s >= top.value) good++;
+                    }
+                  }
+                  return good;
+                }
+                let graded = 0;
+                for (const c of fullMemberColumns) {
+                  const g = gradebookController.getGradebookColumnStudent(c.id, row.id);
+                  if (g && (g.score_override != null || g.score != null || g.is_missing || g.is_excused)) graded++;
+                }
+                return graded;
+              },
+              sortingFn: (rowA, rowB, columnId) =>
+                compareGradeColumnSortValues(rowA.getValue(columnId), rowB.getValue(columnId)),
+              cell: ({ row }) => (
+                <MemoizedCollapsedGroupRollupCell
+                  kind={rollupKind}
+                  groupColumns={fullMemberColumns}
+                  studentId={row.original.id}
+                />
+              ),
+              enableColumnFilter: false,
+              enableSorting: true,
+              meta: {
+                groupName: group.groupName,
+                groupKey: groupKey,
+                isCollapsed: true,
+                rollupKind
+              } satisfies CollapsedColumnMeta
+            });
+          } else {
+            cols.push({
+              id: `grade_${repCol.id}`,
+              header: repCol.name,
+              accessorFn: (row) => scoreMapsRef.current.sortVal.get(row.id)?.get(repCol.id) ?? null,
+              sortingFn: (rowA, rowB, columnId) =>
+                compareGradeColumnSortValues(rowA.getValue(columnId), rowB.getValue(columnId)),
+              cell: ({ row }) => (
+                <MemoizedGradebookCell
+                  columnId={repCol.id}
+                  studentId={row.original.id}
+                  cellStyle={instructorDisplay.cell_style}
+                />
+              ),
+              enableColumnFilter: true,
+              filterFn: (row, columnId, filterValue) => {
+                const fv = scoreMapsRef.current.filterVal.get(row.original.id)?.get(repCol.id) ?? null;
+                return gradebookScoreFilterMatches(filterValue, gradebookScoreToFilterRawString(fv));
+              },
+              enableSorting: true,
+              meta: {
+                groupName: group.groupName,
+                groupKey: groupKey,
+                isCollapsed: true
+              } satisfies CollapsedColumnMeta
+            });
+          }
+        } else {
+          group.columns.forEach((col) => {
+            cols.push({
+              id: `grade_${col.id}`,
+              header: col.name,
+              accessorFn: (row) => scoreMapsRef.current.sortVal.get(row.id)?.get(col.id) ?? null,
+              sortingFn: (rowA, rowB, columnId) =>
+                compareGradeColumnSortValues(rowA.getValue(columnId), rowB.getValue(columnId)),
+              cell: ({ row }) => {
+                return (
+                  <MemoizedGradebookCell
+                    columnId={col.id}
+                    studentId={row.original.id}
+                    cellStyle={instructorDisplay.cell_style}
+                  />
+                );
+              },
+              enableColumnFilter: true,
+              filterFn: (row, columnId, filterValue) => {
+                const fv = scoreMapsRef.current.filterVal.get(row.original.id)?.get(col.id) ?? null;
+                return gradebookScoreFilterMatches(filterValue, gradebookScoreToFilterRawString(fv));
+              },
+              enableSorting: true,
+              meta: {
+                groupName: group.groupName,
+                groupKey: groupKey,
+                isCollapsed: false
+              }
+            });
           });
-        });
+        }
       }
     });
 
@@ -3293,6 +3576,9 @@ export default function GradebookTable() {
     profileIdToSectionData,
     gradebookController,
     groupedColumns,
+    fullDisplayLayout,
+    gradebookColumnsById,
+    isEnhancedGradebook,
     collapsedGroups,
     findBestColumnToShow,
     classSections?.data,
@@ -3325,18 +3611,20 @@ export default function GradebookTable() {
     enabled: showTriage
   });
   const [triageFilterChoice, setTriageFilter] = useState<TriageFilterId>("all");
-  const triageFilter: TriageFilterId = showTriage ? triageFilterChoice : "all";
+  const activeTriageFilters = useMemo(() => triageFiltersFor(gradingPolicy), [gradingPolicy]);
+  const triageFilter: TriageFilterId =
+    showTriage && activeTriageFilters.some((f) => f.id === triageFilterChoice) ? triageFilterChoice : "all";
   const studentProfiles = useMemo(() => {
     const all = students.map((student) => student.profiles);
     if (triageFilter === "all") return all;
-    const filter = triageFiltersFor(gradingPolicy !== null).find((f) => f.id === triageFilter);
+    const filter = activeTriageFilters.find((f) => f.id === triageFilter);
     if (!filter) return all;
     return all.filter((p) => {
       const t = triage.get(p.id);
       return t ? filter.test(t) : false;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [students, gradebookDataEpoch, triageFilter, triage, gradingPolicy]);
+  }, [students, gradebookDataEpoch, triageFilter, triage, activeTriageFilters]);
   // Table instance
   const table = useReactTable({
     data: studentProfiles,
@@ -3369,14 +3657,26 @@ export default function GradebookTable() {
     () => new Map(gradebookColumns.map((c) => [c.id, defaultColumnWidth(c)])),
     [gradebookColumns]
   );
+  const collapsedMetaByColId = useMemo(() => {
+    const map = new Map<string, CollapsedColumnMeta>();
+    for (const col of columns) {
+      if (col.id && col.meta) map.set(col.id, col.meta as CollapsedColumnMeta);
+    }
+    return map;
+  }, [columns]);
   const getColWidth = useCallback(
     (colId: string): number => {
       const committed = columnWidths[colId];
       if (committed !== undefined) return committed;
+      const meta = collapsedMetaByColId.get(colId);
+      if (meta?.rollupKind) return ROLLUP_COL_WIDTH;
+      if (meta?.displayColumnId != null) {
+        return defaultWidths.get(meta.displayColumnId) ?? GRADE_COL_WIDTH;
+      }
       const id = gradebookColumnIdOf(colId);
       return (id !== null ? defaultWidths.get(id) : undefined) ?? GRADE_COL_WIDTH;
     },
-    [columnWidths, defaultWidths]
+    [columnWidths, collapsedMetaByColId, defaultWidths]
   );
 
   const scrollableWidth = useMemo(
@@ -4013,6 +4313,7 @@ export default function GradebookTable() {
         <InstructorTriageBar
           triage={triage}
           hasPolicy={gradingPolicy !== null}
+          policy={gradingPolicy}
           active={triageFilter}
           onChange={setTriageFilter}
         />
@@ -4198,6 +4499,8 @@ export default function GradebookTable() {
                             w={`${seg.width}px`}
                             minH="36px"
                             bg={seg.isCollapsed ? "bg.muted" : "bg.emphasized"}
+                            _hover={collapsible ? { bg: "bg.info" } : undefined}
+                            cursor={collapsible ? "pointer" : undefined}
                             borderBottom="1px solid"
                             borderLeft={seg.isCollapsed ? "2px solid" : "1px solid"}
                             borderColor="border.emphasized"
@@ -4209,6 +4512,20 @@ export default function GradebookTable() {
                             px={1}
                             title={`${label} · ${countText}`}
                             data-gradebook-header-unit=""
+                            onClick={
+                              collapsible
+                                ? (e) => {
+                                    // Clicking the nested disclosure button or the group/topic options menu
+                                    // handles its own action; clicking anywhere else on the bar toggles collapse.
+                                    if (
+                                      (e.target as HTMLElement).closest("button, a, [role='menu'], [role='menuitem']")
+                                    ) {
+                                      return;
+                                    }
+                                    toggleGroup(seg.groupKey);
+                                  }
+                                : undefined
+                            }
                           >
                             {/* The label sticks just right of the frozen columns, so a wide group stays named while
                                 its columns scroll past. A collapsed group is one column wide: the label truncates
@@ -4434,27 +4751,48 @@ export default function GradebookTable() {
                                   verticalAlign="top"
                                   minH={`${leafHeaderHeight}px`}
                                 >
-                                  {header.column.id.startsWith("grade_") ? (
-                                    <GradebookColumnHeader
-                                      column_id={Number(header.column.id.slice(6))}
-                                      isSorted={header.column.getIsSorted()}
-                                      toggleSorting={header.column.toggleSorting}
-                                      clearSorting={header.column.clearSorting}
-                                      columnModel={header.column}
-                                    />
-                                  ) : header.isPlaceholder ? null : (
-                                    <GenericGradebookColumnHeader
-                                      columnName={header.column.id}
-                                      isSorted={header.column.getIsSorted()}
-                                      toggleSorting={header.column.toggleSorting}
-                                      clearSorting={header.column.clearSorting}
-                                      columnModel={header.column}
-                                      header={header}
-                                      coreRowModel={coreRowModel}
-                                      classSections={classSections?.data}
-                                      labSections={labSections}
-                                    />
-                                  )}
+                                  {(() => {
+                                    const collapsedMeta = header.column.columnDef.meta as
+                                      | CollapsedColumnMeta
+                                      | undefined;
+                                    if (collapsedMeta?.rollupKind) {
+                                      return (
+                                        <CollapsedRollupColumnHeader
+                                          kind={collapsedMeta.rollupKind}
+                                          isSorted={header.column.getIsSorted()}
+                                          toggleSorting={header.column.toggleSorting}
+                                          clearSorting={header.column.clearSorting}
+                                        />
+                                      );
+                                    }
+                                    if (header.column.id.startsWith("grade_")) {
+                                      return (
+                                        <GradebookColumnHeader
+                                          column_id={
+                                            collapsedMeta?.displayColumnId ?? Number(header.column.id.slice(6))
+                                          }
+                                          isSorted={header.column.getIsSorted()}
+                                          toggleSorting={header.column.toggleSorting}
+                                          clearSorting={header.column.clearSorting}
+                                          columnModel={header.column}
+                                        />
+                                      );
+                                    }
+                                    if (header.isPlaceholder) return null;
+                                    return (
+                                      <GenericGradebookColumnHeader
+                                        columnName={header.column.id}
+                                        isSorted={header.column.getIsSorted()}
+                                        toggleSorting={header.column.toggleSorting}
+                                        clearSorting={header.column.clearSorting}
+                                        columnModel={header.column}
+                                        header={header}
+                                        coreRowModel={coreRowModel}
+                                        classSections={classSections?.data}
+                                        labSections={labSections}
+                                      />
+                                    );
+                                  })()}
                                 </Box>
                               );
                             })}

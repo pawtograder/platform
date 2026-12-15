@@ -1,5 +1,16 @@
-import type { GradebookColumnScaleV1 } from "@/lib/gradebookGradingPolicy";
-import { buildTopicMatrix, distributionText, summarizeStatusCounts } from "@/lib/gradebookPolicyDisplay";
+import {
+  createCS2000PolicyTemplate,
+  createCS2100PolicyTemplate,
+  createCS4130PolicyTemplate,
+  type GradebookColumnScaleV1
+} from "@/lib/gradebookGradingPolicy";
+import {
+  buildTopicMatrix,
+  collapsedRollupFor,
+  distributionText,
+  summarizeStatusCounts,
+  triageFiltersFor
+} from "@/lib/gradebookPolicyDisplay";
 
 const MET: GradebookColumnScaleV1 = {
   version: 1,
@@ -75,4 +86,65 @@ test("buildTopicMatrix skips topics that have ungrouped attempts so they stay vi
   ];
   expect(buildTopicMatrix(cols, groups, topics)).toBeNull();
   expect(buildTopicMatrix(cols.slice(0, 2), groups, topics)?.rows).toHaveLength(1);
+});
+
+describe("collapsedRollupFor", () => {
+  type TestCol = { id: number; scale: GradebookColumnScaleV1 | null; render_expression: null };
+  const c1: TestCol = { id: 1, scale: MET, render_expression: null };
+  const c2: TestCol = { id: 2, scale: MET, render_expression: null };
+  const externalSummary: TestCol = { id: 99, scale: null, render_expression: null };
+  const columnsById = new Map<number, TestCol>([
+    [1, c1],
+    [2, c2],
+    [99, externalSummary]
+  ]);
+
+  test("resolves summary_column_id even when external to the group", () => {
+    const rollup = collapsedRollupFor(
+      { summaryColumnId: 99, collapsedMode: "summary_column", columns: [c1, c2] },
+      columnsById,
+      true
+    );
+    expect(rollup).toEqual({ kind: "column", column: externalSummary });
+  });
+
+  test("respects latest mode even when a summary column is set", () => {
+    const rollup = collapsedRollupFor(
+      { summaryColumnId: 99, collapsedMode: "latest", columns: [c1, c2] },
+      columnsById,
+      true
+    );
+    expect(rollup).toBeNull();
+  });
+
+  test("falls back to counts for scaled groups in enhanced mode or counts mode", () => {
+    expect(collapsedRollupFor({ collapsedMode: "auto", columns: [c1, c2] }, columnsById, true)).toEqual({
+      kind: "counts"
+    });
+    expect(collapsedRollupFor({ collapsedMode: "counts", columns: [c1, c2] }, columnsById, false)).toEqual({
+      kind: "counts"
+    });
+    expect(collapsedRollupFor({ collapsedMode: "auto", columns: [c1, c2] }, columnsById, false)).toBeNull();
+  });
+});
+
+describe("triageFiltersFor", () => {
+  test("hides modifier chips that do not exist in the active policy", () => {
+    const cs4130 = triageFiltersFor(createCS4130PolicyTemplate()).map((f) => f.id);
+    expect(cs4130).toContain("capped");
+    expect(cs4130).toContain("rescue_eligible");
+    expect(cs4130).not.toContain("bonus_forfeited");
+
+    const cs2000 = triageFiltersFor(createCS2000PolicyTemplate()).map((f) => f.id);
+    expect(cs2000).toContain("modifier_dependent");
+    expect(cs2000).toContain("bonus_forfeited");
+    expect(cs2000).not.toContain("capped");
+    expect(cs2000).not.toContain("rescue_eligible");
+
+    const cs2100 = triageFiltersFor(createCS2100PolicyTemplate()).map((f) => f.id);
+    expect(cs2100).toContain("modifier_dependent");
+    expect(cs2100).toContain("bonus_forfeited");
+    expect(cs2100).not.toContain("capped");
+    expect(cs2100).not.toContain("rescue_eligible");
+  });
 });

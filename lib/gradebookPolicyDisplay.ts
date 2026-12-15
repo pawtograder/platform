@@ -474,7 +474,64 @@ export const TRIAGE_FILTERS: TriageFilter[] = [
   }
 ];
 
-/** The filters to offer: all of them with a ladder; without one, only those scales can answer. */
-export function triageFiltersFor(hasPolicy: boolean): TriageFilter[] {
-  return TRIAGE_FILTERS.filter((f) => hasPolicy || !f.needsPolicy);
+export type CollapsedRollup<C> = { kind: "column"; column: C } | { kind: "counts" } | { kind: "graded" } | null;
+
+/**
+ * What a collapsed group or topic shows in both the student gradebook and the instructor table:
+ * a topic's standing column, a group's configured summary column (resolved across the entire
+ * gradebook so external or pinned summaries still work), status counts / graded progress, or
+ * null (meaning fall back to the latest graded column).
+ */
+export function collapsedRollupFor<C extends ScaledColumnLike & { id: number }>(
+  group: {
+    standingColumnId?: number | null;
+    summaryColumnId?: number | null;
+    collapsedMode?: string | null;
+    topicId?: number | null;
+    columns: readonly C[];
+  },
+  columnsById: ReadonlyMap<number, C>,
+  enhanced: boolean
+): CollapsedRollup<C> {
+  if (enhanced && group.standingColumnId != null) {
+    const standing = columnsById.get(group.standingColumnId);
+    if (standing) return { kind: "column", column: standing };
+  }
+  const mode = group.collapsedMode ?? "auto";
+  if (group.summaryColumnId != null && (mode === "auto" || mode === "summary_column")) {
+    const summary = columnsById.get(group.summaryColumnId);
+    if (summary) return { kind: "column", column: summary };
+  }
+  if (mode === "latest") return null;
+  if (group.columns.some((c) => scaleForColumn(c) !== null) && (enhanced || mode === "counts")) {
+    return { kind: "counts" };
+  }
+  return group.topicId == null && (enhanced || mode === "counts") ? { kind: "graded" } : null;
+}
+
+/**
+ * The filters to offer. Passing the active policy automatically hides modifier-specific chips
+ * (such as Capped or Rescue eligible) when the policy does not define that modifier kind;
+ * passing a boolean preserves the legacy all-or-scale-only filter list.
+ */
+export function triageFiltersFor(policyOrHasPolicy: boolean | GradebookGradingPolicyV1 | null): TriageFilter[] {
+  if (typeof policyOrHasPolicy === "boolean") {
+    return TRIAGE_FILTERS.filter((f) => policyOrHasPolicy || !f.needsPolicy);
+  }
+  if (!policyOrHasPolicy) {
+    return TRIAGE_FILTERS.filter((f) => !f.needsPolicy);
+  }
+  const mods = policyOrHasPolicy.modifiers;
+  const hasCap = mods.some((m) => m.kind === "cap");
+  const hasRescue = mods.some((m) => m.kind === "rescue");
+  const hasBonus = mods.some((m) => m.kind === "bonus_step" || m.kind === "bonus_dimension");
+  const hasLifting = hasBonus || hasRescue;
+  return TRIAGE_FILTERS.filter((f) => {
+    if (!f.needsPolicy) return true;
+    if (f.id === "capped") return hasCap;
+    if (f.id === "rescue_eligible") return hasRescue;
+    if (f.id === "bonus_forfeited") return hasBonus;
+    if (f.id === "modifier_dependent") return hasLifting;
+    return true;
+  });
 }

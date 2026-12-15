@@ -5,17 +5,12 @@ import { Tooltip } from "@/components/ui/tooltip";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { useCourseFeature, useGradebookWhatIfFeatureEnabled } from "@/hooks/useCourseFeatures";
 import { COURSE_FEATURES } from "@/lib/courseFeatures";
-import {
-  databaseLayout,
-  isHeaderGroup,
-  legacySlugLayout,
-  topicLayout,
-  type GroupedColumnsEntry
-} from "@/lib/gradebookColumnGroups";
+import { databaseLayout, isHeaderGroup, legacySlugLayout, topicLayout } from "@/lib/gradebookColumnGroups";
 import { resolveScaleEntry, type GradebookColumnScaleV1 } from "@/lib/gradebookGradingPolicy";
 import {
   buildTopicMatrix,
   cleanGroupName,
+  collapsedRollupFor,
   isDiscreteScale,
   scaleForColumn,
   shortGroupLabel,
@@ -956,36 +951,6 @@ function GroupGradedRollup({ columns }: { columns: GradebookColumn[] }) {
   );
 }
 
-type RollupKind = { kind: "column"; column: GradebookColumn } | { kind: "counts" } | { kind: "graded" } | null;
-
-/**
- * What a group's header summarizes, in the redesigned view: its summary column (or a topic's
- * standing) when the viewer can see it, else status counts when its columns have scales (or the
- * group asks for counts), else how many of its items are graded. Null ("latest", or a topic with
- * no visible standing) keeps the old behavior: a collapsed group shows one of its cards.
- */
-function rollupFor(
-  group: GroupedColumnsEntry<GradebookColumn>,
-  columnsById: Map<number, GradebookColumn>,
-  enhanced: boolean
-): RollupKind {
-  if (enhanced && group.standingColumnId != null) {
-    const standing = columnsById.get(group.standingColumnId);
-    if (standing) return { kind: "column", column: standing };
-  }
-  const mode = group.collapsedMode ?? "auto";
-  if (group.summaryColumnId != null && (mode === "auto" || mode === "summary_column")) {
-    const summary = columnsById.get(group.summaryColumnId);
-    if (summary) return { kind: "column", column: summary };
-  }
-  if (mode === "latest") return null;
-  if (group.columns.some((c) => scaleForColumn(c) !== null) && (enhanced || mode === "counts")) {
-    return { kind: "counts" };
-  }
-  // A numeric group: say how much is graded rather than showing one arbitrary item.
-  return group.topicId == null && (enhanced || mode === "counts") ? { kind: "graded" } : null;
-}
-
 type GradebookView = "topics" | "groups";
 
 export function WhatIf({ private_profile_id, whatIfEnabled }: { private_profile_id: string; whatIfEnabled: boolean }) {
@@ -1142,7 +1107,7 @@ export function WhatIf({ private_profile_id, whatIfEnabled }: { private_profile_
       // Header group; a one-column group has nothing to collapse.
       const isCollapsible = group.columns.length > 1;
       const isCollapsed = isCollapsible && collapsedGroups.has(groupKey);
-      const rollup = rollupFor(group, columnsById, enhanced);
+      const rollup = collapsedRollupFor(group, columnsById, enhanced);
       const isTopic = group.topicId != null;
       const attempts = isTopic ? group.columns.filter((c) => c.id !== group.standingColumnId) : group.columns;
       // In topic view an attempt is tagged with its milestone; in group view, an item with its topic.
