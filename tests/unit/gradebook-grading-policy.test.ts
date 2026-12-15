@@ -3382,5 +3382,212 @@ describe("reachability and guaranteed grades", () => {
     const ev = evaluateGradingPolicy(policy, cols, { x: -2, y: 2, r: 1 });
     expect(ev.earnedGrade).toBe("B");
     expect(tier(ev, "A").status).toBe("reachable");
+    expect(tier(ev, "A").requirements[0].lockedIn).toBe(false);
+    expect(tier(ev, "A").requirements[0].worst).toBeCloseTo(25, 5);
+    expect(tier(ev, "A").requirements[0].prescription.tone).not.toBe("success");
+  });
+
+  test("open target that can improve into an automatic rescue enforces source exclusion", () => {
+    const policy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [
+        {
+          id: "auto-rescue",
+          kind: "rescue",
+          label: "Auto rescue",
+          source_column_slug: "x",
+          target_slug: "z",
+          lifts_from_op: "==",
+          lifts_from_value: 1,
+          lifts_to_value: 2,
+          earned_value: 1
+        }
+      ],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            {
+              kind: "count_at_least",
+              label: "X is 1",
+              targets: ["x"],
+              threshold: { op: "==", value: 1 },
+              min_count: 1
+            },
+            { kind: "count_at_least", label: "Z is 1", targets: ["z"], threshold: { op: "==", value: 1 }, min_count: 1 }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const cols: GradingPolicyColumn[] = [
+      { slug: "x", name: "X", max_score: 2, is_locked: false, scale: SKILL_SCALE },
+      { slug: "z", name: "Z", max_score: 2, is_locked: false, scale: SKILL_SCALE }
+    ];
+    // Any final assignment with x == 1 and raw z == 1 activates the rescue lifting z to 2, so A is impossible.
+    const evOpen = evaluateGradingPolicy(policy, cols, { x: null, z: 0 });
+    expect(evOpen.headlineGrade).toBe("B");
+    expect(tier(evOpen, "A").status).toBe("unreachable");
+
+    // Same when z is upcoming (null).
+    const evUpcoming = evaluateGradingPolicy(policy, cols, { x: null, z: null });
+    expect(evUpcoming.headlineGrade).toBe("B");
+    expect(tier(evUpcoming, "A").status).toBe("unreachable");
+
+    // Meanwhile a tier requiring x == 1 and z == 0 IS reachable because z = 0 does not trigger the rescue.
+    const reachablePolicy: GradebookGradingPolicyV1 = {
+      ...policy,
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            {
+              kind: "count_at_least",
+              label: "X is 1",
+              targets: ["x"],
+              threshold: { op: "==", value: 1 },
+              min_count: 1
+            },
+            { kind: "count_at_least", label: "Z is 0", targets: ["z"], threshold: { op: "==", value: 0 }, min_count: 1 }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const evReachable = evaluateGradingPolicy(reachablePolicy, cols, { x: null, z: 0 });
+    expect(evReachable.headlineGrade).toBe("A");
+  });
+
+  test("proven retake budget failure keeps blockedBy retake_budget despite continuous uncertainty", () => {
+    const policy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      shared_retake_budgets: [{ id: "zero", label: "Retakes", target_slugs: ["y"], max_upgrades: 0 }],
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_most", targets: ["x"], threshold: { op: ">=", value: 80 }, max_count: 0 },
+            {
+              kind: "count_at_most",
+              targets: ["y"],
+              threshold: { op: "==", value: 2 },
+              max_count: 0,
+              retake_budget_id: "zero"
+            },
+            {
+              kind: "count_at_least",
+              targets: ["y"],
+              threshold: { op: ">=", value: 1 },
+              min_count: 1,
+              retake_budget_id: "zero"
+            },
+            {
+              kind: "weighted_sum_at_least",
+              terms: [
+                { slug: "x", points: 100 },
+                { slug: "y", points: 100 }
+              ],
+              min_total: 70
+            }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const cols: GradingPolicyColumn[] = [
+      { slug: "x", name: "X", max_score: 100, is_locked: false },
+      { slug: "y", name: "Y", max_score: 2, is_locked: false, scale: SKILL_SCALE }
+    ];
+    const ev = evaluateGradingPolicy(policy, cols, { x: null, y: 0 });
+    expect(tier(ev, "A").status).toBe("unreachable");
+    expect(tier(ev, "A").blockedBy).toBe("retake_budget");
+  });
+
+  test("negative upcoming scores on a signed scale do not falsely guarantee a weighted average", () => {
+    const signedScale: GradebookColumnScaleV1 = {
+      version: 1,
+      entries: [
+        { value: 2, label: "High", tone: "success" },
+        { value: 1, label: "Mid", tone: "info" },
+        { value: 0, label: "Zero", tone: "neutral" },
+        { value: -1, label: "Low", tone: "warning" },
+        { value: -2, label: "Lowest", tone: "danger" }
+      ]
+    };
+    const policy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            {
+              kind: "weighted_avg_at_least",
+              items: [
+                { slug: "x", weight: 1 },
+                { slug: "y", weight: 1 }
+              ],
+              min_pct: 40
+            }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const cols: GradingPolicyColumn[] = [
+      { slug: "x", name: "X", max_score: 2, is_locked: false, scale: signedScale },
+      { slug: "y", name: "Y", max_score: 2, is_locked: true, scale: signedScale }
+    ];
+    const ev = evaluateGradingPolicy(policy, cols, { x: null, y: 2 });
+    expect(ev.earnedGrade).toBe("B");
+    expect(tier(ev, "A").status).toBe("reachable");
+    expect(tier(ev, "A").requirements[0].lockedIn).toBe(false);
+    expect(tier(ev, "A").requirements[0].worst).toBeCloseTo(0, 5);
+  });
+
+  test("continuous sampling marks sampled retake totals above base lower bound as approximate", () => {
+    const policy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      shared_retake_budgets: [{ id: "one", label: "Retakes", target_slugs: ["y"], max_upgrades: 1 }],
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_most", targets: ["x"], threshold: { op: ">=", value: 80 }, max_count: 0 },
+            {
+              kind: "count_at_most",
+              targets: ["y"],
+              threshold: { op: "==", value: 2 },
+              max_count: 0,
+              retake_budget_id: "one"
+            },
+            {
+              kind: "weighted_sum_at_least",
+              terms: [
+                { slug: "x", points: 100 },
+                { slug: "y", points: 100 }
+              ],
+              min_total: 70
+            }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const cols: GradingPolicyColumn[] = [
+      { slug: "x", name: "X", max_score: 100, is_locked: false },
+      { slug: "y", name: "Y", max_score: 2, is_locked: false, scale: SKILL_SCALE }
+    ];
+    // Continuous interior x = 75, y = 0 satisfies every requirement with 0 retakes, so a sampled
+    // feasible assignment using 1 retake must be reported as an upper bound ("uses at most 1 of 1").
+    const ev = evaluateGradingPolicy(policy, cols, { x: null, y: 0 });
+    expect(tier(ev, "A").status).toBe("reachable");
+    expect(texts(tier(ev, "A")).some((t) => /uses at most 1 of 1/.test(t))).toBe(true);
   });
 });

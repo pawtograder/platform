@@ -1107,18 +1107,23 @@ function applyRescuesToRawScore(raw: number, rescues: readonly RescueModifier[])
  * attainable raw score (including open-interval interior samples on continuous columns).
  */
 function effectiveImprovableScores(item: ItemValue, thresholds: number[]): number[] {
-  if (!item.floorRescues?.length || item.status !== "improvable" || item.floorRawScore === undefined) {
+  if (
+    !item.floorRescues?.length ||
+    (item.status !== "improvable" && item.status !== "upcoming") ||
+    (item.status === "improvable" && item.floorRawScore === undefined)
+  ) {
     return improvableScores(item, thresholds);
   }
   const rescues = item.floorRescues;
-  const rawItem: ItemValue = { ...item, score: item.floorRawScore, floorRescues: undefined, floorRawScore: undefined };
+  const rawScore = item.status === "improvable" ? item.floorRawScore! : null;
+  const rawItem: ItemValue = { ...item, score: rawScore, floorRescues: undefined, floorRawScore: undefined };
   const rescueThresholds = rescues.flatMap((r) => [r.lifts_from_value, r.lifts_to_value]);
   const allThresholds = [...thresholds, ...rescueThresholds];
   const rawCandidates = improvableScores(rawItem, allThresholds);
   const out: number[] = rawCandidates.map((v) => applyRescuesToRawScore(v, rescues).score);
   if (isContinuousItem(rawItem)) {
     const upper = itemMaxScore(rawItem);
-    const minScore = item.floorRawScore;
+    const minScore = rawScore ?? 0;
     const entryValues = rawItem.scale ? rawItem.scale.entries.map((entry) => entry.value) : [];
     const boundaries = dedupeNumbers([
       minScore,
@@ -1134,6 +1139,36 @@ function effectiveImprovableScores(item: ItemValue, thresholds: number[]): numbe
     }
   }
   return dedupeNumbers(out);
+}
+
+function canRescueApplyToItem(item: ItemValue | undefined, modifier: RescueModifier): boolean {
+  if (!item || item.status === "excused" || item.status === "missing") return false;
+  if (item.status === "locked") {
+    return item.score !== null && compare(item.score, modifier.lifts_from_op, modifier.lifts_from_value);
+  }
+  const candidates = improvableScores(item, [modifier.lifts_from_value]);
+  if (candidates.some((score) => compare(score, modifier.lifts_from_op, modifier.lifts_from_value))) {
+    return true;
+  }
+  if (isContinuousItem(item)) {
+    const minScore = item.status === "improvable" && item.score !== null ? item.score : 0;
+    const upper = itemMaxScore(item);
+    const entryValues = item.scale ? item.scale.entries.map((entry) => entry.value) : [];
+    const boundaries = dedupeNumbers([
+      minScore,
+      upper,
+      ...[modifier.lifts_from_value, ...entryValues].filter(
+        (v) => Number.isFinite(v) && v > minScore + EPS && v < upper - EPS
+      )
+    ]);
+    for (let i = 0; i + 1 < boundaries.length; i++) {
+      const a = boundaries[i];
+      const b = boundaries[i + 1];
+      if (b - a <= EPS) continue;
+      if (compare((a + b) / 2, modifier.lifts_from_op, modifier.lifts_from_value)) return true;
+    }
+  }
+  return false;
 }
 
 // ---- count_at_least -----------------------------------------------------------------------------
@@ -1441,6 +1476,11 @@ function evalWeightedAvg(
   const pct = (item: ItemValue) => (100 * (item.score ?? 0)) / (item.maxScore > 0 ? item.maxScore : 100);
   const floorPct = (item: ItemValue) =>
     (100 * (item.floorMinScore ?? item.score ?? 0)) / (item.maxScore > 0 ? item.maxScore : 100);
+  const upcomingWorstPct = (item: ItemValue) => {
+    const scaleMin = item.scale?.entries.reduce((min, e) => Math.min(min, e.value), 0) ?? 0;
+    const minScore = item.floorMinScore !== undefined ? Math.min(0, item.floorMinScore) : Math.min(0, scaleMin);
+    return (100 * minScore) / (item.maxScore > 0 ? item.maxScore : 100);
+  };
   const dropLowest = req.drop_lowest ?? 0;
   const average = (vals: { pct: number; weight: number }[]) => {
     if (vals.length === 0) return null;
@@ -1456,7 +1496,7 @@ function evalWeightedAvg(
       entries.map(({ item, weight }) => {
         switch (item.status) {
           case "upcoming":
-            return { pct: fill, weight };
+            return { pct: forWorst ? upcomingWorstPct(item) : fill, weight };
           case "improvable":
             return { pct: forWorst ? floorPct(item) : Math.max(pct(item), fill), weight };
           case "missing":
@@ -1503,6 +1543,12 @@ function evalWeightedAvg(
     prescription = {
       tone: "danger",
       text: `✗ ${label}: max ${formatMaxBelowTarget(best, target)}% (need ${fmtNumber(target)}%)`,
+      source: "requirement"
+    };
+  } else if (open === 0) {
+    prescription = {
+      tone: "info",
+      text: `${label}: current ${fmtNumber(current ?? worst)}% ≥ ${fmtNumber(target)}% (floor ${fmtNumber(worst)}%)`,
       source: "requirement"
     };
   } else {
@@ -1715,26 +1761,16 @@ function applyRescues(ctx: Context, rescueIds: Set<string>, forFloor = false): M
   }
   for (const [targetSlug, rescues] of rescuesByTarget) {
     const target = items.get(targetSlug);
-    if (!target || target.score === null || target.status === "excused") continue;
-    const { score: currentEffective, lifted: currentLifted } = applyRescuesToRawScore(target.score, rescues);
-    if (target.status !== "improvable") {
+    if (!target || target.status === "excused" || target.status === "missing") continue;
+    if (target.status !== "improvable" && target.status !== "upcoming") {
+      if (target.score === null) continue;
+      const { score: currentEffective, lifted: currentLifted } = applyRescuesToRawScore(target.score, rescues);
       if (currentLifted) items.set(targetSlug, { ...target, score: currentEffective });
       continue;
     }
-    if (!forFloor) {
-      // Preserve raw score & rescue list so preliminary requirement checks and joint assignment
-      // see every attainable post-rescue outcome (including raw improvements that exit the rescue).
-      items.set(targetSlug, {
-        ...target,
-        score: currentEffective,
-        floorRawScore: target.score,
-        floorRescues: rescues
-      });
-      continue;
-    }
-    // For the guaranteed floor on an open target, retain the raw score and rescue list so count
-    // and sum evaluators inspect the exact effective score domain, while computing the true
-    // infimum `floorMinScore` for monotone averages.
+    // For an open target (`improvable` or `upcoming`), retain the raw score and rescue list so
+    // count and sum evaluators inspect the exact post-rescue domain (including raw improvements
+    // that exit or enter a rescue), and compute the true infimum `floorMinScore` for averages.
     const thresholds = rescues.flatMap((r) => [r.lifts_from_value, r.lifts_to_value]);
     const rawCandidates = improvableScores(target, thresholds);
     let minEffective = Number.POSITIVE_INFINITY;
@@ -1746,7 +1782,7 @@ function applyRescues(ctx: Context, rescueIds: Set<string>, forFloor = false): M
     }
     if (isContinuousItem(target)) {
       const upper = itemMaxScore(target);
-      const minScore = target.score;
+      const minScore = target.status === "improvable" && target.score !== null ? target.score : 0;
       const entryValues = target.scale ? target.scale.entries.map((entry) => entry.value) : [];
       const boundaries = dedupeNumbers([
         minScore,
@@ -1768,8 +1804,26 @@ function applyRescues(ctx: Context, rescueIds: Set<string>, forFloor = false): M
         }
       }
     }
-    if (!Number.isFinite(minEffective)) continue;
-    if (maxEffective - minEffective <= EPS) {
+    if (target.status === "upcoming") {
+      items.set(targetSlug, {
+        ...target,
+        floorRescues: rescues,
+        floorMinScore: Number.isFinite(minEffective) ? minEffective : undefined
+      });
+      continue;
+    }
+    if (target.score === null) continue;
+    const { score: currentEffective } = applyRescuesToRawScore(target.score, rescues);
+    if (!Number.isFinite(minEffective)) {
+      items.set(targetSlug, {
+        ...target,
+        score: currentEffective,
+        floorRawScore: target.score,
+        floorRescues: rescues
+      });
+      continue;
+    }
+    if (forFloor && maxEffective - minEffective <= EPS) {
       items.set(targetSlug, { ...target, status: "locked", score: minEffective });
     } else {
       items.set(targetSlug, {
@@ -2257,14 +2311,19 @@ function checkJointScoreAssignment(
     search(0, new Map());
   };
 
+  const hasContinuousAggregate = contested.some(
+    (slug) => continuousAggregateSlugs.has(slug) && !pinnedByExactModifier(slug)
+  );
   runSearch(true, boundedState);
   foundFeasible = boundedState.found;
-  if (foundFeasible) return toOutcome("ok", bestTotals, bestApprox, sawIndeterminate);
+  if (foundFeasible) {
+    return toOutcome("ok", bestTotals, bestApprox, sawIndeterminate || hasContinuousAggregate);
+  }
   if (sawIndeterminate) return { status: "indeterminate_limit" };
   // When an unscaled continuous item participates in an average or linear-sum requirement, an
   // unsampled interior score could still satisfy all constraints without exceeding a budget;
   // preserve uncertainty before concluding budget_exceeded or impossible.
-  if (contested.some((slug) => continuousAggregateSlugs.has(slug) && !pinnedByExactModifier(slug))) {
+  if (hasContinuousAggregate) {
     return { status: "indeterminate_sample" };
   }
   // If every failure was due to retake budget capacity, compute the true minimum retakes needed
@@ -2309,7 +2368,7 @@ function evaluateTierInScenario(
   }
   const budgetOk = rawBudgetOk && joint.status !== "budget_exceeded";
   const budgetDefinitivelyExceeded = rawBudgetDefinitivelyExceeded || joint.status === "budget_exceeded";
-  const requirementsOk = rawRequirementsOk && (joint.status === "ok" || joint.status === "budget_exceeded");
+  const requirementsOk = rawRequirementsOk && joint.status !== "impossible";
   const jointIndeterminate = joint.status === "indeterminate_limit" || joint.status === "indeterminate_sample";
   return {
     requirements: requirements.map(({ retakes: _retakes, ...result }) => result),
@@ -2322,7 +2381,7 @@ function evaluateTierInScenario(
     jointIndeterminate,
     jointIndeterminateReason:
       joint.status === "indeterminate_sample" ? "sample" : joint.status === "indeterminate_limit" ? "limit" : undefined,
-    direct: requirementsOk && budgetOk,
+    direct: requirementsOk && budgetOk && !jointIndeterminate,
     lockedIn: requirements.every((r) => r.lockedIn)
   };
 }
@@ -2443,6 +2502,7 @@ function evaluateStudentPolicy(
 
   // ---- resolve modifiers
   const earnedGuaranteedById = new Map<string, boolean>();
+  const rescuePotentiallyApplicableById = new Map<string, boolean>();
   const resolved: ResolvedModifier[] = policy.modifiers.map((modifier) => {
     const sourceColumn = columnBySlug.get(modifier.source_column_slug);
     if (!sourceColumn) ctx.unknown.add(modifier.source_column_slug);
@@ -2524,6 +2584,7 @@ function evaluateStudentPolicy(
           target.status !== "excused" &&
           target.status !== "missing" &&
           compare(target.score, modifier.lifts_from_op, modifier.lifts_from_value);
+        rescuePotentiallyApplicableById.set(modifier.id, applicable || canRescueApplyToItem(target, modifier));
         const watch = modifier.eligible_when?.no_unmet_slugs;
         if (watch && watch.length > 0) {
           const failValue = modifier.eligible_when?.fail_value ?? 0;
@@ -2579,7 +2640,7 @@ function evaluateStudentPolicy(
   const lifts = (r: ResolvedModifier, include: (s: ModifierState) => boolean, forEarned = false) => {
     if (r.kind === "cap" || !include(r.state)) return false;
     if (forEarned && !(earnedGuaranteedById.get(r.id) ?? false)) return false;
-    if (r.kind === "rescue") return r.applicable && r.eligible;
+    if (r.kind === "rescue") return r.eligible && (rescuePotentiallyApplicableById.get(r.id) ?? r.applicable);
     return true;
   };
   const buildScenarioFromIds = (name: Scenario["name"], ids: ReadonlySet<string>): Scenario => {
@@ -2595,12 +2656,12 @@ function evaluateStudentPolicy(
     for (const modifier of policy.modifiers) {
       if (modifier.kind === "cap") continue;
       if (!ids.has(modifier.id)) {
-        // When a scenario drops an eligible unoverridden rescue whose source is open, prevent
-        // that open source from taking a score that would trigger the rescue on tiers that read
-        // the rescue's target.
+        // When a scenario drops an eligible unoverridden rescue whose source is open and whose
+        // target can match the rescue trigger now or after improvement, prevent that open source
+        // from taking a score that would activate the rescue on tiers that read the target.
         if ((name === "projection" || name === "base") && modifier.kind === "rescue") {
           const r = resolvedById.get(modifier.id);
-          if (r && !r.overridden && r.eligible && r.applicable) {
+          if (r && !r.overridden && r.eligible && (rescuePotentiallyApplicableById.get(r.id) ?? r.applicable)) {
             const source = baseItems.get(modifier.source_column_slug);
             if (source && (source.status === "upcoming" || source.status === "improvable")) {
               const list = scenario.sourceExclusions.get(modifier.source_column_slug) ?? [];
@@ -2674,12 +2735,17 @@ function evaluateStudentPolicy(
       const source = baseItems.get(sourceSlug);
       const sourceIsOpen = Boolean(source && (source.status === "upcoming" || source.status === "improvable"));
       const sourceInReq = sourceIsOpen && requirementSlugs.has(sourceSlug);
+      const hasRescue = group.some((m) => m.kind === "rescue");
       const allOverridden = group.every((m) => resolvedById.get(m.id)!.overridden);
       const allNaturallyEarned = group.every((m) => {
         const r = resolvedById.get(m.id)!;
         return !r.overridden && r.state === "earned";
       });
-      if (allOverridden || (!sourceInReq && (group.length === 1 || allNaturallyEarned))) {
+      if (
+        allOverridden ||
+        (!sourceIsOpen && allNaturallyEarned) ||
+        (!sourceInReq && !hasRescue && (group.length === 1 || allNaturallyEarned))
+      ) {
         for (const m of group) fixedIds.add(m.id);
         continue;
       }
@@ -2713,12 +2779,12 @@ function evaluateStudentPolicy(
       const subsetMap = new Map<string, LiftingModifier[]>();
       for (const s of validCandidates) {
         const matched = group.filter((m) => modifierMatchesScore(m, s));
-        if (matched.length === 0 && !sourceInReq) continue;
+        if (matched.length === 0 && !sourceInReq && !hasRescue) continue;
         const key = matched.map((m) => m.id).join("\0");
         if (!subsetMap.has(key)) subsetMap.set(key, matched);
       }
       if (
-        sourceInReq &&
+        (sourceInReq || hasRescue) &&
         forcedEarned.length > 0 &&
         candidates.some((s) => group.every((m) => forcedEarned.includes(m) || !modifierMatchesScore(m, s)))
       ) {
@@ -2726,11 +2792,10 @@ function evaluateStudentPolicy(
         if (!subsetMap.has(key)) subsetMap.set(key, forcedEarned);
       }
       const subsets = [...subsetMap.values()];
-      if (!sourceInReq && subsets.some((subset) => subset.length === group.length)) {
+      if (!sourceInReq && !hasRescue && subsets.some((subset) => subset.length === group.length)) {
         for (const m of group) fixedIds.add(m.id);
         continue;
       }
-      const hasRescue = group.some((m) => m.kind === "rescue");
       const pruned =
         hasRescue || sourceInReq
           ? subsets
@@ -2809,7 +2874,8 @@ function evaluateStudentPolicy(
   );
 
   for (const r of resolved) {
-    r.applied = r.kind === "cap" ? r.triggered === true : projection.scenario.activeModifierIds.has(r.id);
+    r.applied =
+      r.kind === "cap" ? r.triggered === true : r.applicable && projection.scenario.activeModifierIds.has(r.id);
   }
 
   // ---- caps
