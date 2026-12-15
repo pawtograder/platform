@@ -139,10 +139,12 @@ on conflict (key) do nothing;
 -- 4. queue_repository_syncs
 -- ---------------------------------------------------------------------------------------------
 -- Copied from 20260915120000_dedupe_queued_repository_syncs.sql, with the access check of
--- 20261106140000_assignments_save_by_capability.sql. The 20260915 header explains the claim
--- this keeps: the unarchived queue message IS the claim that a sync for this repository at this
--- revision is queued or running, read after `for update of r`, with an unreadable queue answering
--- "nothing pending". Every guarantee in that header still holds. What changes:
+-- 20261106140000_assignments_save_by_capability.sql and the Forgejo skip of
+-- 20261123120000_queue_repository_syncs_skip_forgejo.sql (Forgejo repositories are left out of
+-- the loop on both engines and reported in skipped_forgejo_count). The 20260915 header explains
+-- the claim this keeps: the unarchived queue message IS the claim that a sync for this repository
+-- at this revision is queued or running, read after `for update of r`, with an unreadable queue
+-- answering "nothing pending". Every guarantee in that header still holds. What changes:
 --
 -- WHERE THE MESSAGE GOES. The setting is read once per call, before the loop, so one press routes
 -- every repository it queues the same way even if an admin flips the row mid-call. The message body
@@ -187,6 +189,7 @@ declare
     v_queued_count integer := 0;
     v_skipped_count integer := 0;
     v_skipped_in_flight_count integer := 0;
+    v_skipped_forgejo_count integer := 0;
     v_error_count integer := 0;
     v_errors jsonb[] := '{}';
     v_sync_strategy text;
@@ -239,6 +242,16 @@ begin
     v_send_shadow := not v_route_git
         and coalesce(v_engine_setting -> 'shadow' = 'true'::jsonb, false);
 
+    -- Carried over from 20261123120000_queue_repository_syncs_skip_forgejo.sql. The git worker,
+    -- like the edge path, authenticates with GitHub App installation tokens (spec §8), so a Forgejo
+    -- repository is skipped whichever queue the switch names.
+    -- Counted before the template and readiness filters below, so every Forgejo repository asked
+    -- for is reported, not only the ones that would otherwise have been queued.
+    select count(*) into v_skipped_forgejo_count
+    from public.repositories r
+    where r.id = any(p_repository_ids)
+      and r.git_provider = 'forgejo';
+
     for v_repo_record in
         select
             r.id,
@@ -264,6 +277,7 @@ begin
           and a.template_repo <> ''
           and a.latest_template_sha is not null
           and r.is_github_ready = true
+          and r.git_provider <> 'forgejo'
         -- Lock each repository as it is read, so a concurrent call sees this one's claim
         -- instead of the state it started from. `of r` locks the repository alone: the
         -- assignment is read for its template and must not be locked by a sync press, or one
@@ -442,6 +456,7 @@ begin
         'queued_count', v_queued_count,
         'skipped_count', v_skipped_count,
         'skipped_in_flight_count', v_skipped_in_flight_count,
+        'skipped_forgejo_count', v_skipped_forgejo_count,
         'error_count', v_error_count,
         'errors', v_errors
     );
@@ -454,7 +469,7 @@ revoke all on function public.queue_repository_syncs(bigint[], boolean) from pub
 grant execute on function public.queue_repository_syncs(bigint[], boolean) to authenticated, service_role;
 
 comment on function public.queue_repository_syncs is
-    'Queue handout syncs for the given repositories. Instructors and admins only. Sends each sync to async_calls (REST engine) or handout_sync (git engine) as the system_settings row handout_sync_engine says; a missing or malformed row means async_calls. With {"engine":"rest","shadow":true} it also sends a plan-only copy marked "shadow": true to handout_sync. Locks each repository row and checks async_calls, async_calls_low_priority and handout_sync (ignoring shadow copies) for an unarchived sync_repo_to_handout message at the same revision, so a repository whose sync is already queued or running is reported under skipped_in_flight_count rather than queued a second time -- the message itself is the claim, so it needs no expiry and cannot park a repository. Pass p_force => true for a press the user made explicitly, which queues the repo whatever its recorded revision or block state says; the default also skips repos already at the assignment''s latest template sha.';
+    'Queue handout syncs for the given repositories. Instructors and admins only. Forgejo repositories are never queued, on either engine, and are counted in skipped_forgejo_count. Sends each sync to async_calls (REST engine) or handout_sync (git engine) as the system_settings row handout_sync_engine says; a missing or malformed row means async_calls. With {"engine":"rest","shadow":true} it also sends a plan-only copy marked "shadow": true to handout_sync. Locks each repository row and checks async_calls, async_calls_low_priority and handout_sync (ignoring shadow copies) for an unarchived sync_repo_to_handout message at the same revision, so a repository whose sync is already queued or running is reported under skipped_in_flight_count rather than queued a second time -- the message itself is the claim, so it needs no expiry and cannot park a repository. Pass p_force => true for a press the user made explicitly, which queues the repo whatever its recorded revision or block state says; the default also skips repos already at the assignment''s latest template sha.';
 
 -- ---------------------------------------------------------------------------------------------
 -- 5. delete_assignment_with_all_data
@@ -467,7 +482,8 @@ comment on function public.queue_repository_syncs is
 -- without this change flipping the switch to git (a settings edit, no deploy) would silently turn
 -- that protection off.
 --
--- The body is copied from 20261016120000 with one more locked scan, over handout_sync. What counts
+-- The body is copied from 20261123170200_provider_aware_assignment_delete.sql (20261016120000
+-- plus the Forgejo archive path) with one more locked scan, over handout_sync. What counts
 -- as RUNNING there:
 --   * a claimed message, read_ct > 0 with vt in the future. With the git worker's heartbeat this is
 --     exact for the whole life of a job, which on the edge path it is not (the 20261016 comment on
@@ -487,9 +503,10 @@ comment on function public.queue_repository_syncs is
 --     already holds one gets nothing back from its heartbeat and its archive, which is the signal
 --     that the message is gone.
 --
--- Grants and the function comment are restated from 20261016120000 unchanged.
+-- The grants are restated from 20261016120000 unchanged, and the function comment from
+-- 20261123170200 with the handout_sync scan added.
 --
--- REVIEW NOTE. Against 20261016120000 the only differences are: the v_handout_sync_msg_ids
+-- REVIEW NOTE. Against 20261123170200 the only differences are: the v_handout_sync_msg_ids
 -- variable, the git_q CTE, its terms in the final SELECT, the pgmq.delete on handout_sync, and the
 -- comment above the scan.
 CREATE OR REPLACE FUNCTION public.delete_assignment_with_all_data(
@@ -505,6 +522,9 @@ CREATE OR REPLACE FUNCTION public.delete_assignment_with_all_data(
 AS $function$
 DECLARE
     v_assignment_title text;
+    v_git_provider text;
+    v_forgejo_names text[];
+    v_forgejo_repositories jsonb := '[]'::jsonb;
     v_template_repo text;
     v_grader_repo text;
     v_assignment_group_ids bigint[];
@@ -521,11 +541,12 @@ DECLARE
     v_syncs_in_flight integer := 0;
     v_syncs_cancelled integer := 0;
 BEGIN
-    -- Only service_role and postgres may call this (see the REVOKE below); authorization of
-    -- the human behind the request is the calling edge function's job.
+    -- Only service_role and postgres may call this (the grants set by
+    -- 20261016120000_assignment_delete_atomic_archive.sql, which CREATE OR REPLACE keeps); authorization
+    -- of the human behind the request is the calling edge function's job.
 
     -- Check if assignment exists and belongs to the specified class
-    SELECT title, template_repo INTO v_assignment_title, v_template_repo
+    SELECT title, template_repo, git_provider INTO v_assignment_title, v_template_repo, v_git_provider
     FROM public.assignments
     WHERE id = p_assignment_id AND class_id = p_class_id FOR UPDATE; -- Lock the assignment row
 
@@ -823,32 +844,24 @@ BEGIN
         USING public.submissions s
         WHERE sr.submission_id = s.id AND s.assignment_id = p_assignment_id;
 
+        -- A check run can reference a submission even if its own repository will be kept.
+        UPDATE public.repository_check_runs rcr
+        SET target_submission_id = NULL
+        FROM public.submissions s
+        WHERE s.id = rcr.target_submission_id AND s.assignment_id = p_assignment_id;
+
         -- Delete submissions
         DELETE FROM public.submissions WHERE assignment_id = p_assignment_id;
 
-        -- Delete repository check runs (before repositories due to FK constraint)
-        DELETE FROM public.repository_check_runs rcr
-        USING public.repositories r
-        WHERE rcr.repository_id = r.id AND r.assignment_id = p_assignment_id;
+        -- Capture cleanup targets from the locked rows. The shared delete helper fires the
+        -- repositories AFTER DELETE trigger, which queues Forgejo rows in the same transaction.
+        SELECT array_agg(repository ORDER BY id) FILTER (WHERE git_provider = 'github'),
+               array_agg(repository ORDER BY id) FILTER (WHERE git_provider = 'forgejo')
+          INTO v_repository_names, v_forgejo_names
+          FROM public.repositories
+         WHERE id = ANY (v_repository_ids);
 
-        -- Delete workflow events that reference repositories for this assignment
-        DELETE FROM public.workflow_events we
-        USING public.repositories r
-        WHERE we.repository_id = r.id AND r.assignment_id = p_assignment_id;
-
-        -- Delete workflow run errors that reference repositories for this assignment
-        DELETE FROM public.workflow_run_error wre
-        USING public.repositories r
-        WHERE wre.repository_id = r.id AND r.assignment_id = p_assignment_id;
-
-        -- Delete repositories, keeping exactly what was removed: these are the GitHub targets.
-        WITH deleted AS (
-            DELETE FROM public.repositories WHERE assignment_id = p_assignment_id
-            RETURNING id, repository
-        )
-        SELECT array_agg(id ORDER BY id), array_agg(repository ORDER BY id)
-          INTO v_repository_ids, v_repository_names
-          FROM deleted;
+        PERFORM public.delete_repository_rows(v_repository_ids);
 
         -- Delete assignment group members
         DELETE FROM public.assignment_groups_members WHERE assignment_id = p_assignment_id;
@@ -928,6 +941,8 @@ BEGIN
         WHERE id = p_assignment_id AND class_id = p_class_id;
 
         -- GitHub targets: students, then template, then solution, deduplicated case-insensitively
+        -- A Forgejo assignment's students and template are on Forgejo (handled below); its
+        -- solution (grader) repo stays on GitHub (D6), so it is still a GitHub target.
         -- and limited to well-formed owner/repo names, matching collectGitHubRepoTargets in
         -- supabase/functions/assignment-delete/repositoryCleanup.ts. Malformed student names are
         -- skipped; the edge function rejects a malformed template/solution before calling.
@@ -940,7 +955,7 @@ BEGIN
             WITH raw AS (
                 SELECT 'student'::text AS kind, name AS value, ord AS ord
                   FROM unnest(COALESCE(v_repository_names, ARRAY[]::text[])) WITH ORDINALITY AS u(name, ord)
-                UNION ALL SELECT 'template', v_template_repo, 1000000001
+                UNION ALL SELECT 'template', v_template_repo, 1000000001 WHERE v_git_provider = 'github'
                 UNION ALL SELECT 'solution', v_grader_repo, 1000000002
             ), parts AS (
                 SELECT kind, ord, string_to_array(btrim(value, ' '), '/') AS p
@@ -966,12 +981,40 @@ BEGIN
                     v_target.org,
                     v_target.repo,
                     format('assignment-delete-%s-%s-%s-%s', p_assignment_id, v_target.kind, v_index + 1,
-                           left(regexp_replace(v_target.repo, '[^a-zA-Z0-9_.-]+', '-', 'g'), 80))
+                           left(regexp_replace(v_target.repo, '[^a-zA-Z0-9_.-]+', '-', 'g'), 80)),
+                    -- The GitHub row is already deleted, so the host can't be read back by name.
+                    p_git_provider => 'github'
                 );
                 v_archives_queued := v_archives_queued + 1;
             END IF;
             v_index := v_index + 1;
         END LOOP;
+
+        -- Forgejo targets: students, then the template, in the same {kind, full_name} shape,
+        -- lowercased like every Forgejo name Pawtograder stores. All of them are queued for
+        -- forgejo-reconciler to archive, inside this transaction, whatever cleanup the caller
+        -- then does: the queue is the guarantee and an immediate delete only an optimisation,
+        -- as on GitHub. Students were queued by the trigger; ON CONFLICT makes this a no-op
+        -- for them. The template is queued here (and by the assignments AFTER DELETE trigger).
+        WITH raw AS (
+            SELECT 'student'::text AS kind, lower(btrim(name)) AS full_name, ord
+              FROM unnest(COALESCE(v_forgejo_names, ARRAY[]::text[])) WITH ORDINALITY AS u(name, ord)
+            UNION ALL
+            SELECT 'template', lower(btrim(v_template_repo)), 1000000001 WHERE v_git_provider = 'forgejo'
+        ), valid AS (
+            SELECT kind, full_name, ord,
+                   row_number() OVER (PARTITION BY full_name ORDER BY ord) AS dup
+              FROM raw
+             WHERE full_name ~ '^[a-z0-9._-]+/[a-z0-9._-]+$'
+        )
+        SELECT COALESCE(jsonb_agg(jsonb_build_object('kind', kind, 'full_name', full_name) ORDER BY ord), '[]'::jsonb)
+          INTO v_forgejo_repositories
+          FROM valid WHERE dup = 1;
+
+        PERFORM public.queue_forgejo_repo_archives(
+            ARRAY(SELECT p_class_id FROM jsonb_array_elements(v_forgejo_repositories)),
+            ARRAY(SELECT t->>'full_name' FROM jsonb_array_elements(v_forgejo_repositories) t)
+        );
 
         RETURN jsonb_build_object(
             'success', true,
@@ -980,6 +1023,7 @@ BEGIN
             'class_id', p_class_id,
             'github_repositories', v_github_repositories,
             'github_archives_queued', v_archives_queued,
+            'forgejo_repositories', v_forgejo_repositories,
             'handout_syncs_cancelled', v_syncs_cancelled
         );
 
@@ -994,7 +1038,7 @@ REVOKE ALL ON FUNCTION public.delete_assignment_with_all_data(bigint, bigint, bo
 GRANT EXECUTE ON FUNCTION public.delete_assignment_with_all_data(bigint, bigint, boolean, bigint[]) TO service_role, postgres;
 
 COMMENT ON FUNCTION public.delete_assignment_with_all_data(bigint, bigint, boolean, bigint[]) IS
-  'Deletes an assignment and all its associated data in one transaction. With p_enqueue_github_archives, also queues archive_repo_and_lock for every deleted repository plus the template and grader repos, so GitHub cleanup commits or rolls back with the delete. Locks the repositories and cancels their queued sync_repo_to_handout jobs on async_calls, async_calls_low_priority and handout_sync, refusing (55006) while one is running (claimed, or an in_progress marker whose message is still queued; shadow copies never count as running). Returns the GitHub targets it removed. false = legacy caller that queued its own archives. service_role/postgres only.';
+  'Deletes an assignment and all its associated data in one transaction. With p_enqueue_github_archives, also queues archive_repo_and_lock for every deleted GitHub repository plus a GitHub template and the grader repo, so GitHub cleanup commits or rolls back with the delete. A Forgejo assignment''s repos and template are queued in forgejo_repo_archives in the same transaction. Locks the repositories and cancels their queued sync_repo_to_handout jobs on async_calls, async_calls_low_priority and handout_sync, refusing (55006) while one is running (claimed, or an in_progress marker whose message is still queued; shadow copies never count as running). Returns the GitHub and Forgejo targets it removed. false = legacy caller that queued its own archives. service_role/postgres only.';
 
 -- ---------------------------------------------------------------------------------------------
 -- 6. handout_sync_shadow_results

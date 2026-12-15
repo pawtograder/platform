@@ -5,7 +5,7 @@
 -- its own fixtures, so it needs a migrated database and nothing else (no seed).
 --
 -- THE BASELINE IS THE OLD FUNCTION ITSELF. Before anything else the script loads
--- 20260915120000_dedupe_queued_repository_syncs.sql, the queue_repository_syncs this migration
+-- 20261123120000_queue_repository_syncs_skip_forgejo.sql, the queue_repository_syncs this migration
 -- replaces, presses Sync once and keeps the message it sent. Then it loads the new migration on top
 -- and compares every message against that one. "The REST message is unchanged" is therefore
 -- checked against what production sends today, not against a literal copied into this file.
@@ -33,13 +33,19 @@ end $$;
 -- Fixtures -------------------------------------------------------------------------------------
 -- One class, one instructor, one assignment whose handout moved from sha-v1 to sha-v2, and six
 -- GitHub-ready repositories that are still on sha-v1.
+--
+-- user_privileges rows are written directly, so they name the class's seeded default role
+-- themselves: capabilities come from class_role_id (20261027120000), which the user_roles trigger
+-- would otherwise fill in.
 insert into classes (id, name, slug, term, github_org) values (910001, 'WP4 class', 'wp4-910001', 202610, 'wp4-org');
 insert into auth.users (id, email, aud, role, instance_id)
 values ('00000000-0000-0000-0000-0000000c4001', 'wp4-instr@example.com', 'authenticated', 'authenticated',
         '00000000-0000-0000-0000-000000000000');
 insert into users (user_id, email, name) values ('00000000-0000-0000-0000-0000000c4001', 'wp4-instr@example.com', 'WP4 Instr')
 on conflict (user_id) do nothing;
-insert into user_privileges (user_id, class_id, role) values ('00000000-0000-0000-0000-0000000c4001', 910001, 'instructor')
+insert into user_privileges (user_id, class_id, role, class_role_id)
+select '00000000-0000-0000-0000-0000000c4001', 910001, 'instructor', cr.id
+  from class_roles cr where cr.class_id = 910001 and cr.default_for = 'instructor'
 on conflict do nothing;
 insert into assignment_self_review_settings (id, class_id) values (910001, 910001);
 insert into assignments (id, class_id, title, slug, due_date, group_config, self_review_setting_id,
@@ -109,8 +115,8 @@ create or replace function pg_temp.expected(p_repo bigint) returns jsonb languag
 $$;
 
 -- Baseline: the function this migration replaces --------------------------------------------
-\echo '=== baseline: queue_repository_syncs as of 20260915120000 ==='
-\i supabase/migrations/20260915120000_dedupe_queued_repository_syncs.sql
+\echo '=== baseline: queue_repository_syncs as of 20261123120000 ==='
+\i supabase/migrations/20261123120000_queue_repository_syncs_skip_forgejo.sql
 -- That revision predates handout_sync, so its RPC answer and message are the reference.
 select pg_temp.reset();
 select pg_temp.press(array[910001]::bigint[]) as baseline_answer;
@@ -137,7 +143,7 @@ begin
   perform pg_temp.expect('1 rest: message identical to the old function''s',
     pg_temp.expected(910001)::text, pg_temp.msg('async_calls', 910001)::text);
   perform pg_temp.expect('1 rest: RPC answer has the same keys as the old one',
-    'error_count,errors,queued_count,skipped_count,skipped_in_flight_count,success',
+    'error_count,errors,queued_count,skipped_count,skipped_forgejo_count,skipped_in_flight_count,success',
     (select string_agg(k, ',' order by k) from jsonb_object_keys(r) k));
   perform pg_temp.expect('1 rest: desired_handout_sha raised', 'sha-v2',
     (select desired_handout_sha from repositories where id = 910001));
@@ -424,7 +430,9 @@ values ('00000000-0000-0000-0000-0000000c4002', 'wp4-student@example.com', 'auth
         '00000000-0000-0000-0000-000000000000');
 insert into users (user_id, email, name) values ('00000000-0000-0000-0000-0000000c4002', 'wp4-student@example.com', 'WP4 Student')
 on conflict (user_id) do nothing;
-insert into user_privileges (user_id, class_id, role) values ('00000000-0000-0000-0000-0000000c4002', 910001, 'student')
+insert into user_privileges (user_id, class_id, role, class_role_id)
+select '00000000-0000-0000-0000-0000000c4002', 910001, 'student', cr.id
+  from class_roles cr where cr.class_id = 910001 and cr.default_for = 'student'
 on conflict do nothing;
 do $$
 declare
@@ -448,6 +456,50 @@ begin
   perform pg_temp.expect('9 the access check asks the capability helper', 'true',
     (pg_get_functiondef('public.queue_repository_syncs(bigint[], boolean)'::regprocedure)
       like '%user_class_ids_with_capability(''manage_assignments'')%')::text);
+end $$;
+
+\echo '=== 10. Forgejo repositories are skipped on every engine ==='
+-- 10. Carried over from 20261123120000. Both engines reach the repository through GitHub, so a
+-- Forgejo repository is never queued, whichever way the switch points, and is reported in
+-- skipped_forgejo_count. A class of its own, so section 8's class-wide checks are unaffected.
+insert into classes (id, name, slug, term, github_org, forgejo_org, features)
+values (910002, 'WP4 Forgejo class', 'wp4-910002', 202610, 'wp4-org', 'wp4-forgejo',
+        '[{"name":"cloud-workspaces","enabled":true}]');
+insert into user_privileges (user_id, class_id, role, class_role_id)
+select '00000000-0000-0000-0000-0000000c4001', 910002, 'instructor', cr.id
+  from class_roles cr where cr.class_id = 910002 and cr.default_for = 'instructor'
+on conflict do nothing;
+insert into assignment_self_review_settings (id, class_id) values (910002, 910002);
+insert into assignments (id, class_id, title, slug, due_date, group_config, self_review_setting_id,
+                         template_repo, latest_template_sha, release_date, git_provider)
+values (910030, 910002, 'WP4 Forgejo', 'wp4-forgejo', now() + interval '7 days', 'individual', 910002,
+        'wp4-forgejo/handout', 'sha-f2', now() - interval '1 day', 'forgejo'),
+       (910031, 910002, 'WP4 GitHub', 'wp4-github', now() + interval '7 days', 'individual', 910002,
+        'wp4-org/handout-c', 'sha-g2', now() - interval '1 day', 'github');
+insert into repositories (id, assignment_id, class_id, repository, is_github_ready, synced_handout_sha, git_provider)
+values (9100301, 910030, 910002, 'wp4-forgejo/stu-1', true, 'sha-f1', 'forgejo'),
+       (9100311, 910031, 910002, 'wp4-org/c-stu-1', true, 'sha-g1', 'github');
+do $$
+declare
+  v_setting text;
+  r jsonb;
+begin
+  foreach v_setting in array array['{"engine": "rest", "shadow": false}', '{"engine": "git", "shadow": false}',
+                                   '{"engine": "rest", "shadow": true}'] loop
+    update system_settings set value = v_setting::jsonb where key = 'handout_sync_engine';
+    perform pg_temp.reset();
+    update repositories set desired_handout_sha = null where class_id = 910002;
+    r := pg_temp.press(array[9100301, 9100311]::bigint[], true);
+    perform pg_temp.expect(format('10 %s: the GitHub repository is queued', v_setting), '1', r->>'queued_count');
+    perform pg_temp.expect(format('10 %s: skipped_forgejo_count', v_setting), '1', r->>'skipped_forgejo_count');
+    perform pg_temp.expect(format('10 %s: the Forgejo repository is not counted as up to date', v_setting), '0',
+      r->>'skipped_count');
+    perform pg_temp.expect(format('10 %s: no message for the Forgejo repository on any queue', v_setting), '0',
+      (pg_temp.n('async_calls', 9100301)::int + pg_temp.n('async_calls_low_priority', 9100301)::int
+       + pg_temp.n('handout_sync', 9100301)::int)::text);
+    perform pg_temp.expect(format('10 %s: no sync claimed for the Forgejo repository', v_setting), null,
+      (select desired_handout_sha from repositories where id = 9100301));
+  end loop;
 end $$;
 
 -- delete_assignment_with_all_data ------------------------------------------------------------
