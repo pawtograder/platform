@@ -63,6 +63,13 @@ function headline(page: Page) {
   return studentRegion(page).getByTestId("standing-headline");
 }
 
+async function expandLadder(container: ReturnType<Page["getByRole"]>) {
+  const toggle = container.getByRole("button", { name: /What it takes for each grade/ });
+  if ((await toggle.getAttribute("aria-expanded")) !== "true") {
+    await toggle.click();
+  }
+}
+
 function ladderRow(page: Page, grade: string) {
   return studentRegion(page).getByRole("list", { name: "Grade ladder" }).locator(`li[data-grade="${grade}"]`);
 }
@@ -145,7 +152,10 @@ test.describe("Gradebook ladders: CS 4130 bands, grading week", () => {
     // The pinned course letter is the computed grade of record: the exam is still Below Pass.
     await expect(standing.getByRole("group", { name: "Course letter" })).toContainText("C+");
 
-    // The ladder: every tier from A to D, A via the oral rescue.
+    // The ladder starts collapsed by default; expand it to inspect every tier from A to D.
+    const ladderToggle = region.getByRole("button", { name: /What it takes for each grade/ });
+    await expect(ladderToggle).toHaveAttribute("aria-expanded", "false");
+    await expandLadder(region);
     const ladder = region.getByRole("list", { name: "Grade ladder" });
     await expect(ladder.locator("li")).toHaveCount(7);
     expect(await ladder.locator("li").evaluateAll((li) => li.map((l) => l.getAttribute("data-grade")))).toEqual([
@@ -269,6 +279,7 @@ test.describe("Gradebook ladders: CS 4130 bands, grading week", () => {
     await expect(band).toContainText("Distinction");
     await expect(band).toContainText("Capped at B");
 
+    await expandLadder(region);
     for (const grade of ["A", "A-", "B+"]) {
       await expect(ladderRow(page, grade)).toHaveAttribute("data-status", "unreachable");
       await expect(ladderRow(page, grade)).toContainText("Capped");
@@ -414,6 +425,7 @@ test.describe("Gradebook ladders: CS 4130 bands, grading week", () => {
     await dialog.getByRole("tab", { name: "Preview Student View" }).click();
     const preview = dialog.getByRole("region", { name: "Student Gradebook" });
     await expect(preview.getByTestId("standing-headline")).toHaveText("A");
+    await expandLadder(preview);
     await expect(preview.getByRole("list", { name: "Grade ladder" })).toBeVisible();
     await expect(preview.getByRole("table", { name: "Recurring requirements" })).toBeVisible();
   });
@@ -473,6 +485,7 @@ test.describe("Gradebook ladders: CS 2000 specs, Week 9", () => {
     await expect(headline(page)).toHaveText("A");
     await expect(standing.getByRole("group", { name: "Best reachable" })).toContainText("base A-");
     await expect(standing.getByRole("group", { name: "Best reachable" })).toContainText("w/ bonus");
+    await expandLadder(region);
     await expect(ladderRow(page, "A")).toHaveAttribute("data-status", "reachable_via_modifier");
     await expect(ladderRow(page, "A")).toContainText("✦ Via bonus");
     await expect(ladderRow(page, "A")).toContainText("✦ Via Reflections bonus: A- lifted to A");
@@ -651,6 +664,7 @@ test.describe("Gradebook ladders: CS 2100 thresholds, drop-1 lab & lecture bump"
 
     await expect(headline(page)).toHaveText("A");
     await expect(standing.getByRole("group", { name: "Best reachable" })).toContainText("base A-");
+    await expandLadder(region);
     await expect(ladderRow(page, "A")).toHaveAttribute("data-status", "reachable_via_modifier");
     await expect(ladderRow(page, "A")).toContainText("✦ Via Lecture activity bump: A- lifted to A");
     await expect(region.getByRole("button", { name: /^Lecture activity bump: ✓ Earned/ })).toBeVisible();
@@ -672,6 +686,7 @@ test.describe("Gradebook ladders: CS 2100 thresholds, drop-1 lab & lecture bump"
     const region = studentRegion(page);
     await expect(headline(page)).toHaveText("F");
     await expect(region.getByRole("button", { name: /^Lecture activity bump: ✓ Earned/ })).toBeVisible();
+    await expandLadder(region);
     await expect(ladderRow(page, "D-")).toHaveAttribute("data-status", "unreachable");
     await expect(ladderRow(page, "D-")).toContainText("✗ Exam topics: max 56% (need 60%)");
   });

@@ -124,6 +124,9 @@ function ScaleWhatIfEditor({
         gap={1}
         flexWrap="wrap"
         justifyContent="flex-end"
+        // Prevent Safari/WebKit mousedown on buttons (which don't focus buttons on click) from
+        // firing blur with relatedTarget=null and unmounting the picker before onClick runs.
+        onMouseDown={(e) => e.preventDefault()}
         onKeyDown={(e) => {
           if (e.key === "Escape") {
             e.preventDefault();
@@ -144,13 +147,14 @@ function ScaleWhatIfEditor({
               colorPalette={isSelected ? TONE_PALETTE[entry.tone] : "gray"}
               aria-pressed={isSelected}
               autoFocus={entry.value === focusValue}
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => onPick(entry.value)}
             >
               {entry.label}
             </Button>
           );
         })}
-        <Button size="2xs" variant="ghost" onClick={onClear}>
+        <Button size="2xs" variant="ghost" onMouseDown={(e) => e.preventDefault()} onClick={onClear}>
           Clear
         </Button>
       </HStack>

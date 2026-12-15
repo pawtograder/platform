@@ -366,14 +366,24 @@ function renderStudent(whatIfEnabled = true) {
   );
 }
 
+/** Expand the grade ladder if it is currently collapsed (its default state). */
+function expandLadder() {
+  const toggle = screen.getByRole("button", { name: /What it takes for each grade/ });
+  if (toggle.getAttribute("aria-expanded") !== "true") {
+    fireEvent.click(toggle);
+  }
+}
+
 /** The ladder rung the page marks as the headline grade. */
 function headlineRung(): HTMLElement {
+  expandLadder();
   const ladder = screen.getByRole("list", { name: "Grade ladder" });
   const current = ladder.querySelector('[aria-current="true"]');
   if (!current) throw new Error("no headline rung");
   return current as HTMLElement;
 }
 const rung = (g: string) => {
+  expandLadder();
   const el = screen.getByRole("list", { name: "Grade ladder" }).querySelector(`[data-grade="${g}"]`);
   if (!el) throw new Error(`no rung ${g}`);
   return el as HTMLElement;
@@ -434,9 +444,13 @@ describe("show_max_score", () => {
 describe("Lena (CS 4130, grading week)", () => {
   beforeEach(useLena);
 
-  test("Assume available: A via the oral check, base C+ locked in", () => {
+  test("Assume available: A via the oral check, base C+ locked in (ladder starts collapsed)", () => {
     renderStudent();
     expect(standingHeadline()).toHaveTextContent("A");
+    // Ladder defaults collapsed so the top of the student page stays compact.
+    const ladderToggle = screen.getByRole("button", { name: /What it takes for each grade/ });
+    expect(ladderToggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("list", { name: "Grade ladder" })).toBeNull();
     expect(headlineRung()).toHaveAttribute("data-grade", "A");
     expect(rung("A")).toHaveAttribute("data-status", "reachable_via_modifier");
     expect(rung("C+")).toHaveAttribute("data-status", "locked_in");
@@ -506,7 +520,11 @@ describe("Devon (CS 2000, grading week)", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Edit hypothetical grade for Reflections bonus" }));
     const picker = screen.getByRole("group", { name: "Hypothetical result for Reflections bonus" });
-    fireEvent.click(within(picker).getByRole("button", { name: "Not earned" }));
+    const notEarnedBtn = within(picker).getByRole("button", { name: "Not earned" });
+    // Safari/WebKit does not focus buttons on click: mousedown must call preventDefault() so
+    // onBlur(relatedTarget: null) doesn't unmount the picker before onClick applies the choice.
+    expect(fireEvent.mouseDown(notEarnedBtn)).toBe(false);
+    fireEvent.click(notEarnedBtn);
 
     expect(standingHeadline()).toHaveTextContent("A-");
     expect(rung("A")).toHaveAttribute("data-status", "unreachable");
