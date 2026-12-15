@@ -326,7 +326,9 @@ jobs:
       # each other's Supabase containers / Docker volumes. The Supabase CLI takes
       # this from `supabase/config.toml` `project_id`, so we sed-edit the
       # checkout copy below before any `supabase` invocation.
-      SUPABASE_PROJECT: pawtograder-platform-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.id }}
+      # Keep <= 40 chars: Supabase CLI auto-truncates longer project_id values,
+      # which breaks `docker exec supabase_db_${SUPABASE_PROJECT}`.
+      SUPABASE_PROJECT: ptg-${{ github.run_id }}-${{ github.run_attempt }}-s${{ matrix.argos_index }}
       # Supabase local-dev keys are deterministic (signed with the public
       # "supabase-demo" JWT secret). Hardcoding lets us write .env.local before
       # `supabase start` finishes.
@@ -446,7 +448,7 @@ jobs:
           DEPLOY_RUN_ATTEMPT=${GITHUB_RUN_ATTEMPT}
           GIT_COMMIT_SHA=${GITHUB_SHA}
           # Discord. Every REST call is redirected at the mock started below, so
-          # nothing in this job can reach discord.com. `discord-mock` is a
+          # nothing in this job can reach discord.com. discord-mock is a
           # container on the Supabase Docker network, so this hostname resolves
           # via Docker DNS from inside the Edge Functions runtime -- which is the
           # only consumer that has to resolve it. Host-side test code uses the
