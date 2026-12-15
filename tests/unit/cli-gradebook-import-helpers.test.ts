@@ -212,6 +212,35 @@ describe("gradebook CLI helpers", () => {
         }
       ]);
     });
+
+    it("resolves explicit column_slug strictly by slug and explicit column_id strictly by id", () => {
+      const numericSlugCols: ExistingColumnMeta[] = [
+        { id: 42, slug: "hw-42", name: "HW 42", max_score: 100, is_calculated: false },
+        { id: 99, slug: "42", name: "Numeric Slug", max_score: 10, is_calculated: false }
+      ];
+      const plan = planStructuredImport(
+        [
+          { email: "alice@example.edu", column_slug: "42", score: 8 },
+          { email: "bob@example.edu", gradebook_column_id: "42", score: 88 },
+          // Explicit column_slug must NOT fall back to numeric column id when slug is absent.
+          { email: "alice@example.edu", column_slug: "99", score: 5 },
+          // Explicit column_id must NOT fall back to slug when id is absent.
+          { email: "bob@example.edu", column_id: "hw-42", score: 77 },
+          // Generic `column` keeps heuristic resolution (id then slug).
+          { email: "alice@example.edu", column: "42", score: 90 }
+        ],
+        roster,
+        numericSlugCols
+      );
+
+      expect(plan.parseErrors).toEqual([]);
+      expect(plan.unmappedColumns).toEqual(["99", "hw-42"]);
+      expect(plan.updates).toEqual([
+        { gradebook_column_id: 99, student_id: roster[0]!.student_id, score: 8, auto_route_score: true },
+        { gradebook_column_id: 42, student_id: roster[1]!.student_id, score: 88, auto_route_score: true },
+        { gradebook_column_id: 42, student_id: roster[0]!.student_id, score: 90, auto_route_score: true }
+      ]);
+    });
   });
 
   describe("assertNoDuplicatePlanTargets", () => {

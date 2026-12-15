@@ -3259,6 +3259,7 @@ type BulkRpcResult = {
   released_changed?: number;
   preview?: unknown[];
   conflict_rows?: Array<{ gradebook_column_id: number; student_id: string; current: CellValues }>;
+  not_found_rows?: Array<{ gradebook_column_id: number; student_id: string }>;
 };
 
 async function handleCellsBulkUpdate(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
@@ -3411,7 +3412,8 @@ async function handleCellsBulkUpdate(ctx: MCPAuthContext, params: Record<string,
     enqueued: 0,
     released_changed: 0,
     preview: [] as unknown[],
-    conflict_rows: [] as unknown[]
+    conflict_rows: [] as unknown[],
+    not_found_rows: [] as unknown[]
   };
 
   // Each batch is its own transaction. When a later batch fails, the earlier ones stay committed:
@@ -3469,6 +3471,16 @@ async function handleCellsBulkUpdate(ctx: MCPAuthContext, params: Record<string,
         student_email: st?.email ?? null
       });
     }
+    for (const row of res.not_found_rows ?? []) {
+      if (aggregated.not_found_rows.length >= MAX_REPORTED_CONFLICT_ROWS) break;
+      const st = studentById.get(row.student_id);
+      aggregated.not_found_rows.push({
+        ...row,
+        column_slug: col.slug,
+        student_name: st?.name ?? null,
+        student_email: st?.email ?? null
+      });
+    }
   }
 
   return {
@@ -3516,7 +3528,12 @@ async function handleRecalcStatus(ctx: MCPAuthContext, params: Record<string, un
 async function handleRecalcTrigger(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
   const { supabase, classData, gradebook } = await loadGradebookContext(ctx, params);
   const dryRun = Boolean(params.dry_run);
-  const includePublic = params.include_public !== false;
+  if (params.include_public === false) {
+    throw new CLICommandError(
+      "Private-only recalculation is not supported; recalculation always enqueues both private and public rows.",
+      400
+    );
+  }
 
   const roster = await fetchClassRoster(supabase, classData.id, {
     includeDropped: Boolean(params.include_dropped)
@@ -3547,14 +3564,12 @@ async function handleRecalcTrigger(ctx: MCPAuthContext, params: Record<string, u
       student_id: s.student_id,
       is_private: true
     });
-    if (includePublic) {
-      rowsToEnqueue.push({
-        class_id: classData.id,
-        gradebook_id: gradebook.id,
-        student_id: s.student_id,
-        is_private: false
-      });
-    }
+    rowsToEnqueue.push({
+      class_id: classData.id,
+      gradebook_id: gradebook.id,
+      student_id: s.student_id,
+      is_private: false
+    });
   }
 
   if (dryRun) {

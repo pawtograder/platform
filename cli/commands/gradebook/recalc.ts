@@ -61,11 +61,6 @@ export function buildRecalcCommands(yargs: Argv): Argv {
                 type: "boolean",
                 default: false
               })
-              .option("private-only", {
-                describe: "Only enqueue private rows (skip student-facing public rows)",
-                type: "boolean",
-                default: false
-              })
               .option("dry-run", {
                 describe: "Preview enqueue count without writing to queue",
                 type: "boolean",
@@ -84,7 +79,6 @@ export function buildRecalcCommands(yargs: Argv): Argv {
             students: students.length > 0 ? students : undefined,
             all: Boolean(args.all),
             include_dropped: Boolean(args.includeDropped),
-            include_public: !args.privateOnly,
             dry_run: Boolean(args.dryRun)
           });
 

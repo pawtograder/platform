@@ -952,6 +952,10 @@ export function computeGradebookSchemaDiff(
   if (exposed.length > 0) {
     destructiveReasons.push(`expose instructor-only column(s) to students: ${exposed.map((u) => u.slug).join(", ")}`);
   }
+  const unreleased = columnsToUpdate.filter((u) => u.patch.released === false);
+  if (unreleased.length > 0) {
+    destructiveReasons.push(`unrelease column(s) (hide from students): ${unreleased.map((u) => u.slug).join(", ")}`);
+  }
 
   const totalOperations =
     Object.keys(gradebookChanges).length +

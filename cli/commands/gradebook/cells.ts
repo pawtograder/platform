@@ -224,10 +224,11 @@ export function buildCellsCommands(yargs: Argv): Argv {
             }
           }
 
-          // Cells edited by someone else between the server's read and its write are left alone.
+          // Cells edited by someone else between the server's read and its write, or missing from the
+          // gradebook, are not written.
           const conflicts = Number(r.conflicts ?? 0);
-          if (conflicts > 0) process.exitCode = 1;
-          if (failure) process.exitCode = 1;
+          const notFound = Number(r.not_found ?? 0);
+          if (conflicts > 0 || notFound > 0 || failure) process.exitCode = 1;
 
           if (emitJson(args, data)) return;
           const col = (data.column ?? {}) as Record<string, unknown>;
@@ -235,6 +236,7 @@ export function buildCellsCommands(yargs: Argv): Argv {
           logger.success(
             `${args.dryRun ? "Dry run" : failure ? (Number(failure.batch) === 1 ? "Update failed" : "Partially updated") : "Updated"} "${col.slug}": matched=${r.matched ?? 0}, changed=${r.changed ?? 0}, unchanged=${r.unchanged ?? 0}, enqueued=${r.enqueued ?? 0}` +
               (skipped > 0 ? `, skipped_not_missing=${skipped}` : "") +
+              (notFound > 0 ? `, not_found=${notFound}` : "") +
               (conflicts > 0 ? `, conflicts=${conflicts}` : "")
           );
           if (skipped > 0) {
@@ -251,6 +253,17 @@ export function buildCellsCommands(yargs: Argv): Argv {
                 `cells again, so it shows cells already written as unchanged, but it also overwrites any edit made ` +
                 `to these cells since this run, without a conflict.`
             );
+          }
+          if (notFound > 0) {
+            logger.warning(
+              `${notFound} cell(s) had no gradebook cell to update (the student or column may have been removed after the roster was read) and were NOT written:`
+            );
+            for (const row of ((r.not_found_rows ?? []) as Array<Record<string, unknown>>).slice(0, 10)) {
+              logger.warning(`  - ${row.student_email ?? row.student_name ?? row.student_id}`);
+            }
+            if (notFound > 10) {
+              logger.warning(`  ... and ${notFound - 10} more (see --json output)`);
+            }
           }
           if (conflicts > 0) {
             logger.warning(

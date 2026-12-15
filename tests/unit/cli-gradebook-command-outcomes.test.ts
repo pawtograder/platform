@@ -297,6 +297,65 @@ describe("gradebook command outcomes", () => {
       expect(err).not.toMatch(/is safe/);
     });
 
+    it("reports missing target cells (not_found) and exits nonzero in text and json modes", async () => {
+      apiCallMock.mockResolvedValue({
+        column: { id: 10, slug: "hw-1", name: "HW 1" },
+        result: {
+          ...base,
+          total_input: 2,
+          matched: 1,
+          changed: 1,
+          not_found: 1,
+          not_found_rows: [
+            {
+              gradebook_column_id: 10,
+              student_id: "11111111-1111-4111-8111-111111111111",
+              student_email: "missing@x.edu"
+            }
+          ]
+        }
+      });
+
+      await runGradebook([
+        "cells",
+        "set",
+        "-c",
+        "1",
+        "--column",
+        "hw-1",
+        "--student",
+        "a@x.edu,missing@x.edu",
+        "--score",
+        "5"
+      ]);
+
+      expect(exitCode).toBeUndefined();
+      expect(process.exitCode).toBe(1);
+      expect(stdout.join("\n")).toMatch(/not_found=1/);
+      expect(stdout.join("\n")).toMatch(/1 cell\(s\) had no gradebook cell to update[\s\S]*missing@x\.edu/);
+
+      stdout.length = 0;
+      stderr.length = 0;
+      process.exitCode = undefined;
+
+      await runGradebook([
+        "cells",
+        "set",
+        "-c",
+        "1",
+        "--column",
+        "hw-1",
+        "--student",
+        "a@x.edu,missing@x.edu",
+        "--score",
+        "5",
+        "--json"
+      ]);
+      expect(exitCode).toBeUndefined();
+      expect(process.exitCode).toBe(1);
+      expect(JSON.parse(stdout.join("\n")).result.not_found).toBe(1);
+    });
+
     it("--wait keeps a partial result when polling fails", async () => {
       apiCallMock.mockImplementation(async (command: string) => {
         if (command === "gradebook.cells.bulk_update")

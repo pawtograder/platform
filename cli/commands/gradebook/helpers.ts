@@ -555,17 +555,35 @@ export function planStructuredImport(
       continue;
     }
 
-    const rawCol = rec.gradebook_column_id ?? rec.column_id ?? rec.column_slug ?? rec.column;
-    if (rawCol === undefined || rawCol === null || String(rawCol).trim() === "") {
+    const hasVal = (v: unknown): boolean => v !== undefined && v !== null && String(v).trim() !== "";
+    const explicitId = hasVal(rec.gradebook_column_id)
+      ? rec.gradebook_column_id
+      : hasVal(rec.column_id)
+        ? rec.column_id
+        : undefined;
+    const explicitSlug = hasVal(rec.column_slug) ? rec.column_slug : undefined;
+    const genericCol = hasVal(rec.column) ? rec.column : undefined;
+    const rawCol = explicitId ?? explicitSlug ?? genericCol;
+    if (rawCol === undefined) {
       parseErrors.push(`${ctx}: missing column identifier (column, column_slug, or gradebook_column_id)`);
       continue;
     }
-    const col =
-      typeof rawCol === "number"
-        ? colById.get(rawCol)
-        : /^\d+$/.test(String(rawCol).trim())
-          ? (colById.get(Number(rawCol)) ?? colBySlug.get(String(rawCol).trim()))
-          : colBySlug.get(String(rawCol).trim());
+    let col: ExistingColumnMeta | undefined;
+    if (explicitId !== undefined) {
+      const idStr = String(explicitId).trim();
+      const idNum = typeof explicitId === "number" ? explicitId : /^\d+$/.test(idStr) ? Number(idStr) : NaN;
+      col = Number.isInteger(idNum) ? colById.get(idNum) : undefined;
+    } else if (explicitSlug !== undefined) {
+      col = colBySlug.get(String(explicitSlug).trim());
+    } else {
+      const genericStr = String(genericCol).trim();
+      col =
+        typeof genericCol === "number"
+          ? colById.get(genericCol)
+          : /^\d+$/.test(genericStr)
+            ? (colById.get(Number(genericStr)) ?? colBySlug.get(genericStr))
+            : colBySlug.get(genericStr);
+    }
 
     if (!col) {
       unmappedColumnsSet.add(String(rawCol));

@@ -409,6 +409,12 @@ describe("gradebookSchema", () => {
       const released = schemaFor(current);
       released.columns.find((c) => c.slug === "final")!.released = true;
       expect(computeGradebookSchemaDiff(current, released).has_destructive_changes).toBe(false);
+
+      const unreleased = schemaFor(current);
+      unreleased.columns.find((c) => c.slug === "assignment-hw1")!.released = false;
+      const unreleaseDiff = computeGradebookSchemaDiff(current, unreleased);
+      expect(unreleaseDiff.has_destructive_changes).toBe(true);
+      expect(unreleaseDiff.destructive_reasons).toEqual(["unrelease column(s) (hide from students): assignment-hw1"]);
     });
 
     it("compares group membership as a set (order is the reorder step's job)", () => {
