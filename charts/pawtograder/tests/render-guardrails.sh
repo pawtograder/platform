@@ -1043,6 +1043,53 @@ assert_renders "cilium form ignores externalCIDRs" \
   --set handoutSyncWorker.enabled=true --set handoutSyncWorker.networkPolicy.cilium.enabled=true \
   --set 'handoutSyncWorker.networkPolicy.externalCIDRs={140.82.112.0/20}'
 
+# CodeRabbit PR #1181: Cilium FQDN allowlist must never render `toFQDNs: null`
+# with an unrestricted TCP 443 rule, and Cilium mode must preserve the
+# private-address restriction on TCP 443 via egressDeny.
+HSW_CILIUM=(--set handoutSyncWorker.enabled=true
+            --set handoutSyncWorker.networkPolicy.cilium.enabled=true)
+assert_refused "cilium egress refuses an empty combined FQDN list (empty arrays)" \
+  "cilium.fqdns and cilium.extraFQDNs are both empty" \
+  "${HSW_CILIUM[@]}" --set-json 'handoutSyncWorker.networkPolicy.cilium.fqdns=[]' \
+  --set-json 'handoutSyncWorker.networkPolicy.cilium.extraFQDNs=[]'
+assert_refused "cilium egress refuses an empty combined FQDN list (null)" \
+  "cilium.fqdns and cilium.extraFQDNs are both empty" \
+  "${HSW_CILIUM[@]}" --set handoutSyncWorker.networkPolicy.cilium.fqdns=null \
+  --set handoutSyncWorker.networkPolicy.cilium.extraFQDNs=null
+assert_refused "cilium egress refuses whitespace-only FQDN entries" \
+  "cilium.fqdns contains an empty or whitespace-only entry" \
+  "${HSW_CILIUM[@]}" --set-json 'handoutSyncWorker.networkPolicy.cilium.fqdns=["   "]'
+assert_refused "cilium egress refuses empty extraFQDNs entries" \
+  "cilium.extraFQDNs contains an empty or whitespace-only entry" \
+  "${HSW_CILIUM[@]}" --set-json 'handoutSyncWorker.networkPolicy.cilium.extraFQDNs=[""]'
+assert_rendered_contains "cilium egress accepts FQDNs supplied via extraFQDNs alone" "$HSW_NP" \
+  'matchName: "github.com"' "${HSW_CILIUM[@]}" \
+  --set-json 'handoutSyncWorker.networkPolicy.cilium.fqdns=[]' \
+  --set-json 'handoutSyncWorker.networkPolicy.cilium.extraFQDNs=["github.com"]'
+assert_rendered_contains "cilium egress emits egressDeny for private off-cluster addresses" "$HSW_NP" \
+  "egressDeny:" "${HSW_CILIUM[@]}"
+for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 127.0.0.0/8 fc00::/7 fe80::/10 ::1/128; do
+  assert_rendered_contains "cilium egressDeny always denies $cidr on TCP 443" "$HSW_NP" \
+    "cidr: $cidr" "${HSW_CILIUM[@]}"
+done
+assert_rendered_contains "cilium egress preserves DNS, Kong, and shared Redis alongside egressDeny" "$HSW_NP" \
+  'port: "6379"' "${HSW_CILIUM[@]}" --set redis.provider=shared
+assert_rendered_contains "cilium extraEgress private TCP 443 CIDR is carved out of egressDeny" "$HSW_NP" \
+  "except:" "${HSW_CILIUM[@]}" \
+  --set-json 'handoutSyncWorker.networkPolicy.cilium.extraEgress=[{"toCIDR":["192.168.50.20/32"],"toPorts":[{"ports":[{"port":"443","protocol":"TCP"}]}]}]'
+assert_rendered_lacks "cilium extraEgress private non-443 CIDR is NOT carved out of TCP 443 egressDeny" "$HSW_NP" \
+  "except:" "${HSW_CILIUM[@]}" \
+  --set-json 'handoutSyncWorker.networkPolicy.cilium.extraEgress=[{"toCIDR":["192.168.50.20/32"],"toPorts":[{"ports":[{"port":"8443","protocol":"TCP"}]}]}]'
+assert_refused "cilium extraEgress refuses a catch-all IPv4 supernet on TCP 443" \
+  "is broader than private range" "${HSW_CILIUM[@]}" \
+  --set-json 'handoutSyncWorker.networkPolicy.cilium.extraEgress=[{"toCIDR":["0.0.0.0/0"]}]'
+assert_refused "cilium extraEgress refuses a catch-all IPv6 supernet on TCP 443" \
+  "is broader than an IPv6 private range" "${HSW_CILIUM[@]}" \
+  --set-json 'handoutSyncWorker.networkPolicy.cilium.extraEgress=[{"toCIDR":["::/0"]}]'
+assert_refused "cilium extraEgress refuses toCIDRSet with except inside a private range on TCP 443" \
+  "must not combine \`except\` with TCP 443 access" "${HSW_CILIUM[@]}" \
+  --set-json 'handoutSyncWorker.networkPolicy.cilium.extraEgress=[{"toCIDRSet":[{"cidr":"192.168.50.0/24","except":["192.168.50.1/32"]}]}]'
+
 # The generic aging rule must exclude handout_sync, or one stuck sync pages twice.
 assert_rendered_contains "handout_sync has its own aging rule" templates/prometheus-rules.yaml \
   'queue="handout_sync"}[15m])) * 60 < -0.5' \
@@ -1112,6 +1159,19 @@ assert_refused "a zero /work usage ratio is refused" \
 assert_refused "a /work usage ratio at or below the cache eviction mark is refused" \
   "is not above handoutSyncWorker.workEvictPercent" \
   "${HSW[@]}" "${MON[@]}" --set monitoring.prometheusRules.handoutSyncWorkUsageRatio=0.6
+assert_refused "empty /work usage ratio applies 0.85 default before eviction-mark check" \
+  "handoutSyncWorkUsageRatio=0.85 is not above handoutSyncWorker.workEvictPercent (90%)" \
+  "${HSW[@]}" "${MON[@]}" --set handoutSyncWorker.workSizeLimit=80Gi \
+  --set handoutSyncWorker.workEvictPercent=90 \
+  --set-string 'monitoring.prometheusRules.handoutSyncWorkUsageRatio='
+assert_refused "null /work usage ratio applies 0.85 default before eviction-mark check" \
+  "handoutSyncWorkUsageRatio=0.85 is not above handoutSyncWorker.workEvictPercent (90%)" \
+  "${HSW[@]}" "${MON[@]}" --set handoutSyncWorker.workSizeLimit=80Gi \
+  --set handoutSyncWorker.workEvictPercent=90 \
+  --set monitoring.prometheusRules.handoutSyncWorkUsageRatio=null
+assert_rendered_contains "empty /work usage ratio defaults to 0.85 with default eviction mark" \
+  templates/prometheus-rules.yaml '}) > 0.85' \
+  "${HSW[@]}" "${MON[@]}" --set-string 'monitoring.prometheusRules.handoutSyncWorkUsageRatio='
 assert_rendered_contains "worker ephemeral-storage request is derived from /work + /tmp" "$HSW_T" \
   "ephemeral-storage: 20736Mi" "${HSW[@]}"
 assert_refused "a hand-set ephemeral-storage request is refused" \

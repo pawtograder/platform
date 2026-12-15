@@ -1094,9 +1094,12 @@ ways an operator has to know about:
   (RFC 1918, CGNAT, link-local) addresses. The plain `NetworkPolicy` form needs
   `handoutSyncWorker.networkPolicy.clusterCIDRs`; the `CiliumNetworkPolicy` form
   (`networkPolicy.cilium.enabled`) narrows HTTPS to GitHub by FQDN instead.
-  Any other HTTPS host the worker must reach (Sentry, Upstash) goes in
-  `cilium.extraFQDNs`, or in `networkPolicy.extraEgress` if it has a private
-  address.
+  Any other public HTTPS host the worker must reach (Sentry, Upstash) goes in
+  `handoutSyncWorker.networkPolicy.cilium.extraFQDNs` (when Cilium is enabled;
+  the plain `NetworkPolicy` already permits public TCP 443). If the endpoint has
+  a private address, add an explicit allow rule in
+  `handoutSyncWorker.networkPolicy.extraEgress` (plain `NetworkPolicy`) or
+  `handoutSyncWorker.networkPolicy.cilium.extraEgress` (`CiliumNetworkPolicy`).
 - `/work` is a 20Gi `emptyDir` per pod, and the chart sets the pod's
   `ephemeral-storage` request to `/work` plus `/tmp`, so nodes need the disk.
 - On SIGTERM it waits up to `shutdownGraceSeconds` (240s) for in-flight syncs,

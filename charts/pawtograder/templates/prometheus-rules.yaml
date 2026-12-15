@@ -1287,6 +1287,7 @@ spec:
               {{ $hsDlq }} in the
               last hour. Each message is a student repo that did not get a handout update; the
               error is recorded on the message. Inspect pgmq.q_handout_sync_dlq.
+        {{- $hsWorkRatio := include "pawtograder.handoutSyncWorkUsageRatio" . }}
         # /work on a worker pod is close to its emptyDir sizeLimit. The worker evicts cached
         # templates by LRU at handoutSyncWorker.workEvictPercent (60% shipped), so usage held above
         # that means the in-flight job scratch, not the cache, is what is large. At 100% the
@@ -1295,7 +1296,7 @@ spec:
         # exported by the worker itself, per pod, so the pod label names the culprit.
         - alert: PawtograderHandoutSyncWorkDiskHigh
           expr: |
-            max by (namespace, pod) (pawtograder_handout_sync_work_bytes{namespace="{{ $ns }}"} / pawtograder_handout_sync_work_limit_bytes{namespace="{{ $ns }}"}) > {{ .Values.monitoring.prometheusRules.handoutSyncWorkUsageRatio | default 0.85 }}
+            max by (namespace, pod) (pawtograder_handout_sync_work_bytes{namespace="{{ $ns }}"} / pawtograder_handout_sync_work_limit_bytes{namespace="{{ $ns }}"}) > {{ $hsWorkRatio }}
           for: 10m
           labels:
             severity: warning
@@ -1303,7 +1304,7 @@ spec:
             summary: "Handout sync worker /work is nearly full"
             description: >-
               {{`{{ $labels.pod }}`}} in {{ $ns }} has held /work above
-              {{ .Values.monitoring.prometheusRules.handoutSyncWorkUsageRatio | default 0.85 }} of its
+              {{ $hsWorkRatio }} of its
               sizeLimit for 10m. At the limit the kubelet evicts the pod and its in-flight syncs
               restart elsewhere. Look for an oversized handout or student repo in the worker logs.
     - name: pawtograder.workflowmetrics
