@@ -2,6 +2,7 @@
 
 import Link from "@/components/ui/link";
 import { useSubmission } from "@/hooks/useSubmission";
+import { httpUrlOrNull } from "@/lib/commitHistory";
 import { createClient } from "@/utils/supabase/client";
 import { Tables } from "@/utils/supabase/SupabaseTypes";
 import { Badge, Box, Flex, HStack, Icon, Spinner, Table, Text, VStack } from "@chakra-ui/react";
@@ -15,6 +16,7 @@ import {
   FaSpinner,
   FaTimesCircle
 } from "react-icons/fa";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 
 // `workflow_events` IS in the generated Database type, so its Row is typed
 // normally. Only the RPC name `get_submission_checks` is not yet generated; we
@@ -52,8 +54,16 @@ function statusVisual(status: string | null, conclusion: string | null): { color
   return { color: "blue", icon: FaSpinner };
 }
 
-/** GitHub Actions run URL for a check, when we have enough to build one. */
+/** Forgejo run URLs use the per-repo run number, which we don't have, so the stored URL is used as sent. */
+function forgejoRunUrl(payload: unknown): string | null {
+  const p = payload as { provider?: unknown; run?: { html_url?: unknown } } | null;
+  return p?.provider === "forgejo" ? httpUrlOrNull(p.run?.html_url) : null;
+}
+
 function runUrl(check: WorkflowEvent): string | null {
+  if ((check.payload as { provider?: unknown } | null)?.provider === "forgejo") {
+    return forgejoRunUrl(check.payload);
+  }
   if (!check.repository_name || !check.workflow_run_id) {
     return null;
   }
@@ -152,7 +162,7 @@ export default function SubmissionChecksPage() {
                       <Text fontWeight="medium">{check.workflow_name ?? check.workflow_path ?? check.event_type}</Text>
                       {check.head_branch && (
                         <Text fontSize="xs" color="fg.muted">
-                          {check.head_branch}
+                          <ReportBlock>{check.head_branch}</ReportBlock>
                           {check.run_number ? ` · #${check.run_number}` : ""}
                         </Text>
                       )}

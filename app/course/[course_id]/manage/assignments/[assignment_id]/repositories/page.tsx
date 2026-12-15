@@ -1,7 +1,10 @@
 "use client";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 
 import { toaster } from "@/components/ui/toaster";
+import { useCapability } from "@/hooks/useClassProfiles";
 import { useCourse, useCourseController } from "@/hooks/useCourseController";
+import { useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 import { useTableControllerTable } from "@/hooks/useTableControllerTable";
 import { useVirtualizedRowWindow } from "@/hooks/useVirtualizedRowWindow";
 import { EdgeFunctionError, resendOrgInvitation } from "@/lib/edgeFunctions";
@@ -45,6 +48,7 @@ import { FaExternalLinkAlt, FaTimes } from "react-icons/fa";
 import { useList, useOne } from "@refinedev/core";
 import { formatRelative } from "date-fns";
 import { TZDate } from "@date-fns/tz";
+import { SyncReportIssuesLink } from "./SyncReportIssuesLink";
 import { computeSyncStatus, type RepositoryRow, type SyncData } from "./sync-status-utils";
 
 function ResendOrgInvitation({ userId, classId }: { userId?: string; classId?: number }) {
@@ -86,9 +90,19 @@ function ResendOrgInvitation({ userId, classId }: { userId?: string; classId?: n
   );
 }
 
+const FORGEJO_SYNC_UNAVAILABLE = "Handout sync isn't available for Forgejo repositories yet.";
+
 function SyncStatusBadge({ row, latestTemplateSha }: { row: RepositoryRow; latestTemplateSha?: string | null }) {
   const syncData = row.sync_data as SyncData;
   const status = computeSyncStatus(row, latestTemplateSha);
+
+  if (status === "Unavailable on Forgejo") {
+    return (
+      <Badge colorPalette="gray" title={FORGEJO_SYNC_UNAVAILABLE}>
+        Unavailable on Forgejo
+      </Badge>
+    );
+  }
 
   if (status === "No Sync Requested") {
     return <Badge colorPalette="gray">No Sync Requested</Badge>;
@@ -251,12 +265,22 @@ function SyncStatusBadge({ row, latestTemplateSha }: { row: RepositoryRow; lates
 
 function SyncButton({
   repoId,
+  isForgejo,
   tableController
 }: {
   repoId: number;
+  isForgejo: boolean;
   tableController: TableController<"repositories", typeof joinedSelect, number> | undefined;
 }) {
   const [isSyncing, setIsSyncing] = useState(false);
+
+  if (isForgejo) {
+    return (
+      <Text fontSize="xs" color="fg.muted">
+        {FORGEJO_SYNC_UNAVAILABLE}
+      </Text>
+    );
+  }
 
   const handleSync = async () => {
     const supabase = createClient();
@@ -332,9 +356,11 @@ function SyncButton({
 
 function RetryRepoCreationButton({
   repoId,
+  isForgejo,
   tableController
 }: {
   repoId: number;
+  isForgejo: boolean;
   tableController: TableController<"repositories", typeof joinedSelect, number> | undefined;
 }) {
   const [isRetrying, setIsRetrying] = useState(false);
@@ -347,10 +373,18 @@ function RetryRepoCreationButton({
         p_repository_id: repoId
       });
       if (error) throw error;
-      toaster.success({
-        title: "Creation Re-queued",
-        description: "Repository creation has been re-queued. This page will automatically update."
-      });
+      toaster.success(
+        isForgejo
+          ? {
+              title: "Retry Requested",
+              description:
+                "Pawtograder will try to create this repository on Forgejo again. This page will automatically update."
+            }
+          : {
+              title: "Creation Re-queued",
+              description: "Repository creation has been re-queued. This page will automatically update."
+            }
+      );
       await tableController?.invalidate(repoId);
     } catch (error) {
       console.error(error);
@@ -567,12 +601,13 @@ function CleanupIndividualReposButton({
                   This will:
                 </Text>
                 <Box as="ul" pl={5} fontSize="sm" style={{ listStyleType: "disc" }}>
+                  <li>Queue eligible individual repositories for archiving on GitHub or Forgejo</li>
+                  <li>Delete submissions, grades, and workflow data tied to the repositories being cleaned up</li>
+                  <li>Remove the eligible individual repository records from Pawtograder</li>
                   <li>
-                    Archive {individualRepoCount} individual student{" "}
-                    {individualRepoCount === 1 ? "repository" : "repositories"} on GitHub (async queue)
+                    On Forgejo, keep the repositories of students who aren&apos;t in a group, since Pawtograder would
+                    otherwise give them a new, empty one
                   </li>
-                  <li>Delete related submissions, grades, and workflow data from Pawtograder</li>
-                  <li>Remove the individual repository records (group repos are unchanged)</li>
                 </Box>
                 <Text fontSize="sm" color="red.600" _dark={{ color: "red.300" }}>
                   This cannot be undone. Continue only if you are sure.
@@ -634,6 +669,7 @@ function HandoutCommitHistory({ assignmentId }: { assignmentId: number }) {
     resource: "assignments",
     id: assignmentId
   });
+  const repoHost = useRepoWebHost(assignment?.data?.git_provider);
 
   const { data: commits, isLoading } = useList<Database["public"]["Tables"]["assignment_handout_commits"]["Row"]>({
     resource: "assignment_handout_commits",
@@ -676,18 +712,24 @@ function HandoutCommitHistory({ assignmentId }: { assignmentId: number }) {
                 return (
                   <Table.Row key={commit.id}>
                     <Table.Cell>
-                      <Link
-                        href={`https://github.com/${assignment.data.template_repo}/commit/${commit.sha}`}
-                        target="_blank"
-                      >
+                      {repoHost ? (
+                        <Link
+                          href={`${repoHost}/${assignment.data.template_repo}/commit/${commit.sha}`}
+                          target="_blank"
+                        >
+                          <Code fontSize="xs">{commit.sha.slice(0, 7)}</Code>
+                        </Link>
+                      ) : (
                         <Code fontSize="xs">{commit.sha.slice(0, 7)}</Code>
-                      </Link>
+                      )}
                     </Table.Cell>
                     <Table.Cell fontSize="sm">
                       {formatRelative(commitDate, TZDate.tz(time_zone || "America/New_York"))}
                     </Table.Cell>
                     <Table.Cell fontSize="sm">{commit.author || "Unknown"}</Table.Cell>
-                    <Table.Cell fontSize="sm">{commit.message}</Table.Cell>
+                    <ReportBlock>
+                      <Table.Cell fontSize="sm">{commit.message}</Table.Cell>
+                    </ReportBlock>
                   </Table.Row>
                 );
               })}
@@ -708,12 +750,20 @@ const joinedSelect = "*, assignment_groups(*), profiles(*), user_roles(*)";
 export default function RepositoriesPage() {
   const { assignment_id, course_id } = useParams();
   const courseController = useCourseController();
+  // Retry creation, Fix Permissions and Cleanup need manage_student_repositories (#1010). The page
+  // itself stays open: the table is for anyone on staff to look at.
+  const canManageStudentRepositories = useCapability("manage_student_repositories");
+  // Sync calls queue_repository_syncs, which checks manage_assignments because Edit Assignment
+  // uses it too. Without it, the Sync buttons and the checkboxes that pick rows to sync are hidden.
+  const canSync = useCapability("manage_assignments");
 
   // Get assignment data for latest template SHA
   const { data: assignment } = useOne<Database["public"]["Tables"]["assignments"]["Row"]>({
     resource: "assignments",
     id: Number(assignment_id)
   });
+  const isForgejo = assignment?.data?.git_provider === "forgejo";
+  const repoHost = useRepoWebHost(assignment?.data?.git_provider);
 
   const [repositories, setRepositories] = useState<
     TableController<"repositories", typeof joinedSelect, number> | undefined
@@ -774,7 +824,11 @@ export default function RepositoriesPage() {
         id: "group_name",
         header: "Group",
         accessorFn: (row) => row.assignment_groups?.name ?? "—",
-        cell: ({ row }) => <Text>{row.original.assignment_groups?.name ?? "—"}</Text>,
+        cell: ({ row }) => (
+          <ReportBlock>
+            <Text>{row.original.assignment_groups?.name ?? "—"}</Text>
+          </ReportBlock>
+        ),
         filterFn: (row, _id, filterValue) => {
           if (!filterValue || (Array.isArray(filterValue) && filterValue.length === 0)) return true;
           const values = Array.isArray(filterValue) ? filterValue : [filterValue];
@@ -800,10 +854,16 @@ export default function RepositoriesPage() {
         accessorKey: "repository",
         cell: ({ row }) => (
           <HStack gap={2}>
-            <Link href={`https://github.com/${row.original.repository}`} target="_blank">
-              {row.original.repository}
-            </Link>
-            <Icon as={FaExternalLinkAlt} color="gray.500" />
+            {repoHost ? (
+              <>
+                <Link href={`${repoHost}/${row.original.repository}`} target="_blank">
+                  {row.original.repository}
+                </Link>
+                <Icon as={FaExternalLinkAlt} color="gray.500" />
+              </>
+            ) : (
+              <Text>{row.original.repository}</Text>
+            )}
           </HStack>
         ),
         filterFn: (row, _id, filterValue) => {
@@ -815,7 +875,7 @@ export default function RepositoriesPage() {
       },
       {
         id: "is_github_ready",
-        header: "GitHub Ready",
+        header: isForgejo ? "Ready" : "GitHub Ready",
         accessorKey: "is_github_ready",
         cell: ({ row }) => (
           <HStack>
@@ -832,10 +892,18 @@ export default function RepositoriesPage() {
                   <Icon as={FaTimes} color="red.500" />
                   <Text color="red.600">Creation failed</Text>
                 </HStack>
-                <Text fontSize="xs" color="fg.muted" maxW="360px" wordBreak="break-word">
-                  {row.original.creation_error}
-                </Text>
-                <RetryRepoCreationButton repoId={row.original.id} tableController={repositories} />
+                <ReportBlock>
+                  <Text fontSize="xs" color="fg.muted" maxW="360px" wordBreak="break-word">
+                    {row.original.creation_error}
+                  </Text>
+                </ReportBlock>
+                {canManageStudentRepositories && (
+                  <RetryRepoCreationButton
+                    repoId={row.original.id}
+                    isForgejo={isForgejo}
+                    tableController={repositories}
+                  />
+                )}
               </VStack>
             ) : row.original.assignment_group_id != null ? (
               // Group repo: there is no single student's org membership to read
@@ -848,7 +916,8 @@ export default function RepositoriesPage() {
             ) : (
               <>
                 <Icon as={FaTimes} color="red.500" />
-                {row.original.user_roles?.github_org_confirmed ? (
+                {/* Forgejo repos wait for the reconciler, not a GitHub org invitation. */}
+                {isForgejo || row.original.user_roles?.github_org_confirmed ? (
                   <Text color="fg.muted">Not Ready, pending creation</Text>
                 ) : (
                   <VStack gap={0} alignItems="flex-start">
@@ -875,9 +944,9 @@ export default function RepositoriesPage() {
         header: "Synced SHA",
         accessorKey: "synced_handout_sha",
         cell: ({ row }) => {
-          if (row.original.synced_handout_sha && assignment?.data?.template_repo) {
+          if (row.original.synced_handout_sha && assignment?.data?.template_repo && repoHost) {
             const sha = row.original.synced_handout_sha;
-            const commitUrl = `https://github.com/${assignment.data.template_repo}/commit/${sha}`;
+            const commitUrl = `${repoHost}/${assignment.data.template_repo}/commit/${sha}`;
             return (
               <Link href={commitUrl} target="_blank">
                 <Code fontSize="xs" color="blue.600">
@@ -887,7 +956,7 @@ export default function RepositoriesPage() {
             );
           }
           if (row.original.synced_handout_sha) {
-            // Fallback if template_repo not available
+            // Fallback if template_repo or its host isn't available
             return <Code fontSize="xs">{row.original.synced_handout_sha.substring(0, 7)}</Code>;
           }
           return (
@@ -923,13 +992,28 @@ export default function RepositoriesPage() {
         cell: ({ row }) => {
           return (
             <HStack gap={2}>
-              <SyncButton repoId={row.original.id} tableController={repositories} />
+              <SyncButton
+                repoId={row.original.id}
+                isForgejo={row.original.git_provider === "forgejo"}
+                tableController={repositories}
+              />
             </HStack>
           );
         }
       }
     ],
-    [repositories, assignment?.data?.template_repo, assignment?.data?.latest_template_sha]
+    [
+      repositories,
+      assignment?.data?.template_repo,
+      assignment?.data?.latest_template_sha,
+      repoHost,
+      isForgejo,
+      canManageStudentRepositories
+    ]
+  );
+  const visibleColumns = useMemo(
+    () => (canSync ? columns : columns.filter((column) => column.id !== "select" && column.id !== "actions")),
+    [columns, canSync]
   );
 
   const {
@@ -946,9 +1030,12 @@ export default function RepositoriesPage() {
     getSelectedRowModel,
     toggleAllRowsSelected
   } = useTableControllerTable({
-    columns,
+    columns: visibleColumns,
     tableController: repositories,
-    enableRowSelection: true,
+    enableRowSelection: canSync,
+    // Select by repository id, not row position, so a checked row stays the same repository when
+    // rows are added or removed.
+    getRowId: (row) => String(row.id),
     initialState: {
       pagination: {
         pageIndex: 0,
@@ -986,10 +1073,12 @@ export default function RepositoriesPage() {
         queued_count: number;
         skipped_count: number;
         skipped_in_flight_count?: number;
+        skipped_forgejo_count?: number;
         error_count: number;
       };
 
       const alreadyRunning = syncResult.skipped_in_flight_count ?? 0;
+      const onForgejo = syncResult.skipped_forgejo_count ?? 0;
       toaster.success({
         title: "Sync Queued",
         description:
@@ -997,7 +1086,8 @@ export default function RepositoriesPage() {
           `${syncResult.skipped_count} skipped (already up to date).` +
           // Counted apart from the others because it is not a repository with nothing to do:
           // it is one whose sync is still running, and it will not be queued twice.
-          (alreadyRunning > 0 ? ` ${alreadyRunning} already syncing.` : "")
+          (alreadyRunning > 0 ? ` ${alreadyRunning} already syncing.` : "") +
+          (onForgejo > 0 ? ` ${onForgejo} on Forgejo, where handout sync isn't available yet.` : "")
       });
 
       toggleAllRowsSelected(false);
@@ -1046,6 +1136,11 @@ export default function RepositoriesPage() {
   }, [data]);
 
   const selectedCount = getSelectedRowModel().rows.length;
+  // Clear the selection when Sync access goes, so Sync Selected can't act on old checks if it comes
+  // back.
+  useEffect(() => {
+    if (!canSync && selectedCount > 0) toggleAllRowsSelected(false);
+  }, [canSync, selectedCount, toggleAllRowsSelected]);
   const tableRows = getRowModel().rows;
   const rowWindow = useVirtualizedRowWindow(tableRows, {
     estimatedRowHeight: 72,
@@ -1062,29 +1157,31 @@ export default function RepositoriesPage() {
       <VStack paddingBottom="55px" w="100%">
         <Box>
           <Heading size="sm">Repository Status</Heading>
-          <Text fontSize="sm" color="fg.muted">
-            Student repositories are generated from the template repository at the time of assignment release (usually
-            created at a rate of about 50 per-minute, as rate-limited by GitHub). The &quot;GitHub Ready&quot; column
-            shows the status of the student repository, confirming that the repository has been correctly provisioned or
-            show a loading/error state. Student repositories are created as a snapshot of the template repository at the
-            time of release, showing students ONLY a single &quot;Initial Commit&quot; of the template repository. If
-            you need to make changes to the template repository after release, you can use the &quot;Sync&quot; feature,
-            which will create a pull request to the student repository, auto-merging if there are no conflicts, which
-            will create a new submission. This procedure is also heavily rate-limited by GitHub, working at a rate of no
-            more than 50 pull requests per-minute per-class. The &quot;Sync&quot; feature is currently in beta, and may
-            not support all use cases; please do not rely heavily on it, and report any issues{" "}
-            <Link
-              href="https://github.com/pawtograder/platform/issues/new?labels=bug&template=bug_report.md"
-              target="_blank"
-            >
-              on GitHub
-            </Link>
-            .
-          </Text>
+          {isForgejo ? (
+            <Text fontSize="sm" color="fg.muted">
+              Student repositories are created on Forgejo from the handout when the assignment is released, and for
+              students who enroll later. The &quot;Ready&quot; column shows whether each repository exists and every
+              student it belongs to can push to it.
+            </Text>
+          ) : (
+            <Text fontSize="sm" color="fg.muted">
+              Student repositories are generated from the template repository at the time of assignment release (usually
+              created at a rate of about 50 per-minute, as rate-limited by GitHub). The &quot;GitHub Ready&quot; column
+              shows the status of the student repository, confirming that the repository has been correctly provisioned
+              or show a loading/error state. Student repositories are created as a snapshot of the template repository
+              at the time of release, showing students ONLY a single &quot;Initial Commit&quot; of the template
+              repository. If you need to make changes to the template repository after release, you can use the
+              &quot;Sync&quot; feature, which will create a pull request to the student repository, auto-merging if
+              there are no conflicts, which will create a new submission. This procedure is also heavily rate-limited by
+              GitHub, working at a rate of no more than 50 pull requests per-minute per-class. The &quot;Sync&quot;
+              feature is currently in beta, and may not support all use cases; please do not rely heavily on it, and{" "}
+              <SyncReportIssuesLink />.
+            </Text>
+          )}
         </Box>
         <HandoutCommitHistory assignmentId={Number(assignment_id)} />
 
-        {selectedCount > 0 && (
+        {canSync && selectedCount > 0 && (
           <HStack w="100%" justifyContent="space-between" p={4} bg="bg.subtle" borderRadius="md">
             <Text fontWeight="medium">{selectedCount} repository(ies) selected</Text>
             <Button colorPalette="blue" onClick={handleBulkSync} loading={isBulkSyncing} disabled={isBulkSyncing}>
@@ -1096,19 +1193,27 @@ export default function RepositoriesPage() {
         <Box overflowX="auto" maxW="100vw" w="100%">
           <HStack justifyContent="space-between" alignItems="flex-start" w="100%" mb={2} flexWrap="wrap" gap={2}>
             <Heading size="sm">Repository Status</Heading>
-            <HStack flexWrap="wrap" gap={2} justifyContent="flex-end">
-              <CleanupIndividualReposButton
-                courseId={Number(course_id)}
-                assignmentId={Number(assignment_id)}
-                tableController={repositories}
-                individualRepoCount={individualRepoCount}
-              />
-              <FixRepoPermissionsButton
-                courseId={Number(course_id)}
-                assignmentId={Number(assignment_id)}
-                tableController={repositories}
-              />
-            </HStack>
+            {canManageStudentRepositories && (
+              <HStack flexWrap="wrap" gap={2} justifyContent="flex-end">
+                <CleanupIndividualReposButton
+                  courseId={Number(course_id)}
+                  assignmentId={Number(assignment_id)}
+                  tableController={repositories}
+                  individualRepoCount={individualRepoCount}
+                />
+                {isForgejo ? (
+                  <Text fontSize="xs" color="fg.muted" maxW="280px">
+                    Fix Permissions is for GitHub repositories only. Forgejo access is managed separately.
+                  </Text>
+                ) : (
+                  <FixRepoPermissionsButton
+                    courseId={Number(course_id)}
+                    assignmentId={Number(assignment_id)}
+                    tableController={repositories}
+                  />
+                )}
+              </HStack>
+            )}
           </HStack>
           <Box ref={rowWindow.containerRef} onScroll={rowWindow.onScroll} overflowY="auto" maxH="70vh">
             <Table.Root minW="0" w="100%">
@@ -1205,7 +1310,10 @@ export default function RepositoriesPage() {
                                   { label: "Sync Finalizing", value: "Sync Finalizing" },
                                   { label: "Sync in Progress", value: "Sync in Progress" },
                                   { label: "Sync Blocked", value: "Sync Blocked" },
-                                  { label: "Sync Error", value: "Sync Error" }
+                                  { label: "Sync Error", value: "Sync Error" },
+                                  ...(isForgejo
+                                    ? [{ label: "Unavailable on Forgejo", value: "Unavailable on Forgejo" }]
+                                    : [])
                                 ]}
                                 placeholder="Filter by sync status..."
                               />

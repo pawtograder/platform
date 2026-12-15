@@ -8,30 +8,81 @@ import {
   useSelfReviewSettings
 } from "@/hooks/useAssignment";
 import { useClassProfiles, useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
-import { useAssignmentDueDate } from "@/hooks/useCourseController";
-import { useWritableSubmissionReviews } from "@/hooks/useSubmission";
+import { useAssignmentDueDate, useAssignmentGroupForUser } from "@/hooks/useCourseController";
+import { useSubmissionMaybe, useWritableSubmissionReviews } from "@/hooks/useSubmission";
 import { HStack, Text, VStack } from "@chakra-ui/react";
 import { addHours } from "date-fns";
 import { useState } from "react";
 
-export default function SelfReviewDueDateInformation() {
+/**
+ * The self-review deadline the database schedules (see `auto_assign_self_reviews`): `release_at +
+ * deadline_offset` when the instructor set a release time, otherwise the student's effective due
+ * date (lab scheduling and their own or their group's extensions) plus the offset.
+ */
+export function selfReviewDeadline({
+  releaseAt,
+  effectiveDueDate,
+  deadlineOffsetHours
+}: {
+  releaseAt: string | null | undefined;
+  effectiveDueDate: Date | undefined;
+  deadlineOffsetHours: number | null | undefined;
+}): Date {
+  const base = releaseAt ? new Date(releaseAt) : (effectiveDueDate ?? new Date());
+  return addHours(base, deadlineOffsetHours || 0);
+}
+
+/**
+ * When the self review is due and, if the assignment allows it, the button to finalize early.
+ * `compact` is the one-line form for the submission header: the due date as a short label beside
+ * the button (the button's confirmation still explains that finalizing locks the submission).
+ */
+export default function SelfReviewDueDateInformation({ variant = "full" }: { variant?: "full" | "compact" } = {}) {
   const settings = useSelfReviewSettings();
   const selfReviewRubric = useRubric("self-review");
   const myReviewAssignments = useMyReviewAssignments();
   const myReviews = useWritableSubmissionReviews();
   const { private_profile_id } = useClassProfiles();
   const { assignment } = useAssignmentController();
+  // The header renders this inside the viewed submission, whose group is the one the database
+  // uses; outside a submission, fall back to the student's group for the assignment.
+  const submission = useSubmissionMaybe();
+  const myGroup = useAssignmentGroupForUser({ assignment_id: assignment.id });
   const dueDate = useAssignmentDueDate(assignment, {
     studentPrivateProfileId: private_profile_id,
-    assignmentGroupId: undefined
+    assignmentGroupId: (submission ? submission.assignment_group_id : myGroup?.id) ?? undefined
   });
-  const selfReviewDueDate = addHours(dueDate.dueDate || new Date(), settings.deadline_offset || 0);
+  const selfReviewDueDate = selfReviewDeadline({
+    releaseAt: settings.release_at,
+    effectiveDueDate: dueDate.dueDate,
+    deadlineOffsetHours: settings.deadline_offset
+  });
+  const deadlineBasis = settings.release_at ? "the self-review release time" : "the coding assignment due date";
   const selfReviewAssignment = myReviewAssignments.find((a) => a.rubric_id === selfReviewRubric?.id);
   const [isLoading, setIsLoading] = useState(false);
   const isGrader = useIsGraderOrInstructor();
 
   if (!settings.enabled || !myReviews || !assignment || isGrader) {
     return <></>;
+  }
+  if (!selfReviewAssignment && variant === "compact") {
+    return (
+      <HStack gap={2} flexWrap="wrap" data-testid="self-review-header-action">
+        <Text fontSize="sm" color="fg.muted">
+          Self-review due <TimeZoneAwareDate date={selfReviewDueDate} format="MMM d, h:mm a" />
+        </Text>
+        {settings.allow_early && (
+          <FinalizeSubmissionEarly
+            assignment={assignment}
+            private_profile_id={private_profile_id}
+            enabled={settings.allow_early}
+            setLoading={setIsLoading}
+            loading={isLoading}
+            compact
+          />
+        )}
+      </HStack>
+    );
   }
   if (!selfReviewAssignment) {
     if (settings.allow_early) {
@@ -44,7 +95,7 @@ export default function SelfReviewDueDateInformation() {
           <VStack justifyContent="start" alignItems="start" w="100%" minW={0}>
             <Text>
               A self review will be due at <TimeZoneAwareDate date={selfReviewDueDate} format="full" /> (
-              {settings.deadline_offset} hours after the coding assignment due date).
+              {settings.deadline_offset} hours after {deadlineBasis}).
             </Text>
             <Text fontSize="sm" color="fg.muted">
               If you are finished with the programming assignment, you can submit your self review early. However, once
@@ -64,7 +115,7 @@ export default function SelfReviewDueDateInformation() {
     return (
       <Text>
         A self-review will be due at <TimeZoneAwareDate date={selfReviewDueDate} format="full" /> (
-        {settings.deadline_offset} hours after the coding assignment due date).
+        {settings.deadline_offset} hours after {deadlineBasis}).
       </Text>
     );
   }

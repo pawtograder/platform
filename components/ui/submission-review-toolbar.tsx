@@ -10,8 +10,7 @@ import {
   useRubricCriteriaByRubric,
   useRubricParts,
   useRubrics,
-  useRubricWithParts,
-  useSelfReviewSettings
+  useRubricWithParts
 } from "@/hooks/useAssignment";
 import {
   Box,
@@ -24,18 +23,20 @@ import {
   SegmentGroup,
   Skeleton,
   Text,
+  VisuallyHidden,
   VStack
 } from "@chakra-ui/react";
 
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { Tooltip } from "@/components/ui/tooltip";
-import { useClassProfiles, useIsStudent } from "@/hooks/useClassProfiles";
+import { useClassProfiles, useIsGraderOrInstructor, useIsStudent } from "@/hooks/useClassProfiles";
 import { useAssignmentGroupWithMembersLoadState } from "@/hooks/useCourseController";
 import {
   useAllCommentsForReview,
   useSubmission,
   useSubmissionController,
   useSubmissionReview,
+  useSubmissionReviews,
   useWritableSubmissionReviews
 } from "@/hooks/useSubmission";
 import {
@@ -44,67 +45,125 @@ import {
   useActiveSubmissionReviewId,
   useIgnoreAssignedReview,
   useMissingRubricChecksForActiveReview,
+  useSetActiveReviewAssignmentId,
   useSetActiveSubmissionReviewId,
   useSetIgnoreAssignedReview
 } from "@/hooks/useSubmissionReview";
-import { useNextIncompleteReviewUrl } from "@/hooks/useNextIncompleteReview";
+import { useSubmissionNavigation } from "@/hooks/useNextIncompleteReview";
 import {
   computeRubricGradingCompletion,
   gradeTargetsForSubmission,
-  perStudentEvaluationBlocked
+  perStudentEvaluationBlocked,
+  unassignedAssignToStudentMessage,
+  unassignedAssignToStudentParts
 } from "@/lib/rubricGradingCompletion";
 import { useCallback, useMemo, useState } from "react";
-import { FaRegCheckCircle } from "react-icons/fa";
+import { FaCheck, FaRegCheckCircle } from "react-icons/fa";
 import { useRouter } from "next/navigation";
 import PersonName from "./person-name";
-import SelfReviewDueDateInformation from "./self-review-due-date-information";
 import { toaster } from "./toaster";
 
+/** "(on Part 1, Part 2) · due Dec 12, 5:00 PM", or "· completed", for one of my review assignments. */
+function ReviewAssignmentStatus({ reviewAssignmentId }: { reviewAssignmentId: number }) {
+  const reviewAssignment = useReviewAssignment(reviewAssignmentId);
+  const assignedRubricParts = useReviewAssignmentRubricParts(reviewAssignmentId);
+  const rubric = useRubricWithParts(reviewAssignment?.rubric_id);
+  const parts = assignedRubricParts
+    .map((part) => rubric?.rubric_parts?.find((p) => p.id === part.rubric_part_id)?.name)
+    .filter(Boolean)
+    .join(", ");
+  if (!reviewAssignment) return null;
+  return (
+    <>
+      {parts && <span>(on {parts})</span>}
+      {reviewAssignment.completed_at ? (
+        <span>· completed</span>
+      ) : (
+        <span data-visual-test="transparent" data-visual-placeholder="review-status">
+          · due <TimeZoneAwareDate date={reviewAssignment.due_date} format="MMM d, h:mm a" />
+        </span>
+      )}
+    </>
+  );
+}
+
+/**
+ * Which review to work on, when there is more than one this viewer can write. Each rubric the
+ * viewer is assigned carries its status (pending dot, assigned parts, due date), and picking one
+ * makes that assignment the active one, so Complete always acts on the rubric on screen.
+ */
 function ActiveReviewPicker() {
   const activeSubmissionReviewId = useActiveSubmissionReviewId();
   const writableSubmissionReviews = useWritableSubmissionReviews();
   const setActiveSubmissionReviewId = useSetActiveSubmissionReviewId();
+  const setActiveReviewAssignmentId = useSetActiveReviewAssignmentId();
+  const submission = useSubmission();
+  const myAssignedReviews = useMyReviewAssignments(submission?.id);
   const rubrics = useRubrics();
   if (activeSubmissionReviewId && !writableSubmissionReviews?.find((wr) => wr.id === activeSubmissionReviewId)) {
-    return <Skeleton />;
+    return <Skeleton h="32px" w="240px" />;
   }
   return (
-    <HStack gap={2}>
-      <Text minW="fit-content">Select a review to work on:</Text>
-      <SegmentGroup.Root
-        value={activeSubmissionReviewId?.toString() ?? ""}
-        onValueChange={(value) => {
-          const selectedId = Number(value.value);
-          setActiveSubmissionReviewId(selectedId);
-        }}
-      >
-        <SegmentGroup.Indicator />
-        {writableSubmissionReviews?.map((review) => (
+    <SegmentGroup.Root
+      size="sm"
+      aria-label="Review to work on"
+      value={activeSubmissionReviewId?.toString() ?? ""}
+      onValueChange={(value) => {
+        const selectedId = Number(value.value);
+        const mine = myAssignedReviews.find((ra) => ra.submission_review_id === selectedId);
+        if (mine) setActiveReviewAssignmentId(mine.id);
+        else setActiveSubmissionReviewId(selectedId);
+      }}
+    >
+      <SegmentGroup.Indicator />
+      {writableSubmissionReviews?.map((review) => {
+        const mine = myAssignedReviews.find((ra) => ra.submission_review_id === review.id);
+        return (
           <SegmentGroup.Item key={review.id} value={review.id.toString()}>
-            <SegmentGroup.ItemText>{rubrics.find((r) => r.id === review.rubric_id)?.name}</SegmentGroup.ItemText>
+            <SegmentGroup.ItemText>
+              <HStack gap={1} as="span" whiteSpace="nowrap">
+                {mine && !mine.completed_at && (
+                  <Box as="span" aria-hidden w="7px" h="7px" borderRadius="full" bg="orange.500" flex="none" />
+                )}
+                <Text as="span" fontWeight="semibold">
+                  {rubrics.find((r) => r.id === review.rubric_id)?.name}
+                </Text>
+                {mine && (
+                  <Text as="span" fontWeight="normal" color="fg.muted" display="inline-flex" gap={1}>
+                    <ReviewAssignmentStatus reviewAssignmentId={mine.id} />
+                  </Text>
+                )}
+              </HStack>
+            </SegmentGroup.ItemText>
             <SegmentGroup.ItemHiddenInput />
           </SegmentGroup.Item>
-        ))}
-      </SegmentGroup.Root>
-    </HStack>
+        );
+      })}
+    </SegmentGroup.Root>
   );
 }
 
 /**
  * Hook to check missing rubric checks for a specific review assignment.
  * Only checks the rubric parts assigned to the review assignment, not the entire rubric.
+ *
+ * Comments and the per-student part map come from the review that owns the assignment
+ * (`reviewAssignment.submission_review_id`), not the active review: the review picker changes only
+ * the selected review and leaves the assignment active, so reading the active review would check
+ * one rubric's scope against another review's comments and student assignments.
  */
-function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) {
+export function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) {
   const reviewAssignment = useReviewAssignment(reviewAssignmentId);
   const reviewAssignmentRubricParts = useReviewAssignmentRubricParts(reviewAssignmentId);
-  const activeSubmissionReview = useActiveSubmissionReview();
+  const assignmentSubmissionReview = useSubmissionReview(reviewAssignment?.submission_review_id);
   const submission = useSubmission();
-  const comments = useAllCommentsForReview(activeSubmissionReview?.id);
+  const comments = useAllCommentsForReview(assignmentSubmissionReview?.id);
 
   const rubricPartsRaw = useRubricParts(reviewAssignment?.rubric_id);
   const rubricPartsList = useMemo(() => rubricPartsRaw ?? [], [rubricPartsRaw]);
   const allCriteriaRaw = useRubricCriteriaByRubric(reviewAssignment?.rubric_id);
   const allCriteriaForRubric = useMemo(() => allCriteriaRaw ?? [], [allCriteriaRaw]);
+  const reviewAssignmentRubric = useRubricById(reviewAssignment?.rubric_id);
   const allChecksRaw = useRubricChecksByRubric(reviewAssignment?.rubric_id);
   const allChecksForRubric = useMemo(() => allChecksRaw ?? [], [allChecksRaw]);
 
@@ -150,7 +209,7 @@ function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) 
   );
 
   const rubricPartStudentAssignments =
-    (activeSubmissionReview?.rubric_part_student_assignments as Record<string, string | null> | null) ?? null;
+    (assignmentSubmissionReview?.rubric_part_student_assignments as Record<string, string | null> | null) ?? null;
 
   const gradeTargetsBlocked = perStudentEvaluationBlocked({
     rubricParts: rubricPartsInScope,
@@ -159,19 +218,44 @@ function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) 
     rubricPartStudentAssignments
   });
 
+  // Same scope as the completion calculation: a group submission's assign-to-student part that this
+  // review assignment covers must name its student first. validate_review_assignment_completion
+  // refuses the completion otherwise.
+  const unassignedAtsParts = useMemo(
+    () =>
+      unassignedAssignToStudentParts({
+        rubricParts: rubricPartsList,
+        rubricPartStudentAssignments,
+        isGroupSubmission: submission.assignment_group_id != null,
+        rubricPartIdsInScope,
+        reviewRound: reviewAssignmentRubric?.review_round,
+        gradeTargets: groupLoaded ? gradeTargets : null
+      }),
+    [
+      rubricPartsList,
+      rubricPartStudentAssignments,
+      submission.assignment_group_id,
+      rubricPartIdsInScope,
+      reviewAssignmentRubric?.review_round,
+      groupLoaded,
+      gradeTargets
+    ]
+  );
+
   return useMemo(() => {
     // See the matching note in useMissingRubricChecksForActiveReview: a rubric with no checks is a
     // steady state (the assignment-creation trigger inserts empty grading and self-review rubrics),
     // so it must not be reported as "cannot evaluate" — callers turn that into a button that is
     // disabled forever.
-    if (!reviewAssignment || !activeSubmissionReview) {
+    if (!reviewAssignment || !assignmentSubmissionReview) {
       return {
         missing_required_checks: [],
         missing_optional_checks: [],
         missing_required_criteria: [],
         missing_optional_criteria: [],
         gradeTargetsBlocked: true,
-        gradeTargetsLoaded: groupLoaded
+        gradeTargetsLoaded: groupLoaded,
+        unassigned_assign_to_student_parts: unassignedAtsParts
       };
     }
 
@@ -182,7 +266,8 @@ function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) 
         missing_required_criteria: [],
         missing_optional_criteria: [],
         gradeTargetsBlocked: false,
-        gradeTargetsLoaded: groupLoaded
+        gradeTargetsLoaded: groupLoaded,
+        unassigned_assign_to_student_parts: unassignedAtsParts
       };
     }
 
@@ -196,7 +281,8 @@ function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) 
         missing_required_criteria: [],
         missing_optional_criteria: [],
         gradeTargetsBlocked: true,
-        gradeTargetsLoaded: groupLoaded
+        gradeTargetsLoaded: groupLoaded,
+        unassigned_assign_to_student_parts: unassignedAtsParts
       };
     }
 
@@ -207,15 +293,17 @@ function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) 
         rubricParts: rubricPartsList,
         comments,
         rubricPartStudentAssignments,
+        isGroupSubmission: submission.assignment_group_id != null,
         gradeTargets,
         rubricPartIdsInScope
       }),
       gradeTargetsBlocked: false,
-      gradeTargetsLoaded: groupLoaded
+      gradeTargetsLoaded: groupLoaded,
+      unassigned_assign_to_student_parts: unassignedAtsParts
     };
   }, [
     reviewAssignment,
-    activeSubmissionReview,
+    assignmentSubmissionReview,
     allChecksForRubric,
     allCriteriaForRubric,
     rubricPartsList,
@@ -224,8 +312,67 @@ function useMissingRubricChecksForReviewAssignment(reviewAssignmentId?: number) 
     gradeTargets,
     rubricPartIdsInScope,
     gradeTargetsBlocked,
-    groupLoaded
+    groupLoaded,
+    unassignedAtsParts,
+    submission.assignment_group_id
   ]);
+}
+
+/**
+ * What happens after a review is saved as complete. Graders get both "Complete" (stay here) and
+ * "Complete and go to next": one grading a whole submission at a time, or wanting to look back over
+ * what they just finished, must not be pushed off the page. Students (who complete self-reviews with
+ * these same buttons) only ever stay.
+ */
+function useAfterCompletion(completingSubmissionReviewId?: number) {
+  const router = useRouter();
+  const isGraderOrInstructor = useIsGraderOrInstructor();
+  const { nextUrl, isReviewMode } = useSubmissionNavigation({ completingSubmissionReviewId });
+  const canGoToNext = isGraderOrInstructor && Boolean(nextUrl);
+  const afterCompletion = useCallback(
+    (goToNext: boolean) => {
+      if (!isGraderOrInstructor) return;
+      if (nextUrl) {
+        if (goToNext) router.push(nextUrl);
+      } else if (isReviewMode) {
+        toaster.success({
+          title: "All of your assigned reviews are complete",
+          description: "There are no more incomplete reviews assigned to you on this assignment."
+        });
+      }
+    },
+    [isGraderOrInstructor, isReviewMode, nextUrl, router]
+  );
+  return { canGoToNext, afterCompletion };
+}
+
+/** "Complete" and, when there is somewhere to go, "Complete and go to next" side by side. */
+function CompleteButtons({
+  canGoToNext,
+  isLoading,
+  onComplete
+}: {
+  canGoToNext: boolean;
+  isLoading: boolean;
+  onComplete: (goToNext: boolean) => void;
+}) {
+  return (
+    <HStack gap={2} w="100%" flexWrap="wrap">
+      <Button
+        variant={canGoToNext ? "outline" : "solid"}
+        colorPalette="green"
+        loading={isLoading}
+        onClick={() => onComplete(false)}
+      >
+        Complete
+      </Button>
+      {canGoToNext && (
+        <Button variant="solid" colorPalette="green" loading={isLoading} onClick={() => onComplete(true)}>
+          Complete and go to next
+        </Button>
+      )}
+    </HStack>
+  );
 }
 
 /**
@@ -237,11 +384,17 @@ function CompleteReviewAssignmentDialog({
   missing_required_criteria,
   isReleased,
   isLoading,
-  setIsLoading
+  setIsLoading,
+  canGoToNext,
+  onCompleted
 }: {
   reviewAssignment: {
     id: number;
   };
+  /** Offer "Complete and go to next" alongside "Complete". */
+  canGoToNext: boolean;
+  /** Runs after the review assignment is saved as complete, with the button the grader chose. */
+  onCompleted?: (goToNext: boolean) => void;
   missing_required_checks: {
     id: number;
     name: string;
@@ -313,11 +466,10 @@ function CompleteReviewAssignmentDialog({
             </Text>
           )}
           {missing_required_checks.length == 0 && missing_required_criteria.length == 0 && (
-            <Button
-              variant="solid"
-              colorPalette="green"
-              loading={isLoading}
-              onClick={async () => {
+            <CompleteButtons
+              canGoToNext={canGoToNext}
+              isLoading={isLoading}
+              onComplete={async (goToNext) => {
                 try {
                   setIsLoading(true);
                   if (isReleased) {
@@ -336,6 +488,7 @@ function CompleteReviewAssignmentDialog({
                     title: "Review assignment marked as complete",
                     description: "Your review assignment has been marked as complete."
                   });
+                  onCompleted?.(goToNext);
                 } catch (error) {
                   console.error("Error marking review assignment as complete", error);
                   // Extract error message from Supabase error
@@ -351,9 +504,7 @@ function CompleteReviewAssignmentDialog({
                   setIsLoading(false);
                 }
               }}
-            >
-              Mark Review Assignment as Complete
-            </Button>
+            />
           )}
         </VStack>
       </Popover.Body>
@@ -365,14 +516,21 @@ function CompleteReviewAssignmentDialog({
  * Renders a button and popover interface for marking the active review assignment as complete.
  * Only checks the rubric parts assigned to the review assignment.
  */
-export function CompleteReviewAssignmentButton() {
+export function CompleteReviewAssignmentButton({ size = "md" }: { size?: "sm" | "md" } = {}) {
   const activeReviewAssignmentId = useActiveReviewAssignmentId();
   const reviewAssignment = useReviewAssignment(activeReviewAssignmentId);
   // The optional lists are not consumed here — the dialog below renders only the required ones.
-  const { missing_required_checks, missing_required_criteria, gradeTargetsBlocked, gradeTargetsLoaded } =
-    useMissingRubricChecksForReviewAssignment(activeReviewAssignmentId);
-  const activeSubmissionReview = useActiveSubmissionReview();
+  const {
+    missing_required_checks,
+    missing_required_criteria,
+    gradeTargetsBlocked,
+    gradeTargetsLoaded,
+    unassigned_assign_to_student_parts
+  } = useMissingRubricChecksForReviewAssignment(activeReviewAssignmentId);
+  // The review this assignment completes, which need not be the one the picker has selected.
+  const assignmentSubmissionReview = useSubmissionReview(reviewAssignment?.submission_review_id);
   const [isLoading, setIsLoading] = useState(false);
+  const { canGoToNext, afterCompletion } = useAfterCompletion();
 
   // gradeTargetsBlocked added for the same reason as CompleteReviewButton: the missing_* checks
   // below are always arrays and so never gated anything.
@@ -381,9 +539,21 @@ export function CompleteReviewAssignmentButton() {
   if (!reviewAssignment || reviewAssignment.completed_at || (gradeTargetsBlocked && !gradeTargetsLoaded)) {
     // Render a loading state or disabled button if already completed
     return (
-      <Button variant="surface" loading={!reviewAssignment?.completed_at}>
+      <Button size={size} variant="surface" loading={!reviewAssignment?.completed_at}>
         {reviewAssignment?.completed_at ? "Review Assignment Completed" : "Complete Review Assignment"}
       </Button>
+    );
+  }
+
+  // Group submission with an in-scope assign-to-student part nobody was chosen for: the server
+  // refuses this completion, and the grader can fix it right here by picking the student.
+  if (unassigned_assign_to_student_parts.length > 0) {
+    return (
+      <Tooltip content={unassignedAssignToStudentMessage(unassigned_assign_to_student_parts)}>
+        <Button variant="surface" disabled>
+          Complete Review Assignment
+        </Button>
+      </Tooltip>
     );
   }
 
@@ -394,7 +564,7 @@ export function CompleteReviewAssignmentButton() {
   if (gradeTargetsBlocked) {
     return (
       <Tooltip content="This submission has no students to grade (its assignment group is empty), so per-student checks cannot be verified. Add the group's member(s) back to the assignment group, or turn off per-student grading for the rubric part.">
-        <Button variant="surface" disabled>
+        <Button size={size} variant="surface" disabled>
           Complete Review Assignment
         </Button>
       </Tooltip>
@@ -404,7 +574,7 @@ export function CompleteReviewAssignmentButton() {
   return (
     <Popover.Root lazyMount>
       <Popover.Trigger asChild>
-        <Button variant="solid" colorPalette="green">
+        <Button size={size} variant="solid" colorPalette="green">
           Complete Review Assignment
         </Button>
       </Popover.Trigger>
@@ -413,9 +583,11 @@ export function CompleteReviewAssignmentButton() {
           reviewAssignment={reviewAssignment}
           missing_required_checks={missing_required_checks}
           missing_required_criteria={missing_required_criteria}
-          isReleased={Boolean(activeSubmissionReview?.released)}
+          isReleased={Boolean(assignmentSubmissionReview?.released)}
           isLoading={isLoading}
           setIsLoading={setIsLoading}
+          canGoToNext={canGoToNext}
+          onCompleted={afterCompletion}
         />
       </Popover.Positioner>
     </Popover.Root>
@@ -436,15 +608,15 @@ export function CompleteReviewButton() {
     missing_required_criteria,
     missing_optional_criteria,
     gradeTargetsBlocked,
-    gradeTargetsLoaded
+    gradeTargetsLoaded,
+    unassigned_assign_to_student_parts
   } = useMissingRubricChecksForActiveReview();
   const activeSubmissionReview = useActiveSubmissionReview();
   const [isLoading, setIsLoading] = useState(false);
-  const router = useRouter();
-  const nextIncompleteUrl = useNextIncompleteReviewUrl();
+  const { canGoToNext, afterCompletion } = useAfterCompletion(activeSubmissionReview?.id);
 
   const markComplete = useCallback(
-    async (advanceAfter: boolean) => {
+    async (goToNext: boolean) => {
       if (!activeSubmissionReview) {
         toaster.error({
           title: "Error marking review as complete",
@@ -471,20 +643,22 @@ export function CompleteReviewButton() {
           description: "Your review has been marked as complete."
         });
 
-        if (advanceAfter && nextIncompleteUrl) {
-          router.push(nextIncompleteUrl);
-        }
+        afterCompletion(goToNext);
       } catch (error) {
         console.error("Error marking review as complete", error);
+        // The completion triggers raise actionable messages (e.g. which part needs a student).
         toaster.error({
           title: "Error marking review as complete",
-          description: "An error occurred while marking the review as complete."
+          description:
+            error instanceof Error && error.message
+              ? error.message
+              : "An error occurred while marking the review as complete."
         });
       } finally {
         setIsLoading(false);
       }
     },
-    [activeSubmissionReview, nextIncompleteUrl, private_profile_id, router, submissionController.submission_reviews]
+    [activeSubmissionReview, afterCompletion, private_profile_id, submissionController.submission_reviews]
   );
 
   // The old guard tested the truthiness of `missing_*`, which are always arrays from a useMemo, so
@@ -499,6 +673,17 @@ export function CompleteReviewButton() {
       <Button variant="surface" loading disabled>
         Complete Review
       </Button>
+    );
+  }
+
+  // Same rule as CompleteReviewAssignmentButton, over the whole rubric.
+  if (unassigned_assign_to_student_parts.length > 0) {
+    return (
+      <Tooltip content={unassignedAssignToStudentMessage(unassigned_assign_to_student_parts)}>
+        <Button variant="surface" disabled>
+          Complete Review
+        </Button>
+      </Tooltip>
     );
   }
 
@@ -584,31 +769,16 @@ export function CompleteReviewButton() {
               )}
               {missing_required_checks.length == 0 && missing_required_criteria.length == 0 && (
                 <Text>
-                  All checks have been applied. Use Complete + Next to save and open the next pending review when one is
-                  available.
+                  All required checks have been applied.
+                  {canGoToNext ? " Complete and go to next opens your next review on this tab." : ""}
                 </Text>
               )}
               {missing_required_checks.length == 0 && missing_required_criteria.length == 0 && (
-                <HStack gap={2} w="100%" flexWrap="wrap">
-                  <Button
-                    variant="solid"
-                    colorPalette="green"
-                    loading={isLoading}
-                    onClick={() => void markComplete(false)}
-                  >
-                    Complete
-                  </Button>
-                  {nextIncompleteUrl && (
-                    <Button
-                      variant="solid"
-                      colorPalette="green"
-                      loading={isLoading}
-                      onClick={() => void markComplete(true)}
-                    >
-                      Complete + Next
-                    </Button>
-                  )}
-                </HStack>
+                <CompleteButtons
+                  canGoToNext={canGoToNext}
+                  isLoading={isLoading}
+                  onComplete={(goToNext) => void markComplete(goToNext)}
+                />
               )}
             </VStack>
           </Popover.Body>
@@ -618,10 +788,10 @@ export function CompleteReviewButton() {
   );
 }
 
-function ReviewAssignmentActions() {
+function ReviewAssignmentActions({ showsPicker }: { showsPicker: boolean }) {
   /**
-   * Shows options for the active submission review
-   * If there is an ASSIGNED review, it will show the due date, too
+   * Actions for the active review assignment, inline at the end of the tab row. Shown only while
+   * that assignment's review is the one selected, so Complete never acts on a rubric off screen.
    */
   const activeReviewAssignmentId = useActiveReviewAssignmentId();
   const activeSubmissionReview = useActiveSubmissionReview();
@@ -633,11 +803,6 @@ function ReviewAssignmentActions() {
   const setIgnoreAssignedReview = useSetIgnoreAssignedReview();
 
   const rubric = useRubricWithParts(activeReviewAssignment?.rubric_id);
-  const rubricPartsAdvice = useMemo(() => {
-    return assignedRubricParts
-      .map((part) => rubric?.rubric_parts?.find((p) => p.id === part.rubric_part_id)?.name)
-      .join(", ");
-  }, [assignedRubricParts, rubric?.rubric_parts]); // rubric is not needed, but it's a dependency to force a re-render when the rubric changes
 
   const leaveReviewAssignment = useCallback(() => {
     setIgnoreAssignedReview(true);
@@ -648,78 +813,138 @@ function ReviewAssignmentActions() {
 
   const isStudent = useIsStudent();
 
-  // If there's no active review assignment, don't show assignment-specific actions
   if ((!activeReviewAssignment && !ignoreAssignedReview) || !activeSubmissionReview) {
-    return <></>;
+    return null;
   }
 
-  // If the review assignment is completed, show completion message instead of actions
-  if (isStudent && activeReviewAssignment && activeReviewAssignment.completed_at) {
+  // Leave the assigned parts to see or grade the whole rubric, and come back. Completing an assigned
+  // part does not lift that restriction (the rubric sidebar still shows only the assigned parts), so
+  // staff keep this after completion too.
+  const fullRubricToggle = (
+    <>
+      {ignoreAssignedReview && (
+        <Text fontSize="sm" color="fg.muted">
+          Viewing the full rubric.
+        </Text>
+      )}
+      {activeReviewAssignment && assignedRubricParts.length > 0 && !ignoreAssignedReview && (
+        <Tooltip content="Ignore your assigned parts and grade the whole rubric">
+          <Button
+            size="sm"
+            variant="ghost"
+            colorPalette="gray"
+            onClick={leaveReviewAssignment}
+            aria-label="View + Grade Full Rubric"
+          >
+            Full Rubric
+          </Button>
+        </Tooltip>
+      )}
+      {ignoreAssignedReview && (
+        <Button size="sm" variant="surface" colorPalette="blue" onClick={returnToReviewAssignment}>
+          Return to Assigned Review
+        </Button>
+      )}
+    </>
+  );
+
+  // A completed assignment has nothing left to complete, so its completion line shows whichever
+  // review is on screen: a student reading their grading results still sees the self-review done.
+  if (activeReviewAssignment && activeReviewAssignment.completed_at) {
+    if (isStudent) {
+      return activeReviewAssignment.completed_by ? (
+        <CompletedReviewChip
+          rubricName={rubric?.name ?? "Review"}
+          completedAt={activeReviewAssignment.completed_at}
+          completedBy={activeReviewAssignment.completed_by}
+        />
+      ) : null;
+    }
+    const completion = activeReviewAssignment.completed_by ? (
+      <Text fontSize="sm" color="fg.muted">
+        {`Your ${rubric?.name ?? ""} review was completed on `}
+        <span data-visual-test="transparent" data-visual-placeholder="review-status">
+          <TimeZoneAwareDate date={activeReviewAssignment.completed_at} format="Pp" />
+        </span>{" "}
+        by <PersonName uid={activeReviewAssignment.completed_by} showAvatar={false} />
+      </Text>
+    ) : null;
     return (
-      <HStack w="100%" alignItems="center" justifyContent="space-between">
-        {activeReviewAssignment.completed_by && rubric && (
-          <Text>
-            {rubric.name} completed on{" "}
-            <span data-visual-test="transparent" data-visual-placeholder="review-status">
-              <TimeZoneAwareDate date={activeReviewAssignment.completed_at} format="Pp" />
-            </span>{" "}
-            by <PersonName uid={activeReviewAssignment.completed_by} showAvatar={false} />
-          </Text>
-        )}
+      <HStack gap={2} flexWrap="wrap" justifyContent="flex-end">
+        {completion}
+        {fullRubricToggle}
       </HStack>
     );
   }
 
+  if (
+    activeReviewAssignment &&
+    !ignoreAssignedReview &&
+    activeReviewAssignment.submission_review_id !== activeSubmissionReview.id
+  ) {
+    return null;
+  }
+
   return (
-    <HStack w="100%" alignItems="center" justifyContent="space-between">
-      {activeReviewAssignment && !activeReviewAssignment.completed_at && (
-        <Box>
-          <Text textAlign="left">
-            Your {rubric?.name} review {rubricPartsAdvice ? `(on ${rubricPartsAdvice})` : ""} is required on this
-            submission by{" "}
-            <span data-visual-test="transparent" data-visual-placeholder="review-status">
-              <TimeZoneAwareDate date={activeReviewAssignment.due_date} format="MMM d, h:mm a" />.
-            </span>
+    <HStack gap={2} flexWrap="wrap" justifyContent="flex-end">
+      {activeReviewAssignment && !showsPicker && (
+        <Text fontSize="sm" display="inline-flex" gap={1} flexWrap="wrap" aria-label="Your review">
+          <Text as="span" fontWeight="semibold">
+            {rubric?.name}
           </Text>
-          {!ignoreAssignedReview && (
-            <Text textAlign="left" fontSize="sm" color="fg.muted">
-              When you are done, click &quot;Complete Review Assignment&quot;.
-            </Text>
-          )}
-          {ignoreAssignedReview && (
-            <Text textAlign="left" fontSize="sm" color="fg.muted">
-              You are ignoring this review assignment, and viewing the full rubric. You can return to your assignment to
-              complete it by clicking &quot;Return to Assigned Review&quot;.
-            </Text>
-          )}
-        </Box>
-      )}
-      {activeReviewAssignment && activeReviewAssignment.completed_at && activeReviewAssignment.completed_by && (
-        <Text textAlign="left" fontSize="sm" color="fg.muted">
-          Your {rubric?.name} review {rubricPartsAdvice ? `(on ${rubricPartsAdvice})` : ""} was completed on{" "}
-          <span data-visual-test="transparent" data-visual-placeholder="review-status">
-            <TimeZoneAwareDate date={activeReviewAssignment.completed_at} format="Pp" />
-          </span>{" "}
-          by <PersonName uid={activeReviewAssignment.completed_by} showAvatar={false} />
+          <Text as="span" color="fg.muted" display="inline-flex" gap={1}>
+            <ReviewAssignmentStatus reviewAssignmentId={activeReviewAssignment.id} />
+          </Text>
         </Text>
       )}
-      <HStack gap={2}>
-        {activeReviewAssignment && rubricPartsAdvice && !ignoreAssignedReview && (
-          <Button variant="ghost" colorPalette="gray" onClick={leaveReviewAssignment}>
-            View + Grade Full Rubric
-          </Button>
-        )}
-        {ignoreAssignedReview && (
-          <Button variant="surface" colorPalette="blue" onClick={returnToReviewAssignment}>
-            Return to Assigned Review
-          </Button>
-        )}
-        {activeSubmissionReview &&
-          !ignoreAssignedReview &&
-          activeReviewAssignment &&
-          !activeReviewAssignment.completed_at && <CompleteReviewAssignmentButton />}
-      </HStack>
+      {fullRubricToggle}
+      {!ignoreAssignedReview && activeReviewAssignment && <CompleteReviewAssignmentButton size="sm" />}
     </HStack>
+  );
+}
+
+/**
+ * A student's note that a review is done. It sits in the tab row beside the deadlines, so the
+ * visible part is a short chip; when and by whom go in its tooltip and, for screen readers, in
+ * hidden text inside it.
+ */
+function CompletedReviewChip({
+  rubricName,
+  completedAt,
+  completedBy
+}: {
+  rubricName: string;
+  completedAt: string;
+  completedBy: string;
+}) {
+  const when = (
+    <>
+      <span data-visual-test="transparent" data-visual-placeholder="review-status">
+        <TimeZoneAwareDate date={completedAt} format="Pp" />
+      </span>{" "}
+      by <PersonName uid={completedBy} showAvatar={false} />
+    </>
+  );
+  return (
+    <Tooltip content={<>Completed {when}</>}>
+      <HStack
+        as="span"
+        tabIndex={0}
+        gap={1}
+        px={2}
+        py={0.5}
+        borderRadius="md"
+        bg="bg.success"
+        color="fg.success"
+        fontSize="sm"
+        whiteSpace="nowrap"
+        data-testid="completed-review-chip"
+      >
+        <Icon as={FaCheck} boxSize={3} aria-hidden />
+        {rubricName} completed
+        <VisuallyHidden> on {when}</VisuallyHidden>
+      </HStack>
+    </Tooltip>
   );
 }
 
@@ -727,6 +952,7 @@ function AssignedReviewHistory({ review_assignment_id }: { review_assignment_id:
   const reviewAssignment = useReviewAssignment(review_assignment_id);
   const submissionReview = useSubmissionReview(reviewAssignment?.submission_review_id);
   const rubric = useRubricById(reviewAssignment?.rubric_id);
+  const isStudent = useIsStudent();
   if (
     !reviewAssignment ||
     !submissionReview ||
@@ -736,8 +962,17 @@ function AssignedReviewHistory({ review_assignment_id }: { review_assignment_id:
   ) {
     return <></>;
   }
+  if (isStudent) {
+    return (
+      <CompletedReviewChip
+        rubricName={rubric.name}
+        completedAt={submissionReview.completed_at}
+        completedBy={submissionReview.completed_by}
+      />
+    );
+  }
   return (
-    <Text>
+    <Text fontSize="sm" color="fg.muted">
       {rubric.name} completed on{" "}
       <span data-visual-test="transparent" data-visual-placeholder="review-status">
         <TimeZoneAwareDate date={submissionReview?.completed_at} format="Pp" />
@@ -747,56 +982,62 @@ function AssignedReviewHistory({ review_assignment_id }: { review_assignment_id:
   );
 }
 
-function CompletedReviewHistory({ excludeReviewAssignmentId }: { excludeReviewAssignmentId?: number }) {
+/**
+ * The viewer's review assignments on this submission whose reviews are complete. Students lose a
+ * completed self-review from the writable reviews, so without `review_assignment_id` in the URL
+ * this is the only thing left for the toolbar to show.
+ */
+function useCompletedReviewAssignmentIds(): number[] {
   const submission = useSubmission();
   const myAssignedReviews = useMyReviewAssignments(submission?.id);
+  const submissionReviews = useSubmissionReviews();
+  return useMemo(() => {
+    const completedReviewIds = new Set(
+      (submissionReviews ?? []).filter((r) => r.completed_at && r.completed_by).map((r) => r.id)
+    );
+    return myAssignedReviews.filter((ra) => completedReviewIds.has(ra.submission_review_id)).map((ra) => ra.id);
+  }, [myAssignedReviews, submissionReviews]);
+}
+
+function CompletedReviewHistory({ reviewAssignmentIds }: { reviewAssignmentIds: number[] }) {
   return (
     <>
-      {myAssignedReviews
-        .filter((ra) => ra.id !== excludeReviewAssignmentId)
-        .map((ra) => {
-          return <AssignedReviewHistory key={ra.id} review_assignment_id={ra.id} />;
-        })}
+      {reviewAssignmentIds.map((id) => (
+        <AssignedReviewHistory key={id} review_assignment_id={id} />
+      ))}
     </>
   );
 }
 
+/**
+ * Review controls for the right end of the submission tab row: the review picker (when there is
+ * more than one review to write), the active assignment's actions, or a note of reviews already
+ * completed. Renders nothing when there is nothing to choose or do.
+ */
 export default function SubmissionReviewToolbar() {
   const writableReviews = useWritableSubmissionReviews();
-  const selfReviewSettings = useSelfReviewSettings();
   const activeReviewAssignmentId = useActiveReviewAssignmentId();
-  const isStudent = useIsStudent();
   const ignoreAssignedReview = useIgnoreAssignedReview();
-  const canSubmitEarlyForSelfReview = selfReviewSettings.enabled && selfReviewSettings.allow_early && isStudent;
 
-  // Check if there's an active, incomplete review assignment
   const activeReviewAssignment = useReviewAssignment(activeReviewAssignmentId);
   const hasActiveIncompleteReview = activeReviewAssignment && !activeReviewAssignment.completed_at;
+  const showsPicker = Boolean(writableReviews && writableReviews.length > 1);
+  const completedReviewAssignmentIds = useCompletedReviewAssignmentIds();
+  const historyIds = hasActiveIncompleteReview
+    ? []
+    : completedReviewAssignmentIds.filter(
+        (id) => !(activeReviewAssignment?.completed_at && id === activeReviewAssignmentId)
+      );
 
-  if (
-    !ignoreAssignedReview &&
-    (!writableReviews || writableReviews.length === 0 || writableReviews.length === 1) &&
-    !canSubmitEarlyForSelfReview &&
-    !activeReviewAssignmentId
-  ) {
-    return <></>;
+  if (!ignoreAssignedReview && !showsPicker && !activeReviewAssignmentId && historyIds.length === 0) {
+    return null;
   }
 
   return (
-    <Box w="100%" p={2} borderRadius="md" borderWidth="1px" borderColor="border.info" bg="bg.info">
-      <SelfReviewDueDateInformation />
-      <VStack w="100%" alignItems="flex-start" gap={2}>
-        {writableReviews && writableReviews.length > 1 && <ActiveReviewPicker />}
-        <ReviewAssignmentActions />
-      </VStack>
-      {/* Only show completed history when NOT actively working on another review */}
-      {!hasActiveIncompleteReview && (
-        <CompletedReviewHistory
-          excludeReviewAssignmentId={
-            activeReviewAssignment && activeReviewAssignment.completed_at ? activeReviewAssignmentId : undefined
-          }
-        />
-      )}
-    </Box>
+    <HStack gap={3} flexWrap="wrap" justifyContent="flex-end" data-testid="submission-review-controls">
+      {showsPicker && <ActiveReviewPicker />}
+      <ReviewAssignmentActions showsPicker={showsPicker} />
+      <CompletedReviewHistory reviewAssignmentIds={historyIds} />
+    </HStack>
   );
 }
