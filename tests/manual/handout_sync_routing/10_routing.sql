@@ -72,11 +72,14 @@ begin
 end $$;
 
 -- Empty every queue a sync can be on and put the repositories back on sha-v1 with nothing desired.
+-- handout_sync does not exist yet when the baseline runs on a database without this migration.
 create or replace function pg_temp.reset() returns void language plpgsql as $$
 begin
   perform pgmq.purge_queue('async_calls');
   perform pgmq.purge_queue('async_calls_low_priority');
-  perform pgmq.purge_queue('handout_sync');
+  if to_regclass('pgmq.q_handout_sync') is not null then
+    perform pgmq.purge_queue('handout_sync');
+  end if;
   update repositories set desired_handout_sha = null, synced_handout_sha = 'sha-v1',
                           synced_repo_sha = 'repo-head-' || (id - 910000)
    where class_id = 910001;
@@ -245,7 +248,10 @@ begin
   foreach v_case in array array[
     '<missing>', 'null', '{}', '"git"', '["git"]', '{"engine": "GIT"}', '{"engine": ["git"]}',
     '{"engine": {"name": "git"}}', '{"engine": "git "}', '{"engine": null}', '{"shadow": "true"}',
-    '{"engine": "rest", "shadow": 1}', '{"engine": "rest", "shadow": "yes"}', 'true', '42'
+    '{"engine": "rest", "shadow": 1}', '{"engine": "rest", "shadow": "yes"}', 'true', '42',
+    -- Shadow needs an explicit "rest": a shadow flag beside a mistyped or missing engine sends no copy.
+    '{"engine": "Git", "shadow": true}', '{"shadow": true}', '{"engine": null, "shadow": true}',
+    '{"engine": "rest ", "shadow": true}'
   ] loop
     delete from system_settings where key = 'handout_sync_engine';
     if v_case <> '<missing>' then
@@ -304,51 +310,83 @@ begin
   perform pg_temp.expect('5 claimed message on handout_sync still blocks', '1', r->>'skipped_in_flight_count');
 end $$;
 
--- set_vt and the shadow results table --------------------------------------------------------
-\echo '=== 6. pgmq_public.set_vt: service_role only ==='
+-- Heartbeat and the shadow results table -----------------------------------------------------
+\echo '=== 6. heartbeat: pgmq_public.set_vt_if_claimed on handout_sync ==='
+-- The worker renews its lease with set_vt_if_claimed (20261203120000), passing the read_ct it
+-- claimed with. This migration must not add an unchecked set_vt beside it.
 do $$
 declare
   v_role text;
   v_outcome text;
   v_msg bigint;
+  v_read_ct integer;
   v_vt timestamptz;
+  v_ok boolean;
 begin
+  perform pg_temp.expect('6 this migration adds no pgmq_public.set_vt', 'true',
+    (to_regprocedure('pgmq_public.set_vt(text,bigint,integer)') is null)::text);
+
   perform pg_temp.reset();
   v_msg := (select pgmq.send('handout_sync', '{"method": "sync_repo_to_handout"}'::jsonb));
 
   foreach v_role in array array['anon', 'authenticated'] loop
-    perform pg_temp.expect('6 ' || v_role || ': has EXECUTE on set_vt', 'false',
-      has_function_privilege(v_role, 'pgmq_public.set_vt(text,bigint,integer)', 'execute')::text);
+    perform pg_temp.expect('6 ' || v_role || ': has EXECUTE on set_vt_if_claimed', 'false',
+      has_function_privilege(v_role, 'pgmq_public.set_vt_if_claimed(text,bigint,integer,integer)', 'execute')::text);
     begin
       perform set_config('role', v_role, true);
-      perform pgmq_public.set_vt('handout_sync', v_msg, 3600);
+      perform pgmq_public.set_vt_if_claimed('handout_sync', v_msg, 0, 3600);
       v_outcome := 'allowed';
     exception when others then
       v_outcome := sqlstate;
     end;
     perform set_config('role', 'postgres', true);
-    perform pg_temp.expect('6 ' || v_role || ': calling set_vt is refused with 42501', '42501', v_outcome);
+    perform pg_temp.expect('6 ' || v_role || ': calling set_vt_if_claimed is refused with 42501', '42501', v_outcome);
   end loop;
-  perform pg_temp.expect('6 PUBLIC: has EXECUTE on set_vt', 'false',
+  perform pg_temp.expect('6 PUBLIC: has EXECUTE on set_vt_if_claimed', 'false',
     exists (select 1 from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
-             where p.oid = 'pgmq_public.set_vt(text,bigint,integer)'::regprocedure
+             where p.oid = 'pgmq_public.set_vt_if_claimed(text,bigint,integer,integer)'::regprocedure
                and a.grantee = 0 and a.privilege_type = 'EXECUTE')::text);
+  perform pg_temp.expect('6 service_role: has EXECUTE on set_vt_if_claimed', 'true',
+    has_function_privilege('service_role', 'pgmq_public.set_vt_if_claimed(text,bigint,integer,integer)', 'execute')::text);
   perform pg_temp.expect('6 vt untouched by the refused calls', 'true',
     ((select vt from pgmq.q_handout_sync where msg_id = v_msg) <= clock_timestamp())::text);
 
+  -- Worker A claims the message and renews with the read_ct it claimed.
+  select read_ct into v_read_ct from pgmq.read('handout_sync', 30, 1);
   perform set_config('role', 'service_role', true);
-  select vt into v_vt from pgmq_public.set_vt('handout_sync', v_msg, 120);
+  v_ok := pgmq_public.set_vt_if_claimed('handout_sync', v_msg, v_read_ct, 120);
   perform set_config('role', 'postgres', true);
-  perform pg_temp.expect('6 service_role: set_vt moves vt about 120s out', 'true',
+  v_vt := (select vt from pgmq.q_handout_sync where msg_id = v_msg);
+  perform pg_temp.expect('6 matching read_ct: set_vt_if_claimed returns true', 'true', v_ok::text);
+  perform pg_temp.expect('6 matching read_ct: vt moved about 120s out', 'true',
     (v_vt between clock_timestamp() + interval '110 seconds' and clock_timestamp() + interval '130 seconds')::text);
-  perform pg_temp.expect('6 service_role: vt stored on the queue row', v_vt::text,
+
+  -- Worker A stalls past its lease; worker B re-reads the message, which bumps read_ct.
+  update pgmq.q_handout_sync set vt = clock_timestamp() - interval '1 second' where msg_id = v_msg;
+  perform pgmq.read('handout_sync', 30, 1);
+  v_vt := (select vt from pgmq.q_handout_sync where msg_id = v_msg);
+  perform pg_temp.expect('6 re-read bumped read_ct', (v_read_ct + 1)::text,
+    (select read_ct::text from pgmq.q_handout_sync where msg_id = v_msg));
+
+  -- Worker A's late heartbeat carries the stale read_ct and must not extend B's lease.
+  perform set_config('role', 'service_role', true);
+  v_ok := pgmq_public.set_vt_if_claimed('handout_sync', v_msg, v_read_ct, 3600);
+  perform set_config('role', 'postgres', true);
+  perform pg_temp.expect('6 stale read_ct: set_vt_if_claimed returns false', 'false', v_ok::text);
+  perform pg_temp.expect('6 stale read_ct: vt unchanged', v_vt::text,
     (select vt::text from pgmq.q_handout_sync where msg_id = v_msg));
+
+  -- Worker B, the current holder, can still renew.
+  perform set_config('role', 'service_role', true);
+  v_ok := pgmq_public.set_vt_if_claimed('handout_sync', v_msg, v_read_ct + 1, 120);
+  perform set_config('role', 'postgres', true);
+  perform pg_temp.expect('6 current holder: set_vt_if_claimed returns true', 'true', v_ok::text);
 
   perform set_config('role', 'service_role', true);
   perform pgmq_public.archive('handout_sync', v_msg);
-  v_outcome := (select count(*)::text from pgmq_public.set_vt('handout_sync', v_msg, 120));
+  v_ok := pgmq_public.set_vt_if_claimed('handout_sync', v_msg, v_read_ct + 1, 120);
   perform set_config('role', 'postgres', true);
-  perform pg_temp.expect('6 service_role: set_vt on a gone message returns no row', '0', v_outcome);
+  perform pg_temp.expect('6 gone message: set_vt_if_claimed returns false', 'false', v_ok::text);
 end $$;
 
 \echo '=== 7. handout_sync_shadow_results: service_role only ==='
@@ -684,6 +722,46 @@ begin
     r->>'handout_syncs_cancelled');
   perform pg_temp.expect('8d legacy caller: unclaimed git sync cancelled', '0', pg_temp.present('handout_sync', v_unclaimed));
   perform pg_temp.expect('8d legacy caller: running git sync left in the queue', '1', pg_temp.present('handout_sync', v_claimed));
+end $$;
+
+\echo '=== 8e. assignment delete: a malformed or missing marker msg_id does not hide a queued sync ==='
+do $$
+declare
+  v_git_bad bigint;
+  v_git_missing bigint;
+  v_main bigint;
+  v_low bigint;
+  r jsonb;
+begin
+  -- An in_progress marker whose msg_id is not a number, or absent, names no message. It must not
+  -- turn `running` into NULL, which would match neither the cancel list nor the running count and
+  -- let the delete commit with the sync still queued.
+  perform pg_temp.reset();
+  perform pg_temp.new_assignment(910040, 4);
+  update repositories set sync_data = '{"status": "in_progress", "msg_id": "not-a-number"}'
+   where id in (9100401, 9100403);
+  update repositories set sync_data = '{"status": "in_progress"}'
+   where id in (9100402, 9100404);
+  v_git_bad := pg_temp.send_sync('handout_sync', 9100401, false);
+  v_git_missing := pg_temp.send_sync('handout_sync', 9100402, false);
+  v_main := pg_temp.send_sync('async_calls', 9100403, false);
+  v_low := pg_temp.send_sync('async_calls_low_priority', 9100404, false);
+  begin
+    r := public.delete_assignment_with_all_data(910040, 910001, true, null);
+  exception when others then
+    r := jsonb_build_object('success', sqlstate || ': ' || sqlerrm);
+  end;
+  perform pg_temp.expect('8e malformed markers: delete goes through', 'true', r->>'success');
+  perform pg_temp.expect('8e malformed markers: handout_syncs_cancelled counts all four', '4',
+    r->>'handout_syncs_cancelled');
+  perform pg_temp.expect('8e msg_id "not-a-number": handout_sync message cancelled', '0',
+    pg_temp.present('handout_sync', v_git_bad));
+  perform pg_temp.expect('8e msg_id missing: handout_sync message cancelled', '0',
+    pg_temp.present('handout_sync', v_git_missing));
+  perform pg_temp.expect('8e malformed marker: async_calls message cancelled', '0',
+    pg_temp.present('async_calls', v_main));
+  perform pg_temp.expect('8e missing marker: async_calls_low_priority message cancelled', '0',
+    pg_temp.present('async_calls_low_priority', v_low));
 end $$;
 
 -- Report -------------------------------------------------------------------------------------

@@ -14,9 +14,8 @@
 -- WHAT THIS MIGRATION ADDS.
 --
 --   1. pgmq queues handout_sync and handout_sync_dlq.
---   2. pgmq_public.set_vt, so the new worker can extend a message's visibility timeout while the
---      job runs (§3.1: 120 s VT, renewed every 45 s). PostgREST exposes pgmq_public, and nothing
---      there could move a VT before this.
+--   2. No new RPC for the worker heartbeat: it uses pgmq_public.set_vt_if_claimed from
+--      20261203120000 (section 2 below).
 --   3. The system_settings row handout_sync_engine, seeded as {"engine": "rest", "shadow": false}.
 --   4. queue_repository_syncs routing on that row, with its in-flight claim widened to the new queue.
 --   5. delete_assignment_with_all_data cancelling and refusing on handout_sync messages as well,
@@ -27,9 +26,6 @@
 -- NOTHING CHANGES AT DEPLOY. The seeded setting is the REST path, so every sync still goes to
 -- async_calls exactly as before, with an identical message. Flipping the row is the rollout; setting
 -- engine back to "rest" is the rollback. Neither needs a deploy.
---
--- DEPLOY STEP: run `NOTIFY pgrst, 'reload schema';` after this migration. pgmq_public.set_vt is a
--- new RPC, and PostgREST answers PGRST202 for it until its schema cache reloads.
 --
 -- PRODUCER AUDIT (§10). queue_repository_syncs is the only SQL path that sends sync_repo_to_handout.
 -- 20260911030000 and 20260913120000 are earlier revisions of that same function, not separate
@@ -72,42 +68,15 @@ grant insert, select, delete, update on table pgmq.q_handout_sync_dlq to service
 grant insert, select, delete, update on table pgmq.a_handout_sync_dlq to service_role;
 
 -- ---------------------------------------------------------------------------------------------
--- 2. pgmq_public.set_vt
+-- 2. Worker heartbeat: pgmq_public.set_vt_if_claimed
 -- ---------------------------------------------------------------------------------------------
--- The heartbeat. A job holds its message invisible for 120 s at a time and pushes the deadline out
--- every 45 s while it runs, so a pod that dies hands its message back within two minutes instead of
--- after the edge path's 480 s wall clock plus a full VT. The heartbeat also makes "is this message
--- being worked on right now?" answerable from the queue row alone (read_ct > 0 and vt in the
--- future), which section 5 relies on.
+-- A job holds its message invisible for 120 s and renews that every 45 s while it runs (§3.1), so
+-- a pod that dies hands its message back within two minutes. The renewal calls
+-- pgmq_public.set_vt_if_claimed (20261203120000_exam_worker_claim_checks.sql, service_role only),
+-- passing the read_ct the job claimed the message with. It moves vt only while read_ct still
+-- matches, so a stalled worker whose lease lapsed and whose message another pod re-read gets
+-- false and cannot extend the new holder's lease. This migration adds no VT function of its own.
 --
--- Written exactly like the other pgmq_public wrappers (20250417002136): SECURITY INVOKER, an empty
--- search_path, and a straight pass-through to pgmq. It returns the message rows pgmq.set_vt returns,
--- so an empty result tells the caller the message is gone (archived, deleted or cancelled by an
--- assignment delete) and the job no longer holds anything to renew.
---
--- No queue-name allowlist. The existing wrappers have none, and service_role, the only role that
--- can call this, can already read, archive and delete on every queue through them; an allowlist
--- here would restrict nothing that role cannot already do. queue_name reaches pgmq.set_vt as a
--- parameter, and pgmq.format_table_name rejects a name that is not a safe identifier before pgmq
--- interpolates it.
---
--- service_role only. Since 20261015120000 a new function gets no EXECUTE for PUBLIC by default, and
--- anon has no USAGE on pgmq_public, but the REVOKE is written out so the posture does not depend on
--- either default. A caller who could move a VT could hide any message in any queue indefinitely.
-create or replace function pgmq_public.set_vt(queue_name text, message_id bigint, vt_offset_seconds integer)
- returns setof pgmq.message_record
- language plpgsql
- set search_path to ''
-as $function$ begin return query select * from pgmq.set_vt( queue_name := queue_name, msg_id := message_id, vt := vt_offset_seconds ); end; $function$
-;
-
-revoke all on function pgmq_public.set_vt(text, bigint, integer) from public, anon, authenticated;
-grant execute on function pgmq_public.set_vt(text, bigint, integer) to service_role;
-
-comment on function pgmq_public.set_vt(text, bigint, integer) is
-  'Sets a message''s visibility timeout to now() + vt_offset_seconds and returns the message, or no '
-  'row if it is no longer in the queue. The handout-sync worker''s heartbeat. service_role only.';
-
 -- ---------------------------------------------------------------------------------------------
 -- 3. The routing switch
 -- ---------------------------------------------------------------------------------------------
@@ -239,7 +208,7 @@ begin
     where s.key = 'handout_sync_engine';
 
     v_route_git := coalesce(v_engine_setting -> 'engine' = '"git"'::jsonb, false);
-    v_send_shadow := not v_route_git
+    v_send_shadow := coalesce(v_engine_setting -> 'engine' = '"rest"'::jsonb, false)
         and coalesce(v_engine_setting -> 'shadow' = 'true'::jsonb, false);
 
     -- Carried over from 20261123120000_queue_repository_syncs_skip_forgejo.sql. The git worker,
@@ -500,8 +469,8 @@ comment on function public.queue_repository_syncs is
 --   * NEVER a shadow copy. A shadow run pushes nothing and writes nothing to the repository, so it
 --     cannot damage a repository being archived, and refusing the delete for it would only make an
 --     instructor wait. Shadow copies are cancelled whether or not a worker holds them. A worker that
---     already holds one gets nothing back from its heartbeat and its archive, which is the signal
---     that the message is gone.
+--     already holds one gets false from its heartbeat (set_vt_if_claimed) and nothing back from its
+--     archive, which is the signal that the message is gone.
 --
 -- The grants are restated from 20261016120000 unchanged, and the function comment from
 -- 20261123170200 with the handout_sync scan added.
@@ -644,17 +613,24 @@ BEGIN
         -- GitHub (retireStaleSync: "the repository row is gone").
         --
         -- One locked scan per queue (FOR UPDATE is not allowed under UNION, but is in a CTE).
-        WITH markers AS (
+        --
+        -- The running tests use EXISTS against markers, never IN: an IN over a set holding a NULL
+        -- yields NULL for a non-match, and a NULL `running` matches neither `WHERE running` nor
+        -- `WHERE NOT running`, which would let the delete commit with that message still queued.
+        WITH raw_markers AS (
             -- CASE, not a WHERE conjunct: SQL does not promise to test the pattern before
             -- the cast, and a malformed marker must be ignored rather than fail the delete.
             SELECT CASE WHEN sync_data->>'msg_id' ~ '^[0-9]{1,18}$' THEN (sync_data->>'msg_id')::bigint END AS msg_id
               FROM public.repositories
              WHERE id = ANY (v_repository_ids)
                AND sync_data->>'status' = 'in_progress'
+        ), markers AS (
+            -- A missing or malformed msg_id marks nothing as running.
+            SELECT msg_id FROM raw_markers WHERE msg_id IS NOT NULL
         ), main_q AS (
             SELECT q.msg_id,
                    (q.read_ct > 0 AND q.vt > clock_timestamp())
-                   OR q.msg_id IN (SELECT msg_id FROM markers)
+                   OR EXISTS (SELECT 1 FROM markers m WHERE m.msg_id = q.msg_id)
                    OR (q.read_ct > 0 AND EXISTS (
                          SELECT 1 FROM public.async_worker_slots sl
                           WHERE sl.queue_name = 'async_calls'
@@ -667,7 +643,7 @@ BEGIN
         ), low_q AS (
             SELECT q.msg_id,
                    (q.read_ct > 0 AND q.vt > clock_timestamp())
-                   OR q.msg_id IN (SELECT msg_id FROM markers)
+                   OR EXISTS (SELECT 1 FROM markers m WHERE m.msg_id = q.msg_id)
                    OR (q.read_ct > 0 AND EXISTS (
                          SELECT 1 FROM public.async_worker_slots sl
                           WHERE sl.queue_name = 'async_calls_low_priority'
@@ -686,7 +662,7 @@ BEGIN
             SELECT q.msg_id,
                    q.message->'shadow' IS DISTINCT FROM 'true'::jsonb
                    AND ((q.read_ct > 0 AND q.vt > clock_timestamp())
-                        OR q.msg_id IN (SELECT msg_id FROM markers)) AS running
+                        OR EXISTS (SELECT 1 FROM markers m WHERE m.msg_id = q.msg_id)) AS running
               FROM pgmq.q_handout_sync q
              WHERE q.message->>'method' = 'sync_repo_to_handout'
                AND q.message->'args'->>'repository_id' = ANY (v_repository_ids::text[])

@@ -94,20 +94,6 @@ export type Database = {
         Args: { messages: Json[]; queue_name: string; sleep_seconds?: number };
         Returns: number[];
       };
-      set_vt: {
-        Args: {
-          message_id: number;
-          queue_name: string;
-          vt_offset_seconds: number;
-        };
-        Returns: unknown[];
-        SetofOptions: {
-          from: "*";
-          to: "message_record";
-          isOneToOne: false;
-          isSetofReturn: true;
-        };
-      };
       set_vt_if_claimed: {
         Args: {
           msg_id: number;
