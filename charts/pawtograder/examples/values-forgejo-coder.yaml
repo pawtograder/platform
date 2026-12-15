@@ -3,6 +3,7 @@
 auth:
   oauthServer:
     enabled: true
+    autoApproveFirstParty: true
 
 # The render refuses job pods and workspaces alongside meta, Studio or Kong's admin API unless networkPolicy.cilium.enabled.
 meta:
@@ -15,6 +16,7 @@ kong:
 forgejo:
   enabled: true
   database: pawtograder
+  authSourceId: 1
   ingress:
     hosts:
       - host: git.example.com
@@ -38,6 +40,9 @@ forgejo:
       - name: FORGEJO__ACTIONS__DEFAULT_ACTIONS_URL
         valueFrom:
           configMapKeyRef: { name: pawtograder-forgejo-actions, key: DEFAULT_ACTIONS_URL }
+      - name: FORGEJO__WEBHOOK__ALLOWED_HOST_LIST
+        valueFrom:
+          configMapKeyRef: { name: pawtograder-forgejo-webhook, key: ALLOWED_HOST_LIST }
       - name: FORGEJO__STORAGE__MINIO_ACCESS_KEY_ID
         valueFrom:
           secretKeyRef: { name: pawtograder-s3, key: AWS_ACCESS_KEY_ID }
@@ -78,6 +83,10 @@ coder:
     enabled: true
     # Uncomment to create a Coder account, with workspace compute, on first sign-in for anyone who can sign in to Pawtograder.
     # allowSignups: true
+  # Add Coder's callback to the Pawtograder GitHub App first; coderd exits at startup without the client ID.
+  externalAuth:
+    github:
+      enabled: true
   coder:
     env:
       - name: CODER_PG_CONNECTION_URL

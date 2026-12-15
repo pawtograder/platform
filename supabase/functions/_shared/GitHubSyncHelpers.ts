@@ -731,7 +731,7 @@ export async function findStudentModifiedFiles(
   fromSha: string | null,
   paths: readonly string[],
   scope?: Sentry.Scope,
-  removedPaths: ReadonlySet<string> = new Set()
+  removedPaths?: ReadonlySet<string>
 ): Promise<Map<string, UnresolvedReason>> {
   const modified = new Map<string, UnresolvedReason>();
   if (paths.length === 0) return modified;
@@ -804,13 +804,14 @@ export async function findStudentModifiedFiles(
 
   for (const path of paths) {
     const verdict = classifyStudentFile(studentEntries.get(path), handoutEntries.get(path));
-    if (verdict !== "unmodified") {
-      modified.set(path, verdict);
-      continue;
-    }
-    // The path itself is clear. It can still be unreachable, when a file of the student's
-    // stands where one of its parent directories has to go -- unless the handout is what put
-    // that file there, which the handout tree is passed in to answer.
+    // A path can be unreachable, when a file of the student's stands where one of its parent
+    // directories has to go -- unless the handout is what put that file there, which the
+    // handout tree is passed in to answer.
+    //
+    // Asked BEFORE the path's own verdict is accepted. A path under a student's file is absent
+    // on their side, so it reads as "unmodified" or "deleted_in_your_repo", and the second is
+    // writable for a handout-owned path: writing `.github/workflows/grade.yml` where the student
+    // has a `.github/workflows` FILE replaces that file.
     //
     // A DELETION is never unreachable. The handout removing `foo/bar.ts` from a repository
     // where the student replaced `foo` with a file of their own asks for nothing: the path is
@@ -818,10 +819,11 @@ export async function findStudentModifiedFiles(
     // was already satisfied -- and the target-state recheck, which is handed the same paths,
     // reported it again, so a whole update could read as blocked over files nobody had to do
     // anything about.
-    if (removedPaths.has(path)) continue;
-    if (findBlockingAncestor(path, studentEntries, handoutEntries)) {
+    if (!removedPaths?.has(path) && findBlockingAncestor(path, studentEntries, handoutEntries, removedPaths)) {
       modified.set(path, "path_blocked_in_your_repo");
+      continue;
     }
+    if (verdict !== "unmodified") modified.set(path, verdict);
   }
   return modified;
 }

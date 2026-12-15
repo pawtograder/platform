@@ -1,4 +1,5 @@
 "use client";
+import { repoWebUrl, useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 
 import { Alert } from "@/components/ui/alert";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -14,9 +15,10 @@ import DownloadLink from "@/components/ui/download-link";
 import { GroupMemberSelectOption } from "@/components/ui/group-member-select-option";
 import Link from "@/components/ui/link";
 import Markdown from "@/components/ui/markdown";
-import MarkdownFilePreview, { isMarkdownFile } from "@/components/ui/markdown-file-preview";
+import MarkdownFilePreview from "@/components/ui/markdown-file-preview";
 import BinaryFilePreview from "@/components/ui/binary-file-preview";
 import ExamSubmissionRenderer from "@/components/ui/exam-submission-renderer";
+import { isMarkdownFile, pickDefaultView } from "@/lib/submissionFiles";
 import MessageInput from "@/components/ui/message-input";
 import NotFound from "@/components/ui/not-found";
 import PersonAvatar from "@/components/ui/person-avatar";
@@ -42,7 +44,9 @@ import {
   useRubricParts,
   useRubricWithParts
 } from "@/hooks/useAssignment";
-import { useIsGrader, useIsGraderOrInstructor, useIsInstructor } from "@/hooks/useClassProfiles";
+import { artifactCheckMessage } from "@/lib/artifactCheckMessage";
+import { useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
+import { useGradingPermissions } from "@/hooks/useGradingPermissions";
 import { generateSimpleDiff } from "@/lib/diffUtils";
 import { useAssignmentGroupWithMembers, useCourseController } from "@/hooks/useCourseController";
 import {
@@ -60,12 +64,16 @@ import {
   useSubmissionReviewOrGradingReview,
   useWritableSubmissionReviews
 } from "@/hooks/useSubmission";
-import { useActiveReviewAssignmentId, useActiveRubricId } from "@/hooks/useSubmissionReview";
+import { useActiveReviewAssignmentId, useActiveRubricId, useScrollToExamQuestion } from "@/hooks/useSubmissionReview";
 import { useStableDesktop } from "@/hooks/useStableDesktop";
 import { useUserProfile } from "@/hooks/useUserProfiles";
 import { getPrBaseFiles } from "@/lib/edgeFunctions";
 import { getStudentFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
-import { useFindTableControllerValue } from "@/lib/TableController";
+import {
+  useFindTableControllerValue,
+  useIsTableControllerReady,
+  useTableControllerTableValues
+} from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
 import {
   HydratedRubricCriteria,
@@ -510,8 +518,8 @@ function ArtifactCommentsForm({
   const finalSubmissionReviewId = reviewContext?.id ?? effectiveSubmissionReviewId;
   const releasedForWrite = finalSubmissionReviewId === reviewContext?.id ? Boolean(reviewContext?.released) : true;
   const isGraderOrInstructor = useIsGraderOrInstructor();
-  const isInstructor = useIsInstructor();
-  const isTaOnly = useIsGrader();
+  const { isLockedByRelease } = useGradingPermissions();
+  const lockedByRelease = isLockedByRelease(releasedForWrite);
   const [eventuallyVisible, setEventuallyVisible] = useState(true);
   const submissionController = useSubmissionController();
 
@@ -535,7 +543,7 @@ function ArtifactCommentsForm({
         toaster.error({
           title: "Could not save comment",
           description: getStudentFacingErrorMessage(error, {
-            releasedReviewGraderBlocked: isGraderOrInstructor && !isInstructor && isTaOnly && releasedForWrite
+            releasedReviewGraderBlocked: lockedByRelease
           })
         });
         throw error;
@@ -548,11 +556,19 @@ function ArtifactCommentsForm({
       releasedForWrite,
       eventuallyVisible,
       finalSubmissionReviewId,
-      isGraderOrInstructor,
-      isInstructor,
-      isTaOnly
+      lockedByRelease
     ]
   );
+
+  // Staff without release_grades can't comment on a released review (#1010).
+  if (lockedByRelease) {
+    return null;
+  }
+  // Staff comment only on a review they can write: the one they are assigned to, or a writable
+  // review. With neither, the grading review fallback would offer a save the database refuses.
+  if (isGraderOrInstructor && submissionReviewId === undefined) {
+    return null;
+  }
 
   return (
     <Box w="100%">
@@ -598,12 +614,23 @@ function ArtifactCheckPopover({
   const reviewContext = useSubmissionReviewOrGradingReview(effectiveSubmissionReviewId);
   const finalSubmissionReviewId = reviewContext?.id ?? effectiveSubmissionReviewId;
   const releasedForWrite = finalSubmissionReviewId === reviewContext?.id ? Boolean(reviewContext?.released) : true;
-  const isInstructor = useIsInstructor();
-  const isTaOnly = useIsGrader();
+  const { isLockedByRelease } = useGradingPermissions();
+  const lockedByRelease = isLockedByRelease(releasedForWrite);
   const rubric = useRubricWithParts(reviewContext?.rubric_id);
   const rubricCriteria = useRubricCriteriaByRubric(rubric?.id);
   const rubricChecks = useRubricChecksByRubric(rubric?.id);
   const rubricParts = useRubricParts(reviewContext?.rubric_id ?? null);
+  const assignmentController = useAssignmentController();
+  const rubricChecksReady = useIsTableControllerReady(assignmentController.rubricChecksController);
+  // For the line shown when the popover has nothing to offer (#1269). Read straight from the loaded
+  // controller and keyed on the review's own rubric_id: useRubricWithParts and useRubricChecksByRubric
+  // update in effects, so for a render or two after the review arrives they still describe "no rubric".
+  const reviewRubricId = reviewContext?.rubric_id ?? null;
+  const allRubricChecks = useTableControllerTableValues(assignmentController.rubricChecksController);
+  const reviewChecks = useMemo(
+    () => (reviewRubricId == null ? [] : allRubricChecks.filter((c) => c.rubric_id === reviewRubricId)),
+    [allRubricChecks, reviewRubricId]
+  );
   const assignmentGroupWithMembers = useAssignmentGroupWithMembers({
     assignment_group_id: submission.assignment_group_id ?? undefined
   });
@@ -649,6 +676,15 @@ function ArtifactCheckPopover({
       setSelectedSubOption(null);
     }
   }, [isOpen]);
+
+  // A selected check belongs to the review it was picked for. When the target review changes, or the
+  // release lock hides the popover, close it and drop the selection, so a check from one review's
+  // rubric is never saved to another review.
+  useEffect(() => {
+    setIsOpen(false);
+    setSelectedCheckOption(null);
+    setSelectedSubOption(null);
+  }, [finalSubmissionReviewId, lockedByRelease]);
 
   // Filter criteria that have annotation checks targeting artifacts
   const criteriaWithArtifactAnnotationChecks = useMemo(() => {
@@ -705,12 +741,33 @@ function ArtifactCheckPopover({
     })) as RubricCriteriaSelectGroupOption[];
   }, [criteriaWithArtifactAnnotationChecks, rubricChecks]);
 
+  // Staff annotate only a review they can write (see ArtifactCommentsForm), never the grading review
+  // as a fallback.
+  if (isGraderOrInstructor && submissionReviewId === undefined) {
+    return null;
+  }
+
   if (!criteriaOptions || criteriaOptions.length === 0) {
-    return (
+    const message = artifactCheckMessage({
+      // reviewContext is undefined until the review loads, and stays undefined when the viewer can't
+      // see the review (a student before release); then nothing is shown.
+      ready: reviewContext !== undefined && rubricChecksReady,
+      isStaff: isGraderOrInstructor,
+      hasRubric: reviewRubricId != null,
+      checkCount: reviewChecks.length,
+      hasArtifactChecks: reviewChecks.some((c) => c.is_annotation && c.annotation_target === "artifact"),
+      isExamArtifact: (artifact.data as { format?: string } | null)?.format === "exam_v1"
+    });
+    return message ? (
       <Text fontSize="sm" color="fg.muted">
-        No rubric checks available for this artifact.
+        {message}
       </Text>
-    );
+    ) : null;
+  }
+
+  // Staff without release_grades can't annotate a released review (#1010).
+  if (lockedByRelease) {
+    return null;
   }
 
   const selectComponentsConfig: SelectComponentsConfig<
@@ -861,8 +918,7 @@ function ArtifactCheckPopover({
                       toaster.error({
                         title: "Could not save annotation",
                         description: getStudentFacingErrorMessage(error, {
-                          releasedReviewGraderBlocked:
-                            isGraderOrInstructor && !isInstructor && isTaOnly && releasedForWrite
+                          releasedReviewGraderBlocked: lockedByRelease
                         })
                       });
                     }
@@ -902,6 +958,28 @@ function ArtifactWithComments({
     </Box>
   );
 }
+/**
+ * A paper exam's answer crops, each with a way to bring its rubric check into view in the grading
+ * sidebar (#1268), which scrolls on its own. Only questions the grading rubric has a check for get
+ * one: an auto-scored question has nothing to show.
+ */
+function ExamArtifact({ artifact }: { artifact: SubmissionArtifact }) {
+  const { assignment } = useAssignmentController();
+  const checks = useRubricChecksByRubric(assignment.grading_rubric_id);
+  const { setScrollToExamQuestionId } = useScrollToExamQuestion();
+  const checkedQuestionIds = useMemo(
+    () => new Set(checks.flatMap((c) => (c.exam_question_id == null ? [] : [c.exam_question_id]))),
+    [checks]
+  );
+  return (
+    <ExamSubmissionRenderer
+      artifact={artifact}
+      checkedQuestionIds={checkedQuestionIds}
+      onShowRubricCheck={setScrollToExamQuestionId}
+    />
+  );
+}
+
 function RenderedArtifact({ artifact, artifactKey }: { artifact: SubmissionArtifact; artifactKey: string }) {
   const [siteUrl, setSiteUrl] = useState<string | null>(null);
   const [signedUrl, setSignedUrl] = useState<string | null>(null);
@@ -1059,7 +1137,7 @@ function RenderedArtifact({ artifact, artifactKey }: { artifact: SubmissionArtif
     }
     return <Spinner />;
   } else if (artifact.data.format === "exam_v1") {
-    return <ExamSubmissionRenderer artifact={artifact} />;
+    return <ExamArtifact artifact={artifact} />;
   } else {
     return <>No preview available for artifacts of type {artifact.data.format}.</>;
   }
@@ -1229,6 +1307,7 @@ function PrDiffNotice({
    */
   children?: ReactNode;
 }) {
+  const repoHost = useRepoWebHost(useAssignmentController().assignment.git_provider);
   const base = submission.base_sha;
   const head = submission.head_sha;
   const submissionId = submission.id;
@@ -1281,7 +1360,7 @@ function PrDiffNotice({
   const baseShort = base!.substring(0, 7);
   const headShort = head!.substring(0, 7);
   const compareUrl = submission.repository
-    ? `https://github.com/${submission.repository}/compare/${base}...${head}`
+    ? repoWebUrl(repoHost, submission.repository, `/compare/${base}...${head}`)
     : null;
   // No diff to show inline: either the base fetch failed, returned nothing
   // (e.g. the upstream isn't fetchable / E2E mock), or there are simply no text
@@ -1521,19 +1600,8 @@ export default function FilesView() {
       ? selectedArtifactId
       : null;
 
-  // Default to a source-code file rather than whatever happens to be first: the embedded
-  // submission_files arrive in an unspecified order, and opening a markdown file shows its rendered
-  // *preview* (no code lines) — graders want to land on code. Pick deterministically by name so the
-  // default is stable across loads, preferring code over markdown/binary, falling back to the
-  // name-first file when there is no code file.
-  const filesByName = useMemo(
-    () => [...submissionFiles].sort((a: SubmissionFile, b: SubmissionFile) => a.name.localeCompare(b.name)),
-    [submissionFiles]
-  );
-  const defaultFileId =
-    (filesByName.find((file: SubmissionFile) => !file.is_binary && !isMarkdownFile(file.name)) ?? filesByName[0])?.id ??
-    null;
-  const defaultArtifactId = submissionArtifacts[0]?.id ?? null;
+  // With nothing in the URL: a paper exam's crops, else a code file, else the first artifact.
+  const defaultView = pickDefaultView(submissionFiles, submissionArtifacts);
   // Prefer file when both file_id and artifact_id are valid in the URL — checking
   // artifact first would null out the file and then artifact suppression would null both.
   const effectiveFileId =
@@ -1541,17 +1609,13 @@ export default function FilesView() {
       ? normalizedSelectedFileId
       : normalizedSelectedArtifactId !== null
         ? null
-        : defaultFileId !== null
-          ? defaultFileId
-          : null;
+        : defaultView.fileId;
   const effectiveArtifactId =
     normalizedSelectedFileId !== null
       ? null
       : normalizedSelectedArtifactId !== null
         ? normalizedSelectedArtifactId
-        : defaultFileId === null && defaultArtifactId !== null
-          ? defaultArtifactId
-          : null;
+        : defaultView.artifactId;
 
   const curFileIndex = submissionFiles.findIndex((file: SubmissionFile) => file.id === (effectiveFileId ?? -1));
   const selectedFile =

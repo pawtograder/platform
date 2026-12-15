@@ -98,7 +98,9 @@ jobs:
     # Untrusted refs get a throwaway GitHub-hosted VM, fail immediately, and
     # never reach the self-hosted E2E pool or a checkout of the PR.
     runs-on: ${{ needs.gate.outputs.trusted == 'true' && 'pawtograder-e2e' || 'ubuntu-latest' }}
-    timeout-minutes: 75
+    # A green run takes 63-67 min as of Dec 2026 (about 3,100 tests on 6 workers),
+    # so 75 left too little headroom for a slow node. Revisit with sharding.
+    timeout-minutes: 90
     permissions:
       contents: read
     outputs:

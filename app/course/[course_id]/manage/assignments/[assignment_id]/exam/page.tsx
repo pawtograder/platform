@@ -1,12 +1,14 @@
 "use client";
 
+import { ExamFeatureGate } from "./ExamFeatureGate";
+
 import { createClient } from "@/utils/supabase/client";
 import { Box, Button, Heading, HStack, Text, VStack } from "@chakra-ui/react";
 import NextLink from "next/link";
 import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 
-export default function ExamOverviewPage() {
+function ExamOverviewPageContent() {
   const { course_id, assignment_id } = useParams();
   const courseId = Number(course_id);
   const assignmentId = Number(assignment_id);
@@ -20,7 +22,7 @@ export default function ExamOverviewPage() {
       try {
         const { data, error } = await supabase
           .from("exams")
-          .select("status, num_pages")
+          .select("num_pages")
           .eq("assignment_id", assignmentId)
           .maybeSingle();
         if (!active) return;
@@ -29,7 +31,8 @@ export default function ExamOverviewPage() {
           return;
         }
         setStatus(
-          data ? `Template configured (${data.num_pages} page(s), status: ${data.status})` : "No exam template yet"
+          // exams.status is never moved off 'draft' (nothing writes 'ready'), so it is not shown (#1269).
+          data ? `Template configured: ${data.num_pages} page(s).` : "No exam template yet"
         );
       } catch {
         if (active) setStatus("Unable to load exam status");
@@ -62,5 +65,13 @@ export default function ExamOverviewPage() {
         </Button>
       </HStack>
     </VStack>
+  );
+}
+
+export default function ExamOverviewPage() {
+  return (
+    <ExamFeatureGate>
+      <ExamOverviewPageContent />
+    </ExamFeatureGate>
   );
 }

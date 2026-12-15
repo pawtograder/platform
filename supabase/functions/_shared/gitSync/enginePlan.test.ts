@@ -13,6 +13,7 @@ import { assert, assertEquals, assertMatch, assertRejects } from "jsr:@std/asser
 import { SYNC_COMMIT_SUBJECT_RE } from "../handoutSyncPush.ts";
 import {
   type CommitPlan,
+  mergeFileJobFailure,
   planHandoutSync,
   type PushOptions,
   type PushResult,
@@ -24,6 +25,7 @@ import {
   withSyncJob
 } from "./engine.ts";
 import { GitSyncError } from "./errors.ts";
+import type { GitResult } from "./runGit.ts";
 import { TemplateCache } from "./templateCache.ts";
 import {
   binary,
@@ -40,7 +42,9 @@ import {
   text,
   world,
   verdicts,
-  type World
+  type World,
+  wrapGit,
+  argvHas
 } from "./testFixtures.ts";
 
 const SKIP = await shouldSkipRealGit("enginePlan.test.ts");
@@ -943,11 +947,207 @@ gitTest("push refuses a plan this job did not build", async () => {
 });
 
 // ---------------------------------------------------------------------------------------------
+// Structural collisions, job-level merge-file failures and credentials (Codex R1)
+// ---------------------------------------------------------------------------------------------
+
+gitTest("a student's chmod of a file the handout turns into a directory keeps the file", async () => {
+  await GitFixture.with(async (fx) => {
+    const w = await world(fx, {
+      before: { config: "k=v\n", "m.txt": "1\n" },
+      after: { "config/settings.ts": "export {};\n", "m.txt": "2\n" },
+      // Same bytes, new mode: the student's, so `config` is skipped rather than removed.
+      student: (b) => ({ ...b, config: { content: "k=v\n", mode: "100755" } })
+    });
+    const p = commitPlan((await sync(fx, w.input)).plan);
+    assertEquals(verdicts(p.analysis.files), {
+      config: "removed content_differs skip",
+      "config/settings.ts": "added path_blocked_in_your_repo skip",
+      "m.txt": "modified - write"
+    });
+    const tree = await w.student.lsTree(p.commit);
+    assertEquals(tree.config?.split(" ").slice(0, 2), ["100755", "blob"]);
+    assertEquals(await w.student.show(p.commit, "config"), "k=v\n");
+    assertEquals(tree["config/settings.ts"], undefined);
+    assertEquals(await w.student.show(p.commit, "m.txt"), "2\n");
+    assertEquals(p.unresolved, [
+      { path: "config", reason: "content_differs" },
+      { path: "config/settings.ts", reason: "path_blocked_in_your_repo" }
+    ]);
+  });
+});
+
+gitTest("a handout-owned workflow is not written through a student's file at its parent", async () => {
+  const GRADE = ".github/workflows/grade.yml";
+  await GitFixture.with(async (fx) => {
+    const w = await world(fx, {
+      before: { [GRADE]: "on: push\n", "m.txt": "1\n" },
+      after: { [GRADE]: "on: [push]\n", "m.txt": "2\n" },
+      student: (b) => ({ ...omit(b, GRADE), ".github/workflows": "my notes, not a directory\n" })
+    });
+    const p = commitPlan((await sync(fx, w.input)).plan);
+    assertEquals(verdicts(p.analysis.files), {
+      [GRADE]: "modified path_blocked_in_your_repo skip",
+      "m.txt": "modified - write"
+    });
+    assertEquals(await w.student.show(p.commit, ".github/workflows"), "my notes, not a directory\n");
+    assertEquals((await w.student.lsTree(p.commit))[GRADE], undefined);
+    assertEquals(p.unresolved, [{ path: GRADE, reason: "path_blocked_in_your_repo" }]);
+  });
+});
+
+gitTest("a student symlink replacing a regular file is not text-merged into a new symlink target", async () => {
+  await GitFixture.with(async (fx) => {
+    // Student replaced regular file `ref.txt` with a symlink whose target bytes happen to equal
+    // the previous handout's blob. Updating `ref.txt` in the handout must leave the symlink alone
+    // rather than merging the new regular-file content into a mode-120000 symlink target.
+    const w = await world(fx, {
+      before: { "ref.txt": "target/path", "other.txt": "1\n" },
+      after: { "ref.txt": "updated file contents\n", "other.txt": "2\n" },
+      student: (b) => ({ ...b, "ref.txt": { content: "target/path", mode: "120000" } })
+    });
+    const p = commitPlan((await sync(fx, w.input)).plan);
+    const tree = await w.student.lsTree(p.commit);
+    assertEquals(tree["ref.txt"]?.split(" ").slice(0, 2), ["120000", "blob"]);
+    assertEquals(await w.student.show(p.commit, "ref.txt"), "target/path");
+    assertEquals(await w.student.show(p.commit, "other.txt"), "2\n");
+    assertEquals(p.unresolved, [{ path: "ref.txt", reason: "content_differs" }]);
+  });
+});
+
+/** A student edit that merges cleanly with the handout's change to `t.txt`. */
+async function mergeWorld(fx: GitFixture): Promise<World> {
+  return await world(fx, {
+    before: { "t.txt": TEXT_BEFORE, "w.txt": "1\n" },
+    after: { "t.txt": TEXT_AFTER, "w.txt": "2\n" },
+    student: (b) => ({ ...b, "t.txt": "student line\n" + TEXT_BEFORE })
+  });
+}
+
+gitTest("merge-file ENOSPC fails the job retryably and evicts idle caches, with no partial commit", async () => {
+  await GitFixture.with(async (fx) => {
+    const w = await mergeWorld(fx);
+    // Control: unwrapped, the same sync merges t.txt.
+    const control = commitPlan((await sync(fx, w.input)).plan);
+    assertEquals(control.unresolved, []);
+    assertEquals(await w.student.show(control.commit, "t.txt"), "student line\n" + TEXT_AFTER);
+    await w.student.deleteRef(branchRef(w));
+
+    const cache = new TemplateCache(fx.templatesDir);
+    const other = await fx.createRepo("org/other");
+    const O = await other.commitOn("main", { "o.txt": "o\n" });
+    await cache.ensureCommits("org/other", [O], { home: fx.root, remote: fx.remote(), log: () => {} });
+    const gitBinary = await wrapGit(
+      fx,
+      "git-merge-enospc",
+      `if ${argvHas("merge-file")}; then
+  echo "error: unable to create temporary file: No space left on device" >&2
+  echo "error: Could not write object file" >&2
+  exit 255
+fi`
+    );
+    const e = await assertRejects(
+      () => sync(fx, w.input, { templateCache: cache, testOnly: { git: { gitBinary } } }),
+      GitSyncError
+    );
+    assertEquals([e.kind, e.retryable], ["disk_full", true]);
+    assertEquals(await w.student.ref(branchRef(w)), null);
+    await assertRejects(() => Deno.stat(cache.dirFor("org/other")), Deno.errors.NotFound);
+    await assertRejects(() => Deno.stat(cache.dirFor(T)), Deno.errors.NotFound);
+  });
+});
+
+gitTest("merge-file that cannot write to the object store fails the job, not the file", async () => {
+  await GitFixture.with(async (fx) => {
+    const w = await mergeWorld(fx);
+    const gitBinary = await wrapGit(
+      fx,
+      "git-merge-eperm",
+      `if ${argvHas("merge-file")}; then
+  echo "error: insufficient permission for adding an object to repository database ./objects" >&2
+  echo "error: Could not write object file" >&2
+  exit 255
+fi`
+    );
+    const e = await assertRejects(() => sync(fx, w.input, { testOnly: { git: { gitBinary } } }), GitSyncError);
+    assertEquals([e.kind, e.retryable], ["git_failed", true]);
+    assertEquals(await w.student.ref(branchRef(w)), null);
+  });
+});
+
+Deno.test("mergeFileJobFailure: job-level causes throw, per-file causes degrade", () => {
+  const base: GitResult = {
+    op: "merge-file",
+    argv: [],
+    code: 0,
+    signal: null,
+    stdout: new Uint8Array(),
+    stderr: "",
+    timedOut: false,
+    aborted: false,
+    outputCapExceeded: null,
+    incompleteOutput: null,
+    durationMs: 1
+  };
+  const kind = (r: Partial<GitResult>) => mergeFileJobFailure({ ...base, ...r })?.kind ?? null;
+  // Per file: merged, conflicts, binary content, a per-file timeout, the output cap, a kill.
+  assertEquals(kind({}), null);
+  assertEquals(kind({ code: 3 }), null);
+  assertEquals(
+    kind({ code: 255, stderr: "error: Cannot merge binary files: student (ours) vs. handout (theirs)\n" }),
+    null
+  );
+  assertEquals(kind({ code: 137, signal: "SIGKILL", timedOut: true }), null);
+  assertEquals(kind({ code: 137, signal: "SIGKILL", outputCapExceeded: "stdout" }), null);
+  assertEquals(kind({ code: 137, signal: "SIGKILL" }), null);
+  // The job: the deadline, a cut-off pipe, a full disk, a store that cannot be written or read.
+  assertEquals(kind({ code: 137, signal: "SIGKILL", aborted: true }), "deadline_exceeded");
+  assertEquals(kind({ incompleteOutput: { stream: "stdout", cause: "read_error" } }), "output_incomplete");
+  assertEquals(kind({ code: 255, stderr: "error: unable to write file: No space left on device\n" }), "disk_full");
+  assertEquals(kind({ code: 255, stderr: "error: failed to insert into database\n" }), "git_failed");
+  assertEquals(kind({ code: 128, stderr: "fatal: unable to read blob object 0123\n" }), "git_failed");
+  assertEquals(kind({ code: 128, stderr: "fatal: Out of memory, malloc failed\n" }), "git_failed");
+});
+
+gitTest("template fetches carry only the template token; the student token stays with the student", async () => {
+  const header = (token: string) => `AUTHORIZATION: basic ${btoa(`x-access-token:${token}`)}`;
+  for (const templateToken of ["templatetoken456", undefined]) {
+    await GitFixture.with(async (fx) => {
+      const w = await world(fx, { before: { "a.txt": "a\n" }, after: { "a.txt": "b\n" } });
+      const log = `${fx.root}/auth.log`;
+      const gitBinary = await wrapGit(
+        fx,
+        "git-auth-log",
+        `printf '%s\\t%s\\n' "\${GIT_CONFIG_VALUE_0:-none}" "$*" >> '${log}'`
+      );
+      const { push } = await sync(fx, w.input, {
+        token: "studenttoken123",
+        templateToken,
+        testOnly: { git: { gitBinary } }
+      });
+      assertEquals(push?.pushed, true);
+      const calls = (await Deno.readTextFile(log))
+        .trim()
+        .split("\n")
+        .map((line) => line.split("\t"));
+      const to = (name: string) => calls.filter(([, argv]) => argv.includes(`file://${fx.remotePath(name)}`));
+      const templateCalls = to(T);
+      const studentCalls = to(R);
+      assert(templateCalls.length > 0 && studentCalls.length >= 3, JSON.stringify(calls.map(([, a]) => a)));
+      for (const [auth] of templateCalls) assertEquals(auth, templateToken ? header(templateToken) : "none");
+      for (const [auth] of studentCalls) assertEquals(auth, header("studenttoken123"));
+      assert(!calls.some(([auth, argv]) => auth === header("studenttoken123") && argv.includes(fx.remotePath(T))));
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
 // Memory (spec §2, plan WP2)
 //
 // Two bounds. GNU time's "Maximum resident set size" is the max of the measured process and the
 // largest child it waited for, so for this script it is max(Deno, largest git child): the 150 MB
-// bound covers the whole job. Deno's own peak, sampled inside the script with
+// bound covers the whole job. Where GNU time is not installed (GitHub's ubuntu-latest runners), a
+// three-line python3 runner reads the same kernel figure, `wait4`'s `ru_maxrss` for its reaped
+// children, and prints it in GNU time's format. Deno's own peak, sampled inside the script with
 // `Deno.memoryUsage().rss`, is held under 100 MB, which is the property the rewrite is for: file
 // content never enters the JS heap.
 // ---------------------------------------------------------------------------------------------
@@ -957,14 +1157,47 @@ const MEMORY_SCRIPT = new URL("./engineMemory.script.ts", import.meta.url).pathn
 const RSS_LIMIT_KB = 150 * 1024;
 const DENO_OWN_RSS_LIMIT_MB = 100;
 
-async function haveTime(): Promise<boolean> {
+/**
+ * Runs `argv`, then prints its peak RSS to stderr as GNU `time -v` does and exits with its status.
+ * `RUSAGE_CHILDREN` is what `wait4` returned for the reaped child, which already folds in the
+ * largest of that child's own reaped children: the number `time -v` reports. Linux reports it in
+ * KiB and macOS in bytes.
+ */
+const PYTHON_MAXRSS = [
+  "import resource, subprocess, sys",
+  "rc = subprocess.run(sys.argv[1:]).returncode",
+  "kb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss",
+  "kb = kb // 1024 if sys.platform == 'darwin' else kb",
+  "sys.stderr.write('Maximum resident set size (kbytes): %d\\n' % kb)",
+  "sys.exit(rc if rc >= 0 else 128 - rc)"
+].join("\n");
+
+/** Wraps a command so its peak RSS lands on stderr, or null when this host has no way to. */
+type RssRunner = (argv: string[]) => { command: string; args: string[] };
+
+async function findRssRunner(): Promise<{ name: string; wrap: RssRunner } | null> {
   try {
     await Deno.stat(TIME);
-    return true;
+    return { name: "time -v", wrap: (argv) => ({ command: TIME, args: ["-v", ...argv] }) };
   } catch {
-    return false;
+    // Not installed; try python3.
   }
+  try {
+    const probe = await new Deno.Command("python3", {
+      args: ["-c", "import resource"],
+      stdout: "null",
+      stderr: "null"
+    }).output();
+    if (probe.success) {
+      return { name: "python3 rusage", wrap: (argv) => ({ command: "python3", args: ["-c", PYTHON_MAXRSS, ...argv] }) };
+    }
+  } catch (e) {
+    if (!(e instanceof Deno.errors.NotFound)) throw e;
+  }
+  return null;
 }
+
+const RSS_RUNNER = await findRssRunner();
 
 /** Writes `bytes` of deterministic content to a file in 1 MiB chunks, never holding more. */
 async function writeLargeFile(path: string, bytes: number, kind: "ascii-ppm" | "binary", seed: number) {
@@ -997,7 +1230,7 @@ async function writeLargeFile(path: string, bytes: number, kind: "ascii-ppm" | "
 for (const scenario of ["hw-img1 (8.4 MB PPM + 11 x 2 MB)", "one 90 MB file"] as const) {
   Deno.test({
     name: `memory: ${scenario}: max(Deno, any git child) under 150 MB, Deno's own peak under 100 MB`,
-    ignore: SKIP || (!Deno.env.get("CI") && !(await haveTime())),
+    ignore: SKIP || RSS_RUNNER === null,
     fn: async () => {
       await GitFixture.with(async (fx) => {
         const files = `${fx.root}/files`;
@@ -1027,29 +1260,25 @@ for (const scenario of ["hw-img1 (8.4 MB PPM + 11 x 2 MB)", "one 90 MB file"] as
             templatesDir: fx.templatesDir
           })
         );
-        const out = await new Deno.Command(TIME, {
-          args: [
-            "-v",
-            Deno.execPath(),
-            "run",
-            "--no-check",
-            "--allow-read",
-            "--allow-write",
-            "--allow-run",
-            "--allow-env",
-            MEMORY_SCRIPT,
-            config
-          ],
-          stdout: "piped",
-          stderr: "piped"
-        }).output();
+        const { command, args } = RSS_RUNNER!.wrap([
+          Deno.execPath(),
+          "run",
+          "--no-check",
+          "--allow-read",
+          "--allow-write",
+          "--allow-run",
+          "--allow-env",
+          MEMORY_SCRIPT,
+          config
+        ]);
+        const out = await new Deno.Command(command, { args, stdout: "piped", stderr: "piped" }).output();
         const stderr = new TextDecoder().decode(out.stderr);
         const stdout = new TextDecoder().decode(out.stdout);
         assert(out.success, `memory script failed:\n${stdout}\n${stderr}`);
         const kb = Number(/Maximum resident set size \(kbytes\): (\d+)/.exec(stderr)?.[1]);
         const result = JSON.parse(stdout.trim().split("\n").at(-1)!);
         console.log(
-          `  ${scenario}: max(Deno, largest git child) RSS ${Math.round(kb / 1024)} MB (time -v); Deno's own peak RSS ${result.peakRssMb} MB (sampled)`
+          `  ${scenario}: max(Deno, largest git child) RSS ${Math.round(kb / 1024)} MB (${RSS_RUNNER!.name}); Deno's own peak RSS ${result.peakRssMb} MB (sampled)`
         );
         assertEquals(result.pushed, true);
         assertEquals(await w.student.ref(`refs/heads/sync-to-${w.H.slice(0, 7)}`), result.commit);

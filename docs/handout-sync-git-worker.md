@@ -32,6 +32,9 @@ Non-goals:
   `classifyHandoutDirection`, the `fork_merge_upstream` path). These move to the new worker
   unchanged.
 - Changing what a student sees (PR title, body, branch name, commit subject).
+- Forgejo repositories. Since #1425, `queue_repository_syncs` skips them (`skipped_forgejo_count`)
+  and `processEnvelope` drops any that was queued earlier, before the engine is chosen. Neither
+  queue carries them, and the git path speaks only GitHub.
 
 ## 3. Architecture
 
@@ -59,10 +62,10 @@ queue_repository_syncs()  ──pgmq.send──▶  handout_sync  ──▶  han
 
 | Setting          | Value                                                                                             | Why                                                                        |
 | ---------------- | ------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| Image            | `denoland/deno` + git ≥ 2.45, pinned                                                              | `merge-file --object-id` needs 2.43 or later                               |
+| Image            | `denoland/deno` + git ≥ 2.46, pinned                                                              | `cat-file` `%(objectmode)` (§5.4) needs 2.46                               |
 | Concurrency      | 2 jobs per pod, 2 replicas                                                                        | REST footprint is tiny; git is I/O-bound                                   |
 | Memory           | request 512 Mi / limit 1 Gi                                                                       | The JS heap holds metadata only; git children are bounded by pack settings |
-| Disk             | `emptyDir` with `sizeLimit: 20Gi` at `/work`                                                      | Template cache plus per-job scratch                                        |
+| Disk             | `emptyDir` with `sizeLimit: 20Gi` at `/work`, reserved per job (§8.5)                             | Template cache plus per-job scratch                                        |
 | VT               | 120 s, extended with `pgmq.set_vt` every 45 s while a job runs                                    | A dead pod's message is back within 2 min, not 480 s plus one VT           |
 | Job deadline     | 15 min hard, enforced with an `AbortController` that kills git children                           | A hung push cannot hold a slot                                             |
 | Read cap         | `read_ct > 5` → DLQ with the error recorded on the row                                            | Bounds a poison message to about 10 minutes                                |
@@ -83,6 +86,8 @@ Git config, set per invocation through `-c` by `runGit()` (§8.6), alongside the
 - `pack.threads=1`, `pack.windowMemory=64m`, `core.packedGitLimit=128m` and
   `core.bigFileThreshold=16m` keep the memory of git children flat.
 - `http.lowSpeedLimit=1000` with `http.lowSpeedTime=60` aborts a stalled transfer.
+- `gc.auto=0` and `maintenance.auto=false`: no git call starts a background `gc` or prunes
+  objects, in a job repo or in a template cache (§5.1).
 - `GIT_TERMINAL_PROMPT=0` is set in the environment.
 
 ## 4. Inputs
@@ -103,9 +108,12 @@ already the correct answer for both "descendant" and "rewritten".
 
 ## 5. Algorithm
 
-All work happens in a per-job bare repo `/work/jobs/<msg_id>.git`. Its
+All work happens in a per-delivery bare repo `/work/jobs/msg-<msg_id>.<random>.git`. Its
 `objects/info/alternates` points at the template cache `/work/templates/<owner>/<repo>.git`,
-so template objects are never copied. The job directory is removed in a `finally`.
+so template objects are never copied. The job directory is removed in a `finally`, and the
+worker sweeps leftovers from `/work/jobs` at startup. The random suffix matters: if a heartbeat
+misses the VT, the same message can be redelivered to the same pod while the first attempt still
+runs, and one attempt's cleanup must not delete the other's directory.
 
 ### 5.1 Fetch the handout (cached)
 
@@ -118,8 +126,14 @@ git -C $TCACHE cat-file -e $H^{commit} || git -C $TCACHE fetch --depth=1 --no-ta
   nothing is shared, which is fine. Because the mutex is the only writer, any `*.lock` file found
   in a cache dir while holding the mutex was left by a killed git. Delete it before fetching.
   Otherwise one SIGKILL leaves that template unfetchable until the pod restarts.
-- A cache dir is evicted by LRU when `/work` passes 70 % of `sizeLimit`. A pod restart wipes
-  it, which is also fine.
+- A job takes a lease on its template's cache before fetching and releases it in its
+  `finally`. A cache dir is evicted by LRU when `/work` passes 70 % of `sizeLimit`, but only if
+  it has no lease. Eviction checks the lease and deletes under the same per-template mutex that
+  fetches hold, so a job's fetch either recreates a cache that was just evicted or finds it
+  intact. A pod restart wipes the caches, which is also fine.
+- Nothing prunes objects inside a cache. `gc.auto=0` and `maintenance.auto=false` (§3.1) keep
+  every fetched `F` and `H` until the whole directory is evicted, which the lease prevents while
+  any job reads it.
 - If `F` can't be fetched (history rewritten and GC'd), the job is retryable, and terminal
   `handout_base_missing` once `retry_count` reaches 5. It does not fall back to the empty tree.
   Today a missing `F` also fails the sync (`getRepoTree` throws), and falling back would open a
@@ -145,7 +159,10 @@ git ls-remote $R_URL refs/heads/sync-to-${H:0:7}           # existing sync branc
 - If `S` can't be fetched (the student force-pushed it away and GitHub GC'd it), fall back to
   `S := head of main`, which is the documented null-baseline behavior, and tag
   `sync_baseline_unreachable`.
-- If the repo itself is missing (404), use the existing `TerminalSyncError` path.
+- If the repo is not found (404 from the §8.4 pre-check, or `Repository not found` from git,
+  which becomes `remote_repo_not_found`), the job is retryable on the generic path (§7). GitHub
+  returns the same answer when the installation has lost access, and a terminal result would
+  leave the sync blocked after access returns.
 - If the student repo has no `main` (it is empty, or its default branch has another name), fetching
   `main` fails with `couldn't find remote ref`. That is not the same as `S` being unfetchable.
   It is terminal `student_repo_has_no_main`, and it must not take the head fallback above.
@@ -202,13 +219,17 @@ need to be written, because only the handout's paths become index entries.
 ### 5.4 Classify (unchanged policy)
 
 ```
-git ls-tree -r -t -z --full-tree $S      → Map<path, TreeEntry>   (student at baseline)
-git ls-tree -r -t -z --full-tree $F|∅    → Map<path, TreeEntry>   (old handout)
+git cat-file -z --batch-check='%(objectmode) %(objecttype) %(objectname)'  < "$S:<p>\0…"   (student at baseline)
+git cat-file -z --batch-check=…                                             < "$F:<p>\0…"   (old handout; ∅ → all missing)
 ```
 
-`-t` includes tree entries, so `classifyStudentFile` and `findBlockingAncestor` see directories
-and submodules. A local listing is never truncated, so `pathsNeedingBlobLookup`, the lookup
-budget and the Redis tree cache all go away.
+The lookups cover each diff path and every ancestor directory of it, and nothing else. That is
+everything `classifyStudentFile`, `findBlockingAncestor` and `modeFor` read, and it includes
+directories and gitlinks. Paths go in on stdin, never argv (§8.1). The output grows with the
+diff, not with the repository, so a student tree with millions of entries cannot hit the stdout
+cap (§8.4). A local lookup is never truncated, so `pathsNeedingBlobLookup`, the lookup budget and
+the Redis tree cache all go away. A hermetic case builds a student tree whose full `ls-tree -r`
+listing exceeds the stdout cap and checks that the sync completes.
 
 For each diff path, the classification loop runs exactly as `findStudentModifiedFiles` does
 today: `classifyStudentFile(student.get(p), handout.get(p))`, then `findBlockingAncestor`
@@ -216,14 +237,14 @@ unless the path is in `removedPaths`. Then `decideFileAction(shape, reason)` for
 
 ### 5.5 Resolve each file to an index update
 
-| action          | condition          | index update                                                                                                                                                                                                                                                     | mode               |
-| --------------- | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
-| `noop`          |                    | none                                                                                                                                                                                                                                                             |                    |
-| `skip`          |                    | none (base supplies the student's file); add to `unresolved`                                                                                                                                                                                                     |                    |
-| `write`         | `removed`          | delete `p`                                                                                                                                                                                                                                                       |                    |
-| `write`         | handout-owned path | `H`'s entry for `p`                                                                                                                                                                                                                                              | `H`'s mode         |
-| `write`         | anything else      | `H`'s entry for `p`                                                                                                                                                                                                                                              | `modeFor` (§5.5.1) |
-| `attempt_patch` |                    | `git merge-file --object-id -L yours -L handout-before -L handout <S:p> <F:p> <H:p>`: exit 0 → the printed oid; exit > 0 (conflicts) → skip with `content_differs`; child killed by signal or exit < 0 → skip with `content_differs` and tag `merge_file_failed` | student's mode     |
+| action          | condition          | index update                                                                                                                                                                                    | mode               |
+| --------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
+| `noop`          |                    | none                                                                                                                                                                                            |                    |
+| `skip`          |                    | none (base supplies the student's file); add to `unresolved`                                                                                                                                    |                    |
+| `write`         | `removed`          | delete `p`                                                                                                                                                                                      |                    |
+| `write`         | handout-owned path | `H`'s entry for `p`                                                                                                                                                                             | `H`'s mode         |
+| `write`         | anything else      | `H`'s entry for `p`                                                                                                                                                                             | `modeFor` (§5.5.1) |
+| `attempt_patch` |                    | `git merge-file --object-id -L yours -L handout-before -L handout <S:p> <F:p> <H:p>`: exit 0 → the printed oid; exit 1–127 (conflict count) → skip with `content_differs`; exit 255 → see below | student's mode     |
 
 - `write` for a non-student file is simply the new handout blob. That is exactly what today's
   `applyPatch(base, patch)` produces when base equals the old handout, which is what
@@ -236,12 +257,17 @@ unless the path is in `removedPaths`. Then `decideFileAction(shape, reason)` for
   `HANDOUT_SYNC_MAX_MERGE_BYTES` (default 8 MiB, read with `cat-file -s`). Such a file is skipped
   with `content_differs` and tagged `merge_file_too_large`. A `merge-file` child that times out
   or is killed degrades that one file the same way. Neither ever fails the sync.
+- Exit 255 is git's error return, not a conflict count. If its stderr classifies as a job-level
+  failure (§7, for example `ENOSPC` or `unable to write` an object), the job fails with that
+  error and is retried, so a partial PR never advances the handout marker past a file that was
+  never attempted. Any other 255, such as binary content on the student's side, is deterministic
+  for those blobs and is skipped with `content_differs` and tagged `merge_file_failed`.
 
 #### 5.5.1 `modeFor`
 
 Ported verbatim: a student-owned file keeps its own mode, otherwise the handout's mode is used,
 otherwise whichever mode is known, otherwise `100644`. The student's mode comes from the
-baseline `ls-tree`.
+baseline lookup (§5.4).
 
 ### 5.6 Build the tree
 
@@ -255,10 +281,16 @@ TREE=$(git write-tree)
 
 - Removals go first so that a directory→file swap (the handout deleted `foo/*` and added `foo`)
   doesn't collide in the index. `--replace` handles the reverse case, file→directory.
-- If `TREE == tree(S)`, nothing survived. Go to `blockedByStudentChanges` (§6.3) and push
-  nothing. The current code creates the ref before examining any file and then has to delete
-  the empty branch with a compare-and-swap. Here no ref exists yet, so that whole cleanup path
+- If `TREE == tree(S)`, nothing survived. Push nothing and go to `blockedByStudentChanges`
+  (§6.3). The current code creates the ref before examining any file and then has to delete the
+  empty branch with a compare-and-swap. Here this attempt creates no ref, so that cleanup path
   disappears.
+- An earlier attempt may have pushed `B` and opened a PR, for example when its `merge-file`
+  finished and this attempt's timed out (§6.1). So before reporting blocked, if `X` exists and
+  passes the §5.8 ownership check, reconcile it: a PR merged at `X` is reported as merged (§5.9),
+  and an open PR at `X` is closed and `B` deleted under a lease on `X`. A foreign `X` is left
+  alone. Otherwise the blocked result would leave an open PR offering a file the row says was
+  left to the student.
 
 ### 5.7 Commit (deterministic)
 
@@ -334,7 +366,7 @@ One further fix is for idempotency:
 
 Every step is either read-only, content-addressed, or a compare-and-swap:
 
-- Fetches and `ls-tree` are read-only.
+- Fetches and `cat-file` lookups are read-only.
 - `merge-file` and `commit-tree` are deterministic.
 - The push is skipped when `X == COMMIT`, and otherwise leased.
 - The PR lookup comes before creation.
@@ -347,10 +379,11 @@ One input is not a pure function of the repository state: a `merge-file` that ti
 killed leaves its file to the student on that attempt, and a retry may merge it. The two
 attempts then build different commits. That is still safe. The retry finds the earlier attempt's
 commit on the branch, which is ours, and resets it under the lease after the safety check. The
-merge size cap is deterministic and does not cause this. With `S` null (the head stands in), a
-retry after `main` moved also builds a different commit, for the same reason and with the same
-outcome. `sync_data.phase` (`fetch | classify | push | pr | merge`) is written only for
-observability.
+merge size cap is deterministic and does not cause this. If the retry finds nothing to push, it
+reconciles the earlier attempt's branch and PR before reporting blocked (§5.6). With `S` null
+(the head stands in), a retry after `main` moved also builds a different commit, for the same
+reason and with the same outcome. `sync_data.phase` (`fetch | classify | push | pr | merge`) is
+written only for observability.
 
 ### 6.2 Matched pair
 
@@ -360,8 +393,8 @@ head that path read. Nothing new reads the head afterwards.
 ### 6.3 Blocked recheck
 
 `blockedByStudentChanges` keeps its logic. Its `findStudentModifiedFiles(head, H, paths)`
-becomes a local `ls-tree` of a depth-1 fetch of `main`, which §5.2 already fetched, against
-`H`'s tree.
+becomes the §5.4 lookups for those paths in the depth-1 fetch of `main`, which §5.2 already
+fetched, and in `H`'s tree.
 
 ### 6.4 Concurrency between jobs for the same repo
 
@@ -386,26 +419,27 @@ protects the branch.
 
 ## 7. Error taxonomy
 
-| Condition                                                              | Class                                          | Result                                                                           |
-| ---------------------------------------------------------------------- | ---------------------------------------------- | -------------------------------------------------------------------------------- |
-| Network or 5xx from GitHub, `git` exit with `RPC failed` / `early EOF` | retryable                                      | throw; redelivered after VT                                                      |
-| Push lease rejected                                                    | retryable, by redelivery                       | see below                                                                        |
-| `ENOSPC` on `/work`                                                    | retryable, by redelivery                       | evict the template cache; alert on the `disk_full` tag                           |
-| Job deadline hit                                                       | retryable, by redelivery                       | kill children; see below                                                         |
-| `git` stdout over 64 MiB or stderr over 1 MiB                          | retryable `output_cap_exceeded`, by redelivery | child killed; the error names the subcommand (§8.4)                              |
-| `H` unfetchable after 5 retries                                        | terminal `handout_revision_missing`            | `sync_blocked_at` set                                                            |
-| Push `GH001`                                                           | terminal `file_too_large`                      | names the path                                                                   |
-| Student repo has no `main`                                             | terminal `student_repo_has_no_main`            | §5.2                                                                             |
-| Handout diff has a non-UTF-8 path                                      | terminal `non_utf8_path`                       | §5.3; removing such a path is terminal too, since the index entry needs the path |
-| `F` unfetchable after 5 retries                                        | terminal `handout_base_missing`                | §5.1                                                                             |
-| HTTP 401/403 from git                                                  | retryable `auth_failed`                        | its own kind, so a revoked installation is visible in metrics                    |
-| Student or template repo over `HANDOUT_SYNC_MAX_REPO_KIB`              | terminal `repo_too_large`                      | checked before fetching (§8.4)                                                   |
-| `template_repo` is the solution repo                                   | terminal `template_is_solution_repo`           | §8.3                                                                             |
-| Repo name or SHA fails validation                                      | terminal `invalid_sync_input`                  | nothing is spawned (§8.1)                                                        |
-| Foreign commits on the sync branch                                     | terminal `sync_branch_not_ours` (existing)     | unchanged                                                                        |
-| Repo 404 / not granted, token creation fails                           | retryable, as today                            | REST flattens these into a retryable error too                                   |
-| `S` unfetchable                                                        | degraded, not an error                         | tagged; falls back to the current head (§5.2)                                    |
-| `merge-file` conflict / killed                                         | degraded, per file                             | file left to the student                                                         |
+| Condition                                                              | Class                                       | Result                                                                           |
+| ---------------------------------------------------------------------- | ------------------------------------------- | -------------------------------------------------------------------------------- |
+| Network or 5xx from GitHub, `git` exit with `RPC failed` / `early EOF` | retryable                                   | throw; redelivered after VT                                                      |
+| Push lease rejected                                                    | retryable, by redelivery                    | see below                                                                        |
+| `ENOSPC` on `/work`                                                    | retryable, by redelivery                    | evict the template cache; alert on the `disk_full` tag                           |
+| Job deadline hit                                                       | retryable, by redelivery                    | kill children; see below                                                         |
+| `H` unfetchable after 5 retries                                        | terminal `handout_revision_missing`         | `sync_blocked_at` set                                                            |
+| Push `GH001`                                                           | terminal `file_too_large`                   | names the path                                                                   |
+| Student repo has no `main`                                             | terminal `student_repo_has_no_main`         | §5.2                                                                             |
+| Handout diff has a non-UTF-8 path                                      | terminal `non_utf8_path`                    | §5.3; removing such a path is terminal too, since the index entry needs the path |
+| `F` unfetchable after 5 retries                                        | terminal `handout_base_missing`             | §5.1                                                                             |
+| HTTP 401/403 from git                                                  | retryable `auth_failed`                     | its own kind, so a revoked installation is visible in metrics                    |
+| Student or template repo over `HANDOUT_SYNC_MAX_REPO_KIB`              | terminal `repo_too_large`                   | checked before fetching (§8.4)                                                   |
+| `template_repo` is the solution repo                                   | terminal `template_is_solution_repo`        | §8.3                                                                             |
+| Repo name or SHA fails validation                                      | terminal `invalid_sync_input`               | nothing is spawned (§8.1)                                                        |
+| `git` stdout over 64 MiB or stderr over 1 MiB                          | terminal `git_output_too_large`             | child killed; names the subcommand. Deterministic for fixed inputs (§8.4)        |
+| `merge-file` exit 255 with a job-level stderr (`ENOSPC`, object write) | that error's class, usually `disk_full`     | the job fails; the file is not skipped (§5.5)                                    |
+| Foreign commits on the sync branch                                     | terminal `sync_branch_not_ours` (existing)  | unchanged                                                                        |
+| Repo 404 / not granted, token creation fails                           | retryable `remote_repo_not_found`, as today | REST flattens these into a retryable error too (§5.2)                            |
+| `S` unfetchable                                                        | degraded, not an error                      | tagged; falls back to the current head (§5.2)                                    |
+| `merge-file` conflict / killed / deterministic 255                     | degraded, per file                          | file left to the student (§5.5)                                                  |
 
 Terminal errors flow through the existing `TerminalSyncError` → `terminal_reason` path, so the
 handler records them without pausing the org.
@@ -417,10 +451,9 @@ GitHub's health:
   `auth_failed` and `remote_repo_not_found`. These are GitHub-health signals, so pausing the
   org's syncs is the right response, as it is for the REST path today.
 - **Redelivery** is used for every failure local to one job: `deadline_exceeded`, `disk_full`,
-  `lease_rejected`, `reset_check_mismatch`, `spawn_failed`, `output_cap_exceeded`, `git_failed`
-  and `timeout`. The git path returns `SyncResult.redeliver_kind`. The handler writes one
-  guarded `sync_data` error note and returns without archiving, and the message comes back
-  after one VT. The read cap then dead-letters a job that keeps failing. One slow or oversized
+  `lease_rejected`, `reset_check_mismatch`, `spawn_failed`, `git_failed` and `timeout`. The git
+  path returns `SyncResult.redeliver_kind`. The handler writes one guarded `sync_data` error
+  note and returns without archiving, and the message comes back after one VT. The read cap then dead-letters a job that keeps failing. One slow or oversized
   repository must not pause handout delivery for its whole org.
 
 ## 8. Security
@@ -484,9 +517,11 @@ permissions)` (new, `GitHubWrapper.ts`) calls `POST /app/installations/{id}/acce
   no object unique to student B reaches A's remote.
 - **The template must not be the grader.** If `template_repo` is ever misconfigured to the
   solution/grader repo, every sync pushes hidden tests into every student repo. The worker
-  compares `template_repo` case-insensitively against `autograder.grader_repo` for the
-  assignment (`autograder.id` is the assignment id) and against the class's resolved
-  `solution_template_repo`. A match is terminal `template_is_solution_repo`.
+  compares `template_repo` case-insensitively against every `autograder.grader_repo`, in any
+  assignment of any class, and against the class's resolved `solution_template_repo`. A match is
+  terminal `template_is_solution_repo`. Checking only this assignment's grader would miss a
+  template pointed at another assignment's grader, which `inherit_from_source` makes easy. A
+  test configures assignment A's template as assignment B's grader repo and expects the refusal.
 - **Commit spoofing does not escalate.** A student can set their commit email to the bot's
   noreply address so that `isOurSyncCommit` reads their commit as ours, and a later sync resets
   over it. The only branch at risk is their own, and the REST check has the same exposure today.
@@ -498,12 +533,15 @@ permissions)` (new, `GitHubWrapper.ts`) calls `POST /app/installations/{id}/acce
   2 GiB) is terminal `repo_too_large`. Without the check, a 10 GB commit fills `/work`, returns
   ENOSPC and retries forever. GitHub's `size` approximates the packed size, so the ceiling is a
   coarse guard and `/work` keeps headroom above it.
-- **Timeouts per git child.** Fetch and push get 10 min. `merge-file`, `ls-tree`, `diff-tree`
+- **Timeouts per git child.** Fetch and push get 10 min. `merge-file`, `cat-file`, `diff-tree`
   and `update-index` get 60 s each. A timeout on `merge-file` degrades that one file (§5.5).
   Anywhere else it fails the job as retryable, bounded by the job deadline and the read cap
   (§3.1).
 - **Bounded output.** `runGit()` caps captured stdout at 64 MiB and stderr at 1 MiB and kills
-  the child past either. The largest legitimate stdout is an `ls-tree -r` of a large repo.
+  the child past either. No captured output grows with the size of the repository: §5.4 looks
+  up only the diff's paths, and the largest legitimate stdout is the `diff-tree` of a handout
+  revision. A cap hit is therefore terminal `git_output_too_large` (§7), not retried until the
+  read cap.
 
 ### 8.5 Pod hardening
 
@@ -511,20 +549,30 @@ permissions)` (new, `GitHubWrapper.ts`) calls `POST /app/installations/{id}/acce
   `/tmp` writable, `capabilities.drop: [ALL]`, `allowPrivilegeEscalation: false`,
   `seccompProfile: RuntimeDefault`.
 - `automountServiceAccountToken: false`. The worker needs no Kubernetes API.
-- **Egress.** The pod may reach Kong (PostgREST), Redis and GitHub on 443, and nothing else. The
-  chart ships plain `NetworkPolicy`, which cannot match on hostnames. So the GitHub rule is
-  "443 to anything outside the cluster CIDRs", and in-cluster egress is limited to Kong and
-  Redis. If the prod cluster's Cilium supports `toFQDNs`, a `CiliumNetworkPolicy` narrows that to
-  `github.com`, `api.github.com` and `codeload.github.com`. Decide when writing the chart (§11).
+- **Egress.** The pod may reach the cluster DNS resolver on UDP and TCP 53, Kong (PostgREST),
+  Redis, and GitHub on 443, and nothing else. The chart ships plain `NetworkPolicy`, which cannot
+  match on hostnames. So the GitHub rule is "443 to anything outside the cluster CIDRs", and
+  in-cluster egress is limited to DNS, Kong and Redis. If the prod cluster's Cilium supports
+  `toFQDNs`, a `CiliumNetworkPolicy` narrows that to `github.com`, `api.github.com` and
+  `codeload.github.com`. Its DNS rule must also carry a `dns` L7 rule, because `toFQDNs` learns
+  addresses only from lookups that pass through Cilium's DNS proxy. Both options allow port 53.
 - **Disk.** Each pod gets its own `emptyDir` with a `sizeLimit`, so exceeding it evicts this pod,
-  not a neighbor.
+  not a neighbor. The chart sets the pod's `ephemeral-storage` request to the sum of its
+  `emptyDir` limits, so the scheduler reserves that space on the node.
+- **Per-job reservation.** The pod-wide limit does not stop two jobs from filling `/work`
+  together. After the §8.4 size check, a job reserves `2 × (student KiB + template KiB)` (the
+  template term is dropped when its cache already holds `H`) against an in-process ledger. It is
+  admitted only if current `/work` usage plus the other jobs' outstanding reservations plus its
+  own fits under `sizeLimit`, after evicting idle caches. Otherwise it fails retryable
+  `disk_full` before any fetch and is redelivered. The reservation is released in the job's
+  `finally`.
 
 ### 8.6 `runGit()`
 
 The only code path that spawns git. Each call:
 
 1. Takes a typed request, never a raw argv. Each subcommand the engine uses (`fetch`,
-   `ls-remote`, `push`, `diff-tree`, `ls-tree`, `merge-file`, `read-tree`, `update-index`,
+   `ls-remote`, `push`, `diff-tree`, `merge-file`, `read-tree`, `update-index`,
    `write-tree`, `commit-tree`, `cat-file`, `init`, `count-objects`) has its own builder, and
    validates repo names and SHAs per §8.1 before building argv.
 2. Prepends `-c` flags for every config in §3.1 and §8.1: `core.hooksPath=/dev/null`,
@@ -563,7 +611,10 @@ current `GitHubSyncHelpers.test.ts` and `syncConflictGuard.test.ts` comments:
 
 ### 9.2 Unit tests kept
 
-`syncConflictGuard.test.ts` runs unchanged. The policy is the same module.
+Until Phase 3, `syncConflictGuard.test.ts` runs unchanged. The policy is the same module. Phase
+3 deletes four exports that the test imports (§10.1), so it removes the cases for
+`pathsNeedingBlobLookup`, `encodeRepoTree`, `decodeRepoTree` and `REPO_TREE_CACHE_VERSION`, and
+keeps every case for `classifyStudentFile`, `findBlockingAncestor` and `decideFileAction`.
 
 ### 9.3 Staging acceptance (before any prod routing)
 
@@ -591,7 +642,10 @@ current `GitHubSyncHelpers.test.ts` and `syncConflictGuard.test.ts` comments:
    always runs the REST path, and the worker on `handout_sync` always runs git. Messages already
    in `async_calls` keep draining on the edge path.
 3. **Phase 2:** turn it on for staging and run §9.3. In prod, run shadow mode, then flip the
-   switch.
+   switch. Dedupe is per revision, so an older REST job and a newer git job for the same repo
+   can both exist, and the older one can overwrite the newer one's sync state. The cutover
+   therefore drains `async_calls` of `sync_repo_to_handout` messages, pending and in flight,
+   before the git worker processes anything (build plan S5).
    Add `PawtograderQueueOldestMessageAging` for `handout_sync`, keyed on drain rate, not oldest
    age alone ([[async-queue-aging-alert-bulk-release]]).
 4. **Phase 3:** delete the REST content path (§10.1) once `async_calls` holds no

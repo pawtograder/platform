@@ -22,11 +22,34 @@ data:
   CODER_TELEMETRY_ENABLE: "false"
   CODER_OAUTH2_GITHUB_DEFAULT_PROVIDER_ENABLE: "false"
   CODER_OAUTH2_GITHUB_ALLOW_SIGNUPS: "false"
+  # Caps the lifetime an admin may ask for when minting a token; the edge functions' CODER_API_TOKEN
+  # is one such token. The default is 168h, so a token minted without a longer cap expires in a week
+  # and every "Open in Coder" then fails (#1357 follow-up).
+  CODER_MAX_ADMIN_TOKEN_LIFETIME: {{ .Values.coder.maxAdminTokenLifetime | quote }}
   {{- if .Values.coder.oidc.enabled }}
   CODER_OIDC_ISSUER_URL: "{{ include "pawtograder.api.url" . }}/auth/v1"
   CODER_OIDC_SCOPES: "openid,profile,email"
   CODER_OIDC_ALLOW_SIGNUPS: {{ .Values.coder.oidc.allowSignups | quote }}
   CODER_OIDC_SIGN_IN_TEXT: {{ .Values.coder.oidc.signInText | quote }}
+  # Coder finds a first sign-in's user by email. Pawtograder creates each Coder user with
+  # <auth user id>@coder.pawtograder.invalid, and GoTrue's access token hook puts the same address
+  # in coder_email, so a real email that moved to another account can't pick the user (#1222).
+  # Coder reads that claim only from the access token, and only with userinfo off.
+  CODER_OIDC_EMAIL_FIELD: "coder_email"
+  CODER_OIDC_EMAIL_DOMAIN: "coder.pawtograder.invalid"
+  CODER_OIDC_IGNORE_USERINFO: "true"
+  CODER_OIDC_ACCESS_TOKEN_CLAIMS: "true"
+  # With the email claim missing, Coder would take the username claim as the email if it parses as
+  # one, and preferred_username is user metadata the user can set. `sub` never parses.
+  CODER_OIDC_USERNAME_FIELD: "sub"
+  {{- end }}
+  {{- with .Values.coder.externalAuth.github }}
+  {{- if .enabled }}
+  CODER_EXTERNAL_AUTH_0_ID: {{ .id | quote }}
+  {{- /* Coder defaults this type's auth, token, validate and regex settings to github.com's. */}}
+  CODER_EXTERNAL_AUTH_0_TYPE: "github"
+  CODER_EXTERNAL_AUTH_0_DISPLAY_NAME: {{ .displayName | quote }}
+  {{- end }}
   {{- end }}
 ---
 {{- end }}
