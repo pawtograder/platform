@@ -99,7 +99,12 @@ export default function AutograderPage() {
     // Letting `reset` apply it snapped the radio back to the old setting after a
     // successful save, and the next save then wrote that stale value back to the DB
     // and pushed grade.yml into the handout again.
-    reset({ ...data, assignments: { ...data.assignments, has_autograder: savedHasAutograder.current } });
+    // keepDirtyValues preserves any edits the instructor is making (e.g. submission limits or
+    // toggling the autograder) if a background setup completion triggers a query refetch.
+    reset(
+      { ...data, assignments: { ...data.assignments, has_autograder: savedHasAutograder.current } },
+      { keepDirtyValues: true }
+    );
   }, [query?.data?.data, reset, assignment_id]);
 
   const onSubmit = useCallback(

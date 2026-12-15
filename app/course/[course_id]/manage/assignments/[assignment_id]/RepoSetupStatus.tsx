@@ -176,15 +176,23 @@ function RetrySetupButton({
           description: "The handout repository has been created on Forgejo."
         });
       } else {
-        const { error } = await client.rpc("retry_assignment_repo_setup", {
+        const { data: msgId, error } = await client.rpc("retry_assignment_repo_setup", {
           p_assignment_id: assignmentId,
           p_kind: kind
         });
         if (error) throw error;
-        toaster.success({
-          title: "Setup re-queued",
-          description: `The ${KIND_LABEL[kind].toLowerCase()} will be created in the background. This page updates on its own.`
-        });
+        if (msgId === null) {
+          toaster.create({
+            title: "Setup was not queued",
+            description: `The ${KIND_LABEL[kind].toLowerCase()} could not be queued. Check the status message below for the reason.`,
+            type: "warning"
+          });
+        } else {
+          toaster.success({
+            title: "Setup re-queued",
+            description: `The ${KIND_LABEL[kind].toLowerCase()} will be created in the background. This page updates on its own.`
+          });
+        }
       }
       await controller?.refetchAll();
     } catch (e) {

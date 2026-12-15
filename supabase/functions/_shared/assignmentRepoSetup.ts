@@ -38,6 +38,8 @@ import type { Database, Json } from "./SupabaseTypes.d.ts";
 import { resolveHandoutRepoAction, type HandoutSourceAssignment } from "./handoutRepoStrategy.ts";
 import { shouldSkipRealGithubForE2eFixture } from "./e2eGithubGuard.ts";
 import { describeHandoutSeedResult, seedHandoutFileHashes } from "./handoutFileHashes.ts";
+import { calculateTotalAutograderPoints } from "./pawtograderYmlHelpers.ts";
+import type { PawtograderConfig } from "./PawtograderYml.d.ts";
 
 export type AssignmentRepoKind = Database["public"]["Enums"]["assignment_repo_kind"];
 
@@ -570,6 +572,26 @@ export async function setupSolutionRepo(opts: AssignmentRepoSetupOptions): Promi
   const solutionFullName = `${solutionRepoOrg}/${solutionRepoName}`;
   scope.setTag("solution_repo", solutionFullName);
 
+  // An instructor (especially on a Forgejo assignment) can point the assignment at an existing
+  // GitHub grader repo on the Autograder page while this background job is queued. Respect a
+  // different manually configured grader_repo rather than creating and overwriting it.
+  const { data: existingAutograder, error: existingAutograderError } = await adminSupabase
+    .from("autograder")
+    .select("grader_repo")
+    .eq("id", assignmentId)
+    .maybeSingle();
+  if (existingAutograderError) throw existingAutograderError;
+  if (existingAutograder?.grader_repo && existingAutograder.grader_repo !== solutionFullName) {
+    const [existingOrg, existingRepo] = existingAutograder.grader_repo.split("/");
+    return {
+      state: "ready",
+      repo_full_name: existingAutograder.grader_repo,
+      response: { repo_name: existingRepo ?? null, org_name: existingOrg ?? null, already_configured: true }
+    };
+  }
+
+  const graderWriteGuard = `grader_repo.is.null,grader_repo.eq."${solutionFullName.replace(/"/g, '\\"')}"`;
+
   // E2E fixtures must never hit real GitHub. The grader_repo pointer is still written: fixtures
   // and the pages they exercise key off it, and no repository exists to contradict it. The config
   // is not, since it would have to be read from GitHub.
@@ -580,11 +602,30 @@ export async function setupSolutionRepo(opts: AssignmentRepoSetupOptions): Promi
       repoName: solutionRepoName
     })
   ) {
-    const { error } = await adminSupabase
+    const { data: updated, error } = await adminSupabase
       .from("autograder")
       .update({ grader_repo: solutionFullName })
-      .eq("id", assignmentId);
+      .eq("id", assignmentId)
+      .or(graderWriteGuard)
+      .select("id");
     if (error) throw error;
+    if (!updated?.length) {
+      const { data: current, error: currentError } = await adminSupabase
+        .from("autograder")
+        .select("grader_repo")
+        .eq("id", assignmentId)
+        .maybeSingle();
+      if (currentError) throw currentError;
+      if (current?.grader_repo) {
+        const [existingOrg, existingRepo] = current.grader_repo.split("/");
+        return {
+          state: "ready",
+          repo_full_name: current.grader_repo,
+          response: { repo_name: existingRepo ?? null, org_name: existingOrg ?? null, already_configured: true }
+        };
+      }
+      return notFound(assignmentId);
+    }
     return {
       state: "skipped",
       repo_full_name: solutionFullName,
@@ -628,20 +669,59 @@ export async function setupSolutionRepo(opts: AssignmentRepoSetupOptions): Promi
 
   if ((await recheckRepoConfig(opts, planned)) === "disabled")
     return { ...NO_LONGER_WANTED, repo_full_name: solutionFullName };
-  const { error: pointerError } = await adminSupabase
+  const { data: updatedAutograder, error: pointerError } = await adminSupabase
     .from("autograder")
     .update({
       grader_repo: solutionFullName,
       config,
       ...(headSha ? { latest_autograder_sha: headSha } : {})
     })
-    .eq("id", assignmentId);
+    .eq("id", assignmentId)
+    .or(graderWriteGuard)
+    .select("id");
   if (pointerError) {
     // The config is what every submission is graded against, and the pointer is what tells the
     // push webhook this repository belongs to the assignment. Reporting success without them is
     // exactly the state this job exists to prevent.
     Sentry.captureException(pointerError, scope);
     throw pointerError;
+  }
+  if (!updatedAutograder?.length) {
+    // Either an instructor configured a different grader_repo while createRepo ran, or the
+    // assignment was deleted. Never overwrite a manually configured grader repository.
+    const { data: current, error: currentError } = await adminSupabase
+      .from("autograder")
+      .select("grader_repo")
+      .eq("id", assignmentId)
+      .maybeSingle();
+    if (currentError) throw currentError;
+    if (current?.grader_repo) {
+      const [existingOrg, existingRepo] = current.grader_repo.split("/");
+      return {
+        state: "ready",
+        repo_full_name: current.grader_repo,
+        response: { repo_name: existingRepo ?? null, org_name: existingOrg ?? null, already_configured: true }
+      };
+    }
+    return notFound(assignmentId);
+  }
+
+  // Because grader_repo is written after repository creation, the initial push webhook cannot
+  // attribute the generated commit to this assignment. Mirror handlePushToGraderSolution by
+  // persisting assignments.autograder_points from the parsed pawtograder.yml so courses with a
+  // non-empty solution template start with accurate point totals.
+  const rawGradedParts = (config as Record<string, unknown>).gradedParts;
+  const totalAutograderPoints = Array.isArray(rawGradedParts)
+    ? calculateTotalAutograderPoints(config as unknown as PawtograderConfig)
+    : 0;
+  scope.setTag("total_autograder_points", totalAutograderPoints.toString());
+  const { error: pointsError } = await adminSupabase
+    .from("assignments")
+    .update({ autograder_points: totalAutograderPoints })
+    .eq("id", assignmentId);
+  if (pointsError) {
+    Sentry.captureException(pointsError, scope);
+    throw pointsError;
   }
 
   // Seed the handout's file hashes now that submissionFiles is known. Needs the handout's

@@ -603,7 +603,13 @@ begin
          completed_at = coalesce(public.assignment_repo_setup.completed_at, now()),
          last_error = null,
          last_error_at = null
-   where public.assignment_repo_setup.state in ('queued', 'failed', 'skipped')
+   where (
+     public.assignment_repo_setup.state in ('queued', 'failed', 'skipped')
+     or (
+       public.assignment_repo_setup.state = 'ready'
+       and public.assignment_repo_setup.repo_full_name is distinct from excluded.repo_full_name
+     )
+   )
      and (public.assignment_repo_setup.claimed_until is null or public.assignment_repo_setup.claimed_until < now());
 end;
 $$;

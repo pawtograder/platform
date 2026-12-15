@@ -60,6 +60,8 @@ function fakeSupabase(opts: {
   assignment: Row | null;
   /** Other assignment rows, by id (a fork's source). */
   otherAssignments?: Record<number, Row>;
+  /** Mutable autograder row; defaults to `{ id: 7, grader_repo: null, config: opts.config ?? null }`. */
+  autograder?: Row;
   config?: unknown;
   failUpdateOn?: string;
   /** Successive answers from claim_assignment_repo_setup; true once exhausted. */
@@ -67,12 +69,18 @@ function fakeSupabase(opts: {
   /** What a read of assignment_repo_setup returns. */
   setupRow?: Row | null;
 }) {
+  const autograderRow: Row = opts.autograder ?? {
+    id: opts.assignment?.id ?? 7,
+    grader_repo: null,
+    config: opts.config ?? null
+  };
   const rpcCalls: { name: string; args: unknown }[] = [];
   const writes: Write[] = [];
   const log: string[] = [];
   const from = (table: string) => {
     let op: "select" | "update" | "upsert" = "select";
     let values: Row = {};
+    let orFilter: string | null = null;
     const filters: [string, unknown][] = [];
     const builder = {
       select: () => builder,
@@ -92,6 +100,10 @@ function fakeSupabase(opts: {
         filters.push([col, val]);
         return builder;
       },
+      or: (expr: string) => {
+        orFilter = expr;
+        return builder;
+      },
       maybeSingle: () => {
         if (table === "assignments") {
           const id = filters.find(([col]) => col === "id")?.[1] as number | undefined;
@@ -103,15 +115,29 @@ function fakeSupabase(opts: {
           return Promise.resolve({ data: row, error: null });
         }
         if (table === "assignment_repo_setup") return Promise.resolve({ data: opts.setupRow ?? null, error: null });
-        if (table === "autograder") return Promise.resolve({ data: { config: opts.config ?? null }, error: null });
+        if (table === "autograder") return Promise.resolve({ data: { ...autograderRow }, error: null });
         return Promise.resolve({ data: null, error: null });
       },
       then: (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) => {
         if (op !== "update") return Promise.resolve({ data: null, error: null }).then(resolve, reject);
+        const error = opts.failUpdateOn === table ? { message: `update ${table} failed`, code: "XX000" } : null;
+        if (error) {
+          writes.push({ table, op, values, filters });
+          log.push(`update:${table}`);
+          return Promise.resolve({ data: null, error }).then(resolve, reject);
+        }
+        if (table === "autograder" && orFilter) {
+          const currentGrader = autograderRow.grader_repo as string | null;
+          const match = orFilter.match(/grader_repo\.eq\."([^"]+)"/);
+          const expected = match?.[1] ?? null;
+          if (currentGrader !== null && currentGrader !== expected) {
+            return Promise.resolve({ data: [], error: null }).then(resolve, reject);
+          }
+          Object.assign(autograderRow, values);
+        }
         writes.push({ table, op, values, filters });
         log.push(`update:${table}`);
-        const error = opts.failUpdateOn === table ? { message: `update ${table} failed`, code: "XX000" } : null;
-        return Promise.resolve({ error }).then(resolve, reject);
+        return Promise.resolve({ data: [{ id: opts.assignment?.id ?? 7 }], error: null }).then(resolve, reject);
       }
     };
     return builder;
@@ -646,4 +672,73 @@ Deno.test("solution: Forgejo assignment creates GitHub grader repo and skips Git
     [],
     "Forgejo handouts are not fetched through the GitHub API"
   );
+});
+
+Deno.test("solution: calculates and persists assignments.autograder_points from pawtograder.yml", async () => {
+  const db = fakeSupabase({ assignment: assignmentRow() });
+  const gh = fakeGithub(db.log, {
+    getFileFromRepo: () => ({
+      content: [
+        "grader: overlay",
+        "gradedParts:",
+        "  - name: Part 1",
+        "    gradedUnits:",
+        "      - name: Regular",
+        "        tests: ['FooTest']",
+        "        testCount: 2",
+        "        points: 30",
+        "      - name: Mutation",
+        "        locations: ['src/Foo.java']",
+        "        linearScoring:",
+        "          points: 20",
+        "submissionFiles:",
+        "  files: ['src/**/*.java']",
+        "  testFiles: []"
+      ].join("\n")
+    })
+  });
+  await setupSolutionRepo({ adminSupabase: db.client, assignmentId: 7, scope: scope(), github: gh.github });
+  const pointsWrite = db.writes.find((w) => w.table === "assignments" && "autograder_points" in w.values);
+  assertEquals(pointsWrite?.values.autograder_points, 50);
+});
+
+Deno.test("solution: preserves a manually configured grader_repo instead of creating or overwriting it", async () => {
+  // Configured before the job starts: never calls GitHub.
+  const dbBefore = fakeSupabase({
+    assignment: assignmentRow({ git_provider: "forgejo" }),
+    autograder: { id: 7, grader_repo: "neu-org/custom-grader", config: { grader: "overlay" } }
+  });
+  const ghBefore = fakeGithub(dbBefore.log);
+  const resBefore = await setupSolutionRepo({
+    adminSupabase: dbBefore.client,
+    assignmentId: 7,
+    scope: scope(),
+    github: ghBefore.github
+  });
+  assertEquals(resBefore.state, "ready");
+  assertEquals(resBefore.repo_full_name, "neu-org/custom-grader");
+  assertEquals(ghBefore.calls, []);
+  assertEquals(dbBefore.writes, []);
+
+  // Configured mid-job while createRepo is running: conditional write refuses to overwrite it.
+  const autograderRow: Row = { id: 7, grader_repo: null, config: null };
+  const dbDuring = fakeSupabase({
+    assignment: assignmentRow({ git_provider: "forgejo" }),
+    autograder: autograderRow
+  });
+  const ghDuring = fakeGithub(dbDuring.log, {
+    createRepo: () => {
+      autograderRow.grader_repo = "neu-org/manual-grader";
+      return "head-sha-1";
+    }
+  });
+  const resDuring = await setupSolutionRepo({
+    adminSupabase: dbDuring.client,
+    assignmentId: 7,
+    scope: scope(),
+    github: ghDuring.github
+  });
+  assertEquals(resDuring.state, "ready");
+  assertEquals(resDuring.repo_full_name, "neu-org/manual-grader");
+  assertEquals(dbDuring.writes, [], "neither autograder nor assignments.autograder_points overwritten");
 });
