@@ -31,6 +31,9 @@
  * - `timeout`: the per-call timeout killed the child.
  * - `deadline_exceeded`: the job's `AbortSignal` fired and killed the child.
  * - `output_cap_exceeded`: stdout or stderr passed its cap and the child was killed.
+ * - `output_incomplete`: stdout or stderr was not read to EOF (the read failed, or a process git
+ *   started held the pipe open past the drain window). Retryable, whatever the exit status,
+ *   because the captured output is only a prefix.
  * - `remote_repo_not_found`: the remote answered "Repository not found". GitHub says this both
  *   for a missing repo and for one the token cannot see, so it is reported but not made terminal
  *   here. The REST pre-check (§8.4) is where a real 404 becomes terminal.
@@ -58,6 +61,7 @@ export type GitFailureKind =
   | "timeout"
   | "deadline_exceeded"
   | "output_cap_exceeded"
+  | "output_incomplete"
   | "remote_repo_not_found"
   | "auth_failed"
   | "git_version_unsupported"

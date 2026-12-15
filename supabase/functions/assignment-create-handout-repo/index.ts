@@ -6,8 +6,10 @@ import {
   deleteFileFromRepo,
   getDefaultBranchHeadSha,
   GRADE_WORKFLOW_PATH,
+  publicSupabaseUrl,
   updateAutograderWorkflowHash
 } from "../_shared/GitHubWrapper.ts";
+import { forgejoConfig } from "../_shared/ForgejoWrapper.ts";
 import { getGitProvider } from "../_shared/GitProvider.ts";
 import { resolveTemplateRepos } from "../_shared/GitHubSyncHelpers.ts";
 import { assertUserHasCapabilityOrServiceRole, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
@@ -16,6 +18,7 @@ import { resolveHandoutRepoAction, type HandoutSourceAssignment } from "../_shar
 import { shouldSkipRealGithubForE2eFixture } from "../_shared/e2eGithubGuard.ts";
 import { describeHandoutSeedResult, seedHandoutFileHashes } from "../_shared/handoutFileHashes.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
+import { createForgejoHandout } from "./forgejo.ts";
 
 async function handleRequest(req: Request, scope: Sentry.Scope) {
   const { assignment_id, class_id, template_repo_override } = (await req.json()) as AssignmentCreateHandoutRepoRequest;
@@ -38,7 +41,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
   // error. One extra row's worth of columns is a fine trade for real types.
   const { data: assignment } = await adminSupabase
     .from("assignments")
-    .select("*, classes(slug,github_org)")
+    .select("*, classes(slug,github_org,forgejo_org)")
     .eq("id", assignment_id)
     .eq("class_id", class_id)
     .single();
@@ -46,14 +49,16 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
   if (!assignment) {
     throw new UserVisibleError("Assignment not found", 400);
   }
-  if (assignment.git_provider !== "github") {
-    throw new UserVisibleError("This assignment uses Forgejo. GitHub repository setup is unavailable.", 400);
-  }
   if (!assignment.classes.slug) {
     throw new UserVisibleError("Class does not have a slug", 400);
   }
   const handoutRepoOrg = assignment.classes.github_org;
-  if (!handoutRepoOrg && assignment.repo_mode !== "none" && assignment.repo_mode !== "no_submission") {
+  if (
+    !handoutRepoOrg &&
+    assignment.git_provider === "github" &&
+    assignment.repo_mode !== "none" &&
+    assignment.repo_mode !== "no_submission"
+  ) {
     throw new UserVisibleError("Class does not have a GitHub organization", 400);
   }
   scope.setTag("repo_mode", assignment.repo_mode);
@@ -109,6 +114,10 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
       skipped: true,
       repo_mode: assignment.repo_mode
     };
+  }
+
+  if (assignment.git_provider === "forgejo") {
+    return await createForgejoHandout(adminSupabase, forgejoConfig(), assignment, publicSupabaseUrl(), scope);
   }
 
   if (action.kind === "inherit_from_source") {

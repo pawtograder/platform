@@ -27,7 +27,6 @@ import {
   HelpRequestWatcher,
   LabSection,
   LabSectionMeeting,
-  Notification,
   Tag,
   UserProfile,
   UserRoleWithUser,
@@ -45,6 +44,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { useRouter } from "next/navigation";
 import useAuthState from "./useAuthState";
 import { useClassProfiles, useIsReadOnly } from "./useClassProfiles";
+import { useCourseNotificationsQuery } from "./useCourseNotificationsQuery";
 
 const CourseContext = createContext<Course | null>(null);
 import { DiscussionThreadReadWithAllDescendants } from "./useDiscussionThreadRootController";
@@ -612,6 +612,9 @@ export class CourseController {
   private _labSectionLeaders?: TableController<"lab_section_leaders">;
   private _classSections?: TableController<"class_sections">;
   private _profiles?: TableController<"profiles">;
+  private _classRoles?: TableController<"class_roles">;
+  private _roleCapabilities?: TableController<"role_capabilities", "*, class_roles!inner(class_id)">;
+  private _capabilities?: TableController<"capabilities">;
   private _userRolesWithProfiles?: TableController<
     "user_roles",
     "*, profiles!private_profile_id(*, assignment_groups_members!assignment_groups_members_profile_id_fkey(*)), users(*)"
@@ -971,6 +974,48 @@ export class CourseController {
       });
     }
     return this._classSections;
+  }
+
+  get classRoles() {
+    return (this._classRoles ??= new TableController({
+      onError: () =>
+        toaster.error({ title: "Staff roles could not be refreshed", description: "Reload the page to try again." }),
+      client: this.client,
+      table: "class_roles",
+      query: this.client.from("class_roles").select("*").eq("class_id", this.courseId),
+      classRealTimeController: this.classRealTimeController,
+      realtimeFilter: { class_id: this.courseId },
+      enableAutoRefetch: true
+    }));
+  }
+
+  get roleCapabilities() {
+    return (this._roleCapabilities ??= new TableController({
+      onError: () =>
+        toaster.error({ title: "Staff roles could not be refreshed", description: "Reload the page to try again." }),
+      client: this.client,
+      table: "role_capabilities",
+      keyColumns: ["role_id", "capability"],
+      query: this.client
+        .from("role_capabilities")
+        .select("*, class_roles!inner(class_id)")
+        .eq("class_roles.class_id", this.courseId),
+      selectForSingleRow: "*, class_roles!inner(class_id)",
+      classRealTimeController: this.classRealTimeController,
+      // The staff channel scopes row broadcasts to this course; payloads have no class_id.
+      enableAutoRefetch: true
+    }));
+  }
+
+  get capabilities() {
+    return (this._capabilities ??= new TableController({
+      onError: () =>
+        toaster.error({ title: "Staff roles could not be refreshed", description: "Reload the page to try again." }),
+      client: this.client,
+      table: "capabilities",
+      keyColumns: ["name"],
+      query: this.client.from("capabilities").select("*")
+    }));
   }
 
   get userRolesWithProfiles(): TableController<
@@ -1672,6 +1717,9 @@ export class CourseController {
   get isDataLoaded() {
     // Consider only instantiated controllers to avoid triggering lazy creation
     const createdControllers: Array<
+      | TableController<"class_roles">
+      | TableController<"role_capabilities", "*, class_roles!inner(class_id)">
+      | TableController<"capabilities">
       | TableController<"profiles">
       | TableController<"discussion_threads">
       | TableController<"discussion_thread_read_status">
@@ -1692,6 +1740,9 @@ export class CourseController {
         >
     > = [];
     if (this._profiles) createdControllers.push(this._profiles);
+    if (this._classRoles) createdControllers.push(this._classRoles);
+    if (this._roleCapabilities) createdControllers.push(this._roleCapabilities);
+    if (this._capabilities) createdControllers.push(this._capabilities);
     if (this._userRolesWithProfiles) createdControllers.push(this._userRolesWithProfiles);
     if (this._discussionThreadTeasers) createdControllers.push(this._discussionThreadTeasers);
     if (this._discussionThreadReadStatus) createdControllers.push(this._discussionThreadReadStatus);
@@ -1709,6 +1760,9 @@ export class CourseController {
 
   // Close method to clean up TableController instances
   close(): void {
+    this._classRoles?.close();
+    this._roleCapabilities?.close();
+    this._capabilities?.close();
     this._profiles?.close();
     this._userRolesWithProfiles?.close();
     this._discussionThreadTeasers?.close();
@@ -1781,38 +1835,7 @@ function CourseControllerProviderImpl({ controller }: { controller: CourseContro
   const { user } = useAuthState();
   const isReadOnly = useIsReadOnly();
 
-  // Skip the user_id-keyed fetch entirely in view-as: the rows would be the masquerading
-  // instructor's, not the student's. useNotifications already returns [] when read-only,
-  // but not fetching here also avoids pushing the instructor's inbox into the controller's
-  // generic-data store where other surfaces might pick it up.
-  const { data: notifications } = useList<Notification>({
-    resource: "notifications",
-    filters: [{ field: "user_id", operator: "eq", value: user?.id }],
-    // liveMode: "manual",
-    queryOptions: {
-      staleTime: Infinity,
-      cacheTime: Infinity,
-      enabled: !!user?.id && !isReadOnly
-    },
-    pagination: {
-      pageSize: 1000
-    },
-    onLiveEvent: (event) => {
-      if (isReadOnly) return;
-      controller.handleGenericDataEvent("notifications", event);
-    },
-    sorters: [
-      { field: "viewed_at", order: "desc" },
-      { field: "created_at", order: "desc" }
-    ]
-  });
-  useEffect(() => {
-    controller.registerGenericDataType("notifications", (item: Notification) => item.id);
-    if (isReadOnly) return;
-    if (notifications?.data) {
-      controller.setGeneric("notifications", notifications.data);
-    }
-  }, [controller, notifications?.data, isReadOnly]);
+  useCourseNotificationsQuery(controller, user?.id, isReadOnly);
 
   const { data: threadWatches } = useList<DiscussionThreadWatcher>({
     resource: "discussion_thread_watchers",
@@ -2675,9 +2698,12 @@ export function useSurvey(surveyId: string | undefined) {
  */
 export function usePublishedSurveys() {
   const controller = useCourseController();
+  const { courseId } = controller;
+  // The controller's fetch by ID has no class filter, so it can hold a row from another of the student's courses.
   const predicate = useCallback(
-    (survey: Database["public"]["Tables"]["surveys"]["Row"]) => survey.status === "published" && !survey.deleted_at,
-    []
+    (survey: Database["public"]["Tables"]["surveys"]["Row"]) =>
+      survey.class_id === courseId && survey.status === "published" && !survey.deleted_at,
+    [courseId]
   );
   const surveys = useListTableControllerValues(controller.surveys, predicate);
   const isLoading = !controller.surveys.ready;

@@ -1,4 +1,5 @@
 "use client";
+import { repoWebUrl, useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 import { Button } from "@/components/ui/button";
 import { PopoverArrow, PopoverBody, PopoverContent, PopoverRoot, PopoverTrigger } from "@/components/ui/popover";
 import {
@@ -49,7 +50,7 @@ import {
   useRubricById,
   useRubricParts
 } from "@/hooks/useAssignment";
-import { useClassProfiles, useIsGraderOrInstructor, useIsInstructor } from "@/hooks/useClassProfiles";
+import { useCapability, useClassProfiles, useIsGraderOrInstructor, useIsInstructor } from "@/hooks/useClassProfiles";
 import {
   useAssignmentDueDate,
   useAssignmentGroupWithMembers,
@@ -77,6 +78,7 @@ import { StaffCommitHistory } from "@/components/submissions/staff-commit-histor
 import { activateSubmission } from "@/lib/edgeFunctions";
 import { formatGradingReviewScoreLines } from "@/lib/formatGradingReviewForMarkdown";
 import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
+import { isPerStudentLineCapped } from "@/lib/rubric/perStudentGradingView";
 import { graderResultsHasAutograderTestsOrOutput, submissionHasGraderOutput } from "@/lib/submissionHasGraderOutput";
 import { createClient } from "@/utils/supabase/client";
 import { GraderResultTestExtraData } from "@/utils/supabase/DatabaseTypes";
@@ -86,6 +88,9 @@ import { CrudFilter, useInvalidate, useList } from "@refinedev/core";
 import * as Sentry from "@sentry/nextjs";
 import { format, formatRelative, isAfter } from "date-fns";
 import NextLink from "next/link";
+import { GradedSubmissionsBanner } from "@/components/submissions/graded-submissions-banner";
+import { useStudentSubmissionFeedback } from "@/hooks/useStudentSubmissionFeedback";
+import { submissionHref } from "@/lib/studentSubmissionFeedback";
 import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
 import { ElementType as ReactElementType, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BsFileEarmarkCodeFill, BsThreeDots } from "react-icons/bs";
@@ -177,7 +182,9 @@ function SubmissionReviewScoreTweak({ showSplitStudentTotals }: { showSplitStude
     throw new Error("No grading review ID found");
   }
   const review = useSubmissionReviewOrGradingReview(reviewId);
-  const isInstructor = useIsInstructor();
+  // #1010: editing score tweaks follows release_grades, so a TA who holds it can fix a released
+  // grade (#1353). Instructors hold it, so they keep the editor; default graders still don't see it.
+  const canEditTweaks = useCapability("release_grades");
   const { private_profile_id } = useClassProfiles();
   const assignmentGroupWithMembers = useAssignmentGroupWithMembers({
     assignment_group_id: submission.assignment_group_id
@@ -359,7 +366,7 @@ function SubmissionReviewScoreTweak({ showSplitStudentTotals }: { showSplitStude
   const hasSharedTweak = sharedTweakNum !== 0;
   const sharedNote = review.tweak_note?.trim();
 
-  if (!isInstructor) {
+  if (!canEditTweaks) {
     if (showSplitStudentTotals && groupMemberIds.length > 0) {
       const myId = private_profile_id;
       const myT = myId ? perT[myId] : undefined;
@@ -734,7 +741,8 @@ function generateSubmissionMarkdown(
   submissions: FullSubmissionData[],
   assignmentTitle: string,
   studentName: string,
-  groupName?: string
+  groupName?: string,
+  repoHost?: string
 ): string {
   const lines: string[] = [];
 
@@ -780,7 +788,8 @@ function generateSubmissionMarkdown(
     if (sub.sha && sub.repository) {
       lines.push(`- **Commit:** \`${sub.sha}\``);
       lines.push(`- **Commit Message:** ${sub.repository_check_runs?.commit_message || "No message"}`);
-      lines.push(`- **GitHub Link:** [View Commit](https://github.com/${sub.repository}/commit/${sub.sha})`);
+      const commitUrl = repoWebUrl(repoHost, sub.repository, `/commit/${sub.sha}`);
+      if (commitUrl) lines.push(`- **Repository Link:** [View Commit](${commitUrl})`);
     } else {
       lines.push(`- **Submitted via:** ${sub.submitted_via === "manual" ? "Manual (instructor)" : "File upload"}`);
     }
@@ -998,6 +1007,7 @@ function generateSubmissionMarkdown(
 }
 
 function ExportSubmissionMetadataButton({ submission }: { submission: SubmissionWithGraderResultsAndFiles }) {
+  const repoHost = useRepoWebHost(useAssignmentController().assignment.git_provider);
   const [isExporting, setIsExporting] = useState(false);
   const { assignment } = useAssignmentController();
   const supabase = useMemo(() => createClient(), []);
@@ -1068,7 +1078,8 @@ function ExportSubmissionMetadataButton({ submission }: { submission: Submission
         submissions as FullSubmissionData[],
         assignment.title || "Untitled Assignment",
         studentName,
-        groupName
+        groupName,
+        repoHost
       );
 
       // Create and download the file
@@ -1100,7 +1111,7 @@ function ExportSubmissionMetadataButton({ submission }: { submission: Submission
     } finally {
       setIsExporting(false);
     }
-  }, [assignment, submission, supabase, submitterProfile, assignmentGroupWithMembers, isInstructor]);
+  }, [assignment, submission, supabase, submitterProfile, assignmentGroupWithMembers, isInstructor, repoHost]);
 
   return (
     <Tooltip content="Export all submission history, grader results, and diffs to markdown">
@@ -1466,6 +1477,7 @@ function SubmissionHistory({ submission }: { submission: SubmissionWithGraderRes
                   profileId={submission.profile_id}
                   assignmentGroupId={submission.assignment_group_id}
                   currentSubmissionId={submission.id}
+                  gitProvider={assignment.git_provider}
                 />
               ) : (
                 <Text fontSize="sm" color="fg.muted">
@@ -1675,13 +1687,14 @@ function ReviewStats() {
   const mostRecentGrader = allRubricInstances.find(
     (instance) => Date.parse(instance.created_at) === mostRecentCreationOrEdit
   )?.author;
-  const isInstructor = useIsInstructor();
+  // #1010: releasing and unreleasing a review follows release_grades.
+  const canReleaseGrades = useCapability("release_grades");
   if (!review) {
     return <Skeleton height="20px" />;
   }
   return (
     <DataListRoot orientation="horizontal">
-      {isInstructor && (
+      {canReleaseGrades && (
         <DataListItem
           label="Released to student"
           value={
@@ -1691,7 +1704,7 @@ function ReviewStats() {
           }
         />
       )}
-      {!isInstructor && <DataListItem label="Released to student" value={review.released ? "Yes" : "No"} />}
+      {!canReleaseGrades && <DataListItem label="Released to student" value={review.released ? "Yes" : "No"} />}
       {completed_by && <DataListItem label="Completed by" value={<PersonName size="2xs" uid={completed_by} />} />}
       {completed_at && (
         <DataListItem
@@ -1867,19 +1880,22 @@ function ReviewActions() {
     throw new Error("No grading review ID found");
   }
   const review = useSubmissionReviewOrGradingReview(reviewId);
-  const isInstructor = useIsInstructor();
+  // #1010: completing a review follows grade_submissions; release_grades (instructors) may also
+  // complete one whose rubric parts are assigned to others, as instructors could before.
+  const canReleaseGrades = useCapability("release_grades");
+  const canGradeSubmissions = useCapability("grade_submissions");
 
   const activeReviewAssignmentId = useActiveReviewAssignmentId();
   const activeReviewAssignment = useReviewAssignment(activeReviewAssignmentId);
   const assignedRubricParts = useReviewAssignmentRubricParts(activeReviewAssignmentId);
-  const isInstructorOrGrader = useIsGraderOrInstructor();
   // One completion control at a time. While the viewer is working an incomplete review assignment,
   // its "Complete Review Assignment" button in the toolbar is the control (completing the last
   // assignment completes the submission review in the database). This sidebar button is for staff
   // grading without an assignment, or after "View + Grade Full Rubric".
   const workingAssignedReview = Boolean(activeReviewAssignment && !activeReviewAssignment.completed_at);
   const showCompletionActions =
-    !workingAssignedReview && (isInstructor || (assignedRubricParts.length == 0 && isInstructorOrGrader));
+    !workingAssignedReview &&
+    (canReleaseGrades || (assignedRubricParts.length == 0 && (canGradeSubmissions || canReleaseGrades)));
   if (!review) {
     return <Skeleton height="20px" />;
   }
@@ -1999,12 +2015,16 @@ function PerStudentGradingTotalsDisplay({
   totals,
   individualScores,
   sharedBase,
-  maxPoints
+  perStudentTweaks,
+  maxPoints,
+  capsToAssignmentPoints
 }: {
   totals: IndividualScores;
   individualScores: IndividualScores | null;
   sharedBase: number | null | undefined;
+  perStudentTweaks: unknown;
   maxPoints: number | null;
+  capsToAssignmentPoints: boolean;
 }) {
   const { private_profile_id } = useClassProfiles();
   const isGraderOrInstructor = useIsGraderOrInstructor();
@@ -2038,6 +2058,7 @@ function PerStudentGradingTotalsDisplay({
   });
 
   const resolvedSharedBase = sharedBase != null && Number.isFinite(Number(sharedBase)) ? Number(sharedBase) : null;
+  const tweakByProfile = parseProfileIdToNumberMap(perStudentTweaks);
 
   return (
     <Box w="100%" p={2} borderWidth="1px" borderRadius="md" borderColor="border.info" bg="bg.subtle">
@@ -2056,8 +2077,14 @@ function PerStudentGradingTotalsDisplay({
           const rawInd = individualScores?.[profileId];
           const individualNum = typeof rawInd === "number" && Number.isFinite(rawInd) ? rawInd : 0;
           const sharedNum = resolvedSharedBase != null ? resolvedSharedBase : totalScore - individualNum;
-          const isCapped =
-            maxPoints != null && resolvedSharedBase != null && totalScore + 1e-6 < resolvedSharedBase + individualNum;
+          const isCapped = isPerStudentLineCapped({
+            capsToAssignmentPoints,
+            line: totalScore,
+            maxPoints,
+            sharedBase: resolvedSharedBase,
+            individual: individualNum,
+            perStudentTweak: tweakByProfile[profileId] ?? 0
+          });
           const totalLabel = maxPoints != null ? `${totalScore}/${maxPoints}` : String(totalScore);
 
           return (
@@ -2198,11 +2225,16 @@ function RubricView({
     throw new Error("No grading review ID found");
   }
   const gradingReview = useSubmissionReviewOrGradingReview(reviewId);
+  const gradingRubric = useRubricById(gradingReview?.rubric_id);
   const { assignment } = useAssignmentController();
 
   const showPerStudentGradingTotals =
     gradingReview?.per_student_grading_totals &&
     isNonEmptyPerStudentGradingTotals(gradingReview.per_student_grading_totals);
+  // An exam is graded question by question from the rubric, so it comes straight after the score
+  // instead of after the tweak, release and automated check blocks, where it started below the
+  // fold and a grader scrolled for every answer (#1268). Other assignments keep the order they had.
+  const rubricFirst = assignment.assignment_type === "exam";
 
   return (
     <Box
@@ -2283,7 +2315,9 @@ function RubricView({
                 : null
             }
             sharedBase={gradingReview.per_student_grading_shared_base}
+            perStudentTweaks={gradingReview.per_student_tweaks}
             maxPoints={assignment.total_points}
+            capsToAssignmentPoints={Boolean(gradingRubric?.cap_score_to_assignment_points)}
           />
         )}
         {!showPerStudentGradingTotals &&
@@ -2291,12 +2325,13 @@ function RubricView({
           isIndividualScores(gradingReview.individual_scores) && (
             <IndividualScoresDisplay individualScores={gradingReview.individual_scores} />
           )}
+        {rubricFirst && <ListOfRubricsInSidebar scrollRootRef={scrollRootRef} />}
         <SubmissionReviewScoreTweak showSplitStudentTotals={Boolean(showPerStudentGradingTotals)} />
         {!activeReviewAssignmentId && !gradingReview && <UnGradedGradingSummary />}
         {isGraderOrInstructor && <ReviewActions />}
         <TestResults />
         <SubmissionRegradeRequestsPanel submissionId={submission.id} />
-        <ListOfRubricsInSidebar scrollRootRef={scrollRootRef} />
+        {!rubricFirst && <ListOfRubricsInSidebar scrollRootRef={scrollRootRef} />}
         <Comments />
       </VStack>
     </Box>
@@ -2349,6 +2384,26 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
   const gradingReviewForDefault = useSubmissionReviewOrGradingReview(submission.grading_review_id ?? undefined);
   const isGraderOrInstructor = useIsGraderOrInstructor();
   const { assignment } = useAssignmentController();
+  const repoHost = useRepoWebHost(assignment.git_provider);
+  const { private_profile_id: viewerProfileId } = useClassProfiles();
+  // Every submission of this student (or group) with released feedback, for the banner that points
+  // a student who resubmitted back at their graded submission. A group submission's profile_id can
+  // be null, so group submissions are looked up by group. A student viewing their group submission
+  // is also passed as themselves, so the individual submissions they made before joining the group
+  // are listed too (the RPC adds only that student's individual submissions, never another
+  // member's). Staff viewing a group submission have no one student to ask about, so they get the
+  // group's submissions only.
+  const feedbackStudentProfileId =
+    submission.assignment_group_id == null ? submission.profile_id : isGraderOrInstructor ? null : viewerProfileId;
+  const feedbackByAssignment = useStudentSubmissionFeedback({
+    classId: submission.class_id,
+    privateProfileId: feedbackStudentProfileId,
+    assignmentGroupId: submission.assignment_group_id,
+    assignmentId: submission.assignment_id,
+    scoreProfileId: isGraderOrInstructor ? submission.profile_id : viewerProfileId
+  });
+  const feedbackSummary = feedbackByAssignment?.get(submission.assignment_id);
+  const activeSubmission = feedbackSummary?.active;
   // No-submission assignments (graded manually, no artifact) have no files or autograder output,
   // so those tabs don't exist. The Grade tab is the only relevant one and gets the full screen.
   const isNoSubmissionAssignment = assignment.repo_mode === "no_submission";
@@ -2521,19 +2576,21 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
             <HStack gap={1} flexWrap="wrap">
               {submission.sha && submission.repository && (
                 <>
-                  <Link href={`https://github.com/${submission.repository}/commit/${submission.sha}`} target="_blank">
+                  <Link href={repoWebUrl(repoHost, submission.repository, `/commit/${submission.sha}`)} target="_blank">
                     Commit {submission.sha.substring(0, 7)}
                   </Link>
-                  <Link
-                    href={`https://github.com/${submission.repository}/archive/${submission.sha}.zip`}
-                    target="_blank"
-                  >
-                    (Download)
-                  </Link>
+                  {repoHost && (
+                    <Link
+                      href={repoWebUrl(repoHost, submission.repository, `/archive/${submission.sha}.zip`)}
+                      target="_blank"
+                    >
+                      (Download)
+                    </Link>
+                  )}
                 </>
               )}
               <Tooltip content={<TimeZoneAwareDate date={submission.created_at} format="MMM d, h:mm a" />}>
-                <Text color="fg.muted" data-visual-test="blackout">
+                <Text color="fg.muted" data-visual-test="transparent">
                   · Submitted {formatRelative(new TZDate(submission.created_at, safeTimeZone), TZDate.tz(safeTimeZone))}
                 </Text>
               </Tooltip>
@@ -2584,14 +2641,41 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
             <Text fontSize="xs">
               Use the submission history to view or change the active submission. The active submission is the one that
               will be graded.
+              {activeSubmission && activeSubmission.submissionId !== submission.id && (
+                <>
+                  {" "}
+                  <Link
+                    color="white"
+                    variant="underline"
+                    fontWeight="semibold"
+                    href={submissionHref(
+                      Number(course_id),
+                      submission.assignment_id,
+                      activeSubmission.submissionId,
+                      isStaffGradeRoute
+                    )}
+                  >
+                    Go to the active submission (#{activeSubmission.ordinal})
+                  </Link>
+                </>
+              )}
             </Text>
           </Box>
         )}
+        <GradedSubmissionsBanner
+          summary={feedbackSummary}
+          currentSubmissionId={submission.id}
+          courseId={Number(course_id)}
+          graderInterface={isStaffGradeRoute}
+        />
         {/* Wraps so submission actions reflow at narrow/zoomed widths (WCAG 1.4.10). */}
         <HStack flexWrap="wrap">
           <AskForHelpButton />
           <SubmissionHistory submission={submission} />
-          {assignment.repo_mode === "none" && (
+          {/* Exams, quizzes and surveys are repo_mode 'none' too, but their submission is the scan,
+              the quiz or the survey. An upload here would become the active submission and push the
+              graded one aside (#1459), so only code assignments offer it, as on the assignment page. */}
+          {assignment.repo_mode === "none" && (assignment.assignment_type ?? "code") === "code" && (
             <UploadSubmissionDialog
               assignmentId={assignment.id}
               // Staff submit on behalf of the submission's owner/group; the
