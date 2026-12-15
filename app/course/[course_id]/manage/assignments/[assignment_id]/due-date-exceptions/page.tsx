@@ -625,11 +625,14 @@ function AdjustDueDateDialogContent({
 export function AdjustDueDateDialog({
   student_id,
   group,
-  assignment
+  assignment,
+  compact = false
 }: {
   student_id: string;
   group?: AssignmentGroup;
   assignment: Assignment;
+  /** A short "Adjust" trigger for a header row; its accessible name stays "Adjust Due Date". */
+  compact?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   // Granting and deleting an extension follow grant_extensions (#1010). On this page, a submission
@@ -647,8 +650,8 @@ export function AdjustDueDateDialog({
   return (
     <Dialog.Root size="xl" open={open} onOpenChange={handleOpenChange} lazyMount>
       <Dialog.Trigger asChild>
-        <Button size="xs" colorPalette="green" variant="subtle">
-          Adjust Due Date
+        <Button size="xs" colorPalette="green" variant="subtle" aria-label={compact ? "Adjust Due Date" : undefined}>
+          {compact ? "Adjust" : "Adjust Due Date"}
         </Button>
       </Dialog.Trigger>
       <Dialog.Backdrop />
