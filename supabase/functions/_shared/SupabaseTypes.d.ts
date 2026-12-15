@@ -16012,6 +16012,21 @@ export type Database = {
         Args: { p_error_data: Json; p_method: string; p_org: string };
         Returns: undefined;
       };
+      record_rejected_push_submission: {
+        Args: {
+          p_assignment_group_id?: number;
+          p_assignment_id: number;
+          p_class_id: number;
+          p_error_data: Json;
+          p_error_name: string;
+          p_is_not_graded?: boolean;
+          p_profile_id?: string;
+          p_repository: string;
+          p_repository_id: number;
+          p_sha: string;
+        };
+        Returns: Json;
+      };
       recount_discussion_thread_children: {
         Args: { p_roots: number[] };
         Returns: undefined;
@@ -16210,6 +16225,13 @@ export type Database = {
           stored: boolean;
           superseded: boolean;
         }[];
+      };
+      submission_promote_to_active: {
+        Args: {
+          p_expected_active_submission_id?: number;
+          p_submission_id: number;
+        };
+        Returns: string;
       };
       submission_review_rubric_id_for_released_comment: {
         Args: { p_submission_id: number; p_submission_review_id: number };
