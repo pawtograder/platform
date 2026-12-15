@@ -100,6 +100,8 @@ const BLOCKING_ERROR_TYPES = new Set([...REJECTION_ERROR_TYPES, EMPTY_SUBMISSION
 
 /** Matches INGESTION_STALE_MS in PushDirectSubmission.ts: live claims/leases younger than this are not stolen. */
 export const RECOVERY_CLAIM_STALE_MS = 10 * 60 * 1000;
+/** Renew an active recovery claim well before it expires during large multi-file ingestions. */
+export const RECOVERY_CLAIM_RENEW_MS = 2 * 60 * 1000;
 
 export type RecoveryMarkerState =
   | "empty_submission"
@@ -292,6 +294,7 @@ function extractCandidateInfo(rows: WorkflowErrorRow[]): CandidateMarkerInfo | n
 type RecoveryClaim = {
   rowId: number;
   runId: string;
+  claimedAtMs: number;
   baseData: Record<string, Json | undefined>;
 };
 
@@ -370,7 +373,38 @@ async function claimForRecovery(
   if (!updated || updated.length !== 1) {
     throw new Error(`Submission ${submissionId} marker changed concurrently before recovery claim succeeded`);
   }
-  return { rowId: candidate.id, runId, baseData };
+  return { rowId: candidate.id, runId, claimedAtMs: nowMs, baseData };
+}
+
+/**
+ * Renew `recovery_claimed_at` while still owning `claim.runId`, fencing subsequent file writes if
+ * ownership was ever lost.
+ */
+async function renewRecoveryClaimIfNeeded(
+  supabase: SupabaseClient<Database>,
+  claim: RecoveryClaim,
+  nowMs: number,
+  renewIntervalMs: number
+): Promise<void> {
+  if (nowMs - claim.claimedAtMs < renewIntervalMs) return;
+  const renewedData: Record<string, Json | undefined> = {
+    ...claim.baseData,
+    error_type: EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE,
+    recovery_run_id: claim.runId,
+    recovery_claimed_at: new Date(nowMs).toISOString()
+  };
+  const { data: updated, error } = await supabase
+    .from("workflow_run_error")
+    .update({ is_private: true, data: renewedData })
+    .eq("id", claim.rowId)
+    .eq("data->>error_type", EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE)
+    .eq("data->>recovery_run_id", claim.runId)
+    .select("id");
+  if (error) throw error;
+  if (!updated || updated.length !== 1) {
+    throw new Error(`Lost recovery claim on workflow_run_error ${claim.rowId} during file ingestion`);
+  }
+  claim.claimedAtMs = nowMs;
 }
 
 /** Finalize or restore a claimed marker row, conditioned on still owning `claim.runId`. */
@@ -460,6 +494,7 @@ export type RecoverOneContext = {
   apply: boolean;
   runId?: string;
   now?: () => number;
+  claimRenewMs?: number;
   cloneRepo?: (repo: string, sha: string, scope: Sentry.Scope) => Promise<Buffer>;
   zipLimits?: ZipSizeLimits;
 };
@@ -491,7 +526,9 @@ export async function recoverOne(
   const clone = ctx.cloneRepo ?? cloneRepository;
   const zipBuffer = await clone(sub.repository!, sub.sha!, scope);
   const runId = ctx.runId ?? crypto.randomUUID();
-  const nowMs = (ctx.now ?? Date.now)();
+  const nowFn = ctx.now ?? Date.now;
+  const nowMs = nowFn();
+  const claimRenewMs = ctx.claimRenewMs ?? RECOVERY_CLAIM_RENEW_MS;
 
   // Pre-classify in memory with the exact ingestion size limits before claiming or touching DB.
   try {
@@ -537,6 +574,7 @@ export async function recoverOne(
       groupId: sub.assignment_group_id,
       detectEmptyForAssignmentId: ctx.assignmentId,
       emptyHashFilter: ctx.matcher,
+      onBeforeFileWrite: () => renewRecoveryClaimIfNeeded(supabase, claim, nowFn(), claimRenewMs),
       scope
     }));
   } catch (e) {
@@ -711,6 +749,27 @@ export async function reconcileActive(
   if (status === "promoted") return { deferred: false, message: `set ${change}` };
   if (status === "already_active") return { deferred: false, message: `active already ${describe(desired)}` };
   if (status === "superseded") {
+    // Recheck the active row: if a new push took the active slot while still `ingestion_pending`,
+    // defer marker cleanup because that push might still be rejected and restore the pre-recovery
+    // submission rather than the recovered one.
+    const activeRows = await fetchAll((from, to) => {
+      const q = supabase
+        .from("submissions")
+        .select("id, ordinal, ingestion_pending")
+        .eq("assignment_id", assignmentId)
+        .eq("is_active", true);
+      const scoped = sample.assignment_group_id
+        ? q.eq("assignment_group_id", sample.assignment_group_id)
+        : q.eq("profile_id", sample.profile_id!).is("assignment_group_id", null);
+      return scoped.order("id", { ascending: false }).range(from, to);
+    });
+    const active = activeRows[0];
+    if (active?.ingestion_pending) {
+      return {
+        deferred: true,
+        message: `deferred ${change} (superseded by in-flight push #${active.ordinal} (${active.id}) with ingestion_pending = true)`
+      };
+    }
     return { deferred: false, message: `skipped ${change} (superseded by concurrent activation)` };
   }
   throw new Error(`set active refused (${status ?? "unknown"}), ${change}`);
@@ -746,22 +805,29 @@ export async function processSubmitter(
     return;
   }
 
-  // If every candidate for this submitter already completed reconciliation in an earlier run and
-  // is only retrying failed marker cleanup, skip reconciliation so an intervening manual activation
-  // cannot be overwritten.
-  const onlyCleanupRetry =
-    rows.length > 0 &&
-    recoveredIds.size === rows.length &&
-    rows.every((r) => markerInfo?.get(r.id)?.reconciliationCompleted === true);
+  // Partition recovered rows into those still needing activation reconciliation vs. rows whose
+  // reconciliation already completed on an earlier run and only need marker deletion. Excluding
+  // completed recoveries ensures a co-existing genuinely empty push never causes a cleanup retry
+  // to re-run activation over a subsequent manual selection.
+  const needsReconcileIds = new Set<number>();
+  for (const id of recoveredIds) {
+    if (markerInfo?.get(id)?.reconciliationCompleted !== true) {
+      needsReconcileIds.add(id);
+    }
+  }
+  const hasUnreconciledActiveRejected = rows.some(
+    (r) => r.is_active && markerInfo?.get(r.id)?.reconciliationCompleted !== true
+  );
+  const needsReconcile = needsReconcileIds.size > 0 || hasUnreconciledActiveRejected;
 
   let persistedExpectedActiveId: number | null | undefined = undefined;
   for (const r of rows) {
+    if (!needsReconcileIds.has(r.id)) continue;
     const persisted = markerInfo?.get(r.id)?.expectedActiveSubmissionId;
     if (typeof persisted === "number") persistedExpectedActiveId = persisted;
   }
 
-  // Also run when nothing was recovered but a rejected row is active (activated by hand).
-  if (!onlyCleanupRetry && (recoveredIds.size > 0 || rows.some((r) => r.is_active))) {
+  if (needsReconcile) {
     let result: ReconcileResult;
     try {
       result = await reconcileActive(
@@ -769,7 +835,7 @@ export async function processSubmitter(
         ctx.assignmentId,
         rows[0],
         ctx.apply,
-        recoveredIds,
+        needsReconcileIds,
         persistedExpectedActiveId
       );
     } catch (e) {
@@ -782,7 +848,7 @@ export async function processSubmitter(
       tally.error++;
       return;
     }
-  } else if (onlyCleanupRetry) {
+  } else if (recoveredIds.size > 0) {
     console.log("  reconciliation already completed; retrying marker cleanup only");
   }
 
@@ -790,8 +856,8 @@ export async function processSubmitter(
   // on retry, then delete the private `empty_submission_recovery_pending` markers.
   if (ctx.apply && recoveredIds.size > 0) {
     try {
-      if (!onlyCleanupRetry) {
-        await patchRecoveryPendingMarkers(supabase, [...recoveredIds], { reconciliation_completed: true });
+      if (needsReconcileIds.size > 0) {
+        await patchRecoveryPendingMarkers(supabase, [...needsReconcileIds], { reconciliation_completed: true });
       }
       await clearRecoveryPendingMarkers(supabase, [...recoveredIds]);
     } catch (e) {

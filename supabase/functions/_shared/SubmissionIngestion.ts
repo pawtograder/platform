@@ -317,6 +317,11 @@ export type IngestScope = {
    * file, so comparing them would falsely report a match.
    */
   emptyHashFilter?: (relativePath: string) => boolean;
+  /**
+   * Optional hook invoked before each file is written during zip ingestion (e.g. to renew a
+   * distributed recovery lease and abort if ownership was lost).
+   */
+  onBeforeFileWrite?: () => Promise<void>;
   scope?: Sentry.Scope;
 };
 
@@ -540,6 +545,7 @@ export async function ingestSubmissionFilesFromZip(params: IngestFromZipParams):
     fileFilter,
     detectEmptyForAssignmentId,
     emptyHashFilter,
+    onBeforeFileWrite,
     scope
   } = params;
 
@@ -583,6 +589,7 @@ export async function ingestSubmissionFilesFromZip(params: IngestFromZipParams):
   const createdFileNames: string[] = [];
   try {
     for (const zipEntry of files) {
+      if (onBeforeFileWrite) await onBeforeFileWrite();
       const name = stripTopDir(zipEntry.path);
       const contents: Buffer = await zipEntry.buffer();
 

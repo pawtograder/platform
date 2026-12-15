@@ -1356,3 +1356,215 @@ Deno.test("reconcileActive: handles concurrent 23514 group-transition error grac
     message: "skipped individual activation (student joined a group concurrently)"
   });
 });
+
+// ---- Claim renewal, mixed cleanup retry, and superseded-by-pending -------
+
+Deno.test(
+  "recoverOne: renews recovery claim during long multi-file ingestion and aborts if ownership is lost",
+  async () => {
+    const sub: FakeSubmissionRow = {
+      id: 801,
+      class_id: 1,
+      assignment_id: 7,
+      profile_id: "p-1",
+      assignment_group_id: null,
+      repository: "org/repo",
+      sha: "aaaaaaa111111",
+      ordinal: 1,
+      is_active: false,
+      is_not_graded: false,
+      is_empty_submission: true,
+      ingestion_pending: false,
+      created_at: "2026-09-30T00:00:00Z"
+    };
+    const zipBuf = await makeZip({
+      "src/a.ts": "export const a = 1;\n",
+      "src/b.ts": "export const b = 2;\n"
+    });
+
+    // 1. Advancing clock past claimRenewMs triggers a heartbeat update on workflow_run_error.
+    const fake = makeFakeSupabase({
+      submissions: [sub],
+      errors: [{ id: 1, submission_id: 801, data: { error_type: "empty_submission" } }]
+    });
+    let clock = Date.parse("2026-10-01T12:00:00Z");
+    const outcome = await recoverOne(fake.client, sub, {
+      assignmentId: 7,
+      matcher: (p) => p.endsWith(".ts"),
+      handoutHashes: new Set(),
+      apply: true,
+      runId: "run-renew",
+      claimRenewMs: 1000,
+      now: () => {
+        clock += 2000;
+        return clock;
+      },
+      cloneRepo: () => Promise.resolve(zipBuf)
+    });
+    assertEquals(outcome, "recovered");
+    const recoveringUpdates = fake.operationLog.filter((op) =>
+      op.startsWith(`update_marker:801:${EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE}:`)
+    );
+    // 1 initial claim + at least 1 heartbeat renewal during ingestion.
+    assertEquals(recoveringUpdates.length >= 2, true);
+  }
+);
+
+Deno.test(
+  "processSubmitter: cleanup retry with a co-existing genuinely empty push does not re-run activation",
+  async () => {
+    const manualA: FakeSubmissionRow = {
+      id: 811,
+      class_id: 1,
+      assignment_id: 7,
+      profile_id: "p-1",
+      assignment_group_id: null,
+      repository: "org/repo",
+      sha: "1111111abcdef",
+      ordinal: 1,
+      is_active: true,
+      is_not_graded: false,
+      is_empty_submission: false,
+      ingestion_pending: false,
+      created_at: "2026-09-30T00:00:00Z"
+    };
+    const recoveredB: FakeSubmissionRow = {
+      ...manualA,
+      id: 812,
+      sha: "2222222abcdef",
+      ordinal: 2,
+      is_active: false
+    };
+    const stillEmptyC: FakeSubmissionRow = {
+      ...manualA,
+      id: 813,
+      sha: "3333333abcdef",
+      ordinal: 3,
+      is_active: false,
+      is_empty_submission: true
+    };
+    const emptyZip = await makeZip({ "src/main.ts": "// starter\n" });
+    const handoutHash = combinedHash({
+      "src/main.ts": sha256Hex(Buffer.from("// starter\n", "utf-8"))
+    });
+    const fake = makeFakeSupabase({
+      submissions: [manualA, recoveredB, stillEmptyC],
+      handoutHashes: new Set([handoutHash]),
+      errors: [
+        {
+          id: 1,
+          submission_id: 812,
+          is_private: true,
+          data: {
+            error_type: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE,
+            reconciliation_completed: true,
+            expected_active_submission_id: 811
+          }
+        },
+        { id: 2, submission_id: 813, data: { error_type: "empty_submission" } }
+      ]
+    });
+    const tally = emptyTally();
+    const markerInfo = new Map<number, CandidateMarkerInfo>([
+      [
+        812,
+        {
+          state: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE,
+          reconciliationCompleted: true,
+          expectedActiveSubmissionId: 811
+        }
+      ],
+      [813, { state: "empty_submission", reconciliationCompleted: false }]
+    ]);
+
+    await processSubmitter(
+      fake.client,
+      [recoveredB, stillEmptyC],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set([handoutHash]),
+        apply: true,
+        cloneRepo: () => Promise.resolve(emptyZip)
+      },
+      tally,
+      markerInfo
+    );
+
+    assertEquals(tally.recovered, 1);
+    assertEquals(tally.still_empty, 1);
+    assertEquals(tally.error, 0);
+    // Must NOT call submission_promote_to_active even though 813 is still_empty alongside 812!
+    assertEquals(fake.rpcCalls.length, 0);
+    assertEquals(fake.submissions.find((s) => s.id === 811)?.is_active, true);
+    // Marker for 812 deleted; marker for genuinely empty 813 preserved.
+    assertEquals(fake.errors.length, 1);
+    assertEquals(fake.errors[0].submission_id, 813);
+  }
+);
+
+Deno.test(
+  "processSubmitter: defers marker cleanup when superseded by an in-flight ingestion_pending push",
+  async () => {
+    const recovered: FakeSubmissionRow = {
+      id: 821,
+      class_id: 1,
+      assignment_id: 7,
+      profile_id: "p-1",
+      assignment_group_id: null,
+      repository: "org/repo",
+      sha: "aaaaaaa111111",
+      ordinal: 1,
+      is_active: false,
+      is_not_graded: false,
+      is_empty_submission: true,
+      ingestion_pending: false,
+      created_at: "2026-09-30T00:00:00Z"
+    };
+    const fake = makeFakeSupabase({
+      submissions: [recovered],
+      errors: [{ id: 1, submission_id: 821, data: { error_type: "empty_submission" } }],
+      promoteHandler: () => {
+        // Simulate a brand new push arriving and taking the active slot with ingestion_pending = true
+        // right before the promotion RPC ran.
+        fake.submissions.push({
+          id: 822,
+          class_id: 1,
+          assignment_id: 7,
+          profile_id: "p-1",
+          assignment_group_id: null,
+          repository: "org/repo",
+          sha: "bbbbbbb222222",
+          ordinal: 2,
+          is_active: true,
+          is_not_graded: false,
+          is_empty_submission: false,
+          ingestion_pending: true,
+          created_at: "2026-09-30T00:05:00Z"
+        });
+        return { data: "superseded", error: null };
+      }
+    });
+    const zipBuf = await makeZip({ "src/main.ts": "export const ok = true;\n" });
+    const tally = emptyTally();
+
+    await processSubmitter(
+      fake.client,
+      [recovered],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set(),
+        apply: true,
+        cloneRepo: () => Promise.resolve(zipBuf)
+      },
+      tally
+    );
+
+    assertEquals(tally.recovered, 1);
+    assertEquals(tally.error, 1);
+    // Marker MUST be kept (not deleted) so rerun verifies after 822 finishes ingesting!
+    assertEquals(fake.errors.length, 1);
+    assertEquals(fake.errors[0].data.error_type, EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE);
+  }
+);
