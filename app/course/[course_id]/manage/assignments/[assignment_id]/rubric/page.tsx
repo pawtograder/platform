@@ -73,6 +73,7 @@ import { FaCheck } from "react-icons/fa6";
 import * as Sentry from "@sentry/nextjs";
 import * as YAML from "yaml";
 import { configureMonacoWorkers } from "@/lib/monacoWorkers";
+import { findIneffectivePartModes, isGroupAssignment, rubricPartModeLabel } from "@/lib/rubric/partModeWarnings";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
@@ -432,9 +433,12 @@ function InnerRubricPage() {
   // we're on the grading-review tab, else the DB-derived rubric. Both editors
   // (GUI + YAML) feed `rubricForSidebar` so the comparison updates in real time
   // when points, scoring mode, cap, or part mode changes.
+  // On an individual assignment the sole submitter receives every assign-to-student part (as the
+  // score recompute does), so the breakdown sums them instead of taking the largest.
+  const assignmentIsGroup = isGroupAssignment(assignmentDetails?.group_config);
   const gradingRubricBreakdown = useMemo<RubricPointsBreakdown | undefined>(() => {
     if (activeReviewRound === "grading-review" && rubricForSidebar) {
-      return computeRubricPointsBreakdown(rubricForSidebar);
+      return computeRubricPointsBreakdown(rubricForSidebar, { isGroupAssignment: assignmentIsGroup });
     }
 
     if (!gradingRubricFromDb) {
@@ -461,7 +465,14 @@ function InnerRubricPage() {
       assignToStudentParts: [],
       assignToStudentUnbalanced: false
     };
-  }, [activeReviewRound, rubricForSidebar, gradingRubricFromDb, gradingRubricCriteria, gradingRubricChecks]);
+  }, [
+    activeReviewRound,
+    rubricForSidebar,
+    gradingRubricFromDb,
+    gradingRubricCriteria,
+    gradingRubricChecks,
+    assignmentIsGroup
+  ]);
 
   const gradingRubricPoints = gradingRubricBreakdown?.total;
 
@@ -476,6 +487,13 @@ function InnerRubricPage() {
     (isCapped
       ? Math.max(autograderPoints, gradingRubricPoints) <= assignmentMaxPoints
       : assignmentMaxPoints === autograderPoints + gradingRubricPoints);
+
+  // Group grading modes on an assignment that can't have groups. Computed from the live
+  // rubric so it tracks both the GUI and the source editor.
+  const ineffectivePartModes = useMemo(
+    () => findIneffectivePartModes(rubricForSidebar, assignmentDetails?.group_config),
+    [rubricForSidebar, assignmentDetails?.group_config]
+  );
 
   const allHydratedRubrics = useAllHydratedRubrics();
   const [unsavedStatusPerTab, setUnsavedStatusPerTab] = useState<Record<string, boolean>>(
@@ -2140,6 +2158,7 @@ function InnerRubricPage() {
                       assignmentMaxPoints={assignmentMaxPoints}
                       autograderPoints={autograderPoints}
                       referenceContext={guiReferenceContext}
+                      isGroupAssignment={assignmentIsGroup}
                     />
                   </Box>
                   {isSaving && (
@@ -2269,6 +2288,29 @@ function InnerRubricPage() {
                 </Alert>
               )}
 
+              {ineffectivePartModes.length > 0 && (
+                <Alert
+                  status="warning"
+                  variant="surface"
+                  title="Group grading modes on an individual assignment"
+                  mt={2}
+                >
+                  <VStack gap={1} align="stretch">
+                    {ineffectivePartModes.map((p) => (
+                      <Text key={p.index} fontSize="sm">
+                        This assignment isn&apos;t a group assignment, so {rubricPartModeLabel(p.mode)} has no effect on
+                        part &ldquo;{p.name || `Part ${p.index + 1}`}&rdquo;: each submission has one student, who gets
+                        all of the part&apos;s points exactly as with Standard.
+                      </Text>
+                    ))}
+                    <Text fontSize="sm" color="fg.muted">
+                      Switch {ineffectivePartModes.length === 1 ? "the part" : "these parts"} to Standard, or change the
+                      assignment&apos;s group settings if it is meant to be a group assignment.
+                    </Text>
+                  </VStack>
+                </Alert>
+              )}
+
               {/* Points summary for autograder vs grading rubric vs assignment total */}
               {activeReviewRound === "grading-review" && (
                 <Box
@@ -2300,7 +2342,9 @@ function InnerRubricPage() {
                         {gradingRubricBreakdown.individual > 0 &&
                           ` + ${gradingRubricBreakdown.individual} from individual-grading parts (each student earns independently)`}
                         {gradingRubricBreakdown.assignToStudentParts.length > 0 &&
-                          ` + up to ${gradingRubricBreakdown.assignToStudentPerStudent} from assign-to-student parts (assuming each student is assigned at most one of the ${gradingRubricBreakdown.assignToStudentParts.length} such part${gradingRubricBreakdown.assignToStudentParts.length === 1 ? "" : "s"}, ${gradingRubricBreakdown.assignToStudentTotal} points total distributed across the group)`}
+                          (assignmentIsGroup
+                            ? ` + up to ${gradingRubricBreakdown.assignToStudentPerStudent} from assign-to-student parts (assuming each student is assigned at most one of the ${gradingRubricBreakdown.assignToStudentParts.length} such part${gradingRubricBreakdown.assignToStudentParts.length === 1 ? "" : "s"}, ${gradingRubricBreakdown.assignToStudentTotal} points total distributed across the group)`
+                            : ` + ${gradingRubricBreakdown.assignToStudentPerStudent} from assign-to-student parts (this is not a group assignment, so the one student receives all ${gradingRubricBreakdown.assignToStudentParts.length === 1 ? "of it" : `${gradingRubricBreakdown.assignToStudentParts.length} parts`})`)}
                         .
                       </Text>
                     )}

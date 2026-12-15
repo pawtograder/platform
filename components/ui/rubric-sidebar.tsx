@@ -47,6 +47,7 @@ import {
   useAssignmentController,
   useAssignmentData,
   useGraderPseudonymousMode,
+  useMyReviewAssignments,
   useReviewAssignment,
   useReviewAssignmentRubricParts,
   useRubricById,
@@ -56,14 +57,9 @@ import {
   useRubricParts,
   useRubrics
 } from "@/hooks/useAssignment";
-import {
-  useClassProfiles,
-  useIsGrader,
-  useIsGraderOrInstructor,
-  useIsInstructor,
-  useIsStudent
-} from "@/hooks/useClassProfiles";
+import { useClassProfiles, useIsGraderOrInstructor, useIsStudent } from "@/hooks/useClassProfiles";
 import { useAssignmentGroupWithMembers, useCourseController } from "@/hooks/useCourseController";
+import { useGradingPermissions } from "@/hooks/useGradingPermissions";
 import { useShouldShowRubricCheck } from "@/hooks/useRubricVisibility";
 import {
   useReferencedRubricCheckInstances,
@@ -92,6 +88,7 @@ import {
 } from "@/lib/studentFacingErrorMessages";
 import { useIsTableControllerReady } from "@/lib/TableController";
 import { parseAppliedExamPoints } from "@/lib/rubric/pointsSanitize";
+import { partAssignToStudentUnresolved, showAssignToStudentSelector } from "@/lib/rubricGradingCompletion";
 import { Icon } from "@chakra-ui/react";
 import { formatRelative } from "date-fns";
 import { usePathname, useSearchParams } from "next/navigation";
@@ -162,28 +159,32 @@ export function CommentActions({
 }) {
   const submissionController = useSubmissionController();
   const { private_profile_id, public_profile_id } = useClassProfiles();
-  const isGraderOrInstructor = useIsGraderOrInstructor();
-  const isInstructor = useIsInstructor();
+  const { canGradeSubmissions, canReleaseGrades, isLockedByRelease } = useGradingPermissions();
   const isStudent = useIsStudent();
+  const isStaff = useIsGraderOrInstructor();
+  const myReviewAssignments = useMyReviewAssignments(comment.submission_id);
 
   // Get the submission review to check completion and release (issue #446: no grader edits after release)
   const submissionReview = useSubmissionReviewOrGradingReview(comment.submission_review_id ?? undefined);
   const reviewRubric = useRubricById(submissionReview?.rubric_id);
   const errorRole = useViewerErrorRole();
 
-  // Check if current user can edit/delete this comment
-  // 1. Instructors can edit all comments
-  // 2. Graders can only edit their own comments while the review is not released to students
-  // 3. Students can edit their own comments IF the review is not completed (or no review exists),
-  //    and the review is not released
+  // Who can edit/delete this comment, as the comment UPDATE policy decides (#1010):
+  // 1. release_grades: every comment, released or not
+  // 2. grade_submissions: their own comments while the review is not released to students
+  // 3. Other staff: their own comments on a review they are assigned to, completed or not, while it
+  //    is not released
+  // 4. Anyone else (students): their own comments while the review is not completed and not released
   const isCommentAuthor = comment.author === private_profile_id || comment.author === public_profile_id;
   const isReviewCompleted = comment.submission_review_id ? submissionReview?.completed_at != null : false;
   const isReviewReleased = Boolean(submissionReview?.released);
+  const isAssignedToReview = myReviewAssignments.some((ra) => ra.submission_review_id === comment.submission_review_id);
 
   const canEditComment =
-    isInstructor ||
-    (isGraderOrInstructor && isCommentAuthor && !isReviewReleased) ||
-    (isStudent && isCommentAuthor && !isReviewCompleted && !isReviewReleased);
+    canReleaseGrades ||
+    (isCommentAuthor &&
+      !isReviewReleased &&
+      (canGradeSubmissions || (isStaff && comment.submission_review_id ? isAssignedToReview : !isReviewCompleted)));
 
   // Don't show actions if user can't edit
   if (!canEditComment) {
@@ -223,7 +224,7 @@ export function CommentActions({
                   role: errorRole,
                   isStudent,
                   rubricReviewRound: reviewRubric?.review_round ?? null,
-                  releasedReviewGraderBlocked: isGraderOrInstructor && !isInstructor && isReviewReleased
+                  releasedReviewGraderBlocked: isLockedByRelease(isReviewReleased)
                 })
               });
             }
@@ -346,7 +347,7 @@ export function RubricCheckComment({
   const boxRef = useRef<HTMLDivElement>(null);
 
   const isGraderOrInstructor = useIsGraderOrInstructor();
-  const isInstructor = useIsInstructor();
+  const { isLockedByRelease } = useGradingPermissions();
   const pathname = usePathname();
   const submissionReviewForComment = useSubmissionReviewOrGradingReview(comment?.submission_review_id ?? undefined);
 
@@ -386,8 +387,7 @@ export function RubricCheckComment({
           getStudentFacingErrorMessage(error, {
             isStudent,
             rubricReviewRound: rubricForCriteria?.review_round ?? null,
-            releasedReviewGraderBlocked:
-              isGraderOrInstructor && !isInstructor && Boolean(submissionReviewForComment?.released)
+            releasedReviewGraderBlocked: isLockedByRelease(submissionReviewForComment?.released)
           })
         );
       }
@@ -399,8 +399,7 @@ export function RubricCheckComment({
       submissionController,
       isStudent,
       rubricForCriteria?.review_round,
-      isGraderOrInstructor,
-      isInstructor,
+      isLockedByRelease,
       submissionReviewForComment?.released
     ]
   );
@@ -701,8 +700,11 @@ export function RubricCheckAnnotation({
     ? submission?.submission_artifacts?.find((a) => a.name === check.artifact)?.id
     : undefined;
   const activeAssignmentReview = useActiveReviewAssignment();
+  const { canGradeSubmissions, canReleaseGrades } = useGradingPermissions();
+  // Only shows referenced feedback (read-only), so the release lock doesn't apply here.
   const gradingIsPermitted =
-    isGrader ||
+    canGradeSubmissions ||
+    canReleaseGrades ||
     (activeAssignmentReview &&
       reviewForThisRubric &&
       activeAssignmentReview.submission_review_id === reviewForThisRubric.id);
@@ -846,8 +848,7 @@ export function RubricCheckGlobal({
 
   const submission = useSubmissionMaybe();
   const isGrader = useIsGraderOrInstructor();
-  const isTaOnly = useIsGrader();
-  const isInstructor = useIsInstructor();
+  const { canGradeSubmissions, canReleaseGrades, isLockedByRelease } = useGradingPermissions();
   const assignment = useAssignmentData();
   const isSelfReviewRubric = criteria.rubric_id === assignment.self_review_rubric_id;
   const pathname = usePathname();
@@ -859,7 +860,8 @@ export function RubricCheckGlobal({
     ? submission?.submission_files.find((file) => file.name === check.file)?.id
     : undefined;
   const activeAssignmentReview = useActiveReviewAssignment();
-  const taMarksLockedByRelease = isTaOnly && !isInstructor && Boolean(reviewForThisRubric?.released);
+  // Staff without release_grades can't add or change marks on a released review (#1010).
+  const taMarksLockedByRelease = isLockedByRelease(reviewForThisRubric?.released);
 
   // Check if this check should be visible to the current user
   const shouldShowCheck = useShouldShowRubricCheck({
@@ -906,7 +908,8 @@ export function RubricCheckGlobal({
   const format = criteria.max_checks_per_submission != 1 ? "checkbox" : "radio";
   const gradingIsRequired = reviewForThisRubric && check.is_required && rubricCheckComments.length == 0;
   const gradingIsPermitted =
-    (isGrader ||
+    (canGradeSubmissions ||
+      canReleaseGrades ||
       (activeAssignmentReview &&
         reviewForThisRubric &&
         activeAssignmentReview.submission_review_id === reviewForThisRubric.id)) &&
@@ -1184,8 +1187,7 @@ function SubmissionCommentForm({
   const isStudent = useIsStudent();
   const { private_profile_id, public_profile_id } = useClassProfiles();
   const isGraderOrInstructor = useIsGraderOrInstructor();
-  const isInstructor = useIsInstructor();
-  const isTaOnly = useIsGrader();
+  const { isLockedByRelease } = useGradingPermissions();
   const graderPseudonymousMode = useGraderPseudonymousMode();
   // Use public profile (pseudonym) when grader pseudonymous mode is enabled and user is staff
   const authorProfileId = isGraderOrInstructor && graderPseudonymousMode ? public_profile_id : private_profile_id;
@@ -1297,8 +1299,7 @@ function SubmissionCommentForm({
               getStudentFacingErrorMessage(error, {
                 isStudent,
                 rubricReviewRound: rubricForCriteria?.review_round ?? null,
-                releasedReviewGraderBlocked:
-                  isGraderOrInstructor && !isInstructor && isTaOnly && Boolean(submissionReview?.released)
+                releasedReviewGraderBlocked: isLockedByRelease(submissionReview?.released)
               })
             );
           }
@@ -1400,8 +1401,7 @@ export function RubricCriteria({
     }
   }
   const isGrader = useIsGraderOrInstructor();
-  const isTaOnly = useIsGrader();
-  const isInstructor = useIsInstructor();
+  const { isLockedByRelease } = useGradingPermissions();
   const gradingIsRequired =
     isGrader && reviewForThisRubric && comments.length < (criteria.min_checks_per_submission || 0);
   let instructions = "";
@@ -1448,7 +1448,7 @@ export function RubricCriteria({
             <RubricDescription text={criteria.description} />
           </Fieldset.HelperText>
         )}
-        {isTaOnly && !isInstructor && reviewForThisRubric?.released && (
+        {isLockedByRelease(reviewForThisRubric?.released) && (
           <Alert status="warning" variant="subtle" borderRadius="md" mb={2} title="Grading is locked">
             {GRADING_FEEDBACK_RELEASED_GRADER_MESSAGE}
           </Alert>
@@ -1560,7 +1560,7 @@ function RubricSidebarConfirmButton() {
   const activeReviewAssignment = useActiveReviewAssignment();
   const assignedRubricParts = useReviewAssignmentRubricParts(activeReviewAssignmentId);
   const ignoreAssignedReview = useIgnoreAssignedReview();
-  const isInstructorOrGrader = useIsGraderOrInstructor();
+  const { canGradeSubmissions, canReleaseGrades } = useGradingPermissions();
   const activeSubmissionReviewId = useActiveSubmissionReviewId();
   const review = useSubmissionReviewOrGradingReview(activeSubmissionReviewId ?? -1);
 
@@ -1572,7 +1572,8 @@ function RubricSidebarConfirmButton() {
     );
   }
 
-  if (!isInstructorOrGrader || assignedRubricParts.length > 0 || !review || review.completed_at) {
+  // Completing an incomplete review needs grade_submissions or release_grades (#1010).
+  if (!(canGradeSubmissions || canReleaseGrades) || assignedRubricParts.length > 0 || !review || review.completed_at) {
     return null;
   }
   return (
@@ -1809,6 +1810,9 @@ export function ListOfRubricsInSidebar({ scrollRootRef }: { scrollRootRef: React
   );
 }
 
+const UNDECIDED_CHOICE = "__undecided__";
+const SKIP_CHOICE = "__skip__";
+
 function AssignToStudentPart({
   part,
   groupMembers,
@@ -1823,36 +1827,63 @@ function AssignToStudentPart({
   currentRubricId?: number;
 }) {
   const review = useSubmissionReviewForRubric(currentRubricId);
-  const isGrader = useIsGraderOrInstructor();
+  const { canGradeSubmissions, canReleaseGrades } = useGradingPermissions();
+  const myReviewAssignments = useMyReviewAssignments(review?.submission_id);
+  const assignedToReview =
+    review !== undefined && myReviewAssignments.some((ra) => ra.submission_review_id === review.id);
+  // The assignment is saved on the review row (patch_submission_review_rubric_part_assignment runs as
+  // the caller), so it follows the submission_reviews UPDATE policy and its triggers (#1010):
+  // release_grades always. Otherwise only while the review is unreleased, since changing a released
+  // review's mapping changes published per-student totals (submission_reviews_score_needs_capability):
+  // grade_submissions, or an assignee while the review is also incomplete.
+  const canAssign =
+    canReleaseGrades || (!review?.released && (canGradeSubmissions || (assignedToReview && !review?.completed_at)));
   const assignments: RubricPartStudentAssignments =
     (review?.rubric_part_student_assignments as RubricPartStudentAssignments) ?? {};
-  const assignedStudentId = assignments[String(part.id)] ?? null;
-  const [selectedStudent, setSelectedStudent] = useState<string | null>(assignedStudentId);
-  const selectedStudentRef = useRef(selectedStudent);
-  selectedStudentRef.current = selectedStudent;
+  // Three states, stored in one map key: missing (or '') = no decision yet, which blocks completing a
+  // group review outside self-review; null = the grader chose Skip; a profile id = that student.
+  const partKey = String(part.id);
+  const storedValue = Object.prototype.hasOwnProperty.call(assignments, partKey) ? assignments[partKey] : undefined;
+  // A stored student who has since left the group is not a decision either (the server refuses to
+  // complete the review until someone picks again), so the dropdown asks for a choice. The sidebar
+  // renders this component only once membership has loaded, so an empty list means the group really
+  // has no members; Skip is then the only choice offered.
+  const assignedChoice: string = partAssignToStudentUnresolved(
+    part.id,
+    assignments,
+    groupMembers.map((m) => m.profile_id)
+  )
+    ? UNDECIDED_CHOICE
+    : (storedValue ?? SKIP_CHOICE);
+  const [choice, setChoice] = useState<string>(assignedChoice);
+  const choiceRef = useRef(choice);
+  choiceRef.current = choice;
+  const selectedStudent = choice === UNDECIDED_CHOICE || choice === SKIP_CHOICE ? null : choice;
 
   useEffect(() => {
-    setSelectedStudent(assignedStudentId);
-  }, [assignedStudentId]);
+    setChoice(assignedChoice);
+  }, [assignedChoice]);
 
   const handleAssign = useCallback(
-    async (studentId: string | null) => {
-      if (!review) return;
-      const previous = selectedStudentRef.current;
-      setSelectedStudent(studentId);
-      selectedStudentRef.current = studentId;
+    async (nextChoice: string) => {
+      if (!review || nextChoice === UNDECIDED_CHOICE) return;
+      const studentId = nextChoice === SKIP_CHOICE ? null : nextChoice;
+      const previous = choiceRef.current;
+      setChoice(nextChoice);
+      choiceRef.current = nextChoice;
 
       const supabase = createClient();
       const { error } = await supabase.rpc("patch_submission_review_rubric_part_assignment", {
         p_submission_review_id: review.id,
         p_rubric_part_id: part.id,
-        // DB clears the assignment when null; generated Args type is non-null.
+        // null stores the key with a JSON null value, which is how Skip is recorded; the generated
+        // Args type is non-null.
         p_student_profile_id: studentId as string
       });
 
       if (error) {
-        setSelectedStudent(previous);
-        selectedStudentRef.current = previous;
+        setChoice(previous);
+        choiceRef.current = previous;
         toaster.error({
           title: "Could not update rubric assignment",
           description: error.message
@@ -1862,7 +1893,7 @@ function AssignToStudentPart({
     [review, part.id]
   );
 
-  if (!isGrader) {
+  if (!canAssign) {
     if (!selectedStudent) return null;
     return (
       <Box w="100%" borderLeft="3px solid" borderColor="border.warning" pl={3}>
@@ -1887,13 +1918,13 @@ function AssignToStudentPart({
         <NativeSelectRoot>
           <NativeSelectField
             aria-label={`Assign ${part.name} to student`}
-            value={selectedStudent ?? "__skip__"}
-            onChange={(e) => {
-              const val = e.target.value;
-              handleAssign(val === "__skip__" ? null : val);
-            }}
+            value={choice}
+            onChange={(e) => handleAssign(e.target.value)}
           >
-            <option value="__skip__">Skip (hide this part)</option>
+            <option value={UNDECIDED_CHOICE} disabled>
+              Choose a student…
+            </option>
+            <option value={SKIP_CHOICE}>Skip (applies to no one)</option>
             {groupMembers.map((member) => (
               <GroupMemberSelectOption key={member.profile_id} profileId={member.profile_id} />
             ))}
@@ -2261,7 +2292,11 @@ export function RubricSidebar({ rubricId }: { rubricId: number }) {
               );
             }
             const part = segment.part;
-            if (part.is_assign_to_student && hasGroupMembers) {
+            // groupMembersContextReady is true in this branch. An empty group still gets the
+            // selector: completion needs a decision, and Skip is the one available.
+            if (
+              showAssignToStudentSelector({ part, isGroupSubmission, groupMembersLoaded: groupMembersContextReady })
+            ) {
               return (
                 <AssignToStudentPart
                   key={part.name + "-" + part.id}

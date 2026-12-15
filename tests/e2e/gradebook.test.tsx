@@ -7,6 +7,7 @@ import { promises as fs } from "node:fs";
 import Papa from "papaparse";
 import {
   createClass,
+  createClassSection,
   createUsersInClass,
   loginAsUser,
   TestingUser,
@@ -1553,6 +1554,98 @@ test.describe("Gradebook Page - CSV Render Export", () => {
     const renderCsvRows = parseCsv(renderCsv);
     const renderedValue = getCsvCellValue(renderCsvRows, student.email, RENDER_EXPORT_COLUMN_NAME);
     expect(renderedValue).toBe("A-");
+  });
+});
+
+/**
+ * Issue #1465: the CSV export read class sections from a CourseController table that staff pages
+ * never hydrate (staff get no SSR prefetch, and the on-screen column queries sections separately).
+ * The first export after a page load therefore wrote an empty section for every student.
+ */
+test.describe("Gradebook Page - CSV Section Export (issue #1465)", () => {
+  test.describe.configure({ mode: "serial" });
+  let sectionCourse: Course;
+  let sectionStudents: TestingUser[] = [];
+  let sectionInstructor: TestingUser;
+  const id = `${process.env.TEST_PARALLEL_INDEX || "0"}-${Math.random().toString(36).slice(2, 8)}`;
+  const classSectionNames = ["2100 - MWR 1:35p-2:40p (Monge)", "2200 - TF 9:50a-11:30a (Bell)"];
+  const labSectionName = `Lab Thursday ${id}`;
+  const tagName = `section-export-tag-${id}`;
+
+  test.beforeAll(async () => {
+    sectionCourse = await createClass({ name: `Gradebook Section Export ${id}` });
+    const [firstSection, secondSection] = [
+      await createClassSection({ class_id: sectionCourse.id, name: classSectionNames[0] }),
+      await createClassSection({ class_id: sectionCourse.id, name: classSectionNames[1] })
+    ];
+    const { data: labSection, error: labSectionError } = await supabase
+      .from("lab_sections")
+      .insert({ class_id: sectionCourse.id, name: labSectionName, day_of_week: "thursday" })
+      .select("*")
+      .single();
+    if (labSectionError) {
+      throw new Error(`Failed to create lab section: ${labSectionError.message}`);
+    }
+
+    const users = await createUsersInClass([
+      {
+        name: "Section Export Student One",
+        email: `section-export-student-one-${id}@pawtograder.net`,
+        role: "student",
+        class_id: sectionCourse.id,
+        section_id: firstSection.id,
+        lab_section_id: labSection.id
+      },
+      {
+        name: "Section Export Student Two",
+        email: `section-export-student-two-${id}@pawtograder.net`,
+        role: "student",
+        class_id: sectionCourse.id,
+        section_id: secondSection.id
+      },
+      {
+        name: "Section Export Instructor",
+        email: `section-export-instructor-${id}@pawtograder.net`,
+        role: "instructor",
+        class_id: sectionCourse.id
+      }
+    ]);
+    sectionStudents = users.slice(0, 2);
+    sectionInstructor = users[2];
+
+    const { error: tagError } = await supabase.from("tags").insert({
+      class_id: sectionCourse.id,
+      profile_id: sectionStudents[0].private_profile_id,
+      name: tagName,
+      color: "blue",
+      visible: true,
+      creator_id: sectionInstructor.user_id
+    });
+    if (tagError) {
+      throw new Error(`Failed to create tag: ${tagError.message}`);
+    }
+  });
+
+  test("First CSV export after page load includes each student's class section, lab section and tags", async ({
+    page
+  }) => {
+    await loginAsUser(page, sectionInstructor, sectionCourse);
+    await page.goto(`/course/${sectionCourse.id}/manage/gradebook`);
+    const tableRegion = page.getByRole("region", { name: "Instructor Gradebook Table" });
+    await expect(tableRegion).toBeVisible();
+    // The on-screen column already had the section; the export is what lost it.
+    await expect(tableRegion.getByText(classSectionNames[0], { exact: true })).toBeVisible();
+
+    await page.getByRole("button", { name: "Download Gradebook" }).click();
+    const csvRows = parseCsv(await downloadCsvFromGradebookPopover(page));
+
+    expect(csvRows[0]).toContain("Class Section");
+    expect(csvRows[0]).not.toContain("Course Section");
+    expect(getCsvCellValue(csvRows, sectionStudents[0].email, "Class Section")).toBe(classSectionNames[0]);
+    expect(getCsvCellValue(csvRows, sectionStudents[1].email, "Class Section")).toBe(classSectionNames[1]);
+    expect(getCsvCellValue(csvRows, sectionStudents[0].email, "Lab Section")).toBe(labSectionName);
+    expect(getCsvCellValue(csvRows, sectionStudents[1].email, "Lab Section")).toBe("");
+    expect(getCsvCellValue(csvRows, sectionStudents[0].email, "Tags").split(" ")).toContain(tagName);
   });
 });
 

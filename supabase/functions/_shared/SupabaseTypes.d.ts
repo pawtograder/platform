@@ -4000,6 +4000,73 @@ export type Database = {
           }
         ];
       };
+      exam_template_extraction_jobs: {
+        Row: {
+          class_id: number;
+          created_at: string;
+          created_by: string | null;
+          error: Pii<"free_text", string> | null;
+          exam_id: number;
+          finished_at: string | null;
+          groups_done: number;
+          groups_total: number | null;
+          id: number;
+          result: Pii<"free_text", Json> | null;
+          started_at: string | null;
+          status: string;
+        };
+        Insert: {
+          class_id: number;
+          created_at?: string;
+          created_by?: string | null;
+          error?: string | null;
+          exam_id: number;
+          finished_at?: string | null;
+          groups_done?: number;
+          groups_total?: number | null;
+          id?: number;
+          result?: Json | null;
+          started_at?: string | null;
+          status?: string;
+        };
+        Update: {
+          class_id?: number;
+          created_at?: string;
+          created_by?: string | null;
+          error?: string | null;
+          exam_id?: number;
+          finished_at?: string | null;
+          groups_done?: number;
+          groups_total?: number | null;
+          id?: number;
+          result?: Json | null;
+          started_at?: string | null;
+          status?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "exam_template_extraction_jobs_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "exam_template_extraction_jobs_created_by_fkey";
+            columns: ["created_by"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          },
+          {
+            foreignKeyName: "exam_template_extraction_jobs_exam_id_fkey";
+            columns: ["exam_id"];
+            isOneToOne: false;
+            referencedRelation: "exams";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
       exam_template_pages: {
         Row: {
           class_id: number;
@@ -11858,6 +11925,7 @@ export type Database = {
           class_section_id: number | null;
           disabled: boolean;
           github_org_confirmed: boolean | null;
+          github_org_left_at: string | null;
           id: number;
           invitation_date: string | null;
           invitation_id: number | null;
@@ -11876,6 +11944,7 @@ export type Database = {
           class_section_id?: number | null;
           disabled?: boolean;
           github_org_confirmed?: boolean | null;
+          github_org_left_at?: string | null;
           id?: number;
           invitation_date?: string | null;
           invitation_id?: number | null;
@@ -11894,6 +11963,7 @@ export type Database = {
           class_section_id?: number | null;
           disabled?: boolean;
           github_org_confirmed?: boolean | null;
+          github_org_left_at?: string | null;
           id?: number;
           invitation_date?: string | null;
           invitation_id?: number | null;
@@ -13200,6 +13270,7 @@ export type Database = {
         Args: { p_check_ids: number[]; p_class_id: number; p_rubric_id: number };
         Returns: Json;
       };
+      _deferred_recompute_claim: { Args: { p_key: string }; Returns: boolean };
       _due_date_lookup_allowed: {
         Args: {
           p_assignment_group_id: number;
@@ -13258,6 +13329,19 @@ export type Database = {
       _submission_review_recompute_scores: {
         Args: { p_submission_review_id: number };
         Returns: undefined;
+      };
+      _unassigned_assign_to_student_message: {
+        Args: { p_part_names: string[] };
+        Returns: string;
+      };
+      _unassigned_assign_to_student_parts: {
+        Args: {
+          p_assignments: Json;
+          p_part_ids: number[];
+          p_rubric_id: number;
+          p_submission_id: number;
+        };
+        Returns: string[];
       };
       _validate_rubric_report_filter: {
         Args: { p_depth: number; p_node: Json };
@@ -13942,7 +14026,11 @@ export type Database = {
         Returns: Json;
       };
       clear_org_membership_and_repair: {
-        Args: { p_org: string; p_user_id: string };
+        Args: { p_org: string; p_self_departed?: boolean; p_user_id: string };
+        Returns: number;
+      };
+      clear_org_self_departure_and_repair: {
+        Args: { p_max_left_at?: string; p_org: string; p_user_id: string };
         Returns: number;
       };
       clear_unfinished_review_assignments: {
@@ -13998,6 +14086,23 @@ export type Database = {
         Returns: string;
       };
       cli_import_submission_comments_batch: {
+        Args: {
+          p_artifact_comments: Json;
+          p_assignment_id: number;
+          p_authors_by_submission: Json;
+          p_class_id: number;
+          p_default_author: string;
+          p_dry_run: boolean;
+          p_file_comments: Json;
+          p_mode: string;
+          p_run_sync_only?: boolean;
+          p_skip_sync?: boolean;
+          p_submission_comments: Json;
+          p_sync_submission_ids: number[];
+        };
+        Returns: Json;
+      };
+      cli_import_submission_comments_batch_unreleased: {
         Args: {
           p_artifact_comments: Json;
           p_assignment_id: number;
@@ -14289,6 +14394,10 @@ export type Database = {
         Args: { p_thread_id: number };
         Returns: string[];
       };
+      discussion_reply_can_answer: {
+        Args: { p_question: number; p_reply: number };
+        Returns: boolean;
+      };
       discussion_threads_readable_by: {
         Args: { p_thread_ids: number[]; p_user_id: string };
         Returns: number[];
@@ -14360,6 +14469,10 @@ export type Database = {
       enqueue_exam_finalize: { Args: { p_batch_id: number }; Returns: number };
       enqueue_exam_process_batch: {
         Args: { p_batch_id: number };
+        Returns: number;
+      };
+      enqueue_exam_template_extraction: {
+        Args: { p_exam_id: number };
         Returns: number;
       };
       enqueue_github_archive_repo: {
@@ -14501,6 +14614,10 @@ export type Database = {
       exam_link_scan_groups: {
         Args: { p_batch_id: number; p_groups: Json };
         Returns: Json;
+      };
+      exam_reclaim_stale_extraction_jobs: {
+        Args: { p_exam_id: number };
+        Returns: number;
       };
       exam_sync_rubric_from_questions: {
         Args: { p_exam_id: number; p_rubric_id: number };
@@ -15019,6 +15136,29 @@ export type Database = {
           window_open: boolean;
         }[];
       };
+      get_student_submission_feedback: {
+        Args: {
+          p_assignment_group_id?: number;
+          p_assignment_id?: number;
+          p_class_id: number;
+          p_student_profile_id?: string;
+        };
+        Returns: {
+          assignment_group_id: number | null;
+          assignment_id: number;
+          assignment_total_points: number | null;
+          created_at: string;
+          grading_individual_scores: Json;
+          grading_per_student_grading_totals: Json;
+          grading_released_at: string | null;
+          grading_review_released: boolean;
+          grading_total_score: number | null;
+          has_released_feedback: boolean;
+          is_active: boolean;
+          ordinal: number;
+          submission_id: number;
+        }[];
+      };
       get_student_summary: {
         Args: { p_class_id: number; p_student_profile_id: string };
         Returns: Json;
@@ -15527,6 +15667,10 @@ export type Database = {
       leave_forgejo_assignment_group: {
         Args: { p_membership_id: number };
         Returns: boolean;
+      };
+      lock_submission_review_for_comment: {
+        Args: { p_submission_review_id: number };
+        Returns: undefined;
       };
       log_api_gateway_call: {
         Args: {
@@ -16066,6 +16210,10 @@ export type Database = {
           stored: boolean;
           superseded: boolean;
         }[];
+      };
+      submission_review_rubric_id_for_released_comment: {
+        Args: { p_submission_id: number; p_submission_review_id: number };
+        Returns: number;
       };
       submission_set_active: {
         Args: { _submission_id: number };

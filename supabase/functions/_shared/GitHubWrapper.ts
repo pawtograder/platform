@@ -1435,11 +1435,6 @@ export async function validateOIDCTokenOrAllowE2E(
 }
 
 /**
- * Binds a verified job token to the repository it names. `repositories.repository` holds bare
- * `owner/name`, which can exist on both hosts, so the token's provider must match the row's
- * `git_provider`. Repositories without a row (grader, handout, E2E) are on GitHub.
- */
-/**
  * The Pawtograder user behind a job's `actor`: a GitHub username, or for Forgejo a login that only the
  * accounts Pawtograder created on `forgejoUrl` map back to a user (#1110). Pawtograder's own Forgejo
  * admin has no such account, so its dispatches match nobody, as the GitHub bot does.
@@ -1470,6 +1465,12 @@ export async function findActorUserId(
   return data?.user_id ?? null;
 }
 
+/**
+ * Binds a verified job token to the repository it names. `repositories.repository` holds bare
+ * `owner/name`, which can exist on both hosts, so the token's provider must match the row's
+ * `git_provider`. A handout repository has no row, so it takes the `git_provider` of the assignments
+ * that use it as their template (#1440). Anything else without a row (grader, E2E) is on GitHub.
+ */
 export async function assertJobTokenMatchesRepository(
   supabase: SupabaseClient<Database>,
   token: { repository: string; provider: JobTokenProvider },
@@ -1482,7 +1483,18 @@ export async function assertJobTokenMatchesRepository(
     Sentry.captureException(error, scope);
     throw new UserVisibleError(`Failed to query repositories: ${error.message}`);
   }
-  const providers = data?.length ? data.map((row) => row.git_provider) : ["github"];
+  let providers = data?.map((row) => row.git_provider) ?? [];
+  if (providers.length === 0) {
+    const { data: handouts, error: handoutError } = await supabase
+      .from("assignments")
+      .select("git_provider")
+      .eq("template_repo", token.repository);
+    if (handoutError) {
+      Sentry.captureException(handoutError, scope);
+      throw new UserVisibleError(`Failed to query assignments: ${handoutError.message}`);
+    }
+    providers = handouts?.length ? [...new Set(handouts.map((row) => row.git_provider))] : ["github"];
+  }
   if (!providers.includes(token.provider)) {
     throw new JobTokenRejectedError(
       "provider",
@@ -5086,6 +5098,32 @@ export async function isUserInOrg(github_username: string, org: string) {
       return true;
     }
     // For other errors, re-throw
+    throw error;
+  }
+}
+
+/**
+ * The account's membership in `org` as GitHub reports it now, or null when GitHub has none (404).
+ * Unlike {@link isUserInOrg}, this returns the membership `state` (active or pending) and the
+ * account id, so a caller can tell a pending invitation from a membership, and tell when a reused
+ * login belongs to a different account. Other errors throw.
+ */
+export async function getOrgMembershipIfExists(
+  org: string,
+  github_username: string
+): Promise<{ state?: string | null; user?: { id?: number | null } | null } | null> {
+  const octokit = await getOctoKit(org);
+  if (!octokit) {
+    throw new Error("No octokit found for organization " + org);
+  }
+  try {
+    const { data } = await octokit.request("GET /orgs/{org}/memberships/{username}", {
+      org,
+      username: github_username
+    });
+    return { state: data.state, user: data.user ? { id: Number(data.user.id) } : null };
+  } catch (error: unknown) {
+    if ((error as { status?: number })?.status === 404) return null;
     throw error;
   }
 }

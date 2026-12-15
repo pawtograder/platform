@@ -819,6 +819,28 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "exam_scanned_submissions.matched_profile_id": "none",
   // DRAFT: new entry, review and remove this comment
   "exam_scanned_submissions.submission_id": "none",
+  // Reviewed (#1445). Ids, counters and timestamps about one Auto-extract run; no student data.
+  "exam_template_extraction_jobs.class_id": "none",
+  "exam_template_extraction_jobs.created_at": "none",
+  // The staff member who pressed Auto-extract, as a profile uuid. Matches every other created_by.
+  "exam_template_extraction_jobs.created_by": "none",
+  // TemplateExtractError's message. It is built from page ranges and never carries Gemini response
+  // or transport text (see examVision.ts), so today it holds nothing personal. free_text anyway:
+  // this is the column a future failure path would widen, and the brand is what would catch it.
+  "exam_template_extraction_jobs.error": "free_text",
+  "exam_template_extraction_jobs.exam_id": "none",
+  "exam_template_extraction_jobs.finished_at": "none",
+  // Page groups settled / page groups in the run.
+  "exam_template_extraction_jobs.groups_done": "none",
+  "exam_template_extraction_jobs.groups_total": "none",
+  "exam_template_extraction_jobs.id": "none",
+  // The proposed question tree Gemini read off the blank template: prompts, labels and choices,
+  // the same text as exam_questions.prompt and .choices, which are both free_text. A blank template
+  // has no student work on it, so this is exam content rather than anyone's answers.
+  "exam_template_extraction_jobs.result": "free_text",
+  "exam_template_extraction_jobs.started_at": "none",
+  // queued | running | succeeded | failed.
+  "exam_template_extraction_jobs.status": "none",
   // DRAFT: new entry, review and remove this comment
   "exam_template_pages.class_id": "none",
   // DRAFT: new entry, review and remove this comment
@@ -2126,6 +2148,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "user_roles.class_section_id": "none",
   "user_roles.disabled": "none",
   "user_roles.github_org_confirmed": "none",
+  "user_roles.github_org_left_at": "none",
   "user_roles.id": "none",
   "user_roles.invitation_date": "none",
   "user_roles.invitation_id": "none",
@@ -2261,6 +2284,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].bare_regrade_requests[*].assignee_email": "email"
   },
   // DRAFT: new entry, review and remove this comment
+  // boolean: whether this transaction already ran a deferred recompute for the key
+  _deferred_recompute_claim: "none",
   _due_date_lookup_allowed: "none",
   _eval_rubric_report_filter: "none",
   _grade_targets_for_submission: "none",
@@ -2270,6 +2295,10 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _rubric_report_cohort_member_ids: "none",
   _submission_review_is_completable: "none",
   _submission_review_recompute_scores: "none",
+  // rubric part names (course content) in a fixed error message
+  _unassigned_assign_to_student_message: "none",
+  // rubric part names (course content)
+  _unassigned_assign_to_student_parts: "none",
   _validate_rubric_report_filter: "none",
   acquire_assignment_due_date_exception_lock: "none",
   admin_bind_lti_context: { $table: "lti_context_links" },
@@ -2477,6 +2506,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // UNCERTAIN: $.error is SQLERRM from a WHEN OTHERS handler and is marked free_text to be safe.
   clear_incomplete_assignments_for_user: { $: "none", "$.error": "free_text" },
   clear_org_membership_and_repair: "none",
+  clear_org_self_departure_and_repair: "none",
   // UNCERTAIN: $.error is SQLERRM from a WHEN OTHERS handler and is marked free_text to be safe. Its raised messages contain only ids.
   clear_unfinished_review_assignments: { $: "none", "$.error": "free_text" },
   cli_bulk_update_gradebook_cells: {
@@ -2491,6 +2521,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   cli_gradebook_schema_apply: "none",
   cli_gradebook_schema_fingerprint: "none",
   cli_import_submission_comments_batch: "none",
+  // The same result as cli_import_submission_comments_batch, which it calls. Service role only.
+  cli_import_submission_comments_batch_unreleased: "none",
   cloud_workspaces_enabled: "none",
   coder_workspace_deletion_date: "none",
   complete_eligible_grading_reviews: "none",
@@ -2540,6 +2572,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   discord_student_join_enabled: "none",
   // User ids and thread ids.
   discussion_private_post_readers: "none",
+  discussion_reply_can_answer: "none",
   discussion_threads_readable_by: "none",
   dual_active_invariants_version: "none",
   enqueue_autograder_reruns: {
@@ -2563,6 +2596,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   enqueue_exam_finalize: "none",
   // DRAFT: new entry, review and remove this comment
   enqueue_exam_process_batch: "none",
+  // Returns the extraction job's id (#1445). A bigint, nothing more.
+  enqueue_exam_template_extraction: "none",
   enqueue_github_archive_repo: "none",
   enqueue_github_create_repo: "none",
   enqueue_github_org_reinvite: "none",
@@ -2581,6 +2616,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   exam_create_submission: "none",
   // Reviewed: service-role only (the exam worker); returns [{exam_index, scanned_submission_id, match_status}].
   exam_link_scan_groups: "none",
+  // Returns how many dead jobs were marked failed (#1445). A count.
+  exam_reclaim_stale_extraction_jobs: "none",
   // DRAFT: new entry, review and remove this comment
   exam_sync_rubric_from_questions: "none",
   // DRAFT: new entry, review and remove this comment
@@ -2891,6 +2928,21 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].term_start": "none",
     "$[*].window_open": "none"
   },
+  get_student_submission_feedback: {
+    "$[*].assignment_group_id": "none",
+    "$[*].assignment_id": "none",
+    "$[*].assignment_total_points": "none",
+    "$[*].created_at": "none",
+    "$[*].grading_individual_scores": "grade",
+    "$[*].grading_per_student_grading_totals": "grade",
+    "$[*].grading_released_at": "none",
+    "$[*].grading_review_released": "none",
+    "$[*].grading_total_score": "grade",
+    "$[*].has_released_feedback": "none",
+    "$[*].is_active": "none",
+    "$[*].ordinal": "none",
+    "$[*].submission_id": "none"
+  },
   get_student_summary: {
     $: "none",
     "$.help_requests[*].request": "free_text",
@@ -3029,6 +3081,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   is_instructor_for_student: "none",
   kick_forgejo_reconciler: "none",
   leave_forgejo_assignment_group: "none",
+  lock_submission_review_for_comment: "none",
   log_api_gateway_call: "none",
   log_flashcard_interaction: "none",
   log_help_request_activity: "none",
@@ -3169,6 +3222,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   soft_delete_survey: "none",
   store_discord_channel_if_current: { "$[*].stored": "none", "$[*].superseded": "none" },
   store_discord_role_if_current: { "$[*].stored": "none", "$[*].superseded": "none" },
+  submission_review_rubric_id_for_released_comment: "none",
   submission_set_active: "none",
   submit_ai_help_feedback: "none",
   survey_allows_response_editing: "none",

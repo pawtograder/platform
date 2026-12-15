@@ -956,15 +956,14 @@ export async function archiveRepo(
   return destination;
 }
 
-/**
- * SHAs of the newest commits on the default branch, newest first: one page, at most `limit` (Forgejo may cap it
- * lower at [api].MAX_RESPONSE_ITEMS). Null when the repo is gone, and empty when it has no commits yet (409).
- */
-export async function listRecentCommitShas(
+export type RecentCommit = { sha: string; root: boolean };
+
+/** Newest first, one page; Forgejo may cap it below `limit` at [api].MAX_RESPONSE_ITEMS. */
+export async function listRecentCommits(
   config: ForgejoConfig,
   repository: string,
   limit = 100
-): Promise<string[] | null> {
+): Promise<RecentCommit[] | null> {
   const res = await forgejo(
     config,
     "GET",
@@ -975,7 +974,87 @@ export async function listRecentCommitShas(
     return res.status === 404 ? null : [];
   }
   if (!res.ok) throw await failure(res, "commits read");
-  return ((await res.json()) as { sha: string }[]).map((c) => c.sha);
+  return ((await res.json()) as { sha: string; parents?: unknown[] }[]).map((c) => ({
+    sha: c.sha,
+    root: Array.isArray(c.parents) && c.parents.length === 0
+  }));
+}
+
+type GitTreePage = {
+  tree: { path: string; mode: string; type: string; sha: string }[] | null;
+  truncated: boolean;
+  total_count?: number;
+};
+
+/** Forgejo reports the commit's own sha as its tree sha (commits API and /git/trees), so only the entries are real. */
+export async function readTopLevelTree(config: ForgejoConfig, repository: string, sha: string): Promise<string | null> {
+  const path = `/repos/${repoPath(repository)}/git/trees/${encodeURIComponent(sha)}`;
+  const entries: string[] = [];
+  for (let page = 1; page <= 1000; page++) {
+    const res = await forgejo(config, "GET", `${path}?page=${page}&per_page=1000`);
+    if (res.status === 404) {
+      await res.body?.cancel();
+      return null;
+    }
+    if (!res.ok) throw await failure(res, "tree read");
+    const body = (await res.json()) as GitTreePage;
+    const batch = body.tree ?? [];
+    entries.push(...batch.map((e) => JSON.stringify([e.mode, e.type, e.sha, e.path])));
+    // Forgejo says `truncated` on the last page too when it is exactly full, so the count ends the list as well.
+    const total = body.total_count;
+    if (!body.truncated || batch.length === 0 || (total !== undefined && entries.length >= total)) {
+      if (total !== undefined && entries.length !== total) {
+        throw new Error(`Forgejo tree read failed: got ${entries.length} of ${total} entries`);
+      }
+      return `[${entries.sort().join(",")}]`;
+    }
+  }
+  throw new Error("Forgejo tree read failed: the list didn't end");
+}
+
+/** Also refuses an in-flight push: Forgejo's pre-receive hook rechecks the pusher's access. */
+export async function revokeCollaborators(config: ForgejoConfig, repository: string): Promise<boolean> {
+  const collaborators = await listPages<{ login: string }>(
+    config,
+    `/repos/${repoPath(repository)}/collaborators`,
+    "collaborators read",
+    true
+  );
+  if (collaborators === null) return false;
+  for (const { login } of collaborators) await removeCollaborator(config, repository, login);
+  return true;
+}
+
+/** Archived, Forgejo refuses every push, even after a collaborator re-grant; archiveRepo still renames it. */
+export async function lockRepo(config: ForgejoConfig, repository: string): Promise<boolean> {
+  const res = await forgejo(config, "PATCH", `/repos/${repoPath(repository)}`, { archived: true });
+  if (res.status === 404) {
+    await res.body?.cancel();
+    return false;
+  }
+  if (!res.ok) throw await failure(res, "repo lock");
+  await res.body?.cancel();
+  return true;
+}
+
+export type RefTip = { ref: string; sha: string };
+
+/** Forgejo gives an annotated tag's commit sha, not the tag object's. */
+export async function listRefTips(config: ForgejoConfig, repository: string): Promise<RefTip[] | null> {
+  const path = `/repos/${repoPath(repository)}`;
+  const branches = await listPages<{ name: string; commit?: { id?: string } }>(
+    config,
+    `${path}/branches`,
+    "branches read",
+    true
+  );
+  if (branches === null) return null;
+  const tags = await listPages<{ name: string; commit?: { sha?: string } }>(config, `${path}/tags`, "tags read", true);
+  if (tags === null) return null;
+  return [
+    ...branches.map((b) => ({ ref: `refs/heads/${b.name}`, sha: b.commit?.id ?? "" })),
+    ...tags.map((t) => ({ ref: `refs/tags/${t.name}`, sha: t.commit?.sha ?? "" }))
+  ];
 }
 
 /** Deletes the repo. False when it was already gone. */
@@ -1018,11 +1097,20 @@ type ForgejoTeam = {
  * [api].MAX_RESPONSE_ITEMS, which an operator may set below 50. So the list ends at X-Total-Count, or at an
  * empty page when Forgejo doesn't send the count.
  */
-async function listAll<T>(config: ForgejoConfig, path: string, what: string): Promise<T[]> {
+async function listPages<T>(
+  config: ForgejoConfig,
+  path: string,
+  what: string,
+  goneIsNull: boolean
+): Promise<T[] | null> {
   const items: T[] = [];
   const separator = path.includes("?") ? "&" : "?";
   for (let page = 1; page <= 1000; page++) {
     const res = await forgejo(config, "GET", `${path}${separator}page=${page}&limit=50`);
+    if (goneIsNull && res.status === 404) {
+      await res.body?.cancel();
+      return null;
+    }
     if (!res.ok) throw await failure(res, what);
     const total = res.headers.get("X-Total-Count");
     const batch = (await res.json()) as T[];
@@ -1030,6 +1118,10 @@ async function listAll<T>(config: ForgejoConfig, path: string, what: string): Pr
     if (batch.length === 0 || (total !== null && items.length >= Number(total))) return items;
   }
   throw new Error(`Forgejo ${what} failed: the list didn't end`);
+}
+
+async function listAll<T>(config: ForgejoConfig, path: string, what: string): Promise<T[]> {
+  return (await listPages<T>(config, path, what, false)) as T[];
 }
 
 /**

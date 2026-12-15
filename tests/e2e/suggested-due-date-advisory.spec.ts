@@ -6,7 +6,8 @@ import {
   createUserInClass,
   insertAssignment,
   insertSubmissionViaAPI,
-  supabase
+  supabase,
+  updateSubmissionReviewWithTargetScore
 } from "@/tests/e2e/TestingUtils";
 import type { TestingUser } from "@/tests/e2e/TestingUtils";
 
@@ -77,18 +78,11 @@ test.describe("suggested due date is advisory; release does not lock resubmissio
   }
 
   async function completeAndRelease(gradingReviewId: number, score: number, completedBy: string) {
-    const { error } = await supabase
-      .from("submission_reviews")
-      .update({
-        completed_at: new Date().toISOString(),
-        completed_by: completedBy,
-        released: true,
-        total_score: score
-      })
-      .eq("id", gradingReviewId);
-    if (error) {
-      throw new Error(`Failed to complete+release review ${gradingReviewId}: ${error.message}`);
-    }
+    await updateSubmissionReviewWithTargetScore(gradingReviewId, score, {
+      completed_at: new Date().toISOString(),
+      completed_by: completedBy,
+      released: true
+    });
   }
 
   test("student can resubmit across weekly regrade/release cycles until the hard deadline", async () => {

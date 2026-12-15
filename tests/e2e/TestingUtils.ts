@@ -722,7 +722,7 @@ export async function dismissTimeZonePreferenceModal(page: Page, timeoutMs = 100
 export async function gotoCourseUrlWhenHeadingVisible(
   page: Page,
   url: string,
-  headingName: string,
+  headingName: string | RegExp,
   options?: { navigationTimeoutMs?: number; assertTimeoutMs?: number }
 ): Promise<void> {
   const navTimeout = options?.navigationTimeoutMs ?? 60_000;
@@ -2845,8 +2845,6 @@ export async function gradeSubmission(
     pointsRandomizer?: () => number; // Function to generate random points (0-1)
     fileSelectionRandomizer?: () => number; // Function to select file index (0-1)
     lineNumberRandomizer?: () => number; // Function to generate line numbers (returns 1-5)
-    totalScoreOverride?: number;
-    totalAutogradeScoreOverride?: number;
     rateLimitManager?: RateLimitManager;
   }
 ) {
@@ -2971,31 +2969,100 @@ export async function gradeSubmission(
     }
   }
 
-  // Update the submission review
-  const totalScore = options?.totalScoreOverride ?? (isCompleted ? Math.floor(Math.random() * 100) : 0);
-  const totalAutogradeScore = options?.totalAutogradeScoreOverride ?? Math.floor(Math.random() * 100);
-
+  // Update the submission review without writing total_score / total_autograde_score directly;
+  // the comment and completion/release recompute triggers compute the authoritative scores.
   const updateData = {
     grader: grader_profile_id,
-    total_score: totalScore,
     released: isCompleted,
     completed_by: isCompleted ? grader_profile_id : null,
-    completed_at: isCompleted ? new Date().toISOString() : null,
-    total_autograde_score: totalAutogradeScore
+    completed_at: isCompleted ? new Date().toISOString() : null
   };
 
-  const { data: reviewResult, error: updateError } = await supabase
+  const { error: updateError } = await supabase
     .from("submission_reviews")
     .update(updateData)
-    .eq("id", grading_review_id)
-    .select("*")
-    .single();
+    .eq("id", grading_review_id);
 
   if (updateError) {
     throw new Error(`Failed to update submission review: ${updateError.message}`);
   }
 
+  // Re-read after the UPDATE so the returned row includes scores written by AFTER UPDATE triggers.
+  const { data: reviewResult, error: readError } = await supabase
+    .from("submission_reviews")
+    .select("*")
+    .eq("id", grading_review_id)
+    .single();
+
+  if (readError || !reviewResult) {
+    throw new Error(`Failed to read updated submission review: ${readError?.message ?? "missing row"}`);
+  }
+
   return reviewResult;
+}
+
+/**
+ * Compute the `tweak` value needed for `_submission_review_recompute_scores` to land a review's
+ * `total_score` on `targetScore`. First forces a baseline recompute with `tweak = 0` so autograder
+ * tests and any existing rubric comments are summed into the baseline before computing the delta.
+ */
+export async function computeTweakForTargetScore(reviewId: number, targetScore: number): Promise<number> {
+  const { error: baseErr } = await supabase.from("submission_reviews").update({ tweak: 0 }).eq("id", reviewId);
+  if (baseErr) {
+    throw new Error(`Failed to recompute baseline score for review ${reviewId}: ${baseErr.message}`);
+  }
+  const { data: baseRow, error: readErr } = await supabase
+    .from("submission_reviews")
+    .select("total_score")
+    .eq("id", reviewId)
+    .single();
+  if (readErr || !baseRow) {
+    throw new Error(`Failed to read baseline score for review ${reviewId}: ${readErr?.message ?? "missing row"}`);
+  }
+  const baseScore = Number(baseRow.total_score ?? 0);
+  // Round to 6 decimal places to prevent binary floating-point drift on decimal scores.
+  return Math.round((targetScore - baseScore) * 1e6) / 1e6;
+}
+
+/**
+ * Update a `submission_reviews` row so its recomputed `total_score` equals `targetScore` via
+ * `tweak` (rather than writing `total_score` directly, which the complete/release recompute
+ * trigger overwrites). Returns the recomputed `total_score`.
+ */
+export async function updateSubmissionReviewWithTargetScore(
+  reviewId: number,
+  targetScore: number,
+  fields: {
+    completed_at?: string | null;
+    completed_by?: string | null;
+    released?: boolean;
+    grader?: string | null;
+  } = {}
+): Promise<number> {
+  const tweak = await computeTweakForTargetScore(reviewId, targetScore);
+  const { error: updateErr } = await supabase
+    .from("submission_reviews")
+    .update({ ...fields, tweak })
+    .eq("id", reviewId);
+  if (updateErr) {
+    throw new Error(`Failed to update submission review ${reviewId}: ${updateErr.message}`);
+  }
+  const { data: finalRow, error: verifyErr } = await supabase
+    .from("submission_reviews")
+    .select("total_score")
+    .eq("id", reviewId)
+    .single();
+  if (verifyErr || !finalRow) {
+    throw new Error(`Failed to read recomputed score for review ${reviewId}: ${verifyErr?.message ?? "missing row"}`);
+  }
+  const actualScore = Number(finalRow.total_score ?? 0);
+  if (Math.abs(actualScore - targetScore) > 1e-4) {
+    throw new Error(
+      `updateSubmissionReviewWithTargetScore(${reviewId}, ${targetScore}) landed on ${actualScore} ` +
+        `(tweak=${tweak}); check assignment score cap or zero floor`
+    );
+  }
+  return actualScore;
 }
 
 /**

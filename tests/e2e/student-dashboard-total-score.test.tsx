@@ -8,7 +8,7 @@ import {
   insertAssignment,
   insertPreBakedSubmission,
   loginAsUser,
-  supabase
+  updateSubmissionReviewWithTargetScore
 } from "./TestingUtils";
 import { assertStudentPageAccessible } from "./axeStudentA11y";
 
@@ -45,17 +45,10 @@ test.describe("Student assignments dashboard score display", () => {
     await expect(page.getByRole("link", { name: "#1 (5/10)" })).toBeVisible();
 
     const finalTotal = 88;
-    const { error: reviewError } = await supabase
-      .from("submission_reviews")
-      .update({
-        completed_at: new Date().toISOString(),
-        total_score: finalTotal,
-        released: true
-      })
-      .eq("id", grading_review_id);
-    if (reviewError) {
-      throw new Error(`Failed to update grading review: ${reviewError.message}`);
-    }
+    await updateSubmissionReviewWithTargetScore(grading_review_id, finalTotal, {
+      completed_at: new Date().toISOString(),
+      released: true
+    });
 
     await page.reload({ waitUntil: "networkidle", timeout: 30000 });
 
