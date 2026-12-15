@@ -34,7 +34,7 @@ const config: WorkerConfig = {
   maxReadCount: num("HANDOUT_SYNC_MAX_READ_COUNT", 5),
   workDir: `${fixtureRoot}/work`,
   workLimitBytes: num("HANDOUT_SYNC_WORK_LIMIT_BYTES", 0),
-  workEvictPercent: 70,
+  workEvictPercent: 60,
   maxRepoKib: 2 * 1024 * 1024,
   maxMergeBytes: 8 * 1024 * 1024,
   metricsPort: num("HANDOUT_SYNC_METRICS_PORT", 55490),
@@ -47,14 +47,14 @@ const config: WorkerConfig = {
 };
 
 /**
- * While `ctrl/hang-set-vt` (or `ctrl/hang-read`) exists, the worker's pgmq_public.set_vt (or
- * read) requests never answer; they end only when the caller's AbortSignal fires. While
+ * While `ctrl/hang-set-vt` (or `ctrl/hang-read`) exists, the worker's
+ * pgmq_public.set_vt_if_claimed (or read) requests never answer; they end only when the caller's AbortSignal fires. While
  * `ctrl/slow-archive` exists, an archive's answer is held back for that many seconds.
  */
 const hangingFetch: typeof fetch = async (input, init) => {
   const url = input instanceof Request ? input.url : String(input);
   for (const [rpc, flag] of [
-    ["/rpc/set_vt", "hang-set-vt"],
+    ["/rpc/set_vt_if_claimed", "hang-set-vt"],
     ["/rpc/read", "hang-read"]
   ] as const) {
     if (

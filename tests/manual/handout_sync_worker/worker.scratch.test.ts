@@ -1021,13 +1021,52 @@ Deno.test(
       // Cancelled under the job, as an assignment delete does.
       await sql(`select pgmq.delete('handout_sync', ${msgId}::bigint)`);
       await waitFor("the job to finish", 30_000, async () => events(w, "job finished").length === 1);
-      assertEquals(events(w, "message no longer in the queue; aborting its job").length, 1);
+      assertEquals(events(w, "message no longer claimed by this read; aborting its job").length, 1);
       assertEquals(events(w, "job finished")[0].aborted, "lost");
       assertEquals(await processesUnder(c.fx.root), [], "git killed");
       assertEquals(await repoRow(s.id), before, "the fenced job wrote nothing");
       assertEquals([(await queued("handout_sync")).length, (await archived("handout_sync")).length], [0, 0]);
       assertEquals(await circuitTrace(), { breakers: 0, errors: 0 });
       assertEquals(await s.repo.ref(`refs/heads/sync-to-${c.H.slice(0, 7)}`), null);
+    } finally {
+      await stopWorker(w);
+      await tearDown(c);
+    }
+  }
+);
+
+Deno.test(
+  "a claim taken by another reader mid-job (read_ct moved on): fenced, aborted as lost, its lease left alone",
+  NO_SANITIZE,
+  async () => {
+    const name = "org/student-stolen";
+    const c = await setUp([name], { recorded: false });
+    const s = c.students.get(name)!;
+    await Deno.writeTextFile(`${c.ctrl}/slow-push`, "");
+    const msgId = await send("handout_sync", envelope(s.id, name, null, c.H));
+    // VT 10 s, heartbeat 2 s: one slow renewal under load is retried, not fenced as vt_lapsing,
+    // so the beat after the steal is the one that decides.
+    const w = await startWorker(c, { HANDOUT_SYNC_VISIBILITY_TIMEOUT_SECONDS: 10, HANDOUT_SYNC_HEARTBEAT_SECONDS: 2 });
+    try {
+      await waitFor("the push to start", 60_000, () => pushStarted(c));
+      const before = await repoRow(s.id);
+      // What a second reader's pgmq read does once the VT lapsed: read_ct + 1 and its own VT.
+      await sql(
+        `update pgmq.q_handout_sync set read_ct = read_ct + 1, vt = now() + interval '10 minutes' where msg_id = ${msgId}`
+      );
+      const [stolen] = await queued("handout_sync", `msg_id = ${msgId}`);
+      await waitFor("the job to finish", 30_000, async () => events(w, "job finished").length === 1);
+      const seen = JSON.stringify(w.log.filter((l) => l.startsWith('{"component"')));
+      assertEquals(events(w, "job finished")[0].aborted, "lost", seen);
+      const lost = events(w, "message no longer claimed by this read; aborting its job");
+      assertEquals(lost.length, 1, seen);
+      assertEquals([lost[0].msg_id, lost[0].read_ct], [msgId, 1]);
+      assertEquals(await processesUnder(c.fx.root), [], "git killed");
+      assertEquals(await repoRow(s.id), before, "the fenced job wrote nothing");
+      // The other reader's claim is untouched: same read_ct, and the VT this worker did not extend.
+      const [q] = await queued("handout_sync", `msg_id = ${msgId}`);
+      assertEquals([q.read_ct, q.vt], [2, stolen.vt]);
+      assertEquals((await archived("handout_sync")).length, 0);
     } finally {
       await stopWorker(w);
       await tearDown(c);
@@ -1120,39 +1159,43 @@ Deno.test(
   }
 );
 
-Deno.test("a hung set_vt times out; once the VT would lapse the job is fenced and aborted", NO_SANITIZE, async () => {
-  const name = "org/student-hang-vt";
-  const c = await setUp([name], { recorded: false });
-  const s = c.students.get(name)!;
-  await Deno.writeTextFile(`${c.ctrl}/slow-push`, "");
-  const msgId = await send("handout_sync", envelope(s.id, name, null, c.H));
-  // VT 8 s, heartbeat 2 s: the queue-call timeout is 3 s.
-  const w = await startWorker(c, { HANDOUT_SYNC_VISIBILITY_TIMEOUT_SECONDS: 8, HANDOUT_SYNC_HEARTBEAT_SECONDS: 2 });
-  try {
-    await waitFor("the push to start", 60_000, () => pushStarted(c));
-    const before = await repoRow(s.id);
-    await Deno.writeTextFile(`${c.ctrl}/hang-set-vt`, "");
-    const lapse = "visibility timeout lapsing without a renewal; fencing the job";
-    await waitFor("the VT-lapse fence", 30_000, async () => events(w, lapse).length === 1);
-    await waitFor("the job to finish", 30_000, async () => events(w, "job finished").length === 1);
-    assert(events(w, "heartbeat failed").length >= 1, "the hung renewal timed out");
-    assertEquals(events(w, "job finished")[0].aborted, "vt_lapsing");
-    assertEquals(await processesUnder(c.fx.root), [], "git killed");
-    assertEquals(await repoRow(s.id), before, "the fenced job wrote nothing");
-    assertEquals((await archived("handout_sync")).length, 0);
-    const metrics = (await rawScrape(w.port, false)).body;
-    assert(/pawtograder_handout_sync_heartbeats_total\{result="error"\} [1-9]/.test(metrics), metrics);
-    assert(metrics.includes('outcome="aborted_vt_lapsing"} 1'), "counted as aborted_vt_lapsing");
-    // With renewals back, the redelivery runs to the end.
-    await Deno.remove(`${c.ctrl}/hang-set-vt`);
-    await Deno.remove(`${c.ctrl}/slow-push`);
-    await waitFor("the redelivery to be archived", 60_000, async () => (await archived("handout_sync")).length === 1);
-    assertEquals((await archived("handout_sync"))[0].msg_id, msgId);
-  } finally {
-    await stopWorker(w);
-    await tearDown(c);
+Deno.test(
+  "a hung set_vt_if_claimed times out; once the VT would lapse the job is fenced and aborted",
+  NO_SANITIZE,
+  async () => {
+    const name = "org/student-hang-vt";
+    const c = await setUp([name], { recorded: false });
+    const s = c.students.get(name)!;
+    await Deno.writeTextFile(`${c.ctrl}/slow-push`, "");
+    const msgId = await send("handout_sync", envelope(s.id, name, null, c.H));
+    // VT 8 s, heartbeat 2 s: the queue-call timeout is 3 s.
+    const w = await startWorker(c, { HANDOUT_SYNC_VISIBILITY_TIMEOUT_SECONDS: 8, HANDOUT_SYNC_HEARTBEAT_SECONDS: 2 });
+    try {
+      await waitFor("the push to start", 60_000, () => pushStarted(c));
+      const before = await repoRow(s.id);
+      await Deno.writeTextFile(`${c.ctrl}/hang-set-vt`, "");
+      const lapse = "visibility timeout lapsing without a renewal; fencing the job";
+      await waitFor("the VT-lapse fence", 30_000, async () => events(w, lapse).length === 1);
+      await waitFor("the job to finish", 30_000, async () => events(w, "job finished").length === 1);
+      assert(events(w, "heartbeat failed").length >= 1, "the hung renewal timed out");
+      assertEquals(events(w, "job finished")[0].aborted, "vt_lapsing");
+      assertEquals(await processesUnder(c.fx.root), [], "git killed");
+      assertEquals(await repoRow(s.id), before, "the fenced job wrote nothing");
+      assertEquals((await archived("handout_sync")).length, 0);
+      const metrics = (await rawScrape(w.port, false)).body;
+      assert(/pawtograder_handout_sync_heartbeats_total\{result="error"\} [1-9]/.test(metrics), metrics);
+      assert(metrics.includes('outcome="aborted_vt_lapsing"} 1'), "counted as aborted_vt_lapsing");
+      // With renewals back, the redelivery runs to the end.
+      await Deno.remove(`${c.ctrl}/hang-set-vt`);
+      await Deno.remove(`${c.ctrl}/slow-push`);
+      await waitFor("the redelivery to be archived", 60_000, async () => (await archived("handout_sync")).length === 1);
+      assertEquals((await archived("handout_sync"))[0].msg_id, msgId);
+    } finally {
+      await stopWorker(w);
+      await tearDown(c);
+    }
   }
-});
+);
 
 Deno.test("a hung queue read times out and the loop keeps turning (/healthz stays 200)", NO_SANITIZE, async () => {
   const c = await setUp([]);
@@ -1182,7 +1225,7 @@ Deno.test("a finished job is not relabelled by a renewal racing its archive", NO
     );
     const metrics = (await rawScrape(w.port, false)).body;
     assert(metrics.includes('pawtograder_handout_sync_jobs_total{kind="sync",outcome="ok"} 1'), metrics);
-    assertEquals(events(w, "message no longer in the queue; aborting its job").length, 0);
+    assertEquals(events(w, "message no longer claimed by this read; aborting its job").length, 0);
   } finally {
     await stopWorker(w);
     await tearDown(c);

@@ -9,11 +9,13 @@
  *
  * - Concurrency: at most `HANDOUT_SYNC_CONCURRENCY` jobs at once. The loop reads only as many
  *   messages as it has free slots.
- * - The heartbeat: while a job runs, `pgmq_public.set_vt` pushes its message's visibility timeout
- *   out every `HANDOUT_SYNC_HEARTBEAT_SECONDS`. A pod that dies stops renewing, so its messages
- *   are visible again within one `HANDOUT_SYNC_VISIBILITY_TIMEOUT_SECONDS`. A renewal that returns
- *   no row means the message is gone (archived elsewhere, or cancelled by an assignment delete),
- *   and the job is aborted and fenced.
+ * - The heartbeat: while a job runs, `pgmq_public.set_vt_if_claimed` pushes its message's
+ *   visibility timeout out every `HANDOUT_SYNC_HEARTBEAT_SECONDS`, only while the message still has
+ *   the `read_ct` this worker's read gave it. A pod that dies stops renewing, so its messages are
+ *   visible again within one `HANDOUT_SYNC_VISIBILITY_TIMEOUT_SECONDS`. A renewal that returns
+ *   false means the claim is gone (another reader took the message after its VT lapsed, or it was
+ *   archived elsewhere or cancelled by an assignment delete), and the job is aborted and fenced.
+ *   The `read_ct` check is what stops a stalled worker from extending another pod's lease.
  * - The deadline: each job gets an `AbortController` that fires after
  *   `HANDOUT_SYNC_JOB_DEADLINE_SECONDS`. The engine hands its signal to every git child, so firing
  *   it kills them, and the job fails as retryable through `processEnvelope`'s ordinary error path.
@@ -75,7 +77,10 @@ export interface WorkerConfig {
   workDir: string;
   /** `HANDOUT_SYNC_WORK_LIMIT_BYTES`: the emptyDir's sizeLimit, for cache eviction. 0 = never evict. */
   workLimitBytes: number;
-  /** `HANDOUT_SYNC_WORK_EVICT_PERCENT`: evict cached templates above this share of the limit (§5.1). */
+  /**
+   * `HANDOUT_SYNC_WORK_EVICT_PERCENT`: evict cached templates above this share of the limit
+   * (§5.1). The default, 60, matches the chart's `handoutSyncWorker.workEvictPercent`.
+   */
   workEvictPercent: number;
   /** `HANDOUT_SYNC_MAX_REPO_KIB` (§8.4). */
   maxRepoKib: number;
@@ -86,9 +91,9 @@ export interface WorkerConfig {
   /** How long the loop sleeps when the queue is empty or every slot is busy. Not an env knob. */
   idlePollMs: number;
   /**
-   * Timeout for the worker's own queue calls (`read`, `set_vt`). At most RPC_TIMEOUT_MS, and
-   * below the VT's margin over the heartbeat (`validateConfig`), so a hung renewal is given up on
-   * while the VT it was renewing still holds. Not an env knob; `configFromEnv` derives it.
+   * Timeout for the worker's own queue calls (`read`, `set_vt_if_claimed`). At most
+   * RPC_TIMEOUT_MS, and below the VT's margin over the heartbeat (`validateConfig`), so a hung
+   * renewal is given up on while the VT it was renewing still holds. Not an env knob; `configFromEnv` derives it.
    */
   rpcTimeoutMs: number;
   /** DEADLINE_SETTLE_MS in production. Not an env knob. */
@@ -157,7 +162,7 @@ export function configFromEnv(): WorkerConfig {
     maxReadCount: intFromEnv("HANDOUT_SYNC_MAX_READ_COUNT", 5, 1),
     workDir: Deno.env.get("HANDOUT_SYNC_WORK_DIR") || "/work",
     workLimitBytes: intFromEnv("HANDOUT_SYNC_WORK_LIMIT_BYTES", 0, 0),
-    workEvictPercent: intFromEnv("HANDOUT_SYNC_WORK_EVICT_PERCENT", 70, 1),
+    workEvictPercent: intFromEnv("HANDOUT_SYNC_WORK_EVICT_PERCENT", 60, 1),
     maxRepoKib: intFromEnv("HANDOUT_SYNC_MAX_REPO_KIB", DEFAULT_MAX_REPO_KIB, 1),
     maxMergeBytes: intFromEnv("HANDOUT_SYNC_MAX_MERGE_BYTES", 8 * 1024 * 1024, 1),
     metricsPort: intFromEnv("HANDOUT_SYNC_METRICS_PORT", 9464, 1),
@@ -194,9 +199,8 @@ export function validateConfig(config: WorkerConfig): WorkerConfig {
 // ---------------------------------------------------------------------------------------------
 
 /**
- * One `pgmq.message_record`, as `pgmq_public.read` and `pgmq_public.set_vt` return it. The
- * generated types give both functions `unknown[]` (a setof composite), so this is the row type
- * the worker reads them as.
+ * One `pgmq.message_record`, as `pgmq_public.read` returns it. The generated types give it
+ * `unknown[]` (a setof composite), so this is the row type the worker reads it as.
  */
 export interface PgmqMessageRecord<T = unknown> {
   msg_id: number;
@@ -516,12 +520,14 @@ export class HandoutSyncWorker {
   }
 
   /**
-   * Renews the job's VT every heartbeat until the job releases its slot. A renewal that returns
-   * no row means the message left the queue under us: abort the job and fence it, since whoever
-   * removed the message owns what happens next. A renewal that fails or times out is counted and
-   * retried at the next beat, unless the VT would lapse before that beat could land: then the
-   * message is about to become visible to another reader, and this job is fenced and aborted
-   * (`vt_lapsing`) rather than run alongside its own redelivery.
+   * Renews the job's VT every heartbeat until the job releases its slot, with
+   * `set_vt_if_claimed` and the `read_ct` of this worker's read. A renewal that returns false
+   * means the claim is gone: another reader took the message (its `read_ct` moved on), or it left
+   * the queue under us. Abort the job and fence it, since whoever holds or removed the message
+   * owns what happens next. A renewal that fails or times out is counted and retried at the next
+   * beat, unless the VT would lapse before that beat could land: then the message is about to
+   * become visible to another reader, and this job is fenced and aborted (`vt_lapsing`) rather
+   * than run alongside its own redelivery.
    */
   async #heartbeat(job: RunningJob): Promise<void> {
     const msgId = job.message.msg_id;
@@ -533,19 +539,20 @@ export class HandoutSyncWorker {
       await sleep(beatMs, job.heartbeatSignal);
       if (job.heartbeatSignal.aborted) return;
       const sentAt = Date.now();
-      let rows: PgmqMessageRecord[] | null = null;
+      let claimed = false;
       let failure: string | null = null;
       try {
         const { data, error } = await this.#admin
           .schema("pgmq_public")
-          .rpc("set_vt", {
+          .rpc("set_vt_if_claimed", {
             queue_name: HANDOUT_SYNC_QUEUE,
-            message_id: msgId,
-            vt_offset_seconds: this.#config.visibilityTimeoutSeconds
+            msg_id: msgId,
+            read_ct: job.message.read_ct,
+            vt: this.#config.visibilityTimeoutSeconds
           })
           .abortSignal(AbortSignal.timeout(this.#config.rpcTimeoutMs));
-        if (error) failure = error.message || error.code || "set_vt failed";
-        else rows = (data ?? []) as unknown as PgmqMessageRecord[];
+        if (error) failure = error.message || error.code || "set_vt_if_claimed failed";
+        else claimed = data === true;
       } catch (e) {
         failure = e instanceof Error ? e.message : String(e);
       }
@@ -563,9 +570,13 @@ export class HandoutSyncWorker {
         }
         continue;
       }
-      if (rows!.length === 0) {
+      if (!claimed) {
         this.metrics.heartbeat("lost");
-        this.#log({ msg: "message no longer in the queue; aborting its job", msg_id: msgId });
+        this.#log({
+          msg: "message no longer claimed by this read; aborting its job",
+          msg_id: msgId,
+          read_ct: job.message.read_ct
+        });
         job.fence();
         job.abort("lost");
         job.stopHeartbeat();
@@ -573,7 +584,12 @@ export class HandoutSyncWorker {
       }
       vtExpiresAt = sentAt + vtMs;
       this.metrics.heartbeat("ok");
-      this.#log({ msg: "heartbeat", msg_id: msgId, vt: rows![0].vt });
+      this.#log({
+        msg: "heartbeat",
+        msg_id: msgId,
+        read_ct: job.message.read_ct,
+        vt_expires_at: new Date(vtExpiresAt).toISOString()
+      });
     }
   }
 
@@ -598,8 +614,8 @@ export class HandoutSyncWorker {
     // `false` means processEnvelope already requeued, dead-lettered or left the message; only
     // `true` is ours to archive. A fenced client refuses the archive anyway.
     if (ok && !job.fenced) {
-      // No renewal may start (or land) once the archive does: a set_vt that finds the message
-      // archived reads as "lost" and would relabel a finished job aborted.
+      // No renewal may start (or land) once the archive does: a set_vt_if_claimed that finds the
+      // message archived returns false, reads as "lost" and would relabel a finished job aborted.
       job.stopHeartbeat();
       await archiveMessage(client, message.msg_id, scope, HANDOUT_SYNC_QUEUE);
     }

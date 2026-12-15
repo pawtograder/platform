@@ -66,7 +66,7 @@ queue_repository_syncs()  ──pgmq.send──▶  handout_sync  ──▶  han
 | Concurrency      | 2 jobs per pod, 2 replicas                                                                        | REST footprint is tiny; git is I/O-bound                                   |
 | Memory           | request 512 Mi / limit 1 Gi                                                                       | The JS heap holds metadata only; git children are bounded by pack settings |
 | Disk             | `emptyDir` with `sizeLimit: 20Gi` at `/work`, reserved per job (§8.5)                             | Template cache plus per-job scratch                                        |
-| VT               | 120 s, extended with `pgmq.set_vt` every 45 s while a job runs                                    | A dead pod's message is back within 2 min, not 480 s plus one VT           |
+| VT               | 120 s, extended with `set_vt_if_claimed` every 45 s while a job runs                              | A dead pod's message is back within 2 min, not 480 s plus one VT           |
 | Job deadline     | 15 min hard, enforced with an `AbortController` that kills git children                           | A hung push cannot hold a slot                                             |
 | Read cap         | `read_ct > 5` → DLQ with the error recorded on the row                                            | Bounds a poison message to about 10 minutes                                |
 | Security context | non-root, read-only root filesystem, no capabilities, no service account token, restricted egress | §8.5                                                                       |
