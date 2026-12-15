@@ -60,20 +60,25 @@ queue_repository_syncs()  ──pgmq.send──▶  handout_sync  ──▶  han
 
 ### 3.1 Worker process
 
-| Setting          | Value                                                                                             | Why                                                                        |
-| ---------------- | ------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| Image            | `denoland/deno` + git ≥ 2.46, pinned                                                              | `cat-file` `%(objectmode)` (§5.4) needs 2.46                               |
-| Concurrency      | 2 jobs per pod, 2 replicas                                                                        | REST footprint is tiny; git is I/O-bound                                   |
-| Memory           | request 512 Mi / limit 1 Gi                                                                       | The JS heap holds metadata only; git children are bounded by pack settings |
-| Disk             | `emptyDir` with `sizeLimit: 20Gi` at `/work`, reserved per job (§8.5)                             | Template cache plus per-job scratch                                        |
-| VT               | 120 s, extended with `set_vt_if_claimed` every 45 s while a job runs                              | A dead pod's message is back within 2 min, not 480 s plus one VT           |
-| Job deadline     | 15 min hard, enforced with an `AbortController` that kills git children                           | A hung push cannot hold a slot                                             |
-| Read cap         | `read_ct > 5` → DLQ with the error recorded on the row                                            | Bounds a poison message to about 10 minutes                                |
-| Security context | non-root, read-only root filesystem, no capabilities, no service account token, restricted egress | §8.5                                                                       |
+| Setting          | Value                                                                                                                                                                     | Why                                                                                   |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| Image            | `denoland/deno` + git ≥ 2.51, pinned (≥ 2.45 while WP2 uses `ls-tree -r`)                                                                                                 | `cat-file` `%(objectmode)` (§5.4) needs git 2.51; `merge-file --object-id` needs 2.43 |
+| Concurrency      | 2 jobs per pod, 2 replicas                                                                                                                                                | REST footprint is tiny; git is I/O-bound                                              |
+| Memory           | request 512 Mi / limit 1 Gi                                                                                                                                               | The JS heap holds metadata only; git children are bounded by pack settings            |
+| Disk             | `emptyDir` with `sizeLimit: 20Gi` at `/work`, reserved per job (§8.5)                                                                                                     | Template cache plus per-job scratch                                                   |
+| VT               | 120 s, extended with `pgmq_public.set_vt_if_claimed` every 45 s while a job runs                                                                                          | A dead pod's message is back within 2 min, not 480 s plus one VT                      |
+| Job deadline     | 15 min hard, enforced with a per-attempt `AbortController` that kills git children, aborts/refuses REST & token requests and limiter waits, and fences + stops heartbeats | A hung push, GitHub REST call, or limiter wait cannot hold a slot or keep renewing VT |
+| Read cap         | `read_ct > 5` → DLQ with the error recorded on the row                                                                                                                    | Bounds a poison message to about 10 minutes                                           |
+| Security context | non-root, read-only root filesystem, no capabilities, no service account token, restricted egress                                                                         | §8.5                                                                                  |
 
 The poll loop reads up to `free_slots` messages from `handout_sync`, runs each under the
-heartbeat, and archives on `true`. Anything else is left to `processEnvelope`'s existing
-failure handling.
+heartbeat, and archives on `true` (claim-checked against `read_ct` so a stalled worker cannot
+ack, requeue, or dead-letter another pod's claim). Anything else is left to `processEnvelope`'s
+existing failure handling. When a job hits its 15-minute deadline, its `AbortController` kills
+any git child and aborts/refuses REST requests (including `getScopedInstallationToken()`, PR
+lookups/creation, and auto-merge) and limiter waits; if an in-flight request does not settle
+within the short settle window, the worker fences the job's database client and stops its
+heartbeat so the message becomes visible again after one VT and converges on redelivery.
 
 On SIGTERM the worker stops reading and waits up to `HANDOUT_SYNC_SHUTDOWN_GRACE_SECONDS`
 (240 s) for in-flight jobs. It then aborts their git children and exits without archiving them.
@@ -290,10 +295,15 @@ TREE=$(git write-tree)
   disappears.
 - An earlier attempt may have pushed `B` and opened a PR, for example when its `merge-file`
   finished and this attempt's timed out (§6.1). So before reporting blocked, if `X` exists and
-  passes the §5.8 ownership check, reconcile it: a PR merged at `X` is reported as merged (§5.9),
-  and an open PR at `X` is closed and `B` deleted under a lease on `X`. A foreign `X` is left
-  alone. Otherwise the blocked result would leave an open PR offering a file the row says was
-  left to the student.
+  passes the §5.8 ownership check, reconcile it: a PR merged at `X` (targeting `main`) is
+  reported as merged (§5.9). Otherwise, **delete `B` first under a compare-and-swap lease on `X`**
+  (`--force-with-lease=refs/heads/B:X`), and close an open PR at `X` only if that leased delete
+  succeeds. Deleting under the lease first protects concurrent attempts: if another delivery
+  already moved `B` to `Y` and reused the open PR, the lease rejects, nothing is deleted, and the
+  active delivery keeps its PR open. (If `B` was already auto-deleted on merge, still check closed
+  PRs into `main` before reporting blocked so an earlier merged partial PR is recovered.) A
+  foreign `X` is left alone. Otherwise the blocked result would leave an open PR offering a file
+  the row says was left to the student.
 
 ### 5.7 Commit (deterministic)
 
