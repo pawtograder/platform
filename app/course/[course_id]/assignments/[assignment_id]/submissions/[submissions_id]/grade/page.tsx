@@ -7,9 +7,9 @@ import { useParams } from "next/navigation";
 import { SubmissionWithGraderResultsAndErrors } from "@/utils/supabase/DatabaseTypes";
 import { useSubmission, useSubmissionReviewOrGradingReview } from "@/hooks/useSubmission";
 import { useAssignmentData, useRubricCriteriaByRubric } from "@/hooks/useAssignment";
-import { useClassProfiles } from "@/hooks/useClassProfiles";
+import { useClassProfiles, useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
 import { useErrorPinMatches } from "@/hooks/useErrorPinMatches";
-import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
+import { gradeLedgerBreakdownFromReview, resolveHandGradingTarget } from "@/lib/rubric/perStudentGradingView";
 import { submissionHasGraderOutput } from "@/lib/submissionHasGraderOutput";
 
 import GradeLedgerHeader from "@/components/grade/GradeLedgerHeader";
@@ -34,6 +34,7 @@ export default function GradePage() {
   const submission = useSubmission();
   const assignment = useAssignmentData();
   const { private_profile_id } = useClassProfiles();
+  const isStaffViewer = useIsGraderOrInstructor();
 
   // Full nested autograder data (tests + outputs), matching the Autograder Detail tab's query.
   const { query } = useShow<SubmissionWithGraderResultsAndErrors>({
@@ -54,13 +55,26 @@ export default function GradePage() {
   const hasAutograder = submissionHasGraderOutput(graderResults);
   const hasHandGrading = (criteria?.length ?? 0) > 0;
 
-  // Ledger numbers. The authoritative displayed grade comes from the review; the
-  // contribution lines are derived so the header math is always internally consistent.
-  const total = getDisplayedGradingTotalForStudent(gradingReview, private_profile_id);
-  const autoEarned = released ? (gradingReview?.total_autograde_score ?? graderResults?.score ?? null) : null;
+  // Ledger numbers. The authoritative displayed grade comes from the review, and every breakdown
+  // term is taken from the same stored score as the total (gradeLedgerBreakdownFromReview), so
+  // total = autograder + hand grading + shared tweak + individual tweak for each score source. Whose
+  // total is shown follows the same rule as HandGradingSection (resolveHandGradingTarget), and hand
+  // grading is computed by the same helper, so the ledger and that section show the same number.
+  const target = resolveHandGradingTarget({
+    isStaffViewer,
+    viewerProfileId: private_profile_id,
+    submissionProfileId: submission.profile_id ?? null,
+    isGroupSubmission: submission.assignment_group_id != null
+  });
+  const rawAutoEarned = released ? (gradingReview?.total_autograde_score ?? graderResults?.score ?? null) : null;
+  const ledger = gradeLedgerBreakdownFromReview(gradingReview, target, rawAutoEarned ?? 0);
+  const total = ledger?.total ?? null;
+  // A legacy individual_scores slice holds hand grading only: no autograder or adjustment term.
+  const autoEarned = released && ledger ? ledger.auto : rawAutoEarned;
   const autoMax = graderResults?.max_score ?? null;
-  const tweak = gradingReview?.tweak ?? 0;
-  const handContribution = released && total !== null && hasHandGrading ? total - (autoEarned ?? 0) - tweak : null;
+  const tweak = ledger?.tweak ?? gradingReview?.tweak ?? 0;
+  const individualTweak = ledger?.individualTweak ?? 0;
+  const handContribution = released && ledger && hasHandGrading ? ledger.hand : null;
   const totalPossible = assignment?.total_points ?? null;
 
   return (
@@ -77,6 +91,7 @@ export default function GradePage() {
           autoMax={autoMax}
           handContribution={handContribution}
           tweak={tweak}
+          individualTweak={individualTweak}
           hasAutograder={hasAutograder}
           hasHandGrading={hasHandGrading}
         />
@@ -95,7 +110,11 @@ export default function GradePage() {
           <HandGradingSection reviewId={submission.grading_review_id ?? undefined} released={released} />
         )}
 
-        <GradeAdjustments tweak={tweak} tweakNote={gradingReview?.tweak_note ?? null} />
+        <GradeAdjustments
+          tweak={tweak}
+          tweakNote={gradingReview?.tweak_note ?? null}
+          individualTweak={individualTweak}
+        />
 
         <SubmissionRegradeRequestsPanel submissionId={submission.id} />
       </VStack>

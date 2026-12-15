@@ -1,0 +1,139 @@
+{{- /*
+Rotates the edge functions' CODER_API_TOKEN on a schedule (#1448): files/coder-token-rotate.mjs
+mints a dated owner token, writes it to Secret <release>-coder-api, restarts the functions
+Deployments, and only then deletes the older tokens. The job writes the Secret itself, so nothing
+else may own it; it refuses to run while an ExternalSecret does.
+*/ -}}
+{{- if .Values.coderTokenRotation.enabled }}
+{{- $name := include "pawtograder.componentName" (dict "ctx" . "component" "coder-token-rotation") }}
+{{- $secret := printf "%s-coder-api" .Release.Name }}
+{{- if not (and .Values.coder.enabled .Values.edgeFunctions.enabled (has $secret .Values.edgeFunctions.envFromSecrets)) }}
+{{- fail (printf "coderTokenRotation.enabled needs coder.enabled, edgeFunctions.enabled and %s in edgeFunctions.envFromSecrets: the job writes CODER_API_TOKEN there" $secret) }}
+{{- end }}
+{{- $es := .Values.secrets.externalSecret }}
+{{- if and $es.enabled (has "coder-api" ($es.edgeFunctionsBundles | default list)) }}
+{{- fail "coderTokenRotation.enabled with coder-api in secrets.externalSecret.edgeFunctionsBundles gives the functions two CODER_API_TOKENs; drop the bundle" }}
+{{- end }}
+{{- $deployments := list (include "pawtograder.componentName" (dict "ctx" . "component" "functions")) }}
+{{- range .Values.channels }}
+{{- if .edgeFunctions }}
+{{- $deployments = append $deployments (include "pawtograder.componentName" (dict "ctx" $ "component" (printf "functions-%s" .name))) }}
+{{- end }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pawtograder.componentLabels" (dict "ctx" . "component" "coder-token-rotation") | nindent 4 }}
+data:
+  rotate.mjs: |
+    {{- .Files.Get "files/coder-token-rotate.mjs" | nindent 4 }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pawtograder.componentLabels" (dict "ctx" . "component" "coder-token-rotation") | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pawtograder.componentLabels" (dict "ctx" . "component" "coder-token-rotation") | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: [{{ $secret | quote }}]
+    verbs: ["get", "patch"]
+  # For a namespace that has no token yet. create can't be limited by name: it is authorized
+  # before the object exists.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: {{ toJson $deployments }}
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pawtograder.componentLabels" (dict "ctx" . "component" "coder-token-rotation") | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pawtograder.componentLabels" (dict "ctx" . "component" "coder-token-rotation") | nindent 4 }}
+spec:
+  schedule: {{ .Values.coderTokenRotation.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      # One attempt: PawtograderCoderTokenRotationFailed reads a failed Job, and a retry would
+      # mint another token.
+      backoffLimit: 0
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels:
+            {{- include "pawtograder.componentLabels" (dict "ctx" . "component" "coder-token-rotation") | nindent 12 }}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: {{ $name }}
+          automountServiceAccountToken: true
+          {{- include "pawtograder.imagePullSecrets" . | nindent 10 }}
+          {{- include "pawtograder.podSecurityContext" (dict "ctx" . "component" .Values.coderTokenRotation) | nindent 10 }}
+          {{- with (include "pawtograder.placement" (dict "ctx" . "component" .Values.coderTokenRotation) | trim) }}
+          {{- . | nindent 10 }}
+          {{- end }}
+          {{- with (include "pawtograder.priorityClassName" (dict "ctx" . "component" .Values.coderTokenRotation) | trim) }}
+          {{- . | nindent 10 }}
+          {{- end }}
+          containers:
+            - name: rotate
+              image: {{ .Values.coderTokenRotation.image }}
+              command: ["node", "/script/rotate.mjs"]
+              env:
+                - { name: CODER_URL, value: "http://coder.{{ .Release.Namespace }}.svc.cluster.local" }
+                - name: ADMIN_EMAIL
+                  valueFrom: { secretKeyRef: { name: {{ .Release.Name }}-coder-admin, key: email } }
+                - name: ADMIN_PASSWORD
+                  valueFrom: { secretKeyRef: { name: {{ .Release.Name }}-coder-admin, key: password } }
+                - { name: NAMESPACE, value: {{ .Release.Namespace | quote }} }
+                - { name: SECRET, value: {{ $secret | quote }} }
+                - { name: DEPLOYMENTS, value: {{ join " " $deployments | quote }} }
+                - { name: TOKEN_LIFETIME, value: {{ .Values.coder.maxAdminTokenLifetime | quote }} }
+                - { name: NODE_EXTRA_CA_CERTS, value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt }
+              {{- include "pawtograder.containerSecurityContext" (dict "ctx" . "component" .Values.coderTokenRotation) | nindent 14 }}
+              resources:
+                requests: { cpu: 10m, memory: 64Mi }
+                limits: { cpu: 200m, memory: 128Mi }
+              volumeMounts:
+                - { name: script, mountPath: /script, readOnly: true }
+          volumes:
+            - name: script
+              configMap:
+                name: {{ $name }}
+{{- end }}

@@ -24,7 +24,7 @@ import {
   RepositoryUnreadableError,
   getCreateContentLimiter
 } from "../_shared/GitHubWrapper.ts";
-import { getGitProvider } from "../_shared/GitProvider.ts";
+import { getGitProvider, startGradingOn } from "../_shared/GitProvider.ts";
 import { beginWorkerRun } from "../_shared/workerRun.ts";
 import { resolveAsyncWorkerTuning } from "../_shared/asyncWorkerTuning.ts";
 import {
@@ -841,8 +841,8 @@ function rewindInvitationDate(
 }
 
 /**
- * `additionalTeamSlugs` for reinviteToOrgTeam: the teams of this user's other live, unconfirmed
- * enrollments in classes sharing `org`, so a fresh invitation (notably one replacing a lapsed
+ * `additionalTeamSlugs` for reinviteToOrgTeam: the teams of this user's other live, unconfirmed,
+ * not self-departed enrollments in classes sharing `org`, so a fresh invitation (notably one replacing a lapsed
  * invitation that carried them) does not strand those enrollments. See siblingInviteTeamSlugs.
  *
  * A failed read THROWS, so the envelope retries. Answering "no siblings" would send a partial
@@ -862,10 +862,13 @@ function siblingTeamSlugs(
     const { data, error } = await adminSupabase
       .from("user_roles")
       .select(
-        "role, disabled, github_org_confirmed, classes!inner(id, slug, github_org, is_demo, archived, start_date, end_date)"
+        "role, disabled, github_org_confirmed, github_org_left_at, classes!inner(id, slug, github_org, is_demo, archived, start_date, end_date)"
       )
       .eq("user_id", userId)
       .eq("disabled", false)
+      // A sibling the user left themselves stays out, like the per-class lookups in processEnvelope.
+      // siblingInviteTeamSlugs checks the same marker, so the rule holds for any caller.
+      .is("github_org_left_at", null)
       .ilike("classes.github_org", org)
       .neq("class_id", classId);
     if (error) throw error;
@@ -1247,6 +1250,11 @@ export async function processEnvelope(
             // which excluded any student who had ever been invited; the staleness branch matches
             // precisely those students instead. Matches the staff path.
             .eq("disabled", false)
+            // Nor anyone who left the org themselves (user_roles.github_org_left_at). An envelope
+            // queued before they left, or a sync from an unrelated role change, would otherwise mail
+            // them an invitation they just declined. github-user-sync, which runs only when the user
+            // or an instructor asks, is how they come back; confirming again clears the marker.
+            .is("github_org_left_at", null)
             .maybeSingle();
           if (error) throw error;
           if (
@@ -1307,6 +1315,8 @@ export async function processEnvelope(
             .eq("role", "student")
             // Same as the pre-reconcile lookup above: a dropped student must not be reinvited.
             .eq("disabled", false)
+            // Same as the first student lookup: never re-invite a self-departed member.
+            .is("github_org_left_at", null)
             // maybeSingle (not single): with the disabled filter — and on a role DELETE, where the
             // trigger still routes the removed user's id here — no row is the normal case rather
             // than an error. This lookup's errors are swallowed by the `!error &&` guard anyway.
@@ -1391,6 +1401,8 @@ export async function processEnvelope(
             // Never reinvite a disabled staff member: the disable-triggered sync routes their id here,
             // and reconcile removes them from the team — reinviting would immediately undo that.
             .eq("disabled", false)
+            // Same as the first student lookup: never re-invite a self-departed member.
+            .is("github_org_left_at", null)
             .maybeSingle();
           if (error) throw error;
           if (
@@ -1450,6 +1462,8 @@ export async function processEnvelope(
             // Same as the pre-reconcile lookup: skip disabled staff so we don't reinvite someone the
             // reconcile just removed.
             .eq("disabled", false)
+            // Same as the first student lookup: never re-invite a self-departed member.
+            .is("github_org_left_at", null)
             .maybeSingle();
           if (
             !error &&
@@ -1600,6 +1614,7 @@ export async function processEnvelope(
               .from("repositories")
               .select("assignment_id")
               .eq("class_id", envelope.class_id)
+              .eq("git_provider", "github")
               .eq("repository", fullName)
               .maybeSingle();
             if (repoRowError) throw repoRowError;
@@ -1608,6 +1623,7 @@ export async function processEnvelope(
               .from("repositories")
               .update({ ...repoUpdate, synced_handout_sha: syncedHandoutSha })
               .eq("class_id", envelope.class_id)
+              .eq("git_provider", "github")
               .eq("repository", fullName);
             if (updateError) throw updateError;
           }
@@ -1647,6 +1663,7 @@ export async function processEnvelope(
             .from("repositories")
             .select("id, assignment_group_id")
             .eq("class_id", envelope.class_id)
+            .eq("git_provider", "github")
             .eq("repository", `${org}/${repoName}`)
             .maybeSingle();
           if (repoLookupError) throw repoLookupError;
@@ -1698,6 +1715,7 @@ export async function processEnvelope(
         const { data: repository } = await adminSupabase
           .from("repositories")
           .select("is_github_ready, creation_error")
+          .eq("git_provider", "github")
           .eq("repository", `${org}/${repoName}`)
           .maybeSingle();
         if (!repository?.is_github_ready) {
@@ -1924,8 +1942,16 @@ export async function processEnvelope(
           throw new Error(`Failed to update repository check run: ${updateError.message}`);
         }
 
-        // Trigger the workflow
-        await getGitProvider().startGrading(repository, sha, scope);
+        // Trigger the workflow, on Forgejo for a Forgejo repository: the bulk rerun page enqueues both.
+        const { data: repoRow, error: repoError } = await adminSupabase
+          .from("repositories")
+          .select("git_provider")
+          .eq("id", repository_id)
+          .single();
+        if (repoError) {
+          throw new Error(`Failed to load repository ${repository_id}: ${repoError.message}`);
+        }
+        await startGradingOn(repoRow.git_provider, repository, sha, scope);
 
         // Clear the rerun_queued_at flag on the repository after successful trigger
         const { error: clearError } = await adminSupabase
@@ -2006,7 +2032,7 @@ export async function processEnvelope(
           const { data: currentRepo, error: currentRepoError } = await adminSupabase
             .from("repositories")
             .select(
-              "synced_handout_sha, synced_repo_sha, desired_handout_sha, sync_data, assignments(latest_template_sha)"
+              "synced_handout_sha, synced_repo_sha, desired_handout_sha, sync_data, git_provider, assignments(latest_template_sha)"
             )
             .eq("id", repository_id)
             .maybeSingle();
@@ -2024,6 +2050,19 @@ export async function processEnvelope(
             });
             console.log(
               `Dropping sync_repo_to_handout for deleted repository ${repository_id} (${repository_full_name})`
+            );
+            return true;
+          }
+          // Handout sync only speaks GitHub, so a Forgejo repository would send every call below to
+          // GitHub under a name that exists only on Forgejo. queue_repository_syncs no longer queues
+          // these; this catches a message queued before that change, or by anything that bypasses it.
+          // Dropped without writing sync_data: the Repository Status page already shows Forgejo rows
+          // as unavailable, and a retry could never succeed.
+          if (currentRepo.git_provider === "forgejo") {
+            Sentry.captureMessage(
+              `Refusing sync_repo_to_handout for Forgejo repository ${repository_id} (${repository_full_name}): ` +
+                "handout sync isn't available for Forgejo repositories yet",
+              scope
             );
             return true;
           }
@@ -2753,7 +2792,7 @@ export async function processEnvelope(
           // Repos: single (UI), explicit batch (bulk enqueue), or all ready for assignment (legacy)
           const query = adminSupabase
             .from("repositories")
-            .select("id, repository, assignment_id, class_id")
+            .select("id, repository, assignment_id, class_id, git_provider")
             .eq("assignment_id", assignment_id)
             .eq("is_github_ready", true);
           if (singleRepoId != null) {
@@ -2764,15 +2803,25 @@ export async function processEnvelope(
           const { data: reposData, error: reposError } = await query;
 
           if (reposError) throw reposError;
-          repos = reposData ?? [];
+          const fetchedRepos = reposData ?? [];
+          repos = fetchedRepos.filter((r) => r.git_provider === "github");
+          const skippedNonGitHubCount = fetchedRepos.length - repos.length;
+          if (skippedNonGitHubCount > 0) {
+            Sentry.addBreadcrumb({
+              message: `Skipped ${skippedNonGitHubCount} non-GitHub repository(ies) in fetch_repo_analytics`,
+              level: "info"
+            });
+          }
           if (repos.length === 0) {
             Sentry.addBreadcrumb({ message: "No repositories found for assignment", level: "info" });
             // Single-repo UI refresh sets repository_analytics_fetch_status to "fetching" in
             // enqueue_repo_analytics_fetch; reconcile if the repo is missing from the worker query
-            // (e.g. not GitHub-ready), so the row does not stay stuck in "fetching".
+            // (e.g. not GitHub-ready or non-GitHub), so the row does not stay stuck in "fetching".
             if (singleRepoId != null) {
               const errMessage =
-                "No GitHub-ready repository matched this request (repository may not be GitHub-ready yet).";
+                skippedNonGitHubCount > 0
+                  ? "Repository analytics are only collected from GitHub."
+                  : "No GitHub-ready repository matched this request (repository may not be GitHub-ready yet).";
               const { error: reconcileErr } = await adminSupabase.from("repository_analytics_fetch_status").upsert(
                 {
                   assignment_id,
@@ -3635,6 +3684,7 @@ export async function processEnvelope(
               .from("repositories")
               .update(repoUpdate)
               .eq("class_id", envelope.class_id)
+              .eq("git_provider", "github")
               .eq("repository", `${eo}/${ern}`)
               .select("id");
             if (e) throw e;
@@ -3643,12 +3693,13 @@ export async function processEnvelope(
           } else if (error instanceof RepositoryMissingError) {
             // sync_repo_permissions envelopes carry no repo_id (enqueue_github_sync_repo_permissions
             // takes org + repo, not a row id), so match on the full name the error actually
-            // confirmed missing. Not scoped by class_id: `repository` carries a UNIQUE index
-            // (unique_repo_name), so this touches at most one row, and the envelope's class_id is
-            // absent on some paths.
+            // confirmed missing. Not scoped by class_id: `(git_provider, repository)` is unique
+            // and this filters on GitHub, so it touches at most one row, and the envelope's class_id
+            // is absent on some paths.
             const { data: rows, error: e } = await adminSupabase
               .from("repositories")
               .update(repoUpdate)
+              .eq("git_provider", "github")
               .eq("repository", error.fullName)
               .select("id");
             if (e) throw e;
@@ -3750,8 +3801,10 @@ export async function processEnvelope(
             if (tripCount) {
               Sentry.addBreadcrumb({ message: `Circuit trip #${tripCount} for ${org} (${type})`, level: "warning" });
               scope.setTag("circuit_trip_count", String(tripCount));
-              if (tripCount >= 5) {
-                Sentry.captureMessage(`Elevated circuit to 24h for ${org} after ${tripCount} trips`, {
+              // A third trip within the 24h decay window usually means a 24h window, but not always: an
+              // error_threshold trip counts too and keeps its 8h window. The RPC returns only the count.
+              if (tripCount >= 3) {
+                Sentry.captureMessage(`Repeated circuit trips for ${org} (trip count ${tripCount})`, {
                   level: "error"
                 });
               }

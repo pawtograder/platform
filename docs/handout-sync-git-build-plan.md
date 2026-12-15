@@ -39,7 +39,7 @@ sections it implements, the gates it passed with their command output, and anyth
 | D2  | Egress: plain `NetworkPolicy` or `CiliumNetworkPolicy` with `toFQDNs`    | §8.5, §11.5 | Settled in WP6 after checking the prod cluster                                                                                                           |
 | D3  | Rollout flag                                                             | §10         | One deployment-wide switch: the `public.system_settings` row `handout_sync_engine` = `{"engine": "rest" \| "git", "shadow": bool}`. No per-class routing |
 | D4  | `HANDOUT_SYNC_MAX_REPO_KIB` default                                      | §8.4        | 2 GiB                                                                                                                                                    |
-| D5  | Does the GitHub App on staging and prod have the `workflows` permission? | §8.2        | Claude checks with `GET /app` before WP3 merges. If it is missing, stop and ask                                                                          |
+| D5  | Does the GitHub App on staging and prod have the `workflows` permission? | §8.2        | `GET /app` before WP3 merges, then every installation's granted permissions in S1 (staging) and before S4 (prod). If any is missing, stop and ask        |
 
 ## Phase 1: build
 
@@ -141,8 +141,11 @@ Acceptance:
   calls.
 - **Matched-pair regression (spec §5.9).** A crash after the merge followed by a retry returns
   `merged: true` with `merge_sha`, never `no_changes`.
-- **Token scope.** A test asserts the token request names exactly the two repos and the three
-  permissions.
+- **Token scope.** A test asserts two separate token requests: the student repo alone with
+  `contents`, `pull_requests` and `workflows` write, and the template repo alone, from the
+  template org's installation, with `contents: read` (spec §8.2).
+- **Grader repo.** A template set to another assignment's grader repo, in another class, is
+  refused with `template_is_solution_repo` (spec §8.3).
 - The handler diff is limited to the engine switch. A reviewer confirms that
   `applyRepositoryUpdate` and `retireStaleSync` are untouched.
 - G-\* gates.
@@ -165,6 +168,9 @@ One migration:
   `predicted_tree`, `predicted_commit_parent`, `unresolved`, `error`, `created_at`), service_role
   only. The unique `msg_id` makes a redelivered shadow job's insert idempotent
 - dedupe across `handout_sync` and `async_calls`
+- the Forgejo skip from #1425. `20261123120000_queue_repository_syncs_skip_forgejo.sql` redefines
+  `queue_repository_syncs` without the routing, so WP4's migration must sort after it and keep its
+  `git_provider <> 'forgejo'` filter and `skipped_forgejo_count`
 
 Plus an audit, written into the PR, of every SQL and TypeScript producer of
 `sync_repo_to_handout`.
@@ -179,6 +185,7 @@ Acceptance:
     `handout_sync`. The dedupe ignores shadow copies.
   - A missing or malformed setting row routes to `rest`.
   - Dedupe holds when a duplicate sits in either queue.
+  - A Forgejo repository is counted in `skipped_forgejo_count` and lands in neither queue.
   - `set_vt` is denied to `anon` and `authenticated`.
 - `tests/manual/per_org_async_leases/10_scenarios.sql` still passes.
 - Types are regenerated from the isolated stack only.
@@ -243,6 +250,10 @@ Acceptance:
   - `read_ct > 5` moves the message to `handout_sync_dlq` with the error on the row.
   - A shadow message leaves the `repositories` row byte-identical, pushes nothing to its
     `file://` remote, and writes one `handout_sync_shadow_results` row.
+  - Two overlapping deliveries of one message in one pod (a missed heartbeat) use separate job
+    directories, and the first one's cleanup does not break the second.
+  - A job whose template cache crosses the eviction threshold mid-run keeps its cache (lease),
+    and a job whose disk reservation does not fit fails `disk_full` before fetching.
 - `/metrics` is scraped by a gzip-sending client, not curl ([[prometheus-scrape-sends-gzip]]).
 - G-\* gates.
 
@@ -251,7 +262,7 @@ Size: medium. Depends on WP3 and WP4.
 ### WP6. Image and chart (spec §3.1, §8.5)
 
 Build `charts/pawtograder/images/handout-sync-worker/Dockerfile` (Deno and a pinned git
-≥ 2.45, non-root UID, no shell tools beyond what git needs) and add it to
+≥ 2.46, non-root UID, no shell tools beyond what git needs) and add it to
 `release-images.yml`. The chart gets:
 
 - a Deployment with the §8.5 security context, the `emptyDir` with `sizeLimit`,
@@ -284,7 +295,11 @@ it runs. Claude prepares the commands and runs them only after that approval.
 
 ### S1. Deploy to staging **[Jon]**
 
-Merge WP1–WP6 into `staging` and deploy. Run `NOTIFY pgrst`. Check the worker's `/healthz`,
+Merge WP1–WP6 into `staging` and deploy. Run `NOTIFY pgrst`. List `GET /app/installations` and
+confirm that every installation owning a student or template repo has granted `contents`,
+`pull_requests` and `workflows` write (D5). `GET /app` shows only what the App requests, and an
+installation that has not approved a new permission makes token creation or the workflow push
+fail after cutover. Repeat for prod before S4. Check the worker's `/healthz`,
 check that the metrics are scraped, and check that no service account token is mounted. The
 image has no shell or `ls`, so use
 `kubectl exec … -- deno eval 'Deno.statSync("/var/run/secrets/kubernetes.io")'` (it must throw
@@ -307,12 +322,19 @@ parent. A shadow copy carries the inputs read at enqueue time. When a second rev
 before the first one lands, the REST job for the later revision builds from a different base, so
 those pairs are reported as skipped, not compared.
 
+The script first reconciles shadow envelopes with results: every shadow message sent (from
+pgmq's archive of `handout_sync`) must have a `handout_sync_shadow_results` row once it is
+processed. A shadow worker that fails every job produces no mismatches, so absence is not
+success.
+
 Pass criteria:
 
-- Over at least 50 real staging syncs, every mismatch is explained: either a file that
-  `merge-file` left to the student where jsdiff merged it (expected, spec §6.5) or a rename
-  (spec §5.3).
-- Any other mismatch is a bug and blocks.
+- At least 50 matched comparisons. Input-mismatch skips (above) are reported separately and do
+  not count toward the 50.
+- Every mismatch is explained: either a file that `merge-file` left to the student where jsdiff
+  merged it (expected, spec §6.5) or a rename (spec §5.3).
+- Any other mismatch, any shadow row with `error` set, and any processed shadow message with no
+  row block.
 
 ### S3. Acceptance scenarios on staging **[Jon]**
 
@@ -331,7 +353,8 @@ These are spec §9.3, run with the git engine actually pushing for one staging c
    - Using `kubectl debug` (the image has no `ps`), the process list during a push shows no
      token in any git argv.
    - `/proc/<git pid>/environ` holds no Supabase or App keys.
-   - The token's `GET /installation/repositories` lists exactly the two repos.
+   - The student token's `GET /installation/repositories` lists only the student repo, and the
+     template token's lists only the template repo. A push with the template token is rejected.
    - An egress attempt to a non-GitHub external host fails.
    - A template set to a grader repo is refused with `template_is_solution_repo`.
 
@@ -348,9 +371,19 @@ comparison on 7 days of prod traffic.
 
 ### S5. Prod cutover **[Jon]**
 
-If S4 is clean, set `{"engine": "git", "shadow": false}`. This is the one switch: every class
-moves at once, and setting `engine` back to `rest` is the rollback. Edge-path sync messages
-already in `async_calls` drain on their own. Watch for 14 days:
+If S4 is clean, cut over in this order. Dedupe is per revision, so an older REST job still in
+`async_calls` could run after a newer git job opened its PR, replace that PR's sync state and
+set `desired_handout_sha` back to the older revision.
+
+1. Scale the worker to 0.
+2. Set `{"engine": "git", "shadow": false}`. New syncs now wait in `handout_sync`.
+3. Wait until `async_calls` and `async_calls_low_priority` hold no `sync_repo_to_handout`
+   message, pending or in flight (any `vt`).
+4. Scale the worker to 2.
+
+Keep the window between steps 2 and 4 short, because of the replicas-at-0 note below. Setting
+`engine` back to `rest` is the rollback. It has the same overlap in reverse, so for a planned
+rollback drain `handout_sync` first the same way. Watch for 14 days:
 
 - outcomes by result
 - DLQ depth
@@ -366,6 +399,8 @@ Acceptance:
 
 - G-\* gates.
 - A grep shows no remaining references to the deleted symbols.
+- `syncConflictGuard.test.ts` drops its cases for the four deleted exports and keeps every
+  policy case (spec §9.2). Before Phase 3 it stays unchanged.
 - The edge-functions image builds and its eszip bundle for `github-async-worker` shrinks. Record
   the size.
 
@@ -373,8 +408,28 @@ Acceptance:
 
 - With `engine: "git"` the worker must be running. With replicas at 0, syncs queue
   indefinitely, and an assignment delete can refuse (55006) while a stale marker matches a
-  queued `handout_sync` msg_id. Never set `engine: "git"` with the worker scaled to 0.
+  queued `handout_sync` msg_id. Outside the S5 drain window, never set `engine: "git"` with the
+  worker scaled to 0.
 - Bump the chart version when the WP6 PR merges.
+
+## Spec changes from the PR #1178 review not yet in the WP branches
+
+The spec now asks for the following, which the WP branches as of 2026-12-15 do not implement:
+
+- WP2: bounded `cat-file --batch-check` lookups replace the full-tree `ls-tree` (spec §5.4).
+  `%(objectmode)` needs git 2.46, so WP6's `GIT_MIN_VERSION` (2.45) and WP1's `MIN_GIT_VERSION`
+  (2.43) move to 2.46.
+- WP1/WP2: an output-cap hit is terminal `git_output_too_large`, not retryable (spec §7, §8.4).
+- WP2: a `merge-file` exit 255 with a job-level stderr fails the job instead of skipping the file
+  (spec §5.5).
+- WP3: a blocked result first reconciles an earlier attempt's branch and PR (spec §5.6).
+- WP3: the grader-repo check covers every `autograder.grader_repo`, not just the assignment's
+  (spec §8.3).
+- WP5: the per-job disk reservation (spec §8.5).
+- WP4: the migration's ordering after the #1425 Forgejo migration (WP4 above).
+
+Already implemented and now described by the spec: per-delivery job directories, cache leases,
+`gc.auto=0`, retryable 404s, DNS egress and the ephemeral-storage request.
 
 ## Follow-ups outside this project
 

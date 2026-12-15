@@ -5,7 +5,7 @@
 -- its own fixtures, so it needs a migrated database and nothing else (no seed).
 --
 -- THE BASELINE IS THE OLD FUNCTION ITSELF. Before anything else the script loads
--- 20260915120000_dedupe_queued_repository_syncs.sql, the queue_repository_syncs this migration
+-- 20261123120000_queue_repository_syncs_skip_forgejo.sql, the queue_repository_syncs this migration
 -- replaces, presses Sync once and keeps the message it sent. Then it loads the new migration on top
 -- and compares every message against that one. "The REST message is unchanged" is therefore
 -- checked against what production sends today, not against a literal copied into this file.
@@ -33,13 +33,19 @@ end $$;
 -- Fixtures -------------------------------------------------------------------------------------
 -- One class, one instructor, one assignment whose handout moved from sha-v1 to sha-v2, and six
 -- GitHub-ready repositories that are still on sha-v1.
+--
+-- user_privileges rows are written directly, so they name the class's seeded default role
+-- themselves: capabilities come from class_role_id (20261027120000), which the user_roles trigger
+-- would otherwise fill in.
 insert into classes (id, name, slug, term, github_org) values (910001, 'WP4 class', 'wp4-910001', 202610, 'wp4-org');
 insert into auth.users (id, email, aud, role, instance_id)
 values ('00000000-0000-0000-0000-0000000c4001', 'wp4-instr@example.com', 'authenticated', 'authenticated',
         '00000000-0000-0000-0000-000000000000');
 insert into users (user_id, email, name) values ('00000000-0000-0000-0000-0000000c4001', 'wp4-instr@example.com', 'WP4 Instr')
 on conflict (user_id) do nothing;
-insert into user_privileges (user_id, class_id, role) values ('00000000-0000-0000-0000-0000000c4001', 910001, 'instructor')
+insert into user_privileges (user_id, class_id, role, class_role_id)
+select '00000000-0000-0000-0000-0000000c4001', 910001, 'instructor', cr.id
+  from class_roles cr where cr.class_id = 910001 and cr.default_for = 'instructor'
 on conflict do nothing;
 insert into assignment_self_review_settings (id, class_id) values (910001, 910001);
 insert into assignments (id, class_id, title, slug, due_date, group_config, self_review_setting_id,
@@ -66,11 +72,14 @@ begin
 end $$;
 
 -- Empty every queue a sync can be on and put the repositories back on sha-v1 with nothing desired.
+-- handout_sync does not exist yet when the baseline runs on a database without this migration.
 create or replace function pg_temp.reset() returns void language plpgsql as $$
 begin
   perform pgmq.purge_queue('async_calls');
   perform pgmq.purge_queue('async_calls_low_priority');
-  perform pgmq.purge_queue('handout_sync');
+  if to_regclass('pgmq.q_handout_sync') is not null then
+    perform pgmq.purge_queue('handout_sync');
+  end if;
   update repositories set desired_handout_sha = null, synced_handout_sha = 'sha-v1',
                           synced_repo_sha = 'repo-head-' || (id - 910000)
    where class_id = 910001;
@@ -109,8 +118,8 @@ create or replace function pg_temp.expected(p_repo bigint) returns jsonb languag
 $$;
 
 -- Baseline: the function this migration replaces --------------------------------------------
-\echo '=== baseline: queue_repository_syncs as of 20260915120000 ==='
-\i supabase/migrations/20260915120000_dedupe_queued_repository_syncs.sql
+\echo '=== baseline: queue_repository_syncs as of 20261123120000 ==='
+\i supabase/migrations/20261123120000_queue_repository_syncs_skip_forgejo.sql
 -- That revision predates handout_sync, so its RPC answer and message are the reference.
 select pg_temp.reset();
 select pg_temp.press(array[910001]::bigint[]) as baseline_answer;
@@ -137,7 +146,7 @@ begin
   perform pg_temp.expect('1 rest: message identical to the old function''s',
     pg_temp.expected(910001)::text, pg_temp.msg('async_calls', 910001)::text);
   perform pg_temp.expect('1 rest: RPC answer has the same keys as the old one',
-    'error_count,errors,queued_count,skipped_count,skipped_in_flight_count,success',
+    'error_count,errors,queued_count,skipped_count,skipped_forgejo_count,skipped_in_flight_count,success',
     (select string_agg(k, ',' order by k) from jsonb_object_keys(r) k));
   perform pg_temp.expect('1 rest: desired_handout_sha raised', 'sha-v2',
     (select desired_handout_sha from repositories where id = 910001));
@@ -239,7 +248,10 @@ begin
   foreach v_case in array array[
     '<missing>', 'null', '{}', '"git"', '["git"]', '{"engine": "GIT"}', '{"engine": ["git"]}',
     '{"engine": {"name": "git"}}', '{"engine": "git "}', '{"engine": null}', '{"shadow": "true"}',
-    '{"engine": "rest", "shadow": 1}', '{"engine": "rest", "shadow": "yes"}', 'true', '42'
+    '{"engine": "rest", "shadow": 1}', '{"engine": "rest", "shadow": "yes"}', 'true', '42',
+    -- Shadow needs an explicit "rest": a shadow flag beside a mistyped or missing engine sends no copy.
+    '{"engine": "Git", "shadow": true}', '{"shadow": true}', '{"engine": null, "shadow": true}',
+    '{"engine": "rest ", "shadow": true}'
   ] loop
     delete from system_settings where key = 'handout_sync_engine';
     if v_case <> '<missing>' then
@@ -298,51 +310,83 @@ begin
   perform pg_temp.expect('5 claimed message on handout_sync still blocks', '1', r->>'skipped_in_flight_count');
 end $$;
 
--- set_vt and the shadow results table --------------------------------------------------------
-\echo '=== 6. pgmq_public.set_vt: service_role only ==='
+-- Heartbeat and the shadow results table -----------------------------------------------------
+\echo '=== 6. heartbeat: pgmq_public.set_vt_if_claimed on handout_sync ==='
+-- The worker renews its lease with set_vt_if_claimed (20261203120000), passing the read_ct it
+-- claimed with. This migration must not add an unchecked set_vt beside it.
 do $$
 declare
   v_role text;
   v_outcome text;
   v_msg bigint;
+  v_read_ct integer;
   v_vt timestamptz;
+  v_ok boolean;
 begin
+  perform pg_temp.expect('6 this migration adds no pgmq_public.set_vt', 'true',
+    (to_regprocedure('pgmq_public.set_vt(text,bigint,integer)') is null)::text);
+
   perform pg_temp.reset();
   v_msg := (select pgmq.send('handout_sync', '{"method": "sync_repo_to_handout"}'::jsonb));
 
   foreach v_role in array array['anon', 'authenticated'] loop
-    perform pg_temp.expect('6 ' || v_role || ': has EXECUTE on set_vt', 'false',
-      has_function_privilege(v_role, 'pgmq_public.set_vt(text,bigint,integer)', 'execute')::text);
+    perform pg_temp.expect('6 ' || v_role || ': has EXECUTE on set_vt_if_claimed', 'false',
+      has_function_privilege(v_role, 'pgmq_public.set_vt_if_claimed(text,bigint,integer,integer)', 'execute')::text);
     begin
       perform set_config('role', v_role, true);
-      perform pgmq_public.set_vt('handout_sync', v_msg, 3600);
+      perform pgmq_public.set_vt_if_claimed('handout_sync', v_msg, 0, 3600);
       v_outcome := 'allowed';
     exception when others then
       v_outcome := sqlstate;
     end;
     perform set_config('role', 'postgres', true);
-    perform pg_temp.expect('6 ' || v_role || ': calling set_vt is refused with 42501', '42501', v_outcome);
+    perform pg_temp.expect('6 ' || v_role || ': calling set_vt_if_claimed is refused with 42501', '42501', v_outcome);
   end loop;
-  perform pg_temp.expect('6 PUBLIC: has EXECUTE on set_vt', 'false',
+  perform pg_temp.expect('6 PUBLIC: has EXECUTE on set_vt_if_claimed', 'false',
     exists (select 1 from pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
-             where p.oid = 'pgmq_public.set_vt(text,bigint,integer)'::regprocedure
+             where p.oid = 'pgmq_public.set_vt_if_claimed(text,bigint,integer,integer)'::regprocedure
                and a.grantee = 0 and a.privilege_type = 'EXECUTE')::text);
+  perform pg_temp.expect('6 service_role: has EXECUTE on set_vt_if_claimed', 'true',
+    has_function_privilege('service_role', 'pgmq_public.set_vt_if_claimed(text,bigint,integer,integer)', 'execute')::text);
   perform pg_temp.expect('6 vt untouched by the refused calls', 'true',
     ((select vt from pgmq.q_handout_sync where msg_id = v_msg) <= clock_timestamp())::text);
 
+  -- Worker A claims the message and renews with the read_ct it claimed.
+  select read_ct into v_read_ct from pgmq.read('handout_sync', 30, 1);
   perform set_config('role', 'service_role', true);
-  select vt into v_vt from pgmq_public.set_vt('handout_sync', v_msg, 120);
+  v_ok := pgmq_public.set_vt_if_claimed('handout_sync', v_msg, v_read_ct, 120);
   perform set_config('role', 'postgres', true);
-  perform pg_temp.expect('6 service_role: set_vt moves vt about 120s out', 'true',
+  v_vt := (select vt from pgmq.q_handout_sync where msg_id = v_msg);
+  perform pg_temp.expect('6 matching read_ct: set_vt_if_claimed returns true', 'true', v_ok::text);
+  perform pg_temp.expect('6 matching read_ct: vt moved about 120s out', 'true',
     (v_vt between clock_timestamp() + interval '110 seconds' and clock_timestamp() + interval '130 seconds')::text);
-  perform pg_temp.expect('6 service_role: vt stored on the queue row', v_vt::text,
+
+  -- Worker A stalls past its lease; worker B re-reads the message, which bumps read_ct.
+  update pgmq.q_handout_sync set vt = clock_timestamp() - interval '1 second' where msg_id = v_msg;
+  perform pgmq.read('handout_sync', 30, 1);
+  v_vt := (select vt from pgmq.q_handout_sync where msg_id = v_msg);
+  perform pg_temp.expect('6 re-read bumped read_ct', (v_read_ct + 1)::text,
+    (select read_ct::text from pgmq.q_handout_sync where msg_id = v_msg));
+
+  -- Worker A's late heartbeat carries the stale read_ct and must not extend B's lease.
+  perform set_config('role', 'service_role', true);
+  v_ok := pgmq_public.set_vt_if_claimed('handout_sync', v_msg, v_read_ct, 3600);
+  perform set_config('role', 'postgres', true);
+  perform pg_temp.expect('6 stale read_ct: set_vt_if_claimed returns false', 'false', v_ok::text);
+  perform pg_temp.expect('6 stale read_ct: vt unchanged', v_vt::text,
     (select vt::text from pgmq.q_handout_sync where msg_id = v_msg));
+
+  -- Worker B, the current holder, can still renew.
+  perform set_config('role', 'service_role', true);
+  v_ok := pgmq_public.set_vt_if_claimed('handout_sync', v_msg, v_read_ct + 1, 120);
+  perform set_config('role', 'postgres', true);
+  perform pg_temp.expect('6 current holder: set_vt_if_claimed returns true', 'true', v_ok::text);
 
   perform set_config('role', 'service_role', true);
   perform pgmq_public.archive('handout_sync', v_msg);
-  v_outcome := (select count(*)::text from pgmq_public.set_vt('handout_sync', v_msg, 120));
+  v_ok := pgmq_public.set_vt_if_claimed('handout_sync', v_msg, v_read_ct + 1, 120);
   perform set_config('role', 'postgres', true);
-  perform pg_temp.expect('6 service_role: set_vt on a gone message returns no row', '0', v_outcome);
+  perform pg_temp.expect('6 gone message: set_vt_if_claimed returns false', 'false', v_ok::text);
 end $$;
 
 \echo '=== 7. handout_sync_shadow_results: service_role only ==='
@@ -424,7 +468,9 @@ values ('00000000-0000-0000-0000-0000000c4002', 'wp4-student@example.com', 'auth
         '00000000-0000-0000-0000-000000000000');
 insert into users (user_id, email, name) values ('00000000-0000-0000-0000-0000000c4002', 'wp4-student@example.com', 'WP4 Student')
 on conflict (user_id) do nothing;
-insert into user_privileges (user_id, class_id, role) values ('00000000-0000-0000-0000-0000000c4002', 910001, 'student')
+insert into user_privileges (user_id, class_id, role, class_role_id)
+select '00000000-0000-0000-0000-0000000c4002', 910001, 'student', cr.id
+  from class_roles cr where cr.class_id = 910001 and cr.default_for = 'student'
 on conflict do nothing;
 do $$
 declare
@@ -448,6 +494,50 @@ begin
   perform pg_temp.expect('9 the access check asks the capability helper', 'true',
     (pg_get_functiondef('public.queue_repository_syncs(bigint[], boolean)'::regprocedure)
       like '%user_class_ids_with_capability(''manage_assignments'')%')::text);
+end $$;
+
+\echo '=== 10. Forgejo repositories are skipped on every engine ==='
+-- 10. Carried over from 20261123120000. Both engines reach the repository through GitHub, so a
+-- Forgejo repository is never queued, whichever way the switch points, and is reported in
+-- skipped_forgejo_count. A class of its own, so section 8's class-wide checks are unaffected.
+insert into classes (id, name, slug, term, github_org, forgejo_org, features)
+values (910002, 'WP4 Forgejo class', 'wp4-910002', 202610, 'wp4-org', 'wp4-forgejo',
+        '[{"name":"cloud-workspaces","enabled":true}]');
+insert into user_privileges (user_id, class_id, role, class_role_id)
+select '00000000-0000-0000-0000-0000000c4001', 910002, 'instructor', cr.id
+  from class_roles cr where cr.class_id = 910002 and cr.default_for = 'instructor'
+on conflict do nothing;
+insert into assignment_self_review_settings (id, class_id) values (910002, 910002);
+insert into assignments (id, class_id, title, slug, due_date, group_config, self_review_setting_id,
+                         template_repo, latest_template_sha, release_date, git_provider)
+values (910030, 910002, 'WP4 Forgejo', 'wp4-forgejo', now() + interval '7 days', 'individual', 910002,
+        'wp4-forgejo/handout', 'sha-f2', now() - interval '1 day', 'forgejo'),
+       (910031, 910002, 'WP4 GitHub', 'wp4-github', now() + interval '7 days', 'individual', 910002,
+        'wp4-org/handout-c', 'sha-g2', now() - interval '1 day', 'github');
+insert into repositories (id, assignment_id, class_id, repository, is_github_ready, synced_handout_sha, git_provider)
+values (9100301, 910030, 910002, 'wp4-forgejo/stu-1', true, 'sha-f1', 'forgejo'),
+       (9100311, 910031, 910002, 'wp4-org/c-stu-1', true, 'sha-g1', 'github');
+do $$
+declare
+  v_setting text;
+  r jsonb;
+begin
+  foreach v_setting in array array['{"engine": "rest", "shadow": false}', '{"engine": "git", "shadow": false}',
+                                   '{"engine": "rest", "shadow": true}'] loop
+    update system_settings set value = v_setting::jsonb where key = 'handout_sync_engine';
+    perform pg_temp.reset();
+    update repositories set desired_handout_sha = null where class_id = 910002;
+    r := pg_temp.press(array[9100301, 9100311]::bigint[], true);
+    perform pg_temp.expect(format('10 %s: the GitHub repository is queued', v_setting), '1', r->>'queued_count');
+    perform pg_temp.expect(format('10 %s: skipped_forgejo_count', v_setting), '1', r->>'skipped_forgejo_count');
+    perform pg_temp.expect(format('10 %s: the Forgejo repository is not counted as up to date', v_setting), '0',
+      r->>'skipped_count');
+    perform pg_temp.expect(format('10 %s: no message for the Forgejo repository on any queue', v_setting), '0',
+      (pg_temp.n('async_calls', 9100301)::int + pg_temp.n('async_calls_low_priority', 9100301)::int
+       + pg_temp.n('handout_sync', 9100301)::int)::text);
+    perform pg_temp.expect(format('10 %s: no sync claimed for the Forgejo repository', v_setting), null,
+      (select desired_handout_sha from repositories where id = 9100301));
+  end loop;
 end $$;
 
 -- delete_assignment_with_all_data ------------------------------------------------------------
@@ -632,6 +722,46 @@ begin
     r->>'handout_syncs_cancelled');
   perform pg_temp.expect('8d legacy caller: unclaimed git sync cancelled', '0', pg_temp.present('handout_sync', v_unclaimed));
   perform pg_temp.expect('8d legacy caller: running git sync left in the queue', '1', pg_temp.present('handout_sync', v_claimed));
+end $$;
+
+\echo '=== 8e. assignment delete: a malformed or missing marker msg_id does not hide a queued sync ==='
+do $$
+declare
+  v_git_bad bigint;
+  v_git_missing bigint;
+  v_main bigint;
+  v_low bigint;
+  r jsonb;
+begin
+  -- An in_progress marker whose msg_id is not a number, or absent, names no message. It must not
+  -- turn `running` into NULL, which would match neither the cancel list nor the running count and
+  -- let the delete commit with the sync still queued.
+  perform pg_temp.reset();
+  perform pg_temp.new_assignment(910040, 4);
+  update repositories set sync_data = '{"status": "in_progress", "msg_id": "not-a-number"}'
+   where id in (9100401, 9100403);
+  update repositories set sync_data = '{"status": "in_progress"}'
+   where id in (9100402, 9100404);
+  v_git_bad := pg_temp.send_sync('handout_sync', 9100401, false);
+  v_git_missing := pg_temp.send_sync('handout_sync', 9100402, false);
+  v_main := pg_temp.send_sync('async_calls', 9100403, false);
+  v_low := pg_temp.send_sync('async_calls_low_priority', 9100404, false);
+  begin
+    r := public.delete_assignment_with_all_data(910040, 910001, true, null);
+  exception when others then
+    r := jsonb_build_object('success', sqlstate || ': ' || sqlerrm);
+  end;
+  perform pg_temp.expect('8e malformed markers: delete goes through', 'true', r->>'success');
+  perform pg_temp.expect('8e malformed markers: handout_syncs_cancelled counts all four', '4',
+    r->>'handout_syncs_cancelled');
+  perform pg_temp.expect('8e msg_id "not-a-number": handout_sync message cancelled', '0',
+    pg_temp.present('handout_sync', v_git_bad));
+  perform pg_temp.expect('8e msg_id missing: handout_sync message cancelled', '0',
+    pg_temp.present('handout_sync', v_git_missing));
+  perform pg_temp.expect('8e malformed marker: async_calls message cancelled', '0',
+    pg_temp.present('async_calls', v_main));
+  perform pg_temp.expect('8e missing marker: async_calls_low_priority message cancelled', '0',
+    pg_temp.present('async_calls_low_priority', v_low));
 end $$;
 
 -- Report -------------------------------------------------------------------------------------

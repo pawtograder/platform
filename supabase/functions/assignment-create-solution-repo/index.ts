@@ -38,9 +38,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
   if (!assignment) {
     throw new UserVisibleError("Assignment not found");
   }
-  if (assignment.git_provider !== "github") {
-    throw new UserVisibleError("This assignment uses Forgejo. GitHub repository setup is unavailable.", 400);
-  }
+  // A Forgejo assignment keeps its grader repo on GitHub (D6), so it is created here like any other.
   if (!assignment.classes.slug) {
     throw new UserVisibleError("Class does not have a slug");
   }
@@ -103,6 +101,11 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
   //
   // Reports rather than throwing: the rows are re-derivable from GitHub and the next handout
   // push recomputes them, so they must not fail solution-repo creation.
+  if (assignment.git_provider === "forgejo") {
+    // seedHandoutFileHashes reads the handout through GitHub's API, and this handout is on Forgejo.
+    console.log(`Not seeding handout file hashes for assignment ${assignment_id}: the handout is on Forgejo`);
+    return { repo_name: solutionRepoName, org_name: solutionRepoOrg };
+  }
   const { data: handoutTarget } = await adminSupabase
     .from("assignments")
     .select("template_repo, latest_template_sha")
