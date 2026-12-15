@@ -10,7 +10,8 @@ import {
   useLateTokens
 } from "@/hooks/useCourseController";
 import { Assignment } from "@/utils/supabase/DatabaseTypes";
-import { Dialog, Heading, HStack, Text } from "@chakra-ui/react";
+import { Dialog, Heading, HStack, Icon, Text } from "@chakra-ui/react";
+import { LuInfo } from "react-icons/lu";
 import { DueDateDisplay } from "@/components/ui/due-date-display";
 import { TZDate } from "@date-fns/tz";
 import { addHours, isAfter } from "date-fns";
@@ -48,6 +49,19 @@ function LateTokenButton({ assignment, compact = false }: { assignment: Assignme
   const deadlineNoun = showSuggested ? "resubmission deadline" : "due date";
   const deadlineNounTitle = showSuggested ? "Resubmission Deadline" : "Due Date";
 
+  // Why the student cannot extend. In a header (`compact`) the sentence would wrap the row, so it
+  // becomes an info icon with the sentence as its tooltip and accessible name.
+  const note = (message: string) =>
+    compact ? (
+      <Tooltip content={message}>
+        <Icon as={LuInfo} boxSize={3.5} color="fg.muted" tabIndex={0} aria-label={message} role="img" />
+      </Tooltip>
+    ) : (
+      <Text fontSize="sm" color="fg.muted">
+        ({message})
+      </Text>
+    );
+
   if (!lateTokens || !dueDate) {
     return <Skeleton height="20px" width="80px" />;
   }
@@ -59,39 +73,19 @@ function LateTokenButton({ assignment, compact = false }: { assignment: Assignme
   // Gifted tokens are recorded as negative `tokens_consumed`, so a student in a course with no
   // allotment can still have a balance; only say the course gives none when that is all they have.
   if (course.late_tokens_per_student === 0 && lateTokensUsedByStudent >= 0) {
-    return (
-      <Text fontSize="sm" color="fg.muted">
-        (This course does not give late tokens. Contact your instructor if you need an extension.)
-      </Text>
-    );
+    return note("This course does not give late tokens. Contact your instructor if you need an extension.");
   }
   if (hoursExtended && hoursExtended < 0) {
-    return (
-      <Text fontSize="sm" color="fg.muted">
-        (You may not extend the {deadlineNoun} for this assignment as you finalized early)
-      </Text>
-    );
+    return note(`You may not extend the ${deadlineNoun} for this assignment as you finalized early`);
   }
   if (lateTokensUsedByStudent >= course.late_tokens_per_student) {
-    return (
-      <Text fontSize="sm" color="fg.muted">
-        (You have no remaining late tokens)
-      </Text>
-    );
+    return note("You have no remaining late tokens");
   }
   if (assignment.max_late_tokens === 0) {
-    return (
-      <Text fontSize="sm" color="fg.muted">
-        (Late tokens cannot be used on this assignment)
-      </Text>
-    );
+    return note("Late tokens cannot be used on this assignment");
   }
   if (lateTokensAppliedToAssignment >= assignment.max_late_tokens) {
-    return (
-      <Text fontSize="sm" color="fg.muted">
-        (You may not extend the {deadlineNoun} for this assignment any further)
-      </Text>
-    );
+    return note(`You may not extend the ${deadlineNoun} for this assignment any further`);
   }
 
   // Use the calculated due date from the hook (which considers lab-based scheduling and extensions)
@@ -101,9 +95,17 @@ function LateTokenButton({ assignment, compact = false }: { assignment: Assignme
 
   if (isAfter(new TZDate(new Date()), dueDate.dueDate)) {
     if ((assignment as Assignment & { require_tokens_before_due_date: boolean }).require_tokens_before_due_date) {
-      return <Text>(Firm date: You have passed the {deadlineNoun})</Text>;
+      return compact ? (
+        note(`Firm date: You have passed the ${deadlineNoun}`)
+      ) : (
+        <Text>(Firm date: You have passed the {deadlineNoun})</Text>
+      );
     }
-    return <Text>(Deadline passed: submitting will auto-apply a late token if you have one remaining)</Text>;
+    return compact ? (
+      note("Deadline passed: submitting will auto-apply a late token if you have one remaining")
+    ) : (
+      <Text>(Deadline passed: submitting will auto-apply a late token if you have one remaining)</Text>
+    );
   }
   return (
     <Dialog.Root

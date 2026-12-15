@@ -23,6 +23,7 @@ import {
   SegmentGroup,
   Skeleton,
   Text,
+  VisuallyHidden,
   VStack
 } from "@chakra-ui/react";
 
@@ -57,7 +58,7 @@ import {
   unassignedAssignToStudentParts
 } from "@/lib/rubricGradingCompletion";
 import { useCallback, useMemo, useState } from "react";
-import { FaRegCheckCircle } from "react-icons/fa";
+import { FaCheck, FaRegCheckCircle } from "react-icons/fa";
 import { useRouter } from "next/navigation";
 import PersonName from "./person-name";
 import { toaster } from "./toaster";
@@ -850,18 +851,24 @@ function ReviewAssignmentActions({ showsPicker }: { showsPicker: boolean }) {
   // A completed assignment has nothing left to complete, so its completion line shows whichever
   // review is on screen: a student reading their grading results still sees the self-review done.
   if (activeReviewAssignment && activeReviewAssignment.completed_at) {
+    if (isStudent) {
+      return activeReviewAssignment.completed_by ? (
+        <CompletedReviewChip
+          rubricName={rubric?.name ?? "Review"}
+          completedAt={activeReviewAssignment.completed_at}
+          completedBy={activeReviewAssignment.completed_by}
+        />
+      ) : null;
+    }
     const completion = activeReviewAssignment.completed_by ? (
       <Text fontSize="sm" color="fg.muted">
-        {isStudent
-          ? `${rubric?.name ?? "Review"} completed on `
-          : `Your ${rubric?.name ?? ""} review was completed on `}
+        {`Your ${rubric?.name ?? ""} review was completed on `}
         <span data-visual-test="transparent" data-visual-placeholder="review-status">
           <TimeZoneAwareDate date={activeReviewAssignment.completed_at} format="Pp" />
         </span>{" "}
         by <PersonName uid={activeReviewAssignment.completed_by} showAvatar={false} />
       </Text>
     ) : null;
-    if (isStudent) return completion;
     return (
       <HStack gap={2} flexWrap="wrap" justifyContent="flex-end">
         {completion}
@@ -896,10 +903,56 @@ function ReviewAssignmentActions({ showsPicker }: { showsPicker: boolean }) {
   );
 }
 
+/**
+ * A student's note that a review is done. It sits in the tab row beside the deadlines, so the
+ * visible part is a short chip; when and by whom go in its tooltip and, for screen readers, in
+ * hidden text inside it.
+ */
+function CompletedReviewChip({
+  rubricName,
+  completedAt,
+  completedBy
+}: {
+  rubricName: string;
+  completedAt: string;
+  completedBy: string;
+}) {
+  const when = (
+    <>
+      <span data-visual-test="transparent" data-visual-placeholder="review-status">
+        <TimeZoneAwareDate date={completedAt} format="Pp" />
+      </span>{" "}
+      by <PersonName uid={completedBy} showAvatar={false} />
+    </>
+  );
+  return (
+    <Tooltip content={<>Completed {when}</>}>
+      <HStack
+        as="span"
+        tabIndex={0}
+        gap={1}
+        px={2}
+        py={0.5}
+        borderRadius="md"
+        bg="bg.success"
+        color="fg.success"
+        fontSize="sm"
+        whiteSpace="nowrap"
+        data-testid="completed-review-chip"
+      >
+        <Icon as={FaCheck} boxSize={3} aria-hidden />
+        {rubricName} completed
+        <VisuallyHidden> on {when}</VisuallyHidden>
+      </HStack>
+    </Tooltip>
+  );
+}
+
 function AssignedReviewHistory({ review_assignment_id }: { review_assignment_id: number }) {
   const reviewAssignment = useReviewAssignment(review_assignment_id);
   const submissionReview = useSubmissionReview(reviewAssignment?.submission_review_id);
   const rubric = useRubricById(reviewAssignment?.rubric_id);
+  const isStudent = useIsStudent();
   if (
     !reviewAssignment ||
     !submissionReview ||
@@ -908,6 +961,15 @@ function AssignedReviewHistory({ review_assignment_id }: { review_assignment_id:
     !submissionReview.completed_by
   ) {
     return <></>;
+  }
+  if (isStudent) {
+    return (
+      <CompletedReviewChip
+        rubricName={rubric.name}
+        completedAt={submissionReview.completed_at}
+        completedBy={submissionReview.completed_by}
+      />
+    );
   }
   return (
     <Text fontSize="sm" color="fg.muted">

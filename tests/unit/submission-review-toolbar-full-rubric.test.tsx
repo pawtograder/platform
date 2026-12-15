@@ -113,7 +113,7 @@ describe("SubmissionReviewToolbar on a completed part assignment", () => {
   it("shows a student only the completion line", () => {
     mockState.isStudent = true;
     renderToolbar();
-    expect(screen.getByText(/Grading completed on/)).toBeTruthy();
+    expect(screen.getByTestId("completed-review-chip").textContent).toMatch(/Grading completed on a date by A Grader/);
     expect(screen.queryByRole("button", { name: "View + Grade Full Rubric" })).toBeNull();
   });
 });
@@ -132,7 +132,7 @@ describe("SubmissionReviewToolbar without review_assignment_id in the URL (#1486
     mockState.submissionReviews = [{ id: 31, completed_at: "2026-12-01T12:00:00Z", completed_by: "student-profile" }];
     renderToolbar();
     expect(screen.getByTestId("submission-review-controls")).toBeTruthy();
-    expect(screen.getByText(/Grading completed on/)).toBeTruthy();
+    expect(screen.getByTestId("completed-review-chip").textContent).toMatch(/Grading completed on a date by A Grader/);
   });
 
   it("renders nothing when there is no completed review to show", () => {
