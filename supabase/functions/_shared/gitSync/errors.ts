@@ -31,6 +31,9 @@
  * - `timeout`: the per-call timeout killed the child.
  * - `deadline_exceeded`: the job's `AbortSignal` fired and killed the child.
  * - `output_cap_exceeded`: stdout or stderr passed its cap and the child was killed.
+ * - `output_incomplete`: stdout or stderr was not read to EOF (the read failed, or a process git
+ *   started held the pipe open past the drain window). Retryable, whatever the exit status,
+ *   because the captured output is only a prefix.
  * - `remote_repo_not_found`: the remote answered "Repository not found". GitHub says this both
  *   for a missing repo and for one the token cannot see, so it is reported but not made terminal
  *   here. The REST pre-check (§8.4) is where a real 404 becomes terminal.
@@ -47,6 +50,9 @@
  *   the one the push would lease against, so the approval says nothing about the commit the push
  *   would overwrite. Raised by the engine before any push. Retryable: the next attempt re-reads
  *   the head and re-runs the check.
+ * - `branch_moved_before_pr`: GitHub refused the sync PR with "No commits between", but the commit
+ *   this job pushed is not in `main`, so the branch was moved (typically reset to `main`) after the
+ *   push. Raised by the sync entry, not by `runGit`. Retryable: the next attempt pushes again.
  */
 export type GitFailureKind =
   | "invalid_sync_input"
@@ -58,6 +64,7 @@ export type GitFailureKind =
   | "timeout"
   | "deadline_exceeded"
   | "output_cap_exceeded"
+  | "output_incomplete"
   | "remote_repo_not_found"
   | "auth_failed"
   | "git_version_unsupported"
@@ -66,7 +73,8 @@ export type GitFailureKind =
   | "git_failed"
   | "student_repo_has_no_main"
   | "non_utf8_path"
-  | "reset_check_mismatch";
+  | "reset_check_mismatch"
+  | "branch_moved_before_pr";
 
 /** Terminal reasons this module can produce. They become `TerminalSyncError.reason` in WP3. */
 export type GitTerminalReason = "invalid_sync_input" | "file_too_large" | "student_repo_has_no_main" | "non_utf8_path";

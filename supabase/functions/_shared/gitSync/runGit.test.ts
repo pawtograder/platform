@@ -20,6 +20,7 @@ import {
 import { redactSecrets } from "./redact.ts";
 import {
   assertGitVersion,
+  capture,
   classifyGitFailure,
   classifyGitStderr,
   type GitContext,
@@ -32,7 +33,8 @@ import {
   lsRemoteSyncBranch,
   parseLsRemoteExact,
   runGit,
-  runGitChecked
+  runGitChecked,
+  settleWithin
 } from "./runGit.ts";
 import {
   EMPTY_TREE_SHA,
@@ -349,6 +351,9 @@ function hostileRequests(gitDir: string, bad: string): Array<[string, GitRequest
     ["push.commit", { op: "push", gitDir, repo: GOOD_REPO, commit: bad, branch: GOOD_BRANCH, expect: null }],
     ["push.branch", { op: "push", gitDir, repo: GOOD_REPO, commit: SHA_A, branch: bad, expect: null }],
     ["push.expect", { op: "push", gitDir, repo: GOOD_REPO, commit: SHA_A, branch: GOOD_BRANCH, expect: bad }],
+    ["push-delete.repo", { op: "push", gitDir, repo: bad, commit: null, branch: GOOD_BRANCH, expect: SHA_A }],
+    ["push-delete.branch", { op: "push", gitDir, repo: GOOD_REPO, commit: null, branch: bad, expect: SHA_A }],
+    ["push-delete.expect", { op: "push", gitDir, repo: GOOD_REPO, commit: null, branch: GOOD_BRANCH, expect: bad }],
     ["diff-tree.from", { op: "diff-tree", gitDir, from: bad, to: SHA_A, format: "raw" }],
     ["diff-tree.to", { op: "diff-tree", gitDir, from: SHA_A, to: bad, format: "numstat" }],
     ["ls-tree.treeish", { op: "ls-tree", gitDir, treeish: bad }],
@@ -374,7 +379,7 @@ function hostileRequests(gitDir: string, bad: string): Array<[string, GitRequest
 }
 
 const ID = { name: "pawtograder[bot]", email: "1+pawtograder[bot]@users.noreply.github.com" };
-const DATE = "@1700000000 +0000";
+const DATE = "1700000000 +0000";
 
 Deno.test("runGit rejects hostile input in every request field without spawning", async () => {
   const spawned: string[][] = [];
@@ -427,10 +432,12 @@ Deno.test("runGit rejects hostile input in every request field without spawning"
       date: DATE
     },
     { op: "commit-tree", gitDir: "/j", tree: SHA_A, parents: [], message: "m", identity: ID, date: "yesterday" },
-    // The raw form without `@`, which git parses heuristically and refuses outside ~1973-2100.
-    { op: "commit-tree", gitDir: "/j", tree: SHA_A, parents: [], message: "m", identity: ID, date: "86400 +0000" },
+    // `runGit` adds the `@` itself; a caller-supplied one would reach git as `@@...`.
+    { op: "commit-tree", gitDir: "/j", tree: SHA_A, parents: [], message: "m", identity: ID, date: "@86400 +0000" },
     { op: "commit-tree", gitDir: "/j", tree: SHA_A, parents: [], message: "a\0b", identity: ID, date: DATE },
     { op: "fetch", gitDir: "/j", repo: GOOD_REPO, target: { kind: "sha", sha: SHA_A }, depth: 0 },
+    // A delete with no lease would remove whatever the branch holds; it cannot be spelled.
+    { op: "push", gitDir: "/j", repo: GOOD_REPO, commit: null, branch: GOOD_BRANCH, expect: null as unknown as string },
     { op: "fetch", gitDir: "/j", repo: GOOD_REPO, target: { kind: "sha", sha: SHA_A }, timeoutMs: -1 }
   ];
   for (const req of others) {
@@ -608,8 +615,9 @@ Deno.test("without a token there is no extraheader, and commit-tree adds only id
     assert(!env.has("GIT_CONFIG_COUNT"));
     assertEquals(env.get("GIT_AUTHOR_NAME"), ID.name);
     assertEquals(env.get("GIT_COMMITTER_EMAIL"), ID.email);
-    assertEquals(env.get("GIT_AUTHOR_DATE"), DATE);
-    assertEquals(env.get("GIT_COMMITTER_DATE"), DATE);
+    // `@` forces git's raw-timestamp parser (see the real-git early-timestamp test).
+    assertEquals(env.get("GIT_AUTHOR_DATE"), `@${DATE}`);
+    assertEquals(env.get("GIT_COMMITTER_DATE"), `@${DATE}`);
     const index = await runGit({ op: "write-tree", gitDir: dir, indexFile: `${dir}/sync.index` }, ctx);
     assertEquals(parseEnv(text(index.stdout)).get("GIT_INDEX_FILE"), `${dir}/sync.index`);
   });
@@ -1019,6 +1027,7 @@ Deno.test("classifyGitFailure: clean exit is null, unknown failure is git_failed
     timedOut: false,
     aborted: false,
     outputCapExceeded: null,
+    incompleteOutput: null,
     durationMs: 1
   };
   assertEquals(classifyGitFailure(base), null);
@@ -1029,11 +1038,160 @@ Deno.test("classifyGitFailure: clean exit is null, unknown failure is git_failed
     classifyGitFailure({ ...base, code: 143, signal: "SIGTERM", timedOut: true, stderr: "early EOF" })?.kind,
     "timeout"
   );
+  // A clean exit with a pipe not read to EOF is not a success: the output is only a prefix.
+  for (const stream of ["stdout", "stderr"] as const) {
+    for (const cause of ["read_error", "drain_timeout"] as const) {
+      const error = classifyGitFailure({ ...base, incompleteOutput: { stream, cause } });
+      assertInstanceOf(error, GitSyncError);
+      assertEquals(error.kind, "output_incomplete");
+      assertEquals(error.retryable, true);
+      assertStringIncludes(error.message, stream);
+    }
+  }
+  // Truncated stderr is not trusted for a terminal verdict either.
+  const truncatedGh001 = classifyGitFailure({
+    ...base,
+    op: "push",
+    code: 1,
+    stderr: GH001_STDERR,
+    incompleteOutput: { stream: "stderr", cause: "drain_timeout" }
+  });
+  assertEquals(truncatedGh001?.kind, "output_incomplete");
+  assertEquals(truncatedGh001?.retryable, true);
+  // A kill still outranks it.
+  assertEquals(
+    classifyGitFailure({
+      ...base,
+      code: 143,
+      signal: "SIGTERM",
+      timedOut: true,
+      incompleteOutput: { stream: "stdout", cause: "drain_timeout" }
+    })?.kind,
+    "timeout"
+  );
+});
+
+// ---------------------------------------------------------------------------------------------
+// Incomplete pipe reads
+// ---------------------------------------------------------------------------------------------
+
+/** Serves `chunks` one per read, then closes, fails the next read, or never answers again. */
+function streamOf(chunks: string[], end: "close" | "error" | "hang"): ReadableStream<Uint8Array> {
+  const enc = new TextEncoder();
+  let next = 0;
+  return new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        if (next < chunks.length) return controller.enqueue(enc.encode(chunks[next++]));
+        if (end === "close") return controller.close();
+        if (end === "error") return controller.error(new Error("pipe broke"));
+        return new Promise<void>(() => {});
+      }
+    },
+    { highWaterMark: 0 }
+  );
+}
+
+Deno.test("capture reports a read error and keeps the bytes read before it", async () => {
+  const errored = await capture(streamOf(["par", "tial"], "error"), 1_000, () => {}).done;
+  assertEquals(errored.incomplete, "read_error");
+  assertEquals(text(errored.bytes), "partial");
+  const clean = await capture(streamOf(["all", "here"], "close"), 1_000, () => {}).done;
+  assertEquals(clean.incomplete, null);
+  assertEquals(text(clean.bytes), "allhere");
+});
+
+Deno.test("settleWithin marks only the streams still open at the deadline as drain_timeout", async () => {
+  const [closed, hung] = await settleWithin(50, [
+    capture(streamOf(["done"], "close"), 1_000, () => {}),
+    capture(streamOf(["part"], "hang"), 1_000, () => {})
+  ]);
+  assertEquals(closed.incomplete, null);
+  assertEquals(text(closed.bytes), "done");
+  assertEquals(hung.incomplete, "drain_timeout");
+  assertEquals(text(hung.bytes), "part");
+});
+
+Deno.test("stopping at the output cap is not reported as an incomplete read", async () => {
+  let exceeded = false;
+  const capped = await capture(streamOf(["0123456789"], "hang"), 4, () => (exceeded = true)).done;
+  assert(exceeded);
+  assertEquals(capped.incomplete, null);
+  assertEquals(text(capped.bytes), "0123");
+});
+
+Deno.test({
+  name: "a clean exit with stdout held open past the drain window is a retryable failure",
+  // The holder leaves git's process group through `setsid`, so the post-exit group kill misses it.
+  ignore: SKIP_PROCESS_GROUPS,
+  fn: async () => {
+    await withTempDir(async (dir) => {
+      // Every holder appends its pid, so the cleanup can reap each one. `ready` is per call: the stub
+      // must not exit before `setsid` has moved the holder out of the group that is killed after exit.
+      const pidFile = `${dir}/holder.pids`;
+      const ready = `${dir}/holder.ready`;
+      const leaky = await stubBinary(
+        dir,
+        "leaky",
+        [
+          "printf partial",
+          `rm -f "${ready}"`,
+          `setsid sh -c 'echo $$ >> "${pidFile}"; echo up > "${ready}"; exec sleep 30' </dev/null 2>/dev/null &`,
+          `while [ ! -s "${ready}" ]; do sleep 0.01; done`,
+          "exit 0"
+        ].join("\n")
+      );
+      const { ctx, logs } = fileContext(dir, dir, { testOnly: { gitBinary: leaky, pipeDrainMs: 200 } });
+      try {
+        const result = await runGit({ op: "ls-tree", gitDir: dir, treeish: SHA_A }, ctx);
+        assertEquals(result.code, 0);
+        assertEquals(result.signal, null);
+        assertEquals(text(result.stdout), "partial");
+        assertEquals(result.incompleteOutput, { stream: "stdout", cause: "drain_timeout" });
+        assertEquals(logs.at(-1)?.incompleteOutput, "stdout:drain_timeout");
+        const error = classifyGitFailure(result);
+        assertEquals(error?.kind, "output_incomplete");
+        assertEquals(error?.retryable, true);
+        await assertRejects(
+          () => runGitChecked({ op: "ls-tree", gitDir: dir, treeish: SHA_A }, ctx),
+          GitSyncError,
+          "output is incomplete"
+        );
+      } finally {
+        for (const line of (await Deno.readTextFile(pidFile).catch(() => "")).split("\n")) {
+          if (line.trim()) reap(Number(line.trim()));
+        }
+      }
+    });
+  }
 });
 
 // ---------------------------------------------------------------------------------------------
 // Real git
 // ---------------------------------------------------------------------------------------------
+
+Deno.test({ name: "real git: commit-tree accepts early Unix timestamps", ignore: SKIP_REAL_GIT }, async () => {
+  await withTempDir(async (dir) => {
+    const { ctx } = fileContext(dir, dir);
+    const gitDir = `${dir}/job.git`;
+    await runGitChecked({ op: "init", gitDir }, ctx);
+    // An index file that does not exist yet writes the empty tree.
+    const tree = text(
+      (await runGitChecked({ op: "write-tree", gitDir, indexFile: `${dir}/empty.index` }, ctx)).stdout
+    ).trim();
+    assertEquals(tree, EMPTY_TREE_SHA);
+    // Without the `@` prefix git 2.43 rejects both: "fatal: invalid date format".
+    for (const date of ["0 +0000", "99999999 -0500"]) {
+      const commit = text(
+        (await runGitChecked({ op: "commit-tree", gitDir, tree, parents: [], message: "m\n", identity: ID, date }, ctx))
+          .stdout
+      ).trim();
+      const body = text((await runGitChecked({ op: "cat-file", gitDir, object: commit, mode: "commit" }, ctx)).stdout);
+      assertStringIncludes(body, `\nauthor ${ID.name} <${ID.email}> ${date}\n`);
+      assertStringIncludes(body, `\ncommitter ${ID.name} <${ID.email}> ${date}\n`);
+    }
+  });
+});
 
 Deno.test(
   { name: "git version check passes on the installed git and fails above it", ignore: SKIP_REAL_GIT },
@@ -1100,6 +1258,39 @@ Deno.test(
       assertInstanceOf(error, GitSyncTerminalError);
       assertEquals(error.reason, "file_too_large");
       assertEquals(error.path, "big/blob.bin");
+    });
+  }
+);
+
+Deno.test(
+  {
+    name: "real git: a leased delete removes the branch only while it is at the expected head",
+    ignore: SKIP_REAL_GIT
+  },
+  async () => {
+    await withTempDir(async (root) => {
+      const [first, second] = await makeRemote(root, "org/student", [{ "a.txt": "one\n" }, { "a.txt": "two\n" }]);
+      const job = `${root}/jobs/1.git`;
+      await Deno.mkdir(`${root}/jobs`, { recursive: true });
+      const { ctx } = fileContext(root, `${root}/jobs`);
+      await runGitChecked({ op: "init", gitDir: job }, ctx);
+      await runGitChecked({ op: "fetch", gitDir: job, repo: "org/student", target: { kind: "sha", sha: second } }, ctx);
+      const base = { op: "push" as const, gitDir: job, repo: "org/student", branch: GOOD_BRANCH };
+      const head = () => lsRemoteSyncBranch({ gitDir: job, repo: "org/student", branch: GOOD_BRANCH }, ctx);
+      await runGitChecked({ ...base, commit: second, expect: null }, ctx);
+
+      // Someone moved the branch to `second` after we read `first`: the delete loses.
+      const stale = await runGit({ ...base, commit: null, expect: first }, ctx);
+      assertEquals(classifyGitFailure(stale)?.kind, "lease_rejected");
+      assertEquals(await head(), { sha: second }, "the branch is untouched");
+
+      // The true head: deleted.
+      await runGitChecked({ ...base, commit: null, expect: second }, ctx);
+      assertEquals(await head(), null);
+
+      // Already gone: also a lease rejection, not a silent success.
+      const gone = await runGit({ ...base, commit: null, expect: second }, ctx);
+      assertEquals(classifyGitFailure(gone)?.kind, "lease_rejected");
     });
   }
 );
@@ -1293,7 +1484,7 @@ Deno.test(
           parents: [S],
           message: `Sync handout updates to ${H.slice(0, 7)}\n\nbody\n`,
           identity: ID,
-          date: `@${hDate}`
+          date: hDate
         };
         const commit = text((await runGitChecked(commitReq, ctx)).stdout).trim();
         // Deterministic: the same inputs give the same commit.
@@ -1375,15 +1566,19 @@ Deno.test("positionals follow -- in network argv, and the lease is spelled as th
     await runGit({ op: "push", gitDir: dir, repo: GOOD_REPO, commit: SHA_A, branch: GOOD_BRANCH, expect: SHA_B }, ctx);
     await runGit({ op: "fetch", gitDir: dir, repo: GOOD_REPO, target: { kind: "sha", sha: SHA_A }, depth: 1 }, ctx);
     await lsRemoteSyncBranch({ gitDir: dir, repo: GOOD_REPO, branch: GOOD_BRANCH }, ctx);
+    await runGit({ op: "push", gitDir: dir, repo: GOOD_REPO, commit: null, branch: GOOD_BRANCH, expect: SHA_B }, ctx);
     const tails = spawns.map((argv) => argv.slice(argv.indexOf("--")));
     assertEquals(tails, [
       ["--", url, `${SHA_A}:refs/heads/${GOOD_BRANCH}`],
       ["--", url, `${SHA_A}:refs/heads/${GOOD_BRANCH}`],
       ["--", url, SHA_A],
-      ["--", url, `refs/heads/${GOOD_BRANCH}`]
+      ["--", url, `refs/heads/${GOOD_BRANCH}`],
+      ["--", url, `:refs/heads/${GOOD_BRANCH}`]
     ]);
     assert(spawns[0].includes(`--force-with-lease=refs/heads/${GOOD_BRANCH}:`));
     assert(spawns[1].includes(`--force-with-lease=refs/heads/${GOOD_BRANCH}:${SHA_B}`));
+    // The delete is leased on the head it removes.
+    assert(spawns[4].includes(`--force-with-lease=refs/heads/${GOOD_BRANCH}:${SHA_B}`));
     // Production default: https only, built from owner/repo.
     const prod: GitContext = {
       home: dir,
@@ -1413,17 +1608,24 @@ async function exists(path: string): Promise<boolean> {
 // ---------------------------------------------------------------------------------------------
 
 /**
- * True while `pid` exists. SIGCONT is harmless to a running process and fails with ESRCH once the
- * pid is gone. (Deno requires `--allow-all` to read `/proc/<pid>`.) An orphan is reparented and
- * reaped within milliseconds, so the zombie window does not matter to `gone()`.
+ * True while `pid` is still running (not gone and not a zombie). SIGCONT fails with ESRCH once
+ * gone, and on containerized CI where PID 1 does not reap orphans a killed grandchild can linger as
+ * a zombie (`Z`), which `ps -o stat=` distinguishes from a live process.
  */
-function alive(pid: number): Promise<boolean> {
+async function alive(pid: number): Promise<boolean> {
   try {
     Deno.kill(pid, "SIGCONT");
-    return Promise.resolve(true);
   } catch {
-    return Promise.resolve(false);
+    return false;
   }
+  const out = await new Deno.Command("ps", {
+    args: ["-o", "stat=", "-p", String(pid)],
+    stdout: "piped",
+    stderr: "null"
+  }).output();
+  if (!out.success) return false;
+  const stat = new TextDecoder().decode(out.stdout).trim();
+  return stat.length > 0 && !stat.startsWith("Z");
 }
 
 /** Waits up to `ms` for `pid` to be gone. Returns whether it is gone. */
@@ -1527,7 +1729,15 @@ Deno.test({
  * processes that one test's git calls started.
  */
 async function processesWithHome(home: string): Promise<Array<{ pid: number; cmdline: string }>> {
-  const out = await new Deno.Command("ps", { args: ["-ww", "-e", "e", "-o", "pid=,args="], stdout: "piped" }).output();
+  const out = await new Deno.Command("ps", {
+    args: ["-ww", "-e", "e", "-o", "pid=,args="],
+    stdout: "piped",
+    stderr: "piped"
+  }).output();
+  // An unsupported `ps` would otherwise print nothing and read as "no leftovers".
+  if (!out.success) {
+    throw new Error(`ps failed (exit ${out.code}): ${new TextDecoder().decode(out.stderr).trim()}`);
+  }
   const needle = ` HOME=${home}`;
   return new TextDecoder()
     .decode(out.stdout)
@@ -1759,7 +1969,7 @@ Deno.test({
 });
 
 Deno.test({
-  name: "real git: commit-tree takes @-epoch dates the raw parser refuses, and normalizes -0000",
+  name: "real git: commit-tree accepts raw dates git's heuristic parser refuses, and normalizes -0000",
   ignore: SKIP_REAL_GIT,
   fn: async () => {
     await withTempDir(async (dir) => {
@@ -1786,10 +1996,10 @@ Deno.test({
       }).output();
       assert(!raw.success && new TextDecoder().decode(raw.stderr).includes("invalid date format"));
       for (const [date, header] of [
-        ["@86400 +0000", "86400 +0000"],
-        ["@99999999 +0000", "99999999 +0000"],
-        ["@4102444800 +0000", "4102444800 +0000"],
-        ["@1700000000 -0000", "1700000000 +0000"]
+        ["86400 +0000", "86400 +0000"],
+        ["99999999 +0000", "99999999 +0000"],
+        ["4102444800 +0000", "4102444800 +0000"],
+        ["1700000000 -0000", "1700000000 +0000"]
       ]) {
         const req = {
           op: "commit-tree",

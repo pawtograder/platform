@@ -12,18 +12,20 @@
  * Order of a job:
  *
  * 1. Validate the names and SHAs. Nothing has been asked of GitHub yet.
- * 2. Refuse a template that is the assignment's grader repo or the class's solution template
- *    (§8.3), from the database.
+ * 2. Refuse a template that is any assignment's grader repo, in any class, or the class's solution
+ *    template (§8.3), from the database.
  * 3. Mint two installation tokens (§8.2): first a template token from the template org's
  *    installation that can only read the template, then a student token for the student repo
  *    that can write. Read each repo's size with its own token (§8.4), the template's before the
- *    student token exists.
+ *    student token exists. An abbreviated `F` is resolved to its full id with the template token.
  * 4. Plan. Before pushing, return early if a PR on the branch was already merged at this commit,
  *    or if main already holds the handout's content at every path the update touches. Otherwise
- *    push with a compare-and-swap (§5.8). The job directory is gone before step 5.
+ *    push with a compare-and-swap (§5.8). When nothing survived, first reconcile a sync branch an
+ *    earlier attempt left (§5.6). The job directory is gone before step 5.
  * 5. Find or open the pull request and merge it (§5.9). Only this step runs under the per-org
- *    limiters; the git work holds neither. The step 4 PR lookup is a single read and runs
- *    without them.
+ *    limiters; the git work holds neither. The step 4 PR lookups are reads and run without them.
+ *    A branch left behind by a "No commits between" refusal is deleted afterwards, with git under
+ *    a lease, outside the limiters.
  *
  * Failures come back as `SyncResult`, never as a throw, as they do from the REST function:
  * `success: false` with `terminal_reason` for a `TerminalSyncError`, and without it for anything
@@ -62,7 +64,7 @@ import {
 import { type GitFailureKind, GitSyncError, GitSyncRetryableError, GitSyncTerminalError } from "./errors.ts";
 import type { GitIdentity, GitLogger, RemoteConfig } from "./runGit.ts";
 import { TemplateCache } from "./templateCache.ts";
-import { validateRepoFullName, validateSha } from "./validate.ts";
+import { syncBranchFor, validateRepoFullName, validateSha } from "./validate.ts";
 
 /** The queue whose messages take the git path. Every other queue takes the REST path. */
 export const HANDOUT_SYNC_QUEUE = "handout_sync";
@@ -187,8 +189,11 @@ export interface Schedulable {
 
 /** What the git path solution-repo check compares the template against (§8.3). */
 export interface SolutionRepos {
-  /** `autograder.grader_repo` for the repository's assignment, when it has one. */
-  graderRepo: string | null;
+  /**
+   * Every `autograder.grader_repo`, in any assignment of any class, equal to the template repo
+   * ignoring case. Empty when the template is no assignment's grader.
+   */
+  graderRepos: string[];
   /** The class's resolved `solution_template_repo`. */
   solutionTemplateRepo: string | null;
 }
@@ -207,7 +212,11 @@ export interface GitSyncDeps {
   ) => Promise<github.ScopedInstallationToken>;
   octokitForToken: (token: string, scope?: Sentry.Scope) => GitSyncOctokit;
   appSlug: (scope?: Sentry.Scope) => Promise<string | undefined>;
-  loadSolutionRepos: (adminSupabase: SupabaseClient<Database>, repositoryId: number) => Promise<SolutionRepos>;
+  loadSolutionRepos: (
+    adminSupabase: SupabaseClient<Database>,
+    repositoryId: number,
+    templateRepo: string
+  ) => Promise<SolutionRepos>;
   syncLimiter: (org: string) => Schedulable;
   contentLimiter: (org: string) => Schedulable;
   sleep: (ms: number) => Promise<void>;
@@ -216,28 +225,47 @@ export interface GitSyncDeps {
   engineContext?: Partial<SyncJobContext>;
 }
 
-/** Reads the assignment's grader repo and the class's solution template for one repository. */
+/** `value` as a LIKE pattern that matches only itself: `\`, `%` and `_` escaped with `\`. */
+export function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, (c) => `\\${c}`);
+}
+
+/**
+ * §8.3: the grader repos, in any assignment of any class, that are `templateRepo` ignoring case,
+ * and the class's solution template for one repository. A template that is some other
+ * assignment's grader (in this class or another) would push that assignment's solution and hidden
+ * tests into the student's repo just the same, so the grader lookup is not scoped to this
+ * repository's assignment.
+ */
 export async function loadSolutionRepos(
   adminSupabase: SupabaseClient<Database>,
-  repositoryId: number
+  repositoryId: number,
+  templateRepo: string
 ): Promise<SolutionRepos> {
   const { data: repo, error } = await adminSupabase
     .from("repositories")
-    .select("assignment_id, class_id")
+    .select("class_id")
     .eq("id", repositoryId)
     .maybeSingle();
   if (error) throw error;
   // Retryable: the handler re-reads the row first on the next attempt and drops a job whose
   // repository has gone.
   if (!repo) throw new Error(`repository ${repositoryId} not found while checking the template against the grader`);
-  const { data: autograder, error: autograderError } = await adminSupabase
+  // The template name is validated and its LIKE wildcards escaped, so this ILIKE is a
+  // case-insensitive equality in the database. The exact comparison below still decides, so no
+  // pattern character can turn into a false refusal.
+  const { data: graders, error: graderError } = await adminSupabase
     .from("autograder")
     .select("grader_repo")
-    .eq("id", repo.assignment_id)
-    .maybeSingle();
-  if (autograderError) throw autograderError;
+    .ilike("grader_repo", escapeLikePattern(templateRepo))
+    .limit(5);
+  if (graderError) throw graderError;
+  const wanted = templateRepo.toLowerCase();
+  const graderRepos = (graders ?? [])
+    .map((row) => row.grader_repo)
+    .filter((grader): grader is string => typeof grader === "string" && grader.toLowerCase() === wanted);
   const { solution } = await resolveTemplateRepos(adminSupabase, repo.class_id);
-  return { graderRepo: autograder?.grader_repo ?? null, solutionTemplateRepo: solution };
+  return { graderRepos, solutionTemplateRepo: solution };
 }
 
 export function defaultGitSyncDeps(): GitSyncDeps {
@@ -306,27 +334,58 @@ export async function syncRepositoryToHandoutGit(
   scope?.setTag("sync_engine", "git");
 
   try {
-    const { repo, template, org, octokit, ctx } = await prepareGitJob(params, SYNC_TOKEN_PERMISSIONS, deps, scope);
+    const { repo, template, org, octokit, ctx, resolvedFromSha } = await prepareGitJob(
+      params,
+      SYNC_TOKEN_PERMISSIONS,
+      deps,
+      scope
+    );
     // 4. The git work. No limiter is held here.
     const outcome = await withSyncJob(ctx, async (job): Promise<SyncResult | Pushed> => {
-      const plan = await job.plan({ templateRepo: template, fromSha, toSha, syncedRepoSha, repoFullName: repo });
+      const plan = await job.plan({
+        templateRepo: template,
+        fromSha: resolvedFromSha,
+        toSha,
+        syncedRepoSha,
+        repoFullName: repo
+      });
       for (const [tag, value] of Object.entries(plan.analysis.tags)) scope?.setTag(tag, value);
       scope?.setTag("baseline_sha", plan.analysis.baselineSha);
       if (plan.kind === "no_changes") return { success: true, no_changes: true };
       if (plan.kind === "nothing_survived") {
-        return await blockedByStudentChanges(
+        const unresolvedPaths = plan.unresolved.map((f) => f.path);
+        // An earlier attempt at this revision may have pushed the sync branch, and opened or even
+        // merged a PR from it, before the student's main moved on (§5.6, §6.1).
+        const reconciled = await reconcileEarlierSyncBranch({
           job,
-          plan.analysis,
-          plan.unresolved.map((f) => f.path),
+          octokit,
+          repo,
+          analysis: plan.analysis,
+          unresolvedPaths,
+          // A write, so under the same limiters as the PR calls of step 5. No git runs inside.
+          closePullRequest: (prNumber) =>
+            deps
+              .syncLimiter(org)
+              .schedule(() => deps.contentLimiter(org).schedule(() => closePullRequest(octokit, repo, prNumber))),
           scope
-        );
+        });
+        if (reconciled) return reconciled;
+        return await blockedByStudentChanges(job, plan.analysis, unresolvedPaths, scope);
       }
       scope?.setTag("sync_commit", plan.commit);
 
       // A crash-after-merge retry rebuilds the same commit. Report the merge before pushing:
       // pushing first would recreate a branch GitHub auto-deleted on merge (§5.9).
       const mergedOurs = await findMergedSyncPullRequest(octokit, repo, plan.branch, plan.commit);
-      if (mergedOurs) return mergedResult(mergedOurs, repo, plan.commit, scope);
+      if (mergedOurs) {
+        return mergedResult(
+          mergedOurs,
+          repo,
+          plan.commit,
+          scope,
+          plan.unresolved.map((f) => f.path)
+        );
+      }
 
       // REST's `isRepoAlreadyInSync`: someone already brought every path this update touches to
       // the handout's content at the head of main. Opening a PR would merge an empty diff, so this
@@ -357,13 +416,13 @@ export async function syncRepositoryToHandoutGit(
     // pushed branch is harmless on its own, and a PR or merge after the worker gave up on the job
     // would race the redelivery that replaces it.
     throwIfAborted(ctx.signal, "before the pull request");
-    return await deps.syncLimiter(org).schedule(() =>
+    const delivered = await deps.syncLimiter(org).schedule(() =>
       deps.contentLimiter(org).schedule(() =>
         deliverPullRequest({
           octokit,
           repo,
           pushed: outcome,
-          fromSha,
+          fromSha: resolvedFromSha,
           toSha,
           syncedRepoSha,
           autoMerge,
@@ -374,6 +433,14 @@ export async function syncRepositoryToHandoutGit(
         })
       )
     );
+    // The branch cleanup is a git push, so it runs after the limiters are released, in a job of
+    // its own: the delete moves no objects, and the lease is what keeps a student's commit safe.
+    // Skipped once the job is aborted: the result is already decided, the worker has stopped
+    // writing for this message, and a leftover branch is what the next sync reconciles anyway.
+    if (delivered.deleteBranch && !ctx.signal?.aborted) {
+      await deleteBranchLeased(ctx, repo, delivered.deleteBranch, scope);
+    }
+    return delivered.result;
   } catch (caught) {
     // Every engine failure's kind, retryable or not, so `disk_full`, `auth_failed` and
     // `lease_rejected` can be told apart in Sentry and metrics (§7).
@@ -473,6 +540,8 @@ interface PreparedGitJob {
   org: string;
   octokit: GitSyncOctokit;
   ctx: SyncJobContext;
+  /** `fromSha`, expanded to the full id when it arrived abbreviated (see `resolveAbbreviatedHandoutSha`). */
+  resolvedFromSha: string | null;
 }
 
 /**
@@ -502,22 +571,24 @@ async function prepareGitJob(
   const repo = validateRepoFullName(repositoryFullName, "repository");
   const template = validateRepoFullName(templateRepo, "template repo");
   validateSha(toSha, "to sha");
-  if (fromSha !== null) validateSha(fromSha, "from sha");
+  // An abbreviated `F` is resolved over REST in step 3; until then only its shape is checked.
+  const fromShaIsAbbreviated = fromSha !== null && isAbbreviatedSha(fromSha);
+  if (fromSha !== null && !fromShaIsAbbreviated) validateSha(fromSha, "from sha");
   if (syncedRepoSha !== null) validateSha(syncedRepoSha, "synced repo sha");
   const [org, repoName] = repo.split("/");
   const [templateOrg, templateName] = template.split("/");
 
   // 2. The template must not be the grader (§8.3).
-  const solution = await deps.loadSolutionRepos(adminSupabase, repositoryId);
+  const solution = await deps.loadSolutionRepos(adminSupabase, repositoryId, template);
   for (const [column, candidate] of [
-    ["autograder.grader_repo", solution.graderRepo],
-    ["solution_template_repo", solution.solutionTemplateRepo]
-  ] as const) {
+    ...solution.graderRepos.map((grader) => ["an assignment's autograder.grader_repo", grader] as const),
+    ["this class's solution_template_repo", solution.solutionTemplateRepo] as const
+  ]) {
     if (candidate && candidate.toLowerCase() === template.toLowerCase()) {
       throw new TerminalSyncError(
-        `Refusing to sync ${repo} from ${template}: it is this assignment's ${column}, and syncing it ` +
-          `would push the solution and hidden tests into the student's repository. Set the assignment's ` +
-          `handout repository to the handout, not the grader.`,
+        `Refusing to sync ${repo} from ${template}: it is ${column}, and syncing it would push a ` +
+          `solution and hidden tests into the student's repository. Set the assignment's handout ` +
+          `repository to the handout, not a grader.`,
         "template_is_solution_repo"
       );
     }
@@ -538,6 +609,14 @@ async function prepareGitJob(
   const signal = runtime.signalFor?.(String(jobId));
   const templateOctokit = abortableOctokit(deps.octokitForToken(templateToken, scope), signal);
   await assertRepoWithinSizeLimit(templateOctokit, template, runtime.maxRepoKib, scope);
+  // The webhook stores a 7-character `synced_handout_sha` when an older sync PR merges after
+  // the desired revision moved on, and that column comes back here as `F`. Git needs the full
+  // id, which only the template can give, so ask it with the read-only token. Both the sync and
+  // the shadow plan go through here, so neither sees the short form.
+  const resolvedFromSha =
+    fromSha !== null && fromShaIsAbbreviated
+      ? await resolveAbbreviatedHandoutSha(templateOctokit, template, fromSha, scope)
+      : fromSha;
   const { token } = await deps.getScopedToken(org, [repoName], studentPermissions, scope);
   const octokit = abortableOctokit(deps.octokitForToken(token, scope), signal);
   await assertRepoWithinSizeLimit(octokit, repo, runtime.maxRepoKib, scope);
@@ -556,7 +635,7 @@ async function prepareGitJob(
     identity,
     ...deps.engineContext
   };
-  return { repo, template, org, octokit, ctx };
+  return { repo, template, org, octokit, ctx, resolvedFromSha };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -598,13 +677,18 @@ export async function planRepositoryToHandoutGit(
   params: Omit<SyncRepositoryToHandoutGitParams, "autoMerge" | "waitBeforeMerge" | "diffStrategy">,
   deps: GitSyncDeps = defaultGitSyncDeps()
 ): Promise<ShadowPrediction> {
-  const { fromSha, toSha, syncedRepoSha, scope, retryCount } = params;
+  const { toSha, syncedRepoSha, scope, retryCount } = params;
   scope?.setTag("sync_operation", "shadow_plan");
   scope?.setTag("sync_engine", "git");
   try {
-    const { repo, template, ctx } = await prepareGitJob(params, SHADOW_STUDENT_TOKEN_PERMISSIONS, deps, scope);
+    const { repo, template, ctx, resolvedFromSha } = await prepareGitJob(
+      params,
+      SHADOW_STUDENT_TOKEN_PERMISSIONS,
+      deps,
+      scope
+    );
     const plan = await planHandoutSync(
-      { templateRepo: template, fromSha, toSha, syncedRepoSha, repoFullName: repo },
+      { templateRepo: template, fromSha: resolvedFromSha, toSha, syncedRepoSha, repoFullName: repo },
       ctx
     );
     const unresolved = (plan.kind === "no_changes" ? [] : plan.unresolved).map((f) => ({
@@ -666,6 +750,59 @@ function jobIdFor(jobId: string): string {
 // ---------------------------------------------------------------------------------------------
 // Pre-checks
 // ---------------------------------------------------------------------------------------------
+
+const FULL_SHA_RE = /^[0-9a-f]{40}$/;
+
+/** 7 to 39 hex characters, either case: a commit id as `git log --abbrev` or the webhook writes it. */
+const ABBREVIATED_SHA_RE = /^[0-9a-f]{7,39}$/i;
+
+/** True for an abbreviated commit id. A full 40-character id is not one; `validateSha` checks those. */
+export function isAbbreviatedSha(value: string): boolean {
+  return ABBREVIATED_SHA_RE.test(value);
+}
+
+function httpStatusOf(error: unknown): number | undefined {
+  if (error && typeof error === "object" && "status" in error) {
+    const status = (error as { status: unknown }).status;
+    if (typeof status === "number") return status;
+  }
+  return undefined;
+}
+
+/**
+ * The full id of the template commit `abbreviated` names, lowercased. A 404 or 422 means the
+ * template no longer has such a commit, the same state as a full `F` git cannot fetch, so it
+ * throws `HandoutBaseUnfetchableError` and follows that error's retry policy (§7). So does an
+ * answer that is not a commit starting with `abbreviated`: GitHub also resolves branch and tag
+ * names here, and a branch named like a hex string is not the revision the row recorded.
+ */
+async function resolveAbbreviatedHandoutSha(
+  templateOctokit: GitSyncOctokit,
+  template: string,
+  abbreviated: string,
+  scope?: Sentry.Scope
+): Promise<string> {
+  const [owner, repo] = template.split("/");
+  const prefix = abbreviated.toLowerCase();
+  let sha: unknown;
+  try {
+    const { data } = await templateOctokit.request("GET /repos/{owner}/{repo}/commits/{ref}", {
+      owner,
+      repo,
+      ref: prefix
+    });
+    sha = data.sha;
+  } catch (error) {
+    const status = httpStatusOf(error);
+    if (status === 404 || status === 422) throw new HandoutBaseUnfetchableError(template, abbreviated);
+    throw error;
+  }
+  const full = typeof sha === "string" ? sha.toLowerCase() : "";
+  if (!full.startsWith(prefix)) throw new HandoutBaseUnfetchableError(template, abbreviated);
+  validateSha(full, "resolved from sha");
+  scope?.setTag("from_sha_resolved", full);
+  return full;
+}
 
 /** §8.4: GitHub's `size` (KiB, roughly the packed size) against the ceiling, before any fetch. */
 async function assertRepoWithinSizeLimit(
@@ -824,26 +961,48 @@ interface SyncPullRequest {
   merged_at: string | null;
   merge_commit_sha: string | null;
   head: { sha: string };
+  base?: { ref?: string };
 }
 
+/** Page size of the sync PR lookup, GitHub's maximum. */
+export const SYNC_PULLS_PER_PAGE = 100;
+/** Pages read before giving up: 1,000 PRs on one sync branch. */
+export const SYNC_PULLS_MAX_PAGES = 10;
+
 /**
- * Every pull request, open or closed, whose head is `branchName` in the student's repo, newest
- * first. Unlike `findExistingSyncPR`, a failed read throws: going on to create a PR without knowing
- * whether one was already merged is the crash-after-merge case §5.9 exists to fix.
+ * Every pull request, open or closed, from `branchName` into `main` in the student's repo, newest
+ * first, across every page. Unlike `findExistingSyncPR`, a failed read throws: going on to create a
+ * PR without knowing whether one was already merged is the crash-after-merge case §5.9 exists to
+ * fix. A PR into any other base delivers nothing to `main`, so it is never reused or reported as a
+ * merge. Exported for tests.
  */
-async function listSyncPullRequests(
+export async function listSyncPullRequests(
   octokit: GitSyncOctokit,
   repoFullName: string,
   branchName: string
 ): Promise<SyncPullRequest[]> {
   const [owner, repo] = repoFullName.split("/");
-  const { data } = await octokit.request("GET /repos/{owner}/{repo}/pulls", {
-    owner,
-    repo,
-    head: `${owner}:${branchName}`,
-    state: "all"
-  });
-  return data as SyncPullRequest[];
+  const all: SyncPullRequest[] = [];
+  for (let page = 1; page <= SYNC_PULLS_MAX_PAGES; page++) {
+    const { data } = await octokit.request("GET /repos/{owner}/{repo}/pulls", {
+      owner,
+      repo,
+      head: `${owner}:${branchName}`,
+      base: "main",
+      state: "all",
+      per_page: SYNC_PULLS_PER_PAGE,
+      page
+    });
+    const rows = data as SyncPullRequest[];
+    // GitHub already filters on `base`; the check guards against an answer that did not.
+    all.push(...rows.filter((pr) => pr.base?.ref === undefined || pr.base.ref === "main"));
+    if (rows.length < SYNC_PULLS_PER_PAGE) return all;
+  }
+  console.warn(
+    `[sync] ${repoFullName}: over ${SYNC_PULLS_PER_PAGE * SYNC_PULLS_MAX_PAGES} PRs from ${branchName}; ` +
+      `only the newest were read`
+  );
+  return all;
 }
 
 /**
@@ -867,9 +1026,15 @@ async function findMergedSyncPullRequest(
 /**
  * The result for a PR already merged at this job's commit: a retry of a job that merged and died
  * before the row was written. It carries `merge_sha` so the handler moves both halves of the
- * baseline pair.
+ * baseline pair, and the paths left to the student, which a partial sync's merge did not deliver.
  */
-function mergedResult(pr: SyncPullRequest, repo: string, commit: string, scope?: Sentry.Scope): SyncResult {
+function mergedResult(
+  pr: SyncPullRequest,
+  repo: string,
+  commit: string,
+  scope: Sentry.Scope | undefined,
+  unresolvedPaths: readonly string[]
+): SyncResult {
   scope?.addBreadcrumb({
     message: `Found already-merged PR #${pr.number} for ${repo} at ${commit.substring(0, 7)}`,
     category: "sync",
@@ -880,8 +1045,146 @@ function mergedResult(pr: SyncPullRequest, repo: string, commit: string, scope?:
     pr_number: pr.number,
     pr_url: pr.html_url,
     merged: true,
-    merge_sha: pr.merge_commit_sha || undefined
+    merge_sha: pr.merge_commit_sha || undefined,
+    // As in every other result: present only when something was left to the student.
+    ...(unresolvedPaths.length > 0 ? { unresolved_paths: [...unresolvedPaths] } : {})
   };
+}
+
+/** Closes one PR. GitHub has usually closed it already, when its head branch was deleted. */
+async function closePullRequest(octokit: GitSyncOctokit, repoFullName: string, prNumber: number): Promise<void> {
+  const [owner, repo] = repoFullName.split("/");
+  await octokit.request("PATCH /repos/{owner}/{repo}/pulls/{pull_number}", {
+    owner,
+    repo,
+    pull_number: prNumber,
+    state: "closed"
+  });
+}
+
+/**
+ * §5.6 with §6.1: before a `nothing_survived` job reports blocked, deal with what an earlier
+ * attempt at this revision left on `sync-to-${H:0:7}`, read as `X` with ls-remote.
+ *
+ * - No branch: GitHub deletes a sync branch when its PR merges, so look for that merge. The newest
+ *   PR from the branch into `main` that was merged is reported with `mergedResult` if its head
+ *   passes the §5.8 ownership check against the baseline. A head holding someone else's commits,
+ *   or one GitHub can no longer compare, is left alone and the job goes on to the blocked recheck.
+ * - `X` fails the §5.8 ownership check against the baseline: it holds someone else's commits.
+ *   The branch and any PR on it stay exactly as they are.
+ * - `X` is ours and a PR from it into `main` was merged at `X`: the earlier attempt delivered the
+ *   update and died before the row was written, so this is `mergedResult`, not blocked.
+ * - `X` is ours and nothing merged it: the branch is deleted under a lease on `X`, and an open PR
+ *   at `X` is closed once the delete succeeded. A rejected lease means someone pushed onto the
+ *   branch since it was read, so the branch and its PR are left for a person.
+ *
+ * Returns the result to report, or undefined to go on to the blocked recheck (§6.3).
+ */
+async function reconcileEarlierSyncBranch(args: {
+  job: SyncJob;
+  octokit: GitSyncOctokit;
+  repo: string;
+  analysis: SyncAnalysis;
+  unresolvedPaths: readonly string[];
+  closePullRequest: (prNumber: number) => Promise<void>;
+  scope?: Sentry.Scope;
+}): Promise<SyncResult | undefined> {
+  const { job, octokit, repo, analysis, unresolvedPaths, scope } = args;
+  const branch = syncBranchFor(analysis.input.toSha);
+  const head = await job.readSyncBranch(repo, branch);
+  if (head === null) return await findMergedDeletedSyncBranch(octokit, repo, branch, analysis, unresolvedPaths, scope);
+  // At the baseline the branch carries no commit at all, so there is nothing to inspect.
+  if (head !== analysis.baselineSha) {
+    try {
+      await confirmResetSafe(octokit, repo, branch, analysis.baselineSha, head, scope);
+    } catch (error) {
+      if (!(error instanceof SyncBranchNotOursError)) throw error;
+      scope?.setTag("earlier_sync_branch_foreign", "true");
+      scope?.addBreadcrumb({
+        message: `${branch} in ${repo} holds commits that are not ours; leaving it and its PR alone`,
+        category: "sync",
+        level: "info"
+      });
+      return undefined;
+    }
+  }
+  const pulls = await listSyncPullRequests(octokit, repo, branch);
+  const merged = pulls.find((pr) => isMergedAt(pr, head));
+  if (merged) return mergedResult(merged, repo, head, scope, unresolvedPaths);
+
+  // Delete first: if the lease is rejected, the PR still shows whatever was pushed onto it.
+  const deleted = await job.deleteBranch(repo, branch, head);
+  scope?.setTag("earlier_sync_branch_deleted", String(deleted));
+  if (!deleted) return undefined;
+  for (const pr of pulls.filter((p) => p.state === "open" && p.head.sha === head)) {
+    try {
+      await args.closePullRequest(pr.number);
+    } catch (error) {
+      // The branch is gone, and GitHub closes a PR whose head branch is deleted.
+      console.warn(`[sync] ${repo}: could not close PR #${pr.number} after deleting ${branch}`, error);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The `reconcileEarlierSyncBranch` case of a branch that is gone: the result for the newest PR
+ * from `branch` into `main` that was merged, when its head is ours, else undefined.
+ */
+async function findMergedDeletedSyncBranch(
+  octokit: GitSyncOctokit,
+  repo: string,
+  branch: string,
+  analysis: SyncAnalysis,
+  unresolvedPaths: readonly string[],
+  scope?: Sentry.Scope
+): Promise<SyncResult | undefined> {
+  const merged = (await listSyncPullRequests(octokit, repo, branch)).find((pr) => pr.merged_at !== null);
+  if (!merged || !merged.merge_commit_sha || !FULL_SHA_RE.test(merged.head.sha)) return undefined;
+  const head = merged.head.sha;
+  if (head !== analysis.baselineSha) {
+    try {
+      await confirmResetSafe(octokit, repo, branch, analysis.baselineSha, head, scope);
+    } catch (error) {
+      const status = httpStatusOf(error);
+      if (!(error instanceof SyncBranchNotOursError) && status !== 404 && status !== 422) throw error;
+      scope?.setTag("earlier_sync_pr_unverified", error instanceof SyncBranchNotOursError ? "foreign" : "uncomparable");
+      scope?.addBreadcrumb({
+        message: `Merged PR #${merged.number} from the deleted ${branch} in ${repo} cannot be shown to be ours`,
+        category: "sync",
+        level: "info"
+      });
+      return undefined;
+    }
+  }
+  return mergedResult(merged, repo, head, scope, unresolvedPaths);
+}
+
+/**
+ * Throws a retryable `branch_moved_before_pr` unless `commit` is in `main`'s history. GitHub's
+ * compare reads `main...commit` as `identical` or `behind` exactly when it is. `ahead` or
+ * `diverged` means the commit never reached main: the branch moved between the push and the PR.
+ */
+async function assertCommitInMain(
+  octokit: GitSyncOctokit,
+  repoFullName: string,
+  branchName: string,
+  commit: string,
+  scope?: Sentry.Scope
+): Promise<void> {
+  const [owner, repo] = repoFullName.split("/");
+  const { data } = await octokit.request("GET /repos/{owner}/{repo}/compare/{basehead}", {
+    owner,
+    repo,
+    basehead: `main...${commit}`
+  });
+  if (data.status === "identical" || data.status === "behind") return;
+  scope?.setTag("sync_branch_moved_before_pr", String(data.status));
+  throw new GitSyncRetryableError(
+    `GitHub found no commits between main and ${branchName}, but the pushed commit ${commit.substring(0, 7)} ` +
+      `is not in main (compare status: ${String(data.status)}); the branch moved after the push`,
+    "branch_moved_before_pr"
+  );
 }
 
 /** `attemptAutoMerge` with the merge pinned to `expectedHead`, the commit this job pushed. */
@@ -925,12 +1228,24 @@ async function attemptAutoMerge(
   }
 }
 
-async function deleteSyncBranch(octokit: GitSyncOctokit, repoFullName: string, branchName: string): Promise<void> {
-  const [owner, repo] = repoFullName.split("/");
+/**
+ * Deletes a sync branch only while it is still at `expect`, in a job directory of its own. A
+ * student commit pushed onto the branch since makes the lease fail and the branch stays. A failure
+ * is logged and otherwise ignored, as the REST path ignores its cleanup errors: the sync itself
+ * has already succeeded.
+ */
+async function deleteBranchLeased(
+  ctx: SyncJobContext,
+  repo: string,
+  target: { branch: string; expect: string },
+  scope?: Sentry.Scope
+): Promise<void> {
   try {
-    await octokit.request("DELETE /repos/{owner}/{repo}/git/refs/{ref}", { owner, repo, ref: `heads/${branchName}` });
-  } catch {
-    // Ignore cleanup errors, as the REST path does.
+    const deleted = await withSyncJob(ctx, (job) => job.deleteBranch(repo, target.branch, target.expect));
+    scope?.setTag("sync_branch_cleanup", deleted ? "deleted" : "lease_rejected");
+  } catch (error) {
+    scope?.setTag("sync_branch_cleanup", "failed");
+    console.warn(`[sync] ${repo}: could not delete ${target.branch}`, error);
   }
 }
 
@@ -946,17 +1261,18 @@ async function deliverPullRequest(args: {
   sleep: (ms: number) => Promise<void>;
   signal?: AbortSignal;
   scope?: Sentry.Scope;
-}): Promise<SyncResult> {
+}): Promise<{ result: SyncResult; deleteBranch?: { branch: string; expect: string } }> {
   const { octokit, repo, pushed, fromSha, toSha, syncedRepoSha, autoMerge, waitBeforeMerge, sleep, signal, scope } =
     args;
   const { branch, commit, unresolved } = pushed.plan;
-  const unresolvedPaths = unresolved.length > 0 ? unresolved.map((f) => f.path) : undefined;
+  const allUnresolved = unresolved.map((f) => f.path);
+  const unresolvedPaths = unresolved.length > 0 ? allUnresolved : undefined;
 
   // §5.9: the lookup comes before creation, again after the push, for a merge that landed while
   // this job was pushing.
   const existing = await listSyncPullRequests(octokit, repo, branch);
   const mergedOurs = existing.find((pr) => isMergedAt(pr, commit));
-  if (mergedOurs) return mergedResult(mergedOurs, repo, commit, scope);
+  if (mergedOurs) return { result: mergedResult(mergedOurs, repo, commit, scope, allUnresolved) };
 
   const effectiveAutoMerge = resolveAutoMerge(autoMerge, unresolved);
   scope?.setTag("unresolved_file_count", String(unresolved.length));
@@ -977,7 +1293,12 @@ async function deliverPullRequest(args: {
     toSha,
     fromSha,
     baselineSha: pushed.analysis.baselineSha,
-    baselineWasRecorded: !!syncedRepoSha,
+    // Recorded only when the job really built on `S`. When `S` was unreachable the engine fell
+    // back to the head of main, and the body has to say so.
+    baselineWasRecorded:
+      syncedRepoSha !== null &&
+      !pushed.analysis.tags.sync_baseline_unreachable &&
+      !pushed.analysis.tags.sync_baseline_from_head,
     changedFiles: pushed.analysis.files.map((f) => f.change),
     unresolved,
     effectiveAutoMerge
@@ -1017,16 +1338,23 @@ async function deliverPullRequest(args: {
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       if (errorMessage.includes("No commits between")) {
+        // GitHub compared the branch as it stands now, not the commit this job pushed. If the
+        // branch was reset to main since the push, the refusal says nothing about our commit,
+        // and recording the repo as synced would lose the update. Ask about the commit itself.
+        await assertCommitInMain(octokit, repo, branch, commit, scope);
         scope?.addBreadcrumb({
           message: `No commits between branches - repository already up to date`,
           category: "sync",
           level: "info"
         });
-        await deleteSyncBranch(octokit, repo, branch);
-        // GitHub refuses because this commit is already in main's history, so it is the commit
-        // that delivered the update and the baseline to record with it. Not the head of main,
-        // which may hold later student commits that must stay outside the baseline (§6.2).
-        return { success: true, no_changes: true, repo_head_sha: commit };
+        // This commit is in main's history, so it is the commit that delivered the update and the
+        // baseline to record with it. Not the head of main, which may hold later student commits
+        // that must stay outside the baseline (§6.2). The branch goes only while it is still at
+        // that commit; the caller deletes it.
+        return {
+          result: { success: true, no_changes: true, repo_head_sha: commit },
+          deleteBranch: { branch, expect: commit }
+        };
       }
       if (!errorMessage.includes("A pull request already exists") && !errorMessage.includes("already exists for")) {
         throw error;
@@ -1039,7 +1367,7 @@ async function deliverPullRequest(args: {
       });
       const again = await listSyncPullRequests(octokit, repo, branch);
       const mergedNow = again.find((pr) => isMergedAt(pr, commit));
-      if (mergedNow) return mergedResult(mergedNow, repo, commit, scope);
+      if (mergedNow) return { result: mergedResult(mergedNow, repo, commit, scope, allUnresolved) };
       const openNow = again.find((pr) => pr.state === "open");
       if (!openNow) throw error;
       prNumber = openNow.number;
@@ -1060,11 +1388,13 @@ async function deliverPullRequest(args: {
     mergeSha = result.mergeSha;
   }
   return {
-    success: true,
-    pr_number: prNumber,
-    pr_url: prUrl,
-    merged,
-    merge_sha: mergeSha,
-    unresolved_paths: unresolvedPaths
+    result: {
+      success: true,
+      pr_number: prNumber,
+      pr_url: prUrl,
+      merged,
+      merge_sha: mergeSha,
+      unresolved_paths: unresolvedPaths
+    }
   };
 }

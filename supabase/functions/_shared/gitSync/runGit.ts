@@ -165,14 +165,31 @@ interface LsRemoteRequest extends RequestBase {
   branch: string;
 }
 
-/** `push --force-with-lease` of one commit to one sync branch (§5.8). */
-export interface PushRequest extends RequestBase {
+/**
+ * `push --force-with-lease` of one commit to one sync branch (§5.8), or the deletion of that
+ * branch when `commit` is `null`.
+ */
+export type PushRequest = PushCommitRequest | PushDeleteRequest;
+
+interface PushCommitRequest extends RequestBase {
   op: "push";
   repo: string;
   commit: string;
   branch: string;
   /** Current branch head the push replaces, or `null` for "the branch must not exist". */
   expect: string | null;
+}
+
+/**
+ * Deletes `branch` only while it is still at `expect`. There is no unleased delete: a student
+ * commit pushed onto the branch after the caller read it makes git refuse with `lease_rejected`.
+ */
+interface PushDeleteRequest extends RequestBase {
+  op: "push";
+  repo: string;
+  commit: null;
+  branch: string;
+  expect: string;
 }
 
 /** `diff-tree -r -z --no-renames` between two tree-ish SHAs (§5.3). */
@@ -248,7 +265,7 @@ export interface CommitTreeRequest extends RequestBase {
   /** Written byte for byte. `commit-tree` does not clean up a message read with `-F`. */
   message: string;
   identity: GitIdentity;
-  /** Author and committer date as `@<unix seconds> <+|-HHMM>` (see `validateGitDate`). */
+  /** Author and committer date in git's raw form, `<unix seconds> <+|-HHMM>`. */
   date: string;
 }
 
@@ -333,6 +350,8 @@ export interface GitLogEntry {
   signal: Deno.Signal | null;
   durationMs: number;
   killedBy: KillReason | null;
+  /** `<stream>:<cause>` when a pipe was not read to EOF (see `GitResult.incompleteOutput`). */
+  incompleteOutput?: string;
   /** The last part of redacted stderr, only when the call failed. */
   stderrTail?: string;
 }
@@ -351,6 +370,8 @@ export interface GitTestHooks {
   stdoutCapBytes?: number;
   stderrCapBytes?: number;
   killGraceMs?: number;
+  /** Overrides `PIPE_DRAIN_MS`, so a test of a pipe held open past git's exit runs quickly. */
+  pipeDrainMs?: number;
   /**
    * Added to the child's environment. Used only to point curl at a local proxy that never answers,
    * so a test can watch a real `git-remote-https` hang and get killed. Restricted to
@@ -390,8 +411,17 @@ export interface GitResult {
   timedOut: boolean;
   aborted: boolean;
   outputCapExceeded: "stdout" | "stderr" | null;
+  /**
+   * A pipe that was not read to EOF: reading it failed, or it stayed open past the drain window
+   * after git exited (a grandchild holding it). The captured bytes for that stream are a prefix
+   * of what git wrote, so a clean exit with this set is not a success.
+   */
+  incompleteOutput: { stream: "stdout" | "stderr"; cause: IncompleteCause } | null;
   durationMs: number;
 }
+
+/** Why a pipe was not read to EOF. */
+export type IncompleteCause = "read_error" | "drain_timeout";
 
 // ---------------------------------------------------------------------------------------------
 // Building argv and environment
@@ -578,8 +608,13 @@ function buildInvocation(req: AnyGitRequest, ctx: GitContext): Invocation {
     case "push": {
       const url = remoteUrl(req.repo, remote);
       const branch = validateSyncBranch(req.branch);
-      const commit = validateSha(req.commit, "push commit");
-      const expect = validateLeaseExpectation(req.expect) ?? "";
+      // A delete (`:refs/heads/<branch>`) must name the head it removes; `null` there would be
+      // "delete only if absent", which git accepts and which means nothing.
+      const commit = req.commit === null ? "" : validateSha(req.commit, "push commit");
+      const expect =
+        req.commit === null
+          ? validateSha(req.expect, "push delete lease expectation")
+          : (validateLeaseExpectation(req.expect) ?? "");
       args = inRepo(
         "push",
         "--no-verify",
@@ -673,7 +708,10 @@ function buildInvocation(req: AnyGitRequest, ctx: GitContext): Invocation {
       }
       const name = validateIdentityPart(req.identity?.name, "identity name");
       const email = validateIdentityPart(req.identity?.email, "identity email");
-      const date = validateGitDate(req.date);
+      // `@` selects git's raw-timestamp parser. Without it git guesses the format and rejects a
+      // value with fewer than nine digits ("0 +0000" is an invalid date to git 2.43).
+      // `validateGitDate` admits only `<digits> <+|-HHMM>`, so the prefix is never doubled.
+      const date = `@${validateGitDate(req.date)}`;
       Object.assign(extraEnv, {
         GIT_AUTHOR_NAME: name,
         GIT_AUTHOR_EMAIL: email,
@@ -897,7 +935,14 @@ async function spawnGit(inv: Invocation, ctx: GitContext): Promise<GitResult> {
   await stdinDone;
   // A grandchild that git started can keep a pipe open after git itself is gone. Give the readers
   // a moment to see EOF, then stop waiting for them.
-  const [stdout, stderrBytes] = await settleWithin(PIPE_DRAIN_MS, [stdoutReader, stderrReader]);
+  const [out, err] = await settleWithin(ctx.testOnly?.pipeDrainMs ?? PIPE_DRAIN_MS, [stdoutReader, stderrReader]);
+  const stdout = out.bytes;
+  const stderrBytes = err.bytes;
+  const incompleteOutput = out.incomplete
+    ? { stream: "stdout" as const, cause: out.incomplete }
+    : err.incomplete
+      ? { stream: "stderr" as const, cause: err.incomplete }
+      : null;
 
   const stderr = redactSecrets(new TextDecoder().decode(stderrBytes), secrets);
   const signal = status.signal ?? null;
@@ -912,9 +957,10 @@ async function spawnGit(inv: Invocation, ctx: GitContext): Promise<GitResult> {
     timedOut: reason === "timeout",
     aborted: reason === "aborted",
     outputCapExceeded: reason === "stdout_cap" ? "stdout" : reason === "stderr_cap" ? "stderr" : null,
+    incompleteOutput,
     durationMs: Math.round(performance.now() - started)
   };
-  const failed = status.code !== 0 || signal !== null;
+  const failed = status.code !== 0 || signal !== null || incompleteOutput !== null;
   (ctx.log ?? defaultLog)({
     op: inv.op,
     argv,
@@ -922,6 +968,7 @@ async function spawnGit(inv: Invocation, ctx: GitContext): Promise<GitResult> {
     signal,
     durationMs: result.durationMs,
     killedBy: reason,
+    ...(incompleteOutput ? { incompleteOutput: `${incompleteOutput.stream}:${incompleteOutput.cause}` } : {}),
     ...(failed ? { stderrTail: tail(stderr, 1000) } : {})
   });
   return result;
@@ -931,8 +978,15 @@ function defaultLog(entry: GitLogEntry): void {
   console.log(JSON.stringify({ msg: "git", ...entry }));
 }
 
+interface CaptureResult {
+  bytes: Uint8Array;
+  /** Set when the stream was not read to EOF. Stopping at the output cap is not counted here. */
+  incomplete: IncompleteCause | null;
+}
+
 interface Capture {
-  done: Promise<Uint8Array>;
+  done: Promise<CaptureResult>;
+  /** Stops reading after the drain window. The result then reports `drain_timeout`. */
   cancel(): void;
 }
 
@@ -940,11 +994,13 @@ interface Capture {
  * Reads a child pipe into memory up to `cap` bytes. Past the cap it calls `onExceed` (which kills
  * the child) and stops reading, so the child also sees a closed pipe.
  */
-function capture(stream: ReadableStream<Uint8Array>, cap: number, onExceed: () => void): Capture {
+export function capture(stream: ReadableStream<Uint8Array>, cap: number, onExceed: () => void): Capture {
   const reader = stream.getReader();
-  const done = (async () => {
+  let drainTimedOut = false;
+  const done = (async (): Promise<CaptureResult> => {
     const chunks: Uint8Array[] = [];
     let total = 0;
+    let readError = false;
     try {
       while (true) {
         const { value, done } = await reader.read();
@@ -960,7 +1016,9 @@ function capture(stream: ReadableStream<Uint8Array>, cap: number, onExceed: () =
         total += value.byteLength;
       }
     } catch {
-      // Cancelled after the drain window, or the pipe broke. Keep what was read.
+      // The pipe broke, or a cancel after the drain window rejected the pending read. Keep what
+      // was read, and report it as incomplete.
+      readError = true;
     }
     const out = new Uint8Array(total);
     let offset = 0;
@@ -968,12 +1026,24 @@ function capture(stream: ReadableStream<Uint8Array>, cap: number, onExceed: () =
       out.set(chunk, offset);
       offset += chunk.byteLength;
     }
-    return out;
+    // A cancel makes the pending read return `done`, which looks like EOF, so the flag decides.
+    const incomplete = drainTimedOut ? "drain_timeout" : readError ? "read_error" : null;
+    return { bytes: out, incomplete };
   })();
-  return { done, cancel: () => void reader.cancel().catch(() => {}) };
+  return {
+    done,
+    cancel: () => {
+      drainTimedOut = true;
+      void reader.cancel().catch(() => {});
+    }
+  };
 }
 
-async function settleWithin(ms: number, captures: Capture[]): Promise<Uint8Array[]> {
+/**
+ * Waits up to `ms` for every capture to reach EOF, then cancels the ones still open. A capture
+ * that already finished is unaffected by the cancel, because its result was computed first.
+ */
+export async function settleWithin(ms: number, captures: Capture[]): Promise<CaptureResult[]> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const all = Promise.all(captures.map((c) => c.done));
   const expired = new Promise<"expired">((resolve) => {
@@ -1072,9 +1142,6 @@ export function gh001Path(stderr: string): string | undefined {
  */
 export function classifyGitStderr(op: string, stderr: string): GitSyncError | null {
   const detail = tail(stderr.trim(), 2000);
-  if (DISK_FULL_RE.test(stderr)) {
-    return new GitSyncRetryableError(`git ${op}: disk full: ${detail}`, "disk_full");
-  }
   if (op === "push" && GH001_RE.test(stderr)) {
     const path = gh001Path(stderr);
     return new GitSyncTerminalError(
@@ -1082,6 +1149,9 @@ export function classifyGitStderr(op: string, stderr: string): GitSyncError | nu
       "file_too_large",
       path
     );
+  }
+  if (DISK_FULL_RE.test(stderr)) {
+    return new GitSyncRetryableError(`git ${op}: disk full: ${detail}`, "disk_full");
   }
   if (op === "push" && LEASE_RE.test(stderr)) {
     return new GitSyncRetryableError(`git ${op}: branch lease rejected: ${detail}`, "lease_rejected");
@@ -1117,6 +1187,16 @@ export function classifyGitFailure(result: GitResult): GitSyncError | null {
   if (result.timedOut) return new GitSyncRetryableError(`git ${op} timed out`, "timeout");
   if (result.outputCapExceeded) {
     return new GitSyncRetryableError(`git ${op} exceeded the ${result.outputCapExceeded} cap`, "output_cap_exceeded");
+  }
+  // Checked before the exit status: a clean exit with a truncated pipe would otherwise hand the
+  // caller partial output as a success, and truncated stderr is not trusted for a terminal verdict.
+  if (result.incompleteOutput) {
+    const { stream, cause } = result.incompleteOutput;
+    const why = cause === "drain_timeout" ? "was still open after git exited" : "could not be read";
+    return new GitSyncRetryableError(
+      `git ${op} ${stream} ${why} (${result.signal ?? `exit ${result.code}`}); output is incomplete`,
+      "output_incomplete"
+    );
   }
   if (result.code === 0 && result.signal === null) return null;
   return (

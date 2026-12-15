@@ -112,10 +112,15 @@ export class TemplateCache {
       let cleaned = false;
       for (const sha of shas) {
         if (outcomes.has(sha)) continue;
-        const exists = await runGit({ op: "cat-file", gitDir, object: sha, mode: "exists", peel: "commit" }, ctx);
-        if (exists.code === 0 && exists.signal === null) {
-          outcomes.set(sha, "present");
-          continue;
+        // Treat a cached revision as complete only when BOTH the atomic completion marker written
+        // after a successful fetch AND the commit object exist. A fetch killed while unpacking
+        // loose objects can leave the commit object on disk without all of its trees or blobs.
+        if (await isCommitComplete(gitDir, sha)) {
+          const exists = await runGit({ op: "cat-file", gitDir, object: sha, mode: "exists", peel: "commit" }, ctx);
+          if (exists.code === 0 && exists.signal === null) {
+            outcomes.set(sha, "present");
+            continue;
+          }
         }
         // This mutex is the only writer of the cache, and we hold it, so any lock file in the
         // directory now was left by a git that was killed mid-fetch (a SIGKILL at the job
@@ -127,6 +132,7 @@ export class TemplateCache {
         }
         try {
           await runGitChecked({ op: "fetch", gitDir, repo: templateRepo, target: { kind: "sha", sha }, depth: 1 }, ctx);
+          await markCommitComplete(gitDir, sha);
           outcomes.set(sha, "fetched");
         } catch (e) {
           if (e instanceof GitUnfetchableError) {
@@ -224,6 +230,28 @@ async function isInitialized(gitDir: string): Promise<boolean> {
     if (e instanceof Deno.errors.NotFound) return false;
     throw e;
   }
+}
+
+async function isCommitComplete(gitDir: string, sha: string): Promise<boolean> {
+  try {
+    await Deno.stat(`${gitDir}/complete/${sha}`);
+    return true;
+  } catch (e) {
+    if (e instanceof Deno.errors.NotFound) return false;
+    throw e;
+  }
+}
+
+/**
+ * Atomically marks `sha` as completely fetched in this cache dir. Written only after `git fetch`
+ * exits cleanly so an interrupted unpack that left a dangling commit object is re-fetched.
+ */
+async function markCommitComplete(gitDir: string, sha: string): Promise<void> {
+  const dir = `${gitDir}/complete`;
+  await Deno.mkdir(dir, { recursive: true });
+  const tmp = `${dir}/.${sha}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+  await Deno.writeTextFile(tmp, "");
+  await Deno.rename(tmp, `${dir}/${sha}`);
 }
 
 /** Loose-object fan-out directories. They hold only objects, never locks, and there can be 256. */

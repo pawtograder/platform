@@ -24,7 +24,7 @@ const { deadLetterQueueFor, processEnvelope } = await import("../../github-async
 
 type Query = { table: string; ops: Array<[string, unknown[]]> };
 
-const GIT_PATH_READ = "assignment_id, class_id";
+const GIT_PATH_READ = "class_id";
 
 /**
  * A Supabase client that records every query. Each builder is thenable, so any chain of filters
