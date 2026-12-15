@@ -22,6 +22,7 @@
 import { expect, test } from "@playwright/test";
 import { addDays } from "date-fns";
 import {
+  computeTweakForTargetScore,
   createClass,
   createUserInClass,
   dismissTimeZonePreferenceModal,
@@ -92,8 +93,8 @@ test.describe("Submission history review realtime (issue #598)", () => {
     await page.waitForLoadState("networkidle");
     await dismissTimeZonePreferenceModal(page, 10_000);
 
-    // Open the submission history popover.
-    const historyButton = page.getByRole("button", { name: "Submission History" });
+    // Open the submission switcher's list (it replaced the "Submission History" popover).
+    const historyButton = page.getByTestId("submission-switcher");
     await expect(historyButton).toBeVisible({ timeout: 30_000 });
     await historyButton.click();
 
@@ -103,7 +104,7 @@ test.describe("Submission history review realtime (issue #598)", () => {
     // that regressed in #598.
     const historyPopover = page
       .locator('[data-scope="popover"][data-part="content"]')
-      .filter({ hasText: "Submission History" });
+      .filter({ hasText: "Your submissions" });
     await expect(historyPopover).toBeVisible({ timeout: 15_000 });
 
     // Wait for the history row to load (autograder score 5/10 from the prebaked
@@ -120,6 +121,10 @@ test.describe("Submission history review realtime (issue #598)", () => {
     // toPass loop so a broadcast that arrives before the realtime channel has
     // finished subscribing is retried rather than flaking — without the fix, no
     // listener exists at all and the cell never updates regardless of retries.
+    // Compute the tweak needed to land on GRADED_TOTAL before entering the retry loop (while
+    // released is still false), so each attempt in toPass performs a single atomic update.
+    const tweakForTotal = await computeTweakForTargetScore(gradingReviewId, GRADED_TOTAL);
+
     await expect(async () => {
       const { error } = await supabase
         .from("submission_reviews")
@@ -127,7 +132,7 @@ test.describe("Submission history review realtime (issue #598)", () => {
           completed_at: new Date().toISOString(),
           completed_by: instructor.private_profile_id,
           released: true,
-          total_score: GRADED_TOTAL
+          tweak: tweakForTotal
         })
         .eq("id", gradingReviewId);
       expect(error).toBeNull();

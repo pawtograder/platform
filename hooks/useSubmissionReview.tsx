@@ -6,6 +6,7 @@ import {
   useReviewAssignment,
   useRubricChecksByRubric,
   useRubricCriteriaByRubric,
+  useRubricById,
   useRubricParts
 } from "./useAssignment";
 import {
@@ -15,12 +16,15 @@ import {
   useWritableSubmissionReviews
 } from "./useSubmission";
 import { useNavigationProgress } from "@/components/ui/navigation-progress";
+import { useCapabilityOnceLoaded } from "@/hooks/useClassProfiles";
 import { useAssignmentGroupWithMembersLoadState } from "@/hooks/useCourseController";
 import {
   computeRubricGradingCompletion,
   gradeTargetsForSubmission,
-  perStudentEvaluationBlocked
+  perStudentEvaluationBlocked,
+  unassignedAssignToStudentParts
 } from "@/lib/rubricGradingCompletion";
+import { ignoreAssignedReviewParams, RETURN_REVIEW_ASSIGNMENT_PARAM } from "@/lib/ignoreAssignedReviewParams";
 
 export type SubmissionReviewContextType = {
   activeReviewAssignmentId: number | undefined;
@@ -31,6 +35,9 @@ export type SubmissionReviewContextType = {
   setActiveRubricId: (id: number | undefined) => void;
   scrollToRubricId: number | undefined;
   setScrollToRubricId: (id: number | undefined) => void;
+  /** An exam question whose rubric check the sidebar should scroll to, set from its answer crop (#1268). */
+  scrollToExamQuestionId: number | undefined;
+  setScrollToExamQuestionId: (id: number | undefined) => void;
   ignoreAssignedReview: boolean;
   setIgnoreAssignedReview: (ignore: boolean) => void;
 };
@@ -48,6 +55,15 @@ export function useActiveRubricId() {
   };
 }
 
+export function useScrollToExamQuestion() {
+  const ctx = useContext(SubmissionReviewContext);
+  if (!ctx) throw new Error("useScrollToExamQuestion must be used within a SubmissionReviewProvider");
+  return {
+    scrollToExamQuestionId: ctx.scrollToExamQuestionId,
+    setScrollToExamQuestionId: ctx.setScrollToExamQuestionId
+  };
+}
+
 export function SubmissionReviewProvider({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const pathname = usePathname();
@@ -55,8 +71,16 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
   const submission = useSubmission();
   const myAssignedReviews = useMyReviewAssignments(submission?.id);
   const writableReviews = useWritableSubmissionReviews();
+  // #1010: writableReviews follows release_grades and grade_submissions. Until both have loaded it
+  // uses the app-role rule, which leaves out reviews a Head TA can write (release_grades on a grader
+  // role), so checking selected_review_id or selected_rubric_id against it then would drop a valid
+  // deep link, and nothing puts it back once the capabilities arrive.
+  const releaseGradesLoaded = useCapabilityOnceLoaded("release_grades") !== undefined;
+  const gradeSubmissionsLoaded = useCapabilityOnceLoaded("grade_submissions") !== undefined;
+  const writableReviewsSettled = releaseGradesLoaded && gradeSubmissionsLoaded;
   const assignmentController = useAssignmentController();
   const [scrollToRubricId, setScrollToRubricId] = useState<number | undefined>(undefined);
+  const [scrollToExamQuestionId, setScrollToExamQuestionId] = useState<number | undefined>(undefined);
   const [clientActiveRubricId, setClientActiveRubricId] = useState<number | undefined>(undefined);
   const { startNavigation } = useNavigationProgress();
 
@@ -109,8 +133,8 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
       }
     }
 
-    // Validate selected_review_id
-    if (selectedReviewIdParam) {
+    // Validate selected_review_id, once writableReviews has settled
+    if (selectedReviewIdParam && writableReviewsSettled) {
       const selectedId = parseInt(selectedReviewIdParam, 10);
       const validReviewIds = writableReviews?.map((wr) => wr.id) || [];
       // Also include grading review id if present
@@ -121,8 +145,8 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
       }
     }
 
-    // Validate selected_rubric_id
-    if (selectedRubricIdParam) {
+    // Validate selected_rubric_id, once writableReviews has settled
+    if (selectedRubricIdParam && writableReviewsSettled) {
       const selectedRubricId = parseInt(selectedRubricIdParam, 10);
       if (Number.isFinite(selectedRubricId)) {
         const validRubricIds = [];
@@ -157,6 +181,7 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
     selectedRubricIdParam,
     myAssignedReviews,
     writableReviews,
+    writableReviewsSettled,
     submission.grading_review_id,
     assignmentController.assignment.grading_rubric_id,
     assignmentController.isReady,
@@ -234,6 +259,7 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
     }
     // When selecting a review assignment, clear ignore and selected_review_id to avoid conflicts
     params.delete("ignore_review");
+    params.delete(RETURN_REVIEW_ASSIGNMENT_PARAM);
     params.delete("selected_review_id");
     const qs = params.toString();
     startNavigation();
@@ -266,6 +292,7 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
       params.set("review_assignment_id", String(ra.id));
       params.delete("selected_review_id");
       params.delete("ignore_review");
+      params.delete(RETURN_REVIEW_ASSIGNMENT_PARAM);
     } else {
       params.set("selected_review_id", String(id));
       // Only set ignore_review=true if there ARE assigned reviews that we're choosing to ignore
@@ -283,19 +310,10 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
   };
 
   const setIgnoreAssignedReview = (ignore: boolean) => {
-    const params = new URLSearchParams(searchParams.toString());
-    if (ignore) {
-      params.set("ignore_review", "true");
-      params.delete("review_assignment_id");
-    } else {
-      params.delete("ignore_review");
-      // If possible, restore to an incomplete assigned review for this submission
-      const incomplete = myAssignedReviews.find((r) => !r.completed_at);
-      if (incomplete) {
-        params.set("review_assignment_id", String(incomplete.id));
-        params.delete("selected_review_id");
-      }
-    }
+    const params = ignoreAssignedReviewParams(new URLSearchParams(searchParams.toString()), ignore, {
+      activeReviewAssignmentId,
+      myAssignedReviews
+    });
     const qs = params.toString();
     startNavigation();
     router.push(qs ? `${pathname}?${qs}` : pathname);
@@ -315,6 +333,8 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
     setActiveRubricId,
     scrollToRubricId,
     setScrollToRubricId,
+    scrollToExamQuestionId,
+    setScrollToExamQuestionId,
     ignoreAssignedReview: ignoreReviewParam,
     setIgnoreAssignedReview
   };
@@ -331,6 +351,7 @@ export function useMissingRubricChecksForActiveReview() {
   const allCriteria = useRubricCriteriaByRubric(activeSubmissionReview?.rubric_id);
   const rubricPartsRaw = useRubricParts(activeSubmissionReview?.rubric_id ?? null);
   const rubricParts = useMemo(() => rubricPartsRaw ?? [], [rubricPartsRaw]);
+  const reviewRubric = useRubricById(activeSubmissionReview?.rubric_id);
   const { group: groupRow, loaded: groupLoaded } = useAssignmentGroupWithMembersLoadState({
     assignment_group_id: submission.assignment_group_id ?? undefined
   });
@@ -363,6 +384,28 @@ export function useMissingRubricChecksForActiveReview() {
     rubricPartStudentAssignments
   });
 
+  // Group submission + assign-to-student part with nobody chosen: not completable (the server
+  // refuses it too). Known as soon as the review row is, so it is reported in every branch below.
+  const unassignedAtsParts = useMemo(
+    () =>
+      unassignedAssignToStudentParts({
+        rubricParts,
+        rubricPartStudentAssignments,
+        isGroupSubmission: submission.assignment_group_id != null,
+        rubricPartIdsInScope: null,
+        reviewRound: reviewRubric?.review_round,
+        gradeTargets: groupLoaded ? gradeTargets : null
+      }),
+    [
+      rubricParts,
+      rubricPartStudentAssignments,
+      submission.assignment_group_id,
+      reviewRubric?.review_round,
+      groupLoaded,
+      gradeTargets
+    ]
+  );
+
   return useMemo(() => {
     // `gradeTargetsBlocked` means "completeness cannot be evaluated", and callers turn it into a
     // permanently disabled button. It must therefore NOT be set for a rubric that simply has no
@@ -377,7 +420,8 @@ export function useMissingRubricChecksForActiveReview() {
         missing_required_criteria: [],
         missing_optional_criteria: [],
         gradeTargetsBlocked: true,
-        gradeTargetsLoaded: groupLoaded
+        gradeTargetsLoaded: groupLoaded,
+        unassigned_assign_to_student_parts: unassignedAtsParts
       };
     }
 
@@ -388,7 +432,8 @@ export function useMissingRubricChecksForActiveReview() {
         missing_required_criteria: [],
         missing_optional_criteria: [],
         gradeTargetsBlocked: false,
-        gradeTargetsLoaded: groupLoaded
+        gradeTargetsLoaded: groupLoaded,
+        unassigned_assign_to_student_parts: unassignedAtsParts
       };
     }
 
@@ -401,7 +446,8 @@ export function useMissingRubricChecksForActiveReview() {
         missing_required_criteria: [],
         missing_optional_criteria: [],
         gradeTargetsBlocked: true,
-        gradeTargetsLoaded: groupLoaded
+        gradeTargetsLoaded: groupLoaded,
+        unassigned_assign_to_student_parts: unassignedAtsParts
       };
     }
 
@@ -412,6 +458,7 @@ export function useMissingRubricChecksForActiveReview() {
         rubricParts: rubricParts ?? [],
         comments,
         rubricPartStudentAssignments,
+        isGroupSubmission: submission.assignment_group_id != null,
         gradeTargets,
         rubricPartIdsInScope: null
       });
@@ -422,7 +469,8 @@ export function useMissingRubricChecksForActiveReview() {
       missing_required_criteria,
       missing_optional_criteria,
       gradeTargetsBlocked: false,
-      gradeTargetsLoaded: groupLoaded
+      gradeTargetsLoaded: groupLoaded,
+      unassigned_assign_to_student_parts: unassignedAtsParts
     };
   }, [
     activeSubmissionReview,
@@ -433,7 +481,9 @@ export function useMissingRubricChecksForActiveReview() {
     rubricPartStudentAssignments,
     gradeTargets,
     gradeTargetsBlocked,
-    groupLoaded
+    groupLoaded,
+    unassignedAtsParts,
+    submission.assignment_group_id
   ]);
 }
 

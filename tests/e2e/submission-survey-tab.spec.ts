@@ -31,6 +31,10 @@ function memberChip(page: Page | Locator, profileId: string): Locator {
 
 async function openSurveyTab(page: Page, courseId: number, assignmentId: number, submissionId: number) {
   await page.goto(`/course/${courseId}/assignments/${assignmentId}/submissions/${submissionId}`);
+  // The bare submission URL redirects itself to its default tab once the feedback lookup settles.
+  // Clicking Survey while that replace is firing races on WebKit (URL updates to /survey while the
+  // in-flight /results RSC commit overwrites the panel). Wait for the landing redirect to finish.
+  await expect(page).toHaveURL(/\/submissions\/\d+\/(results|files|grade)/);
   const tab = page.locator(SURVEY_TAB);
   await expect(tab, "the Survey tab renders when a survey is linked to the assignment").toBeVisible();
   await tab.click();

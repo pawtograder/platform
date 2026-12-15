@@ -3,7 +3,11 @@ import { ReportBlock } from "@/components/bugReport/ReportBlock";
 
 import { Checkbox } from "@/components/ui/checkbox";
 import { Field } from "@/components/ui/field";
+import { toaster } from "@/components/ui/toaster";
 import { useGradebookController, useLinkToAssignment } from "@/hooks/useGradebook";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
+import { getErrorMessage } from "@/lib/errorMessage";
+import { reportUnexpectedError } from "@/lib/studentFacingErrorMessages";
 import { GradebookColumnStudent } from "@/utils/supabase/DatabaseTypes";
 import { Box, Button, HStack, Heading, Input, Link, Separator, Text, VStack } from "@chakra-ui/react";
 import { useEffect } from "react";
@@ -21,6 +25,7 @@ export function OverrideScoreForm({
   showWarning?: boolean;
 }) {
   const gradebookController = useGradebookController();
+  const errorRole = useStaffErrorRole();
   const linkToAssignment = useLinkToAssignment(
     studentGradebookColumn.gradebook_column_id,
     studentGradebookColumn.student_id
@@ -56,6 +61,23 @@ export function OverrideScoreForm({
     }
   }, [isAutoCalculated, setFocus]);
 
+  // Override, Update and Reset all save here. A refused save (42501, e.g. Manage gradebook was turned
+  // off for this TA's role) is expected, so it isn't sent to Sentry; the form stays open with the
+  // typed values.
+  const save = async (updates: Parameters<typeof gradebookController.updateGradebookColumnStudent>[1]) => {
+    try {
+      await gradebookController.updateGradebookColumnStudent(studentGradebookColumn.id, updates);
+      onSuccess?.();
+    } catch (e) {
+      reportUnexpectedError(
+        e,
+        { operation: "update_gradebook_column_student", gradebook_column_student_id: studentGradebookColumn.id },
+        { expected: ["42501"] }
+      );
+      toaster.error({ title: "Grade not saved", description: getErrorMessage(e, { role: errorRole }) });
+    }
+  };
+
   const onSubmit = async (values: Partial<GradebookColumnStudent>) => {
     // Normalize NaN values to null
     const normalizedScore = values.score !== undefined && Number.isNaN(values.score) ? null : values.score;
@@ -90,9 +112,7 @@ export function OverrideScoreForm({
       updatePayload.is_missing = forceMissingOff ? false : values.is_missing;
     }
 
-    await gradebookController.updateGradebookColumnStudent(studentGradebookColumn.id, updatePayload);
-
-    if (onSuccess) onSuccess();
+    await save(updatePayload);
   };
 
   return (
@@ -199,17 +219,7 @@ export function OverrideScoreForm({
             {showWarning ? "Override" : "Update"}
           </Button>
           {showWarning && (
-            <Button
-              size="xs"
-              colorPalette="orange"
-              variant="surface"
-              onClick={async () => {
-                await gradebookController.updateGradebookColumnStudent(studentGradebookColumn.id, {
-                  score_override: null
-                });
-                if (onSuccess) onSuccess();
-              }}
-            >
+            <Button size="xs" colorPalette="orange" variant="surface" onClick={() => save({ score_override: null })}>
               Reset
             </Button>
           )}
