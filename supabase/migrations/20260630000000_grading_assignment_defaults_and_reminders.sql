@@ -618,6 +618,7 @@ DECLARE
   v_result jsonb;
   v_member_profiles uuid[];
   v_student_profiles uuid[];
+  v_excluded_profiles uuid[];
   v_lab_section_id bigint;
   v_leader_id uuid;
   v_mentor_id uuid;
@@ -689,55 +690,118 @@ BEGIN
       RAISE WARNING 'auto_assign skipped for assignment %: empty assignee pool (%).', v_assignment.id, v_assignment.auto_assign_assignee_pool;
       RETURN -1;
     END IF;
+  END IF;
 
-    FOR v_submission IN
-      SELECT s.id AS sid, s.profile_id AS pid, s.assignment_group_id AS agid
-      FROM public.submissions s
-      WHERE s.assignment_id = v_assignment.id
-        AND s.class_id = v_assignment.class_id
-        AND s.is_active = true
-        AND NOT EXISTS (
-          SELECT 1
-          FROM public.review_assignments ra
-          WHERE ra.assignment_id = v_assignment.id
-            AND ra.rubric_id = v_assignment.grading_rubric_id
-            AND ra.submission_id = s.id
+  FOR v_submission IN
+    SELECT s.id AS sid, s.profile_id AS pid, s.assignment_group_id AS agid
+    FROM public.submissions s
+    WHERE s.assignment_id = v_assignment.id
+      AND s.class_id = v_assignment.class_id
+      AND s.is_active = true
+      AND COALESCE(s.ingestion_pending, false) = false
+      -- Match bulk-assign / CLI eligibility: exclude content-less manual stubs
+      -- (except on no_submission assignments where manual stubs are the real rows)
+      -- and exclude submissions whose owners are all disabled.
+      AND (v_assignment.repo_mode = 'no_submission' OR s.submitted_via IS DISTINCT FROM 'manual')
+      AND (
+        (
+          s.assignment_group_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1
+            FROM public.assignment_groups_members agm
+            JOIN public.user_roles ur_owner
+              ON ur_owner.class_id = v_assignment.class_id
+             AND ur_owner.private_profile_id = agm.profile_id
+             AND ur_owner.disabled = false
+            WHERE agm.assignment_group_id = s.assignment_group_id
+              AND agm.class_id = v_assignment.class_id
+              AND agm.assignment_id = v_assignment.id
+          )
         )
-      ORDER BY s.id
-    LOOP
-      -- Resolve the submitter + any group members so we can honor grading
-      -- conflicts, exactly as the lab_leaders/group_mentors branches and the
-      -- manual bulk-assign calculator do.
-      IF v_submission.agid IS NOT NULL THEN
-        SELECT COALESCE(array_agg(DISTINCT agm.profile_id), '{}'::uuid[])
-        INTO v_member_profiles
-        FROM public.assignment_groups_members agm
-        WHERE agm.assignment_group_id = v_submission.agid
-          AND agm.class_id = v_assignment.class_id
-          AND agm.assignment_id = v_assignment.id;
-      ELSE
-        v_member_profiles := '{}'::uuid[];
-      END IF;
+        OR (
+          s.assignment_group_id IS NULL
+          AND s.profile_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1
+            FROM public.user_roles ur_owner
+            WHERE ur_owner.class_id = v_assignment.class_id
+              AND ur_owner.private_profile_id = s.profile_id
+              AND ur_owner.disabled = false
+          )
+        )
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.review_assignments ra
+        WHERE ra.assignment_id = v_assignment.id
+          AND ra.rubric_id = v_assignment.grading_rubric_id
+          AND ra.submission_id = s.id
+      )
+    ORDER BY s.id
+  LOOP
+    -- Resolve the submitter + any group members so we can honor both self-grading
+    -- exclusions (across all profiles of the same user) and declared grading conflicts,
+    -- matching buildConflictExclusions in the CLI and manual bulk-assign.
+    IF v_submission.agid IS NOT NULL THEN
+      SELECT COALESCE(array_agg(DISTINCT agm.profile_id), '{}'::uuid[])
+      INTO v_member_profiles
+      FROM public.assignment_groups_members agm
+      WHERE agm.assignment_group_id = v_submission.agid
+        AND agm.class_id = v_assignment.class_id
+        AND agm.assignment_id = v_assignment.id;
+    ELSE
+      v_member_profiles := '{}'::uuid[];
+    END IF;
 
-      v_student_profiles := ARRAY(
-        SELECT DISTINCT mp
-        FROM unnest(v_member_profiles || ARRAY[v_submission.pid]) AS t(mp)
-        WHERE mp IS NOT NULL
-      );
+    v_student_profiles := ARRAY(
+      SELECT DISTINCT mp
+      FROM unnest(v_member_profiles || ARRAY[v_submission.pid]) AS t(mp)
+      WHERE mp IS NOT NULL
+    );
 
-      -- Round-robin to the next grader in rotation who has no declared conflict
-      -- with this submission's students. If every grader in the pool conflicts,
-      -- skip the submission (mirrors the CONTINUE-on-conflict in the other pools).
+    WITH submitter_profiles AS (
+      SELECT unnest(v_student_profiles) AS pid
+      UNION
+      SELECT ur_sib.private_profile_id AS pid
+      FROM public.user_roles ur_owner
+      JOIN public.user_roles ur_sib
+        ON ur_sib.class_id = v_assignment.class_id
+       AND ur_sib.user_id = ur_owner.user_id
+      WHERE ur_owner.class_id = v_assignment.class_id
+        AND ur_owner.private_profile_id = ANY(v_student_profiles)
+        AND ur_sib.private_profile_id IS NOT NULL
+    ),
+    direct_conflicts AS (
+      SELECT gc.grader_profile_id AS pid
+      FROM public.grading_conflicts gc
+      WHERE gc.class_id = v_assignment.class_id
+        AND gc.student_profile_id IN (SELECT pid FROM submitter_profiles)
+    ),
+    conflict_profiles AS (
+      SELECT pid FROM direct_conflicts
+      UNION
+      SELECT ur_sib.private_profile_id AS pid
+      FROM public.user_roles ur_g
+      JOIN public.user_roles ur_sib
+        ON ur_sib.class_id = v_assignment.class_id
+       AND ur_sib.user_id = ur_g.user_id
+      WHERE ur_g.class_id = v_assignment.class_id
+        AND ur_g.private_profile_id IN (SELECT pid FROM direct_conflicts)
+        AND ur_sib.private_profile_id IS NOT NULL
+    )
+    SELECT COALESCE(array_agg(DISTINCT pid), '{}'::uuid[])
+    INTO v_excluded_profiles
+    FROM (
+      SELECT pid FROM submitter_profiles
+      UNION
+      SELECT pid FROM conflict_profiles
+    ) all_excluded;
+
+    IF v_assignment.auto_assign_assignee_pool IN ('graders', 'instructors', 'instructors_and_graders') THEN
       v_assignee := NULL;
       FOR v_offset IN 0 .. v_staff_count - 1 LOOP
         v_candidate := v_staff_ids[(((v_idx - 1 + v_offset) % v_staff_count) + 1)];
-        IF NOT EXISTS (
-          SELECT 1
-          FROM public.grading_conflicts gc
-          WHERE gc.class_id = v_assignment.class_id
-            AND gc.grader_profile_id = v_candidate
-            AND gc.student_profile_id = ANY(v_student_profiles)
-        ) THEN
+        IF NOT (v_candidate = ANY(v_excluded_profiles)) THEN
           v_assignee := v_candidate;
           v_idx := v_idx + v_offset + 1;
           EXIT;
@@ -755,40 +819,7 @@ BEGIN
           'rubric_part_id', NULL
         )
       );
-    END LOOP;
-  ELSIF v_assignment.auto_assign_assignee_pool = 'lab_leaders' THEN
-    FOR v_submission IN
-      SELECT s.id AS sid, s.profile_id AS pid, s.assignment_group_id AS agid
-      FROM public.submissions s
-      WHERE s.assignment_id = v_assignment.id
-        AND s.class_id = v_assignment.class_id
-        AND s.is_active = true
-        AND NOT EXISTS (
-          SELECT 1
-          FROM public.review_assignments ra
-          WHERE ra.assignment_id = v_assignment.id
-            AND ra.rubric_id = v_assignment.grading_rubric_id
-            AND ra.submission_id = s.id
-        )
-      ORDER BY s.id
-    LOOP
-      IF v_submission.agid IS NOT NULL THEN
-        SELECT COALESCE(array_agg(DISTINCT agm.profile_id), '{}'::uuid[])
-        INTO v_member_profiles
-        FROM public.assignment_groups_members agm
-        WHERE agm.assignment_group_id = v_submission.agid
-          AND agm.class_id = v_assignment.class_id
-          AND agm.assignment_id = v_assignment.id;
-      ELSE
-        v_member_profiles := '{}'::uuid[];
-      END IF;
-
-      v_student_profiles := ARRAY(
-        SELECT DISTINCT mp
-        FROM unnest(v_member_profiles || ARRAY[v_submission.pid]) AS t(mp)
-        WHERE mp IS NOT NULL
-      );
-
+    ELSIF v_assignment.auto_assign_assignee_pool = 'lab_leaders' THEN
       SELECT ur.lab_section_id INTO v_lab_section_id
       FROM public.user_roles ur
       WHERE ur.class_id = v_assignment.class_id
@@ -817,13 +848,7 @@ BEGIN
         WHERE lsl.class_id = v_assignment.class_id
           AND lsl.lab_section_id = v_lab_section_id
       LOOP
-        IF EXISTS (
-          SELECT 1
-          FROM public.grading_conflicts gc
-          WHERE gc.class_id = v_assignment.class_id
-            AND gc.grader_profile_id = v_leader_id
-            AND gc.student_profile_id = ANY(v_student_profiles)
-        ) THEN
+        IF v_leader_id = ANY(v_excluded_profiles) THEN
           CONTINUE;
         END IF;
 
@@ -835,23 +860,7 @@ BEGIN
           )
         );
       END LOOP;
-    END LOOP;
-  ELSIF v_assignment.auto_assign_assignee_pool = 'group_mentors' THEN
-    FOR v_submission IN
-      SELECT s.id AS sid, s.profile_id AS pid, s.assignment_group_id AS agid
-      FROM public.submissions s
-      WHERE s.assignment_id = v_assignment.id
-        AND s.class_id = v_assignment.class_id
-        AND s.is_active = true
-        AND NOT EXISTS (
-          SELECT 1
-          FROM public.review_assignments ra
-          WHERE ra.assignment_id = v_assignment.id
-            AND ra.rubric_id = v_assignment.grading_rubric_id
-            AND ra.submission_id = s.id
-        )
-      ORDER BY s.id
-    LOOP
+    ELSIF v_assignment.auto_assign_assignee_pool = 'group_mentors' THEN
       IF v_submission.agid IS NULL THEN
         CONTINUE;
       END IF;
@@ -863,7 +872,7 @@ BEGIN
         AND ag.class_id = v_assignment.class_id
         AND ag.assignment_id = v_assignment.id;
 
-      IF v_mentor_id IS NULL THEN
+      IF v_mentor_id IS NULL OR v_mentor_id = ANY(v_excluded_profiles) THEN
         CONTINUE;
       END IF;
 
@@ -884,29 +893,6 @@ BEGIN
         CONTINUE;
       END IF;
 
-      SELECT COALESCE(array_agg(DISTINCT agm.profile_id), '{}'::uuid[])
-      INTO v_member_profiles
-      FROM public.assignment_groups_members agm
-      WHERE agm.assignment_group_id = v_submission.agid
-        AND agm.class_id = v_assignment.class_id
-        AND agm.assignment_id = v_assignment.id;
-
-      v_student_profiles := ARRAY(
-        SELECT DISTINCT mp
-        FROM unnest(v_member_profiles || ARRAY[v_submission.pid]) AS t(mp)
-        WHERE mp IS NOT NULL
-      );
-
-      IF EXISTS (
-        SELECT 1
-        FROM public.grading_conflicts gc
-        WHERE gc.class_id = v_assignment.class_id
-          AND gc.grader_profile_id = v_mentor_id
-          AND gc.student_profile_id = ANY(v_student_profiles)
-      ) THEN
-        CONTINUE;
-      END IF;
-
       v_draft_assignments := v_draft_assignments || jsonb_build_array(
         jsonb_build_object(
           'assignee_profile_id', v_mentor_id,
@@ -914,8 +900,8 @@ BEGIN
           'rubric_part_id', NULL
         )
       );
-    END LOOP;
-  END IF;
+    END IF;
+  END LOOP;
 
   IF jsonb_array_length(v_draft_assignments) = 0 THEN
     RETURN 0;
@@ -993,8 +979,13 @@ BEGIN
     JOIN public.user_roles ur
       ON ur.private_profile_id = ra.assignee_profile_id
      AND ur.class_id = ra.class_id
+    LEFT JOIN public.submission_reviews sr
+      ON sr.id = ra.submission_review_id
     WHERE ra.assignment_id = v_assignment.id
       AND ra.completed_at IS NULL
+      -- Match ReviewsTable.tsx getReviewStatus / CLI isReviewComplete: if the
+      -- linked submission_review was completed by this assignee, treat as done.
+      AND NOT (sr.completed_at IS NOT NULL AND sr.grader = ra.assignee_profile_id)
       AND COALESCE(ra.due_date, v_assignment.due_date) <= now()
       AND (v_assignment.grading_rubric_id IS NULL OR ra.rubric_id = v_assignment.grading_rubric_id)
       AND ur.disabled = false
@@ -1113,7 +1104,9 @@ BEGIN
     WHERE s.assignment_id = v_assignment.id
     FOR UPDATE;
 
-    IF v_assignment.auto_assign_at_deadline AND v_state.auto_assigned_at IS NULL THEN
+    IF v_assignment.auto_assign_at_deadline
+       AND v_state.auto_assigned_at IS NULL
+       AND v_assignment.due_date >= now() - make_interval(days => c_auto_assign_window_days) THEN
       v_auto_assigned_count := public.auto_assign_grading_reviews_for_assignment(v_assignment.id);
       IF v_auto_assigned_count >= 0 THEN
         UPDATE public.assignment_grading_automation_state
@@ -1138,13 +1131,18 @@ BEGIN
               + make_interval(hours => v_assignment.late_grading_reminder_interval_hours) <= now()
        ) THEN
       v_reminder_count := public.queue_late_grading_reminders_for_assignment(v_assignment.id);
-      UPDATE public.assignment_grading_automation_state
-      SET last_reminder_sent_at = now(),
-          last_reminder_recipient_count = v_reminder_count,
-          updated_at = now()
-      WHERE assignment_id = v_assignment.id;
+      -- Only advance the reminder clock when at least one overdue reminder was
+      -- actually queued, so empty runs before review due dates do not delay the
+      -- first real reminder by an extra interval.
+      IF v_reminder_count > 0 THEN
+        UPDATE public.assignment_grading_automation_state
+        SET last_reminder_sent_at = now(),
+            last_reminder_recipient_count = v_reminder_count,
+            updated_at = now()
+        WHERE assignment_id = v_assignment.id;
 
-      RAISE LOG 'Queued late grading reminders for assignment %, recipients=%', v_assignment.id, v_reminder_count;
+        RAISE LOG 'Queued late grading reminders for assignment %, recipients=%', v_assignment.id, v_reminder_count;
+      END IF;
     END IF;
     EXCEPTION WHEN OTHERS THEN
       RAISE WARNING 'run_assignment_grading_automation failed for assignment %: %', v_assignment.id, SQLERRM;
@@ -1180,16 +1178,18 @@ DECLARE
   v_result jsonb;
   v_member_profiles uuid[];
   v_student_profiles uuid[];
+  v_excluded_profiles uuid[];
   v_lab_section_id bigint;
   v_leader_id uuid;
   v_mentor_id uuid;
 BEGIN
-  SELECT s.id, s.profile_id, s.assignment_group_id, s.assignment_id, s.class_id, s.is_active
+  SELECT s.id, s.profile_id, s.assignment_group_id, s.assignment_id, s.class_id, s.is_active,
+         s.ingestion_pending, s.submitted_via
   INTO v_submission
   FROM public.submissions s
   WHERE s.id = p_submission_id;
 
-  IF NOT FOUND OR NOT v_submission.is_active THEN
+  IF NOT FOUND OR NOT v_submission.is_active OR COALESCE(v_submission.ingestion_pending, false) THEN
     RETURN 0;
   END IF;
 
@@ -1205,6 +1205,10 @@ BEGIN
      OR v_assignment.due_date > now() THEN
     -- Pre-deadline submissions and non-auto-assign assignments are left for
     -- the cron's deadline batch.
+    RETURN 0;
+  END IF;
+
+  IF v_assignment.repo_mode <> 'no_submission' AND v_submission.submitted_via = 'manual' THEN
     RETURN 0;
   END IF;
 
@@ -1250,6 +1254,70 @@ BEGIN
     WHERE mp IS NOT NULL
   );
 
+  -- Require at least one active (non-disabled) enrolled owner, matching
+  -- auto_assign_grading_reviews_for_assignment and selectAssignableSubmissions.
+  IF v_submission.assignment_group_id IS NOT NULL THEN
+    IF NOT EXISTS (
+      SELECT 1
+      FROM public.user_roles ur_owner
+      WHERE ur_owner.class_id = v_assignment.class_id
+        AND ur_owner.private_profile_id = ANY(v_member_profiles)
+        AND ur_owner.disabled = false
+    ) THEN
+      RETURN 0;
+    END IF;
+  ELSE
+    IF v_submission.profile_id IS NULL OR NOT EXISTS (
+      SELECT 1
+      FROM public.user_roles ur_owner
+      WHERE ur_owner.class_id = v_assignment.class_id
+        AND ur_owner.private_profile_id = v_submission.profile_id
+        AND ur_owner.disabled = false
+    ) THEN
+      RETURN 0;
+    END IF;
+  END IF;
+
+  -- Exclude submitters (across all profiles of the same user) and explicit
+  -- grading conflicts (expanded to all profiles of those users).
+  WITH submitter_profiles AS (
+    SELECT unnest(v_student_profiles) AS pid
+    UNION
+    SELECT ur_sib.private_profile_id AS pid
+    FROM public.user_roles ur_owner
+    JOIN public.user_roles ur_sib
+      ON ur_sib.class_id = v_assignment.class_id
+     AND ur_sib.user_id = ur_owner.user_id
+    WHERE ur_owner.class_id = v_assignment.class_id
+      AND ur_owner.private_profile_id = ANY(v_student_profiles)
+      AND ur_sib.private_profile_id IS NOT NULL
+  ),
+  direct_conflicts AS (
+    SELECT gc.grader_profile_id AS pid
+    FROM public.grading_conflicts gc
+    WHERE gc.class_id = v_assignment.class_id
+      AND gc.student_profile_id IN (SELECT pid FROM submitter_profiles)
+  ),
+  conflict_profiles AS (
+    SELECT pid FROM direct_conflicts
+    UNION
+    SELECT ur_sib.private_profile_id AS pid
+    FROM public.user_roles ur_g
+    JOIN public.user_roles ur_sib
+      ON ur_sib.class_id = v_assignment.class_id
+     AND ur_sib.user_id = ur_g.user_id
+    WHERE ur_g.class_id = v_assignment.class_id
+      AND ur_g.private_profile_id IN (SELECT pid FROM direct_conflicts)
+      AND ur_sib.private_profile_id IS NOT NULL
+  )
+  SELECT COALESCE(array_agg(DISTINCT pid), '{}'::uuid[])
+  INTO v_excluded_profiles
+  FROM (
+    SELECT pid FROM submitter_profiles
+    UNION
+    SELECT pid FROM conflict_profiles
+  ) all_excluded;
+
   IF v_assignment.auto_assign_assignee_pool IN ('graders', 'instructors', 'instructors_and_graders') THEN
     SELECT picked.private_profile_id
     INTO v_assignee
@@ -1290,13 +1358,7 @@ BEGIN
               AND subset_id.txt::uuid = ur.private_profile_id
           )
         )
-        AND NOT EXISTS (
-          SELECT 1
-          FROM public.grading_conflicts gc
-          WHERE gc.class_id = v_assignment.class_id
-            AND gc.grader_profile_id = ur.private_profile_id
-            AND gc.student_profile_id = ANY(v_student_profiles)
-        )
+        AND NOT (ur.private_profile_id = ANY(v_excluded_profiles))
     ) picked
     ORDER BY picked.c ASC, picked.private_profile_id ASC
     LIMIT 1;
@@ -1335,13 +1397,7 @@ BEGIN
         WHERE lsl.class_id = v_assignment.class_id
           AND lsl.lab_section_id = v_lab_section_id
       LOOP
-        IF NOT EXISTS (
-          SELECT 1
-          FROM public.grading_conflicts gc
-          WHERE gc.class_id = v_assignment.class_id
-            AND gc.grader_profile_id = v_leader_id
-            AND gc.student_profile_id = ANY(v_student_profiles)
-        ) THEN
+        IF NOT (v_leader_id = ANY(v_excluded_profiles)) THEN
           v_draft_assignments := v_draft_assignments || jsonb_build_array(
             jsonb_build_object(
               'assignee_profile_id', v_leader_id,
@@ -1362,6 +1418,7 @@ BEGIN
         AND ag.assignment_id = v_assignment.id;
 
       IF v_mentor_id IS NOT NULL
+         AND NOT (v_mentor_id = ANY(v_excluded_profiles))
          AND EXISTS (
            SELECT 1
            FROM public.user_roles ur
@@ -1375,13 +1432,6 @@ BEGIN
                WHERE rc.role_id = ur.class_role_id
                  AND rc.capability = 'grade_submissions'
              )
-         )
-         AND NOT EXISTS (
-           SELECT 1
-           FROM public.grading_conflicts gc
-           WHERE gc.class_id = v_assignment.class_id
-             AND gc.grader_profile_id = v_mentor_id
-             AND gc.student_profile_id = ANY(v_student_profiles)
          ) THEN
         v_draft_assignments := jsonb_build_array(jsonb_build_object(
           'assignee_profile_id', v_mentor_id,
@@ -1438,9 +1488,9 @@ REVOKE ALL ON FUNCTION public.trigger_auto_assign_review_on_submission() FROM PU
 
 DROP TRIGGER IF EXISTS trg_auto_assign_review_on_submission ON public.submissions;
 CREATE TRIGGER trg_auto_assign_review_on_submission
-  AFTER INSERT ON public.submissions
+  AFTER INSERT OR UPDATE OF is_active, ingestion_pending ON public.submissions
   FOR EACH ROW
-  WHEN (NEW.is_active = true)
+  WHEN (NEW.is_active = true AND COALESCE(NEW.ingestion_pending, false) = false)
   EXECUTE FUNCTION public.trigger_auto_assign_review_on_submission();
 
 REVOKE ALL ON FUNCTION public.auto_assign_grading_reviews_for_assignment(bigint) FROM PUBLIC, anon, authenticated;
