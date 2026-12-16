@@ -53,8 +53,20 @@ test.describe("Staff & Roles page", () => {
   }
 
   async function showCapabilities(page: Page, name = "Grader") {
-    await page.getByRole("link", { name: "Roles & Capabilities", exact: true }).click();
-    await page.getByRole("combobox", { name: "Role capabilities", exact: true }).selectOption({ label: name });
+    // Only navigate to /capabilities when coming from another tab; clicking the link while already
+    // on /capabilities?role=<id> starts an async Next.js transition that drops `?role=` and can
+    // race with a subsequent switch toggle (writing to the default Grader role instead).
+    if (!new URL(page.url()).pathname.endsWith("/capabilities")) {
+      await page.getByRole("link", { name: "Roles & Capabilities", exact: true }).click();
+      await page.waitForURL(/\/manage\/course\/roles\/capabilities(?:\?|$)/);
+    }
+    const select = page.getByRole("combobox", { name: "Role capabilities", exact: true });
+    await expect(select).toBeVisible();
+    const [selectedValue] = await select.selectOption({ label: name });
+    await expect(select).toHaveValue(selectedValue);
+    await expect(page.getByRole("region", { name: "Staff members on this role", exact: true })).toContainText(
+      ` on ${name}`
+    );
   }
 
   async function showStaff(page: Page) {

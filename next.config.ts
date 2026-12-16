@@ -75,6 +75,14 @@ const nextConfig: NextConfig = {
   outputFileTracingIncludes: {
     "/**": ["./cache-handler.cjs"]
   },
+  images: {
+    // Keep optimized local assets (header logos) cached for 24h instead of Next.js's 60s
+    // default. In Next.js 15.3.6, `fetchInternalImage` passes the caller's TCP socket to
+    // `MockedResponse` inside `ResponseCache.batcher`: if an uncached/revalidating browser
+    // request aborts mid-navigation, `hasStreamed` never settles and that `(url, w, q, mime)`
+    // cache key deadlocks for the lifetime of the server process.
+    minimumCacheTTL: 86400
+  },
   env: {
     // Build-time constant for the bug reporter's E2E-only hooks (the localStorage route
     // policy and the recorder harness page). Client bundles can't read E2E_ENABLE, so it is

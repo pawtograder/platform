@@ -780,6 +780,31 @@ jobs:
             tail -n 200 $RUN_TMP/next-server.log || true
             exit 1
           fi
+          # Warm the Next.js image optimizer cache for BOTH `image/webp` (what Chromium and
+          # WebKit negotiate) and `*/*` (`image/png`) across every width `<Logo>` renders
+          # (`width={30}` -> 32/64, `width={100}` -> 128/256).
+          #
+          # Root cause (reproduced locally on Next.js 15.3.6): `fetchInternalImage` passes
+          # the calling request's TCP socket into `MockedResponse` inside
+          # `ResponseCache.batcher`. If the first browser request for an uncached
+          # `(url, w, q, mimeType)` key aborts mid-navigation, `send` destroys the stream
+          # without ending `MockedResponse`, `hasStreamed` never resolves, and every future
+          # request for that key deadlocks forever (while `curl` with `Accept: */*` hits the
+          # separate `image/png` key and still answers in <10ms). Combined with
+          # `images.minimumCacheTTL: 86400` in next.config.ts, warming all browser keys
+          # serially here ensures no test request ever enters `fetchInternalImage`.
+          for logo in Logo-Light.png Logo-Dark.png; do
+            for w in 32 64 128 256; do
+              for accept in "image/webp" "*/*"; do
+                url="http://localhost:3001/_next/image?url=%2F${logo}&w=${w}&q=75"
+                if ! curl -sf -o /dev/null --max-time 30 -H "Accept: ${accept}" "$url"; then
+                  echo "::error::image optimizer did not answer $url (Accept: ${accept}) within 30s"
+                  tail -n 200 $RUN_TMP/next-server.log || true
+                  exit 1
+                fi
+              done
+            done
+          done
 
       # Must come after `supabase start`: the mock joins the Supabase Docker
       # network so the Edge Functions runtime can resolve `discord-mock`, and
@@ -806,7 +831,7 @@ jobs:
       - name: Start CPU sampler
         run: |
           nohup bash -c 'while :; do
-            img=$(curl -s -o /dev/null --max-time 5 -w "%{http_code}/%{time_total}" "http://localhost:3001/_next/image?url=%2FLogo-Light.png&w=32&q=75")
+            img=$(curl -s -o /dev/null --max-time 5 -H "Accept: image/webp" -w "%{http_code}/%{time_total}" "http://localhost:3001/_next/image?url=%2FLogo-Light.png&w=32&q=75")
             png=$(curl -s -o /dev/null --max-time 5 -w "%{http_code}/%{time_total}" "http://localhost:3001/Logo-Light.png")
             echo "$(date -u +%H:%M:%S) $(tr "\n" " " < /sys/fs/cgroup/cpu.stat 2>/dev/null) load=$(cut -d" " -f1-3 /proc/loadavg) img=$img png=$png"
             sleep 15
