@@ -198,14 +198,18 @@ jwt_role() {
   # The action logs in once per job and never renews, so this is a hard
   # ceiling. The symptom is a mid-apply `Unauthorized` from helm ~20 minutes
   # in, which looks like a cluster problem rather than a TTL one.
-  $CLI write "auth/jwt/role/${name}" \
-    role_type="jwt" \
-    user_claim="job_workflow_ref" \
-    bound_audiences="${AUDIENCE}" \
-    bound_claims_type="string" \
-    bound_claims="${claims}" \
-    token_policies="${policy}" \
-    token_ttl="${TOKEN_MAX_TTL}" token_max_ttl="${TOKEN_MAX_TTL}" token_num_uses=0
+  # The whole role goes in as a JSON body on stdin. Passed as a key=value
+  # argument, bound_claims reaches the API as a STRING and is rejected with
+  # "expected type 'map[string]interface {}'" — the CLI only parses nested
+  # objects out of a JSON request body.
+  jq -n \
+    --arg aud "$AUDIENCE" --arg policy "$policy" --arg ttl "$TOKEN_MAX_TTL" \
+    --argjson claims "$claims" \
+    '{role_type: "jwt", user_claim: "job_workflow_ref", bound_audiences: [$aud],
+      bound_claims_type: "string", bound_claims: $claims,
+      token_policies: [$policy], token_ttl: $ttl, token_max_ttl: $ttl,
+      token_num_uses: 0}' |
+    $CLI write "auth/jwt/role/${name}" -
 }
 
 # Each tier binds a DIFFERENT environment claim, and that is what actually
@@ -399,11 +403,14 @@ Done. Next:
      namespace-name admission policy:
        docs/operations/preview-oidc-cluster-credentials.md
   2. Verify a role end to end BEFORE switching CI over (that doc's §Verify).
-  3. Flip the switch:
+  3. Turn fork previews on (every preview credential is OIDC regardless;
+     this variable only gates forks):
        gh variable set PREVIEW_CLUSTER_AUTH --body oidc --repo ${REPO}
-  4. Do NOT delete KUBECONFIG_BASE64 or BAO_PUBLISHER_ROLE_ID /
-     BAO_PUBLISHER_SECRET_ID. Only preview.yml's CLUSTER credential moved to
-     OIDC: release-images.yml's deploy-staging still requires the kubeconfig,
-     KUBECONFIG_BASE64 is the rollback path, and both KV operations still log
-     in with the AppRole. See the runbook's "What this retires".
+  4. There is NO static rollback for previews: preview.yml passes mode: oidc
+     everywhere and never reads KUBECONFIG_BASE64. If OpenBao is down,
+     previews are down until it recovers; the runbook gives manual teardown
+     steps. Keep KUBECONFIG_BASE64 in the release-build and staging
+     environments (release-images.yml's deploy-staging still needs it) and
+     BAO_PUBLISHER_ROLE_ID / BAO_PUBLISHER_SECRET_ID (both KV operations still
+     log in with the AppRole). See the runbook's "What this retires".
 EOF

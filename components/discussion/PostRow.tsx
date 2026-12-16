@@ -9,7 +9,8 @@ import {
   useCourseController,
   usePrefetchDiscussionThreadOnHover
 } from "@/hooks/useCourseController";
-import { useClassProfiles, useIsReadOnly } from "@/hooks/useClassProfiles";
+import { useClassProfiles, useIsOwnProfile, useIsReadOnly } from "@/hooks/useClassProfiles";
+import { unreadDiscussionReplyCount } from "@/lib/discussionReplyCounts";
 import { useDiscussionThreadFollowStatus } from "@/hooks/useDiscussionThreadWatches";
 import { useDiscussionThreadLikes } from "@/hooks/useDiscussionThreadLikes";
 import { useUserProfile } from "@/hooks/useUserProfiles";
@@ -31,6 +32,7 @@ import {
   FaStar,
   FaThumbtack
 } from "react-icons/fa";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 
 function PostRowComponent({
   threadId,
@@ -58,21 +60,19 @@ function PostRowComponent({
   const topic = useMemo(() => topics?.find((t) => t.id === thread?.topic_id), [topics, thread?.topic_id]);
   const userProfile = useUserProfile(thread?.author);
   const { private_profile_id } = useClassProfiles();
+  // The database refuses a like on your own post (#1010); an old one can still be removed.
+  const isOwnPost = useIsOwnProfile(thread?.author);
 
   const { readStatus } = useDiscussionThreadReadStatus(threadId);
   const childrenReadStatuses = useRootDiscussionThreadReadStatuses(threadId);
-  const numReadDescendants = useMemo(
-    () => childrenReadStatuses?.filter((s) => s.read_at != null).length ?? 0,
-    [childrenReadStatuses]
+  // Unread marks exist only for replies the viewer can read (#1010).
+  const unreadRepliesCount = useMemo(
+    () => unreadDiscussionReplyCount(threadId, childrenReadStatuses),
+    [threadId, childrenReadStatuses]
   );
 
   const isUnread = readStatus === null || readStatus?.read_at === null;
-  const hasUnreadReplies = !isUnread && numReadDescendants < (thread?.children_count ?? 0);
-  const unreadRepliesCount = useMemo(() => {
-    if (!thread?.children_count) return 0;
-    const unread = thread.children_count - numReadDescendants;
-    return Math.max(0, unread);
-  }, [thread?.children_count, numReadDescendants]);
+  const hasUnreadReplies = !isUnread && unreadRepliesCount > 0;
 
   const statusIndicator = isUnread ? (
     <Icon as={FaCircle} color="blue.500" boxSize="2" />
@@ -168,18 +168,20 @@ function PostRowComponent({
                 </Stack>
                 <Stack spaceY="0.25" flex="1" minW={0} overflow="hidden">
                   <Box w="100%" overflow="hidden">
-                    <Text
-                      fontWeight="semibold"
-                      fontSize="sm"
-                      truncate
-                      display="block"
-                      w="100%"
-                      overflow="hidden"
-                      textOverflow="ellipsis"
-                      whiteSpace="nowrap"
-                    >
-                      {thread.subject}
-                    </Text>
+                    <ReportBlock>
+                      <Text
+                        fontWeight="semibold"
+                        fontSize="sm"
+                        truncate
+                        display="block"
+                        w="100%"
+                        overflow="hidden"
+                        textOverflow="ellipsis"
+                        whiteSpace="nowrap"
+                      >
+                        {thread.subject}
+                      </Text>
+                    </ReportBlock>
                   </Box>
                   {/* View-as student: hide the like/follow controls (the handlers no-op in
                       read-only, so leaving them rendered would be dead, misleading affordances —
@@ -191,6 +193,7 @@ function PostRowComponent({
                         variant="ghost"
                         size="sm"
                         loading={likeLoading}
+                        disabled={isOwnPost && !likeStatus}
                         onClick={toggleLike}
                       >
                         <Icon as={likeStatus ? FaHeart : FaRegHeart} />
@@ -284,9 +287,11 @@ function PostRowComponent({
           </Box>
 
           <Stack spaceY="0.25" flex="1" minW={0}>
-            <Text fontWeight="semibold" truncate>
-              {thread.subject}
-            </Text>
+            <ReportBlock>
+              <Text fontWeight="semibold" truncate>
+                {thread.subject}
+              </Text>
+            </ReportBlock>
             <HStack gap="2" minW={0} wrap="wrap">
               {thread.pinned && <Icon as={FaThumbtack} color="fg.info" boxSize="3" />}
               {showTopicBadge && topic && (
@@ -332,6 +337,7 @@ function PostRowComponent({
                 variant="ghost"
                 size="sm"
                 loading={likeLoading}
+                disabled={isOwnPost && !likeStatus}
                 onClick={toggleLike}
               >
                 <Icon as={likeStatus ? FaHeart : FaRegHeart} />

@@ -21,6 +21,8 @@ import { configureMonacoYaml } from "monaco-yaml";
 import dynamic from "next/dynamic";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 // Dynamic import of Monaco Editor to reduce build memory usage
 const Editor = dynamic(() => import("@monaco-editor/react").then((mod) => mod.default), {
@@ -33,6 +35,7 @@ import type { Monaco } from "@monaco-editor/react";
 import { Controller, useForm } from "react-hook-form";
 import { FaPlus } from "react-icons/fa";
 import * as YAML from "yaml";
+import { configureMonacoWorkers } from "@/lib/monacoWorkers";
 
 // Supabase types
 type FlashcardDeckUpdate = Database["public"]["Tables"]["flashcard_decks"]["Update"];
@@ -205,6 +208,7 @@ cards: []`;
  * @returns The EditDeckModal component
  */
 export default function EditDeckModal({ isOpen, onClose, deckId, onSuccess }: EditDeckModalProps) {
+  const errorRole = useStaffErrorRole();
   const params = useParams();
   const course_id = params.course_id as string;
   const { colorMode } = useColorMode();
@@ -275,18 +279,7 @@ export default function EditDeckModal({ isOpen, onClose, deckId, onSuccess }: Ed
 
   // Handle Monaco Editor setup
   const handleEditorWillMount = useCallback((monaco: Monaco) => {
-    window.MonacoEnvironment = {
-      getWorker(_moduleId, label) {
-        switch (label) {
-          case "editorWorkerService":
-            return new Worker(new URL("monaco-editor/esm/vs/editor/editor.worker", import.meta.url));
-          case "yaml":
-            return new Worker(new URL("monaco-yaml/yaml.worker", import.meta.url));
-          default:
-            throw new Error(`Unknown label ${label}`);
-        }
-      }
-    };
+    configureMonacoWorkers();
 
     configureMonacoYaml(monaco, {
       enableSchemaRequest: false,
@@ -462,7 +455,7 @@ export default function EditDeckModal({ isOpen, onClose, deckId, onSuccess }: Ed
     } catch (error) {
       toaster.create({
         title: "Error",
-        description: `Failed to update flashcard deck: ${error instanceof Error ? error.message : "Unknown error"}`,
+        description: `Failed to update flashcard deck: ${getUserFacingErrorMessage(error, { role: errorRole })}`,
         type: "error"
       });
     }

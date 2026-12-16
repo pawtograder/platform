@@ -20,6 +20,8 @@ type RubricGuiEditorProps = {
   assignmentMaxPoints: number;
   autograderPoints: number;
   referenceContext?: ReferenceEditorContext;
+  /** False when the assignment can't have group submissions; see PartCard. */
+  isGroupAssignment?: boolean;
 };
 
 /**
@@ -27,7 +29,15 @@ type RubricGuiEditorProps = {
  * (Monaco, sidebar preview, points summary, etc.). Commits to the parent on a debounce.
  */
 export const RubricGuiEditor = forwardRef<RubricGuiEditorHandle, RubricGuiEditorProps>(function RubricGuiEditor(
-  { rubric, onCommit, onDraftActivity, assignmentMaxPoints, autograderPoints, referenceContext },
+  {
+    rubric,
+    onCommit,
+    onDraftActivity,
+    assignmentMaxPoints,
+    autograderPoints,
+    referenceContext,
+    isGroupAssignment = true
+  },
   ref
 ) {
   const [draft, setDraft] = useState(rubric);
@@ -113,6 +123,7 @@ export const RubricGuiEditor = forwardRef<RubricGuiEditorHandle, RubricGuiEditor
       assignmentMaxPoints={assignmentMaxPoints}
       autograderPoints={autograderPoints}
       referenceContext={referenceContext}
+      isGroupAssignment={isGroupAssignment}
     />
   );
 });

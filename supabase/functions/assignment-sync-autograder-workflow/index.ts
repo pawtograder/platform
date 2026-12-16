@@ -8,16 +8,19 @@ import {
   getDefaultBranchHeadSha,
   getFileFromRepo,
   GRADE_WORKFLOW_PATH,
+  publicSupabaseUrl,
   renameFileInRepo,
   updateAutograderWorkflowHash,
   writeFileToRepo,
   RenameDestinationExistsError
 } from "../_shared/GitHubWrapper.ts";
+import { forgejoConfig } from "../_shared/ForgejoWrapper.ts";
 import { resolveTemplateRepos } from "../_shared/GitHubSyncHelpers.ts";
-import { assertUserIsInstructorOrServiceRole, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
+import { assertUserHasCapabilityOrServiceRole, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 import { shouldSkipRealGithubForE2eFixture } from "../_shared/e2eGithubGuard.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
+import { syncForgejoAssignmentWorkflow } from "./forgejo.ts";
 
 /**
  * Where the live workflow is parked while the autograder is off. GitHub only runs
@@ -160,7 +163,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
   scope?.setTag("class_id", class_id.toString());
   scope?.setTag("reconcile_only", String(reconcile_only === true));
 
-  await assertUserIsInstructorOrServiceRole(class_id, req.headers.get("Authorization"));
+  await assertUserHasCapabilityOrServiceRole(class_id, "manage_assignments", req.headers.get("Authorization"));
 
   const adminSupabase = createClient<Database>(
     Deno.env.get("SUPABASE_URL")!,
@@ -170,7 +173,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
 
   const { data: assignment } = await adminSupabase
     .from("assignments")
-    .select("id, slug, title, has_autograder, submission_mode, template_repo, repo_mode, classes(slug,github_org)")
+    .select("*, classes(slug,github_org,forgejo_org)")
     .eq("id", assignment_id)
     .eq("class_id", class_id)
     .single();
@@ -220,6 +223,48 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
   }
   scope.setTag("template_repo", templateRepo);
 
+  if (assignment.git_provider === "forgejo") {
+    const config = forgejoConfig();
+    if (!config) throw new UserVisibleError("Forgejo is not set up on this deployment.", 503);
+    const forgejoAssignment = {
+      id: assignment.id,
+      class_id: assignment.class_id,
+      template_repo: templateRepo,
+      forgejo_org: assignment.classes?.forgejo_org ?? null,
+      class_slug: assignment.classes?.slug ?? "",
+      latest_template_sha: assignment.latest_template_sha ?? null
+    };
+    const forgejoResult = await syncForgejoAssignmentWorkflow(
+      adminSupabase,
+      config,
+      forgejoAssignment,
+      hasAutograder,
+      publicSupabaseUrl()
+    );
+    const {
+      existing_repositories_unchanged: unchanged,
+      record_error: recordError,
+      superseded,
+      ...rest
+    } = forgejoResult;
+    if (unchanged > 0) {
+      scope.setTag("forgejo_existing_repositories_unchanged", String(unchanged));
+    }
+    if (recordError !== undefined) {
+      scope.setTag("error_source", "forgejo_workflow_record_failed");
+      Sentry.captureMessage(`Forgejo handout updated but not recorded: ${recordError}`, scope);
+    }
+    return {
+      ...rest,
+      ...(unchanged > 0 ? { forgejo_existing_repositories_unchanged: unchanged } : {}),
+      ...(recordError !== undefined ? { forgejo_workflow_record_failed: recordError } : {}),
+      ...(superseded ? { forgejo_superseded: true } : {})
+    };
+  }
+  if (assignment.git_provider !== "github") {
+    throw new UserVisibleError("This assignment's repository host is not supported.", 400);
+  }
+
   // E2E fixtures must never hit real GitHub.
   if (
     shouldSkipRealGithubForE2eFixture({
@@ -260,6 +305,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
       .from("assignments")
       .select("id, title, class_id, has_autograder, submission_mode")
       .eq("template_repo", templateRepo)
+      .eq("git_provider", "github")
       .neq("id", assignment_id)
       .order("id", { ascending: true })
       .range(offset, offset + SHARER_PAGE_SIZE - 1);
