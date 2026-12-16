@@ -611,7 +611,7 @@ Deno.test(
 Deno.test(
   "handleForgejoPush records a workflow error instead of falling back when grade.yml was removed from an autograded repo",
   async () => {
-    const { client, inserts } = fakeSupabase(pushDirectTables({}, { has_autograder: true }));
+    const { client, inserts, upserts } = fakeSupabase(pushDirectTables({}, { has_autograder: true }));
     const { deps, submissions } = pushDirectDeps({
       hasGradeWorkflow: () => Promise.resolve(false),
       wasProvisionedWithGradeWorkflow: () => Promise.resolve(true)
@@ -623,27 +623,53 @@ Deno.test(
     assertEquals(submissions, []);
     assertEquals(scope.getScopeData().tags.skipped_reason, "grade_workflow_removed");
     assertEquals(warnings.length, 1);
-    const checkRunInserts = inserts.filter((i) => i.table === "repository_check_runs");
-    const errorInserts = inserts.filter((i) => i.table === "workflow_run_error");
-    assertEquals(recordedShas(checkRunInserts), [PARENT, HEAD]);
-    assertEquals(errorInserts.length, 1);
-    assert(String(errorInserts[0].row.name).includes(".github/workflows/grade.yml"));
+    assertEquals(recordedShas(inserts), [PARENT, HEAD]);
+    assertEquals(upserts.length, 1);
+    assertEquals(upserts[0].table, "workflow_run_error");
+    assertEquals(upserts[0].row.run_number, 0);
+    assertEquals(upserts[0].row.run_attempt, 0);
+    assert(String(upserts[0].row.name).includes(".github/workflows/grade.yml"));
   }
 );
 
 Deno.test("handleForgejoPush records a workflow error when grade.yml is removed in the pushed commit", async () => {
   const payload = forgejoPayload();
   payload.commits![0].removed = [".github/workflows/grade.yml"];
-  const { client, inserts } = fakeSupabase(pushDirectTables({}, { has_autograder: true }));
-  const { deps, submissions, workflowChecks } = pushDirectDeps();
+  const { client, upserts } = fakeSupabase(pushDirectTables({}, { has_autograder: true }));
+  let originChecks = 0;
+  const { deps, submissions } = pushDirectDeps({
+    hasGradeWorkflow: () => Promise.resolve(false),
+    wasProvisionedWithGradeWorkflow: () => {
+      originChecks++;
+      return Promise.resolve(false);
+    }
+  });
   const scope = new Sentry.Scope();
   await captureConsole("warn", () => handleForgejoPush(client, fromForgejoPush(payload), scope, deps));
-  assertEquals(workflowChecks, []);
+  assertEquals(originChecks, 0);
   assertEquals(submissions, []);
   assertEquals(scope.getScopeData().tags.skipped_reason, "grade_workflow_removed");
-  const errorInserts = inserts.filter((i) => i.table === "workflow_run_error");
-  assertEquals(errorInserts.length, 1);
+  assertEquals(upserts.length, 1);
+  assertEquals(upserts[0].table, "workflow_run_error");
 });
+
+Deno.test(
+  "handleForgejoPush does not record a missing-workflow error when a multi-commit push removes and restores grade.yml",
+  async () => {
+    const payload = forgejoPayload();
+    payload.commits![1].removed = [".github/workflows/grade.yml"];
+    const { client, inserts, upserts } = fakeSupabase(pushDirectTables({}, { has_autograder: true }));
+    const { deps, submissions } = pushDirectDeps({
+      hasGradeWorkflow: () => Promise.resolve(true)
+    });
+    const scope = new Sentry.Scope();
+    await handleForgejoPush(client, fromForgejoPush(payload), scope, deps);
+    assertEquals(recordedShas(inserts), [PARENT, HEAD]);
+    assertEquals(submissions, []);
+    assertEquals(upserts, []);
+    assertEquals(scope.getScopeData().tags.skipped_reason, undefined);
+  }
+);
 
 Deno.test(
   "handleForgejoPush preserves commit history and fails delivery when checking grade.yml fails transiently",

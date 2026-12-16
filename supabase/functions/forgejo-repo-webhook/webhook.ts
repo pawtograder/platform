@@ -1,7 +1,7 @@
 import { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { recordForgejoHandoutPush } from "../_shared/forgejoHandoutCommits.ts";
-import { type ForgejoConfig, getCommit, listRecentCommits, readFile } from "../_shared/ForgejoWrapper.ts";
+import { type ForgejoConfig, getCommit, hasFileHistory, readFile } from "../_shared/ForgejoWrapper.ts";
 import { isHandoutSyncPush } from "../_shared/handoutSyncPush.ts";
 import {
   createPushDirectSubmission,
@@ -174,18 +174,11 @@ export type ForgejoPushDeps = {
    */
   hasGradeWorkflow?: (config: ForgejoConfig, repository: string, sha: string) => Promise<boolean>;
   /**
-   * Whether `repository` originally had `.github/workflows/grade.yml` when provisioned (or in an
-   * earlier Actions submission). Distinguishes pre-toggle repos (which never had `grade.yml` and
-   * should fall back to push-direct) from autograded repos where `grade.yml` was deleted.
+   * Whether `repository` has ever had `.github/workflows/grade.yml` in its history up to `headSha`.
+   * Distinguishes pre-toggle repos (which never had `grade.yml` and should fall back to push-direct)
+   * from autograded repos where `grade.yml` was deleted.
    */
-  wasProvisionedWithGradeWorkflow?: (
-    adminSupabase: SupabaseClient<Database>,
-    studentRepo: RepositoryRow,
-    config: ForgejoConfig,
-    repository: string,
-    headSha: string,
-    hasGradeWorkflow: (config: ForgejoConfig, repository: string, sha: string) => Promise<boolean>
-  ) => Promise<boolean>;
+  wasProvisionedWithGradeWorkflow?: (config: ForgejoConfig, repository: string, headSha: string) => Promise<boolean>;
   createSubmission?: typeof createPushDirectSubmission;
   resolvePusherStanding?: typeof resolvePusherStanding;
 };
@@ -197,30 +190,11 @@ async function repoHasGradeWorkflow(config: ForgejoConfig, repository: string, s
 }
 
 async function defaultWasProvisionedWithGradeWorkflow(
-  adminSupabase: SupabaseClient<Database>,
-  studentRepo: RepositoryRow,
   config: ForgejoConfig,
   repository: string,
-  headSha: string,
-  checkGradeWorkflow: (config: ForgejoConfig, repository: string, sha: string) => Promise<boolean>
+  headSha: string
 ): Promise<boolean> {
-  const recent = await listRecentCommits(config, repository);
-  const rootCommit = recent?.find((c) => c.root);
-  if (rootCommit) {
-    if (rootCommit.sha === headSha) return false;
-    return await checkGradeWorkflow(config, repository, rootCommit.sha);
-  }
-  // Repo has >100 commits so the initial commit isn't in the first page: fall back to checking
-  // whether this repository has ever produced an Actions-backed submission.
-  const { data: priorActionsSub, error } = await adminSupabase
-    .from("submissions")
-    .select("id")
-    .eq("repository_id", studentRepo.id)
-    .gt("run_number", 0)
-    .limit(1)
-    .maybeSingle();
-  if (error) throw error;
-  return priorActionsSub !== null;
+  return await hasFileHistory(config, repository, GRADE_WORKFLOW_PATH, headSha);
 }
 
 async function recordMissingWorkflowError(
@@ -229,16 +203,21 @@ async function recordMissingWorkflowError(
   sha: string,
   scope: Sentry.Scope
 ): Promise<void> {
-  const { error } = await adminSupabase.from("workflow_run_error").insert({
-    repository_id: studentRepo.id,
-    class_id: studentRepo.class_id,
-    name:
-      `Commit ${sha.slice(0, 7)} could not be autograded because ${GRADE_WORKFLOW_PATH} was removed ` +
-      `from this repository. Restore ${GRADE_WORKFLOW_PATH} and push again.`,
-    data: { type: "grade_workflow_removed", sha },
-    is_private: false
-  });
-  if (error && error.code !== "23505") {
+  const { error } = await adminSupabase.from("workflow_run_error").upsert(
+    {
+      repository_id: studentRepo.id,
+      class_id: studentRepo.class_id,
+      run_number: 0,
+      run_attempt: 0,
+      name:
+        `Commit ${sha.slice(0, 7)} could not be autograded because ${GRADE_WORKFLOW_PATH} was removed ` +
+        `from this repository. Restore ${GRADE_WORKFLOW_PATH} and push again.`,
+      data: { type: "grade_workflow_removed", sha },
+      is_private: false
+    },
+    { onConflict: "repository_id,run_number,run_attempt,name" }
+  );
+  if (error) {
     scope.setTag("missing_workflow_error_insert_failed", "true");
     Sentry.captureException(error, scope);
   }
@@ -315,22 +294,12 @@ export async function handleForgejoPush(
     // Autograder is on, so Forgejo Actions normally runs grade.yml and creates the submission.
     // However, Forgejo cannot yet sync handout changes into repositories created before the
     // autograder was turned on: those repositories have no grade.yml, so Actions never runs and
-    // pushes would otherwise silently drop student work. Check whether the pushed commit actually
-    // contains grade.yml; if not, fall back to push-direct ONLY when the repository was originally
-    // provisioned without grade.yml (not when a student removed grade.yml from an autograded repo).
+    // pushes would otherwise silently drop student work. Check the pushed head first (so a
+    // multi-commit push that removes and restores grade.yml still lets Actions run); if absent
+    // at head, fall back to push-direct ONLY when the repository never had grade.yml in its
+    // history (not when grade.yml was removed from an autograded repo). Without admin API settings
+    // (`deps.forgejo === null`), Forgejo cannot be probed and we still record commit history.
     if (deps.forgejo && !isAdminPush(push, deps.adminLogin)) {
-      const removedInPush = push.commits.some((c) => c.removed.includes(GRADE_WORKFLOW_PATH));
-      if (removedInPush) {
-        scope.setTag("skipped_reason", "grade_workflow_removed");
-        console.warn(
-          `[forgejo-repo-webhook] ${push.repository}@${push.headCommit.id} removed ${GRADE_WORKFLOW_PATH}; ` +
-            `recording commit history and workflow error instead of falling back to push-direct`
-        );
-        await recordCommits(adminSupabase, studentRepo, push, scope);
-        await recordMissingWorkflowError(adminSupabase, studentRepo, push.headCommit.id, scope);
-        return;
-      }
-
       const checkGradeWorkflow = deps.hasGradeWorkflow ?? repoHasGradeWorkflow;
       let workflowPresent: boolean;
       try {
@@ -350,34 +319,30 @@ export async function handleForgejoPush(
       }
 
       if (!workflowPresent) {
-        const checkInitialWorkflow = deps.wasProvisionedWithGradeWorkflow ?? defaultWasProvisionedWithGradeWorkflow;
-        let provisionedWithWorkflow: boolean;
-        try {
-          provisionedWithWorkflow = await checkInitialWorkflow(
-            adminSupabase,
-            studentRepo,
-            deps.forgejo,
-            push.repository,
-            push.headCommit.id,
-            checkGradeWorkflow
-          );
-        } catch (err) {
-          if (studentRepo.is_github_ready) {
-            await recordCommits(adminSupabase, studentRepo, push, scope);
+        const removedInPush = push.commits.some((c) => c.removed.includes(GRADE_WORKFLOW_PATH));
+        let provisionedWithWorkflow = removedInPush;
+        if (!provisionedWithWorkflow) {
+          const checkInitialWorkflow = deps.wasProvisionedWithGradeWorkflow ?? defaultWasProvisionedWithGradeWorkflow;
+          try {
+            provisionedWithWorkflow = await checkInitialWorkflow(deps.forgejo, push.repository, push.headCommit.id);
+          } catch (err) {
+            if (studentRepo.is_github_ready) {
+              await recordCommits(adminSupabase, studentRepo, push, scope);
+            }
+            scope.setTag("grade_workflow_origin_check_failed", "true");
+            Sentry.captureException(err, scope);
+            throw new Error(
+              `Could not determine whether ${push.repository} originally contained ${GRADE_WORKFLOW_PATH} ` +
+                `(${err instanceof Error ? err.message : String(err)}); rejecting delivery so it can be redelivered`
+            );
           }
-          scope.setTag("grade_workflow_origin_check_failed", "true");
-          Sentry.captureException(err, scope);
-          throw new Error(
-            `Could not determine whether ${push.repository} originally contained ${GRADE_WORKFLOW_PATH} ` +
-              `(${err instanceof Error ? err.message : String(err)}); rejecting delivery so it can be redelivered`
-          );
         }
 
         if (provisionedWithWorkflow) {
           scope.setTag("skipped_reason", "grade_workflow_removed");
           console.warn(
             `[forgejo-repo-webhook] ${push.repository}@${push.headCommit.id} is missing ${GRADE_WORKFLOW_PATH}, ` +
-              `which was present when the repository was provisioned; recording workflow error`
+              `which existed earlier in this repository's history; recording workflow error`
           );
           await recordCommits(adminSupabase, studentRepo, push, scope);
           await recordMissingWorkflowError(adminSupabase, studentRepo, push.headCommit.id, scope);
