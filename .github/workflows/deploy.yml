@@ -780,23 +780,6 @@ jobs:
             tail -n 200 $RUN_TMP/next-server.log || true
             exit 1
           fi
-          # Warm the image optimizer for the header logo (components/ui/logo.tsx), one request at a
-          # time, before six browsers hit it at once. In two failed shards (runs 49675028549
-          # webkit-1, 49691530760 chromium-1) every /_next/image?url=/Logo-Light.png request
-          # for the whole run got no response, so pages never reached networkidle and Argos
-          # timed out on "Some images are still loading" across unrelated specs, on an idle
-          # CPU. If this request itself hangs, the optimizer is broken outright, not racing:
-          # fail here with that message instead of 20 minutes of confusing test timeouts.
-          for logo in Logo-Light.png Logo-Dark.png; do
-            for w in 32 64; do
-              url="http://localhost:3001/_next/image?url=%2F${logo}&w=${w}&q=75"
-              if ! curl -sf -o /dev/null --max-time 60 -w "warm ${logo} w=${w}: %{http_code} %{time_total}s\n" "$url"; then
-                echo "::error::image optimizer did not answer $url within 60s"
-                tail -n 200 $RUN_TMP/next-server.log || true
-                exit 1
-              fi
-            done
-          done
 
       # Must come after `supabase start`: the mock joins the Supabase Docker
       # network so the Edge Functions runtime can resolve `discord-mock`, and
