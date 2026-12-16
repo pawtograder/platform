@@ -11,6 +11,7 @@ import {
   setRowOverrideValues,
   clearRowOverrideValues
 } from "./expression/DependencySource.ts";
+import { extractFinalScore } from "./expression/commonMathFunctions.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 
 const DEBUG_LOG = Boolean(Deno.env.get("DEBUG_GRADEBOOK_CALCULATION")) || false;
@@ -570,18 +571,11 @@ export async function processGradebookRowCalculation(
             `Result for column ${column.slug} ${column.id} ${column.score_expression}: ${JSON.stringify(result, null, 2)}`
           );
         }
-        if (typeof result === "object" && result !== null && "entries" in (result as Record<string, unknown>)) {
-          const lastEntry = (result as { entries: unknown[] }).entries[
-            (result as { entries: unknown[] }).entries.length - 1
-          ];
-          if (lastEntry === undefined || lastEntry === null) {
-            nextScore = null;
-          } else {
-            nextScore = Number(lastEntry);
-          }
-        } else {
-          nextScore = result === undefined || result === null ? null : Number(result);
+        const extracted = extractFinalScore(result);
+        if (extracted.error) {
+          throw new Error(extracted.error);
         }
+        nextScore = extracted.score;
         const depObj = (column.dependencies as Record<string, unknown>) || {};
         const hasDeps = Object.keys(depObj).length > 0;
         isMissing = !hasDeps && nextScore === null;
@@ -892,22 +886,11 @@ export async function processGradebookRowsCalculation(
               `Result for column ${column.slug} ${column.id} ${column.score_expression}: ${JSON.stringify(resultVal, null, 2)}`
             );
           }
-          if (
-            typeof resultVal === "object" &&
-            resultVal !== null &&
-            "entries" in (resultVal as Record<string, unknown>)
-          ) {
-            const lastEntry = (resultVal as { entries: unknown[] }).entries[
-              (resultVal as { entries: unknown[] }).entries.length - 1
-            ];
-            if (lastEntry === undefined || lastEntry === null) {
-              nextScore = null;
-            } else {
-              nextScore = Number(lastEntry);
-            }
-          } else {
-            nextScore = resultVal === undefined || resultVal === null ? null : Number(resultVal);
+          const extracted = extractFinalScore(resultVal);
+          if (extracted.error) {
+            throw new Error(extracted.error);
           }
+          nextScore = extracted.score;
           // console.log(`Next score for column ${column.slug}: ${nextScore}`);
           const depObj = (column.dependencies as Record<string, unknown>) || {};
           const hasDeps = Object.keys(depObj).length > 0;
@@ -1177,17 +1160,13 @@ async function processCellBatch(
       if (compiled) {
         try {
           const result = compiled.evaluate({ context });
-          let score: number;
-          if (typeof result === "object" && result !== null && "entries" in (result as Record<string, unknown>)) {
-            const lastEntry = (result as { entries: unknown[] }).entries[
-              (result as { entries: unknown[] }).entries.length - 1
-            ];
-            score = Number(lastEntry);
-          } else {
-            score = Number(result);
+          const extracted = extractFinalScore(result);
+          if (extracted.error) {
+            throw new Error(extracted.error);
           }
+          const score = extracted.score;
           const isDependentColumn = !!column.dependencies && Object.keys(column.dependencies as object).length > 0;
-          const isMissing = !isDependentColumn && (result === undefined || result === null);
+          const isMissing = !isDependentColumn && score === null;
           const incompleteValues =
             context.incomplete_values && Object.keys(context.incomplete_values).length === 0
               ? null

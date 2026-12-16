@@ -15,7 +15,8 @@
 import type { GradebookColumnWithEntries } from "@/utils/supabase/DatabaseTypes";
 import {
   addCommonExpressionFunctions,
-  COMMON_CONTEXT_FUNCTIONS
+  COMMON_CONTEXT_FUNCTIONS,
+  extractFinalScore
 } from "@/supabase/functions/gradebook-column-recalculate/expression/commonMathFunctions";
 import {
   dedupeIncompleteValues,
@@ -449,10 +450,29 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
         return [];
       }
     })();
+    const scoreForAssignment = (assignment: { id: number; slug?: string | null; total_points?: number | null }) => {
+      const slug = assignment.slug;
+      const directCol = slug
+        ? allColumns.find((c) => {
+            const expr = c.score_expression?.trim();
+            return expr === `assignments('${slug}')` || expr === `assignments("${slug}")`;
+          })
+        : undefined;
+      if (directCol) {
+        const entry = gradebookController.getGradebookColumnStudent(directCol.id, studentId);
+        if (entry) {
+          return entry.score ?? null;
+        }
+      }
+      return assignment.total_points ?? null;
+    };
     const findOne = (slug: string) => {
       const match = assignments.filter((a) => a.slug && minimatch(a.slug, slug));
+      if (slug.includes("*")) {
+        return match.map((a) => scoreForAssignment(a));
+      }
       if (!match.length) return null;
-      return match[0].total_points ?? null;
+      return scoreForAssignment(match[0]);
     };
     if (Array.isArray(slugInput)) return slugInput.map(findOne);
     return findOne(slugInput);
@@ -600,8 +620,9 @@ export function evaluateForStudent(params: {
   studentId: string;
   editingColumnId: number | null;
   captureIntermediates?: boolean;
+  expressionPrefix?: string;
 }): ValidationResult {
-  const { math, gradebookController, expression, studentId, editingColumnId } = params;
+  const { math, gradebookController, expression, studentId, editingColumnId, expressionPrefix } = params;
   const trimmed = expression.trim();
   if (!trimmed) {
     return {
@@ -706,45 +727,98 @@ export function evaluateForStudent(params: {
    *  normally omits from `ResultSet.entries` — still produce a value for
    *  the overlay. */
   let blockEntries: unknown[] = [];
+  let errorBlockIndex: number | null = null;
   /** Final evaluation scope after running top-level blocks (bindings + context).
    *  Used to evaluate hover intermediates so `largerEq(T, 900)` sees `T` from a
-   *  prior line. Single-expression input uses `{ context }` only. */
-  let intermediateEvalScope: Record<string, unknown> = { context };
-  try {
-    const topLevelAny = transformed as unknown as {
-      type?: string;
-      blocks?: Array<{ node: MathNode }>;
-    };
-    if (topLevelAny.type === "BlockNode" && Array.isArray(topLevelAny.blocks)) {
-      // Evaluate each top-level statement in a shared `scope` so that
-      // assignments from earlier statements (e.g. `T = 930`) are visible to
-      // later ones (e.g. `T * 2`). `context` is still read from the same
-      // synthetic object we passed to the AST transform.
-      const scope: Record<string, unknown> = { context };
-      for (const block of topLevelAny.blocks) {
-        try {
-          const v = unwrapResultSet(block.node.evaluate(scope));
-          blockEntries.push(v);
-        } catch (blockErr) {
-          // An error in any block stops evaluation — record the message on
-          // `evalError` so the UI surfaces it once, and push a sentinel for
-          // this block so the block-index alignment stays correct.
-          evalError = getUserFacingErrorMessage(blockErr);
-          blockEntries.push(undefined);
-          break;
+   *  prior line. Also pre-populated with any helper definitions from `expressionPrefix`. */
+  const baseScope: Record<string, unknown> = { context };
+  let prefixLastVisibleValue: unknown = undefined;
+  const trimmedPrefix = (expressionPrefix ?? "").trim();
+  if (trimmedPrefix) {
+    try {
+      const parsedPrefix = localMath.parse(trimmedPrefix);
+      let prefixUsesDependencyLookup = false;
+      parsedPrefix.traverse((node) => {
+        if (node.type === "FunctionNode") {
+          const fnName = (node as FunctionNode).fn.name;
+          if (fnName === "gradebook_columns" || fnName === "assignments") {
+            prefixUsesDependencyLookup = true;
+          }
+        }
+      });
+      if (prefixUsesDependencyLookup) {
+        evalError =
+          "Gradebook expression prefix error: dependency lookups (gradebook_columns/assignments) are not supported in expression_prefix.";
+      } else {
+        const prefixResult = unwrapResultSet(parsedPrefix.evaluate(baseScope));
+        if (prefixResult !== undefined) {
+          prefixLastVisibleValue = prefixResult;
         }
       }
-      intermediateEvalScope = scope;
-      rawResult = blockEntries.length > 0 ? blockEntries[blockEntries.length - 1] : undefined;
-    } else {
-      // Single-expression (non-block) input.
-      rawResult = unwrapResultSet(transformed.evaluate({ context }));
-      blockEntries = [rawResult];
-      intermediateEvalScope = { context };
+    } catch (prefixErr) {
+      evalError = `Gradebook expression prefix error: ${getUserFacingErrorMessage(prefixErr)}`;
     }
-    resultStr = formatValueForOverlay(rawResult);
-  } catch (e) {
-    evalError = getUserFacingErrorMessage(e);
+  }
+  let intermediateEvalScope: Record<string, unknown> = baseScope;
+  if (evalError === null) {
+    try {
+      const topLevelAny = transformed as unknown as {
+        type?: string;
+        blocks?: Array<{ node: MathNode; visible?: boolean }>;
+      };
+      let lastVisibleBlockIndex: number | null = null;
+      if (topLevelAny.type === "BlockNode" && Array.isArray(topLevelAny.blocks)) {
+        // Evaluate each top-level statement in a shared `scope` so that
+        // assignments from earlier statements (e.g. `T = 930`) are visible to
+        // later ones (e.g. `T * 2`). `context` is still read from the same
+        // synthetic object we passed to the AST transform.
+        // Track visible blocks separately so final-score extraction matches
+        // mathjs's `ResultSet` semantics (semicolon-suppressed statements are
+        // omitted from the server's `ResultSet.entries`).
+        const scope: Record<string, unknown> = baseScope;
+        let lastVisibleValue: unknown = prefixLastVisibleValue;
+        for (let idx = 0; idx < topLevelAny.blocks.length; idx++) {
+          const block = topLevelAny.blocks[idx];
+          try {
+            const v = unwrapResultSet(block.node.evaluate(scope));
+            blockEntries.push(v);
+            if (block.visible !== false) {
+              lastVisibleValue = v;
+              lastVisibleBlockIndex = idx;
+            }
+          } catch (blockErr) {
+            // An error in any block stops evaluation — record the message on
+            // `evalError` so the UI surfaces it once, and push a sentinel for
+            // this block so the block-index alignment stays correct.
+            evalError = getUserFacingErrorMessage(blockErr);
+            errorBlockIndex = idx;
+            blockEntries.push(undefined);
+            break;
+          }
+        }
+        intermediateEvalScope = scope;
+        rawResult = lastVisibleValue;
+      } else {
+        // Single-expression (non-block) input.
+        rawResult = unwrapResultSet(transformed.evaluate(baseScope));
+        blockEntries = [rawResult];
+        lastVisibleBlockIndex = 0;
+        intermediateEvalScope = baseScope;
+      }
+      if (evalError === null) {
+        const extracted = extractFinalScore(rawResult);
+        if (extracted.error) {
+          evalError = extracted.error;
+          errorBlockIndex = lastVisibleBlockIndex ?? blockEntries.length - 1;
+        } else {
+          rawResult = extracted.score;
+          resultStr = formatValueForOverlay(rawResult);
+        }
+      }
+    } catch (e) {
+      evalError = getUserFacingErrorMessage(e);
+      errorBlockIndex = blockEntries.length > 0 ? blockEntries.length - 1 : 0;
+    }
   }
 
   const intermediates: IntermediateValue[] = [];
@@ -889,11 +963,13 @@ export function evaluateForStudent(params: {
     //   - blockIndex >= blockEntries.length → block never ran (earlier
     //     statement threw and stopped evaluation); stay as a continuation.
     if (evalError) {
-      const throwingBlockIndex = blockEntries.length - 1;
-      if (entry.blockIndex === throwingBlockIndex) {
+      if (errorBlockIndex === null) {
+        return { kind: "continuation", lineIndex, blockIndex: entry.blockIndex } as const;
+      }
+      if (entry.blockIndex === errorBlockIndex) {
         return { kind: "error", lineIndex, blockIndex: entry.blockIndex, display: evalError } as const;
       }
-      if (entry.blockIndex > throwingBlockIndex) {
+      if (entry.blockIndex > errorBlockIndex) {
         return { kind: "continuation", lineIndex, blockIndex: entry.blockIndex } as const;
       }
       // Earlier block that completed successfully before the throw — still

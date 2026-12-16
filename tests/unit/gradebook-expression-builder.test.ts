@@ -962,4 +962,187 @@ GOOD = T * 2`;
       }
     });
   });
+
+  describe("H-5 & #841: single-column gradebook_columns, sum(single), non-scalar rejection, and expressionPrefix", () => {
+    const controller = createFakeController({
+      columns: [
+        { id: 1, slug: "qa-quiz-1", name: "Quiz 1", max_score: 20 },
+        { id: 2, slug: "qa-quiz-3", name: "Quiz 3", max_score: 20 }
+      ],
+      entries: {
+        s1: {
+          "qa-quiz-1": { score: 15 },
+          "qa-quiz-3": { score: 17.75 }
+        },
+        s2: {
+          "qa-quiz-1": { score: 10 },
+          "qa-quiz-3": { score: null, is_missing: true }
+        }
+      }
+    });
+
+    test("bare gradebook_columns('qa-quiz-3') evaluates to numeric score 17.75 while keeping column-slug line overlay", () => {
+      const r = runExpression(controller, 'gradebook_columns("qa-quiz-3")', "s1");
+      expect(r.isValid).toBe(true);
+      expect(r.evaluation?.error).toBeNull();
+      expect(r.evaluation?.rawResult).toBe(17.75);
+      expect(r.evaluation?.result).toBe("17.75");
+      expect(r.evaluation?.lineResults[0]).toMatchObject({
+        kind: "value",
+        display: "qa-quiz-3=17.75/20"
+      });
+    });
+
+    test("bare gradebook_columns('qa-quiz-3') returns null and reports missing dependency when score is missing", () => {
+      const r = runExpression(controller, 'gradebook_columns("qa-quiz-3")', "s2");
+      expect(r.isValid).toBe(true);
+      expect(r.evaluation?.error).toBeNull();
+      expect(r.evaluation?.rawResult).toBeNull();
+      expect(r.evaluation?.result).toBe("null");
+      expect(r.evaluation?.incompleteValues?.missing?.gradebook_columns).toContain("qa-quiz-3");
+    });
+
+    test("sum(gradebook_columns('qa-quiz-3')) evaluates cleanly without throwing non-array error", () => {
+      const r1 = runExpression(controller, 'sum(gradebook_columns("qa-quiz-3"))', "s1");
+      expect(r1.isValid).toBe(true);
+      expect(r1.evaluation?.error).toBeNull();
+      expect(r1.evaluation?.rawResult).toBe(17.75);
+      expect(r1.evaluation?.result).toBe("17.75");
+
+      const r2 = runExpression(controller, 'sum(gradebook_columns("qa-quiz-3"))', "s2");
+      expect(r2.isValid).toBe(true);
+      expect(r2.evaluation?.error).toBeNull();
+      expect(r2.evaluation?.rawResult).toBe(0);
+      expect(r2.evaluation?.incompleteValues?.missing?.gradebook_columns).toContain("qa-quiz-3");
+    });
+
+    test("mean and countif accept a single gradebook_columns('slug')", () => {
+      const m = runExpression(controller, 'mean(gradebook_columns("qa-quiz-3"))', "s1");
+      expect(m.isValid).toBe(true);
+      expect(m.evaluation?.error).toBeNull();
+      expect(Number(m.evaluation?.rawResult)).toBeCloseTo(88.75, 5);
+
+      const c = runExpression(controller, 'countif(gradebook_columns("qa-quiz-3"), f(x) = x.score > 10)', "s1");
+      expect(c.isValid).toBe(true);
+      expect(c.evaluation?.error).toBeNull();
+      expect(c.evaluation?.rawResult).toBe(1);
+    });
+
+    test("bare multi-column glob gradebook_columns('qa-quiz-*') is rejected as a non-scalar list", () => {
+      const r = runExpression(controller, 'gradebook_columns("qa-quiz-*")', "s1");
+      expect(r.isValid).toBe(false);
+      expect(r.evaluation?.error).toMatch(/list of values/i);
+    });
+
+    test("string result expression is rejected as non-numeric", () => {
+      const r = runExpression(controller, '"Pass"', "s1");
+      expect(r.isValid).toBe(false);
+      expect(r.evaluation?.error).toMatch(/numeric score/i);
+    });
+
+    test("expressionPrefix helper functions are visible during score expression evaluation", () => {
+      const r = evaluateForStudent({
+        math: mathjs,
+        gradebookController: controller as unknown as Parameters<typeof evaluateForStudent>[0]["gradebookController"],
+        expression: 'boost(gradebook_columns("qa-quiz-3").score)',
+        studentId: "s1",
+        editingColumnId: null,
+        captureIntermediates: false,
+        expressionPrefix: "boost(x) = x + 2.25"
+      });
+      expect(r.isValid).toBe(true);
+      expect(r.evaluation?.error).toBeNull();
+      expect(r.evaluation?.rawResult).toBe(20);
+    });
+
+    test("broken expressionPrefix surfaces a prefix error instead of silently using partial scope", () => {
+      const r = evaluateForStudent({
+        math: mathjs,
+        gradebookController: controller as unknown as Parameters<typeof evaluateForStudent>[0]["gradebookController"],
+        expression: "boost(10)",
+        studentId: "s1",
+        editingColumnId: null,
+        captureIntermediates: false,
+        expressionPrefix: "boost(x) = x + 2\nunknownPrefixFn()"
+      });
+      expect(r.isValid).toBe(false);
+      expect(r.evaluation?.error).toMatch(/expression prefix error/i);
+    });
+
+    test("assignments('quiz-*') glob uses student's earned column scores when available and validates cleanly", () => {
+      const assignController = createFakeController({
+        columns: [
+          {
+            id: 101,
+            slug: "assignment-quiz-1",
+            name: "Quiz 1",
+            max_score: 10,
+            score_expression: 'assignments("quiz-1")',
+            dependencies: { assignments: [1] }
+          },
+          {
+            id: 102,
+            slug: "assignment-quiz-2",
+            name: "Quiz 2",
+            max_score: 15,
+            score_expression: "assignments('quiz-2')",
+            dependencies: { assignments: [2] }
+          }
+        ],
+        assignments: [
+          { id: 1, slug: "quiz-1", total_points: 10 },
+          { id: 2, slug: "quiz-2", total_points: 15 }
+        ],
+        entries: {
+          s1: {
+            "assignment-quiz-1": { score: 8 },
+            "assignment-quiz-2": { score: 4 }
+          }
+        }
+      });
+      // Student earned 8 + 4 = 12 (not total_points 10 + 15 = 25).
+      const earned = runExpression(assignController, 'sum(assignments("quiz-*"))', "s1");
+      expect(earned.isValid).toBe(true);
+      expect(earned.evaluation?.error).toBeNull();
+      expect(earned.evaluation?.rawResult).toBe(12);
+
+      // Falls back to total_points when no student entry exists yet.
+      const fallback = runExpression(assignController, 'sum(assignments("quiz-*"))', "s_new");
+      expect(fallback.isValid).toBe(true);
+      expect(fallback.evaluation?.error).toBeNull();
+      expect(fallback.evaluation?.rawResult).toBe(25);
+
+      const bareGlob = runExpression(assignController, 'assignments("quiz-*")', "s1");
+      expect(bareGlob.isValid).toBe(false);
+      expect(bareGlob.evaluation?.error).toMatch(/list of values/i);
+    });
+
+    test("retains the last visible expressionPrefix value when every user statement is semicolon-suppressed", () => {
+      const r = evaluateForStudent({
+        math: mathjs,
+        gradebookController: controller as unknown as Parameters<typeof evaluateForStudent>[0]["gradebookController"],
+        expression: "42;",
+        studentId: "s1",
+        editingColumnId: null,
+        captureIntermediates: false,
+        expressionPrefix: "factor = 2"
+      });
+      expect(r.isValid).toBe(true);
+      expect(r.evaluation?.error).toBeNull();
+      expect(r.evaluation?.rawResult).toBe(2);
+    });
+
+    test("final score validation uses the last visible mathjs statement (ignoring trailing semicolon-suppressed lines)", () => {
+      const ok = runExpression(controller, "42\nx = [1, 2];", "s1");
+      expect(ok.isValid).toBe(true);
+      expect(ok.evaluation?.error).toBeNull();
+      expect(ok.evaluation?.rawResult).toBe(42);
+      expect(ok.evaluation?.result).toBe("42");
+
+      const bad = runExpression(controller, 'gradebook_columns("qa-quiz-*")\nx = 1;', "s1");
+      expect(bad.isValid).toBe(false);
+      expect(bad.evaluation?.error).toMatch(/list of values/i);
+      expect(bad.evaluation?.lineResults[0].kind).toBe("error");
+    });
+  });
 });

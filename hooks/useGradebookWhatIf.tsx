@@ -15,7 +15,8 @@ import {
 } from "@/supabase/functions/gradebook-column-recalculate/expression/shared";
 import {
   addCommonExpressionFunctions,
-  COMMON_CONTEXT_FUNCTIONS
+  COMMON_CONTEXT_FUNCTIONS,
+  extractFinalScore
 } from "@/supabase/functions/gradebook-column-recalculate/expression/commonMathFunctions";
 import type { IncompleteValuesAdvice } from "@/supabase/functions/gradebook-column-recalculate/expression/shared";
 
@@ -377,7 +378,7 @@ class GradebookWhatIfController {
               is_missing: is_missing,
               is_excused: false,
               is_droppable: true,
-              score: score ?? 0,
+              score: score ?? null,
               score_override: null,
               class_id: column.class_id,
               created_at: column.created_at,
@@ -427,8 +428,7 @@ class GradebookWhatIfController {
               }
             }
 
-            // Track not-released values: use pre-coercion `score` (can be undefined)
-            // since ret.score is coerced via `?? 0` and would never be null/undefined.
+            // Track not-released values when the dependency has no score yet.
             if (!ret.released && !ret.is_private && (score === null || score === undefined)) {
               if (!context.incomplete_values) {
                 context.incomplete_values = {};
@@ -530,12 +530,17 @@ class GradebookWhatIfController {
             scope: new Sentry.Scope(),
             class_id: this.gradebookController.class_id
           };
-          let result;
+          let extractedScore: number | null = null;
           let evalError: Error | null = null;
           try {
-            result = instrumented.evaluate({
+            const result = instrumented.evaluate({
               context: context
             });
+            const extracted = extractFinalScore(result);
+            if (extracted.error) {
+              throw new Error(extracted.error);
+            }
+            extractedScore = extracted.score;
           } catch (err) {
             evalError = err instanceof Error ? err : new Error(String(err));
             // Log to Sentry but don't crash the app
@@ -564,14 +569,7 @@ class GradebookWhatIfController {
             scores[policy as "report_only" | "assume_max" | "assume_zero"] = undefined;
             continue;
           }
-          let score: number;
-          if (typeof result === "object" && result !== null && "entries" in result) {
-            const lastEntry = result.entries[result.entries.length - 1];
-            score = Number(lastEntry);
-          } else {
-            score = Number(result);
-          }
-          scores[policy as "report_only" | "assume_max" | "assume_zero"] = score;
+          scores[policy as "report_only" | "assume_max" | "assume_zero"] = extractedScore ?? undefined;
           if (policy === "report_only") {
             const deduped = dedupeIncompleteValues(context.incomplete_values);
             const hasMeaningful =
