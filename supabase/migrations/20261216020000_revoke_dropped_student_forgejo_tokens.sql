@@ -1,10 +1,16 @@
--- D-3: Immediately revoke Forgejo workspace tokens when a student is dropped or loses repository access.
+-- D-3: Immediately revoke Forgejo workspace tokens when a student is dropped or loses repository access,
+-- while preserving two-pass tracking across the 10-minute mint grace window so an in-flight mint can
+-- never be lost.
 --
 -- Previously, forgejo_repo_tokens_to_revoke and claim_forgejo_repo_token_revocation applied the 10-minute
 -- recorded_at grace window unconditionally, which defeated kick_forgejo_reconciler_on_drop() whenever a
--- student was dropped within 10 minutes of opening a workspace. Keep the 10-minute grace window only on
--- idle-workspace expiry (14-day window), never on lost class membership / disabled user_roles / lost repo
--- access. Also tighten forgejo_repo_token_revocable so losing group membership revokes the group repo token.
+-- student was dropped within 10 minutes of opening a workspace. Mirroring forgejo_group_repo_revocations
+-- (20261122140100), a dropped or removed student's token is now revoked immediately on the first pass
+-- (setting first_revoked_at) and swept once more after the 10-minute mint grace expires before the
+-- tracking row is deleted. Idle-workspace expiry (14 days) remains gated by recorded_at.
+
+ALTER TABLE public.forgejo_repo_tokens
+  ADD COLUMN IF NOT EXISTS first_revoked_at timestamptz;
 
 CREATE OR REPLACE FUNCTION public.forgejo_repo_token_revocable(p_user_id uuid, p_repository_id bigint)
 RETURNS boolean
@@ -35,6 +41,21 @@ AS $$
   );
 $$;
 
+CREATE OR REPLACE FUNCTION public.record_forgejo_repo_token(
+  p_user_id uuid,
+  p_repository_id bigint,
+  p_instance_url text
+) RETURNS void
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+  INSERT INTO public.forgejo_repo_tokens AS t (user_id, repository_id, instance_url)
+  VALUES (p_user_id, p_repository_id, p_instance_url)
+  ON CONFLICT (user_id, repository_id, instance_url)
+    DO UPDATE SET recorded_at = now(), first_revoked_at = NULL, revoke_claimed_at = NULL, revoke_claim_id = NULL;
+$$;
+
 CREATE OR REPLACE FUNCTION public.forgejo_repo_tokens_to_revoke(
   p_instance_url text,
   p_stale_minutes integer,
@@ -52,10 +73,14 @@ AS $$
   WHERE t.instance_url = p_instance_url
     AND (t.revoke_claimed_at IS NULL OR t.revoke_claimed_at <= now() - make_interval(mins => p_stale_minutes))
     AND (
-      -- The 10-minute mint grace applies only to idle-workspace expiry, never to dropped students
-      -- or users who have lost access to the repository.
+      -- Idle-workspace expiry (14 days, well past the 10-minute mint grace).
       (t.recorded_at <= now() - interval '10 minutes' AND t.recorded_at <= now() - interval '14 days')
-      OR public.forgejo_repo_token_revocable(t.user_id, t.repository_id)
+      -- Dropped students / lost repo access: revoke immediately on first pass (first_revoked_at IS NULL),
+      -- then sweep once more after the 10-minute mint grace to catch any concurrent in-flight mint.
+      OR (
+        public.forgejo_repo_token_revocable(t.user_id, t.repository_id)
+        AND (t.first_revoked_at IS NULL OR t.recorded_at <= now() - interval '10 minutes')
+      )
     )
   ORDER BY t.revoke_claimed_at ASC NULLS FIRST, t.id
   LIMIT p_limit;
@@ -76,13 +101,46 @@ AS $$
     AND (t.revoke_claimed_at IS NULL OR t.revoke_claimed_at <= now() - make_interval(mins => p_stale_minutes))
     AND (
       (t.recorded_at <= now() - interval '10 minutes' AND t.recorded_at <= now() - interval '14 days')
-      OR public.forgejo_repo_token_revocable(t.user_id, t.repository_id)
+      OR (
+        public.forgejo_repo_token_revocable(t.user_id, t.repository_id)
+        AND (t.first_revoked_at IS NULL OR t.recorded_at <= now() - interval '10 minutes')
+      )
     )
   RETURNING t.revoke_claim_id;
 $$;
 
+-- Called after Forgejo revoked the token(s) for this claim. A revocation past the 10-minute mint grace
+-- deletes the tracking row; an earlier immediate revocation records first_revoked_at and clears the
+-- claim so one more pass runs after the grace window in case a workspace-open mint was in flight.
+CREATE OR REPLACE FUNCTION public.finish_forgejo_repo_token_revocation(
+  p_id bigint,
+  p_claim_id bigint
+) RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  DELETE FROM public.forgejo_repo_tokens t
+  WHERE t.id = p_id
+    AND t.revoke_claim_id = p_claim_id
+    AND t.recorded_at <= now() - interval '10 minutes';
+
+  UPDATE public.forgejo_repo_tokens t
+  SET first_revoked_at = t.revoke_claimed_at,
+      revoke_claimed_at = NULL,
+      revoke_claim_id = NULL
+  WHERE t.id = p_id
+    AND t.revoke_claim_id = p_claim_id;
+END;
+$$;
+
 REVOKE ALL ON FUNCTION public.forgejo_repo_token_revocable(uuid, bigint) FROM public, anon, authenticated;
+REVOKE ALL ON FUNCTION public.record_forgejo_repo_token(uuid, bigint, text) FROM public, anon, authenticated;
 REVOKE ALL ON FUNCTION public.forgejo_repo_tokens_to_revoke(text, integer, integer) FROM public, anon, authenticated;
 REVOKE ALL ON FUNCTION public.claim_forgejo_repo_token_revocation(bigint, integer) FROM public, anon, authenticated;
+REVOKE ALL ON FUNCTION public.finish_forgejo_repo_token_revocation(bigint, bigint) FROM public, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.record_forgejo_repo_token(uuid, bigint, text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.forgejo_repo_tokens_to_revoke(text, integer, integer) TO service_role;
 GRANT EXECUTE ON FUNCTION public.claim_forgejo_repo_token_revocation(bigint, integer) TO service_role;
+GRANT EXECUTE ON FUNCTION public.finish_forgejo_repo_token_revocation(bigint, bigint) TO service_role;

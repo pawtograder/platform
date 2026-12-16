@@ -209,18 +209,20 @@ function isAdminPush(push: RepoPush, adminLogin: string | undefined): boolean {
 }
 
 /**
- * Checks whether a known Forgejo pusher has lost active enrollment in the repository's class
- * (for example, a dropped member pushing to a group repository whose other members remain active).
- * Returns false when the pusher cannot be resolved to a unique `git_accounts` row.
+ * Checks whether a known Forgejo pusher has lost active enrollment in the repository's class, or
+ * is a student who no longer belongs to the repository's group/owner profile (for example, a
+ * former group member pushing before collaborator removal or token revocation completes). Staff
+ * roles are allowed through so existing foreign-staff and staff-test-repo handling still applies.
+ * Returns null when the pusher is allowed or cannot be resolved to a unique `git_accounts` row.
  */
-async function isForgejoPusherInactive(
+async function checkForgejoPusherAccess(
   adminSupabase: SupabaseClient<Database>,
   studentRepo: RepositoryRow,
   pusherName: string,
   forgejoUrl: string | undefined,
   scope: Sentry.Scope
-): Promise<boolean> {
-  if (!pusherName || !forgejoUrl) return false;
+): Promise<"pusher_inactive" | "pusher_not_in_group" | "pusher_not_repo_owner" | null> {
+  if (!pusherName || !forgejoUrl) return null;
   const { data: accounts, error: accountError } = await adminSupabase
     .from("git_accounts")
     .select("user_id")
@@ -233,10 +235,10 @@ async function isForgejoPusherInactive(
     Sentry.captureException(accountError, scope);
     throw accountError;
   }
-  if (!accounts || accounts.length !== 1) return false;
+  if (!accounts || accounts.length !== 1) return null;
   const { data: activeRole, error: roleError } = await adminSupabase
     .from("user_roles")
-    .select("id")
+    .select("id, role, private_profile_id")
     .eq("user_id", accounts[0].user_id)
     .eq("class_id", studentRepo.class_id)
     .eq("disabled", false)
@@ -247,7 +249,27 @@ async function isForgejoPusherInactive(
     Sentry.captureException(roleError, scope);
     throw roleError;
   }
-  return !activeRole;
+  if (!activeRole) return "pusher_inactive";
+  if (activeRole.role === "student") {
+    if (studentRepo.assignment_group_id) {
+      const { data: membership, error: membershipError } = await adminSupabase
+        .from("assignment_groups_members")
+        .select("id")
+        .eq("assignment_group_id", studentRepo.assignment_group_id)
+        .eq("profile_id", activeRole.private_profile_id)
+        .limit(1)
+        .maybeSingle();
+      if (membershipError) {
+        scope.setTag("error_source", "pusher_group_membership_lookup_failed");
+        Sentry.captureException(membershipError, scope);
+        throw membershipError;
+      }
+      if (!membership) return "pusher_not_in_group";
+    } else if (studentRepo.profile_id && activeRole.private_profile_id !== studentRepo.profile_id) {
+      return "pusher_not_repo_owner";
+    }
+  }
+  return null;
 }
 
 /**
@@ -288,12 +310,19 @@ export async function handleForgejoPush(
       );
       return;
     }
-    if (await isForgejoPusherInactive(adminSupabase, studentRepo, push.pusherName, deps.forgejo?.url, scope)) {
+    const pusherAccessDenial = await checkForgejoPusherAccess(
+      adminSupabase,
+      studentRepo,
+      push.pusherName,
+      deps.forgejo?.url,
+      scope
+    );
+    if (pusherAccessDenial) {
       scope.setTag("skipped_reason", "dropped_student_push");
-      scope.setTag("enrollment_check_reason", "pusher_inactive");
+      scope.setTag("enrollment_check_reason", pusherAccessDenial);
       console.log(
         `[forgejo-repo-webhook] Skipping push for ${push.repository}@${push.after}: pusher ${push.pusherName} ` +
-          `does not have an active enrollment in class ${studentRepo.class_id}`
+          `is not authorized for repository ${studentRepo.id} in class ${studentRepo.class_id} (${pusherAccessDenial})`
       );
       return;
     }

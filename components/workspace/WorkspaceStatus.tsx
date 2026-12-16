@@ -310,7 +310,7 @@ export function WorkspaceStatus({
                   Retry
                 </Button>
               )}
-              {state.status === "failed" && state.step === "clone" && state.url && (
+              {state.status === "failed" && state.step === "clone" && state.url && !error && (
                 <Button size="sm" variant="outline" asChild>
                   <a href={state.url} target="_blank" rel="noopener noreferrer">
                     <LuExternalLink />

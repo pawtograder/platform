@@ -715,4 +715,23 @@ describe("WorkspaceStatus", () => {
     expect(await screen.findByRole("button", { name: "Retry" })).toBeEnabled();
     expect(screen.queryByRole("link", { name: /Open workspace/ })).not.toBeInTheDocument();
   });
+
+  it("hides the failed-clone Open workspace link when a visibility refresh fails", async () => {
+    const getStatus = jest
+      .fn()
+      .mockResolvedValueOnce({
+        status: "failed",
+        step: "clone",
+        message: "Git Clone failed: /home/coder/hw1 exists; move it aside and restart the workspace.",
+        url: "https://coder.example/@alex/repo-7"
+      } as WorkspaceState)
+      .mockRejectedValueOnce(new Error("timed out"));
+    renderCard({ getStatus, open: jest.fn() });
+    expect(await screen.findByRole("link", { name: /Open workspace/ })).toBeInTheDocument();
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(screen.queryByRole("link", { name: /Open workspace/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("timed out");
+  });
 });

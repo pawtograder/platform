@@ -899,3 +899,29 @@ Deno.test("handleForgejoPush allows a staff test repo push when the staff role i
   assertEquals(submissions.length, 1);
   assertEquals(submissions[0].opts.actorIsStaffOwner, true);
 });
+
+Deno.test("handleForgejoPush rejects a former group member who is still enrolled in the class", async () => {
+  const t = pushDirectTables(
+    { profile_id: null, assignment_group_id: 55 },
+    { repo_mode: "group" },
+    {
+      assignment_groups_members: [{ assignment_group_id: 55, profile_id: "p1" }],
+      user_roles: [
+        { id: 1, user_id: "u1", class_id: 10, private_profile_id: "p1", role: "student", disabled: false },
+        { id: 2, user_id: "u2", class_id: 10, private_profile_id: "p2", role: "student", disabled: false }
+      ],
+      git_accounts: [
+        { user_id: "u1", provider: "forgejo", instance_url: FORGEJO_URL, login: "alex" },
+        { user_id: "u2", provider: "forgejo", instance_url: FORGEJO_URL, login: "former-member" }
+      ]
+    }
+  );
+  const { client, inserts } = fakeSupabase(t);
+  const { deps, submissions } = pushDirectDeps();
+  const scope = new Sentry.Scope();
+  await handleForgejoPush(client, pushBy("former-member"), scope, deps);
+  assertEquals(inserts, []);
+  assertEquals(submissions, []);
+  assertEquals(scope.getScopeData().tags.skipped_reason, "dropped_student_push");
+  assertEquals(scope.getScopeData().tags.enrollment_check_reason, "pusher_not_in_group");
+});

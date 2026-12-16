@@ -1080,30 +1080,16 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
           );
         }
         if (checkRun.actor_user_id && !checkRun.user_roles) {
-          const { data: disabledRole, error: disabledRoleError } = await adminSupabase
-            .from("user_roles")
-            .select("id")
-            .eq("user_id", checkRun.actor_user_id)
-            .eq("class_id", repoData.class_id)
-            .eq("disabled", true)
-            .limit(1)
-            .maybeSingle();
-          if (disabledRoleError) {
-            Sentry.captureException(disabledRoleError, scope);
-            throw new UserVisibleError(`Failed to verify course enrollment: ${disabledRoleError.message}`);
-          }
-          if (disabledRole) {
-            scope?.setTag("skipped_reason", "dropped_student_submission");
-            scope?.setTag("enrollment_check_reason", "actor_disabled");
-            console.log(
-              `[autograder-create-submission] Rejecting submission for ${repository}@${sha}: actor has a disabled ` +
-                `enrollment in class ${repoData.class_id}`
-            );
-            throw new UserVisibleError(
-              "Cannot create submission: your enrollment in this course is no longer active.",
-              403
-            );
-          }
+          scope?.setTag("skipped_reason", "dropped_student_submission");
+          scope?.setTag("enrollment_check_reason", "actor_inactive");
+          console.log(
+            `[autograder-create-submission] Rejecting submission for ${repository}@${sha}: actor has no active ` +
+              `enrollment in class ${repoData.class_id}`
+          );
+          throw new UserVisibleError(
+            "Cannot create submission: your enrollment in this course is no longer active.",
+            403
+          );
         }
         // Check if it's too late to submit using the lab-aware due date calculation
         console.log(`Timezone: ${timeZone}`);
