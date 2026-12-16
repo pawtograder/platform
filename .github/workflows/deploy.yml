@@ -294,9 +294,16 @@ jobs:
   # `workers` feeds PLAYWRIGHT_WORKERS. Argos merges all 5 shards into a single
   # build via ARGOS_PARALLEL_NONCE / ARGOS_PARALLEL_TOTAL / ARGOS_PARALLEL_INDEX;
   # if you add or remove a matrix entry, update ARGOS_PARALLEL_TOTAL to match.
+  #
+  # Shards do NOT `needs: e2e-build`. They start as soon as the gate passes and
+  # do their own setup (npm ci, Supabase, Playwright browsers, schema, edge
+  # functions) while e2e-build compiles, then block on the `.next` artifact just
+  # before starting the Next.js server ("Wait for the e2e-build artifact"). That
+  # overlap takes ~5 min off the wall clock. If e2e-build fails, every shard
+  # fails at the wait step, and e2e-local still requires e2e-build == success.
   e2e-shard:
-    needs: [gate, e2e-build]
-    if: ${{ needs.gate.result == 'success' && needs.gate.outputs.trusted == 'true' && needs.e2e-build.result == 'success' }}
+    needs: [gate]
+    if: ${{ needs.gate.result == 'success' && needs.gate.outputs.trusted == 'true' }}
     runs-on: pawtograder-e2e-shard
     timeout-minutes: 45
     strategy:
@@ -335,6 +342,8 @@ jobs:
             argos_index: 5
     permissions:
       contents: read
+      # Read-only: lets the wait step poll this run's jobs/artifacts for e2e-build.
+      actions: read
     env:
       # Per-run, per-shard project name so that concurrent jobs or shards running
       # on different refs (or different runners in the same pool) don't clobber
@@ -507,7 +516,7 @@ jobs:
           grep "^project_id" supabase/config.toml
 
       # Kick Supabase off in the background so its container pulls + migration
-      # run overlap with downloading `.next` and `playwright install`.
+      # run overlap with `playwright install` (and with e2e-build, see e2e-shard).
       - name: Start local Supabase (background, fresh)
         run: |
           set -euo pipefail
@@ -562,12 +571,6 @@ jobs:
           nohup bash -c 'npx playwright install --with-deps "$PW_BROWSER" \
             > $RUN_TMP/playwright-install.log 2>&1; \
             echo $? > $RUN_TMP/playwright-install.exitcode' &
-
-      - name: Download compiled Next.js build
-        uses: actions/download-artifact@v4
-        with:
-          name: next-build-${{ github.run_id }}-${{ github.run_attempt }}
-          path: .next
 
       - name: Wait for Playwright install
         run: |
@@ -724,6 +727,38 @@ jobs:
             tail -n 200 $RUN_TMP/edge-functions.log || true
             exit 1
           fi
+
+      # e2e-build runs concurrently with this job's setup (see the comment on
+      # e2e-shard). Block here until its artifact exists; fail fast if it failed.
+      - name: Wait for the e2e-build artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: next-build-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -uo pipefail
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          auth=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json")
+          for i in $(seq 1 180); do
+            if curl -sf "${auth[@]}" "$api/artifacts?name=$ARTIFACT" | jq -e '.total_count > 0' > /dev/null; then
+              echo "artifact $ARTIFACT is ready after ~$((i * 10))s"
+              exit 0
+            fi
+            build=$(curl -sf "${auth[@]}" "$api/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+              | jq -r '.jobs[] | select(.name == "e2e-build") | "\(.status) \(.conclusion)"' || true)
+            case "$build" in
+              "completed success") ;;  # artifact listing can lag the job by a moment
+              completed*) echo "::error::e2e-build finished without success ($build)"; exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "::error::timed out after 30 min waiting for $ARTIFACT"
+          exit 1
+
+      - name: Download compiled Next.js build
+        uses: actions/download-artifact@v4
+        with:
+          name: next-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .next
 
       - name: Start Next.js prod server
         run: |
