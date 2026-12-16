@@ -45,7 +45,7 @@ export type WhatIfGradeValue = {
 export type GradebookWhatIfGradeMap = Record<number, WhatIfGradeValue | undefined>;
 export type GradebookWhatIfIncompleteValuesMap = Record<number, IncompleteValuesAdvice | null>;
 export type GradebookColumnStudentWithMaxScore = Omit<GradebookColumnStudent, "score"> & {
-  score: number;
+  score: number | null;
   max_score: number;
   column_slug: string;
 };
