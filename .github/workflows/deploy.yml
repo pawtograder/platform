@@ -564,16 +564,29 @@ jobs:
       # Background the browser install (~30-45s for a single browser, overlapped
       # with `supabase start`). Intentionally uncached: never write caches from
       # a job that checked out PR code (CodeQL actions/cache-poisoning), and the
-      # single-browser install finishes before `supabase start` anyway.
+      # single-browser install finishes before `supabase start` anyway. Retry up
+      # to 3 times to ride out transient Ubuntu mirror syncs during apt-get update
+      # (`File has unexpected size. Mirror sync in progress?`).
       - name: Install Playwright Browsers (background)
         env:
           PW_BROWSER: ${{ matrix.project }}
         run: |
           set -euo pipefail
-          rm -f $RUN_TMP/playwright-install.exitcode
-          nohup bash -c 'npx playwright install --with-deps "$PW_BROWSER" \
-            > $RUN_TMP/playwright-install.log 2>&1; \
-            echo $? > $RUN_TMP/playwright-install.exitcode' &
+          rm -f "$RUN_TMP/playwright-install.exitcode"
+          nohup bash -c '
+            set -uo pipefail
+            for attempt in 1 2 3; do
+              echo "=== playwright install attempt ${attempt}/3 ($PW_BROWSER) ==="
+              if npx playwright install --with-deps "$PW_BROWSER"; then
+                echo 0 > "${RUN_TMP}/playwright-install.exitcode"
+                exit 0
+              fi
+              echo "playwright install failed on attempt ${attempt}; retrying in $((attempt * 5))s"
+              sleep $((attempt * 5))
+            done
+            echo 1 > "${RUN_TMP}/playwright-install.exitcode"
+            exit 1
+          ' > "$RUN_TMP/playwright-install.log" 2>&1 &
 
       - name: Wait for Playwright install
         run: |
