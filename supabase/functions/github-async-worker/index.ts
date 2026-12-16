@@ -992,7 +992,7 @@ export async function processEnvelope(
   try {
     // THE ALLOCATOR MIRRORS THIS RESOLVER, so the two lists have to stay in step. `v_org_expr` in
     // pgmq_public.claim_org_slot_and_read (latest definition:
-    // supabase/migrations/20261022120100_assignment_repo_setup.sql) resolves the same ten methods to
+    // supabase/migrations/20261215010100_assignment_repo_setup.sql) resolves the same ten methods to
     // the same org, because the per-org slot budget has to be charged to the org the handler below
     // is going to call. Adding a method here, or changing where one of them reads its org from,
     // means editing that expression in a migration too; drift shows up as an '(unknown-method)'
