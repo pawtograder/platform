@@ -37,6 +37,42 @@ type StudentOption = { value: string; label: string };
 const filterByName = createFilter<StudentOption>({ stringify: (option) => option.label });
 
 const POLL_MS = 4000;
+const SUBMISSIONS_PAGE_SIZE = 1000;
+
+/**
+ * Fetches all active individual submissions for an assignment in bounded pages, returning a map of
+ * profile_id -> submission.id. Shared between ExamScansPage (so multiple batches share one lookup)
+ * and standalone MatchReview instances.
+ */
+export async function fetchActiveIndividualSubmissions(
+  supabase: ReturnType<typeof createClient>,
+  classId: number,
+  assignmentId: number,
+  shouldContinue?: () => boolean
+): Promise<{ data: Map<string, number> | null; error: string | null }> {
+  const next = new Map<string, number>();
+  let from = 0;
+  while (true) {
+    const { data, error } = await supabase
+      .from("submissions")
+      .select("id, profile_id")
+      .eq("class_id", classId)
+      .eq("assignment_id", assignmentId)
+      .eq("is_active", true)
+      .is("assignment_group_id", null)
+      .order("id", { ascending: true })
+      .range(from, from + SUBMISSIONS_PAGE_SIZE - 1);
+    if (shouldContinue && !shouldContinue()) return { data: null, error: null };
+    if (error) return { data: null, error: error.message };
+    const page = (data ?? []) as Array<{ id: number; profile_id: string | null }>;
+    for (const s of page) {
+      if (s.profile_id) next.set(s.profile_id, s.id);
+    }
+    if (page.length < SUBMISSIONS_PAGE_SIZE) break;
+    from += SUBMISSIONS_PAGE_SIZE;
+  }
+  return { data: next, error: null };
+}
 
 type Filterable<Q> = { eq(column: string, value: string): Q; is(column: string, value: null): Q };
 /**
@@ -51,27 +87,56 @@ function asShown<Q extends Filterable<Q>>(query: Q, column: string, value: strin
 export default function MatchReview({
   batchId,
   classId,
+  assignmentId,
   batchStatus,
+  sharedActiveSubmissions,
+  sharedActiveSubmissionsError,
+  sharedActiveSubmissionsReady,
+  onReloadActiveSubmissions,
   onBatchChanged
 }: {
   batchId: number;
   classId: number;
+  /** Assignment id for checking whether a matched student already has an active submission. */
+  assignmentId?: number;
   /** The parent's exam_scan_batches.status for this batch; rows reload whenever it changes. */
   batchStatus: string;
+  /** Optional shared assignment-level active submissions map owned by the parent Scans page. */
+  sharedActiveSubmissions?: Map<string, number>;
+  /** Error from the parent's shared active submissions lookup, if any. */
+  sharedActiveSubmissionsError?: string | null;
+  /** Whether the parent's first active-submissions lookup has settled (succeeded or reported an error). */
+  sharedActiveSubmissionsReady?: boolean;
+  /** Asks the parent to refresh its shared active submissions snapshot. */
+  onReloadActiveSubmissions?: () => Promise<void> | void;
   /** Asks the parent to reload the batch, after something here changed its status. */
   onBatchChanged: () => Promise<void> | void;
 }) {
   const errorRole = useStaffErrorRole();
   const [rows, setRows] = useState<Scanned[]>([]);
   const [roster, setRoster] = useState<RosterStudent[]>([]);
+  const [ownActiveSubmissions, setOwnActiveSubmissions] = useState<Map<string, number>>(() => new Map());
+  const [ownActiveSubmissionsError, setOwnActiveSubmissionsError] = useState<string | null>(null);
+  const [ownActiveSubmissionsReady, setOwnActiveSubmissionsReady] = useState<boolean>(assignmentId === undefined);
+  const usesSharedActiveSubmissions = sharedActiveSubmissions !== undefined;
+  const activeSubmissions = usesSharedActiveSubmissions ? sharedActiveSubmissions : ownActiveSubmissions;
+  const activeSubmissionsError = usesSharedActiveSubmissions
+    ? (sharedActiveSubmissionsError ?? null)
+    : ownActiveSubmissionsError;
+  const activeSubmissionsReady = usesSharedActiveSubmissions
+    ? (sharedActiveSubmissionsReady ?? true)
+    : ownActiveSubmissionsReady;
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
-  // The row (and the student picked on it) waiting for "Confirm anyway" after a name mismatch.
-  // What the instructor is acknowledging: this student for this scanned name. A re-detected name or
-  // another pick needs a new acknowledgment.
-  const [pendingAck, setPendingAck] = useState<{ id: number; profileId: string; detectedName: string | null } | null>(
-    null
-  );
+  // The row (and the student picked on it) waiting for "Confirm anyway" after a name mismatch or
+  // duplicate active submission warning. A re-detected name, another pick, or a newly-discovered
+  // active submission needs a new acknowledgment.
+  const [pendingAck, setPendingAck] = useState<{
+    id: number;
+    profileId: string;
+    detectedName: string | null;
+    existingSubmissionId: number | null;
+  } | null>(null);
   const confirmButtons = useRef(new Map<number, HTMLButtonElement>());
   const scanSeq = useRef(0);
   const [scanView, setScanView] = useState<{ examIndex: number; url: string | null; error: string | null } | null>(
@@ -97,23 +162,63 @@ export default function MatchReview({
     };
   }, []);
 
+  const activeSubInFlight = useRef<Promise<void> | null>(null);
+  const loadActiveSubmissions = useCallback(async () => {
+    if (usesSharedActiveSubmissions) {
+      await onReloadActiveSubmissions?.();
+      return;
+    }
+    if (assignmentId === undefined) return;
+    if (activeSubInFlight.current) return activeSubInFlight.current;
+    const task = (async () => {
+      const { data, error } = await fetchActiveIndividualSubmissions(
+        createClient(),
+        classId,
+        assignmentId,
+        () => mounted.current
+      );
+      if (!mounted.current) return;
+      if (error) {
+        // Keep the last snapshot so an intermittent failure does not drop known warnings;
+        // surface the error and let the poll loop retry.
+        setOwnActiveSubmissionsError(error);
+        setOwnActiveSubmissionsReady(true);
+        return;
+      }
+      if (data) {
+        setOwnActiveSubmissionsError(null);
+        setOwnActiveSubmissions(data);
+        setOwnActiveSubmissionsReady(true);
+      }
+    })().finally(() => {
+      if (activeSubInFlight.current === task) activeSubInFlight.current = null;
+    });
+    activeSubInFlight.current = task;
+    return task;
+  }, [usesSharedActiveSubmissions, onReloadActiveSubmissions, assignmentId, classId]);
+
   const load = useCallback(async () => {
     const seq = ++loadSeq.current;
     const supabase = createClient();
-    const { data: scanned, error } = await supabase
-      .from("exam_scanned_submissions")
-      .select(
-        "id, exam_id, exam_index, detected_name, detected_sis_id, matched_profile_id, match_confidence, match_status, submission_id, finalized_at"
-      )
-      .eq("batch_id", batchId)
-      .order("exam_index");
+    // When the parent owns the shared active-submission snapshot, let the parent drive automatic
+    // refreshes so mounting N batches does not issue N duplicate assignment-wide queries.
+    const [{ data: scanned, error }] = await Promise.all([
+      supabase
+        .from("exam_scanned_submissions")
+        .select(
+          "id, exam_id, exam_index, detected_name, detected_sis_id, matched_profile_id, match_confidence, match_status, submission_id, finalized_at"
+        )
+        .eq("batch_id", batchId)
+        .order("exam_index"),
+      usesSharedActiveSubmissions ? Promise.resolve() : loadActiveSubmissions()
+    ]);
     if (!mounted.current || seq !== loadSeq.current) return;
     // A failed refresh keeps the last rows instead of emptying the table.
     setRowsError(error ? error.message : null);
     if (error) return;
     setRows((scanned ?? []) as Scanned[]);
     setLoaded(true);
-  }, [batchId]);
+  }, [batchId, usesSharedActiveSubmissions, loadActiveSubmissions]);
 
   // The roster does not change while the page is open, so a successful load is kept and not repeated
   // on every poll. A failed one is retried: by the poll below and by Refresh.
@@ -158,17 +263,23 @@ export default function MatchReview({
   const polling = useRef(false);
   const rowsFailed = rowsError !== null;
   const rosterFailed = rosterError !== null;
+  // When the parent owns the shared snapshot, the parent polls and retries it for all batches.
+  const ownActiveSubFailed = !usesSharedActiveSubmissions && ownActiveSubmissionsError !== null;
   useEffect(() => {
-    if (batchStatus !== "finalizing" && !rowsFailed && !rosterFailed) return;
+    if (batchStatus !== "finalizing" && !rowsFailed && !rosterFailed && !ownActiveSubFailed) return;
     const t = setInterval(() => {
       if (document.visibilityState !== "visible" || polling.current) return;
       polling.current = true;
-      void Promise.all([load(), rosterFailed ? loadRoster() : undefined]).finally(() => {
+      const tasks: Array<Promise<unknown>> = [];
+      if (batchStatus === "finalizing" || rowsFailed) tasks.push(load());
+      else if (ownActiveSubFailed) tasks.push(loadActiveSubmissions());
+      if (rosterFailed) tasks.push(loadRoster());
+      void Promise.all(tasks).finally(() => {
         polling.current = false;
       });
     }, POLL_MS);
     return () => clearInterval(t);
-  }, [batchStatus, load, loadRoster, rowsFailed, rosterFailed]);
+  }, [batchStatus, load, loadActiveSubmissions, loadRoster, rowsFailed, rosterFailed, ownActiveSubFailed]);
 
   const setMatch = useCallback(
     async (id: number, profileId: string | null) => {
@@ -195,9 +306,9 @@ export default function MatchReview({
       }
       if (!data?.length) toaster.error({ title: "This exam changed while you were choosing. Check it again." });
       setPendingAck((p) => (p?.id === id ? null : p));
-      await load();
+      await Promise.all([load(), usesSharedActiveSubmissions ? loadActiveSubmissions() : undefined]);
     },
-    [rows, load]
+    [rows, load, usesSharedActiveSubmissions, loadActiveSubmissions]
   );
 
   // One searchable option list for every row, sorted the way the roster is (#1270).
@@ -250,6 +361,19 @@ export default function MatchReview({
     [rosterName, nameIsAmbiguous]
   );
 
+  // Mirrors enqueue_exam_finalize's duplicate-submission guard: an unfinalized row whose matched
+  // student already has a different active individual submission for this assignment will cause
+  // Create to refuse the entire batch if left confirmed.
+  const existingSubmissionFor = useCallback(
+    (row: Scanned): number | null => {
+      if (row.finalized_at || !row.matched_profile_id) return null;
+      const existingId = activeSubmissions.get(row.matched_profile_id);
+      if (existingId === undefined || existingId === row.submission_id) return null;
+      return existingId;
+    },
+    [activeSubmissions]
+  );
+
   // The prompt on screen, for closePrompt to compare against without a stale closure.
   const activePrompt = useRef<number | null>(null);
   useEffect(() => {
@@ -265,18 +389,40 @@ export default function MatchReview({
   }, []);
 
   const confirm = useCallback(
-    async (id: number, acknowledged?: { profileId: string; detectedName: string | null }) => {
+    async (
+      id: number,
+      acknowledged?: { profileId: string; detectedName: string | null; existingSubmissionId: number | null }
+    ) => {
+      if (!activeSubmissionsReady) return;
       const row = rows.find((r) => r.id === id);
       if (!row?.matched_profile_id) {
         toaster.error({ title: "Pick a student first" });
         return;
       }
-      // A different name on the paper than the student picked needs a second, deliberate click (#1265).
+      const existingSubmissionId = existingSubmissionFor(row);
+      // A different name on the paper than the student picked (#1265), or a student who already
+      // has an active submission for this assignment, needs a second, deliberate click.
       const stillAcknowledged =
-        acknowledged?.profileId === row.matched_profile_id && acknowledged.detectedName === row.detected_name;
-      if (!stillAcknowledged && needsAcknowledgment(row)) {
-        setPendingAck({ id, profileId: row.matched_profile_id, detectedName: row.detected_name });
-        return;
+        acknowledged?.profileId === row.matched_profile_id &&
+        acknowledged.detectedName === row.detected_name &&
+        acknowledged.existingSubmissionId === existingSubmissionId;
+      if (!stillAcknowledged) {
+        if (needsAcknowledgment(row) || existingSubmissionId !== null) {
+          setPendingAck({
+            id,
+            profileId: row.matched_profile_id,
+            detectedName: row.detected_name,
+            existingSubmissionId
+          });
+          return;
+        }
+        if (acknowledged) {
+          // The match changed while the prompt was open to a different student who needs no
+          // warning; refuse to confirm someone other than the student named in the prompt.
+          closePrompt(id);
+          toaster.error({ title: "This exam's match changed. Check it again before confirming." });
+          return;
+        }
       }
       const supabase = createClient();
       // Confirm only what the instructor saw: the student, and the name and SIS id read from the
@@ -302,7 +448,7 @@ export default function MatchReview({
       if (!data?.length) toaster.error({ title: "This exam's match changed. Check it again before confirming." });
       await load();
     },
-    [rows, load, needsAcknowledgment, closePrompt]
+    [rows, load, needsAcknowledgment, existingSubmissionFor, activeSubmissionsReady, closePrompt]
   );
 
   const viewScan = useCallback(async (row: Scanned) => {
@@ -335,10 +481,48 @@ export default function MatchReview({
   }, []);
 
   const skip = useCallback(
-    async (id: number) => {
+    async (id: number, expected?: { profileId: string; existingSubmissionId: number | null }) => {
       const row = rows.find((r) => r.id === id);
       if (!row) return;
+      if (
+        expected &&
+        (row.matched_profile_id !== expected.profileId || existingSubmissionFor(row) !== expected.existingSubmissionId)
+      ) {
+        // The match or duplicate status changed while the duplicate prompt was open; refuse to skip.
+        closePrompt(id);
+        toaster.error({ title: "This exam changed before it was skipped. Check it again." });
+        return;
+      }
       const supabase = createClient();
+      // When skipping from the duplicate-submission prompt, re-verify the earlier submission is
+      // still active in the database before skipping, so a stale cached snapshot cannot cause a
+      // now-valid exam to be skipped after another staff member removed the earlier submission.
+      if (
+        expected?.existingSubmissionId !== null &&
+        expected?.existingSubmissionId !== undefined &&
+        assignmentId !== undefined
+      ) {
+        const { data: liveDup, error: dupErr } = await supabase
+          .from("submissions")
+          .select("id")
+          .eq("id", expected.existingSubmissionId)
+          .eq("class_id", classId)
+          .eq("assignment_id", assignmentId)
+          .eq("profile_id", expected.profileId)
+          .eq("is_active", true)
+          .is("assignment_group_id", null)
+          .maybeSingle();
+        if (dupErr) {
+          toaster.error({ title: "Skip failed", description: dupErr.message });
+          return;
+        }
+        if (!liveDup) {
+          closePrompt(id);
+          toaster.error({ title: "This exam changed before it was skipped. Check it again." });
+          await Promise.all([load(), usesSharedActiveSubmissions ? loadActiveSubmissions() : undefined]);
+          return;
+        }
+      }
       // Same rule as a pick: skip only the exam as it was shown.
       let update = supabase
         .from("exam_scanned_submissions")
@@ -352,9 +536,19 @@ export default function MatchReview({
         return;
       }
       if (!data?.length) toaster.error({ title: "This exam changed before it was skipped. Check it again." });
+      setPendingAck((p) => (p?.id === id ? null : p));
       await load();
     },
-    [rows, load]
+    [
+      rows,
+      load,
+      existingSubmissionFor,
+      closePrompt,
+      assignmentId,
+      classId,
+      usesSharedActiveSubmissions,
+      loadActiveSubmissions
+    ]
   );
 
   const createSubmissions = useCallback(async () => {
@@ -391,6 +585,10 @@ export default function MatchReview({
   // yet it dropped out of this count and left the button disabled with no way to resume.
   const unfinalizedCount = rows.filter((r) => r.match_status === "confirmed" && !r.finalized_at).length;
   const confirmedCount = rows.filter((r) => r.match_status === "confirmed").length;
+  const confirmedDuplicates = useMemo(
+    () => rows.filter((r) => r.match_status === "confirmed" && existingSubmissionFor(r) !== null),
+    [rows, existingSubmissionFor]
+  );
   // The database refuses match edits once the batch is finalizing or completed
   // (exam_scanned_submission_freeze_match), so the page does not offer them either. An errored batch
   // is shown read-only too (#1270): its finalize messages may still be running, and the way back to
@@ -438,9 +636,26 @@ export default function MatchReview({
           sheet that is not a student&apos;s exam.
         </Text>
       )}
+      {confirmedDuplicates.length > 0 && !matchesFrozen && (
+        <Box borderWidth="1px" borderColor="border.error" bg="bg.error" borderRadius="md" p={2.5}>
+          <Text fontSize="sm" color="fg.error">
+            {confirmedDuplicates.length === 1
+              ? `Exam #${confirmedDuplicates[0].exam_index + 1} is confirmed for a student who already has an active submission for this assignment.`
+              : `${confirmedDuplicates.length} confirmed exams are matched to students who already have active submissions for this assignment.`}{" "}
+            Skip the duplicate row(s) or choose a different student before clicking Create, or the whole batch will be
+            refused.
+          </Text>
+        </Box>
+      )}
       {rosterError && (
         <Text fontSize="xs" color="fg.error">
           Couldn&apos;t load the student list ({rosterError}). Retrying; until then no student can be picked.
+        </Text>
+      )}
+      {activeSubmissionsError && (!matchesFrozen || batchStatus === "error") && (
+        <Text fontSize="xs" color="fg.error">
+          Couldn&apos;t check existing submissions ({activeSubmissionsError}). Retrying; duplicate-submission warnings
+          may be incomplete.
         </Text>
       )}
       <Table.Root size="sm" variant="outline">
@@ -454,125 +669,178 @@ export default function MatchReview({
           </Table.Row>
         </Table.Header>
         <Table.Body>
-          {rows.map((r) => (
-            <Table.Row key={r.id}>
-              <Table.Cell>#{r.exam_index + 1}</Table.Cell>
-              <Table.Cell>
-                <Text fontSize="xs">{r.detected_name ?? "—"}</Text>
-                <Text fontSize="xs" color="fg.muted">
-                  SIS: {r.detected_sis_id ?? "—"}
-                </Text>
-                <Button size="2xs" variant="plain" px={0} onClick={() => viewScan(r)}>
-                  View scan
-                </Button>
-              </Table.Cell>
-              <Table.Cell>
-                {r.submission_id ? (
-                  <Badge colorPalette="blue">created</Badge>
-                ) : r.match_status === "confirmed" ? (
-                  <Badge colorPalette="green">confirmed</Badge>
-                ) : r.match_status === "suggested" ? (
-                  <Badge colorPalette="yellow">
-                    suggested{r.match_confidence != null ? ` (${Math.round(r.match_confidence * 100)}%)` : ""}
-                  </Badge>
-                ) : r.match_status === "skipped" ? (
-                  <Badge>skipped</Badge>
-                ) : (
-                  <Badge colorPalette="orange">Needs a student</Badge>
-                )}
-                {r.matched_profile_id && needsAcknowledgment(r) && (
-                  <Text fontSize="xs" color="fg.warning" mt={1}>
-                    Scan: {r.detected_name ? `“${r.detected_name}”` : "no name read"} · Selected: “
-                    {rosterName(r.matched_profile_id) ?? "unknown"}”
-                    {r.match_status === "suggested" && [0.9, 0.5].includes(r.match_confidence ?? -1)
-                      ? " · SIS matched"
-                      : ""}
+          {rows.map((r) => {
+            const existingSubId = existingSubmissionFor(r);
+            return (
+              <Table.Row key={r.id}>
+                <Table.Cell>#{r.exam_index + 1}</Table.Cell>
+                <Table.Cell>
+                  <Text fontSize="xs">{r.detected_name ?? "—"}</Text>
+                  <Text fontSize="xs" color="fg.muted">
+                    SIS: {r.detected_sis_id ?? "—"}
                   </Text>
-                )}
-              </Table.Cell>
-              <Table.Cell>
-                <Box width="220px">
-                  <Select<StudentOption, false>
-                    size="sm"
-                    aria-label={`Student for exam #${r.exam_index + 1}`}
-                    placeholder="Search students…"
-                    isClearable
-                    isDisabled={!!r.submission_id || matchesFrozen}
-                    options={studentOptions}
-                    filterOption={filterByName}
-                    value={
-                      studentOptions.find((o) => o.value === r.matched_profile_id) ??
-                      // Matched to someone not (or not yet) in the roster list: say so, don't look empty.
-                      (r.matched_profile_id
-                        ? { value: r.matched_profile_id, label: "Student not on the roster" }
-                        : null)
-                    }
-                    // Re-choosing the same student would un-confirm the row; ignore it.
-                    onChange={(opt) => {
-                      if ((opt?.value ?? null) !== r.matched_profile_id) void setMatch(r.id, opt?.value ?? null);
-                    }}
-                    // The table cell clips the menu; render it on the page instead.
-                    menuPortalTarget={typeof document === "undefined" ? undefined : document.body}
-                    chakraStyles={{ menuList: (base) => ({ ...base, maxHeight: "240px" }) }}
-                    styles={{ menuPortal: (base) => ({ ...base, zIndex: 2000 }) }}
-                  />
-                </Box>
-              </Table.Cell>
-              <Table.Cell>
-                {pendingAck?.id === r.id ? (
-                  // Keyed on what is being acknowledged: when the row changed under an open prompt and it
-                  // asks again, it remounts, so focus goes back to Cancel instead of staying on
-                  // "Confirm anyway", where one more Enter would accept a name nobody has read.
-                  <Box key={`${pendingAck.profileId}|${pendingAck.detectedName ?? ""}`} role="alert" maxW="260px">
-                    <Text fontSize="xs" mb={1}>
-                      {namesEquivalent(pendingAck.detectedName, rosterName(pendingAck.profileId))
-                        ? `More than one student is named “${rosterName(pendingAck.profileId)}”.`
-                        : `The scan says ${pendingAck.detectedName ? `“${pendingAck.detectedName}”` : "nothing readable"}, not “${rosterName(pendingAck.profileId) ?? "this student"}”.`}{" "}
-                      Check the scan first.
+                  <Button size="2xs" variant="plain" px={0} onClick={() => viewScan(r)}>
+                    View scan
+                  </Button>
+                </Table.Cell>
+                <Table.Cell>
+                  {r.submission_id ? (
+                    <Badge colorPalette="blue">created</Badge>
+                  ) : r.match_status === "confirmed" ? (
+                    <Badge colorPalette="green">confirmed</Badge>
+                  ) : r.match_status === "suggested" ? (
+                    <Badge colorPalette="yellow">
+                      suggested{r.match_confidence != null ? ` (${Math.round(r.match_confidence * 100)}%)` : ""}
+                    </Badge>
+                  ) : r.match_status === "skipped" ? (
+                    <Badge>skipped</Badge>
+                  ) : (
+                    <Badge colorPalette="orange">Needs a student</Badge>
+                  )}
+                  {r.matched_profile_id && needsAcknowledgment(r) && (
+                    <Text fontSize="xs" color="fg.warning" mt={1}>
+                      Scan: {r.detected_name ? `“${r.detected_name}”` : "no name read"} · Selected: “
+                      {rosterName(r.matched_profile_id) ?? "unknown"}”
+                      {r.match_status === "suggested" && [0.9, 0.5].includes(r.match_confidence ?? -1)
+                        ? " · SIS matched"
+                        : ""}
                     </Text>
+                  )}
+                  {existingSubId !== null &&
+                    r.match_status !== "skipped" &&
+                    (!matchesFrozen || (batchStatus === "error" && r.match_status === "confirmed")) && (
+                      <Box mt={1}>
+                        <Badge colorPalette="red" variant="subtle">
+                          Already has submission #{existingSubId}
+                        </Badge>
+                        <Text fontSize="xs" color="fg.error" mt={0.5}>
+                          {matchesFrozen
+                            ? "Retry processing to skip or change this student before creating submissions."
+                            : "Skip this row or pick another student — Create will refuse this batch while confirmed."}
+                        </Text>
+                      </Box>
+                    )}
+                </Table.Cell>
+                <Table.Cell>
+                  <Box width="220px">
+                    <Select<StudentOption, false>
+                      size="sm"
+                      aria-label={`Student for exam #${r.exam_index + 1}`}
+                      placeholder="Search students…"
+                      isClearable
+                      isDisabled={!!r.submission_id || matchesFrozen}
+                      options={studentOptions}
+                      filterOption={filterByName}
+                      value={
+                        studentOptions.find((o) => o.value === r.matched_profile_id) ??
+                        // Matched to someone not (or not yet) in the roster list: say so, don't look empty.
+                        (r.matched_profile_id
+                          ? { value: r.matched_profile_id, label: "Student not on the roster" }
+                          : null)
+                      }
+                      // Re-choosing the same student would un-confirm the row; ignore it.
+                      onChange={(opt) => {
+                        if ((opt?.value ?? null) !== r.matched_profile_id) void setMatch(r.id, opt?.value ?? null);
+                      }}
+                      // The table cell clips the menu; render it on the page instead.
+                      menuPortalTarget={typeof document === "undefined" ? undefined : document.body}
+                      chakraStyles={{ menuList: (base) => ({ ...base, maxHeight: "240px" }) }}
+                      styles={{ menuPortal: (base) => ({ ...base, zIndex: 2000 }) }}
+                    />
+                  </Box>
+                </Table.Cell>
+                <Table.Cell>
+                  {pendingAck?.id === r.id ? (
+                    // Keyed on what is being acknowledged: when the row changed under an open prompt and it
+                    // asks again, it remounts, so focus goes back to Cancel instead of staying on
+                    // "Confirm anyway", where one more Enter would accept a name nobody has read.
+                    <Box
+                      key={`${pendingAck.profileId}|${pendingAck.detectedName ?? ""}|${pendingAck.existingSubmissionId ?? ""}`}
+                      role="alert"
+                      maxW="260px"
+                    >
+                      {(!namesEquivalent(pendingAck.detectedName, rosterName(pendingAck.profileId)) ||
+                        nameIsAmbiguous(rosterName(pendingAck.profileId))) && (
+                        <Text fontSize="xs" mb={1}>
+                          {namesEquivalent(pendingAck.detectedName, rosterName(pendingAck.profileId))
+                            ? `More than one student is named “${rosterName(pendingAck.profileId)}”.`
+                            : `The scan says ${pendingAck.detectedName ? `“${pendingAck.detectedName}”` : "nothing readable"}, not “${rosterName(pendingAck.profileId) ?? "this student"}”.`}{" "}
+                          Check the scan first.
+                        </Text>
+                      )}
+                      {pendingAck.existingSubmissionId !== null && (
+                        <Text fontSize="xs" color="fg.error" mb={1}>
+                          {rosterName(pendingAck.profileId) ?? "This student"} already has an active submission (#
+                          {pendingAck.existingSubmissionId}) for this assignment. Confirming will block Create for the
+                          whole batch until this row is skipped or the earlier submission is removed.
+                        </Text>
+                      )}
+                      <HStack gap={1}>
+                        {/* Cancel comes first, where Confirm was, and has focus: a repeated Enter or the
+                            second click of a double-click on Confirm lands on it, not on the warning. */}
+                        <Button size="xs" variant="ghost" autoFocus onClick={() => closePrompt(r.id)}>
+                          Cancel
+                        </Button>
+                        {pendingAck.existingSubmissionId !== null && (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={!!r.submission_id || matchesFrozen}
+                            onClick={() =>
+                              skip(r.id, {
+                                profileId: pendingAck.profileId,
+                                existingSubmissionId: pendingAck.existingSubmissionId
+                              })
+                            }
+                          >
+                            Skip
+                          </Button>
+                        )}
+                        <Button
+                          size="xs"
+                          colorPalette="orange"
+                          disabled={!!r.submission_id || matchesFrozen || !activeSubmissionsReady}
+                          onClick={() => confirm(r.id, pendingAck)}
+                        >
+                          Confirm anyway
+                        </Button>
+                      </HStack>
+                    </Box>
+                  ) : (
                     <HStack gap={1}>
-                      {/* Cancel comes first, where Confirm was, and has focus: a repeated Enter or the
-                          second click of a double-click on Confirm lands on it, not on the warning. */}
-                      <Button size="xs" variant="ghost" autoFocus onClick={() => closePrompt(r.id)}>
-                        Cancel
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        ref={(el: HTMLButtonElement | null) => {
+                          if (el) confirmButtons.current.set(r.id, el);
+                          else confirmButtons.current.delete(r.id);
+                        }}
+                        onClick={() => confirm(r.id)}
+                        disabled={!!r.submission_id || matchesFrozen || !activeSubmissionsReady}
+                      >
+                        Confirm
                       </Button>
                       <Button
                         size="xs"
-                        colorPalette="orange"
+                        variant="ghost"
+                        onClick={() =>
+                          skip(
+                            r.id,
+                            existingSubId !== null && r.matched_profile_id
+                              ? { profileId: r.matched_profile_id, existingSubmissionId: existingSubId }
+                              : undefined
+                          )
+                        }
                         disabled={!!r.submission_id || matchesFrozen}
-                        onClick={() => confirm(r.id, pendingAck)}
                       >
-                        Confirm anyway
+                        Skip
                       </Button>
                     </HStack>
-                  </Box>
-                ) : (
-                  <HStack gap={1}>
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      ref={(el: HTMLButtonElement | null) => {
-                        if (el) confirmButtons.current.set(r.id, el);
-                        else confirmButtons.current.delete(r.id);
-                      }}
-                      onClick={() => confirm(r.id)}
-                      disabled={!!r.submission_id || matchesFrozen}
-                    >
-                      Confirm
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      onClick={() => skip(r.id)}
-                      disabled={!!r.submission_id || matchesFrozen}
-                    >
-                      Skip
-                    </Button>
-                  </HStack>
-                )}
-              </Table.Cell>
-            </Table.Row>
-          ))}
+                  )}
+                </Table.Cell>
+              </Table.Row>
+            );
+          })}
         </Table.Body>
       </Table.Root>
       <Flex>

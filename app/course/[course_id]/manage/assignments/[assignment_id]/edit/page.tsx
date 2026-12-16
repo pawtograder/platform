@@ -123,6 +123,15 @@ export default function EditAssignment() {
           values.max_group_size = null;
           values.allow_student_formed_groups = false;
           values.group_formation_deadline = null;
+          values.repo_mode = "none";
+          values.submission_mode = "push";
+          values.allow_not_graded_submissions = false;
+          values.show_leaderboard = false;
+          values.enable_repo_analytics = false;
+        }
+        if (editedType === "exam") {
+          values.max_late_tokens = 0;
+          values.require_tokens_before_due_date = true;
         }
         const isNoRepo = values.repo_mode === "none" || values.repo_mode === "no_submission";
         if (isNoRepo) {

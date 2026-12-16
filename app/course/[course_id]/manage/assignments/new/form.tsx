@@ -1042,11 +1042,20 @@ export default function AssignmentForm({
     register,
     control,
     watch,
+    clearErrors,
     // refineCore: {
     //     onFinish
     // },
     formState: { errors }
   } = form;
+
+  const assignmentType = ((watch("assignment_type") as string | undefined) || "code") as
+    | "code"
+    | "quiz"
+    | "exam"
+    | "survey";
+  const isCode = assignmentType === "code";
+  const isPaperExam = assignmentType === "exam";
 
   const { role: classRole } = useClassProfiles();
   const course = classRole.classes;
@@ -1104,6 +1113,37 @@ export default function AssignmentForm({
       firstInvalid?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
   }, []);
+
+  // Clear stale validation errors on fields hidden by the current assignment type without
+  // wiping their values, so switching code -> exam -> code preserves what the instructor typed.
+  useEffect(() => {
+    if (!isCode) {
+      clearErrors([
+        "group_config",
+        "min_group_size",
+        "max_group_size",
+        "allow_student_formed_groups",
+        "group_formation_deadline",
+        "repo_mode",
+        "source_assignment_id",
+        "has_autograder",
+        "protect_block_force_push",
+        "protect_require_pull_request",
+        "protect_required_reviewers",
+        "submission_mode",
+        "upstream_base_branch",
+        "pr_identification",
+        "pr_branch_convention",
+        "require_pr_open",
+        "allow_not_graded_submissions",
+        "show_leaderboard",
+        "enable_repo_analytics"
+      ]);
+    }
+    if (isPaperExam) {
+      clearErrors(["max_late_tokens", "require_tokens_before_due_date", "release_date"]);
+    }
+  }, [isCode, isPaperExam, clearErrors]);
 
   // Keep checkbox state synced with form value
   useEffect(() => {
@@ -1252,9 +1292,11 @@ export default function AssignmentForm({
               <CardHeader>
                 <CardTitle>Schedule</CardTitle>
                 <Text fontSize="sm" color="fg.muted">
-                  When students can see and submit the assignment, including optional lab-based due dates. All times are
-                  in <strong>{course.time_zone}</strong> — students see this time zone by default, or times converted to
-                  their own local time.
+                  {isPaperExam
+                    ? "When students can see the exam and when it takes place."
+                    : "When students can see and submit the assignment, including optional lab-based due dates."}{" "}
+                  All times are in <strong>{course.time_zone}</strong> — students see this time zone by default, or
+                  times converted to their own local time.
                 </Text>
               </CardHeader>
               <CardBody gap="5px">
@@ -1262,7 +1304,13 @@ export default function AssignmentForm({
                   <Field
                     orientation="horizontal"
                     label="Release date"
-                    helperText="Date that students can see the assignment. Student repositories will be created at the release date. Ensure all handout materials are in place before this time."
+                    helperText={
+                      isCode
+                        ? "Date that students can see the assignment. Student repositories will be created at the release date. Ensure all handout materials are in place before this time."
+                        : isPaperExam
+                          ? "Date that students can see the exam. Past dates are allowed for exams already administered on paper."
+                          : "Date that students can see the assignment."
+                    }
                     errorText={errors.release_date?.message?.toString()}
                     invalid={errors.release_date ? true : false}
                     required={true}
@@ -1278,8 +1326,10 @@ export default function AssignmentForm({
                           // Report an unparseable value as such, rather than as "must be in the
                           // future", which sends the instructor looking for the wrong problem.
                           if (!selected) return "Enter a valid date and time";
-                          // Only enforce future date requirement when creating new assignments
-                          if (!isEditing) {
+                          // Enforce future release date when creating new non-exam assignments.
+                          // Paper exams are administered on paper and often recorded after the fact (#1272).
+                          const currentType = (form.getValues("assignment_type") as string | undefined) || "code";
+                          if (!isEditing && currentType !== "exam") {
                             return (
                               selected.getTime() > TZDate.tz(timezone).getTime() || "Release date must be in the future"
                             );
@@ -1292,7 +1342,7 @@ export default function AssignmentForm({
                         return (
                           <Input
                             type="datetime-local"
-                            min={isEditing ? undefined : minReleaseLocal}
+                            min={isEditing || isPaperExam ? undefined : minReleaseLocal}
                             value={localValue || ""}
                             onChange={field.onChange}
                             onBlur={field.onBlur}
@@ -1360,7 +1410,11 @@ export default function AssignmentForm({
                   <Field
                     orientation="horizontal"
                     label="Due date"
-                    helperText="No submissions accepted after this time unless late submissions are allowed"
+                    helperText={
+                      isPaperExam
+                        ? "Date and time of the exam (shown to students on the course schedule)."
+                        : "No submissions accepted after this time unless late submissions are allowed"
+                    }
                     errorText={errors.due_date?.message?.toString()}
                     invalid={errors.due_date ? true : false}
                     required={true}
@@ -1390,86 +1444,103 @@ export default function AssignmentForm({
                 <LabDueDateSubform form={form} />
               </CardBody>
             </CardRoot>
-            <CardRoot>
-              <CardHeader>
-                <CardTitle>Late submissions</CardTitle>
-                <Text fontSize="sm" color="fg.muted">
-                  How work submitted after the due date is handled — late tokens and ungraded late submissions.{" "}
-                  <Link href="https://docs.pawtograder.com/staff/assignments/configuration#late-tokens" target="_blank">
-                    Read the documentation
-                  </Link>
-                  .
-                </Text>
-              </CardHeader>
-              <CardBody gap="5px">
-                {classLateTokensPerStudent === 0 && maxLateTokens > 0 && (
-                  <Alert status="warning" title="Students in this course have no late tokens" mb={2}>
-                    <Text>
-                      Late Tokens Per Student is set to 0 for this course, so students cannot use a late token on this
-                      assignment. Max late tokens only limits how many of their course-wide tokens a student may spend
-                      here; it does not give them any.
-                      {requireTokensBeforeDueDate
-                        ? ""
-                        : " Pushes after the deadline will be rejected instead of automatically applying a token."}{" "}
-                      Set the allotment under{" "}
-                      <Link href={`/course/${course.id}/manage/course/due-date-extensions`}>
-                        Course Settings → Due Date Extensions
-                      </Link>
-                      .
-                    </Text>
-                  </Alert>
-                )}
-                <Fieldset.Content>
-                  <Field
-                    orientation="horizontal"
-                    label="Max late tokens"
-                    helperText="The maximum number of late tokens a student can use for this assignment (0 means no late tokens are allowed)"
-                    invalid={!!errors.max_late_tokens}
-                    errorText={errors.max_late_tokens?.message?.toString()}
-                  >
-                    <Input
-                      type="number"
-                      defaultValue={0}
-                      {...register("max_late_tokens", {
-                        required: false,
-                        min: { value: 0, message: "Max late tokens must be at least 0" },
-                        validate: (value) =>
-                          !form.getValues("require_tokens_before_due_date") && (!value || value <= 0)
-                            ? "Max late tokens must be greater than 0 when 'Require students to apply late tokens before the original due date' is unchecked"
-                            : undefined
-                      })}
-                    />
-                  </Field>
-                </Fieldset.Content>
-                <Fieldset.Content>
-                  <Field helperText="When checked, students must apply late tokens manually before the original due date. When unchecked, a late token is applied automatically when a student submits after the deadline.">
-                    <Checkbox.Root {...register("require_tokens_before_due_date")} checked={requireTokensBeforeDueDate}>
-                      <Checkbox.HiddenInput />
-                      <Checkbox.Control>
-                        <LuCheck />
-                      </Checkbox.Control>
-                      <Checkbox.Label>
-                        Require students to apply late tokens before the original due date
-                      </Checkbox.Label>
-                    </Checkbox.Root>
-                  </Field>
-                </Fieldset.Content>
-                <Fieldset.Content>
-                  <Field helperText="Allow students to submit after the deadline by including #NOT-GRADED in their commit message. These submissions will not be graded and cannot become active, but students can still see autograder feedback.">
-                    <Checkbox.Root {...register("allow_not_graded_submissions")} checked={allowNotGradedSubmissions}>
-                      <Checkbox.HiddenInput />
-                      <Checkbox.Control>
-                        <LuCheck />
-                      </Checkbox.Control>
-                      <Checkbox.Label>Allow NOT-GRADED submissions after deadline</Checkbox.Label>
-                    </Checkbox.Root>
-                  </Field>
-                </Fieldset.Content>
-              </CardBody>
-            </CardRoot>
-            <GroupConfigurationSubform form={form} timezone={timezone} />
-            <RepositoryConfigurationSubform form={form} />
-            <SubmissionModeSubform form={form} />
+            {!isPaperExam && (
+              <CardRoot>
+                <CardHeader>
+                  <CardTitle>Late submissions</CardTitle>
+                  <Text fontSize="sm" color="fg.muted">
+                    {isCode
+                      ? "How work submitted after the due date is handled — late tokens and ungraded late submissions."
+                      : "How work submitted after the due date is handled using late tokens."}{" "}
+                    <Link
+                      href="https://docs.pawtograder.com/staff/assignments/configuration#late-tokens"
+                      target="_blank"
+                    >
+                      Read the documentation
+                    </Link>
+                    .
+                  </Text>
+                </CardHeader>
+                <CardBody gap="5px">
+                  {classLateTokensPerStudent === 0 && maxLateTokens > 0 && (
+                    <Alert status="warning" title="Students in this course have no late tokens" mb={2}>
+                      <Text>
+                        Late Tokens Per Student is set to 0 for this course, so students cannot use a late token on this
+                        assignment. Max late tokens only limits how many of their course-wide tokens a student may spend
+                        here; it does not give them any.
+                        {requireTokensBeforeDueDate
+                          ? ""
+                          : isCode
+                            ? " Pushes after the deadline will be rejected instead of automatically applying a token."
+                            : " Submissions after the deadline will be rejected instead of automatically applying a token."}{" "}
+                        Set the allotment under{" "}
+                        <Link href={`/course/${course.id}/manage/course/due-date-extensions`}>
+                          Course Settings → Due Date Extensions
+                        </Link>
+                        .
+                      </Text>
+                    </Alert>
+                  )}
+                  <Fieldset.Content>
+                    <Field
+                      orientation="horizontal"
+                      label="Max late tokens"
+                      helperText="The maximum number of late tokens a student can use for this assignment (0 means no late tokens are allowed)"
+                      invalid={!!errors.max_late_tokens}
+                      errorText={errors.max_late_tokens?.message?.toString()}
+                    >
+                      <Input
+                        type="number"
+                        defaultValue={0}
+                        {...register("max_late_tokens", {
+                          required: false,
+                          min: { value: 0, message: "Max late tokens must be at least 0" },
+                          validate: (value) =>
+                            !form.getValues("require_tokens_before_due_date") && (!value || value <= 0)
+                              ? "Max late tokens must be greater than 0 when 'Require students to apply late tokens before the original due date' is unchecked"
+                              : undefined
+                        })}
+                      />
+                    </Field>
+                  </Fieldset.Content>
+                  <Fieldset.Content>
+                    <Field helperText="When checked, students must apply late tokens manually before the original due date. When unchecked, a late token is applied automatically when a student submits after the deadline.">
+                      <Checkbox.Root
+                        {...register("require_tokens_before_due_date")}
+                        checked={requireTokensBeforeDueDate}
+                      >
+                        <Checkbox.HiddenInput />
+                        <Checkbox.Control>
+                          <LuCheck />
+                        </Checkbox.Control>
+                        <Checkbox.Label>
+                          Require students to apply late tokens before the original due date
+                        </Checkbox.Label>
+                      </Checkbox.Root>
+                    </Field>
+                  </Fieldset.Content>
+                  {isCode && (
+                    <Fieldset.Content>
+                      <Field helperText="Allow students to submit after the deadline by including #NOT-GRADED in their commit message. These submissions will not be graded and cannot become active, but students can still see autograder feedback.">
+                        <Checkbox.Root
+                          {...register("allow_not_graded_submissions")}
+                          checked={allowNotGradedSubmissions}
+                        >
+                          <Checkbox.HiddenInput />
+                          <Checkbox.Control>
+                            <LuCheck />
+                          </Checkbox.Control>
+                          <Checkbox.Label>Allow NOT-GRADED submissions after deadline</Checkbox.Label>
+                        </Checkbox.Root>
+                      </Field>
+                    </Fieldset.Content>
+                  )}
+                </CardBody>
+              </CardRoot>
+            )}
+            {isCode && <GroupConfigurationSubform form={form} timezone={timezone} />}
+            {isCode && <RepositoryConfigurationSubform form={form} />}
+            {isCode && <SubmissionModeSubform form={form} />}
             <SelfEvaluationSubform form={form} timezone={timezone} />
             <CardRoot>
               <Accordion.Root
@@ -1482,7 +1553,9 @@ export default function AssignmentForm({
                     <Box flex="1" textAlign="left">
                       <CardTitle>Advanced settings</CardTitle>
                       <Text fontSize="sm" color="fg.muted">
-                        Regrade deadline, anonymous grading, leaderboard, repository analytics
+                        {isCode
+                          ? "Regrade deadline, anonymous grading, leaderboard, repository analytics"
+                          : "Regrade deadline, anonymous grading"}
                       </Text>
                     </Box>
                     <Accordion.ItemIndicator />
@@ -1535,53 +1608,57 @@ export default function AssignmentForm({
                           />
                         </Field>
                       </Fieldset.Content>
-                      <Fieldset.Content>
-                        <Field helperText="When enabled, students can see a leaderboard showing top autograder scores using pseudonyms.">
-                          <Controller
-                            name="show_leaderboard"
-                            control={control}
-                            render={({ field }) => (
-                              <Checkbox.Root
-                                checked={field.value || false}
-                                onCheckedChange={(checked) => field.onChange(!!checked.checked)}
-                              >
-                                <Checkbox.HiddenInput />
-                                <Checkbox.Control>
-                                  <LuCheck />
-                                </Checkbox.Control>
-                                <Checkbox.Label>Show autograder leaderboard to students</Checkbox.Label>
-                              </Checkbox.Root>
-                            )}
-                          />
-                        </Field>
-                      </Fieldset.Content>
-                      <Fieldset.Content>
-                        <Field
-                          helperText={
-                            forgejoSetting.disabled
-                              ? FORGEJO_UNSUPPORTED_SETTINGS.enable_repo_analytics
-                              : "When enabled, GitHub repository analytics (commits, PRs, issues, comments) will be collected and visible to graders/instructors on each submission."
-                          }
-                        >
-                          <Controller
-                            name="enable_repo_analytics"
-                            control={control}
-                            render={({ field }) => (
-                              <Checkbox.Root
-                                checked={!forgejoSetting.forceOff && (field.value || false)}
-                                disabled={forgejoSetting.disabled}
-                                onCheckedChange={(checked) => field.onChange(!!checked.checked)}
-                              >
-                                <Checkbox.HiddenInput />
-                                <Checkbox.Control>
-                                  <LuCheck />
-                                </Checkbox.Control>
-                                <Checkbox.Label>Enable repository analytics</Checkbox.Label>
-                              </Checkbox.Root>
-                            )}
-                          />
-                        </Field>
-                      </Fieldset.Content>
+                      {isCode && (
+                        <>
+                          <Fieldset.Content>
+                            <Field helperText="When enabled, students can see a leaderboard showing top autograder scores using pseudonyms.">
+                              <Controller
+                                name="show_leaderboard"
+                                control={control}
+                                render={({ field }) => (
+                                  <Checkbox.Root
+                                    checked={field.value || false}
+                                    onCheckedChange={(checked) => field.onChange(!!checked.checked)}
+                                  >
+                                    <Checkbox.HiddenInput />
+                                    <Checkbox.Control>
+                                      <LuCheck />
+                                    </Checkbox.Control>
+                                    <Checkbox.Label>Show autograder leaderboard to students</Checkbox.Label>
+                                  </Checkbox.Root>
+                                )}
+                              />
+                            </Field>
+                          </Fieldset.Content>
+                          <Fieldset.Content>
+                            <Field
+                              helperText={
+                                forgejoSetting.disabled
+                                  ? FORGEJO_UNSUPPORTED_SETTINGS.enable_repo_analytics
+                                  : "When enabled, GitHub repository analytics (commits, PRs, issues, comments) will be collected and visible to graders/instructors on each submission."
+                              }
+                            >
+                              <Controller
+                                name="enable_repo_analytics"
+                                control={control}
+                                render={({ field }) => (
+                                  <Checkbox.Root
+                                    checked={!forgejoSetting.forceOff && (field.value || false)}
+                                    disabled={forgejoSetting.disabled}
+                                    onCheckedChange={(checked) => field.onChange(!!checked.checked)}
+                                  >
+                                    <Checkbox.HiddenInput />
+                                    <Checkbox.Control>
+                                      <LuCheck />
+                                    </Checkbox.Control>
+                                    <Checkbox.Label>Enable repository analytics</Checkbox.Label>
+                                  </Checkbox.Root>
+                                )}
+                              />
+                            </Field>
+                          </Fieldset.Content>
+                        </>
+                      )}
                     </Box>
                   </Accordion.ItemContent>
                 </Accordion.Item>

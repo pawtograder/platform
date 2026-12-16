@@ -10,7 +10,7 @@ import { Badge, Box, Button, Heading, HStack, Input, Spinner, Text, VStack } fro
 import NextLink from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import MatchReview from "../MatchReview";
+import MatchReview, { fetchActiveIndividualSubmissions } from "../MatchReview";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
@@ -21,6 +21,14 @@ const POLL_MS = 4000;
 /** exam_scan_batches.error as lib/exam/examClient.ts writes it when pages failed to upload. */
 function isIncompleteUpload(b: Batch) {
   return b.status === "error" && (b.error ?? "").startsWith("incomplete upload");
+}
+
+function isReviewableBatch(b: Batch) {
+  return b.status === "review" || (b.status === "error" && !isIncompleteUpload(b));
+}
+
+function needsDuplicateCheck(b: Batch) {
+  return b.status === "finalizing" || isReviewableBatch(b);
 }
 
 function ExamScansPageContent() {
@@ -37,12 +45,16 @@ function ExamScansPageContent() {
   // Pages with OCR done, per batch that is reading pages.
   const [pagesRead, setPagesRead] = useState<Record<number, number>>({});
   const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [activeSubmissions, setActiveSubmissions] = useState<Map<string, number>>(() => new Map());
+  const [activeSubmissionsError, setActiveSubmissionsError] = useState<string | null>(null);
+  const [activeSubmissionsReady, setActiveSubmissionsReady] = useState(false);
   const [processingId, setProcessingId] = useState<number | null>(null);
   const processingRef = useRef(false);
   const fileRef = useRef<HTMLInputElement>(null);
   // Only the latest load may write state: a slow poll response must not overwrite a newer one,
   // and nothing may write after the page unmounts.
   const loadSeq = useRef(0);
+  const activeSubInFlight = useRef<Promise<void> | null>(null);
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
@@ -51,43 +63,84 @@ function ExamScansPageContent() {
     };
   }, []);
 
-  const loadBatches = useCallback(async (exam: number) => {
-    const seq = ++loadSeq.current;
-    const supabase = createClient();
-    const { data, error } = await supabase
-      .from("exam_scan_batches")
-      .select("id, status, total_pages, pages_per_exam, error")
-      .eq("exam_id", exam)
-      .order("id", { ascending: false });
-    if (!mounted.current || seq !== loadSeq.current) return;
-    if (error) {
-      // Keep the last list on screen; say that it may be stale instead of toasting every poll.
-      setRefreshError(error.message);
-      return;
-    }
-    const loaded = (data ?? []) as Batch[];
-    // Same check the match step waits on (exam-async-worker doMatch): a page is read once ocr_data is set.
-    const counts = await Promise.all(
-      loaded
-        .filter((b) => b.status === "ocr")
-        .map(async (b) => {
-          const { count, error: countError } = await supabase
-            .from("exam_scan_pages")
-            .select("id", { count: "exact", head: true })
-            .eq("batch_id", b.id)
-            .not("ocr_data", "is", null);
-          return { id: b.id, count, countError };
-        })
-    );
-    if (!mounted.current || seq !== loadSeq.current) return;
-    const failedCount = counts.find((c) => c.countError)?.countError;
-    setRefreshError(failedCount ? failedCount.message : null);
-    setBatches(loaded);
-    // A count that failed keeps its last value rather than showing a made-up 0.
-    setPagesRead((previous) =>
-      Object.fromEntries(counts.map((c) => [c.id, c.countError ? (previous[c.id] ?? 0) : (c.count ?? 0)]))
-    );
-  }, []);
+  // Coalesce concurrent callers into one in-flight paginated query so neither multiple batches
+  // mounting nor a slow poll tick can spawn redundant queries or supersede an in-flight fetch.
+  const loadActiveSubmissions = useCallback(async () => {
+    if (activeSubInFlight.current) return activeSubInFlight.current;
+    const task = (async () => {
+      const { data, error } = await fetchActiveIndividualSubmissions(
+        createClient(),
+        courseId,
+        assignmentId,
+        () => mounted.current
+      );
+      if (!mounted.current) return;
+      if (error) {
+        setActiveSubmissionsError(error);
+        setActiveSubmissionsReady(true);
+        return;
+      }
+      if (data) {
+        setActiveSubmissionsError(null);
+        setActiveSubmissions(data);
+        setActiveSubmissionsReady(true);
+      }
+    })().finally(() => {
+      if (activeSubInFlight.current === task) activeSubInFlight.current = null;
+    });
+    activeSubInFlight.current = task;
+    return task;
+  }, [courseId, assignmentId]);
+
+  const loadBatches = useCallback(
+    async (exam: number) => {
+      const seq = ++loadSeq.current;
+      const supabase = createClient();
+      const { data, error } = await supabase
+        .from("exam_scan_batches")
+        .select("id, status, total_pages, pages_per_exam, error")
+        .eq("exam_id", exam)
+        .order("id", { ascending: false });
+      if (!mounted.current || seq !== loadSeq.current) return;
+      if (error) {
+        // Keep the last list on screen; say that it may be stale instead of toasting every poll.
+        setRefreshError(error.message);
+        return;
+      }
+      const loaded = (data ?? []) as Batch[];
+      // Same check the match step waits on (exam-async-worker doMatch): a page is read once ocr_data is set.
+      const counts = await Promise.all(
+        loaded
+          .filter((b) => b.status === "ocr")
+          .map(async (b) => {
+            const { count, error: countError } = await supabase
+              .from("exam_scan_pages")
+              .select("id", { count: "exact", head: true })
+              .eq("batch_id", b.id)
+              .not("ocr_data", "is", null);
+            return { id: b.id, count, countError };
+          })
+      );
+      if (!mounted.current || seq !== loadSeq.current) return;
+      const failedCount = counts.find((c) => c.countError)?.countError;
+      setRefreshError(failedCount ? failedCount.message : null);
+      setBatches(loaded);
+      // A count that failed keeps its last value rather than showing a made-up 0.
+      setPagesRead((previous) =>
+        Object.fromEntries(counts.map((c) => [c.id, c.countError ? (previous[c.id] ?? 0) : (c.count ?? 0)]))
+      );
+      // Keep one assignment-level active-submission snapshot shared by all MatchReview tables on
+      // this page, awaited so the poll guard holds until the paginated lookup completes. Clear any
+      // stale lookup error once no batch needs duplicate checks so completed/incomplete pages stop polling.
+      if (loaded.some(needsDuplicateCheck)) {
+        await loadActiveSubmissions();
+      } else {
+        setActiveSubmissionsError(null);
+        setActiveSubmissionsReady(false);
+      }
+    },
+    [loadActiveSubmissions]
+  );
 
   const load = useCallback(async () => {
     const supabase = createClient();
@@ -119,13 +172,17 @@ function ExamScansPageContent() {
   // A tick is skipped while the previous poll is still out: if each request takes longer than
   // POLL_MS, the next one would supersede it before it lands and nothing would ever update.
   const working = useMemo(() => batches.some((b) => scanBatchStatus(b.status).working), [batches]);
+  const hasReviewableBatches = useMemo(() => batches.some(isReviewableBatch), [batches]);
   // A failed refresh is a reason to keep polling too. Otherwise the page can stop on a stale status
   // it never re-reads: Create queues the work and moves the batch to finalizing, but if the reload
   // after it fails, the page still shows review, polls nothing, and Create stays disabled (#1262).
-  const refreshFailed = refreshError !== null;
+  // Also poll while batches are in review/error so cross-tab finalization updates both batch state
+  // and the shared active-submission snapshot together (avoiding false duplicate warnings if
+  // another staff member finalizes the same batch in another tab).
+  const refreshFailed = refreshError !== null || activeSubmissionsError !== null;
   const polling = useRef(false);
   useEffect(() => {
-    if (!examId || !(working || refreshFailed)) return;
+    if (!examId || !(working || refreshFailed || hasReviewableBatches)) return;
     const refreshIfVisible = () => {
       if (document.visibilityState !== "visible" || polling.current) return;
       polling.current = true;
@@ -139,7 +196,7 @@ function ExamScansPageContent() {
       clearInterval(t);
       document.removeEventListener("visibilitychange", refreshIfVisible);
     };
-  }, [examId, working, refreshFailed, loadBatches]);
+  }, [examId, working, refreshFailed, hasReviewableBatches, loadBatches]);
 
   const onUpload = useCallback(async () => {
     if (!examId) return;
@@ -285,7 +342,12 @@ function ExamScansPageContent() {
                 <MatchReview
                   batchId={b.id}
                   classId={courseId}
+                  assignmentId={assignmentId}
                   batchStatus={b.status}
+                  sharedActiveSubmissions={activeSubmissions}
+                  sharedActiveSubmissionsError={activeSubmissionsError}
+                  sharedActiveSubmissionsReady={activeSubmissionsReady}
+                  onReloadActiveSubmissions={loadActiveSubmissions}
                   onBatchChanged={() => loadBatches(examId)}
                 />
               )}

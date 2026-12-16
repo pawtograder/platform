@@ -26,6 +26,7 @@ export default function NewAssignmentPage() {
   const form = useForm<Assignment>({
     refineCoreProps: { resource: "assignments", action: "create" },
     defaultValues: {
+      assignment_type: "code",
       allow_not_graded_submissions: true,
       permit_empty_submissions: false,
       require_tokens_before_due_date: true,
@@ -66,6 +67,7 @@ export default function NewAssignmentPage() {
           | "exam"
           | "survey";
         const isCode = assignmentType === "code";
+        const isPaperExam = assignmentType === "exam";
         const repoMode = isCode ? getValues("repo_mode") || "template_only_staff" : "none";
         const isNoRepo = repoMode === "none" || repoMode === "no_submission";
         const isPr = isCode && getValues("submission_mode") === "pr";
@@ -217,9 +219,11 @@ export default function NewAssignmentPage() {
               suggested_due_date: values.suggested_due_date || null,
               allow_late: getValues("allow_late"),
               description: getValues("description"),
-              max_late_tokens: getValues("max_late_tokens") || null,
-              require_tokens_before_due_date: getValues("require_tokens_before_due_date") !== false,
-              allow_not_graded_submissions: getValues("allow_not_graded_submissions"),
+              max_late_tokens: isPaperExam ? 0 : Number(getValues("max_late_tokens") || 0),
+              require_tokens_before_due_date: isPaperExam
+                ? true
+                : getValues("require_tokens_before_due_date") !== false,
+              allow_not_graded_submissions: isCode ? getValues("allow_not_graded_submissions") : false,
               permit_empty_submissions: false,
               total_points: getValues("total_points"),
               template_repo: isNoRepo ? null : getValues("template_repo"),
@@ -248,9 +252,9 @@ export default function NewAssignmentPage() {
               min_group_size: isCode ? getValues("min_group_size") || null : null,
               max_group_size: isCode ? getValues("max_group_size") || null : null,
               allow_student_formed_groups: isCode ? getValues("allow_student_formed_groups") : false,
-              enable_repo_analytics: !isForgejo && (getValues("enable_repo_analytics") || false),
+              enable_repo_analytics: isCode && !isForgejo && (getValues("enable_repo_analytics") || false),
               grader_pseudonymous_mode: getValues("grader_pseudonymous_mode") || false,
-              show_leaderboard: getValues("show_leaderboard") || false,
+              show_leaderboard: isCode && (getValues("show_leaderboard") || false),
               minutes_due_after_lab:
                 getValues("minutes_due_after_lab") === null ||
                 getValues("minutes_due_after_lab") === undefined ||
@@ -365,19 +369,34 @@ export default function NewAssignmentPage() {
     [cloudWorkspacesOn, course?.github_org, errorRole, course_id, getValues, mutateAsync, revalidateServerCaches]
   );
   const selectedGitProvider = useSelectedGitProvider(form);
+  const selectedAssignmentType = ((form.watch("assignment_type") as string | undefined) || "code") as
+    | "code"
+    | "quiz"
+    | "exam"
+    | "survey";
   const isForgejoSelected = cloudWorkspacesOn && selectedGitProvider === "forgejo";
   return (
     <Box p={4}>
       <Heading size="lg">Create New Assignment</Heading>
       <Text fontSize="sm" color="fg.muted" maxW="4xl">
-        Create a new programming assignment for your course. Each student will automatically have a{" "}
-        {isForgejoSelected ? "Forgejo" : "GitHub"} repository created for them to submit their work, and a new gradebook
-        column will be created to track grades. After creating the assignment, you will be able to customize the grading
-        configuration further and edit the handout and grader repositories.
-        {isForgejoSelected &&
-          (course?.github_org
-            ? ` The grader repository stays on GitHub and is created in ${course.github_org}.`
-            : " The grader repository stays on GitHub, and you choose it on the Autograder page.")}
+        {selectedAssignmentType === "exam" ? (
+          "Create a new paper exam for your course, and a new gradebook column will be created to track grades. After creating the assignment, you will upload the exam template, define question regions, and upload scanned student exams for OCR and grading."
+        ) : selectedAssignmentType === "quiz" ? (
+          "Create a new in-app quiz or worksheet for your course, and a new gradebook column will be created to track grades. After creating the assignment, you will build questions and configure objective answer keys and grading."
+        ) : selectedAssignmentType === "survey" ? (
+          "Create a new required survey assignment for your course, and a new gradebook column will be created to track grades. After creating the assignment, you will configure and link the survey."
+        ) : (
+          <>
+            Create a new programming assignment for your course. Each student will automatically have a{" "}
+            {isForgejoSelected ? "Forgejo" : "GitHub"} repository created for them to submit their work, and a new
+            gradebook column will be created to track grades. After creating the assignment, you will be able to
+            customize the grading configuration further and edit the handout and grader repositories.
+            {isForgejoSelected &&
+              (course?.github_org
+                ? ` The grader repository stays on GitHub and is created in ${course.github_org}.`
+                : " The grader repository stays on GitHub, and you choose it on the Autograder page.")}
+          </>
+        )}
       </Text>
       <CreateAssignment form={form} onSubmit={onSubmit} />
     </Box>
