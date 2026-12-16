@@ -414,7 +414,18 @@ and Coder (`CODER_OIDC_*`, issuer `https://api.staging.pawtograder.net/auth/v1`)
 Sign-in reaches only existing accounts: the reconciler creates course users,
 and the chart creates the Forgejo admin from `pawtograder-forgejo-admin`.
 Forgejo's `/user/login` follows its only OAuth link unless the page shows an
-error. `?password_login=1` reaches the admin login. The access token hook adds
+error. `?password_login=1` reaches the admin login. Signing out of Pawtograder
+chains through `https://coder.staging.pawtograder.net/pawtograder-signout`
+(Ingress `pawtograder-coder-signout` -> `pawtograder-web`, which revokes Coder's
+session via `POST /api/v2/users/logout` and clears Coder's cookies) and then
+`https://git.staging.pawtograder.net/?pawtograder_signout=1` (handled by
+`header.tmpl` via same-origin `POST /user/logout` with Forgejo's CSRF token)
+before returning to `/sign-in`. Because Forgejo's init container copies `header.tmpl` from
+`pawtograder-forgejo-templates` at pod start, `charts/pawtograder/values.yaml`
+bumps `forgejo.gitea.podAnnotations["pawtograder.net/forgejo-header-template-revision"]`
+when `files/forgejo/header.tmpl` changes so `helm upgrade` rolls Forgejo
+automatically (if you only change `forgejo.signInRedirect` or allowed return
+origins, run `kubectl -n "$NS" rollout restart deploy/pawtograder-forgejo`). The access token hook adds
 `coder_email` for a live client named `Coder` whose redirect ends
 `/api/v2/users/oidc/callback`, and Coder matches a first sign-in by that email.
 `PawtograderExternalSecretNotReady` fires after an ExternalSecret is
