@@ -528,7 +528,15 @@ async function patchRecoveryPendingMarkers(
 }
 
 /** Remove a submission's files (storage blobs first, since the rows are the only record of the keys). */
-async function clearFiles(supabase: SupabaseClient<Database>, submissionId: number) {
+async function clearFiles(supabase: SupabaseClient<Database>, submissionId: number, claim?: RecoveryClaim) {
+  const assertOwned = async () => {
+    if (claim && !(await stillOwnsRecoveryClaim(supabase, claim))) {
+      throw new IngestionOwnershipLostError(
+        `Lost recovery claim on workflow_run_error ${claim.rowId} before clearing files for submission ${submissionId}`
+      );
+    }
+  };
+  await assertOwned();
   const bins = await fetchAll((from, to) =>
     supabase
       .from("submission_files")
@@ -541,9 +549,11 @@ async function clearFiles(supabase: SupabaseClient<Database>, submissionId: numb
   const keys = bins.map((b) => b.storage_key).filter((k): k is string => !!k);
   // Storage remove takes at most 1000 keys per call.
   for (let i = 0; i < keys.length; i += PAGE_SIZE) {
+    await assertOwned();
     const { error } = await supabase.storage.from("submission-files").remove(keys.slice(i, i + PAGE_SIZE));
     if (error) throw error;
   }
+  await assertOwned();
   const { error } = await supabase.from("submission_files").delete().eq("submission_id", submissionId);
   if (error) throw error;
 }
@@ -613,7 +623,7 @@ export async function recoverOne(
     if (hash !== null && ctx.handoutHashes.has(hash)) {
       if (ctx.apply && markerState === EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE) {
         const claim = await claimForRecovery(supabase, sub.id, runId, nowMs);
-        await clearFiles(supabase, sub.id);
+        await clearFiles(supabase, sub.id, claim);
         await releaseRecoveryClaim(supabase, claim, "empty_submission", false);
       }
       return "still_empty";
@@ -622,7 +632,7 @@ export async function recoverOne(
     if (e instanceof SubmissionTooLargeError || e instanceof SubmissionFileTooLargeError) {
       if (ctx.apply && markerState === EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE) {
         const claim = await claimForRecovery(supabase, sub.id, runId, nowMs);
-        await clearFiles(supabase, sub.id);
+        await clearFiles(supabase, sub.id, claim);
         await releaseRecoveryClaim(supabase, claim, "empty_submission", false);
       }
       return "too_large";
@@ -639,7 +649,7 @@ export async function recoverOne(
   const claim = await claimForRecovery(supabase, sub.id, runId, nowMs);
 
   // Leftovers from an interrupted run would collide with the re-ingest.
-  await clearFiles(supabase, sub.id);
+  await clearFiles(supabase, sub.id, claim);
   let isEmpty: boolean | null;
   try {
     ({ isEmpty } = await ingestSubmissionFilesFromZip({
@@ -665,8 +675,9 @@ export async function recoverOne(
     throw e;
   }
   if (isEmpty !== false) {
-    // Still identical to the handout (or the lookup failed): back to a fileless rejection.
-    await clearFiles(supabase, sub.id);
+    // Still identical to the handout (or the lookup failed): back to a fileless rejection, fencing
+    // cleanup against claim expiration so a stalled handout lookup cannot delete a successor's files.
+    await clearFiles(supabase, sub.id, claim);
     await releaseRecoveryClaim(supabase, claim, "empty_submission", false);
     return isEmpty === true ? "still_empty" : "unknown";
   }
