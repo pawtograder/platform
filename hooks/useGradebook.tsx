@@ -372,35 +372,58 @@ export function useReferencedContent(
  * Hook to check if all dependencies of a column have been released
  * Sets up subscriptions to watch for changes in grades and release status
  */
+function collectColumnDependencyGraph(
+  columnId: number,
+  gradebookController: GradebookController
+): { columnIds: number[]; hasAssignmentDependencies: boolean } {
+  const visited = new Set<number>();
+  const dependencies: number[] = [];
+  let hasAssignmentDependencies = false;
+
+  const collectDependencies = (colId: number) => {
+    if (visited.has(colId)) return;
+    visited.add(colId);
+
+    const col = gradebookController.getGradebookColumn(colId);
+    if (!col?.dependencies) return;
+
+    const deps = col.dependencies as GradebookColumnDependencies;
+    if (deps.assignments && deps.assignments.length > 0) {
+      hasAssignmentDependencies = true;
+    }
+    if (deps.gradebook_columns) {
+      for (const depId of deps.gradebook_columns) {
+        dependencies.push(depId);
+        collectDependencies(depId);
+      }
+    }
+  };
+
+  collectDependencies(columnId);
+  return { columnIds: [...new Set(dependencies)], hasAssignmentDependencies };
+}
+
+export function useHasAssignmentDependencies(columnId: number): boolean {
+  const gradebookController = useGradebookController();
+  const columns = gradebookController.gradebook_columns.rows;
+  return useMemo(
+    () => collectColumnDependencyGraph(columnId, gradebookController).hasAssignmentDependencies,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [columnId, gradebookController, columns]
+  );
+}
+
 export function useAreAllDependenciesReleased(columnId: number): boolean {
   const gradebookController = useGradebookController();
   const column = gradebookController.gradebook_columns.rows.find((col) => col.id === columnId);
   const [dependenciesReleased, setDependenciesReleased] = useState(false);
 
-  // Get all dependency column IDs recursively
-  const allDependencyColumnIds = useMemo(() => {
-    const visited = new Set<number>();
-    const dependencies: number[] = [];
-
-    const collectDependencies = (colId: number) => {
-      if (visited.has(colId)) return;
-      visited.add(colId);
-
-      const col = gradebookController.getGradebookColumn(colId);
-      if (!col?.dependencies) return;
-
-      const deps = col.dependencies as GradebookColumnDependencies;
-      if (deps.gradebook_columns) {
-        for (const depId of deps.gradebook_columns) {
-          dependencies.push(depId);
-          collectDependencies(depId);
-        }
-      }
-    };
-
-    collectDependencies(columnId);
-    return [...new Set(dependencies)];
-  }, [columnId, gradebookController]);
+  // Get all dependency column IDs recursively, plus whether any assignment dependencies exist.
+  const { columnIds: allDependencyColumnIds, hasAssignmentDependencies } = useMemo(
+    () => collectColumnDependencyGraph(columnId, gradebookController),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [columnId, gradebookController, column?.dependencies]
+  );
 
   // Function to check all dependencies
   const checkDependencies = useCallback(() => {
@@ -409,21 +432,28 @@ export function useAreAllDependenciesReleased(columnId: number): boolean {
       return;
     }
 
+    // Assignment review release is per-student on submission_reviews, not derivable solely from
+    // gradebook_columns; avoid asserting full release when any assignment dependency is present.
+    if (hasAssignmentDependencies) {
+      setDependenciesReleased(false);
+      return;
+    }
+
     const allReleased = allDependencyColumnIds.every((depId) => {
       const depColumn = gradebookController.getGradebookColumn(depId);
       if (!depColumn) return false;
-      // The column-level flag means the column was released atomically to all students.
-      if (depColumn.released) return true;
-      // Otherwise it may still be released to every student via per-section release, which
-      // deliberately never sets the column-level flag (see set_gradebook_column_students_released).
-      // Derive "released for all" from the per-student rows so the calculated-column badge does
-      // not falsely report "partially visible" when every student can in fact see the value.
+      // Derive "released for all" from the per-student rows whenever rows are present so both
+      // per-section release (column.released=false, all rows true) and per-section unrelease
+      // (column.released=true, some rows false) are reflected accurately.
       const rows = gradebookController.getStudentsForColumn(depId);
-      return rows.length > 0 && rows.every((r) => r.released);
+      if (rows.length > 0) {
+        return rows.every((r) => r.released);
+      }
+      return Boolean(depColumn.released);
     });
 
     setDependenciesReleased(allReleased);
-  }, [column, allDependencyColumnIds, gradebookController]);
+  }, [column, allDependencyColumnIds, hasAssignmentDependencies, gradebookController]);
 
   // Initial check
   useEffect(() => {

@@ -97,10 +97,17 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
   const instructorHasScore = studentGradebookColumn?.score != null || studentGradebookColumn?.score_override != null;
   const hasOverride = studentGradebookColumn?.score_override != null;
   // Student view differs from what staff see: a (non-staff-only) grade the instructor can see but
-  // the student cannot yet, because it is not released to them. A *released* override is NOT a
-  // difference — the student sees the same overridden value (see the scoreAdvice below; issue #499) —
-  // and instructor-only columns are hidden from students entirely (flagged by their own header badge).
-  const studentViewDiffers = canShowGradeFor && !column.instructor_only && !releasedToStudent && instructorHasScore;
+  // the student cannot yet, because it is not released to them. On a normal calculated column,
+  // score_override syncs directly to the public row (sync_private_gradebook_column_student_fields_for_calculated_columns)
+  // and the student gradebook displays it immediately regardless of `released`, so it is NOT hidden.
+  // Instructor-only columns are hidden from students entirely (flagged by their own header badge).
+  const visibleViaCalculatedOverride = Boolean(column.score_expression && !column.instructor_only && hasOverride);
+  const studentViewDiffers =
+    canShowGradeFor &&
+    !column.instructor_only &&
+    !releasedToStudent &&
+    !visibleViaCalculatedOverride &&
+    instructorHasScore;
 
   let scoreAdvice: string | undefined = undefined;
   if (canShowGradeFor) {
@@ -124,14 +131,14 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
     }
     // Clarify student visibility, especially for overrides on calculated columns (issue #499).
     if (column.score_expression && hasOverride) {
-      // A staff-only calculated column stays hidden until the column itself is released, regardless
-      // of dependency release; a normal calculated column becomes visible once its dependencies are.
-      const hiddenReason = column.instructor_only
-        ? "This override is hidden from students until this staff-only column is released."
-        : "This override is hidden from students until this column's dependencies are released.";
-      scoreAdvice = `${scoreAdvice ? scoreAdvice + "\n" : ""}${
-        releasedToStudent ? "This override is visible to students now." : hiddenReason
-      }`;
+      // A staff-only calculated column stays hidden until the column itself is released; a normal
+      // calculated column's override syncs straight to the public row and is visible immediately.
+      const visibilityNote = column.instructor_only
+        ? releasedToStudent
+          ? "This override is visible to students now."
+          : "This override is hidden from students until this staff-only column is released."
+        : "This override is visible to students now (overrides on calculated columns sync directly to the student view).";
+      scoreAdvice = `${scoreAdvice ? scoreAdvice + "\n" : ""}${visibilityNote}`;
     } else if (!releasedToStudent && instructorHasScore) {
       scoreAdvice = `${scoreAdvice ? scoreAdvice + "\n" : ""}Students currently see: In Progress (not yet released).`;
     }

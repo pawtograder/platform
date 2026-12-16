@@ -19,6 +19,7 @@ import {
 } from "@/hooks/useCourseController";
 import {
   useAreAllDependenciesReleased,
+  useHasAssignmentDependencies,
   useGradebookColumn,
   useGradebookColumnGrades,
   useGradebookColumnGroups,
@@ -1773,7 +1774,7 @@ type ReleaseSectionGroup = { id: number | null; name: string; studentIds: string
 // Unified header release-badge status for a single gradebook column (see GradebookColumnHeader).
 type ReleaseStatus =
   | { kind: "staff_only" }
-  | { kind: "calculated"; allReleased: boolean }
+  | { kind: "calculated"; allReleased: boolean | null }
   | { kind: "released" }
   | { kind: "not_released" }
   | { kind: "mixed"; released: number; total: number };
@@ -2112,6 +2113,7 @@ function GradebookColumnHeader({
   const column = useGradebookColumn(column_id);
   const gradebookController = useGradebookController();
   const areAllDependenciesReleased = useAreAllDependenciesReleased(column_id);
+  const hasAssignmentDependencies = useHasAssignmentDependencies(column_id);
   const allGrades = useGradebookColumnGrades(column_id);
 
   // Check for mixed release status (some students have released grades, others don't)
@@ -2135,14 +2137,26 @@ function GradebookColumnHeader({
   const releasedByStudent = useColumnReleasedByStudent(column_id);
   const liveReleaseStatus = useMemo((): ReleaseStatus => {
     if (column.instructor_only) return { kind: "staff_only" };
-    if (column.score_expression) return { kind: "calculated", allReleased: areAllDependenciesReleased };
+    if (column.score_expression) {
+      return {
+        kind: "calculated",
+        allReleased: hasAssignmentDependencies ? null : areAllDependenciesReleased
+      };
+    }
     const total = releasedByStudent.size;
     const releasedCount = Array.from(releasedByStudent.values()).filter(Boolean).length;
     if (total === 0) return { kind: column.released ? "released" : "not_released" };
     if (releasedCount === 0) return { kind: "not_released" };
     if (releasedCount === total) return { kind: "released" };
     return { kind: "mixed", released: releasedCount, total };
-  }, [column.instructor_only, column.score_expression, column.released, areAllDependenciesReleased, releasedByStudent]);
+  }, [
+    column.instructor_only,
+    column.score_expression,
+    column.released,
+    areAllDependenciesReleased,
+    hasAssignmentDependencies,
+    releasedByStudent
+  ]);
   // During a refetch, useGradebookColumnGrades blanks to [] to avoid showing partial data. For a
   // normal column that would make `total === 0` momentarily fall back to column.released and flip a
   // mixed/released badge to "Not released". Retain the last computed status across that transient
@@ -2393,7 +2407,9 @@ function GradebookColumnHeader({
     }
     if (column.score_expression) {
       ret.push(`Auto-calculated using: ${column.score_expression}`);
-      if (areAllDependenciesReleased) {
+      if (hasAssignmentDependencies) {
+        ret.push("Students see this value calculated based on released dependencies");
+      } else if (areAllDependenciesReleased) {
         ret.push("Students see the same calculation as you");
       } else {
         ret.push("Some dependencies are not released - students cannot see the same calculation that you see");
@@ -2428,7 +2444,7 @@ function GradebookColumnHeader({
         ))}
       </VStack>
     );
-  }, [column, areAllDependenciesReleased, hasMixedReleaseStatus, allGrades, releaseStatus]);
+  }, [column, areAllDependenciesReleased, hasAssignmentDependencies, hasMixedReleaseStatus, allGrades, releaseStatus]);
 
   return (
     <VStack gap={0} alignItems="stretch" w="100%" minH="48px" height="100%">
@@ -2711,15 +2727,23 @@ function GradebookColumnHeader({
                   <WrappedTooltip
                     portalled
                     content={
-                      releaseStatus.allReleased
-                        ? "Calculated: students see the same value (all dependencies are released)"
-                        : "Calculated: partially visible — some dependencies are not released, so students see a different value than you"
+                      releaseStatus.allReleased === null
+                        ? "Visibility: Students see this value calculated based on released dependencies"
+                        : releaseStatus.allReleased
+                          ? "Calculated: students see the same value (all dependencies are released)"
+                          : "Calculated: partially visible — some dependencies are not released, so students see a different value than you"
                     }
                   >
                     <Icon
-                      as={releaseStatus.allReleased ? FaLockOpen : LucideInfo}
+                      as={releaseStatus.allReleased === true ? FaLockOpen : LucideInfo}
                       size="sm"
-                      color={releaseStatus.allReleased ? "green.500" : "yellow.600"}
+                      color={
+                        releaseStatus.allReleased === null
+                          ? "blue.500"
+                          : releaseStatus.allReleased
+                            ? "green.500"
+                            : "yellow.600"
+                      }
                     />
                   </WrappedTooltip>
                 </Box>

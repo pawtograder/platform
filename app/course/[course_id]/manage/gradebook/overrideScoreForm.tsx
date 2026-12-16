@@ -168,13 +168,15 @@ export function OverrideScoreForm({
               <Text
                 fontSize="sm"
                 fontWeight="medium"
-                color={studentGradebookColumn.released ? "fg.success" : "fg.muted"}
+                color={
+                  column?.instructor_only ? (studentGradebookColumn.released ? "fg.success" : "fg.muted") : "fg.success"
+                }
               >
-                {studentGradebookColumn.released
-                  ? "Student visibility: this override is visible to the student now."
-                  : column?.instructor_only
-                    ? "Student visibility: this override is hidden from the student until this staff-only column is released."
-                    : "Student visibility: this override is hidden from the student until this column's dependencies are released."}
+                {column?.instructor_only
+                  ? studentGradebookColumn.released
+                    ? "Student visibility: this override is visible to the student now."
+                    : "Student visibility: this override is hidden from the student until this staff-only column is released."
+                  : "Student visibility: this override is visible to the student immediately (overrides on calculated columns sync directly to the student view)."}
               </Text>
             )}
             <HStack gap={0}>
