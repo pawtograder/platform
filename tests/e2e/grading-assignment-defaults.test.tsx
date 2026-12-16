@@ -46,7 +46,7 @@ test.beforeAll(async () => {
     class_id: course.id,
     due_date: addDays(new Date(), 7).toISOString(),
     name: `E2E Grading Assignment ${profileNameSuffix}`,
-    assignment_slug: `e2e-grading-defaults-${profileNameSuffix}`
+    assignment_slug: `gd-${Math.random().toString(36).slice(2, 10)}`
   });
 });
 
@@ -230,9 +230,8 @@ test("instructors can manage grading default profiles and apply them on assignme
     { timeout: 20_000 }
   );
   await saveButton.click();
-  // Save sets loading/disabled immediately; also wait for the assignments PATCH so we
-  // do not race the success/error toaster from edit/page.tsx.
-  await expect(saveButton).toBeDisabled({ timeout: 5_000 });
+  // Wait for the assignments PATCH directly (avoiding a race against fast local saves
+  // where the Save button disables and re-enables faster than a disabled poll).
   const updateResponse = await assignmentUpdateResponse;
   expect(updateResponse.ok(), `assignments PATCH failed with status ${updateResponse.status()}`).toBe(true);
   await expect(saveButton).toBeEnabled({ timeout: 20_000 });
