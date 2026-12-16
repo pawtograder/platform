@@ -144,3 +144,34 @@ GRANT EXECUTE ON FUNCTION public.record_forgejo_repo_token(uuid, bigint, text) T
 GRANT EXECUTE ON FUNCTION public.forgejo_repo_tokens_to_revoke(text, integer, integer) TO service_role;
 GRANT EXECUTE ON FUNCTION public.claim_forgejo_repo_token_revocation(bigint, integer) TO service_role;
 GRANT EXECUTE ON FUNCTION public.finish_forgejo_repo_token_revocation(bigint, bigint) TO service_role;
+
+-- Safety net for mixed-version deployments: if an older reconciler instance runs after this migration
+-- and issues a direct DELETE during the 10-minute mint grace window, retain the tracking row and mark
+-- first_revoked_at so a second sweep still runs after the grace expires.
+CREATE OR REPLACE FUNCTION public.preserve_forgejo_repo_token_during_grace()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  IF OLD.revoke_claimed_at IS NOT NULL
+     AND OLD.revoke_claimed_at < OLD.recorded_at + interval '10 minutes' THEN
+    UPDATE public.forgejo_repo_tokens t
+    SET first_revoked_at = OLD.revoke_claimed_at,
+        revoke_claimed_at = NULL,
+        revoke_claim_id = NULL
+    WHERE t.id = OLD.id
+      AND t.revoke_claim_id IS NOT DISTINCT FROM OLD.revoke_claim_id;
+    RETURN NULL;
+  END IF;
+  RETURN OLD;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.preserve_forgejo_repo_token_during_grace() FROM public, anon, authenticated;
+
+DROP TRIGGER IF EXISTS forgejo_repo_tokens_preserve_during_grace ON public.forgejo_repo_tokens;
+CREATE TRIGGER forgejo_repo_tokens_preserve_during_grace
+  BEFORE DELETE ON public.forgejo_repo_tokens
+  FOR EACH ROW EXECUTE FUNCTION public.preserve_forgejo_repo_token_during_grace();
