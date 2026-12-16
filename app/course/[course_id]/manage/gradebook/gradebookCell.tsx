@@ -157,24 +157,26 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
       onMouseLeave={() => setHovered(false)}
       onKeyDown={onKeyDown}
     >
-      {canShowGradeFor && isSpecial && (
+      {canShowGradeFor && (isSpecial || studentGradebookColumn?.incomplete_values) && (
         <Float placement="top-end" offset={3}>
-          <Box color="red.500" fontWeight="bold" fontSize="lg" pointerEvents="none">
-            *
-          </Box>
+          <HStack gap={0.5} pointerEvents="none">
+            {isSpecial && (
+              <Box color="red.500" fontWeight="bold" fontSize="lg" data-testid="override-indicator">
+                *
+              </Box>
+            )}
+            {studentGradebookColumn?.incomplete_values && (
+              <Box color="blue.500" fontWeight="bold" fontSize="lg" data-testid="incomplete-indicator">
+                *
+              </Box>
+            )}
+          </HStack>
         </Float>
       )}
       {canShowGradeFor && studentGradebookColumn?.is_recalculating && (
         <Float placement="bottom-end" offset={2}>
           <Box color="fg.info" pointerEvents="none" className="gradebook-cell-pulse">
             <Icon as={LuCalculator} size="sm" />
-          </Box>
-        </Float>
-      )}
-      {canShowGradeFor && studentGradebookColumn?.incomplete_values && (
-        <Float placement="top-end" offset={3}>
-          <Box color="blue.500" fontWeight="bold" fontSize="lg" pointerEvents="none">
-            *
           </Box>
         </Float>
       )}

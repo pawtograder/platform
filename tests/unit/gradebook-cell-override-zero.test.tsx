@@ -197,11 +197,34 @@ describe("GradebookCell — score_override === 0 and score === 0 handling (H-2)"
     expect(screen.queryByTestId("gradebook-cell-tooltip")).not.toBeInTheDocument();
   });
 
+  it("keeps the override indicator visible alongside the incomplete-values indicator on calculated cells", () => {
+    mockColumn = makeColumn({ score_expression: "mean(gradebook_columns('quiz-*'))" });
+    mockStudentCell = makeCell({
+      score: null,
+      score_override: 0,
+      score_override_note: "Missing value converted to 0",
+      incomplete_values: { missing: { gradebook_columns: ["quiz-3"] } }
+    });
+
+    renderCell();
+
+    expect(screen.getByTestId("override-indicator")).toBeInTheDocument();
+    expect(screen.getByTestId("incomplete-indicator")).toBeInTheDocument();
+
+    fireEvent.mouseEnter(screen.getByRole("gridcell"));
+    const tooltip = screen.getByTestId("gradebook-cell-tooltip");
+    expect(tooltip).toHaveTextContent("This column is automatically calculated.");
+    expect(tooltip).toHaveTextContent(
+      "This column has been overridden from undefined to 0 with note: Missing value converted to 0"
+    );
+    expect(tooltip).toHaveTextContent("This calculated column is missing these values: quiz-3");
+  });
+
   it("still shows the special indicator when is_excused is true with score_override null", () => {
     mockStudentCell = makeCell({ score: null, score_override: null, is_excused: true });
 
     renderCell();
 
-    expect(screen.getByText("*")).toBeInTheDocument();
+    expect(screen.getByTestId("override-indicator")).toBeInTheDocument();
   });
 });

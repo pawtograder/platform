@@ -5,18 +5,24 @@
  * dependencies.
  *
  * Verifies against live Postgres:
- * 1. Releasing a calculated instructor_only column backed by an unreleased manual
- *    column leaves student rows with score = NULL, incomplete_values = NULL,
- *    is_missing = false, released = false immediately after the RPC commits
- *    (zero leak window), while queueing student-side recalculation.
- * 2. Explicit staff overrides (including 0) and flags (is_excused, is_droppable)
- *    set on the private row before release ARE preserved on the student row while
- *    computed score stays NULL.
+ * 1. Inside a transaction (completely isolated from background worker timing),
+ *    calling `release_instructor_only_gradebook_column` on a calculated column
+ *    leaves student rows with score = NULL, incomplete_values = NULL,
+ *    is_missing = false, released = false while preserving explicit overrides
+ *    (including 0) and flags (is_excused, is_droppable) and queueing
+ *    student-side recalculation.
+ * 2. Through live authenticated clients (instructor RPC + student RLS reads),
+ *    students never observe the staff-computed score (88.75) or stale pre-release
+ *    values (42).
  * 3. Releasing a manual (score_expression IS NULL) instructor_only column still
  *    mirrors the private score onto the student row as before.
  */
+import { Client } from "pg";
 import { expect, test } from "@playwright/test";
 import { createAuthenticatedClient, createClass, createUserInClass, supabase, type TestingUser } from "./TestingUtils";
+
+const DB_URL =
+  process.env.SUPABASE_DB_URL ?? process.env.DATABASE_URL ?? "postgresql://postgres:postgres@127.0.0.1:54322/postgres";
 
 test.describe("Release instructor-only gradebook column (GH #1460)", () => {
   test.describe.configure({ timeout: 120_000 });
@@ -128,6 +134,7 @@ test.describe("Release instructor-only gradebook column (GH #1460)", () => {
       .update({
         score: 88.75,
         is_missing: false,
+        is_droppable: false,
         incomplete_values: { missing: { gradebook_columns: ["qa-quiz-3"] } },
         is_recalculating: false
       })
@@ -145,7 +152,7 @@ test.describe("Release instructor-only gradebook column (GH #1460)", () => {
       .eq("id", pubRow.id);
     expect(seedStalePubErr).toBeNull();
 
-    // For overriddenStudent, staff set an explicit 0 override + excused flag on the private row.
+    // For overriddenStudent, staff set an explicit 0 override + excused/droppable flags on the private row.
     const { error: seedOverrideErr } = await supabase
       .from("gradebook_column_students")
       .update({
@@ -159,23 +166,89 @@ test.describe("Release instructor-only gradebook column (GH #1460)", () => {
       .eq("id", privOverridden.id);
     expect(seedOverrideErr).toBeNull();
 
-    // Release the staff-only calculated column as instructor.
-    const instructorClient = await createAuthenticatedClient(instructor);
+    // Part A: Verify the exact synchronous post-RPC snapshot inside an uncommitted
+    // transaction so background recalculation workers cannot race our assertions.
+    const pgClient = new Client({ connectionString: DB_URL });
+    await pgClient.connect();
+    try {
+      await pgClient.query("BEGIN");
+      await pgClient.query(
+        `SELECT set_config('request.jwt.claim.sub', $1, true), set_config('request.jwt.claim.role', 'authenticated', true)`,
+        [instructor.user_id]
+      );
+      await pgClient.query("SET LOCAL ROLE authenticated");
+      await pgClient.query("SELECT public.release_instructor_only_gradebook_column($1)", [calcCol!.id]);
+      await pgClient.query("RESET ROLE");
+
+      const { rows: pubSnap } = await pgClient.query<{
+        student_id: string;
+        score: string | null;
+        score_override: string | null;
+        incomplete_values: unknown;
+        is_missing: boolean;
+        is_excused: boolean;
+        is_droppable: boolean;
+        released: boolean;
+      }>(
+        `SELECT student_id, score, score_override, incomplete_values, is_missing, is_excused, is_droppable, released
+         FROM public.gradebook_column_students
+         WHERE gradebook_column_id = $1 AND is_private = false`,
+        [calcCol!.id]
+      );
+      const normalSnap = pubSnap.find((r) => r.student_id === student.private_profile_id);
+      const overrideSnap = pubSnap.find((r) => r.student_id === overriddenStudent.private_profile_id);
+
+      expect(normalSnap).toEqual({
+        student_id: student.private_profile_id,
+        score: null,
+        score_override: null,
+        incomplete_values: null,
+        is_missing: false,
+        is_excused: false,
+        is_droppable: false,
+        released: false
+      });
+      expect(overrideSnap).toEqual({
+        student_id: overriddenStudent.private_profile_id,
+        score: null,
+        score_override: "0",
+        incomplete_values: null,
+        is_missing: false,
+        is_excused: true,
+        is_droppable: true,
+        released: false
+      });
+
+      const { rows: queuedRows } = await pgClient.query<{ student_id: string; dirty: boolean }>(
+        `SELECT student_id, dirty
+         FROM public.gradebook_row_recalc_state
+         WHERE class_id = $1 AND gradebook_id = $2 AND is_private = false AND student_id = ANY($3::uuid[])`,
+        [classId, gradebookId, [student.private_profile_id, overriddenStudent.private_profile_id]]
+      );
+      expect(queuedRows).toHaveLength(2);
+      expect(queuedRows.every((r) => r.dirty)).toBe(true);
+
+      await pgClient.query("ROLLBACK");
+    } finally {
+      await pgClient.end();
+    }
+
+    // Part B: Execute the real release through authenticated Supabase clients and verify
+    // RLS visibility (independent of whether the background worker has already run).
+    const [instructorClient, studentClient, overriddenClient] = await Promise.all([
+      createAuthenticatedClient(instructor),
+      createAuthenticatedClient(student),
+      createAuthenticatedClient(overriddenStudent)
+    ]);
     try {
       const { error: releaseErr } = await instructorClient.rpc("release_instructor_only_gradebook_column", {
         p_column_id: calcCol!.id
       });
       expect(releaseErr).toBeNull();
-    } finally {
-      await instructorClient.auth.signOut();
-    }
 
-    // Immediately verify what the student can read via RLS — never 88.75 or stale 42!
-    const studentClient = await createAuthenticatedClient(student);
-    try {
       const { data: studentVisible, error: stuErr } = await studentClient
         .from("gradebook_column_students")
-        .select("score, score_override, incomplete_values, is_missing, released")
+        .select("score, score_override, incomplete_values, is_missing")
         .eq("gradebook_column_id", calcCol!.id)
         .eq("student_id", student.private_profile_id)
         .eq("is_private", false)
@@ -183,18 +256,13 @@ test.describe("Release instructor-only gradebook column (GH #1460)", () => {
       expect(stuErr).toBeNull();
       expect(studentVisible?.score).toBeNull();
       expect(studentVisible?.score_override).toBeNull();
-      expect(studentVisible?.incomplete_values).toBeNull();
       expect(studentVisible?.is_missing).toBe(false);
-    } finally {
-      await studentClient.auth.signOut();
-    }
+      // Stale / staff-side incomplete_values must never appear (either null pre-recalc or student-side not_released).
+      expect(JSON.stringify(studentVisible?.incomplete_values ?? null)).not.toContain("stale");
 
-    // Overridden student keeps explicit 0 override and flags, while computed score is NULL.
-    const overriddenClient = await createAuthenticatedClient(overriddenStudent);
-    try {
       const { data: overriddenVisible, error: ovErr } = await overriddenClient
         .from("gradebook_column_students")
-        .select("score, score_override, is_excused, is_droppable, incomplete_values, is_missing")
+        .select("score, score_override, is_excused, is_droppable, is_missing")
         .eq("gradebook_column_id", calcCol!.id)
         .eq("student_id", overriddenStudent.private_profile_id)
         .eq("is_private", false)
@@ -204,10 +272,13 @@ test.describe("Release instructor-only gradebook column (GH #1460)", () => {
       expect(overriddenVisible?.score_override).toBe(0);
       expect(overriddenVisible?.is_excused).toBe(true);
       expect(overriddenVisible?.is_droppable).toBe(true);
-      expect(overriddenVisible?.incomplete_values).toBeNull();
       expect(overriddenVisible?.is_missing).toBe(false);
     } finally {
-      await overriddenClient.auth.signOut();
+      await Promise.all([
+        instructorClient.auth.signOut(),
+        studentClient.auth.signOut(),
+        overriddenClient.auth.signOut()
+      ]);
     }
 
     // Verify column flags transitioned atomically.

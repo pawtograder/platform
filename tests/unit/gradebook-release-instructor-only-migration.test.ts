@@ -92,9 +92,12 @@ describe("release_instructor_only_gradebook_column — leak-free calculated rele
   test("locks the column row, scrubs calculated student rows, carries over explicit overrides, and atomically flips flags", () => {
     const { body } = latestDefinitionOf("release_instructor_only_gradebook_column");
 
-    // Serializes concurrent releases / edits on the column row.
+    // Serializes concurrent releases / edits on the column row and its private cells.
     expect(body).toMatch(
       /FROM\s+public\.gradebook_columns[\s\S]*?WHERE\s+id\s*=\s*p_column_id\s+AND\s+instructor_only\s*=\s*true[\s\S]*?FOR\s+UPDATE/i
+    );
+    expect(body).toMatch(
+      /FROM\s+public\.gradebook_column_students[\s\S]*?WHERE\s+gradebook_column_id\s*=\s*p_column_id[\s\S]*?AND\s+is_private\s*=\s*true[\s\S]*?ORDER\s+BY\s+id[\s\S]*?FOR\s+UPDATE/i
     );
 
     // Calculated branch scrubs staff-derived values on is_private = false rows before release.

@@ -131,6 +131,15 @@ BEGIN
   END IF;
 
   IF v_score_expression IS NOT NULL THEN
+    -- Lock private cells in deterministic id order so concurrent override edits
+    -- serialize with the snapshot copy below and the instructor_only flag flip.
+    PERFORM 1
+    FROM public.gradebook_column_students
+    WHERE gradebook_column_id = p_column_id
+      AND is_private = true
+    ORDER BY id
+    FOR UPDATE;
+
     -- Calculated column: never copy staff-computed score, incomplete_values, or
     -- is_missing onto student rows (they may reflect unreleased dependencies).
     -- Scrub any stale calculated fields on student rows and carry over only
