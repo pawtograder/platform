@@ -746,10 +746,19 @@ jobs:
 
       # e2e-build runs concurrently with this job's setup (see the comment on
       # e2e-shard). Block here until its artifact exists; fail fast if it failed.
-      # Querying `/jobs?filter=all` (paginated across all attempts) and taking the highest
-      # `run_attempt` handles both fresh/"Re-run all jobs" runs (where e2e-build runs in
-      # GITHUB_RUN_ATTEMPT) and partial "Re-run failed jobs" runs (where GitHub reuses
-      # e2e-build from an earlier attempt and omits it from `filter=latest`).
+      #
+      # Partial "Re-run failed jobs" subtlety (verified on run 49901227471): GitHub
+      # clones the earlier successful `e2e-build` job into the new `run_attempt`
+      # (preserving its original `started_at` and `completed_at`) without rerunning it,
+      # so the artifact on the run is still named `next-build-<run_id>-<earlier_attempt>`,
+      # NOT `next-build-<run_id>-<current_attempt>`. Once `e2e-build` in
+      # `$GITHUB_RUN_ATTEMPT` is `completed success`, we pick the newest non-expired
+      # `next-build-<run_id>-*` artifact with `created_at >= build_started_at`:
+      #   - Fresh run / "Re-run all jobs": `build_started_at` is the new build's start
+      #     time, so earlier-attempt artifacts (`created_at < build_started_at`) are
+      #     excluded and we wait until the new attempt's upload lands.
+      #   - "Re-run failed jobs": the cloned job keeps attempt 1's `started_at`, so
+      #     attempt 1's artifact satisfies `created_at >= build_started_at` immediately.
       - name: Wait for the e2e-build artifact
         id: wait-build
         env:
@@ -760,35 +769,36 @@ jobs:
           auth=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json")
           for i in $(seq 1 180); do
             build_info=$(
-              page=1
-              matches=""
-              while :; do
-                resp=$(curl -sf "${auth[@]}" "$api/jobs?filter=all&per_page=100&page=$page") || exit 1
-                matches+=$'\n'$(echo "$resp" | jq -c '.jobs[] | select(.name == "e2e-build")')
-                count=$(echo "$resp" | jq '.jobs | length')
-                [ "$count" -lt 100 ] && break
-                page=$((page + 1))
-              done
-              printf '%s\n' "$matches" | jq -s -r 'sort_by(.run_attempt) | last | select(. != null) | "\(.run_attempt) \(.status) \(.conclusion)"'
+              curl -sf "${auth[@]}" "$api/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+                | jq -r '[.jobs[] | select(.name == "e2e-build")][0] | select(. != null) | "\(.status)\t\(.conclusion // "none")\t\(.started_at // "")"'
             ) || build_info=""
-            read -r build_attempt build_status build_conclusion <<< "$build_info"
-            if [ -n "$build_attempt" ]; then
-              artifact="next-build-${GITHUB_RUN_ID}-${build_attempt}"
-              case "$build_status $build_conclusion" in
-                "completed success")
-                  if curl -sf "${auth[@]}" "$api/artifacts?name=$artifact" \
-                    | jq -e '[.artifacts[] | select(.expired == false)] | length > 0' > /dev/null; then
-                    echo "artifact $artifact is ready after ~$((i * 10))s (e2e-build attempt $build_attempt)"
-                    echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
-                    exit 0
-                  fi
-                  ;;
-                completed*)
-                  echo "::error::e2e-build (attempt $build_attempt) finished without success ($build_status $build_conclusion)"
-                  exit 1
-                  ;;
-              esac
-            fi
+            IFS=$'\t' read -r build_status build_conclusion build_started_at <<< "$build_info"
+            case "$build_status $build_conclusion" in
+              "completed success")
+                artifact=$(
+                  page=1
+                  matches=""
+                  while :; do
+                    resp=$(curl -sf "${auth[@]}" "$api/artifacts?per_page=100&page=$page") || exit 1
+                    matches+=$'\n'$(echo "$resp" | jq -c --arg prefix "next-build-${GITHUB_RUN_ID}-" --arg since "$build_started_at" \
+                      '.artifacts[] | select(.expired == false and (.name | startswith($prefix)) and ($since == "" or .created_at >= $since))')
+                    count=$(echo "$resp" | jq '.artifacts | length')
+                    [ "$count" -lt 100 ] && break
+                    page=$((page + 1))
+                  done
+                  printf '%s\n' "$matches" | jq -s -r 'sort_by(.created_at) | last | .name // ""'
+                ) || artifact=""
+                if [ -n "$artifact" ]; then
+                  echo "artifact $artifact is ready after ~$((i * 10))s (e2e-build started_at=$build_started_at)"
+                  echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+                ;;
+              completed*)
+                echo "::error::e2e-build finished without success ($build_status $build_conclusion)"
+                exit 1
+                ;;
+            esac
             sleep 10
           done
           echo "::error::timed out after 30 min waiting for e2e-build artifact"
