@@ -129,20 +129,34 @@ export async function dismissDeadlineRegradeBatch(
   }
 }
 
-/** Fetch the candidate rows for a batch, ordered by student name-ish (commit date desc). */
+const CANDIDATE_PAGE_SIZE = 1000;
+
+/**
+ * Fetch all candidate rows for a batch, ordered stably by id.
+ * Paginated because PostgREST caps single responses at 1,000 rows (`supabase/config.toml`).
+ */
 export async function fetchRegradeCandidates(
   supabase: AnyClient,
   batchId: number
 ): Promise<DeadlineRegradeCandidate[]> {
-  const { data, error } = await supabase
-    .from("deadline_regrade_candidates")
-    .select("*")
-    .eq("batch_id", batchId)
-    .order("id", { ascending: true });
-  if (error) {
-    throw new Error(error.message);
+  const all: DeadlineRegradeCandidate[] = [];
+  for (let offset = 0; ; offset += CANDIDATE_PAGE_SIZE) {
+    const { data, error } = await supabase
+      .from("deadline_regrade_candidates")
+      .select("*")
+      .eq("batch_id", batchId)
+      .order("id", { ascending: true })
+      .range(offset, offset + CANDIDATE_PAGE_SIZE - 1);
+    if (error) {
+      throw new Error(error.message);
+    }
+    const page = (data ?? []) as DeadlineRegradeCandidate[];
+    all.push(...page);
+    if (page.length < CANDIDATE_PAGE_SIZE) {
+      break;
+    }
   }
-  return (data ?? []) as DeadlineRegradeCandidate[];
+  return all;
 }
 
 /** Fetch a single batch by id. */

@@ -28,7 +28,7 @@ type Busy = Record<number, "staging" | "applying" | "skipping" | undefined>;
 const STALE_GRADING_MS = 30 * 60 * 1000;
 
 function isActivelyGrading(c: DeadlineRegradeCandidate): boolean {
-  if (c.staged_status !== "grading") return false;
+  if (c.decision !== "pending" || c.staged_status !== "grading") return false;
   if (!c.staged_triggered_at) return true;
   return Date.now() - new Date(c.staged_triggered_at).getTime() < STALE_GRADING_MS;
 }
@@ -70,14 +70,21 @@ export default function RegradeLateCommitsPage() {
       const profileIds = Array.from(new Set(rows.map((r) => r.profile_id).filter(Boolean))) as string[];
       const groupIds = Array.from(new Set(rows.map((r) => r.assignment_group_id).filter(Boolean))) as number[];
       const map: Record<string, string> = {};
-      if (profileIds.length) {
-        const { data } = await supabase.from("profiles").select("id, name").in("id", profileIds);
+      const CHUNK = 200;
+      for (let i = 0; i < profileIds.length; i += CHUNK) {
+        const { data } = await supabase
+          .from("profiles")
+          .select("id, name")
+          .in("id", profileIds.slice(i, i + CHUNK));
         (data ?? []).forEach((p) => {
           if (p.id) map[`p:${p.id}`] = p.name ?? p.id;
         });
       }
-      if (groupIds.length) {
-        const { data } = await supabase.from("assignment_groups").select("id, name").in("id", groupIds);
+      for (let i = 0; i < groupIds.length; i += CHUNK) {
+        const { data } = await supabase
+          .from("assignment_groups")
+          .select("id, name")
+          .in("id", groupIds.slice(i, i + CHUNK));
         (data ?? []).forEach((g) => {
           map[`g:${g.id}`] = g.name ?? `Group ${g.id}`;
         });
