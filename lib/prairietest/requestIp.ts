@@ -124,13 +124,40 @@ export function parseCbtfMiddlewareState(raw: unknown): CbtfMiddlewareState | nu
   };
 }
 
+const CBTF_START_PATH_RE = /^\/cbtf-start\/\d+\/\d+$/;
+
+export function buildCbtfExamStartPath(courseId: number, assignmentId: number): string {
+  return `/cbtf-start/${courseId}/${assignmentId}`;
+}
+
+export function buildCbtfExamEntryPath(params: {
+  classId: number;
+  assignmentId: number;
+  submissionId: number;
+  reviewAssignmentId?: number | null;
+  submissionReviewId?: number | null;
+}): string {
+  const query = new URLSearchParams();
+  if (params.reviewAssignmentId != null) {
+    query.set("review_assignment_id", String(params.reviewAssignmentId));
+  }
+  if (params.submissionReviewId != null) {
+    query.set("selected_review_id", String(params.submissionReviewId));
+  }
+  const qs = query.toString();
+  return `/course/${params.classId}/assignments/${params.assignmentId}/submissions/${params.submissionId}/files${
+    qs ? `?${qs}` : ""
+  }`;
+}
+
 /**
  * Returns true if `pathname` is permitted for a student under active CBTF `deny_access` lockdown.
  */
 export function isPathAllowedInCbtfLockdown(pathname: string, activeExams: CbtfActiveExam[]): boolean {
-  // Auth, lockdown landing, and telemetry tunnel are always reachable
+  // Auth, lockdown landing, PrairieTest Custom Start URL launcher, and telemetry tunnel are always reachable
   if (
     pathname === "/cbtf-lockdown" ||
+    CBTF_START_PATH_RE.test(pathname) ||
     pathname === "/sign-in" ||
     pathname.startsWith("/auth/") ||
     pathname === "/api/tunnel"

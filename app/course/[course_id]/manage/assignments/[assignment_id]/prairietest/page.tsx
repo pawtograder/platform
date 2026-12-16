@@ -7,6 +7,7 @@ import { toaster } from "@/components/ui/toaster";
 import { useAssignmentController, useRubrics } from "@/hooks/useAssignment";
 import { useCourse, useUserRolesWithProfiles } from "@/hooks/useCourseController";
 import { invalidateAssignmentPrairieTestExamCache } from "@/hooks/usePrairieTestExam";
+import { buildCbtfExamStartPath } from "@/lib/prairietest/requestIp";
 import { appendTimezoneOffset, toDateTimeLocalValue } from "@/lib/utils";
 import { createClient } from "@/utils/supabase/client";
 import type { Database } from "@/utils/supabase/SupabaseTypes";
@@ -155,6 +156,23 @@ export default function AssignmentPrairieTestPage() {
   const [saving, setSaving] = useState(false);
 
   const isNoRepo = assignment?.repo_mode === "none";
+
+  const customStartUrl = useMemo(() => {
+    if (!Number.isFinite(classId) || !Number.isFinite(assignmentId)) return "";
+    const configuredOrigin = (process.env.NEXT_PUBLIC_PAWTOGRADER_WEB_URL || "").replace(/\/$/, "");
+    const origin = configuredOrigin || (typeof window !== "undefined" ? window.location.origin : "");
+    return `${origin}${buildCbtfExamStartPath(classId, assignmentId)}`;
+  }, [classId, assignmentId]);
+
+  const handleCopyStartUrl = async () => {
+    if (!customStartUrl) return;
+    try {
+      await navigator.clipboard.writeText(customStartUrl);
+      toaster.success({ title: "PrairieTest Start URL copied to clipboard" });
+    } catch {
+      toaster.error({ title: "Copy failed", description: "Select and copy the Start URL manually." });
+    }
+  };
 
   const load = useCallback(async () => {
     if (!Number.isFinite(assignmentId) || !Number.isFinite(classId)) return;
@@ -508,6 +526,23 @@ export default function AssignmentPrairieTestPage() {
                         title="No self-review rubric configured yet. Create a self-review rubric on the Configure Rubric page before linking to PrairieTest."
                       />
                     )}
+                    <Field.Root>
+                      <Field.Label>PrairieTest Custom Start URL</Field.Label>
+                      <HStack gap={2} flexWrap="wrap">
+                        <Code p={2} borderRadius="md" fontSize="xs" wordBreak="break-all" flex="1">
+                          {customStartUrl}
+                        </Code>
+                        <Button type="button" size="sm" variant="outline" onClick={() => void handleCopyStartUrl()}>
+                          Copy Start URL
+                        </Button>
+                      </HStack>
+                      <Field.HelperText>
+                        Paste this URL into PrairieTest&apos;s <strong>Custom start URL</strong> field for this exam.
+                        After CBTF check-in, PrairieTest redirects students here and Pawtograder launches them straight
+                        into their proctored self-review.
+                      </Field.HelperText>
+                    </Field.Root>
+
                     <Field.Root required>
                       <Field.Label>PrairieTest Exam UUID</Field.Label>
                       <Input

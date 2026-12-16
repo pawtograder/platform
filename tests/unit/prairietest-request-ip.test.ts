@@ -1,4 +1,6 @@
 import {
+  buildCbtfExamEntryPath,
+  buildCbtfExamStartPath,
   getTrustedRequestIp,
   isPathAllowedInCbtfLockdown,
   normalizeClientIp,
@@ -47,10 +49,25 @@ describe("PrairieTest client IP & CBTF lockdown helpers", () => {
       }
     ];
     expect(isPathAllowedInCbtfLockdown("/cbtf-lockdown", active)).toBe(true);
+    expect(isPathAllowedInCbtfLockdown("/cbtf-start/10/20", active)).toBe(true);
+    expect(isPathAllowedInCbtfLockdown("/cbtf-start/10/20", [])).toBe(true);
+    expect(isPathAllowedInCbtfLockdown("/cbtf-start/10/20/extra", active)).toBe(false);
+    expect(isPathAllowedInCbtfLockdown("/cbtf-start/abc/20", active)).toBe(false);
     expect(isPathAllowedInCbtfLockdown("/sign-in", active)).toBe(true);
     expect(isPathAllowedInCbtfLockdown("/auth/callback", active)).toBe(true);
     expect(isPathAllowedInCbtfLockdown("/course/10/assignments/20/submissions/300/files", active)).toBe(true);
     expect(isPathAllowedInCbtfLockdown("/api/submissions/300/files/999", active)).toBe(true);
+
+    expect(buildCbtfExamStartPath(10, 20)).toBe("/cbtf-start/10/20");
+    expect(
+      buildCbtfExamEntryPath({
+        classId: 10,
+        assignmentId: 20,
+        submissionId: 300,
+        reviewAssignmentId: 42,
+        submissionReviewId: 84
+      })
+    ).toBe("/course/10/assignments/20/submissions/300/files?review_assignment_id=42&selected_review_id=84");
 
     // Other submissions, assignments, courses, discussions, and root must be blocked
     expect(isPathAllowedInCbtfLockdown("/course", active)).toBe(false);
