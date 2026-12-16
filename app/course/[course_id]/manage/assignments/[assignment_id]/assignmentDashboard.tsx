@@ -1,6 +1,7 @@
 "use client";
 
 import { useColorModeValue } from "@/components/ui/color-mode";
+import { useHasCapability, useIsInstructor } from "@/hooks/useClassProfiles";
 import {
   Bar,
   BarChart,
@@ -193,6 +194,11 @@ function StatTile({
 export default function AssignmentDashboard({ tableController }: AssignmentDashboardProps) {
   const tickColor = useColorModeValue("black", "white");
   const tooltipBg = useColorModeValue("white", "#1A1A1A");
+  const hasCapability = useHasCapability();
+  const isInstructor = useIsInstructor();
+  // Same rule as the Repository Status page and its side-menu item (#1010). isInstructor keeps the
+  // link if the capability lookup fails.
+  const canSeeRepositories = isInstructor || ["manage_student_repositories", "manage_assignments"].some(hasCapability);
   const { course_id, assignment_id } = useParams();
   const supabase = useMemo(() => createClient(), []);
 
@@ -209,8 +215,13 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
   const [tableCohort, setTableCohort] = useState<{ ids: number[]; label: string } | null>(null);
 
   // Open "re-grade late commits" review session for this assignment, if any.
+  // Regrade reviews are instructor-only; skip the query for graders.
   const [regradeBatch, setRegradeBatch] = useState<DeadlineRegradeBatch | null>(null);
   useEffect(() => {
+    if (!isInstructor) {
+      setRegradeBatch(null);
+      return;
+    }
     let cancelled = false;
     fetchOpenRegradeBatch(supabase, Number(assignment_id))
       .then((b) => {
@@ -222,7 +233,7 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
     return () => {
       cancelled = true;
     };
-  }, [supabase, assignment_id]);
+  }, [supabase, assignment_id, isInstructor]);
 
   // Grading-progress counts should reflect only students with an active
   // submission; non-submitters (activesubmissionid === null) are surfaced
@@ -396,12 +407,17 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
         </Heading>
         <Text fontSize="sm" color="fg.muted" mb={3}>
           Every enrolled student appears here. Students without a submission can be graded anyway using the &ldquo;Grade
-          anyway&rdquo; action, which creates an empty submission for them. To see every student&apos;s repository,
-          visit the{" "}
-          <Link asChild color="fg.info">
-            <NextLink href={repositoriesHref}>Repository Status</NextLink>
-          </Link>{" "}
-          page.
+          anyway&rdquo; action, which creates an empty submission for them.
+          {canSeeRepositories && (
+            <>
+              {" "}
+              To see every student&apos;s repository, visit the{" "}
+              <Link asChild color="fg.info">
+                <NextLink href={repositoriesHref}>Repository Status</NextLink>
+              </Link>{" "}
+              page.
+            </>
+          )}
         </Text>
         {tableCohort && (
           <HStack mb={3} p={2} px={3} borderRadius="md" bg="bg.info" justify="space-between" wrap="wrap" gap={2}>

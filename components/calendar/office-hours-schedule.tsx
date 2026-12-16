@@ -11,6 +11,9 @@ import { useParams } from "next/navigation";
 import { useHelpQueues, useHelpQueueAssignments, useOfficeHoursController } from "@/hooks/useOfficeHoursRealtime";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { toaster } from "@/components/ui/toaster";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
 
 interface EventsByDay {
   [dateKey: string]: CalendarEvent[];
@@ -37,6 +40,7 @@ interface DayColumnProps {
 }
 
 function DayColumn({ date, events, isToday, getOfficeHoursColor }: DayColumnProps) {
+  const errorRole = useViewerErrorRole();
   const dayName = format(date, "EEE");
   const dayNumber = format(date, "d");
   const monthName = format(date, "MMM");
@@ -117,7 +121,7 @@ function DayColumn({ date, events, isToday, getOfficeHoursColor }: DayColumnProp
     } catch (error) {
       toaster.error({
         title: "Error",
-        description: `Failed to start working on queue: ${error instanceof Error ? error.message : String(error)}`
+        description: `Failed to start working on queue: ${getUserFacingErrorMessage(error, { role: errorRole })}`
       });
     }
   };
@@ -161,9 +165,11 @@ function DayColumn({ date, events, isToday, getOfficeHoursColor }: DayColumnProp
                 borderLeftColor={isCurrentlyHappening ? "green.600" : colors.accent}
                 boxShadow={isCurrentlyHappening ? "0 0 0 2px rgba(34, 197, 94, 0.2)" : undefined}
               >
-                <Text fontSize="sm" fontWeight="medium" lineClamp={1}>
-                  {event.organizer_name || event.title}
-                </Text>
+                <ReportBlock>
+                  <Text fontSize="sm" fontWeight="medium" lineClamp={1}>
+                    {event.organizer_name || event.title}
+                  </Text>
+                </ReportBlock>
                 <Text fontSize="xs" color="fg.muted">
                   {formatDateRange(event.start_time, event.end_time)}
                 </Text>
@@ -186,9 +192,11 @@ function DayColumn({ date, events, isToday, getOfficeHoursColor }: DayColumnProp
                       Join virtual call
                     </Link>
                   ) : (
-                    <Text fontSize="xs" color="fg.muted" lineClamp={1}>
-                      📍 {event.location}
-                    </Text>
+                    <ReportBlock>
+                      <Text fontSize="xs" color="fg.muted" lineClamp={1}>
+                        📍 {event.location}
+                      </Text>
+                    </ReportBlock>
                   ))}
                 {resolvedQueueName && (
                   <Box

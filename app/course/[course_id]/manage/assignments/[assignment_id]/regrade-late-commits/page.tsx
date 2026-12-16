@@ -1,8 +1,10 @@
 "use client";
 
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import Link from "@/components/ui/link";
 import { toaster, Toaster } from "@/components/ui/toaster";
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
+import { useIsInstructor } from "@/hooks/useClassProfiles";
 import {
   applyDeadlineRegrade,
   DeadlineRegradeBatch,
@@ -47,6 +49,7 @@ function DeltaBadge({ current, next }: { current: number | null; next: number | 
 
 export default function RegradeLateCommitsPage() {
   const { course_id, assignment_id } = useParams();
+  const isInstructor = useIsInstructor();
   const searchParams = useSearchParams();
   const supabase = useMemo(() => createClient(), []);
 
@@ -96,6 +99,12 @@ export default function RegradeLateCommitsPage() {
 
   // Initial load: resolve the batch (from ?batch= or the latest open batch).
   useEffect(() => {
+    if (!isInstructor) {
+      setBatch(null);
+      setCandidates([]);
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
     (async () => {
       setLoading(true);
@@ -123,7 +132,7 @@ export default function RegradeLateCommitsPage() {
     return () => {
       cancelled = true;
     };
-  }, [supabase, assignment_id, batchParam, refresh]);
+  }, [supabase, assignment_id, batchParam, refresh, isInstructor]);
 
   // Poll while any candidate is still grading.
   useEffect(() => {
@@ -269,6 +278,17 @@ export default function RegradeLateCommitsPage() {
 
   const submissionsBase = `/course/${course_id}/assignments/${assignment_id}/submissions`;
 
+  if (!isInstructor) {
+    return (
+      <Box p={6}>
+        <Heading size="md" mb={2}>
+          Re-grade late commits
+        </Heading>
+        <Text color="fg.muted">Only instructors can review and promote late commits after a deadline extension.</Text>
+      </Box>
+    );
+  }
+
   if (loading) {
     return (
       <Box p={6}>
@@ -373,9 +393,11 @@ export default function RegradeLateCommitsPage() {
                 <Table.Cell>
                   <VStack align="start" gap={0}>
                     <Code fontSize="xs">{c.sha.slice(0, 7)}</Code>
-                    <Text fontSize="xs" color="fg.muted" lineClamp={1} maxW="260px">
-                      {c.commit_message ?? ""}
-                    </Text>
+                    <ReportBlock>
+                      <Text fontSize="xs" color="fg.muted" lineClamp={1} maxW="260px">
+                        {c.commit_message ?? ""}
+                      </Text>
+                    </ReportBlock>
                   </VStack>
                 </Table.Cell>
                 <Table.Cell>
@@ -384,9 +406,11 @@ export default function RegradeLateCommitsPage() {
                 </Table.Cell>
                 <Table.Cell>
                   {c.current_submission_id ? (
-                    <Link href={`${submissionsBase}/${c.current_submission_id}/files`}>
-                      {scoreText(c.current_score)}
-                    </Link>
+                    <ReportBlock>
+                      <Link href={`${submissionsBase}/${c.current_submission_id}/files`}>
+                        {scoreText(c.current_score)}
+                      </Link>
+                    </ReportBlock>
                   ) : (
                     <Text color="fg.muted">no submission</Text>
                   )}
@@ -400,13 +424,21 @@ export default function RegradeLateCommitsPage() {
                       </Text>
                     </HStack>
                   ) : graded ? (
-                    <Link href={`${submissionsBase}/${c.staged_submission_id}/files`}>{scoreText(c.staged_score)}</Link>
+                    <ReportBlock>
+                      <Link href={`${submissionsBase}/${c.staged_submission_id}/files`}>
+                        {scoreText(c.staged_score)}
+                      </Link>
+                    </ReportBlock>
                   ) : (
                     <Text color="fg.muted">—</Text>
                   )}
                 </Table.Cell>
                 <Table.Cell>
-                  {graded ? <DeltaBadge current={c.current_score} next={c.staged_score} /> : null}
+                  {graded ? (
+                    <ReportBlock>
+                      <DeltaBadge current={c.current_score} next={c.staged_score} />
+                    </ReportBlock>
+                  ) : null}
                 </Table.Cell>
                 <Table.Cell>
                   {isApplied ? (
@@ -471,11 +503,13 @@ export default function RegradeLateCommitsPage() {
             </Dialog.Header>
             <Dialog.Body>
               {confirmLower && (
-                <Text>
-                  Promoting this commit for <b>{nameFor(confirmLower)}</b> will change their autograder score from{" "}
-                  <b>{scoreText(confirmLower.current_score)}</b> down to <b>{scoreText(confirmLower.staged_score)}</b>.
-                  The student will be notified. Continue?
-                </Text>
+                <ReportBlock>
+                  <Text>
+                    Promoting this commit for <b>{nameFor(confirmLower)}</b> will change their autograder score from{" "}
+                    <b>{scoreText(confirmLower.current_score)}</b> down to <b>{scoreText(confirmLower.staged_score)}</b>
+                    . The student will be notified. Continue?
+                  </Text>
+                </ReportBlock>
               )}
             </Dialog.Body>
             <Dialog.Footer>

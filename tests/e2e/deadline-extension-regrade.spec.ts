@@ -49,7 +49,7 @@ async function insertCheckRun(sha: string, message: string, pushedDaysAgo: numbe
   if (error) throw new Error(`insert check run failed: ${error.message}`);
 }
 
-async function insertSubmission(sha: string, isStaged: boolean): Promise<number> {
+async function insertSubmission(sha: string, isStaged: boolean, stagedGeneration?: number): Promise<number> {
   const { data, error } = await ADMIN()
     .from("submissions")
     .insert({
@@ -60,7 +60,8 @@ async function insertSubmission(sha: string, isStaged: boolean): Promise<number>
       sha,
       run_number: Math.floor(Math.random() * 1_000_000),
       run_attempt: 1,
-      ...(isStaged ? { is_staged: true } : {})
+      ...(isStaged ? { is_staged: true } : {}),
+      ...(stagedGeneration !== undefined ? { staged_generation: stagedGeneration } : {})
     } as Database["public"]["Tables"]["submissions"]["Insert"])
     .select("id")
     .single();
@@ -624,5 +625,51 @@ test.describe("Deadline-extension regrade", () => {
     expect(data!.staged_submission_id).toBe(retrySubId);
     expect(data!.staged_submission_id).not.toBe(stagedSubId);
     expect(Number(data!.staged_score)).toBe(70);
+  });
+
+  test("a stale preview generation cannot overwrite or clear a newer retry reservation", async () => {
+    const sha = `gen${repoId}`;
+    await insertCheckRun(sha, "late", 1);
+    const batch = await enumerate(subDays(new Date(), 2));
+    const cand = (await mine(batch))[0];
+    const gen1 = (
+      (await ADMIN().rpc("regrade_reserve_preview_run", { p_repository_id: repoId, p_sha: sha })).data as {
+        generation: number;
+      }
+    ).generation;
+    // Simulate gen1 going stale and gen2 being reserved.
+    await ADMIN()
+      .from("deadline_regrade_candidates")
+      .update({ staged_triggered_at: new Date(Date.now() - 31 * 60 * 1000).toISOString() })
+      .eq("id", cand.id);
+    const gen2 = (
+      (await ADMIN().rpc("regrade_reserve_preview_run", { p_repository_id: repoId, p_sha: sha })).data as {
+        generation: number;
+      }
+    ).generation;
+
+    // Stale gen1 posts its result first: must NOT clear 'grading' or attach to the candidate.
+    const gen1SubId = await insertSubmission(sha, true, gen1);
+    await insertGraderResult(gen1SubId, 40);
+    const afterGen1 = (await mine(batch))[0];
+    expect(afterGen1.staged_status).toBe("grading");
+    expect(afterGen1.staged_submission_id).toBeNull();
+
+    // Retry gen2 posts its result: attaches and transitions to 'graded'.
+    const gen2SubId = await insertSubmission(sha, true, gen2);
+    await insertGraderResult(gen2SubId, 92);
+    const afterGen2 = (await mine(batch))[0];
+    expect(afterGen2.staged_status).toBe("graded");
+    expect(afterGen2.staged_submission_id).toBe(gen2SubId);
+    expect(Number(afterGen2.staged_score)).toBe(92);
+  });
+
+  test("submission_promote_to_active refuses staged previews", async () => {
+    const { stagedSubId } = await stagedCandidate();
+    const { data, error } = await ADMIN().rpc("submission_promote_to_active", {
+      p_submission_id: stagedSubId
+    });
+    expect(error).toBeNull();
+    expect(data).toBe("not_promotable");
   });
 });

@@ -112,7 +112,7 @@ describe("perStudentEvaluationBlocked", () => {
     ).toBe(false);
   });
 
-  it("treats an empty-string assignment as unassigned, matching partAssignToStudentSkipped", () => {
+  it("treats an empty-string assignment as unassigned, matching partHasNoAssignedStudent", () => {
     expect(
       perStudentEvaluationBlocked({
         rubricParts: [assignToStudentPart()],

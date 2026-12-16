@@ -23,9 +23,12 @@
 -- A "staged" submission is fully graded (real grader_results) but is NOT active
 -- and does NOT count toward the gradebook until an instructor promotes it.
 alter table public.submissions
-  add column if not exists is_staged boolean not null default false;
+  add column if not exists is_staged boolean not null default false,
+  add column if not exists staged_generation integer;
 comment on column public.submissions.is_staged is
   'When true, this submission was created by the deadline-extension regrade flow. It is graded but never auto-activated; an instructor must explicitly promote it (which clears this flag and sets is_active).';
+comment on column public.submissions.staged_generation is
+  'When is_staged is true, the deadline_regrade_candidates.reservation_generation of the preview dispatch that produced this submission (parsed from refs/tags/pawtograder-preview/<generation>/<sha>). Null for direct/untagged inserts.';
 
 -- Note: the existing partial unique indexes on submissions filter on
 -- `WHERE is_active = true`, and staged submissions are is_active=false, so no
@@ -64,8 +67,9 @@ USING (
 -- =====================================================================
 -- 2. Redefine the submissions insert hook to skip activation for staged rows
 --    (verbatim copy of the current body from
---    20260828120000_submissions_insert_hook_skip_already_inactive.sql, with the
---    two activation gates extended to also exclude is_staged submissions).
+--    20261213120400_reactivation_unreleases_reopened_grading_review.sql,
+--    preserving the pawtograder.insert_inactive_submission GUC check and
+--    extending both branches to exclude is_staged submissions).
 -- =====================================================================
 CREATE OR REPLACE FUNCTION public.submissions_insert_hook_optimized()
 RETURNS trigger
@@ -102,11 +106,8 @@ BEGIN
 
       NEW.ordinal = assigned_ordinal;
 
-      -- Staged submissions are graded but never auto-activated; leave is_active
-      -- at its default (false) so the instructor controls promotion.
-      IF NEW.is_staged THEN
-        NEW.is_active = false;
-      ELSIF NOT NEW.is_not_graded THEN
+      IF NOT NEW.is_not_graded
+         AND current_setting('pawtograder.insert_inactive_submission', true) IS DISTINCT FROM 'on' THEN
         NEW.is_active = true;
         -- `AND is_active` added 20260828: without it this rewrote every prior
         -- submission for the group, already-inactive ones included.
@@ -140,6 +141,8 @@ BEGIN
             r.class_id, r.gradebook_id, r.student_id, r.is_private, 'group_submission_demote_individual', NULL
           );
         END LOOP;
+      ELSIF current_setting('pawtograder.insert_inactive_submission', true) = 'on' THEN
+        NEW.is_active = false;
       END IF;
     ELSE
       IF NEW.profile_id IS NOT NULL THEN
@@ -175,7 +178,8 @@ BEGIN
 
       NEW.ordinal = assigned_ordinal;
 
-      IF NOT NEW.is_not_graded THEN
+      IF NOT NEW.is_not_graded
+         AND current_setting('pawtograder.insert_inactive_submission', true) IS DISTINCT FROM 'on' THEN
         NEW.is_active = true;
         -- `AND is_active` added 20260828: without it every insert rewrote the
         -- student's entire submission history for the assignment.
@@ -184,6 +188,8 @@ BEGIN
         WHERE assignment_id = NEW.assignment_id
           AND profile_id = NEW.profile_id
           AND is_active;
+      ELSIF current_setting('pawtograder.insert_inactive_submission', true) = 'on' THEN
+        NEW.is_active = false;
       END IF;
     END IF;
 
@@ -195,7 +201,441 @@ END;
 $$;
 
 COMMENT ON FUNCTION public.submissions_insert_hook_optimized() IS
-  'Assigns ordinals, manages is_active, rejects individual INSERT when the student is in a group, demotes straggler individual rows on new group submission and enqueues gradebook row recalc for demoted students. Deactivation UPDATEs are predicated on is_active so an insert does not rewrite already-inactive history (20260828). Staged submissions (is_staged=true) are graded but never auto-activated.';
+  'Assigns ordinals, manages is_active, rejects individual INSERT when the student is in a group, demotes straggler individual rows on new group submission and enqueues gradebook row recalc for demoted students. Deactivation UPDATEs are predicated on is_active so an insert does not rewrite already-inactive history (20260828). When transaction-local GUC pawtograder.insert_inactive_submission is ''on'', leaves NEW.is_active = false and demotes nothing (20261213). Staged submissions (is_staged=true) take no ordinal and are never auto-activated.';
+
+-- =====================================================================
+-- 2b. Guard #1497/#1430 reactivation & promotion paths against staged rows
+--     (verbatim bodies from 20261213120400 and 20261124120000 with
+--     is_staged exclusions added so staged previews can never be promoted
+--     by push-direct recovery or receive review assignments via fallback).
+-- =====================================================================
+CREATE OR REPLACE FUNCTION public.update_review_assignments_on_submission_deactivation()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO public
+AS $$
+DECLARE
+    new_active_submission_id bigint;
+    successor_is_active boolean := false;
+    moved_rubric_ids bigint[] := '{}'::bigint[];
+    blocking_conflicts_count integer := 0;
+    deleted_conflicting_assignments integer := 0;
+    updated_assignments_count integer := 0;
+    updated_links_count integer := 0;
+    reset_submission_reviews_count integer := 0;
+    unreleased_grading_reviews_count integer := 0;
+BEGIN
+    -- Only proceed if is_active changed from true to false.
+    IF OLD.is_active = true AND NEW.is_active = false THEN
+        -- Find the replacement submission for the same assignment and student/group.
+        -- Prefer currently-active successors, but fall back to the most recent
+        -- non-staged submission to support out-of-order activation/deactivation flows.
+        IF OLD.assignment_group_id IS NOT NULL THEN
+            SELECT id INTO new_active_submission_id
+            FROM public.submissions
+            WHERE assignment_id = OLD.assignment_id
+              AND assignment_group_id = OLD.assignment_group_id
+              AND is_active = true
+              AND id != OLD.id
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1;
+            successor_is_active := new_active_submission_id IS NOT NULL;
+
+            IF new_active_submission_id IS NULL THEN
+                SELECT id INTO new_active_submission_id
+                FROM public.submissions
+                WHERE assignment_id = OLD.assignment_id
+                  AND assignment_group_id = OLD.assignment_group_id
+                  AND NOT is_staged
+                  AND id != OLD.id
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1;
+            END IF;
+        ELSE
+            SELECT id INTO new_active_submission_id
+            FROM public.submissions
+            WHERE assignment_id = OLD.assignment_id
+              AND profile_id = OLD.profile_id
+              AND is_active = true
+              AND id != OLD.id
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1;
+            successor_is_active := new_active_submission_id IS NOT NULL;
+
+            IF new_active_submission_id IS NULL THEN
+                SELECT id INTO new_active_submission_id
+                FROM public.submissions
+                WHERE assignment_id = OLD.assignment_id
+                  AND profile_id = OLD.profile_id
+                  AND NOT is_staged
+                  AND id != OLD.id
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1;
+            END IF;
+        END IF;
+
+        IF new_active_submission_id IS NOT NULL THEN
+            SELECT COALESCE(array_agg(DISTINCT ra.rubric_id), '{}'::bigint[])
+            INTO moved_rubric_ids
+            FROM public.review_assignments ra
+            WHERE ra.submission_id = OLD.id;
+
+            INSERT INTO public.submission_reviews (
+                submission_id,
+                rubric_id,
+                class_id,
+                name,
+                total_score,
+                total_autograde_score,
+                tweak
+            )
+            SELECT
+                new_active_submission_id,
+                ra.rubric_id,
+                ra.class_id,
+                (SELECT name FROM public.rubrics WHERE id = ra.rubric_id),
+                0,
+                0,
+                0
+            FROM public.review_assignments ra
+            WHERE ra.submission_id = OLD.id
+            ON CONFLICT (submission_id, rubric_id) DO NOTHING;
+
+            SELECT COUNT(*)
+            INTO blocking_conflicts_count
+            FROM public.review_assignments ra_target
+            WHERE ra_target.submission_id = new_active_submission_id
+              AND EXISTS (
+                  SELECT 1
+                  FROM public.review_assignments ra_old
+                  WHERE ra_old.submission_id = OLD.id
+                    AND ra_old.assignee_profile_id = ra_target.assignee_profile_id
+                    AND ra_old.rubric_id = ra_target.rubric_id
+              )
+              AND (
+                  ra_target.completed_at IS NOT NULL
+                  OR EXISTS (
+                      SELECT 1
+                      FROM public.submission_comments sc
+                      WHERE sc.submission_review_id = ra_target.submission_review_id
+                        AND sc.author = ra_target.assignee_profile_id
+                        AND sc.deleted_at IS NULL
+                      UNION ALL
+                      SELECT 1
+                      FROM public.submission_file_comments sfc
+                      WHERE sfc.submission_review_id = ra_target.submission_review_id
+                        AND sfc.author = ra_target.assignee_profile_id
+                        AND sfc.deleted_at IS NULL
+                      UNION ALL
+                      SELECT 1
+                      FROM public.submission_artifact_comments sac
+                      WHERE sac.submission_review_id = ra_target.submission_review_id
+                        AND sac.author = ra_target.assignee_profile_id
+                        AND sac.deleted_at IS NULL
+                  )
+              );
+
+            IF blocking_conflicts_count > 0 THEN
+                RAISE EXCEPTION
+                    'Cannot move review assignments from submission % to %: % conflicting target assignment(s) already have progress.',
+                    OLD.id,
+                    new_active_submission_id,
+                    blocking_conflicts_count;
+            END IF;
+
+            DELETE FROM public.review_assignments ra_target
+            WHERE ra_target.submission_id = new_active_submission_id
+              AND ra_target.completed_at IS NULL
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM public.submission_comments sc
+                  WHERE sc.submission_review_id = ra_target.submission_review_id
+                    AND sc.author = ra_target.assignee_profile_id
+                    AND sc.deleted_at IS NULL
+                  UNION ALL
+                  SELECT 1
+                  FROM public.submission_file_comments sfc
+                  WHERE sfc.submission_review_id = ra_target.submission_review_id
+                    AND sfc.author = ra_target.assignee_profile_id
+                    AND sfc.deleted_at IS NULL
+                  UNION ALL
+                  SELECT 1
+                  FROM public.submission_artifact_comments sac
+                  WHERE sac.submission_review_id = ra_target.submission_review_id
+                    AND sac.author = ra_target.assignee_profile_id
+                    AND sac.deleted_at IS NULL
+              )
+              AND EXISTS (
+                  SELECT 1
+                  FROM public.review_assignments ra_old
+                  WHERE ra_old.submission_id = OLD.id
+                    AND ra_old.assignee_profile_id = ra_target.assignee_profile_id
+                    AND ra_old.rubric_id = ra_target.rubric_id
+              );
+            GET DIAGNOSTICS deleted_conflicting_assignments = ROW_COUNT;
+
+            UPDATE public.review_assignments
+            SET submission_id = new_active_submission_id,
+                completed_at = NULL,
+                completed_by = NULL
+            WHERE submission_id = OLD.id;
+            GET DIAGNOSTICS updated_assignments_count = ROW_COUNT;
+
+            UPDATE public.review_assignments AS ra
+            SET submission_review_id = sr.id
+            FROM public.submission_reviews AS sr
+            WHERE ra.submission_id = new_active_submission_id
+              AND ra.rubric_id = ANY(moved_rubric_ids)
+              AND sr.submission_id = new_active_submission_id
+              AND sr.rubric_id = ra.rubric_id;
+            GET DIAGNOSTICS updated_links_count = ROW_COUNT;
+
+            IF array_length(moved_rubric_ids, 1) > 0 THEN
+                UPDATE public.submission_reviews
+                SET completed_at = NULL,
+                    completed_by = NULL
+                WHERE submission_id = new_active_submission_id
+                  AND rubric_id = ANY(moved_rubric_ids);
+                GET DIAGNOSTICS reset_submission_reviews_count = ROW_COUNT;
+
+                IF successor_is_active THEN
+                    UPDATE public.submission_reviews AS sr
+                    SET released = false
+                    FROM public.submissions AS s
+                    WHERE s.id = new_active_submission_id
+                      AND sr.id = s.grading_review_id
+                      AND sr.rubric_id = ANY(moved_rubric_ids)
+                      AND sr.released;
+                    GET DIAGNOSTICS unreleased_grading_reviews_count = ROW_COUNT;
+                END IF;
+            END IF;
+
+            RAISE LOG 'Updated submission % -> % (successor active: %): deleted % conflicting assignments, moved % assignments, updated % submission_review links, reset % submission_reviews, unreleased % grading reviews. Comments intentionally left on old submission.',
+                OLD.id,
+                new_active_submission_id,
+                successor_is_active,
+                deleted_conflicting_assignments,
+                updated_assignments_count,
+                updated_links_count,
+                reset_submission_reviews_count,
+                unreleased_grading_reviews_count;
+        ELSE
+            RAISE LOG 'No new active submission found for deactivated submission_id %', OLD.id;
+        END IF;
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.submission_promote_to_active(
+    p_submission_id bigint,
+    p_expected_active_submission_id bigint DEFAULT NULL
+)
+RETURNS text
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO public
+AS $$
+DECLARE
+    target public.submissions%ROWTYPE;
+    v_submitter text;
+    counter_group_id bigint;
+    counter_profile_id uuid;
+BEGIN
+    SELECT * INTO target FROM public.submissions WHERE id = p_submission_id;
+    IF NOT FOUND THEN
+        RETURN 'not_promotable';
+    END IF;
+
+    v_submitter := coalesce('g' || target.assignment_group_id::text, 'p' || target.profile_id::text);
+    PERFORM pg_advisory_xact_lock(
+        hashtextextended('promote_push_direct_submission:' || target.assignment_id::text || ':' || v_submitter, 0)
+    );
+
+    IF target.assignment_group_id IS NOT NULL THEN
+        counter_group_id := target.assignment_group_id;
+        counter_profile_id := '00000000-0000-0000-0000-000000000000'::uuid;
+    ELSE
+        counter_group_id := 0;
+        counter_profile_id := target.profile_id;
+    END IF;
+    INSERT INTO public.submission_ordinal_counters
+        (assignment_id, assignment_group_id, profile_id, next_ordinal, updated_at)
+    VALUES (target.assignment_id, counter_group_id, counter_profile_id, 1, now())
+    ON CONFLICT (assignment_id, assignment_group_id, profile_id) DO NOTHING;
+    PERFORM 1
+    FROM public.submission_ordinal_counters
+    WHERE assignment_id = target.assignment_id
+      AND assignment_group_id = counter_group_id
+      AND profile_id = counter_profile_id
+    FOR UPDATE;
+
+    SELECT * INTO target
+    FROM public.submissions
+    WHERE id = p_submission_id
+    FOR UPDATE;
+
+    -- Refuse missing, NOT-GRADED, incomplete (ingestion_pending), or staged preview rows.
+    IF NOT FOUND OR target.is_not_graded OR target.ingestion_pending OR target.is_staged THEN
+        RETURN 'not_promotable';
+    END IF;
+
+    IF target.is_active THEN
+        RETURN 'already_active';
+    END IF;
+
+    IF p_expected_active_submission_id IS NOT NULL THEN
+        IF EXISTS (
+            SELECT 1
+            FROM public.submissions s
+            WHERE s.assignment_id = target.assignment_id
+              AND s.is_active
+              AND s.id <> target.id
+              AND s.id <> p_expected_active_submission_id
+              AND (
+                  (target.assignment_group_id IS NOT NULL AND s.assignment_group_id = target.assignment_group_id)
+                  OR (target.assignment_group_id IS NULL AND s.assignment_group_id IS NULL
+                      AND s.profile_id = target.profile_id)
+              )
+        ) THEN
+            RETURN 'superseded';
+        END IF;
+
+        BEGIN
+            IF p_expected_active_submission_id <> target.id THEN
+                IF target.assignment_group_id IS NOT NULL THEN
+                    UPDATE public.submissions
+                    SET is_active = false
+                    WHERE id = p_expected_active_submission_id
+                      AND assignment_id = target.assignment_id
+                      AND assignment_group_id = target.assignment_group_id
+                      AND is_active = true;
+                ELSE
+                    UPDATE public.submissions
+                    SET is_active = false
+                    WHERE id = p_expected_active_submission_id
+                      AND assignment_id = target.assignment_id
+                      AND profile_id = target.profile_id
+                      AND assignment_group_id IS NULL
+                      AND is_active = true;
+                END IF;
+            END IF;
+
+            UPDATE public.submissions
+            SET is_active = true
+            WHERE id = target.id;
+        EXCEPTION
+            WHEN unique_violation THEN
+                RETURN 'superseded';
+        END;
+
+        RETURN 'promoted';
+    END IF;
+
+    IF target.assignment_group_id IS NOT NULL THEN
+        UPDATE public.submissions
+        SET is_active = false
+        WHERE assignment_id = target.assignment_id
+          AND assignment_group_id = target.assignment_group_id
+          AND is_active = true
+          AND id != target.id;
+    ELSE
+        UPDATE public.submissions
+        SET is_active = false
+        WHERE assignment_id = target.assignment_id
+          AND profile_id = target.profile_id
+          AND assignment_group_id IS NULL
+          AND is_active = true
+          AND id != target.id;
+    END IF;
+
+    UPDATE public.submissions
+    SET is_active = true
+    WHERE id = target.id;
+
+    RETURN 'promoted';
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.submission_promote_to_active(bigint, bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.submission_promote_to_active(bigint, bigint) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.promote_push_direct_submission(
+  p_submission_id bigint,
+  p_newer_than_submission_id bigint,
+  p_expected_promotion_version bigint
+) RETURNS text
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_sub public.submissions%ROWTYPE;
+  v_submitter text;
+  v_version bigint;
+BEGIN
+  SELECT * INTO v_sub FROM public.submissions WHERE id = p_submission_id;
+  IF NOT FOUND THEN
+    RETURN 'missing';
+  END IF;
+  v_submitter := coalesce('g' || v_sub.assignment_group_id::text, 'p' || v_sub.profile_id::text);
+
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended('promote_push_direct_submission:' || v_sub.assignment_id::text || ':' || v_submitter, 0)
+  );
+
+  SELECT * INTO v_sub FROM public.submissions WHERE id = p_submission_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN 'missing';
+  END IF;
+  IF v_sub.is_staged THEN
+    RETURN 'not_promotable';
+  END IF;
+
+  SELECT v.version INTO v_version
+    FROM public.push_direct_promotion_versions v
+   WHERE v.assignment_id = v_sub.assignment_id AND v.submitter = v_submitter;
+  IF coalesce(v_version, 0) <> coalesce(p_expected_promotion_version, 0) THEN
+    RETURN 'superseded';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM public.submissions s
+    WHERE s.assignment_id = v_sub.assignment_id
+      AND s.id > p_newer_than_submission_id
+      AND s.id <> v_sub.id
+      AND (
+        (v_sub.assignment_group_id IS NOT NULL AND s.assignment_group_id = v_sub.assignment_group_id)
+        OR (v_sub.assignment_group_id IS NULL AND s.assignment_group_id IS NULL AND s.profile_id = v_sub.profile_id)
+      )
+  ) THEN
+    RETURN 'superseded';
+  END IF;
+
+  UPDATE public.submissions s
+     SET is_active = false
+   WHERE s.assignment_id = v_sub.assignment_id
+     AND s.is_active
+     AND s.id <> v_sub.id
+     AND (
+       (v_sub.assignment_group_id IS NOT NULL AND s.assignment_group_id = v_sub.assignment_group_id)
+       OR (v_sub.assignment_group_id IS NULL AND s.assignment_group_id IS NULL AND s.profile_id = v_sub.profile_id)
+     );
+
+  UPDATE public.submissions SET is_active = true WHERE id = v_sub.id AND NOT is_active;
+
+  INSERT INTO public.push_direct_promotion_versions (assignment_id, submitter, version)
+  VALUES (v_sub.assignment_id, v_submitter, 1)
+  ON CONFLICT (assignment_id, submitter) DO UPDATE
+    SET version = public.push_direct_promotion_versions.version + 1;
+  RETURN 'promoted';
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.promote_push_direct_submission(bigint, bigint, bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.promote_push_direct_submission(bigint, bigint, bigint) TO service_role;
 
 
 -- Realtime: broadcast_submission_change pushes every submission row to the
@@ -381,11 +821,13 @@ alter table public.deadline_regrade_candidates enable row level security;
 drop policy if exists deadline_regrade_batches_instructor_select on public.deadline_regrade_batches;
 create policy deadline_regrade_batches_instructor_select
   on public.deadline_regrade_batches for select
+  to authenticated
   using (public.authorizeforclassinstructor(class_id));
 
 drop policy if exists deadline_regrade_candidates_instructor_select on public.deadline_regrade_candidates;
 create policy deadline_regrade_candidates_instructor_select
   on public.deadline_regrade_candidates for select
+  to authenticated
   using (public.authorizeforclassinstructor(class_id));
 
 
@@ -394,17 +836,17 @@ create policy deadline_regrade_candidates_instructor_select
 --     The regrade window needs each student's effective deadline under the OLD
 --     due date. For lab-scheduled assignments that is not new_effective minus
 --     the extension: the lab meeting is chosen relative to the base due date,
---     so the result jumps when the base crosses a meeting. The body below is
---     the current calculate_effective_due_date (20260825140000) with the
---     assignment's due_date and minutes_due_after_lab replaced by the supplied
---     base schedule when one is given; the two-argument form now delegates with
---     NULLs, so there is still one copy of the lab logic and its behaviour is
---     unchanged.
+--     so the result jumps when the base crosses a meeting.
+--     Extends the internal `_calculate_effective_due_date` introduced in
+--     20261015120000_lock_down_security_definer_functions.sql so the public
+--     `calculate_effective_due_date` keeps its `_due_date_lookup_allowed`
+--     authorization check intact.
 -- =====================================================================
-CREATE OR REPLACE FUNCTION public.calculate_effective_due_date(assignment_id_param bigint, student_profile_id_param uuid, base_due_date_param timestamp with time zone, base_minutes_due_after_lab_param integer)
+CREATE OR REPLACE FUNCTION public._calculate_effective_due_date(assignment_id_param bigint, student_profile_id_param uuid, base_due_date_param timestamp with time zone, base_minutes_due_after_lab_param integer)
  RETURNS timestamp with time zone
  LANGUAGE plpgsql
  STABLE SECURITY DEFINER
+ SET search_path = public, pg_temp
 AS $$
 DECLARE
     assignment_record RECORD;
@@ -510,15 +952,19 @@ BEGIN
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION public.calculate_effective_due_date(assignment_id_param bigint, student_profile_id_param uuid)
+CREATE OR REPLACE FUNCTION public._calculate_effective_due_date(assignment_id_param bigint, student_profile_id_param uuid)
  RETURNS timestamp with time zone
  LANGUAGE sql
  STABLE SECURITY DEFINER
+ SET search_path = public, pg_temp
 AS $$
-    SELECT public.calculate_effective_due_date(assignment_id_param, student_profile_id_param, NULL::timestamp with time zone, NULL::integer);
+    SELECT public._calculate_effective_due_date(assignment_id_param, student_profile_id_param, NULL::timestamp with time zone, NULL::integer);
 $$;
 
-revoke all on function public.calculate_effective_due_date(bigint, uuid, timestamp with time zone, integer) from public, anon, authenticated;
+REVOKE ALL ON FUNCTION public._calculate_effective_due_date(bigint, uuid, timestamp with time zone, integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._calculate_effective_due_date(bigint, uuid, timestamp with time zone, integer) TO service_role;
+REVOKE ALL ON FUNCTION public._calculate_effective_due_date(bigint, uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._calculate_effective_due_date(bigint, uuid) TO service_role;
 
 -- =====================================================================
 -- 4. Enumerate candidates (creates a batch + candidate rows)
@@ -640,8 +1086,8 @@ begin
     select public.calculate_final_due_date(
       p_assignment_id, coalesce(r.profile_id, member.profile_id), r.assignment_group_id
     ) as new_eff,
-    public.calculate_effective_due_date(p_assignment_id, coalesce(r.profile_id, member.profile_id)) as new_base,
-    public.calculate_effective_due_date(
+    public._calculate_effective_due_date(p_assignment_id, coalesce(r.profile_id, member.profile_id)) as new_base,
+    public._calculate_effective_due_date(
       p_assignment_id, coalesce(r.profile_id, member.profile_id), v_old_due_date, v_old_minutes
     ) as old_base
   ) eff
@@ -718,6 +1164,7 @@ begin
         staged_score = prev.staged_score,
         staged_status = prev.staged_status,
         staged_triggered_at = prev.staged_triggered_at,
+        reservation_generation = prev.reservation_generation,
         decision = prev.decision,
         updated_at = now()
     from (
@@ -840,7 +1287,7 @@ begin
     return NEW;
   end if;
 
-  select id, assignment_id, sha, profile_id, assignment_group_id, is_staged
+  select id, assignment_id, sha, profile_id, assignment_group_id, is_staged, staged_generation
   into v_sub
   from public.submissions where id = NEW.submission_id;
   if not found or not v_sub.is_staged then
@@ -858,11 +1305,19 @@ begin
     and c.assignment_id = v_sub.assignment_id
     and c.sha = v_sub.sha
     and c.decision = 'pending'
-    -- The newest preview wins: a retry offered after the stale threshold may
-    -- finish after the run it replaced, and its result must not be ignored.
-    -- (Promotion is a compare-and-swap on the page's numbers, so a swap here
-    -- can never be promoted unseen.)
-    and (c.staged_submission_id is null or c.staged_submission_id <= v_sub.id)
+    -- Bind each completion to its reservation generation so a stale preview
+    -- that finishes after a retry was reserved cannot clear the retry's
+    -- 'grading' state or overwrite it. Direct/untagged inserts (tests) with
+    -- staged_generation IS NULL match only unreserved rows (generation 0)
+    -- and break ties by newest submission id.
+    and (
+      (v_sub.staged_generation is not null and c.reservation_generation = v_sub.staged_generation)
+      or (
+        v_sub.staged_generation is null
+        and c.reservation_generation = 0
+        and (c.staged_submission_id is null or c.staged_submission_id <= v_sub.id)
+      )
+    )
     and (
       (v_sub.assignment_group_id is not null and c.assignment_group_id = v_sub.assignment_group_id)
       or (v_sub.assignment_group_id is null and c.profile_id = v_sub.profile_id)
@@ -1125,7 +1580,7 @@ begin
   where id = v_staged_id;
 
   update public.deadline_regrade_candidates
-  set decision = 'applied', updated_at = now()
+  set decision = 'applied', staged_score = v_new_score, updated_at = now()
   where id = p_candidate_id;
 
   -- Enqueue gradebook recalculation for affected student(s).
@@ -1164,7 +1619,7 @@ begin
       'old_submission_id', v_old_sub_id,
       'assignment_id', v_cand.assignment_id,
       'old_score', v_old_score,
-      'new_score', v_cand.staged_score,
+      'new_score', v_new_score,
       'regraded_by', v_creator,
       'regraded_by_name', coalesce(v_creator_name, 'An instructor')
     ),
@@ -1187,7 +1642,7 @@ begin
     'old_submission_id', v_old_sub_id,
     'new_submission_id', v_staged_id,
     'old_score', v_old_score,
-    'new_score', v_cand.staged_score
+    'new_score', v_new_score
   );
 end;
 $$;
@@ -1359,6 +1814,7 @@ CREATE OR REPLACE FUNCTION public.submission_set_active(_submission_id bigint)
  RETURNS boolean
  LANGUAGE plpgsql
  SECURITY DEFINER
+ SET search_path = public, pg_temp
 AS $$
 DECLARE
     submission_record RECORD;
@@ -1535,9 +1991,28 @@ create trigger trg_guard_staged_submission_update
   execute function public.guard_staged_submission_update();
 
 -- =====================================================================
--- 9. Grants
+-- 9. Grants (aligned with 20261015120000_lock_down_security_definer_functions.sql)
 -- =====================================================================
-grant execute on function public.enumerate_deadline_regrade_candidates(bigint, timestamptz, integer) to authenticated;
-grant execute on function public.apply_deadline_regrade(bigint, bigint, numeric, numeric) to authenticated;
-grant execute on function public.skip_deadline_regrade(bigint) to authenticated;
-grant execute on function public.dismiss_deadline_regrade_batch(bigint, text) to authenticated;
+revoke all on function public.enumerate_deadline_regrade_candidates(bigint, timestamptz, integer) from public, anon;
+grant execute on function public.enumerate_deadline_regrade_candidates(bigint, timestamptz, integer) to authenticated, service_role;
+
+revoke all on function public.apply_deadline_regrade(bigint, bigint, numeric, numeric) from public, anon;
+grant execute on function public.apply_deadline_regrade(bigint, bigint, numeric, numeric) to authenticated, service_role;
+
+revoke all on function public.skip_deadline_regrade(bigint) from public, anon;
+grant execute on function public.skip_deadline_regrade(bigint) to authenticated, service_role;
+
+revoke all on function public.dismiss_deadline_regrade_batch(bigint, text) from public, anon;
+grant execute on function public.dismiss_deadline_regrade_batch(bigint, text) to authenticated, service_role;
+
+revoke all on function public.get_submissions_limits(bigint) from public, anon;
+grant execute on function public.get_submissions_limits(bigint) to authenticated, service_role;
+
+revoke all on function public.submission_set_active(bigint) from public, anon;
+grant execute on function public.submission_set_active(bigint) to authenticated, service_role;
+
+revoke all on function public.regrade_backfill_staged_result() from public, anon, authenticated;
+revoke all on function public.guard_staged_submission_update() from public, anon, authenticated;
+revoke all on function public.submissions_insert_hook_optimized() from public, anon, authenticated;
+revoke all on function public.broadcast_submission_change() from public, anon, authenticated;
+revoke all on function public.update_review_assignments_on_submission_deactivation() from public, anon, authenticated;
