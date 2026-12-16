@@ -223,6 +223,133 @@ describe("NvdaHarness arrowSweep focus-mode exit cache and timeout handling", ()
     expect(next).toHaveBeenCalledTimes(5);
   });
 
+  it("checks for sweep mutations and records them even when the arrow gesture rejects", async () => {
+    const readings = [
+      JSON.stringify({ kind: "radio", key: "q2", value: "Just right", sameElement: false }),
+      JSON.stringify({ kind: "radio", key: "q2", value: "Too fast", sameElement: true }),
+      "restored|q2|Just right",
+      JSON.stringify({ kind: "radio", key: "q2", value: "Just right", sameElement: true })
+    ];
+    let idx = 0;
+    const { harness } = makeHarness({
+      hostEval: async () => readings[idx++] ?? "",
+      next: async () => {
+        throw new Error("guidepup speech capture failed");
+      }
+    });
+
+    const obs = await harness.run("next");
+    expect(obs.error).toContain("guidepup speech capture failed");
+    const mutations = harness.takeSweepMutations();
+    expect(mutations).toHaveLength(1);
+    expect(mutations[0]).toMatchObject({
+      command: "next",
+      kind: "radio",
+      key: "q2",
+      before: "Just right",
+      after: "Too fast",
+      restored: true
+    });
+  });
+
+  it("restores radio selections via click() and marks DOM-only fallbacks as unconfirmed", async () => {
+    // 1. Live jsdom radio group: verify the restore script clicks the target radio
+    // so React's click-delegated radio onChange handler fires.
+    document.body.innerHTML = `
+      <form>
+        <input type="radio" name="q2" value="Just right" checked />
+        <input type="radio" name="q2" value="Too fast" />
+      </form>
+    `;
+    const radios = [...document.querySelectorAll<HTMLInputElement>('input[type="radio"]')];
+    const clickSpy = jest.fn();
+    radios[0].addEventListener("click", clickSpy);
+    radios[0].focus();
+
+    const { harness } = makeHarness({
+      hostEval: async (js) => String((0, eval)(js) ?? ""),
+      next: async () => {
+        // Simulate focus-mode arrow selecting the next radio option.
+        radios[1].checked = true;
+      }
+    });
+
+    await harness.run("next");
+    const [liveMutation] = harness.takeSweepMutations();
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+    expect(radios[0].checked).toBe(true);
+    expect(liveMutation).toMatchObject({
+      before: "Just right",
+      after: "Too fast",
+      restore: "restored|q2|Just right",
+      restored: true
+    });
+
+    // 2. If click() could not check the target and restore fell back to DOM-only,
+    // restored must be reported as false rather than confirmed.
+    const fallbackReadings = [
+      JSON.stringify({ kind: "radio", key: "q2", value: "Just right", sameElement: false }),
+      JSON.stringify({ kind: "radio", key: "q2", value: "Too fast", sameElement: true }),
+      "restored-dom-only|q2|Just right",
+      JSON.stringify({ kind: "radio", key: "q2", value: "Just right", sameElement: true })
+    ];
+    let idx = 0;
+    const { harness: fallbackHarness } = makeHarness({
+      hostEval: async () => fallbackReadings[idx++] ?? ""
+    });
+    await fallbackHarness.run("next");
+    const [fallbackMutation] = fallbackHarness.takeSweepMutations();
+    expect(fallbackMutation.restored).toBe(false);
+    expect(fallbackMutation.restore).toBe("restored-dom-only|q2|Just right");
+  });
+
+  it("does not press Enter a second time when retargetActToControl stands down", async () => {
+    let currentSpoken = "Just right";
+    const { harness, act, perform } = makeHarness({
+      hostEval: async () => "checked:",
+      act: async () => {
+        // First Enter lands on / announces a control without toggling a radio/checkbox.
+        currentSpoken = "Complete, button";
+      }
+    });
+    const fakeNvda = (harness as unknown as { nvdaInstance: Record<string, unknown> }).nvdaInstance;
+    fakeNvda.itemText = jest.fn(async () => currentSpoken);
+    fakeNvda.spokenPhraseLog = jest.fn(async () => [currentSpoken]);
+    fakeNvda.itemTextLog = jest.fn(async () => [currentSpoken]);
+    // Pre-populate the cursor check that corroborateCursor would record for this step:
+    // bare "label" navigator object, abstained.
+    (
+      harness as unknown as {
+        cursorChecks: Array<{
+          stepIndex: number;
+          command: string;
+          milestone: string;
+          reply: string;
+          verdict: string;
+          objectTokens: string[];
+          milestoneTokens: string[];
+          overlap: string[];
+        }>;
+      }
+    ).cursorChecks.push({
+      stepIndex: 0,
+      command: "act",
+      milestone: "just right",
+      reply: "label",
+      verdict: "abstained",
+      objectTokens: [],
+      milestoneTokens: ["just", "right"],
+      overlap: []
+    });
+
+    await (
+      harness as unknown as { execute: (cmd: string, arg?: string, ctx?: { milestone?: string }) => Promise<void> }
+    ).execute("act", undefined, { milestone: "just right" });
+
+    expect(act).toHaveBeenCalledTimes(1);
+    expect(perform).not.toHaveBeenCalled();
+  });
+
   it("propagates exitFocusMode timeout instead of queueing the arrow behind a hung Escape", async () => {
     jest.useFakeTimers();
     try {

@@ -780,9 +780,18 @@ function sweepRestoreJs(kind: string, key: string, value: string): string {
       // re-derive it, so the caller must not report this as a verified restore.
       const target = group.find((r) => r.value === want);
       if (!target) { group.forEach((r) => { r.checked = false; fire(r); }); return 'cleared-dom-only|' + key; }
-      const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked');
-      if (desc && desc.set) { desc.set.call(target, true); } else { target.checked = true; }
-      fire(target);
+      // Use a real click first so React's delegated radio onChange (which
+      // listens to 'click', not 'change') updates framework models like SurveyJS.
+      // Fall back to the native setter only if click did not check the target,
+      // and tag that fallback as DOM-only so the caller does not claim a
+      // model-verified restore.
+      if (!target.checked) target.click();
+      if (!target.checked) {
+        const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked');
+        if (desc && desc.set) { desc.set.call(target, true); } else { target.checked = true; }
+        fire(target);
+        return 'restored-dom-only|' + key + '|' + target.value;
+      }
       return 'restored|' + key + '|' + target.value;
     }
     const proto = el.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
@@ -2876,12 +2885,21 @@ export class NvdaHarness implements AtDriver {
       if (leftFocusMode) this.sweepFocusModeExitKey = focusKey;
     }
 
-    await arrow();
+    let arrowError: unknown;
+    try {
+      await arrow();
+    } catch (e) {
+      if (e instanceof NvdaCommandTimeoutError || e instanceof NvdaUnsupportedCommandError) throw e;
+      arrowError = e;
+    }
 
     const after = parseSweepSignature(await this.hostEval(sweepSignatureJs(false)).catch(() => ""));
     // An unreadable after-reading is not a mutation: a lost host probe has never
     // been treated as proof of failure anywhere else in this file either.
-    if (!after || after.kind !== kind || after.value === value) return;
+    if (!after || after.kind !== kind || after.value === value) {
+      if (arrowError !== undefined) throw arrowError;
+      return;
+    }
     // The arrow mutated the control, so we were not out of focus mode; drop the
     // cache so any subsequent sweep step attempts Escape again.
     this.sweepFocusModeExitKey = null;
@@ -2889,13 +2907,15 @@ export class NvdaHarness implements AtDriver {
 
     const restore = await this.hostEval(sweepRestoreJs(kind, key, value)).catch((e) => `threw|${String(e)}`);
     const confirmed = parseSweepSignature(await this.hostEval(sweepSignatureJs(false)).catch(() => ""));
-    // Clearing a radio group back to "no selection" is DOM-only and cannot be
-    // confirmed from here: frameworks keep the answer in their own model (raised
-    // in review — SurveyJS re-derives it, so autosave can still carry the
-    // driver's value while the DOM reads empty). Report that honestly rather
-    // than claiming a restore this cannot verify; run.ts fails the task on the
-    // mutation either way.
-    const restored = value === SWEEP_NO_SELECTION ? false : confirmed !== null && confirmed.value === value;
+    // Clearing a radio group back to "no selection", or falling back to a
+    // DOM-only radio setter when click() didn't check the target, cannot be
+    // confirmed against framework models (e.g. SurveyJS re-derives state from
+    // React's click-driven onChange). Report that honestly rather than claiming
+    // a verified restore; run.ts fails the task on the mutation either way.
+    const restored =
+      value === SWEEP_NO_SELECTION || !restore.startsWith("restored|")
+        ? false
+        : confirmed !== null && confirmed.value === value;
     this.debug("sweep: THE ARROW CHANGED THE ANSWER — this step read nothing, it wrote (issue #913)", {
       command,
       kind,
@@ -2917,6 +2937,7 @@ export class NvdaHarness implements AtDriver {
       restore: restore.slice(0, 160),
       restored
     });
+    if (arrowError !== undefined) throw arrowError;
   }
 
   /**
@@ -2998,14 +3019,14 @@ export class NvdaHarness implements AtDriver {
     return !ACT_LINE_NAMES_A_CONTROL.test(line);
   }
 
-  private async retargetActToControl(milestone: string | undefined): Promise<"proceed" | "skip"> {
+  private async retargetActToControl(milestone: string | undefined): Promise<"retargeted" | "skip"> {
     const wanted = cursorOracleApplies(milestone);
-    if (!wanted.applies) return "proceed";
+    if (!wanted.applies) return "skip";
     // corroborateCursor ran for THIS step (run() calls it before execute) and
     // stamped its record with the index this step is about to take.
     const check = this.cursorChecks.at(-1);
-    if (!check || check.stepIndex !== this.steps.length || check.command !== "act") return "proceed";
-    if (check.verdict !== "abstained" || check.objectTokens.length > 0) return "proceed";
+    if (!check || check.stepIndex !== this.steps.length || check.command !== "act") return "skip";
+    if (check.verdict !== "abstained" || check.objectTokens.length > 0) return "skip";
     // The reply must be a bare LABEL, not merely nameless. Run 31270612942
     // proved the difference matters: a milestone of "post" sat on ordinary prose
     // whose reply was "paragraph", this guard engaged, the hop landed on the
@@ -3013,7 +3034,7 @@ export class NvdaHarness implements AtDriver {
     // is exactly the benign collapse NVDA_ROLE_TOKENS documents — plain text has
     // no name to give. A `<label>` is different in kind: it is never a thing to
     // activate, only ever a wrapper around the control that is.
-    if (clean(check.reply) !== "label") return "proceed";
+    if (clean(check.reply) !== "label") return "skip";
     // ...and the LINE must be bare text. A nameless `label` navigator object does
     // NOT imply Enter is a no-op — that was measured on SurveyJS markup and does
     // not generalise. Run 31273130928 proved the counter-example: the Chakra
@@ -3035,8 +3056,10 @@ export class NvdaHarness implements AtDriver {
     const raw = await this.itemTextSafe(ITEM_TEXT_PROBE_MS);
     const before = this.undoOracleEcho(raw);
     if (ACT_LINE_NAMES_A_CONTROL.test(before)) {
-      this.debug("act: line already announces a control — leaving this act alone", { item: before.slice(0, 120) });
-      return "proceed";
+      this.debug("act: line already announces a control — standing down without a second Enter", {
+        item: before.slice(0, 120)
+      });
+      return "skip";
     }
 
     // Everything the stand-down decision rests on. Run 31282511729 showed it not
@@ -3075,7 +3098,7 @@ export class NvdaHarness implements AtDriver {
         item: item.slice(0, 120),
         matched: wanted.tokens
       });
-      return "proceed";
+      return "retargeted";
     }
     this.debug("act: RETARGET FAILED — not firing Enter, which would activate the wrong control", {
       milestone,
@@ -3127,7 +3150,7 @@ export class NvdaHarness implements AtDriver {
           });
           return;
         }
-        if ((await this.retargetActToControl(context?.milestone)) === "skip") return;
+        if ((await this.retargetActToControl(context?.milestone)) !== "retargeted") return;
         return nvda.act(opts);
       }
       case "interact": {
