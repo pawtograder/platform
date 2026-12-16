@@ -8,11 +8,17 @@ import {
   sessionCookieOptions,
   STABLE_CHANNEL
 } from "@/utils/channels";
+import {
+  getTrustedRequestIp,
+  isPathAllowedInCbtfLockdown,
+  parseCbtfMiddlewareState
+} from "@/lib/prairietest/requestIp";
 export const updateSession = async (request: NextRequest) => {
   try {
-    // Create a new Headers object to inject validated user ID
+    // Create a new Headers object to inject validated user ID and CBTF lockdown marker
     const requestHeaders = new Headers(request.headers);
     requestHeaders.delete("X-User-ID");
+    requestHeaders.delete("X-CBTF-Lockdown");
 
     let response = NextResponse.next({
       request: {
@@ -119,6 +125,39 @@ export const updateSession = async (request: NextRequest) => {
       }
     }
 
+    // PrairieTest CBTF lockdown: when the client IP falls inside an active deny_access
+    // range and the signed-in user is not staff, restrict navigation exclusively to the
+    // exam submission(s) where they hold live allow_access (or /cbtf-lockdown).
+    if (claims?.data?.claims) {
+      const clientIp = getTrustedRequestIp(request.headers);
+      if (clientIp) {
+        const { data: cbtfRaw, error: cbtfError } = await supabase.rpc("get_cbtf_middleware_state", {
+          p_client_ip: clientIp
+        });
+        if (cbtfError) {
+          Sentry.captureException(cbtfError, {
+            tags: { feature: "prairietest-middleware" }
+          });
+        } else {
+          const cbtfState = parseCbtfMiddlewareState(cbtfRaw);
+          if (cbtfState?.denied) {
+            requestHeaders.set("X-CBTF-Lockdown", "1");
+            response = NextResponse.next({
+              request: {
+                headers: requestHeaders
+              }
+            });
+            if (!isPathAllowedInCbtfLockdown(request.nextUrl.pathname, cbtfState.active_exams)) {
+              if (request.nextUrl.pathname.startsWith("/api/")) {
+                return NextResponse.json({ error: "Access restricted during CBTF exam session" }, { status: 403 });
+              }
+              return NextResponse.redirect(new URL("/cbtf-lockdown", request.url));
+            }
+          }
+        }
+      }
+    }
+
     if (request.nextUrl.pathname === "/" && !claims.error && !!claims.data?.claims) {
       return NextResponse.redirect(new URL("/course", request.url));
     }
@@ -136,6 +175,7 @@ export const updateSession = async (request: NextRequest) => {
     // is only ever legitimate when we set it ourselves from a verified claim.
     const safeHeaders = new Headers(request.headers);
     safeHeaders.delete("X-User-ID");
+    safeHeaders.delete("X-CBTF-Lockdown");
 
     // Deliberately not a 503. With the header stripped every /course consumer already redirects on
     // a missing user id, so this degrades to the landing page. The matcher covers /sign-in, / and

@@ -195,6 +195,20 @@ const FOREIGN_KEYS: Record<
     onDelete: "no action",
     note: "student regrade requests"
   },
+  prairietest_exam_attempts_submission_id_fkey: {
+    table: "prairietest_exam_attempts",
+    column: "submission_id",
+    target: "submissions",
+    onDelete: "no action",
+    note: "the exam attempt bound to this submission; the SQL paths delete it (assignment delete) or return it to waiting_for_submission, and the TypeScript rollbacks release attempts the insert trigger bound"
+  },
+  submission_criterion_answer_keys_submission_id_fkey: {
+    table: "submission_criterion_answer_keys",
+    column: "submission_id",
+    target: "submissions",
+    onDelete: "no action",
+    note: "staff answer keys for a provisioned exam; deleted with the submission"
+  },
   repository_check_runs_target_submission_id_fkey: {
     table: "repository_check_runs",
     column: "target_submission_id",

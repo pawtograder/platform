@@ -53,6 +53,7 @@ import {
   useIsDroppedStudent
 } from "@/hooks/useCourseController";
 import { useAssignmentLinkedSurveys } from "@/hooks/useAssignmentLinkedSurveys";
+import { useAssignmentPrairieTestExam } from "@/hooks/usePrairieTestExam";
 import { useErrorPinMatches } from "@/hooks/useErrorPinMatches";
 import {
   SubmissionProvider,
@@ -98,6 +99,7 @@ import { useStudentSubmissionFeedback } from "@/hooks/useStudentSubmissionFeedba
 import { clickReplacesLanding, isSubmissionIndexPath, submissionLandingTab } from "@/lib/submissionLanding";
 import { submissionHref } from "@/lib/studentSubmissionFeedback";
 import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
+import { PrairieTestExamBanner } from "@/components/ui/prairietest-exam-banner";
 import { ElementType as ReactElementType, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BsFileEarmarkCodeFill, BsThreeDots } from "react-icons/bs";
 import {
@@ -2137,6 +2139,10 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
   // An explicit /grade is left alone, so a grader who chose Grade keeps it from one submission to
   // the next (navigation carries the current tab in the URL).
   const { surveys: linkedSurveys, loading: linkedSurveysLoading } = useAssignmentLinkedSurveys(assignment?.id);
+  const { exam: prairieTestExam, loading: prairieTestExamLoading } = useAssignmentPrairieTestExam(assignment?.id);
+  const hideStudentUpload =
+    !isGraderOrInstructor &&
+    (prairieTestExamLoading || Boolean(prairieTestExam?.enabled && prairieTestExam.disallow_student_uploads));
   const hasLinkedSurveys = linkedSurveys.length > 0;
   const noSubmissionLandingPage = isGraderOrInstructor && hasLinkedSurveys ? "survey" : "grade";
   useEffect(() => {
@@ -2497,30 +2503,34 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
             {/* Exams, quizzes and surveys are repo_mode 'none' too, but their submission is the scan,
               the quiz or the survey. An upload here would become the active submission and push the
               graded one aside (#1459), so only code assignments offer it, as on the assignment page. */}
-            {assignment.repo_mode === "none" && (assignment.assignment_type ?? "code") === "code" && (
-              <UploadSubmissionDialog
-                assignmentId={assignment.id}
-                // Staff submit on behalf of the submission's owner/group; the
-                // student (viewing their own submission) submits for themselves.
-                target={
-                  isGraderOrInstructor
-                    ? submission.assignment_group_id
-                      ? { assignment_group_id: submission.assignment_group_id }
-                      : submission.profile_id
-                        ? { profile_id: submission.profile_id }
-                        : undefined
-                    : undefined
-                }
-                triggerLabel={isGraderOrInstructor ? "Upload submission for student" : "Upload new submission"}
-                helperText={
-                  isGraderOrInstructor
-                    ? "Upload the file(s) this student submitted. They will become the student's active submission."
-                    : "Upload file(s) for a new submission. This will become your active submission."
-                }
-                buttonLabel={isGraderOrInstructor ? "Create submission" : "Upload submission"}
-                onUploaded={(id) => router.push(`/course/${course_id}/assignments/${assignment.id}/submissions/${id}`)}
-              />
-            )}
+            {assignment.repo_mode === "none" &&
+              (assignment.assignment_type ?? "code") === "code" &&
+              !hideStudentUpload && (
+                <UploadSubmissionDialog
+                  assignmentId={assignment.id}
+                  // Staff submit on behalf of the submission's owner/group; the
+                  // student (viewing their own submission) submits for themselves.
+                  target={
+                    isGraderOrInstructor
+                      ? submission.assignment_group_id
+                        ? { assignment_group_id: submission.assignment_group_id }
+                        : submission.profile_id
+                          ? { profile_id: submission.profile_id }
+                          : undefined
+                      : undefined
+                  }
+                  triggerLabel={isGraderOrInstructor ? "Upload submission for student" : "Upload new submission"}
+                  helperText={
+                    isGraderOrInstructor
+                      ? "Upload the file(s) this student submitted. They will become the student's active submission."
+                      : "Upload file(s) for a new submission. This will become your active submission."
+                  }
+                  buttonLabel={isGraderOrInstructor ? "Create submission" : "Upload submission"}
+                  onUploaded={(id) =>
+                    router.push(`/course/${course_id}/assignments/${assignment.id}/submissions/${id}`)
+                  }
+                />
+              )}
             {/* ExportSubmissionMetadataButton is instructor-only: UI gate + RLS policies enforce instructor-only access */}
             {isInstructor && <ExportSubmissionMetadataButton submission={submission} />}
           </HStack>
@@ -2699,9 +2709,10 @@ export default function SubmissionsLayoutWrapper({
    *  isStaffGradeRoute usage below. */
   isStaffGradeRoute?: boolean;
 }) {
-  const { submissions_id } = useParams();
+  const { submissions_id, assignment_id } = useParams();
   return (
     <SubmissionProvider submission_id={Number(submissions_id)}>
+      {!isStaffGradeRoute && assignment_id && <PrairieTestExamBanner assignmentId={Number(assignment_id)} />}
       <SubmissionsLayout isStaffGradeRoute={isStaffGradeRoute}>{children}</SubmissionsLayout>
     </SubmissionProvider>
   );

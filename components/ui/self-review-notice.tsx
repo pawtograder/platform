@@ -2,6 +2,7 @@
 import FinalizeSubmissionEarly from "@/app/course/[course_id]/assignments/[assignment_id]/finalizeSubmissionEarly";
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { useMyReviewAssignments, useRubric } from "@/hooks/useAssignment";
+import { useAssignmentPrairieTestExam } from "@/hooks/usePrairieTestExam";
 import { useAssignmentDueDate, useAssignmentGroupForUser } from "@/hooks/useCourseController";
 import { Assignment, SelfReviewSettings, Submission, SubmissionReview, UserRole } from "@/utils/supabase/DatabaseTypes";
 import { Box, Button, Flex, Heading, Skeleton, Text, VStack } from "@chakra-ui/react";
@@ -26,17 +27,27 @@ function CompleteReviewButton({
     resource: "submission_reviews",
     filters: [
       { field: "class_id", operator: "eq", value: assignment.class_id },
-      { field: "completed_by", operator: "eq", value: enrollment.private_profile_id },
       { field: "submission_id", operator: "eq", value: activeSubmission?.id }
     ]
   });
   const reviewAssignments = useMyReviewAssignments();
   const selfReviewRubric = useRubric("self-review");
-  const selfReviewAssignment = reviewAssignments.find((a) => a.rubric_id === selfReviewRubric?.id);
+  const selfReviewAssignment = reviewAssignments.find(
+    (a) =>
+      a.assignment_id === assignment.id &&
+      (selfReviewRubric ? a.rubric_id === selfReviewRubric.id : a.deadline_source === "prairietest")
+  );
+  const matchingReview = reviewSubmissions?.data.find((sr) =>
+    selfReviewAssignment
+      ? sr.id === selfReviewAssignment.submission_review_id
+      : sr.completed_by === enrollment.private_profile_id
+  );
+  const completionSource = selfReviewAssignment?.completion_source ?? null;
+  const isCompleted = Boolean(selfReviewAssignment?.completed_at || matchingReview?.completed_at);
 
   return (
     <>
-      {!reviewSubmissions || reviewSubmissions?.data.length == 0 ? (
+      {!isCompleted ? (
         <Button asChild colorPalette="green" variant="solid">
           <Link
             href={`/course/${course_id}/assignments/${assignment_id}/submissions/${selfReviewAssignment?.submission_id}/files?review_assignment_id=${selfReviewAssignment?.id}`}
@@ -44,6 +55,10 @@ function CompleteReviewButton({
             Complete Self Review
           </Link>
         </Button>
+      ) : completionSource === "expired" ? (
+        <Flex>Your exam window ended and your saved annotations have been recorded for grading.</Flex>
+      ) : completionSource === "revoked" ? (
+        <Flex>This exam session was closed.</Flex>
       ) : (
         <Flex>You have already submitted your review for this assignment.</Flex>
       )}
@@ -69,7 +84,12 @@ function SelfReviewNoticeInner({
   });
   const myReviewAssignments = useMyReviewAssignments();
   const selfReviewRubric = useRubric("self-review");
-  const selfReviewAssignment = myReviewAssignments.find((a) => a.rubric_id === selfReviewRubric?.id);
+  const { exam: prairieTestExam } = useAssignmentPrairieTestExam(assignment.id);
+  const selfReviewAssignment = myReviewAssignments.find(
+    (a) =>
+      a.assignment_id === assignment.id &&
+      (selfReviewRubric ? a.rubric_id === selfReviewRubric.id : a.deadline_source === "prairietest")
+  );
   const [isLoading, setIsLoading] = useState(false);
 
   function deadlinePassed(): boolean {
@@ -79,13 +99,15 @@ function SelfReviewNoticeInner({
     return false;
   }
 
-  const canFinalizeEarly = !deadlinePassed() && activeSubmission !== undefined;
+  const canFinalizeEarly = !deadlinePassed() && activeSubmission !== undefined && !prairieTestExam?.enabled;
 
   if (!dueDate || !review_settings) {
     return <Skeleton height="20px" width="80px" />;
   }
 
-  const evalDeadline = addHours(dueDate, review_settings.deadline_offset ?? 0);
+  const evalDeadline = selfReviewAssignment?.due_date
+    ? new Date(selfReviewAssignment.due_date)
+    : addHours(dueDate, review_settings.deadline_offset ?? 0);
 
   return (
     <>
@@ -93,7 +115,9 @@ function SelfReviewNoticeInner({
         <VStack gap="1" alignItems="flex-start" w="100%">
           <Flex alignItems="center" gap="2">
             <FaExclamationTriangle />
-            <Heading size="md">Self Review Now Due</Heading>
+            <Heading size="md">
+              {prairieTestExam?.enabled ? "PrairieTest CBTF Self Review" : "Self Review Now Due"}
+            </Heading>
             <Text fontSize="sm" color="fg.muted">
               Due by <TimeZoneAwareDate date={evalDeadline} format="MMM d, h:mm a" />
             </Text>
@@ -117,6 +141,17 @@ function SelfReviewNoticeInner({
               />
             )}
           </Flex>
+        </VStack>
+      ) : prairieTestExam?.enabled ? (
+        <VStack gap="1" alignItems="flex-start" w="100%">
+          <Flex alignItems="center" gap="2">
+            <FaExclamationTriangle />
+            <Heading size="md">PrairieTest CBTF Self Review</Heading>
+          </Flex>
+          <Text fontSize="sm" color="fg.muted">
+            This assignment has a proctored self-review exam in PrairieTest. Schedule a testing slot in PrairieTest —
+            the review rubric will unlock automatically once you check in at the CBTF.
+          </Text>
         </VStack>
       ) : review_settings?.enabled ? (
         <VStack gap="1" alignItems="flex-start" w="100%">
@@ -163,7 +198,8 @@ export default function SelfReviewNotice(props: {
   enrollment: UserRole;
   activeSubmission?: Submission;
 }) {
-  if (!props.review_settings.enabled) {
+  const { exam: prairieTestExam } = useAssignmentPrairieTestExam(props.assignment?.id);
+  if (!props.review_settings.enabled && !prairieTestExam?.enabled) {
     return <></>;
   }
   return (

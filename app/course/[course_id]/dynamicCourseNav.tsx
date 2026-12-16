@@ -177,6 +177,12 @@ const LinkItems = (courseID: number) => [
         target: `/course/${courseID}/manage/course/gemini-api-key`
       },
       {
+        name: "PrairieTest CBTF",
+        capability: "manage_prairietest_exams",
+        icon: FiShield,
+        target: `/course/${courseID}/manage/course/prairietest`
+      },
+      {
         name: "GitHub Templates",
         icon: FaGithub,
         instructors_only: true,

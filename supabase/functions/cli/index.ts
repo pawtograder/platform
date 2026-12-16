@@ -50,6 +50,9 @@
  *     - submissions.comments.import
  *     - submissions.comments.sync
  *     - submissions.artifacts.import
+ *     - submissions.exam.prepare
+ *     - submissions.exam.publish
+ *     - submissions.exam.cleanup_staging
  *     - surveys.copy
  */
 
@@ -71,6 +74,7 @@ import "./commands/rubrics.ts";
 import "./commands/flashcards.ts";
 import "./commands/surveys.ts";
 import "./commands/submissions.ts";
+import "./commands/examImport.ts";
 import "./commands/repos.ts";
 import "./commands/assessment.ts";
 import "./commands/discussions.ts";

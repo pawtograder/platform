@@ -852,23 +852,34 @@ function ReviewAssignmentActions({ showsPicker }: { showsPicker: boolean }) {
   // review is on screen: a student reading their grading results still sees the self-review done.
   if (activeReviewAssignment && activeReviewAssignment.completed_at) {
     if (isStudent) {
-      return activeReviewAssignment.completed_by ? (
+      return activeReviewAssignment.completed_by || activeReviewAssignment.completion_source ? (
         <CompletedReviewChip
           rubricName={rubric?.name ?? "Review"}
           completedAt={activeReviewAssignment.completed_at}
           completedBy={activeReviewAssignment.completed_by}
+          completionSource={activeReviewAssignment.completion_source}
         />
       ) : null;
     }
-    const completion = activeReviewAssignment.completed_by ? (
-      <Text fontSize="sm" color="fg.muted">
-        {`Your ${rubric?.name ?? ""} review was completed on `}
-        <span data-visual-test="transparent" data-visual-placeholder="review-status">
-          <TimeZoneAwareDate date={activeReviewAssignment.completed_at} format="Pp" />
-        </span>{" "}
-        by <PersonName uid={activeReviewAssignment.completed_by} showAvatar={false} />
-      </Text>
-    ) : null;
+    const completion =
+      activeReviewAssignment.completed_by || activeReviewAssignment.completion_source ? (
+        <Text fontSize="sm" color="fg.muted">
+          {activeReviewAssignment.completion_source === "expired"
+            ? `${rubric?.name ?? "Review"} expired on `
+            : activeReviewAssignment.completion_source === "revoked"
+              ? `${rubric?.name ?? "Review"} closed on `
+              : `Your ${rubric?.name ?? ""} review was completed on `}
+          <span data-visual-test="transparent" data-visual-placeholder="review-status">
+            <TimeZoneAwareDate date={activeReviewAssignment.completed_at} format="Pp" />
+          </span>
+          {activeReviewAssignment.completed_by ? (
+            <>
+              {" "}
+              by <PersonName uid={activeReviewAssignment.completed_by} showAvatar={false} />
+            </>
+          ) : null}
+        </Text>
+      ) : null;
     return (
       <HStack gap={2} flexWrap="wrap" justifyContent="flex-end">
         {completion}
@@ -911,22 +922,42 @@ function ReviewAssignmentActions({ showsPicker }: { showsPicker: boolean }) {
 function CompletedReviewChip({
   rubricName,
   completedAt,
-  completedBy
+  completedBy,
+  completionSource
 }: {
   rubricName: string;
   completedAt: string;
-  completedBy: string;
+  completedBy: string | null;
+  completionSource?: string | null;
 }) {
+  const isExpired = completionSource === "expired";
+  const isRevoked = completionSource === "revoked";
   const when = (
     <>
       <span data-visual-test="transparent" data-visual-placeholder="review-status">
         <TimeZoneAwareDate date={completedAt} format="Pp" />
-      </span>{" "}
-      by <PersonName uid={completedBy} showAvatar={false} />
+      </span>
+      {completedBy ? (
+        <>
+          {" "}
+          by <PersonName uid={completedBy} showAvatar={false} />
+        </>
+      ) : null}
     </>
   );
+  const label = isExpired
+    ? `${rubricName} expired (saved)`
+    : isRevoked
+      ? `${rubricName} closed`
+      : `${rubricName} completed`;
   return (
-    <Tooltip content={<>Completed {when}</>}>
+    <Tooltip
+      content={
+        <>
+          {isExpired ? "Exam window ended" : isRevoked ? "Session closed" : "Completed"} {when}
+        </>
+      }
+    >
       <HStack
         as="span"
         tabIndex={0}
@@ -934,14 +965,14 @@ function CompletedReviewChip({
         px={2}
         py={0.5}
         borderRadius="md"
-        bg="bg.success"
-        color="fg.success"
+        bg={isExpired || isRevoked ? "bg.info" : "bg.success"}
+        color={isExpired || isRevoked ? "fg.info" : "fg.success"}
         fontSize="sm"
         whiteSpace="nowrap"
         data-testid="completed-review-chip"
       >
         <Icon as={FaCheck} boxSize={3} aria-hidden />
-        {rubricName} completed
+        {label}
         <VisuallyHidden> on {when}</VisuallyHidden>
       </HStack>
     </Tooltip>
@@ -958,7 +989,7 @@ function AssignedReviewHistory({ review_assignment_id }: { review_assignment_id:
     !submissionReview ||
     !submissionReview.completed_at ||
     !rubric ||
-    !submissionReview.completed_by
+    (!submissionReview.completed_by && !reviewAssignment.completion_source)
   ) {
     return <></>;
   }
@@ -968,16 +999,26 @@ function AssignedReviewHistory({ review_assignment_id }: { review_assignment_id:
         rubricName={rubric.name}
         completedAt={submissionReview.completed_at}
         completedBy={submissionReview.completed_by}
+        completionSource={reviewAssignment.completion_source}
       />
     );
   }
   return (
     <Text fontSize="sm" color="fg.muted">
-      {rubric.name} completed on{" "}
+      {reviewAssignment.completion_source === "expired"
+        ? `${rubric.name} expired on `
+        : reviewAssignment.completion_source === "revoked"
+          ? `${rubric.name} closed on `
+          : `${rubric.name} completed on `}
       <span data-visual-test="transparent" data-visual-placeholder="review-status">
         <TimeZoneAwareDate date={submissionReview?.completed_at} format="Pp" />
-      </span>{" "}
-      by <PersonName uid={submissionReview.completed_by} showAvatar={false} />
+      </span>
+      {submissionReview.completed_by ? (
+        <>
+          {" "}
+          by <PersonName uid={submissionReview.completed_by} showAvatar={false} />
+        </>
+      ) : null}
     </Text>
   );
 }
@@ -992,10 +1033,10 @@ function useCompletedReviewAssignmentIds(): number[] {
   const myAssignedReviews = useMyReviewAssignments(submission?.id);
   const submissionReviews = useSubmissionReviews();
   return useMemo(() => {
-    const completedReviewIds = new Set(
-      (submissionReviews ?? []).filter((r) => r.completed_at && r.completed_by).map((r) => r.id)
-    );
-    return myAssignedReviews.filter((ra) => completedReviewIds.has(ra.submission_review_id)).map((ra) => ra.id);
+    const completedReviewIds = new Set((submissionReviews ?? []).filter((r) => r.completed_at).map((r) => r.id));
+    return myAssignedReviews
+      .filter((ra) => completedReviewIds.has(ra.submission_review_id) || Boolean(ra.completed_at))
+      .map((ra) => ra.id);
   }, [myAssignedReviews, submissionReviews]);
 }
 

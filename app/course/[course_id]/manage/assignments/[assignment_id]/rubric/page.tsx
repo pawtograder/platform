@@ -96,6 +96,9 @@ const RUBRIC_ROUND_CONFLICT_HINT = "rubric_round_conflict";
 // update_rubric_full_with_report raises foreign_key_violation with this hint when deleting
 // applied rubric checks without an up-to-date confirmation.
 const RUBRIC_CHECKS_IN_USE_HINT = "rubric_checks_in_use";
+// update_rubric_full_with_report raises foreign_key_violation with this hint when deleting
+// criteria that have imported staff-only PrairieTest answer keys without confirmation.
+const RUBRIC_CRITERIA_ANSWER_KEYS_IN_USE_HINT = "rubric_criteria_answer_keys_in_use";
 
 type PendingRubricDeleteSave = {
   rubricId: number;
@@ -1511,6 +1514,73 @@ function InnerRubricPage() {
           // All active comments were cleared between the rejection and preview; retry once cleanly.
           const { data: retryData, error: retryError } = await supabase.rpc("update_rubric_full_with_report", {
             p_rubric: args.payload as never
+          });
+          if (retryError) {
+            throw new Error(retryError.message);
+          }
+          return finalizeSavedRubric(args.savedRound, retryData, args.capturedRevision);
+        }
+        // Deleting criteria with imported staff-only PrairieTest answer keys needs confirmation.
+        if (error.code === "23503" && error.hint === RUBRIC_CRITERIA_ANSWER_KEYS_IN_USE_HINT && args.rubricId > 0) {
+          const keptCriteriaIds = new Set<number>();
+          const parts = Array.isArray(args.payload.parts) ? args.payload.parts : [];
+          for (const part of parts) {
+            const criteria =
+              part && typeof part === "object" && Array.isArray((part as { criteria?: unknown }).criteria)
+                ? (part as { criteria: unknown[] }).criteria
+                : [];
+            for (const crit of criteria) {
+              const id = crit && typeof crit === "object" ? Number((crit as { id?: unknown }).id) : NaN;
+              if (Number.isFinite(id) && id > 0) keptCriteriaIds.add(id);
+            }
+          }
+          const { data: liveCriteria, error: liveCriteriaError } = await supabase
+            .from("rubric_criteria")
+            .select("id")
+            .eq("rubric_id", args.rubricId);
+          if (liveCriteriaError) {
+            throw new Error(
+              `Could not inspect rubric criteria before deleting answer keys: ${liveCriteriaError.message}`
+            );
+          }
+          const removedCriteriaIds = (liveCriteria ?? []).map((c) => c.id).filter((id) => !keptCriteriaIds.has(id));
+          const { data: previewRaw, error: previewError } = await supabase.rpc("preview_rubric_check_deletions", {
+            p_rubric_id: args.rubricId,
+            p_removed_check_ids: [],
+            p_removed_criteria_ids: removedCriteriaIds
+          });
+          if (previewError) {
+            throw new Error(`Could not preview affected answer keys: ${previewError.message}`);
+          }
+          const keyEntries =
+            previewRaw && typeof previewRaw === "object" && "answer_key_criteria" in previewRaw
+              ? ((
+                  previewRaw as {
+                    answer_key_criteria?: Array<{ id?: number; name?: string; answer_key_count?: number }>;
+                  }
+                ).answer_key_criteria ?? [])
+              : [];
+          const totalKeys = keyEntries.reduce((sum, item) => sum + Number(item.answer_key_count ?? 0), 0);
+          const names = keyEntries.map((item) => item.name || "criterion").join(", ");
+          const confirmed = window.confirm(
+            `Deleting ${names || "these criteria"} will permanently remove ${totalKeys || "imported"} staff-only exam answer key(s). Continue?`
+          );
+          if (!confirmed) {
+            return { status: "needs_confirmation" };
+          }
+          const { data: retryData, error: retryError } = await supabase.rpc("update_rubric_full_with_report", {
+            p_rubric: args.payload as never,
+            ...(args.confirmDeleteCheckIds !== undefined
+              ? { p_confirm_delete_check_ids: args.confirmDeleteCheckIds }
+              : {}),
+            ...(args.previewedAt !== undefined ? { p_previewed_at: args.previewedAt } : {}),
+            ...(args.expectedActiveCommentCount !== undefined
+              ? { p_expected_active_comment_count: args.expectedActiveCommentCount }
+              : {}),
+            ...(args.expectedActiveItemKeys !== undefined
+              ? { p_expected_active_item_keys: args.expectedActiveItemKeys }
+              : {}),
+            p_confirm_delete_answer_key_criteria_ids: removedCriteriaIds
           });
           if (retryError) {
             throw new Error(retryError.message);

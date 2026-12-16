@@ -132,6 +132,29 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "assignment_overview.release_date": "none",
   "assignment_overview.suggested_due_date": "none",
   "assignment_overview.title": "none",
+  "assignment_prairietest_exams.assignment_id": "none",
+  "assignment_prairietest_exams.class_id": "none",
+  "assignment_prairietest_exams.created_at": "none",
+  "assignment_prairietest_exams.disallow_student_uploads": "none",
+  "assignment_prairietest_exams.enabled": "none",
+  "assignment_prairietest_exams.exam_uuid": "none",
+  "assignment_prairietest_exams.freeze_submission_on_exam_start": "none",
+  "assignment_prairietest_exams.hide_submission_until_exam_access": "none",
+  "assignment_prairietest_exams.release_rubric_id": "none",
+  "assignment_prairietest_exams.updated_at": "none",
+  "assignment_prairietest_overrides.assignment_id": "none",
+  "assignment_prairietest_overrides.bypass_cidr": "grade",
+  "assignment_prairietest_overrides.class_id": "none",
+  "assignment_prairietest_overrides.created_at": "none",
+  "assignment_prairietest_overrides.created_by": "none",
+  "assignment_prairietest_overrides.id": "none",
+  "assignment_prairietest_overrides.manual_access_end": "grade",
+  "assignment_prairietest_overrides.manual_access_start": "grade",
+  "assignment_prairietest_overrides.override_cidr_blocks": "handle",
+  "assignment_prairietest_overrides.profile_id": "none",
+  "assignment_prairietest_overrides.reason": "free_text",
+  "assignment_prairietest_overrides.updated_at": "none",
+  "assignment_prairietest_overrides.window_revision": "none",
   "assignment_self_review_settings.allow_early": "none",
   "assignment_self_review_settings.class_id": "none",
   "assignment_self_review_settings.deadline_offset": "none",
@@ -463,6 +486,11 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "coder_workspaces.superseded_at": "none",
   "coder_workspaces.updated_at": "none",
   "coder_workspaces.user_id": "none",
+  "course_prairietest_configs.class_id": "none",
+  "course_prairietest_configs.created_at": "none",
+  "course_prairietest_configs.enabled": "none",
+  "course_prairietest_configs.updated_at": "none",
+  "course_prairietest_configs.webhook_token": "free_text",
   "discord_async_errors.created_at": "none",
   // UNCERTAIN: error or sync message; free_text assumes upstream errors can echo usernames or emails
   "discord_async_errors.error_data": "free_text",
@@ -1510,6 +1538,56 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   // UNCERTAIN: upstream base files are the instructor's handout code
   "pr_base_tree_cache.files": "none",
   "pr_base_tree_cache.upstream_repo": "none",
+  "prairietest_allow_access.access_end": "grade",
+  "prairietest_allow_access.access_start": "grade",
+  "prairietest_allow_access.cidr_blocks": "handle",
+  "prairietest_allow_access.class_id": "none",
+  "prairietest_allow_access.event_created_at": "none",
+  "prairietest_allow_access.exam_uuid": "none",
+  "prairietest_allow_access.id": "none",
+  "prairietest_allow_access.last_event_id": "none",
+  "prairietest_allow_access.resolved_profile_id": "none",
+  "prairietest_allow_access.resolved_user_id": "none",
+  "prairietest_allow_access.updated_at": "none",
+  "prairietest_allow_access.user_uid": "email",
+  "prairietest_allow_access.user_uin": "handle",
+  "prairietest_deny_access.cidr_blocks": "handle",
+  "prairietest_deny_access.class_id": "none",
+  "prairietest_deny_access.deny_end": "none",
+  "prairietest_deny_access.deny_start": "none",
+  "prairietest_deny_access.deny_uuid": "none",
+  "prairietest_deny_access.event_created_at": "none",
+  "prairietest_deny_access.id": "none",
+  "prairietest_deny_access.last_event_id": "none",
+  "prairietest_deny_access.updated_at": "none",
+  "prairietest_exam_attempts.assignment_id": "none",
+  "prairietest_exam_attempts.class_id": "none",
+  "prairietest_exam_attempts.completed_at": "none",
+  "prairietest_exam_attempts.completion_source": "none",
+  "prairietest_exam_attempts.created_at": "none",
+  "prairietest_exam_attempts.effective_end": "grade",
+  "prairietest_exam_attempts.effective_start": "grade",
+  "prairietest_exam_attempts.exam_uuid": "none",
+  "prairietest_exam_attempts.id": "none",
+  "prairietest_exam_attempts.last_applied_event_created_at": "none",
+  "prairietest_exam_attempts.reopen_count": "none",
+  "prairietest_exam_attempts.review_assignment_id": "none",
+  "prairietest_exam_attempts.state": "none",
+  "prairietest_exam_attempts.student_profile_id": "none",
+  "prairietest_exam_attempts.submission_id": "none",
+  "prairietest_exam_attempts.submission_review_id": "none",
+  "prairietest_exam_attempts.updated_at": "none",
+  "prairietest_webhook_events.class_id": "none",
+  // Apply errors or the attempt action; errors can quote the payload.
+  "prairietest_webhook_events.detail": "free_text",
+  "prairietest_webhook_events.event_created_at": "none",
+  "prairietest_webhook_events.event_id": "none",
+  "prairietest_webhook_events.event_name": "none",
+  "prairietest_webhook_events.id": "none",
+  // The raw PrairieTest delivery: user_uid, user_uin, cidr_blocks and exam window.
+  "prairietest_webhook_events.payload": "free_text",
+  "prairietest_webhook_events.received_at": "none",
+  "prairietest_webhook_events.status": "none",
   "profiles.avatar_url": "handle",
   "profiles.class_id": "none",
   "profiles.created_at": "none",
@@ -1624,7 +1702,9 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "review_assignments.class_id": "none",
   "review_assignments.completed_at": "none",
   "review_assignments.completed_by": "none",
+  "review_assignments.completion_source": "none",
   "review_assignments.created_at": "none",
+  "review_assignments.deadline_source": "none",
   "review_assignments.due_date": "none",
   "review_assignments.hard_deadline": "none",
   "review_assignments.id": "none",
@@ -1809,6 +1889,15 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "submission_comments.submission_review_id": "none",
   "submission_comments.target_student_profile_id": "none",
   "submission_comments.updated_at": "none",
+  "submission_criterion_answer_keys.class_id": "none",
+  "submission_criterion_answer_keys.content": "free_text",
+  "submission_criterion_answer_keys.created_at": "none",
+  "submission_criterion_answer_keys.id": "none",
+  // Answer-key metadata (file, line, variant): confidential assessment content.
+  "submission_criterion_answer_keys.metadata": "free_text",
+  "submission_criterion_answer_keys.rubric_criteria_id": "none",
+  "submission_criterion_answer_keys.submission_id": "none",
+  "submission_criterion_answer_keys.updated_at": "none",
   "submission_file_comments.author": "none",
   "submission_file_comments.class_id": "none",
   "submission_file_comments.comment": "free_text",
@@ -1917,6 +2006,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "submission_reviews.per_student_tweak_notes": "free_text",
   "submission_reviews.per_student_tweaks": "grade",
   "submission_reviews.released": "none",
+  "submission_reviews.review_owner_profile_id": "none",
   "submission_reviews.rubric_id": "none",
   // UNCERTAIN: Json column with no known shape; free_text taints every string inside it
   "submission_reviews.rubric_part_student_assignments": "free_text",
@@ -1931,6 +2021,8 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "submissions.base_sha": "none",
   "submissions.class_id": "none",
   "submissions.created_at": "none",
+  "submissions.frozen_at": "none",
+  "submissions.frozen_reason": "none",
   "submissions.grading_review_id": "none",
   "submissions.head_sha": "none",
   "submissions.id": "none",
@@ -1943,6 +2035,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "submissions.pr_number": "none",
   "submissions.pr_state": "none",
   "submissions.profile_id": "none",
+  "submissions.provisioned_import_digest": "none",
   "submissions.released": "none",
   "submissions.repository": "handle",
   "submissions.repository_check_run_id": "none",
@@ -2412,6 +2505,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   admin_upsert_lti_platform: { $table: "lti_platforms" },
   answer_help_request_check_in: "none",
   apply_late_token_extension: { $: "none", "$.tokens_needed": "grade", "$.tokens_remaining": "grade" },
+  // Service role only; the result echoes user_uid, user_uin and cidr_blocks.
+  apply_prairietest_webhook_event: "free_text",
   assignment_due_date_exception_lock_key: "none",
   attach_no_repo_submission_files: "none",
   audit_maintain_partitions: "none",
@@ -2423,6 +2518,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   authorize_for_submission_review_comment_writable: "none",
   authorize_for_submission_review_writable: "none",
   authorize_for_submission_reviewable: "none",
+  authorize_prairietest_manager: "none",
   authorize_to_create_own_due_date_extension: "none",
   authorizeforanyclassstaff: "none",
   authorizeforassignmentgroup: "none",
@@ -2459,6 +2555,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   can_follow_up_help_request: "none",
   can_manage_survey_in_class: "none",
   can_respond_to_survey: "none",
+  can_student_view_prairietest_exam: "none",
   channel_has_subscribers: "none",
   check_assignment_deadlines_passed: "none",
   check_assignment_release_dates: "none",
@@ -2497,6 +2594,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   },
   // UNCERTAIN: $.error is SQLERRM from a WHEN OTHERS handler and is marked free_text to be safe. Its raised messages contain only ids.
   clear_all_incomplete_review_assignments: { $: "none", "$.error": "free_text" },
+  clear_course_prairietest_webhook_secret: "none",
   clear_discord_tracking_for_class: "none",
   // UNCERTAIN: $.error is SQLERRM from a WHEN OTHERS handler and is marked free_text to be safe.
   clear_incomplete_assignments_for_user: { $: "none", "$.error": "free_text" },
@@ -2545,6 +2643,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$.claims.app_metadata": "handle"
   },
   deactivate_expired_polls: "none",
+  delete_assignment_prairietest_exam: "none",
   // UNCERTAIN: message interpolates the assignment title (instructor-typed course config, not personal data); marked free_text to be safe
   delete_assignment_with_all_data: { $: "none", "$.message": "free_text" },
   delete_queued_messages_for_class: { "$[*].deleted_count": "none", "$[*].deleted_message_ids": "none" },
@@ -2614,6 +2713,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   exam_worker_link_scan_groups: "none",
   exam_worker_set_batch_status: "none",
   exam_worker_set_match_suggestion: "none",
+  expire_prairietest_exam_attempts: "none",
   finalize_submission_early: "none",
   // void: removes the queued row, or marks the repo for re-granting when the student rejoined.
   finish_forgejo_group_repo_revocation: "none",
@@ -2773,6 +2873,11 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].notification_emails_queue_size": "none"
   },
   get_bug_report_retention_purge_candidates: { "$[*].class_id": "none", "$[*].end_date": "none" },
+  get_assignment_prairietest_readiness: {
+    $: "none",
+    "$.missing_students_sample[*]": "name"
+  },
+  get_cbtf_middleware_state: { $: "none", "$.active_exams[*].effective_end": "grade" },
   get_circuit_breaker_statuses: {
     "$[*].is_open": "none",
     "$[*].key": "none",
@@ -2789,6 +2894,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$.common_errors[*].error_signature": "free_text"
   },
   get_course_gemini_key_status: "none",
+  get_course_prairietest_config_status: { $: "none", "$.webhook_token": "free_text" },
+  get_course_prairietest_webhook_auth: { "$[*].class_id": "none", "$[*].enabled": "none", "$[*].secret": "free_text" },
   get_discord_circuit: { "$[*].open_until": "none", "$[*].state": "none" },
   get_discord_circuit_breaker_statuses: {
     "$[*].is_open": "none",
@@ -2942,6 +3049,12 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$.grades_private[*].incomplete_values": "grade"
   },
   get_submission_checks: { $table: "workflow_events" },
+  get_student_prairietest_exam_state: {
+    $: "none",
+    "$.attempt.completed_at": "grade",
+    "$.attempt.effective_end": "grade",
+    "$.attempt.effective_start": "grade"
+  },
   get_submissions_limits: {
     "$[*].created_at": "none",
     "$[*].id": "none",
@@ -3039,6 +3152,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   gradebook_topic_standing_expression: "none",
   gradebook_topics_apply_suggestion: "none",
   gradebook_topics_suggest: "none",
+  has_active_prairietest_access: "none",
   help_request_caller_profile: "none",
   help_request_is_private: "none",
   help_request_notification: "none",
@@ -3063,6 +3177,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   is_in_class: "none",
   is_instructor_for_class: "none",
   is_instructor_for_student: "none",
+  is_prairietest_exam_released: "none",
+  is_request_in_cbtf_deny_list: "none",
   kick_forgejo_reconciler: "none",
   leave_forgejo_assignment_group: "none",
   lock_submission_review_for_comment: "none",
@@ -3118,6 +3234,45 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   pg_buffercache_pages: "none",
   pg_buffercache_summary: "none",
   pg_buffercache_usage_counts: "none",
+  prairietest_access_active_for_ip: "none",
+  // Service role only; the result echoes user_uid, user_uin and cidr_blocks.
+  prairietest_apply_allow_access: "free_text",
+  // Service role only; the result echoes cidr_blocks.
+  prairietest_apply_deny_access: "free_text",
+  prairietest_assignment_rows_visible: "none",
+  prairietest_class_ids: "none",
+  prairietest_effective_window: {
+    "$[*].effective_end": "grade",
+    "$[*].effective_start": "grade",
+    "$[*].revision": "none"
+  },
+  prairietest_exam_submission_id: "none",
+  prairietest_hidden_exam_class_ids: "none",
+  prairietest_ip_denied: "none",
+  prairietest_is_class_staff: "none",
+  prairietest_is_staff_anywhere: "none",
+  prairietest_lock_submitter_scope: "none",
+  prairietest_may_inspect_user: "none",
+  prairietest_parse_cidr_blocks: "handle",
+  // Service role only (ids, states, the exam window).
+  prairietest_reconcile_profile: "free_text",
+  // The caller's client address, classified as audit.ip_addr is.
+  prairietest_request_ip: "handle",
+  prairietest_resolve_student: { "$[*].profile_id": "none", "$[*].user_id": "none" },
+  prairietest_review_row_visible: "none",
+  prairietest_review_visible: "none",
+  prairietest_review_writable: "none",
+  prairietest_rubric_visible: "none",
+  prairietest_self_review_assignment: "none",
+  prairietest_student_windows: {
+    "$[*].cidr_blocks": "handle",
+    "$[*].revision": "none",
+    "$[*].source": "none",
+    "$[*].window_end": "grade",
+    "$[*].window_start": "grade"
+  },
+  prairietest_submission_has_active_access: "none",
+  prairietest_submission_rows_visible: "none",
   prepare_forgejo_repo_archive: "none",
   preview_error_pin_matches: { $: "none", "$.recent_submissions[*].student_name": "name" },
   preview_rubric_check_deletions: {
@@ -3137,12 +3292,14 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   promote_push_direct_submission: "none",
   promote_whatif_grader_result: "none",
   prune_discussion_thread_read_status: "none",
+  prune_prairietest_webhook_events: "none",
   // UNCERTAIN: errors[].group_name is a user-chosen group name (classified free_text); errors[].error is SQLERRM, which can echo the group name or other values
   publish_assignment_group_changes: {
     $: "none",
     "$.errors[*].error": "free_text",
     "$.errors[*].group_name": "free_text"
   },
+  publish_provisioned_exam_submission: "none",
   // Returns the submitter's force-push promotion counter.
   push_direct_promotion_version: "none",
   queue_discussion_discord_deletes: "none",
@@ -3156,6 +3313,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // DRAFT: new entry, review and remove this comment
   quiz_submit: "none",
   recalculate_gradebook_columns_in_range: "none",
+  reconcile_prairietest_attempts: "none",
   reconcile_stale_org_invitations: "none",
   reconcile_stuck_discord_memberships: "none",
   reconcile_stuck_repo_creations: "none",
@@ -3175,6 +3333,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   release_code_walk_reviews_for_assignment: "none",
   release_grading_reviews_for_submissions: "none",
   release_instructor_only_gradebook_column: "none",
+  release_prairietest_exam_submission: "none",
   remove_course_gemini_key: "none",
   reorder_surveys_in_series: "none",
   repo_ids_with_dead_lettered_create: { "$[*].dead_lettered_at": "none", "$[*].repo_id": "none" },
@@ -3189,6 +3348,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // UNCERTAIN: returns a template repo 'owner/repo' (course/org template, normally not student-specific); classified handle because it is a GitHub repo full name
   resolve_effective_template_repo: "handle",
   retry_repository_creation: "none",
+  // The new webhook URL token, a credential.
+  rotate_course_prairietest_webhook_token: "free_text",
   rubric_check_options_non_negative: "none",
   safe_broadcast: "none",
   safe_regex_match: "none",
@@ -3201,6 +3362,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   send_signup_welcome_message: "none",
   set_class_template_overrides: "none",
   set_course_gemini_key: "none",
+  set_course_prairietest_webhook_secret: "none",
   set_discussion_thread_topic: "none",
   set_discussion_thread_visibility: "none",
   set_pr_state: "none",
@@ -3232,6 +3394,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   sync_discord_users_if_roles_complete: "none",
   sync_existing_users_after_roles_created: "none",
   sync_lab_section_meetings: "none",
+  // Service role only (ids, states, the exam window).
+  sync_prairietest_exam_attempt: "free_text",
   sync_repo_permissions_for_student: "none",
   sync_staff_github_team: "none",
   sync_student_github_team: "none",
@@ -3244,6 +3408,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   trigger_discord_role_sync_for_user: "none",
   trigger_lti_roster_sync: "none",
   trigger_sis_sync: "none",
+  unfreeze_submission: "none",
   unregister_realtime_subscription: "none",
   unrelease_all_grading_reviews_for_assignment: "none",
   // DRAFT: new entry, review and remove this comment
@@ -3274,6 +3439,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   },
   update_sis_sync_status: "none",
   upsert_assignment_leaderboard_entry: "none",
+  upsert_assignment_prairietest_exam: { $table: "assignment_prairietest_exams" },
   upsert_github_deployment: "none",
   // DRAFT: new entry, review and remove this comment
   user_class_capabilities: { "$[*].capability": "none", "$[*].class_id": "none" },
@@ -3289,6 +3455,10 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   }
 };
 
+// Edge functions that only external services call have no wrapper in lib/edgeFunctions.ts and no
+// entry here, because no browser response of theirs reaches a bug report. prairietest-webhook is one:
+// PrairieTest calls it, and its responses carry only a status. The RPCs it calls are classified under
+// RPCS (apply_prairietest_webhook_event, get_course_prairietest_webhook_auth).
 export const EDGE_FUNCTIONS: Readonly<Record<string, JsonPathMap>> = {
   // calls RPCs only (submission_set_active); RPCS classifies the results
   activateSubmission: { $: "none" },

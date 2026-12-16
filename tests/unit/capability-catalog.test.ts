@@ -65,6 +65,7 @@ test("the Manage Assignments tab follows every capability in its area, and only 
       "handle_regrades",
       "manage_assignments",
       "manage_groups",
+      "manage_prairietest_exams",
       "manage_review_assignments",
       "manage_rubrics",
       "manage_student_repositories",

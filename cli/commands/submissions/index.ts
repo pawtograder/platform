@@ -15,6 +15,7 @@ import { addJsonOption, emitJson, printTable, formatDate, formatZoneLabel } from
 import { buildCommentsCommands } from "./comments";
 import { buildArtifactsCommands } from "./artifacts";
 import { exportBuilder, exportHandler } from "./export";
+import { importExamBuilder, importExamHandler } from "./importExam";
 
 export const command = "submissions <action>";
 export const describe = "Manage submissions";
@@ -114,6 +115,12 @@ export const builder = (yargs: Argv) => {
       "Export submission metadata and source files for an assignment",
       (yargs) => exportBuilder(yargs),
       exportHandler
+    )
+    .command(
+      "import-exam",
+      "Atomically import per-student unique generated exam files and staff-only answer keys",
+      (yargs) => importExamBuilder(yargs),
+      importExamHandler
     )
     .demandCommand(1, "You must specify an action");
 };

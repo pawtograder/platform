@@ -1072,6 +1072,186 @@ export type Database = {
           }
         ];
       };
+      assignment_prairietest_exams: {
+        Row: {
+          assignment_id: number;
+          class_id: number;
+          created_at: string;
+          disallow_student_uploads: boolean;
+          enabled: boolean;
+          exam_uuid: string;
+          freeze_submission_on_exam_start: boolean;
+          hide_submission_until_exam_access: boolean;
+          release_rubric_id: number;
+          updated_at: string;
+        };
+        Insert: {
+          assignment_id: number;
+          class_id: number;
+          created_at?: string;
+          disallow_student_uploads?: boolean;
+          enabled?: boolean;
+          exam_uuid: string;
+          freeze_submission_on_exam_start?: boolean;
+          hide_submission_until_exam_access?: boolean;
+          release_rubric_id: number;
+          updated_at?: string;
+        };
+        Update: {
+          assignment_id?: number;
+          class_id?: number;
+          created_at?: string;
+          disallow_student_uploads?: boolean;
+          enabled?: boolean;
+          exam_uuid?: string;
+          freeze_submission_on_exam_start?: boolean;
+          hide_submission_until_exam_access?: boolean;
+          release_rubric_id?: number;
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "assignment_prairietest_exams_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: true;
+            referencedRelation: "assignment_overview";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_prairietest_exams_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: true;
+            referencedRelation: "assignments";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_prairietest_exams_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: true;
+            referencedRelation: "assignments_with_effective_due_dates";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_prairietest_exams_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: true;
+            referencedRelation: "submissions_with_grades_for_assignment_and_regression_test";
+            referencedColumns: ["assignment_id"];
+          },
+          {
+            foreignKeyName: "assignment_prairietest_exams_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_prairietest_exams_release_rubric_id_fkey";
+            columns: ["release_rubric_id"];
+            isOneToOne: false;
+            referencedRelation: "rubrics";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
+      assignment_prairietest_overrides: {
+        Row: {
+          assignment_id: number;
+          bypass_cidr: Pii<"grade", boolean>;
+          class_id: number;
+          created_at: string;
+          created_by: string;
+          id: number;
+          manual_access_end: Pii<"grade", string> | null;
+          manual_access_start: Pii<"grade", string> | null;
+          override_cidr_blocks: Pii<"handle", unknown[]> | null;
+          profile_id: string;
+          reason: Pii<"free_text", string> | null;
+          updated_at: string;
+          window_revision: string;
+        };
+        Insert: {
+          assignment_id: number;
+          bypass_cidr?: boolean;
+          class_id: number;
+          created_at?: string;
+          created_by?: string;
+          id?: number;
+          manual_access_end?: string | null;
+          manual_access_start?: string | null;
+          override_cidr_blocks?: unknown[] | null;
+          profile_id: string;
+          reason?: string | null;
+          updated_at?: string;
+          window_revision?: string;
+        };
+        Update: {
+          assignment_id?: number;
+          bypass_cidr?: boolean;
+          class_id?: number;
+          created_at?: string;
+          created_by?: string;
+          id?: number;
+          manual_access_end?: string | null;
+          manual_access_start?: string | null;
+          override_cidr_blocks?: unknown[] | null;
+          profile_id?: string;
+          reason?: string | null;
+          updated_at?: string;
+          window_revision?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "assignment_prairietest_overrides_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignment_overview";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_prairietest_overrides_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignments";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_prairietest_overrides_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignments_with_effective_due_dates";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_prairietest_overrides_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_and_regression_test";
+            referencedColumns: ["assignment_id"];
+          },
+          {
+            foreignKeyName: "assignment_prairietest_overrides_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_prairietest_overrides_profile_id_fkey";
+            columns: ["profile_id"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_prairietest_overrides_profile_id_fkey";
+            columns: ["profile_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_nice";
+            referencedColumns: ["student_private_profile_id"];
+          }
+        ];
+      };
       assignment_self_review_settings: {
         Row: {
           allow_early: boolean | null;
@@ -2368,6 +2548,38 @@ export type Database = {
             isOneToOne: false;
             referencedRelation: "users";
             referencedColumns: ["user_id"];
+          }
+        ];
+      };
+      course_prairietest_configs: {
+        Row: {
+          class_id: number;
+          created_at: string;
+          enabled: boolean;
+          updated_at: string;
+          webhook_token: Pii<"free_text", string>;
+        };
+        Insert: {
+          class_id: number;
+          created_at?: string;
+          enabled?: boolean;
+          updated_at?: string;
+          webhook_token?: string;
+        };
+        Update: {
+          class_id?: number;
+          created_at?: string;
+          enabled?: boolean;
+          updated_at?: string;
+          webhook_token?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "course_prairietest_configs_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: true;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
           }
         ];
       };
@@ -7925,6 +8137,316 @@ export type Database = {
         };
         Relationships: [];
       };
+      prairietest_allow_access: {
+        Row: {
+          access_end: Pii<"grade", string>;
+          access_start: Pii<"grade", string>;
+          cidr_blocks: Pii<"handle", unknown[]>;
+          class_id: number;
+          event_created_at: string;
+          exam_uuid: string;
+          id: number;
+          last_event_id: string;
+          resolved_profile_id: string | null;
+          resolved_user_id: string | null;
+          updated_at: string;
+          user_uid: Pii<"email", string>;
+          user_uin: Pii<"handle", string> | null;
+        };
+        Insert: {
+          access_end: string;
+          access_start: string;
+          cidr_blocks?: unknown[];
+          class_id: number;
+          event_created_at: string;
+          exam_uuid: string;
+          id?: number;
+          last_event_id: string;
+          resolved_profile_id?: string | null;
+          resolved_user_id?: string | null;
+          updated_at?: string;
+          user_uid: string;
+          user_uin?: string | null;
+        };
+        Update: {
+          access_end?: string;
+          access_start?: string;
+          cidr_blocks?: unknown[];
+          class_id?: number;
+          event_created_at?: string;
+          exam_uuid?: string;
+          id?: number;
+          last_event_id?: string;
+          resolved_profile_id?: string | null;
+          resolved_user_id?: string | null;
+          updated_at?: string;
+          user_uid?: string;
+          user_uin?: string | null;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "prairietest_allow_access_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "prairietest_allow_access_resolved_profile_id_fkey";
+            columns: ["resolved_profile_id"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "prairietest_allow_access_resolved_profile_id_fkey";
+            columns: ["resolved_profile_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_nice";
+            referencedColumns: ["student_private_profile_id"];
+          }
+        ];
+      };
+      prairietest_deny_access: {
+        Row: {
+          cidr_blocks: Pii<"handle", unknown[]>;
+          class_id: number;
+          deny_end: string;
+          deny_start: string;
+          deny_uuid: string;
+          event_created_at: string;
+          id: number;
+          last_event_id: string;
+          updated_at: string;
+        };
+        Insert: {
+          cidr_blocks?: unknown[];
+          class_id: number;
+          deny_end: string;
+          deny_start: string;
+          deny_uuid: string;
+          event_created_at: string;
+          id?: number;
+          last_event_id: string;
+          updated_at?: string;
+        };
+        Update: {
+          cidr_blocks?: unknown[];
+          class_id?: number;
+          deny_end?: string;
+          deny_start?: string;
+          deny_uuid?: string;
+          event_created_at?: string;
+          id?: number;
+          last_event_id?: string;
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "prairietest_deny_access_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
+      prairietest_exam_attempts: {
+        Row: {
+          assignment_id: number;
+          class_id: number;
+          completed_at: string | null;
+          completion_source: string | null;
+          created_at: string;
+          effective_end: Pii<"grade", string>;
+          effective_start: Pii<"grade", string>;
+          exam_uuid: string | null;
+          id: number;
+          last_applied_event_created_at: string | null;
+          reopen_count: number;
+          review_assignment_id: number | null;
+          state: string;
+          student_profile_id: string;
+          submission_id: number | null;
+          submission_review_id: number | null;
+          updated_at: string;
+        };
+        Insert: {
+          assignment_id: number;
+          class_id: number;
+          completed_at?: string | null;
+          completion_source?: string | null;
+          created_at?: string;
+          effective_end: string;
+          effective_start: string;
+          exam_uuid?: string | null;
+          id?: number;
+          last_applied_event_created_at?: string | null;
+          reopen_count?: number;
+          review_assignment_id?: number | null;
+          state: string;
+          student_profile_id: string;
+          submission_id?: number | null;
+          submission_review_id?: number | null;
+          updated_at?: string;
+        };
+        Update: {
+          assignment_id?: number;
+          class_id?: number;
+          completed_at?: string | null;
+          completion_source?: string | null;
+          created_at?: string;
+          effective_end?: string;
+          effective_start?: string;
+          exam_uuid?: string | null;
+          id?: number;
+          last_applied_event_created_at?: string | null;
+          reopen_count?: number;
+          review_assignment_id?: number | null;
+          state?: string;
+          student_profile_id?: string;
+          submission_id?: number | null;
+          submission_review_id?: number | null;
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "prairietest_exam_attempts_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignment_overview";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "prairietest_exam_attempts_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignments";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "prairietest_exam_attempts_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignments_with_effective_due_dates";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "prairietest_exam_attempts_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_and_regression_test";
+            referencedColumns: ["assignment_id"];
+          },
+          {
+            foreignKeyName: "prairietest_exam_attempts_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "prairietest_exam_attempts_review_assignment_id_fkey";
+            columns: ["review_assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "review_assignments";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "prairietest_exam_attempts_student_profile_id_fkey";
+            columns: ["student_profile_id"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "prairietest_exam_attempts_student_profile_id_fkey";
+            columns: ["student_profile_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_nice";
+            referencedColumns: ["student_private_profile_id"];
+          },
+          {
+            foreignKeyName: "prairietest_exam_attempts_submission_id_fkey";
+            columns: ["submission_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "prairietest_exam_attempts_submission_id_fkey";
+            columns: ["submission_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_agg";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "prairietest_exam_attempts_submission_id_fkey";
+            columns: ["submission_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_and_regression_test";
+            referencedColumns: ["activesubmissionid"];
+          },
+          {
+            foreignKeyName: "prairietest_exam_attempts_submission_id_fkey";
+            columns: ["submission_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_nice";
+            referencedColumns: ["activesubmissionid"];
+          },
+          {
+            foreignKeyName: "prairietest_exam_attempts_submission_review_id_fkey";
+            columns: ["submission_review_id"];
+            isOneToOne: false;
+            referencedRelation: "submission_reviews";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
+      prairietest_webhook_events: {
+        Row: {
+          class_id: number;
+          detail: Pii<"free_text", string> | null;
+          event_created_at: string;
+          event_id: string;
+          event_name: string;
+          id: number;
+          payload: Pii<"free_text", Json>;
+          received_at: string;
+          status: string;
+        };
+        Insert: {
+          class_id: number;
+          detail?: string | null;
+          event_created_at: string;
+          event_id: string;
+          event_name: string;
+          id?: number;
+          payload: Json;
+          received_at?: string;
+          status: string;
+        };
+        Update: {
+          class_id?: number;
+          detail?: string | null;
+          event_created_at?: string;
+          event_id?: string;
+          event_name?: string;
+          id?: number;
+          payload?: Json;
+          received_at?: string;
+          status?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "prairietest_webhook_events_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
       profiles: {
         Row: {
           avatar_url: Pii<"handle", string> | null;
@@ -8690,7 +9212,9 @@ export type Database = {
           class_id: number;
           completed_at: string | null;
           completed_by: string | null;
+          completion_source: string | null;
           created_at: string;
+          deadline_source: string;
           due_date: string;
           hard_deadline: boolean;
           id: number;
@@ -8707,7 +9231,9 @@ export type Database = {
           class_id: number;
           completed_at?: string | null;
           completed_by?: string | null;
+          completion_source?: string | null;
           created_at?: string;
+          deadline_source?: string;
           due_date: string;
           hard_deadline?: boolean;
           id?: number;
@@ -8724,7 +9250,9 @@ export type Database = {
           class_id?: number;
           completed_at?: string | null;
           completed_by?: string | null;
+          completion_source?: string | null;
           created_at?: string;
+          deadline_source?: string;
           due_date?: string;
           hard_deadline?: boolean;
           id?: number;
@@ -10163,6 +10691,82 @@ export type Database = {
           }
         ];
       };
+      submission_criterion_answer_keys: {
+        Row: {
+          class_id: number;
+          content: Pii<"free_text", string>;
+          created_at: string;
+          id: number;
+          metadata: Pii<"free_text", Json> | null;
+          rubric_criteria_id: number;
+          submission_id: number;
+          updated_at: string;
+        };
+        Insert: {
+          class_id: number;
+          content: string;
+          created_at?: string;
+          id?: number;
+          metadata?: Json | null;
+          rubric_criteria_id: number;
+          submission_id: number;
+          updated_at?: string;
+        };
+        Update: {
+          class_id?: number;
+          content?: string;
+          created_at?: string;
+          id?: number;
+          metadata?: Json | null;
+          rubric_criteria_id?: number;
+          submission_id?: number;
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "submission_criterion_answer_keys_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "submission_criterion_answer_keys_rubric_criteria_id_fkey";
+            columns: ["rubric_criteria_id"];
+            isOneToOne: false;
+            referencedRelation: "rubric_criteria";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "submission_criterion_answer_keys_submission_id_fkey";
+            columns: ["submission_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "submission_criterion_answer_keys_submission_id_fkey";
+            columns: ["submission_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_agg";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "submission_criterion_answer_keys_submission_id_fkey";
+            columns: ["submission_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_and_regression_test";
+            referencedColumns: ["activesubmissionid"];
+          },
+          {
+            foreignKeyName: "submission_criterion_answer_keys_submission_id_fkey";
+            columns: ["submission_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_nice";
+            referencedColumns: ["activesubmissionid"];
+          }
+        ];
+      };
       submission_file_comments: {
         Row: {
           author: string;
@@ -11074,6 +11678,7 @@ export type Database = {
           per_student_tweak_notes: Pii<"free_text", Json> | null;
           per_student_tweaks: Pii<"grade", Json> | null;
           released: boolean;
+          review_owner_profile_id: string | null;
           rubric_id: number;
           rubric_part_student_assignments: Pii<"free_text", Json> | null;
           submission_id: number;
@@ -11100,6 +11705,7 @@ export type Database = {
           per_student_tweak_notes?: Json | null;
           per_student_tweaks?: Json | null;
           released?: boolean;
+          review_owner_profile_id?: string | null;
           rubric_id: number;
           rubric_part_student_assignments?: Json | null;
           submission_id: number;
@@ -11126,6 +11732,7 @@ export type Database = {
           per_student_tweak_notes?: Json | null;
           per_student_tweaks?: Json | null;
           released?: boolean;
+          review_owner_profile_id?: string | null;
           rubric_id?: number;
           rubric_part_student_assignments?: Json | null;
           submission_id?: number;
@@ -11186,6 +11793,20 @@ export type Database = {
             referencedColumns: ["student_private_profile_id"];
           },
           {
+            foreignKeyName: "submission_reviews_review_owner_profile_id_fkey";
+            columns: ["review_owner_profile_id"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "submission_reviews_review_owner_profile_id_fkey";
+            columns: ["review_owner_profile_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_nice";
+            referencedColumns: ["student_private_profile_id"];
+          },
+          {
             foreignKeyName: "submission_reviews_rubric_id_fkey";
             columns: ["rubric_id"];
             isOneToOne: false;
@@ -11229,6 +11850,8 @@ export type Database = {
           base_sha: string | null;
           class_id: number;
           created_at: string;
+          frozen_at: string | null;
+          frozen_reason: string | null;
           grading_review_id: number | null;
           head_sha: string | null;
           id: number;
@@ -11240,6 +11863,7 @@ export type Database = {
           pr_number: number | null;
           pr_state: string | null;
           profile_id: string | null;
+          provisioned_import_digest: string | null;
           released: string | null;
           repository: Pii<"handle", string> | null;
           repository_check_run_id: number | null;
@@ -11255,6 +11879,8 @@ export type Database = {
           base_sha?: string | null;
           class_id: number;
           created_at?: string;
+          frozen_at?: string | null;
+          frozen_reason?: string | null;
           grading_review_id?: number | null;
           head_sha?: string | null;
           id?: number;
@@ -11266,6 +11892,7 @@ export type Database = {
           pr_number?: number | null;
           pr_state?: string | null;
           profile_id?: string | null;
+          provisioned_import_digest?: string | null;
           released?: string | null;
           repository?: string | null;
           repository_check_run_id?: number | null;
@@ -11281,6 +11908,8 @@ export type Database = {
           base_sha?: string | null;
           class_id?: number;
           created_at?: string;
+          frozen_at?: string | null;
+          frozen_reason?: string | null;
           grading_review_id?: number | null;
           head_sha?: string | null;
           id?: number;
@@ -11292,6 +11921,7 @@ export type Database = {
           pr_number?: number | null;
           pr_state?: string | null;
           profile_id?: string | null;
+          provisioned_import_digest?: string | null;
           released?: string | null;
           repository?: string | null;
           repository_check_run_id?: number | null;
@@ -13672,6 +14302,16 @@ export type Database = {
         };
         Returns: Json;
       };
+      apply_prairietest_webhook_event: {
+        Args: {
+          p_class_id: number;
+          p_event_created_at: string;
+          p_event_id: string;
+          p_event_name: string;
+          p_payload: Json;
+        };
+        Returns: Json;
+      };
       assignment_due_date_exception_lock_key: {
         Args: {
           _assignment_group_id: number;
@@ -13715,6 +14355,10 @@ export type Database = {
           requested_submission_id: number;
           requested_submission_review_id: number;
         };
+        Returns: boolean;
+      };
+      authorize_prairietest_manager: {
+        Args: { p_class_id: number };
         Returns: boolean;
       };
       authorize_to_create_own_due_date_extension: {
@@ -13865,6 +14509,10 @@ export type Database = {
         Args: { p_profile_id: string; p_survey_id: string };
         Returns: boolean;
       };
+      can_student_view_prairietest_exam: {
+        Args: { p_assignment_id: number; p_user_id?: string };
+        Returns: boolean;
+      };
       channel_has_subscribers: { Args: { p_channel: string }; Returns: boolean };
       check_assignment_deadlines_passed: { Args: never; Returns: undefined };
       check_assignment_release_dates: { Args: never; Returns: undefined };
@@ -13981,6 +14629,10 @@ export type Database = {
       clear_all_incomplete_review_assignments: {
         Args: { p_assignment_id: number; p_class_id: number };
         Returns: Json;
+      };
+      clear_course_prairietest_webhook_secret: {
+        Args: { p_class_id: number };
+        Returns: undefined;
       };
       clear_discord_tracking_for_class: {
         Args: { p_class_id: number };
@@ -14282,6 +14934,10 @@ export type Database = {
       };
       custom_access_token_hook: { Args: { event: Json }; Returns: Json };
       deactivate_expired_polls: { Args: never; Returns: undefined };
+      delete_assignment_prairietest_exam: {
+        Args: { p_assignment_id: number; p_force?: boolean };
+        Returns: boolean;
+      };
       delete_assignment_with_all_data: {
         Args: {
           p_assignment_id: number;
@@ -14605,6 +15261,7 @@ export type Database = {
         };
         Returns: string;
       };
+      expire_prairietest_exam_attempts: { Args: never; Returns: Json };
       finalize_submission_early: {
         Args: { this_assignment_id: number; this_profile_id: string };
         Returns: Json;
@@ -14735,6 +15392,10 @@ export type Database = {
       get_all_class_metrics: { Args: never; Returns: Json };
       get_assessment_export_pepper: { Args: never; Returns: string };
       get_assignment_llm_metrics: { Args: never; Returns: Json };
+      get_assignment_prairietest_readiness: {
+        Args: { p_assignment_id: number };
+        Returns: Json;
+      };
       get_assignments_for_student_dashboard: {
         Args: { p_class_id: number; p_student_profile_id: string };
         Returns: {
@@ -14842,6 +15503,10 @@ export type Database = {
           end_date: string;
         }[];
       };
+      get_cbtf_middleware_state: {
+        Args: { p_client_ip: unknown };
+        Returns: Json;
+      };
       get_circuit_breaker_statuses: {
         Args: never;
         Returns: {
@@ -14866,6 +15531,18 @@ export type Database = {
       get_course_gemini_key_status: {
         Args: { p_class_id: number };
         Returns: Json;
+      };
+      get_course_prairietest_config_status: {
+        Args: { p_class_id: number };
+        Returns: Json;
+      };
+      get_course_prairietest_webhook_auth: {
+        Args: { p_webhook_token: string };
+        Returns: {
+          class_id: number;
+          enabled: boolean;
+          secret: string;
+        }[];
       };
       get_discord_circuit: {
         Args: { p_key: string; p_scope: string };
@@ -15066,6 +15743,10 @@ export type Database = {
           term_start: string;
           window_open: boolean;
         }[];
+      };
+      get_student_prairietest_exam_state: {
+        Args: { p_assignment_id: number };
+        Returns: Json;
       };
       get_student_submission_feedback: {
         Args: {
@@ -15477,6 +16158,10 @@ export type Database = {
         Args: { p_gradebook_id: number };
         Returns: Json;
       };
+      has_active_prairietest_access: {
+        Args: { p_assignment_id: number; p_user_id?: string };
+        Returns: boolean;
+      };
       help_request_caller_profile: {
         Args: { p_class_id: number };
         Returns: string;
@@ -15594,6 +16279,11 @@ export type Database = {
         Args: { _person_id: string; _student_id: string };
         Returns: boolean;
       };
+      is_prairietest_exam_released: {
+        Args: { p_assignment_id: number; p_user_id?: string };
+        Returns: boolean;
+      };
+      is_request_in_cbtf_deny_list: { Args: never; Returns: boolean };
       kick_forgejo_reconciler: { Args: never; Returns: undefined };
       leave_forgejo_assignment_group: {
         Args: { p_membership_id: number };
@@ -15789,6 +16479,7 @@ export type Database = {
           per_student_tweak_notes: Json | null;
           per_student_tweaks: Json | null;
           released: boolean;
+          review_owner_profile_id: string | null;
           rubric_id: number;
           rubric_part_student_assignments: Json | null;
           submission_id: number;
@@ -15811,6 +16502,121 @@ export type Database = {
         Args: never;
         Returns: Record<string, unknown>[];
       };
+      prairietest_access_active_for_ip: {
+        Args: { p_assignment_id: number; p_ip: unknown; p_user_id: string };
+        Returns: boolean;
+      };
+      prairietest_apply_allow_access: {
+        Args: {
+          p_class_id: number;
+          p_data: Json;
+          p_event_created_at: string;
+          p_event_id: string;
+        };
+        Returns: Json;
+      };
+      prairietest_apply_deny_access: {
+        Args: {
+          p_class_id: number;
+          p_data: Json;
+          p_event_created_at: string;
+          p_event_id: string;
+        };
+        Returns: Json;
+      };
+      prairietest_assignment_rows_visible: {
+        Args: { p_assignment_id: number; p_class_id: number };
+        Returns: boolean;
+      };
+      prairietest_class_ids: { Args: never; Returns: number[] };
+      prairietest_effective_window: {
+        Args: { p_assignment_id: number; p_profile_id: string };
+        Returns: {
+          effective_end: string;
+          effective_start: string;
+          revision: string;
+        }[];
+      };
+      prairietest_exam_submission_id: {
+        Args: { p_assignment_id: number; p_profile_id: string };
+        Returns: number;
+      };
+      prairietest_hidden_exam_class_ids: { Args: never; Returns: number[] };
+      prairietest_ip_denied: { Args: { p_ip: unknown }; Returns: boolean };
+      prairietest_is_class_staff: {
+        Args: { p_class_id: number };
+        Returns: boolean;
+      };
+      prairietest_is_staff_anywhere: {
+        Args: { p_user_id: string };
+        Returns: boolean;
+      };
+      prairietest_lock_submitter_scope: {
+        Args: {
+          p_assignment_id: number;
+          p_group_id: number;
+          p_profile_id: string;
+        };
+        Returns: undefined;
+      };
+      prairietest_may_inspect_user: {
+        Args: { p_assignment_id: number; p_user_id: string };
+        Returns: boolean;
+      };
+      prairietest_parse_cidr_blocks: {
+        Args: { p_blocks: Json };
+        Returns: unknown[];
+      };
+      prairietest_reconcile_profile: {
+        Args: { p_assignment_id: number; p_profile_id: string };
+        Returns: Json;
+      };
+      prairietest_request_ip: { Args: never; Returns: unknown };
+      prairietest_resolve_student: {
+        Args: { p_class_id: number; p_user_uid: string; p_user_uin: string };
+        Returns: {
+          profile_id: string;
+          user_id: string;
+        }[];
+      };
+      prairietest_review_row_visible: {
+        Args: { p_class_id: number; p_owner: string; p_rubric_id: number };
+        Returns: boolean;
+      };
+      prairietest_review_visible: {
+        Args: { p_submission_review_id: number };
+        Returns: boolean;
+      };
+      prairietest_review_writable: {
+        Args: { p_submission_review_id: number };
+        Returns: boolean;
+      };
+      prairietest_rubric_visible: {
+        Args: { p_class_id: number; p_rubric_id: number };
+        Returns: boolean;
+      };
+      prairietest_self_review_assignment: {
+        Args: { p_rubric_id: number };
+        Returns: number;
+      };
+      prairietest_student_windows: {
+        Args: { p_assignment_id: number; p_profile_id: string };
+        Returns: {
+          cidr_blocks: unknown[];
+          revision: string;
+          source: string;
+          window_end: string;
+          window_start: string;
+        }[];
+      };
+      prairietest_submission_has_active_access: {
+        Args: { p_submission_id: number };
+        Returns: boolean;
+      };
+      prairietest_submission_rows_visible: {
+        Args: { p_submission_id: number };
+        Returns: boolean;
+      };
       prepare_forgejo_repo_archive: {
         Args: { p_repository: string };
         Returns: boolean;
@@ -15825,7 +16631,11 @@ export type Database = {
         Returns: Json;
       };
       preview_rubric_check_deletions: {
-        Args: { p_removed_check_ids: number[]; p_rubric_id: number };
+        Args: {
+          p_removed_check_ids: number[];
+          p_removed_criteria_ids?: number[];
+          p_rubric_id: number;
+        };
         Returns: Json;
       };
       process_calendar_announcements: { Args: never; Returns: Json };
@@ -15845,12 +16655,25 @@ export type Database = {
         Args: { p_root: number };
         Returns: undefined;
       };
+      prune_prairietest_webhook_events: { Args: never; Returns: number };
       publish_assignment_group_changes: {
         Args: {
           p_assignment_id: number;
           p_class_id: number;
           p_groups_to_create?: Json;
           p_moves_to_fulfill?: Json;
+        };
+        Returns: Json;
+      };
+      publish_provisioned_exam_submission: {
+        Args: {
+          p_answer_keys?: Json;
+          p_assignment_id: number;
+          p_files: Json;
+          p_force?: boolean;
+          p_import_digest?: string;
+          p_profile_id: string;
+          p_replace?: boolean;
         };
         Returns: Json;
       };
@@ -15879,6 +16702,10 @@ export type Database = {
       recalculate_gradebook_columns_in_range: {
         Args: { end_id: number; start_id: number };
         Returns: undefined;
+      };
+      reconcile_prairietest_attempts: {
+        Args: { p_assignment_id: number };
+        Returns: Json;
       };
       reconcile_stale_org_invitations: {
         Args: {
@@ -15996,6 +16823,10 @@ export type Database = {
         Args: { p_column_id: number };
         Returns: undefined;
       };
+      release_prairietest_exam_submission: {
+        Args: { p_submission_id: number };
+        Returns: Json;
+      };
       remove_course_gemini_key: { Args: { p_class_id: number }; Returns: Json };
       reorder_surveys_in_series: {
         Args: { p_ordinal_updates: Json; p_series_id: string };
@@ -16060,6 +16891,10 @@ export type Database = {
         Args: { p_repository_id: number };
         Returns: number;
       };
+      rotate_course_prairietest_webhook_token: {
+        Args: { p_class_id: number };
+        Returns: string;
+      };
       rubric_check_options_non_negative: {
         Args: { p_data: Json };
         Returns: boolean;
@@ -16105,6 +16940,10 @@ export type Database = {
       };
       set_course_gemini_key: {
         Args: { p_api_key: string; p_class_id: number };
+        Returns: Json;
+      };
+      set_course_prairietest_webhook_secret: {
+        Args: { p_class_id: number; p_secret: string };
         Returns: Json;
       };
       set_discussion_thread_topic: {
@@ -16229,6 +17068,14 @@ export type Database = {
         Args: { lab_section_id_param: number };
         Returns: undefined;
       };
+      sync_prairietest_exam_attempt: {
+        Args: {
+          p_assignment_id: number;
+          p_profile_id: string;
+          p_revision: string;
+        };
+        Returns: Json;
+      };
       sync_repo_permissions_for_student: {
         Args: { p_class_id: number; p_user_id: string };
         Returns: undefined;
@@ -16264,6 +17111,7 @@ export type Database = {
       };
       trigger_lti_roster_sync: { Args: never; Returns: undefined };
       trigger_sis_sync: { Args: { p_class_id?: number }; Returns: Json };
+      unfreeze_submission: { Args: { p_submission_id: number }; Returns: Json };
       unregister_realtime_subscription: {
         Args: { p_channel: string; p_client_id: string };
         Returns: undefined;
@@ -16349,6 +17197,7 @@ export type Database = {
       update_rubric_full: { Args: { p_rubric: Json }; Returns: string };
       update_rubric_full_with_report: {
         Args: {
+          p_confirm_delete_answer_key_criteria_ids?: number[];
           p_confirm_delete_check_ids?: number[];
           p_expected_active_comment_count?: number;
           p_expected_active_item_keys?: string[];
@@ -16377,6 +17226,35 @@ export type Database = {
           p_submission_id: number;
         };
         Returns: undefined;
+      };
+      upsert_assignment_prairietest_exam: {
+        Args: {
+          p_assignment_id: number;
+          p_disallow_student_uploads?: boolean;
+          p_enabled?: boolean;
+          p_exam_uuid: string;
+          p_freeze_submission_on_exam_start?: boolean;
+          p_hide_submission_until_exam_access?: boolean;
+          p_release_rubric_id: number;
+        };
+        Returns: {
+          assignment_id: number;
+          class_id: number;
+          created_at: string;
+          disallow_student_uploads: boolean;
+          enabled: boolean;
+          exam_uuid: string;
+          freeze_submission_on_exam_start: boolean;
+          hide_submission_until_exam_access: boolean;
+          release_rubric_id: number;
+          updated_at: string;
+        };
+        SetofOptions: {
+          from: "*";
+          to: "assignment_prairietest_exams";
+          isOneToOne: true;
+          isSetofReturn: false;
+        };
       };
       upsert_github_deployment: {
         Args: {
