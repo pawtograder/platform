@@ -373,4 +373,42 @@ describe("assignment repo setup gauges", () => {
     await mod.refreshWorkflowMetrics();
     expect(await registry.getSingleMetricAsString("web_assignment_repo_setup_at_risk")).not.toContain('class_id="653"');
   });
+
+  it("paginates metrics_assignment_repo_setup past PostgREST's 1000-row cap", async () => {
+    process.env.METRICS_WORKFLOW_REFRESH_INTERVAL_SECONDS = "0";
+    const mod = await loadMetrics();
+    const allRows = Array.from({ length: 1200 }, (_, i) => ({
+      class_id: String(1000 + i),
+      kind: "solution",
+      state: "failed",
+      count: 1,
+      at_risk: 1,
+      oldest_seconds: 0
+    }));
+    const requestedRanges: [number, number][] = [];
+    rpc.mockImplementation((name: string) => {
+      if (name !== "metrics_assignment_repo_setup") {
+        return Promise.resolve({ data: [], error: null });
+      }
+      return {
+        range: (from: number, to: number) => {
+          requestedRanges.push([from, to]);
+          return Promise.resolve({ data: allRows.slice(from, to + 1), error: null });
+        }
+      };
+    });
+    await mod.refreshWorkflowMetrics();
+    expect(requestedRanges).toEqual([
+      [0, 499],
+      [500, 999],
+      [1000, 1499]
+    ]);
+    const registry = (await mod.getMetrics())!.registry;
+    const atRiskStr = await registry.getSingleMetricAsString("web_assignment_repo_setup_at_risk");
+    expect(atRiskStr).toContain('web_assignment_repo_setup_at_risk{class_id="1000",kind="solution"} 1');
+    expect(atRiskStr).toContain('web_assignment_repo_setup_at_risk{class_id="2199",kind="solution"} 1');
+    expect(await registry.getSingleMetricAsString("web_assignment_repo_setup_jobs")).toContain(
+      'web_assignment_repo_setup_jobs{kind="solution",state="failed"} 1200'
+    );
+  });
 });

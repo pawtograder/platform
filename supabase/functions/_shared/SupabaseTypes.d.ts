@@ -1076,18 +1076,21 @@ export type Database = {
         Row: {
           assignment_id: number;
           attempts: number;
+          claim_token: string | null;
           claimed_by: string | null;
           claimed_until: string | null;
           class_id: number;
           completed_at: string | null;
           created_at: string;
           failures: number;
+          generation: number;
           id: number;
           kind: Database["public"]["Enums"]["assignment_repo_kind"];
           last_attempt_at: string | null;
           last_error: Pii<"free_text", string> | null;
           last_error_at: string | null;
           log_id: number | null;
+          managed_repo_full_name: string | null;
           repo_full_name: string | null;
           started_at: string | null;
           state: Database["public"]["Enums"]["assignment_repo_setup_state"];
@@ -1096,18 +1099,21 @@ export type Database = {
         Insert: {
           assignment_id: number;
           attempts?: number;
+          claim_token?: string | null;
           claimed_by?: string | null;
           claimed_until?: string | null;
           class_id: number;
           completed_at?: string | null;
           created_at?: string;
           failures?: number;
+          generation?: number;
           id?: never;
           kind: Database["public"]["Enums"]["assignment_repo_kind"];
           last_attempt_at?: string | null;
           last_error?: string | null;
           last_error_at?: string | null;
           log_id?: number | null;
+          managed_repo_full_name?: string | null;
           repo_full_name?: string | null;
           started_at?: string | null;
           state?: Database["public"]["Enums"]["assignment_repo_setup_state"];
@@ -1116,18 +1122,21 @@ export type Database = {
         Update: {
           assignment_id?: number;
           attempts?: number;
+          claim_token?: string | null;
           claimed_by?: string | null;
           claimed_until?: string | null;
           class_id?: number;
           completed_at?: string | null;
           created_at?: string;
           failures?: number;
+          generation?: number;
           id?: never;
           kind?: Database["public"]["Enums"]["assignment_repo_kind"];
           last_attempt_at?: string | null;
           last_error?: string | null;
           last_error_at?: string | null;
           log_id?: number | null;
+          managed_repo_full_name?: string | null;
           repo_full_name?: string | null;
           started_at?: string | null;
           state?: Database["public"]["Enums"]["assignment_repo_setup_state"];
@@ -1601,6 +1610,7 @@ export type Database = {
         Row: {
           class_id: number | null;
           config: Json | null;
+          config_revision: number;
           created_at: string;
           grader_commit_sha: string | null;
           grader_repo: string | null;
@@ -1613,6 +1623,7 @@ export type Database = {
         Insert: {
           class_id?: number | null;
           config?: Json | null;
+          config_revision?: number;
           created_at?: string;
           grader_commit_sha?: string | null;
           grader_repo?: string | null;
@@ -1625,6 +1636,7 @@ export type Database = {
         Update: {
           class_id?: number | null;
           config?: Json | null;
+          config_revision?: number;
           created_at?: string;
           grader_commit_sha?: string | null;
           grader_repo?: string | null;
@@ -13762,6 +13774,20 @@ export type Database = {
         Args: { p_fixed: boolean; p_help_request_id: number; p_note?: string };
         Returns: undefined;
       };
+      apply_autograder_solution_config: {
+        Args: {
+          p_advance_sha?: boolean;
+          p_assignment_id: number;
+          p_autograder_points: number;
+          p_config: Json;
+          p_expected_config_revision?: number;
+          p_expected_latest_autograder_sha?: string;
+          p_grader_repo: string;
+          p_latest_autograder_sha?: string;
+          p_require_expected_sha?: boolean;
+        };
+        Returns: Json;
+      };
       apply_late_token_extension: {
         Args: {
           p_assignment_group_id: number;
@@ -13794,6 +13820,7 @@ export type Database = {
         Args: never;
         Returns: {
           assignment_id: number;
+          generation: number;
           kind: Database["public"]["Enums"]["assignment_repo_kind"];
         }[];
       };
@@ -14036,11 +14063,13 @@ export type Database = {
       claim_assignment_repo_setup: {
         Args: {
           p_assignment_id: number;
+          p_claim_token?: string;
+          p_expected_generation?: number;
           p_holder: string;
           p_kind: Database["public"]["Enums"]["assignment_repo_kind"];
           p_ttl_seconds?: number;
         };
-        Returns: boolean;
+        Returns: string;
       };
       claim_discord_guild: {
         Args: { p_claimed_by?: string; p_class_id: number; p_guild_id: string };
@@ -14180,6 +14209,37 @@ export type Database = {
       coder_workspace_deletion_date: {
         Args: { p_workspace_id: number };
         Returns: string;
+      };
+      commit_assignment_handout_repo: {
+        Args: {
+          p_assignment_id: number;
+          p_class_id: number;
+          p_expected_assignment_slug: string;
+          p_expected_class_slug: string;
+          p_expected_org: string;
+          p_expected_repo_mode: string;
+          p_expected_submission_mode?: string;
+          p_latest_template_sha?: string;
+          p_repository: string;
+          p_upstream_repo?: string;
+        };
+        Returns: Json;
+      };
+      commit_assignment_solution_repo: {
+        Args: {
+          p_allow_replace_repo?: string;
+          p_assignment_id: number;
+          p_autograder_points: number | null;
+          p_class_id: number;
+          p_config: Json | null;
+          p_expected_assignment_slug?: string;
+          p_expected_class_slug?: string;
+          p_expected_org?: string;
+          p_expected_repo_mode?: string;
+          p_grader_repo: string;
+          p_latest_autograder_sha?: string;
+        };
+        Returns: Json;
       };
       complete_eligible_grading_reviews: {
         Args: { p_assignment_id: number };
@@ -14463,8 +14523,10 @@ export type Database = {
       enqueue_assignment_repo_setup: {
         Args: {
           p_assignment_id: number;
+          p_bump_generation?: boolean;
           p_debug_id?: string;
           p_kind: Database["public"]["Enums"]["assignment_repo_kind"];
+          p_reconcile_mode?: string;
         };
         Returns: number;
       };
@@ -16053,12 +16115,15 @@ export type Database = {
       record_assignment_repo_setup_event: {
         Args: {
           p_assignment_id: number;
+          p_claim_token?: string;
           p_error?: string;
           p_event: string;
+          p_expected_generation?: number;
+          p_increment_failures?: boolean;
           p_kind: Database["public"]["Enums"]["assignment_repo_kind"];
           p_repo_full_name?: string;
         };
-        Returns: undefined;
+        Returns: string;
       };
       record_bug_report_retention_purge: {
         Args: {

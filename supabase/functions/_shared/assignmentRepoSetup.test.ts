@@ -25,7 +25,8 @@ const {
   setupSolutionRepo,
   runAssignmentRepoSetup,
   AssignmentSetupConfigError,
-  AssignmentRepoConfigChangedError
+  AssignmentRepoConfigChangedError,
+  AssignmentRepoOrgChangedError
 } = await import("./assignmentRepoSetup.ts");
 const { NonRetryableGitHubError } = await import("./GitHubWrapper.ts");
 
@@ -72,8 +73,12 @@ function fakeSupabase(opts: {
   const autograderRow: Row = opts.autograder ?? {
     id: opts.assignment?.id ?? 7,
     grader_repo: null,
-    config: opts.config ?? null
+    config: opts.config ?? null,
+    latest_autograder_sha: null,
+    config_revision: 0
   };
+  if (autograderRow.config_revision === undefined) autograderRow.config_revision = 0;
+  if (autograderRow.latest_autograder_sha === undefined) autograderRow.latest_autograder_sha = null;
   const rpcCalls: { name: string; args: unknown }[] = [];
   const writes: Write[] = [];
   const log: string[] = [];
@@ -146,7 +151,11 @@ function fakeSupabase(opts: {
     log.push(`rpc:${name}`);
     rpcCalls.push({ name, args });
     if (name === "claim_assignment_repo_setup") {
-      return Promise.resolve({ data: opts.claims?.length ? opts.claims.shift() : true, error: null });
+      const next = opts.claims?.length ? opts.claims.shift() : true;
+      return Promise.resolve({ data: next ? "claimed" : "held", error: null });
+    }
+    if (name === "record_assignment_repo_setup_event") {
+      return Promise.resolve({ data: "recorded", error: null });
     }
     if (name === "resolve_class_template_repos") {
       return Promise.resolve({
@@ -154,8 +163,32 @@ function fakeSupabase(opts: {
         error: null
       });
     }
-    if (name === "reserve_github_staff_repo") {
+    if (name === "commit_assignment_handout_repo") {
       const a = (args ?? {}) as Record<string, unknown>;
+      const row = opts.assignment;
+      if (!row) return Promise.resolve({ data: { status: "not_found" }, error: null });
+      if (row.repo_mode === "none" || row.repo_mode === "no_submission") {
+        return Promise.resolve({ data: { status: "disabled" }, error: null });
+      }
+      const cls = (row.classes ?? {}) as { github_org?: string | null; slug?: string | null };
+      if ((cls.github_org ?? "").toLowerCase() !== String(a.p_expected_org ?? "").toLowerCase()) {
+        return Promise.resolve({
+          data: { status: "org_changed", current_org: cls.github_org ?? null },
+          error: null
+        });
+      }
+      if (
+        (cls.slug ?? "") !== String(a.p_expected_class_slug ?? "") ||
+        (row.slug ?? "") !== String(a.p_expected_assignment_slug ?? "") ||
+        row.repo_mode !== a.p_expected_repo_mode
+      ) {
+        return Promise.resolve({ data: { status: "config_changed" }, error: null });
+      }
+      const error =
+        opts.failUpdateOn === "assignments"
+          ? { message: "commit_assignment_handout_repo failed", code: "XX000" }
+          : null;
+      if (error) return Promise.resolve({ data: null, error });
       const values: Row = {
         template_repo: a.p_repository,
         ...(a.p_latest_template_sha ? { latest_template_sha: a.p_latest_template_sha } : {}),
@@ -163,9 +196,134 @@ function fakeSupabase(opts: {
       };
       writes.push({ table: "assignments", op: "update", values, filters: [["id", a.p_assignment_id]] });
       log.push("update:assignments");
+      return Promise.resolve({ data: { status: "applied" }, error: null });
+    }
+    if (name === "commit_assignment_solution_repo") {
+      const a = (args ?? {}) as Record<string, unknown>;
+      const row = opts.assignment;
+      if (!row) return Promise.resolve({ data: { status: "not_found" }, error: null });
+      if (row.repo_mode === "none" || row.repo_mode === "no_submission") {
+        return Promise.resolve({ data: { status: "disabled" }, error: null });
+      }
+      const cls = (row.classes ?? {}) as { github_org?: string | null; slug?: string | null };
+      if (a.p_expected_org && (cls.github_org ?? "").toLowerCase() !== String(a.p_expected_org).toLowerCase()) {
+        return Promise.resolve({
+          data: { status: "org_changed", current_org: cls.github_org ?? null },
+          error: null
+        });
+      }
+      if (
+        (a.p_expected_class_slug && (cls.slug ?? "") !== String(a.p_expected_class_slug)) ||
+        (a.p_expected_assignment_slug && (row.slug ?? "") !== String(a.p_expected_assignment_slug)) ||
+        (a.p_expected_repo_mode && row.repo_mode !== a.p_expected_repo_mode)
+      ) {
+        return Promise.resolve({ data: { status: "config_changed" }, error: null });
+      }
+      const currentGrader = autograderRow.grader_repo as string | null;
+      if (
+        currentGrader !== null &&
+        currentGrader !== a.p_grader_repo &&
+        (!a.p_allow_replace_repo || currentGrader !== a.p_allow_replace_repo)
+      ) {
+        return Promise.resolve({
+          data: { status: "alternate_repo", grader_repo: currentGrader, has_config: autograderRow.config !== null },
+          error: null
+        });
+      }
+      if (
+        currentGrader === a.p_grader_repo &&
+        autograderRow.config !== null &&
+        autograderRow.latest_autograder_sha !== null &&
+        a.p_latest_autograder_sha &&
+        autograderRow.latest_autograder_sha !== a.p_latest_autograder_sha
+      ) {
+        return Promise.resolve({
+          data: {
+            status: "superseded",
+            config_revision: autograderRow.config_revision,
+            latest_autograder_sha: autograderRow.latest_autograder_sha
+          },
+          error: null
+        });
+      }
       const error =
-        opts.failUpdateOn === "assignments" ? { message: "reserve_github_staff_repo failed", code: "XX000" } : null;
-      return Promise.resolve({ data: null, error });
+        opts.failUpdateOn === "autograder"
+          ? { message: "commit_assignment_solution_repo failed", code: "XX000" }
+          : null;
+      if (error) return Promise.resolve({ data: null, error });
+      const nextRev = Number(autograderRow.config_revision ?? 0) + 1;
+      const agValues: Row = {
+        grader_repo: a.p_grader_repo,
+        ...(a.p_config !== null && a.p_config !== undefined ? { config: a.p_config } : {}),
+        ...(a.p_latest_autograder_sha ? { latest_autograder_sha: a.p_latest_autograder_sha } : {})
+      };
+      Object.assign(autograderRow, agValues, { config_revision: nextRev });
+      writes.push({ table: "autograder", op: "update", values: agValues, filters: [["id", a.p_assignment_id]] });
+      log.push("update:autograder");
+      if (a.p_autograder_points !== null && a.p_autograder_points !== undefined) {
+        writes.push({
+          table: "assignments",
+          op: "update",
+          values: { autograder_points: a.p_autograder_points },
+          filters: [["id", a.p_assignment_id]]
+        });
+        log.push("update:assignments");
+      }
+      return Promise.resolve({ data: { status: "applied", config_revision: nextRev }, error: null });
+    }
+    if (name === "apply_autograder_solution_config") {
+      const a = (args ?? {}) as Record<string, unknown>;
+      if (autograderRow.grader_repo !== a.p_grader_repo) {
+        return Promise.resolve({
+          data: { status: "repo_mismatch", grader_repo: autograderRow.grader_repo },
+          error: null
+        });
+      }
+      if (
+        a.p_expected_config_revision !== undefined &&
+        a.p_expected_config_revision !== null &&
+        Number(autograderRow.config_revision) !== Number(a.p_expected_config_revision)
+      ) {
+        return Promise.resolve({
+          data: {
+            status: "stale_revision",
+            config_revision: autograderRow.config_revision,
+            latest_autograder_sha: autograderRow.latest_autograder_sha
+          },
+          error: null
+        });
+      }
+      if (
+        a.p_require_expected_sha &&
+        (autograderRow.latest_autograder_sha ?? null) !== (a.p_expected_latest_autograder_sha ?? null)
+      ) {
+        return Promise.resolve({
+          data: {
+            status: "stale_revision",
+            config_revision: autograderRow.config_revision,
+            latest_autograder_sha: autograderRow.latest_autograder_sha
+          },
+          error: null
+        });
+      }
+      const nextRev = Number(autograderRow.config_revision ?? 0) + 1;
+      const agValues: Row = {
+        config: a.p_config,
+        ...(a.p_advance_sha !== false && a.p_latest_autograder_sha
+          ? { latest_autograder_sha: a.p_latest_autograder_sha }
+          : {})
+      };
+      Object.assign(autograderRow, agValues, { config_revision: nextRev });
+      writes.push({ table: "autograder", op: "update", values: agValues, filters: [["id", a.p_assignment_id]] });
+      log.push("update:autograder");
+      writes.push({
+        table: "assignments",
+        op: "update",
+        values: { autograder_points: a.p_autograder_points },
+        filters: [["id", a.p_assignment_id]]
+      });
+      log.push("update:assignments");
+      return Promise.resolve({ data: { status: "applied", config_revision: nextRev }, error: null });
     }
     return Promise.resolve({ data: null, error: null });
   };
@@ -192,7 +350,9 @@ function fakeGithub(log: string[], overrides: Record<string, (...args: unknown[]
         content: "grader: overlay\ngradedParts: []\nsubmissionFiles:\n  files: ['src/**/*.java']\n  testFiles: []\n"
       })),
       deleteFileFromRepo: wrap("deleteFileFromRepo", () => ({ deleted: true, commit_sha: "stripped-sha" })),
-      getDefaultBranchHeadSha: wrap("getDefaultBranchHeadSha", () => "handout-head"),
+      getDefaultBranchHeadSha: wrap("getDefaultBranchHeadSha", (repoFullName: unknown) =>
+        typeof repoFullName === "string" && repoFullName.includes("-solution-") ? "head-sha-1" : "handout-head"
+      ),
       updateAutograderWorkflowHash: wrap("updateAutograderWorkflowHash", () => null)
       // deno-lint-ignore no-explicit-any
     } as any
@@ -702,8 +862,9 @@ Deno.test("solution: calculates and persists assignments.autograder_points from 
   assertEquals(pointsWrite?.values.autograder_points, 50);
 });
 
-Deno.test("solution: preserves a manually configured grader_repo instead of creating or overwriting it", async () => {
-  // Configured before the job starts: never calls GitHub.
+Deno.test("solution: preserves a working manually configured grader_repo and rejects a missing one", async () => {
+  // Working manual repo configured before the job starts: verifies pawtograder.yml on GitHub
+  // without calling createRepo or overwriting grader_repo.
   const dbBefore = fakeSupabase({
     assignment: assignmentRow({ git_provider: "forgejo" }),
     autograder: { id: 7, grader_repo: "neu-org/custom-grader", config: { grader: "overlay" } }
@@ -717,11 +878,41 @@ Deno.test("solution: preserves a manually configured grader_repo instead of crea
   });
   assertEquals(resBefore.state, "ready");
   assertEquals(resBefore.repo_full_name, "neu-org/custom-grader");
-  assertEquals(ghBefore.calls, []);
+  assertEquals(
+    ghBefore.calls.map((c) => c.name),
+    ["getFileFromRepo"]
+  );
   assertEquals(dbBefore.writes, []);
 
-  // Configured mid-job while createRepo is running: conditional write refuses to overwrite it.
-  const autograderRow: Row = { id: 7, grader_repo: null, config: null };
+  // Missing alternate repo (e.g. backfilled noncanonical pointer whose repo does not exist):
+  // must fail with AssignmentSetupConfigError instead of falsely returning ready or overwriting it.
+  const dbMissing = fakeSupabase({
+    assignment: assignmentRow(),
+    autograder: { id: 7, grader_repo: "neu-org/missing-custom", config: null }
+  });
+  const ghMissing = fakeGithub(dbMissing.log, {
+    getFileFromRepo: () => {
+      const err = new Error("Not Found") as Error & { status?: number };
+      err.status = 404;
+      throw err;
+    }
+  });
+  await assertRejects(
+    () =>
+      setupSolutionRepo({
+        adminSupabase: dbMissing.client,
+        assignmentId: 7,
+        scope: scope(),
+        github: ghMissing.github
+      }),
+    AssignmentSetupConfigError,
+    "missing-custom"
+  );
+  assertEquals(dbMissing.writes, []);
+
+  // Working manual repo configured mid-job (with config still NULL): verifies and hydrates config
+  // without overwriting grader_repo with the canonical repo name.
+  const autograderRow: Row = { id: 7, grader_repo: null, config: null, config_revision: 0 };
   const dbDuring = fakeSupabase({
     assignment: assignmentRow({ git_provider: "forgejo" }),
     autograder: autograderRow
@@ -740,5 +931,203 @@ Deno.test("solution: preserves a manually configured grader_repo instead of crea
   });
   assertEquals(resDuring.state, "ready");
   assertEquals(resDuring.repo_full_name, "neu-org/manual-grader");
-  assertEquals(dbDuring.writes, [], "neither autograder nor assignments.autograder_points overwritten");
+  assertEquals(autograderRow.grader_repo, "neu-org/manual-grader");
+  assert(autograderRow.config !== null, "missing config hydrated from manual repo");
 });
+
+Deno.test("solution: rejects invalid pawtograder.yml structures before writing any DB pointer", async () => {
+  const invalidPayloads = [
+    "{}\n",
+    "grader: overlay\nsubmissionFiles:\n  files: []\n  testFiles: []\n",
+    "grader: overlay\ngradedParts: []\n",
+    "grader: overlay\ngradedParts:\n  - null\nsubmissionFiles:\n  files: []\n  testFiles: []\n",
+    "grader: overlay\ngradedParts:\n  - name: P1\n    gradedUnits:\n      - null\nsubmissionFiles:\n  files: []\n  testFiles: []\n"
+  ];
+  for (const content of invalidPayloads) {
+    const db = fakeSupabase({ assignment: assignmentRow() });
+    const gh = fakeGithub(db.log, { getFileFromRepo: () => ({ content }) });
+    await assertRejects(
+      () => setupSolutionRepo({ adminSupabase: db.client, assignmentId: 7, scope: scope(), github: gh.github }),
+      AssignmentSetupConfigError
+    );
+    assertEquals(db.writes, [], `no writes for invalid payload: ${JSON.stringify(content)}`);
+  }
+});
+
+Deno.test("solution: catches a default-branch push that arrived before grader_repo was saved", async () => {
+  const db = fakeSupabase({ assignment: assignmentRow() });
+  const gh = fakeGithub(db.log, {
+    createRepo: () => "sha-A",
+    getDefaultBranchHeadSha: () => "sha-B",
+    getFileFromRepo: (_repo: unknown, _path: unknown, _scope: unknown, ref: unknown) => ({
+      content:
+        ref === "sha-B"
+          ? [
+              "grader: overlay",
+              "gradedParts:",
+              "  - name: P1",
+              "    gradedUnits:",
+              "      - name: T1",
+              "        tests: ['T1']",
+              "        testCount: 1",
+              "        points: 50",
+              "submissionFiles:",
+              "  files: ['src/**']",
+              "  testFiles: []"
+            ].join("\n")
+          : [
+              "grader: overlay",
+              "gradedParts:",
+              "  - name: P1",
+              "    gradedUnits:",
+              "      - name: T1",
+              "        tests: ['T1']",
+              "        testCount: 1",
+              "        points: 30",
+              "submissionFiles:",
+              "  files: ['src/**']",
+              "  testFiles: []"
+            ].join("\n")
+    })
+  });
+  const result = await setupSolutionRepo({
+    adminSupabase: db.client,
+    assignmentId: 7,
+    scope: scope(),
+    github: gh.github
+  });
+  assertEquals(result.state, "ready");
+  const pointsWrites = db.writes
+    .filter((w) => w.table === "assignments" && "autograder_points" in w.values)
+    .map((w) => w.values.autograder_points);
+  assertEquals(pointsWrites, [30, 50]);
+  const agWrites = db.writes.filter((w) => w.table === "autograder");
+  assertEquals(agWrites.at(-1)?.values.latest_autograder_sha, "sha-B");
+});
+
+Deno.test("solution: preserves newer revision metadata when a webhook already advanced the repo", async () => {
+  const db = fakeSupabase({
+    assignment: assignmentRow(),
+    autograder: {
+      id: 7,
+      grader_repo: "neu-org/fa26-solution-hw1",
+      config: { grader: "overlay", gradedParts: [], submissionFiles: { files: [], testFiles: [] } },
+      latest_autograder_sha: "sha-B",
+      config_revision: 4
+    }
+  });
+  const gh = fakeGithub(db.log, {
+    createRepo: () => "sha-A",
+    getDefaultBranchHeadSha: () => "sha-B"
+  });
+  const result = await setupSolutionRepo({
+    adminSupabase: db.client,
+    assignmentId: 7,
+    scope: scope(),
+    github: gh.github
+  });
+  assertEquals(result.state, "ready");
+  assertEquals(db.writes, [], "superseded commit A must not overwrite commit B's config or points");
+});
+
+Deno.test("both: expectedOrg mismatch and mid-run org change throw AssignmentRepoOrgChangedError", async () => {
+  for (const job of [setupHandoutRepo, setupSolutionRepo]) {
+    // Mismatch before any GitHub call (e.g. course moved between worker pre-check and loadAssignment)
+    const dbEarly = fakeSupabase({
+      assignment: assignmentRow({ classes: { slug: "fa26", github_org: "org-b", forgejo_org: null } })
+    });
+    const ghEarly = fakeGithub(dbEarly.log);
+    const errEarly = await assertRejects(
+      () =>
+        job({
+          adminSupabase: dbEarly.client,
+          assignmentId: 7,
+          scope: scope(),
+          expectedOrg: "org-a",
+          github: ghEarly.github
+        }),
+      AssignmentRepoOrgChangedError
+    );
+    assertEquals(errEarly.currentOrg, "org-b");
+    assertEquals(ghEarly.calls, [], "must not touch GitHub under another org's lease");
+
+    // Org changes while waiting inside scheduleCreate limiter callback: stops before createRepo
+    const row = assignmentRow({ classes: { slug: "fa26", github_org: "org-a", forgejo_org: null } });
+    const dbWait = fakeSupabase({ assignment: row });
+    const ghWait = fakeGithub(dbWait.log);
+    const errWait = await assertRejects(
+      () =>
+        job({
+          adminSupabase: dbWait.client,
+          assignmentId: 7,
+          scope: scope(),
+          expectedOrg: "org-a",
+          github: ghWait.github,
+          scheduleCreate: async (_org, fn) => {
+            (row.classes as { github_org: string }).github_org = "org-b";
+            return await fn();
+          }
+        }),
+      AssignmentRepoOrgChangedError
+    );
+    assertEquals(errWait.currentOrg, "org-b");
+    assertEquals(ghWait.calls, [], "recheck inside scheduleCreate prevents createRepo in stale org");
+    assertEquals(dbWait.writes, []);
+  }
+});
+
+Deno.test("solution: stale setup-owned pointer from an old org is replaced under the new org", async () => {
+  const autograderRow: Row = {
+    id: 7,
+    grader_repo: "org-a/fa26-solution-hw1",
+    config: { grader: "overlay" },
+    latest_autograder_sha: "old-sha",
+    config_revision: 1
+  };
+  const db = fakeSupabase({
+    assignment: assignmentRow({ classes: { slug: "fa26", github_org: "org-b", forgejo_org: null } }),
+    autograder: autograderRow,
+    setupRow: { managed_repo_full_name: "org-a/fa26-solution-hw1" }
+  });
+  const gh = fakeGithub(db.log);
+  const result = await setupSolutionRepo({
+    adminSupabase: db.client,
+    assignmentId: 7,
+    scope: scope(),
+    expectedOrg: "org-b",
+    github: gh.github
+  });
+  assertEquals(result.state, "ready");
+  assertEquals(result.repo_full_name, "org-b/fa26-solution-hw1");
+  assertEquals(autograderRow.grader_repo, "org-b/fa26-solution-hw1");
+});
+
+Deno.test(
+  "wrapper: records synchronous failure in one holder-fenced gave_up event without releasing claim first",
+  async () => {
+    const db = fakeSupabase({ assignment: assignmentRow() });
+    const gh = fakeGithub(db.log, {
+      createRepo: () => {
+        throw new Error("boom");
+      }
+    });
+    await assertRejects(
+      () =>
+        runAssignmentRepoSetup("solution", {
+          adminSupabase: db.client,
+          assignmentId: 7,
+          classId: 3,
+          scope: scope(),
+          github: gh.github
+        }),
+      Error,
+      "boom"
+    );
+    const eventCalls = db.rpcCalls.filter((c) => c.name === "record_assignment_repo_setup_event");
+    assertEquals(eventCalls.length, 1, "single atomic gave_up report instead of attempt_failed + gave_up");
+    const args = eventCalls[0].args as Record<string, unknown>;
+    assertEquals(args.p_event, "gave_up");
+    assertEquals(args.p_increment_failures, true);
+    assert(typeof args.p_claim_token === "string" && args.p_claim_token.startsWith("edge:"));
+  }
+);

@@ -54,6 +54,8 @@ export default function AutograderPage() {
     watch,
     reset,
     setValue,
+    getValues,
+    getFieldState,
     formState: { errors, dirtyFields }
   } = useForm<AutograderWithAssignment>({
     refineCoreProps: {
@@ -78,6 +80,26 @@ export default function AutograderPage() {
   // this, opening assignment A and then B would leave B's rollback baseline holding A's
   // value.
   const savedForAssignmentId = useRef<string | undefined>(undefined);
+  // Preserve user-edited dirty field values across query refetches. @refinedev/react-hook-form
+  // 4.10.1 registers its own useEffect before ours that copies refreshed query data into every
+  // registered field via `setValue`, overwriting dirty fields BEFORE our `reset(..., { keepDirtyValues: true })`
+  // can run. Tracking user-driven `type === "change"` edits in a ref lets us restore them after
+  // synchronizing the refreshed query baseline (which the rollback snapshot still needs).
+  const dirtyEditsRef = useRef<Record<string, unknown>>({});
+
+  useEffect(() => {
+    const subscription = watch((_values, { name, type }) => {
+      if (type !== "change" || !name) return;
+      if (getFieldState(name as keyof AutograderWithAssignment).isDirty) {
+        dirtyEditsRef.current[name] = getValues(name as keyof AutograderWithAssignment);
+      } else {
+        delete dirtyEditsRef.current[name];
+      }
+    });
+    return () => subscription.unsubscribe();
+  }, [watch, getValues, getFieldState]);
+
+  const { checks: repoSetupChecks, rows: repoSetupRows, refreshChecks } = useAssignmentRepoSetup();
 
   useEffect(() => {
     const data = query?.data?.data;
@@ -89,6 +111,7 @@ export default function AutograderPage() {
     if (reseed) {
       savedForAssignmentId.current = currentId;
       savedHasAutograder.current = data.assignments?.has_autograder;
+      dirtyEditsRef.current = {};
       reset(data);
       return;
     }
@@ -99,13 +122,13 @@ export default function AutograderPage() {
     // Letting `reset` apply it snapped the radio back to the old setting after a
     // successful save, and the next save then wrote that stale value back to the DB
     // and pushed grade.yml into the handout again.
-    // keepDirtyValues preserves any edits the instructor is making (e.g. submission limits or
-    // toggling the autograder) if a background setup completion triggers a query refetch.
-    reset(
-      { ...data, assignments: { ...data.assignments, has_autograder: savedHasAutograder.current } },
-      { keepDirtyValues: true }
-    );
-  }, [query?.data?.data, reset, assignment_id]);
+    // Re-apply any dirty user edits captured before @refinedev/react-hook-form's effect ran.
+    const preservedEdits = { ...dirtyEditsRef.current };
+    reset({ ...data, assignments: { ...data.assignments, has_autograder: savedHasAutograder.current } });
+    for (const [fieldName, fieldValue] of Object.entries(preservedEdits)) {
+      setValue(fieldName as keyof AutograderWithAssignment, fieldValue as never, { shouldDirty: true });
+    }
+  }, [query?.data?.data, reset, setValue, assignment_id]);
 
   const onSubmit = useCallback(
     async (values: FieldValues) => {
@@ -210,6 +233,8 @@ export default function AutograderPage() {
         rowUpdatedAt = flagRow?.updated_at ?? null;
         if (!autograderFlagChanged) {
           savedHasAutograder.current = nextHasAutograder;
+          dirtyEditsRef.current = {};
+          refreshChecks();
           return;
         }
         const syncResult = await assignmentSyncAutograderWorkflow(
@@ -226,6 +251,8 @@ export default function AutograderPage() {
         // showed Enabled or rolled back to the wrong value.
         const persistedHasAutograder = syncResult?.has_autograder ?? nextHasAutograder;
         savedHasAutograder.current = persistedHasAutograder;
+        dirtyEditsRef.current = {};
+        refreshChecks();
         // ALWAYS reapply, not only when the sync coerced the request. `refineCore.onFinish`
         // has already kicked off the autograder refetch while the assignment row still held
         // the PRIOR flag, so the effect above can reset the radio to that old value mid-save.
@@ -433,7 +460,7 @@ export default function AutograderPage() {
         throw syncError;
       }
     },
-    [refineCore, assignment_id, course_id, mutateAssignment, setValue, query?.data?.data]
+    [refineCore, assignment_id, course_id, mutateAssignment, setValue, query?.data?.data, refreshChecks]
   );
   const currentGraderRepo = watch("grader_repo");
   const currentAssignment = watch("assignments");
@@ -452,14 +479,26 @@ export default function AutograderPage() {
   // query data, and a stale snapshot would write the null grader_repo and config back on a failed
   // workflow sync, undoing the setup. The field is also filled at once so the page updates without
   // waiting on the refetch; only an empty value is ever filled, never one the instructor typed.
-  const { checks: repoSetupChecks, rows: repoSetupRows } = useAssignmentRepoSetup();
   const recordedGraderRepo = repoSetupChecks?.grader_repo;
   const graderRepoDirty = !!dirtyFields.grader_repo;
   useEffect(() => {
     if (currentGraderRepo || graderRepoDirty || !recordedGraderRepo) return;
+    // Snapshot any currently dirty fields before triggering query.refetch() so
+    // @refinedev/react-hook-form's internal setValue effect cannot clobber them.
+    const captureDirty = (fields: Record<string, unknown>, prefix = "") => {
+      for (const [key, val] of Object.entries(fields)) {
+        const path = prefix ? `${prefix}.${key}` : key;
+        if (val === true) {
+          dirtyEditsRef.current[path] = getValues(path as keyof AutograderWithAssignment);
+        } else if (val && typeof val === "object") {
+          captureDirty(val as Record<string, unknown>, path);
+        }
+      }
+    };
+    captureDirty(dirtyFields as Record<string, unknown>);
     setValue("grader_repo", recordedGraderRepo, { shouldDirty: false });
     void query?.refetch();
-  }, [currentGraderRepo, graderRepoDirty, recordedGraderRepo, setValue, query]);
+  }, [currentGraderRepo, graderRepoDirty, recordedGraderRepo, dirtyFields, getValues, setValue, query]);
 
   if (query?.isLoading || formLoading) {
     return <div>Loading...</div>;

@@ -149,6 +149,8 @@ export type FetchRepoAnalyticsArgs = {
 export type SetupAssignmentRepoArgs = {
   assignment_id: number;
   org: string;
+  /** Setup generation stamped by enqueue_assignment_repo_setup; older generations cannot close a re-enable. */
+  generation?: number;
 };
 
 export type GitHubAsyncArgs =

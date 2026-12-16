@@ -50,6 +50,7 @@ type RepoSetupContextValue = {
   controller: TableController<"assignment_repo_setup"> | undefined;
   rows: Partial<Record<SetupKind, SetupRow>>;
   checks: RepoSetupChecks | null;
+  refreshChecks: () => void;
 };
 
 const RepoSetupContext = createContext<RepoSetupContextValue | null>(null);
@@ -91,11 +92,17 @@ export function AssignmentRepoSetupProvider({
     return byKind;
   }, [values]);
 
-  // The checklist reads pointers the jobs write (assignments, autograder, handout hashes), which
-  // have no broadcast of their own here. Re-read it whenever a setup row changes, which is
-  // exactly when those pointers move.
+  // The checklist reads pointers and derived config (assignments, autograder, handout hashes).
+  // Re-read it whenever a setup row changes (including updated_at bumps emitted when
+  // autograder.config / latest_autograder_sha / workflow_sha / latest_template_sha change on an
+  // already-ready row), AND whenever refreshChecks() is invoked (e.g. after saving on the
+  // Autograder tab or returning to the Overview panel).
   const rowsVersion = values.map((r) => `${r.kind}:${r.state}:${r.updated_at}`).join("|");
   const [checks, setChecks] = useState<RepoSetupChecks | null>(null);
+  const [refreshToken, setRefreshToken] = useState(0);
+  const refreshChecks = useCallback(() => {
+    setRefreshToken((n) => n + 1);
+  }, []);
   useEffect(() => {
     let cancelled = false;
     const client = createClient();
@@ -111,9 +118,9 @@ export function AssignmentRepoSetupProvider({
     return () => {
       cancelled = true;
     };
-  }, [assignmentId, rowsVersion]);
+  }, [assignmentId, rowsVersion, refreshToken]);
 
-  const value = useMemo(() => ({ controller, rows, checks }), [controller, rows, checks]);
+  const value = useMemo(() => ({ controller, rows, checks, refreshChecks }), [controller, rows, checks, refreshChecks]);
   return <RepoSetupContext.Provider value={value}>{children}</RepoSetupContext.Provider>;
 }
 
@@ -376,9 +383,19 @@ function SetupRowView({
 /** Per-repository state, the readiness checklist, and Retry, for the assignment overview. */
 export function AssignmentRepoSetupPanel() {
   const { assignment } = useAssignmentController();
-  const { checks } = useAssignmentRepoSetup();
+  const { checks, refreshChecks } = useAssignmentRepoSetup();
   const canManageAssignments = useCapability("manage_assignments");
   const handoutHost = useRepoWebHost(assignment?.git_provider);
+  // Refresh the checklist whenever the overview panel mounts (the provider lives in the shared
+  // assignment layout, so switching from the Autograder tab back here does not remount it) or
+  // when the assignment's own repo/autograder fields update.
+  const assignmentReadinessKey = assignment
+    ? `${assignment.id}:${assignment.repo_mode}:${assignment.has_autograder}:${assignment.template_repo ?? ""}:${assignment.latest_template_sha ?? ""}:${assignment.autograder_points ?? ""}`
+    : "";
+  useEffect(() => {
+    if (!assignmentReadinessKey) return;
+    refreshChecks();
+  }, [assignmentReadinessKey, refreshChecks]);
   if (!assignment || NO_REPO_MODES.has(assignment.repo_mode ?? "")) return null;
   const isForgejo = assignment.git_provider === "forgejo";
   const hasAutograder = assignment.has_autograder !== false;

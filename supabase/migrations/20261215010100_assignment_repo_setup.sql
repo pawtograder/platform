@@ -46,6 +46,16 @@ alter table public.assignments
 comment on column public.assignments.skip_repo_setup is
   'Set by a caller that inserts an assignment and must not have its handout/solution repository setup queued automatically: the CLI copy (which creates them itself, or not at all with --skip-repos) and the seeding scripts. Respected by the insert and mode-change triggers and the reconciler''s safety net; cleared by retry_assignment_repo_setup.';
 
+-- Monotonic revision for autograder solution metadata (config + assignments.autograder_points +
+-- latest_autograder_sha). Incremented whenever commit_assignment_solution_repo or
+-- apply_autograder_solution_config commits config and points together, so a late setup write or
+-- out-of-order reconciliation cannot overwrite metadata already applied for a newer commit.
+alter table public.autograder
+  add column if not exists config_revision bigint not null default 0;
+
+comment on column public.autograder.config_revision is
+  'Monotonic revision incremented whenever autograder.config and assignments.autograder_points are committed atomically by commit_assignment_solution_repo or apply_autograder_solution_config.';
+
 -- ---------------------------------------------------------------------------------------------
 -- 1. Status table
 -- ---------------------------------------------------------------------------------------------
@@ -79,6 +89,15 @@ create table public.assignment_repo_setup (
   last_error text,
   last_error_at timestamptz,
   repo_full_name text,
+  -- Last repository pointer written by setup itself (commit_assignment_handout_repo /
+  -- commit_assignment_solution_repo). Not touched by manual pointer triggers, so solution setup
+  -- can distinguish a stale setup-owned pointer (e.g. from before a course org or slug change)
+  -- from a manually configured alternate repository.
+  managed_repo_full_name text,
+  -- Monotonic setup generation for this (assignment, kind). Bumped when repository mode is
+  -- disabled or re-enabled, so queue deduplication, claims and terminal reports from an older
+  -- generation cannot satisfy or overwrite a newer re-enable request.
+  generation bigint not null default 1,
   -- api_gateway_calls row of the most recent job, for an operator following one job through.
   log_id bigint,
   -- Who is running setup for this row right now, and until when the claim holds. Serializes the
@@ -88,6 +107,11 @@ create table public.assignment_repo_setup (
   -- delete it. See claim_assignment_repo_setup.
   claimed_by text,
   claimed_until timestamptz,
+  -- Per-execution fencing token set by claim_assignment_repo_setup. Unlike claimed_by (which
+  -- stays worker:<log_id> so a crash-redelivered job can reclaim its own row), claim_token is
+  -- unique to one execution so an overlapping slow delivery or a pre-claim failure cannot clear
+  -- or overwrite another execution's claim.
+  claim_token text,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   constraint assignment_repo_setup_assignment_kind_key unique (assignment_id, kind)
@@ -132,29 +156,30 @@ grant all on table public.assignment_repo_setup to service_role;
 -- archived, including while a worker holds it invisible, and requeueWithDelay sends the
 -- replacement BEFORE archiving the original, so a job being retried is never briefly absent.
 create or replace function public.assignment_repo_setup_jobs_in_flight()
-returns table (assignment_id bigint, kind public.assignment_repo_kind)
+returns table (assignment_id bigint, kind public.assignment_repo_kind, generation bigint)
 language sql
 stable
 security definer
 set search_path = ''
 as $$
-  select distinct
-         (q.message->'args'->>'assignment_id')::bigint,
+  select (q.message->'args'->>'assignment_id')::bigint,
          case q.message->>'method'
            when 'setup_handout_repo' then 'handout'::public.assignment_repo_kind
            else 'solution'::public.assignment_repo_kind
-         end
+         end,
+         max(coalesce((q.message->'args'->>'generation')::bigint, 1))
     from (
       select message from pgmq.q_async_calls
       union all
       select message from pgmq.q_async_calls_low_priority
     ) q
    where q.message->>'method' in ('setup_handout_repo', 'setup_solution_repo')
-     and q.message->'args'->>'assignment_id' is not null;
+     and q.message->'args'->>'assignment_id' is not null
+   group by 1, 2;
 $$;
 
 comment on function public.assignment_repo_setup_jobs_in_flight() is
-  'Every (assignment, kind) with a setup_handout_repo / setup_solution_repo message still in a live async queue, worker-invisible ones included. A row listed here has a job that has not finished, so it must not be parked or re-enqueued.';
+  'Every (assignment, kind) with a setup_handout_repo / setup_solution_repo message still in a live async queue, worker-invisible ones included, together with the highest setup generation present. A row listed here for the current generation has a job that has not finished, so it must not be parked or re-enqueued.';
 
 revoke all on function public.assignment_repo_setup_jobs_in_flight() from public, anon, authenticated;
 grant execute on function public.assignment_repo_setup_jobs_in_flight() to service_role;
@@ -193,7 +218,9 @@ grant execute on function public.assignment_repo_setup_jobs_dead_lettered() to s
 create or replace function public.enqueue_assignment_repo_setup(
   p_assignment_id bigint,
   p_kind public.assignment_repo_kind,
-  p_debug_id text default null
+  p_debug_id text default null,
+  p_bump_generation boolean default false,
+  p_reconcile_mode text default null
 )
 returns bigint
 language plpgsql
@@ -204,13 +231,24 @@ declare
   v_class_id bigint;
   v_repo_mode text;
   v_git_provider text;
+  v_skip_repo_setup boolean;
   v_org text;
+  v_row record;
+  v_row_found boolean := false;
+  v_generation bigint := 1;
   v_method public.github_async_method;
   v_log_id bigint;
   v_msg_id bigint;
 begin
-  select a.class_id, a.repo_mode::text, a.git_provider, nullif(c.github_org, '')
-    into v_class_id, v_repo_mode, v_git_provider, v_org
+  -- Serialize every enqueue/retry/reconcile caller for the same (assignment, kind) from before the
+  -- queue check through sending the pgmq message, so concurrent callers cannot both pass the
+  -- in-flight check and enqueue duplicate jobs.
+  perform pg_advisory_xact_lock(
+    hashtextextended('assignment_repo_setup:' || p_assignment_id::text || ':' || p_kind::text, 0)
+  );
+
+  select a.class_id, a.repo_mode::text, a.git_provider, a.skip_repo_setup, nullif(c.github_org, '')
+    into v_class_id, v_repo_mode, v_git_provider, v_skip_repo_setup, v_org
     from public.assignments a
     join public.classes c on c.id = a.class_id
    where a.id = p_assignment_id;
@@ -218,11 +256,44 @@ begin
     return null;
   end if;
 
+  select s.state, s.attempts, s.claimed_until, s.generation
+    into v_row
+    from public.assignment_repo_setup s
+   where s.assignment_id = p_assignment_id and s.kind = p_kind
+   for update;
+  v_row_found := found;
+
+  -- Reconciliation-only guards: recheck under the enqueue lock that setup is still owed, so a
+  -- pointer repair or live claim that landed after the reconciler selected its candidates cannot
+  -- be overwritten back to queued. Explicit instructor Retry leaves p_reconcile_mode NULL.
+  if p_reconcile_mode = 'stale' then
+    if not v_row_found
+       or v_row.state not in ('queued', 'in_progress')
+       or (v_row.claimed_until is not null and v_row.claimed_until >= now())
+       or v_row.attempts >= 8
+       or v_repo_mode in ('none', 'no_submission')
+       or (v_git_provider = 'forgejo' and p_kind = 'handout') then
+      return null;
+    end if;
+  elsif p_reconcile_mode = 'missing' then
+    if v_row_found
+       or v_skip_repo_setup
+       or v_repo_mode in ('none', 'no_submission')
+       or (v_git_provider = 'forgejo' and p_kind = 'handout') then
+      return null;
+    end if;
+  end if;
+
   if v_repo_mode in ('none', 'no_submission') then
-    insert into public.assignment_repo_setup (assignment_id, class_id, kind, state, completed_at)
-    values (p_assignment_id, v_class_id, p_kind, 'skipped', now())
+    insert into public.assignment_repo_setup (assignment_id, class_id, kind, state, repo_full_name, completed_at)
+    values (p_assignment_id, v_class_id, p_kind, 'skipped', null, now())
     on conflict (assignment_id, kind) do update
-       set state = 'skipped', completed_at = now(), last_error = null, last_error_at = null;
+       set state = 'skipped',
+           generation = public.assignment_repo_setup.generation + 1,
+           repo_full_name = null,
+           completed_at = now(),
+           last_error = null,
+           last_error_at = null;
     return null;
   end if;
 
@@ -262,14 +333,22 @@ begin
     return null;
   end if;
 
+  if v_row_found then
+    v_generation := case when p_bump_generation then v_row.generation + 1 else v_row.generation end;
+  else
+    v_generation := 1;
+  end if;
+
   if exists (
     select 1 from public.assignment_repo_setup_jobs_in_flight() f
-     where f.assignment_id = p_assignment_id and f.kind = p_kind
+     where f.assignment_id = p_assignment_id
+       and f.kind = p_kind
+       and f.generation >= v_generation
   ) then
-    -- A job is already owed and still in a queue; a second one would only race it. Make sure
-    -- the row exists so the job has somewhere to report, and otherwise leave it alone.
-    insert into public.assignment_repo_setup (assignment_id, class_id, kind, state)
-    values (p_assignment_id, v_class_id, p_kind, 'queued')
+    -- A job for this generation is already owed and still in a queue; a second one would only race
+    -- it. Make sure the row exists so the job has somewhere to report, and otherwise leave it alone.
+    insert into public.assignment_repo_setup (assignment_id, class_id, kind, state, generation)
+    values (p_assignment_id, v_class_id, p_kind, 'queued', v_generation)
     on conflict (assignment_id, kind) do nothing;
     return null;
   end if;
@@ -286,11 +365,12 @@ begin
   -- last_error is kept on purpose: until the new job reports, the previous failure is still the
   -- most recent thing known about this repository.
   insert into public.assignment_repo_setup (
-    assignment_id, class_id, kind, state, attempts, last_attempt_at, log_id
+    assignment_id, class_id, kind, state, generation, attempts, last_attempt_at, log_id
   )
-  values (p_assignment_id, v_class_id, p_kind, 'queued', 1, now(), v_log_id)
+  values (p_assignment_id, v_class_id, p_kind, 'queued', v_generation, 1, now(), v_log_id)
   on conflict (assignment_id, kind) do update
      set state = 'queued',
+         generation = excluded.generation,
          attempts = public.assignment_repo_setup.attempts + 1,
          last_attempt_at = now(),
          log_id = excluded.log_id,
@@ -299,6 +379,7 @@ begin
 
   -- `org` is in the args for per-org lease attribution: pgmq_public.claim_org_slot_and_read
   -- charges a message to args.org, and the worker's circuit check reads the same field.
+  -- `generation` ties queue deduplication, claims and terminal reports to this setup generation.
   select pgmq_public.send(
     'async_calls',
     jsonb_build_object(
@@ -306,7 +387,7 @@ begin
       'class_id', v_class_id,
       'debug_id', p_debug_id,
       'log_id', v_log_id,
-      'args', jsonb_build_object('assignment_id', p_assignment_id, 'org', v_org)
+      'args', jsonb_build_object('assignment_id', p_assignment_id, 'org', v_org, 'generation', v_generation)
     )
   ) into v_msg_id;
 
@@ -314,12 +395,12 @@ begin
 end;
 $$;
 
-comment on function public.enqueue_assignment_repo_setup(bigint, public.assignment_repo_kind, text) is
+comment on function public.enqueue_assignment_repo_setup(bigint, public.assignment_repo_kind, text, boolean, text) is
   'Queue the github-async-worker job that creates one of an assignment''s staff repositories (handout or solution), recording it on assignment_repo_setup. Internal: called by the assignments triggers, the reconciler and retry_assignment_repo_setup.';
 
-revoke all on function public.enqueue_assignment_repo_setup(bigint, public.assignment_repo_kind, text)
+revoke all on function public.enqueue_assignment_repo_setup(bigint, public.assignment_repo_kind, text, boolean, text)
   from public, anon, authenticated;
-grant execute on function public.enqueue_assignment_repo_setup(bigint, public.assignment_repo_kind, text)
+grant execute on function public.enqueue_assignment_repo_setup(bigint, public.assignment_repo_kind, text, boolean, text)
   to service_role;
 
 -- ---------------------------------------------------------------------------------------------
@@ -334,85 +415,140 @@ create or replace function public.claim_assignment_repo_setup(
   p_assignment_id bigint,
   p_kind public.assignment_repo_kind,
   p_holder text,
-  p_ttl_seconds integer default 1800
+  p_ttl_seconds integer default 1800,
+  p_claim_token text default null,
+  p_expected_generation bigint default null
 )
-returns boolean
+returns text
 language plpgsql
 security definer
 set search_path = public
 as $$
 declare
   v_class_id bigint;
+  v_generation bigint;
   v_claimed boolean;
 begin
   select class_id into v_class_id from public.assignments where id = p_assignment_id;
   if not found then
     -- Deleted while queued. Let the caller run: it finds no assignment and reports a skip.
-    return true;
+    return 'claimed';
   end if;
 
   insert into public.assignment_repo_setup (assignment_id, class_id, kind)
   values (p_assignment_id, v_class_id, p_kind)
   on conflict (assignment_id, kind) do nothing;
 
+  select generation into v_generation
+    from public.assignment_repo_setup
+   where assignment_id = p_assignment_id and kind = p_kind
+   for update;
+
+  if p_expected_generation is not null and v_generation <> p_expected_generation then
+    return 'stale_generation';
+  end if;
+
   update public.assignment_repo_setup
      set state = 'in_progress',
          started_at = now(),
          claimed_by = p_holder,
-         claimed_until = now() + make_interval(secs => p_ttl_seconds)
+         claimed_until = now() + make_interval(secs => p_ttl_seconds),
+         claim_token = coalesce(p_claim_token, p_holder)
    where assignment_id = p_assignment_id
      and kind = p_kind
+     and (p_expected_generation is null or generation = p_expected_generation)
      and (claimed_until is null or claimed_until < now() or claimed_by = p_holder)
   returning true into v_claimed;
 
-  return coalesce(v_claimed, false);
+  if coalesce(v_claimed, false) then
+    return 'claimed';
+  end if;
+  return 'held';
 end;
 $$;
 
-comment on function public.claim_assignment_repo_setup(bigint, public.assignment_repo_kind, text, integer) is
-  'Claim the right to run staff-repository setup for one (assignment, kind), so the worker job and a synchronous edge-function call never run createRepo for the same repository at once. Service role only.';
+comment on function public.claim_assignment_repo_setup(bigint, public.assignment_repo_kind, text, integer, text, bigint) is
+  'Claim the right to run staff-repository setup for one (assignment, kind), storing a per-execution claim_token and checking setup generation. Returns claimed, held, or stale_generation. Service role only.';
 
-revoke all on function public.claim_assignment_repo_setup(bigint, public.assignment_repo_kind, text, integer)
+revoke all on function public.claim_assignment_repo_setup(bigint, public.assignment_repo_kind, text, integer, text, bigint)
   from public, anon, authenticated;
-grant execute on function public.claim_assignment_repo_setup(bigint, public.assignment_repo_kind, text, integer)
+grant execute on function public.claim_assignment_repo_setup(bigint, public.assignment_repo_kind, text, integer, text, bigint)
   to service_role;
 
 -- ---------------------------------------------------------------------------------------------
 -- 3b. Job reports
 -- ---------------------------------------------------------------------------------------------
 -- The one writer of job outcomes, used by github-async-worker and the edge-function wrappers
--- (supabase/functions/_shared/assignmentRepoSetup.ts). An upsert, so a direct edge-function call
--- for an assignment with no row yet still leaves a record. Events:
---   started         a worker or wrapper began running the job (claim_assignment_repo_setup does
---                   this and also takes the claim; kept for callers that only report)
---   succeeded       repository exists and is recorded on the assignment
--- Every event after `started` releases the claim.
---   skipped         nothing to create (no repositories for this mode, or an E2E fixture)
---   attempt_failed  one execution failed; the job will be retried, so the row stays queued
---   gave_up         no more automatic retries (dead-lettered, or a direct call that failed)
+-- (supabase/functions/_shared/assignmentRepoSetup.ts). Every claim-holding report is fenced by
+-- p_claim_token (and optionally p_expected_generation) so a stale delivery or pre-claim failure
+-- cannot clear or overwrite another runner's live claim or a newer setup generation.
+-- Returns 'recorded' when the transition was applied (or the assignment was deleted) and 'stale'
+-- when another execution/generation owns the row so the caller left it untouched.
 create or replace function public.record_assignment_repo_setup_event(
   p_assignment_id bigint,
   p_kind public.assignment_repo_kind,
   p_event text,
   p_repo_full_name text default null,
-  p_error text default null
+  p_error text default null,
+  p_claim_token text default null,
+  p_expected_generation bigint default null,
+  p_increment_failures boolean default false
 )
-returns void
+returns text
 language plpgsql
 security definer
 set search_path = public
 as $$
 declare
   v_class_id bigint;
+  v_row record;
 begin
   select class_id into v_class_id from public.assignments where id = p_assignment_id;
   if not found then
-    return;  -- the assignment was deleted while its job was in flight; nothing to report on
+    return 'recorded';  -- the assignment was deleted while its job was in flight; nothing to report on
   end if;
 
   insert into public.assignment_repo_setup (assignment_id, class_id, kind)
   values (p_assignment_id, v_class_id, p_kind)
   on conflict (assignment_id, kind) do nothing;
+
+  select state, generation, claimed_by, claimed_until, claim_token
+    into v_row
+    from public.assignment_repo_setup
+   where assignment_id = p_assignment_id and kind = p_kind
+   for update;
+
+  if p_claim_token is not null then
+    -- Only the execution that currently owns the claim may mutate the row or release the claim.
+    if v_row.claim_token is distinct from p_claim_token then
+      return 'stale';
+    end if;
+    -- If a newer setup generation was scheduled while this execution was in flight, release our
+    -- claim so the new generation can run immediately, but do NOT overwrite its state.
+    if p_expected_generation is not null and v_row.generation <> p_expected_generation then
+      update public.assignment_repo_setup
+         set claimed_by = null,
+             claimed_until = null,
+             claim_token = null
+       where assignment_id = p_assignment_id
+         and kind = p_kind
+         and claim_token = p_claim_token;
+      return 'stale';
+    end if;
+  else
+    -- Pre-claim failure (e.g. circuit-breaker DLQ, poison message, or lookup error before
+    -- claim_assignment_repo_setup). Never clear or overwrite a live claim held by another runner,
+    -- an already-completed row, or a newer generation.
+    if p_expected_generation is not null and v_row.generation <> p_expected_generation then
+      return 'stale';
+    end if;
+    if v_row.claimed_until is not null and v_row.claimed_until >= now() then
+      return 'stale';
+    end if;
+    if v_row.state in ('ready', 'skipped') and p_event in ('attempt_failed', 'gave_up') then
+      return 'stale';
+    end if;
+  end if;
 
   if p_event = 'started' then
     update public.assignment_repo_setup
@@ -426,17 +562,19 @@ begin
            last_error = null,
            last_error_at = null,
            claimed_by = null,
-           claimed_until = null
+           claimed_until = null,
+           claim_token = null
      where assignment_id = p_assignment_id and kind = p_kind;
   elsif p_event = 'skipped' then
     update public.assignment_repo_setup
        set state = 'skipped',
-           repo_full_name = coalesce(p_repo_full_name, repo_full_name),
+           repo_full_name = p_repo_full_name,
            completed_at = now(),
            last_error = null,
            last_error_at = null,
            claimed_by = null,
-           claimed_until = null
+           claimed_until = null,
+           claim_token = null
      where assignment_id = p_assignment_id and kind = p_kind;
   elsif p_event = 'attempt_failed' then
     update public.assignment_repo_setup
@@ -445,29 +583,331 @@ begin
            last_error = coalesce(p_error, last_error),
            last_error_at = now(),
            claimed_by = null,
-           claimed_until = null
+           claimed_until = null,
+           claim_token = null
      where assignment_id = p_assignment_id and kind = p_kind;
   elsif p_event = 'gave_up' then
     update public.assignment_repo_setup
        set state = 'failed',
+           failures = failures + case when p_increment_failures then 1 else 0 end,
            last_error = coalesce(p_error, last_error,
              'Repository setup failed and automatic retries have stopped. Use Retry once the cause is fixed.'),
            last_error_at = now(),
            claimed_by = null,
-           claimed_until = null
+           claimed_until = null,
+           claim_token = null
      where assignment_id = p_assignment_id and kind = p_kind;
   else
     raise exception 'Unknown assignment repo setup event: %', p_event;
   end if;
+
+  return 'recorded';
 end;
 $$;
 
-comment on function public.record_assignment_repo_setup_event(bigint, public.assignment_repo_kind, text, text, text) is
-  'Record a staff-repository setup job transition (started / succeeded / skipped / attempt_failed / gave_up) on assignment_repo_setup. Service role only: called by github-async-worker and the assignment-create-*-repo edge functions.';
+comment on function public.record_assignment_repo_setup_event(bigint, public.assignment_repo_kind, text, text, text, text, bigint, boolean) is
+  'Record a staff-repository setup job transition (started / succeeded / skipped / attempt_failed / gave_up) on assignment_repo_setup, fenced by per-execution claim_token and setup generation. Service role only.';
 
-revoke all on function public.record_assignment_repo_setup_event(bigint, public.assignment_repo_kind, text, text, text)
+revoke all on function public.record_assignment_repo_setup_event(bigint, public.assignment_repo_kind, text, text, text, text, bigint, boolean)
   from public, anon, authenticated;
-grant execute on function public.record_assignment_repo_setup_event(bigint, public.assignment_repo_kind, text, text, text)
+grant execute on function public.record_assignment_repo_setup_event(bigint, public.assignment_repo_kind, text, text, text, text, bigint, boolean)
+  to service_role;
+
+-- ---------------------------------------------------------------------------------------------
+-- 3c. Org/slug-verified pointer writes and revision-guarded solution metadata updates
+-- ---------------------------------------------------------------------------------------------
+-- Atomically verify that the course's GitHub org/slug and the assignment's slug/mode still match
+-- the setup plan before reserving and writing the handout repository pointer.
+create or replace function public.commit_assignment_handout_repo(
+  p_assignment_id bigint,
+  p_class_id bigint,
+  p_repository text,
+  p_expected_org text,
+  p_expected_class_slug text,
+  p_expected_assignment_slug text,
+  p_expected_repo_mode text,
+  p_expected_submission_mode text default null,
+  p_latest_template_sha text default null,
+  p_upstream_repo text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_class record;
+  v_assignment record;
+begin
+  -- Lock in consistent order (classes -> assignments) to prevent deadlocks with other writers.
+  select id, github_org, slug
+    into v_class
+    from public.classes
+   where id = p_class_id
+   for update;
+  if not found then
+    return jsonb_build_object('status', 'not_found');
+  end if;
+
+  select id, class_id, slug, repo_mode::text as repo_mode, git_provider, submission_mode
+    into v_assignment
+    from public.assignments
+   where id = p_assignment_id and class_id = p_class_id
+   for update;
+  if not found then
+    return jsonb_build_object('status', 'not_found');
+  end if;
+
+  if v_assignment.repo_mode in ('none', 'no_submission') then
+    return jsonb_build_object('status', 'disabled');
+  end if;
+  if v_assignment.git_provider <> 'github' then
+    raise exception 'GitHub staff setup requires a GitHub assignment' using errcode = 'check_violation';
+  end if;
+  if lower(coalesce(v_class.github_org, '')) <> lower(coalesce(p_expected_org, '')) then
+    return jsonb_build_object('status', 'org_changed', 'current_org', v_class.github_org);
+  end if;
+  if coalesce(v_class.slug, '') <> coalesce(p_expected_class_slug, '')
+     or coalesce(v_assignment.slug, '') <> coalesce(p_expected_assignment_slug, '')
+     or v_assignment.repo_mode <> p_expected_repo_mode
+     or (p_expected_submission_mode is not null and coalesce(v_assignment.submission_mode, '') <> p_expected_submission_mode) then
+    return jsonb_build_object('status', 'config_changed');
+  end if;
+
+  perform public.reserve_github_staff_repo(
+    p_assignment_id,
+    p_class_id,
+    p_repository,
+    false,
+    p_latest_template_sha,
+    p_upstream_repo
+  );
+
+  update public.assignment_repo_setup
+     set managed_repo_full_name = p_repository
+   where assignment_id = p_assignment_id and kind = 'handout';
+
+  return jsonb_build_object('status', 'applied');
+end;
+$$;
+
+comment on function public.commit_assignment_handout_repo(bigint, bigint, text, text, text, text, text, text, text, text) is
+  'Atomically verify course org/slug and assignment config before reserving and writing the handout repository pointer. Service role only.';
+
+revoke all on function public.commit_assignment_handout_repo(bigint, bigint, text, text, text, text, text, text, text, text)
+  from public, anon, authenticated;
+grant execute on function public.commit_assignment_handout_repo(bigint, bigint, text, text, text, text, text, text, text, text)
+  to service_role;
+
+-- Atomically verify course org/slug, assignment config, alternate-pointer preservation, and
+-- revision guard, then commit autograder.grader_repo, config, latest_autograder_sha,
+-- config_revision, and assignments.autograder_points in one transaction.
+create or replace function public.commit_assignment_solution_repo(
+  p_assignment_id bigint,
+  p_class_id bigint,
+  p_grader_repo text,
+  p_config jsonb,
+  p_autograder_points integer,
+  p_latest_autograder_sha text default null,
+  p_expected_org text default null,
+  p_expected_class_slug text default null,
+  p_expected_assignment_slug text default null,
+  p_expected_repo_mode text default null,
+  p_allow_replace_repo text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_class record;
+  v_assignment record;
+  v_ag record;
+  v_new_rev bigint;
+begin
+  select id, github_org, slug
+    into v_class
+    from public.classes
+   where id = p_class_id
+   for update;
+  if not found then
+    return jsonb_build_object('status', 'not_found');
+  end if;
+
+  select id, class_id, slug, repo_mode::text as repo_mode
+    into v_assignment
+    from public.assignments
+   where id = p_assignment_id and class_id = p_class_id
+   for update;
+  if not found then
+    return jsonb_build_object('status', 'not_found');
+  end if;
+
+  select id, grader_repo, config, latest_autograder_sha, config_revision
+    into v_ag
+    from public.autograder
+   where id = p_assignment_id
+   for update;
+  if not found then
+    return jsonb_build_object('status', 'not_found');
+  end if;
+
+  if v_assignment.repo_mode in ('none', 'no_submission') then
+    return jsonb_build_object('status', 'disabled');
+  end if;
+  if p_expected_org is not null and lower(coalesce(v_class.github_org, '')) <> lower(p_expected_org) then
+    return jsonb_build_object('status', 'org_changed', 'current_org', v_class.github_org);
+  end if;
+  if (p_expected_class_slug is not null and coalesce(v_class.slug, '') <> p_expected_class_slug)
+     or (p_expected_assignment_slug is not null and coalesce(v_assignment.slug, '') <> p_expected_assignment_slug)
+     or (p_expected_repo_mode is not null and v_assignment.repo_mode <> p_expected_repo_mode) then
+    return jsonb_build_object('status', 'config_changed');
+  end if;
+
+  if v_ag.grader_repo is not null
+     and v_ag.grader_repo <> p_grader_repo
+     and (p_allow_replace_repo is null or v_ag.grader_repo <> p_allow_replace_repo) then
+    return jsonb_build_object(
+      'status', 'alternate_repo',
+      'grader_repo', v_ag.grader_repo,
+      'has_config', v_ag.config is not null
+    );
+  end if;
+
+  -- Revision guard: if this same grader repo already received metadata for a different commit
+  -- (e.g. a push webhook landed while a retry was reading an older commit), preserve the newer
+  -- revision rather than overwriting config and points with stale data.
+  if v_ag.grader_repo = p_grader_repo
+     and v_ag.config is not null
+     and v_ag.latest_autograder_sha is not null
+     and p_latest_autograder_sha is not null
+     and v_ag.latest_autograder_sha <> p_latest_autograder_sha then
+    return jsonb_build_object(
+      'status', 'superseded',
+      'config_revision', v_ag.config_revision,
+      'latest_autograder_sha', v_ag.latest_autograder_sha
+    );
+  end if;
+
+  update public.autograder
+     set grader_repo = p_grader_repo,
+         config = case
+           when p_config is not null then p_config
+           when v_ag.grader_repo is distinct from p_grader_repo then null
+           else config
+         end,
+         latest_autograder_sha = case
+           when p_latest_autograder_sha is not null then p_latest_autograder_sha
+           when v_ag.grader_repo is distinct from p_grader_repo then null
+           else latest_autograder_sha
+         end,
+         config_revision = config_revision + 1
+   where id = p_assignment_id
+  returning config_revision into v_new_rev;
+
+  if p_autograder_points is not null then
+    update public.assignments
+       set autograder_points = p_autograder_points
+     where id = p_assignment_id;
+  end if;
+
+  update public.assignment_repo_setup
+     set managed_repo_full_name = p_grader_repo
+   where assignment_id = p_assignment_id and kind = 'solution';
+
+  return jsonb_build_object('status', 'applied', 'config_revision', v_new_rev);
+end;
+$$;
+
+comment on function public.commit_assignment_solution_repo(bigint, bigint, text, jsonb, integer, text, text, text, text, text, text) is
+  'Atomically verify course org/slug, assignment config, alternate-pointer preservation and revision guard, then commit grader_repo, config, latest_autograder_sha, config_revision and autograder_points together. Service role only.';
+
+revoke all on function public.commit_assignment_solution_repo(bigint, bigint, text, jsonb, integer, text, text, text, text, text, text)
+  from public, anon, authenticated;
+grant execute on function public.commit_assignment_solution_repo(bigint, bigint, text, jsonb, integer, text, text, text, text, text, text)
+  to service_role;
+
+-- Shared atomic metadata commit used by BOTH setupSolutionRepo (post-pointer default-branch
+-- reconciliation and alternate-repo config hydration) and github-repo-webhook
+-- (handlePushToGraderSolution). Commits autograder.config and assignments.autograder_points
+-- together in one locked transaction under the shared config_revision / latest_autograder_sha guard.
+create or replace function public.apply_autograder_solution_config(
+  p_assignment_id bigint,
+  p_grader_repo text,
+  p_config jsonb,
+  p_autograder_points integer,
+  p_latest_autograder_sha text default null,
+  p_expected_config_revision bigint default null,
+  p_expected_latest_autograder_sha text default null,
+  p_require_expected_sha boolean default false,
+  p_advance_sha boolean default true
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_ag record;
+  v_new_rev bigint;
+begin
+  perform 1 from public.assignments where id = p_assignment_id for update;
+  if not found then
+    return jsonb_build_object('status', 'not_found');
+  end if;
+
+  select id, grader_repo, latest_autograder_sha, config_revision
+    into v_ag
+    from public.autograder
+   where id = p_assignment_id
+   for update;
+  if not found then
+    return jsonb_build_object('status', 'not_found');
+  end if;
+
+  if v_ag.grader_repo is distinct from p_grader_repo then
+    return jsonb_build_object('status', 'repo_mismatch', 'grader_repo', v_ag.grader_repo);
+  end if;
+  if p_expected_config_revision is not null and v_ag.config_revision <> p_expected_config_revision then
+    return jsonb_build_object(
+      'status', 'stale_revision',
+      'config_revision', v_ag.config_revision,
+      'latest_autograder_sha', v_ag.latest_autograder_sha
+    );
+  end if;
+  if p_require_expected_sha and v_ag.latest_autograder_sha is distinct from p_expected_latest_autograder_sha then
+    return jsonb_build_object(
+      'status', 'stale_revision',
+      'config_revision', v_ag.config_revision,
+      'latest_autograder_sha', v_ag.latest_autograder_sha
+    );
+  end if;
+
+  update public.autograder
+     set config = p_config,
+         latest_autograder_sha = case
+           when p_advance_sha and p_latest_autograder_sha is not null then p_latest_autograder_sha
+           else latest_autograder_sha
+         end,
+         config_revision = config_revision + 1
+   where id = p_assignment_id
+  returning config_revision into v_new_rev;
+
+  update public.assignments
+     set autograder_points = p_autograder_points
+   where id = p_assignment_id;
+
+  return jsonb_build_object('status', 'applied', 'config_revision', v_new_rev);
+end;
+$$;
+
+comment on function public.apply_autograder_solution_config(bigint, text, jsonb, integer, text, bigint, text, boolean, boolean) is
+  'Atomically commit autograder.config and assignments.autograder_points (and optionally latest_autograder_sha) under a shared revision guard for both setup reconciliation and push webhooks. Service role only.';
+
+revoke all on function public.apply_autograder_solution_config(bigint, text, jsonb, integer, text, bigint, text, boolean, boolean)
+  from public, anon, authenticated;
+grant execute on function public.apply_autograder_solution_config(bigint, text, jsonb, integer, text, bigint, text, boolean, boolean)
   to service_role;
 
 -- ---------------------------------------------------------------------------------------------
@@ -537,17 +977,23 @@ begin
         update public.assignment_repo_setup
            set attempts = 0
          where assignment_id = new.id and kind = v_kind;
-        perform public.enqueue_assignment_repo_setup(new.id, v_kind);
+        -- Bump the setup generation so an older-generation job that already observed repositories
+        -- were disabled cannot suppress this enqueue or close it with a stale skipped report.
+        perform public.enqueue_assignment_repo_setup(new.id, v_kind, null, true);
       end if;
     end loop;
   elsif v_old_needs and not v_new_needs then
     -- Every row, ready ones included: the edit flow clears template_repo when repositories are
     -- turned off, so a row left `ready` would later stop a switch back from re-creating the
     -- pointer (the branch above skips ready rows), leaving no pointer, no job and no Retry.
-    -- A job already running notices the mode change itself (assignmentRepoSetup.ts re-reads it
-    -- before creating anything and before writing pointers).
+    -- Bumping generation invalidates any in-flight job from the previous enabled period.
     update public.assignment_repo_setup
-       set state = 'skipped', completed_at = now(), last_error = null, last_error_at = null
+       set state = 'skipped',
+           generation = generation + 1,
+           repo_full_name = null,
+           completed_at = now(),
+           last_error = null,
+           last_error_at = null
      where assignment_id = new.id;
   end if;
   return new;
@@ -574,7 +1020,8 @@ create trigger enqueue_assignment_repo_setup_on_repo_mode_change
 create or replace function public.mark_assignment_repo_setup_ready_from_pointer(
   p_assignment_id bigint,
   p_kind public.assignment_repo_kind,
-  p_repo_full_name text
+  p_repo_full_name text,
+  p_touch_if_ready boolean default false
 )
 returns void
 language plpgsql
@@ -602,19 +1049,105 @@ begin
          repo_full_name = excluded.repo_full_name,
          completed_at = coalesce(public.assignment_repo_setup.completed_at, now()),
          last_error = null,
-         last_error_at = null
+         last_error_at = null,
+         updated_at = now()
    where (
      public.assignment_repo_setup.state in ('queued', 'failed', 'skipped')
      or (
        public.assignment_repo_setup.state = 'ready'
-       and public.assignment_repo_setup.repo_full_name is distinct from excluded.repo_full_name
+       and (
+         p_touch_if_ready
+         or public.assignment_repo_setup.repo_full_name is distinct from excluded.repo_full_name
+       )
      )
    )
      and (public.assignment_repo_setup.claimed_until is null or public.assignment_repo_setup.claimed_until < now());
 end;
 $$;
 
-revoke all on function public.mark_assignment_repo_setup_ready_from_pointer(bigint, public.assignment_repo_kind, text)
+revoke all on function public.mark_assignment_repo_setup_ready_from_pointer(bigint, public.assignment_repo_kind, text, boolean)
+  from public, anon, authenticated;
+
+-- Opposite direction of mark_assignment_repo_setup_ready_from_pointer: when a repository pointer
+-- or its parsed config is cleared outside a live setup job, invalidate a stale `ready` status so
+-- the UI does not keep linking to a cleared repository or hiding Retry. Preserves `skipped` when
+-- repositories are disabled (or on a Forgejo course without a GitHub org for solution repos).
+create or replace function public.invalidate_assignment_repo_setup_from_pointer(
+  p_assignment_id bigint,
+  p_kind public.assignment_repo_kind,
+  p_repo_full_name text,
+  p_reason text
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_repo_mode text;
+  v_git_provider text;
+  v_org text;
+begin
+  select a.repo_mode::text, a.git_provider, nullif(c.github_org, '')
+    into v_repo_mode, v_git_provider, v_org
+    from public.assignments a
+    join public.classes c on c.id = a.class_id
+   where a.id = p_assignment_id;
+  if not found then
+    return;
+  end if;
+
+  if v_repo_mode in ('none', 'no_submission') then
+    update public.assignment_repo_setup
+       set repo_full_name = null,
+           managed_repo_full_name = null
+     where assignment_id = p_assignment_id
+       and kind = p_kind
+       and state = 'skipped'
+       and (claimed_until is null or claimed_until < now());
+    return;
+  end if;
+
+  -- Preserve skipped rows (e.g. skip_repo_setup or Forgejo course without GitHub org), just
+  -- clearing any stale repository name.
+  update public.assignment_repo_setup
+     set repo_full_name = p_repo_full_name,
+         managed_repo_full_name = case when p_repo_full_name is null then null else managed_repo_full_name end
+   where assignment_id = p_assignment_id
+     and kind = p_kind
+     and state = 'skipped'
+     and (claimed_until is null or claimed_until < now());
+
+  if v_git_provider = 'forgejo' and p_kind = 'solution' and v_org is null then
+    update public.assignment_repo_setup
+       set state = 'skipped',
+           repo_full_name = p_repo_full_name,
+           managed_repo_full_name = case when p_repo_full_name is null then null else managed_repo_full_name end,
+           completed_at = now(),
+           last_error = 'This course has no GitHub organization configured, so no grader repository was created automatically. Set a GitHub grader repository on the Autograder page, or configure a GitHub organization on the course and use Retry.',
+           last_error_at = null
+     where assignment_id = p_assignment_id
+       and kind = p_kind
+       and state = 'ready'
+       and (claimed_until is null or claimed_until < now());
+    return;
+  end if;
+
+  update public.assignment_repo_setup
+     set state = 'failed',
+         repo_full_name = p_repo_full_name,
+         managed_repo_full_name = case when p_repo_full_name is null then null else managed_repo_full_name end,
+         completed_at = null,
+         last_error = p_reason,
+         last_error_at = now()
+   where assignment_id = p_assignment_id
+     and kind = p_kind
+     and state = 'ready'
+     and (claimed_until is null or claimed_until < now());
+end;
+$$;
+
+revoke all on function public.invalidate_assignment_repo_setup_from_pointer(bigint, public.assignment_repo_kind, text, text)
   from public, anon, authenticated;
 
 create or replace function public.sync_assignment_repo_setup_from_autograder()
@@ -625,8 +1158,36 @@ set search_path = public
 as $$
 begin
   if new.grader_repo is not null and new.config is not null then
-    perform public.mark_assignment_repo_setup_ready_from_pointer(new.id, 'solution', new.grader_repo);
+    if old.grader_repo is distinct from new.grader_repo
+       or old.config is distinct from new.config
+       or old.latest_autograder_sha is distinct from new.latest_autograder_sha then
+      -- Touch an already-ready row when config or latest_autograder_sha changes so the staff
+      -- channel broadcast refreshes the assignment readiness checklist in real time.
+      perform public.mark_assignment_repo_setup_ready_from_pointer(new.id, 'solution', new.grader_repo, true);
+    end if;
+  elsif old.grader_repo is distinct from new.grader_repo or old.config is distinct from new.config then
+    perform public.invalidate_assignment_repo_setup_from_pointer(
+      new.id,
+      'solution',
+      new.grader_repo,
+      case
+        when new.grader_repo is null then
+          'The solution repository pointer was cleared. Configure a grader repository on the Autograder page, or use Retry to create one.'
+        else
+          'The solution repository''s pawtograder.yml configuration is missing. Push to the repository or use Retry to reload it.'
+      end
+    );
   end if;
+
+  if old.workflow_sha is distinct from new.workflow_sha then
+    update public.assignment_repo_setup
+       set updated_at = now()
+     where assignment_id = new.id
+       and kind = 'handout'
+       and state = 'ready'
+       and (claimed_until is null or claimed_until < now());
+  end if;
+
   return new;
 end;
 $$;
@@ -634,9 +1195,14 @@ $$;
 revoke all on function public.sync_assignment_repo_setup_from_autograder() from public, anon, authenticated;
 
 create trigger sync_assignment_repo_setup_from_autograder
-  after update of grader_repo, config on public.autograder
+  after update of grader_repo, config, latest_autograder_sha, workflow_sha on public.autograder
   for each row
-  when (new.grader_repo is not null and new.config is not null)
+  when (
+    old.grader_repo is distinct from new.grader_repo
+    or old.config is distinct from new.config
+    or old.latest_autograder_sha is distinct from new.latest_autograder_sha
+    or old.workflow_sha is distinct from new.workflow_sha
+  )
   execute function public.sync_assignment_repo_setup_from_autograder();
 
 create or replace function public.sync_assignment_repo_setup_from_assignment()
@@ -646,7 +1212,21 @@ security definer
 set search_path = public
 as $$
 begin
-  perform public.mark_assignment_repo_setup_ready_from_pointer(new.id, 'handout', new.template_repo);
+  if new.template_repo is not null then
+    perform public.mark_assignment_repo_setup_ready_from_pointer(
+      new.id,
+      'handout',
+      new.template_repo,
+      old.latest_template_sha is distinct from new.latest_template_sha
+    );
+  elsif old.template_repo is not null and new.template_repo is null then
+    perform public.invalidate_assignment_repo_setup_from_pointer(
+      new.id,
+      'handout',
+      null,
+      'The handout repository pointer was cleared. Use Retry to create or link a handout repository.'
+    );
+  end if;
   return new;
 end;
 $$;
@@ -654,9 +1234,12 @@ $$;
 revoke all on function public.sync_assignment_repo_setup_from_assignment() from public, anon, authenticated;
 
 create trigger sync_assignment_repo_setup_from_assignment
-  after update of template_repo on public.assignments
+  after update of template_repo, latest_template_sha on public.assignments
   for each row
-  when (new.template_repo is not null and new.template_repo is distinct from old.template_repo)
+  when (
+    old.template_repo is distinct from new.template_repo
+    or old.latest_template_sha is distinct from new.latest_template_sha
+  )
   execute function public.sync_assignment_repo_setup_from_assignment();
 
 -- ---------------------------------------------------------------------------------------------
@@ -674,6 +1257,8 @@ as $$
 declare
   v_class_id bigint;
   v_git_provider text;
+  v_generation bigint;
+  v_claimed_until timestamptz;
   v_msg_id bigint;
 begin
   select class_id, git_provider into v_class_id, v_git_provider
@@ -696,9 +1281,26 @@ begin
     raise exception 'Forgejo handout repositories are created directly on Forgejo, not through the GitHub worker.';
   end if;
 
+  -- Hold the same enqueue lock across the live-claim/in-flight check and enqueue so two concurrent
+  -- Retry clicks cannot both pass the check and queue duplicate jobs.
+  perform pg_advisory_xact_lock(
+    hashtextextended('assignment_repo_setup:' || p_assignment_id::text || ':' || p_kind::text, 0)
+  );
+
+  select s.generation, s.claimed_until
+    into v_generation, v_claimed_until
+    from public.assignment_repo_setup s
+   where s.assignment_id = p_assignment_id and s.kind = p_kind;
+
+  if v_claimed_until is not null and v_claimed_until >= now() then
+    raise exception 'Setup of this repository is already queued or running. Wait for it to finish before retrying.';
+  end if;
+
   if exists (
     select 1 from public.assignment_repo_setup_jobs_in_flight() f
-     where f.assignment_id = p_assignment_id and f.kind = p_kind
+     where f.assignment_id = p_assignment_id
+       and f.kind = p_kind
+       and f.generation >= coalesce(v_generation, 1)
   ) then
     raise exception 'Setup of this repository is already queued or running. Wait for it to finish before retrying.';
   end if;
@@ -742,11 +1344,13 @@ declare
   v_count integer := 0;
   v_max_attempts constant integer := 8;
   v_max_backoff_doublings constant integer := 5;  -- caps the interval at 32x p_stale_minutes
-  v_in_flight text[];
+  v_in_flight_gens jsonb;
 begin
   -- Read once per tick, not probed per row: the queue tables have no index on the envelope.
-  select coalesce(array_agg(f.assignment_id || ':' || f.kind), '{}'::text[])
-    into v_in_flight
+  -- Map "<assignment_id>:<kind>" -> highest queued generation so stale older-generation messages
+  -- do not hide a missing job for the current generation.
+  select coalesce(jsonb_object_agg(f.assignment_id || ':' || f.kind, f.generation), '{}'::jsonb)
+    into v_in_flight_gens
     from public.assignment_repo_setup_jobs_in_flight() f;
 
   -- Park a row whose most recent job was dead-lettered. The worker marks the row failed itself
@@ -758,7 +1362,7 @@ begin
            'Repository setup failed and its job was dead-lettered, so automatic retries have stopped. Check the course''s GitHub organization and template repositories, then use Retry.'),
          last_error_at = coalesce(s.last_error_at, now())
    where s.state in ('queued', 'in_progress')
-     and (s.assignment_id || ':' || s.kind) <> all (v_in_flight)
+     and coalesce((v_in_flight_gens ->> (s.assignment_id || ':' || s.kind))::bigint, 0) < s.generation
      and (s.claimed_until is null or s.claimed_until < now())  -- a live holder is not lost
      and exists (
            select 1 from public.assignment_repo_setup_jobs_dead_lettered() d
@@ -778,7 +1382,7 @@ begin
          last_error_at = now()
    where s.state in ('queued', 'in_progress')
      and s.attempts >= v_max_attempts
-     and (s.assignment_id || ':' || s.kind) <> all (v_in_flight)
+     and coalesce((v_in_flight_gens ->> (s.assignment_id || ':' || s.kind))::bigint, 0) < s.generation
      and (s.claimed_until is null or s.claimed_until < now())  -- a live holder is not lost
      and coalesce(s.last_attempt_at, s.created_at) < now() - make_interval(
            mins => p_stale_minutes * (2 ^ least(s.attempts, v_max_backoff_doublings))::int);
@@ -808,12 +1412,12 @@ begin
      where s.state in ('queued', 'in_progress')
        and not (a.git_provider = 'forgejo' and s.kind = 'handout')
        and s.attempts < v_max_attempts
-       and (s.assignment_id || ':' || s.kind) <> all (v_in_flight)
+       and coalesce((v_in_flight_gens ->> (s.assignment_id || ':' || s.kind))::bigint, 0) < s.generation
        and (s.claimed_until is null or s.claimed_until < now())  -- a live holder is not lost
        and coalesce(s.last_attempt_at, s.created_at) < now() - make_interval(
              mins => p_stale_minutes * (2 ^ least(greatest(s.attempts - 1, 0), v_max_backoff_doublings))::int)
   loop
-    if public.enqueue_assignment_repo_setup(r.assignment_id, r.kind) is not null then
+    if public.enqueue_assignment_repo_setup(r.assignment_id, r.kind, null, false, 'stale') is not null then
       v_count := v_count + 1;
     end if;
   end loop;
@@ -833,7 +1437,7 @@ begin
              select 1 from public.assignment_repo_setup s
               where s.assignment_id = a.id and s.kind = k.kind)
   loop
-    if public.enqueue_assignment_repo_setup(r.assignment_id, r.kind) is not null then
+    if public.enqueue_assignment_repo_setup(r.assignment_id, r.kind, null, false, 'missing') is not null then
       v_count := v_count + 1;
     end if;
   end loop;
@@ -953,7 +1557,14 @@ as $$
     from public.assignment_repo_setup s
     join public.assignments a on a.id = s.assignment_id
    where s.state in ('queued', 'in_progress', 'failed')
-   group by s.class_id, s.kind, s.state;
+   group by s.class_id, s.kind, s.state
+  having count(*) filter (where s.last_attempt_at is not null) > 0
+      or count(*) filter (
+           where coalesce(a.release_date, a.created_at) <= now() + interval '24 hours'
+             and (a.due_date is null or a.due_date > now())
+             and (s.kind = 'handout' or coalesce(a.has_autograder, true))
+         ) > 0
+   order by s.class_id, s.kind, s.state;
 $$;
 
 comment on function public.metrics_assignment_repo_setup() is

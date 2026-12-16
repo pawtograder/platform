@@ -134,12 +134,14 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "assignment_overview.title": "none",
   "assignment_repo_setup.assignment_id": "none",
   "assignment_repo_setup.attempts": "none",
+  "assignment_repo_setup.claim_token": "none",
   "assignment_repo_setup.claimed_by": "none",
   "assignment_repo_setup.claimed_until": "none",
   "assignment_repo_setup.class_id": "none",
   "assignment_repo_setup.completed_at": "none",
   "assignment_repo_setup.created_at": "none",
   "assignment_repo_setup.failures": "none",
+  "assignment_repo_setup.generation": "none",
   "assignment_repo_setup.id": "none",
   "assignment_repo_setup.kind": "none",
   "assignment_repo_setup.last_attempt_at": "none",
@@ -147,6 +149,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "assignment_repo_setup.last_error": "free_text",
   "assignment_repo_setup.last_error_at": "none",
   "assignment_repo_setup.log_id": "none",
+  "assignment_repo_setup.managed_repo_full_name": "none",
   "assignment_repo_setup.repo_full_name": "none",
   "assignment_repo_setup.started_at": "none",
   "assignment_repo_setup.state": "none",
@@ -284,6 +287,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "audit_legacy.user_id": "none",
   "autograder.class_id": "none",
   "autograder.config": "none",
+  "autograder.config_revision": "none",
   "autograder.created_at": "none",
   "autograder.grader_commit_sha": "none",
   "autograder.grader_repo": "none",
@@ -2431,6 +2435,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   admin_upsert_github_org: "none",
   admin_upsert_lti_platform: { $table: "lti_platforms" },
   answer_help_request_check_in: "none",
+  // Service-role atomic commit for autograder config/points; returns status and revision integer.
+  apply_autograder_solution_config: "none",
   apply_late_token_extension: { $: "none", "$.tokens_needed": "grade", "$.tokens_remaining": "grade" },
   assignment_due_date_exception_lock_key: "none",
   assignment_repo_setup_jobs_dead_lettered: {
@@ -2438,7 +2444,11 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].dead_lettered_at": "none",
     "$[*].kind": "none"
   },
-  assignment_repo_setup_jobs_in_flight: { "$[*].assignment_id": "none", "$[*].kind": "none" },
+  assignment_repo_setup_jobs_in_flight: {
+    "$[*].assignment_id": "none",
+    "$[*].generation": "none",
+    "$[*].kind": "none"
+  },
   attach_no_repo_submission_files: "none",
   audit_maintain_partitions: "none",
   authorize_for_admin: "none",
@@ -2536,6 +2546,9 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   cli_import_submission_comments_batch_unreleased: "none",
   cloud_workspaces_enabled: "none",
   coder_workspace_deletion_date: "none",
+  // Service-role atomic staff-repo pointer commits; returns status/org/revision metadata only.
+  commit_assignment_handout_repo: "none",
+  commit_assignment_solution_repo: "none",
   complete_eligible_grading_reviews: "none",
   convert_gradebook_column_missing_to_zero: "none",
   copy_groups_from_assignment: "none",

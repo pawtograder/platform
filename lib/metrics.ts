@@ -602,6 +602,40 @@ export function aggregateAssignmentRepoSetupRows(rows: AssignmentRepoSetupMetric
   return { jobs, oldest, atRisk };
 }
 
+// Page size strictly below PostgREST's PGRST_DB_MAX_ROWS (1000 in the Helm chart) so a full
+// response of PAGE_SIZE rows unambiguously means another page may follow.
+const ASSIGNMENT_REPO_SETUP_PAGE_SIZE = 500;
+
+/**
+ * Fetch EVERY row from `metrics_assignment_repo_setup()` across PostgREST range pages.
+ *
+ * The RPC returns one row per (class_id, kind, state) ordered deterministically; during a systemic
+ * GitHub outage across many classes the result can exceed PostgREST's 1,000-row response cap,
+ * which would otherwise silently drop at-risk classes without an error.
+ */
+async function fetchAllAssignmentRepoSetupRows(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  client: any
+): Promise<{ data: AssignmentRepoSetupMetricRow[] | null; error: unknown }> {
+  const allRows: AssignmentRepoSetupMetricRow[] = [];
+  let offset = 0;
+  for (let page = 0; page < 100; page++) {
+    const query = client.rpc("metrics_assignment_repo_setup");
+    const hasRange = typeof query?.range === "function";
+    const res = hasRange ? await query.range(offset, offset + ASSIGNMENT_REPO_SETUP_PAGE_SIZE - 1) : await query;
+    if (res?.error) {
+      return { data: null, error: res.error };
+    }
+    const batch = (res?.data ?? []) as AssignmentRepoSetupMetricRow[];
+    allRows.push(...batch);
+    if (!hasRange || batch.length < ASSIGNMENT_REPO_SETUP_PAGE_SIZE) {
+      return { data: allRows, error: null };
+    }
+    offset += batch.length;
+  }
+  return { data: allRows, error: null };
+}
+
 function applyAssignmentRepoSetupRows(m: MetricsBundle, rows: AssignmentRepoSetupMetricRow[]): void {
   const { jobs, oldest, atRisk } = aggregateAssignmentRepoSetupRows(rows);
   m.assignmentRepoSetupJobs.reset();
@@ -664,8 +698,8 @@ async function runWorkflowRefresh(m: MetricsBundle): Promise<void> {
       client.rpc("metrics_workflow_run_percentiles", { window_hours: 1 }),
       // Errors over the last hour.
       client.rpc("metrics_workflow_errors_by_category", { window_hours: 1 }),
-      // Assignment staff-repository setup that is not ready.
-      client.rpc("metrics_assignment_repo_setup")
+      // Assignment staff-repository setup that is not ready (paginated past PGRST_DB_MAX_ROWS).
+      fetchAllAssignmentRepoSetupRows(client)
     ]);
 
     // Reset each family only after we know its fetch succeeded — otherwise
