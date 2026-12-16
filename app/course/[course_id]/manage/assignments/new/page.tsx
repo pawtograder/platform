@@ -11,7 +11,7 @@ import { useForm } from "@refinedev/react-hook-form";
 import { useParams } from "next/navigation";
 import { useCallback } from "react";
 import type { FieldValues } from "react-hook-form";
-import CreateAssignment, { AssignmentFormValues, normalizeProfileIdSubset } from "./form";
+import CreateAssignment, { AssignmentFormValues, normalizeCcEmails, normalizeProfileIdSubset } from "./form";
 import { useSelectedGitProvider, useSyncCourseDefaultGitProvider } from "./repositoryHostPicker";
 import { Box, Heading, Text } from "@chakra-ui/react";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
@@ -202,14 +202,25 @@ export default function NewAssignmentPage() {
             return;
           }
 
-          const remindersEnabled = getValues("late_grading_reminders_enabled") ?? false;
-          const assigneePool = getValues("auto_assign_assignee_pool") ?? "graders";
+          const remindersEnabled = values.late_grading_reminders_enabled ?? false;
+          const assigneePool = values.auto_assign_assignee_pool ?? "graders";
           const graderSubset =
             assigneePool === "graders"
-              ? normalizeProfileIdSubset(getValues("auto_assign_grader_subset_private_profile_ids"))
+              ? normalizeProfileIdSubset(values.auto_assign_grader_subset_private_profile_ids)
               : [];
-          const replyToRaw = getValues("late_grading_reply_to");
+          const replyToRaw = values.late_grading_reply_to;
           const replyToTrimmed = typeof replyToRaw === "string" ? replyToRaw.trim() : "";
+          const replyToValue = replyToTrimmed.length > 0 ? replyToTrimmed : null;
+          const ccEmailsValue = normalizeCcEmails(values.late_grading_cc_emails);
+          const reminderIntervalRaw = values.late_grading_reminder_interval_hours;
+          const reminderIntervalValue = remindersEnabled
+            ? typeof reminderIntervalRaw === "number" && Number.isFinite(reminderIntervalRaw)
+              ? reminderIntervalRaw
+              : 12
+            : null;
+          const reviewDueHoursRaw = values.auto_assign_review_due_hours;
+          const reviewDueHoursValue =
+            typeof reviewDueHoursRaw === "number" && Number.isFinite(reviewDueHoursRaw) ? reviewDueHoursRaw : 72;
 
           const isFork = repoMode === "fork_from_prior_assignment";
           // PR-mode identification: "branch_convention" is only meaningful with a non-empty
@@ -238,7 +249,7 @@ export default function NewAssignmentPage() {
               max_late_tokens: getValues("max_late_tokens") || null,
               require_tokens_before_due_date: getValues("require_tokens_before_due_date") !== false,
               allow_not_graded_submissions: getValues("allow_not_graded_submissions"),
-              permit_empty_submissions: getValues("permit_empty_submissions") === true,
+              permit_empty_submissions: values.permit_empty_submissions === true,
               total_points: getValues("total_points"),
               template_repo: isNoRepo ? null : getValues("template_repo"),
               submission_files: getValues("submission_files"),
@@ -278,17 +289,13 @@ export default function NewAssignmentPage() {
               regrade_deadline: values.regrade_deadline || null,
               self_review_setting_id: selfReviewSettingId as number,
               group_formation_deadline: isCode ? values.group_formation_deadline || null : null,
-              grading_default_profile_id: getValues("grading_default_profile_id") ?? null,
-              auto_assign_at_deadline: getValues("auto_assign_at_deadline") ?? false,
+              grading_default_profile_id: values.grading_default_profile_id ?? null,
+              auto_assign_at_deadline: values.auto_assign_at_deadline ?? false,
               auto_assign_assignee_pool: assigneePool,
-              auto_assign_review_due_hours: getValues("auto_assign_review_due_hours") ?? 72,
+              auto_assign_review_due_hours: reviewDueHoursValue,
               auto_assign_grader_subset_private_profile_ids: graderSubset,
               late_grading_reminders_enabled: remindersEnabled,
-              late_grading_reminder_interval_hours: remindersEnabled
-                ? (getValues("late_grading_reminder_interval_hours") ?? 12)
-                : null,
-              late_grading_reply_to: replyToTrimmed.length > 0 ? replyToTrimmed : null,
-              late_grading_cc_emails: getValues("late_grading_cc_emails") ?? { emails: [] },
+              late_grading_reminder_interval_hours: reminderIntervalValue,
               repo_mode: repoMode,
               source_assignment_id: isFork ? getValues("source_assignment_id") || null : null,
               // DB constraint `assignments_no_protection_when_no_repo` rejects non-default
@@ -329,6 +336,24 @@ export default function NewAssignmentPage() {
               description: error?.message ?? "The assignment was not created. Please try again."
             });
           } else {
+            if (replyToValue !== null || ccEmailsValue.emails.length > 0) {
+              const { error: contactsError } = await supabase.from("assignment_grading_reminder_contacts").upsert(
+                {
+                  assignment_id: data.id,
+                  class_id: Number.parseInt(course_id as string),
+                  late_grading_reply_to: replyToValue,
+                  late_grading_cc_emails: ccEmailsValue
+                },
+                { onConflict: "assignment_id" }
+              );
+              if (contactsError) {
+                toaster.create({
+                  title: "Reminder contact settings were not saved",
+                  description: getUserFacingErrorMessage(contactsError, { role: errorRole }),
+                  type: "warning"
+                });
+              }
+            }
             if (willCreateRepos) {
               await assignmentCreateHandoutRepo(
                 { assignment_id: data.id, class_id: Number.parseInt(course_id as string) },

@@ -10,6 +10,7 @@ import {
   Checkbox,
   Field as CkField,
   Fieldset,
+  HStack,
   Input,
   NativeSelectField,
   NativeSelectRoot,
@@ -34,7 +35,7 @@ import {
 import { TZDate } from "@date-fns/tz";
 import { addMinutes } from "date-fns";
 import { UseFormReturnType } from "@refinedev/react-hook-form";
-import { useList } from "@refinedev/core";
+import { useList, useOne } from "@refinedev/core";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LuCheck } from "react-icons/lu";
@@ -65,16 +66,16 @@ type GradingCcEmails = {
   emails: string[];
 };
 
+export const PG_INT_MAX = 2_147_483_647;
+
 export type AssignmentFormValues = Omit<
   Assignment,
-  | "grading_default_profile_id"
-  | "auto_assign_assignee_pool"
-  | "auto_assign_grader_subset_private_profile_ids"
-  | "late_grading_cc_emails"
+  "grading_default_profile_id" | "auto_assign_assignee_pool" | "auto_assign_grader_subset_private_profile_ids"
 > & {
   grading_default_profile_id: number | null;
   auto_assign_assignee_pool: GradingAssigneePool;
   auto_assign_grader_subset_private_profile_ids: string[];
+  late_grading_reply_to: string | null;
   late_grading_cc_emails: GradingCcEmails;
   eval_config?: "base_only" | "use_eval";
   deadline_offset?: number | null;
@@ -1110,6 +1111,8 @@ function SubmissionModeSubform({ form }: { form: UseFormReturnType<AssignmentFor
   );
 }
 
+const PROFILE_PICKER_PAGE_SIZE = 200;
+
 function GradingAutomationSubform({
   form,
   courseId
@@ -1117,17 +1120,64 @@ function GradingAutomationSubform({
   form: UseFormReturnType<AssignmentFormValues>;
   courseId: number;
 }) {
+  const [profilePage, setProfilePage] = useState(1);
+  const [profileSearch, setProfileSearch] = useState("");
+  const trimmedProfileSearch = profileSearch.trim();
+
   const {
     data: profileData,
     isLoading: isProfileLoading,
     error: profileError
   } = useList<GradingAssignmentDefaultProfile>({
     resource: "grading_assignment_default_profiles",
-    filters: [{ field: "class_id", operator: "eq", value: courseId }],
-    pagination: { pageSize: 200 },
+    filters: [
+      { field: "class_id", operator: "eq", value: courseId },
+      ...(trimmedProfileSearch ? [{ field: "name", operator: "contains" as const, value: trimmedProfileSearch }] : [])
+    ],
+    sorters: [{ field: "name", order: "asc" }],
+    pagination: { current: profilePage, pageSize: PROFILE_PICKER_PAGE_SIZE },
     queryOptions: { enabled: Number.isFinite(courseId) }
   });
-  const profiles = useMemo(() => profileData?.data ?? [], [profileData?.data]);
+  const pageProfiles = useMemo(() => profileData?.data ?? [], [profileData?.data]);
+  const totalProfiles = profileData?.total ?? pageProfiles.length;
+  const totalProfilePages = Math.max(1, Math.ceil(totalProfiles / PROFILE_PICKER_PAGE_SIZE));
+  const showProfilePaginationControls =
+    totalProfiles > PROFILE_PICKER_PAGE_SIZE || profilePage > 1 || trimmedProfileSearch.length > 0;
+
+  const {
+    register,
+    watch,
+    setValue,
+    control,
+    formState: { errors }
+  } = form;
+
+  const selectedProfileId = watch("grading_default_profile_id");
+  const isSelectedProfileInPage = useMemo(
+    () => selectedProfileId !== null && pageProfiles.some((p) => p.id === selectedProfileId),
+    [pageProfiles, selectedProfileId]
+  );
+
+  const { data: selectedProfileData } = useOne<GradingAssignmentDefaultProfile>({
+    resource: "grading_assignment_default_profiles",
+    id: selectedProfileId ?? 0,
+    queryOptions: {
+      enabled: Number.isFinite(courseId) && selectedProfileId !== null && !isSelectedProfileInPage
+    }
+  });
+
+  const profiles = useMemo(() => {
+    const resolvedSelected = selectedProfileData?.data;
+    if (
+      resolvedSelected &&
+      resolvedSelected.class_id === courseId &&
+      !pageProfiles.some((p) => p.id === resolvedSelected.id)
+    ) {
+      return [resolvedSelected, ...pageProfiles];
+    }
+    return pageProfiles;
+  }, [courseId, pageProfiles, selectedProfileData?.data]);
+
   const profileMap = useMemo(
     () =>
       profiles.reduce(
@@ -1142,6 +1192,11 @@ function GradingAutomationSubform({
   const [applyProfileOnSelect, setApplyProfileOnSelect] = useState(true);
 
   const { userRolesWithProfiles, roleCapabilities } = useCourseController();
+  const allCourseRoles = useTableControllerTableValues(userRolesWithProfiles);
+  const roleByPrivateProfileId = useMemo(
+    () => new Map(allCourseRoles.map((r) => [r.private_profile_id, r])),
+    [allCourseRoles]
+  );
   const roleCapabilityRows = useTableControllerTableValues(roleCapabilities);
   const roleCapabilitiesReady = useIsTableControllerReady(roleCapabilities);
   const gradeSubmissionRoleIds = useMemo(
@@ -1166,16 +1221,11 @@ function GradingAutomationSubform({
         ),
     [graderCourseRoles, gradeSubmissionRoleIds, roleCapabilitiesReady]
   );
+  const eligibleGraderIds = useMemo(
+    () => new Set(gradersSortedForSubsetUi.map((r) => r.private_profile_id)),
+    [gradersSortedForSubsetUi]
+  );
 
-  const {
-    register,
-    watch,
-    setValue,
-    control,
-    formState: { errors }
-  } = form;
-
-  const selectedProfileId = watch("grading_default_profile_id");
   const remindersEnabled = watch("late_grading_reminders_enabled");
   const autoAssignAtDeadline = watch("auto_assign_at_deadline");
   const assigneePool = watch("auto_assign_assignee_pool");
@@ -1263,6 +1313,48 @@ function GradingAutomationSubform({
             </NativeSelectRoot>
           </Field>
         </Fieldset.Content>
+        {showProfilePaginationControls && (
+          <Fieldset.Content>
+            <HStack gap={2} flexWrap="wrap">
+              <Input
+                size="sm"
+                maxW="260px"
+                aria-label="Search saved profiles"
+                placeholder="Search saved profiles..."
+                value={profileSearch}
+                onChange={(event) => {
+                  setProfileSearch(event.target.value);
+                  setProfilePage(1);
+                }}
+              />
+              {totalProfilePages > 1 && (
+                <>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={profilePage <= 1}
+                    onClick={() => setProfilePage((prev) => Math.max(1, prev - 1))}
+                  >
+                    Previous
+                  </Button>
+                  <Text fontSize="xs" color="fg.muted">
+                    Page {profilePage} of {totalProfilePages}
+                  </Text>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={profilePage >= totalProfilePages}
+                    onClick={() => setProfilePage((prev) => Math.min(totalProfilePages, prev + 1))}
+                  >
+                    Next
+                  </Button>
+                </>
+              )}
+            </HStack>
+          </Fieldset.Content>
+        )}
         <Fieldset.Content>
           <Field helperText="Automatically apply selected profile settings when profile changes.">
             <Checkbox.Root
@@ -1350,37 +1442,76 @@ function GradingAutomationSubform({
                     control={control}
                     render={({ field }) => {
                       const selected = normalizeProfileIdSubset(field.value);
+                      const unavailableSelected = selected.filter((pid) => !eligibleGraderIds.has(pid));
                       return (
-                        <VStack align="stretch" maxH="220px" gap={2} overflowY="auto">
-                          {gradersSortedForSubsetUi.length === 0 ? (
-                            <Text fontSize="sm" color="fg.muted">
-                              No graders in this course yet.
-                            </Text>
-                          ) : (
-                            gradersSortedForSubsetUi.map((role) => {
-                              const pid = role.private_profile_id;
-                              const isChecked = selected.includes(pid);
-                              return (
-                                <Checkbox.Root
-                                  key={pid}
-                                  checked={isChecked}
-                                  onCheckedChange={(change) => {
-                                    const checked = !!change.checked;
-                                    if (checked) {
-                                      field.onChange(normalizeProfileIdSubset([...selected, pid]));
-                                    } else {
-                                      field.onChange(selected.filter((existing) => existing !== pid));
-                                    }
-                                  }}
-                                >
-                                  <Checkbox.HiddenInput />
-                                  <Checkbox.Control>
-                                    <LuCheck />
-                                  </Checkbox.Control>
-                                  <Checkbox.Label>{role.profiles?.name || "Unknown"}</Checkbox.Label>
-                                </Checkbox.Root>
-                              );
-                            })
+                        <VStack align="stretch" gap={2}>
+                          <VStack align="stretch" maxH="220px" gap={2} overflowY="auto">
+                            {gradersSortedForSubsetUi.length === 0 && unavailableSelected.length === 0 ? (
+                              <Text fontSize="sm" color="fg.muted">
+                                No graders in this course yet.
+                              </Text>
+                            ) : (
+                              <>
+                                {gradersSortedForSubsetUi.map((role) => {
+                                  const pid = role.private_profile_id;
+                                  const isChecked = selected.includes(pid);
+                                  return (
+                                    <Checkbox.Root
+                                      key={pid}
+                                      checked={isChecked}
+                                      onCheckedChange={(change) => {
+                                        const checked = !!change.checked;
+                                        if (checked) {
+                                          field.onChange(normalizeProfileIdSubset([...selected, pid]));
+                                        } else {
+                                          field.onChange(selected.filter((existing) => existing !== pid));
+                                        }
+                                      }}
+                                    >
+                                      <Checkbox.HiddenInput />
+                                      <Checkbox.Control>
+                                        <LuCheck />
+                                      </Checkbox.Control>
+                                      <Checkbox.Label>{role.profiles?.name || "Unknown"}</Checkbox.Label>
+                                    </Checkbox.Root>
+                                  );
+                                })}
+                                {unavailableSelected.map((pid) => {
+                                  const staleRole = roleByPrivateProfileId.get(pid);
+                                  const label = staleRole?.profiles?.name
+                                    ? `${staleRole.profiles.name} (no longer eligible)`
+                                    : `Unavailable grader (${pid.slice(0, 8)}) (no longer eligible)`;
+                                  return (
+                                    <Checkbox.Root
+                                      key={pid}
+                                      checked={true}
+                                      onCheckedChange={(change) => {
+                                        if (!change.checked) {
+                                          field.onChange(selected.filter((existing) => existing !== pid));
+                                        }
+                                      }}
+                                    >
+                                      <Checkbox.HiddenInput />
+                                      <Checkbox.Control>
+                                        <LuCheck />
+                                      </Checkbox.Control>
+                                      <Checkbox.Label color="fg.muted">{label}</Checkbox.Label>
+                                    </Checkbox.Root>
+                                  );
+                                })}
+                              </>
+                            )}
+                          </VStack>
+                          {selected.length > 0 && (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              alignSelf="flex-start"
+                              onClick={() => field.onChange([])}
+                            >
+                              Use all eligible graders
+                            </Button>
                           )}
                         </VStack>
                       );
@@ -1398,9 +1529,13 @@ function GradingAutomationSubform({
               >
                 <Input
                   type="number"
+                  step={1}
                   {...register("auto_assign_review_due_hours", {
                     required: autoAssignAtDeadline ? "This is required when auto assign is enabled" : false,
                     min: { value: 0, message: "Must be at least 0 hours" },
+                    max: { value: PG_INT_MAX, message: `Must be at most ${PG_INT_MAX} hours` },
+                    validate: (value) =>
+                      value === null || value === undefined || Number.isInteger(value) || "Must be a whole number",
                     setValueAs: numberInputValueAs(72)
                   })}
                 />
@@ -1439,9 +1574,13 @@ function GradingAutomationSubform({
               >
                 <Input
                   type="number"
+                  step={1}
                   {...register("late_grading_reminder_interval_hours", {
                     required: remindersEnabled ? "This is required when reminders are enabled" : false,
                     min: { value: 1, message: "Must be at least 1 hour" },
+                    max: { value: PG_INT_MAX, message: `Must be at most ${PG_INT_MAX} hours` },
+                    validate: (value) =>
+                      value === null || value === undefined || Number.isInteger(value) || "Must be a whole number",
                     setValueAs: numberInputValueAs(null)
                   })}
                 />
@@ -1531,6 +1670,7 @@ export default function AssignmentForm({
   // merges `classes` realtime updates. Both routes that render this form sit under
   // `CourseControllerProvider` (LabDueDatePreview in this file already calls useCourseController).
   const showSuggestedDueDate = useSuggestedDueDateEmphasisEnabled();
+  const isPrSubmissionMode = watch("submission_mode") === "pr";
   const isEditing = !!form.getValues("id");
   // #1196. The type can't be changed after creation, so a Paper exam created in a course that
   // hasn't opted in is stuck: every exam route it links to renders the "not enabled" notice and
@@ -1929,13 +2069,20 @@ export default function AssignmentForm({
                   </Field>
                 </Fieldset.Content>
                 <Fieldset.Content>
-                  <Field helperText="When enabled, students can submit even if their files match the handout (starter) exactly. When disabled, such empty submissions are rejected with a message asking them to commit their changes.">
+                  <Field
+                    helperText={
+                      isPrSubmissionMode
+                        ? "Not enforced for pull-request submissions — pull-request submissions are not checked against the handout."
+                        : "Applies to push-based repository submissions. When enabled, students can submit even if their files match the handout (starter) exactly. When disabled, such empty submissions are rejected with a message asking them to commit their changes."
+                    }
+                  >
                     <Controller
                       name="permit_empty_submissions"
                       control={control}
                       render={({ field }) => (
                         <Checkbox.Root
                           checked={field.value !== false}
+                          disabled={isPrSubmissionMode}
                           onCheckedChange={(checked) => field.onChange(!!checked.checked)}
                         >
                           <Checkbox.HiddenInput />

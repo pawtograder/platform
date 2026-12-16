@@ -102,6 +102,32 @@
       { "name": "assignment_grading_automation_state_class_id_fkey", "columns": ["class_id"], "ref": "classes" }
     ]
   },
+  "assignment_grading_reminder_contacts": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "assignment_grading_reminder_contacts_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignment_overview"
+      },
+      {
+        "name": "assignment_grading_reminder_contacts_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignments"
+      },
+      {
+        "name": "assignment_grading_reminder_contacts_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignments_with_effective_due_dates"
+      },
+      {
+        "name": "assignment_grading_reminder_contacts_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "submissions_with_grades_for_assignment_and_regression_test"
+      },
+      { "name": "assignment_grading_reminder_contacts_class_id_fkey", "columns": ["class_id"], "ref": "classes" }
+    ]
+  },
   "assignment_group_invitations": {
     "kind": "table",
     "fks": [
@@ -336,6 +362,32 @@
   "assignment_overview": {
     "kind": "view",
     "fks": [{ "name": "assignments_class_id_fkey", "columns": ["class_id"], "ref": "classes" }]
+  },
+  "assignment_pending_auto_assign_submissions": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "assignment_pending_auto_assign_submissions_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignment_overview"
+      },
+      {
+        "name": "assignment_pending_auto_assign_submissions_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignments"
+      },
+      {
+        "name": "assignment_pending_auto_assign_submissions_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignments_with_effective_due_dates"
+      },
+      {
+        "name": "assignment_pending_auto_assign_submissions_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "submissions_with_grades_for_assignment_and_regression_test"
+      },
+      { "name": "assignment_pending_auto_assign_submissions_class_id_fkey", "columns": ["class_id"], "ref": "classes" }
+    ]
   },
   "assignment_self_review_settings": {
     "kind": "table",

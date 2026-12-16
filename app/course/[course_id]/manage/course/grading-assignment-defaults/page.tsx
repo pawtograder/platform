@@ -16,7 +16,12 @@ import type {
   GradingAssignmentDefaultProfile,
   UserRoleWithPrivateProfileAndUser
 } from "@/utils/supabase/DatabaseTypes";
-import { normalizeProfileIdSubset, normalizeCcEmails, numberInputValueAs } from "../../assignments/new/form";
+import {
+  normalizeProfileIdSubset,
+  normalizeCcEmails,
+  numberInputValueAs,
+  PG_INT_MAX
+} from "../../assignments/new/form";
 import {
   Box,
   CardBody,
@@ -35,7 +40,7 @@ import {
 } from "@chakra-ui/react";
 import { useCreate, useDelete, useList, useUpdate } from "@refinedev/core";
 import { useParams } from "next/navigation";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Controller, useForm } from "react-hook-form";
 import { LuCheck } from "react-icons/lu";
 
@@ -74,12 +79,19 @@ const parseCcEmails = (value: string): GradingCcEmails => ({
     .filter((entry) => entry.length > 0)
 });
 
+const PROFILE_PAGE_SIZE = 50;
+
 export default function GradingAssignmentDefaultsPage() {
   const errorRole = useStaffErrorRole();
   const { course_id } = useParams();
   const classId = Number(course_id);
   const isValidClassId = Number.isFinite(classId);
   const [editingId, setEditingId] = useState<number | null>(null);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [currentPage, setCurrentPage] = useState(1);
+  const editingIdRef = useRef<number | null>(null);
+  const draftTokenRef = useRef(0);
+  editingIdRef.current = editingId;
 
   const form = useForm<FormValues>({ defaultValues });
   const {
@@ -96,6 +108,11 @@ export default function GradingAssignmentDefaultsPage() {
   const assigneePool = watch("auto_assign_assignee_pool");
 
   const { userRolesWithProfiles, roleCapabilities } = useCourseController();
+  const allCourseRoles = useTableControllerTableValues(userRolesWithProfiles);
+  const roleByPrivateProfileId = useMemo(
+    () => new Map(allCourseRoles.map((r) => [r.private_profile_id, r])),
+    [allCourseRoles]
+  );
   const roleCapabilityRows = useTableControllerTableValues(roleCapabilities);
   const roleCapabilitiesReady = useIsTableControllerReady(roleCapabilities);
   const gradeSubmissionRoleIds = useMemo(
@@ -117,6 +134,10 @@ export default function GradingAssignmentDefaultsPage() {
         ),
     [graderCourseRoles, gradeSubmissionRoleIds, roleCapabilitiesReady]
   );
+  const eligibleGraderIds = useMemo(
+    () => new Set(gradersSortedForSubsetUi.map((r) => r.private_profile_id)),
+    [gradersSortedForSubsetUi]
+  );
 
   useEffect(() => {
     if (assigneePool !== "graders") {
@@ -127,22 +148,40 @@ export default function GradingAssignmentDefaultsPage() {
   // strip separators mid-typing. Synced with form state only at the reset points below.
   const [ccText, setCcText] = useState("");
 
-  const { data: profileData, refetch } = useList<GradingAssignmentDefaultProfile>({
+  const {
+    data: profileData,
+    isLoading: isProfilesLoading,
+    isError: isProfilesError,
+    error: profilesError,
+    refetch
+  } = useList<GradingAssignmentDefaultProfile>({
     resource: "grading_assignment_default_profiles",
     filters: [{ field: "class_id", operator: "eq", value: classId }],
     sorters: [{ field: "name", order: "asc" }],
-    pagination: { pageSize: 200 },
+    pagination: { current: currentPage, pageSize: PROFILE_PAGE_SIZE },
     queryOptions: { enabled: isValidClassId }
   });
 
   const profiles = useMemo(() => profileData?.data ?? [], [profileData?.data]);
+  const totalProfiles = profileData?.total ?? profiles.length;
+  const totalPages = Math.max(1, Math.ceil(totalProfiles / PROFILE_PAGE_SIZE));
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    }
+  }, [currentPage, totalPages]);
 
   const { mutateAsync: createProfile } = useCreate();
   const { mutateAsync: updateProfile } = useUpdate();
   const { mutateAsync: deleteProfile } = useDelete();
+  const isMutating = isSubmitting || deletingId !== null;
 
   const startEdit = (profile: GradingAssignmentDefaultProfile) => {
+    if (isMutating) return;
+    draftTokenRef.current += 1;
     setEditingId(profile.id);
+    editingIdRef.current = profile.id;
     reset({
       name: profile.name,
       description: profile.description ?? "",
@@ -161,7 +200,9 @@ export default function GradingAssignmentDefaultsPage() {
   };
 
   const clearForm = () => {
+    draftTokenRef.current += 1;
     setEditingId(null);
+    editingIdRef.current = null;
     reset(defaultValues);
     setCcText("");
   };
@@ -174,6 +215,9 @@ export default function GradingAssignmentDefaultsPage() {
       });
       return;
     }
+
+    const submitDraftToken = draftTokenRef.current;
+    const submitEditingId = editingIdRef.current;
 
     const payload = {
       class_id: classId,
@@ -195,10 +239,10 @@ export default function GradingAssignmentDefaultsPage() {
     };
 
     try {
-      if (editingId) {
+      if (submitEditingId) {
         await updateProfile({
           resource: "grading_assignment_default_profiles",
-          id: editingId,
+          id: submitEditingId,
           values: payload
         });
         toaster.success({ title: "Profile updated" });
@@ -209,45 +253,49 @@ export default function GradingAssignmentDefaultsPage() {
         });
         toaster.success({ title: "Profile created" });
       }
-      clearForm();
+      if (draftTokenRef.current === submitDraftToken) {
+        clearForm();
+      }
       await refetch();
     } catch (error) {
       toaster.error({
-        title: editingId ? "Failed to update profile" : "Failed to create profile",
+        title: submitEditingId ? "Failed to update profile" : "Failed to create profile",
         description: getUserFacingErrorMessage(error, { role: errorRole })
       });
     }
   });
 
   const handleDelete = async (id: number) => {
-    const supabase = createClient();
-    const { count, error: countError } = await supabase
-      .from("assignments")
-      .select("*", { count: "exact", head: true })
-      .eq("grading_default_profile_id", id);
-
-    if (countError) {
-      toaster.error({
-        title: "Could not check assignment references",
-        description: countError.message
-      });
-      return;
-    }
-
-    const refCount = count ?? 0;
-    const refNote =
-      refCount > 0
-        ? ` ${refCount} assignment${refCount === 1 ? "" : "s"} reference this profile; those assignments will show no saved profile after deletion.`
-        : "";
-    const confirmed = window.confirm(`Delete this grading default profile?${refNote}`);
-    if (!confirmed) {
-      return;
-    }
-
+    if (isMutating) return;
+    setDeletingId(id);
     try {
+      const supabase = createClient();
+      const { count, error: countError } = await supabase
+        .from("assignments")
+        .select("*", { count: "exact", head: true })
+        .eq("grading_default_profile_id", id);
+
+      if (countError) {
+        toaster.error({
+          title: "Could not check assignment references",
+          description: countError.message
+        });
+        return;
+      }
+
+      const refCount = count ?? 0;
+      const refNote =
+        refCount > 0
+          ? ` ${refCount} assignment${refCount === 1 ? "" : "s"} reference this profile; those assignments will show no saved profile after deletion.`
+          : "";
+      const confirmed = window.confirm(`Delete this grading default profile?${refNote}`);
+      if (!confirmed) {
+        return;
+      }
+
       await deleteProfile({ resource: "grading_assignment_default_profiles", id });
       toaster.success({ title: "Profile deleted" });
-      if (editingId === id) {
+      if (editingIdRef.current === id) {
         clearForm();
       }
       await refetch();
@@ -256,6 +304,8 @@ export default function GradingAssignmentDefaultsPage() {
         title: "Failed to delete profile",
         description: getUserFacingErrorMessage(error, { role: errorRole })
       });
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -293,7 +343,12 @@ export default function GradingAssignmentDefaultsPage() {
                     errorText={errors.name?.message?.toString()}
                     invalid={!!errors.name}
                   >
-                    <Input {...register("name", { required: "Profile name is required" })} />
+                    <Input
+                      {...register("name", {
+                        required: "Profile name is required",
+                        validate: (value) => value.trim().length > 0 || "Profile name is required"
+                      })}
+                    />
                   </Field>
                 </Fieldset.Content>
                 <Fieldset.Content>
@@ -356,37 +411,76 @@ export default function GradingAssignmentDefaultsPage() {
                             control={control}
                             render={({ field }) => {
                               const selected = normalizeProfileIdSubset(field.value);
+                              const unavailableSelected = selected.filter((pid) => !eligibleGraderIds.has(pid));
                               return (
-                                <VStack align="stretch" maxH="220px" gap={2} overflowY="auto">
-                                  {gradersSortedForSubsetUi.length === 0 ? (
-                                    <Text fontSize="sm" color="fg.muted">
-                                      No graders in this course yet.
-                                    </Text>
-                                  ) : (
-                                    gradersSortedForSubsetUi.map((role) => {
-                                      const pid = role.private_profile_id;
-                                      const isChecked = selected.includes(pid);
-                                      return (
-                                        <Checkbox.Root
-                                          key={pid}
-                                          checked={isChecked}
-                                          onCheckedChange={(change) => {
-                                            const checked = !!change.checked;
-                                            if (checked) {
-                                              field.onChange(normalizeProfileIdSubset([...selected, pid]));
-                                            } else {
-                                              field.onChange(selected.filter((existing) => existing !== pid));
-                                            }
-                                          }}
-                                        >
-                                          <Checkbox.HiddenInput />
-                                          <Checkbox.Control>
-                                            <LuCheck />
-                                          </Checkbox.Control>
-                                          <Checkbox.Label>{role.profiles?.name || "Unknown"}</Checkbox.Label>
-                                        </Checkbox.Root>
-                                      );
-                                    })
+                                <VStack align="stretch" gap={2}>
+                                  <VStack align="stretch" maxH="220px" gap={2} overflowY="auto">
+                                    {gradersSortedForSubsetUi.length === 0 && unavailableSelected.length === 0 ? (
+                                      <Text fontSize="sm" color="fg.muted">
+                                        No graders in this course yet.
+                                      </Text>
+                                    ) : (
+                                      <>
+                                        {gradersSortedForSubsetUi.map((role) => {
+                                          const pid = role.private_profile_id;
+                                          const isChecked = selected.includes(pid);
+                                          return (
+                                            <Checkbox.Root
+                                              key={pid}
+                                              checked={isChecked}
+                                              onCheckedChange={(change) => {
+                                                const checked = !!change.checked;
+                                                if (checked) {
+                                                  field.onChange(normalizeProfileIdSubset([...selected, pid]));
+                                                } else {
+                                                  field.onChange(selected.filter((existing) => existing !== pid));
+                                                }
+                                              }}
+                                            >
+                                              <Checkbox.HiddenInput />
+                                              <Checkbox.Control>
+                                                <LuCheck />
+                                              </Checkbox.Control>
+                                              <Checkbox.Label>{role.profiles?.name || "Unknown"}</Checkbox.Label>
+                                            </Checkbox.Root>
+                                          );
+                                        })}
+                                        {unavailableSelected.map((pid) => {
+                                          const staleRole = roleByPrivateProfileId.get(pid);
+                                          const label = staleRole?.profiles?.name
+                                            ? `${staleRole.profiles.name} (no longer eligible)`
+                                            : `Unavailable grader (${pid.slice(0, 8)}) (no longer eligible)`;
+                                          return (
+                                            <Checkbox.Root
+                                              key={pid}
+                                              checked={true}
+                                              onCheckedChange={(change) => {
+                                                if (!change.checked) {
+                                                  field.onChange(selected.filter((existing) => existing !== pid));
+                                                }
+                                              }}
+                                            >
+                                              <Checkbox.HiddenInput />
+                                              <Checkbox.Control>
+                                                <LuCheck />
+                                              </Checkbox.Control>
+                                              <Checkbox.Label color="fg.muted">{label}</Checkbox.Label>
+                                            </Checkbox.Root>
+                                          );
+                                        })}
+                                      </>
+                                    )}
+                                  </VStack>
+                                  {selected.length > 0 && (
+                                    <Button
+                                      type="button"
+                                      size="xs"
+                                      variant="outline"
+                                      alignSelf="flex-start"
+                                      onClick={() => field.onChange([])}
+                                    >
+                                      Use all eligible graders
+                                    </Button>
                                   )}
                                 </VStack>
                               );
@@ -403,8 +497,15 @@ export default function GradingAssignmentDefaultsPage() {
                       >
                         <Input
                           type="number"
+                          step={1}
                           {...register("auto_assign_review_due_hours", {
                             min: { value: 0, message: "Must be at least 0 hours" },
+                            max: { value: PG_INT_MAX, message: `Must be at most ${PG_INT_MAX} hours` },
+                            validate: (value) =>
+                              value === null ||
+                              value === undefined ||
+                              Number.isInteger(value) ||
+                              "Must be a whole number",
                             setValueAs: numberInputValueAs(72)
                           })}
                         />
@@ -442,9 +543,16 @@ export default function GradingAssignmentDefaultsPage() {
                       >
                         <Input
                           type="number"
+                          step={1}
                           {...register("late_grading_reminder_interval_hours", {
                             required: "Reminder interval is required when reminders are enabled",
                             min: { value: 1, message: "Must be at least 1 hour" },
+                            max: { value: PG_INT_MAX, message: `Must be at most ${PG_INT_MAX} hours` },
+                            validate: (value) =>
+                              value === null ||
+                              value === undefined ||
+                              Number.isInteger(value) ||
+                              "Must be a whole number",
                             setValueAs: numberInputValueAs(null)
                           })}
                         />
@@ -471,11 +579,11 @@ export default function GradingAssignmentDefaultsPage() {
                 )}
                 <Fieldset.Content>
                   <HStack>
-                    <Button type="submit" loading={isSubmitting} colorPalette="green">
+                    <Button type="submit" loading={isSubmitting} disabled={isMutating} colorPalette="green">
                       {editingId ? "Update profile" : "Create profile"}
                     </Button>
                     {editingId && (
-                      <Button type="button" variant="outline" onClick={clearForm}>
+                      <Button type="button" variant="outline" disabled={isMutating} onClick={clearForm}>
                         Cancel editing
                       </Button>
                     )}
@@ -491,7 +599,19 @@ export default function GradingAssignmentDefaultsPage() {
             <CardTitle>Saved profiles</CardTitle>
           </CardHeader>
           <CardBody>
-            {profiles.length === 0 ? (
+            {isProfilesLoading ? (
+              <Text color="fg.muted">Loading grading default profiles...</Text>
+            ) : isProfilesError ? (
+              <VStack align="start" gap={2}>
+                <Text color="fg.error">
+                  Failed to load grading default profiles:{" "}
+                  {getUserFacingErrorMessage(profilesError, { role: errorRole })}
+                </Text>
+                <Button size="sm" variant="outline" onClick={() => void refetch()}>
+                  Retry
+                </Button>
+              </VStack>
+            ) : profiles.length === 0 ? (
               <Text color="fg.muted">No grading default profiles yet.</Text>
             ) : (
               <VStack align="stretch" gap={3}>
@@ -509,13 +629,15 @@ export default function GradingAssignmentDefaultsPage() {
                         </Text>
                       </Box>
                       <HStack>
-                        <Button size="sm" variant="outline" onClick={() => startEdit(profile)}>
+                        <Button size="sm" variant="outline" disabled={isMutating} onClick={() => startEdit(profile)}>
                           Edit
                         </Button>
                         <Button
                           size="sm"
                           colorPalette="red"
                           variant="outline"
+                          loading={deletingId === profile.id}
+                          disabled={isMutating}
                           onClick={() => void handleDelete(profile.id)}
                         >
                           Delete
@@ -524,6 +646,29 @@ export default function GradingAssignmentDefaultsPage() {
                     </HStack>
                   </Box>
                 ))}
+                {totalPages > 1 && (
+                  <HStack justify="space-between" pt={2}>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={currentPage <= 1 || isProfilesLoading}
+                      onClick={() => setCurrentPage((prev) => Math.max(1, prev - 1))}
+                    >
+                      Previous
+                    </Button>
+                    <Text fontSize="sm" color="fg.muted">
+                      Page {currentPage} of {totalPages}
+                    </Text>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={currentPage >= totalPages || isProfilesLoading}
+                      onClick={() => setCurrentPage((prev) => Math.min(totalPages, prev + 1))}
+                    >
+                      Next
+                    </Button>
+                  </HStack>
+                )}
               </VStack>
             )}
           </CardBody>

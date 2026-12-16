@@ -495,6 +495,69 @@ export type Database = {
           }
         ];
       };
+      assignment_grading_reminder_contacts: {
+        Row: {
+          assignment_id: number;
+          class_id: number;
+          created_at: string;
+          late_grading_cc_emails: Pii<"email", Json>;
+          late_grading_reply_to: Pii<"email", string> | null;
+          updated_at: string;
+        };
+        Insert: {
+          assignment_id: number;
+          class_id: number;
+          created_at?: string;
+          late_grading_cc_emails?: Json;
+          late_grading_reply_to?: string | null;
+          updated_at?: string;
+        };
+        Update: {
+          assignment_id?: number;
+          class_id?: number;
+          created_at?: string;
+          late_grading_cc_emails?: Json;
+          late_grading_reply_to?: string | null;
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "assignment_grading_reminder_contacts_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: true;
+            referencedRelation: "assignment_overview";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_grading_reminder_contacts_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: true;
+            referencedRelation: "assignments";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_grading_reminder_contacts_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: true;
+            referencedRelation: "assignments_with_effective_due_dates";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_grading_reminder_contacts_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: true;
+            referencedRelation: "submissions_with_grades_for_assignment_and_regression_test";
+            referencedColumns: ["assignment_id"];
+          },
+          {
+            foreignKeyName: "assignment_grading_reminder_contacts_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
       assignment_group_invitations: {
         Row: {
           assignment_group_id: number;
@@ -1138,6 +1201,63 @@ export type Database = {
           }
         ];
       };
+      assignment_pending_auto_assign_submissions: {
+        Row: {
+          assignment_id: number;
+          class_id: number;
+          created_at: string;
+          submission_id: number;
+        };
+        Insert: {
+          assignment_id: number;
+          class_id: number;
+          created_at?: string;
+          submission_id: number;
+        };
+        Update: {
+          assignment_id?: number;
+          class_id?: number;
+          created_at?: string;
+          submission_id?: number;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "assignment_pending_auto_assign_submissions_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignment_overview";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_pending_auto_assign_submissions_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignments";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_pending_auto_assign_submissions_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignments_with_effective_due_dates";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_pending_auto_assign_submissions_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_and_regression_test";
+            referencedColumns: ["assignment_id"];
+          },
+          {
+            foreignKeyName: "assignment_pending_auto_assign_submissions_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
       assignment_self_review_settings: {
         Row: {
           allow_early: boolean | null;
@@ -1200,10 +1320,8 @@ export type Database = {
           has_autograder: boolean;
           has_handgrader: boolean;
           id: number;
-          late_grading_cc_emails: Pii<"email", Json>;
           late_grading_reminder_interval_hours: number | null;
           late_grading_reminders_enabled: boolean;
-          late_grading_reply_to: Pii<"email", string> | null;
           latest_template_sha: string | null;
           max_group_size: number | null;
           max_late_tokens: number;
@@ -1262,10 +1380,8 @@ export type Database = {
           has_autograder?: boolean;
           has_handgrader?: boolean;
           id?: number;
-          late_grading_cc_emails?: Json;
           late_grading_reminder_interval_hours?: number | null;
           late_grading_reminders_enabled?: boolean;
-          late_grading_reply_to?: string | null;
           latest_template_sha?: string | null;
           max_group_size?: number | null;
           max_late_tokens?: number;
@@ -1324,10 +1440,8 @@ export type Database = {
           has_autograder?: boolean;
           has_handgrader?: boolean;
           id?: number;
-          late_grading_cc_emails?: Json;
           late_grading_reminder_interval_hours?: number | null;
           late_grading_reminders_enabled?: boolean;
-          late_grading_reply_to?: string | null;
           latest_template_sha?: string | null;
           max_group_size?: number | null;
           max_late_tokens?: number;

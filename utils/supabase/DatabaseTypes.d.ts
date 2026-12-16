@@ -1029,6 +1029,14 @@ export type AssignmentGradingAutomationState = GetResult<
   "*"
 >;
 
+export type AssignmentGradingReminderContacts = GetResult<
+  Database["public"],
+  Database["public"]["Tables"]["assignment_grading_reminder_contacts"]["Row"],
+  "assignment_grading_reminder_contacts",
+  Database["public"]["Tables"]["assignment_grading_reminder_contacts"]["Relationships"],
+  "*"
+>;
+
 export type ReviewAssignments = GetResult<
   Database["public"],
   Database["public"]["Tables"]["review_assignments"]["Row"],

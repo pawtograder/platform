@@ -13,14 +13,14 @@ import { assignmentSyncAutograderWorkflow, githubRepoConfigureWebhook } from "@/
 import { FORGEJO_DETACH_REASON } from "@/lib/gitProviderOptions";
 import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
 import { createClient } from "@/utils/supabase/client";
-import { SelfReviewSettings } from "@/utils/supabase/DatabaseTypes";
+import { AssignmentGradingReminderContacts, SelfReviewSettings } from "@/utils/supabase/DatabaseTypes";
 import { Box, Heading } from "@chakra-ui/react";
-import { useOne, useUpdate } from "@refinedev/core";
+import { useList, useOne, useUpdate } from "@refinedev/core";
 import { useForm } from "@refinedev/react-hook-form";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect } from "react";
 import { FieldValues } from "react-hook-form";
-import AssignmentForm, { AssignmentFormValues, normalizeProfileIdSubset } from "../../new/form";
+import AssignmentForm, { AssignmentFormValues, normalizeCcEmails, normalizeProfileIdSubset } from "../../new/form";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
@@ -48,11 +48,36 @@ export default function EditAssignment() {
         ),
         late_grading_reminders_enabled: values.late_grading_reminders_enabled ?? false,
         late_grading_reminder_interval_hours: values.late_grading_reminder_interval_hours ?? 12,
-        late_grading_reply_to: values.late_grading_reply_to ?? null,
-        late_grading_cc_emails: values.late_grading_cc_emails ?? { emails: [] }
+        late_grading_reply_to: null,
+        late_grading_cc_emails: { emails: [] }
       });
     }
   }, [queryData, reset]);
+
+  const parsedAssignmentId = Number.parseInt(assignment_id as string);
+  const {
+    data: reminderContactsData,
+    isFetched: reminderContactsFetched,
+    refetch: refetchReminderContacts
+  } = useList<AssignmentGradingReminderContacts>({
+    resource: "assignment_grading_reminder_contacts",
+    filters: [{ field: "assignment_id", operator: "eq", value: parsedAssignmentId }],
+    pagination: { pageSize: 1 },
+    queryOptions: { enabled: Number.isFinite(parsedAssignmentId) }
+  });
+  const reminderContact = reminderContactsData?.data?.[0];
+  useEffect(() => {
+    if (queryData && reminderContactsFetched) {
+      form.setValue("late_grading_reply_to", reminderContact?.late_grading_reply_to ?? null);
+      form.setValue("late_grading_cc_emails", normalizeCcEmails(reminderContact?.late_grading_cc_emails));
+    }
+  }, [
+    queryData,
+    form,
+    reminderContactsFetched,
+    reminderContact?.late_grading_reply_to,
+    reminderContact?.late_grading_cc_emails
+  ]);
 
   const selfReviewSettingId = queryData?.self_review_setting_id;
   const { data: selfReviewSetting, isFetched: selfReviewSettingFetched } = useOne<SelfReviewSettings>({
@@ -122,8 +147,10 @@ export default function EditAssignment() {
           : null;
         const replyTrimmed =
           typeof values.late_grading_reply_to === "string" ? values.late_grading_reply_to.trim() : "";
-        values.late_grading_reply_to = replyTrimmed.length > 0 ? replyTrimmed : null;
-        values.late_grading_cc_emails = values.late_grading_cc_emails ?? { emails: [] };
+        const reminderReplyTo = replyTrimmed.length > 0 ? replyTrimmed : null;
+        const reminderCcEmails = normalizeCcEmails(values.late_grading_cc_emails);
+        values.late_grading_reply_to = undefined;
+        values.late_grading_cc_emails = undefined;
 
         values.auto_assign_grader_subset_private_profile_ids =
           values.auto_assign_assignee_pool === "graders"
@@ -395,6 +422,21 @@ export default function EditAssignment() {
             }
           }
           throw saveError;
+        }
+        if (reminderContactsFetched || reminderReplyTo !== null || reminderCcEmails.emails.length > 0) {
+          const { error: contactsError } = await supabase.from("assignment_grading_reminder_contacts").upsert(
+            {
+              assignment_id: parsedAssignmentId,
+              class_id: Number.parseInt(course_id as string),
+              late_grading_reply_to: reminderReplyTo,
+              late_grading_cc_emails: reminderCcEmails
+            },
+            { onConflict: "assignment_id" }
+          );
+          if (contactsError) {
+            throw new Error(contactsError.message);
+          }
+          await refetchReminderContacts();
         }
         // Also drops the Router Cache: the edited title/due date is rendered by the server
         // components behind the assignments list and the manage-assignment header, so without
@@ -787,8 +829,11 @@ export default function EditAssignment() {
     [
       form.refineCore,
       assignment_id,
+      parsedAssignmentId,
       course_id,
       selfReviewSettingId,
+      reminderContactsFetched,
+      refetchReminderContacts,
       update,
       updateAsync,
       queryData?.has_autograder,

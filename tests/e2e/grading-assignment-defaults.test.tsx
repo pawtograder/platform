@@ -1,4 +1,5 @@
 import { Assignment, Course, GradingAssignmentDefaultProfile } from "@/utils/supabase/DatabaseTypes";
+import type { Page } from "@playwright/test";
 import { addDays } from "date-fns";
 import dotenv from "dotenv";
 import { test, expect } from "../global-setup";
@@ -23,6 +24,11 @@ let assignment: Assignment | undefined;
 
 const profileNameSuffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 const gradingProfileName = `E2E Grading Defaults ${profileNameSuffix}`;
+
+// The e2e fixture hides the toaster (data-visual-test="removed") to keep screenshots stable,
+// so toasts are mounted in the DOM but hidden; assert attachment instead of visibility.
+const toastLocator = (page: Page, title: string) =>
+  page.locator('[data-scope="toast"][data-part="root"]').filter({ hasText: title });
 
 test.beforeAll(async () => {
   course = await createClass({ name: `E2E Grading Defaults Course ${profileNameSuffix}` });
@@ -79,7 +85,7 @@ test("instructors can manage grading default profiles and apply them on assignme
   await page.getByLabel("CC emails").fill("staff1@example.edu, staff2@example.edu");
 
   await page.getByRole("button", { name: "Create profile" }).click();
-  await expect(page.getByText("Profile created")).toBeVisible();
+  await expect(toastLocator(page, "Profile created").first()).toBeAttached();
   await expect(page.getByText(gradingProfileName)).toBeVisible();
   await expect(page.getByText("Auto assign: on | Reminder: every 12h")).toBeVisible();
 
@@ -172,12 +178,20 @@ test("instructors can manage grading default profiles and apply them on assignme
       auto_assign_assignee_pool: "instructors_and_graders",
       auto_assign_review_due_hours: 48,
       late_grading_reminders_enabled: true,
-      late_grading_reminder_interval_hours: 24,
-      late_grading_reply_to: "seeded-reply@example.edu",
-      late_grading_cc_emails: seededCcEmails
+      late_grading_reminder_interval_hours: 24
     })
     .eq("id", assignment!.id);
   expect(seedAssignmentError).toBeNull();
+  const { error: seedContactsError } = await supabase.from("assignment_grading_reminder_contacts").upsert(
+    {
+      assignment_id: assignment!.id,
+      class_id: course.id,
+      late_grading_reply_to: "seeded-reply@example.edu",
+      late_grading_cc_emails: seededCcEmails
+    },
+    { onConflict: "assignment_id" }
+  );
+  expect(seedContactsError).toBeNull();
 
   await page.goto(`/course/${course.id}/manage/assignments/${assignment!.id}/edit`);
   await expect(page.getByRole("heading", { name: "Edit Assignment" })).toBeVisible();
@@ -223,20 +237,18 @@ test("instructors can manage grading default profiles and apply them on assignme
   expect(updateResponse.ok(), `assignments PATCH failed with status ${updateResponse.status()}`).toBe(true);
   await expect(saveButton).toBeEnabled({ timeout: 20_000 });
 
-  const successToast = page.getByText("Assignment Updated");
-  const errorToast = page.getByText("Update Error");
-  await expect(successToast.or(errorToast)).toBeVisible({ timeout: 20_000 });
-  if (await errorToast.isVisible()) {
+  const successToast = toastLocator(page, "Assignment Updated");
+  const errorToast = toastLocator(page, "Update Error");
+  await expect(successToast.or(errorToast).first()).toBeAttached({ timeout: 20_000 });
+  if ((await errorToast.count()) > 0) {
     throw new Error("Assignment update failed with 'Update Error' toast instead of 'Assignment Updated'");
   }
-  await expect(successToast).toBeVisible();
+  await expect(successToast.first()).toBeAttached();
 
   await expect(async () => {
     const { data: persistedAssignment, error: persistedAssignmentError } = await supabase
       .from("assignments")
-      .select(
-        "grading_default_profile_id, auto_assign_review_due_hours, late_grading_reminder_interval_hours, late_grading_reply_to, late_grading_cc_emails"
-      )
+      .select("grading_default_profile_id, auto_assign_review_due_hours, late_grading_reminder_interval_hours")
       .eq("id", assignment!.id)
       .single();
 
@@ -245,8 +257,17 @@ test("instructors can manage grading default profiles and apply them on assignme
     expect(persistedAssignment!.grading_default_profile_id).toBe(profile.id);
     expect(persistedAssignment!.auto_assign_review_due_hours).toBe(77);
     expect(persistedAssignment!.late_grading_reminder_interval_hours).toBe(6);
-    expect(persistedAssignment!.late_grading_reply_to).toBe("updated-reply@example.edu");
-    expect((persistedAssignment!.late_grading_cc_emails as { emails: string[] }).emails).toEqual([
+
+    const { data: persistedContacts, error: persistedContactsError } = await supabase
+      .from("assignment_grading_reminder_contacts")
+      .select("late_grading_reply_to, late_grading_cc_emails")
+      .eq("assignment_id", assignment!.id)
+      .single();
+
+    expect(persistedContactsError).toBeNull();
+    expect(persistedContacts).not.toBeNull();
+    expect(persistedContacts!.late_grading_reply_to).toBe("updated-reply@example.edu");
+    expect((persistedContacts!.late_grading_cc_emails as { emails: string[] }).emails).toEqual([
       "updated-cc@example.edu"
     ]);
   }).toPass({ timeout: 20_000 });
@@ -308,12 +329,20 @@ test("auto-assign 'graders' pool assigns submissions and queues reminder emails 
       auto_assign_grader_subset_private_profile_ids: [graderA.private_profile_id, graderB.private_profile_id],
       auto_assign_review_due_hours: 0,
       late_grading_reminders_enabled: true,
-      late_grading_reminder_interval_hours: 12,
-      late_grading_reply_to: "lab-leaders-reply@example.edu",
-      late_grading_cc_emails: reminderCcEmails
+      late_grading_reminder_interval_hours: 12
     })
     .eq("id", autoAssignment.id);
   expect(assignmentConfigError).toBeNull();
+  const { error: assignmentContactsError } = await supabase.from("assignment_grading_reminder_contacts").upsert(
+    {
+      assignment_id: autoAssignment.id,
+      class_id: course.id,
+      late_grading_reply_to: "lab-leaders-reply@example.edu",
+      late_grading_cc_emails: reminderCcEmails
+    },
+    { onConflict: "assignment_id" }
+  );
+  expect(assignmentContactsError).toBeNull();
 
   const firstSubmission = await insertPreBakedSubmission({
     student_profile_id: studentA.private_profile_id,
@@ -422,12 +451,23 @@ async function configureAutoAssign(assignmentId: number, config: AutoAssignConfi
       auto_assign_grader_subset_private_profile_ids: config.auto_assign_grader_subset_private_profile_ids ?? [],
       late_grading_reminders_enabled: config.late_grading_reminders_enabled ?? false,
       late_grading_reminder_interval_hours:
-        config.late_grading_reminders_enabled === false ? null : (config.late_grading_reminder_interval_hours ?? null),
-      late_grading_reply_to: config.late_grading_reply_to ?? null,
-      late_grading_cc_emails: config.late_grading_cc_emails ?? { emails: [] }
+        config.late_grading_reminders_enabled === false ? null : (config.late_grading_reminder_interval_hours ?? null)
     })
     .eq("id", assignmentId);
   expect(error).toBeNull();
+
+  if (config.late_grading_reply_to !== undefined || config.late_grading_cc_emails !== undefined) {
+    const { error: contactsError } = await supabase.from("assignment_grading_reminder_contacts").upsert(
+      {
+        assignment_id: assignmentId,
+        class_id: course.id,
+        late_grading_reply_to: config.late_grading_reply_to ?? null,
+        late_grading_cc_emails: config.late_grading_cc_emails ?? { emails: [] }
+      },
+      { onConflict: "assignment_id" }
+    );
+    expect(contactsError).toBeNull();
+  }
 }
 
 async function insertGradingConflict({
@@ -1271,7 +1311,7 @@ test("reminder email queue excludes completed, future-due, disabled, and wrong-r
   expect(recipientUserIds.has(graderWrongRubric.user_id)).toBe(false);
 });
 
-test("late submission after deadline is auto-assigned at submission time without running the cron", async () => {
+test("late submission after deadline is queued at submission time and auto-assigned by automation", async () => {
   test.setTimeout(120_000);
   const suffix = makeSuffix("late-submission");
 
@@ -1303,8 +1343,8 @@ test("late submission after deadline is auto-assigned at submission time without
     assignment_slug: `e2e-late-submission-${suffix}`
   });
 
-  // Pre-deadline configuration: submission inserted now should NOT be auto-assigned by the
-  // trigger, because the deadline is still in the future. The cron is the right path for these.
+  // Pre-deadline configuration: submission inserted now should NOT be queued or auto-assigned
+  // by the trigger, because the deadline is still in the future.
   await configureAutoAssign(a.id, {
     auto_assign_at_deadline: true,
     auto_assign_assignee_pool: "graders",
@@ -1327,6 +1367,13 @@ test("late submission after deadline is auto-assigned at submission time without
       .eq("rubric_id", a.grading_rubric_id!);
     expect(preErr).toBeNull();
     expect(preRows!.length).toBe(0);
+
+    const { data: preQueued, error: preQueuedErr } = await supabase
+      .from("assignment_pending_auto_assign_submissions")
+      .select("submission_id")
+      .eq("submission_id", earlySub.submission_id);
+    expect(preQueuedErr).toBeNull();
+    expect(preQueued!.length).toBe(0);
   }
 
   // Now flip the deadline to the past, simulating a student with a due-date extension who is
@@ -1337,27 +1384,29 @@ test("late submission after deadline is auto-assigned at submission time without
     .eq("id", a.id);
   expect(pastDueError).toBeNull();
 
-  // Capture review_assignments count immediately before the late insert so the post-condition
-  // is unambiguous.
+  // First run the deadline batch so earlySub is assigned and auto_assigned_at is stamped.
+  const { error: batchRpcError } = await supabase.rpc("run_assignment_grading_automation");
+  expect(batchRpcError).toBeNull();
+  const afterBatchRows = await fetchReviewAssignments(a.id, a.grading_rubric_id!);
+  expect(afterBatchRows.find((r) => r.submission_id === earlySub.submission_id)?.assignee_profile_id).toBe(
+    graderLate.private_profile_id
+  );
+
+  // Now insert a late submission AFTER auto_assigned_at was already stamped.
   const lateSub = await insertPreBakedSubmission({
     student_profile_id: studentLate.private_profile_id,
     assignment_id: a.id,
     class_id: course.id
   });
 
-  // Trigger must have fired during the INSERT — assert without invoking the cron RPC.
-  const lateRows = await fetchReviewAssignments(a.id, a.grading_rubric_id!);
-  const lateRowForSub = lateRows.find((r) => r.submission_id === lateSub.submission_id);
-  expect(lateRowForSub).toBeDefined();
-  expect(lateRowForSub!.assignee_profile_id).toBe(graderLate.private_profile_id);
-  // The earlier (pre-deadline) submission still has no review_assignment — the cron handles those.
-  expect(lateRows.find((r) => r.submission_id === earlySub.submission_id)).toBeUndefined();
-
-  // Verify the cron makes the early submission whole. After running, both submissions have a row.
+  // Running automation drains the queued late submission even though auto_assigned_at is set.
   const { error: rpcError } = await supabase.rpc("run_assignment_grading_automation");
   expect(rpcError).toBeNull();
   const finalRows = await fetchReviewAssignments(a.id, a.grading_rubric_id!);
   expect(finalRows.length).toBe(2);
+  expect(finalRows.find((r) => r.submission_id === lateSub.submission_id)?.assignee_profile_id).toBe(
+    graderLate.private_profile_id
+  );
   expect(finalRows.every((r) => r.assignee_profile_id === graderLate.private_profile_id)).toBe(true);
 });
 
@@ -1620,7 +1669,10 @@ test("auto-assign 'graders' pool trigger skips a conflicted grader for a late su
     class_id: course.id
   });
 
-  // The trigger ran synchronously during the inserts — assert without the cron.
+  // Drain the queued late submissions via the automation worker.
+  const { error: rpcError } = await supabase.rpc("run_assignment_grading_automation");
+  expect(rpcError).toBeNull();
+
   await expect(async () => {
     const rows = await fetchReviewAssignments(a.id, a.grading_rubric_id!);
     const conflictRow = rows.find((r) => r.submission_id === subConflict.submission_id);
@@ -1675,10 +1727,16 @@ test("auto-assign skips assignments whose deadline is past the 7-day auto-assign
     assignment_id: aIn.id,
     class_id: course.id
   });
-  await supabase
+  const inDueDate = addDays(new Date(), -3).toISOString();
+  const { data: updatedIn, error: updatedInError } = await supabase
     .from("assignments")
-    .update({ due_date: addDays(new Date(), -3).toISOString() })
-    .eq("id", aIn.id);
+    .update({ due_date: inDueDate })
+    .eq("id", aIn.id)
+    .select("id, due_date")
+    .single();
+  expect(updatedInError).toBeNull();
+  expect(updatedIn).not.toBeNull();
+  expect(new Date(updatedIn!.due_date).getTime()).toBe(new Date(inDueDate).getTime());
 
   // Out-of-window: deadline 8 days ago (> the 7-day auto-assign window).
   const aOut = await insertAssignment({
@@ -1698,10 +1756,16 @@ test("auto-assign skips assignments whose deadline is past the 7-day auto-assign
     assignment_id: aOut.id,
     class_id: course.id
   });
-  await supabase
+  const outDueDate = addDays(new Date(), -8).toISOString();
+  const { data: updatedOut, error: updatedOutError } = await supabase
     .from("assignments")
-    .update({ due_date: addDays(new Date(), -8).toISOString() })
-    .eq("id", aOut.id);
+    .update({ due_date: outDueDate })
+    .eq("id", aOut.id)
+    .select("id, due_date")
+    .single();
+  expect(updatedOutError).toBeNull();
+  expect(updatedOut).not.toBeNull();
+  expect(new Date(updatedOut!.due_date).getTime()).toBe(new Date(outDueDate).getTime());
 
   const { error: rpcError } = await supabase.rpc("run_assignment_grading_automation");
   expect(rpcError).toBeNull();
@@ -1764,7 +1828,7 @@ test("late grading reminders skip assignments past the 30-day reminder window", 
     class_id: course.id
   });
 
-  // Out-of-window: create the incomplete review while the deadline is 1 day ago (trigger fires),
+  // Out-of-window: assign the incomplete review while the deadline is 1 day ago,
   // then push the deadline to 31 days ago so the assignment falls outside the 30-day window.
   const aOut = await insertAssignment({
     class_id: course.id,
@@ -1773,15 +1837,25 @@ test("late grading reminders skip assignments past the 30-day reminder window", 
     assignment_slug: `e2e-reminder-old-${suffix}`
   });
   await configureAutoAssign(aOut.id, reminderConfig);
-  await insertPreBakedSubmission({
+  const outSub = await insertPreBakedSubmission({
     student_profile_id: studentOutWindow.private_profile_id,
     assignment_id: aOut.id,
     class_id: course.id
   });
-  await supabase
+  const { error: assignOutErr } = await supabase.rpc("auto_assign_grading_review_for_submission", {
+    p_submission_id: outSub.submission_id
+  });
+  expect(assignOutErr).toBeNull();
+  const oldDueDate = addDays(new Date(), -31).toISOString();
+  const { data: updatedOld, error: updatedOldErr } = await supabase
     .from("assignments")
-    .update({ due_date: addDays(new Date(), -31).toISOString() })
-    .eq("id", aOut.id);
+    .update({ due_date: oldDueDate })
+    .eq("id", aOut.id)
+    .select("id, due_date")
+    .single();
+  expect(updatedOldErr).toBeNull();
+  expect(updatedOld).not.toBeNull();
+  expect(new Date(updatedOld!.due_date).getTime()).toBe(new Date(oldDueDate).getTime());
 
   await supabase.from("emails").delete().eq("class_id", course.id);
   await supabase.from("email_batches").delete().eq("class_id", course.id);
@@ -1840,7 +1914,7 @@ test("late-grading CC emails can be typed character-by-character without losing 
   await expect(ccInput).toHaveValue("staff1@example.edu, staff2@example.edu");
 
   await page.getByRole("button", { name: "Create profile" }).click();
-  await expect(page.getByText("Profile created")).toBeVisible();
+  await expect(toastLocator(page, "Profile created").first()).toBeAttached();
 
   await expect(async () => {
     const { data: createdProfile, error } = await supabase
