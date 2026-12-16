@@ -1,11 +1,22 @@
 "use client";
+import { repoWebUrl, useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { Checkbox } from "@/components/ui/checkbox";
 import Link from "@/components/ui/link";
 import PersonName from "@/components/ui/person-name";
+import {
+  DialogActionTrigger,
+  DialogBody,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogRoot,
+  DialogTitle
+} from "@/components/ui/dialog";
 import { toaster } from "@/components/ui/toaster";
-import { useAssignmentController, useAssignmentGroups } from "@/hooks/useAssignment";
-import { useClassProfiles } from "@/hooks/useClassProfiles";
+import { useAssignmentController, useAssignmentGroups, useRubric } from "@/hooks/useAssignment";
+import { useCapability } from "@/hooks/useClassProfiles";
 import {
   useCanShowGradeFor,
   useClassSections,
@@ -14,8 +25,16 @@ import {
   useSetOnlyShowGradesFor
 } from "@/hooks/useCourseController";
 import { useTableControllerTable } from "@/hooks/useTableControllerTable";
+import { createManualSubmission } from "@/lib/edgeFunctions";
+import {
+  codeWalkColumnPrefix,
+  CodeWalkExportCell,
+  codeWalkExportCell,
+  fetchCodeWalkReviewStates
+} from "@/lib/codeWalkExportStatus";
 import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
 import TableController from "@/lib/TableController";
+import { PopConfirm } from "@/components/ui/popconfirm";
 import { useTimeZone } from "@/lib/TimeZoneProvider";
 import { createClient } from "@/utils/supabase/client";
 import {
@@ -26,6 +45,7 @@ import {
 } from "@/utils/supabase/DatabaseTypes";
 import { Database } from "@/utils/supabase/SupabaseTypes";
 import {
+  Badge,
   Box,
   Button,
   HStack,
@@ -46,22 +66,81 @@ import { SupabaseClient } from "@supabase/supabase-js";
 import { ColumnDef, flexRender, RowSelectionState } from "@tanstack/react-table";
 import { Select } from "chakra-react-select";
 import { formatInTimeZone } from "date-fns-tz";
-import { useParams, useRouter } from "next/navigation";
+import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
 import Papa from "papaparse";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { FaCheck, FaSort, FaSortDown, FaSortUp, FaTimes } from "react-icons/fa";
 import { TbEye, TbEyeOff } from "react-icons/tb";
+import { describeBulkReleaseResult } from "@/lib/bulkReleaseMessage";
+import { groupBySubmissionId } from "@/lib/groupBySubmissionId";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
+
+/**
+ * "Grade anyway" action for a student/group with no active submission. Creates
+ * an empty (`submitted_via='manual'`) stub submission on demand, then navigates
+ * to its grading page. Targets the group when `assignmentGroupId` is set so one
+ * stub covers all members, else the individual profile.
+ */
+function GradeAnywayButton({
+  course_id,
+  assignment_id,
+  profile_id,
+  assignment_group_id
+}: {
+  course_id: string;
+  assignment_id: string;
+  profile_id: string;
+  assignment_group_id: number | null;
+}) {
+  const router = useRouter();
+  const supabase = useMemo(() => createClient(), []);
+
+  const handleConfirm = useCallback(async () => {
+    try {
+      const submissionId = await createManualSubmission(
+        {
+          assignment_id: Number(assignment_id),
+          ...(assignment_group_id != null ? { assignment_group_id } : { profile_id })
+        },
+        supabase
+      );
+      router.push(`/course/${course_id}/assignments/${assignment_id}/submissions/${submissionId}`);
+    } catch (err) {
+      toaster.error({
+        title: "Could not start grading",
+        description: err instanceof Error ? err.message : "Failed to create a submission to grade."
+      });
+    }
+  }, [assignment_group_id, profile_id, assignment_id, course_id, router, supabase]);
+
+  return (
+    <PopConfirm
+      triggerLabel="Grade anyway"
+      confirmHeader="Grade without a submission?"
+      confirmText="This creates an empty submission for this student/group so you can grade them. The student will be able to see it."
+      onConfirm={handleConfirm}
+      trigger={
+        <Button variant="outline" size="xs" colorPalette="gray">
+          Grade anyway
+        </Button>
+      }
+    />
+  );
+}
 
 function StudentNameCell({
   course_id,
   assignment_id,
   uid,
-  activeSubmissionId
+  activeSubmissionId,
+  assignmentGroupId
 }: {
   course_id: string;
   assignment_id: string;
   uid: string;
   activeSubmissionId: number | null;
+  assignmentGroupId: number | null;
 }) {
   const isObfuscated = useObfuscatedGradesMode();
   const canShowGradeFor = useCanShowGradeFor(uid);
@@ -78,6 +157,14 @@ function StudentNameCell({
         </Link>
       ) : (
         <PersonName uid={uid} showAvatar={false} />
+      )}
+      {activeSubmissionId === null && (
+        <GradeAnywayButton
+          course_id={course_id}
+          assignment_id={assignment_id}
+          profile_id={uid}
+          assignment_group_id={assignmentGroupId}
+        />
       )}
       <Box flex="1" display="flex" justifyContent="flex-end">
         {isObfuscated && (
@@ -110,9 +197,17 @@ function ScoreLinkWithProfile({
   }
   const label = score !== null && score !== undefined ? score : "—";
   if (submission_id == null) {
-    return <Text fontSize="inherit">{label}</Text>;
+    return (
+      <ReportBlock>
+        <Text fontSize="inherit">{label}</Text>
+      </ReportBlock>
+    );
   }
-  return <Link href={`/course/${course_id}/assignments/${assignment_id}/submissions/${submission_id}`}>{label}</Link>;
+  return (
+    <ReportBlock>
+      <Link href={`/course/${course_id}/assignments/${assignment_id}/submissions/${submission_id}`}>{label}</Link>
+    </ReportBlock>
+  );
 }
 
 function ScoreLink({
@@ -135,9 +230,17 @@ function ScoreLink({
       return <Skeleton w="50px" h="1em" />;
     }
     if (submission_id == null) {
-      return <Text fontSize="inherit">{label}</Text>;
+      return (
+        <ReportBlock>
+          <Text fontSize="inherit">{label}</Text>
+        </ReportBlock>
+      );
     }
-    return <Link href={`/course/${course_id}/assignments/${assignment_id}/submissions/${submission_id}`}>{label}</Link>;
+    return (
+      <ReportBlock>
+        <Link href={`/course/${course_id}/assignments/${assignment_id}/submissions/${submission_id}`}>{label}</Link>
+      </ReportBlock>
+    );
   }
   return (
     <ScoreLinkWithProfile
@@ -214,7 +317,7 @@ function TotalScoreCellUnknownStudent({
         assignment_id={assignment_id}
       />
       {hasIndividual && tooltipContent !== "" && (
-        <Tooltip content={`Individual portion(s): ${tooltipContent}`}>
+        <Tooltip content={<ReportBlock>{`Individual portion(s): ${tooltipContent}`}</ReportBlock>}>
           <Text fontSize="xs" color="fg.info" cursor="help">
             ⓘ
           </Text>
@@ -266,7 +369,7 @@ function TotalScoreCellWithStudent({
         assignment_id={assignment_id}
       />
       {showTooltip && (
-        <Tooltip content={tooltipContent}>
+        <Tooltip content={<ReportBlock>{tooltipContent}</ReportBlock>}>
           <Text fontSize="xs" color="fg.info" cursor="help">
             ⓘ
           </Text>
@@ -301,9 +404,13 @@ export default function AssignmentsTable({
   /** When set, restrict the table to these view row ids (used by the rubric-report cohort filter). */
   restrictRowIds?: number[] | null;
 } = {}) {
+  const errorRole = useStaffErrorRole();
   const { assignment_id, course_id } = useParams();
   const router = useRouter();
-  const { role: classRole } = useClassProfiles();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  // #1010: releasing and unreleasing selected submissions follows release_grades.
+  const canReleaseGrades = useCapability("release_grades");
   const { assignment } = useAssignmentController();
   const assignmentGroups = useAssignmentGroups();
 
@@ -312,6 +419,7 @@ export default function AssignmentsTable({
   const supabase = useMemo(() => createClient(), []);
   const [isReleasingAll, setIsReleasingAll] = useState(false);
   const [isUnreleasingAll, setIsUnreleasingAll] = useState(false);
+  const [isReleaseIncompleteWarningOpen, setIsReleaseIncompleteWarningOpen] = useState(false);
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({});
 
   // Get sections and assignment data for default visibility logic
@@ -322,6 +430,9 @@ export default function AssignmentsTable({
     [assignmentGroups]
   );
   const showGroupMentorColumn = hasGroups && hasAnyGroupMentor;
+  // Code walks are released separately from the grading review (release_code_walk_reviews_for_assignment),
+  // so an assignment with a code-walk rubric shows both release states. Without one the table is unchanged.
+  const hasCodeWalk = Boolean(useRubric("code-walk"));
 
   // Column visibility state with dynamic defaults
   const [columnVisibility, setColumnVisibility] = useState(() => {
@@ -335,7 +446,8 @@ export default function AssignmentsTable({
       created_at: false,
       gradername: true,
       checkername: false,
-      grading_complete: false
+      grading_complete: false,
+      placeholder: false
     };
   });
 
@@ -468,6 +580,7 @@ export default function AssignmentsTable({
               assignment_id={assignment_id as string}
               uid={uid}
               activeSubmissionId={row.original.activesubmissionid}
+              assignmentGroupId={row.original.assignment_group_id ?? null}
             />
           );
         }
@@ -565,6 +678,10 @@ export default function AssignmentsTable({
         header: "Autograder Score",
         enableColumnFilter: true,
         cell: (props) => {
+          // No-repo / no-submission assignments have no autograder by convention.
+          if (assignment?.repo_mode === "none" || assignment?.repo_mode === "no_submission") {
+            return <Text color="fg.muted">N/A</Text>;
+          }
           return (
             <ScoreLink
               score={props.getValue() as number | null | undefined}
@@ -680,7 +797,7 @@ export default function AssignmentsTable({
       {
         id: "released",
         accessorKey: "released",
-        header: "Released",
+        header: hasCodeWalk ? "Grading released" : "Released",
         enableColumnFilter: true,
         cell: (props) => {
           return props.getValue() ? <Icon as={FaCheck} /> : <Icon as={FaTimes} />;
@@ -692,9 +809,68 @@ export default function AssignmentsTable({
           const status = isReleased ? "Released" : "Not Released";
           return values.includes(status);
         }
+      },
+      ...(hasCodeWalk
+        ? ([
+            {
+              id: "code_walk_released",
+              accessorKey: "code_walk_released",
+              header: "Code walk released",
+              enableColumnFilter: true,
+              cell: (props) => {
+                const { code_walk_review_count, code_walk_completed, code_walk_released } = props.row.original;
+                if (!code_walk_review_count) {
+                  return (
+                    <Text color="fg.muted" title="No code walk review for this submission">
+                      —
+                    </Text>
+                  );
+                }
+                if (code_walk_released) return <Icon as={FaCheck} aria-label="Released" />;
+                if (!code_walk_completed) {
+                  return (
+                    <Text color="fg.muted" title="Code walk not complete; Release code walks skips it">
+                      Incomplete
+                    </Text>
+                  );
+                }
+                return <Icon as={FaTimes} aria-label="Not released" />;
+              },
+              filterFn: (row, id, filterValue) => {
+                if (!filterValue || (Array.isArray(filterValue) && filterValue.length === 0)) return true;
+                const values = Array.isArray(filterValue) ? filterValue : [filterValue];
+                const status = row.original.code_walk_released ? "Released" : "Not Released";
+                return values.includes(status);
+              }
+            }
+          ] satisfies ColumnDef<ActiveSubmissionsWithGradesForAssignment>[])
+        : []),
+      {
+        id: "placeholder",
+        accessorKey: "is_placeholder",
+        header: "Placeholder",
+        enableColumnFilter: true,
+        cell: (props) =>
+          props.row.original.is_placeholder ? (
+            <Badge
+              colorPalette="orange"
+              cursor="help"
+              title="Placeholder submission created for grading — no student-submitted work."
+            >
+              Yes
+            </Badge>
+          ) : (
+            <Text color="fg.muted">No</Text>
+          ),
+        filterFn: (row, id, filterValue) => {
+          if (!filterValue || (Array.isArray(filterValue) && filterValue.length === 0)) return true;
+          const values = Array.isArray(filterValue) ? filterValue : [filterValue];
+          const status = row.original.is_placeholder ? "Yes" : "No";
+          return values.includes(status);
+        }
       }
     ],
-    [timeZone, course_id, assignment_id, assignment, showGroupMentorColumn]
+    [timeZone, course_id, assignment_id, assignment, showGroupMentorColumn, hasCodeWalk]
   );
 
   const [internalTableController, setInternalTableController] = useState<TableController<"submissions"> | null>(null);
@@ -769,13 +945,61 @@ export default function AssignmentsTable({
       sorting: [{ id: "name", desc: false }]
     }
   });
-  const isInstructor = classRole.role === "instructor";
 
-  const selectedSubmissionIds = getFilteredRowModel()
-    .rows.filter((row) => row.getIsSelected() && row.original.activesubmissionid != null)
-    .map((row) => row.original.activesubmissionid as number);
+  // The dashboard view emits one row per group member, so a single group
+  // submission appears as multiple selected rows that share one
+  // activesubmissionid. Dedupe by submission id so the counts, labels, and
+  // success toast reflect distinct submissions rather than group members.
+  const selectedSubmissionIds = Array.from(
+    new Set(
+      getFilteredRowModel()
+        .rows.filter((row) => row.getIsSelected() && row.original.activesubmissionid != null)
+        .map((row) => row.original.activesubmissionid as number)
+    )
+  );
+  const selectedIncompleteCount = new Set(
+    getFilteredRowModel()
+      .rows.filter(
+        (row) => row.getIsSelected() && row.original.activesubmissionid != null && row.original.completed_at == null
+      )
+      .map((row) => row.original.activesubmissionid as number)
+  ).size;
 
   const selectedCount = selectedSubmissionIds.length;
+
+  const releaseSelectedSubmissionReviews = useCallback(async () => {
+    setIsReleasingAll(true);
+    try {
+      const { data, error } = await supabase.rpc("release_grading_reviews_for_submissions", {
+        p_assignment_id: Number(assignment_id),
+        p_submission_ids: selectedSubmissionIds
+      });
+
+      if (error) {
+        throw new Error(`Failed to release reviews: ${error.message}`);
+      }
+
+      await tableController?.refetchAll();
+      resetRowSelection();
+
+      // Report what the RPC actually changed. It touches only each submission's grading review
+      // (never the self-review or meta-grading rounds) and filters on `s.is_active` and on the
+      // review not already being released, so selecting 40 can legitimately release 12 — and the
+      // old toast claimed all 40 regardless.
+      const affected = typeof data === "number" ? data : 0;
+      const message = describeBulkReleaseResult({ affected, selectedCount, action: "released" });
+      toaster[message.status]({ title: message.title, description: message.description });
+    } catch (error) {
+      // eslint-disable-next-line no-console
+      console.error("Error releasing grading reviews for selection:", error);
+      toaster.error({
+        title: "Error",
+        description: getUserFacingErrorMessage(error, { role: errorRole })
+      });
+    } finally {
+      setIsReleasingAll(false);
+    }
+  }, [errorRole, assignment_id, resetRowSelection, selectedCount, selectedSubmissionIds, supabase, tableController]);
 
   const columnFiltersKey = JSON.stringify(getState().columnFilters);
   useEffect(() => {
@@ -790,6 +1014,30 @@ export default function AssignmentsTable({
     });
   }, [restrictRowIds, setColumnFilters]);
 
+  // A `?grading_complete=complete|incomplete` query param is a one-shot deep link
+  // (used by the release-incomplete warning dialogs) that filters the table to the
+  // matching rows. Apply it once and reveal the otherwise-hidden column so the
+  // filter is visible and clearable, then strip the param from the URL so it does
+  // not stick (the user could not clear the filter while the param lingered) and
+  // does not re-apply on later navigations.
+  useEffect(() => {
+    const gradingCompleteParam = searchParams.get("grading_complete");
+    if (!gradingCompleteParam) return;
+    const normalized = gradingCompleteParam.trim().toLowerCase();
+    const filterValue = normalized === "complete" ? "Complete" : normalized === "incomplete" ? "Incomplete" : null;
+    if (filterValue) {
+      setColumnVisibility((prev) => ({ ...prev, grading_complete: true }));
+      setColumnFilters((prev) => {
+        const others = prev.filter((f) => f.id !== "grading_complete");
+        return [...others, { id: "grading_complete", value: [filterValue] }];
+      });
+    }
+    const params = new URLSearchParams(searchParams.toString());
+    params.delete("grading_complete");
+    const queryString = params.toString();
+    router.replace(`${pathname}${queryString ? `?${queryString}` : ""}`, { scroll: false });
+  }, [searchParams, setColumnFilters, setColumnVisibility, router, pathname]);
+
   const toggleColumnVisibility = (columnId: keyof typeof columnVisibility) => {
     setColumnVisibility((prev) => ({
       ...prev,
@@ -800,7 +1048,7 @@ export default function AssignmentsTable({
   return (
     <VStack w="100%">
       <VStack paddingBottom="55px" w="100%" gap={0}>
-        {isInstructor &&
+        {canReleaseGrades &&
           (selectedCount === 0 ? (
             <Box w="100%" mb={2}>
               <Text fontSize="sm" color="fg.muted">
@@ -818,42 +1066,15 @@ export default function AssignmentsTable({
                 loading={isReleasingAll}
                 disabled={isReleasingAll || isUnreleasingAll || selectedCount === 0}
                 onClick={async () => {
-                  setIsReleasingAll(true);
-                  try {
-                    const { error } = await supabase.rpc("release_grading_reviews_for_submissions", {
-                      p_assignment_id: Number(assignment_id),
-                      p_submission_ids: selectedSubmissionIds
-                    });
-
-                    if (error) {
-                      throw new Error(`Failed to release reviews: ${error.message}`);
-                    }
-
-                    await tableController?.refetchAll();
-                    resetRowSelection();
-
-                    toaster.success({
-                      title: "Success",
-                      description:
-                        selectedCount === 1
-                          ? "1 selected submission review released"
-                          : `${selectedCount} selected submission reviews released`
-                    });
-                  } catch (error) {
-                    // eslint-disable-next-line no-console
-                    console.error("Error releasing grading reviews for selection:", error);
-                    toaster.error({
-                      title: "Error",
-                      description:
-                        error instanceof Error ? error.message : "Unknown error occurred while releasing reviews"
-                    });
-                  } finally {
-                    setIsReleasingAll(false);
+                  if (selectedIncompleteCount > 0) {
+                    setIsReleaseIncompleteWarningOpen(true);
+                    return;
                   }
+                  await releaseSelectedSubmissionReviews();
                 }}
               >
                 {selectedCount === 0
-                  ? "Release selected submission reviews"
+                  ? "Release selected grading reviews"
                   : `Release ${selectedCount} selected submission${selectedCount === 1 ? "" : "s"}`}
               </Button>
               <Button
@@ -864,7 +1085,7 @@ export default function AssignmentsTable({
                 onClick={async () => {
                   setIsUnreleasingAll(true);
                   try {
-                    const { error } = await supabase.rpc("unrelease_grading_reviews_for_submissions", {
+                    const { data, error } = await supabase.rpc("unrelease_grading_reviews_for_submissions", {
                       p_assignment_id: Number(assignment_id),
                       p_submission_ids: selectedSubmissionIds
                     });
@@ -875,20 +1096,21 @@ export default function AssignmentsTable({
 
                     await tableController?.refetchAll();
                     resetRowSelection();
-                    toaster.success({
-                      title: "Success",
-                      description:
-                        selectedCount === 1
-                          ? "1 selected submission review unreleased"
-                          : `${selectedCount} selected submission reviews unreleased`
+                    // Same as the release path: grading review only, and report the RPC's
+                    // ROW_COUNT rather than the selection size.
+                    const affected = typeof data === "number" ? data : 0;
+                    const message = describeBulkReleaseResult({
+                      affected,
+                      selectedCount,
+                      action: "unreleased"
                     });
+                    toaster[message.status]({ title: message.title, description: message.description });
                   } catch (error) {
                     // eslint-disable-next-line no-console
                     console.error("Error unreleasing grading reviews for selection:", error);
                     toaster.error({
                       title: "Error",
-                      description:
-                        error instanceof Error ? error.message : "Unknown error occurred while unreleasing reviews"
+                      description: getUserFacingErrorMessage(error, { role: errorRole })
                     });
                   } finally {
                     setIsUnreleasingAll(false);
@@ -896,11 +1118,60 @@ export default function AssignmentsTable({
                 }}
               >
                 {selectedCount === 0
-                  ? "Unrelease selected submission reviews"
+                  ? "Unrelease selected grading reviews"
                   : `Unrelease ${selectedCount} selected submission${selectedCount === 1 ? "" : "s"}`}
               </Button>
             </HStack>
           ))}
+        <DialogRoot
+          open={isReleaseIncompleteWarningOpen}
+          onOpenChange={(e) => setIsReleaseIncompleteWarningOpen(e.open)}
+        >
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Some selected reviews are incomplete</DialogTitle>
+            </DialogHeader>
+            <DialogBody>
+              <Text>
+                {selectedIncompleteCount} selected grading review{selectedIncompleteCount === 1 ? "" : "s"}{" "}
+                {selectedIncompleteCount === 1 ? "is" : "are"} incomplete. Releasing now will publish those grades
+                anyway.
+              </Text>
+            </DialogBody>
+            <DialogFooter flexDirection={{ base: "column", md: "row" }} alignItems="stretch">
+              <DialogActionTrigger asChild>
+                <Button variant="ghost" w={{ base: "100%", md: "auto" }}>
+                  Cancel
+                </Button>
+              </DialogActionTrigger>
+              <Button
+                variant="outline"
+                w={{ base: "100%", md: "auto" }}
+                whiteSpace="normal"
+                h="auto"
+                onClick={() => {
+                  setIsReleaseIncompleteWarningOpen(false);
+                  router.push(`/course/${course_id}/manage/assignments/${assignment_id}?grading_complete=incomplete`, {
+                    scroll: false
+                  });
+                }}
+              >
+                Review
+              </Button>
+              <Button
+                colorPalette="green"
+                w={{ base: "100%", md: "auto" }}
+                loading={isReleasingAll}
+                onClick={async () => {
+                  await releaseSelectedSubmissionReviews();
+                  setIsReleaseIncompleteWarningOpen(false);
+                }}
+              >
+                Continue anyway
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </DialogRoot>
         {/* Column Visibility Controls */}
         <Box w="100%" p={4} bg="bg.subtle" borderRadius="md" mb={0}>
           <Text fontSize="sm" fontWeight="medium" mb={3}>
@@ -960,6 +1231,12 @@ export default function AssignmentsTable({
             >
               Grading Complete
             </Checkbox>
+            <Checkbox
+              checked={columnVisibility.placeholder}
+              onCheckedChange={() => toggleColumnVisibility("placeholder")}
+            >
+              Placeholder
+            </Checkbox>
           </HStack>
         </Box>
         <Box overflowX="auto" maxW="100vw" maxH="100vh" overflowY="auto" w="100%">
@@ -976,6 +1253,7 @@ export default function AssignmentsTable({
                           h.id === "autograder_score" ||
                           h.id === "total_score" ||
                           h.id === "released" ||
+                          h.id === "code_walk_released" ||
                           h.id === "commit_history" ||
                           (h.id === "assignment_group_mentor_name" &&
                             showGroupMentorColumn &&
@@ -1197,6 +1475,36 @@ export default function AssignmentsTable({
                                 placeholder="Filter by release status..."
                               />
                             )}
+                            {header.id === "code_walk_released" && (
+                              <Select
+                                isMulti={true}
+                                id={header.id}
+                                onChange={(e) => {
+                                  const values = Array.isArray(e) ? e.map((item) => item.value) : [];
+                                  header.column.setFilterValue(values.length > 0 ? values : undefined);
+                                }}
+                                options={[
+                                  { label: "Released", value: "Released" },
+                                  { label: "Not Released", value: "Not Released" }
+                                ]}
+                                placeholder="Filter by code walk release..."
+                              />
+                            )}
+                            {header.id === "placeholder" && (
+                              <Select
+                                isMulti={true}
+                                id={header.id}
+                                onChange={(e) => {
+                                  const values = Array.isArray(e) ? e.map((item) => item.value) : [];
+                                  header.column.setFilterValue(values.length > 0 ? values : undefined);
+                                }}
+                                options={[
+                                  { label: "Yes", value: "Yes" },
+                                  { label: "No", value: "No" }
+                                ]}
+                                placeholder="Filter by placeholder..."
+                              />
+                            )}
                             {header.id === "created_at" && (
                               <Select
                                 isMulti={true}
@@ -1343,6 +1651,7 @@ export default function AssignmentsTable({
                                 header.id === "autograder_score" ||
                                 header.id === "total_score" ||
                                 header.id === "released" ||
+                                header.id === "code_walk_released" ||
                                 header.id === "commit_history" ||
                                 (header.id === "assignment_group_mentor_name" &&
                                   showGroupMentorColumn &&
@@ -1403,6 +1712,7 @@ export default function AssignmentsTable({
                               c.column.id === "autograder_score" ||
                               c.column.id === "total_score" ||
                               c.column.id === "released" ||
+                              c.column.id === "code_walk_released" ||
                               c.column.id === "commit_history" ||
                               (c.column.id === "assignment_group_mentor_name" &&
                                 showGroupMentorColumn &&
@@ -1515,9 +1825,11 @@ type ExportRow = {
   };
   rubricCheckIdToScore?: Map<number, number>;
   autograder_test_results?: GraderResultTest[];
+  code_walks?: { rubric_name: string; column_prefix: string; cell: CodeWalkExportCell }[];
 };
 
 async function exportGrades({
+  repoHost,
   assignment_id,
   supabase,
   class_id,
@@ -1526,9 +1838,11 @@ async function exportGrades({
   include_score_breakdown,
   include_submission_metadata,
   include_autograder_test_results,
+  include_code_walks,
   mode
 }: {
   assignment_id: number;
+  repoHost?: string;
   class_id: number;
   supabase: SupabaseClient<Database>;
   include_score_breakdown: boolean;
@@ -1536,6 +1850,7 @@ async function exportGrades({
   include_repo_metadata: boolean;
   include_submission_metadata: boolean;
   include_autograder_test_results: boolean;
+  include_code_walks: boolean;
   mode: "csv" | "json";
 }) {
   const { data: latestSubmissionsWithGrades } = await supabase
@@ -1628,19 +1943,21 @@ async function exportGrades({
       }
     }
   }
-  const autograderTestResultsBySubmissionID = new Map<number, GraderResultTest[]>();
-  if (include_autograder_test_results) {
-    for (const autograderTestResult of autograder_test_results) {
-      if (autograderTestResult.submission_id === null) {
-        continue;
-      }
-      if (!autograderTestResultsBySubmissionID.has(autograderTestResult.submission_id)) {
-        autograderTestResultsBySubmissionID.set(autograderTestResult.submission_id, []);
-      } else {
-        autograderTestResultsBySubmissionID.get(autograderTestResult.submission_id)!.push(autograderTestResult);
-      }
-    }
-  }
+  const autograderTestResultsBySubmissionID = include_autograder_test_results
+    ? groupBySubmissionId(autograder_test_results)
+    : new Map<number, GraderResultTest[]>();
+
+  const codeWalks = include_code_walks
+    ? await fetchCodeWalkReviewStates({
+        supabase,
+        assignment_id,
+        active_submission_ids: new Set(
+          latestSubmissionsWithGrades
+            .map((s) => s.activesubmissionid)
+            .filter((id): id is number => id !== null && id !== undefined)
+        )
+      })
+    : undefined;
 
   const exportRows: ExportRow[] = [];
   for (const submission of latestSubmissionsWithGrades) {
@@ -1665,7 +1982,7 @@ async function exportGrades({
         grader_sha: submission.grader_sha || "",
         grader_action_sha: submission.grader_action_sha || "",
         github_link: submission.repository
-          ? `https://github.com/${submission.repository}/commit/${submission.sha}`
+          ? repoWebUrl(repoHost, submission.repository, `/commit/${submission.sha}`)
           : undefined
       },
       rubricCheckIdToScore: submission.activesubmissionid
@@ -1673,7 +1990,18 @@ async function exportGrades({
         : new Map(),
       autograder_test_results: submission.activesubmissionid
         ? autograderTestResultsBySubmissionID.get(submission.activesubmissionid)
-        : []
+        : [],
+      code_walks: codeWalks?.rubrics.map((rubric) => ({
+        rubric_name: rubric.name,
+        column_prefix: codeWalkColumnPrefix(rubric, codeWalks.rubrics.length),
+        cell: codeWalkExportCell(
+          submission.activesubmissionid,
+          submission.activesubmissionid
+            ? codeWalks.reviews.get(`${rubric.id}:${submission.activesubmissionid}`)
+            : undefined,
+          (profile_id) => codeWalks.profileNames.get(profile_id) ?? profile_id
+        )
+      }))
     };
     exportRows.push(row);
   }
@@ -1710,6 +2038,14 @@ async function exportGrades({
         for (const rubricCheck of allRubricChecks) {
           record[rubricCheck.name] = row.rubricCheckIdToScore?.get(rubricCheck.id) ?? 0;
         }
+      }
+      for (const { column_prefix, cell } of row.code_walks ?? []) {
+        record[`${column_prefix}_status`] = cell.status;
+        record[`${column_prefix}_score`] = cell.score;
+        record[`${column_prefix}_released`] = cell.released;
+        record[`${column_prefix}_completed_by`] = cell.completed_by;
+        record[`${column_prefix}_completed_at`] = cell.completed_at;
+        record[`${column_prefix}_comment_authors`] = cell.comment_authors;
       }
       return record;
     });
@@ -1762,6 +2098,9 @@ async function exportGrades({
           };
         });
       }
+      if (row.code_walks) {
+        record.code_walks = row.code_walks.map(({ rubric_name, cell }) => ({ rubric_name, ...cell }));
+      }
       return record;
     });
     const json = JSON.stringify(jsonData, null, 2);
@@ -1776,12 +2115,16 @@ async function exportGrades({
 }
 
 function ExportGradesButton({ assignment_id, class_id }: { assignment_id: number; class_id: number }) {
+  const repoHost = useRepoWebHost(useAssignmentController().assignment.git_provider);
+  const errorRole = useStaffErrorRole();
   const supabase = useMemo(() => createClient(), []);
   const [includeScoreBreakdown, setIncludeScoreBreakdown] = useState(true);
   const [includeRubricChecks, setIncludeRubricChecks] = useState(true);
   const [includeRepoMetadata, setIncludeRepoMetadata] = useState(false);
   const [includeSubmissionMetadata, setIncludeSubmissionMetadata] = useState(false);
   const [includeAutograderTestResults, setIncludeAutograderTestResults] = useState(true);
+  const hasCodeWalk = Boolean(useRubric("code-walk"));
+  const [includeCodeWalks, setIncludeCodeWalks] = useState(true);
   const [isExporting, setIsExporting] = useState<null | "csv" | "json">(null);
 
   const handleExport = useCallback(
@@ -1790,6 +2133,7 @@ function ExportGradesButton({ assignment_id, class_id }: { assignment_id: number
       setIsExporting(mode);
       try {
         await exportGrades({
+          repoHost,
           assignment_id,
           class_id,
           supabase,
@@ -1798,6 +2142,7 @@ function ExportGradesButton({ assignment_id, class_id }: { assignment_id: number
           include_repo_metadata: includeRepoMetadata,
           include_submission_metadata: includeSubmissionMetadata,
           include_autograder_test_results: includeAutograderTestResults,
+          include_code_walks: hasCodeWalk && includeCodeWalks,
           mode
         });
       } catch (error) {
@@ -1805,16 +2150,20 @@ function ExportGradesButton({ assignment_id, class_id }: { assignment_id: number
         console.error("Error exporting grades:", error);
         toaster.error({
           title: "Error",
-          description: error instanceof Error ? error.message : "Unknown error occurred while exporting grades"
+          description: getUserFacingErrorMessage(error, { role: errorRole })
         });
       } finally {
         setIsExporting(null);
       }
     },
     [
+      errorRole,
       assignment_id,
       class_id,
+      repoHost,
+      hasCodeWalk,
       includeAutograderTestResults,
+      includeCodeWalks,
       includeRepoMetadata,
       includeRubricChecks,
       includeScoreBreakdown,
@@ -1873,6 +2222,15 @@ function ExportGradesButton({ assignment_id, class_id }: { assignment_id: number
               >
                 Include Submission Metadata
               </Checkbox>
+              {hasCodeWalk && (
+                <Checkbox
+                  checked={includeCodeWalks}
+                  disabled={isExporting !== null}
+                  onCheckedChange={(details) => setIncludeCodeWalks(details.checked === true)}
+                >
+                  Include Code Walk Status
+                </Checkbox>
+              )}
               <HStack w="100%" justifyContent="center" gap={2}>
                 <Button
                   size="sm"
@@ -1904,6 +2262,7 @@ function ExportGradesButton({ assignment_id, class_id }: { assignment_id: number
 }
 
 function DownloadAllButton() {
+  const errorRole = useStaffErrorRole();
   const { assignment_id, course_id } = useParams();
   const supabase = useMemo(() => createClient(), []);
   const [isDownloading, setIsDownloading] = useState(false);
@@ -2030,7 +2389,7 @@ function DownloadAllButton() {
       URL.revokeObjectURL(url);
       toaster.success({ title: "Download started", description: "Your ZIP is being downloaded." });
     } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
+      const message = getUserFacingErrorMessage(e, { role: errorRole });
       toaster.error({ title: "Unexpected error", description: message });
     } finally {
       setIsDownloading(false);

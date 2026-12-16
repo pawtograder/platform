@@ -7,7 +7,7 @@ import { PopoverArrow, PopoverBody, PopoverContent, PopoverRoot, PopoverTrigger 
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { useMentions } from "@/hooks/useMentions";
 import { useUserProfile } from "@/hooks/useUserProfiles";
-import { getStudentFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { getStudentFacingErrorMessage, getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { getLanguageFromFile, isTextFile } from "@/lib/utils";
 import { getCurrentCursorPosition } from "@/utils/cursorPosition";
 import { createClient } from "@/utils/supabase/client";
@@ -21,6 +21,7 @@ import { useCallback, useRef, useState } from "react";
 import { FaPaperclip, FaSmile, FaUserSecret } from "react-icons/fa";
 import { TbMathFunction } from "react-icons/tb";
 import { Checkbox } from "./checkbox";
+import { hideToolbarIcon } from "./md-editor-a11y";
 import GiphyPicker from "./giphy-picker";
 import { MentionDropdown } from "./mention-dropdown";
 import { toaster } from "./toaster";
@@ -303,7 +304,7 @@ export default function MessageInput(props: MessageInputProps) {
         } catch (error) {
           toaster.error({
             title: "Error reading file",
-            description: `Failed to read file content: ${error instanceof Error ? error.message : "Unknown error"}`
+            description: `Failed to read file content: ${getUserFacingErrorMessage(error)}`
           });
           return null;
         }
@@ -712,7 +713,9 @@ export default function MessageInput(props: MessageInputProps) {
             await onFileTransfer(event.clipboardData);
           }
         }}
+        commandsFilter={hideToolbarIcon}
         textareaProps={{
+          "aria-label": ariaLabel ?? placeholder ?? "Reply...",
           disabled: isSending || disabledProp,
           onKeyDown: handleKeyDown,
           onInput: (e) => {

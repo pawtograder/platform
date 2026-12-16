@@ -3,9 +3,11 @@
 import { useCourse } from "@/hooks/useCourseController";
 import { Box, Button, Heading, HStack, Icon, Link, List, PopoverTrigger, Text, VStack } from "@chakra-ui/react";
 import { createBrowserClient } from "@supabase/ssr";
+import { installFetchHook } from "@/lib/bugReport/fetchHook";
 import { BsGithub, BsInfoCircle } from "react-icons/bs";
 import { PopoverBody, PopoverContent, PopoverHeader, PopoverRoot } from "../ui/popover";
 import { useIdentity } from "@/hooks/useIdentities";
+import { useNeedsGitHubAccount } from "@/hooks/useNeedsGitHubAccount";
 import { useSearchParams } from "next/navigation";
 import { Alert } from "../ui/alert";
 function HelpDialog() {
@@ -57,7 +59,9 @@ function HelpDialog() {
     </PopoverRoot>
   );
 }
-export default function LinkAccount() {
+export default function LinkAccount({ assignmentGitProvider }: { assignmentGitProvider?: string | null } = {}) {
+  // Before the client captures `fetch`: the bug reporter's taint ingest listens through this hook.
+  installFetchHook();
   const supabase = createBrowserClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL || "",
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ""
@@ -65,9 +69,10 @@ export default function LinkAccount() {
   const course = useCourse();
   const { identities } = useIdentity();
   const searchParams = useSearchParams();
+  const needsGitHub = useNeedsGitHubAccount(assignmentGitProvider);
   const errorDescription = searchParams.get("error_description");
   const githubIdentity = identities?.find((identity) => identity.provider === "github");
-  if (!identities || githubIdentity) {
+  if (!identities || githubIdentity || !needsGitHub) {
     return null;
   }
   return (
@@ -87,9 +92,10 @@ export default function LinkAccount() {
           {errorDescription}
         </Alert>
       )}
-      <HStack alignItems="flex-start">
-        <VStack alignItems="flex-start" gap="0">
-          <HStack>
+      {/* Wraps so the sign-in button reflows below the text at narrow widths (WCAG 1.4.10). */}
+      <HStack alignItems="flex-start" flexWrap="wrap">
+        <VStack alignItems="flex-start" gap="0" minW={0}>
+          <HStack flexWrap="wrap">
             <Icon size="xl" as={BsGithub} /> <Heading size="lg">Connect to GitHub to access assignments</Heading>
           </HStack>
           <Text fontSize="sm">
@@ -109,10 +115,14 @@ export default function LinkAccount() {
           mr="0"
           colorPalette="green"
           onClick={async () => {
+            // Route through /auth/callback (not straight to the course page) so the first-login
+            // org-membership reconciliation runs for users who link GitHub from this banner; the
+            // callback then forwards to the course page via `next`.
+            const next = encodeURIComponent(`/course/${course.id}`);
             const { error } = await supabase.auth.linkIdentity({
               provider: "github",
               options: {
-                redirectTo: `${window.location.origin}/course/${course.id}`
+                redirectTo: `${window.location.origin}/auth/callback?next=${next}`
               }
             });
             if (error) {

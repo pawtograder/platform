@@ -20,6 +20,9 @@
 #     on s3.talos.ripley.cloud, with creds in pawtograder-s3.
 
 global:
+  # Activates staging-tier guard rails: refuses secrets.create and
+  # migrations.resetOnDrift at render time (see templates/validations.yaml).
+  environment: staging
   hostname: staging.pawtograder.net
   apiOnSeparateHost: true
   imageRegistry: ""
@@ -44,6 +47,34 @@ ingress:
   tls:
     enabled: true
     secretName: pawtograder-staging-tls
+
+# ----- A/B deployment channel: canary lane ----------------------------------
+# Standing canary channel served at canary.staging.pawtograder.net (its own web
+# + edge-functions build) against the SAME staging data plane. Courses opt in
+# via classes.deployment_channel='canary'; the stable web middleware then
+# redirects those courses here and shares the session cookie across the two
+# hosts. That redirect is baked into the stable image at build time from the
+# CHANNEL_HOST_SUFFIX Actions variable (set on the repo) — without it, stable
+# ignores channels and this lane is simply unreachable via redirect.
+#
+# Pin to a known-good canary tag, NOT canary-latest: the staging auto-deploy
+# (release-images.yml deploy-staging) runs `helm upgrade --wait`, which blocks
+# on these channel pods too, so a broken canary image would turn an ordinary
+# staging deploy red. Roll the canary forward by bumping this pin in a PR.
+channels:
+  - name: canary
+    web:
+      image:
+        tag: canary-055b7e2
+      replicas: 1
+    edgeFunctions:
+      image:
+        tag: canary-055b7e2
+      replicas: 1
+
+# Reflected *.staging.pawtograder.net wildcard cert (cert-manager Certificate
+# `staging-wildcard` in this namespace) — covers every channel host.
+channelWildcardTlsSecret: staging-wildcard-tls
 
 # Secrets come from ExternalSecrets synced out of OpenBao
 # (kv/apps/pawtograder-staging/*). Bootstrap with:
@@ -85,20 +116,57 @@ postgres:
       # maintenance_work_mem) without burning the whole node.
       memory: 16Gi
 
+  # WAL-G continuous archiving → PITR (recover to any second in the retention
+  # window, not just the nightly dump). Reuses pawtograder-s3 (Ceph at
+  # s3.talos.ripley.cloud); keep the walg prefix DISTINCT from the nightly-dump
+  # bucket path. See docs/operations/point-in-time-recovery.md.
+  walg:
+    enabled: true
+    s3Prefix: s3://pawtograder-staging-backups/walg
+    s3Endpoint: https://s3.talos.ripley.cloud
+    region: us-east-1
+    forcePathStyle: true
+    baseBackup:
+      intervalHours: 24
+    retention:
+      keepBackups: 8    # ~8 days of PITR window
+
+  # Streaming standby replica: warm failover target + read scaling. local-path
+  # is fine (own volume on another node); spreadAcrossNodes keeps it off the
+  # primary's node. Failover is MANUAL — see the PITR runbook.
+  replica:
+    enabled: true
+    replicas: 1
+    persistence:
+      storageClass: local-path
+      size: 100Gi
+
 # ----- Stateless tier: HA-ish, generous resource ceilings ------------------
 auth:
   external:
     github:
       enabled: true
       redirectUri: https://api.staging.pawtograder.net/auth/v1/callback
-    # Microsoft (Entra ID), multi-tenant — GoTrue uses the common endpoint,
-    # so any Microsoft account can sign in. Creds come from the
-    # pawtograder-web Secret keys AZURE_OAUTH_CLIENT_ID /
-    # AZURE_OAUTH_CLIENT_SECRET (synced from kv/apps/pawtograder-staging/web).
-    # Redirect URI registered in Azure:
-    #   https://api.staging.pawtograder.net/auth/v1/callback
+    # Microsoft (Entra ID). Creds come from the pawtograder-web Secret keys
+    # AZURE_OAUTH_CLIENT_ID / AZURE_OAUTH_CLIENT_SECRET, synced from
+    # kv/apps/pawtograder-staging/web — populate them with
+    # k8s/apps/pawtograder-staging/setup-azure.sh, which also registers the
+    # redirect URI expectation below and restarts auth.
+    #
+    # redirectUri is spelled out rather than left to the chart default because
+    # it has to match the Entra app registration's "Web" redirect URI
+    # character-for-character; having it in one visible place makes the two
+    # easy to diff when sign-in starts failing with AADSTS50011.
+    #
+    # `url` is intentionally unset: staging runs against the common endpoint so
+    # any Microsoft account can sign in, which is what we want for testing with
+    # non-NU accounts. The trade-off is that a non-Northeastern account gets no
+    # employeeId from Microsoft Graph, so user-fetch-azure-profile leaves
+    # sis_user_id NULL. To restrict staging to the NU directory, set
+    #   url: https://login.microsoftonline.com/<northeastern-tenant-id>
     azure:
       enabled: true
+      redirectUri: https://api.staging.pawtograder.net/auth/v1/callback
     # GitHub + Discord OAuth (sign-in / identity-linking). Client id+secret are
     # read from the pawtograder-web Secret as {GITHUB,DISCORD}_OAUTH_CLIENT_ID /
     # _CLIENT_SECRET (synced from kv/apps/pawtograder-staging/web). GitHub reuses
@@ -106,6 +174,16 @@ auth:
     # GitHub/Discord app side must include
     # https://api.staging.pawtograder.net/auth/v1/callback.
     discord:
+      enabled: true
+  oauthServer:
+    enabled: true
+    autoApproveFirstParty: true
+  # Pawtograder's email templates. Their links go straight to the app's token_hash pages
+  # (/auth/reset-password, /auth/confirm, /auth/accept-invitation, /auth/magic-link), which is
+  # the flow those pages implement. GoTrue's built-in templates go through /verify and land on
+  # paths the app doesn't serve, so password reset on staging ended at a 404.
+  mailer:
+    templates:
       enabled: true
   # Confirm signups via email (real round-trip) rather than auto-confirming.
   # Requires working SMTP below.
@@ -118,32 +196,15 @@ auth:
   smtp:
     enabled: true
     senderName: "Pawtograder Staging"
-    # NU blocks outbound SMTP submission ports from cluster pods, so GoTrue
-    # can't reach Postmark directly. This dedicated socat relay forwards to a
-    # campus LXC listener that tunnels out to Postmark via a residential-ISP
-    # tailscale exit-node (mirror of apps/zammad/smtp-relay.yaml, but that
-    # one's LXC port ends at Dreamhost — Postmark needs its own LXC listener).
-    #
-    # Wiring (see README "Deploying staging" → SMTP):
-    #   - LXC smtp-egress (CTID 101, 10.201.13.218): socat :1588 →
-    #     autossh ssh -L → orion (home, off-NU) → smtp.postmarkapp.com:587
-    #   - CoreDNS: rewrite smtp.postmarkapp.com → pawtograder-smtp-relay svc
-    #   - smtp Secret: SMTP_HOST=smtp.postmarkapp.com (real host, for cert)
+    # Direct to smtp.postmarkapp.com (SMTP_HOST/SMTP_PORT from the Secret).
+    # Until 2026-12-03 staging needed the socat relay (auth.smtp.relay) plus a
+    # CoreDNS rewrite and a campus LXC tunnel, because NU's DPI dropped
+    # multi-segment post-quantum STARTTLS ClientHellos. Re-tested 2026-12-03:
+    # direct PQ STARTTLS from pods to Postmark :587/:2525 succeeds, so the
+    # relay is off and the rewrite is gone. The chart template stays available
+    # (default off) in case the filter comes back.
     relay:
-      enabled: true
-      # Listen port must match the smtp Secret's SMTP_PORT — GoTrue dials
-      # SMTP_HOST:SMTP_PORT, the CoreDNS rewrite lands that on this relay,
-      # which forwards to the LXC listener (1588 → smtp.postmarkapp.com:587).
-      # Port per hop is independent; STARTTLS terminates at Postmark.
-      port: 2525
-      downstream: "10.201.13.218:1588"
-      # Root cause of the old breakage: NU's DPI on STARTTLS submission ports
-      # silently drops multi-segment (post-quantum, X25519MLKEM768) TLS
-      # ClientHellos — NOT Cilium, NOT MTU. Fixed by routing through the
-      # dedicated smtp-egress LXC which autossh-tunnels to orion (off-NU).
-      # See k8s/apps/cilium/INTERMITTENT-POD-EGRESS-LOSS.md.
-      # NOTE: 10.201.13.218 is currently a DHCP lease — set a UniFi reservation
-      # for CTID 101's MAC so this pointer doesn't break on lease renewal.
+      enabled: false
 
 rest:
   replicas: 3
@@ -165,7 +226,21 @@ edgeFunctions:
   # spreads ~1 request/isolate. Together: lifecycle (EarlyDrop) + isolation +
   # capacity = the supabase.com-style resilience.
   policy: per_request
-  maxParallelism: 16
+  # Edge-tier per-function metrics ON here. Chart default is false so the first
+  # production deploy of chart 0.3.18 is inert; staging is where the label shape,
+  # the cardinality delta and the memory behaviour actually get exercised before
+  # that gate is flipped in prod. Buckets inherit the chart default (top finite
+  # bucket 400s = worker.timeoutMs).
+  metrics:
+    enabled: true
+  # 8, not 16: under per_request this is the cap on concurrent isolates per pod, and each isolate is
+  # admitted with its own memory budget. maxParallelism x worker.memoryLimitMb is what the runtime
+  # will admit and nothing enforces it, so once it exceeds the container limit the kernel OOM-kills
+  # PID 1 and every in-flight request dies at once (Kong then reports 502). At 8 x 256 MiB against
+  # the 4Gi limit set below the budget is 50%, which leaves a burst somewhere to go; 16 would have
+  # admitted the whole limit. Keep maxParallelism, worker.memoryLimitMb and resources.limits.memory
+  # consistent if you change any of them.
+  maxParallelism: 8
   autoscaling:
     enabled: true
     minReplicas: 12
@@ -188,6 +263,30 @@ edgeFunctions:
   resources:
     requests: { cpu: "200m", memory: "512Mi" }
     limits:   { cpu: "2",    memory: "4Gi"   }
+  # Cap glibc's native-memory growth in edge-runtime, matching Khoury prod
+  # (2026-09-25). Pods grow at idle CPU until restarted: edge-runtime v1.74.0
+  # keeps host memory after each retired user worker (supabase/edge-runtime#719),
+  # and per_request retires one per request and per pg_cron poke. The process
+  # uses plain glibc malloc with no arena cap (up to 8 x cores), and each worker
+  # copies its 5-43Mi eszip into arena heaps once glibc's dynamic mmap threshold
+  # has climbed. In prod this took the fleet mean from ~1.1Gi at 1.5h (and 1.9Gi
+  # by 3 days) to a flat ~750-900Mi that tracks load, not age.
+  #   MALLOC_ARENA_MAX=2             bound the arena count
+  #   MALLOC_MMAP_THRESHOLD_=131072  fixed 128Ki threshold (also disables the
+  #                                  dynamic one), so eszip copies are mmapped
+  #                                  and returned to the OS on free
+  extraEnv:
+    - name: MALLOC_ARENA_MAX
+      value: "2"
+    - name: MALLOC_MMAP_THRESHOLD_
+      value: "131072"
+    # Links in notification email (APP_URL is a bare host: links are built as https://${APP_URL}/...)
+    # and in autograder check-run details (PAWTOGRADER_WEBAPP_URL is a full URL). Unset, enrollment
+    # and other emails linked to https://undefined/course/...
+    - name: APP_URL
+      value: staging.pawtograder.net
+    - name: PAWTOGRADER_WEBAPP_URL
+      value: https://staging.pawtograder.net
   envFromSecrets:
     - pawtograder-github-app
     - pawtograder-discord
@@ -196,8 +295,36 @@ edgeFunctions:
     - pawtograder-e2e
     # Edge functions read SENTRY_DSN for server-side error reporting
     # (_shared/HandlerUtils.ts). The secret also carries the frontend
-    # NEXT_PUBLIC_BUGSINK_* keys, which are inert in the Deno runtime.
+    # NEXT_PUBLIC_SENTRY_DSN key, which is inert in the Deno runtime.
     - pawtograder-sentry
+    # The same Secret GoTrue uses. Without it SMTP_HOST is simply unset in the functions
+    # environment, which is why notification email never sent: the processor read "no SMTP host"
+    # as "no work found" and deferred the queue indefinitely, with no error anywhere.
+    # Note this Secret provides SMTP_PASS and SMTP_ADMIN_EMAIL; emailTransportConfig.ts accepts
+    # those names as well as the older SMTP_PASSWORD / SMTP_FROM.
+    - pawtograder-smtp
+    # EXAM_VISION_PROVIDER and GOOGLE_API_KEY for exam OCR and template extraction
+    # (_shared/examVision.ts), which fail closed without them. Synced by the
+    # pawtograder-exam-vision ExternalSecret from kv/apps/pawtograder/exam-vision-staging.
+    - pawtograder-exam-vision
+    # FORGEJO_WEBHOOK_SECRET for forgejo-repo-webhook, which answers 500 without it. Needs a
+    # pawtograder-forgejo-webhook ExternalSecret syncing kv/apps/pawtograder/forgejo-webhook-staging
+    # (written by scripts/setup-openbao-edge-functions.sh --bundle forgejo-webhook); until then this
+    # entry is skipped, like any absent envFromSecrets name. envFrom is read at container start, so
+    # roll the edge-function Deployments once the Secret first exists. Not forgejo-staging, which
+    # holds Forgejo's own passwords.
+    - pawtograder-forgejo-webhook
+    # CODER_API_TOKEN, a Coder owner's token, for workspace-open and workspace-status, which answer
+    # 503 without it (CODER_URL comes from coder.coder.env). Needs a pawtograder-coder-api
+    # ExternalSecret syncing kv/apps/pawtograder/coder-api-staging (written by
+    # scripts/setup-openbao-edge-functions.sh --bundle coder-api); until then this entry is skipped,
+    # like any absent envFromSecrets name. envFrom is read at container start, so roll the
+    # edge-function Deployments once the Secret first exists. Not coder-staging, which holds Coder's
+    # own passwords.
+    - pawtograder-coder-api
+  email:
+    # Explicit, so missing SMTP config is a reported failure rather than a silent deferral.
+    enabled: "true"
   e2e:
     enabled: true
     mockGitHub: true
@@ -218,10 +345,30 @@ web:
     - pawtograder-canvas
     - pawtograder-llm
     - pawtograder-sentry
-  # Multiple web replicas → leader flag stays off; if you need workflow
-  # metrics on staging, drop web.replicas to 1 and flip this true (see
-  # values-preview.yaml for the pattern).
+  # ----- Skinning demo: staging runs as "PawtograderNext" --------------------
+  # Demonstrates the chart's deployment-skinning support. These plain env vars
+  # are read server-side by the web app at request time (lib/branding.ts), so
+  # the SAME ghcr.io/pawtograder/web image is re-branded with no rebuild. The
+  # teal accent + distinct name make staging instantly recognizable vs prod.
+  # Logos keep the bundled defaults here; point logoLight/logoDark at an
+  # absolute https:// URL to swap artwork too.
+  branding:
+    name: "PawtograderNext"
+    description: "PawtograderNext — the next generation of Pawtograder course operations"
+    tagline: "The next generation of your pawsome course companion"
+    colorPalette: "teal"
+  # Multiple web replicas → the single-pod leader flag stays off (the chart
+  # refuses it above 1 replica). values-preview.yaml shows that pattern, which
+  # is the right one for a 1-replica install.
   # workflowMetricsLeader: true
+  #
+  # Staging runs the DEDICATED leader instead, and is the only environment that
+  # exercises this path before production: a separate 1-replica Deployment on
+  # component `metrics-leader`, off every user-traffic path, with its own
+  # Service + ServiceMonitor. Everything unset here (placement, image, security
+  # context) is inherited from the web block above.
+  metricsLeader:
+    enabled: true
 
 migrations:
   image:
@@ -256,6 +403,14 @@ redis:
 
 # ----- Object storage: external S3 (Ceph at s3.talos.ripley.cloud) ----------
 storage:
+  # Staging trial of the CVE-2026-111497 (Node2Shell / HTTP2Shell) fix: the
+  # chart default v1.48.26 ships Node 24.14.1 with the vulnerable Brotli
+  # decoder; v1.84.23 is the first release on Node 24.22.1. No BREAKING
+  # sections in 1.49–1.84 and no new required env vars, but storage-api runs
+  # its own (forward-only) storage-schema migrations on boot. Promote to the
+  # chart default once staging has run clean on it.
+  image:
+    tag: "v1.84.23"
   backend: s3
   s3:
     endpoint: https://s3.talos.ripley.cloud
@@ -283,8 +438,37 @@ studio:
 # ----- Nightly Postgres backups to S3 ---------------------------------------
 backup:
   enabled: true
+  # Baked mc — see charts/pawtograder/images/backup/Dockerfile. Pin this rather
+  # than leaving the default (plain supabase/postgres), or every backup,
+  # backup-verify and restore-drill run falls back to fetching mc at runtime
+  # from a third party. That is the dependency that broke backups on
+  # 2026-09-12, when MinIO archived the open-source mc project and dl.min.io
+  # started returning 410 for every binary.
+  # Tag it like the other Pawtograder images (release version or <branch>-<sha>),
+  # NOT with the Postgres version — release-images.yml publishes this repo as
+  # backup:<version>. What tracks postgres.image.tag is the Dockerfile's FROM,
+  # so pg_dump still matches the server it dumps.
+  image:
+    repository: ghcr.io/pawtograder/backup
+    tag: staging-latest
+    # staging-latest FLOATS, and it is not literally ":latest", so the k8s
+    # default would be IfNotPresent — a node would keep its cached copy after
+    # release-images.yml moves the alias, and the nightly dump would silently
+    # run a stale image. The automated deploy pins staging-<sha> and does not
+    # need this; scripts/redeploy-staging.sh uses this file as-is and does.
+    pullPolicy: Always
   schedule: "0 4 * * *"
-  retentionDays: 14
+  retention:
+    dailyDays: 14
+    monthlyDays: 0
+    legacyRootDays: 14   # old retentionDays; 0 once the bucket root is empty
+  # Dump staging goes on ceph-rbd, NOT the local-path class postgres uses above.
+  # The chart falls back to postgres.persistence.storageClass when this is
+  # unset, and inheriting local-path here would stage the whole dump on the
+  # worker's NVMe — the node-filling failure mode the scratch volume exists to
+  # avoid. Staging's DB is small, so 20Gi is ample.
+  scratchSize: 20Gi
+  scratchStorageClass: ceph-rbd
   s3:
     endpoint: https://s3.talos.ripley.cloud
     region: us-east-1
@@ -309,3 +493,127 @@ backup:
 # unauthed (no METRICS_TOKEN set) and is the rate-limiting metrics source.
 monitoring:
   enabled: true
+  # Match the ripley kube-prometheus-stack release name so its ruleSelector
+  # picks up the PrometheusRule the chart ships (backup / ESO / cert alerts).
+  # kps on ripley uses an empty ruleSelector today (matches all), but set the
+  # label explicitly so it keeps working if that selector is ever tightened.
+  prometheusRules:
+    labels:
+      release: kps
+
+# ----- Forgejo and Coder (seed secrets first: scripts/setup-openbao-forgejo-coder.sh)
+forgejoCoderSecrets:
+  externalSecret:
+    enabled: true
+    forgejoPath: apps/pawtograder/forgejo-staging
+    coderPath: apps/pawtograder/coder-staging
+    # Not Ready (PawtograderExternalSecretNotReady fires) until scripts/setup-sso-clients.sh writes them.
+    forgejoOAuthPath: apps/pawtograder/forgejo-oauth-staging
+    coderOIDCPath: apps/pawtograder/coder-oidc-staging
+    # dispatcher_token / mirror_token of the forgejo-actions-bot site admin; scripts/setup-forgejo-runner-tokens.sh.
+    runnerPath: apps/pawtograder/forgejo-runner-staging
+    # The Pawtograder GitHub App's client id and secret, for Coder's external auth provider.
+    coderExternalAuthPath: apps/pawtograder/coder-external-auth-staging
+
+# Ripley's Cilium ignores plain NetworkPolicies; only its egressDeny is enforced.
+networkPolicy:
+  cilium:
+    enabled: true
+
+forgejo:
+  enabled: true
+  # Inferred, not yet confirmed with `forgejo admin auth list` on staging.
+  authSourceId: 1
+  # global.nodeSelector/tolerations don't reach subcharts.
+  nodeSelector: { tier: prod-staging }
+  tolerations:
+    - { key: tier, operator: Equal, value: prod-staging, effect: NoSchedule }
+  ingress:
+    hosts:
+      - host: git.staging.pawtograder.net
+        paths:
+          - path: /
+            pathType: Prefix
+    tls:
+      - secretName: staging-wildcard-tls
+        hosts: [git.staging.pawtograder.net]
+  gitea:
+    # "Sign in with Pawtograder". The init container adds or updates this source on every start, which
+    # needs pawtograder-forgejo-oauth (key, secret; synced from forgejoOAuthPath once
+    # scripts/setup-sso-clients.sh has run) and the discovery URL answering 200: Forgejo fetches it and
+    # the init container fails until it can. Adding the source this way, before Forgejo starts, is what
+    # makes the first sign-in send PKCE (README "Sign in with Pawtograder").
+    oauth:
+      - name: pawtograder
+        provider: openidConnect
+        existingSecret: pawtograder-forgejo-oauth
+        autoDiscoverUrl: https://api.staging.pawtograder.net/auth/v1/.well-known/openid-configuration
+        scopes: email profile
+    config:
+      oauth2_client:
+        # ENABLE_AUTO_REGISTRATION stays unset (off): sign-in reaches only provisioned accounts.
+        # The ID token has no preferred_username; userid names accounts after the GoTrue sub,
+        # where email would collide on the local part (alex@a.edu vs alex@b.edu).
+        USERNAME: userid
+        ACCOUNT_LINKING: disabled
+
+forgejoRunner:
+  enabled: true
+  # Not pawtograder-staging-workspaces: the dispatcher's Role there could mount workspace Secrets.
+  jobNamespace: pawtograder-staging-actions
+  image:
+    repository: ghcr.io/pawtograder/forgejo-runner
+    tag: staging-latest # deploy-staging pins this to the build's tag
+  capacity: 2
+  dispatcher:
+    # Site admin token (write:admin): course orgs aren't fixed yet. Both token Secrets sync from
+    # forgejoCoderSecrets.externalSecret.runnerPath (scripts/setup-forgejo-runner-tokens.sh).
+    tokenSecret: pawtograder-forgejo-runner-token
+  actions:
+    # Scopes: write:organization,write:repository.
+    tokenSecret: pawtograder-forgejo-mirror-token
+
+coder:
+  enabled: true
+  oidc:
+    enabled: true
+  externalAuth:
+    github:
+      enabled: true
+  coder:
+    nodeSelector: { tier: prod-staging }
+    tolerations:
+      - { key: tier, operator: Equal, value: prod-staging, effect: NoSchedule }
+    env:
+      - name: CODER_PG_CONNECTION_URL
+        value: postgres://coder@pawtograder-postgres:5432/coder?sslmode=disable
+      - name: CODER_ACCESS_URL
+        value: https://coder.staging.pawtograder.net
+      # Workspace apps run student code, so they get their own zone: staging session cookies are
+      # scoped to .staging.pawtograder.net (utils/channels.ts) and aren't HttpOnly. Holds only while no
+      # environment scopes cookies to bare .pawtograder.net; prod must keep host-only or own-subdomain cookies.
+      - name: CODER_WILDCARD_ACCESS_URL
+        value: "*.workspaces-staging.pawtograder.net"
+    ingress:
+      host: coder.staging.pawtograder.net
+      wildcardHost: "*.workspaces-staging.pawtograder.net"
+      tls:
+        enable: true
+        secretName: staging-wildcard-tls
+        wildcardSecretName: workspaces-staging-wildcard-tls
+    serviceAccount:
+      # No Role in pawtograder-staging: pod-create there can read every staging secret.
+      workspacePerms: false
+      workspaceNamespaces:
+        - name: pawtograder-staging-workspaces
+          workspacePerms: true
+
+coderBootstrap:
+  workspaceNamespace: pawtograder-staging-workspaces
+  workspaces:
+    # The chart's default resolves to coder-workspace:<appVersion>, and a source install's appVersion
+    # (0.0.1) isn't published. release-images.yml builds images/coder-workspace on every staging push;
+    # deploy-staging pins the exact staging-<sha>, and this default is what redeploy-staging.sh uses.
+    image: ghcr.io/pawtograder/coder-workspace:staging-latest
+    # staging-latest floats, so a node's cached copy would go stale under IfNotPresent (as with backup above).
+    imagePullPolicy: Always

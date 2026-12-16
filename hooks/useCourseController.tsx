@@ -3,6 +3,7 @@
 import { toaster } from "@/components/ui/toaster";
 import { ClassRealTimeController } from "@/lib/ClassRealTimeController";
 import { isDiscussionTeaserVisibleToStudent } from "@/lib/viewAsStudentDataMask";
+import { calculateLabBasedDueDate } from "@/lib/labDueDate";
 import { useViewAsStudentDataMask } from "@/hooks/useViewAsStudentDataMask";
 import TableController, {
   useFindTableControllerValue,
@@ -26,7 +27,6 @@ import {
   HelpRequestWatcher,
   LabSection,
   LabSectionMeeting,
-  Notification,
   Tag,
   UserProfile,
   UserRoleWithUser,
@@ -44,6 +44,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { useRouter } from "next/navigation";
 import useAuthState from "./useAuthState";
 import { useClassProfiles, useIsReadOnly } from "./useClassProfiles";
+import { useCourseNotificationsQuery } from "./useCourseNotificationsQuery";
 
 const CourseContext = createContext<Course | null>(null);
 import { DiscussionThreadReadWithAllDescendants } from "./useDiscussionThreadRootController";
@@ -56,6 +57,38 @@ export function useAssignmentGroupWithMembers({
   const { assignmentGroupsWithMembers } = useCourseController();
   const assignmentGroup = useTableControllerValueById(assignmentGroupsWithMembers, assignment_group_id);
   return assignmentGroup;
+}
+
+/**
+ * The group row plus an explicit `loaded` flag.
+ *
+ * `useAssignmentGroupWithMembers` returns `undefined` both while the row is loading and when it
+ * genuinely does not exist, so a caller that branches on "no members" cannot tell the two apart.
+ * In rubric grading that ambiguity is dangerous: with an unknown membership the per-student
+ * completion check silently degrades to "any one member's comment counts for the whole group",
+ * which shows an all-clear on a review that has barely been graded.
+ *
+ * `assignmentGroupsWithMembers` is a full-list controller with members embedded in each row, so
+ * once it is ready a present row is authoritative and an absent row is authoritatively absent.
+ */
+export function useAssignmentGroupWithMembersLoadState({
+  assignment_group_id
+}: {
+  assignment_group_id: number | null | undefined;
+}): { group: ReturnType<typeof useAssignmentGroupWithMembers>; loaded: boolean } {
+  const { assignmentGroupsWithMembers } = useCourseController();
+  const ready = useIsTableControllerReady(assignmentGroupsWithMembers);
+  const group = useTableControllerValueById(assignmentGroupsWithMembers, assignment_group_id);
+  // A solo submission has nothing to wait for.
+  if (assignment_group_id == null) {
+    return { group: undefined, loaded: true };
+  }
+  // `ready` alone, deliberately. Folding `group !== undefined` in here would contradict the
+  // paragraph above: a group id that does not resolve — deleted group, row not visible under this
+  // grader's RLS — would report "still loading" forever, and every caller that gates on it would
+  // wait for a row that is never coming. `loaded` answers "has the list settled?"; whether the row
+  // exists is a separate question the caller can already see from `group`.
+  return { group, loaded: ready };
 }
 export function useAssignmentGroupForUser({ assignment_id }: { assignment_id: number }) {
   const { assignmentGroupsWithMembers } = useCourseController();
@@ -579,6 +612,9 @@ export class CourseController {
   private _labSectionLeaders?: TableController<"lab_section_leaders">;
   private _classSections?: TableController<"class_sections">;
   private _profiles?: TableController<"profiles">;
+  private _classRoles?: TableController<"class_roles">;
+  private _roleCapabilities?: TableController<"role_capabilities", "*, class_roles!inner(class_id)">;
+  private _capabilities?: TableController<"capabilities">;
   private _userRolesWithProfiles?: TableController<
     "user_roles",
     "*, profiles!private_profile_id(*, assignment_groups_members!assignment_groups_members_profile_id_fkey(*)), users(*)"
@@ -938,6 +974,48 @@ export class CourseController {
       });
     }
     return this._classSections;
+  }
+
+  get classRoles() {
+    return (this._classRoles ??= new TableController({
+      onError: () =>
+        toaster.error({ title: "Staff roles could not be refreshed", description: "Reload the page to try again." }),
+      client: this.client,
+      table: "class_roles",
+      query: this.client.from("class_roles").select("*").eq("class_id", this.courseId),
+      classRealTimeController: this.classRealTimeController,
+      realtimeFilter: { class_id: this.courseId },
+      enableAutoRefetch: true
+    }));
+  }
+
+  get roleCapabilities() {
+    return (this._roleCapabilities ??= new TableController({
+      onError: () =>
+        toaster.error({ title: "Staff roles could not be refreshed", description: "Reload the page to try again." }),
+      client: this.client,
+      table: "role_capabilities",
+      keyColumns: ["role_id", "capability"],
+      query: this.client
+        .from("role_capabilities")
+        .select("*, class_roles!inner(class_id)")
+        .eq("class_roles.class_id", this.courseId),
+      selectForSingleRow: "*, class_roles!inner(class_id)",
+      classRealTimeController: this.classRealTimeController,
+      // The staff channel scopes row broadcasts to this course; payloads have no class_id.
+      enableAutoRefetch: true
+    }));
+  }
+
+  get capabilities() {
+    return (this._capabilities ??= new TableController({
+      onError: () =>
+        toaster.error({ title: "Staff roles could not be refreshed", description: "Reload the page to try again." }),
+      client: this.client,
+      table: "capabilities",
+      keyColumns: ["name"],
+      query: this.client.from("capabilities").select("*")
+    }));
   }
 
   get userRolesWithProfiles(): TableController<
@@ -1596,7 +1674,10 @@ export class CourseController {
     if (!studentPrivateProfileId && !labSectionIdOverride) {
       throw new Error("No student private profile ID or lab section ID override provided");
     }
-    if (!assignment.minutes_due_after_lab) {
+    // `== null`, not a falsy check: `minutes_due_after_lab = 0` means "due exactly at the end of
+    // lab", and calculate_effective_due_date only falls back when the column is NULL. A falsy
+    // check sent zero-offset assignments to the plain due date, a whole meeting cycle later.
+    if (assignment.minutes_due_after_lab == null) {
       return new Date(assignment.due_date);
     }
 
@@ -1611,30 +1692,23 @@ export class CourseController {
       throw new Error("Lab section not found");
     }
 
-    // Find the most recent lab section meeting before the assignment's original due date
+    // Find the most recent lab section meeting that has ENDED by the assignment's original due
+    // date. Delegated to lib/labDueDate so this agrees with calculate_effective_due_date, with
+    // useAssignmentDueDate below, and with the assignment form's preview -- the date-only string
+    // comparison this used to do dropped a meeting that ended before a late-in-the-day deadline.
     const assignmentDueDate = new Date(assignment.due_date);
-    // Convert assignment due date to YYYY-MM-DD string for date-only comparison
-    const assignmentDueDateStr = `${assignmentDueDate.getFullYear()}-${String(assignmentDueDate.getMonth() + 1).padStart(2, "0")}-${String(assignmentDueDate.getDate()).padStart(2, "0")}`;
     const labMeetingResult = this.labSectionMeetings.list();
-    const relevantMeetings = labMeetingResult.data
-      .filter(
-        (meeting) =>
-          meeting.lab_section_id === labSectionId && !meeting.cancelled && meeting.meeting_date < assignmentDueDateStr
-      )
-      .sort((a, b) => b.meeting_date.localeCompare(a.meeting_date));
+    const effectiveDueDate = calculateLabBasedDueDate({
+      meetings: labMeetingResult.data.filter((meeting) => meeting.lab_section_id === labSectionId),
+      endTime: labSection.end_time,
+      timeZone: this.course.time_zone ?? "America/New_York",
+      assignmentDueDate,
+      minutesDueAfterLab: assignment.minutes_due_after_lab
+    });
 
-    if (relevantMeetings.length === 0) {
+    if (!effectiveDueDate) {
       return new Date(assignment.due_date);
     }
-
-    // Calculate lab-based due date
-    const mostRecentLabMeeting = relevantMeetings[0];
-    const labMeetingDate = new TZDate(
-      mostRecentLabMeeting.meeting_date + "T" + labSection.end_time,
-      this.course.time_zone ?? "America/New_York"
-    );
-
-    const effectiveDueDate = addMinutes(labMeetingDate, assignment.minutes_due_after_lab);
 
     return effectiveDueDate;
   }
@@ -1643,6 +1717,9 @@ export class CourseController {
   get isDataLoaded() {
     // Consider only instantiated controllers to avoid triggering lazy creation
     const createdControllers: Array<
+      | TableController<"class_roles">
+      | TableController<"role_capabilities", "*, class_roles!inner(class_id)">
+      | TableController<"capabilities">
       | TableController<"profiles">
       | TableController<"discussion_threads">
       | TableController<"discussion_thread_read_status">
@@ -1663,6 +1740,9 @@ export class CourseController {
         >
     > = [];
     if (this._profiles) createdControllers.push(this._profiles);
+    if (this._classRoles) createdControllers.push(this._classRoles);
+    if (this._roleCapabilities) createdControllers.push(this._roleCapabilities);
+    if (this._capabilities) createdControllers.push(this._capabilities);
     if (this._userRolesWithProfiles) createdControllers.push(this._userRolesWithProfiles);
     if (this._discussionThreadTeasers) createdControllers.push(this._discussionThreadTeasers);
     if (this._discussionThreadReadStatus) createdControllers.push(this._discussionThreadReadStatus);
@@ -1680,6 +1760,9 @@ export class CourseController {
 
   // Close method to clean up TableController instances
   close(): void {
+    this._classRoles?.close();
+    this._roleCapabilities?.close();
+    this._capabilities?.close();
     this._profiles?.close();
     this._userRolesWithProfiles?.close();
     this._discussionThreadTeasers?.close();
@@ -1752,38 +1835,7 @@ function CourseControllerProviderImpl({ controller }: { controller: CourseContro
   const { user } = useAuthState();
   const isReadOnly = useIsReadOnly();
 
-  // Skip the user_id-keyed fetch entirely in view-as: the rows would be the masquerading
-  // instructor's, not the student's. useNotifications already returns [] when read-only,
-  // but not fetching here also avoids pushing the instructor's inbox into the controller's
-  // generic-data store where other surfaces might pick it up.
-  const { data: notifications } = useList<Notification>({
-    resource: "notifications",
-    filters: [{ field: "user_id", operator: "eq", value: user?.id }],
-    // liveMode: "manual",
-    queryOptions: {
-      staleTime: Infinity,
-      cacheTime: Infinity,
-      enabled: !!user?.id && !isReadOnly
-    },
-    pagination: {
-      pageSize: 1000
-    },
-    onLiveEvent: (event) => {
-      if (isReadOnly) return;
-      controller.handleGenericDataEvent("notifications", event);
-    },
-    sorters: [
-      { field: "viewed_at", order: "desc" },
-      { field: "created_at", order: "desc" }
-    ]
-  });
-  useEffect(() => {
-    controller.registerGenericDataType("notifications", (item: Notification) => item.id);
-    if (isReadOnly) return;
-    if (notifications?.data) {
-      controller.setGeneric("notifications", notifications.data);
-    }
-  }, [controller, notifications?.data, isReadOnly]);
+  useCourseNotificationsQuery(controller, user?.id, isReadOnly);
 
   const { data: threadWatches } = useList<DiscussionThreadWatcher>({
     resource: "discussion_thread_watchers",
@@ -2023,34 +2075,22 @@ export function useAssignmentDueDate(
 
       if (labSectionId) {
         const labSection = labSections.find((section) => section.id === labSectionId);
-        if (labSection) {
-          // Find the most recent lab section meeting before the assignment's original due date
+        if (labSection && assignment.minutes_due_after_lab !== null) {
+          // Find the most recent lab section meeting that has ENDED by the assignment's original
+          // due date. Delegated to lib/labDueDate so this agrees with
+          // calculate_effective_due_date: filtering on the meeting's calendar date instead of its
+          // end timestamp used to select a lab that had not finished yet, showing a deadline a
+          // whole meeting cycle later than the one submission enforcement applies.
           const assignmentDueDate = new Date(assignment.due_date);
-          const relevantMeetings = labSectionMeetings
-            .filter(
-              (meeting) =>
-                meeting.lab_section_id === labSectionId &&
-                !meeting.cancelled &&
-                new Date(meeting.meeting_date) < assignmentDueDate
-            )
-            .sort((a, b) => new Date(b.meeting_date).getTime() - new Date(a.meeting_date).getTime());
-
-          if (relevantMeetings.length > 0 && assignment.minutes_due_after_lab !== null) {
-            // Calculate lab-based due date
-            const mostRecentLabMeeting = relevantMeetings[0];
-            const nonTZDate = new Date(mostRecentLabMeeting.meeting_date + "T" + labSection.end_time);
-
-            const labMeetingDate = new TZDate(
-              nonTZDate.getFullYear(),
-              nonTZDate.getMonth(),
-              nonTZDate.getDate(),
-              nonTZDate.getHours(),
-              nonTZDate.getMinutes(),
-              time_zone
-            );
-
-            // Add the minutes offset to the lab meeting date
-            effectiveDueDate = addMinutes(labMeetingDate, assignment.minutes_due_after_lab);
+          const labBasedDueDate = calculateLabBasedDueDate({
+            meetings: labSectionMeetings.filter((meeting) => meeting.lab_section_id === labSectionId),
+            endTime: labSection.end_time,
+            timeZone: time_zone,
+            assignmentDueDate,
+            minutesDueAfterLab: assignment.minutes_due_after_lab
+          });
+          if (labBasedDueDate) {
+            effectiveDueDate = new TZDate(labBasedDueDate, time_zone);
           }
         }
       }
@@ -2658,9 +2698,12 @@ export function useSurvey(surveyId: string | undefined) {
  */
 export function usePublishedSurveys() {
   const controller = useCourseController();
+  const { courseId } = controller;
+  // The controller's fetch by ID has no class filter, so it can hold a row from another of the student's courses.
   const predicate = useCallback(
-    (survey: Database["public"]["Tables"]["surveys"]["Row"]) => survey.status === "published" && !survey.deleted_at,
-    []
+    (survey: Database["public"]["Tables"]["surveys"]["Row"]) =>
+      survey.class_id === courseId && survey.status === "published" && !survey.deleted_at,
+    [courseId]
   );
   const surveys = useListTableControllerValues(controller.surveys, predicate);
   const isLoading = !controller.surveys.ready;
@@ -2702,7 +2745,10 @@ export function useSurveyResponses(surveyId: string | undefined) {
         .eq("is_submitted", true)
         .is("deleted_at", null),
       classRealTimeController: controller.classRealTimeController,
-      realtimeFilter: { survey_id: surveyId }
+      // Must select the same rows as the query above. Every survey autosaves drafts as the student
+      // types, and each write is broadcast to staff, so a survey_id-only filter listed drafts live.
+      // It also kept a response listed after it was soft-deleted, which arrives as an update.
+      realtimeFilter: (row) => row.survey_id === surveyId && row.is_submitted === true && row.deleted_at == null
     });
 
     // Get profiles for joining response data

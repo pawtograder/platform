@@ -1,6 +1,7 @@
 "use client";
 
-import { Box, Heading, HStack, Icon, Text, VStack } from "@chakra-ui/react";
+import { SpokenValue } from "@/components/ui/spoken-value";
+import { Box, Heading, HStack, Icon, Text, VisuallyHidden, VStack } from "@chakra-ui/react";
 import { ChevronDown, ChevronRight, Lock } from "lucide-react";
 import { FaCheck, FaTimes } from "react-icons/fa";
 import { useMemo, useState } from "react";
@@ -11,6 +12,7 @@ import { TestResultOutput } from "@/components/submission-results/TestResultOutp
 import { GenericBuildError } from "@/components/submission-results/GenericBuildError";
 import type { ErrorPinMatch } from "@/hooks/useErrorPinMatches";
 import type { GraderResultTestExtraData, SubmissionWithGraderResultsAndErrors } from "@/utils/supabase/DatabaseTypes";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 
 export type AutograderSectionProps = {
   graderResults: SubmissionWithGraderResultsAndErrors["grader_results"] | null;
@@ -84,14 +86,25 @@ function TestRow({
         ) : (
           <Box w="12px" flexShrink={0} />
         )}
-        <Icon as={passed ? FaCheck : FaTimes} color={passed ? "green.solid" : "red.solid"} boxSize={3} flexShrink={0} />
+        <Icon
+          as={passed ? FaCheck : FaTimes}
+          color={passed ? "green.solid" : "red.solid"}
+          boxSize={3}
+          flexShrink={0}
+          aria-hidden="true"
+        />
+        <VisuallyHidden>{passed ? "Passed:" : "Failed:"}</VisuallyHidden>
         <Text fontSize="sm" wordBreak="break-word">
           {test.name}
         </Text>
       </HStack>
-      <Text fontSize="sm" color="fg.muted" flexShrink={0}>
-        {test.score ?? 0}/{test.max_score ?? 0}
-      </Text>
+      <ReportBlock>
+        <Text fontSize="sm" color="fg.muted" flexShrink={0}>
+          <SpokenValue spoken={`${test.score ?? 0} of ${test.max_score ?? 0} points`}>
+            {test.score ?? 0}/{test.max_score ?? 0}
+          </SpokenValue>
+        </Text>
+      </ReportBlock>
     </HStack>
   );
 
@@ -181,9 +194,11 @@ export default function AutograderSection({
                 Only failing
               </Switch>
             )}
-            <Text fontWeight="semibold" fontSize="sm">
-              {graderResults.score ?? 0} / {graderResults.max_score ?? 0}
-            </Text>
+            <ReportBlock>
+              <Text fontWeight="semibold" fontSize="sm">
+                {graderResults.score ?? 0} / {graderResults.max_score ?? 0}
+              </Text>
+            </ReportBlock>
           </HStack>
         </HStack>
 

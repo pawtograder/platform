@@ -43,6 +43,7 @@ export type GraderResultTestExtraData = {
 
 export type GraderResultTestsHintFeedback = Database["public"]["Tables"]["grader_result_tests_hint_feedback"]["Row"];
 export type Assignment = Database["public"]["Tables"]["assignments"]["Row"];
+export type SubmissionPrLink = Database["public"]["Tables"]["submission_pr_links"]["Row"];
 
 export type AssignmentWithRubricsAndReferences = GetResult<
   Database["public"],
@@ -58,6 +59,22 @@ export type ActiveSubmissionsWithGradesForAssignment =
     id: number;
     /** Present on `submissions_with_grades_for_assignment_nice` when group mentors exist. */
     assignment_group_mentor_name?: string | null;
+    /**
+     * Present on `submissions_with_grades_for_assignment_nice`. The group id for a grouped
+     * student, else null. Used to target a stub submission when the student/group has no
+     * active submission (`activesubmissionid` is null).
+     */
+    assignment_group_id?: number | null;
+    /** Present on `submissions_with_grades_for_assignment_nice`: instructor-created placeholder stub. */
+    is_placeholder?: boolean | null;
+    /**
+     * Present on `submissions_with_grades_for_assignment_nice`: the active submission's code-walk
+     * reviews. The count is 0 and the booleans are null when there are none; with several code-walk
+     * rubrics, a boolean is true only when it holds for all of them.
+     */
+    code_walk_review_count?: number | null;
+    code_walk_completed?: boolean | null;
+    code_walk_released?: boolean | null;
   };
 export type ActiveSubmissionsWithRegressionTestResults =
   Database["public"]["Views"]["submissions_with_grades_for_assignment_and_regression_test"]["Row"] & {
@@ -442,6 +459,14 @@ export type HelpRequestModeration = GetResult<
   "*"
 >;
 
+export type HelpRequestEscalation = GetResult<
+  Database["public"],
+  Database["public"]["Tables"]["help_request_escalations"]["Row"],
+  "help_request_escalations",
+  Database["public"]["Tables"]["help_request_escalations"]["Relationships"],
+  "*"
+>;
+
 export type HelpRequestFeedback = GetResult<
   Database["public"],
   Database["public"]["Tables"]["help_request_feedback"]["Row"],
@@ -796,6 +821,7 @@ export type YmlRubricPartType = Omit<
   | "assignment_id"
   | "is_individual_grading"
   | "is_assign_to_student"
+  | "exam_question_id"
 > & {
   criteria: YmlRubricCriteriaType[];
   id?: number;
@@ -818,6 +844,7 @@ export type YmlRubricCriteriaType = Omit<
   | "max_checks_per_submission"
   | "min_checks_per_submission"
   | "total_points"
+  | "exam_question_id"
 > & {
   checks: YmlRubricChecksType[];
   id?: number;
@@ -846,6 +873,7 @@ export type YmlRubricChecksType = Omit<
   | "data"
   | "kpi_category"
   | "references"
+  | "exam_question_id"
 > & {
   id?: number;
   description?: string;
@@ -930,6 +958,8 @@ export type GradebookColumnWithEntries = Omit<_GradebookColumnWithEntries, "depe
 };
 export type Gradebook = Database["public"]["Tables"]["gradebooks"]["Row"];
 export type GradebookColumn = Database["public"]["Tables"]["gradebook_columns"]["Row"];
+export type GradebookColumnGroup = Database["public"]["Tables"]["gradebook_column_groups"]["Row"];
+export type GradebookTopic = Database["public"]["Tables"]["gradebook_topics"]["Row"];
 export type GradebookColumnStudent = Database["public"]["Tables"]["gradebook_column_students"]["Row"];
 
 /**

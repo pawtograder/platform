@@ -23,8 +23,33 @@ export {
 } from "@/lib/rubric/points";
 export type { AssignToStudentPartSummary, RubricPointsBreakdown } from "@/lib/rubric/points";
 export {
+  NEGATIVE_POINTS_REJECTED_MESSAGE,
   NEGATIVE_POINTS_WARNING_MESSAGE,
+  NegativePointsError,
   normalizePointValue,
   sanitizeHydratedRubricPoints,
   type PointsValidationWarning
 } from "@/lib/rubric/pointsSanitize";
+export {
+  buildSubmissionHref,
+  computeDeletionTotals,
+  extractActiveItemKeys,
+  findRemovedRubricCheckIds,
+  formatCommentLocation,
+  formatDeletedChecksCsv,
+  formatFullDeletionReportMarkdown,
+  formatGraderFollowUpMessage,
+  groupDeletionsByGrader,
+  parseDeletedRubricChecksReport,
+  parseRubricCheckDeletionPreview,
+  type DeletedRubricChecksReport,
+  type DeletionImpactTotals,
+  type GraderFollowUpGroup,
+  type GraderFollowUpItem,
+  type RubricCheckBareRegradeRequest,
+  type RubricCheckCommentApplication,
+  type RubricCheckCommentType,
+  type RubricCheckDeletionImpact,
+  type RubricCheckDeletionPreview,
+  type RubricSaveWithReportResponse
+} from "@/lib/rubric/deletionReport";

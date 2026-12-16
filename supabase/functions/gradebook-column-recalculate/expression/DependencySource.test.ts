@@ -1,5 +1,5 @@
 import { assertEquals } from "jsr:@std/assert@^1";
-import { assignmentRoundReleased } from "./DependencySource.ts";
+import { assignmentRoundReleased } from "./shared.ts";
 
 // assignment_released() reports a round released exactly when the student-visible (public) score
 // for that round is present. Unreleased rounds are omitted from scores_by_round_public.

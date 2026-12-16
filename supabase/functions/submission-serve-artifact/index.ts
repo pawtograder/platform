@@ -4,6 +4,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { Open as openZip } from "npm:unzipper";
 import { assertUserIsInCourse, SecurityError, UserVisibleError } from "../_shared/HandlerUtils.ts";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
+import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -186,7 +187,12 @@ const handleAuthRequest = async (req: Request): Promise<Response> => {
   const requestUrl = new URL(req.url);
   const baseUrl = `https://${requestUrl.host}/functions/v1/submission-serve-artifact`;
   const artifactUrl = `${baseUrl}/${jwt}/`;
-  console.log("Artifact URL", artifactUrl);
+  // Not the URL: the JWT in its path is a bearer credential for this submission's artifacts.
+  console.log("Artifact URL issued", {
+    courseId,
+    submissionId: accessToken.submissionId,
+    artifactId: accessToken.artifactId
+  });
 
   return new Response(JSON.stringify({ url: artifactUrl }), {
     status: 200,
@@ -243,7 +249,8 @@ const getArtifactZip = async (
 
   const adminSupabase = createClient<Database>(
     Deno.env.get("SUPABASE_URL")!,
-    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+    { auth: REQUEST_SCOPED_AUTH_OPTIONS }
   );
 
   const artifactKey = `classes/${classId}/profiles/${profileId}/submissions/${submissionId}/${artifactId}`;

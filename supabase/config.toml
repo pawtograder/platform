@@ -92,6 +92,12 @@ public = false
 [storage.buckets.uploads]
 public = true
 
+[storage.buckets.exam-templates]
+public = false
+
+[storage.buckets.exam-scans]
+public = false
+
 # Uncomment to configure local storage buckets
 # [storage.buckets.images]
 # public = false
@@ -124,6 +130,11 @@ minimum_password_length = 6
 # Passwords that do not meet the following requirements will be rejected as weak. Supported values
 # are: `letters_digits`, `lower_upper_letters_digits`, `lower_upper_letters_digits_symbols`
 password_requirements = ""
+
+[auth.oauth_server]
+enabled = true
+authorization_url_path = "/oauth/consent"
+allow_dynamic_registration = false
 
 [auth.email]
 # Allow/disallow new user signups via email to your project.
@@ -304,6 +315,13 @@ entrypoint = "./functions/github-repo-webhook/index.ts"
 # For example, if you want to serve static HTML pages in your function:
 # static_files = [ "./functions/github-repo-webhook/*.html" ]
 
+[functions.forgejo-repo-webhook]
+enabled = true
+# Authenticated by the hook's HMAC signature (FORGEJO_WEBHOOK_SECRET), not a JWT.
+verify_jwt = false
+import_map = "./functions/forgejo-repo-webhook/deno.json"
+entrypoint = "./functions/forgejo-repo-webhook/index.ts"
+
 [functions.github-repo-configure-webhook]
 enabled = true
 verify_jwt = false
@@ -314,6 +332,22 @@ entrypoint = "./functions/github-repo-configure-webhook/index.ts"
 # Specifies static files to be bundled with the function. Supports glob patterns.
 # For example, if you want to serve static HTML pages in your function:
 # static_files = [ "./functions/github-repo-configure-webhook/*.html" ]
+
+[functions.github-check-app-installation]
+enabled = true
+verify_jwt = false
+import_map = "./functions/github-check-app-installation/deno.json"
+# Uncomment to specify a custom file path to the entrypoint.
+# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
+entrypoint = "./functions/github-check-app-installation/index.ts"
+
+[functions.pr-link-confirm]
+enabled = true
+verify_jwt = false
+import_map = "./functions/pr-link-confirm/deno.json"
+# Uncomment to specify a custom file path to the entrypoint.
+# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
+entrypoint = "./functions/pr-link-confirm/index.ts"
 
 [functions.autograder-create-repos-for-student]
 enabled = true
@@ -381,6 +415,12 @@ entrypoint = "./functions/assignment-create-all-repos/index.ts"
 # For example, if you want to serve static HTML pages in your function:
 # static_files = [ "./functions/assignment-create-all-repos/*.html" ]
 
+[functions.list-github-orgs]
+enabled = true
+verify_jwt = false
+import_map = "./functions/list-github-orgs/deno.json"
+entrypoint = "./functions/list-github-orgs/index.ts"
+
 [functions.enrollments-add]
 enabled = true
 verify_jwt = false
@@ -424,6 +464,17 @@ entrypoint = "./functions/repository-get-file/index.ts"
 # Specifies static files to be bundled with the function. Supports glob patterns.
 # For example, if you want to serve static HTML pages in your function:
 # static_files = [ "./functions/repository-get-file/*.html" ]
+
+[functions.repository-write-file]
+enabled = true
+verify_jwt = false
+import_map = "./functions/repository-write-file/deno.json"
+# Uncomment to specify a custom file path to the entrypoint.
+# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
+entrypoint = "./functions/repository-write-file/index.ts"
+# Specifies static files to be bundled with the function. Supports glob patterns.
+# For example, if you want to serve static HTML pages in your function:
+# static_files = [ "./functions/repository-write-file/*.html" ]
 
 [functions.live-meeting-end]
 enabled = true
@@ -632,6 +683,17 @@ entrypoint = "./functions/assignment-create-solution-repo/index.ts"
 # For example, if you want to serve static HTML pages in your function:
 # static_files = [ "./functions/assignment-create-solution-repo/*.html" ]
 
+[functions.assignment-sync-autograder-workflow]
+enabled = true
+verify_jwt = false
+import_map = "./functions/assignment-sync-autograder-workflow/deno.json"
+# Uncomment to specify a custom file path to the entrypoint.
+# Supported file extensions are: .ts, .js, .mjs, .jsx, .tsx
+entrypoint = "./functions/assignment-sync-autograder-workflow/index.ts"
+# Specifies static files to be bundled with the function. Supports glob patterns.
+# For example, if you want to serve static HTML pages in your function:
+# static_files = [ "./functions/assignment-sync-autograder-workflow/*.html" ]
+
 [functions.autograder-sync-student-team]
 enabled = true
 verify_jwt = false 
@@ -692,6 +754,36 @@ verify_jwt = false
 import_map = "./functions/github-async-worker/deno.json"
 entrypoint = "./functions/github-async-worker/index.ts"
 
+[functions.exam-async-worker]
+enabled = true
+verify_jwt = false
+import_map = "./functions/exam-async-worker/deno.json"
+entrypoint = "./functions/exam-async-worker/index.ts"
+
+[functions.exam-extract-template]
+enabled = true
+verify_jwt = false
+import_map = "./functions/exam-extract-template/deno.json"
+entrypoint = "./functions/exam-extract-template/index.ts"
+
+[functions.github-repo-reconciler]
+enabled = true
+verify_jwt = false
+import_map = "./functions/github-repo-reconciler/deno.json"
+entrypoint = "./functions/github-repo-reconciler/index.ts"
+
+[functions.github-membership-reconciler]
+enabled = true
+verify_jwt = false
+import_map = "./functions/github-membership-reconciler/deno.json"
+entrypoint = "./functions/github-membership-reconciler/index.ts"
+
+[functions.forgejo-reconciler]
+enabled = true
+verify_jwt = false
+import_map = "./functions/forgejo-reconciler/deno.json"
+entrypoint = "./functions/forgejo-reconciler/index.ts"
+
 [functions.gradebook-column-inserted]
 enabled = true
 verify_jwt = false
@@ -722,6 +814,24 @@ verify_jwt = false
 import_map = "./functions/discord-discussion-stats-update/deno.json"
 entrypoint = "./functions/discord-discussion-stats-update/index.ts"
 
+[functions.discord-check-bot-installation]
+enabled = true
+verify_jwt = false
+import_map = "./functions/discord-check-bot-installation/deno.json"
+entrypoint = "./functions/discord-check-bot-installation/index.ts"
+
+[functions.discord-list-guilds]
+enabled = true
+verify_jwt = false
+import_map = "./functions/discord-list-guilds/deno.json"
+entrypoint = "./functions/discord-list-guilds/index.ts"
+
+[functions.discord-reconciler]
+enabled = true
+verify_jwt = false
+import_map = "./functions/discord-reconciler/deno.json"
+entrypoint = "./functions/discord-reconciler/index.ts"
+
 [functions.mcp-server]
 enabled = true
 verify_jwt = false
@@ -738,7 +848,26 @@ enabled = true
 verify_jwt = false
 entrypoint = "./functions/cli/index.ts"
 
+# Called by pg_cron with the edge-function secret, not a user JWT (see the bug reporter migration).
+[functions.bug-report-retention-purge]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/bug-report-retention-purge/index.ts"
+
 [functions.index-submission]
 enabled = true
 verify_jwt = false
 entrypoint = "./functions/index-submission/index.ts"
+
+# The functions check the caller's JWT themselves, like the other user-facing functions.
+[functions.workspace-open]
+enabled = true
+verify_jwt = false
+import_map = "./functions/workspace-open/deno.json"
+entrypoint = "./functions/workspace-open/index.ts"
+
+[functions.workspace-status]
+enabled = true
+verify_jwt = false
+import_map = "./functions/workspace-status/deno.json"
+entrypoint = "./functions/workspace-status/index.ts"

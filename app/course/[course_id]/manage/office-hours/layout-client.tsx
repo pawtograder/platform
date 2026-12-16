@@ -7,6 +7,9 @@ import { Box, Flex, useBreakpointValue } from "@chakra-ui/react";
 import { useEffect, useMemo, useState, useCallback } from "react";
 import { useParams, usePathname } from "next/navigation";
 import { useHelpQueue, useHelpRequests } from "@/hooks/useOfficeHoursRealtime";
+import { useStaffEscalationAlert } from "@/hooks/useEscalationAlert";
+import { useCourseFeature } from "@/hooks/useCourseFeatures";
+import { COURSE_FEATURES } from "@/lib/courseFeatures";
 
 export default function HelpManageLayoutClient({ children }: Readonly<{ children: React.ReactNode }>) {
   const { course_id, request_id, queue_id } = useParams();
@@ -31,6 +34,11 @@ export default function HelpManageLayoutClient({ children }: Readonly<{ children
     if (!requestId) return undefined;
     return allHelpRequests.find((r) => r.id === requestId);
   }, [allHelpRequests, requestId]);
+
+  // Mounted on the layout rather than a page, so a TA hears about an escalation wherever they are
+  // in office hours, not only while the queue list happens to be open.
+  const escalationAlertsOn = useCourseFeature(COURSE_FEATURES.OFFICE_HOURS_ESCALATION_ALERT, false);
+  useStaffEscalationAlert({ requests: allHelpRequests, enabled: escalationAlertsOn });
 
   const helpQueue = useHelpQueue(queue_id ? Number(queue_id) : currentRequestData?.help_queue || undefined);
   const currentRequest = useMemo(() => {
@@ -85,14 +93,30 @@ export default function HelpManageLayoutClient({ children }: Readonly<{ children
   }, []);
 
   return (
-    <Box height="100dvh" overflow="hidden" display="flex" flexDirection="column">
+    // WCAG 1.4.10 (Reflow): fixed shell only from md up; at narrow widths (== 400% zoom on
+    // a 1280px window) the page scrolls as a normal document instead of clipping content.
+    // Mirrors the student discussion/office-hours shells.
+    <Box
+      height={{ base: "auto", md: "100dvh" }}
+      minH={{ base: "100dvh", md: "auto" }}
+      overflow={{ base: "visible", md: "hidden" }}
+      display="flex"
+      flexDirection="column"
+    >
       <OfficeHoursHeader
         mode={mode}
         officeHoursBaseHref={officeHoursBaseHref}
         currentRequest={currentRequest}
         isManageMode={true}
       />
-      <Flex flex="1" minH="0" overflow="hidden" px={{ base: 2, md: 3 }} py={{ base: 2, md: 2 }} gap={2}>
+      <Flex
+        flex="1"
+        minH="0"
+        overflow={{ base: "visible", md: "hidden" }}
+        px={{ base: 2, md: 3 }}
+        py={{ base: 2, md: 2 }}
+        gap={2}
+      >
         {showSidebar && (
           <Box
             flexShrink={0}
@@ -108,7 +132,7 @@ export default function HelpManageLayoutClient({ children }: Readonly<{ children
             />
           </Box>
         )}
-        <Box flex="1" minW={0} overflowY="auto" overflowX="hidden">
+        <Box flex="1" minW={0} overflowY={{ base: "visible", md: "auto" }} overflowX="hidden">
           {children}
         </Box>
       </Flex>

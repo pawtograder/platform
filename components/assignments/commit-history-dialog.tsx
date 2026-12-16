@@ -1,4 +1,5 @@
 "use client";
+import { repoWebUrl, useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { ActiveSubmissionIcon } from "@/components/ui/active-submission-icon";
@@ -20,12 +21,15 @@ import { Badge, Box, CloseButton, Code, Dialog, Flex, HStack, Icon, Skeleton, Ta
 import { useList } from "@refinedev/core";
 import { ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { FaGitAlt, FaPlay } from "react-icons/fa";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 
 type RepositoryCommitHistoryDialogProps = {
   courseId: number;
   assignmentId: number;
   repositoryId?: number;
   repositoryFullName: string;
+  /** `repositories.git_provider`. The live commit list is GitHub's, so a Forgejo repository shows only recorded commits. */
+  gitProvider?: string;
   studentOrGroupLabel?: string;
   showTriggerAction?: boolean;
   trigger?: ReactNode;
@@ -95,11 +99,13 @@ export function RepositoryCommitHistoryDialog({
   assignmentId,
   repositoryId,
   repositoryFullName,
+  gitProvider,
   studentOrGroupLabel,
   showTriggerAction = false,
   trigger
 }: RepositoryCommitHistoryDialogProps) {
   const [open, setOpen] = useState(false);
+  const repoHost = useRepoWebHost(gitProvider);
   const [githubCommits, setGithubCommits] = useState<Awaited<ReturnType<typeof repositoryListCommits>>["commits"]>([]);
   const [githubPage, setGithubPage] = useState(0);
   const [hasMoreGitHubCommits, setHasMoreGitHubCommits] = useState(false);
@@ -176,8 +182,11 @@ export function RepositoryCommitHistoryDialog({
     setGithubPage(0);
     setHasMoreGitHubCommits(false);
     setGithubCommitError(null);
+    if (gitProvider === "forgejo") {
+      return;
+    }
     void loadGitHubCommits(1);
-  }, [open, loadGitHubCommits]);
+  }, [open, loadGitHubCommits, gitProvider]);
 
   const entries = useMemo(
     () =>
@@ -202,7 +211,7 @@ export function RepositoryCommitHistoryDialog({
       } catch (error) {
         toaster.error({
           title: "Could not trigger grading",
-          description: error instanceof Error ? error.message : "Unknown error"
+          description: getUserFacingErrorMessage(error)
         });
       } finally {
         // Refetch in both branches: even on error the function may have updated
@@ -275,9 +284,13 @@ export function RepositoryCommitHistoryDialog({
                   {entries.map((entry) => (
                     <Table.Row key={entry.sha}>
                       <Table.Cell>
-                        <Link href={entry.htmlUrl ?? `https://github.com/${repositoryFullName}/commit/${entry.sha}`}>
+                        {repoHost ? (
+                          <Link href={repoWebUrl(repoHost, repositoryFullName, `/commit/${entry.sha}`)}>
+                            <Code fontSize="xs">{entry.sha.slice(0, 7)}</Code>
+                          </Link>
+                        ) : (
                           <Code fontSize="xs">{entry.sha.slice(0, 7)}</Code>
-                        </Link>
+                        )}
                       </Table.Cell>
                       <Table.Cell>
                         {entry.commitDate ? (
@@ -296,7 +309,13 @@ export function RepositoryCommitHistoryDialog({
                             {getCommitHistorySourceLabel(entry.source)}
                           </Badge>
                           <Text fontSize="xs" color="fg.muted">
-                            {workflowStatusText(entry.status)}
+                            {entry.status.workflow_run_url ? (
+                              <Link href={entry.status.workflow_run_url} target="_blank" rel="noopener noreferrer">
+                                {workflowStatusText(entry.status)}
+                              </Link>
+                            ) : (
+                              workflowStatusText(entry.status)
+                            )}
                           </Text>
                         </Flex>
                       </Table.Cell>

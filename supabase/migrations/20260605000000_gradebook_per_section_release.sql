@@ -32,6 +32,7 @@ DECLARE
   v_score_expression text;
   v_instructor_only boolean;
   v_student_ids uuid[];
+  v_updated_student_ids uuid[];
   v_invalid text[];
   v_element text;
   rows_to_enqueue jsonb[];
@@ -44,6 +45,10 @@ BEGIN
 
   v_invalid := ARRAY[]::text[];
   FOR v_element IN SELECT jsonb_array_elements_text(p_student_ids) LOOP
+    IF v_element IS NULL THEN
+      v_invalid := array_append(v_invalid, 'null');
+      CONTINUE;
+    END IF;
     BEGIN
       PERFORM v_element::uuid;
     EXCEPTION WHEN OTHERS THEN
@@ -64,8 +69,10 @@ BEGIN
     RAISE EXCEPTION 'Column % does not exist', p_column_id;
   END IF;
 
-  IF NOT public.authorizeforclassgrader(v_class_id) THEN
-    RAISE EXCEPTION 'Access denied: insufficient permissions for class %', v_class_id
+  -- #1010: all staff gradebook mutations (including releasing columns) require manage_gradebook.
+  IF auth.role() IS DISTINCT FROM 'service_role'
+     AND v_class_id NOT IN (SELECT public.user_class_ids_with_capability('manage_gradebook')) THEN
+    RAISE EXCEPTION 'Access denied: manage_gradebook required for class %', v_class_id
       USING ERRCODE = 'insufficient_privilege';
   END IF;
 
@@ -86,30 +93,47 @@ BEGIN
   -- Flip released on the PRIVATE rows for the requested students. The per-row
   -- sync_private_gradebook_column_student() statement trigger fires from this UPDATE
   -- and syncs (released = true) or clears (released = false) the matching public rows.
-  UPDATE public.gradebook_column_students gcs
-  SET released = p_released
-  WHERE gcs.gradebook_column_id = p_column_id
-    AND gcs.is_private = true
-    AND gcs.student_id = ANY(v_student_ids)
-    AND gcs.released IS DISTINCT FROM p_released;
+  WITH updated AS (
+    UPDATE public.gradebook_column_students gcs
+    SET released = p_released
+    WHERE gcs.gradebook_column_id = p_column_id
+      AND gcs.class_id = v_class_id
+      AND gcs.is_private = true
+      AND gcs.student_id = ANY(v_student_ids)
+      AND gcs.released IS DISTINCT FROM p_released
+    RETURNING gcs.student_id
+  )
+  SELECT array_agg(DISTINCT student_id)
+    INTO v_updated_student_ids
+  FROM updated;
+
+  IF v_updated_student_ids IS NULL OR array_length(v_updated_student_ids, 1) IS NULL THEN
+    RETURN;
+  END IF;
 
   -- Enqueue recalculation for columns that depend on this one, scoped to the affected
-  -- students' public rows (mirrors 20260410160000_enqueue_dependents_on_column_release).
+  -- students' public rows (mirrors 20260410160000_enqueue_dependents_on_column_release),
+  -- plus private rows when a dependent expression inspects is_released(...).
   WITH dep_rows AS (
-    SELECT DISTINCT gcs.class_id, gcs.gradebook_id, gcs.student_id
+    SELECT DISTINCT gcs.class_id, gcs.gradebook_id, gcs.student_id, gcs.is_private
     FROM public.gradebook_columns gc
     JOIN public.gradebook_column_students gcs
       ON gcs.gradebook_column_id = gc.id
-      AND gcs.is_private = false
-    WHERE gc.dependencies->'gradebook_columns' @> to_jsonb(ARRAY[p_column_id]::bigint[])
-      AND gcs.student_id = ANY(v_student_ids)
+      AND gcs.class_id = v_class_id
+      AND (
+        gcs.is_private = false
+        OR (gcs.is_private = true AND gc.score_expression ~ '\mis_released\s*\(')
+      )
+    WHERE gc.class_id = v_class_id
+      AND gc.dependencies->'gradebook_columns' @> to_jsonb(ARRAY[p_column_id]::bigint[])
+      AND gcs.student_id = ANY(v_updated_student_ids)
   )
   SELECT array_agg(
     jsonb_build_object(
       'class_id', class_id,
       'gradebook_id', gradebook_id,
       'student_id', student_id,
-      'is_private', false,
+      'is_private', is_private,
       'source', 'deps_update'
     )
   )
@@ -122,10 +146,8 @@ BEGIN
 END;
 $$;
 
-REVOKE EXECUTE ON FUNCTION public.set_gradebook_column_students_released(bigint, jsonb, boolean) FROM PUBLIC;
-REVOKE EXECUTE ON FUNCTION public.set_gradebook_column_students_released(bigint, jsonb, boolean) FROM anon;
-GRANT EXECUTE ON FUNCTION public.set_gradebook_column_students_released(bigint, jsonb, boolean) TO authenticated;
-GRANT EXECUTE ON FUNCTION public.set_gradebook_column_students_released(bigint, jsonb, boolean) TO service_role;
+REVOKE ALL ON FUNCTION public.set_gradebook_column_students_released(bigint, jsonb, boolean) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.set_gradebook_column_students_released(bigint, jsonb, boolean) TO authenticated, service_role;
 
 COMMENT ON FUNCTION public.set_gradebook_column_students_released(bigint, jsonb, boolean) IS
-'Release or unrelease a normal (no score_expression, not instructor_only) gradebook column for a SUBSET of students (e.g. a section-filtered view). Writes released on the private rows; the existing per-row sync trigger propagates to the public rows. Enqueues dependent-column recalculation for the affected students. The column-level released flag is intentionally not mutated.';
+'Release or unrelease a normal (no score_expression, not instructor_only) gradebook column for a SUBSET of students (e.g. a section-filtered view). Requires manage_gradebook (#1010). Writes released on the private rows; the existing per-row sync trigger propagates to the public rows. Enqueues dependent-column recalculation for the affected students. The column-level released flag is intentionally not mutated.';

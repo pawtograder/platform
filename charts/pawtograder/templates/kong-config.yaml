@@ -63,6 +63,29 @@ data:
               - /auth/v1/authorize
         plugins:
           - name: cors
+      {{- if .Values.auth.oauthServer.enabled }}
+      # Exact-match regexes (Kong adds `~` under _format_version 2.1) so a prefix doesn't also open key-auth'd /oauth/authorizations/*.
+      - name: auth-v1-open-well-known
+        url: http://{{ include "pawtograder.auth.host" . }}:{{ .Values.auth.service.port }}/.well-known/
+        routes:
+          - name: auth-v1-open-well-known
+            strip_path: true
+            paths:
+              - /auth/v1/.well-known/
+        plugins:
+          - name: cors
+      {{- range $endpoint := list "authorize" "token" "userinfo" }}
+      - name: auth-v1-open-oauth-{{ $endpoint }}
+        url: http://{{ include "pawtograder.auth.host" $ }}:{{ $.Values.auth.service.port }}/oauth/{{ $endpoint }}
+        routes:
+          - name: auth-v1-open-oauth-{{ $endpoint }}
+            strip_path: true
+            paths:
+              - /auth/v1/oauth/{{ $endpoint }}$
+        plugins:
+          - name: cors
+      {{- end }}
+      {{- end }}
       - name: auth-v1
         _comment: "GoTrue: /auth/v1/* -> http://auth:9999/*"
         url: http://{{ include "pawtograder.auth.host" . }}:{{ .Values.auth.service.port }}/
@@ -140,6 +163,27 @@ data:
               - /functions/v1/
         plugins:
           - name: cors
+      {{- range $c := .Values.channels }}
+      {{- if $c.edgeFunctions }}
+      # Channel "{{ $c.name }}": /functions/v1/* on its own host routes to that
+      # channel's functions deployment. This route carries `hosts`, so it
+      # out-prioritizes the host-agnostic functions-v1-all above for requests to
+      # the channel host; stable-host traffic still falls through to functions-v1.
+      # auth/rest/realtime/storage have no `hosts` and stay shared across channels.
+      - name: functions-v1-{{ $c.name }}
+        _comment: "Functions ({{ $c.name }}): /functions/v1/* -> functions-{{ $c.name }}:{{ $.Values.edgeFunctions.service.port }}"
+        url: http://{{ include "pawtograder.componentName" (dict "ctx" $ "component" (printf "functions-%s" $c.name)) }}:{{ $.Values.edgeFunctions.service.port }}/
+        routes:
+          - name: functions-v1-{{ $c.name }}
+            strip_path: true
+            hosts:
+              - {{ include "pawtograder.channel.host" (dict "ctx" $ "channel" $c) | quote }}
+            paths:
+              - /functions/v1/
+        plugins:
+          - name: cors
+      {{- end }}
+      {{- end }}
       - name: meta
         _comment: "pg-meta: /pg/* -> http://meta:8080/*"
         url: http://{{ include "pawtograder.meta.host" . }}:{{ .Values.meta.service.port }}/

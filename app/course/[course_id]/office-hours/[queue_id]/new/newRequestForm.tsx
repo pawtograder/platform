@@ -6,10 +6,11 @@ import { OfficeHoursDiscussionBrowser } from "@/components/help-queue/office-hou
 import { Checkbox } from "@/components/ui/checkbox";
 import { Field } from "@/components/ui/field";
 import StudentGroupPicker from "@/components/ui/student-group-picker";
-import { toaster, Toaster } from "@/components/ui/toaster";
+import { toaster } from "@/components/ui/toaster";
 import { useClassProfiles, useIsReadOnly } from "@/hooks/useClassProfiles";
 import { useCourseController } from "@/hooks/useCourseController";
 import Markdown from "@/components/ui/markdown";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import {
   useHelpQueues,
   useHelpRequests,
@@ -19,7 +20,11 @@ import {
   useOfficeHoursController
 } from "@/hooks/useOfficeHoursRealtime";
 import { getStudentFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useFeatureEnabled } from "@/hooks/useCourseFeatures";
+import { COURSE_FEATURES } from "@/lib/courseFeatures";
+import { newRequestFormHelperText } from "@/lib/officeHoursOnboarding";
 import { useTimeZone } from "@/lib/TimeZoneProvider";
+import * as Sentry from "@sentry/nextjs";
 import {
   Assignment,
   HelpRequest,
@@ -151,6 +156,11 @@ export default function HelpRequestForm({
   const templates = allTemplates.filter(
     (template) => template.class_id === Number.parseInt(course_id as string) && template.is_active
   );
+
+  // Helper text under the fields. The longer onboarding text is behind a course feature, see
+  // lib/officeHoursOnboarding.ts.
+  const onboardingOn = useFeatureEnabled(COURSE_FEATURES.OFFICE_HOURS_STUDENT_ONBOARDING);
+  const helperText = newRequestFormHelperText({ featureEnabled: onboardingOn, hasTemplates: templates.length > 0 });
 
   // Get single template ID for stable dependency
   const singleTemplateId = templates.length === 1 ? templates[0].id : null;
@@ -548,7 +558,11 @@ export default function HelpRequestForm({
                 p_student_profile_ids: currentSelectedStudents,
                 p_template_id: (values.template_id as number | null | undefined) ?? undefined,
                 p_referenced_submission_id: referencedSubmissionId ?? undefined,
-                p_file_references: fileReferencesPayload as never
+                p_file_references: fileReferencesPayload as never,
+                // The "Follow-Up to Previous Request" field. This used to be collected by
+                // the form and then dropped on the floor: the RPC had no such parameter
+                // and never wrote the column, so every follow-up chain came out null.
+                p_followup_to: (values.followup_to as number | null | undefined) ?? undefined
               }
             );
             if (rpcError) {
@@ -579,6 +593,55 @@ export default function HelpRequestForm({
             // broadcast from the wrong side, and an awaited fetch can
             // stall router.push if the REST round-trip is slow.
             controller.loadMessagesForHelpRequest(createdHelpRequestId);
+
+            // The RPC also inserted this request's help_request_students rows. Their broadcast
+            // goes to the help_request:<id> channel, which no client has joined yet, so
+            // safe_broadcast drops it. Without these rows, the request page shows 0 students and
+            // no Resolve button (#1003), and it spins forever once the request is resolved
+            // (#1080). So we load the rows ourselves. We don't await this, for the same
+            // router.push reason as above.
+            //
+            // We add the rows twice. The first time is right away, so the page can show them even
+            // if the helpRequestStudents cache's first load never finishes. That first load may
+            // still be running. When it finishes, it replaces every row in the cache, which removes
+            // the rows we added. So we wait for it to finish, whether it succeeds or fails, and add
+            // the rows again. Adding a row that is already in the cache updates it and does not
+            // make a second copy.
+            //
+            // The request is already saved. If loading the rows fails, the only problem is that
+            // the page shows no students until a reload, so report the error and tell the student
+            // to reload. refetchByIds reports a failed query to Sentry but does not throw, so
+            // check that the rows are in the cache at the end.
+            void supabase
+              .from("help_request_students")
+              .select("id")
+              .eq("help_request_id", createdHelpRequestId)
+              .then(async ({ data, error }) => {
+                if (error) {
+                  throw error;
+                }
+                const roster = controller.helpRequestStudents;
+                const ids = (data ?? []).map((row) => row.id);
+                await roster.refetchByIds(ids);
+                await roster.readyPromise.catch(() => {});
+                await roster.refetchByIds(ids);
+                const cachedIds = new Set(roster.rows.map((row) => row.id));
+                if (ids.some((id) => !cachedIds.has(id))) {
+                  throw new Error(
+                    `The help_request_students rows for help request ${createdHelpRequestId} did not load`
+                  );
+                }
+              })
+              .then(undefined, (error: unknown) => {
+                Sentry.withScope((scope) => {
+                  scope.setContext("help_request_roster_refresh", { help_request_id: createdHelpRequestId });
+                  Sentry.captureException(error);
+                });
+                toaster.error({
+                  title: "Could not load the students on this request",
+                  description: "Reload the page to try again."
+                });
+              });
 
             navigated = true;
             router.push(`/course/${course_id}/office-hours/${queue_id}/${createdHelpRequestId}`);
@@ -661,7 +724,6 @@ export default function HelpRequestForm({
 
   return (
     <form onSubmit={onSubmit} aria-label="New Help Request Form">
-      <Toaster />
       <Stack spaceY={4}>
         <Box>
           <Heading>Request Live Help</Heading>
@@ -721,7 +783,7 @@ export default function HelpRequestForm({
               required={true}
               errorText={errors.help_queue?.message?.toString()}
               invalid={!!errors.help_queue}
-              helperText="Select which help queue to submit your request to"
+              helperText={helperText.helpQueue}
             >
               <Controller
                 name="help_queue"
@@ -823,6 +885,7 @@ export default function HelpRequestForm({
                   required={true}
                   errorText={errors.template_id?.message?.toString()}
                   invalid={!!errors.template_id}
+                  helperText={helperText.template}
                 >
                   <Controller
                     name="template_id"
@@ -872,18 +935,21 @@ export default function HelpRequestForm({
               required={true}
               errorText={errors.request?.message?.toString()}
               invalid={errors.request ? true : false}
+              helperText={helperText.description}
             >
               <Controller
                 name="request"
                 control={control}
                 render={({ field }) => {
                   return (
-                    <Textarea
-                      {...field}
-                      placeholder="Describe your question or issue in detail..."
-                      minHeight="200px"
-                      width="800px"
-                    />
+                    <ReportBlock>
+                      <Textarea
+                        {...field}
+                        placeholder="Describe your question or issue in detail..."
+                        minHeight="200px"
+                        width="800px"
+                      />
+                    </ReportBlock>
                   );
                 }}
               />
@@ -1036,9 +1102,11 @@ export default function HelpRequestForm({
                                 borderRadius="md"
                               >
                                 <Stack direction="row" gap={3} align="center">
-                                  <Text flex={1} fontWeight="medium">
-                                    {fileName}
-                                  </Text>
+                                  <ReportBlock>
+                                    <Text flex={1} fontWeight="medium">
+                                      {fileName}
+                                    </Text>
+                                  </ReportBlock>
                                   <Input
                                     placeholder="Line number (optional)"
                                     type="number"
@@ -1155,35 +1223,38 @@ export default function HelpRequestForm({
                   name="followup_to"
                   control={control}
                   render={({ field }) => (
-                    <Select
-                      isMulti={false}
-                      isClearable={true}
-                      placeholder="Reference a previous request"
-                      options={userPreviousRequests.map(
-                        (req) =>
-                          ({
-                            label: `${req.request.substring(0, 60)}${req.request.length > 60 ? "..." : ""} (${formatInTimeZone(new Date(req.resolved_at!), timeZone, "MMM d, yyyy (zzz)")})`,
-                            value: req.id.toString()
-                          }) as SelectOption
-                      )}
-                      value={
-                        field.value
-                          ? (() => {
-                              const request = userPreviousRequests.find((r) => r.id === field.value)?.request;
-                              const computedLabel =
-                                request && request.length > 60 ? request.substring(0, 60) + "..." : request || "";
-                              return {
-                                label: computedLabel,
-                                value: field.value.toString()
-                              } as SelectOption;
-                            })()
-                          : null
-                      }
-                      onChange={(option: SelectOption | null) => {
-                        const val = option?.value ?? "";
-                        field.onChange(val === "" ? undefined : Number.parseInt(val));
-                      }}
-                    />
+                    // react-select doesn't pass data attributes to its DOM, so wrap it.
+                    <ReportBlock as="div">
+                      <Select
+                        isMulti={false}
+                        isClearable={true}
+                        placeholder="Reference a previous request"
+                        options={userPreviousRequests.map(
+                          (req) =>
+                            ({
+                              label: `${req.request.substring(0, 60)}${req.request.length > 60 ? "..." : ""} (${formatInTimeZone(new Date(req.resolved_at!), timeZone, "MMM d, yyyy (zzz)")})`,
+                              value: req.id.toString()
+                            }) as SelectOption
+                        )}
+                        value={
+                          field.value
+                            ? (() => {
+                                const request = userPreviousRequests.find((r) => r.id === field.value)?.request;
+                                const computedLabel =
+                                  request && request.length > 60 ? request.substring(0, 60) + "..." : request || "";
+                                return {
+                                  label: computedLabel,
+                                  value: field.value.toString()
+                                } as SelectOption;
+                              })()
+                            : null
+                        }
+                        onChange={(option: SelectOption | null) => {
+                          const val = option?.value ?? "";
+                          field.onChange(val === "" ? undefined : Number.parseInt(val));
+                        }}
+                      />
+                    </ReportBlock>
                   )}
                 />
               </Field>

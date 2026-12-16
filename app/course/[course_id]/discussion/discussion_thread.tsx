@@ -6,7 +6,13 @@ import MessageInput from "@/components/ui/message-input";
 import { Skeleton, SkeletonCircle } from "@/components/ui/skeleton";
 import StudentSummaryTrigger from "@/components/ui/student-summary";
 import { toaster } from "@/components/ui/toaster";
-import { useClassProfiles, useIsGraderOrInstructor, useIsReadOnly } from "@/hooks/useClassProfiles";
+import {
+  useCapability,
+  useClassProfiles,
+  useIsGraderOrInstructor,
+  useIsOwnProfile,
+  useIsReadOnly
+} from "@/hooks/useClassProfiles";
 import {
   useDiscussionThreadReadStatus,
   useDiscussionThreadTeaser,
@@ -25,6 +31,7 @@ import { formatRelative } from "date-fns";
 import { useParams } from "next/navigation";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FaHeart, FaRegHeart } from "react-icons/fa";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 
 export function DiscussionThreadReply({
   thread,
@@ -61,7 +68,8 @@ export function DiscussionThreadReply({
         parent: thread.id,
         root: thread.root || thread.id,
         topic_id: thread.topic_id,
-        instructors_only: thread.instructors_only,
+        // No instructors_only: the database works out what a reply inherits from its thread when it is
+        // saved (#1010); sending this thread's loaded value could make the reply private after a reopen.
         class_id: thread.class_id,
         author: profile_id,
         body: message
@@ -168,6 +176,13 @@ export function useLogIfChanged<T>(name: string, value: T) {
   }
 }
 
+// The database's answer rule (discussion_reply_can_answer, #1010): everyone who reads the question must
+// be able to read its answer. So a reply that is private on its own, not just because its thread is,
+// is staff only and can't be the answer.
+function isStaffOnlyReply(reply: Pick<DiscussionThreadType, "instructors_only" | "hidden_with_thread">) {
+  return reply.instructors_only && !reply.hidden_with_thread;
+}
+
 // Define the inner component that assumes thread and thread.root are valid
 const DiscussionThreadContent = memo(
   ({
@@ -189,18 +204,20 @@ const DiscussionThreadContent = memo(
 
     const [replyVisible, setReplyVisible] = useState(false);
     const isGraderOrInstructor = useIsGraderOrInstructor();
+    // Editing others' replies and marking an answer need moderate_discussion (#1010).
+    const canModerate = useCapability("moderate_discussion");
     const isReadOnly = useIsReadOnly();
     const { course_id } = useParams();
     const authorProfile = useUserProfile(thread.author);
-    const { private_profile_id, public_profile_id } = useClassProfiles();
+    const { private_profile_id } = useClassProfiles();
     const [isEditing, setIsEditing] = useState(false);
     // canEdit must reflect the current viewer's identity, not the thread's OP. Checking
     // authorProfile?.id === originalPoster exposed the Edit button to any viewer reading
     // the OP's reply because that comparison is between the reply's author and the
     // thread's OP — both populated for every row, regardless of viewer.
-    const canEdit = useMemo(() => {
-      return thread.author === private_profile_id || thread.author === public_profile_id || isGraderOrInstructor;
-    }, [thread.author, private_profile_id, public_profile_id, isGraderOrInstructor]);
+    const isOwnPost = useIsOwnProfile(thread.author);
+    const isOwnQuestion = useIsOwnProfile(root_thread?.author);
+    const canEdit = isOwnPost || canModerate;
 
     // Like functionality
     const likeStatus = useDiscussionThreadLikes(thread.id);
@@ -284,6 +301,10 @@ const DiscussionThreadContent = memo(
     }, [is_answer, updateThread, thread, root_thread]);
 
     const isAnswered = root_thread?.answer !== undefined && root_thread?.answer !== null;
+    // Marking an answer changes the question, so it's for the question's author and moderators,
+    // as the database allows (#1010); a reply's own author can't. A staff-only reply can't be one.
+    const staffOnly = isStaffOnlyReply(thread);
+    const canMarkAnswer = !!root_thread && (isOwnQuestion || canModerate) && !staffOnly;
     const descendant = thread.children.length > 0;
 
     return (
@@ -332,8 +353,11 @@ const DiscussionThreadContent = memo(
                         borderColor="orange.muted"
                       >
                         <Text fontSize="xs" color="fg.default">
-                          Originally <strong>{thread.duplicate_original_subject}</strong> —{" "}
-                          <strong>{thread.duplicate_marked_by_display_name}</strong> marked this as a duplicate and
+                          Originally{" "}
+                          <ReportBlock>
+                            <strong>{thread.duplicate_original_subject}</strong>
+                          </ReportBlock>{" "}
+                          — <strong>{thread.duplicate_marked_by_display_name}</strong> marked this as a duplicate and
                           merged it here.
                         </Text>
                       </Box>
@@ -377,6 +401,11 @@ const DiscussionThreadContent = memo(
                             {authorProfile?.flair}
                           </Badge>
                         )}
+                        {staffOnly && (
+                          <Badge ml="2" colorPalette="blue">
+                            Staff only
+                          </Badge>
+                        )}
                       </HStack>
                     ) : (
                       <Skeleton width="100px" height="20px" />
@@ -402,12 +431,15 @@ const DiscussionThreadContent = memo(
                       enableFilePicker={true}
                       enableGiphyPicker={true}
                       sendButtonText="Edit"
+                      ariaLabel="Edit reply"
                       value={thread.body}
                     />
                   ) : (
-                    <Box textStyle="sm" color="fg.muted">
-                      <Markdown>{thread.body}</Markdown>
-                    </Box>
+                    <ReportBlock>
+                      <Box textStyle="sm" color="fg.muted">
+                        <Markdown>{thread.body}</Markdown>
+                      </Box>
+                    </ReportBlock>
                   )}
                 </Box>
                 <HStack fontWeight="semibold" textStyle="xs" ps="2">
@@ -425,7 +457,16 @@ const DiscussionThreadContent = memo(
                       <Link onClick={showReply} color="fg.muted">
                         Reply
                       </Link>
-                      <Button variant="ghost" size="xs" onClick={toggleLike} loading={likeLoading} color="fg.muted">
+                      <Button
+                        aria-label={`${likeStatus ? "Unlike" : "Like"} (${thread.likes_count ?? 0} ${(thread.likes_count ?? 0) === 1 ? "like" : "likes"})`}
+                        variant="ghost"
+                        size="xs"
+                        onClick={toggleLike}
+                        loading={likeLoading}
+                        // The database refuses a like on your own post (#1010); an old one can still be removed.
+                        disabled={isOwnPost && !likeStatus}
+                        color="fg.muted"
+                      >
                         {thread.likes_count ?? 0} <Icon as={likeStatus ? FaHeart : FaRegHeart} />
                       </Button>
                       {canEdit && (
@@ -433,12 +474,12 @@ const DiscussionThreadContent = memo(
                           Edit
                         </Link>
                       )}
-                      {root_thread?.is_question && canEdit && !isAnswered && (
+                      {root_thread?.is_question && canMarkAnswer && !isAnswered && (
                         <Button variant="solid" onClick={toggleAnswered} size="xs" colorPalette="green">
                           Mark as Answer
                         </Button>
                       )}
-                      {canEdit && root_thread?.answer === thread.id && (
+                      {canMarkAnswer && root_thread?.answer === thread.id && (
                         <Link onClick={toggleAnswered} color="fg.muted">
                           Unmark as answer
                         </Link>

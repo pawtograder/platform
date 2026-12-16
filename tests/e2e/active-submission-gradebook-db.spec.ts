@@ -6,7 +6,8 @@ import {
   createUserInClass,
   insertAssignment,
   insertPreBakedSubmission,
-  supabase
+  supabase,
+  updateSubmissionReviewWithTargetScore
 } from "@/tests/e2e/TestingUtils";
 import type { TestingUser } from "@/tests/e2e/TestingUtils";
 
@@ -46,7 +47,10 @@ test.describe("active submission gradebook recalculation", () => {
       assignment_slug: `e2e-active-submission-${suffix}`
     });
     assignmentId = assignment.id;
-    assignmentSlug = assignment.slug ?? "";
+    if (!assignment.slug) {
+      throw new Error(`Assignment ${assignmentId} was created without a slug`);
+    }
+    assignmentSlug = assignment.slug;
 
     const gradebookColumn = await getAssignmentGradebookColumn(classId, assignmentSlug);
     gradebookId = gradebookColumn.gradebook_id;
@@ -86,19 +90,11 @@ test.describe("active submission gradebook recalculation", () => {
   });
 
   async function completeGrading(gradingReviewId: number, score: number, completedBy: string) {
-    const { error } = await supabase
-      .from("submission_reviews")
-      .update({
-        completed_at: new Date().toISOString(),
-        completed_by: completedBy,
-        released: true,
-        total_score: score
-      })
-      .eq("id", gradingReviewId);
-
-    if (error) {
-      throw new Error(`Failed to complete grading review ${gradingReviewId}: ${error.message}`);
-    }
+    await updateSubmissionReviewWithTargetScore(gradingReviewId, score, {
+      completed_at: new Date().toISOString(),
+      completed_by: completedBy,
+      released: true
+    });
   }
 
   async function getAssignmentGradebookColumn(class_id: number, slug: string) {

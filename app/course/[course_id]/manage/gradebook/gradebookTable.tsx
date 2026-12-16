@@ -5,10 +5,11 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { MenuContent, MenuItem, MenuRoot, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import PersonName from "@/components/ui/person-name";
-import { Toaster, toaster } from "@/components/ui/toaster";
+import { toaster } from "@/components/ui/toaster";
+import { getErrorMessage } from "@/lib/errorMessage";
 import { PopoverBody, PopoverContent, PopoverRoot, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip as WrappedTooltip } from "@/components/ui/tooltip";
-import { useIsInstructor } from "@/hooks/useClassProfiles";
+import { useCapability, useIsGraderOrInstructor, useIsInstructor } from "@/hooks/useClassProfiles";
 import {
   useAllStudentRoles,
   useCanShowGradeFor,
@@ -20,7 +21,9 @@ import {
   useAreAllDependenciesReleased,
   useGradebookColumn,
   useGradebookColumnGrades,
+  useGradebookColumnGroups,
   useGradebookColumns,
+  useGradebookTopics,
   useGradebookController,
   useGradebookRefetchStatus,
   useIsGradebookDataReady,
@@ -104,8 +107,11 @@ import {
   LuChevronRight,
   LuFile,
   LuGripVertical,
+  LuGroup,
+  LuLayers,
   LuLayoutGrid,
   LuPencil,
+  LuSparkles,
   LuTrash,
   LuX
 } from "react-icons/lu";
@@ -114,8 +120,43 @@ import { WhatIf } from "../../gradebook/whatIf";
 import { ExpressionBuilder, shouldBlockSave } from "@/app/course/[course_id]/manage/gradebook/expressionBuilder";
 import type { ValidationResult } from "@/lib/gradebookExpressionTester";
 import GradebookCell from "./gradebookCell";
+import {
+  applyGroupChoice,
+  isIncompleteGroupChoice,
+  ColumnGroupsContext,
+  ColumnGroupSelect,
+  groupChoiceFor,
+  GroupHeaderMenu,
+  MoveToGroupDialog,
+  useColumnGroupActions,
+  useColumnGroupsContext,
+  useGroupAwareColumnMove,
+  type GroupChoice
+} from "./columnGroupControls";
+import { AutoGroupPreviewDialog } from "@/components/gradebook/AutoGroupPreviewDialog";
+import {
+  ColumnTopicDialog,
+  STANDING_RULE_LABEL,
+  SuggestTopicsDialog,
+  TopicHeaderMenu,
+  TopicsContext,
+  useTopicsContext
+} from "./topicControls";
+import {
+  collapsedColumnFor,
+  columnUnitKeys,
+  databaseLayout,
+  isHeaderGroup,
+  legacySlugLayout,
+  topicLayout,
+  type GroupedColumns
+} from "@/lib/gradebookColumnGroups";
+import { useCourseFeature } from "@/hooks/useCourseFeatures";
+import { COURSE_FEATURES } from "@/lib/courseFeatures";
 import { GradebookPopoverProvider, useGradebookPopover } from "./GradebookPopoverProvider";
 import ImportGradebookColumn from "./importGradebookColumn";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 const GRADE_COL_WIDTH = 120;
 
@@ -224,47 +265,34 @@ type GradebookGroupedColumnRef = {
   sort_order: GradebookColumn["sort_order"];
   name: GradebookColumn["name"];
   max_score: GradebookColumn["max_score"];
+  group_id: GradebookColumn["group_id"];
+  topic_id: GradebookColumn["topic_id"];
+  attempt_number: GradebookColumn["attempt_number"];
 };
 
 /** Build left-to-right "units": each is a block of DB column ids. Collapsed groups = one unit (whole group). */
 function buildVisibleReorderUnits(args: {
   scrollableLeafColumns: TanStackColumn<UserProfile, unknown>[];
-  groupedColumns: Record<string, { groupName: string; columns: GradebookGroupedColumnRef[] }>;
+  groupedColumns: GroupedColumns<GradebookGroupedColumnRef>;
+  unitKeyByColumnId: Map<number, string>;
   collapsedGroups: Set<string>;
   findBestColumnToShow: (columns: GradebookGroupedColumnRef[]) => GradebookGroupedColumnRef;
-  gradebookColumns: { id: number; slug: string | null }[];
 }): number[][] {
-  const { scrollableLeafColumns, groupedColumns, collapsedGroups, findBestColumnToShow, gradebookColumns } = args;
+  const { scrollableLeafColumns, groupedColumns, unitKeyByColumnId, collapsedGroups, findBestColumnToShow } = args;
   const units: number[][] = [];
   for (const leaf of scrollableLeafColumns) {
     if (!String(leaf.id).startsWith("grade_")) continue;
     const colId = Number(String(leaf.id).slice(6));
-    const col = gradebookColumns.find((c) => c.id === colId);
-    if (!col?.slug) {
+    const key = unitKeyByColumnId.get(colId);
+    const group = key ? groupedColumns[key] : undefined;
+    if (!key || !group || !isHeaderGroup(group)) {
       units.push([colId]);
       continue;
     }
-    const slugParts = col.slug.split("-");
-    let baseGroupName: string;
-    if (slugParts[0] === "assignment" && slugParts.length >= 3) {
-      baseGroupName = `${slugParts[0]}-${slugParts[1]}`;
-    } else {
-      baseGroupName = slugParts[0] || "other";
-    }
-    const groupEntry = Object.entries(groupedColumns).find(
-      ([key, group]) => key.startsWith(baseGroupName) && group.columns.some((c) => c.id === colId)
-    );
-    if (!groupEntry || groupEntry[1].columns.length <= 1) {
-      units.push([colId]);
-      continue;
-    }
-    const group = groupEntry[1];
-    const collapsed = collapsedGroups.has(group.groupName);
-    if (collapsed) {
-      const best = findBestColumnToShow(group.columns);
+    if (collapsedGroups.has(key)) {
+      const best = collapsedColumnFor(group, findBestColumnToShow);
       if (colId !== best.id) continue;
-      const ids = [...group.columns].sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0)).map((c) => c.id);
-      units.push(ids);
+      units.push(group.columns.map((c) => c.id));
     } else {
       units.push([colId]);
     }
@@ -386,6 +414,9 @@ function effectiveInstructorOnlyForSubmit(scoreExpression: string | undefined, i
 function AddColumnDialog() {
   const [isOpen, setIsOpen] = useState(false);
   const gradebookController = useGradebookController();
+  const { enabled: columnGroupsEnabled } = useColumnGroupsContext();
+  const columnGroupActions = useColumnGroupActions();
+  const [groupChoice, setGroupChoice] = useState<GroupChoice>({ kind: "none" });
 
   const [isLoading, setIsLoading] = useState(false);
   const onClose = useCallback(() => {
@@ -430,6 +461,7 @@ function AddColumnDialog() {
   useEffect(() => {
     if (!isOpen) {
       reset();
+      setGroupChoice({ kind: "none" });
       setIsExpressionBuilderExpanded(false);
       setValidation(null);
     }
@@ -446,7 +478,7 @@ function AddColumnDialog() {
     setIsLoading(true);
     try {
       const dependencies = gradebookController.extractAndValidateDependencies(data.scoreExpression ?? "", -1);
-      await gradebookController.gradebook_columns.create({
+      const created = await gradebookController.gradebook_columns.create({
         name: data.name,
         description: data.description,
         max_score: data.maxScore,
@@ -459,13 +491,32 @@ function AddColumnDialog() {
         gradebook_id: gradebookController.gradebook_id,
         sort_order: gradebookController.gradebook_columns.rows.length
       });
+      // The column is committed at this point. If grouping fails, close the dialog anyway: a
+      // retry would only fail on the now-taken slug. The group action has shown its own error.
+      let grouped = true;
+      if (columnGroupsEnabled) {
+        try {
+          await applyGroupChoice(columnGroupActions, created.id, null, groupChoice);
+        } catch {
+          grouped = false;
+        }
+      }
 
       setIsLoading(false);
-      toaster.create({
-        title: "Success",
-        description: "Column created successfully",
-        type: "success"
-      });
+      if (grouped) {
+        toaster.create({
+          title: "Success",
+          description: "Column created successfully",
+          type: "success"
+        });
+      } else {
+        toaster.create({
+          title: "Column created without a group",
+          description:
+            "The column was created, but adding it to the group failed. Use Group… on the column to try again.",
+          type: "warning"
+        });
+      }
       setIsOpen(false);
     } catch (e) {
       setIsLoading(false);
@@ -565,6 +616,12 @@ function AddColumnDialog() {
                     </Text>
                   )}
                 </Box>
+                {columnGroupsEnabled && (
+                  <Box>
+                    <Label htmlFor="columnGroup">Group</Label>
+                    <ColumnGroupSelect value={groupChoice} onChange={setGroupChoice} />
+                  </Box>
+                )}
                 <Box>
                   <Label htmlFor="slug">
                     Slug
@@ -620,7 +677,10 @@ function AddColumnDialog() {
                     type="submit"
                     colorPalette="green"
                     loading={isLoading}
-                    disabled={shouldBlockSave(validation, scoreExpression)}
+                    disabled={
+                      shouldBlockSave(validation, scoreExpression) ||
+                      (columnGroupsEnabled && isIncompleteGroupChoice(groupChoice))
+                    }
                   >
                     Save
                   </Button>
@@ -644,6 +704,9 @@ function EditColumnDialog({ columnId, onClose }: { columnId: number; onClose: ()
   });
   const [isLoading, setIsLoading] = useState(false);
   const column = useGradebookColumn(columnId);
+  const { enabled: columnGroupsEnabled } = useColumnGroupsContext();
+  const columnGroupActions = useColumnGroupActions();
+  const [groupChoice, setGroupChoice] = useState<GroupChoice>(() => groupChoiceFor(column?.group_id));
 
   type FormValues = {
     name: string;
@@ -766,6 +829,9 @@ function EditColumnDialog({ columnId, onClose }: { columnId: number; onClose: ()
           dependencies
         }
       });
+      if (columnGroupsEnabled) {
+        await applyGroupChoice(columnGroupActions, columnId, column.group_id, groupChoice);
+      }
 
       setIsLoading(false);
       toaster.dismiss();
@@ -857,6 +923,12 @@ function EditColumnDialog({ columnId, onClose }: { columnId: number; onClose: ()
                     </Text>
                   )}
                 </Box>
+                {columnGroupsEnabled && (
+                  <Box>
+                    <Label htmlFor="columnGroup">Group</Label>
+                    <ColumnGroupSelect value={groupChoice} onChange={setGroupChoice} />
+                  </Box>
+                )}
                 <Box>
                   <Label htmlFor="slug">
                     Slug
@@ -957,7 +1029,10 @@ function EditColumnDialog({ columnId, onClose }: { columnId: number; onClose: ()
                     type="submit"
                     colorPalette="green"
                     loading={isLoading}
-                    disabled={canEditScoreExpression && shouldBlockSave(validation, scoreExpression)}
+                    disabled={
+                      (canEditScoreExpression && shouldBlockSave(validation, scoreExpression)) ||
+                      (columnGroupsEnabled && isIncompleteGroupChoice(groupChoice))
+                    }
                   >
                     Save
                   </Button>
@@ -1008,16 +1083,14 @@ function ConvertMissingToZeroDialog({ columnId, onClose }: { columnId: number; o
                     onClick={async () => {
                       setIsConverting(true);
                       try {
-                        await supabase
-                          .from("gradebook_column_students")
-                          .update({
-                            score: 0,
-                            is_missing: false,
-                            score_override_note: "Missing value converted to 0"
-                          })
-                          .eq("gradebook_column_id", columnId)
-                          .eq("is_private", true)
-                          .or("is_missing.eq.true,and(score.is.null,score_override.is.null)");
+                        // One server-side statement: it converts only cells that are still missing when
+                        // it writes them (a grade entered meanwhile is kept), writes an override on
+                        // assignment-backed columns so recalculation keeps the 0, and queues the
+                        // recalculation of averages and topic standings that read this column.
+                        const { error } = await supabase.rpc("convert_gradebook_column_missing_to_zero", {
+                          p_column_id: columnId
+                        });
+                        if (error) throw error;
 
                         toaster.success({
                           title: "Success",
@@ -1051,6 +1124,7 @@ function ConvertMissingToZeroDialog({ columnId, onClose }: { columnId: number; o
 }
 
 function DeleteColumnDialog({ columnId, onClose }: { columnId: number; onClose: () => void }) {
+  const errorRole = useStaffErrorRole();
   const supabase = createClient();
   const [isDeleting, setIsDeleting] = useState(false);
   const columns = useGradebookColumns();
@@ -1106,9 +1180,23 @@ function DeleteColumnDialog({ columnId, onClose }: { columnId: number; onClose: 
                       loading={isDeleting}
                       onClick={async () => {
                         setIsDeleting(true);
-                        await supabase.from("gradebook_column_students").delete().eq("gradebook_column_id", columnId);
-                        await gradebookController.gradebook_columns.hardDelete(columnId);
-                        onClose();
+                        try {
+                          const { error: studentsError } = await supabase
+                            .from("gradebook_column_students")
+                            .delete()
+                            .eq("gradebook_column_id", columnId);
+                          if (studentsError) throw studentsError;
+                          // Rejects with a refused-write error when RLS refuses the delete.
+                          await gradebookController.gradebook_columns.hardDelete(columnId);
+                          onClose();
+                        } catch (error) {
+                          toaster.error({
+                            title: "Error deleting gradebook column",
+                            description: getErrorMessage(error, { role: errorRole })
+                          });
+                        } finally {
+                          setIsDeleting(false);
+                        }
                       }}
                     >
                       Delete Column
@@ -1668,7 +1756,7 @@ function GenericGradebookColumnHeader({
       <HStack alignItems="flex-end" w="100%" px={1.5}>
         <Box flex="1" display="flex" justifyContent="flex-end">
           {columnModel?.getIsFiltered() && (
-            <WrappedTooltip content="Clear filter">
+            <WrappedTooltip portalled content="Clear filter">
               <IconButton variant="ghost" colorPalette="gray" size="sm" onClick={() => setShowFilter(true)}>
                 <Icon as={TbFilter} />
               </IconButton>
@@ -1734,6 +1822,7 @@ function useProfileIdToSectionData(): Record<string, ProfileSectionData> {
  */
 function useSetColumnStudentsReleased(columnId: number) {
   const supabase = useMemo(() => createClient(), []);
+  const errorRole = useStaffErrorRole();
   const [isBusy, setIsBusy] = useState(false);
   const setReleased = useCallback(
     async (studentIds: string[], released: boolean, opts?: { successTitle?: string; successDescription?: string }) => {
@@ -1758,14 +1847,14 @@ function useSetColumnStudentsReleased(columnId: number) {
       } catch (error) {
         toaster.create({
           title: released ? "Failed to release" : "Failed to unrelease",
-          description: error instanceof Error ? error.message : "An unexpected error occurred",
+          description: getUserFacingErrorMessage(error, { role: errorRole }),
           type: "error"
         });
       } finally {
         setIsBusy(false);
       }
     },
-    [columnId, supabase]
+    [columnId, errorRole, supabase]
   );
   return { setReleased, isBusy };
 }
@@ -1811,6 +1900,8 @@ function ReleaseStatsModal({
   const profileIdToSectionData = useProfileIdToSectionData();
   const { setReleased: apply, isBusy } = useSetColumnStudentsReleased(columnId);
   const releasedByStudent = useColumnReleasedByStudent(columnId);
+  // Per-student release calls set_gradebook_column_students_released, which requires manage_gradebook (#1010).
+  const canManageGradebook = useCapability("manage_gradebook");
 
   const buildGroups = useCallback(
     (kind: "class" | "lab"): ReleaseSectionGroup[] => {
@@ -1849,7 +1940,7 @@ function ReleaseStatsModal({
           <Table.Row>
             <Table.ColumnHeader>Section</Table.ColumnHeader>
             <Table.ColumnHeader textAlign="end">Released</Table.ColumnHeader>
-            <Table.ColumnHeader textAlign="end">Actions</Table.ColumnHeader>
+            {canManageGradebook && <Table.ColumnHeader textAlign="end">Actions</Table.ColumnHeader>}
           </Table.Row>
         </Table.Header>
         <Table.Body>
@@ -1868,28 +1959,30 @@ function ReleaseStatsModal({
                     {g.released}/{g.studentIds.length}
                   </Text>
                 </Table.Cell>
-                <Table.Cell textAlign="end">
-                  <HStack gap={1} justify="flex-end">
-                    <Button
-                      size="2xs"
-                      variant="outline"
-                      colorPalette="green"
-                      disabled={isBusy || allReleased}
-                      onClick={() => apply(g.studentIds, true)}
-                    >
-                      Release
-                    </Button>
-                    <Button
-                      size="2xs"
-                      variant="outline"
-                      colorPalette="orange"
-                      disabled={isBusy || noneReleased}
-                      onClick={() => apply(g.studentIds, false)}
-                    >
-                      Unrelease
-                    </Button>
-                  </HStack>
-                </Table.Cell>
+                {canManageGradebook && (
+                  <Table.Cell textAlign="end">
+                    <HStack gap={1} justify="flex-end">
+                      <Button
+                        size="2xs"
+                        variant="outline"
+                        colorPalette="green"
+                        disabled={isBusy || allReleased}
+                        onClick={() => apply(g.studentIds, true)}
+                      >
+                        Release
+                      </Button>
+                      <Button
+                        size="2xs"
+                        variant="outline"
+                        colorPalette="orange"
+                        disabled={isBusy || noneReleased}
+                        onClick={() => apply(g.studentIds, false)}
+                      >
+                        Unrelease
+                      </Button>
+                    </HStack>
+                  </Table.Cell>
+                )}
               </Table.Row>
             );
           })}
@@ -1910,32 +2003,36 @@ function ReleaseStatsModal({
             <VStack align="stretch" gap={4}>
               <HStack justify="space-between">
                 <Text fontSize="sm" color="fg.muted">
-                  {totalReleased === totalStudents
-                    ? "All students can see their grade."
-                    : totalReleased === 0
-                      ? "No students can see their grade yet."
-                      : `${totalReleased} of ${totalStudents} students can see their grade (mixed).`}
+                  {totalStudents === 0
+                    ? "No students enrolled."
+                    : totalReleased === totalStudents
+                      ? "All students can see their grade."
+                      : totalReleased === 0
+                        ? "No students can see their grade yet."
+                        : `${totalReleased} of ${totalStudents} students can see their grade (mixed).`}
                 </Text>
-                <HStack gap={1}>
-                  <Button
-                    size="xs"
-                    colorPalette="green"
-                    variant="subtle"
-                    disabled={isBusy}
-                    onClick={() => apply(Array.from(releasedByStudent.keys()), true)}
-                  >
-                    Release all
-                  </Button>
-                  <Button
-                    size="xs"
-                    colorPalette="orange"
-                    variant="subtle"
-                    disabled={isBusy}
-                    onClick={() => apply(Array.from(releasedByStudent.keys()), false)}
-                  >
-                    Unrelease all
-                  </Button>
-                </HStack>
+                {canManageGradebook && (
+                  <HStack gap={1}>
+                    <Button
+                      size="xs"
+                      colorPalette="green"
+                      variant="subtle"
+                      disabled={isBusy || totalStudents === 0 || totalReleased === totalStudents}
+                      onClick={() => apply(Array.from(releasedByStudent.keys()), true)}
+                    >
+                      Release all
+                    </Button>
+                    <Button
+                      size="xs"
+                      colorPalette="orange"
+                      variant="subtle"
+                      disabled={isBusy || totalStudents === 0 || totalReleased === 0}
+                      onClick={() => apply(Array.from(releasedByStudent.keys()), false)}
+                    >
+                      Unrelease all
+                    </Button>
+                  </HStack>
+                )}
               </HStack>
               {visibleStudentIds.length > 0 && visibleStudentIds.length < totalStudents && (
                 <HStack justify="space-between">
@@ -1943,26 +2040,28 @@ function ReleaseStatsModal({
                     Currently filtered view: {visibleStudentIds.length} student
                     {visibleStudentIds.length === 1 ? "" : "s"}
                   </Text>
-                  <HStack gap={1}>
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      colorPalette="green"
-                      disabled={isBusy}
-                      onClick={() => apply(visibleStudentIds, true)}
-                    >
-                      Release visible
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      colorPalette="orange"
-                      disabled={isBusy}
-                      onClick={() => apply(visibleStudentIds, false)}
-                    >
-                      Unrelease visible
-                    </Button>
-                  </HStack>
+                  {canManageGradebook && (
+                    <HStack gap={1}>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        colorPalette="green"
+                        disabled={isBusy}
+                        onClick={() => apply(visibleStudentIds, true)}
+                      >
+                        Release visible
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        colorPalette="orange"
+                        disabled={isBusy}
+                        onClick={() => apply(visibleStudentIds, false)}
+                      >
+                        Unrelease visible
+                      </Button>
+                    </HStack>
+                  )}
                 </HStack>
               )}
               {classGroups.length > 0 && renderSectionTable("By class section", classGroups)}
@@ -2009,6 +2108,7 @@ function GradebookColumnHeader({
   dragHandle?: React.ReactNode;
 }) {
   const { visibleStudentIds } = useGradebookVisibleStudents();
+  const errorRole = useStaffErrorRole();
   const column = useGradebookColumn(column_id);
   const gradebookController = useGradebookController();
   const areAllDependenciesReleased = useAreAllDependenciesReleased(column_id);
@@ -2060,17 +2160,50 @@ function GradebookColumnHeader({
   const [showFilter, setShowFilter] = useState(false);
   const [isMovingLeft, setIsMovingLeft] = useState(false);
   const [isMovingRight, setIsMovingRight] = useState(false);
+  const [isChoosingGroup, setIsChoosingGroup] = useState(false);
+  const [isChoosingTopic, setIsChoosingTopic] = useState(false);
+  const { enabled: topicsEnabled } = useTopicsContext();
+  const groupAwareMove = useGroupAwareColumnMove(column_id);
+  const columnGroupActions = useColumnGroupActions();
   const [isReleasing, setIsReleasing] = useState(false);
   const [isUnreleasing, setIsUnreleasing] = useState(false);
   const [showReleaseStats, setShowReleaseStats] = useState(false);
   const { setReleased: setColumnStudentsReleased, isBusy: isReleasingVisible } =
     useSetColumnStudentsReleased(column_id);
+  // Editing, moving, releasing and deleting a column need manage_gradebook (#1010).
+  const canManageGradebook = useCapability("manage_gradebook");
+  // Convert Missing to 0 writes cells, which also needs manage_gradebook (hidden if it's turned off mid-session).
+  const showConvertMissing =
+    canManageGradebook && (!column.score_expression || column.score_expression.startsWith("assignments("));
   const supabase = useMemo(() => createClient(), []);
   const headerRef = useRef<HTMLDivElement>(null);
   const isMovingRef = useRef(false);
 
   const moveLeft = useCallback(async () => {
-    if (column.sort_order == null || isMovingRef.current) return;
+    if (isMovingRef.current) return;
+    // With stored groups, a grouped column moves within its group and an ungrouped one steps over
+    // a whole group; the new order goes through the reorder RPC, which keeps groups contiguous.
+    if (groupAwareMove.enabled) {
+      const order = groupAwareMove.left;
+      if (!order) return;
+      isMovingRef.current = true;
+      setIsMovingLeft(true);
+      try {
+        await columnGroupActions.reorder(order);
+        toaster.create({
+          title: "Column moved left",
+          description: `Successfully moved "${column.name}" to the left`,
+          type: "success"
+        });
+      } catch {
+        // toasted by the action
+      } finally {
+        isMovingRef.current = false;
+        setIsMovingLeft(false);
+      }
+      return;
+    }
+    if (column.sort_order == null) return;
 
     isMovingRef.current = true;
     setIsMovingLeft(true);
@@ -2090,17 +2223,40 @@ function GradebookColumnHeader({
     } catch (error) {
       toaster.create({
         title: "Failed to move column",
-        description: error instanceof Error ? error.message : "An unexpected error occurred",
+        description: getUserFacingErrorMessage(error, { role: errorRole }),
         type: "error"
       });
     } finally {
       isMovingRef.current = false;
       setIsMovingLeft(false);
     }
-  }, [column_id, column, supabase, gradebookController]);
+  }, [errorRole, column_id, column, supabase, gradebookController, groupAwareMove, columnGroupActions]);
 
   const moveRight = useCallback(async () => {
-    if (column.sort_order == null || isMovingRef.current) return;
+    if (isMovingRef.current) return;
+    // With stored groups, a grouped column moves within its group and an ungrouped one steps over
+    // a whole group; the new order goes through the reorder RPC, which keeps groups contiguous.
+    if (groupAwareMove.enabled) {
+      const order = groupAwareMove.right;
+      if (!order) return;
+      isMovingRef.current = true;
+      setIsMovingRight(true);
+      try {
+        await columnGroupActions.reorder(order);
+        toaster.create({
+          title: "Column moved right",
+          description: `Successfully moved "${column.name}" to the right`,
+          type: "success"
+        });
+      } catch {
+        // toasted by the action
+      } finally {
+        isMovingRef.current = false;
+        setIsMovingRight(false);
+      }
+      return;
+    }
+    if (column.sort_order == null) return;
 
     isMovingRef.current = true;
     setIsMovingRight(true);
@@ -2121,14 +2277,14 @@ function GradebookColumnHeader({
     } catch (error) {
       toaster.create({
         title: "Failed to move column",
-        description: error instanceof Error ? error.message : "An unexpected error occurred",
+        description: getUserFacingErrorMessage(error, { role: errorRole }),
         type: "error"
       });
     } finally {
       isMovingRef.current = false;
       setIsMovingRight(false);
     }
-  }, [column_id, column, supabase, gradebookController]);
+  }, [errorRole, column_id, column, supabase, gradebookController, groupAwareMove, columnGroupActions]);
 
   const releaseColumn = useCallback(async () => {
     if (column.instructor_only) {
@@ -2172,13 +2328,13 @@ function GradebookColumnHeader({
     } catch (error) {
       toaster.create({
         title: "Failed to release column",
-        description: error instanceof Error ? error.message : "An unexpected error occurred",
+        description: getUserFacingErrorMessage(error, { role: errorRole }),
         type: "error"
       });
     } finally {
       setIsReleasing(false);
     }
-  }, [column_id, column, supabase, gradebookController, allGrades]);
+  }, [errorRole, column_id, column, supabase, gradebookController, allGrades]);
 
   const unreleaseColumn = useCallback(async () => {
     setIsUnreleasing(true);
@@ -2197,13 +2353,13 @@ function GradebookColumnHeader({
     } catch (error) {
       toaster.create({
         title: "Failed to unrelease column",
-        description: error instanceof Error ? error.message : "An unexpected error occurred",
+        description: getUserFacingErrorMessage(error, { role: errorRole }),
         type: "error"
       });
     } finally {
       setIsUnreleasing(false);
     }
-  }, [column_id, column, supabase, gradebookController]);
+  }, [errorRole, column_id, column, supabase, gradebookController]);
 
   // Per-section / per-visible release: acts on the students currently visible after row filters
   // (e.g. a lab-section filter). Only valid for normal columns — calculated columns derive their
@@ -2276,6 +2432,23 @@ function GradebookColumnHeader({
 
   return (
     <VStack gap={0} alignItems="stretch" w="100%" minH="48px" height="100%">
+      {isChoosingTopic && (
+        <ColumnTopicDialog
+          columnId={column_id}
+          columnName={column.name}
+          currentTopicId={column.topic_id}
+          currentAttempt={column.attempt_number}
+          onClose={() => setIsChoosingTopic(false)}
+        />
+      )}
+      {isChoosingGroup && (
+        <MoveToGroupDialog
+          columnId={column_id}
+          columnName={column.name}
+          currentGroupId={column.group_id}
+          onClose={() => setIsChoosingGroup(false)}
+        />
+      )}
       {isEditing && (
         <EditColumnDialog
           columnId={column_id}
@@ -2360,30 +2533,46 @@ function GradebookColumnHeader({
                   Clear Sort
                 </MenuItem>
               )}
-              <MenuSeparator />
-              <MenuItem value="edit" onClick={() => setIsEditing(true)}>
-                <Icon as={LuPencil} boxSize={3} mr={2} />
-                Edit Column
-              </MenuItem>
-              <MenuItem
-                value="moveLeft"
-                onClick={moveLeft}
-                disabled={isMovingLeft || isMovingRight}
-                _disabled={{ opacity: 0.5, cursor: "not-allowed" }}
-              >
-                {isMovingLeft ? <Spinner size="xs" mr={2} /> : <Icon as={LuArrowLeft} boxSize={3} mr={2} />}
-                Move Left
-              </MenuItem>
-              <MenuItem
-                value="moveRight"
-                onClick={moveRight}
-                disabled={isMovingLeft || isMovingRight}
-                _disabled={{ opacity: 0.5, cursor: "not-allowed" }}
-              >
-                {isMovingRight ? <Spinner size="xs" mr={2} /> : <Icon as={LuArrowRight} boxSize={3} mr={2} />}
-                Move Right
-              </MenuItem>
-              {(!column.score_expression || column.instructor_only) && (
+              {canManageGradebook && (
+                <>
+                  <MenuSeparator />
+                  <MenuItem value="edit" onClick={() => setIsEditing(true)}>
+                    <Icon as={LuPencil} boxSize={3} mr={2} />
+                    Edit Column
+                  </MenuItem>
+                  {topicsEnabled && (
+                    <MenuItem value="topic" onClick={() => setIsChoosingTopic(true)}>
+                      <Icon as={LuLayers} boxSize={3} mr={2} />
+                      Topic…
+                    </MenuItem>
+                  )}
+                  {groupAwareMove.enabled && (
+                    <MenuItem value="group" onClick={() => setIsChoosingGroup(true)}>
+                      <Icon as={LuGroup} boxSize={3} mr={2} />
+                      Group…
+                    </MenuItem>
+                  )}
+                  <MenuItem
+                    value="moveLeft"
+                    onClick={moveLeft}
+                    disabled={isMovingLeft || isMovingRight || (groupAwareMove.enabled && !groupAwareMove.left)}
+                    _disabled={{ opacity: 0.5, cursor: "not-allowed" }}
+                  >
+                    {isMovingLeft ? <Spinner size="xs" mr={2} /> : <Icon as={LuArrowLeft} boxSize={3} mr={2} />}
+                    Move Left
+                  </MenuItem>
+                  <MenuItem
+                    value="moveRight"
+                    onClick={moveRight}
+                    disabled={isMovingLeft || isMovingRight || (groupAwareMove.enabled && !groupAwareMove.right)}
+                    _disabled={{ opacity: 0.5, cursor: "not-allowed" }}
+                  >
+                    {isMovingRight ? <Spinner size="xs" mr={2} /> : <Icon as={LuArrowRight} boxSize={3} mr={2} />}
+                    Move Right
+                  </MenuItem>
+                </>
+              )}
+              {canManageGradebook && (!column.score_expression || column.instructor_only) && (
                 <>
                   <MenuSeparator />
                   <MenuItem
@@ -2432,9 +2621,8 @@ function GradebookColumnHeader({
                   )}
                 </>
               )}
-              <MenuSeparator />
-              {(!column.score_expression ||
-                (column.score_expression && column.score_expression.startsWith("assignments("))) && (
+              {canManageGradebook && <MenuSeparator />}
+              {showConvertMissing && (
                 <MenuItem
                   value="convertMissing"
                   onClick={() => setIsConvertingMissing(true)}
@@ -2445,21 +2633,23 @@ function GradebookColumnHeader({
                   Convert Missing to 0
                 </MenuItem>
               )}
-              <MenuItem
-                value="delete"
-                onClick={() => setIsDeleting(true)}
-                color="fg.error"
-                _hover={{ bg: "bg.error", color: "fg.error" }}
-              >
-                <Icon as={LuTrash} boxSize={3} mr={2} />
-                Delete Column
-              </MenuItem>
+              {canManageGradebook && (
+                <MenuItem
+                  value="delete"
+                  onClick={() => setIsDeleting(true)}
+                  color="fg.error"
+                  _hover={{ bg: "bg.error", color: "fg.error" }}
+                >
+                  <Icon as={LuTrash} boxSize={3} mr={2} />
+                  Delete Column
+                </MenuItem>
+              )}
             </MenuContent>
           </MenuRoot>
         </HStack>
 
         <Box px={1.5} pr={3} pb={0} flex="1" display="flex" flexDirection="column" justifyContent="space-between">
-          <WrappedTooltip content={toolTipText}>
+          <WrappedTooltip portalled content={toolTipText}>
             <Text
               fontWeight="semibold"
               fontSize="sm"
@@ -2512,13 +2702,14 @@ function GradebookColumnHeader({
               )}
               {releaseStatus.kind === "staff_only" ? (
                 <Box position="relative" zIndex={10000}>
-                  <WrappedTooltip content="Staff-only: hidden from students until released">
+                  <WrappedTooltip portalled content="Staff-only: hidden from students until released">
                     <Icon as={LucideInfo} size="sm" color="purple.500" />
                   </WrappedTooltip>
                 </Box>
               ) : releaseStatus.kind === "calculated" ? (
                 <Box position="relative" zIndex={10000}>
                   <WrappedTooltip
+                    portalled
                     content={
                       releaseStatus.allReleased
                         ? "Calculated: students see the same value (all dependencies are released)"
@@ -2550,6 +2741,7 @@ function GradebookColumnHeader({
                   aria-label="View release details"
                 >
                   <WrappedTooltip
+                    portalled
                     content={`Mixed: ${releaseStatus.released} of ${releaseStatus.total} students can see their grade — click for details`}
                   >
                     <Icon as={LucideInfo} size="sm" color="red.500" />
@@ -2572,7 +2764,7 @@ function GradebookColumnHeader({
                   }}
                   aria-label="View release details"
                 >
-                  <WrappedTooltip content="Released to all students">
+                  <WrappedTooltip portalled content="Released to all students">
                     <Icon as={FaLockOpen} size="sm" color="green.500" />
                   </WrappedTooltip>
                 </Box>
@@ -2593,7 +2785,7 @@ function GradebookColumnHeader({
                   }}
                   aria-label="View release details"
                 >
-                  <WrappedTooltip content="Not released to students">
+                  <WrappedTooltip portalled content="Not released to students">
                     <Icon as={FaLock} size="sm" color="orange.500" />
                   </WrappedTooltip>
                 </Box>
@@ -2603,7 +2795,7 @@ function GradebookColumnHeader({
               Max: {column.max_score ?? "N/A"}
             </Text>
             {columnModel?.getIsFiltered() && (
-              <WrappedTooltip content="Clear filter">
+              <WrappedTooltip portalled content="Clear filter">
                 <IconButton variant="ghost" colorPalette="gray" size="sm" onClick={() => setShowFilter(true)}>
                   <Icon as={TbFilter} />
                 </IconButton>
@@ -2905,11 +3097,20 @@ function StudentDetailDialog() {
   );
 }
 export default function GradebookTable() {
+  const errorRole = useStaffErrorRole();
   const { course_id } = useParams();
   const students = useAllStudentRoles();
   const courseController = useCourseController();
   const gradebookController = useGradebookController();
   const gradebookColumns = useGradebookColumns();
+  const columnGroupsEnabled = useCourseFeature(COURSE_FEATURES.GRADEBOOK_COLUMN_GROUPS, true);
+  const columnGroups = useGradebookColumnGroups();
+  const topicsEnabled = useCourseFeature(COURSE_FEATURES.GRADEBOOK_TOPICS, true);
+  const topics = useGradebookTopics();
+  // Topic view (one unit per topic) vs. the group view. Defaults on once the gradebook has topics.
+  const [topicViewPreferred, setTopicViewPreferred] = useState(true);
+  const topicView = topicsEnabled && topics.length > 0 && topicViewPreferred;
+  const [isSuggestTopicsOpen, setIsSuggestTopicsOpen] = useState(false);
   const [gradebookDataEpoch, setGradebookDataEpoch] = useState(0);
   useEffect(() => {
     return gradebookController.table.subscribeToData(() => {
@@ -2950,6 +3151,9 @@ export default function GradebookTable() {
   scoreMapsRef.current = scoreMaps;
 
   const isInstructor = useIsInstructor();
+  const isGraderOrInstructor = useIsGraderOrInstructor();
+  // Adding, importing, arranging, grouping and topic changes need manage_gradebook (#1010).
+  const canManageGradebook = useCapability("manage_gradebook");
   const isRefetching = useGradebookRefetchStatus();
   const isGradebookDataReady = useIsGradebookDataReady();
 
@@ -2957,6 +3161,7 @@ export default function GradebookTable() {
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
   const [isAutoLayouting, setIsAutoLayouting] = useState(false);
   const [exportWithRenderExpressions, setExportWithRenderExpressions] = useState(false);
+  const [isExportingCsv, setIsExportingCsv] = useState(false);
   const [activeDragColumnId, setActiveDragColumnId] = useState<string | null>(null);
   const [activeDropGapIndex, setActiveDropGapIndex] = useState<number | null>(null);
   const [isReorderingColumns, setIsReorderingColumns] = useState(false);
@@ -2980,99 +3185,84 @@ export default function GradebookTable() {
   // Map profile id to section ids and names (shared with ReleaseStatsModal).
   const profileIdToSectionData = useProfileIdToSectionData();
 
-  const columnsForGrouping = gradebookColumns.map((col) => ({
+  const columnsForGrouping: GradebookGroupedColumnRef[] = gradebookColumns.map((col) => ({
     id: col.id,
     slug: col.slug,
     sort_order: col.sort_order,
     name: col.name,
-    max_score: col.max_score
+    max_score: col.max_score,
+    group_id: col.group_id,
+    topic_id: col.topic_id,
+    attempt_number: col.attempt_number
   }));
   columnsForGrouping.sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0));
   const cachedColumnsKey = JSON.stringify(columnsForGrouping);
-  // Group gradebook columns by slug prefix, with special handling for assignment sub-groups
-  const groupedColumns = useMemo(() => {
-    const groups: Record<string, { groupName: string; columns: typeof columnsForGrouping }> = {};
-    const columns = JSON.parse(cachedColumnsKey) as typeof columnsForGrouping;
-
-    columns.sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0));
-
-    let currentGroupKey = "";
-    let currentGroupIndex = 0;
-    let lastSortOrder = -1;
-
-    columns.forEach((col) => {
-      const slugParts = col.slug.split("-");
-      let baseGroupName: string;
-
-      // Special handling for assignment columns
-      if (slugParts[0] === "assignment" && slugParts.length >= 3) {
-        // For assignment-assignment-*, assignment-lab-*, etc., use "assignment-{type}" as the base group
-        baseGroupName = `${slugParts[0]}-${slugParts[1]}`;
-      } else {
-        // For all other columns, use the first part as the base group
-        baseGroupName = slugParts[0] || "other";
-      }
-
-      // Check if this column is contiguous with the previous one
-      const currentSortOrder = col.sort_order ?? 0;
-      const isContiguous = lastSortOrder === -1 || currentSortOrder === lastSortOrder + 1;
-
-      // If not contiguous or different prefix, start a new group
-      if (!isContiguous || baseGroupName !== currentGroupKey) {
-        currentGroupKey = baseGroupName;
-        currentGroupIndex++;
-      }
-
-      const groupKey = `${baseGroupName}-${currentGroupIndex}`;
-
-      if (!groups[groupKey]) {
-        // Format group name for display
-        let displayName: string;
-        if (baseGroupName === "other") {
-          displayName = "Other";
-        } else if (baseGroupName.startsWith("assignment-")) {
-          // For assignment sub-groups, capitalize and format nicely
-          const subType = baseGroupName.split("-")[1];
-          displayName = `${subType.charAt(0).toUpperCase() + subType.slice(1)}`;
-        } else {
-          displayName = baseGroupName.charAt(0).toUpperCase() + baseGroupName.slice(1);
-        }
-
-        groups[groupKey] = {
-          groupName: displayName,
-          columns: []
-        };
-      }
-
-      groups[groupKey].columns.push(col);
-      lastSortOrder = currentSortOrder;
-    });
-
-    return groups;
-  }, [cachedColumnsKey]);
+  const cachedGroupsKey = JSON.stringify(columnGroups.map((g) => ({ id: g.id, name: g.name })));
+  const cachedTopicsKey = JSON.stringify(
+    topics.map((t) => ({
+      id: t.id,
+      name: t.name,
+      standing_column_id: t.standing_column_id,
+      standing_rule: t.standing_rule
+    }))
+  );
+  // Stored groups when the course has them on; otherwise the legacy slug-prefix heuristic. This is
+  // the layout that column order and moves are about.
+  const groupLayout = useMemo(() => {
+    const columns = JSON.parse(cachedColumnsKey) as GradebookGroupedColumnRef[];
+    if (columnGroupsEnabled) {
+      return databaseLayout(columns, JSON.parse(cachedGroupsKey) as { id: number; name: string }[]);
+    }
+    return legacySlugLayout(columns);
+  }, [cachedColumnsKey, cachedGroupsKey, columnGroupsEnabled]);
+  // What the table draws: in topic view each topic is one unit; otherwise the group layout.
+  const groupedColumns = useMemo(
+    () => (topicView ? topicLayout(groupLayout, JSON.parse(cachedTopicsKey)) : groupLayout),
+    [topicView, groupLayout, cachedTopicsKey]
+  );
+  const unitKeyByColumnId = useMemo(() => columnUnitKeys(groupedColumns), [groupedColumns]);
+  /** Keys of groups with more than one column: the ones that can collapse. */
+  const collapsibleGroupKeys = useMemo(
+    () => Object.keys(groupedColumns).filter((key) => groupedColumns[key].columns.length > 1),
+    [groupedColumns]
+  );
+  const columnGroupsContextValue = useMemo(
+    () => ({ enabled: columnGroupsEnabled, groups: columnGroups, groupedColumns: groupLayout }),
+    [columnGroupsEnabled, columnGroups, groupLayout]
+  );
+  const topicsContextValue = useMemo(() => ({ enabled: topicsEnabled, topics }), [topicsEnabled, topics]);
+  const topicsById = useMemo(() => new Map(topics.map((t) => [t.id, t])), [topics]);
+  const columnGroupActions = useColumnGroupActions();
+  const [isAutoGroupOpen, setIsAutoGroupOpen] = useState(false);
 
   // Initialize all groups as collapsed by default, but preserve existing collapsed state
+  // Collapse state is keyed by unit key, not display name: two groups that share a name no
+  // longer collapse together.
+  // Collapse every group the first time groups appear; after that, keep what the user chose, so
+  // "Expand all" followed by a group being created or renamed doesn't collapse everything again.
+  const collapseInitializedRef = useRef(false);
   useEffect(() => {
-    const allGroupKeys = Object.keys(groupedColumns).filter((key) => groupedColumns[key].columns.length > 1);
-    const baseGroupNames = [...new Set(allGroupKeys.map((key) => groupedColumns[key].groupName))];
+    // Decide here, not inside the updater: React may run an updater twice (Strict Mode), and a
+    // ref written there would make the second run skip the first collapse.
+    const collapseAll = !collapseInitializedRef.current && collapsibleGroupKeys.length > 0;
+    if (collapseAll) collapseInitializedRef.current = true;
     setCollapsedGroups((prev) => {
       const newSet = new Set<string>();
 
       // Preserve existing collapsed state for groups that still exist
-      baseGroupNames.forEach((baseGroupName) => {
-        if (prev.has(baseGroupName)) {
-          newSet.add(baseGroupName);
+      collapsibleGroupKeys.forEach((key) => {
+        if (prev.has(key)) {
+          newSet.add(key);
         }
       });
 
-      // If no groups were previously collapsed, collapse all by default
-      if (newSet.size === 0 && baseGroupNames.length > 0) {
-        baseGroupNames.forEach((baseGroupName) => newSet.add(baseGroupName));
+      if (collapseAll) {
+        collapsibleGroupKeys.forEach((key) => newSet.add(key));
       }
 
       return newSet;
     });
-  }, [groupedColumns]);
+  }, [collapsibleGroupKeys]);
 
   // Force recalculation helper
   const forceRecalculation = useCallback(() => {
@@ -3107,15 +3297,15 @@ export default function GradebookTable() {
     }, 50);
   }, [students]);
 
-  // Toggle group collapse/expand using base group name
+  // Toggle group collapse/expand by unit key
   const toggleGroup = useCallback(
-    (baseGroupName: string) => {
+    (groupKey: string) => {
       setCollapsedGroups((prev) => {
         const newSet = new Set(prev);
-        if (newSet.has(baseGroupName)) {
-          newSet.delete(baseGroupName);
+        if (newSet.has(groupKey)) {
+          newSet.delete(groupKey);
         } else {
-          newSet.add(baseGroupName);
+          newSet.add(groupKey);
         }
         return newSet;
       });
@@ -3145,18 +3335,30 @@ export default function GradebookTable() {
     } catch (error) {
       toaster.create({
         title: "Auto-layout failed",
-        description: error instanceof Error ? error.message : "An unexpected error occurred",
+        description: getUserFacingErrorMessage(error, { role: errorRole }),
         type: "error"
       });
     } finally {
       setIsAutoLayouting(false);
     }
-  }, [gradebookController]);
+  }, [errorRole, gradebookController]);
 
-  const downloadGradebookCsv = useCallback(() => {
-    const csv = gradebookController.exportGradebook(courseController, {
-      useRenderExpressions: exportWithRenderExpressions
-    });
+  const downloadGradebookCsv = useCallback(async () => {
+    setIsExportingCsv(true);
+    let csv: Awaited<ReturnType<typeof gradebookController.exportGradebook>>;
+    try {
+      csv = await gradebookController.exportGradebook(courseController, {
+        useRenderExpressions: exportWithRenderExpressions
+      });
+    } catch (error) {
+      toaster.error({
+        title: "Could not export gradebook",
+        description: getUserFacingErrorMessage(error)
+      });
+      return;
+    } finally {
+      setIsExportingCsv(false);
+    }
     const csvText = csv
       .map((row) =>
         row
@@ -3193,11 +3395,9 @@ export default function GradebookTable() {
 
   // Collapse all groups
   const collapseAll = useCallback(() => {
-    const allGroupKeys = Object.keys(groupedColumns).filter((key) => groupedColumns[key].columns.length > 1);
-    const baseGroupNames = [...new Set(allGroupKeys.map((key) => groupedColumns[key].groupName))];
-    setCollapsedGroups(new Set(baseGroupNames));
+    setCollapsedGroups(new Set(collapsibleGroupKeys));
     forceRecalculation();
-  }, [groupedColumns, forceRecalculation]);
+  }, [collapsibleGroupKeys, forceRecalculation]);
 
   // Helper function to find the best column to show when collapsed
   const findBestColumnToShow = useCallback(
@@ -3233,9 +3433,9 @@ export default function GradebookTable() {
   /**
    * Build columns with header groups
    *
-   * Header groups are created from gradebook columns that share the same slug prefix
-   * (everything before the first hyphen). Groups are only created when multiple
-   * contiguous columns share the same prefix.
+   * Header groups come from `groupedColumns`: stored groups when the course has the
+   * gradebook-column-groups feature on (a group of one still gets a header), otherwise runs of
+   * two or more columns found by the legacy slug-prefix heuristic.
    *
    * Header Group Behavior:
    * - When EXPANDED: The group header spans all child columns using colSpan,
@@ -3329,7 +3529,7 @@ export default function GradebookTable() {
 
     // Add grouped gradebook columns
     Object.entries(groupedColumns).forEach(([groupKey, group]) => {
-      if (group.columns.length === 1) {
+      if (!isHeaderGroup(group)) {
         // Single column - no need for group header
         const col = group.columns[0];
         cols.push({
@@ -3351,9 +3551,9 @@ export default function GradebookTable() {
           enableSorting: true
         });
       } else {
-        // Multiple columns - handle collapsed state using base group name
-        const isCollapsed = collapsedGroups.has(group.groupName);
-        const columnsToShow = isCollapsed ? [findBestColumnToShow(group.columns)] : group.columns;
+        // Header group - handle collapsed state by unit key
+        const isCollapsed = collapsedGroups.has(groupKey);
+        const columnsToShow = isCollapsed ? [collapsedColumnFor(group, findBestColumnToShow)] : group.columns;
 
         columnsToShow.forEach((col) => {
           cols.push({
@@ -3459,16 +3659,21 @@ export default function GradebookTable() {
       buildVisibleReorderUnits({
         scrollableLeafColumns,
         groupedColumns,
+        unitKeyByColumnId,
         collapsedGroups,
-        findBestColumnToShow,
-        gradebookColumns
+        findBestColumnToShow
       }),
-    [scrollableLeafColumns, groupedColumns, collapsedGroups, findBestColumnToShow, gradebookColumns]
+    [scrollableLeafColumns, groupedColumns, unitKeyByColumnId, collapsedGroups, findBestColumnToShow]
   );
 
+  // The order the table shows. With stored groups a group is drawn at its first member, so this can
+  // differ from raw sort_order when a group is torn; reordering from it repairs that.
   const fullGradeColumnIdsOrdered = useMemo(
-    () => [...gradebookColumns].sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0)).map((c) => c.id),
-    [gradebookColumns]
+    () =>
+      columnGroupsEnabled
+        ? Object.values(groupLayout).flatMap((g) => g.columns.map((c) => c.id))
+        : [...gradebookColumns].sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0)).map((c) => c.id),
+    [columnGroupsEnabled, groupLayout, gradebookColumns]
   );
 
   const supabaseForGradebook = useMemo(() => createClient(), []);
@@ -3508,7 +3713,13 @@ export default function GradebookTable() {
       const { active, over } = event;
       setActiveDragColumnId(null);
       setActiveDropGapIndex(null);
-      if (!isInstructor) return;
+      if (!canManageGradebook) return;
+      if (topicView) {
+        // Topic units mix columns from different groups, so a drop position here has no single
+        // meaning for column order.
+        toaster.create({ title: "Switch to the group view to reorder columns", type: "info" });
+        return;
+      }
 
       const overId = over?.id;
       if (overId == null || typeof overId !== "string" || !overId.startsWith(GRADEBOOK_GAP_PREFIX)) return;
@@ -3547,7 +3758,14 @@ export default function GradebookTable() {
         setIsReorderingColumns(false);
       }
     },
-    [isInstructor, visibleReorderUnits, fullGradeColumnIdsOrdered, supabaseForGradebook, gradebookController]
+    [
+      canManageGradebook,
+      topicView,
+      visibleReorderUnits,
+      fullGradeColumnIdsOrdered,
+      supabaseForGradebook,
+      gradebookController
+    ]
   );
 
   const dragOverlayColumn = useMemo(() => {
@@ -3697,7 +3915,11 @@ export default function GradebookTable() {
       left: number;
       width: number;
       key: string;
+      groupKey: string;
       groupName: string;
+      groupId: number | null;
+      topicId: number | null;
+      standingRule: string | null;
       isCollapsed: boolean;
       groupColumnsLen: number;
     };
@@ -3707,27 +3929,17 @@ export default function GradebookTable() {
     while (i < scrollableLeafColumns.length) {
       const leaf = scrollableLeafColumns[i];
       const columnId = Number(leaf.id.slice(6));
-      const column = gradebookColumns.find((c) => c.id === columnId);
-      if (!column) {
+      const groupKey = unitKeyByColumnId.get(columnId);
+      const group = groupKey ? groupedColumns[groupKey] : undefined;
+      if (!groupKey || !group || !isHeaderGroup(group)) {
         pos += getColWidth(leaf.id);
         i++;
         continue;
       }
-      const prefix = column.slug.split("-")[0];
-      const baseGroupName = prefix || "other";
-      const groupEntry = Object.entries(groupedColumns).find(
-        ([key, group]) => key.startsWith(baseGroupName) && group.columns.some((col) => col.id === columnId)
-      );
-      if (!groupEntry || groupEntry[1].columns.length <= 1) {
-        pos += getColWidth(leaf.id);
-        i++;
-        continue;
-      }
-      const group = groupEntry[1];
       const groupColumns = group.columns;
       const isFirstInGroup = groupColumns[0].id === columnId;
-      const isCollapsed = collapsedGroups.has(group.groupName);
-      const bestCol = findBestColumnToShow(groupColumns);
+      const isCollapsed = collapsedGroups.has(groupKey);
+      const bestCol = collapsedColumnFor(group, findBestColumnToShow);
       const isVisibleWhenCollapsed = isCollapsed && columnId === bestCol.id;
 
       if (isFirstInGroup || isVisibleWhenCollapsed) {
@@ -3739,49 +3951,37 @@ export default function GradebookTable() {
         segments.push({
           left: pos,
           width,
-          key: `grp-${group.groupName}-${columnId}`,
+          key: `grp-${groupKey}`,
+          groupKey,
           groupName: group.groupName,
+          groupId: group.groupId,
+          topicId: group.topicId ?? null,
+          standingRule: group.standingRule ?? null,
           isCollapsed,
           groupColumnsLen: groupColumns.length
         });
         pos += width;
         i += span;
-      } else if (!isCollapsed) {
-        i++;
       } else {
         i++;
       }
     }
     return segments;
-  }, [scrollableLeafColumns, gradebookColumns, groupedColumns, collapsedGroups, findBestColumnToShow, getColWidth]);
+  }, [scrollableLeafColumns, unitKeyByColumnId, groupedColumns, collapsedGroups, findBestColumnToShow, getColWidth]);
 
   const filterHeader = useCallback(
     (header: Header<UserProfile, unknown>) => {
       if (header.column.id.startsWith("grade_")) {
         const columnId = Number(header.column.id.slice(6));
-        const column = gradebookColumns.find((col) => col.id === columnId);
-
-        if (column) {
-          const prefix = column.slug.split("-")[0];
-          const baseGroupName = prefix || "other";
-
-          const groupEntry = Object.entries(groupedColumns).find(
-            ([key, group]) => key.startsWith(baseGroupName) && group.columns.some((col) => col.id === columnId)
-          );
-
-          if (groupEntry && groupEntry[1].columns.length > 1) {
-            const isCollapsed = collapsedGroups.has(groupEntry[1].groupName);
-
-            if (isCollapsed) {
-              const bestColumn = findBestColumnToShow(groupEntry[1].columns);
-              return columnId === bestColumn.id;
-            }
-          }
+        const groupKey = unitKeyByColumnId.get(columnId);
+        const group = groupKey ? groupedColumns[groupKey] : undefined;
+        if (groupKey && group && isHeaderGroup(group) && collapsedGroups.has(groupKey)) {
+          return columnId === collapsedColumnFor(group, findBestColumnToShow).id;
         }
       }
       return true;
     },
-    [gradebookColumns, groupedColumns, collapsedGroups, findBestColumnToShow]
+    [unitKeyByColumnId, groupedColumns, collapsedGroups, findBestColumnToShow]
   );
 
   const renderVirtualRow = useCallback(
@@ -3806,7 +4006,7 @@ export default function GradebookTable() {
                 left={0}
                 top={0}
                 bottom={0}
-                onClick={() => toggleGroup((cell.column.columnDef.meta as { groupName?: string })?.groupName || "")}
+                onClick={() => toggleGroup((cell.column.columnDef.meta as { groupKey?: string })?.groupKey || "")}
                 aria-label="Expand group"
                 colorPalette="blue"
                 opacity={0.8}
@@ -3973,120 +4173,278 @@ export default function GradebookTable() {
     );
   }
 
-  return (
-    <GradebookVisibleStudentsContext.Provider value={visibleStudentsCtx}>
-      <VStack align="stretch" w="100%" gap={0} position="relative">
-        {/* Gradebook data loading overlay */}
-        {!isGradebookDataReady && (
-          <Box
-            position="absolute"
-            top={0}
-            left={0}
-            right={0}
-            bottom={0}
-            bg="rgba(255, 255, 255, 0.8)"
-            zIndex={1000}
-            display="flex"
-            alignItems="center"
-            justifyContent="center"
-            borderRadius="md"
-          >
-            <VStack gap={2}>
-              <Spinner size="lg" color="blue.500" />
-              <Text fontSize="sm" color="fg.emphasized" fontWeight="medium">
-                {isRefetching ? "Refreshing gradebook data..." : "Loading gradebook index..."}
-              </Text>
-            </VStack>
-          </Box>
-        )}
+  const gradebookTableBody = (
+    <VStack align="stretch" w="100%" gap={0} position="relative">
+      <SuggestTopicsDialog open={isSuggestTopicsOpen} onClose={() => setIsSuggestTopicsOpen(false)} />
+      <AutoGroupPreviewDialog
+        open={isAutoGroupOpen}
+        gradebookId={gradebookController.gradebook_id}
+        title="Auto-group ungrouped columns"
+        confirmLabel="Create groups"
+        compareWithLegacy={false}
+        requireGroups
+        onConfirm={columnGroupActions.autoGroup}
+        onClose={() => setIsAutoGroupOpen(false)}
+      />
+      {/* Gradebook data loading overlay */}
+      {!isGradebookDataReady && (
+        <Box
+          position="absolute"
+          top={0}
+          left={0}
+          right={0}
+          bottom={0}
+          bg="rgba(255, 255, 255, 0.8)"
+          zIndex={1000}
+          display="flex"
+          alignItems="center"
+          justifyContent="center"
+          borderRadius="md"
+        >
+          <VStack gap={2}>
+            <Spinner size="lg" color="blue.500" />
+            <Text fontSize="sm" color="fg.emphasized" fontWeight="medium">
+              {isRefetching ? "Refreshing gradebook data..." : "Loading gradebook index..."}
+            </Text>
+          </VStack>
+        </Box>
+      )}
 
-        <style jsx global>{`
-          [data-gradebook-container] tbody tr:hover td,
-          [data-gradebook-container] tbody tr:hover [data-gradebook-scroll-cell] {
-            background-color: var(--chakra-colors-bg-info) !important;
+      <style jsx global>{`
+        [data-gradebook-container] tbody tr:hover td,
+        [data-gradebook-container] tbody tr:hover [data-gradebook-scroll-cell] {
+          background-color: var(--chakra-colors-bg-info) !important;
+        }
+        @keyframes gradebook-pulse {
+          0%,
+          100% {
+            opacity: 0.4;
           }
-          @keyframes gradebook-pulse {
-            0%,
-            100% {
-              opacity: 0.4;
-            }
-            50% {
-              opacity: 1;
-            }
+          50% {
+            opacity: 1;
           }
-          .gradebook-cell-pulse {
-            animation: gradebook-pulse 2s ease-in-out infinite;
-          }
-        `}</style>
-        <Toaster />
-        <StudentDetailDialog />
-        <GradebookPopoverProvider>
-          <DndContext
-            sensors={dndSensors}
-            collisionDetection={closestCenter}
-            onDragStart={handleGradebookColumnDragStart}
-            onDragOver={handleGradebookColumnDragOver}
-            onDragEnd={handleGradebookColumnDragEnd}
-            onDragCancel={handleGradebookColumnDragCancel}
-            modifiers={[restrictToHorizontalAxis]}
+        }
+        .gradebook-cell-pulse {
+          animation: gradebook-pulse 2s ease-in-out infinite;
+        }
+      `}</style>
+      <StudentDetailDialog />
+      <GradebookPopoverProvider>
+        <DndContext
+          sensors={dndSensors}
+          collisionDetection={closestCenter}
+          onDragStart={handleGradebookColumnDragStart}
+          onDragOver={handleGradebookColumnDragOver}
+          onDragEnd={handleGradebookColumnDragEnd}
+          onDragCancel={handleGradebookColumnDragCancel}
+          modifiers={[restrictToHorizontalAxis]}
+        >
+          <GradebookPointerOpener
+            ref={parentRef}
+            data-gradebook-container=""
+            overflowX="auto"
+            overflowY="auto"
+            maxW="100%"
+            maxH="80vh"
+            height="80vh"
+            position="relative"
+            role="region"
+            aria-label="Instructor Gradebook Table"
+            tabIndex={0}
           >
-            <GradebookPointerOpener
-              ref={parentRef}
-              data-gradebook-container=""
-              overflowX="auto"
-              overflowY="auto"
-              maxW="100%"
-              maxH="80vh"
-              height="80vh"
-              position="relative"
-              role="region"
-              aria-label="Instructor Gradebook Table"
-              tabIndex={0}
+            <Table.Root
+              minW={`${firstColumnWidth + visibleLeafColumns.slice(1, frozenColumnCount).reduce((s, c) => s + getColWidth(c.id), 0) + scrollableWidth}px`}
+              w="100%"
+              role="table"
+              aria-label="Student grades by assignment"
+              style={{
+                tableLayout: "fixed",
+                width: "100%",
+                margin: 0,
+                padding: 0,
+                borderSpacing: 0,
+                position: "relative"
+              }}
             >
-              <Table.Root
-                minW={`${firstColumnWidth + visibleLeafColumns.slice(1, frozenColumnCount).reduce((s, c) => s + getColWidth(c.id), 0) + scrollableWidth}px`}
-                w="100%"
-                role="table"
-                aria-label="Student grades by assignment"
+              <Table.Header
+                ref={headerRef}
                 style={{
-                  tableLayout: "fixed",
-                  width: "100%",
-                  margin: 0,
-                  padding: 0,
-                  borderSpacing: 0,
-                  position: "relative"
+                  position: "sticky",
+                  top: 0,
+                  zIndex: 20,
+                  backgroundColor: "var(--chakra-colors-bg-subtle)",
+                  borderBottom: "2px solid var(--chakra-colors-border-muted)",
+                  boxShadow: "0 2px 4px rgba(0,0,0,0.1)"
                 }}
               >
-                <Table.Header
-                  ref={headerRef}
-                  style={{
-                    position: "sticky",
-                    top: 0,
-                    zIndex: 20,
-                    backgroundColor: "var(--chakra-colors-bg-subtle)",
-                    borderBottom: "2px solid var(--chakra-colors-border-muted)",
-                    boxShadow: "0 2px 4px rgba(0,0,0,0.1)"
-                  }}
-                >
-                  {/* 
-              Group Header Row - This row contains the collapsible group headers
-              
-              Key behaviors:
-              1. Each group header uses colSpan to span across all its child columns when expanded
-              2. When collapsed, only shows one representative column with colSpan=1
-              3. Width is calculated as 120px * colSpan to ensure proper visual alignment
-              4. Clicking the header toggles the group's collapsed state
-              5. Expanded groups have emphasized styling for clear visual grouping
-              6. Expand/collapse all buttons are positioned discretely above the Student Name header
-            */}
-                  <Table.Row>
-                    {headerGroups[0].headers
-                      .filter(filterHeader)
-                      .slice(0, frozenColumnCount)
-                      .map((header, colIdx) => (
+                {/* 
+            Group Header Row - This row contains the collapsible group headers
+            
+            Key behaviors:
+            1. Each group header uses colSpan to span across all its child columns when expanded
+            2. When collapsed, only shows one representative column with colSpan=1
+            3. Width is calculated as 120px * colSpan to ensure proper visual alignment
+            4. Clicking the header toggles the group's collapsed state
+            5. Expanded groups have emphasized styling for clear visual grouping
+            6. Expand/collapse all buttons are positioned discretely above the Student Name header
+          */}
+                <Table.Row>
+                  {headerGroups[0].headers
+                    .filter(filterHeader)
+                    .slice(0, frozenColumnCount)
+                    .map((header, colIdx) => (
+                      <Table.ColumnHeader
+                        key={header.id}
+                        bg="bg.subtle"
+                        style={{
+                          position: "sticky",
+                          top: 0,
+                          left: colIdx === 0 ? 0 : undefined,
+                          zIndex: colIdx === 0 ? 21 : 19,
+                          minWidth: colIdx === 0 ? firstColumnWidth : getColWidth(header.column.id),
+                          width: colIdx === 0 ? firstColumnWidth : getColWidth(header.column.id),
+                          backgroundColor: "var(--chakra-colors-bg-subtle)"
+                        }}
+                      >
+                        {colIdx === 0 && (collapsibleGroupKeys.length > 0 || topics.length > 0) && (
+                          <HStack gap={1} justifyContent="flex-end" position="absolute" top={1} right={1} zIndex={22}>
+                            {topicsEnabled && topics.length > 0 && (
+                              <WrappedTooltip content={topicView ? "Show groups" : "Show topics"}>
+                                <IconButton
+                                  variant={topicView ? "subtle" : "ghost"}
+                                  size="sm"
+                                  onClick={() => setTopicViewPreferred(!topicView)}
+                                  colorPalette="blue"
+                                  aria-label={topicView ? "Show groups" : "Show topics"}
+                                  aria-pressed={topicView}
+                                >
+                                  <Icon as={LuLayers} boxSize={3} />
+                                </IconButton>
+                              </WrappedTooltip>
+                            )}
+                            {canManageGradebook && (
+                              <WrappedTooltip content="Auto-layout columns">
+                                <IconButton
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={autoLayout}
+                                  colorPalette="blue"
+                                  aria-label="Auto-layout columns"
+                                  disabled={isAutoLayouting}
+                                  _disabled={{ opacity: 0.5, cursor: "not-allowed" }}
+                                >
+                                  {isAutoLayouting ? <Spinner size="xs" /> : <Icon as={LuLayoutGrid} boxSize={3} />}
+                                </IconButton>
+                              </WrappedTooltip>
+                            )}
+
+                            <WrappedTooltip content="Expand all groups">
+                              <IconButton
+                                variant="ghost"
+                                size="sm"
+                                onClick={expandAll}
+                                colorPalette="blue"
+                                aria-label="Expand all groups"
+                              >
+                                <Icon as={LuChevronDown} boxSize={3} />
+                              </IconButton>
+                            </WrappedTooltip>
+                            <WrappedTooltip content="Collapse all groups">
+                              <IconButton
+                                variant="ghost"
+                                size="sm"
+                                onClick={collapseAll}
+                                colorPalette="blue"
+                                aria-label="Collapse all groups"
+                              >
+                                <Icon as={LuChevronRight} boxSize={3} />
+                              </IconButton>
+                            </WrappedTooltip>
+                          </HStack>
+                        )}
+                      </Table.ColumnHeader>
+                    ))}
+                  <Table.ColumnHeader
+                    key="gradebook-h1-scroll"
+                    p={0}
+                    bg="bg.subtle"
+                    verticalAlign="top"
+                    style={{
+                      width: scrollableWidth,
+                      minWidth: scrollableWidth,
+                      maxWidth: scrollableWidth,
+                      position: "relative",
+                      zIndex: 19
+                    }}
+                  >
+                    <Box position="relative" w={`${scrollableWidth}px`} minH="36px">
+                      {scrollableRow1Segments.map((seg) => (
+                        <Box
+                          key={seg.key}
+                          position="absolute"
+                          left={`${seg.left}px`}
+                          top={0}
+                          w={`${seg.width}px`}
+                          minH="36px"
+                          bg={seg.isCollapsed ? "bg.warning" : "bg.emphasized"}
+                          cursor="pointer"
+                          onClick={() => toggleGroup(seg.groupKey)}
+                          _hover={{ bg: "bg.info" }}
+                          borderBottom="1px solid"
+                          borderColor="border.emphasized"
+                          display="flex"
+                          alignItems="center"
+                          justifyContent="center"
+                          overflow="hidden"
+                          px={1}
+                          title={seg.groupName}
+                        >
+                          {/* A collapsed group is one column wide: the label truncates and the menu keeps its size. */}
+                          <HStack gap={1} justifyContent="center" alignItems="center" py={1} minW={0} maxW="100%">
+                            <Icon
+                              as={collapsedGroups.has(seg.groupKey) ? LuChevronRight : LuChevronDown}
+                              boxSize={3}
+                              color="fg.muted"
+                              flexShrink={0}
+                            />
+                            <Text fontWeight="bold" fontSize="sm" color="fg.muted" truncate minW={0}>
+                              {seg.topicId != null
+                                ? `${seg.groupName}${seg.standingRule ? ` (${STANDING_RULE_LABEL[seg.standingRule] ?? seg.standingRule})` : ""}`
+                                : `${seg.groupColumnsLen} ${
+                                    seg.groupId != null
+                                      ? seg.groupName
+                                      : pluralize(seg.groupName.charAt(0).toUpperCase() + seg.groupName.slice(1))
+                                  }...`}
+                            </Text>
+                            {seg.groupId != null && canManageGradebook && (
+                              <GroupHeaderMenu groupKey={seg.groupKey} groupId={seg.groupId} name={seg.groupName} />
+                            )}
+                            {seg.topicId != null && canManageGradebook && topicsById.get(seg.topicId) && (
+                              <TopicHeaderMenu topic={topicsById.get(seg.topicId)!} />
+                            )}
+                          </HStack>
+                        </Box>
+                      ))}
+                    </Box>
+                  </Table.ColumnHeader>
+                </Table.Row>
+                {/* Regular header row */}
+                {headerGroups.map((headerGroup) => {
+                  const row2Filtered = headerGroup.headers.filter(filterHeader);
+                  const h2Frozen = row2Filtered.slice(0, frozenColumnCount);
+                  const h2Scroll = row2Filtered.slice(frozenColumnCount);
+                  return (
+                    <Table.Row key={headerGroup.id}>
+                      {h2Frozen.map((header, colIdx) => (
                         <Table.ColumnHeader
                           key={header.id}
-                          bg="bg.subtle"
+                          bg="bg.muted"
+                          p={0}
+                          borderBottom="1px solid"
+                          borderLeft="1px solid"
+                          borderColor="border.emphasized"
+                          verticalAlign="top"
+                          data-col-id={header.column.id}
                           style={{
                             position: "sticky",
                             top: 0,
@@ -4094,322 +4452,199 @@ export default function GradebookTable() {
                             zIndex: colIdx === 0 ? 21 : 19,
                             minWidth: colIdx === 0 ? firstColumnWidth : getColWidth(header.column.id),
                             width: colIdx === 0 ? firstColumnWidth : getColWidth(header.column.id),
-                            backgroundColor: "var(--chakra-colors-bg-subtle)"
-                          }}
-                        >
-                          {colIdx === 0 &&
-                            Object.keys(groupedColumns).filter((key) => groupedColumns[key].columns.length > 1).length >
-                              0 && (
-                              <HStack
-                                gap={1}
-                                justifyContent="flex-end"
-                                position="absolute"
-                                top={1}
-                                right={1}
-                                zIndex={22}
-                              >
-                                <WrappedTooltip content="Auto-layout columns">
-                                  <IconButton
-                                    variant="ghost"
-                                    size="sm"
-                                    onClick={autoLayout}
-                                    colorPalette="blue"
-                                    aria-label="Auto-layout columns"
-                                    disabled={isAutoLayouting}
-                                    _disabled={{ opacity: 0.5, cursor: "not-allowed" }}
-                                  >
-                                    {isAutoLayouting ? <Spinner size="xs" /> : <Icon as={LuLayoutGrid} boxSize={3} />}
-                                  </IconButton>
-                                </WrappedTooltip>
-
-                                <WrappedTooltip content="Expand all groups">
-                                  <IconButton
-                                    variant="ghost"
-                                    size="sm"
-                                    onClick={expandAll}
-                                    colorPalette="blue"
-                                    aria-label="Expand all groups"
-                                  >
-                                    <Icon as={LuChevronDown} boxSize={3} />
-                                  </IconButton>
-                                </WrappedTooltip>
-                                <WrappedTooltip content="Collapse all groups">
-                                  <IconButton
-                                    variant="ghost"
-                                    size="sm"
-                                    onClick={collapseAll}
-                                    colorPalette="blue"
-                                    aria-label="Collapse all groups"
-                                  >
-                                    <Icon as={LuChevronRight} boxSize={3} />
-                                  </IconButton>
-                                </WrappedTooltip>
-                              </HStack>
-                            )}
-                        </Table.ColumnHeader>
-                      ))}
-                    <Table.ColumnHeader
-                      key="gradebook-h1-scroll"
-                      p={0}
-                      bg="bg.subtle"
-                      verticalAlign="top"
-                      style={{
-                        width: scrollableWidth,
-                        minWidth: scrollableWidth,
-                        maxWidth: scrollableWidth,
-                        position: "relative",
-                        zIndex: 19
-                      }}
-                    >
-                      <Box position="relative" w={`${scrollableWidth}px`} minH="36px">
-                        {scrollableRow1Segments.map((seg) => (
-                          <Box
-                            key={seg.key}
-                            position="absolute"
-                            left={`${seg.left}px`}
-                            top={0}
-                            w={`${seg.width}px`}
-                            minH="36px"
-                            bg={seg.isCollapsed ? "bg.warning" : "bg.emphasized"}
-                            cursor="pointer"
-                            onClick={() => toggleGroup(seg.groupName)}
-                            _hover={{ bg: "bg.info" }}
-                            borderBottom="1px solid"
-                            borderColor="border.emphasized"
-                            display="flex"
-                            alignItems="center"
-                            justifyContent="center"
-                          >
-                            <HStack gap={2} justifyContent="center" alignItems="center" py={1}>
-                              <Icon
-                                as={collapsedGroups.has(seg.groupName) ? LuChevronRight : LuChevronDown}
-                                boxSize={3}
-                                color="fg.muted"
-                              />
-                              <Text fontWeight="bold" fontSize="sm" color="fg.muted">
-                                {seg.groupColumnsLen}{" "}
-                                {pluralize(seg.groupName.charAt(0).toUpperCase() + seg.groupName.slice(1))}
-                                ...
-                              </Text>
-                            </HStack>
-                          </Box>
-                        ))}
-                      </Box>
-                    </Table.ColumnHeader>
-                  </Table.Row>
-                  {/* Regular header row */}
-                  {headerGroups.map((headerGroup) => {
-                    const row2Filtered = headerGroup.headers.filter(filterHeader);
-                    const h2Frozen = row2Filtered.slice(0, frozenColumnCount);
-                    const h2Scroll = row2Filtered.slice(frozenColumnCount);
-                    return (
-                      <Table.Row key={headerGroup.id}>
-                        {h2Frozen.map((header, colIdx) => (
-                          <Table.ColumnHeader
-                            key={header.id}
-                            bg="bg.muted"
-                            p={0}
-                            borderBottom="1px solid"
-                            borderLeft="1px solid"
-                            borderColor="border.emphasized"
-                            verticalAlign="top"
-                            data-col-id={header.column.id}
-                            style={{
-                              position: "sticky",
-                              top: 0,
-                              left: colIdx === 0 ? 0 : undefined,
-                              zIndex: colIdx === 0 ? 21 : 19,
-                              minWidth: colIdx === 0 ? firstColumnWidth : getColWidth(header.column.id),
-                              width: colIdx === 0 ? firstColumnWidth : getColWidth(header.column.id),
-                              height: "auto",
-                              backgroundColor: "var(--chakra-colors-bg-subtle)"
-                            }}
-                          >
-                            {header.column.id.startsWith("grade_") ? (
-                              <GradebookColumnHeader
-                                column_id={Number(header.column.id.slice(6))}
-                                isSorted={header.column.getIsSorted()}
-                                toggleSorting={header.column.toggleSorting}
-                                clearSorting={header.column.clearSorting}
-                                columnModel={header.column}
-                              />
-                            ) : header.isPlaceholder ? null : (
-                              <GenericGradebookColumnHeader
-                                columnName={header.column.id}
-                                isSorted={header.column.getIsSorted()}
-                                toggleSorting={header.column.toggleSorting}
-                                clearSorting={header.column.clearSorting}
-                                columnModel={header.column}
-                                header={header}
-                                coreRowModel={coreRowModel}
-                                classSections={classSections?.data}
-                                labSections={labSections}
-                              />
-                            )}
-                            {isInstructor && (
-                              <ColumnResizeHandle
-                                columnId={header.column.id}
-                                liveWidthsRef={liveWidthsRef}
-                                getColWidth={colIdx === 0 ? () => firstColumnWidth : getColWidth}
-                                onResizeEnd={handleColumnResizeEnd}
-                              />
-                            )}
-                          </Table.ColumnHeader>
-                        ))}
-                        <Table.ColumnHeader
-                          key={`${headerGroup.id}-scroll-h2`}
-                          p={0}
-                          borderBottom="1px solid"
-                          borderColor="border.emphasized"
-                          verticalAlign="top"
-                          style={{
-                            width: scrollableWidth,
-                            minWidth: scrollableWidth,
-                            maxWidth: scrollableWidth,
-                            position: "relative",
                             height: "auto",
                             backgroundColor: "var(--chakra-colors-bg-subtle)"
                           }}
                         >
-                          {isInstructor && scrollableLeafColumns.length > 0 ? (
-                            <Box position="relative" w={`${scrollableWidth}px`} minH={`${leafHeaderHeight}px`}>
-                              {Array.from({ length: visibleReorderUnits.length + 1 }, (_, gapIndex) => {
-                                let boundary = 0;
-                                for (let g = 0; g < gapIndex && g < scrollableLeafColumns.length; g++) {
-                                  boundary += getColWidth(scrollableLeafColumns[g].id);
-                                }
-                                return (
-                                  <GradebookGapDropTarget
-                                    key={`gradebook-gap-${gapIndex}`}
-                                    gapIndex={gapIndex}
-                                    boundaryLeftPx={boundary}
-                                    leafHeaderHeight={leafHeaderHeight}
-                                    showHitLayer={Boolean(activeDragColumnId)}
-                                    lineVisible={activeDropGapIndex === gapIndex}
-                                  />
-                                );
-                              })}
-                              {columnVirtualizer.getVirtualItems().map((vc) => {
-                                const header = h2Scroll[vc.index];
-                                if (!header) return null;
-                                return (
-                                  <DraggableGradebookHeaderBox
-                                    key={header.id}
-                                    header={header}
-                                    vc={vc}
-                                    leafHeaderHeight={leafHeaderHeight}
-                                    coreRowModel={coreRowModel}
-                                    classSections={classSections?.data}
-                                    labSections={labSections}
-                                    showDragHandle
-                                    reorderDisabled={isReorderingColumns}
-                                    isDraggingThis={activeDragColumnId === header.column.id}
-                                    anyColumnDragging={Boolean(activeDragColumnId)}
-                                    liveWidthsRef={liveWidthsRef}
-                                    getColWidth={getColWidth}
-                                    onResizeEnd={handleColumnResizeEnd}
-                                  />
-                                );
-                              })}
-                            </Box>
-                          ) : (
-                            <Box position="relative" w={`${scrollableWidth}px`} minH={`${leafHeaderHeight}px`}>
-                              {columnVirtualizer.getVirtualItems().map((vc) => {
-                                const header = h2Scroll[vc.index];
-                                if (!header) return null;
-                                return (
-                                  <Box
-                                    key={header.id}
-                                    position="absolute"
-                                    left={`${vc.start}px`}
-                                    top={0}
-                                    w={`${vc.size}px`}
-                                    role="columnheader"
-                                    bg="bg.muted"
-                                    px={0}
-                                    pt={0}
-                                    pb={0}
-                                    borderBottom="1px solid"
-                                    borderLeft="1px solid"
-                                    borderColor="border.emphasized"
-                                    verticalAlign="top"
-                                    minH={`${leafHeaderHeight}px`}
-                                  >
-                                    {header.column.id.startsWith("grade_") ? (
-                                      <GradebookColumnHeader
-                                        column_id={Number(header.column.id.slice(6))}
-                                        isSorted={header.column.getIsSorted()}
-                                        toggleSorting={header.column.toggleSorting}
-                                        clearSorting={header.column.clearSorting}
-                                        columnModel={header.column}
-                                      />
-                                    ) : header.isPlaceholder ? null : (
-                                      <GenericGradebookColumnHeader
-                                        columnName={header.column.id}
-                                        isSorted={header.column.getIsSorted()}
-                                        toggleSorting={header.column.toggleSorting}
-                                        clearSorting={header.column.clearSorting}
-                                        columnModel={header.column}
-                                        header={header}
-                                        coreRowModel={coreRowModel}
-                                        classSections={classSections?.data}
-                                        labSections={labSections}
-                                      />
-                                    )}
-                                  </Box>
-                                );
-                              })}
-                            </Box>
+                          {header.column.id.startsWith("grade_") ? (
+                            <GradebookColumnHeader
+                              column_id={Number(header.column.id.slice(6))}
+                              isSorted={header.column.getIsSorted()}
+                              toggleSorting={header.column.toggleSorting}
+                              clearSorting={header.column.clearSorting}
+                              columnModel={header.column}
+                            />
+                          ) : header.isPlaceholder ? null : (
+                            <GenericGradebookColumnHeader
+                              columnName={header.column.id}
+                              isSorted={header.column.getIsSorted()}
+                              toggleSorting={header.column.toggleSorting}
+                              clearSorting={header.column.clearSorting}
+                              columnModel={header.column}
+                              header={header}
+                              coreRowModel={coreRowModel}
+                              classSections={classSections?.data}
+                              labSections={labSections}
+                            />
+                          )}
+                          {isInstructor && (
+                            <ColumnResizeHandle
+                              columnId={header.column.id}
+                              liveWidthsRef={liveWidthsRef}
+                              getColWidth={colIdx === 0 ? () => firstColumnWidth : getColWidth}
+                              onResizeEnd={handleColumnResizeEnd}
+                            />
                           )}
                         </Table.ColumnHeader>
-                      </Table.Row>
-                    );
-                  })}
-                </Table.Header>
-                <Table.Body
-                  style={{
-                    height: `${virtualizer.getTotalSize() + (isSafari ? headerHeight || 120 : 0)}px`,
-                    position: "relative",
-                    margin: 0,
-                    padding: 0,
-                    borderSpacing: 0,
-                    marginTop: 0,
-                    paddingTop: 0
-                  }}
-                >
-                  {virtualRows.map((virtualRow) => renderVirtualRow(virtualRow))}
-                </Table.Body>
-              </Table.Root>
-            </GradebookPointerOpener>
-            <DragOverlay dropAnimation={null}>
-              {dragOverlayColumn ? (
-                <Box
-                  bg="bg.muted"
-                  border="1px solid"
-                  borderColor="border.emphasized"
-                  borderRadius="md"
-                  p={2}
-                  minW={`${GRADE_COL_WIDTH}px`}
-                  boxShadow="md"
-                >
-                  <Text fontWeight="semibold" fontSize="sm">
-                    {dragOverlayColumn.name}
-                  </Text>
-                  <Text fontSize="xs" color="fg.muted">
-                    Max: {dragOverlayColumn.max_score ?? "N/A"}
-                  </Text>
-                </Box>
-              ) : null}
-            </DragOverlay>
-          </DndContext>
-        </GradebookPopoverProvider>
-        {/* Show row count info */}
-        <HStack mt={4} gap={2} justifyContent="space-between" alignItems="center" width="100%">
-          <Text fontSize="sm" color="fg.muted">
-            Showing {rowModel.rows.length} {pluralize("student", rowModel.rows.length)}
-          </Text>
-          {isInstructor && (
-            <HStack gap={2} justifyContent="flex-end" px={4} py={0}>
+                      ))}
+                      <Table.ColumnHeader
+                        key={`${headerGroup.id}-scroll-h2`}
+                        p={0}
+                        borderBottom="1px solid"
+                        borderColor="border.emphasized"
+                        verticalAlign="top"
+                        style={{
+                          width: scrollableWidth,
+                          minWidth: scrollableWidth,
+                          maxWidth: scrollableWidth,
+                          position: "relative",
+                          height: "auto",
+                          backgroundColor: "var(--chakra-colors-bg-subtle)"
+                        }}
+                      >
+                        {/* Staff always get the draggable header, chosen by role and not by manage_gradebook, so a
+                            capability that loads or changes doesn't remount it (an open column dialog would close).
+                            Without manage_gradebook the drag handle is hidden and dragging is off. */}
+                        {isGraderOrInstructor && scrollableLeafColumns.length > 0 ? (
+                          <Box position="relative" w={`${scrollableWidth}px`} minH={`${leafHeaderHeight}px`}>
+                            {Array.from({ length: visibleReorderUnits.length + 1 }, (_, gapIndex) => {
+                              let boundary = 0;
+                              for (let g = 0; g < gapIndex && g < scrollableLeafColumns.length; g++) {
+                                boundary += getColWidth(scrollableLeafColumns[g].id);
+                              }
+                              return (
+                                <GradebookGapDropTarget
+                                  key={`gradebook-gap-${gapIndex}`}
+                                  gapIndex={gapIndex}
+                                  boundaryLeftPx={boundary}
+                                  leafHeaderHeight={leafHeaderHeight}
+                                  showHitLayer={Boolean(activeDragColumnId)}
+                                  lineVisible={activeDropGapIndex === gapIndex}
+                                />
+                              );
+                            })}
+                            {columnVirtualizer.getVirtualItems().map((vc) => {
+                              const header = h2Scroll[vc.index];
+                              if (!header) return null;
+                              return (
+                                <DraggableGradebookHeaderBox
+                                  key={header.id}
+                                  header={header}
+                                  vc={vc}
+                                  leafHeaderHeight={leafHeaderHeight}
+                                  coreRowModel={coreRowModel}
+                                  classSections={classSections?.data}
+                                  labSections={labSections}
+                                  showDragHandle={canManageGradebook}
+                                  reorderDisabled={isReorderingColumns || !canManageGradebook}
+                                  isDraggingThis={activeDragColumnId === header.column.id}
+                                  anyColumnDragging={Boolean(activeDragColumnId)}
+                                  liveWidthsRef={liveWidthsRef}
+                                  getColWidth={getColWidth}
+                                  onResizeEnd={handleColumnResizeEnd}
+                                />
+                              );
+                            })}
+                          </Box>
+                        ) : (
+                          <Box position="relative" w={`${scrollableWidth}px`} minH={`${leafHeaderHeight}px`}>
+                            {columnVirtualizer.getVirtualItems().map((vc) => {
+                              const header = h2Scroll[vc.index];
+                              if (!header) return null;
+                              return (
+                                <Box
+                                  key={header.id}
+                                  position="absolute"
+                                  left={`${vc.start}px`}
+                                  top={0}
+                                  w={`${vc.size}px`}
+                                  role="columnheader"
+                                  bg="bg.muted"
+                                  px={0}
+                                  pt={0}
+                                  pb={0}
+                                  borderBottom="1px solid"
+                                  borderLeft="1px solid"
+                                  borderColor="border.emphasized"
+                                  verticalAlign="top"
+                                  minH={`${leafHeaderHeight}px`}
+                                >
+                                  {header.column.id.startsWith("grade_") ? (
+                                    <GradebookColumnHeader
+                                      column_id={Number(header.column.id.slice(6))}
+                                      isSorted={header.column.getIsSorted()}
+                                      toggleSorting={header.column.toggleSorting}
+                                      clearSorting={header.column.clearSorting}
+                                      columnModel={header.column}
+                                    />
+                                  ) : header.isPlaceholder ? null : (
+                                    <GenericGradebookColumnHeader
+                                      columnName={header.column.id}
+                                      isSorted={header.column.getIsSorted()}
+                                      toggleSorting={header.column.toggleSorting}
+                                      clearSorting={header.column.clearSorting}
+                                      columnModel={header.column}
+                                      header={header}
+                                      coreRowModel={coreRowModel}
+                                      classSections={classSections?.data}
+                                      labSections={labSections}
+                                    />
+                                  )}
+                                </Box>
+                              );
+                            })}
+                          </Box>
+                        )}
+                      </Table.ColumnHeader>
+                    </Table.Row>
+                  );
+                })}
+              </Table.Header>
+              <Table.Body
+                style={{
+                  height: `${virtualizer.getTotalSize() + (isSafari ? headerHeight || 120 : 0)}px`,
+                  position: "relative",
+                  margin: 0,
+                  padding: 0,
+                  borderSpacing: 0,
+                  marginTop: 0,
+                  paddingTop: 0
+                }}
+              >
+                {virtualRows.map((virtualRow) => renderVirtualRow(virtualRow))}
+              </Table.Body>
+            </Table.Root>
+          </GradebookPointerOpener>
+          <DragOverlay dropAnimation={null}>
+            {dragOverlayColumn ? (
+              <Box
+                bg="bg.muted"
+                border="1px solid"
+                borderColor="border.emphasized"
+                borderRadius="md"
+                p={2}
+                minW={`${GRADE_COL_WIDTH}px`}
+                boxShadow="md"
+              >
+                <Text fontWeight="semibold" fontSize="sm">
+                  {dragOverlayColumn.name}
+                </Text>
+                <Text fontSize="xs" color="fg.muted">
+                  Max: {dragOverlayColumn.max_score ?? "N/A"}
+                </Text>
+              </Box>
+            ) : null}
+          </DragOverlay>
+        </DndContext>
+      </GradebookPopoverProvider>
+      {/* Show row count info */}
+      <HStack mt={4} gap={2} justifyContent="space-between" alignItems="center" width="100%">
+        <Text fontSize="sm" color="fg.muted">
+          Showing {rowModel.rows.length} {pluralize("student", rowModel.rows.length)}
+        </Text>
+        {(isInstructor || canManageGradebook) && (
+          <HStack gap={2} justifyContent="flex-end" px={4} py={0}>
+            {isInstructor && (
               <PopoverRoot positioning={{ placement: "top-end" }}>
                 <PopoverTrigger asChild>
                   <Button variant="outline" size="sm">
@@ -4425,19 +4660,49 @@ export default function GradebookTable() {
                       >
                         Use render expressions in CSV
                       </Checkbox>
-                      <Button size="sm" variant="subtle" colorPalette="green" onClick={downloadGradebookCsv}>
+                      <Button
+                        size="sm"
+                        variant="subtle"
+                        colorPalette="green"
+                        loading={isExportingCsv}
+                        onClick={downloadGradebookCsv}
+                      >
                         Download CSV
                       </Button>
                     </VStack>
                   </PopoverBody>
                 </PopoverContent>
               </PopoverRoot>
-              <ImportGradebookColumn />
-              <AddColumnDialog />
-            </HStack>
-          )}
-        </HStack>
-      </VStack>
-    </GradebookVisibleStudentsContext.Provider>
+            )}
+            {canManageGradebook && (
+              <>
+                {columnGroupsEnabled && (
+                  <Button variant="outline" size="sm" onClick={() => setIsAutoGroupOpen(true)}>
+                    <Icon as={LuGroup} mr={2} /> Auto-group Columns
+                  </Button>
+                )}
+                {topicsEnabled && (
+                  <Button variant="outline" size="sm" onClick={() => setIsSuggestTopicsOpen(true)}>
+                    <Icon as={LuSparkles} mr={2} /> Suggest Topics
+                  </Button>
+                )}
+                <ImportGradebookColumn />
+                <AddColumnDialog />
+              </>
+            )}
+          </HStack>
+        )}
+      </HStack>
+    </VStack>
+  );
+
+  return (
+    <ColumnGroupsContext.Provider value={columnGroupsContextValue}>
+      <TopicsContext.Provider value={topicsContextValue}>
+        <GradebookVisibleStudentsContext.Provider value={visibleStudentsCtx}>
+          {gradebookTableBody}
+        </GradebookVisibleStudentsContext.Provider>
+      </TopicsContext.Provider>
+    </ColumnGroupsContext.Provider>
   );
 }

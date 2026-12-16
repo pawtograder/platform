@@ -9,6 +9,8 @@ import { createClient } from "@/utils/supabase/client";
 import {
   Assignment,
   GradebookColumn,
+  GradebookColumnGroup,
+  GradebookTopic,
   GradebookColumnDependencies,
   GradebookColumnStudent
 } from "@/utils/supabase/DatabaseTypes";
@@ -135,6 +137,34 @@ export function useGradebookColumns() {
   return columns;
 }
 
+/** Stored column groups for this gradebook, as visible to the current user. */
+export function useGradebookColumnGroups() {
+  const gradebookController = useGradebookController();
+  const [groups, setGroups] = useState<GradebookColumnGroup[]>(() => gradebookController.gradebook_column_groups.rows);
+
+  useEffect(() => {
+    return gradebookController.gradebook_column_groups.list((data) => {
+      setGroups(data);
+    }).unsubscribe;
+  }, [gradebookController]);
+
+  return groups;
+}
+
+/** Topics for this gradebook, as visible to the current user. */
+export function useGradebookTopics() {
+  const gradebookController = useGradebookController();
+  const [topics, setTopics] = useState<GradebookTopic[]>(() => gradebookController.gradebook_topics.rows);
+
+  useEffect(() => {
+    return gradebookController.gradebook_topics.list((data) => {
+      setTopics(data);
+    }).unsubscribe;
+  }, [gradebookController]);
+
+  return topics;
+}
+
 /**
  * Subscribes to changes in `gradebooks.expression_prefix` so any component
  * that depends on the prefix (e.g. the Expression Builder's render-expression
@@ -224,6 +254,24 @@ export function useSubmissionIDForColumn(column_id: number, student_id: string) 
     return { status: "found", submission_id: submission.submission_id };
   }, [gradebookController.assignments_table.rows, gradebookController.studentSubmissions, column_id, student_id]);
   return submissionID;
+}
+/**
+ * Assignments a column reports on: its declared assignment dependencies, or else the assignment
+ * whose own gradebook column it is. Same resolution order as {@link useLinkToAssignment}.
+ */
+export function useAssignmentIdsForColumn(column_id: number): number[] {
+  const gradebookController = useGradebookController();
+  const column = useGradebookColumn(column_id);
+  const dependencies = column?.dependencies as { assignments?: number[] } | null | undefined;
+  const rows = gradebookController.assignments_table.rows;
+  return useMemo(() => {
+    const ids = [...(dependencies?.assignments ?? [])];
+    if (ids.length === 0) {
+      const row = rows.find((r) => r.gradebook_column_id === column_id);
+      if (row?.id != null) ids.push(row.id);
+    }
+    return ids;
+  }, [dependencies, rows, column_id]);
 }
 export function useLinkToAssignment(column_id: number, student_id: string) {
   const gradebookController = useGradebookController();
@@ -754,7 +802,10 @@ export class GradebookCellController {
         this._data = await this._fetchGradebookForThisStudent();
       }
 
-      if (this._closed) {
+      // The class controller can be closed by a navigation while the fetch above is in flight,
+      // leaving this gradebook controller open but with nothing to subscribe to (its subscribe
+      // methods throw once closed, which would surface here as an unhandled rejection).
+      if (this._closed || this._classRealTimeController.isClosed) {
         return;
       }
 
@@ -1405,10 +1456,14 @@ export class GradebookController {
   /** Single-row controller for this gradebook (hydrates expression_prefix, etc.). */
   readonly gradebook_row: TableController<"gradebooks">;
   readonly gradebook_columns: TableController<"gradebook_columns">;
+  /** Stored column groups (read only when the course has the gradebook-column-groups feature). */
+  readonly gradebook_column_groups: TableController<"gradebook_column_groups">;
+  /** Topics (read only when the course has the gradebook-topics feature). */
+  readonly gradebook_topics: TableController<"gradebook_topics">;
   readonly table: GradebookCellController;
   readonly assignments_table: TableController<"assignments">;
 
-  readonly readyPromise: Promise<[void, void, void, void]>;
+  readonly readyPromise: Promise<[void, void, void, void, void, void]>;
 
   public studentSubmissions: Map<string, Database["public"]["Views"]["active_submissions_for_class"]["Row"][]> =
     new Map();
@@ -1450,6 +1505,33 @@ export class GradebookController {
       query: client.from("gradebook_columns").select("*").eq("gradebook_id", gradebook_id),
       classRealTimeController
     });
+    this.gradebook_column_groups = new TableController({
+      client,
+      table: "gradebook_column_groups",
+      query: client.from("gradebook_column_groups").select("*").eq("gradebook_id", gradebook_id),
+      classRealTimeController
+    });
+    this.gradebook_topics = new TableController({
+      client,
+      table: "gradebook_topics",
+      query: client.from("gradebook_topics").select("*").eq("gradebook_id", gradebook_id),
+      classRealTimeController
+    });
+    // A student only receives a group row once one of its columns is visible to them (RLS), and
+    // gets an id-only broadcast for it. A column arriving with a group id we don't hold means the
+    // group just became visible (or was created): fetch it.
+    const { unsubscribe: missingGroupUnsubscribe } = this.gradebook_columns.list((cols) => {
+      this._refetchMissing(
+        this.gradebook_column_groups,
+        cols.map((c) => c.group_id)
+      );
+      this._refetchMissing(
+        this.gradebook_topics,
+        cols.map((c) => c.topic_id)
+      );
+    });
+    this._unsubscribes.push(missingGroupUnsubscribe);
+
     const { unsubscribe: gradebookRowUnsubscribe } = this.gradebook_row.list(() => {
       // Prefix lives on gradebooks.expression_prefix; recompute renderers when the row updates.
       this.syncCellRenderersFromColumns(this.gradebook_columns.rows);
@@ -1474,12 +1556,41 @@ export class GradebookController {
     this.readyPromise = Promise.all([
       this.gradebook_row.readyPromise,
       this.gradebook_columns.readyPromise,
+      this.gradebook_column_groups.readyPromise,
+      this.gradebook_topics.readyPromise,
       this.table.readyPromise,
       this.assignments_table.readyPromise
     ]);
 
     // Set up refetch status tracking
     this._setupRefetchTracking();
+  }
+
+  private _requestedIds = new Map<string, Set<number>>();
+
+  /** Fetch rows that columns reference but this controller doesn't hold (a group or topic that just became visible). */
+  private _refetchMissing(
+    controller: TableController<"gradebook_column_groups"> | TableController<"gradebook_topics">,
+    referencedIds: (number | null)[]
+  ) {
+    if (!controller) return;
+    const requested = this._requestedIds.get(controller.table) ?? new Set<number>();
+    this._requestedIds.set(controller.table, requested);
+    const known = new Set(controller.rows.map((r) => r.id));
+    const missing = [
+      ...new Set(referencedIds.filter((id): id is number => id != null && !known.has(id) && !requested.has(id)))
+    ];
+    if (missing.length === 0) return;
+    missing.forEach((id) => requested.add(id));
+    void controller.readyPromise
+      .then(() => {
+        const stillMissing = missing.filter((id) => !controller.rows.some((r) => r.id === id));
+        if (stillMissing.length > 0) return controller.refetchByIds(stillMissing);
+      })
+      .catch(() => {
+        // Not visible to this user yet; a later column change retries.
+      })
+      .finally(() => missing.forEach((id) => requested.delete(id)));
   }
 
   private fullRenderExpressionForColumn(column: GradebookColumn): string {
@@ -1537,6 +1648,8 @@ export class GradebookController {
   close() {
     this.gradebook_row.close();
     this.gradebook_columns.close();
+    this.gradebook_column_groups.close();
+    this.gradebook_topics.close();
     this.table.close();
     this.assignments_table.close();
     this._unsubscribes.forEach((unsubscribe) => unsubscribe());
@@ -1988,32 +2101,42 @@ export class GradebookController {
   ): Promise<void> {
     return this.table.updateGradebookEntry(gcs_id, updates);
   }
-  exportGradebook(courseController: CourseController, options?: { useRenderExpressions?: boolean }) {
+  async exportGradebook(courseController: CourseController, options?: { useRenderExpressions?: boolean }) {
     const useRenderExpressions = options?.useRenderExpressions ?? false;
+    // Staff pages get no SSR prefetch, and the gradebook table loads class sections through its own
+    // query, so these controllers can be created by this very call. Reading list() before they are
+    // ready returns no rows, which exported an empty section for every student (#1465).
+    await Promise.all([
+      courseController.userRolesWithProfiles.readyPromise,
+      courseController.profiles.readyPromise,
+      courseController.classSections.readyPromise,
+      courseController.labSections.readyPromise,
+      courseController.tags.readyPromise
+    ]);
     const roster = courseController.getRosterWithUserInfo().data;
     const columns = [...this.gradebook_columns.rows];
     columns.sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0));
 
-    // Get class sections and lab sections for lookups
-    const classSections = courseController.classSections.list().data;
-    const labSections = courseController.listLabSections().data;
+    const classSectionNames = new Map(courseController.classSections.list().data.map((s) => [s.id, s.name]));
+    const labSectionNames = new Map(courseController.labSections.list().data.map((s) => [s.id, s.name]));
+    const tagNamesByProfile = new Map<string, string[]>();
+    for (const tag of courseController.tags.list().data) {
+      const names = tagNamesByProfile.get(tag.profile_id) ?? [];
+      names.push(tag.name);
+      tagNamesByProfile.set(tag.profile_id, names);
+    }
 
     const result = [];
-    result.push(["Name", "Email", "SID", "Course Section", "Lab Section", "Tags", ...columns.map((col) => col.name)]);
+    result.push(["Name", "Email", "SID", "Class Section", "Lab Section", "Tags", ...columns.map((col) => col.name)]);
     roster.forEach((student) => {
       if (student.disabled) return; //Skip dropped students
       const studentGradebookController = this.getStudentGradebookController(student.private_profile_id);
       const userProfile = courseController.profiles.getById(student.private_profile_id);
 
-      // Get section names
-      const classSection = classSections.find((s) => s.id === student.class_section_id);
-      const labSection = labSections.find((s) => s.id === student.lab_section_id);
-      const courseSectionName = classSection?.name ?? "";
-      const labSectionName = labSection?.name ?? "";
-
-      // Get tags for this student
-      const tags = courseController.getTagsForProfile(student.private_profile_id).data || [];
-      const tagNames = tags.map((tag) => tag.name).join(" ");
+      const classSectionName =
+        student.class_section_id != null ? (classSectionNames.get(student.class_section_id) ?? "") : "";
+      const labSectionName = student.lab_section_id != null ? (labSectionNames.get(student.lab_section_id) ?? "") : "";
+      const tagNames = (tagNamesByProfile.get(student.private_profile_id) ?? []).join(" ");
 
       const gradesForStudent = columns.map((col) => {
         const gradebookEntry = studentGradebookController.getGradesForStudent(col.id);
@@ -2036,7 +2159,7 @@ export class GradebookController {
         userProfile.data.name ?? "Unknown",
         student.users.email ?? "Unknown",
         student.users.sis_user_id,
-        courseSectionName,
+        classSectionName,
         labSectionName,
         tagNames,
         ...gradesForStudent

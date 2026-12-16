@@ -276,6 +276,12 @@ test.describe("Manual grading score calculation", () => {
 
       const scoreHeading = page.getByRole("heading", { name: /Overall Score/ });
       await expect(scoreHeading).toBeVisible({ timeout: 15000 });
+      // Gate on the Monaco code viewer rendering (the score heading is in the sidebar
+      // and can appear first) so visualScreenshot's editor-settle wait actually applies.
+      // Use the same 30s budget as that settle wait — Monaco can take >20s (the default
+      // expect timeout) to mount/tokenize under full-suite load, so a shorter gate would
+      // fail before the stabilization helps.
+      await expect(page.getByText("public static void main(")).toBeVisible({ timeout: 30_000 });
       await visualScreenshot(page, "Individual grading - student view with score", {
         stabilizeRubric: "Grading Rubric"
       });
@@ -359,6 +365,8 @@ test.describe("Manual grading score calculation", () => {
 
       const scoreHeading = page.getByRole("heading", { name: /Overall Score/ });
       await expect(scoreHeading).toBeVisible({ timeout: 15000 });
+      // Gate on the code viewer rendering before capture (see note above).
+      await expect(page.getByText("public static void main(")).toBeVisible({ timeout: 30_000 });
       await visualScreenshot(page, "Group grading shared - student view with score", {
         stabilizeRubric: "Grading Rubric"
       });
@@ -562,6 +570,8 @@ test.describe("Manual grading score calculation", () => {
       await expect(page.getByText("Scores by student")).toBeVisible({ timeout: 15000 });
       await expect(page.getByRole("heading", { name: /Overall Score/ })).not.toBeVisible();
       await expect(page.getByText("(You)")).toBeVisible();
+      // Gate on the code viewer rendering before capture (see note above).
+      await expect(page.getByText("public static void main(")).toBeVisible({ timeout: 30_000 });
       await visualScreenshot(page, "Group individual grading - student view with individual score", {
         stabilizeRubric: "Grading Rubric"
       });
@@ -582,12 +592,14 @@ test.describe("Manual grading score calculation", () => {
       await expect(scoresSection.getByText("Score Student A").first()).toBeVisible();
       await expect(scoresSection.getByText("Score Student B").first()).toBeVisible();
       await expect(scoresSection.getByText("Score Student C").first()).toBeVisible();
+      // Gate on the code viewer rendering before capture (see note above).
+      await expect(page.getByText("public static void main(")).toBeVisible({ timeout: 30_000 });
       await visualScreenshot(page, "Group individual grading - instructor view with all scores", {
         stabilizeRubric: "Grading Rubric"
       });
     });
 
-    test("removing individual grading comments clears individual_scores", async () => {
+    test("removing individual grading comments zeroes every member's individual_scores entry", async () => {
       // Soft-delete all individual comments
       const { error: deleteError } = await supabase
         .from("submission_comments")
@@ -598,7 +610,14 @@ test.describe("Manual grading score calculation", () => {
 
       await new Promise((r) => setTimeout(r, 1000));
       const review = await getReviewScore(reviewId);
-      expect(review.individual_scores).toBeNull();
+      // The recompute scores every individual-grading criterion for every grade target (a cross
+      // join), so each group member keeps an entry. The criterion is additive, so with no comments
+      // each member's slice is an explicit 0 rather than a missing key.
+      expect(review.individual_scores).toEqual({
+        [studentA.private_profile_id]: 0,
+        [studentB.private_profile_id]: 0,
+        [studentC.private_profile_id]: 0
+      });
       // Split rubric still produces per-student totals (shared hand + autograde + tweak; individual slice zero).
       expect(review.per_student_grading_totals).not.toBeNull();
     });

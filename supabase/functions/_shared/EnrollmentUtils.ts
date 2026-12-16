@@ -2,6 +2,7 @@ import { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
+import { UserVisibleError } from "./HandlerUtils.ts";
 
 let nameGenerationNouns: string[] = [];
 let nameGenerationAdjectives: string[] = [];
@@ -39,14 +40,24 @@ export async function createUserInClass(
     short_name?: string;
     avatar_url?: string;
   },
-  newRole: Database["public"]["Enums"]["app_role"]
+  newRole: Database["public"]["Enums"]["app_role"],
+  options: {
+    /**
+     * Refuse if the person already has any enrollment in the class, before any profile is written.
+     * For a caller who may only add new students (#1010): the check and the write use the same
+     * read, so an existing person's profile is never changed.
+     */
+    refuseExistingEnrollment?: boolean;
+  } = {}
 ) {
   let userId = user.existing_user_id;
 
   if (!user.primary_email) {
     console.error(`No email found for user ${user.name}`);
     console.error(JSON.stringify(user, null, 2));
-    throw new Error("No email found for user " + user.name);
+    // No name in the message: a thrown error becomes the Sentry event's text, and events never
+    // carry a person's name. The log lines above keep it for the function logs.
+    throw new Error("No email found for the user being enrolled");
   }
 
   if (!userId) {
@@ -94,11 +105,27 @@ export async function createUserInClass(
     console.error("Error fetching existing roles:", fetchRolesError);
     throw new Error("Could not fetch existing user roles.");
   }
+  if (options.refuseExistingEnrollment && (existingUserRoles ?? []).length > 0) {
+    throw new UserVisibleError(
+      "This person is already in the course. Only an instructor can change an existing enrollment.",
+      403
+    );
+  }
 
   let highestExistingRoleEntry: Database["public"]["Tables"]["user_roles"]["Row"] | undefined = undefined;
   let foundPrivateProfileId: string | null = null;
   let foundPublicProfileId: string | null = null;
-  const roleHierarchy: ReadonlyArray<Database["public"]["Enums"]["app_role"]> = ["instructor", "grader", "student"];
+  // Highest-privilege first. "admin" MUST be included: omitting it makes
+  // indexOf("admin") return -1, which sorts as *higher* than every real role, so
+  // an existing class admin (e.g. the class creator added as an instructor) would
+  // be treated as outranking the new role and the enrollment would be silently
+  // dropped with no error. Keep this in sync with the app_role enum.
+  const roleHierarchy: ReadonlyArray<Database["public"]["Enums"]["app_role"]> = [
+    "admin",
+    "instructor",
+    "grader",
+    "student"
+  ];
 
   if (existingUserRoles && existingUserRoles.length > 0) {
     existingUserRoles.forEach((r) => {

@@ -2,7 +2,7 @@ import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { isDenseMatrix, MathJsInstance, Matrix } from "mathjs";
 import { minimatch } from "minimatch";
 import type { Database } from "../../_shared/SupabaseTypes.d.ts";
-import * as Sentry from "npm:@sentry/deno";
+import * as Sentry from "npm:@sentry/deno@10.10.0";
 import type {
   Assignment,
   GradebookColumn,
@@ -11,10 +11,12 @@ import type {
 } from "./types.d.ts";
 import { addCommonExpressionFunctions, COMMON_CONTEXT_FUNCTIONS } from "./commonMathFunctions.ts";
 import {
+  assignmentRoundReleased,
   type IncompleteValuesAdvice,
   pickPreferredGradebookValue,
   pushMissingDependenciesToContext
 } from "./shared.ts";
+export { assignmentRoundReleased };
 
 export type PrivateProfileId = string;
 
@@ -204,19 +206,6 @@ abstract class DependencySourceBase implements DependencySource {
   }
 }
 
-/**
- * Pure release check for an assignment round: a round is "released" to the student exactly when
- * the public (student-visible) score for that round is present. Unreleased rounds are omitted from
- * `scores_by_round_public`, so an undefined/missing public value means not-yet-released.
- * Exported for unit testing.
- */
-export function assignmentRoundReleased(
-  publicByRound: Record<string, number | undefined> | undefined,
-  round: string
-): boolean {
-  return !!publicByRound && publicByRound[round] !== undefined;
-}
-
 class AssignmentsDependencySource extends DependencySourceBase {
   getFunctionNames(): string[] {
     return ["assignments", "assignment_released"];
@@ -375,6 +364,8 @@ class AssignmentsDependencySource extends DependencySourceBase {
       }
       // Prefer per_student_grading_totals (shared hand + autograde + tweak + individual slice).
       // Else fall back to individual_scores (legacy slice only) when present.
+      // Other rounds get their per-student scores directly from the view. These two maps
+      // come from submissions.grading_review_id and supply the legacy grading-review fallback.
       const profileId = row.student_private_profile_id;
       const combined = row.per_student_grading_totals?.[profileId];
       if (combined !== undefined && combined !== null) {

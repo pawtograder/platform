@@ -136,8 +136,16 @@ Deno.test("is_released: array operand (e.g. gradebook_columns glob) is released 
 
 Deno.test("is_released: dense-matrix operand maps element-wise", () => {
   const f = fns();
-  assertEquals(f["is_released"](matrix([gv(80, 100, { released: true }), gv(90, 100, { released: true })])), true);
-  assertEquals(f["is_released"](matrix([gv(80, 100, { released: true }), gv(90, 100, { released: false })])), false);
+  assertEquals(
+    f["is_released"](matrix([gv(80, 100, { released: true }), gv(90, 100, { released: true })] as unknown as number[])),
+    true
+  );
+  assertEquals(
+    f["is_released"](
+      matrix([gv(80, 100, { released: true }), gv(90, 100, { released: false })] as unknown as number[])
+    ),
+    false
+  );
 });
 
 Deno.test("is_released: usable as a case_when condition", () => {

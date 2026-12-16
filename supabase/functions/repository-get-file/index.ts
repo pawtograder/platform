@@ -1,8 +1,13 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
-import * as github from "../_shared/GitHubWrapper.ts";
+import {
+  assertForgejoCourseOrg,
+  assertGitHubCourseRepo,
+  parseGitProvider,
+  repoFilesFor
+} from "../_shared/repoFileAccess.ts";
 import { assertUserIsInstructor, NotFoundError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
 import * as FunctionTypes from "../_shared/FunctionTypes.d.ts";
-import * as Sentry from "npm:@sentry/deno";
+import * as Sentry from "npm:@sentry/deno@10.10.0";
 // Rate limiting storage: Map<fileKey, timestamp[]>
 const rateLimitStore = new Map<string, number[]>();
 const RATE_LIMIT_MAX_REQUESTS = 3;
@@ -48,35 +53,54 @@ function checkRateLimit(orgName: string, repoName: string, path: string): void {
 }
 
 async function handleRequest(req: Request, scope: Sentry.Scope) {
-  const { courseId, orgName, repoName, path } = (await req.json()) as FunctionTypes.GetFileRequest;
+  const { courseId, orgName, repoName, path, skipRetryOnNotFound, gitProvider } =
+    (await req.json()) as FunctionTypes.GetFileRequest;
+  const provider = parseGitProvider(gitProvider);
   scope?.setTag("function", "repository-get-file");
   scope?.setTag("courseId", courseId.toString());
   scope?.setTag("orgName", orgName);
   scope?.setTag("repoName", repoName);
   scope?.setTag("path", path);
+  scope?.setTag("git_provider", provider);
   const { supabase } = await assertUserIsInstructor(courseId, req.headers.get("Authorization")!);
-  const courseOrgName = await supabase.from("classes").select("github_org").eq("id", courseId).single();
-  if (courseOrgName.data?.github_org != orgName && orgName != "pawtograder") {
-    throw new Error(
-      `Requested a file from ${orgName}/${repoName} but the course is associated with ${courseOrgName.data?.github_org}`
-    );
+  if (provider === "forgejo") {
+    await assertForgejoCourseOrg(supabase, courseId, orgName);
+  } else {
+    await assertGitHubCourseRepo(supabase, courseId, orgName, repoName, { write: false });
   }
+  const files = repoFilesFor(provider);
 
   // Check rate limit before making the GitHub API call
   checkRateLimit(orgName, repoName, path);
 
   try {
-    return await github.getFileFromRepo(orgName + "/" + repoName, path);
+    return await files.getFile(orgName + "/" + repoName, path);
   } catch (error) {
     scope?.setTag("get_file_error", JSON.stringify(error));
+    // No GitHub App installation for this org (a course whose org hasn't installed
+    // the app, or a synthetic org in e2e). This is an expected, instructor-actionable
+    // condition — surface it as a clean 404 instead of a generic 500 that pages us
+    // via Sentry.
+    if (error instanceof Error && error.message.includes("No octokit found")) {
+      scope?.setTag("get_file_no_installation", "true");
+      throw new NotFoundError(
+        `No GitHub App installation found for organization ${orgName}. Install the Pawtograder GitHub App on ${orgName} to read ${path}.`
+      );
+    }
     if (error && typeof error === "object" && "status" in error && (error as { status: number }).status === 404) {
       scope?.setTag("get_file_error_status", (error as { status: number }).status.toString());
+      // The editor's read path opens files that may legitimately not exist yet (create-on-save),
+      // so it sets skipRetryOnNotFound to avoid the 15s+retry that otherwise stalls the UI for
+      // 15-30s. Other callers (racing fresh repo creation) keep the delayed retry.
+      if (skipRetryOnNotFound) {
+        throw new NotFoundError(`File ${path} not found in ${orgName}/${repoName}`);
+      }
       // Add a delay to help clients get over racing with repo creation
       await new Promise((resolve) => setTimeout(resolve, 15000));
 
       // Retry the request once after the delay
       try {
-        return await github.getFileFromRepo(orgName + "/" + repoName, path);
+        return await files.getFile(orgName + "/" + repoName, path);
       } catch (retryError) {
         if (
           retryError &&

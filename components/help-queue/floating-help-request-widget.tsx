@@ -19,22 +19,22 @@ import { Tooltip } from "@/components/ui/tooltip";
 import { toaster } from "@/components/ui/toaster";
 import type { HelpRequestResolutionStatus } from "@/utils/supabase/DatabaseTypes";
 import useModalManager from "@/hooks/useModalManager";
-
-const HelpDrawer = dynamic(() => import("@/components/help-queue/help-drawer"), {
-  ssr: false
-});
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
 
 const HelpRequestResolutionModal = dynamic(() => import("@/components/help-queue/help-request-resolution-modal"), {
   ssr: false
 });
 export function FloatingHelpRequestWidget() {
+  const errorRole = useViewerErrorRole();
   const activeRequest = useActiveHelpRequest();
   const router = useRouter();
   const pathname = usePathname();
   const { course_id } = useParams();
   const { role, private_profile_id, isReadOnly } = useClassProfiles();
   const featureEnabled = useFeatureEnabled(COURSE_FEATURES.OFFICE_HOURS);
-  const { isOpen: isDrawerOpen, openDrawer, closeDrawer } = useHelpDrawer();
+  // The drawer itself is mounted once by HelpDrawerProvider, so this only needs to open it.
+  const { openDrawer } = useHelpDrawer();
   const [isExpanded, setIsExpanded] = useState(false);
   const unreadCount = useHelpRequestUnreadCount(activeRequest?.request.id);
   const allHelpRequestStudents = useHelpRequestStudents();
@@ -148,11 +148,11 @@ export function FloatingHelpRequestWidget() {
       } catch (error) {
         toaster.error({
           title: "Error",
-          description: `Failed to resolve request: ${error instanceof Error ? error.message : String(error)}`
+          description: `Failed to resolve request: ${getUserFacingErrorMessage(error, { role: errorRole })}`
         });
       }
     },
-    [activeRequest, private_profile_id, helpRequests, studentHelpActivity, allHelpRequestStudents]
+    [activeRequest, private_profile_id, helpRequests, studentHelpActivity, allHelpRequestStudents, errorRole]
   );
 
   const handleToggleExpand = useCallback(() => {
@@ -212,7 +212,6 @@ export function FloatingHelpRequestWidget() {
             </Button>
           </Tooltip>
         </Box>
-        {isDrawerOpen && <HelpDrawer isOpen={isDrawerOpen} onClose={closeDrawer} />}
       </>
     );
   }

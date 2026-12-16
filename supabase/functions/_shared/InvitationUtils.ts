@@ -1,12 +1,15 @@
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import type { Database } from "./SupabaseTypes.d.ts";
 import { UserVisibleError } from "./HandlerUtils.ts";
-import * as Sentry from "npm:@sentry/deno";
+import * as Sentry from "npm:@sentry/deno@10.10.0";
 import Bottleneck from "npm:bottleneck@2.19.5";
+import { normalizeEventFingerprint } from "./SentryFingerprint.ts";
+import { sentryIdentity } from "./SentryContext.ts";
 if (Deno.env.get("SENTRY_DSN")) {
   Sentry.init({
+    beforeSend: normalizeEventFingerprint,
+    ...sentryIdentity(),
     dsn: Deno.env.get("SENTRY_DSN")!,
-    release: Deno.env.get("RELEASE_VERSION") || Deno.env.get("GIT_COMMIT_SHA") || Deno.env.get("DENO_DEPLOYMENT_ID")!,
     sendDefaultPii: true,
     integrations: [],
     tracesSampleRate: 0,
@@ -142,13 +145,17 @@ async function processInvitation(
       .single();
 
     if (existingUser) {
-      // Check if already enrolled
+      // Check if already ACTIVELY enrolled. Only a non-disabled role counts: a user previously
+      // removed by SIS sync keeps a disabled user_roles row alongside a 'dropped' invitation, and
+      // treating that as "already enrolled" would short-circuit here and never let the dropped
+      // invitation reactivate (which is what re-enables the role via the auto-accept trigger).
       const { data: existingEnrollment } = await supabaseClient
         .from("user_roles")
         .select("role")
         .eq("user_id", existingUser.user_id)
         .eq("class_id", courseId)
-        .single();
+        .eq("disabled", false)
+        .maybeSingle();
 
       if (existingEnrollment) {
         //Set canvas_id to the sis_user_id, update class_section_id and lab_section_id if provided
@@ -172,20 +179,25 @@ async function processInvitation(
       }
     }
 
-    // Check if invitation already exists
+    // Check if an invitation already exists (in ANY status). The unique constraint on
+    // (class_id, sis_user_id) is status-agnostic, so there is at most one row. We only let a
+    // 'dropped' invitation (removed from the SIS roster) fall through to create_invitation, which
+    // reactivates it. pending/accepted/cancelled are reported as a graceful soft error here so we
+    // never invoke the RPC just to have it raise — that RPC error would otherwise be logged to
+    // Sentry as "Error creating invitation" for what is really an expected, benign re-invite.
     const { data: existingInvitation } = await supabaseClient
       .from("invitations")
       .select("id, status, class_section_id, lab_section_id")
       .eq("class_id", courseId)
       .eq("sis_user_id", invitation.sis_user_id)
-      .eq("status", "pending")
-      .single();
+      .maybeSingle();
 
-    if (existingInvitation) {
-      //If needed, update the invitation to the new class_section_id and lab_section_id
+    if (existingInvitation && existingInvitation.status !== "dropped") {
+      // Keep an existing pending invitation's section assignments in sync with the latest request.
       if (
-        invitation.class_section_id !== existingInvitation.class_section_id ||
-        invitation.lab_section_id !== existingInvitation.lab_section_id
+        existingInvitation.status === "pending" &&
+        (invitation.class_section_id !== existingInvitation.class_section_id ||
+          invitation.lab_section_id !== existingInvitation.lab_section_id)
       ) {
         await supabaseClient
           .from("invitations")
@@ -193,11 +205,15 @@ async function processInvitation(
           .eq("id", existingInvitation.id);
       }
 
+      const reason =
+        existingInvitation.status === "pending"
+          ? "Pending invitation already exists for this user"
+          : `Invitation already exists for this user (status: ${existingInvitation.status})`;
       return {
         success: false,
         error: {
           sis_user_id: invitation.sis_user_id,
-          error: "Pending invitation already exists for this user"
+          error: reason
         }
       };
     }
@@ -217,8 +233,11 @@ async function processInvitation(
 
     if (invitationError) {
       const localScope = new Sentry.Scope();
+      // The inviter is the event's user. `role` is the caller's role on every other edge event,
+      // so the role being granted is `invitation_role` (as enrollments-add's `enrollment_role`).
+      localScope?.setUser({ id: invitedByUserId });
       localScope?.setTag("sis_user_id", invitation.sis_user_id);
-      localScope?.setTag("role", invitation.role);
+      localScope?.setTag("invitation_role", invitation.role);
       localScope?.setTag("class_id", courseId);
       localScope?.setTag("invited_by", invitedByUserId);
       localScope?.setTag("class_section_id", invitation.class_section_id);
@@ -254,8 +273,11 @@ async function processInvitation(
 
     if (fetchError) {
       const localScope = new Sentry.Scope();
+      // The inviter is the event's user. `role` is the caller's role on every other edge event,
+      // so the role being granted is `invitation_role` (as enrollments-add's `enrollment_role`).
+      localScope?.setUser({ id: invitedByUserId });
       localScope?.setTag("sis_user_id", invitation.sis_user_id);
-      localScope?.setTag("role", invitation.role);
+      localScope?.setTag("invitation_role", invitation.role);
       localScope?.setTag("class_id", courseId);
       localScope?.setTag("invited_by", invitedByUserId);
       localScope?.setTag("class_section_id", invitation.class_section_id);

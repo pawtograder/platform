@@ -3,6 +3,7 @@
 import { Alert } from "@/components/ui/alert";
 import { Box, Heading, HStack, Progress, Text, VStack } from "@chakra-ui/react";
 import { formatRelative } from "date-fns";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 
 export type GradeLedgerHeaderProps = {
   assignmentTitle: string;
@@ -18,6 +19,8 @@ export type GradeLedgerHeaderProps = {
   /** Hand-grading contribution, derived so total = auto + hand + tweak (null if no hand grading). */
   handContribution: number | null;
   tweak: number;
+  /** Per-student adjustment folded into `total` (per_student_tweaks), shown as its own term. */
+  individualTweak?: number;
   hasAutograder: boolean;
   hasHandGrading: boolean;
 };
@@ -65,6 +68,7 @@ export default function GradeLedgerHeader({
   autoEarned,
   handContribution,
   tweak,
+  individualTweak = 0,
   hasAutograder,
   hasHandGrading
 }: GradeLedgerHeaderProps) {
@@ -82,6 +86,12 @@ export default function GradeLedgerHeader({
   }
   if (tweak !== 0) {
     breakdownTerms.push({ op: tweak < 0 ? "−" : "+", label: `${Math.abs(tweak)} adjustment` });
+  }
+  if (individualTweak !== 0) {
+    breakdownTerms.push({
+      op: individualTweak < 0 ? "−" : "+",
+      label: `${Math.abs(individualTweak)} individual adjustment`
+    });
   }
   // Only show the breakdown line when more than one source contributes; with a single source the
   // headline already conveys the full story.
@@ -112,21 +122,25 @@ export default function GradeLedgerHeader({
 
         {isGraded ? (
           <VStack align="stretch" gap={2}>
-            <HStack align="baseline" gap={2}>
-              <Text fontSize="3xl" fontWeight="bold" lineHeight="1">
-                {total}
-              </Text>
-              <Text fontSize="xl" color="fg.muted" lineHeight="1">
-                / {totalPossible ?? "?"}
-              </Text>
-            </HStack>
+            <ReportBlock>
+              <HStack align="baseline" gap={2}>
+                <Text fontSize="3xl" fontWeight="bold" lineHeight="1">
+                  {total}
+                </Text>
+                <Text fontSize="xl" color="fg.muted" lineHeight="1">
+                  / {totalPossible ?? "?"}
+                </Text>
+              </HStack>
+            </ReportBlock>
 
             {progressValue !== null ? (
-              <Progress.Root value={progressValue} size="sm" colorPalette="green">
-                <Progress.Track>
-                  <Progress.Range />
-                </Progress.Track>
-              </Progress.Root>
+              <ReportBlock>
+                <Progress.Root value={progressValue} size="sm" colorPalette="green">
+                  <Progress.Track>
+                    <Progress.Range />
+                  </Progress.Track>
+                </Progress.Root>
+              </ReportBlock>
             ) : (
               <Box h="8px" bg="bg.muted" borderRadius="full" overflow="hidden">
                 <Box h="100%" w="100%" bg="green.solid" />
@@ -140,9 +154,11 @@ export default function GradeLedgerHeader({
             )}
 
             {showBreakdown && (
-              <Text fontSize="sm" color="fg.muted">
-                = {breakdownText}
-              </Text>
+              <ReportBlock>
+                <Text fontSize="sm" color="fg.muted">
+                  = {breakdownText}
+                </Text>
+              </ReportBlock>
             )}
           </VStack>
         ) : (
@@ -158,9 +174,11 @@ export default function GradeLedgerHeader({
             {autoEarned !== null && (
               <Text fontSize="sm" color="fg.muted">
                 Autograder subtotal:{" "}
-                <Text as="span" fontWeight="semibold" color="fg.default">
-                  {autoEarned}
-                </Text>
+                <ReportBlock>
+                  <Text as="span" fontWeight="semibold" color="fg.default">
+                    {autoEarned}
+                  </Text>
+                </ReportBlock>
               </Text>
             )}
           </VStack>

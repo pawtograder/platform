@@ -4,16 +4,20 @@ import { toaster } from "@/components/ui/toaster";
 import { useTrackEvent } from "@/hooks/useTrackEvent";
 import { createClient } from "@/utils/supabase/client";
 import { useForm } from "@refinedev/react-hook-form";
+import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
+import { reportDuplicateNamesRefusal } from "@/components/survey/publishRefusal";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useState, useRef } from "react";
 import SurveyForm from "../../new/form";
-import { Box, Text } from "@chakra-ui/react";
+import { Box, Spinner, Text } from "@chakra-ui/react";
 import { FieldValues } from "react-hook-form";
-import { useClassProfiles } from "@/hooks/useClassProfiles";
+import { useCapabilityOnceLoaded, useClassProfiles } from "@/hooks/useClassProfiles";
 import type { SurveyAnalyticsConfig } from "@/types/survey-analytics";
 import type { Tables } from "@/utils/supabase/SupabaseTypes";
 import { TZDate } from "@date-fns/tz";
 import { formatInTimeZone } from "date-fns-tz";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 type SurveyFormData = {
   title: string;
@@ -44,10 +48,15 @@ const getParam = (value: string | string[] | undefined, name: string): string =>
 };
 
 export default function EditSurveyPage() {
+  const errorRole = useStaffErrorRole();
   const { course_id, survey_id } = useParams();
   const router = useRouter();
+  // The surveys list this page returns to is server-rendered; see useRevalidateServerCaches.
+  const revalidateServerCaches = useRevalidateServerCaches(Number(course_id));
   const trackEvent = useTrackEvent();
   const { private_profile_id, role } = useClassProfiles();
+  // Editing a survey needs manage_surveys (#1010); wait until the capability answer is known.
+  const canManageSurveys = useCapabilityOnceLoaded("manage_surveys");
   const [isLoading, setIsLoading] = useState(true);
   const [surveyData, setSurveyData] = useState<SurveyRow>();
   const rawSurveyId = getParam(survey_id, "survey_id");
@@ -100,18 +109,21 @@ export default function EditSurveyPage() {
   const loadingPromise = useRef<Promise<void> | null>(null);
 
   useEffect(() => {
-    if (role.role === "grader") {
+    if (canManageSurveys === false) {
       toaster.create({
         title: "Access Denied",
-        description: "Graders cannot edit surveys. Only instructors have this permission.",
+        description: "You need the manage surveys capability to edit surveys.",
         type: "error"
       });
-      router.push(`/course/${course_id}/manage/surveys`);
+      router.replace(`/course/${course_id}/manage/surveys`);
     }
-  }, [role, router, course_id]);
+  }, [canManageSurveys, router, course_id]);
 
   // Load the survey data when component mounts
   useEffect(() => {
+    if (canManageSurveys !== true) {
+      return;
+    }
     if (hasLoadedSurvey.current || loadingPromise.current) {
       return; // Prevent duplicate loading
     }
@@ -204,7 +216,7 @@ export default function EditSurveyPage() {
 
     // Store the promise to prevent duplicate calls
     loadingPromise.current = loadSurveyData();
-  }, [course_id, rawSurveyId, reset, router, timezone, survey_id]);
+  }, [canManageSurveys, course_id, rawSurveyId, reset, router, timezone, survey_id]);
 
   const saveDraftOnly = useCallback(
     async (values: FieldValues, shouldRedirect: boolean = true) => {
@@ -292,7 +304,7 @@ export default function EditSurveyPage() {
             });
 
             // Redirect to manage surveys page
-            router.push(`/course/${course_id}/manage/surveys`);
+            await revalidateServerCaches({ tables: ["surveys"], navigateTo: `/course/${course_id}/manage/surveys` });
           }
           // If shouldRedirect is false, we don't show any toast (used for preview auto-save)
         } catch (error) {
@@ -301,7 +313,7 @@ export default function EditSurveyPage() {
       }
       await updateDraft();
     },
-    [course_id, trackEvent, router, rawSurveyId, convertDueDateToISO]
+    [course_id, trackEvent, rawSurveyId, convertDueDateToISO, revalidateServerCaches]
   );
 
   const onSubmit = useCallback(
@@ -366,7 +378,7 @@ export default function EditSurveyPage() {
           try {
             JSON.parse(parsedJson);
           } catch (err) {
-            validationErrors = `Invalid JSON configuration: ${err instanceof Error ? err.message : "Unknown error"}`;
+            validationErrors = `Invalid JSON configuration: ${getUserFacingErrorMessage(err, { role: errorRole })}`;
           }
 
           // Update the survey
@@ -390,6 +402,14 @@ export default function EditSurveyPage() {
             .eq("id", rawSurveyId)
             .select("id, survey_id")
             .single();
+
+          // The database refused to publish (or keep published) a survey whose questions share
+          // a name. Saving it as a draft instead, as below, would unpublish a live survey, so
+          // report the refusal and leave the survey as it was.
+          if (reportDuplicateNamesRefusal(error)) {
+            toaster.dismiss(loadingToast);
+            return;
+          }
 
           if (error || !data) {
             // If database error, try to save as draft with error flag
@@ -425,7 +445,7 @@ export default function EditSurveyPage() {
                 description: "There was an issue with the requested update. Your survey was saved as a draft.",
                 type: "warning"
               });
-              router.push(`/course/${course_id}/manage/surveys`);
+              await revalidateServerCaches({ tables: ["surveys"], navigateTo: `/course/${course_id}/manage/surveys` });
             } catch (fallbackError) {
               throw new Error(`Failed to update survey: ${error?.message || fallbackError || "Unknown error"}`);
             }
@@ -491,26 +511,26 @@ export default function EditSurveyPage() {
           }
 
           // Redirect to manage surveys page
-          router.push(`/course/${course_id}/manage/surveys`);
+          await revalidateServerCaches({ tables: ["surveys"], navigateTo: `/course/${course_id}/manage/surveys` });
         } catch (error) {
           // Dismiss loading toast and show error
           toaster.dismiss(loadingToast);
           toaster.error({
             title: "Error updating survey",
-            description: error instanceof Error ? error.message : "An unexpected error occurred"
+            description: getUserFacingErrorMessage(error, { role: errorRole })
           });
         }
       }
       await update();
     },
-    [course_id, router, trackEvent, rawSurveyId, convertDueDateToISO]
+    [errorRole, course_id, trackEvent, rawSurveyId, convertDueDateToISO, revalidateServerCaches]
   );
 
-  if (isLoading) {
+  if (!canManageSurveys || isLoading) {
     return (
       <Box py={8} maxW="1200px" my={2} mx="auto">
         <Box display="flex" alignItems="center" justifyContent="center" p={8}>
-          <Text>Loading survey data...</Text>
+          {canManageSurveys === false ? <Spinner /> : <Text>Loading survey data...</Text>}
         </Box>
       </Box>
     );
