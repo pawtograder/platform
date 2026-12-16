@@ -5,6 +5,7 @@ import { CreateAttendeeCommandOutput, CreateMeetingCommandOutput } from "@aws-sd
 import { Endpoints } from "@octokit/types";
 import { SupabaseClient } from "@supabase/supabase-js";
 import type { FunctionInvokeOptions } from "@supabase/functions-js";
+import type { RerunGraderResult } from "@/lib/rerunAutograderToast";
 import * as Sentry from "@sentry/nextjs";
 
 /**
@@ -726,14 +727,7 @@ export async function rerunGrader(
     });
   }
 
-  return data as {
-    enqueued_count: number;
-    failed_count: number;
-    skipped_count: number;
-    failed_submissions: unknown[];
-    skipped_submissions: unknown[];
-    total_requested: number;
-  };
+  return data as RerunGraderResult;
 }
 export async function triggerWorkflow(
   params: FunctionTypes.AutograderTriggerGradingWorkflowRequest,
