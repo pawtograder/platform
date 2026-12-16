@@ -69,10 +69,18 @@ describe("Sign-out UI entry points", () => {
 });
 
 describe("Forgejo custom header.tmpl coordinated sign-out script", () => {
-  const rawTemplate = readFileSync(path.join(__dirname, "../../charts/pawtograder/files/forgejo/header.tmpl"), "utf8");
+  const rawTemplate = readFileSync(
+    path.join(__dirname, "../../charts/pawtograder/files/forgejo/header.tmpl"),
+    "utf8"
+  ).trim();
+  const openTag = "<script>";
+  const closeTag = "</script>";
+  if (!rawTemplate.startsWith(openTag) || !rawTemplate.endsWith(closeTag)) {
+    throw new Error("Expected charts/pawtograder/files/forgejo/header.tmpl to be wrapped in <script>...</script>");
+  }
   const scriptBody = rawTemplate
-    .replace(/^<script>\s*/, "")
-    .replace(/\s*<\/script>\s*$/, "")
+    .slice(openTag.length, -closeTag.length)
+    .trim()
     .replace(/\{\{AppSubUrl\}\}/g, "");
 
   function runHeaderScript(opts: {
