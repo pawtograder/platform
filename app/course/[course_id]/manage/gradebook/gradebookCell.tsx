@@ -91,28 +91,29 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
   }
 
   let scoreAdvice: string | undefined = undefined;
+  const hasScoreOverride = studentGradebookColumn.score_override != null;
   if (canShowGradeFor) {
     if (column.score_expression) {
       scoreAdvice = `This column is automatically calculated.`;
-    } else if (studentGradebookColumn?.score_override) {
-      if (studentGradebookColumn.score) {
-        scoreAdvice = `This column has been overridden from ${studentGradebookColumn.score} to ${studentGradebookColumn.score_override}`;
-      } else {
-        scoreAdvice = `This column has been overridden from undefined to ${studentGradebookColumn.score_override}`;
-      }
+    }
+    if (hasScoreOverride) {
+      let overrideAdvice =
+        studentGradebookColumn.score != null
+          ? `This column has been overridden from ${studentGradebookColumn.score} to ${studentGradebookColumn.score_override}`
+          : `This column has been overridden from undefined to ${studentGradebookColumn.score_override}`;
       if (studentGradebookColumn.score_override_note) {
-        scoreAdvice += ` with note: ${studentGradebookColumn.score_override_note}`;
+        overrideAdvice += ` with note: ${studentGradebookColumn.score_override_note}`;
       }
+      scoreAdvice = scoreAdvice ? `${scoreAdvice}\n${overrideAdvice}` : overrideAdvice;
     }
     if (column.render_expression && !scoreAdvice) {
-      scoreAdvice = `Raw score: ${studentGradebookColumn?.score_override ?? studentGradebookColumn?.score ?? "Missing"}`;
+      scoreAdvice = `Raw score: ${studentGradebookColumn.score_override ?? studentGradebookColumn.score ?? "Missing"}`;
     }
-    if (studentGradebookColumn?.incomplete_values) {
+    if (studentGradebookColumn.incomplete_values) {
       scoreAdvice = `${scoreAdvice ? scoreAdvice + "\n" : ""}This calculated column is missing these values: ${IncompleteValuesList(studentGradebookColumn.incomplete_values as IncompleteValuesAdvice)}`;
     }
   }
-  const isSpecial =
-    studentGradebookColumn?.score_override || studentGradebookColumn?.is_excused || !studentGradebookColumn;
+  const isSpecial = hasScoreOverride || Boolean(studentGradebookColumn.is_excused);
 
   const hasRenderableScore =
     Boolean(
