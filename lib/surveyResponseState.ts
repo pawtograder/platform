@@ -96,7 +96,9 @@ export function resolveResponseWriteFlags(args: {
 export function shouldAutosaveResponse(args: {
   loadedState: LoadedResponseState;
   allowResponseEditing: boolean;
+  surveyIsClosed?: boolean;
 }): boolean {
+  if (args.surveyIsClosed) return false;
   return args.loadedState !== "submitted" || args.allowResponseEditing;
 }
 
@@ -132,6 +134,9 @@ export function isSurveyResponseReadOnly(args: {
   responseIsSubmitted: boolean;
   allowResponseEditing: boolean;
   isViewingAsStudent: boolean;
+  surveyIsClosed?: boolean;
 }): boolean {
-  return (args.responseIsSubmitted && !args.allowResponseEditing) || args.isViewingAsStudent;
+  return (
+    Boolean(args.surveyIsClosed) || (args.responseIsSubmitted && !args.allowResponseEditing) || args.isViewingAsStudent
+  );
 }
