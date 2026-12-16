@@ -3,7 +3,7 @@ import { RepositoryListCommitsRequest } from "../_shared/FunctionTypes.d.ts";
 import { listCommits } from "../_shared/GitHubWrapper.ts";
 import { assertUserIsInCourse, SecurityError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
 import { ListCommitsResponse } from "../_shared/GitHubWrapper.ts";
-import * as Sentry from "npm:@sentry/deno";
+import * as Sentry from "npm:@sentry/deno@10.10.0";
 
 export type RepositoryListCommitsResponse = {
   commits: ListCommitsResponse["data"];
@@ -35,8 +35,11 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<Reposit
   const { data: repo, error: repoError } = await supabase
     .from("repositories")
     .select("*")
+    // Commits are listed through the GitHub API.
+    .eq("git_provider", "github")
     .eq("repository", repo_name)
     .eq("class_id", course_id)
+    .eq("git_provider", "github")
     .maybeSingle();
   if (repoError) {
     throw new SecurityError(`Failed to load repository ${repo_name}: ${repoError.message}`);

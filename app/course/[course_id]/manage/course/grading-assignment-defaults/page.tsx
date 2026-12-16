@@ -4,7 +4,13 @@ import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
 import { toaster } from "@/components/ui/toaster";
 import { useCourseController } from "@/hooks/useCourseController";
-import { useListTableControllerValues } from "@/lib/TableController";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import {
+  useIsTableControllerReady,
+  useListTableControllerValues,
+  useTableControllerTableValues
+} from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
 import type {
   GradingAssignmentDefaultProfile,
@@ -69,6 +75,7 @@ const parseCcEmails = (value: string): GradingCcEmails => ({
 });
 
 export default function GradingAssignmentDefaultsPage() {
+  const errorRole = useStaffErrorRole();
   const { course_id } = useParams();
   const classId = Number(course_id);
   const isValidClassId = Number.isFinite(classId);
@@ -88,17 +95,27 @@ export default function GradingAssignmentDefaultsPage() {
   const autoAssignEnabled = watch("auto_assign_at_deadline");
   const assigneePool = watch("auto_assign_assignee_pool");
 
-  const { userRolesWithProfiles } = useCourseController();
+  const { userRolesWithProfiles, roleCapabilities } = useCourseController();
+  const roleCapabilityRows = useTableControllerTableValues(roleCapabilities);
+  const roleCapabilitiesReady = useIsTableControllerReady(roleCapabilities);
+  const gradeSubmissionRoleIds = useMemo(
+    () => new Set(roleCapabilityRows.filter((rc) => rc.capability === "grade_submissions").map((rc) => rc.role_id)),
+    [roleCapabilityRows]
+  );
   const gradersOnly = useCallback((r: UserRoleWithPrivateProfileAndUser) => r.role === "grader" && !r.disabled, []);
   const graderCourseRoles = useListTableControllerValues(userRolesWithProfiles, gradersOnly);
   const gradersSortedForSubsetUi = useMemo(
     () =>
-      [...graderCourseRoles].sort(
-        (a, b) =>
-          (a.profiles?.name || "").localeCompare(b.profiles?.name || "") ||
-          a.private_profile_id.localeCompare(b.private_profile_id)
-      ),
-    [graderCourseRoles]
+      graderCourseRoles
+        .filter(
+          (r) => !roleCapabilitiesReady || (r.class_role_id !== null && gradeSubmissionRoleIds.has(r.class_role_id))
+        )
+        .sort(
+          (a, b) =>
+            (a.profiles?.name || "").localeCompare(b.profiles?.name || "") ||
+            a.private_profile_id.localeCompare(b.private_profile_id)
+        ),
+    [graderCourseRoles, gradeSubmissionRoleIds, roleCapabilitiesReady]
   );
 
   useEffect(() => {
@@ -197,7 +214,7 @@ export default function GradingAssignmentDefaultsPage() {
     } catch (error) {
       toaster.error({
         title: editingId ? "Failed to update profile" : "Failed to create profile",
-        description: error instanceof Error ? error.message : "Unknown error"
+        description: getUserFacingErrorMessage(error, { role: errorRole })
       });
     }
   });
@@ -237,7 +254,7 @@ export default function GradingAssignmentDefaultsPage() {
     } catch (error) {
       toaster.error({
         title: "Failed to delete profile",
-        description: error instanceof Error ? error.message : "Unknown error"
+        description: getUserFacingErrorMessage(error, { role: errorRole })
       });
     }
   };

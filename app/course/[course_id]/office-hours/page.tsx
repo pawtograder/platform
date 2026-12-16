@@ -1,4 +1,6 @@
 "use client";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import * as Sentry from "@sentry/nextjs";
 
 import { QueueCard } from "@/components/help-queue/queue-card";
 import { RequestRow } from "@/components/help-queue/request-row";
@@ -7,12 +9,13 @@ import {
   useHelpQueueAssignments,
   useHelpQueues,
   useStudentVisibleHelpRequests,
-  useHelpRequestStudents
+  useHelpRequestStudents,
+  useOfficeHoursController
 } from "@/hooks/useOfficeHoursRealtime";
-import { useClassProfiles } from "@/hooks/useClassProfiles";
+import { useClassProfiles, useIsStudent } from "@/hooks/useClassProfiles";
 import { Box, Button, Flex, Heading, HStack, Icon, Link, Stack, Text, VStack } from "@chakra-ui/react";
-import { redirect, useParams, useRouter, useSearchParams } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Markdown from "@/components/ui/markdown";
 import { useOfficeHoursSchedule } from "@/hooks/useCalendarEvents";
 import { format, parseISO, isAfter, isSameDay, isWithinInterval } from "date-fns";
@@ -27,6 +30,45 @@ import {
   DialogTitle,
   DialogCloseTrigger
 } from "@/components/ui/dialog";
+import { compareHelpRequestQueueOrder } from "@/lib/helpRequestEscalation";
+import { useOnboardingCompleted, useOnboardingDataLoaded, useOnboardingHint } from "@/hooks/useOfficeHoursOnboarding";
+import { countTextQueues, queueListShown, wantsQueueDescriptionHint } from "@/lib/officeHoursOnboarding";
+import { OnboardingPopover } from "@/components/help-queue/onboarding-popover";
+import { useFeatureEnabled } from "@/hooks/useCourseFeatures";
+import { COURSE_FEATURES } from "@/lib/courseFeatures";
+
+type OfficeHoursDataState = "loading" | "ready" | "error";
+
+/**
+ * Tracks the HTTP fetch of the tables this page reads, not the realtime channels.
+ * The page has to work when the WebSocket can't connect (#1065); the layout warns
+ * that live updates are unavailable.
+ */
+function useOfficeHoursDataState(): OfficeHoursDataState {
+  const { helpQueues, helpQueueAssignments, helpRequests, helpRequestStudents } = useOfficeHoursController();
+  const [state, setState] = useState<OfficeHoursDataState>(() =>
+    [helpQueues, helpQueueAssignments, helpRequests, helpRequestStudents].every((table) => table.ready)
+      ? "ready"
+      : "loading"
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([helpQueues, helpQueueAssignments, helpRequests, helpRequestStudents].map((t) => t.readyPromise))
+      .then(() => {
+        if (!cancelled) setState("ready");
+      })
+      .catch((error) => {
+        Sentry.captureException(error);
+        if (!cancelled) setState("error");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [helpQueues, helpQueueAssignments, helpRequests, helpRequestStudents]);
+
+  return state;
+}
 
 export default function OfficeHoursPage() {
   const { course_id } = useParams();
@@ -52,29 +94,40 @@ export default function OfficeHoursPage() {
   const allHelpRequests = useStudentVisibleHelpRequests();
   const helpRequestStudents = useHelpRequestStudents();
   const officeHoursEvents = useOfficeHoursSchedule();
-  const { connectionStatus, connectionError, isLoading } = useConnectionStatus();
+  const { connectionError } = useConnectionStatus();
+  const dataState = useOfficeHoursDataState();
+  const isLoading = dataState !== "ready";
 
   // Get current user profile IDs (needed for My Requests view)
   const { private_profile_id, public_profile_id } = useClassProfiles();
 
-  // Filter data based on requirements
-  const helpQueueAssignments = allHelpQueueAssignments.filter((assignment) => assignment.is_active);
+  // Filter data based on requirements. These are memoized because they feed
+  // effect dependency lists below — rebuilding the arrays on every render would
+  // re-run the navigation effect on every render.
+  const helpQueueAssignments = useMemo(
+    () => allHelpQueueAssignments.filter((assignment) => assignment.is_active),
+    [allHelpQueueAssignments]
+  );
 
-  const helpQueues = allHelpQueues
-    .filter((queue) => queue.available)
-    .sort((a, b) => {
-      // Primary sort: by ordinal
-      if (a.ordinal !== b.ordinal) {
-        return a.ordinal - b.ordinal;
-      }
-      // Secondary sort: queues with active staff first
-      const aHasActive = helpQueueAssignments.some((assignment) => assignment.help_queue_id === a.id);
-      const bHasActive = helpQueueAssignments.some((assignment) => assignment.help_queue_id === b.id);
-      if (aHasActive !== bHasActive) {
-        return aHasActive ? -1 : 1;
-      }
-      return 0;
-    });
+  const helpQueues = useMemo(
+    () =>
+      allHelpQueues
+        .filter((queue) => queue.available)
+        .sort((a, b) => {
+          // Primary sort: by ordinal
+          if (a.ordinal !== b.ordinal) {
+            return a.ordinal - b.ordinal;
+          }
+          // Secondary sort: queues with active staff first
+          const aHasActive = helpQueueAssignments.some((assignment) => assignment.help_queue_id === a.id);
+          const bHasActive = helpQueueAssignments.some((assignment) => assignment.help_queue_id === b.id);
+          if (aHasActive !== bHasActive) {
+            return aHasActive ? -1 : 1;
+          }
+          return 0;
+        }),
+    [allHelpQueues, helpQueueAssignments]
+  );
 
   const activeHelpRequests = allHelpRequests.filter(
     (request) => request.status === "open" || request.status === "in_progress"
@@ -112,7 +165,7 @@ export default function OfficeHoursPage() {
   // Get requests for selected queue
   const selectedQueueRequests = useMemo(() => {
     if (!selectedQueueId) return [];
-    return activeHelpRequests.filter((r) => r.help_queue === selectedQueueId);
+    return activeHelpRequests.filter((r) => r.help_queue === selectedQueueId).sort(compareHelpRequestQueueOrder);
   }, [activeHelpRequests, selectedQueueId]);
 
   // Get all requests where user is creator or participant (for My Requests view)
@@ -152,6 +205,40 @@ export default function OfficeHoursPage() {
     return availableQueues.find((q) => q.id === selectedQueueId);
   }, [selectedQueueId, availableQueues]);
 
+  // Onboarding hint on the queue list (see lib/officeHoursOnboarding.ts). It points at the list, not
+  // at the selected queue's description, because the selected queue can be an in-person or video
+  // queue while the hint is about picking between text queues.
+  //
+  // Ask for it only while the browse view is showing the list. queueListShown mirrors the early
+  // returns below, where the loading message and the connection error replace the list. The
+  // header holds the New Request hint back on the queue list until the student closes this one,
+  // including while this page is still loading (see queueDescriptionHintPending and the comment
+  // in office-hours-header.tsx).
+  const onboardingOn = useFeatureEnabled(COURSE_FEATURES.OFFICE_HOURS_STUDENT_ONBOARDING);
+  const isStudent = useIsStudent();
+  const onboardingActive = onboardingOn && isStudent;
+  const onboardingCompleted = useOnboardingCompleted(onboardingActive, private_profile_id);
+  const onboardingDataLoaded = useOnboardingDataLoaded();
+  const textQueueCount = countTextQueues(availableQueues);
+  const showsQueueList =
+    onboardingDataLoaded &&
+    queueListShown({
+      browseView: view === "browse",
+      loading: isLoading,
+      connectionError: !!connectionError
+    });
+  const queueDescriptionOnboarding = useOnboardingHint(
+    showsQueueList &&
+      wantsQueueDescriptionHint({
+        featureEnabled: onboardingOn,
+        isStudent,
+        completed: onboardingCompleted,
+        textQueueCount
+      })
+      ? "read-queue-description"
+      : null
+  );
+
   // Get upcoming schedule for selected queue
   const upcomingSchedule = useMemo(() => {
     if (!selectedQueueId || !selectedQueue) return [];
@@ -182,15 +269,50 @@ export default function OfficeHoursPage() {
     return upcoming;
   }, [selectedQueueId, selectedQueue, officeHoursEvents, now]);
 
-  // Auto-select first queue if none selected
+  // A class with a single queue has nothing to browse, so we send the student
+  // straight to it. Scoped to the browse view: "My Requests" is reached through
+  // this same route (?view=my-requests) and must not be bounced away.
+  const soleQueueId = view === "browse" && availableQueues.length === 1 ? availableQueues[0].id : null;
+  const soleQueueRedirectedTo = useRef<number | null>(null);
+
+  // Navigation belongs in an effect, never in the render phase. Calling
+  // `redirect()` while rendering throws NEXT_REDIRECT out of a client
+  // component, and the App Router root (`Router` in next/dist/client/
+  // components/app-router.tsx) can itself suspend mid-render via `use()` in
+  // useActionQueue. A render-phase throw interleaved with that suspend/replay
+  // leaves the root's hook list inconsistent between render attempts and React
+  // aborts the tree with error #310 ("Rendered more hooks than during the
+  // previous render"). That error originates above every app error boundary,
+  // so app/global-error.tsx never renders — the user gets Next's built-in
+  // "Application error: a client-side exception has occurred" page instead.
+  // See #881 (finding 4), found by the real-VoiceOver lane.
   useEffect(() => {
+    if (isLoading || connectionError) return;
+
+    if (soleQueueId !== null) {
+      if (soleQueueRedirectedTo.current !== soleQueueId) {
+        soleQueueRedirectedTo.current = soleQueueId;
+        router.replace(`/course/${course_id}/office-hours/${soleQueueId}`);
+      }
+      return;
+    }
+
+    // Auto-select first queue if none selected
     if (view === "browse" && !selectedQueueId && helpQueues.length > 0) {
       const next = new URLSearchParams(searchParams.toString());
       next.set("view", "browse");
       next.set("queue", helpQueues[0].id.toString());
       router.replace(`/course/${course_id}/office-hours?${next.toString()}`, { scroll: false });
     }
-  }, [view, selectedQueueId, helpQueues, searchParams, router, course_id]);
+  }, [view, selectedQueueId, helpQueues, searchParams, router, course_id, soleQueueId, isLoading, connectionError]);
+
+  if (dataState === "error") {
+    return (
+      <Box textAlign="center" py={8}>
+        <Text color="red.500">Couldn&apos;t load the help queues. Reload the page to try again.</Text>
+      </Box>
+    );
+  }
 
   if (isLoading) {
     return (
@@ -200,16 +322,27 @@ export default function OfficeHoursPage() {
     );
   }
 
-  if (connectionError || connectionStatus?.overall === "disconnected") {
+  if (connectionError) {
     return (
       <Box textAlign="center" py={8}>
-        <Text color="red.500">{connectionError || "Connection error. Please try refreshing the page."}</Text>
+        <Text color="red.500">{connectionError}</Text>
       </Box>
     );
   }
 
-  if (availableQueues.length === 1) {
-    redirect(`/course/${course_id}/office-hours/${availableQueues[0].id}`);
+  // The effect above is navigating to the only queue; render a stable status
+  // message rather than flashing a one-item browse list on the way out.
+  if (soleQueueId !== null) {
+    return (
+      <VStack textAlign="center" py={8} gap={2}>
+        <Text>Opening the help queue…</Text>
+        {/* Manual fallback. The redirect is latched to fire once per queue id
+            (soleQueueRedirectedTo) so re-renders cannot spam router.replace,
+            which means a navigation that never lands would otherwise leave this
+            placeholder as a dead end with no way out but a reload. */}
+        <Link href={`/course/${course_id}/office-hours/${soleQueueId}`}>Go to the help queue</Link>
+      </VStack>
+    );
   }
 
   if (view === "browse") {
@@ -217,27 +350,38 @@ export default function OfficeHoursPage() {
       <Box height={{ base: "auto", lg: "100%" }} minH={0} overflow={{ base: "visible", lg: "hidden" }}>
         <Flex direction={{ base: "column", lg: "row" }} gap={{ base: 4, lg: 6 }} align="stretch" height="100%" minH={0}>
           <Box flex={{ lg: 4 }} minW={0} overflowY={{ base: "visible", lg: "auto" }} minH={0}>
-            <Stack spaceY={1}>
-              {availableQueues.map((queue) => {
-                const queueAssignments = activeAssignmentsByQueue[queue.id] || [];
-                const openRequestCount = activeHelpRequests.filter((r) => r.help_queue === queue.id).length;
-                return (
-                  <QueueCard
-                    key={queue.id}
-                    queue={queue}
-                    selected={queue.id === selectedQueueId}
-                    onClickAction={() => {
-                      const next = new URLSearchParams(searchParams.toString());
-                      next.set("view", "browse");
-                      next.set("queue", queue.id.toString());
-                      router.replace(`/course/${course_id}/office-hours?${next.toString()}`, { scroll: false });
-                    }}
-                    openRequestCount={openRequestCount}
-                    activeAssignments={queueAssignments}
-                  />
-                );
-              })}
-            </Stack>
+            <OnboardingPopover
+              active={onboardingActive}
+              open={queueDescriptionOnboarding.open}
+              onDismiss={queueDescriptionOnboarding.dismiss}
+              message="This course has more than one text queue, and the purpose of each text queue is decided by the course staff. You can click each queue to read its description. Then choose the one that matches your question."
+              // To the right of the list on wide screens. On narrow screens the list takes the full
+              // width, so the hint goes below it instead.
+              placement="right-start"
+              fallbackPlacements={["bottom-start"]}
+            >
+              <Stack spaceY={1}>
+                {availableQueues.map((queue) => {
+                  const queueAssignments = activeAssignmentsByQueue[queue.id] || [];
+                  const openRequestCount = activeHelpRequests.filter((r) => r.help_queue === queue.id).length;
+                  return (
+                    <QueueCard
+                      key={queue.id}
+                      queue={queue}
+                      selected={queue.id === selectedQueueId}
+                      onClickAction={() => {
+                        const next = new URLSearchParams(searchParams.toString());
+                        next.set("view", "browse");
+                        next.set("queue", queue.id.toString());
+                        router.replace(`/course/${course_id}/office-hours?${next.toString()}`, { scroll: false });
+                      }}
+                      openRequestCount={openRequestCount}
+                      activeAssignments={queueAssignments}
+                    />
+                  );
+                })}
+              </Stack>
+            </OnboardingPopover>
           </Box>
 
           <Box flex={{ lg: 8 }} minW={0} minH={0} display="flex" flexDirection="column">
@@ -333,9 +477,11 @@ export default function OfficeHoursPage() {
                           <HStack justify="space-between" align="flex-start" gap={4}>
                             <VStack align="flex-start" gap={0.5} flex="1">
                               <HStack gap={2} align="center">
-                                <Text fontSize="sm" fontWeight="medium">
-                                  {event.organizer_name || event.title}
-                                </Text>
+                                <ReportBlock>
+                                  <Text fontSize="sm" fontWeight="medium">
+                                    {event.organizer_name || event.title}
+                                  </Text>
+                                </ReportBlock>
                                 {isCurrentlyHappening && (
                                   <Text fontSize="xs" color="green.600" fontWeight="semibold">
                                     🟢 Now
@@ -348,9 +494,11 @@ export default function OfficeHoursPage() {
                                 <Text>{timeStr}</Text>
                               </HStack>
                               {event.location && (
-                                <Text fontSize="xs" color="fg.muted">
-                                  📍 {event.location}
-                                </Text>
+                                <ReportBlock>
+                                  <Text fontSize="xs" color="fg.muted">
+                                    📍 {event.location}
+                                  </Text>
+                                </ReportBlock>
                               )}
                             </VStack>
                           </HStack>

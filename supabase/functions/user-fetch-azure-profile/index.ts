@@ -2,7 +2,10 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { wrapRequestHandler, UserVisibleError } from "../_shared/HandlerUtils.ts";
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
-import * as Sentry from "npm:@sentry/deno";
+import * as Sentry from "npm:@sentry/deno@10.10.0";
+import { normalizeEventFingerprint } from "../_shared/SentryFingerprint.ts";
+import { sentryIdentity } from "../_shared/SentryContext.ts";
+import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -53,6 +56,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
     }
 
     const supabase = createClient<Database>(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_ANON_KEY")!, {
+      auth: REQUEST_SCOPED_AUTH_OPTIONS,
       global: { headers: { Authorization: authHeader } }
     });
 
@@ -66,11 +70,8 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
       throw new Error("Authentication failed");
     }
 
-    console.log("=== USER DEBUG ===");
-    console.log(user.email);
-    console.log("=== END USER DEBUG ===");
-
-    scope?.setUser({ id: user.id, email: user.email });
+    // ID only: Sentry events never carry a user's name or email.
+    scope?.setUser({ id: user.id });
 
     // Get the access token from request body
     const { accessToken } = (await req.json()) as FetchAzureProfileRequest;
@@ -81,7 +82,8 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
     // Check if user already has sis_user_id set
     const adminSupabase = createClient<Database>(
       Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
+      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+      { auth: REQUEST_SCOPED_AUTH_OPTIONS }
     );
 
     const { data: existingUser, error: userFetchError } = await adminSupabase
@@ -94,9 +96,6 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
       scope?.setContext("user_fetch_error", { error: userFetchError });
       throw new Error("Failed to fetch user data");
     }
-    console.log("=== EXISTING USER DEBUG ===");
-    console.log(existingUser);
-    console.log("=== END EXISTING USER DEBUG ===");
 
     if (existingUser?.sis_user_id) {
       scope?.addBreadcrumb({
@@ -150,14 +149,11 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
     }
 
     const azureProfile: AzureUserProfile = await graphResponse.json();
-    console.log("=== AZURE PROFILE DEBUG ===");
-    console.log(azureProfile);
-    console.log("=== END AZURE PROFILE DEBUG ===");
 
+    // Facts about the profile only. Its mail and userPrincipalName are the user's email address,
+    // and employeeId is their NUID; Sentry events identify the user by ID only.
     scope?.setContext("azure_profile", {
-      employeeId: azureProfile.employeeId,
-      mail: azureProfile.mail,
-      userPrincipalName: azureProfile.userPrincipalName,
+      hasEmployeeId: Boolean(azureProfile.employeeId),
       accountEnabled: azureProfile.accountEnabled
     });
 
@@ -165,8 +161,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
     if (!azureProfile.employeeId) {
       scope?.addBreadcrumb({
         message: "No employeeId found in Azure profile",
-        category: "warning",
-        data: azureProfile
+        category: "warning"
       });
 
       return new Response(
@@ -317,8 +312,9 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
 
 // Initialize Sentry
 Sentry.init({
-  dsn: Deno.env.get("SENTRY_DSN"),
-  environment: Deno.env.get("ENVIRONMENT") || "development"
+  beforeSend: normalizeEventFingerprint,
+  ...sentryIdentity(),
+  dsn: Deno.env.get("SENTRY_DSN")
 });
 
 Deno.serve(async (req: Request) => {

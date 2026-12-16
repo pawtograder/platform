@@ -16,13 +16,15 @@ import {
   Accordion,
   Textarea,
   Switch,
-  Stack
+  Stack,
+  Field
 } from "@chakra-ui/react";
 import { Tooltip } from "@/components/ui/tooltip";
 import { LuChevronUp, LuChevronDown, LuTrash2 } from "react-icons/lu";
 
 import type { BuilderSurvey, BuilderElement, ElementType } from "./SurveyBuilderDataTypes";
-import { makeEmptySurvey } from "./factories";
+import { PASSTHROUGH_TYPE, passthroughSourceType } from "./SurveyBuilderDataTypes";
+import { makeEmptySurvey, nextChoiceValue } from "./factories";
 import { toJSON, fromJSON, fromJSONString, toJSONString } from "./serde";
 
 import {
@@ -53,6 +55,42 @@ const normalizeJSON = (raw?: unknown) => {
   } catch {
     return String(raw);
   }
+};
+
+/**
+ * The first `question_N` the survey doesn't mention yet. Numbering per page, as this used to,
+ * gave the first question of every page the name `question_1`, and those questions then shared
+ * one answer (#1005). It searches the whole definition rather than the rows' names, so a question
+ * inside a panel or a valueName is avoided too, and an occasional number skipped costs nothing.
+ */
+const nextQuestionName = (survey: BuilderSurvey) => {
+  const definition = JSON.stringify(toJSON(survey));
+  let n = survey.pages.reduce((sum, p) => sum + p.elements.length, 0) + 1;
+  while (definition.includes(`question_${n}`)) n += 1;
+  return `question_${n}`;
+};
+
+/**
+ * "Question name" fields that repeat one another, for a warning while the instructor types. This
+ * compares only the rows the builder can rename, by what is in the field. What publishing refuses
+ * is decided in one place, the trigger `surveys_reject_duplicate_question_names`, which applies
+ * SurveyJS's rules for answer keys. Don't copy those rules here.
+ */
+const findRepeatedNames = (survey: BuilderSurvey) => {
+  const rows = new Map<string, { id: string; where: string }[]>();
+  survey.pages.forEach((page, pageIdx) =>
+    page.elements.forEach((el, elIdx) => {
+      const name = (el.name ?? "").trim();
+      if (!name || el.type === PASSTHROUGH_TYPE) return;
+      rows.set(name, [...(rows.get(name) ?? []), { id: el.id, where: `page ${pageIdx + 1}, question ${elIdx + 1}` }]);
+    })
+  );
+  return [...rows]
+    .filter(([, used]) => used.length > 1)
+    .map(([name, used]) => ({
+      ids: used.map((row) => row.id),
+      message: `"${name}" is used by ${used.map((row) => row.where).join(" and ")}.`
+    }));
 };
 
 const isPlainEmptyObject = (v: unknown) =>
@@ -119,6 +157,12 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
     lastEmittedJSONRef.current = normalizeJSON(json);
     onChange(json);
   }, [survey, onChange]);
+
+  const repeatedNames = useMemo(() => findRepeatedNames(survey), [survey]);
+  const repeatByRow = useMemo(
+    () => new Map(repeatedNames.flatMap((repeat) => repeat.ids.map((id) => [id, repeat] as const))),
+    [repeatedNames]
+  );
 
   // Open all accordions by default on page switch
   useEffect(() => {
@@ -187,15 +231,16 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
 
   const currentPageId = currentPage?.id;
 
-  function addElementToCurrentPage(type: ElementType, nameHint?: string) {
+  function addElementToCurrentPage(type: ElementType) {
     if (!currentPageId) return;
     setSurvey((prev) => {
+      const nameHint = nextQuestionName(prev);
       const next = addElementToPageOp(prev, currentPageId, type, nameHint);
       const page = next.pages.find((p) => p.id === currentPageId)!;
       const added = page.elements.at(-1);
       if (added) {
         setOpenItems((ids) => Array.from(new Set([...ids, added.id])));
-        const safeName = nameHint ?? added.name ?? `${type}_${page.elements.length}`;
+        const safeName = nameHint;
         const withName = updateElementOp(next, currentPageId, added.id, "name", safeName);
         const withTitle = updateElementOp(withName, currentPageId, added.id, "title", safeName);
         return withTitle;
@@ -249,7 +294,16 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
             ? "Checkboxes"
             : t === "boolean"
               ? "Yes / No"
-              : t;
+              : t === "rating"
+                ? "Rating"
+                : t;
+
+  /**
+   * Label for a question the builder has no editor for. Shows the real SurveyJS type so
+   * the instructor can find it in the JSON editor.
+   */
+  const elementLabel = (el: BuilderElement) =>
+    el.type === PASSTHROUGH_TYPE ? passthroughSourceType(el) : typeLabel(el.type);
 
   return (
     <Flex height="100vh">
@@ -343,6 +397,33 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
           </Text>
         </Flex>
 
+        {/* Always mounted, so screen readers announce a repeated name when it appears. */}
+        <Box role="status" aria-live="polite" aria-atomic="true">
+          {repeatedNames.length > 0 && (
+            <Box
+              mb="4"
+              p="3"
+              borderWidth="1px"
+              borderColor="border.error"
+              bg="bg.error"
+              color="fg.error"
+              rounded="md"
+              data-testid="survey-builder-duplicate-names"
+            >
+              <Text fontWeight="semibold">Two questions share a name</Text>
+              {repeatedNames.map((repeat) => (
+                <Text key={repeat.ids[0]} fontSize="sm">
+                  {repeat.message}
+                </Text>
+              ))}
+              <Text fontSize="sm" mt="1">
+                Answers are saved under the name, so each question needs its own. A survey with repeats can&apos;t be
+                published.
+              </Text>
+            </Box>
+          )}
+        </Box>
+
         {/* Page editor box */}
         {currentPage && (
           <Flex direction="column" borderWidth="1px" borderRadius="md" p="3" gap="3" overflow="hidden">
@@ -370,12 +451,18 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                   {elements.map((el, idxEl) => {
                     const atTop = idxEl === 0;
                     const atBottom = idxEl === elements.length - 1;
-                    const label = typeLabel(el.type);
+                    const label = elementLabel(el);
+                    const repeat = repeatByRow.get(el.id);
 
                     return (
                       <Accordion.Item key={el.id} value={el.id}>
                         <Accordion.ItemTrigger>
                           <Span flex="1">{el.title?.trim() || `${label} Question`}</Span>
+                          {repeat && (
+                            <Badge colorPalette="red" variant="solid" mr="2">
+                              Duplicate name
+                            </Badge>
+                          )}
                           <Badge variant="subtle" mr="2">
                             {label}
                           </Badge>
@@ -468,169 +555,288 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                         <Accordion.ItemContent>
                           <Accordion.ItemBody>
                             <Box display="grid" gap="3">
-                              {/* Question name */}
-                              <Box>
-                                <Text fontSize="sm" color="gray.600" mb="1">
-                                  Question name
-                                </Text>
-                                <Input
-                                  size="sm"
-                                  value={el.name ?? ""}
-                                  onChange={(e) => updateQuestionName(el.id, e.target.value)}
-                                  placeholder={`${label} question`}
-                                />
-                              </Box>
-
-                              {/* Description */}
-                              <Box>
-                                <Text fontSize="sm" color="gray.600" mb="1">
-                                  Description
-                                </Text>
-                                <Textarea
-                                  size="sm"
-                                  value={el.description ?? ""}
-                                  onChange={(e) => updateElementField(el.id, "description", e.target.value)}
-                                  placeholder="Optional helper text"
-                                />
-                              </Box>
-
-                              {/* Required toggle */}
-                              <Box>
-                                <Switch.Root
-                                  checked={!!el.isRequired}
-                                  onCheckedChange={(detail) => updateElementField(el.id, "isRequired", detail.checked)}
-                                  display="flex"
-                                  alignItems="center"
-                                  gap="2"
-                                >
-                                  <Switch.HiddenInput />
-                                  <Switch.Control />
-                                  <Switch.Label>Required</Switch.Label>
-                                </Switch.Root>
-                              </Box>
-
-                              {/* ======= NEW: Choices/Options blocks ======= */}
-
-                              {/* RadioGroup / Checkbox: Choices editor */}
-                              {(el.type === "radiogroup" || el.type === "checkbox") && (
-                                <Box mt="2" p="3" borderWidth="1px" rounded="md">
-                                  <Heading as="h4" size="sm" mb="3">
-                                    Choices
-                                  </Heading>
-
-                                  <Stack gap="2">
-                                    {(el.choices ?? []).map((c, i) => (
-                                      <HStack key={i} align="start">
-                                        <Input
-                                          size="sm"
-                                          flex="1"
-                                          value={c.value}
-                                          placeholder={`Value ${i + 1}`}
-                                          onChange={(e) => {
-                                            const list = [...(el.choices ?? [])];
-                                            const curr = list[i] ?? { value: "" };
-                                            list[i] = {
-                                              ...curr,
-                                              value: e.target.value
-                                            };
-                                            updateElementFields(el.id, { choices: list });
-                                          }}
-                                        />
-                                        <HStack>
-                                          <IconButton
-                                            aria-label="Move up"
-                                            size="sm"
-                                            variant="ghost"
-                                            onClick={() => {
-                                              const list = [...(el.choices ?? [])];
-                                              if (i > 0) {
-                                                const [item] = list.splice(i, 1);
-                                                list.splice(i - 1, 0, item);
-                                                updateElementFields(el.id, { choices: list });
-                                              }
-                                            }}
-                                          >
-                                            <Span>↑</Span>
-                                          </IconButton>
-                                          <IconButton
-                                            aria-label="Move down"
-                                            size="sm"
-                                            variant="ghost"
-                                            onClick={() => {
-                                              const list = [...(el.choices ?? [])];
-                                              if (i < list.length - 1) {
-                                                const [item] = list.splice(i, 1);
-                                                list.splice(i + 1, 0, item);
-                                                updateElementFields(el.id, { choices: list });
-                                              }
-                                            }}
-                                          >
-                                            <Span>↓</Span>
-                                          </IconButton>
-                                          <IconButton
-                                            aria-label="Remove"
-                                            size="sm"
-                                            colorScheme="red"
-                                            variant="ghost"
-                                            onClick={() => {
-                                              const list = [...(el.choices ?? [])].filter((_, j) => j !== i);
-                                              const safe = list.length > 0 ? list : [{ value: "Item 1" }];
-                                              updateElementFields(el.id, { choices: safe });
-                                            }}
-                                          >
-                                            <Span>✕</Span>
-                                          </IconButton>
-                                        </HStack>
-                                      </HStack>
-                                    ))}
-
-                                    <Button
+                              {el.type === PASSTHROUGH_TYPE ? (
+                                <Box borderWidth="1px" rounded="md" p="3">
+                                  <Text fontSize="sm" color="fg.muted">
+                                    This is a <b>{passthroughSourceType(el)}</b> question. The visual builder has no
+                                    editor for this type, so it is preserved exactly as written — edit it in the JSON
+                                    editor below. You can still reorder or delete it here.
+                                  </Text>
+                                </Box>
+                              ) : (
+                                <>
+                                  {/* Question name: also the key its answers are saved under */}
+                                  <Field.Root invalid={!!repeat}>
+                                    <Field.Label fontSize="sm" color="gray.600" mb="1">
+                                      Question name
+                                    </Field.Label>
+                                    <Input
                                       size="sm"
-                                      variant="outline"
-                                      onClick={() => {
-                                        const curr = el.choices ?? [];
-                                        const n = curr.length + 1;
-                                        const next = [...curr, { value: `Item ${n}` }];
-                                        updateElementFields(el.id, { choices: next });
-                                      }}
-                                    >
-                                      Add choice
-                                    </Button>
-                                  </Stack>
-                                </Box>
-                              )}
+                                      value={el.name ?? ""}
+                                      onChange={(e) => updateQuestionName(el.id, e.target.value)}
+                                      placeholder={`${label} question`}
+                                    />
+                                    {repeat && <Field.ErrorText>{repeat.message}</Field.ErrorText>}
+                                  </Field.Root>
 
-                              {/* Boolean: True/False labels */}
-                              {el.type === "boolean" && (
-                                <Box mt="2" p="3" borderWidth="1px" rounded="md">
-                                  <Heading as="h4" size="sm" mb="3">
-                                    Options
-                                  </Heading>
-                                  <HStack>
-                                    <Box flex="1">
-                                      <Text fontSize="sm" color="gray.600" mb="1">
-                                        True label
-                                      </Text>
-                                      <Input
-                                        size="sm"
-                                        value={el.labelTrue}
-                                        onChange={(e) => updateElementFields(el.id, { labelTrue: e.target.value })}
-                                      />
+                                  {/* Description */}
+                                  <Box>
+                                    <Text fontSize="sm" color="gray.600" mb="1">
+                                      Description
+                                    </Text>
+                                    <Textarea
+                                      size="sm"
+                                      value={el.description ?? ""}
+                                      onChange={(e) => updateElementField(el.id, "description", e.target.value)}
+                                      placeholder="Optional helper text"
+                                    />
+                                  </Box>
+
+                                  {/* Required toggle */}
+                                  <Box>
+                                    <Switch.Root
+                                      checked={!!el.isRequired}
+                                      onCheckedChange={(detail) =>
+                                        updateElementField(el.id, "isRequired", detail.checked)
+                                      }
+                                      display="flex"
+                                      alignItems="center"
+                                      gap="2"
+                                    >
+                                      <Switch.HiddenInput />
+                                      <Switch.Control />
+                                      <Switch.Label>Required</Switch.Label>
+                                    </Switch.Root>
+                                  </Box>
+
+                                  {/* ======= NEW: Choices/Options blocks ======= */}
+
+                                  {/* RadioGroup / Checkbox: Choices editor */}
+                                  {(el.type === "radiogroup" || el.type === "checkbox") && (
+                                    <Box mt="2" p="3" borderWidth="1px" rounded="md">
+                                      <Heading as="h4" size="sm" mb="3">
+                                        Choices
+                                      </Heading>
+
+                                      <Stack gap="2">
+                                        {(el.choices ?? []).map((c, i) => (
+                                          <HStack key={i} align="start">
+                                            <Input
+                                              size="sm"
+                                              flex="1"
+                                              value={String(c.value)}
+                                              placeholder={`Value ${i + 1}`}
+                                              aria-label={`Choice ${i + 1} value`}
+                                              onChange={(e) => {
+                                                const list = [...(el.choices ?? [])];
+                                                const curr = list[i] ?? { value: "" };
+                                                list[i] = {
+                                                  ...curr,
+                                                  value: nextChoiceValue(curr, e.target.value)
+                                                };
+                                                updateElementFields(el.id, { choices: list });
+                                              }}
+                                            />
+                                            <Input
+                                              size="sm"
+                                              flex="1"
+                                              value={c.text ?? ""}
+                                              // A localized label is a per-locale object. It round-trips
+                                              // untouched, but there is no sensible single-line edit for
+                                              // it, and typing here would drop every other translation.
+                                              disabled={c.raw?.text !== undefined && typeof c.raw.text !== "string"}
+                                              placeholder={
+                                                c.raw?.text !== undefined && typeof c.raw.text !== "string"
+                                                  ? "Localized - edit in the JSON editor"
+                                                  : `Label ${i + 1} (optional)`
+                                              }
+                                              aria-label={`Choice ${i + 1} label`}
+                                              onChange={(e) => {
+                                                const list = [...(el.choices ?? [])];
+                                                const curr = list[i] ?? { value: "" };
+                                                const text = e.target.value;
+                                                list[i] = text ? { ...curr, text } : { ...curr, text: undefined };
+                                                updateElementFields(el.id, { choices: list });
+                                              }}
+                                            />
+                                            <HStack>
+                                              <IconButton
+                                                aria-label="Move up"
+                                                size="sm"
+                                                variant="ghost"
+                                                onClick={() => {
+                                                  const list = [...(el.choices ?? [])];
+                                                  if (i > 0) {
+                                                    const [item] = list.splice(i, 1);
+                                                    list.splice(i - 1, 0, item);
+                                                    updateElementFields(el.id, { choices: list });
+                                                  }
+                                                }}
+                                              >
+                                                <Span>↑</Span>
+                                              </IconButton>
+                                              <IconButton
+                                                aria-label="Move down"
+                                                size="sm"
+                                                variant="ghost"
+                                                onClick={() => {
+                                                  const list = [...(el.choices ?? [])];
+                                                  if (i < list.length - 1) {
+                                                    const [item] = list.splice(i, 1);
+                                                    list.splice(i + 1, 0, item);
+                                                    updateElementFields(el.id, { choices: list });
+                                                  }
+                                                }}
+                                              >
+                                                <Span>↓</Span>
+                                              </IconButton>
+                                              <IconButton
+                                                aria-label="Remove"
+                                                size="sm"
+                                                colorScheme="red"
+                                                variant="ghost"
+                                                onClick={() => {
+                                                  const list = [...(el.choices ?? [])].filter((_, j) => j !== i);
+                                                  const safe = list.length > 0 ? list : [{ value: "Item 1" }];
+                                                  updateElementFields(el.id, { choices: safe });
+                                                }}
+                                              >
+                                                <Span>✕</Span>
+                                              </IconButton>
+                                            </HStack>
+                                          </HStack>
+                                        ))}
+
+                                        <Button
+                                          size="sm"
+                                          variant="outline"
+                                          onClick={() => {
+                                            const curr = el.choices ?? [];
+                                            const n = curr.length + 1;
+                                            const next = [...curr, { value: `Item ${n}` }];
+                                            updateElementFields(el.id, { choices: next });
+                                          }}
+                                        >
+                                          Add choice
+                                        </Button>
+                                      </Stack>
                                     </Box>
-                                    <Box flex="1">
-                                      <Text fontSize="sm" color="gray.600" mb="1">
-                                        False label
-                                      </Text>
-                                      <Input
-                                        size="sm"
-                                        value={el.labelFalse}
-                                        onChange={(e) => updateElementFields(el.id, { labelFalse: e.target.value })}
-                                      />
+                                  )}
+
+                                  {/* Boolean: True/False labels */}
+                                  {el.type === "boolean" && (
+                                    <Box mt="2" p="3" borderWidth="1px" rounded="md">
+                                      <Heading as="h4" size="sm" mb="3">
+                                        Options
+                                      </Heading>
+                                      <HStack>
+                                        <Box flex="1">
+                                          <Text fontSize="sm" color="gray.600" mb="1">
+                                            True label
+                                          </Text>
+                                          <Input
+                                            size="sm"
+                                            value={el.labelTrue ?? ""}
+                                            onChange={(e) => updateElementFields(el.id, { labelTrue: e.target.value })}
+                                          />
+                                        </Box>
+                                        <Box flex="1">
+                                          <Text fontSize="sm" color="gray.600" mb="1">
+                                            False label
+                                          </Text>
+                                          <Input
+                                            size="sm"
+                                            value={el.labelFalse ?? ""}
+                                            onChange={(e) => updateElementFields(el.id, { labelFalse: e.target.value })}
+                                          />
+                                        </Box>
+                                      </HStack>
                                     </Box>
-                                  </HStack>
-                                </Box>
+                                  )}
+                                  {/* Rating: scale bounds and end labels */}
+                                  {el.type === "rating" && (
+                                    <Box mt="2" p="3" borderWidth="1px" rounded="md">
+                                      <Heading as="h4" size="sm" mb="3">
+                                        Scale
+                                      </Heading>
+                                      {el.rateValues && el.rateValues.length > 0 ? (
+                                        <Text fontSize="sm" color="fg.muted">
+                                          This question defines {el.rateValues.length} explicit scale points, which take
+                                          precedence over a numeric range. Edit them in the JSON editor below to keep
+                                          their stored values intact — changing a value would orphan responses already
+                                          submitted against it.
+                                        </Text>
+                                      ) : (
+                                        <HStack>
+                                          <Box flex="1">
+                                            <Text fontSize="sm" color="gray.600" mb="1">
+                                              Minimum
+                                            </Text>
+                                            <Input
+                                              size="sm"
+                                              type="number"
+                                              value={el.rateMin ?? ""}
+                                              onChange={(e) =>
+                                                updateElementFields(el.id, {
+                                                  rateMin: e.target.value === "" ? undefined : Number(e.target.value)
+                                                })
+                                              }
+                                            />
+                                          </Box>
+                                          <Box flex="1">
+                                            <Text fontSize="sm" color="gray.600" mb="1">
+                                              Maximum
+                                            </Text>
+                                            <Input
+                                              size="sm"
+                                              type="number"
+                                              value={el.rateMax ?? ""}
+                                              onChange={(e) =>
+                                                updateElementFields(el.id, {
+                                                  rateMax: e.target.value === "" ? undefined : Number(e.target.value)
+                                                })
+                                              }
+                                            />
+                                          </Box>
+                                        </HStack>
+                                      )}
+                                      <HStack mt="3">
+                                        <Box flex="1">
+                                          <Text fontSize="sm" color="gray.600" mb="1">
+                                            Low end label
+                                          </Text>
+                                          <Input
+                                            size="sm"
+                                            value={el.minRateDescription ?? ""}
+                                            placeholder="e.g. Strongly disagree"
+                                            onChange={(e) =>
+                                              updateElementFields(el.id, {
+                                                minRateDescription: e.target.value || undefined
+                                              })
+                                            }
+                                          />
+                                        </Box>
+                                        <Box flex="1">
+                                          <Text fontSize="sm" color="gray.600" mb="1">
+                                            High end label
+                                          </Text>
+                                          <Input
+                                            size="sm"
+                                            value={el.maxRateDescription ?? ""}
+                                            placeholder="e.g. Strongly agree"
+                                            onChange={(e) =>
+                                              updateElementFields(el.id, {
+                                                maxRateDescription: e.target.value || undefined
+                                              })
+                                            }
+                                          />
+                                        </Box>
+                                      </HStack>
+                                    </Box>
+                                  )}
+                                  {/* ======= /NEW ======= */}
+                                </>
                               )}
-                              {/* ======= /NEW ======= */}
                             </Box>
                           </Accordion.ItemBody>
                         </Accordion.ItemContent>
@@ -657,40 +863,23 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
               pb="2"
               borderTopWidth="1px"
             >
-              <Button
-                size="sm"
-                type="button"
-                onClick={() => addElementToCurrentPage("text", `question_${elements.length + 1}`)}
-              >
+              <Button size="sm" type="button" onClick={() => addElementToCurrentPage("text")}>
                 + Short Text
               </Button>
-              <Button
-                size="sm"
-                type="button"
-                onClick={() => addElementToCurrentPage("comment", `question_${elements.length + 1}`)}
-              >
+              <Button size="sm" type="button" onClick={() => addElementToCurrentPage("comment")}>
                 + Long Text
               </Button>
-              <Button
-                size="sm"
-                type="button"
-                onClick={() => addElementToCurrentPage("radiogroup", `question_${elements.length + 1}`)}
-              >
+              <Button size="sm" type="button" onClick={() => addElementToCurrentPage("radiogroup")}>
                 + Single Choice
               </Button>
-              <Button
-                size="sm"
-                type="button"
-                onClick={() => addElementToCurrentPage("checkbox", `question_${elements.length + 1}`)}
-              >
+              <Button size="sm" type="button" onClick={() => addElementToCurrentPage("checkbox")}>
                 + Checkboxes
               </Button>
-              <Button
-                size="sm"
-                type="button"
-                onClick={() => addElementToCurrentPage("boolean", `question_${elements.length + 1}`)}
-              >
+              <Button size="sm" type="button" onClick={() => addElementToCurrentPage("boolean")}>
                 + Yes / No
+              </Button>
+              <Button size="sm" type="button" onClick={() => addElementToCurrentPage("rating")}>
+                + Rating
               </Button>
             </HStack>
           </Flex>

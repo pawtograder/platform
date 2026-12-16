@@ -4,7 +4,8 @@ import { TZDate } from "npm:@date-fns/tz";
 import { enqueueSyncRepoPermissions } from "../_shared/GitHubWrapper.ts";
 import { SecurityError, assertUserIsInCourse, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
-import * as Sentry from "npm:@sentry/deno";
+import * as Sentry from "npm:@sentry/deno@10.10.0";
+import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
 
 async function handleAssignmentGroupApproveRequest(req: Request, scope: Sentry.Scope): Promise<{ message: string }> {
   const { join_request_id, course_id } = (await req.json()) as { join_request_id: number; course_id: number };
@@ -15,7 +16,8 @@ async function handleAssignmentGroupApproveRequest(req: Request, scope: Sentry.S
 
   const adminSupabase = createClient<Database>(
     Deno.env.get("SUPABASE_URL") || "",
-    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || ""
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "",
+    { auth: REQUEST_SCOPED_AUTH_OPTIONS }
   );
   const { data, error } = await adminSupabase
     .from("assignment_group_join_request")
@@ -99,8 +101,10 @@ async function handleAssignmentGroupApproveRequest(req: Request, scope: Sentry.S
   //failure for a committed approval and a retry could hit the full-group / duplicate-member paths.
   //Log it instead; the worker's other sync paths (and the org-confirm re-sync) reconcile later.
   const group = data.assignment_groups;
-  const repository = group.repositories?.[0]?.repository;
-  if (group.classes?.github_org && repository) {
+  const groupRepo = group.repositories?.[0];
+  const repository = groupRepo?.repository;
+  // The permission sync acts on GitHub, where a same-named repo may belong to someone else.
+  if (group.classes?.github_org && repository && groupRepo.git_provider === "github") {
     try {
       const { data: members, error: members_error } = await adminSupabase
         .from("assignment_groups_members")

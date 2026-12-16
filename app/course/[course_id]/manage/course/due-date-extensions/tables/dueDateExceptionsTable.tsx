@@ -4,7 +4,8 @@ import { Button } from "@/components/ui/button";
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import PersonName from "@/components/ui/person-name";
 import { PopConfirm } from "@/components/ui/popconfirm";
-import { toaster, Toaster } from "@/components/ui/toaster";
+import { toaster } from "@/components/ui/toaster";
+import { useIsInstructor } from "@/hooks/useClassProfiles";
 import { useAllStudentProfiles, useAssignments, useCourseController } from "@/hooks/useCourseController";
 import { useVirtualizedRowWindow } from "@/hooks/useVirtualizedRowWindow";
 import useModalManager from "@/hooks/useModalManager";
@@ -24,6 +25,8 @@ import { useMemo } from "react";
 import { FaGift, FaPlus, FaTrash } from "react-icons/fa";
 import AddExceptionModal, { AddExtensionDefaults } from "../modals/addExceptionModal";
 import GiftTokenModal, { GiftTokenDefaults } from "../modals/giftTokenModal";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 type DueDateExceptionRow = {
   exception: AssignmentDueDateException;
@@ -44,6 +47,7 @@ const matchAll = () => true;
  * Renders all due date exceptions for the class in one virtualized table.
  */
 export default function DueDateExceptionsTable() {
+  const errorRole = useStaffErrorRole();
   const unsortedAssignments = useAssignments();
   const students = useAllStudentProfiles();
   const { assignmentDueDateExceptions, assignmentGroupsWithMembers } = useCourseController();
@@ -53,6 +57,8 @@ export default function DueDateExceptionsTable() {
 
   const addOpen = useModalManager<AddExtensionDefaults>();
   const giftOpen = useModalManager<GiftTokenDefaults>();
+  // gift_tokens_to_student stays instructor-only; everyone who reaches this page holds grant_extensions.
+  const isInstructor = useIsInstructor();
   const assignmentFilter = useModalManager<number | undefined>();
   const studentFilter = useModalManager<string | undefined>();
   const tokenFilter = useModalManager<"any" | "has" | "none">();
@@ -214,7 +220,7 @@ export default function DueDateExceptionsTable() {
               } catch (error) {
                 toaster.error({
                   title: "Delete failed",
-                  description: error instanceof Error ? error.message : "Unknown error"
+                  description: getUserFacingErrorMessage(error, { role: errorRole })
                 });
               }
             }}
@@ -222,7 +228,7 @@ export default function DueDateExceptionsTable() {
         )
       }
     ],
-    [assignmentDueDateExceptions]
+    [errorRole, assignmentDueDateExceptions]
   );
 
   const table = useReactTable({
@@ -257,9 +263,11 @@ export default function DueDateExceptionsTable() {
           <Button onClick={() => addOpen.openModal({})}>
             <Icon as={FaPlus} /> Add Exception
           </Button>
-          <Button onClick={() => giftOpen.openModal({})}>
-            <Icon as={FaGift} /> Gift Tokens
-          </Button>
+          {isInstructor && (
+            <Button onClick={() => giftOpen.openModal({})}>
+              <Icon as={FaGift} /> Gift Tokens
+            </Button>
+          )}
         </HStack>
       </HStack>
 
@@ -368,7 +376,6 @@ export default function DueDateExceptionsTable() {
 
       <AddExceptionModal isOpen={addOpen.isOpen} onClose={addOpen.closeModal} defaults={addOpen.modalData || {}} />
       <GiftTokenModal isOpen={giftOpen.isOpen} onClose={giftOpen.closeModal} defaults={giftOpen.modalData || {}} />
-      <Toaster />
     </VStack>
   );
 }

@@ -20,7 +20,8 @@
  * Behavior is preserved exactly from the autograder path:
  *   - identical path sanitization (getSafeRelativePath / normalizeFilenameWhitespace
  *     / sanitizeSegmentForSupabaseStorage / sanitizePathForSupabaseStorageObjectKey),
- *   - identical BINARY_EXTENSIONS / MIME_TYPES sets,
+ *   - identical BINARY_EXTENSIONS / MIME_TYPES sets, plus a content check
+ *     (`hasNulByte`) for files the extension set cannot classify,
  *   - identical per-file 50 MB cap and the two pre-unzip guards
  *     (MAX_SUBMISSION_ZIP_* / MAX_SUBMISSION_UNZIPPED_*),
  *   - identical binary storage-key shape and de-dup suffixing,
@@ -30,13 +31,19 @@
  * that match its `submissionFiles` glob set; PR/push-direct callers pass none
  * (ingest the whole head tree). `detectEmptyForAssignmentId` (optional) enables
  * the handout-hash empty-submission check and returns `isEmpty`.
+ *
+ * `emptyHashFilter` (optional) narrows only the EMPTY-CHECK hash, for callers that
+ * ingest the whole tree but must still compare against handout hashes computed
+ * over `submissionFiles` alone.
  */
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { Open as openZip } from "npm:unzipper";
-import * as Sentry from "npm:@sentry/deno";
+import * as Sentry from "npm:@sentry/deno@10.10.0";
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
-import { cloneRepository, END_TO_END_REPO_PREFIX, getRepoToCloneConsideringE2E } from "./GitHubWrapper.ts";
+import { END_TO_END_REPO_PREFIX, getRepoToCloneConsideringE2E } from "./GitHubWrapper.ts";
+import { ArchiveTooLargeError, downloadArchive, type ForgejoConfig, forgejoConfig } from "./ForgejoWrapper.ts";
+import { getGitProvider } from "./GitProvider.ts";
 import type { Database } from "./SupabaseTypes.d.ts";
 
 // Safety guards for the in-memory repo unzip. create-submission downloads the
@@ -44,11 +51,16 @@ import type { Database } from "./SupabaseTypes.d.ts";
 // capped (256MB, matching supabase.com). A repo with committed build
 // artifacts/caches can blow that cap and get the worker killed mid-request.
 // These limits reject the pathological case early. Both are env-tunable.
-const MAX_SUBMISSION_ZIP_MB = Number(Deno.env.get("MAX_SUBMISSION_ZIP_MB")) || 120;
+export const MAX_SUBMISSION_ZIP_MB = Number(Deno.env.get("MAX_SUBMISSION_ZIP_MB")) || 120;
 const MAX_SUBMISSION_UNZIPPED_MB = Number(Deno.env.get("MAX_SUBMISSION_UNZIPPED_MB")) || 300;
 const MAX_SUBMISSION_ZIP_BYTES = MAX_SUBMISSION_ZIP_MB * 1024 * 1024;
 const MAX_SUBMISSION_UNZIPPED_BYTES = MAX_SUBMISSION_UNZIPPED_MB * 1024 * 1024;
 const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 MB per file
+/**
+ * The same limit in MB, exported so the student-facing rejection message cannot drift from
+ * the limit actually enforced here — it used to hardcode "50 MB" in the webhook.
+ */
+export const MAX_FILE_SIZE_MB = MAX_FILE_SIZE / (1024 * 1024);
 
 // Binary file detection by extension. (SVG excluded — text-based XML, stored
 // inline for markdown image resolution.)
@@ -136,6 +148,35 @@ function getFileExtension(name: string): string {
 
 function isBinaryFile(name: string): boolean {
   return BINARY_EXTENSIONS.has(getFileExtension(name));
+}
+
+/**
+ * A NUL byte anywhere in the file means the contents cannot be stored inline.
+ * PostgREST sends `submission_files.contents` as a JSON string, and Postgres
+ * refuses to convert a NUL escape in that JSON to `text` ("unsupported Unicode
+ * escape sequence", SQLSTATE 22P05) — which fails the insert and, via the
+ * rollback below, the entire submission.
+ *
+ * It is also the standard content heuristic for "not source code" (git uses the
+ * same signal), and it is the only classification we have for a file whose name
+ * carries no extension: a compiled `a.out` committed next to its `.c` is the
+ * case that motivated this. Such files now route to storage like any other
+ * binary instead of crashing ingestion.
+ *
+ * Scanning the whole buffer rather than git's 8000-byte prefix window costs one
+ * memchr and leaves no tail past which a NUL could still reach the insert.
+ */
+function hasNulByte(contents: Buffer): boolean {
+  return contents.indexOf(0) !== -1;
+}
+
+/**
+ * Full binary classification: known-binary extension, or NUL-bearing content.
+ * Callers that must decide before reading a file still use `isBinaryFile` alone
+ * (name-only), then apply this once the buffer is in hand.
+ */
+function isBinaryContent(name: string, contents: Buffer): boolean {
+  return isBinaryFile(name) || hasNulByte(contents);
 }
 
 function sha256Hex(buf: Uint8Array): string {
@@ -256,6 +297,26 @@ export type IngestScope = {
    * `isEmpty` is null.
    */
   detectEmptyForAssignmentId?: number;
+  /**
+   * Restricts which files feed the EMPTY-CHECK hash, without affecting which files
+   * are ingested and stored.
+   *
+   * `assignment_handout_file_hashes.combined_hash` is computed over the handout's
+   * configured `submissionFiles` only. A caller that ingests the whole tree (push
+   * direct, PR) therefore produces a hash over a different file set, which can
+   * never match the handout's — so emptiness would always read "not empty". Pass
+   * the same glob matcher the handout hashes use to make the two comparable while
+   * still storing every file for hand-grading.
+   *
+   * When omitted, the empty-check hash covers everything ingested (the autograder's
+   * case, where `fileFilter` has already narrowed ingestion to the same set).
+   *
+   * If the filter matches none of the ingested files there is nothing comparable, and
+   * `isEmpty` is reported as `false` rather than compared: the hash of the empty file set
+   * is a constant that the handout side records too whenever its own tree has no matching
+   * file, so comparing them would falsely report a match.
+   */
+  emptyHashFilter?: (relativePath: string) => boolean;
   scope?: Sentry.Scope;
 };
 
@@ -266,7 +327,42 @@ export type IngestFromZipParams = IngestScope & {
 export type IngestFromRepoParams = IngestScope & {
   repo: string; // "owner/name"
   sha: string;
+  /** The repository's host (`repositories.git_provider`). GitHub when omitted. */
+  gitProvider?: "github" | "forgejo";
+  /** Forgejo settings, for tests. Read from the environment when omitted. */
+  forgejo?: ForgejoConfig | null;
 };
+
+/** Thrown for a Forgejo repository on a deployment without the Forgejo settings. */
+export class ForgejoIngestionNotConfiguredError extends Error {
+  constructor() {
+    super("Forgejo is not set up on this deployment, so a Forgejo repository can't be downloaded");
+    this.name = "ForgejoIngestionNotConfiguredError";
+  }
+}
+
+/**
+ * `repo` at `sha` as a zip from Forgejo's archive endpoint, the same shape as GitHub's zipball. An
+ * archive past MAX_SUBMISSION_ZIP_MB stops downloading there and surfaces as the same
+ * SubmissionTooLargeError the GitHub path raises once the zip is in hand, so callers reject both
+ * alike. E2E repositories are GitHub fixtures and never reach this.
+ */
+export async function downloadForgejoSubmissionZip(
+  config: ForgejoConfig | null,
+  repo: string,
+  sha: string
+): Promise<Buffer> {
+  if (!config) throw new ForgejoIngestionNotConfiguredError();
+  try {
+    const archive = await downloadArchive(config, repo, sha, MAX_SUBMISSION_ZIP_BYTES);
+    return Buffer.from(archive.buffer, archive.byteOffset, archive.byteLength);
+  } catch (e) {
+    if (e instanceof ArchiveTooLargeError) {
+      throw new SubmissionTooLargeError("download", Math.ceil(e.bytesRead / (1024 * 1024)), MAX_SUBMISSION_ZIP_MB);
+    }
+    throw e;
+  }
+}
 
 export type IngestResult = {
   combinedHash: string;
@@ -320,6 +416,13 @@ export function collectTextFilesFromZipBuffer(zipBuffer: Buffer): Promise<Record
       if (contents.length > MAX_FILE_SIZE) {
         throw new SubmissionFileTooLargeError(name, contents.length);
       }
+      // Extensionless binaries survive the name-only filter above, so re-check
+      // once the bytes are in hand. Two reasons to drop them here: `files` is
+      // written to the jsonb `pr_base_tree_cache.files`, which rejects a NUL for
+      // the same reason `submission_files.contents` does; and the head side of
+      // the diff now sends these to storage, so keeping one as pseudo-text would
+      // render the pair as a whole-file deletion.
+      if (hasNulByte(contents)) continue;
       out[name] = contents.toString("utf-8");
     }
     return out;
@@ -343,6 +446,7 @@ export async function ingestSubmissionFilesFromZip(params: IngestFromZipParams):
     groupId,
     fileFilter,
     detectEmptyForAssignmentId,
+    emptyHashFilter,
     scope
   } = params;
 
@@ -395,7 +499,7 @@ export async function ingestSubmissionFilesFromZip(params: IngestFromZipParams):
 
       file_hashes[name] = sha256Hex(contents);
 
-      if (isBinaryFile(name)) {
+      if (isBinaryContent(name, contents)) {
         const logicalPath = normalizeFilenameWhitespace(getSafeRelativePath(name));
         let storageRelPath = sanitizePathForSupabaseStorageObjectKey(logicalPath);
         if (usedBinaryStorageRelPaths.has(storageRelPath)) {
@@ -479,8 +583,25 @@ export async function ingestSubmissionFilesFromZip(params: IngestFromZipParams):
 
   const combinedHash = combinedHashFromPerFileHexHashes(file_hashes);
 
+  // Hash used for the handout comparison. Narrowed to `emptyHashFilter` when the
+  // caller ingested more than the handout hashes cover, so the two are computed
+  // over the same file set (see the field's doc comment).
+  const narrowedHashes = emptyHashFilter
+    ? Object.fromEntries(Object.entries(file_hashes).filter(([name]) => emptyHashFilter(name)))
+    : file_hashes;
+  const emptyCheckHash = emptyHashFilter ? combinedHashFromPerFileHexHashes(narrowedHashes) : combinedHash;
+
   let isEmpty: boolean | null = null;
-  if (detectEmptyForAssignmentId !== undefined) {
+  // When the filter selects nothing, the narrowed hash is the hash of the empty set — a
+  // fixed constant that the handout side also records whenever ITS tree has no file
+  // matching those globs. Comparing them would report "identical to the handout" for a
+  // submission whose real content simply lives outside the glob set, and the caller may
+  // then delete it. There is nothing comparable here, so report "not empty".
+  const narrowedSetIsEmpty = emptyHashFilter !== undefined && Object.keys(narrowedHashes).length === 0;
+  if (detectEmptyForAssignmentId !== undefined && narrowedSetIsEmpty) {
+    scope?.setTag("empty_check_skipped", "no_files_matched_empty_hash_filter");
+    isEmpty = false;
+  } else if (detectEmptyForAssignmentId !== undefined) {
     // Empty submission detection: if the submitted files match ANY recorded
     // handout version for the assignment, mark the submission as empty.
     //
@@ -495,7 +616,7 @@ export async function ingestSubmissionFilesFromZip(params: IngestFromZipParams):
         .from("assignment_handout_file_hashes")
         .select("id")
         .eq("assignment_id", detectEmptyForAssignmentId)
-        .eq("combined_hash", combinedHash)
+        .eq("combined_hash", emptyCheckHash)
         .limit(1)
         .maybeSingle();
       if (!matchError) {
@@ -518,18 +639,28 @@ export async function ingestSubmissionFilesFromZip(params: IngestFromZipParams):
 }
 
 /**
- * Download `repo` at `sha` via cloneRepository, then ingest its files. Mirrors
- * how PrSubmissionFiles.ts fetched the head fork. `cloneRepository` resolves the
- * ptg GitHub App installation for the repo's own org (handles cross-org forks).
+ * Download `repo` at `sha` from its own host, then ingest its files. On GitHub this
+ * is cloneRepository, mirroring how PrSubmissionFiles.ts fetched the head fork:
+ * it resolves the ptg GitHub App installation for the repo's own org (handles
+ * cross-org forks). On Forgejo it is the admin API's archive download, which
+ * autograder-create-submission also uses.
  */
 export async function ingestSubmissionFilesFromRepo(params: IngestFromRepoParams): Promise<IngestResult> {
-  const { repo, sha, scope, ...rest } = params;
+  const { repo, sha, scope, gitProvider, forgejo, ...rest } = params;
+  if (gitProvider === "forgejo") {
+    const zipBuffer = await downloadForgejoSubmissionZip(forgejo === undefined ? forgejoConfig() : forgejo, repo, sha);
+    return await ingestSubmissionFilesFromZip({ ...rest, scope, zipBuffer });
+  }
   // Resolve E2E repos (`<real>--<suffix>`) to the real fixture repo, matching the
   // autograder, so E2E webhook-direct ingestion clones the real test repo in CI
   // (the E2E_MOCK_GITHUB canned path is handled by the callers for local runs).
   // For E2E the caller's sha is synthetic and won't exist in the fixture repo, so
   // clone at HEAD — mirroring the autograder's `isE2ERun ? "HEAD" : sha`.
   const isE2E = repo.startsWith(END_TO_END_REPO_PREFIX);
-  const zipBuffer = await cloneRepository(getRepoToCloneConsideringE2E(repo), isE2E ? "HEAD" : sha, scope);
+  const zipBuffer = await getGitProvider().cloneRepository(
+    getRepoToCloneConsideringE2E(repo),
+    isE2E ? "HEAD" : sha,
+    scope
+  );
   return await ingestSubmissionFilesFromZip({ ...rest, scope, zipBuffer });
 }

@@ -1,11 +1,12 @@
 /**
- * Surveys commands — copy between classes.
+ * Surveys commands - copy between classes.
  */
 
 import type { MCPAuthContext } from "../../_shared/MCPAuth.ts";
 import { registerCommand } from "../router.ts";
 import { getAdminClient } from "../utils/supabase.ts";
 import { resolveClass, resolveSurvey, resolveAssignment } from "../utils/resolvers.ts";
+import { assertUserCanAccessClass, assertUserHasClassCapability } from "../utils/auth.ts";
 import {
   copySurveyToClass,
   fetchLatestSurveysForClass,
@@ -16,7 +17,7 @@ import {
 import { CLICommandError } from "../errors.ts";
 import type { CLIResponse, SurveysCopyParams, AssignmentRow, SurveyRow } from "../types.ts";
 
-async function handleSurveysCopy(_ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
+async function handleSurveysCopy(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
   const p = params as unknown as SurveysCopyParams;
   const sourceClassId = p.source_class;
   const targetClassId = p.target_class;
@@ -36,6 +37,9 @@ async function handleSurveysCopy(_ctx: MCPAuthContext, params: Record<string, un
   const supabase = getAdminClient();
   const sourceClass = await resolveClass(supabase, sourceClassId);
   const targetClass = await resolveClass(supabase, targetClassId);
+  // Reading the source needs staff access; creating the copy needs manage_surveys in the target.
+  await assertUserCanAccessClass(supabase, ctx.userId, sourceClass.id);
+  await assertUserHasClassCapability(ctx.userId, targetClass.id, "manage_surveys");
 
   if (sourceClass.id === targetClass.id) {
     throw new CLICommandError("Source and target classes must be different");

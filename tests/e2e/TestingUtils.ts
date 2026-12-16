@@ -6,6 +6,8 @@ import {
 } from "@/lib/rubricCommentTargetStudentProfileId";
 import { Assignment, Course, RubricCheck, RubricPart } from "@/utils/supabase/DatabaseTypes";
 import { Database } from "@/utils/supabase/SupabaseTypes";
+import { COLUMNS } from "@/lib/bugReport/privacy";
+import { ALL_WHATS_NEW_IDS, type WhatsNewId } from "@/lib/whatsNew/ids";
 import { TZDate } from "@date-fns/tz";
 import { expect, Page } from "@playwright/test";
 import { createClient } from "@supabase/supabase-js";
@@ -13,6 +15,17 @@ import { addDays, format } from "date-fns";
 import { formatInTimeZone } from "date-fns-tz";
 import dotenv from "dotenv";
 import { DEFAULT_RATE_LIMITS, RateLimitManager } from "../generator/GenerationUtils";
+import {
+  canaryEmail,
+  canaryHandle,
+  canaryPersonName,
+  canaryWord,
+  registerCanary,
+  registerChosenValue,
+  resolveCanary,
+  type CanaryOption,
+  type ResolvedCanary
+} from "./bugReport/canaryRegistry";
 dotenv.config({ path: ".env.local", quiet: true });
 
 const DEFAULT_RATE_LIMIT_MANAGER = new RateLimitManager(DEFAULT_RATE_LIMITS);
@@ -113,17 +126,58 @@ async function withRetry<T>(fn: () => Promise<T>, maxRetries = 3, baseDelayMs = 
   }
   throw new Error("withRetry: unreachable");
 }
+/** The `classes` columns `createClass` writes. */
+const CREATE_CLASS_COLUMNS = [
+  "name",
+  "slug",
+  "github_org",
+  "start_date",
+  "end_date",
+  "late_tokens_per_student",
+  "time_zone"
+] as const;
+
+/** Throws when a column a seed helper writes without a canary is classified as PII. */
+function assertNoUnseededPii(table: string, columns: readonly string[]) {
+  const pii = columns.filter((c) => {
+    const kind = COLUMNS[`${table}.${c}`];
+    return kind !== undefined && kind !== "none";
+  });
+  if (pii.length > 0) {
+    throw new Error(
+      `Canary seed: ${pii.map((c) => `${table}.${c}`).join(", ")} ${pii.length === 1 ? "is" : "are"} classified as PII in lib/bugReport/privacy.ts but seeded without a canary`
+    );
+  }
+}
+
 export async function createClass({
   name,
   rateLimitManager,
-  slugPrefix = "e2e-ignore-"
-}: { name?: string; rateLimitManager?: RateLimitManager; slugPrefix?: string } = {}) {
+  slugPrefix = "e2e-ignore-",
+  canary
+}: {
+  name?: string;
+  rateLimitManager?: RateLimitManager;
+  slugPrefix?: string;
+  /**
+   * Canary mode for the bug reporter's taint trace. No `classes` column this helper writes is
+   * classified as PII, so there is nothing to seed here; the option checks that this stays true, so
+   * a newly classified column fails the seed instead of going untested.
+   */
+  canary?: CanaryOption;
+} = {}) {
+  if (resolveCanary(canary)) assertNoUnseededPii("classes", CREATE_CLASS_COLUMNS);
   return withRetry(async () => {
     const className = name ?? `E2E Test Class`;
     // Final slug pattern is `<prefix><sanitized-name>-<id>`. Demo provisioning sets
     // slugPrefix="demo-" so mirrored repos don't carry the e2e-ignore prefix DB
     // cleanup scripts rely on.
-    const provisionalSlug = slugPrefix + className.toLowerCase().replace(/ /g, "-");
+    const baseSlug = slugPrefix + className.toLowerCase().replace(/ /g, "-");
+    // The id isn't known until after the insert, but (github_org, slug) is unique per org and
+    // parallel workers all create the same class name in pawtograder-playground -- so the
+    // pre-rename slug has to be unique too. Keep the prefix: the e2e GitHub guard and the DB
+    // cleanup scripts both match on it.
+    const provisionalSlug = `${baseSlug}-pending-${crypto.randomUUID().slice(0, 8)}`;
     const { data: classDataList, error: classError } = await (
       rateLimitManager ?? DEFAULT_RATE_LIMIT_MANAGER
     ).trackAndLimit("classes", () =>
@@ -151,14 +205,14 @@ export async function createClass({
     const { error: classError2 } = await (rateLimitManager ?? DEFAULT_RATE_LIMIT_MANAGER).trackAndLimit("classes", () =>
       supabase
         .from("classes")
-        .update({ slug: `${classData.slug}-${classData.id}` })
+        .update({ slug: `${baseSlug}-${classData.id}` })
         .eq("id", classData.id)
         .select("id")
     );
     if (classError2) {
       throw new Error(`Failed to update class slug: ${classError2.message}`);
     }
-    classData.slug = `${classData.slug}-${classData.id}`;
+    classData.slug = `${baseSlug}-${classData.id}`;
     return classData;
   });
 }
@@ -172,6 +226,27 @@ export async function setCourseFeature(classId: number, name: string, enabled: b
   });
   if (error) {
     throw new Error(`setCourseFeature: ${error.message}`);
+  }
+  await revalidateCourseCache(classId);
+}
+
+/**
+ * Evicts the server's cached `getCourse()` row for a class, as the production `classes` trigger
+ * does through `/api/cache/invalidate`. Local and CI stacks have no `vercel_host` in the vault,
+ * so that webhook never fires there; without this, a page rendered before a feature change keeps
+ * the old features for the cache's 1-hour TTL. Needs a server started with `E2E_ENABLE=true`.
+ */
+export async function revalidateCourseCache(classId: number): Promise<void> {
+  const baseUrl = process.env.BASE_URL || "http://localhost:3000";
+  const res = await fetch(`${baseUrl}/api/e2e/revalidate-course`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ classId })
+  });
+  if (!res.ok) {
+    throw new Error(
+      `revalidateCourseCache: ${res.status} from ${baseUrl}/api/e2e/revalidate-course (is the server running with E2E_ENABLE=true?)`
+    );
   }
 }
 
@@ -441,7 +516,7 @@ export async function updateClassSettings({
  * generateLink error as transient and retry with jitter; only surface the
  * error after all retries are exhausted.
  */
-async function generateMagicLinkWithRetry(email: string): ReturnType<typeof supabase.auth.admin.generateLink> {
+export async function generateMagicLinkWithRetry(email: string): ReturnType<typeof supabase.auth.admin.generateLink> {
   const delaysMs = [500, 1500, 4000];
   let lastErrMsg = "";
   for (let attempt = 0; attempt <= delaysMs.length; attempt++) {
@@ -587,6 +662,37 @@ export async function ensureTimeZonePreferenceInitialized(
   );
 }
 
+/**
+ * A "What's new" walkthrough opens once per person on its page, and its dialog blocks every click
+ * behind it. Record every registered walkthrough (lib/whatsNew/ids.ts) as seen for this user in
+ * public.user_whats_new_seen before the app loads, except the ones in `except`. A test of a
+ * walkthrough logs in with `showWhatsNew`, which leaves it unseen instead.
+ */
+export async function markWhatsNewSeen(
+  testingUser: Pick<TestingUser, "user_id">,
+  { except = [] }: { except?: readonly WhatsNewId[] } = {}
+) {
+  const rows = ALL_WHATS_NEW_IDS.filter((item) => !except.includes(item)).map((item) => ({
+    user_id: testingUser.user_id,
+    item
+  }));
+  if (rows.length === 0) return;
+  const { error } = await supabase
+    .from("user_whats_new_seen")
+    .upsert(rows, { onConflict: "user_id,item", ignoreDuplicates: true });
+  if (error) throw new Error(`markWhatsNewSeen: ${error.message}`);
+}
+
+/** Removes the records of these walkthroughs so they open on the user's next visit, as on a first visit. */
+export async function clearWhatsNewSeen(testingUser: Pick<TestingUser, "user_id">, items: readonly WhatsNewId[]) {
+  const { error } = await supabase
+    .from("user_whats_new_seen")
+    .delete()
+    .eq("user_id", testingUser.user_id)
+    .in("item", [...items]);
+  if (error) throw new Error(`clearWhatsNewSeen: ${error.message}`);
+}
+
 export async function dismissTimeZonePreferenceModal(page: Page, timeoutMs = 10000): Promise<boolean> {
   const timezoneDialog = page.getByRole("dialog", { name: TIMEZONE_DIALOG_TITLE });
   const isVisible = await timezoneDialog.isVisible({ timeout: timeoutMs }).catch(() => false);
@@ -616,7 +722,7 @@ export async function dismissTimeZonePreferenceModal(page: Page, timeoutMs = 100
 export async function gotoCourseUrlWhenHeadingVisible(
   page: Page,
   url: string,
-  headingName: string,
+  headingName: string | RegExp,
   options?: { navigationTimeoutMs?: number; assertTimeoutMs?: number }
 ): Promise<void> {
   const navTimeout = options?.navigationTimeoutMs ?? 60_000;
@@ -747,10 +853,27 @@ export async function logMagicLink(users: (TestingUser | undefined)[]) {
   }
 }
 
-export async function loginAsUser(page: Page, testingUser: TestingUser, course?: Course, dismissTimezoneDialog = true) {
+export async function loginAsUser(
+  page: Page,
+  testingUser: TestingUser,
+  course?: Course,
+  dismissTimezoneDialog = true,
+  {
+    showWhatsNew = false
+  }: {
+    /**
+     * Which "What's new" walkthroughs stay unseen: true for all of them, or a list of ids from
+     * WHATS_NEW_IDS. By default every one is marked seen, so none blocks the test.
+     */
+    showWhatsNew?: boolean | readonly WhatsNewId[];
+  } = {}
+) {
   if (dismissTimezoneDialog) {
     await ensureTimeZonePreferenceInitialized(page);
   }
+  const unseen = showWhatsNew === true ? ALL_WHATS_NEW_IDS : showWhatsNew === false ? [] : showWhatsNew;
+  await markWhatsNewSeen(testingUser, { except: unseen });
+  if (unseen.length > 0) await clearWhatsNewSeen(testingUser, unseen);
 
   await page.goto("/");
   await signInWithMagicLinkAndRetry(page, testingUser);
@@ -776,6 +899,166 @@ const userIdx = {
   grader: 1,
   admin: 1
 };
+
+/** Canary names and email chosen for one user before its rows are written (bug reporter taint trace). */
+type UserCanaryPlan = {
+  canary: ResolvedCanary;
+  /** Set when the private name was generated rather than chosen by the caller */
+  person?: ReturnType<typeof canaryPersonName>;
+  /** Set when the pseudonym was generated */
+  pseudonym?: ReturnType<typeof canaryPersonName>;
+  /** Set when the email was generated */
+  emailAnchor?: string;
+};
+
+function planUserCanary(
+  option: CanaryOption | undefined,
+  role: string,
+  chosen: { name?: string; public_profile_name?: string; email?: string }
+): (UserCanaryPlan & { email?: string }) | null {
+  const canary = resolveCanary(option);
+  if (!canary) return null;
+  const plan: UserCanaryPlan & { email?: string } = { canary };
+  if (!chosen.name) plan.person = canaryPersonName();
+  if (!chosen.public_profile_name) plan.pseudonym = canaryPersonName();
+  if (!chosen.email) {
+    // Keep the "<role>-" prefix: seed scripts infer a recycled user's role from it.
+    const { email, anchor } = canaryEmail(`${role}-`);
+    plan.email = email;
+    plan.emailAnchor = anchor;
+  }
+  return plan;
+}
+
+/**
+ * Writes the rest of a user's canaries once its profiles exist (sortable and short names, avatars,
+ * `users.name`, and optionally GitHub and Discord usernames) and records every value in the canary
+ * registry. Values the caller chose are registered as phrases when distinctive enough.
+ */
+async function applyUserCanary(
+  plan: UserCanaryPlan,
+  user: {
+    user_id: string;
+    email: string;
+    private_profile_id: string;
+    public_profile_id: string;
+    private_profile_name: string;
+    public_profile_name: string;
+  }
+): Promise<void> {
+  const { canary, person, pseudonym } = plan;
+  const privateAvatar = canaryWord();
+  const publicAvatar = canaryWord();
+  const userAvatar = canaryWord();
+  const avatarUrl = (seed: string) => `https://api.dicebear.com/9.x/identicon/svg?seed=${seed}`;
+  const privateUpdate = person
+    ? {
+        sortable_name: person.sortable,
+        short_name: person.first,
+        avatar_url: avatarUrl(privateAvatar)
+      }
+    : { avatar_url: avatarUrl(privateAvatar) };
+  const { error: privateError } = await supabase
+    .from("profiles")
+    .update(privateUpdate)
+    .eq("id", user.private_profile_id);
+  if (privateError) throw new Error(`Failed to write canary profile: ${privateError.message}`);
+  const { error: publicError } = await supabase
+    .from("profiles")
+    .update({ avatar_url: avatarUrl(publicAvatar) })
+    .eq("id", user.public_profile_id);
+  if (publicError) throw new Error(`Failed to write canary profile: ${publicError.message}`);
+
+  const userUpdate: Database["public"]["Tables"]["users"]["Update"] = {
+    name: user.private_profile_name,
+    avatar_url: avatarUrl(userAvatar)
+  };
+  const github = canary.githubUsername ? canaryHandle() : null;
+  const discord = canary.discordUsername ? canaryHandle() : null;
+  if (github) userUpdate.github_username = github.handle;
+  if (discord) userUpdate.discord_username = discord.handle;
+  const { error: userError } = await supabase.from("users").update(userUpdate).eq("user_id", user.user_id);
+  if (userError) throw new Error(`Failed to write canary user: ${userError.message}`);
+
+  const lower = (w: string) => w.toLowerCase();
+  if (person) {
+    const anchors = [lower(person.first), lower(person.last)];
+    // users.name holds the same value, so the profile entry stands for both.
+    registerCanary(canary, person.full, {
+      kind: "name",
+      column: "profiles.name",
+      rowId: user.private_profile_id,
+      anchors
+    });
+    registerCanary(canary, person.sortable, {
+      kind: "name",
+      column: "profiles.sortable_name",
+      rowId: user.private_profile_id,
+      anchors
+    });
+    registerCanary(canary, person.first, {
+      kind: "name",
+      column: "profiles.short_name",
+      rowId: user.private_profile_id,
+      anchors: [lower(person.first)]
+    });
+  } else {
+    registerChosenValue(canary, user.private_profile_name, {
+      kind: "name",
+      column: "profiles.name",
+      rowId: user.private_profile_id
+    });
+  }
+  if (pseudonym) {
+    registerCanary(canary, pseudonym.full, {
+      kind: "name",
+      column: "profiles.name",
+      rowId: user.public_profile_id,
+      realName: user.private_profile_name,
+      anchors: [lower(pseudonym.first), lower(pseudonym.last)]
+    });
+  } else {
+    registerChosenValue(canary, user.public_profile_name, {
+      kind: "name",
+      column: "profiles.name",
+      rowId: user.public_profile_id,
+      realName: user.private_profile_name
+    });
+  }
+  for (const [seed, column, rowId] of [
+    [privateAvatar, "profiles.avatar_url", user.private_profile_id],
+    [publicAvatar, "profiles.avatar_url", user.public_profile_id],
+    [userAvatar, "users.avatar_url", user.user_id]
+  ] as const) {
+    registerCanary(canary, avatarUrl(seed), { kind: "handle", column, rowId, anchors: [seed] });
+  }
+  if (plan.emailAnchor) {
+    registerCanary(canary, user.email, {
+      kind: "email",
+      column: "users.email",
+      rowId: user.user_id,
+      anchors: [plan.emailAnchor]
+    });
+  } else {
+    registerChosenValue(canary, user.email, { kind: "email", column: "users.email", rowId: user.user_id });
+  }
+  if (github) {
+    registerCanary(canary, github.handle, {
+      kind: "handle",
+      column: "users.github_username",
+      rowId: user.user_id,
+      anchors: [github.anchor]
+    });
+  }
+  if (discord) {
+    registerCanary(canary, discord.handle, {
+      kind: "handle",
+      column: "users.discord_username",
+      rowId: user.user_id,
+      anchors: [discord.anchor]
+    });
+  }
+}
 export async function createUserInClass({
   role,
   class_id,
@@ -786,7 +1069,8 @@ export async function createUserInClass({
   public_profile_name: requested_public_profile_name,
   email,
   rateLimitManager,
-  useMagicLink = false
+  useMagicLink = false,
+  canary
 }: {
   role: "student" | "instructor" | "grader" | "admin";
   class_id: number;
@@ -798,13 +1082,24 @@ export async function createUserInClass({
   email?: string;
   rateLimitManager?: RateLimitManager;
   useMagicLink?: boolean;
+  /**
+   * Seed canary values for the bug reporter's taint trace: generated names, pseudonym, email,
+   * sortable and short names, and avatars become unique canaries recorded in the canary registry.
+   * Values passed explicitly are kept. Defaults to on under `BUG_REPORT_TRACE=1`.
+   */
+  canary?: CanaryOption;
 }): Promise<TestingUser> {
   const extra_randomness = randomSuffix ?? Math.random().toString(36).substring(2, 20);
   const workerIndex = process.env.TEST_WORKER_INDEX || "undefined-worker-index";
-  const resolvedEmail = email ?? `${role}-${workerIndex}-${extra_randomness}-${userIdx[role]}@pawtograder.net`;
-  const resolvedName = name ? name : `${role.charAt(0).toUpperCase()}${role.slice(1)} #${userIdx[role]}Test`;
+  const canaryPlan = planUserCanary(canary, role, { name, public_profile_name: requested_public_profile_name, email });
+  const resolvedEmail =
+    email ?? canaryPlan?.email ?? `${role}-${workerIndex}-${extra_randomness}-${userIdx[role]}@pawtograder.net`;
+  const resolvedName = name
+    ? name
+    : (canaryPlan?.person?.full ?? `${role.charAt(0).toUpperCase()}${role.slice(1)} #${userIdx[role]}Test`);
   const public_profile_name =
     requested_public_profile_name ??
+    canaryPlan?.pseudonym?.full ??
     (name
       ? `Pseudonym #${userIdx[role]}`
       : `Pseudonym #${userIdx[role]} ${role.charAt(0).toUpperCase()}${role.slice(1)}`);
@@ -994,7 +1289,7 @@ export async function createUserInClass({
   // Always return password, magic links will be generated by loginAsUser when needed
   const password = process.env.TEST_PASSWORD || "change-it";
 
-  return {
+  const created = {
     private_profile_name: private_profile_name,
     public_profile_name: public_profile_name,
     email: resolvedEmail,
@@ -1004,6 +1299,8 @@ export async function createUserInClass({
     password: password,
     class_id: class_id
   };
+  if (canaryPlan) await applyUserCanary(canaryPlan, created);
+  return created;
 }
 
 // New wrapper function for batch user creation with existing user detection
@@ -1019,6 +1316,8 @@ export async function createUsersInClass(
     email?: string;
     rateLimitManager?: RateLimitManager;
     useMagicLink?: boolean;
+    /** Seed canary values for the taint trace; see `createUserInClass`. Defaults to on under `BUG_REPORT_TRACE=1`. */
+    canary?: CanaryOption;
   }>,
   rateLimitManager?: RateLimitManager
 ): Promise<TestingUser[]> {
@@ -1027,17 +1326,20 @@ export async function createUsersInClass(
     const roleOrdinal = userIdx[req.role];
     const extra_randomness = req.randomSuffix ?? Math.random().toString(36).substring(2, 20);
     const workerIndex = process.env.TEST_WORKER_INDEX || "undefined-worker-index";
-    const resolvedEmail = req.email ?? `${req.role}-${workerIndex}-${extra_randomness}-${roleOrdinal}@pawtograder.net`;
+    const canaryPlan = planUserCanary(req.canary, req.role, req);
+    const resolvedEmail =
+      req.email ?? canaryPlan?.email ?? `${req.role}-${workerIndex}-${extra_randomness}-${roleOrdinal}@pawtograder.net`;
     const resolvedName = req.name
       ? req.name
-      : `${req.role.charAt(0).toUpperCase()}${req.role.slice(1)} #${roleOrdinal}Test`;
+      : (canaryPlan?.person?.full ?? `${req.role.charAt(0).toUpperCase()}${req.role.slice(1)} #${roleOrdinal}Test`);
     userIdx[req.role]++;
 
     return {
       ...req,
       resolvedEmail,
       resolvedName,
-      roleOrdinal
+      roleOrdinal,
+      canaryPlan
     };
   });
 
@@ -1065,6 +1367,7 @@ export async function createUsersInClass(
 
     const public_profile_name =
       request.public_profile_name ??
+      request.canaryPlan?.pseudonym?.full ??
       (request.name
         ? `Pseudonym #${request.roleOrdinal}`
         : `Pseudonym #${request.roleOrdinal} ${role.charAt(0).toUpperCase()}${role.slice(1)}`);
@@ -1217,7 +1520,7 @@ export async function createUsersInClass(
     // Always return password, magic links will be generated by loginAsUser when needed
     const password = process.env.TEST_PASSWORD || "change-it";
 
-    results.push({
+    const created = {
       private_profile_name: private_profile_name,
       public_profile_name: public_profile_name,
       email: resolvedEmail,
@@ -1226,7 +1529,9 @@ export async function createUsersInClass(
       public_profile_id: profileData.public_profile_id,
       password: password,
       class_id: class_id
-    });
+    };
+    if (request.canaryPlan) await applyUserCanary(request.canaryPlan, created);
+    results.push(created);
   }
 
   return results;
@@ -1555,6 +1860,116 @@ export async function insertOfficeHoursQueue({ class_id, name }: { class_id: num
   }
   return officeHoursQueueData;
 }
+
+/**
+ * Put a TA/instructor "on duty" on a help queue. The student-facing New
+ * Request button is disabled unless at least one queue has active staff
+ * (components/help-queue/office-hours-header.tsx), so seeded office-hours
+ * flows that must CREATE requests need this.
+ */
+export async function insertHelpQueueAssignment({
+  class_id,
+  help_queue_id,
+  ta_profile_id
+}: {
+  class_id: number;
+  help_queue_id: number;
+  ta_profile_id: string;
+}): Promise<void> {
+  const { error } = await supabase.from("help_queue_assignments").insert({
+    class_id,
+    help_queue_id,
+    ta_profile_id,
+    is_active: true,
+    started_at: new Date().toISOString(),
+    ended_at: null,
+    max_concurrent_students: 1
+  });
+  if (error) {
+    throw new Error(`Failed to assign staff to help queue: ${error.message}`);
+  }
+}
+
+/**
+ * Seed a help request directly in the DB (office-hours.test.tsx creates them
+ * through the UI; a11y evidence/agent seeding needs them pre-existing).
+ * Uses the class's auto-created "office-hours" queue unless `help_queue_id`
+ * is given, and links the student via help_request_students. Pass
+ * `active_staff_profile_id` to also put that user on duty so the New Request
+ * button is enabled for students.
+ */
+export async function insertHelpRequest({
+  class_id,
+  student_profile_id,
+  request,
+  help_queue_id,
+  status = "open",
+  active_staff_profile_id,
+  canary
+}: {
+  class_id: number;
+  student_profile_id: string;
+  request: string;
+  help_queue_id?: number;
+  status?: "open" | "in_progress" | "resolved" | "closed";
+  active_staff_profile_id?: string;
+  /** Record `request` in the taint trace's canary registry. Defaults to on under `BUG_REPORT_TRACE=1`. */
+  canary?: CanaryOption;
+}): Promise<{ id: number; help_queue_id: number }> {
+  let queueId = help_queue_id;
+  if (!queueId) {
+    const { data: queue, error: queueError } = await supabase
+      .from("help_queues")
+      .select("id")
+      .eq("class_id", class_id)
+      .eq("name", "office-hours")
+      .single();
+    if (queueError || !queue) {
+      throw new Error(`Failed to find office hours queue: ${queueError?.message ?? "not found"}`);
+    }
+    queueId = queue.id;
+  }
+
+  const { data: helpRequest, error: requestError } = await supabase
+    .from("help_requests")
+    .insert({
+      class_id,
+      help_queue: queueId,
+      request,
+      status,
+      created_by: student_profile_id,
+      is_private: false,
+      location_type: "remote"
+    })
+    .select("id")
+    .single();
+  if (requestError || !helpRequest) {
+    throw new Error(`Failed to create help request: ${requestError?.message ?? "no row"}`);
+  }
+  const resolvedCanary = resolveCanary(canary);
+  if (resolvedCanary) {
+    registerChosenValue(resolvedCanary, request, {
+      kind: "free_text",
+      column: "help_requests.request",
+      rowId: helpRequest.id
+    });
+  }
+
+  const { error: studentLinkError } = await supabase.from("help_request_students").insert({
+    class_id,
+    help_request_id: helpRequest.id,
+    profile_id: student_profile_id
+  });
+  if (studentLinkError) {
+    throw new Error(`Failed to link student to help request: ${studentLinkError.message}`);
+  }
+
+  if (active_staff_profile_id) {
+    await insertHelpQueueAssignment({ class_id, help_queue_id: queueId, ta_profile_id: active_staff_profile_id });
+  }
+
+  return { id: helpRequest.id, help_queue_id: queueId };
+}
 const assignmentIdx = {
   lab: 1,
   assignment: 1
@@ -1592,7 +2007,9 @@ export async function insertAssignment({
   source_assignment_id,
   protect_block_force_push,
   protect_require_pull_request,
-  protect_required_reviewers
+  protect_required_reviewers,
+  assignment_type,
+  git_provider
 }: {
   due_date: string;
   suggested_due_date?: string;
@@ -1622,10 +2039,22 @@ export async function insertAssignment({
    * Must reference an assignment in the same class.
    */
   source_assignment_id?: number | null;
+  /**
+   * Assessment type discriminator. Defaults to undefined (DB default 'code'), so legacy
+   * callers behave identically. Required for exam/quiz fixtures: exam_create and
+   * exam_upsert_questions_and_regions reject an assignment that is not of type 'quiz' or
+   * 'exam', so a fixture left at the 'code' default cannot author an assessment.
+   */
+  assignment_type?: "code" | "quiz" | "exam" | "survey";
   /** Defaults match DB defaults (true / false / 0). Forbidden for none/no_submission modes. */
   protect_block_force_push?: boolean;
   protect_require_pull_request?: boolean;
   protect_required_reviewers?: number;
+  /**
+   * Defaults to undefined (DB default 'github'). 'forgejo' needs the class's cloud-workspaces flag
+   * on, and leaves template_repo null: the host is locked once a handout exists.
+   */
+  git_provider?: "github" | "forgejo";
 }): Promise<Assignment & { rubricParts: RubricPart[]; rubricChecks: RubricCheck[] }> {
   const currentAssignmentIdx = assignmentIdx.assignment;
   const title = name ?? `Assignment #${currentAssignmentIdx}Test`;
@@ -1680,7 +2109,7 @@ export async function insertAssignment({
     due_date: due_date,
     suggested_due_date: suggested_due_date ?? null,
     minutes_due_after_lab: lab_due_date_offset,
-    template_repo: noRepoMode ? null : TEST_HANDOUT_REPO,
+    template_repo: noRepoMode || git_provider === "forgejo" ? null : TEST_HANDOUT_REPO,
     autograder_points: 100,
     total_points: 100,
     max_late_tokens: 10,
@@ -1697,6 +2126,8 @@ export async function insertAssignment({
     regrade_deadline: regrade_deadline,
     grader_pseudonymous_mode: grader_pseudonymous_mode || false,
     show_leaderboard: show_leaderboard || false,
+    ...(assignment_type !== undefined ? { assignment_type } : {}),
+    ...(git_provider !== undefined ? { git_provider } : {}),
     ...(repo_mode !== undefined ? { repo_mode } : {}),
     ...(repo_mode === "fork_from_prior_assignment" ? { source_assignment_id: source_assignment_id ?? null } : {}),
     ...protectionFields
@@ -2414,8 +2845,6 @@ export async function gradeSubmission(
     pointsRandomizer?: () => number; // Function to generate random points (0-1)
     fileSelectionRandomizer?: () => number; // Function to select file index (0-1)
     lineNumberRandomizer?: () => number; // Function to generate line numbers (returns 1-5)
-    totalScoreOverride?: number;
-    totalAutogradeScoreOverride?: number;
     rateLimitManager?: RateLimitManager;
   }
 ) {
@@ -2540,31 +2969,100 @@ export async function gradeSubmission(
     }
   }
 
-  // Update the submission review
-  const totalScore = options?.totalScoreOverride ?? (isCompleted ? Math.floor(Math.random() * 100) : 0);
-  const totalAutogradeScore = options?.totalAutogradeScoreOverride ?? Math.floor(Math.random() * 100);
-
+  // Update the submission review without writing total_score / total_autograde_score directly;
+  // the comment and completion/release recompute triggers compute the authoritative scores.
   const updateData = {
     grader: grader_profile_id,
-    total_score: totalScore,
     released: isCompleted,
     completed_by: isCompleted ? grader_profile_id : null,
-    completed_at: isCompleted ? new Date().toISOString() : null,
-    total_autograde_score: totalAutogradeScore
+    completed_at: isCompleted ? new Date().toISOString() : null
   };
 
-  const { data: reviewResult, error: updateError } = await supabase
+  const { error: updateError } = await supabase
     .from("submission_reviews")
     .update(updateData)
-    .eq("id", grading_review_id)
-    .select("*")
-    .single();
+    .eq("id", grading_review_id);
 
   if (updateError) {
     throw new Error(`Failed to update submission review: ${updateError.message}`);
   }
 
+  // Re-read after the UPDATE so the returned row includes scores written by AFTER UPDATE triggers.
+  const { data: reviewResult, error: readError } = await supabase
+    .from("submission_reviews")
+    .select("*")
+    .eq("id", grading_review_id)
+    .single();
+
+  if (readError || !reviewResult) {
+    throw new Error(`Failed to read updated submission review: ${readError?.message ?? "missing row"}`);
+  }
+
   return reviewResult;
+}
+
+/**
+ * Compute the `tweak` value needed for `_submission_review_recompute_scores` to land a review's
+ * `total_score` on `targetScore`. First forces a baseline recompute with `tweak = 0` so autograder
+ * tests and any existing rubric comments are summed into the baseline before computing the delta.
+ */
+export async function computeTweakForTargetScore(reviewId: number, targetScore: number): Promise<number> {
+  const { error: baseErr } = await supabase.from("submission_reviews").update({ tweak: 0 }).eq("id", reviewId);
+  if (baseErr) {
+    throw new Error(`Failed to recompute baseline score for review ${reviewId}: ${baseErr.message}`);
+  }
+  const { data: baseRow, error: readErr } = await supabase
+    .from("submission_reviews")
+    .select("total_score")
+    .eq("id", reviewId)
+    .single();
+  if (readErr || !baseRow) {
+    throw new Error(`Failed to read baseline score for review ${reviewId}: ${readErr?.message ?? "missing row"}`);
+  }
+  const baseScore = Number(baseRow.total_score ?? 0);
+  // Round to 6 decimal places to prevent binary floating-point drift on decimal scores.
+  return Math.round((targetScore - baseScore) * 1e6) / 1e6;
+}
+
+/**
+ * Update a `submission_reviews` row so its recomputed `total_score` equals `targetScore` via
+ * `tweak` (rather than writing `total_score` directly, which the complete/release recompute
+ * trigger overwrites). Returns the recomputed `total_score`.
+ */
+export async function updateSubmissionReviewWithTargetScore(
+  reviewId: number,
+  targetScore: number,
+  fields: {
+    completed_at?: string | null;
+    completed_by?: string | null;
+    released?: boolean;
+    grader?: string | null;
+  } = {}
+): Promise<number> {
+  const tweak = await computeTweakForTargetScore(reviewId, targetScore);
+  const { error: updateErr } = await supabase
+    .from("submission_reviews")
+    .update({ ...fields, tweak })
+    .eq("id", reviewId);
+  if (updateErr) {
+    throw new Error(`Failed to update submission review ${reviewId}: ${updateErr.message}`);
+  }
+  const { data: finalRow, error: verifyErr } = await supabase
+    .from("submission_reviews")
+    .select("total_score")
+    .eq("id", reviewId)
+    .single();
+  if (verifyErr || !finalRow) {
+    throw new Error(`Failed to read recomputed score for review ${reviewId}: ${verifyErr?.message ?? "missing row"}`);
+  }
+  const actualScore = Number(finalRow.total_score ?? 0);
+  if (Math.abs(actualScore - targetScore) > 1e-4) {
+    throw new Error(
+      `updateSubmissionReviewWithTargetScore(${reviewId}, ${targetScore}) landed on ${actualScore} ` +
+        `(tweak=${tweak}); check assignment score cap or zero floor`
+    );
+  }
+  return actualScore;
 }
 
 /**
@@ -2572,6 +3070,23 @@ export async function gradeSubmission(
  * @param options Configuration options for creating assignments and gradebook columns
  * @returns Object containing created assignments, gradebook columns, and other relevant data
  */
+/**
+ * Group a class's gradebook columns the way the slug heuristic used to show them. New classes
+ * store their own column groups (the gradebook-column-groups feature defaults on) and start with
+ * every column ungrouped, so fixtures that expect grouped headers call this once their columns exist.
+ */
+export async function autoGroupClassGradebook(class_id: number): Promise<void> {
+  const { data: classRow, error: classError } = await supabase
+    .from("classes")
+    .select("gradebook_id")
+    .eq("id", class_id)
+    .single();
+  if (classError) throw new Error(`Failed to read gradebook for class ${class_id}: ${classError.message}`);
+  if (!classRow?.gradebook_id) return;
+  const { error } = await supabase.rpc("gradebook_columns_auto_group", { p_gradebook_id: classRow.gradebook_id });
+  if (error) throw new Error(`Failed to auto-group gradebook columns for class ${class_id}: ${error.message}`);
+}
+
 export async function createAssignmentsAndGradebookColumns({
   class_id,
   numAssignments = 5,
@@ -3368,6 +3883,7 @@ export async function createAssignmentsAndGradebookColumns({
   });
 
   gradebookColumns.push(participationColumn, averageAssignmentsColumn, finalGradeColumn);
+  await autoGroupClassGradebook(class_id);
 
   // Get students for manual grading
   const { data: students } = await supabase

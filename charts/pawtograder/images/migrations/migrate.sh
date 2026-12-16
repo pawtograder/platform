@@ -53,6 +53,41 @@ echo "[migrate] source=${MIGRATIONS_DIR}"
 echo "[migrate] environment=${MIGRATIONS_ENVIRONMENT:-<unset>}"
 echo "[migrate] reset_on_drift=${RESET_ON_DRIFT}"
 
+shopt -s nullglob
+files=( "${MIGRATIONS_DIR}"/*.sql )
+if [ "${#files[@]}" -eq 0 ]; then
+  echo "[migrate] no migration files found in ${MIGRATIONS_DIR}" >&2
+  exit 1
+fi
+
+# Lexicographic sort matches supabase's <timestamp>_<name>.sql convention.
+# mapfile -t handles filenames containing whitespace correctly; word-splitting
+# on IFS=$'\n' breaks on names with literal newlines (rare here, but cheap to
+# avoid).
+mapfile -t sorted < <(printf '%s\n' "${files[@]}" | sort)
+
+# Two files that share a version prefix are ONE migration to everything below: phase 3
+# skips the second because the first already recorded the version, and phase 1 then reads
+# that row's hash against the wrong file forever and calls it drift. The skip is silent and
+# the drift is not, so the collision surfaces as a refused deploy one release after the
+# migration it dropped. Fail here instead, while the names are still in front of someone.
+duplicate_versions="$(printf '%s\n' "${sorted[@]}" | while read -r f; do
+  base="$(basename "$f" .sql)"
+  echo "${base%%_*}"
+done | sort | uniq -d)"
+if [ -n "${duplicate_versions}" ]; then
+  echo "[migrate] ERROR: these migration versions are used by more than one file:" >&2
+  while read -r version; do
+    printf '    %s\n' "${version}" >&2
+    for collision in "${MIGRATIONS_DIR}"/"${version}"_*.sql; do
+      printf '      %s\n' "$(basename "${collision}")" >&2
+    done
+  done <<< "${duplicate_versions}"
+  echo "[migrate]        Rename all but one to a fresh timestamp. A version is applied once," >&2
+  echo "[migrate]        so leaving these in place silently drops every file but the first." >&2
+  exit 1
+fi
+
 # Bootstrap the schema_migrations table. file_hash is added as a nullable
 # column so a freshly-upgraded migrator can adopt rows that pre-date hash
 # tracking (NULL hash = "back-fill on next sight; don't treat as drift").
@@ -66,19 +101,6 @@ CREATE TABLE IF NOT EXISTS supabase_migrations.schema_migrations (
 ALTER TABLE supabase_migrations.schema_migrations
   ADD COLUMN IF NOT EXISTS file_hash TEXT;
 SQL
-
-shopt -s nullglob
-files=( "${MIGRATIONS_DIR}"/*.sql )
-if [ "${#files[@]}" -eq 0 ]; then
-  echo "[migrate] no migration files found in ${MIGRATIONS_DIR}" >&2
-  exit 1
-fi
-
-# Lexicographic sort matches supabase's <timestamp>_<name>.sql convention.
-# mapfile -t handles filenames containing whitespace correctly; word-splitting
-# on IFS=$'\n' breaks on names with literal newlines (rare here, but cheap to
-# avoid).
-mapfile -t sorted < <(printf '%s\n' "${files[@]}" | sort)
 
 # Helper: SHA-256 of a file, returning the hex digest only (no filename).
 sha_of() {
@@ -194,6 +216,10 @@ if [ "${#drifted[@]}" -gt 0 ]; then
 -- and the dependent grants on them. Pawtograder migrations recreate
 -- everything from scratch in phase 3.
 DROP SCHEMA IF EXISTS public CASCADE;
+-- Private application schema (course-owned credential mappings). Its Vault
+-- secrets are wiped below with the rest of vault.secrets, so drop the stale
+-- mapping rows too; the migration recreates the schema on replay.
+DROP SCHEMA IF EXISTS course_secrets CASCADE;
 CREATE SCHEMA public;
 -- Restore the standard supabase role grants on public so the role chain
 -- (anon, authenticated, service_role, postgres) can still resolve names
@@ -226,6 +252,17 @@ $reset_storage$;
 -- rows) so the migration can recreate it. Any other extension our migrations
 -- create uses `IF NOT EXISTS` and is safe to leave in place.
 DROP EXTENSION IF EXISTS pg_cron CASCADE;
+
+-- pg_net, unlike pg_cron, is NOT created by any migration: the chart installs it
+-- once at initdb (postgres-config.yaml), and `CREATE EXTENSION pg_net` registers
+-- the extension in `public` even though its functions live in schema `net`. So
+-- the DROP SCHEMA above cascades it away ("drop cascades to extension pg_net")
+-- and nothing brings it back — every later `net.http_post` call fails with
+-- `schema "net" does not exist`. That bites immediately: phase 4 re-seeds the
+-- vercel_host / cache_invalidation_secret vault entries, which is exactly what
+-- makes call_cache_invalidate stop short-circuiting, so the first class INSERT
+-- of the re-seed dies on the cache-invalidation trigger and the seed job fails.
+CREATE EXTENSION IF NOT EXISTS pg_net;
 
 -- Our migrations seed vault.secrets (e.g. supabase_project_url,
 -- edge-function-secret, vercel_host, cache_invalidation_secret) via
@@ -403,4 +440,19 @@ fi
 if [ -n "${EDGE_FUNCTION_SECRET:-}" ]; then
   echo "[migrate] vault: setting edge-function-secret (redacted)"
   upsert_vault_secret "edge-function-secret" "${EDGE_FUNCTION_SECRET}"
+fi
+# Cache invalidation: the cache_invalidation_triggers migration POSTs to
+# <vercel_host>/api/cache/invalidate with the x-cache-invalidation-secret header
+# (validated by the web app against CACHE_INVALIDATION_SECRET). vercel_host is a
+# misnomer — it's just the web base URL; point it at the in-cluster web service.
+# Reading the secret from the SAME source the web app does (wired in
+# migrations-job.yaml) guarantees the values match. Absent → skip (invalidation
+# degrades gracefully; the trigger warns and no-ops).
+if [ -n "${CACHE_INVALIDATION_HOST:-}" ]; then
+  echo "[migrate] vault: setting vercel_host=${CACHE_INVALIDATION_HOST}"
+  upsert_vault_secret "vercel_host" "${CACHE_INVALIDATION_HOST}"
+fi
+if [ -n "${CACHE_INVALIDATION_SECRET:-}" ]; then
+  echo "[migrate] vault: setting cache_invalidation_secret (redacted)"
+  upsert_vault_secret "cache_invalidation_secret" "${CACHE_INVALIDATION_SECRET}"
 fi

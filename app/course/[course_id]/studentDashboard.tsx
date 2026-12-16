@@ -4,7 +4,6 @@ import { Survey, SurveyResponse } from "@/types/survey";
 import type { RegradeRequestWithDetails } from "@/utils/supabase/DatabaseTypes";
 import type { Database } from "@/utils/supabase/SupabaseTypes";
 import {
-  Badge,
   Box,
   CardBody,
   CardHeader,
@@ -15,18 +14,18 @@ import {
   DataListRoot,
   Heading,
   HStack,
-  Icon,
   Stack,
   Text,
   VStack
 } from "@chakra-ui/react";
-import { format, formatDistanceToNow, isPast } from "date-fns";
-import { FaClipboardList, FaExclamationCircle } from "react-icons/fa";
+import { format } from "date-fns";
 
 import CalendarScheduleSummary from "@/components/calendar/calendar-schedule-summary";
 import { CourseFeatureGate } from "@/components/course/course-feature-gate";
 import { DiscussionSummary } from "@/components/discussion/DiscussionSummary";
 import LinkAccount from "@/components/github/link-account";
+import LinkDiscordAccount from "@/components/discord/link-account";
+import PendingInvites from "@/components/discord/pending-invites";
 import ResendOrgInvitation from "@/components/github/resend-org-invitation";
 import { OfficeHoursStatusCard } from "@/components/help-queue/office-hours-status-card";
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
@@ -36,56 +35,10 @@ import { headers } from "next/headers";
 import Link from "next/link";
 import { Suspense } from "react";
 import RegradeRequestsTable from "./RegradeRequestsTable";
-import { COURSE_FEATURES } from "@/lib/courseFeatures";
-
-function SurveyDashboardCta({
-  href,
-  label,
-  ariaLabel,
-  colorPalette
-}: {
-  href: string;
-  label: string;
-  ariaLabel: string;
-  colorPalette: "blue" | "red" | "yellow" | "green" | "gray";
-}) {
-  return (
-    <Link href={href} aria-label={ariaLabel} style={{ textDecoration: "none" }}>
-      <Box
-        as="span"
-        display="inline-flex"
-        alignItems="center"
-        justifyContent="center"
-        h="8"
-        px="3"
-        fontSize="sm"
-        fontWeight="medium"
-        borderRadius="l2"
-        colorPalette={colorPalette}
-        bg="colorPalette.solid"
-        color="colorPalette.contrast"
-        _hover={{ opacity: 0.92 }}
-        _active={{ opacity: 0.88 }}
-      >
-        {label}
-      </Box>
-    </Link>
-  );
-}
-
-function sortIncompleteSurveysForBanner(surveys: Survey[]): Survey[] {
-  const now = Date.now();
-  return [...surveys].sort((a, b) => {
-    const aTime = a.due_date ? new Date(a.due_date).getTime() : Number.POSITIVE_INFINITY;
-    const bTime = b.due_date ? new Date(b.due_date).getTime() : Number.POSITIVE_INFINITY;
-    const aOver = a.due_date != null && aTime < now;
-    const bOver = b.due_date != null && bTime < now;
-    if (aOver !== bOver) {
-      return aOver ? -1 : 1;
-    }
-    return aTime - bTime;
-  });
-}
+import SurveyDashboardCta from "./SurveyDashboardCta";
+import SurveysToComplete, { type SurveyToComplete } from "./SurveysToComplete";
+import { COURSE_FEATURES, courseFeatureEnabled } from "@/lib/courseFeatures";
+import { graderResultIndicatesFailure } from "@/lib/graderResultStatus";
 
 export default async function StudentDashboard({
   course_id,
@@ -107,10 +60,27 @@ export default async function StudentDashboard({
   const githubIdentity = findGithubIdentity(identitiesResult.data?.identities);
 
   const hasCalendar = Boolean(course?.office_hours_ics_url || course?.events_ics_url);
+  // Both halves are required: a server has to be configured, and the course has to have opted in.
+  // The flag defaults off, so a course that already had a server keeps the behaviour it had before
+  // this panel existed -- students saw no invitation, because there was no route to one.
+  const discordConfigured =
+    Boolean(course?.discord_server_id) && courseFeatureEnabled(course?.features, COURSE_FEATURES.DISCORD_STUDENT_JOIN);
 
-  const nowMs = Date.now();
+  // Resolved server-side (rather than via useCourseFeature) so the emphasized layout is in the
+  // first paint instead of flipping once the client course controller hydrates.
+  //
+  // Which assignments count as "upcoming" deliberately stays keyed to the hard deadline in
+  // fetchStudentDashboardBundle (`gte("due_date", now)`), even for emphasized courses: work past
+  // its suggested date is still submittable and still gradeable until the deadline, so dropping it
+  // from this list would hide the resubmission window the flag exists to highlight. The card shows
+  // both dates, so a passed suggested date is still legible.
+  const showSuggestedDueDate = courseFeatureEnabled(course?.features, COURSE_FEATURES.SUGGESTED_DUE_DATE);
+
+  // Gates available_at here, and is the time SurveysToComplete's countdown starts from, so its
+  // first client render agrees with this one.
+  const renderedAt = Date.now();
   const surveys = ((surveysRaw ?? []) as unknown as Survey[]).filter(
-    (s) => s.status === "published" && (s.available_at == null || new Date(s.available_at).getTime() <= nowMs)
+    (s) => s.status === "published" && (s.available_at == null || new Date(s.available_at).getTime() <= renderedAt)
   );
 
   const surveyResponses = (responsesRaw ?? []) as unknown as SurveyResponse[];
@@ -119,6 +89,13 @@ export default async function StudentDashboard({
   // fetchStudentDashboardBundle). Deriving them from the generated view type means a future
   // column rename/removal surfaces as a compile error rather than silently dropping a value
   // through the `as` cast below.
+  //
+  // `due_date` here is the FINAL per-student deadline -- the view selects
+  // calculate_final_due_date, so lab-section offsets AND due-date exceptions (extensions / late
+  // tokens) are already applied. It is what both the upcoming filter in
+  // fetchStudentDashboardBundle and the "Due" value rendered below run on, so this list now
+  // agrees with the assignment detail page and with submission enforcement. No client-side
+  // extension arithmetic belongs here.
   type StudentUpcomingAssignmentRow = Pick<
     Database["public"]["Views"]["assignments_with_effective_due_dates"]["Row"],
     "id" | "title" | "due_date" | "suggested_due_date"
@@ -138,11 +115,14 @@ export default async function StudentDashboard({
     responsesBySurveyId.set(r.survey_id, r);
   }
 
-  const incompletePublishedSurveys = surveys.filter((s) => {
-    const r = responsesBySurveyId.get(s.id);
-    return !r?.is_submitted;
-  });
-  const incompleteSurveysForBanner = sortIncompleteSurveysForBanner(incompletePublishedSurveys);
+  const surveysToComplete: SurveyToComplete[] = surveys
+    .filter((s) => !responsesBySurveyId.get(s.id)?.is_submitted)
+    .map((s) => ({
+      id: s.id,
+      title: s.title,
+      due_date: s.due_date,
+      inProgress: responsesBySurveyId.has(s.id)
+    }));
 
   const labLeaders: string[] =
     leadersRaw
@@ -174,69 +154,35 @@ export default async function StudentDashboard({
       </Heading>
       {identitiesResult.data && !githubIdentity && <LinkAccount />}
       <ResendOrgInvitation />
+      {/*
+       * The student's own outstanding Discord invite, alongside the GitHub equivalent above.
+       * PendingInvites has always supported this mode -- without showAll it filters to the signed-in
+       * user, and discord_invites_user_select grants exactly that row -- but it was only ever mounted
+       * on the staff-only manage/discord page. So the instructor alert saying "each has an invite
+       * waiting, no action is needed" was describing a link the student had no way to open. Renders
+       * nothing when there is no unused, unexpired invite.
+       *
+       * Gated on the DISCORD_STUDENT_JOIN feature and on the course having a Discord server. The
+       * feature gate is the point: joining a course Discord is opt-in per course, and this panel is
+       * the only place a student can reach their invitation. The server check also keeps the
+       * component's 30-second poll off dashboards that could never have anything to show.
+       *
+       * Also hidden when an instructor is viewing as a student. PendingInvites scopes itself with
+       * useAuthState(), not with the profile being viewed, so it would show the instructor their own
+       * invite under the student's dashboard -- which is not what "view as" is meant to show.
+       */}
+      {/*
+       * The link control comes first, because it is the step that unblocks everything below it. A
+       * student with no linked Discord account has no invite row -- every enqueuer requires
+       * users.discord_id -- so PendingInvites renders nothing and the dashboard used to be simply
+       * blank for them, with no way to proceed and nothing saying why. LinkDiscordAccount checks the
+       * same feature flag itself and renders nothing once an account is linked.
+       */}
+      {discordConfigured && !isViewingAsStudent && <LinkDiscordAccount />}
+      {discordConfigured && !isViewingAsStudent && <PendingInvites classId={course_id} />}
 
       <CourseFeatureGate feature={COURSE_FEATURES.SURVEYS}>
-        {incompleteSurveysForBanner.length > 0 && (
-          <Box w="100%" mb={3}>
-            <Text fontWeight="semibold" fontSize="sm" mb={2} color="fg.muted">
-              Surveys to complete
-            </Text>
-            <VStack gap={2} align="stretch">
-              {incompleteSurveysForBanner.map((survey) => {
-                const response = responsesBySurveyId.get(survey.id);
-                const isOverdue = Boolean(survey.due_date && isPast(new Date(survey.due_date)));
-                const inProgress = Boolean(response && !response.is_submitted);
-                const href = `/course/${course_id}/surveys/${survey.id}`;
-                return (
-                  <Box
-                    key={survey.id}
-                    w="100%"
-                    p={3}
-                    borderRadius="md"
-                    border="1px solid"
-                    borderColor={isOverdue ? "red.300" : "blue.300"}
-                    bg={isOverdue ? "red.50" : "blue.50"}
-                    _dark={{
-                      bg: isOverdue ? "red.900" : "blue.900",
-                      borderColor: isOverdue ? "red.600" : "blue.600"
-                    }}
-                  >
-                    <HStack justify="space-between" align="center" flexWrap="wrap" gap={3}>
-                      <HStack gap={3} align="flex-start">
-                        <Icon fontSize="lg" color={isOverdue ? "red.500" : "blue.500"} mt={0.5}>
-                          {isOverdue ? <FaExclamationCircle /> : <FaClipboardList />}
-                        </Icon>
-                        <VStack align="start" gap={0}>
-                          <HStack gap={2} flexWrap="wrap">
-                            <Text fontWeight="semibold" fontSize="sm">
-                              {survey.title ?? "Untitled survey"}
-                            </Text>
-                            <Badge colorPalette={isOverdue ? "red" : inProgress ? "yellow" : "blue"} size="sm">
-                              {isOverdue ? "Overdue" : inProgress ? "In progress" : "Pending"}
-                            </Badge>
-                          </HStack>
-                          {survey.due_date && (
-                            <Text fontSize="xs" color="fg.muted">
-                              {isOverdue
-                                ? `Was due ${formatDistanceToNow(new Date(survey.due_date), { addSuffix: true })}`
-                                : `Due ${formatDistanceToNow(new Date(survey.due_date), { addSuffix: true })}`}
-                            </Text>
-                          )}
-                        </VStack>
-                      </HStack>
-                      <SurveyDashboardCta
-                        href={href}
-                        label={inProgress ? "Continue" : "Take survey"}
-                        ariaLabel={`${inProgress ? "Continue" : "Take survey"}: ${survey.title ?? "Untitled survey"}`}
-                        colorPalette={isOverdue ? "red" : "blue"}
-                      />
-                    </HStack>
-                  </Box>
-                );
-              })}
-            </VStack>
-          </Box>
-        )}
+        <SurveysToComplete courseId={course_id} surveys={surveysToComplete} renderedAt={renderedAt} />
       </CourseFeatureGate>
 
       {/* Section Cards */}
@@ -318,7 +264,7 @@ export default async function StudentDashboard({
             let mostRecentSubmissionScoreAdvice = "In Progress";
             if (mostRecentSubmission) {
               if (mostRecentSubmission.grader_results) {
-                if (mostRecentSubmission.grader_results.errors) {
+                if (graderResultIndicatesFailure(mostRecentSubmission.grader_results.errors)) {
                   mostRecentSubmissionScoreAdvice = "Error";
                 } else {
                   mostRecentSubmissionScoreAdvice = `${mostRecentSubmission.grader_results?.score}/${mostRecentSubmission.grader_results?.max_score}`;
@@ -338,6 +284,7 @@ export default async function StudentDashboard({
                         {assignment.due_date ? (
                           <DueDateDisplay
                             suggestedDueDate={assignment.suggested_due_date}
+                            showSuggested={showSuggestedDueDate}
                             dueDate={assignment.due_date}
                             dateFormat="Pp"
                           />

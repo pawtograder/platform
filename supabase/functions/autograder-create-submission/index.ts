@@ -6,6 +6,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2";
+import { startCheckRun } from "./startCheckRun.ts";
 import { createHash } from "node:crypto";
 import { TZDate } from "npm:@date-fns/tz";
 import { addSeconds, format, isAfter } from "npm:date-fns@4";
@@ -13,7 +14,8 @@ import micromatch from "npm:micromatch";
 import { Open as openZip } from "npm:unzipper";
 import { CheckRunStatus } from "../_shared/FunctionTypes.d.ts";
 import {
-  cloneRepository,
+  assertJobTokenMatchesRepository,
+  findActorUserId,
   getRepoTarballURL,
   getRepoToCloneConsideringE2E,
   validateOIDCTokenOrAllowE2E,
@@ -21,7 +23,10 @@ import {
   PrimaryRateLimitError,
   SecondaryRateLimitError
 } from "../_shared/GitHubWrapper.ts";
+import { getGitProvider } from "../_shared/GitProvider.ts";
+import { ArchiveTooLargeError, downloadArchive, forgejoConfig } from "../_shared/ForgejoWrapper.ts";
 import { SecurityError, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
+import { attachWorkflowRunLink } from "../_shared/workflowRunUrl.ts";
 import {
   ingestSubmissionFilesFromZip,
   SubmissionFileTooLargeError,
@@ -32,7 +37,8 @@ import { Database } from "../_shared/SupabaseTypes.d.ts";
 import { indexSubmission } from "../_shared/CodeSymbolIndexer.ts";
 import { Buffer } from "node:buffer";
 import { Json } from "https://esm.sh/@supabase/postgrest-js@1.19.2/dist/cjs/select-query-parser/types.js";
-import * as Sentry from "npm:@sentry/deno";
+import * as Sentry from "npm:@sentry/deno@10.10.0";
+import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
 
 const GRADE_WORKFLOW_PATH = ".github/workflows/grade.yml";
 const STAFF_ROLES = new Set(["admin", "instructor", "grader"]);
@@ -103,6 +109,11 @@ function combinedHashFromPerFileHexHashes(file_hashes: Record<string, string>): 
 // push-direct). `sha256Hex` / `combinedHashFromPerFileHexHashes` are kept above
 // because the E2E_MOCK_GITHUB fast path still computes the empty hash inline.
 
+// Rolls back a submission this path just created. It clears only the child rows the
+// create-submission path writes. When that path starts writing to a new table that
+// references submissions, add the table here too. The foreign keys are NO ACTION, so a
+// missed table makes the final delete fail instead of leaving orphans; see "Deleting
+// repositories and submissions" in AGENTS.md and scripts/CheckDeletePaths.ts.
 async function safeCleanupRejectedSubmission(params: {
   adminSupabase: SupabaseClient<Database>;
   submissionId: number;
@@ -462,8 +473,10 @@ async function handleGitHubApiCall<T>(
         if (tripCount) {
           Sentry.addBreadcrumb({ message: `Circuit trip #${tripCount} for ${org} (${type})`, level: "warning" });
           scope.setTag("circuit_trip_count", String(tripCount));
-          if (tripCount >= 5) {
-            Sentry.captureMessage(`Elevated circuit to 24h for ${org} after ${tripCount} trips`, {
+          // A third trip within the 24h decay window usually means a 24h window, but not always: an
+          // error_threshold trip counts too and keeps its 8h window. The RPC returns only the count.
+          if (tripCount >= 3) {
+            Sentry.captureMessage(`Repeated circuit trips for ${org} (trip count ${tripCount})`, {
               level: "error"
             });
           }
@@ -526,14 +539,15 @@ async function handleGitHubApiCall<T>(
   }
 }
 
-async function handleRequest(req: Request, scope: Sentry.Scope) {
+export async function handleRequest(req: Request, scope: Sentry.Scope) {
   scope?.setTag("function", "autograder-create-submission");
   const token = req.headers.get("Authorization");
   if (!token) {
     throw new UserVisibleError("No token provided", 400);
   }
   // Check if this is part of an
-  const decoded = await validateOIDCTokenOrAllowE2E(token);
+  // Either host. assertJobTokenMatchesRepository below ties the token to a repository on its own host.
+  const decoded = await validateOIDCTokenOrAllowE2E(token, ["github", "forgejo"]);
   const { repository, sha, workflow_ref, run_id, run_attempt } = decoded;
   const isE2ERun = repository.startsWith(END_TO_END_REPO_PREFIX); //Don't write back to GitHub for E2E runs, just pull
   const isPawtograderTriggered = decoded.actor === "pawtograder[bot]" || decoded.actor === "pawtograder-next[bot]";
@@ -544,24 +558,60 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
   scope?.setTag("run_id", run_id);
   scope?.setTag("run_attempt", run_attempt);
   scope?.setTag("is_e2e_run", isE2ERun.toString());
+  // One click from any event this request reports to the run that caused it.
+  // The link is GitHub's Actions URL; a Forgejo run gets none rather than a link to the wrong host.
+  if (decoded.provider === "github") attachWorkflowRunLink(scope, { repository, run_id, run_attempt });
 
   // Circuit breaker: check if org-level circuit is open for GitHub API calls
   const adminSupabase = createClient<Database>(
     Deno.env.get("SUPABASE_URL") || "",
-    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || ""
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "",
+    { auth: REQUEST_SCOPED_AUTH_OPTIONS }
   );
+  await assertJobTokenMatchesRepository(adminSupabase, decoded, scope);
 
   const org = repository.split("/")[0];
   scope?.setTag("org", org);
 
+  // Find the corresponding student and assignment
+  console.log("Creating submission for", repository, sha, workflow_ref);
+  // const checkRunID = await GitHubController.getInstance().createCheckRun(repository, sha, workflow_ref);
+  const { data: repoData, error: repoError } = await adminSupabase
+    .from("repositories")
+    .select(
+      "*, assignments(class_id, due_date, has_autograder, submission_mode, allow_not_graded_submissions, permit_empty_submissions, max_late_tokens, require_tokens_before_due_date, autograder(*), classes(time_zone, late_tokens_per_student))"
+    )
+    .eq("repository", repository)
+    .eq("git_provider", decoded.provider)
+    .maybeSingle();
+  if (repoError) {
+    Sentry.captureException(repoError, scope);
+    throw new UserVisibleError(`Failed to query repositories: ${repoError.message}`);
+  }
+
+  // Circuit-breaker gate, deliberately AFTER the repository lookup above.
+  //
+  // It used to run first, which meant a leftover grade.yml in a migrated PR-mode fork produced a
+  // FAILING check during any GitHub outage — even though the response for that case does no GitHub
+  // work at all: it is a no-op that exists precisely so those runs stop showing students a red X.
+  // Nothing between the two points calls GitHub (this is one database read), so moving the gate
+  // costs nothing and lets the exemption be expressed.
+  const isPrModeLeftoverRun =
+    repoData?.assignments?.submission_mode === "pr" && repoData?.assignments?.has_autograder === false;
+  if (isPrModeLeftoverRun) {
+    scope?.setTag("circuit_exempt", "pr_mode_leftover_workflow");
+  }
+  // A Forgejo submission's only GitHub call is fetching the grader (D6), so it waits on the grader org's circuit.
+  const circuitOrg =
+    repoData?.git_provider === "forgejo" ? (repoData.assignments?.autograder?.grader_repo?.split("/")[0] ?? org) : org;
   try {
-    const circ = await adminSupabase.schema("public").rpc("get_github_circuit", { p_scope: "org", p_key: org });
+    const circ = await adminSupabase.schema("public").rpc("get_github_circuit", { p_scope: "org", p_key: circuitOrg });
     if (!circ.error && Array.isArray(circ.data) && circ.data.length > 0) {
       const row = circ.data[0] as { state?: string; open_until?: string; reason?: string };
-      if (row?.state === "open" && (!row.open_until || new Date(row.open_until) > new Date())) {
+      if (!isPrModeLeftoverRun && row?.state === "open" && (!row.open_until || new Date(row.open_until) > new Date())) {
         scope.setTag("circuit_state", "open");
         scope.setContext("circuit_breaker_active", {
-          org,
+          org: circuitOrg,
           reason: row.reason || "Circuit breaker active",
           open_until: row.open_until
         });
@@ -584,20 +634,6 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
       error_message: e instanceof Error ? e.message : String(e)
     });
     Sentry.captureException(e, scope);
-  }
-  // Find the corresponding student and assignment
-  console.log("Creating submission for", repository, sha, workflow_ref);
-  // const checkRunID = await GitHubController.getInstance().createCheckRun(repository, sha, workflow_ref);
-  const { data: repoData, error: repoError } = await adminSupabase
-    .from("repositories")
-    .select(
-      "*, assignments(class_id, due_date, allow_not_graded_submissions, permit_empty_submissions, max_late_tokens, require_tokens_before_due_date, autograder(*), classes(time_zone, late_tokens_per_student))"
-    )
-    .eq("repository", repository)
-    .maybeSingle();
-  if (repoError) {
-    Sentry.captureException(repoError, scope);
-    throw new UserVisibleError(`Failed to query repositories: ${repoError.message}`);
   }
 
   if (repoData) {
@@ -648,26 +684,32 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
     if (!name) {
       throw new Error("No name provided to recordWorkflowRunError");
     }
-    const { error: workflowRunErrorError } = await adminSupabase.from("workflow_run_error").insert({
-      run_number: Number.parseInt(run_id),
-      run_attempt: Number.parseInt(run_attempt),
-      class_id: repoData.assignments.class_id!,
-      submission_id: submission_id ?? null,
-      repository_id: repoData.id,
-      name: name.length > 500 ? name.slice(0, 500) : name,
-      data,
-      is_private
-    });
+    const insertWorkflowRunError = (submissionId: number | null) =>
+      adminSupabase.from("workflow_run_error").insert({
+        run_number: Number.parseInt(run_id),
+        run_attempt: Number.parseInt(run_attempt),
+        class_id: repoData.assignments.class_id!,
+        submission_id: submissionId,
+        repository_id: repoData.id,
+        name: name.length > 500 ? name.slice(0, 500) : name,
+        data,
+        is_private
+      });
+
+    let { error: workflowRunErrorError } = await insertWorkflowRunError(submission_id ?? null);
+    if (workflowRunErrorError?.code === "23503" && workflowRunErrorError.details?.includes("submission_id")) {
+      // FK violation on submission_id: the submission was deleted after we captured its id (a
+      // rejected submission is cleaned up before the error is recorded). The error itself still
+      // belongs in the instructors' workflow error list, so re-record it unattached rather than
+      // dropping it.
+      console.log(`Recording workflow run error without a submission: ${workflowRunErrorError.message}`);
+      ({ error: workflowRunErrorError } = await insertWorkflowRunError(null));
+    }
     if (workflowRunErrorError) {
       // Ignore duplicate workflow run errors (constraint: workflow_run_error_repo_run_attempt_name_key)
       // This can happen when GitHub retries the workflow run
       if (workflowRunErrorError.code === "23505") {
         console.log(`Workflow run error already exists, ignoring duplicate: ${name}`);
-      } else if (workflowRunErrorError.code === "23503" && workflowRunErrorError.details?.includes("submission_id")) {
-        // FK violation on submission_id: submission was already deleted (e.g. empty submission rejected).
-        // Log but don't throw - caller should propagate the original user-visible error.
-        console.log(`Cannot record workflow run error: submission no longer exists (${workflowRunErrorError.message})`);
-        Sentry.captureException(workflowRunErrorError, scope);
       } else {
         console.error(workflowRunErrorError);
         Sentry.captureException(workflowRunErrorError, scope);
@@ -682,25 +724,235 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
       if (!workflow_ref.includes(`.github/workflows/grade.yml`)) {
         throw new Error(`Invalid workflow, got ${workflow_ref}`);
       }
-      // Helper to fetch user roles by GitHub username and class ID (works with or without check run)
+      // A stale grade.yml can still be running in a student repo whose assignment
+      // no longer uses an autograder (the repo keeps its copy until the next
+      // handout sync). github-repo-webhook records that push directly, so letting
+      // the workflow through would add a SECOND submission for the same commit —
+      // and would run grading the instructor explicitly turned off.
+      //
+      // Gated on the flag alone, deliberately. An earlier revision also required a
+      // push-direct submission to already exist, which made this a race: the
+      // Actions job can reach this function before the webhook finishes cloning and
+      // inserting, and then the stale workflow proceeded anyway. Checking the flag
+      // is race-free.
+      //
+      // This is only safe because has_autograder is now trustworthy: it used to
+      // default to FALSE, so assignments with working autograders had it unset and
+      // rejecting on the flag broke them (it took out every e2e fixture). The
+      // backfill + default flip in 20260805170500 means FALSE now genuinely means
+      // "the instructor turned the autograder off".
+      if (repoData.assignments.has_autograder === false) {
+        // ...unless this run was DISPATCHED while the autograder was still on. The push
+        // webhook records a check run and stamps workflow_triggered_at when it dispatches
+        // grade.yml, and it creates no direct submission on that path — so if an
+        // instructor disables the autograder while an Actions job is already in flight,
+        // rejecting it here loses the student's work entirely: nothing else recorded that
+        // push. A stamped trigger time is proof the dispatch predates the toggle, so let
+        // those runs finish. Leftover-workflow runs on a repo that was never dispatched
+        // to have no such row and are still rejected below.
+        const { data: dispatched, error: dispatchedError } = await adminSupabase
+          .from("repository_check_runs")
+          .select("id, status")
+          .eq("repository_id", repoData.id)
+          .eq("sha", sha)
+          .order("created_at", { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (dispatchedError) {
+          // A transient failure here is indistinguishable from "no dispatch" if only
+          // `data` is read, and falling through means the terminal 400 below — losing a
+          // pre-toggle push that has no direct submission either. Throw so the run is
+          // retried instead of rejected on a guess.
+          Sentry.captureException(dispatchedError, scope);
+          throw new Error(
+            `Could not determine whether the workflow run for ${repository}@${sha} predates the autograder being ` +
+              `disabled: ${dispatchedError.message}`
+          );
+        }
+        const dispatchedStatus = (dispatched?.status ?? null) as CheckRunStatus | null;
+        const triggeredAt = dispatchedStatus?.workflow_triggered_at;
+        // The exception belongs to ONE in-flight run, not to the commit. Keyed on the sha
+        // alone it never expired: `workflow_triggered_at` stays stamped forever, so
+        // re-running that workflow days after the toggle (same sha and run number, new
+        // attempt) was admitted too — and while a student repo still carries a leftover
+        // grade.yml, GitHub's "Re-run jobs" button was therefore enough to run grading the
+        // instructor had turned off and add another Actions-backed submission.
+        //
+        // So claim it: the first run to use the exception records its identity, and
+        // afterwards only that same run/attempt is honored. Same-run retries (a transient
+        // failure inside this function) still pass, since they carry the same identity.
+        // Does an Actions-backed submission already exist for this commit?
+        //
+        // Scoped to THIS run and attempt.
+        //
+        // A first version asked whether ANY Actions-backed submission existed for the sha, which
+        // rejected a genuinely in-flight RERUN: attempt 1 completes while the assignment is enabled,
+        // someone starts attempt 2, the instructor disables the autograder before attempt 2 reports,
+        // and the earlier attempt's submission then looked like proof that this work was already
+        // recorded. It is not — it is proof that a DIFFERENT attempt finished. Discarding a rerun's
+        // grading is exactly what the surrounding exception exists to prevent.
+        //
+        // So this now only rejects a true duplicate: this same run and attempt already recorded a
+        // submission. The claim below is what bounds the remaining case (a rerun genuinely started
+        // AFTER the disable) to one submission per commit; telling that apart from a pre-disable
+        // rerun would need the disable time persisted, which nothing currently records.
+        const { data: priorActionsSubmission, error: priorActionsError } = await adminSupabase
+          .from("submissions")
+          .select("id, run_number, run_attempt")
+          .eq("repository_id", repoData.id)
+          .eq("sha", sha)
+          .eq("run_number", Number.parseInt(decoded.run_id))
+          .eq("run_attempt", Number.parseInt(decoded.run_attempt))
+          .limit(1)
+          .maybeSingle();
+        if (priorActionsError) {
+          Sentry.captureException(priorActionsError, scope);
+          throw new Error(
+            `Could not determine whether ${repository}@${sha} already has an Actions-backed submission: ` +
+              `${priorActionsError.message}`
+          );
+        }
+        if (priorActionsSubmission) {
+          scope?.setTag("rejected_reason", "duplicate_run_attempt_after_disable");
+          throw new UserVisibleError(
+            "This assignment no longer uses an autograder, and this grading run has already been recorded, so it " +
+              "was ignored. " +
+              "Instructor: this repository still has a leftover .github/workflows/grade.yml; sync it with the " +
+              "handout (which no longer has one) to stop these runs.",
+            400
+          );
+        }
+        const claim = dispatchedStatus?.autograder_disabled_exception;
+        const claimedByThisRun = claim
+          ? claim.run_id === decoded.run_id && claim.run_attempt === decoded.run_attempt
+          : false;
+        if (triggeredAt && claim && !claimedByThisRun) {
+          scope?.setTag("rejected_reason", "disable_exception_already_claimed");
+          throw new UserVisibleError(
+            "This assignment no longer uses an autograder. The grading run that was already in flight when it was " +
+              "turned off has already been recorded, so this re-run was ignored. " +
+              "Instructor: this repository still has a leftover .github/workflows/grade.yml; sync it with the " +
+              "handout (which no longer has one) to stop these runs.",
+            400
+          );
+        }
+        if (triggeredAt) {
+          scope?.setTag("allowed_in_flight_dispatch", "true");
+          console.log(
+            `Allowing in-flight workflow run for ${repository}@${sha}: dispatched at ${triggeredAt}, before the ` +
+              `autograder was disabled`
+          );
+          if (!claim && dispatched) {
+            // Claiming is read-then-write rather than atomic, so two runs starting at the
+            // same instant could both claim. That is the pre-existing behaviour for
+            // concurrent runs on one commit and is bounded by the run itself; what matters
+            // here is closing the unbounded re-run window.
+            //
+            // Retried, then FAILED CLOSED. The first version logged and continued, which left
+            // workflow_triggered_at present with no claim — so the very re-run window the
+            // claim exists to close stayed open for this commit, and the mechanism failed
+            // open on its own write.
+            //
+            // I had reasoned that rejecting was worse because it discards a pre-toggle push
+            // with no direct submission behind it. That undervalued the other side: an
+            // unclaimed exception admits a LATER re-run, and because the trigger promotes the
+            // newest submission, that duplicate becomes the ACTIVE one — silently replacing
+            // whatever the instructor was grading. A rejection, by contrast, is visible: the
+            // run fails, and since the assignment is now has_autograder=false the student's
+            // next push is recorded directly by the webhook.
+            const claimStatus = {
+              ...dispatchedStatus,
+              autograder_disabled_exception: {
+                run_id: decoded.run_id,
+                run_attempt: decoded.run_attempt,
+                claimed_at: new Date().toISOString()
+              }
+            } as unknown as Json;
+            // Two extra attempts, because the common failure here is a statement timeout or a
+            // momentarily exhausted pool rather than anything about this row.
+            let claimError: { message: string } | null = null;
+            for (let attempt = 1; attempt <= 3; attempt++) {
+              const { error } = await adminSupabase
+                .from("repository_check_runs")
+                .update({ status: claimStatus })
+                .eq("id", dispatched.id);
+              claimError = error;
+              if (!error) break;
+              scope?.setTag("disable_exception_claim_retry", String(attempt));
+              if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 250 * attempt));
+            }
+            if (claimError) {
+              scope?.setTag("disable_exception_claim_failed", "true");
+              Sentry.captureException(claimError, scope);
+              throw new Error(
+                `Could not record that this run is the in-flight dispatch for ${repository}@${sha} ` +
+                  `(${claimError.message}); rejecting it so the run can be retried rather than leaving the ` +
+                  `post-disable re-run window open`
+              );
+            }
+          }
+        } else if (repoData.assignments.submission_mode === "pr") {
+          // A PR-mode assignment is a special case of "no autograder", and it must not fail.
+          //
+          // The 20260805170500 backfill flips existing repository-backed PR assignments to
+          // has_autograder=false, but a migration cannot edit GitHub — so their handout and the
+          // student forks made from it still contain grade.yml until an instructor saves the
+          // assignment (which now reconciles it). Rejecting those runs with an error would put a
+          // red X on every student's PR in the meantime, for a workflow that is not theirs and
+          // whose absence changes nothing: their submissions are ingested from the pull request
+          // itself, not from Actions.
+          //
+          // So exit successfully having done nothing. The run is a no-op, not a failure.
+          scope?.setTag("skipped_reason", "pr_mode_leftover_workflow");
+          console.log(
+            `Ignoring leftover grading workflow run for ${repository}@${sha}: assignment ` +
+              `${repoData.assignment_id} submits by pull request, so Actions results are not used`
+          );
+          // Returned in the shape the handout-repo case already uses. That is the one response
+          // this function has which the action treats as TERMINAL-but-not-failed, which is
+          // exactly what is needed: no submission, no error, no red X.
+          return {
+            grader_url: "",
+            grader_sha: "",
+            handout_notice: {
+              message:
+                "This assignment is submitted by pull request, so its grading workflow does not run. Your " +
+                "submission is taken from the pull request itself — there is nothing to do here. Instructor: this " +
+                "repository still has a leftover .github/workflows/grade.yml; saving the assignment removes it from " +
+                "the handout.",
+              assignments: []
+            }
+          };
+        } else {
+          scope?.setTag("rejected_reason", "assignment_has_no_autograder");
+          throw new UserVisibleError(
+            "This assignment does not use an autograder, so this grading workflow run was ignored. " +
+              "Your push was recorded as a submission directly — there is nothing else to do. " +
+              "Instructor: this repository still has a leftover .github/workflows/grade.yml; sync it with the " +
+              "handout (which no longer has one) to stop these runs.",
+            // Expected terminal condition, not a server fault: 400 so the action does
+            // not retry (UserVisibleError defaults to 500).
+            400
+          );
+        }
+      }
+      // Helper to fetch user roles by the actor's username and class ID (works with or without check run)
       const fetchUserRolesForActor = async (
         classId: number | null
       ): Promise<Database["public"]["Tables"]["user_roles"]["Row"] | undefined> => {
         if (classId == null || isPawtograderTriggered) return undefined;
-        const { data: user, error: userError } = await adminSupabase
-          .from("users")
-          .select("user_id")
-          .ilike("github_username", decoded.actor)
-          .maybeSingle();
-        if (userError) {
+        let userId: string | null;
+        try {
+          userId = await findActorUserId(adminSupabase, decoded, forgejoConfig()?.url);
+        } catch (userError) {
           Sentry.captureException(userError, scope);
-          throw new UserVisibleError(`Failed to lookup user: ${userError.message}`);
+          throw new UserVisibleError(`Failed to lookup user: ${(userError as { message?: string }).message}`);
         }
-        if (!user) return undefined;
+        if (!userId) return undefined;
         const { data: userRolesData, error: userRolesError } = await adminSupabase
           .from("user_roles")
           .select("*")
-          .eq("user_id", user.user_id)
+          .eq("user_id", userId)
           .eq("class_id", Number(classId))
           .maybeSingle();
         if (userRolesError) {
@@ -918,6 +1170,14 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
               }
 
               if (!result.success) {
+                // A course with no allotment makes every assignment-level allowance moot; saying
+                // "only 0 remaining" reads as though the student spent tokens they never had.
+                if ((repoData.assignments.classes?.late_tokens_per_student ?? 0) <= 0) {
+                  throw new UserVisibleError(
+                    `${errorMessage}. This course does not give late tokens, so none could be applied. Contact your instructor if you need an extension.`,
+                    400
+                  );
+                }
                 throw new UserVisibleError(
                   `You don't have enough late tokens to submit. You need ${result.tokens_needed} token(s) but only have ${result.tokens_remaining} remaining.`,
                   400
@@ -1005,6 +1265,8 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
         const { data: existingSubmission } = await adminSupabase
           .from("submissions")
           .select("id, created_at")
+          // The same owner/name can exist on GitHub and on Forgejo; only this provider's repository counts.
+          .eq("repository_id", repoData.id)
           .eq("repository", repository)
           .eq("sha", sha)
           .eq("run_number", Number.parseInt(decoded.run_id))
@@ -1171,19 +1433,13 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
         // instructor triggered it — would inherit the deadline bypass via
         // `staffTriggeredBy !== null`. An instructor re-trigger re-sets
         // `triggered_by` via the manual trigger function, so retry still works.
-        const checkRunUpdate: {
-          status: CheckRunStatus;
-          triggered_by?: null;
-        } = {
-          status: {
-            ...(checkRun.status as CheckRunStatus),
-            started_at: new Date().toISOString()
-          }
-        };
-        if (staffTriggeredBy !== null) {
-          checkRunUpdate.triggered_by = null;
+        try {
+          await startCheckRun(adminSupabase, checkRun.id, staffTriggeredBy !== null);
+        } catch (error) {
+          scope?.setTag("check_run_start_failed", "true");
+          Sentry.captureException(error, scope);
+          throw error;
         }
-        await adminSupabase.from("repository_check_runs").update(checkRunUpdate).eq("id", checkRun.id);
       }
 
       try {
@@ -1264,6 +1520,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
           ) {
             try {
               await safeCleanupRejectedSubmission({ adminSupabase, submissionId: submission_id });
+              submission_id = undefined;
             } catch (cleanupErr) {
               Sentry.captureException(cleanupErr, scope);
             }
@@ -1282,15 +1539,42 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
           };
         }
 
-        // Clone the repository
-        const repoToClone = getRepoToCloneConsideringE2E(repository);
-        const repo = await handleGitHubApiCall(
-          () => cloneRepository(repoToClone, isE2ERun ? "HEAD" : sha),
-          org,
-          "cloneRepository",
-          adminSupabase,
-          scope
-        );
+        // Clone the repository. A Forgejo clone stays outside handleGitHubApiCall, so its failures never
+        // open the GitHub circuit for an org that happens to share the Forgejo org's name.
+        let repo: Buffer;
+        // Set when a Forgejo archive passed the limit: its size, for the rejection below.
+        let oversizedZipBytes: number | undefined;
+        if (repoData.git_provider === "forgejo") {
+          const forgejo = forgejoConfig();
+          if (!forgejo) {
+            throw new UserVisibleError("Forgejo grading isn't configured on this deployment.", 503);
+          }
+          try {
+            const archive = await downloadArchive(forgejo, repository, sha, MAX_SUBMISSION_ZIP_BYTES);
+            repo = Buffer.from(archive.buffer, archive.byteOffset, archive.byteLength);
+          } catch (e) {
+            if (!(e instanceof ArchiveTooLargeError)) {
+              // The student only sees the message; the status and reason go to Sentry.
+              Sentry.captureException(e, scope);
+              const timedOut = e instanceof DOMException && e.name === "TimeoutError";
+              throw new UserVisibleError(
+                `${timedOut ? "Forgejo took too long to return the submission" : "Forgejo didn't return the submission"}. Try again. If it keeps failing, tell staff.`,
+                502
+              );
+            }
+            oversizedZipBytes = e.bytesRead;
+            repo = Buffer.alloc(0);
+          }
+        } else {
+          const repoToClone = getRepoToCloneConsideringE2E(repository);
+          repo = await handleGitHubApiCall(
+            () => getGitProvider().cloneRepository(repoToClone, isE2ERun ? "HEAD" : sha),
+            org,
+            "cloneRepository",
+            adminSupabase,
+            scope
+          );
+        }
 
         // Reject + clean up a submission that's too large to safely unzip in the
         // isolate (see MAX_SUBMISSION_* above). Mirrors the no-matching-files
@@ -1317,10 +1601,11 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
 
         // First guard: reject an oversized zipball BEFORE unzipping it into the
         // heap (openZip.buffer holds the whole compressed buffer + parsed graph).
-        if (repo.length > MAX_SUBMISSION_ZIP_BYTES) {
+        const zipBytes = oversizedZipBytes ?? repo.length;
+        if (zipBytes > MAX_SUBMISSION_ZIP_BYTES) {
           await rejectOversizedSubmission(
             "zip_too_large",
-            Math.ceil(repo.length / (1024 * 1024)),
+            Math.ceil(zipBytes / (1024 * 1024)),
             MAX_SUBMISSION_ZIP_MB,
             "download"
           );
@@ -1551,6 +1836,10 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
             }
             try {
               await safeCleanupRejectedSubmission({ adminSupabase, submissionId: submission_id });
+              // The submission row is gone; clear the id so the workflow_run_error recorded for
+              // this rejection doesn't reference it (a dangling FK loses the instructor-visible
+              // error entirely). Matches the oversized/no-matching-files rejection paths.
+              submission_id = undefined;
             } catch (cleanupErr) {
               Sentry.captureException(cleanupErr, scope);
             }
@@ -1590,7 +1879,8 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
         const requestedGraderSha = isRegressionRerun ? (checkRun.requested_grader_sha ?? undefined) : undefined;
         const { download_link: grader_url, sha: grader_sha } = await handleGitHubApiCall(
           () => getRepoTarballURL(config.grader_repo!, requestedGraderSha),
-          org,
+          // The grader stays on GitHub for Forgejo assignments (D6), so its own org is the circuit key.
+          repoData.git_provider === "forgejo" ? config.grader_repo!.split("/")[0] : org,
           "getRepoTarballURL",
           adminSupabase,
           scope
@@ -1642,9 +1932,12 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
     throw err;
   }
 }
-Deno.serve(async (req) => {
-  return await wrapRequestHandler(req, handleRequest, {
-    recordUserVisibleErrors: false,
-    recordSecurityErrors: false
+// Imported by tests, which call handleRequest directly.
+if (import.meta.main) {
+  Deno.serve(async (req) => {
+    return await wrapRequestHandler(req, handleRequest, {
+      recordUserVisibleErrors: false,
+      recordSecurityErrors: false
+    });
   });
-});
+}

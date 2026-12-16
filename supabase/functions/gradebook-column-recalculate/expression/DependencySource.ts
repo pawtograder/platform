@@ -2,7 +2,7 @@ import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { isDenseMatrix, MathJsInstance, Matrix } from "mathjs";
 import { minimatch } from "minimatch";
 import type { Database } from "../../_shared/SupabaseTypes.d.ts";
-import * as Sentry from "npm:@sentry/deno";
+import * as Sentry from "npm:@sentry/deno@10.10.0";
 import type {
   Assignment,
   GradebookColumn,
@@ -335,6 +335,8 @@ class AssignmentsDependencySource extends DependencySourceBase {
       }
       // Prefer per_student_grading_totals (shared hand + autograde + tweak + individual slice).
       // Else fall back to individual_scores (legacy slice only) when present.
+      // Other rounds get their per-student scores directly from the view. These two maps
+      // come from submissions.grading_review_id and supply the legacy grading-review fallback.
       const profileId = row.student_private_profile_id;
       const combined = row.per_student_grading_totals?.[profileId];
       if (combined !== undefined && combined !== null) {

@@ -151,8 +151,13 @@ test.describe("Admin Create Class workflow", () => {
   });
 
   test("admin creates a class with a selected org and pre-filled + new instructors", async ({ page }) => {
-    const className = `E2E Admin Created ${Date.now()}`;
-    const newInstructorEmail = `admin-create-class-new-instructor-${Date.now()}@pawtograder.net`;
+    // One token per run, used for both the class name and its template prefix. Parallel workers can
+    // land in the same millisecond, so Date.now() is not unique enough for either: a repeated prefix
+    // now violates the (github_org, slug) constraint, and a repeated name makes the maybeSingle()
+    // lookup below ambiguous.
+    const runToken = crypto.randomUUID().slice(0, 8);
+    const className = `E2E Admin Created ${runToken}`;
+    const newInstructorEmail = `admin-create-class-new-instructor-${runToken}@pawtograder.net`;
     const newInstructorName = "Brand New Instructor";
 
     // Stub the org-list edge function (incl. CORS preflight).
@@ -197,8 +202,12 @@ test.describe("Admin Create Class workflow", () => {
 
     await page.locator("#name").fill(className);
     // Template prefix (slug) is required: staff enrollment triggers a GitHub team
-    // sync that needs both org and slug on the class.
-    await page.locator("#github_template_prefix").fill("hw");
+    // sync that needs both org and slug on the class. It has to be unique within the org --
+    // (github_org, slug) is unique, since the slug names the class's GitHub teams and repos --
+    // so a fixed value here would fail on the second run. The e2e-ignore- prefix additionally
+    // makes the async worker skip the real GitHub call for the resulting team sync.
+    const templatePrefix = `e2e-ignore-admin-created-${runToken}`;
+    await page.locator("#github_template_prefix").fill(templatePrefix);
 
     // The org dropdown is required and populated from the stubbed edge function.
     await expect(page.locator("#github_org_name")).toBeVisible();
@@ -252,5 +261,93 @@ test.describe("Admin Create Class workflow", () => {
         { timeout: 60_000 }
       )
       .toEqual([newInstructorName, existingInstructor!.private_profile_name].sort());
+  });
+
+  test("admin creates a Forgejo-only class without a GitHub organization", async ({ page }) => {
+    const runToken = crypto.randomUUID().slice(0, 8);
+    const className = `E2E Forgejo Only ${runToken}`;
+    const templatePrefix = `e2e-ignore-forgejo-only-${runToken}`;
+
+    await page.route("**/functions/v1/list-github-orgs", async (route) => {
+      if (route.request().method() === "OPTIONS") {
+        await route.fulfill({
+          status: 204,
+          headers: {
+            "access-control-allow-origin": "*",
+            "access-control-allow-headers": "*",
+            "access-control-allow-methods": "*"
+          }
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        headers: { "access-control-allow-origin": "*" },
+        body: JSON.stringify({
+          orgs: [{ login: MOCK_ORG, installationId: 42 }],
+          installUrl: MOCK_INSTALL_URL
+        })
+      });
+    });
+
+    await loginAsUser(page, adminUser!);
+    await page.goto("/admin/classes");
+    await expect(page.getByRole("heading", { name: "Class Management" })).toBeVisible();
+
+    const createTrigger = page.getByRole("button", { name: "Create Manually" });
+    const dialogTitle = page.getByText("Create New Class");
+    await expect(async () => {
+      if (!(await dialogTitle.isVisible())) {
+        await createTrigger.click();
+      }
+      await expect(dialogTitle).toBeVisible({ timeout: 2000 });
+    }).toPass({ timeout: 30_000 });
+
+    await page.locator("#name").fill(className);
+    await page.locator("#github_template_prefix").fill(templatePrefix);
+    await expect(page.locator("#github_org_name")).toHaveValue("");
+
+    // Enroll an existing instructor to verify enrollment works when github_org is NULL.
+    const emailInputs = page.getByPlaceholder("instructor@northeastern.edu");
+    const nameInputs = page.getByPlaceholder("Full name");
+    await emailInputs.nth(0).fill(existingInstructor!.email);
+    await emailInputs.nth(0).blur();
+    await expect(page.getByText("Matched existing user")).toBeVisible();
+    await expect(nameInputs.nth(0)).toHaveValue(existingInstructor!.private_profile_name);
+
+    await page.getByRole("button", { name: "Create Class" }).click();
+
+    let newClassId: number | undefined;
+    await expect
+      .poll(
+        async () => {
+          const { data } = await supabase
+            .from("classes")
+            .select("id, github_org, slug")
+            .eq("name", className)
+            .maybeSingle();
+          newClassId = data?.id;
+          return data ? { github_org: data.github_org, slug: data.slug } : null;
+        },
+        { timeout: 30_000 }
+      )
+      .toEqual({ github_org: null, slug: templatePrefix });
+
+    expect(newClassId).toBeTruthy();
+
+    await expect
+      .poll(
+        async () => {
+          const { data } = await supabase
+            .from("user_roles")
+            .select("role, profiles!private_profile_id(name)")
+            .eq("class_id", newClassId!)
+            .eq("role", "instructor");
+          return (data ?? []).map((r) => r.profiles?.name);
+        },
+        { timeout: 60_000 }
+      )
+      .toEqual([existingInstructor!.private_profile_name]);
   });
 });

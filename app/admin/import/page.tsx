@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { toaster } from "@/components/ui/toaster";
+import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
 import { createClient } from "@/utils/supabase/client";
 import {
   VStack,
@@ -28,6 +29,7 @@ import { courseImportSis, invitationCreate, listGitHubOrgs } from "@/lib/edgeFun
 import * as FunctionTypes from "@/supabase/functions/_shared/FunctionTypes.js";
 import type { GitHubOrg } from "@/supabase/functions/_shared/FunctionTypes";
 import { TermSelector } from "@/components/ui/term-selector";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 
 // Use shared types
 type CourseImportData = FunctionTypes.CourseImportResponse;
@@ -77,6 +79,7 @@ export default function CourseImportPage() {
   const [existingClass, setExistingClass] = useState<ExistingClass | null>(null);
   const [existingSections, setExistingSections] = useState<ExistingSection[]>([]);
   const [importSummary, setImportSummary] = useState<ImportSummary | null>(null);
+  const revalidateServerCaches = useRevalidateServerCaches();
   const [existingClassesForTerm, setExistingClassesForTerm] = useState<
     Array<{ id: number; name: string | null; course_title: string | null }>
   >([]);
@@ -203,7 +206,7 @@ export default function CourseImportPage() {
             await new Promise((resolve) => setTimeout(resolve, 500));
           }
         } catch (error) {
-          allErrors.push(`Batch ${batchIndex + 1} error: ${error instanceof Error ? error.message : "Unknown error"}`);
+          allErrors.push(`Batch ${batchIndex + 1} error: ${getUserFacingErrorMessage(error, { role: "admin" })}`);
         }
 
         // Update progress
@@ -729,6 +732,11 @@ export default function CourseImportPage() {
       // Set the summary for display
       setImportSummary(summary);
 
+      // /admin/classes and /admin render their lists on the server. Without this the class this
+      // import just created is missing there for `staleTimes.dynamic` (30s), which is exactly
+      // how a bulk operator ends up importing the same course twice (#937).
+      void revalidateServerCaches();
+
       toaster.create({
         title: selectedExistingClassId ? "Class Synced Successfully" : "Class Created Successfully",
         description: `${selectedExistingClassId ? "Synced" : "Created"} class with ${summary.sectionsCreated} sections and ${summary.invitationsSent} invitations sent`,
@@ -745,7 +753,7 @@ export default function CourseImportPage() {
       setExistingSections([]);
       setInvitationProgress(null);
     } catch (error) {
-      summary.errors.push(error instanceof Error ? error.message : "Unknown error occurred");
+      summary.errors.push(getUserFacingErrorMessage(error, { role: "admin" }));
       setImportSummary(summary);
 
       toaster.create({
@@ -764,7 +772,8 @@ export default function CourseImportPage() {
     selectedGithubOrg,
     supabase,
     processBatchedInvitations,
-    semester
+    semester,
+    revalidateServerCaches
   ]);
 
   const toggleSection = (crn: number) => {

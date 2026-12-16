@@ -9,12 +9,14 @@
  *     expected submission-scoped key, and its submission_files row references it,
  *   - the combined empty-hash matches an independent recomputation,
  *   - the fileFilter restricts ingestion,
- *   - empty detection flips isEmpty when the handout-hash table matches.
+ *   - empty detection flips isEmpty when the handout-hash table matches,
+ *   - a file whose name carries no extension is classified by its bytes: a
+ *     compiled executable goes to storage, a Makefile stays inline.
  *
  * Run from supabase/functions:  deno test _shared/SubmissionIngestion.test.ts
  * (it pulls npm:jszip + npm:unzipper from the global deno cache; no DB needed).
  */
-import { assert, assertEquals } from "jsr:@std/assert@^1";
+import { assert, assertEquals, assertRejects } from "jsr:@std/assert@^1";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import JSZip from "npm:jszip@3.10.1";
@@ -38,7 +40,14 @@ async function generateDummyPkcs8Pem(): Promise<string> {
 Deno.env.set("GITHUB_PRIVATE_KEY_STRING", await generateDummyPkcs8Pem());
 Deno.env.set("GITHUB_APP_ID", "1");
 
-const { ingestSubmissionFilesFromZip } = await import("./SubmissionIngestion.ts");
+const {
+  ingestSubmissionFilesFromZip,
+  ingestSubmissionFilesFromRepo,
+  collectTextFilesFromZipBuffer,
+  ForgejoIngestionNotConfiguredError,
+  MAX_SUBMISSION_ZIP_MB,
+  SubmissionTooLargeError
+} = await import("./SubmissionIngestion.ts");
 
 // ---- helpers -------------------------------------------------------------
 
@@ -312,3 +321,410 @@ Deno.test(
     assertEquals(result.isEmpty, false);
   }
 );
+
+// emptyHashFilter (#895): the push-direct path stores the WHOLE repo so an
+// instructor can hand-grade it, but `assignment_handout_file_hashes` records only
+// the configured submissionFiles. Without narrowing the comparison, the two hashes
+// cover different file sets and an untouched starter push never reads as empty.
+Deno.test("ingestSubmissionFilesFromZip: emptyHashFilter narrows the empty-check hash to matching files", async () => {
+  // Whole tree = the graded file plus noise the handout hashes do not cover.
+  const zipBuffer = await buildZip({
+    "Main.java": TEXT_CONTENTS,
+    "README.md": "# instructions\n",
+    ".github/workflows/grade.yml.disabled": "on: workflow_dispatch\n"
+  });
+
+  // Handout hash covers ONLY Main.java, mirroring submissionFiles: ["**/*.java"].
+  const handoutHash = combinedHash({ "Main.java": sha256Hex(Buffer.from(TEXT_CONTENTS, "utf-8")) });
+  const { client, insertedFiles } = makeFakeSupabase({
+    handoutHashesByAssignment: new Map([[123, new Set([handoutHash])]])
+  });
+
+  const result = await ingestSubmissionFilesFromZip({
+    // deno-lint-ignore no-explicit-any
+    adminSupabase: client as any,
+    zipBuffer,
+    submissionId: 1,
+    classId: 1,
+    profileId: "p",
+    groupId: null,
+    detectEmptyForAssignmentId: 123,
+    emptyHashFilter: (name) => name.endsWith(".java")
+  });
+
+  // Every file is still stored — the filter affects only the comparison.
+  assertEquals(insertedFiles.length, 3);
+  // combinedHash still reflects the whole tree, so it differs from the handout's.
+  assert(result.combinedHash !== handoutHash, "whole-tree hash should differ from the handout subset hash");
+  // ...but the narrowed comparison matches, so the push is correctly seen as empty.
+  assertEquals(result.isEmpty, true);
+});
+
+Deno.test(
+  "ingestSubmissionFilesFromZip: emptyHashFilter still reports non-empty when a graded file changed",
+  async () => {
+    const zipBuffer = await buildZip({
+      "Main.java": TEXT_CONTENTS + "\n// my work\n",
+      "README.md": "# instructions\n"
+    });
+
+    const handoutHash = combinedHash({ "Main.java": sha256Hex(Buffer.from(TEXT_CONTENTS, "utf-8")) });
+    const { client } = makeFakeSupabase({ handoutHashesByAssignment: new Map([[123, new Set([handoutHash])]]) });
+
+    const result = await ingestSubmissionFilesFromZip({
+      // deno-lint-ignore no-explicit-any
+      adminSupabase: client as any,
+      zipBuffer,
+      submissionId: 1,
+      classId: 1,
+      profileId: "p",
+      groupId: null,
+      detectEmptyForAssignmentId: 123,
+      emptyHashFilter: (name) => name.endsWith(".java")
+    });
+
+    assertEquals(result.isEmpty, false);
+  }
+);
+
+Deno.test("ingestSubmissionFilesFromZip: without emptyHashFilter the whole-tree hash is used (unchanged)", async () => {
+  const zipBuffer = await buildZip({ "Main.java": TEXT_CONTENTS, "README.md": "# instructions\n" });
+  // Recording only the Main.java subset must NOT match when nothing narrows the
+  // comparison — this is the pre-existing behavior the filter exists to fix.
+  const subsetHash = combinedHash({ "Main.java": sha256Hex(Buffer.from(TEXT_CONTENTS, "utf-8")) });
+  const { client } = makeFakeSupabase({ handoutHashesByAssignment: new Map([[123, new Set([subsetHash])]]) });
+
+  const result = await ingestSubmissionFilesFromZip({
+    // deno-lint-ignore no-explicit-any
+    adminSupabase: client as any,
+    zipBuffer,
+    submissionId: 1,
+    classId: 1,
+    profileId: "p",
+    groupId: null,
+    detectEmptyForAssignmentId: 123
+  });
+
+  assertEquals(result.isEmpty, false);
+});
+
+// Regression: when the glob set matches NONE of the submitted files, the narrowed hash is
+// the hash of the empty set. The handout side records that same constant whenever its own
+// tree has no matching file, so a naive comparison reports "identical to the handout" and
+// the caller deletes a submission full of real work.
+Deno.test("ingestSubmissionFilesFromZip: an emptyHashFilter that matches nothing reports not-empty", async () => {
+  const zipBuffer = await buildZip({
+    "essay.md": "# a lot of real work\n",
+    "notes.txt": "more real work\n"
+  });
+  // The handout's recorded hash for globs that match nothing in its tree either.
+  const emptySetHash = combinedHash({});
+  const { client, insertedFiles } = makeFakeSupabase({
+    handoutHashesByAssignment: new Map([[123, new Set([emptySetHash])]])
+  });
+
+  const result = await ingestSubmissionFilesFromZip({
+    // deno-lint-ignore no-explicit-any
+    adminSupabase: client as any,
+    zipBuffer,
+    submissionId: 1,
+    classId: 1,
+    profileId: "p",
+    groupId: null,
+    detectEmptyForAssignmentId: 123,
+    // Mirrors submissionFiles: ["**/*.java"] on a repo whose work is all markdown.
+    emptyHashFilter: (name) => name.endsWith(".java")
+  });
+
+  assertEquals(insertedFiles.length, 2);
+  assertEquals(result.isEmpty, false);
+});
+
+// Regression (prod): a student compiled `mystery.c` and committed the resulting
+// executable next to it. `mystery` has no extension, so extension-only detection
+// called it text and the ingester sent NUL-laden bytes to
+// `submission_files.contents`; Postgres rejected the JSON escape ("unsupported
+// Unicode escape sequence"), the rollback tore the submission down, and every
+// later push to that repo failed identically.
+const ELF_BYTES = new Uint8Array([
+  0x7f,
+  0x45,
+  0x4c,
+  0x46, // \x7fELF
+  0x02,
+  0x01,
+  0x01,
+  0x00, // 64-bit, little-endian, ELF v1, System V ABI
+  0x00,
+  0x00,
+  0x00,
+  0x00,
+  0x00,
+  0x00,
+  0x00,
+  0x00, // padding — the NUL run that breaks the text insert
+  0x02,
+  0x00,
+  0x3e,
+  0x00 // ET_EXEC, EM_X86_64
+]);
+
+Deno.test("ingestSubmissionFilesFromZip: an extensionless binary goes to storage, not contents", async () => {
+  const zipBuffer = await buildZip({
+    "module-01/mystery.c": "int main(void) { return 0; }\n",
+    "module-01/mystery": ELF_BYTES
+  });
+  const { client, insertedFiles, storageUploads } = makeFakeSupabase();
+
+  const result = await ingestSubmissionFilesFromZip({
+    // deno-lint-ignore no-explicit-any
+    adminSupabase: client as any,
+    zipBuffer,
+    submissionId: 42,
+    classId: 7,
+    profileId: "profile-abc",
+    groupId: null
+  });
+
+  assertEquals(insertedFiles.length, 2);
+
+  const binRow = insertedFiles.find((r) => r.name === "module-01/mystery");
+  assert(binRow, "the executable should still be ingested, as a binary");
+  assertEquals(binRow!.is_binary, true);
+  assertEquals(binRow!.contents, null);
+  // No extension to map, so the generic type.
+  assertEquals(binRow!.mime_type, "application/octet-stream");
+  assertEquals(binRow!.storage_key, "classes/7/profiles/profile-abc/submissions/42/files/module-01/mystery");
+  assertEquals(binRow!.file_size, ELF_BYTES.length);
+
+  assertEquals(storageUploads.length, 1);
+  assertEquals(storageUploads[0].key, "classes/7/profiles/profile-abc/submissions/42/files/module-01/mystery");
+  assertEquals(storageUploads[0].size, ELF_BYTES.length);
+
+  // The source next to it is unaffected.
+  const srcRow = insertedFiles.find((r) => r.name === "module-01/mystery.c");
+  assertEquals(srcRow!.is_binary, false);
+  assertEquals(srcRow!.contents, "int main(void) { return 0; }\n");
+
+  // The actual failure condition: nothing carrying a NUL reaches `contents`.
+  // PostgREST would serialize it as a NUL escape, which Postgres refuses to
+  // convert to text.
+  for (const row of insertedFiles) {
+    assert(!row.contents?.includes("\0"), `row ${row.name} must not carry a NUL in contents`);
+  }
+
+  // Hashing is over raw bytes and so is unchanged by the classification.
+  assertEquals(
+    result.combinedHash,
+    combinedHash({
+      "module-01/mystery.c": sha256Hex(Buffer.from("int main(void) { return 0; }\n", "utf-8")),
+      "module-01/mystery": sha256Hex(Buffer.from(ELF_BYTES))
+    })
+  );
+});
+
+// The other half of the contract: plenty of legitimate source files carry no
+// extension, and misrouting them to storage would drop them out of the code
+// viewer entirely. Only the bytes decide.
+Deno.test("ingestSubmissionFilesFromZip: extensionless TEXT files stay inline", async () => {
+  const makefile = "all:\n\tgcc -o mystery mystery.c\n";
+  const zipBuffer = await buildZip({ Makefile: makefile, LICENSE: "MIT\n" });
+  const { client, insertedFiles, storageUploads } = makeFakeSupabase();
+
+  await ingestSubmissionFilesFromZip({
+    // deno-lint-ignore no-explicit-any
+    adminSupabase: client as any,
+    zipBuffer,
+    submissionId: 1,
+    classId: 1,
+    profileId: "p",
+    groupId: null
+  });
+
+  assertEquals(storageUploads.length, 0);
+  assertEquals(insertedFiles.length, 2);
+  for (const row of insertedFiles) {
+    assertEquals(row.is_binary, false);
+    assertEquals(row.storage_key, undefined);
+  }
+  assertEquals(insertedFiles.find((r) => r.name === "Makefile")!.contents, makefile);
+});
+
+// The PR base-tree side of the same classification. Its output is written to the
+// jsonb `pr_base_tree_cache.files`, which rejects a NUL exactly as
+// `submission_files.contents` does — and the head side now routes these to
+// storage, so keeping one here as pseudo-text would render as a whole-file
+// deletion in the diff.
+Deno.test("collectTextFilesFromZipBuffer: skips extensionless binaries, keeps extensionless text", async () => {
+  const zipBuffer = await buildZip({
+    "module-01/mystery.c": "int main(void) { return 0; }\n",
+    "module-01/mystery": ELF_BYTES,
+    Makefile: "all:\n",
+    "assets/logo.png": PNG_BYTES
+  });
+
+  const files = await collectTextFilesFromZipBuffer(zipBuffer);
+
+  assertEquals(Object.keys(files).sort(), ["Makefile", "module-01/mystery.c"]);
+  for (const [name, contents] of Object.entries(files)) {
+    assert(!contents.includes("\0"), `${name} must not carry a NUL`);
+  }
+});
+
+// ---- Forgejo download --------------------------------------------------------
+
+const FORGEJO = { url: "https://git.example.edu", authorization: "Basic eA==", authSourceId: 3 };
+
+/** Runs `fn` with fetch answering `respond`, and returns the URLs it was asked for. */
+async function withFetch(respond: (url: string) => Response, fn: () => Promise<void>): Promise<string[]> {
+  const realFetch = globalThis.fetch;
+  const urls: string[] = [];
+  globalThis.fetch = ((input: string | URL | Request) => {
+    urls.push(String(input));
+    return Promise.resolve(respond(String(input)));
+  }) as typeof fetch;
+  try {
+    await fn();
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  return urls;
+}
+
+Deno.test("ingestSubmissionFilesFromRepo: a Forgejo repository is read from its own archive at the sha", async () => {
+  // Forgejo's archive has one top-level directory named after the repository, like GitHub's zipball.
+  const zip = await buildZip({ "src/Main.java": TEXT_CONTENTS, "img/logo.png": PNG_BYTES }, "hw1-alex");
+  const { client, insertedFiles, storageUploads } = makeFakeSupabase();
+  let result: Awaited<ReturnType<typeof ingestSubmissionFilesFromRepo>> | undefined;
+  const urls = await withFetch(
+    () => new Response(new Uint8Array(zip), { status: 200 }),
+    async () => {
+      result = await ingestSubmissionFilesFromRepo({
+        // deno-lint-ignore no-explicit-any
+        adminSupabase: client as any,
+        submissionId: 9,
+        classId: 10,
+        profileId: "student-profile",
+        groupId: null,
+        repo: "cs101/hw1-alex",
+        sha: "d9eb975102fb245857b4b4f7165062854958d9bf",
+        gitProvider: "forgejo",
+        forgejo: FORGEJO
+      });
+    }
+  );
+  assertEquals(urls, [
+    "https://git.example.edu/api/v1/repos/cs101/hw1-alex/archive/d9eb975102fb245857b4b4f7165062854958d9bf.zip"
+  ]);
+  assertEquals(
+    insertedFiles.map((f) => [f.name, f.is_binary]),
+    [
+      ["src/Main.java", false],
+      ["img/logo.png", true]
+    ]
+  );
+  assertEquals(storageUploads.length, 1);
+  assertEquals(
+    result?.combinedHash,
+    combinedHash({
+      "src/Main.java": sha256Hex(Buffer.from(TEXT_CONTENTS, "utf-8")),
+      "img/logo.png": sha256Hex(PNG_BYTES)
+    })
+  );
+});
+
+Deno.test("ingestSubmissionFilesFromRepo: an oversized Forgejo archive is the usual too-large rejection", async () => {
+  // Past the limit without holding it: the same 1 MB chunk, over and over, until the reader stops. The
+  // limit is the module's own, read from MAX_SUBMISSION_ZIP_MB at import, so a shell that sets it
+  // doesn't break the test.
+  const chunk = new Uint8Array(1024 * 1024);
+  let pulled = 0;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      pulled++;
+      controller.enqueue(chunk);
+    }
+  });
+  const { client, insertedFiles } = makeFakeSupabase();
+  await withFetch(
+    () => new Response(body, { status: 200 }),
+    async () => {
+      const error = await assertRejects(
+        () =>
+          ingestSubmissionFilesFromRepo({
+            // deno-lint-ignore no-explicit-any
+            adminSupabase: client as any,
+            submissionId: 9,
+            classId: 10,
+            profileId: "student-profile",
+            groupId: null,
+            repo: "cs101/hw1-alex",
+            sha: "d9eb975",
+            gitProvider: "forgejo",
+            forgejo: FORGEJO
+          }),
+        SubmissionTooLargeError
+      );
+      assertEquals(error.kind, "download");
+      assertEquals(error.limitMb, MAX_SUBMISSION_ZIP_MB);
+      assert(error.observedMb > MAX_SUBMISSION_ZIP_MB, String(error.observedMb));
+    }
+  );
+  assert(pulled < MAX_SUBMISSION_ZIP_MB + 10, `read ${pulled} chunks`);
+  assertEquals(insertedFiles, []);
+});
+
+Deno.test(
+  "ingestSubmissionFilesFromRepo: a Forgejo repository without Forgejo settings fails before any request",
+  async () => {
+    const { client } = makeFakeSupabase();
+    const urls = await withFetch(
+      () => new Response("unexpected", { status: 500 }),
+      async () => {
+        await assertRejects(
+          () =>
+            ingestSubmissionFilesFromRepo({
+              // deno-lint-ignore no-explicit-any
+              adminSupabase: client as any,
+              submissionId: 9,
+              classId: 10,
+              profileId: "student-profile",
+              groupId: null,
+              repo: "cs101/hw1-alex",
+              sha: "d9eb975",
+              gitProvider: "forgejo",
+              forgejo: null
+            }),
+          ForgejoIngestionNotConfiguredError
+        );
+      }
+    );
+    assertEquals(urls, []);
+  }
+);
+
+Deno.test("ingestSubmissionFilesFromRepo: an archive error status fails the ingestion", async () => {
+  const { client } = makeFakeSupabase();
+  await withFetch(
+    () => new Response("Not Found", { status: 404 }),
+    async () => {
+      await assertRejects(
+        () =>
+          ingestSubmissionFilesFromRepo({
+            // deno-lint-ignore no-explicit-any
+            adminSupabase: client as any,
+            submissionId: 9,
+            classId: 10,
+            profileId: "student-profile",
+            groupId: null,
+            repo: "cs101/hw1-alex",
+            sha: "d9eb975",
+            gitProvider: "forgejo",
+            forgejo: FORGEJO
+          }),
+        Error,
+        "archive download failed: 404"
+      );
+    }
+  );
+});

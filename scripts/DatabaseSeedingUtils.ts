@@ -38,6 +38,7 @@ import {
 import {
   createClass,
   createUserInClass,
+  autoGroupClassGradebook,
   supabase,
   TEST_HANDOUT_REPO,
   type TestingUser
@@ -49,6 +50,8 @@ import {
   TEAM_COLLABORATION_SURVEY
 } from "@/tests/fixtures/teamCollaborationSurvey";
 import type { QuestionAnalyticsConfig, SurveyAnalyticsConfig } from "@/types/survey-analytics";
+import { SURVEYJS_TEMPLATES } from "./surveyTemplates";
+import { seedExams, validateExamConfig, type ExamConfig } from "./ExamSeeding";
 
 // Ensure crypto is available globally for Node.js environments
 if (typeof globalThis.crypto === "undefined") {
@@ -128,7 +131,13 @@ export interface SeedingConfiguration {
   helpRequestConfig?: HelpRequestConfig;
   discussionConfig?: DiscussionConfig;
   surveyConfig?: SurveyConfig;
+  /** Exam and quiz assignments (see examTemplates.ts). Omit to seed none. */
+  examConfig?: ExamConfig;
   gradingScheme?: "current" | "specification";
+  /** Plant the extra gradebook columns that exercise column groups, first written for the CS 4535
+   * column-groups assignment (see createColumnGroupFixtures). Off everywhere except the `cs4535`
+   * template. */
+  columnGroupFixtures?: boolean;
   className?: string;
   recycleUsers?: boolean; // Whether to recycle existing users with @pawtograder.net emails
   /** Fixed e-mail addresses pinned to the first user of each role created
@@ -295,398 +304,8 @@ const GENERAL_DISCUSSION_TOPICS = [
   "General Discussion"
 ];
 
-// SurveyJS survey templates for realistic data
-const SURVEYJS_TEMPLATES = {
-  courseExperience: {
-    title: "Course Experience Survey",
-    description: "Help us improve the course by sharing your overall experience.",
-    pages: [
-      {
-        name: "page1",
-        elements: [
-          {
-            type: "rating",
-            name: "overall_quality",
-            title: "How would you rate the overall quality of this course?",
-            rateMin: 1,
-            rateMax: 5,
-            minRateDescription: "Poor",
-            maxRateDescription: "Excellent",
-            isRequired: true
-          },
-          {
-            type: "rating",
-            name: "organization",
-            title: "The course material was well-organized and easy to follow.",
-            rateMin: 1,
-            rateMax: 5,
-            minRateDescription: "Strongly Disagree",
-            maxRateDescription: "Strongly Agree",
-            isRequired: true
-          },
-          {
-            type: "comment",
-            name: "most_valuable",
-            title: "What did you find most valuable about this course?",
-            placeholder: "Please share your thoughts...",
-            rows: 4
-          },
-          {
-            type: "comment",
-            name: "suggestions",
-            title: "What suggestions do you have for improving this course?",
-            placeholder: "Your feedback helps us improve...",
-            rows: 4
-          }
-        ]
-      }
-    ]
-  },
-
-  instructorFeedback: {
-    title: "Instructor Feedback Survey",
-    description: "Provide feedback on instruction and course delivery.",
-    pages: [
-      {
-        name: "page1",
-        elements: [
-          {
-            type: "rating",
-            name: "clarity",
-            title: "The instructor explained concepts clearly.",
-            rateMin: 1,
-            rateMax: 5,
-            minRateDescription: "Strongly Disagree",
-            maxRateDescription: "Strongly Agree",
-            isRequired: true
-          },
-          {
-            type: "rating",
-            name: "responsiveness",
-            title: "The instructor was responsive to student questions.",
-            rateMin: 1,
-            rateMax: 5,
-            minRateDescription: "Strongly Disagree",
-            maxRateDescription: "Strongly Agree",
-            isRequired: true
-          },
-          {
-            type: "radiogroup",
-            name: "office_hours",
-            title: "How often did you attend office hours?",
-            choices: ["Never", "Rarely", "Sometimes", "Often", "Very Often"],
-            isRequired: true
-          },
-          {
-            type: "comment",
-            name: "instructor_comments",
-            title: "Additional comments about the instructor:",
-            rows: 3
-          }
-        ]
-      }
-    ]
-  },
-
-  assignmentFeedback: {
-    title: "Assignment Feedback Survey",
-    description: "Share your thoughts on the course assignments and projects.",
-    pages: [
-      {
-        name: "page1",
-        elements: [
-          {
-            type: "rating",
-            name: "difficulty",
-            title: "The assignments were appropriate for the course level.",
-            rateMin: 1,
-            rateMax: 5,
-            minRateDescription: "Too Easy",
-            maxRateDescription: "Too Hard",
-            isRequired: true
-          },
-          {
-            type: "checkbox",
-            name: "helpful_types",
-            title: "Which types of assignments did you find most helpful? (Select all that apply)",
-            choices: [
-              "Programming projects",
-              "Written problem sets",
-              "Lab exercises",
-              "Group projects",
-              "Reading assignments"
-            ],
-            isRequired: true
-          },
-          {
-            type: "rating",
-            name: "workload",
-            title: "The workload was manageable.",
-            rateMin: 1,
-            rateMax: 5,
-            minRateDescription: "Strongly Disagree",
-            maxRateDescription: "Strongly Agree"
-          },
-          {
-            type: "comment",
-            name: "assignment_suggestions",
-            title: "Do you have any suggestions for future assignments?",
-            placeholder: "Optional feedback...",
-            rows: 3
-          }
-        ]
-      }
-    ]
-  },
-
-  midtermCheckIn: {
-    title: "Midterm Check-in Survey",
-    description: "Quick check-in to see how you're doing halfway through the semester.",
-    pages: [
-      {
-        name: "page1",
-        elements: [
-          {
-            type: "rating",
-            name: "confidence",
-            title: "How confident do you feel about the material covered so far?",
-            rateMin: 1,
-            rateMax: 5,
-            minRateDescription: "Not Confident",
-            maxRateDescription: "Very Confident",
-            isRequired: true
-          },
-          {
-            type: "rating",
-            name: "pace",
-            title: "The pace of the course is:",
-            rateMin: 1,
-            rateMax: 5,
-            minRateDescription: "Too Slow",
-            maxRateDescription: "Too Fast",
-            isRequired: true
-          },
-          {
-            type: "checkbox",
-            name: "study_resources",
-            title: "What resources have you been using to study? (Select all that apply)",
-            choices: [
-              "Lecture notes",
-              "Textbook",
-              "Online tutorials",
-              "Study groups",
-              "Office hours",
-              "Discussion forums"
-            ]
-          },
-          {
-            type: "text",
-            name: "review_topic",
-            title: "What topic would you like more review on?",
-            placeholder: "e.g., recursion, data structures..."
-          },
-          {
-            type: "boolean",
-            name: "need_help",
-            title: "Do you feel you need additional support or tutoring?",
-            isRequired: true
-          }
-        ]
-      }
-    ]
-  },
-
-  weeklyReflection: {
-    title: "Weekly Reflection",
-    description: "A quick reflection on this week's material.",
-    pages: [
-      {
-        name: "page1",
-        elements: [
-          {
-            type: "rating",
-            name: "understanding",
-            title: "How well do you understand this week's material?",
-            rateMin: 1,
-            rateMax: 5,
-            minRateDescription: "Not at all",
-            maxRateDescription: "Very well",
-            isRequired: true
-          },
-          {
-            type: "rating",
-            name: "time_spent",
-            title: "Approximately how many hours did you spend on coursework this week?",
-            rateMin: 0,
-            rateMax: 20,
-            rateStep: 2,
-            displayMode: "buttons"
-          },
-          {
-            type: "text",
-            name: "clearest_concept",
-            title: "What concept was clearest to you this week?"
-          },
-          {
-            type: "text",
-            name: "confusing_concept",
-            title: "What concept was most confusing?"
-          },
-          {
-            type: "comment",
-            name: "questions",
-            title: "Any questions or concerns?",
-            rows: 3
-          }
-        ]
-      }
-    ]
-  },
-
-  labFeedback: {
-    title: "Lab Session Feedback",
-    description: "Tell us about your experience in today's lab.",
-    pages: [
-      {
-        name: "page1",
-        elements: [
-          {
-            type: "rating",
-            name: "lab_helpful",
-            title: "How helpful was today's lab session?",
-            rateMin: 1,
-            rateMax: 5,
-            minRateDescription: "Not helpful",
-            maxRateDescription: "Very helpful",
-            isRequired: true
-          },
-          {
-            type: "radiogroup",
-            name: "completion",
-            title: "Did you complete the lab exercises?",
-            choices: ["Yes, completed all", "Mostly completed", "About half", "Less than half", "Did not complete"],
-            isRequired: true
-          },
-          {
-            type: "rating",
-            name: "ta_helpful",
-            title: "The TA/lab instructor was helpful.",
-            rateMin: 1,
-            rateMax: 5,
-            minRateDescription: "Strongly Disagree",
-            maxRateDescription: "Strongly Agree"
-          },
-          {
-            type: "comment",
-            name: "lab_comments",
-            title: "Additional feedback about the lab:",
-            rows: 3
-          }
-        ]
-      }
-    ]
-  },
-
-  peerFeedback: {
-    title: "Peer Feedback Survey",
-    description: "Provide constructive feedback about your team member's contributions and collaboration.",
-    pages: [
-      {
-        name: "page1",
-        elements: [
-          {
-            type: "rating",
-            name: "contribution",
-            title: "How would you rate this team member's overall contribution to the project?",
-            rateMin: 1,
-            rateMax: 5,
-            minRateDescription: "Minimal",
-            maxRateDescription: "Exceptional",
-            isRequired: true
-          },
-          {
-            type: "rating",
-            name: "communication",
-            title: "This team member communicated effectively with the group.",
-            rateMin: 1,
-            rateMax: 5,
-            minRateDescription: "Strongly Disagree",
-            maxRateDescription: "Strongly Agree",
-            isRequired: true
-          },
-          {
-            type: "rating",
-            name: "reliability",
-            title: "This team member completed their assigned tasks on time.",
-            rateMin: 1,
-            rateMax: 5,
-            minRateDescription: "Strongly Disagree",
-            maxRateDescription: "Strongly Agree",
-            isRequired: true
-          },
-          {
-            type: "rating",
-            name: "collaboration",
-            title: "This team member was collaborative and supportive of others.",
-            rateMin: 1,
-            rateMax: 5,
-            minRateDescription: "Strongly Disagree",
-            maxRateDescription: "Strongly Agree",
-            isRequired: true
-          },
-          {
-            type: "rating",
-            name: "quality",
-            title: "The quality of work produced by this team member was:",
-            rateMin: 1,
-            rateMax: 5,
-            minRateDescription: "Poor",
-            maxRateDescription: "Excellent",
-            isRequired: true
-          },
-          {
-            type: "checkbox",
-            name: "strengths",
-            title: "What were this team member's strengths? (Select all that apply)",
-            choices: [
-              "Technical skills",
-              "Problem-solving",
-              "Communication",
-              "Leadership",
-              "Time management",
-              "Creativity",
-              "Attention to detail",
-              "Helping others"
-            ]
-          },
-          {
-            type: "comment",
-            name: "positive_feedback",
-            title: "What did this team member do well?",
-            placeholder: "Share specific examples of positive contributions...",
-            rows: 3
-          },
-          {
-            type: "comment",
-            name: "improvement_areas",
-            title: "What could this team member improve on?",
-            placeholder: "Provide constructive suggestions for improvement...",
-            rows: 3
-          },
-          {
-            type: "comment",
-            name: "additional_comments",
-            title: "Any additional comments?",
-            placeholder: "Optional...",
-            rows: 3
-          }
-        ]
-      }
-    ]
-  },
-
-  teamCollaboration: TEAM_COLLABORATION_SURVEY
-};
+// SurveyJS survey templates live in ./surveyTemplates so they can be read without a DB env.
+export { SURVEYJS_TEMPLATES };
 
 /**
  * Build a complete analytics_config for an arbitrary SurveyJS template by walking
@@ -1664,6 +1283,12 @@ export class DatabaseSeeder {
     return this;
   }
 
+  /** Enable the CS 4535 column-groups gradebook fixtures. See createColumnGroupFixtures. */
+  withColumnGroupFixtures(enabled: boolean): this {
+    this.config.columnGroupFixtures = enabled;
+    return this;
+  }
+
   withClassName(name: string): this {
     this.config.className = name;
     return this;
@@ -1688,6 +1313,13 @@ export class DatabaseSeeder {
 
   withSurveys(config: SurveyConfig): this {
     this.config.surveyConfig = config;
+    return this;
+  }
+
+  withExams(config: ExamConfig): this {
+    // Validate here, not in seedExams, so a bad config fails before the class is created.
+    validateExamConfig(config);
+    this.config.examConfig = config;
     return this;
   }
 
@@ -1812,7 +1444,9 @@ export class DatabaseSeeder {
       helpRequestConfig: this.config.helpRequestConfig,
       discussionConfig: this.config.discussionConfig,
       surveyConfig: this.config.surveyConfig,
+      examConfig: this.config.examConfig,
       gradingScheme: this.config.gradingScheme || "current",
+      columnGroupFixtures: this.config.columnGroupFixtures === true,
       className: this.config.className || "Test Class",
       recycleUsers: this.config.recycleUsers !== false, // Default to true unless explicitly disabled
       fixedUsers: this.config.fixedUsers,
@@ -2088,6 +1722,7 @@ export class DatabaseSeeder {
 
       // Create gradebook columns
       await this.createGradebookColumns(config, class_id, students, assignments);
+      await autoGroupClassGradebook(class_id);
 
       // Create help requests if configured
       if (config.helpRequestConfig) {
@@ -2097,6 +1732,14 @@ export class DatabaseSeeder {
       // Create surveys if configured
       if (config.surveyConfig) {
         await this.createSurveys(config.surveyConfig, class_id, students, instructors, assignments);
+      }
+
+      // Exams and quizzes are their own assignments, with their own submissions and grading.
+      if (config.examConfig) {
+        const exams = await seedExams({ classId: class_id, students, graders, instructors }, config.examConfig);
+        for (const exam of exams.assignments) {
+          console.log(`   ${exam.title} [${exam.type}]: assignment ${exam.id}, ${exam.submissions} submissions`);
+        }
       }
 
       // Display final summary
@@ -5275,6 +4918,10 @@ export class DatabaseSeeder {
     } else {
       await this.createCurrentGradingColumns(class_id, students, config.numManualGradedColumns || 0);
     }
+
+    if (config.columnGroupFixtures) {
+      await this.createColumnGroupFixtures(class_id, students);
+    }
   }
 
   // Helper method to create specification grading scheme columns
@@ -5482,6 +5129,237 @@ final;`,
     }
 
     console.log(`   ✓ Created specification grading scheme with ${skillColumns.length} skills and aggregate columns`);
+  }
+
+  /**
+   * Extra gradebook columns that exercise column groups. They began as the gradebook for the
+   * CS 4535 "gradebook column groups" onboarding assignment, written when grouping was derived at
+   * render time from the slug prefix plus a contiguity check on sort_order. Groups are now stored
+   * (gradebook_column_groups, docs/adr/gradebook-column-groups-and-topics.md), and seed() runs the
+   * same auto-group a course gets when an instructor turns groups on. So a seeded class shows the
+   * stored groups with the auto-group corrections applied: the quiz-3 hole no longer splits the
+   * quizzes, and "Ai" becomes "AI Usage Logs". Turn the gradebook-column-groups feature off for
+   * the class to see the slug-guessed layout these columns were designed to break.
+   *
+   * The stock templates show neither real groups nor the heuristic going wrong.
+   * createAssignments alternates labs and non-labs, so `assignment-lab-*` and
+   * `assignment-assignment-*` columns interleave and each one lands in
+   * a group of one; `skill-*` is the only multi-column group a seeded gradebook has ever had.
+   *
+   * What this adds:
+   *   - exam-1..3        a third real family, so there is something worth collapsing
+   *   - quiz-1,2,4,5     a family with a hole in sort_order where quiz-3 used to be. The slug
+   *                      heuristic renders it as two groups, both titled "Quiz"
+   *   - attendance       no "-" in the slug, so it is its own group of one
+   *   - ai-usage-log-*   a family the heuristic titles "Ai"
+   *   - assignment-final two slug parts, so it misses the assignment special case (which wants
+   *                      three) and files under "Assignment" rather than "Final"
+   *
+   * It then renumbers sort_order across the whole gradebook. The layout has to be identical on
+   * every run, because the assignment is graded on a backfill and a backfill can't be checked
+   * against a gradebook that reshuffles (the SQL harnesses in tests/manual pin the same layout);
+   * the renumber is also what clusters the lab and
+   * assignment columns the assignment trigger created interleaved.
+   *
+   * quiz-3 is created and then deleted the same way the gradebook UI deletes a column (scores
+   * first, then the column) rather than being skipped, so the hole in sort_order is one the
+   * product can actually produce. Nothing here is a column an instructor couldn't have made.
+   */
+  private async createColumnGroupFixtures(class_id: number, students: TestingUser[]) {
+    console.log("   Creating column-group fixtures (CS 4535 onboarding assignment)...");
+
+    const scoreTargets: Array<{ id: number; averageScore: number; maxScore: number }> = [];
+
+    for (const i of [1, 2, 3]) {
+      const col = await this.createGradebookColumn({
+        class_id,
+        name: `Exam ${i}`,
+        description: `Exam ${i}, graded on paper and entered by hand`,
+        slug: `exam-${i}`,
+        max_score: 100
+      });
+      scoreTargets.push({ id: col.id, averageScore: 78, maxScore: 100 });
+    }
+
+    // quiz-3 exists for now; it is deleted below to leave the gap in sort_order.
+    for (const i of [1, 2, 3, 4, 5]) {
+      await this.createGradebookColumn({
+        class_id,
+        name: `Quiz ${i}`,
+        description: `Weekly quiz ${i}`,
+        slug: `quiz-${i}`,
+        max_score: 10
+      });
+    }
+
+    const attendance = await this.createGradebookColumn({
+      class_id,
+      name: "Attendance",
+      description: "Share of class sessions attended",
+      slug: "attendance",
+      max_score: 25
+    });
+    scoreTargets.push({ id: attendance.id, averageScore: 21, maxScore: 25 });
+
+    for (const i of [1, 2]) {
+      const col = await this.createGradebookColumn({
+        class_id,
+        name: `AI Usage Log ${i}`,
+        description: `Reflection on agent use for milestone ${i}`,
+        slug: `ai-usage-log-${i}`,
+        max_score: 5
+      });
+      scoreTargets.push({ id: col.id, averageScore: 4.2, maxScore: 5 });
+    }
+
+    const finalProject = await this.createGradebookColumn({
+      class_id,
+      name: "Final Project",
+      description: "Team project, graded from the studio rubric",
+      slug: "assignment-final",
+      max_score: 100
+    });
+    scoreTargets.push({ id: finalProject.id, averageScore: 83, maxScore: 100 });
+
+    await this.renumberGradebookColumnsForGrouping(class_id);
+    await this.deleteGradebookColumnBySlug(class_id, "quiz-3");
+
+    // Quiz scores are set after the delete so quiz-3 never gets any (the delete path has to
+    // clear gradebook_column_students first, and there is no reason to make it do more work).
+    const { data: quizColumns } = await supabase
+      .from("gradebook_columns")
+      .select("id")
+      .eq("class_id", class_id)
+      .like("slug", "quiz-%");
+    for (const col of quizColumns ?? []) {
+      scoreTargets.push({ id: col.id, averageScore: 8, maxScore: 10 });
+    }
+
+    for (const target of scoreTargets) {
+      await this.setGradebookColumnScores({
+        class_id,
+        gradebook_column_id: target.id,
+        students,
+        averageScore: target.averageScore,
+        standardDeviation: target.maxScore / 8,
+        maxScore: target.maxScore
+      });
+    }
+
+    const { data: layout } = await supabase
+      .from("gradebook_columns")
+      .select("slug, sort_order")
+      .eq("class_id", class_id)
+      .order("sort_order", { ascending: true });
+    console.log(`   ✓ Column-group fixtures in place. Layout (${layout?.length ?? 0} columns):`);
+    console.log(`     ${(layout ?? []).map((c) => `${c.sort_order}:${c.slug}`).join(" ")}`);
+  }
+
+  /**
+   * Give every column in a class a deterministic sort_order, grouping each slug family together.
+   *
+   * Assignment-backed columns arrive in whatever order createAssignments made them, which
+   * interleaves labs and homework, and the columns the grading-scheme helpers add carry
+   * hard-coded sort_orders that collide with those. The result is stable within one run and
+   * different across runs, which is no use to an assignment graded on a backfill.
+   *
+   * The rewrite goes one column at a time rather than in bulk because
+   * gradebook_columns_enforce_sort_order treats an UPDATE of sort_order as a move: it opens a
+   * slot at the target and closes the gap left behind. Placing columns in order means each one
+   * moves down into a position below every column already placed, which is the case that
+   * trigger handles correctly.
+   */
+  private async renumberGradebookColumnsForGrouping(class_id: number) {
+    const { data: columns, error } = await supabase
+      .from("gradebook_columns")
+      .select("id, slug, sort_order")
+      .eq("class_id", class_id);
+    if (error || !columns) {
+      throw new Error(`Failed to read gradebook columns for class ${class_id}: ${error?.message}`);
+    }
+
+    // Families in the left-to-right order an instructor would read them. Anything unmatched
+    // (code-walk columns, say) sorts to the end and keeps its relative order.
+    const families: Array<(slug: string) => boolean> = [
+      (slug) => /^assignment-lab-\d+$/.test(slug),
+      (slug) => /^assignment-assignment-\d+$/.test(slug),
+      (slug) => /^exam-\d+$/.test(slug),
+      (slug) => /^quiz-\d+$/.test(slug),
+      (slug) => /^skill-\d+$/.test(slug),
+      (slug) => ["meets-expectations", "approaching-expectations", "does-not-meet-expectations"].includes(slug),
+      (slug) => ["average.hw", "labs-drop-lowest", "total-labs"].includes(slug),
+      (slug) => ["curve-adjustment", "midterm-standing"].includes(slug),
+      (slug) => slug === "attendance",
+      (slug) => /^ai-usage-log-\d+$/.test(slug),
+      (slug) => slug === "assignment-final",
+      (slug) => slug === "final"
+    ];
+    const familyRank = (slug: string) => {
+      const index = families.findIndex((matches) => matches(slug));
+      return index === -1 ? families.length : index;
+    };
+    const trailingNumber = (slug: string) => {
+      const match = slug.match(/-(\d+)$/);
+      return match ? Number(match[1]) : Number.MAX_SAFE_INTEGER;
+    };
+
+    const ordered = [...columns].sort((a, b) => {
+      const slugA = a.slug ?? "";
+      const slugB = b.slug ?? "";
+      return (
+        familyRank(slugA) - familyRank(slugB) ||
+        trailingNumber(slugA) - trailingNumber(slugB) ||
+        (a.sort_order ?? 0) - (b.sort_order ?? 0) ||
+        a.id - b.id
+      );
+    });
+
+    for (const [position, column] of ordered.entries()) {
+      const { data: current } = await supabase
+        .from("gradebook_columns")
+        .select("sort_order")
+        .eq("id", column.id)
+        .single();
+      if (current?.sort_order === position) continue;
+      const { error: updateError } = await supabase
+        .from("gradebook_columns")
+        .update({ sort_order: position })
+        .eq("id", column.id);
+      if (updateError) {
+        throw new Error(`Failed to set sort_order ${position} on column ${column.slug}: ${updateError.message}`);
+      }
+    }
+  }
+
+  /**
+   * Delete one column the way the gradebook UI does it: clear the per-student score rows the
+   * insert trigger created, then the column itself. Nothing closes the hole this leaves in
+   * sort_order, which is the point — that hole is what fragments the group after it.
+   */
+  private async deleteGradebookColumnBySlug(class_id: number, slug: string) {
+    const { data: column, error } = await supabase
+      .from("gradebook_columns")
+      .select("id")
+      .eq("class_id", class_id)
+      .eq("slug", slug)
+      .single();
+    if (error || !column) {
+      throw new Error(`Cannot delete gradebook column ${slug} in class ${class_id}: ${error?.message}`);
+    }
+
+    const { error: scoresError } = await supabase
+      .from("gradebook_column_students")
+      .delete()
+      .eq("gradebook_column_id", column.id);
+    if (scoresError) {
+      throw new Error(`Failed to clear scores for gradebook column ${slug}: ${scoresError.message}`);
+    }
+
+    const { error: deleteError } = await supabase.from("gradebook_columns").delete().eq("id", column.id);
+    if (deleteError) {
+      throw new Error(`Failed to delete gradebook column ${slug}: ${deleteError.message}`);
+    }
+    console.log(`   ✓ Deleted ${slug}, leaving a gap in sort_order`);
   }
 
   // Helper method to create current grading scheme columns

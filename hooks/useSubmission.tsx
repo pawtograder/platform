@@ -8,10 +8,10 @@ import {
   useReferencingRubricChecks,
   useRubrics
 } from "@/hooks/useAssignment";
-import { useClassProfiles, useIsReadOnly } from "@/hooks/useClassProfiles";
+import { useCapabilityOnceLoaded, useClassProfiles, useIsReadOnly } from "@/hooks/useClassProfiles";
 import { useCourseController } from "@/hooks/useCourseController";
 import { ClassRealTimeController } from "@/lib/ClassRealTimeController";
-import TableController, { PossiblyTentativeResult } from "@/lib/TableController";
+import TableController, { fetchPostgrestAllPages, PossiblyTentativeResult } from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
 import {
   HydratedRubricPart,
@@ -34,6 +34,8 @@ import { SupabaseClient } from "@supabase/supabase-js";
 import { useParams } from "next/navigation";
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { SubmissionReviewProvider } from "./useSubmissionReview";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
 
 class SubmissionController {
   private _submission?: SubmissionWithGraderResultsAndFiles;
@@ -532,32 +534,60 @@ function SubmissionControllerCreator({
   }
   const submissionController = ctx.submissionController;
 
-  // Single comprehensive query to load all data upfront
-  const { query } = useShow<SubmissionWithGraderResultsAndFiles>({
+  // Submission row plus grader results and artifacts. submission_files is loaded separately below:
+  // an embedded `submission_files(*)` is silently capped at PostgREST's max_rows (1000), which
+  // truncated the file tree (and the PR base→head diff) for large repositories.
+  const { query } = useShow<Omit<SubmissionWithGraderResultsAndFiles, "submission_files">>({
     resource: "submissions",
     id: submission_id,
     meta: {
       select: `
         *,
-        submission_files(*),
         grader_results!grader_results_submission_id_fkey(*, grader_result_tests(*), grader_result_output(*)),
         submission_artifacts(*)
       `.trim()
     }
   });
 
+  const [submissionFiles, setSubmissionFiles] = useState<SubmissionWithGraderResultsAndFiles["submission_files"]>();
+  // The raw error, wrapped so a rejection with a falsy value (undefined, an empty string) still
+  // toasts. The message is built where it is shown, with the viewer's role.
+  const [filesError, setFilesError] = useState<{ error: unknown } | null>(null);
+  const errorRole = useViewerErrorRole();
+  useEffect(() => {
+    let cancelled = false;
+    setSubmissionFiles(undefined);
+    setFilesError(null);
+    fetchPostgrestAllPages<SubmissionWithGraderResultsAndFiles["submission_files"][number]>(
+      createClient().from("submission_files").select("*").eq("submission_id", submission_id),
+      [{ column: "id" }],
+      { isCancelled: () => cancelled }
+    )
+      .then((rows) => {
+        if (!cancelled) setSubmissionFiles(rows);
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        // Don't block the whole submission view on the files: surface the error and show none.
+        setFilesError({ error: e });
+        setSubmissionFiles([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [submission_id]);
+
   // Set up live subscriptions with proper event handling
   // We need these enabled to receive live events, but we'll ignore the initial data since we already loaded it
   const [liveSubscriptionsReady, setLiveSubscriptionsReady] = useState(false);
 
-  // Process the main query data once it's loaded
+  // Process the main query data once it and the files are loaded
   useEffect(() => {
-    if (query.data?.data && !query.isLoading) {
-      const data = query.data.data;
-      submissionController.submission = data;
+    if (query.data?.data && !query.isLoading && submissionFiles) {
+      submissionController.submission = { ...query.data.data, submission_files: submissionFiles };
       setLiveSubscriptionsReady(true);
     }
-  }, [query.data, query.isLoading, submissionController]);
+  }, [query.data, query.isLoading, submissionFiles, submissionController]);
 
   // Set ready when everything is loaded
   useEffect(() => {
@@ -566,7 +596,16 @@ function SubmissionControllerCreator({
     }
   }, [query.isLoading, liveSubscriptionsReady, setReady]);
 
-  if (query.isLoading) {
+  useEffect(() => {
+    if (filesError) {
+      toaster.error({
+        title: "Error loading submission files",
+        description: getUserFacingErrorMessage(filesError.error, { role: errorRole })
+      });
+    }
+  }, [filesError, errorRole]);
+
+  if (query.isLoading || !submissionFiles) {
     return (
       <div className="fixed inset-0 w-full h-full flex justify-center items-center bg-white/80 z-[9999]">
         <Spinner />
@@ -930,20 +969,31 @@ export function useWritableSubmissionReviews(rubric_id?: number) {
   const assignments = useMyReviewAssignments(id);
 
   const { role } = useClassProfiles();
+  // #1010: staff write reviews by capability, as the comment and review policies decide. Until the
+  // capabilities load, use the old role rule (the same answer for the default roles), so a page
+  // that validates its URL against these reviews doesn't drop a review the viewer can write.
+  const isStaff = role.role === "instructor" || role.role === "grader";
+  const loadedCanRelease = useCapabilityOnceLoaded("release_grades");
+  const loadedCanGrade = useCapabilityOnceLoaded("grade_submissions");
+  const canReleaseGrades = loadedCanRelease ?? role.role === "instructor";
+  const canGradeSubmissions = loadedCanGrade ?? isStaff;
   const memoizedReviews = useMemo(() => {
     const writableRubrics: Rubric[] = [];
-    if (role.role === "instructor") {
-      writableRubrics.push(...rubrics);
-    }
-    if (role.role === "grader") {
-      writableRubrics.push(
-        ...rubrics.filter(
-          (r) =>
-            r.review_round === "grading-review" ||
-            r.review_round === "code-walk" ||
-            assignments.some((a) => a.rubric_id === r.id)
-        )
-      );
+    if (isStaff) {
+      if (canReleaseGrades) {
+        // release_grades: any review in the class.
+        writableRubrics.push(...rubrics);
+      } else {
+        // grade_submissions: the grading and code-walk reviews. Anyone on staff: reviews they are
+        // assigned to (the assignee policies don't need a capability).
+        writableRubrics.push(
+          ...rubrics.filter(
+            (r) =>
+              (canGradeSubmissions && (r.review_round === "grading-review" || r.review_round === "code-walk")) ||
+              assignments.some((a) => a.rubric_id === r.id)
+          )
+        );
+      }
     }
     if (role.role === "student") {
       writableRubrics.push(
@@ -954,13 +1004,13 @@ export function useWritableSubmissionReviews(rubric_id?: number) {
       (sr) =>
         writableRubrics.some((r) => r.id === sr.rubric_id) &&
         (rubric_id === undefined || sr.rubric_id === rubric_id) &&
-        (role.role === "instructor" || role.role == "grader" || !sr.completed_at)
+        (isStaff || !sr.completed_at)
     );
     //Make sure no duplicates by review id
     const uniqueReviews = ret?.filter((sr, index, self) => index === self.findIndex((t) => t.id === sr.id));
     // Sort by name
     uniqueReviews?.sort((a, b) => a.name.localeCompare(b.name));
     return uniqueReviews;
-  }, [role, rubrics, submissionReviews, assignments, rubric_id]);
+  }, [role, isStaff, canReleaseGrades, canGradeSubmissions, rubrics, submissionReviews, assignments, rubric_id]);
   return memoizedReviews;
 }

@@ -7,12 +7,21 @@ import { isLineComment, SubmissionFileCommentLink } from "@/components/ui/rubric
 import {
   useRegradeRequestsBySubmission,
   useRubricChecksByCriteria,
-  useRubricCriteriaByRubric
+  useRubricCriteriaByRubric,
+  useRubricParts
 } from "@/hooks/useAssignment";
 import { useClassProfiles, useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
 import { useShouldShowRubricCheck } from "@/hooks/useRubricVisibility";
 import { useRubricCheckInstances, useSubmission, useSubmissionReviewOrGradingReview } from "@/hooks/useSubmission";
 import { earnedPointsForCriterion, maxPointsForCriterion } from "@/lib/rubric/points";
+import {
+  commentInScope,
+  criterionScopeForTarget,
+  handGradingHeadline,
+  resolveHandGradingTarget,
+  scopedHandGradingTotals,
+  type CriterionScope
+} from "@/lib/rubric/perStudentGradingView";
 import type {
   HydratedRubricCheck,
   RegradeRequest,
@@ -23,6 +32,7 @@ import type {
   SubmissionComments,
   SubmissionFileComment
 } from "@/utils/supabase/DatabaseTypes";
+import { SpokenValue } from "@/components/ui/spoken-value";
 import { Badge, Box, Heading, HStack, Text, VStack } from "@chakra-ui/react";
 import { useEffect, useMemo, useState } from "react";
 
@@ -55,10 +65,15 @@ type CheckComment = {
   target_student_profile_id?: string | null;
 };
 
+// Stable default so a criterion whose scope isn't computed yet doesn't get a new object each render.
+const ALL_COMMENTS: CriterionScope = { kind: "all_comments" };
+
 // What a CheckRow reports up to its CriterionBlock.
 type CheckResolution = { visible: boolean; appliedSum: number };
 // What a CriterionBlock reports up to the section.
-type CriterionResolution = { visible: boolean; earned: number; max: number };
+// hasChecks: the criterion has at least one check, so the score SQL counts it (see
+// scopedHandGradingTotals).
+type CriterionResolution = { visible: boolean; earned: number; max: number; hasChecks: boolean };
 
 /**
  * Renders one applied check instance (a grader's comment): the check name, signed points, the
@@ -94,15 +109,27 @@ function AppliedCheckRow({
   return (
     <Box borderWidth="1px" borderColor="border.info" borderRadius="md" p={2} w="100%" fontSize="sm">
       <HStack justify="space-between" align="start" gap={2} flexWrap="wrap">
-        <Text fontWeight="semibold" color="fg.default" wordBreak="break-word">
+        <Text as="h5" fontWeight="semibold" color="fg.default" wordBreak="break-word">
           {check.name}
         </Text>
-        <Text fontWeight="semibold" color={isAdditive ? "green.600" : "red.600"} flexShrink={0}>
-          {signedPoints}
+        {/* {color}.fg tokens keep AA contrast in both light and dark modes (green/red.600 fail at 14px). */}
+        <Text fontWeight="semibold" color={isAdditive ? "green.fg" : "red.fg"} flexShrink={0}>
+          <SpokenValue
+            spoken={
+              points === 0
+                ? `0 points for ${check.name}`
+                : isAdditive
+                  ? `${points} points added for ${check.name}`
+                  : `${points} points deducted for ${check.name}`
+            }
+          >
+            {signedPoints}
+          </SpokenValue>
         </Text>
       </HStack>
       {check.description && (
-        <Box color="fg.subtle" fontSize="xs" mt={1}>
+        // fg.muted (not fg.subtle) — subtle is below the 4.5:1 AA contrast floor for body text.
+        <Box color="fg.muted" fontSize="xs" mt={1}>
           <Markdown>{check.description}</Markdown>
         </Box>
       )}
@@ -158,7 +185,7 @@ function UnappliedCheckRow({
       <HStack justify="space-between" align="start" gap={2} flexWrap="wrap">
         <VStack align="start" gap={0} minW="0">
           <HStack gap={2} flexWrap="wrap">
-            <Text fontWeight="semibold" color="fg.default" wordBreak="break-word">
+            <Text as="h5" fontWeight="semibold" color="fg.default" wordBreak="break-word">
               {check.name}
             </Text>
             <Badge size="sm" variant="surface" colorPalette="gray">
@@ -173,7 +200,7 @@ function UnappliedCheckRow({
         </VStack>
         <VStack align="end" gap={1} flexShrink={0}>
           {potentialLabel && (
-            <Text fontSize="xs" color="fg.subtle">
+            <Text fontSize="xs" color="fg.muted">
               {potentialLabel}
             </Text>
           )}
@@ -196,8 +223,8 @@ function UnappliedCheckRow({
 }
 
 /**
- * One check within a criterion. Resolves its applied comment instances (scoped to the current
- * student via target_student_profile_id), applies the visibility rules, and renders either an
+ * One check within a criterion. Resolves its applied comment instances (scoped to the student being
+ * viewed, see CriterionScope), applies the visibility rules, and renders either an
  * applied row per comment or a single un-applied row. Reports its visibility and applied-point
  * sum up to the criterion so it can roll up the score and decide whether it has anything to show.
  */
@@ -205,7 +232,8 @@ function CheckRow({
   check,
   criteria,
   reviewId,
-  targetStudentProfileId,
+  scope,
+  isGroupSubmission,
   requestsByCheckId,
   appliedOnly,
   onResolved
@@ -213,22 +241,20 @@ function CheckRow({
   check: RubricChecks;
   criteria: RubricCriteria;
   reviewId: number;
-  targetStudentProfileId?: string | null;
+  scope: CriterionScope;
+  isGroupSubmission: boolean;
   requestsByCheckId: Map<number, RegradeRequest>;
   appliedOnly?: boolean;
   onResolved: (checkId: number, resolution: CheckResolution) => void;
 }) {
   const review = useSubmissionReviewOrGradingReview(reviewId);
   // Don't filter by student in the hook: whole-submission comments carry a null
-  // target_student_profile_id and would be dropped. Instead include comments that apply to
-  // everyone (null target) OR are targeted at this student (split/group per-student grading).
+  // target_student_profile_id and would be dropped. The criterion's scope decides which comments
+  // count: all of them on shared / own assigned parts, only this student's on individual parts.
   const allComments = useRubricCheckInstances(check, reviewId) as unknown as CheckComment[];
   const comments = useMemo(
-    () =>
-      allComments.filter(
-        (c) => c.target_student_profile_id == null || c.target_student_profile_id === targetStudentProfileId
-      ),
-    [allComments, targetStudentProfileId]
+    () => allComments.filter((c) => commentInScope(c, scope, isGroupSubmission)),
+    [allComments, scope, isGroupSubmission]
   );
   const isGrader = useIsGraderOrInstructor();
 
@@ -241,7 +267,7 @@ function CheckRow({
   });
   // In applied-only mode (the Files-tab sidebar for students) hide un-applied checks entirely,
   // so empty criteria drop out too.
-  const visible = baseVisible && (!appliedOnly || comments.length > 0);
+  const visible = baseVisible && scope.kind !== "excluded" && (!appliedOnly || comments.length > 0);
 
   const appliedSum = useMemo(() => comments.reduce((acc, c) => acc + (c.points ?? 0), 0), [comments]);
 
@@ -290,19 +316,22 @@ function CheckRow({
  *   - deduction-only: max(-sum of applied deductions, -total_points)  (a non-positive penalty)
  *   - additive:       min(sum of applied points, total_points)
  *   - non-additive:   max(total_points - sum of applied deductions, 0)
- * Renders nothing (but keeps child hooks mounted) when no checks are visible to the current user.
+ * Renders nothing (but keeps child hooks mounted) when no checks are visible to the current user,
+ * including when the criterion belongs to another student (scope "excluded").
  */
 function CriterionBlock({
   criteria,
   reviewId,
-  targetStudentProfileId,
+  scope,
+  isGroupSubmission,
   requestsByCheckId,
   appliedOnly,
   onResolved
 }: {
   criteria: RubricCriteria;
   reviewId: number;
-  targetStudentProfileId?: string | null;
+  scope: CriterionScope;
+  isGroupSubmission: boolean;
   requestsByCheckId: Map<number, RegradeRequest>;
   appliedOnly?: boolean;
   onResolved: (criterionId: number, resolution: CriterionResolution) => void;
@@ -353,9 +382,10 @@ function CriterionBlock({
   );
 
   // Bubble criterion-level visibility + score up to the section header / emptiness check.
+  const hasChecks = (checks ?? []).length > 0;
   useEffect(() => {
-    onResolved(criteria.id, { visible: anyVisible, earned, max });
-  }, [criteria.id, anyVisible, earned, max, onResolved]);
+    onResolved(criteria.id, { visible: anyVisible, earned, max, hasChecks });
+  }, [criteria.id, anyVisible, earned, max, hasChecks, onResolved]);
 
   const checkRows = (checks ?? []).map((check) => (
     <CheckRow
@@ -363,7 +393,8 @@ function CriterionBlock({
       check={check}
       criteria={criteria}
       reviewId={reviewId}
-      targetStudentProfileId={targetStudentProfileId}
+      scope={scope}
+      isGroupSubmission={isGroupSubmission}
       requestsByCheckId={requestsByCheckId}
       appliedOnly={appliedOnly}
       onResolved={handleCheckResolved}
@@ -384,12 +415,14 @@ function CriterionBlock({
     >
       <HStack justify="space-between" align="start" gap={2} flexWrap="wrap" mb={2}>
         <VStack align="start" gap={0} minW="0">
-          <Text fontWeight="semibold" color="fg.default" wordBreak="break-word">
+          <Text as="h4" fontWeight="semibold" color="fg.default" wordBreak="break-word">
             {criteria.name}
           </Text>
         </VStack>
         <Text fontWeight="semibold" flexShrink={0}>
-          {earned} / {max}
+          <SpokenValue spoken={`${earned} of ${max} points for ${criteria.name}`}>
+            {earned} / {max}
+          </SpokenValue>
         </Text>
       </HStack>
       {criteria.description && (
@@ -414,7 +447,9 @@ export default function HandGradingSection({ reviewId, appliedOnly }: HandGradin
   const review = useSubmissionReviewOrGradingReview(reviewId);
   const submission = useSubmission();
   const { private_profile_id } = useClassProfiles();
+  const isStaffViewer = useIsGraderOrInstructor();
   const criteriaList = useRubricCriteriaByRubric(review?.rubric_id);
+  const rubricParts = useRubricParts(review?.rubric_id);
   const regradeRequests = useRegradeRequestsBySubmission(submission?.id);
 
   const [criterionState, setCriterionState] = useState<Record<number, CriterionResolution>>({});
@@ -426,7 +461,8 @@ export default function HandGradingSection({ reviewId, appliedOnly }: HandGradin
           existing &&
           existing.visible === resolution.visible &&
           existing.earned === resolution.earned &&
-          existing.max === resolution.max
+          existing.max === resolution.max &&
+          existing.hasChecks === resolution.hasChecks
         ) {
           return prev;
         }
@@ -448,25 +484,65 @@ export default function HandGradingSection({ reviewId, appliedOnly }: HandGradin
     return map;
   }, [regradeRequests, reviewId]);
 
+  const isGroupSubmission = submission?.assignment_group_id != null;
+  const submissionProfileId = submission?.profile_id ?? null;
+  // Whose slice this panel shows (null = the whole review, for staff on a group submission).
+  const target = resolveHandGradingTarget({
+    isStaffViewer,
+    viewerProfileId: private_profile_id,
+    submissionProfileId,
+    isGroupSubmission
+  });
+
+  const rubricPartStudentAssignments = review?.rubric_part_student_assignments;
+  const scopeByCriterionId = useMemo(() => {
+    const partsById = new Map((rubricParts ?? []).map((p) => [p.id, p]));
+    const map = new Map<number, CriterionScope>();
+    for (const c of criteriaList ?? []) {
+      map.set(
+        c.id,
+        criterionScopeForTarget({
+          part: partsById.get(c.rubric_part_id),
+          target,
+          assignments: rubricPartStudentAssignments,
+          isGroupSubmission,
+          submissionProfileId
+        })
+      );
+    }
+    return map;
+  }, [criteriaList, rubricParts, target, rubricPartStudentAssignments, isGroupSubmission, submissionProfileId]);
+
   const sortedCriteria = useMemo(
     () => [...(criteriaList ?? [])].sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0)),
     [criteriaList]
   );
 
-  const { totalEarned, totalMax, anyVisible } = useMemo(() => {
-    let te = 0;
-    let tm = 0;
-    let any = false;
-    for (const c of sortedCriteria) {
-      const state = criterionState[c.id];
-      if (state?.visible) {
-        any = true;
-        te += state.earned;
-        tm += state.max;
-      }
-    }
-    return { totalEarned: te, totalMax: tm, anyVisible: any };
-  }, [sortedCriteria, criterionState]);
+  // Earned and maximum over the same criteria: every criterion the score SQL counts for this view
+  // (it has a check, and it is not another student's assign-to-student part), visible or not. The
+  // DB headline below includes criteria whose checks are all hidden, so a visible-only maximum
+  // could read e.g. "10 / 5".
+  const { totalEarned, totalMax, anyVisible } = useMemo(
+    () =>
+      scopedHandGradingTotals(
+        sortedCriteria.map((c) => {
+          const state = criterionState[c.id];
+          return {
+            scope: scopeByCriterionId.get(c.id) ?? ALL_COMMENTS,
+            visible: state?.visible ?? false,
+            hasChecks: state?.hasChecks ?? false,
+            earned: state?.earned ?? 0,
+            max: state?.max ?? 0
+          };
+        })
+      ),
+    [sortedCriteria, criterionState, scopeByCriterionId]
+  );
+
+  // Headline from the DB, so autograde, tweaks, the cap and the 0 floor are accounted for exactly
+  // as in the gradebook. The per-criterion sum is only a fallback before the first recompute.
+  const isSplitRubric = (rubricParts ?? []).some((p) => p.is_individual_grading || p.is_assign_to_student);
+  const headlineEarned = handGradingHeadline({ review, target, isSplitRubric, calculatedEarned: totalEarned });
 
   if (!reviewId || !review) {
     return null;
@@ -477,7 +553,8 @@ export default function HandGradingSection({ reviewId, appliedOnly }: HandGradin
       key={criteria.id}
       criteria={criteria}
       reviewId={reviewId}
-      targetStudentProfileId={private_profile_id}
+      scope={scopeByCriterionId.get(criteria.id) ?? ALL_COMMENTS}
+      isGroupSubmission={isGroupSubmission}
       requestsByCheckId={requestsByCheckId}
       appliedOnly={appliedOnly}
       onResolved={handleCriterionResolved}
@@ -495,12 +572,14 @@ export default function HandGradingSection({ reviewId, appliedOnly }: HandGradin
   return (
     <Box display={anyVisible || showEmptyNote ? "block" : "none"} borderWidth="1px" borderRadius="md" p={4} w="100%">
       <HStack justify="space-between" align="center" mb={anyVisible ? 3 : 2} flexWrap="wrap" gap={2}>
-        <Heading as="h2" size="sm">
+        <Heading as="h3" size="sm">
           Hand grading
         </Heading>
         {anyVisible && (
           <Text fontWeight="semibold">
-            {totalEarned} / {totalMax}
+            <SpokenValue spoken={`${headlineEarned} of ${totalMax} points from hand grading`}>
+              {headlineEarned} / {totalMax}
+            </SpokenValue>
           </Text>
         )}
       </HStack>

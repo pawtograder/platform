@@ -13,29 +13,54 @@ import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { parse } from "jsr:@std/yaml";
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createHash } from "node:crypto";
-import micromatch from "npm:micromatch";
 import safeRegex from "npm:safe-regex@2";
 import { Buffer } from "node:buffer";
 import { CheckRunStatus } from "../_shared/FunctionTypes.d.ts";
 import {
+  getDefaultBranchHeadSha,
   getFileFromRepo,
   getOctoKit,
-  triggerWorkflow,
+  getOrgMembershipIfExists,
   SecondaryRateLimitError,
   PrimaryRateLimitError,
-  END_TO_END_REPO_PREFIX
+  repoHasFileAtRef
 } from "../_shared/GitHubWrapper.ts";
+import { getGitProvider } from "../_shared/GitProvider.ts";
+import { recordMissingGraderResult } from "../_shared/missingGraderResult.ts";
+import { isHandoutSyncPush } from "../_shared/handoutSyncPush.ts";
+import {
+  computeHandoutFileHashesForCommit,
+  describeHandoutSeedResult,
+  isExpectedHandoutSeedSkip,
+  seedHandoutFileHashes,
+  type HandoutHashCaches
+} from "../_shared/handoutFileHashes.ts";
 import { GradedUnit, MutationTestUnit, PawtograderConfig, RegularTestUnit } from "../_shared/PawtograderYml.d.ts";
 import { ingestPrSubmissionFiles } from "../_shared/PrSubmissionFiles.ts";
 import { prStateFromPullRequest } from "../_shared/PrState.ts";
 import {
-  ingestSubmissionFilesFromRepo,
-  SubmissionFileTooLargeError,
-  SubmissionTooLargeError
-} from "../_shared/SubmissionIngestion.ts";
+  createPushDirectSubmission,
+  type PushDirectPush,
+  resolvePusherStanding
+} from "../_shared/PushDirectSubmission.ts";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
-import * as Sentry from "npm:@sentry/deno";
+import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { createRedis, type RedisClient } from "../_shared/Redis.ts";
+import { normalizeEventFingerprint } from "../_shared/SentryFingerprint.ts";
+import { ExpectedRetryError, expectedRetryReport } from "../_shared/ExpectedRetryError.ts";
+import { classifyUnreadyRepoPush } from "../_shared/unreadyRepoPush.ts";
+import { sentryIdentity } from "../_shared/SentryContext.ts";
+import { serveWithSentryFlush } from "../_shared/SentryInit.ts";
+import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
+import { isActiveOrgMembershipOf, isSelfDeparture } from "../_shared/orgInviteWindow.ts";
+import {
+  acceptStudentRepoPush,
+  assignmentHasRepository,
+  findStudentRepository,
+  fromGitHubPush,
+  isDefaultBranchPush,
+  recordCommitCheckRun
+} from "../_shared/RepoPush.ts";
 const eventHandler = createEventHandler({
   secret: Deno.env.get("GITHUB_WEBHOOK_SECRET") || "secret"
 });
@@ -119,16 +144,51 @@ interface WebhookStatus {
 
 if (Deno.env.get("SENTRY_DSN")) {
   Sentry.init({
+    beforeSend: normalizeEventFingerprint,
+    ...sentryIdentity(),
     dsn: Deno.env.get("SENTRY_DSN")!,
-    release: Deno.env.get("RELEASE_VERSION") || Deno.env.get("GIT_COMMIT_SHA") || Deno.env.get("DENO_DEPLOYMENT_ID")!,
     sendDefaultPii: true,
-    environment: Deno.env.get("ENVIRONMENT") || "development",
     integrations: [],
     tracesSampleRate: 0,
     ignoreErrors: ["Deno.core.runMicrotasks() is not supported in this environment"]
   });
 }
 const GRADER_WORKFLOW_PATH = ".github/workflows/grade.yml";
+
+/**
+ * Capture at the severity the error asked for.
+ *
+ * Most of what this webhook throws is a fault. Some of it is not: a few sites throw specifically to
+ * make EventBridge redeliver the event (GitHub's webhook reaches this function through an
+ * EventBridge rule, which is what retries a non-2xx), because a redelivery is what makes the
+ * outcome correct (see ExpectedRetryError). Those must not be reported at `error` level, and they
+ * must not share a
+ * Bugsink group with genuine failures from the same frame — otherwise routine provisioning buries
+ * the real thing. Concretely: one 58-student assignment release produced 412 error-level events
+ * from one such throw site over the 88 minutes the create_repo queue took to drain.
+ *
+ * Used at the generic catch sites rather than at the throw sites, because the throw sites do not
+ * capture — they throw, and these catches are what report. `expectedRetryReport` also looks inside an
+ * AggregateError, which is how `eventHandler.receive` may hand a listener's throw to the entry catch,
+ * so both catches agree on the level for the same underlying error.
+ *
+ * Anything without a report captures exactly as before, so no existing issue's grouping or severity
+ * moves.
+ */
+function captureWebhookException(err: unknown, scope: Sentry.Scope) {
+  const expected = expectedRetryReport(err);
+  if (!expected) {
+    Sentry.captureException(err, scope);
+    return;
+  }
+  // Cloned rather than mutated: the caller's scope carries the tags for this delivery and may be
+  // reused for further captures, which must not inherit the downgrade.
+  const expectedScope = typeof scope?.clone === "function" ? scope.clone() : new Sentry.Scope();
+  expectedScope.setLevel(expected.level);
+  expectedScope.setFingerprint(expected.fingerprint);
+  expectedScope.setTag("expected_retry", "true");
+  Sentry.captureException(err, expectedScope);
+}
 
 /**
  * Returns true if the given file path appears in the modified/added/removed lists
@@ -142,102 +202,6 @@ function pushTouchedFile(payload: PushEvent, path: string): boolean {
     return true;
   }
   return payload.commits.some((c) => c.modified.includes(path) || c.added.includes(path) || c.removed.includes(path));
-}
-
-function sha256Hex(buf: Uint8Array): string {
-  const hash = createHash("sha256");
-  hash.update(buf);
-  return hash.digest("hex");
-}
-
-function computeCombinedHashFromFileHashes(file_hashes: Record<string, string>): string {
-  const combinedInput = Object.keys(file_hashes)
-    .sort()
-    .map((name) => `${name}\0${file_hashes[name]}\n`)
-    .join("");
-  return sha256Hex(Buffer.from(combinedInput, "utf-8"));
-}
-
-/** Cache key for commit+tree (templateRepo, commitSha). */
-const commitTreeCacheKey = (templateRepo: string, commitSha: string) => `${templateRepo}:${commitSha}`;
-
-/** Cache key for blob hash (owner, repo, blobSha). */
-const blobCacheKey = (owner: string, repo: string, blobSha: string) => `${owner}:${repo}:${blobSha}`;
-
-/** Per-webhook caches to avoid duplicate GitHub API calls across assignments sharing a template repo. */
-type HandoutHashCaches = {
-  commitTree: Map<string, { treeSha: string; tree: { path?: string; sha?: string; type?: string }[] }>;
-  blobHash: Map<string, string>;
-};
-
-async function computeHandoutFileHashesForCommit(params: {
-  templateRepo: string;
-  commitSha: string;
-  expectedFiles: string[];
-  scope: Sentry.Scope;
-  caches?: HandoutHashCaches;
-}): Promise<{ file_hashes: Record<string, string>; combined_hash: string }> {
-  const { templateRepo, commitSha, expectedFiles, scope, caches } = params;
-  const octokit = await getOctoKit(templateRepo, scope);
-  if (!octokit) {
-    throw new Error(`No octokit found for repository ${templateRepo}`);
-  }
-  const [owner, repo] = templateRepo.split("/");
-
-  const ctKey = commitTreeCacheKey(templateRepo, commitSha);
-  let treeSha: string;
-  let tree: { path?: string; sha?: string; type?: string }[];
-
-  if (caches?.commitTree?.has(ctKey)) {
-    const cached = caches.commitTree.get(ctKey)!;
-    treeSha = cached.treeSha;
-    tree = cached.tree;
-  } else {
-    const { data: commit } = await octokit.request("GET /repos/{owner}/{repo}/git/commits/{commit_sha}", {
-      owner,
-      repo,
-      commit_sha: commitSha
-    });
-    treeSha = commit.tree.sha;
-
-    const { data: treeData } = await octokit.request("GET /repos/{owner}/{repo}/git/trees/{tree_sha}", {
-      owner,
-      repo,
-      tree_sha: treeSha,
-      recursive: "true"
-    });
-    tree = treeData.tree || [];
-
-    caches?.commitTree?.set(ctKey, { treeSha, tree });
-  }
-
-  const wantedPaths = tree
-    .filter((item) => item.type === "blob" && !!item.path && !!item.sha)
-    .map((item) => ({ path: item.path!, sha: item.sha! }))
-    .filter(({ path }) => expectedFiles.some((pattern) => micromatch.isMatch(path, pattern)));
-
-  const file_hashes: Record<string, string> = {};
-  for (const { path, sha } of wantedPaths) {
-    const bKey = blobCacheKey(owner, repo, sha);
-    let hash: string | undefined = caches?.blobHash?.get(bKey);
-    if (hash === undefined) {
-      const { data: blob } = await octokit.request("GET /repos/{owner}/{repo}/git/blobs/{file_sha}", {
-        owner,
-        repo,
-        file_sha: sha
-      });
-      if (blob.encoding !== "base64") {
-        throw new Error(`Unexpected blob encoding for ${path}: ${blob.encoding}`);
-      }
-      const bytes = Buffer.from(blob.content, "base64");
-      hash = sha256Hex(bytes);
-      caches?.blobHash?.set(bKey, hash);
-    }
-    file_hashes[path] = hash;
-  }
-
-  const combined_hash = computeCombinedHashFromFileHashes(file_hashes);
-  return { file_hashes, combined_hash };
 }
 
 // Extend CheckRunStatus locally to track idempotent step markers without using 'any'
@@ -325,295 +289,368 @@ async function checkCircuitBreakerOpen(
   }
 }
 
-/**
- * Push-mode zero-runner submission creation.
- *
- * For a push-mode assignment with no autograder, a `#submit` push is a complete
- * submission on its own — there is no grade.yml workflow to run. This creates
- * the submissions row directly (mirroring the column set the autograder uses, so
- * the existing BEFORE/AFTER-INSERT triggers assign ordinal/is_active and
- * provision the grading review) and ingests the repo's files via the shared
- * ingestion core. No repository_check_run and no triggerWorkflow dispatch.
- *
- * `submitted_via` is set to 'git' (the submissions_submitted_via_valid CHECK
- * allows 'git' | 'upload' | 'manual' | 'pr'; this is a git-push submission, the
- * same channel as the autograder path, which leaves it null). run_number /
- * run_attempt are 0 since there is no GitHub Actions run backing this.
- *
- * Due-date handling mirrors the autograder's core gate: compute the final due
- * date via calculate_final_due_date and, if the push is after it, skip creating
- * a submission — unless the commit is #NOT-GRADED and the assignment allows it.
- * (The autograder's late-token auto-apply / staff-bypass nuances rely on OIDC
- * actor + check-run context that the webhook doesn't have, and are intentionally
- * not replicated here.)
- *
- * Idempotent: re-delivery of the same push is a no-op if a submission already
- * exists for this (repository, sha).
- */
-async function createPushDirectSubmission(
-  adminSupabase: SupabaseClient<Database>,
-  payload: PushEvent,
-  studentRepo: Database["public"]["Tables"]["repositories"]["Row"],
-  opts: { allowNotGradedSubmissions: boolean; scope: Sentry.Scope }
-): Promise<void> {
-  const { allowNotGradedSubmissions, scope } = opts;
-  const headCommit = payload.head_commit;
-  if (!headCommit) return; // guarded by caller, narrows the type
-  const repoName = payload.repository.full_name;
-  const sha = headCommit.id;
-  const isNotGraded = headCommit.message.toUpperCase().includes("#NOT-GRADED");
-
-  // Idempotency: a re-delivered webhook must not create a duplicate submission
-  // for the same commit. (run_number/run_attempt are always 0 here, so
-  // repository+sha uniquely identifies this push-direct submission.)
-  const { data: existing, error: existingErr } = await adminSupabase
-    .from("submissions")
-    .select("id")
-    .eq("repository", repoName)
-    .eq("sha", sha)
-    .limit(1)
-    .maybeSingle();
-  if (existingErr) {
-    Sentry.captureException(existingErr, scope);
-    throw existingErr;
-  }
-  if (existing) {
-    scope.setTag("push_direct_submission_skipped", "already_exists");
-    console.log(`Push-direct submission already exists for ${repoName}@${sha} (id=${existing.id}); skipping`);
-    return;
-  }
-
-  // Resolve a profile id for the due-date calculation. For group repos use any
-  // member's profile (mirrors the autograder fallback).
-  let profileId = studentRepo.profile_id;
-  if (!profileId && studentRepo.assignment_group_id) {
-    const { data: member } = await adminSupabase
-      .from("assignment_groups_members")
-      .select("profile_id")
-      .eq("assignment_group_id", studentRepo.assignment_group_id)
-      .limit(1)
-      .maybeSingle();
-    if (member) profileId = member.profile_id;
-  }
-
-  // Due-date gate (uses the same RPC the autograder uses).
-  const { data: finalDueDateResult, error: dueDateError } = await adminSupabase.rpc("calculate_final_due_date", {
-    assignment_id_param: studentRepo.assignment_id,
-    // No resolvable profile (e.g. a group repo with no matched member): pass null, not a
-    // bogus UUID — Postgres rejects a non-UUID string, whereas null already falls back to the
-    // assignment's due_date via calculate_effective_due_date. The generated RPC type marks
-    // this param required, but the underlying SQL `uuid` parameter is nullable, so narrow it.
-    student_profile_id_param: (profileId || null) as string,
-    assignment_group_id_param: studentRepo.assignment_group_id || undefined
-  });
-  if (dueDateError) {
-    Sentry.captureException(dueDateError, scope);
-    throw dueDateError;
-  }
-  // Gate on the webhook *receive* time, NOT head_commit.timestamp: the commit
-  // timestamp is student-controllable (`git commit --date=...`), so a backdated
-  // commit pushed after the deadline must not slip through. This matches the
-  // autograder path, which gates on the check-run created_at (server time).
-  const pushTime = new Date();
-  const finalDueDate = new Date(finalDueDateResult);
-  if (pushTime.getTime() > finalDueDate.getTime() && !(isNotGraded && allowNotGradedSubmissions)) {
-    scope.setTag("push_direct_submission_skipped", "after_due_date");
-    console.log(`Push-direct submission for ${repoName}@${sha} is after the due date; skipping`);
-    return;
-  }
-
-  // Create the submission row. Column set mirrors the autograder insert so the
-  // BEFORE-INSERT trigger (ordinal/is_active) and AFTER-INSERT hook (grading
-  // review) run identically. Do NOT set ordinal/is_active/grading_review_id.
-  const { data: inserted, error: insertError } = await adminSupabase
-    .from("submissions")
-    .insert({
-      profile_id: studentRepo.profile_id,
-      assignment_group_id: studentRepo.assignment_group_id,
-      assignment_id: studentRepo.assignment_id,
-      repository: repoName,
-      repository_id: studentRepo.id,
-      sha,
-      run_number: 0,
-      run_attempt: 0,
-      class_id: studentRepo.class_id,
-      submitted_via: "git",
-      is_not_graded: isNotGraded
-    })
-    .select("id")
-    .single();
-  if (insertError) {
-    // 23505 = unique_violation: concurrent re-delivery won the race. Treat as
-    // a no-op so we don't force GitHub to retry the whole delivery.
-    if (insertError.code === "23505") {
-      scope.setTag("push_direct_submission_insert_race", "true");
-      return;
-    }
-    // 23514 = check_violation: the submissions insert trigger rejects an
-    // individual submission when the student has since joined a group for this
-    // assignment. Skip gracefully (the group repo's push handles submissions)
-    // rather than throw + force endless webhook retries.
-    if (insertError.code === "23514") {
-      scope.setTag("push_direct_submission_skipped", "group_transition");
-      console.log(`Push-direct submission for ${repoName}@${sha} rejected by group-transition check; skipping`);
-      return;
-    }
-    Sentry.captureException(insertError, scope);
-    throw insertError;
-  }
-  const submissionId = inserted.id;
-  scope.setTag("submission_id", submissionId.toString());
-  console.log(`Created push-direct submission ${submissionId} for ${repoName}@${sha}`);
-
-  // E2E fast path: under E2E_MOCK_GITHUB an E2E student repo isn't a real GitHub
-  // repo, so bypass the clone and write a single canned file (parallels the
-  // PrSubmissionFiles / autograder-create-submission E2E mocks) so this push
-  // path is end-to-end testable without GitHub.
-  const e2eMock = Deno.env.get("E2E_MOCK_GITHUB") === "true" && repoName.startsWith(END_TO_END_REPO_PREFIX);
-  if (e2eMock) {
-    const mockContents = `// push-direct submission mock for ${repoName}@${sha}\n`;
-    const { error: mockErr } = await adminSupabase.from("submission_files").insert({
-      submission_id: submissionId,
-      name: "Main.java",
-      profile_id: studentRepo.profile_id,
-      assignment_group_id: studentRepo.assignment_group_id,
-      contents: mockContents,
-      class_id: studentRepo.class_id,
-      is_binary: false,
-      file_size: mockContents.length
-    });
-    if (mockErr) {
-      Sentry.captureException(mockErr, scope);
-      throw mockErr;
-    }
-    return;
-  }
-
-  // Ingest the repo's files (whole tree; push-mode has no submissionFiles glob).
-  // The insert above and this ingest are NOT in one transaction, so if ingest
-  // fails we must clean up the just-created row — otherwise the idempotency
-  // pre-check would return early on re-delivery and leave a permanent fileless
-  // submission. Mirrors the autograder's reject-and-cleanup behavior.
-  try {
-    await ingestSubmissionFilesFromRepo({
-      adminSupabase,
-      submissionId,
-      classId: studentRepo.class_id,
-      profileId: studentRepo.profile_id,
-      groupId: studentRepo.assignment_group_id,
-      repo: repoName,
-      sha,
-      scope
-    });
-  } catch (ingestErr) {
-    await cleanupPushDirectSubmission(adminSupabase, submissionId, scope);
-    if (ingestErr instanceof SubmissionTooLargeError || ingestErr instanceof SubmissionFileTooLargeError) {
-      // Permanent (repo/file too big): record and stop — don't make GitHub retry
-      // a delivery that can never succeed.
-      scope.setTag("push_direct_submission_rejected", "too_large");
-      Sentry.captureException(ingestErr, scope);
-      return;
-    }
-    // Transient (clone/storage/db): rethrow so GitHub redelivers. Cleanup above
-    // means the retry starts fresh rather than short-circuiting on a stub row.
-    throw ingestErr;
-  }
-}
-
-// Best-effort cleanup of a push-direct submission whose file ingest failed:
-// remove any uploaded binary objects, then the file rows, then the submission.
-async function cleanupPushDirectSubmission(
-  adminSupabase: SupabaseClient<Database>,
-  submissionId: number,
-  scope: Sentry.Scope
-): Promise<void> {
-  try {
-    const { data: bins } = await adminSupabase
-      .from("submission_files")
-      .select("storage_key")
-      .eq("submission_id", submissionId)
-      .eq("is_binary", true);
-    const keys = (bins ?? []).map((b) => b.storage_key).filter((k): k is string => !!k);
-    if (keys.length > 0) {
-      await adminSupabase.storage.from("submission-files").remove(keys);
-    }
-    await adminSupabase.from("submission_files").delete().eq("submission_id", submissionId);
-    await adminSupabase.from("submissions").delete().eq("id", submissionId);
-  } catch (cleanupErr) {
-    Sentry.captureException(cleanupErr, scope);
-  }
-}
-
 type GitHubCommit = PushEvent["commits"][number];
+
+/**
+ * A GitHub push in the terms createPushDirectSubmission takes. The push time is GitHub's
+ * `repository.pushed_at` (epoch seconds or ISO), which every redelivery of the push repeats.
+ */
+function gitHubPushDirectPush(payload: PushEvent, scope: Sentry.Scope): PushDirectPush {
+  const pushedAtRaw = payload.repository?.pushed_at as unknown;
+  const pushedAt =
+    typeof pushedAtRaw === "number"
+      ? new Date(pushedAtRaw * 1000)
+      : typeof pushedAtRaw === "string"
+        ? new Date(pushedAtRaw)
+        : null;
+  return {
+    provider: "github",
+    repoName: payload.repository.full_name,
+    sha: payload.head_commit!.id,
+    headCommitMessage: payload.head_commit!.message,
+    pushedAt,
+    getHeadSha: () => getDefaultBranchHeadSha(payload.repository.full_name, scope)
+  };
+}
+
 async function handlePushToStudentRepo(
   adminSupabase: SupabaseClient<Database>,
   payload: PushEvent,
   studentRepo: Database["public"]["Tables"]["repositories"]["Row"],
   scope: Sentry.Scope
 ) {
-  scope.setTag("webhook_handler", "push_to_student_repo");
-  scope.setTag("repository", payload.repository.full_name);
-  scope.setTag("assignment_id", studentRepo.assignment_id.toString());
-  scope.setTag("class_id", studentRepo.class_id.toString());
-  scope.setTag("commits_count", payload.commits.length.toString());
-
-  console.log(`Handling push to student repo ${payload.repository.full_name}, ref: ${payload.ref}`);
-
-  // pr-mode guard: when this repo's assignment takes submissions as pull requests
-  // (submission_mode='pr'), a push to the fork's main is NOT a submission and
-  // must not create a check run or dispatch grade.yml — the PR webhook handles
-  // submissions. Skip rather than spin up a grading workflow.
-  // Also load has_autograder + due-date inputs for the push-mode zero-runner
-  // path below (a push-mode assignment with no autograder creates the
-  // submission directly here instead of dispatching grade.yml).
-  const { data: pushAssignment, error: pushAssignmentErr } = await adminSupabase
-    .from("assignments")
-    .select("submission_mode, has_autograder, allow_not_graded_submissions")
-    .eq("id", studentRepo.assignment_id)
-    .maybeSingle();
-  if (pushAssignmentErr) {
-    Sentry.captureException(pushAssignmentErr, scope);
-    throw pushAssignmentErr;
-  }
-  if (pushAssignment?.submission_mode === "pr") {
-    scope.setTag("skipped_reason", "pr_mode_assignment");
-    console.log(`Skipping push handling for ${payload.repository.full_name}: assignment is pr-mode`);
+  // Repository lookup, the pr-mode, tag, head-commit and repo-mode guards, and commit recording are
+  // shared with forgejo-repo-webhook (_shared/RepoPush.ts). What follows them is GitHub's.
+  const push = fromGitHubPush(payload);
+  const accepted = await acceptStudentRepoPush(adminSupabase, push, studentRepo, scope);
+  if (!accepted || !payload.head_commit) {
     return;
   }
+  const pushAssignment = accepted.assignment;
 
   //Get the repo name from the payload
   const repoName = payload.repository.full_name;
-  if (payload.ref.includes("refs/tags/pawtograder-submit/")) {
-    // If we make a #submit commit or otherwise create a submission, it will trigger creating the tag, so don't do anything on the tag push.
-    return;
-  }
-  if (!payload.head_commit) {
-    console.error("No head commit found in payload");
-    scope.setTag("error_source", "no_head_commit");
-    scope.setTag("error_context", "No head commit found in payload");
-    Sentry.captureException(new Error("No head commit found in payload"), scope);
-    return;
-  }
-  console.log(`Received push for ${repoName}, message: ${payload.head_commit.message}`);
 
   // Push-mode zero-runner path: when an assignment is push-mode AND has no
-  // autograder, a `#submit` push needs no GitHub Actions run to package the
-  // code — we already have access to the repo. Instead of creating a
+  // autograder, a push needs no GitHub Actions run to package the code — we
+  // already have access to the repo. Instead of creating a
   // repository_check_run and dispatching grade.yml (which would consume runner
   // minutes for nothing), create the submission row directly and ingest the
   // repo's files via the shared ingestion core. The has_autograder=true path is
   // untouched and falls through to the existing check-run + triggerWorkflow
   // logic below.
-  if (
-    pushAssignment?.submission_mode === "push" &&
-    pushAssignment?.has_autograder === false &&
-    payload.head_commit.message.includes("#submit")
-  ) {
+  //
+  // EVERY push takes this path, not just `#submit` ones. With no autograder
+  // there are no runner minutes to conserve, so a submission is just a snapshot
+  // of the repo for an instructor to hand-grade; requiring `#submit` would mean
+  // students who never learned the convention appear to have submitted nothing.
+  // Repeated pushes accumulate submissions, and the submissions BEFORE-INSERT
+  // trigger keeps ordinal/is_active pointing at the newest.
+  //
+  // Exception: handout syncs push to the student's default branch too (an
+  // auto-merged `sync-to-*` PR, or a fork fast-forward). Those are instructor
+  // actions, so counting them would make the student's newest "submission" be
+  // work they never did.
+  //
+  // Also guarded: `repo_mode` must still be a repo mode (assignmentHasRepository).
+  // acceptStudentRepoPush has already dropped pushes to a leftover repository, so this is
+  // false only when no assignment matched the row.
+  const pushRepoModeHasRepo = assignmentHasRepository(pushAssignment);
+  if (pushAssignment?.submission_mode === "push" && pushAssignment?.has_autograder === false && pushRepoModeHasRepo) {
+    // Only the default branch is a submission. Without the `#submit` marker this path
+    // has no other filter, so a push to a scratch branch or a `git push --tags` would
+    // otherwise be recorded as the student's newest submission — from a tree that is not
+    // what they are turning in. The Actions path below is unaffected: it still keys off
+    // `#submit` in the commit message.
+    const pushDefaultBranch = payload.repository.default_branch || "main";
+    if (payload.ref !== `refs/heads/${pushDefaultBranch}`) {
+      scope.setTag("skipped_reason", "not_default_branch");
+      console.log(
+        `Skipping push-direct submission for ${repoName}@${payload.after}: ref ${payload.ref} is not the ` +
+          `default branch (refs/heads/${pushDefaultBranch})`
+      );
+      // Not a submission, but still activity worth recording. `repository_check_runs` is what
+      // CommitHistoryDialog and the staff commit history read, and the Actions-backed path recorded
+      // commits on EVERY branch — so returning here made a repo-only assignment lose branch work
+      // from the history that an autograded one keeps. Only the submission is restricted to the
+      // default branch; the history is not.
+      for (const commit of payload.commits) {
+        await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope);
+      }
+      return;
+    }
+    // An unready row means one of two very different things, and treating them alike lost work.
+    //
+    // The `repositories` row is inserted BEFORE createRepo runs, so GitHub's initial branch push
+    // for a freshly generated repo arrives while the row is still is_github_ready=false. That push
+    // is the starter template, not student work, and recording it would make the handout the
+    // student's active submission before they have written a line — so it is acknowledged and
+    // dropped. It is identifiable: creation records the head it produced in synced_repo_sha.
+    //
+    // But readiness can also be false because the DATABASE write failed after GitHub was already
+    // set up — the repository works and the student can push to it, and the reconciler will repair
+    // the flag shortly. Acknowledging those pushes discarded them permanently, so none of the
+    // student's work between the failure and the repair became a submission. Those are thrown, so
+    // the delivery is redelivered until the flag is repaired.
+    //
+    // Redelivered by EVENTBRIDGE, not by GitHub. GitHub's webhook goes to an EventBridge rule that
+    // invokes this function (hence the EVENTBRIDGE_SECRET check at the entry point, and the
+    // `attempt=N` counter in the [DISPATCH] log line), so the retry policy that decides whether a
+    // student push survives a provisioning window is an EventBridge rule/target configuration in
+    // AWS — defined outside this repository and NOT verifiable from this code. Anyone reasoning
+    // about worst-case loss here has to go read that configuration; no attempt count or maximum
+    // event age is asserted anywhere in this file, because none has been confirmed.
+    if (!studentRepo.is_github_ready) {
+      const isProvisioningPush = !!studentRepo.synced_repo_sha && studentRepo.synced_repo_sha === payload.after;
+      if (isProvisioningPush) {
+        scope.setTag("skipped_reason", "repo_provisioning_push");
+        console.log(
+          `Skipping push-direct submission for ${repoName}@${payload.after}: this is the starter-template push from ` +
+            `repository creation`
+        );
+        return;
+      }
+      // Which of the two cases above this is, reported accordingly. BOTH still throw: the
+      // redelivery is the mechanism that makes provisioning converge, and removing it is how the
+      // student-work case starts losing submissions again. How many redeliveries there are, and for
+      // how long, is an EventBridge setting defined outside this repository — so the size of that
+      // budget cannot be read off this code, and nothing here should be tuned as if it could.
+      // What differs between the two cases is only the severity of the Sentry event, and that
+      // difference is the whole point of this branch.
+      //
+      // The expected case is not rare or incidental — it happens once for EVERY repository, on the
+      // first delivery, because the `repositories` row is inserted before createRepo runs and the
+      // readiness write lands after it returns. Measured in Khoury production on 2026-09-07: CS 4530
+      // released one assignment to 58 students, and the async create_repo queue drained the batch on
+      // GitHub between 04:09 and 05:37 UTC. Over those 88 minutes this line threw 412 times across
+      // all 58 repositories (~7 deliveries each, EventBridge backing off until the readiness write
+      // landed), and every one of them arrived in Bugsink at `error` level in the same group. The
+      // outcome was completely correct — 58/58 ready, no duplicates, empty DLQ, no lost work — which
+      // is exactly the problem: a genuine readiness-write failure occurring in that window was
+      // indistinguishable from the batch. Fall 2026's CS 2000 has ~585 students, i.e. several
+      // thousand such events on day one.
+      //
+      // What the split rests on, and what it deliberately does NOT rest on.
+      //
+      // The tempting discriminator is the shape of the push: case 1 is by construction the creation
+      // of the default branch, so it arrives with `created: true` and an all-zero `before`. That is
+      // insufficient, and an earlier version of this branch was wrong for exactly that reason. When
+      // GitHub created the repository and our readiness write then FAILED, the delivery being
+      // rejected is still that same branch-creation push — and a redelivery carries a byte-identical
+      // payload, so `created: true` never stops being true. Classifying on shape alone would report
+      // case 2 as expected forever, permanently hiding the one failure this branch exists to surface.
+      //
+      // So the shape is only a necessary condition, and the decision rests on independent evidence
+      // that creation is still running: `payload.repository.created_at`, GitHub's own per-repository
+      // creation timestamp, which must fall inside a finalize window (see
+      // PROVISIONING_IN_FLIGHT_WINDOW_MS). That is NOT the grace window on `repositories.created_at`
+      // rejected earlier, and the difference matters: our row is stamped when the whole release is
+      // enqueued, so its age grows with the size of the batch (~96 minutes for the last of 58, many
+      // hours for 585). GitHub creates the repository INSIDE our createRepo call, so its timestamp
+      // measures that one repository's own remaining finalize time — ~275s to the readiness write,
+      // ~8.7 minutes worst case traced — and does not grow with the batch at all.
+      //
+      // Every uncertainty resolves to the visible side: no timestamp, an unusable one, or a push onto
+      // existing history is `readiness_write_failed`. A mislabelled error event costs ten seconds of
+      // triage; a hidden readiness failure costs student submissions.
+      //
+      // One inference remains, and it is only about the volume, not the logic: that those 412
+      // deliveries carried `created: true` / an all-zero `before` follows from how a
+      // template-generated repository's first push must look, but the payloads retrievable from that
+      // incident are truncated, so it was never confirmed against them. The tags below are how to
+      // confirm it — after the next release, an all-`provisioning_in_flight` batch is the expected
+      // shape, and any `readiness_write_failed` in it deserves a look at `repo_not_ready_reason`.
+      //
+      // Do not "fix" this by deleting the throw or by loosening the sha comparison above: neither is
+      // broken. The sha comparison is the fast path for a provisioning push whose readiness write
+      // HAS landed; this branch is the same push arriving before it landed.
+      const unready = classifyUnreadyRepoPush({
+        created: payload.created,
+        before: payload.before,
+        repositoryCreatedAt: payload.repository?.created_at,
+        repositoryPushedAt: payload.repository?.pushed_at
+      });
+      scope.setTag("push_direct_retry_reason", "repo_not_github_ready");
+      scope.setTag("repo_not_ready_kind", unready.kind);
+      scope.setTag("repo_not_ready_reason", unready.reason);
+      if (unready.repoAgeMs !== undefined) {
+        scope.setTag("repo_age_seconds", String(Math.round(unready.repoAgeMs / 1000)));
+      }
+      if (unready.kind === "provisioning_in_flight") {
+        console.log(
+          `Rejecting delivery for ${repoName}@${payload.after}: repository creation is still in flight (this is the ` +
+            `branch-creation push, GitHub created the repository ${Math.round((unready.repoAgeMs ?? 0) / 1000)}s ago, ` +
+            `and the readiness write has not landed yet). EventBridge will redeliver, and the retry will recognize ` +
+            `it as the starter-template push once synced_repo_sha is recorded.`
+        );
+        throw new ExpectedRetryError(
+          `${repoName} is not marked ready yet, ${payload.after} created the default branch and GitHub created the ` +
+            `repository within the provisioning window, so creation is still in flight; rejecting this delivery so ` +
+            `EventBridge retries it once provisioning is recorded`,
+          {
+            name: "RepoProvisioningInFlightError",
+            level: "info",
+            fingerprint: ["github-repo-webhook", "push-direct", "repo-provisioning-in-flight"]
+          }
+        );
+      }
+      // Reached when the push is not the branch creation, when GitHub created this repository too long
+      // ago for creation to still be running, or when its creation timestamp is unusable. All three
+      // mean the same thing operationally: readiness was never recorded for a repository that exists,
+      // so the student's pushes are being rejected and only the reconciler (or a human) will fix it.
+      throw new Error(
+        `${repoName} is not marked ready yet, but ${payload.after} is not a push from provisioning either ` +
+          `(${unready.reason}), so this is student work on a repository whose readiness was never recorded; ` +
+          `rejecting this delivery so EventBridge retries it once provisioning is recorded`
+      );
+    }
+    // Record the commit history BEFORE any of the reasons this delivery might not become a
+    // submission.
+    //
+    // `repository_check_runs` is what CommitHistoryDialog and the staff commit history read, and
+    // the Actions path records every commit of every push unconditionally. Recording it only after
+    // a successful ingestion meant each of the skips below — a staff assistance push, a superseded
+    // delivery, a handout sync — silently dropped its commits from the history, and the superseded
+    // case drops them for good: the newer push's delivery carries only its OWN commits, so nothing
+    // ever records the intermediate ones. Two quick pushes were enough to lose the first from the
+    // history on exactly the assignments this feature exists for.
+    //
+    // Safe to run first: it only writes to our own database (no GitHub call, so it does not need
+    // the circuit-breaker check below) and it is idempotent per (repository, sha), so a redelivery
+    // re-runs it harmlessly.
+    for (const commit of payload.commits) {
+      await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope);
+    }
+    // BEFORE the first GitHub call on this path. This branch clones the repo zipball and now
+    // also resolves the repo head below, so it must respect the same circuit breaker as the
+    // Actions path — otherwise repo-only pushes keep hammering GitHub during an outage and
+    // deepen it. Checking after the head lookup was worse than useless once that lookup began
+    // throwing: the throw asks GitHub to redeliver, so every retry re-issued the very repo and
+    // ref requests the breaker exists to suppress.
+    //
+    // Throwing (rather than returning) is deliberate: GitHub redelivers, so the submission is
+    // created once the circuit closes instead of being lost.
+    const directCircuit = await checkCircuitBreakerOpen(
+      adminSupabase,
+      repoName.split("/")[0],
+      "cloneRepository",
+      scope
+    );
+    if (directCircuit.isOpen) {
+      const openUntil = directCircuit.openUntil ? new Date(directCircuit.openUntil).toLocaleString() : "unknown";
+      scope.setTag("skipped_reason", "circuit_breaker_open");
+      throw new Error(
+        `Circuit breaker open for org ${repoName.split("/")[0]}: cannot ingest push-direct submission for ` +
+          `${repoName}@${payload.after}. Reason: ${directCircuit.reason || "Rate limit or error threshold exceeded"}. ` +
+          `Open until: ${openUntil}`
+      );
+    }
+
+    // Course staff pushing to a student's repository is not the student's submission. They hold
+    // `maintain` on every student repo (syncRepoPermissions grants it), so a debugging or
+    // assistance commit would otherwise replace the student's active gradebook entry — and after
+    // the deadline it could spend the student's automatic late tokens on work they did not do.
+    const pusherStanding = await resolvePusherStanding(
+      adminSupabase,
+      studentRepo,
+      payload.pusher?.name ?? payload.sender?.login,
+      scope
+    );
+    if (pusherStanding.isForeignStaff) {
+      scope.setTag("skipped_reason", "staff_push_to_student_repo");
+      console.log(
+        `Skipping push-direct submission for ${repoName}@${payload.after}: pushed by course staff ` +
+          `(${payload.pusher?.name ?? payload.sender?.login}) to a repository that is not theirs`
+      );
+      return;
+    }
+
+    // A delivery for a superseded commit must not be recorded at all. The submissions trigger
+    // assigns ordinals by INSERT order and demotes whatever was active, so an older push that
+    // arrives late (a retry after a transient ingestion failure, say) would otherwise roll the
+    // student's active submission and grading review back to stale code. Same test as the
+    // handout pointer: if the pushed sha is not the repo's current default-branch head, a
+    // newer push exists.
+    let studentRepoHeadSha: string | undefined;
+    try {
+      studentRepoHeadSha = await getDefaultBranchHeadSha(repoName, scope);
+    } catch (headErr) {
+      // Throw, do NOT assume the push is current. Falling through treated an out-of-order
+      // delivery as the newest one, so it was inserted active and the insert trigger demoted
+      // the genuinely newer submission — the student's active submission and its grading
+      // review rolled back to stale code, permanently, because the delivery was then
+      // acknowledged and nothing revisits the ordering.
+      //
+      // The earlier comment here reasoned that a submission should never be blocked on this
+      // lookup. That was the wrong comparison: a throw means GitHub redelivers and the push is
+      // recorded a moment later, whereas guessing wrong silently corrupts which commit is
+      // being graded. (`undefined` — the E2E GitHub stub — still falls through as current;
+      // only a real failure propagates.)
+      scope.setTag("student_repo_head_lookup_failed", "true");
+      Sentry.captureException(headErr, scope);
+      throw new Error(
+        `Could not resolve the current head of ${repoName} to check whether ${payload.after} is superseded ` +
+          `(${headErr instanceof Error ? headErr.message : String(headErr)}); rejecting this delivery so GitHub ` +
+          `retries it`
+      );
+    }
+    // A delivery whose commit is no longer the repo head is stale: a newer push exists and
+    // carries its own delivery. SKIP it rather than storing it.
+    //
+    // Recording it inactive was the previous approach and it does not work, because the
+    // submissions trigger assigns ordinals by INSERT order: the stale row lands with the
+    // HIGHEST ordinal despite being the oldest commit, so every later scan that means "the
+    // newest submission" — restoring an active row after a rejection, most of all — reads it
+    // as newest and either trips submissions_one_active_* or promotes stale code. No column
+    // records "superseded", so each of those scans would need to re-derive it. Not creating
+    // the row removes the question, and takes the demote/re-promote/unwind machinery with it.
+    //
+    // What is lost is a history entry for an intermediate commit, which is what the behavior
+    // before this feature did anyway (only `#submit` pushes were recorded). The student's
+    // newest push still becomes their submission, via its own delivery.
+    if (!!studentRepoHeadSha && !!payload.after && studentRepoHeadSha !== payload.after) {
+      scope.setTag("skipped_reason", "push_superseded");
+      console.log(
+        `Skipping push-direct submission for ${repoName}@${payload.after}: the repository head is now ` +
+          `${studentRepoHeadSha}, so a newer push supersedes this delivery`
+      );
+      return;
+    }
+    if (
+      isHandoutSyncPush({
+        headCommitMessage: payload.head_commit.message,
+        senderType: payload.sender?.type,
+        afterSha: payload.after,
+        latestTemplateSha: pushAssignment.latest_template_sha,
+        desiredHandoutSha: studentRepo.desired_handout_sha,
+        syncedHandoutSha: studentRepo.synced_handout_sha,
+        syncedRepoSha: studentRepo.synced_repo_sha
+      })
+    ) {
+      scope.setTag("skipped_reason", "handout_sync_push");
+      console.log(
+        `Skipping push-direct submission for ${repoName}@${payload.after}: handout-sync push, not student work`
+      );
+      return;
+    }
     scope.setTag("push_direct_submission", "true");
-    await createPushDirectSubmission(adminSupabase, payload, studentRepo, {
+    await createPushDirectSubmission(adminSupabase, gitHubPushDirectPush(payload, scope), studentRepo, {
       allowNotGradedSubmissions: pushAssignment.allow_not_graded_submissions ?? false,
+      permitEmptySubmissions: pushAssignment.permit_empty_submissions ?? false,
+      lateTokenPolicy: {
+        maxLateTokens: pushAssignment.max_late_tokens ?? 0,
+        requireTokensBeforeDueDate: pushAssignment.require_tokens_before_due_date ?? false,
+        classLateTokensPerStudent: pushAssignment.classes?.late_tokens_per_student ?? 0
+      },
+      // Staff pushing to their OWN repository — the Instructor Test Assignment flow — keeps the
+      // bypasses the Actions path gives them. Losing that meant a no-autograder test assignment
+      // could reject an instructor's post-deadline or empty test push, and could even spend their
+      // late tokens on it.
+      actorIsStaffOwner: pusherStanding.isOwnerStaff,
       scope
     });
+    // The commit history was recorded above, before the skips. No workflow is dispatched: that
+    // stays below, behind `#submit`, on the has_autograder=true path.
     return;
   }
 
@@ -636,59 +673,7 @@ async function handlePushToStudentRepo(
       );
     }
 
-    // Idempotency: if a row already exists for this repo+sha, skip
-    const { data: existing, error: existingErr } = await adminSupabase
-      .from("repository_check_runs")
-      .select("id")
-      .eq("repository_id", studentRepo.id)
-      .eq("sha", commit.id)
-      .order("created_at", { ascending: false })
-      .limit(1)
-      .maybeSingle();
-    if (existingErr) {
-      console.error(existingErr);
-      scope.setTag("error_source", "repository_check_run_lookup_failed");
-      scope.setTag("error_context", "Error checking existing repository_check_runs");
-      Sentry.captureException(existingErr, scope);
-      throw existingErr;
-    }
-
-    if (existing && existing.id) {
-      continue;
-    }
-
-    const status: ExtendedCheckRunStatus = {
-      created_at: new Date().toISOString(),
-      commit_author: commit.author.name,
-      commit_date: commit.timestamp,
-      created_by: "github push by " + payload.pusher.name
-    };
-    const { error: checkRunError } = await adminSupabase.from("repository_check_runs").insert({
-      repository_id: studentRepo.id,
-      check_run_id: null,
-      class_id: studentRepo.class_id,
-      assignment_group_id: studentRepo.assignment_group_id,
-      commit_message: commit.message,
-      sha: commit.id,
-      profile_id: studentRepo.profile_id,
-      status: status as unknown as Json
-    });
-    if (checkRunError) {
-      // 23505 = unique_violation. With UNIQUE (repository_id, sha) the
-      // SELECT-then-INSERT pattern above has a race window: concurrent webhook
-      // deliveries for the same commit can both pass the SELECT, then one wins
-      // the INSERT and the other returns 23505. Treat that as a no-op so we
-      // don't throw and force GitHub to retry the whole delivery.
-      if (checkRunError.code === "23505") {
-        scope.setTag("repository_check_run_insert_race", "true");
-        continue;
-      }
-      console.error(checkRunError);
-      scope.setTag("error_source", "repository_check_run_insert_failed");
-      scope.setTag("error_context", "Could not create repository_check_run");
-      Sentry.captureException(checkRunError, scope);
-      throw checkRunError;
-    }
+    await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope);
 
     // If the workflow file was deleted in this commit, skip triggering - the workflow would fail anyway
     const removedInCommit = commit.removed.includes(GRADER_WORKFLOW_PATH);
@@ -697,6 +682,64 @@ async function handlePushToStudentRepo(
     }
   }
   if (payload.head_commit.message.includes("#submit")) {
+    // Fall back to direct ingestion when this repository does not actually have the workflow yet.
+    //
+    // Enabling the autograder flips the flag immediately, but the sync only ENQUEUES
+    // sync_repo_to_handout jobs — installing grade.yml can take minutes, or wait on a sync PR
+    // someone has to merge. In that window this branch dispatched a workflow the repository does
+    // not contain, so the student's `#submit` push produced nothing at all: no Actions run to fail
+    // and no submission either, because the flag had already switched the push off the direct
+    // path. Checking the repository rather than the flag makes the submission path follow what is
+    // actually installed.
+    //
+    // One API read, on `#submit` pushes only. A failure to determine it falls through to the
+    // dispatch below, which is the pre-existing behavior.
+    if (pushAssignment?.has_autograder !== false && pushRepoModeHasRepo && studentRepo.is_github_ready) {
+      let workflowInstalled: boolean | undefined;
+      try {
+        workflowInstalled = await repoHasFileAtRef(repoName, GRADER_WORKFLOW_PATH, payload.after, scope);
+      } catch (checkErr) {
+        scope?.setTag("submit_workflow_presence_check_failed", "true");
+        Sentry.captureException(checkErr, scope);
+      }
+      if (workflowInstalled === false) {
+        scope?.setTag("push_direct_fallback", "workflow_not_installed_yet");
+        console.log(
+          `${repoName} has no ${GRADER_WORKFLOW_PATH} at ${payload.after} yet, so ingesting this #submit push ` +
+            `directly instead of dispatching a workflow that is not there`
+        );
+        // Same actor rules as the normal direct path: this fallback reaches the identical
+        // ingestion, so leaving them out meant a staff assistance push became the student's active
+        // submission here while being skipped there, and a staff member's own test push had the
+        // student gates applied. The rule belongs to ingestion, not to the branch that reaches it.
+        const fallbackStanding = await resolvePusherStanding(
+          adminSupabase,
+          studentRepo,
+          payload.pusher?.name ?? payload.sender?.login,
+          scope
+        );
+        if (fallbackStanding.isForeignStaff) {
+          scope.setTag("skipped_reason", "staff_push_to_student_repo");
+          console.log(
+            `Skipping the direct-ingestion fallback for ${repoName}@${payload.after}: pushed by course staff to a ` +
+              `repository that is not theirs`
+          );
+          return;
+        }
+        await createPushDirectSubmission(adminSupabase, gitHubPushDirectPush(payload, scope), studentRepo, {
+          allowNotGradedSubmissions: pushAssignment?.allow_not_graded_submissions ?? false,
+          permitEmptySubmissions: pushAssignment?.permit_empty_submissions ?? false,
+          lateTokenPolicy: {
+            maxLateTokens: pushAssignment?.max_late_tokens ?? 0,
+            requireTokensBeforeDueDate: pushAssignment?.require_tokens_before_due_date ?? false,
+            classLateTokensPerStudent: pushAssignment?.classes?.late_tokens_per_student ?? 0
+          },
+          actorIsStaffOwner: fallbackStanding.isOwnerStaff,
+          scope
+        });
+        return;
+      }
+    }
     console.log(`Ref: ${payload.ref}`);
     //Create a submission for this commit
     // Find the head commit check run row to gate workflow triggering idempotently
@@ -722,7 +765,7 @@ async function handlePushToStudentRepo(
     if (!currentStatus.workflow_triggered_at) {
       maybeCrash("push.student.before_trigger_workflow");
       try {
-        await triggerWorkflow(repoName, payload.head_commit.id, "grade.yml");
+        await getGitProvider().startGrading(repoName, payload.head_commit.id);
       } catch (triggerErr) {
         console.error("Error triggering workflow:", triggerErr);
         const rt = detectRateLimitType(triggerErr);
@@ -775,14 +818,19 @@ async function handlePushToGraderSolution(
 ) {
   tagScopeWithGenericPayload(scope, "push_to_grader_solution", payload);
   scope.setTag("autograders_count", autograders.length.toString());
-  scope.setTag("is_main_branch", (payload.ref === "refs/heads/main").toString());
+  // The repo's DEFAULT branch, not a hardcoded "main" - same fix as the student-repo
+  // and template-repo handlers. A grader/solution repo on `master` otherwise had every
+  // push ignored, so pawtograder.yml and latest_autograder_sha were never reconciled.
+  const graderDefaultBranch = payload.repository?.default_branch || "main";
+  scope.setTag("repo_default_branch", graderDefaultBranch);
+  scope.setTag("is_default_branch", (payload.ref === `refs/heads/${graderDefaultBranch}`).toString());
 
   const ref = payload.ref;
   const repoName = payload.repository.full_name;
   /*
-  If we pushed to main, then update the autograder config and latest_autograder_sha
+  If we pushed to the default branch, update the autograder config and latest_autograder_sha
   */
-  if (ref === "refs/heads/main") {
+  if (ref === `refs/heads/${graderDefaultBranch}`) {
     if (!payload.head_commit) {
       console.error("No head commit found in payload");
       scope.setTag("error_source", "no_head_commit");
@@ -797,6 +845,7 @@ async function handlePushToGraderSolution(
     // previous webhook missed an update (e.g. the file was changed in a non-head
     // commit of a multi-commit push, or the >20-commit truncation hid it), an
     // instructor can force a re-sync by pushing any commit (e.g. touching README).
+    let configReconcileOk = true;
     try {
       console.log("Reconciling pawtograder.yml on push to main", { ymlTouched });
       const file = await getFileFromRepo(repoName, PAWTOGRADER_YML_PATH);
@@ -828,6 +877,12 @@ async function handlePushToGraderSolution(
           })
           .eq("id", autograder.id);
         if (updateError) {
+          // Clears the flag too. The pointer guard below is only as good as the set of failures
+          // that reach it, and a write that returns a PostgREST error (statement timeout, pool
+          // exhaustion, an RLS hiccup) leaves the config exactly as un-applied as a parse failure
+          // does. Logging it and letting the SHA advance is the precise thing the guard exists to
+          // prevent -- "this config is live" over a config that never landed.
+          configReconcileOk = false;
           Sentry.captureException(updateError, scope);
           console.error(updateError);
         }
@@ -842,36 +897,118 @@ async function handlePushToGraderSolution(
             .eq("id", autograder.id)
             .single();
           if (error) {
+            configReconcileOk = false;
             Sentry.captureException(error, scope);
             console.error(error);
           }
         })
       );
       scope?.setTag("updated_autograders_count", autograders.length.toString());
+      // The config that just changed is what names submissionFiles, so the handout hashes were
+      // computed with the OLD globs. Ingestion would then filter with the new globs and compare
+      // against hashes built from the old ones, which is a comparison between two different file
+      // sets — an untouched starter repo reads as real work, and on a repo-only assignment that
+      // makes it the student's active submission. This is the same seeding the create and
+      // configure-webhook flows do; an instructor editing pawtograder.yml through RepoFileEditor
+      // arrives here instead of either of those.
+      for (const autograder of autograders) {
+        const { data: handoutTarget, error: handoutTargetError } = await adminSupabase
+          .from("assignments")
+          .select("template_repo, latest_template_sha, class_id")
+          .eq("git_provider", "github")
+          .eq("id", autograder.id)
+          .maybeSingle();
+        if (handoutTargetError) {
+          // A failed read is NOT "this assignment has no handout". Falling through to the
+          // `continue` below would skip the reseed while leaving configReconcileOk true, so the
+          // pointer would advance over hashes the config write above has already invalidated --
+          // the exact state the seedResult guard further down refuses. Same transient causes
+          // (statement timeout, pool exhaustion) as the update errors above.
+          configReconcileOk = false;
+          scope?.setTag("handout_target_lookup_failed", "true");
+          Sentry.captureException(handoutTargetError, scope);
+          console.error(
+            `Could not read the handout target for assignment ${autograder.id} after a grader-config push`,
+            handoutTargetError
+          );
+          continue;
+        }
+        // An assignment that genuinely has no template_repo is a steady state, not a failure.
+        if (!handoutTarget?.template_repo) continue;
+        const seedResult = await seedHandoutFileHashes({
+          adminSupabase,
+          assignmentId: autograder.id,
+          classId: handoutTarget.class_id,
+          templateRepo: handoutTarget.template_repo,
+          commitSha: handoutTarget.latest_template_sha,
+          scope
+        });
+        if (isExpectedHandoutSeedSkip(seedResult)) {
+          // Nothing to seed is not a failure. no_template_repo / no_commit_sha /
+          // no_submission_files are steady states of a healthy assignment -- there is no
+          // comparable file set, so no hash rows is the right answer, and there is nothing stale
+          // for the pointer guard to protect. Holding the pointer for these meant every later
+          // grader-config push on such an assignment pinned latest_autograder_sha and raised an
+          // incident, for a config that had in fact been saved correctly.
+          console.log(
+            `No handout file hashes to reseed for assignment ${autograder.id} after a grader-config push: ${describeHandoutSeedResult(seedResult)}`
+          );
+        } else if (!seedResult.seeded) {
+          // A real failure: seedHandoutFileHashes swallows its own errors and returns
+          // { seeded: false } with the message as the reason, so this never reached the catch
+          // below — and the config write that INVALIDATED these hashes had already succeeded.
+          // Advancing latest_autograder_sha there announces "this config is live" over hashes
+          // still built from the OLD submissionFiles globs, which is the
+          // comparison-between-two-file-sets the comment above describes.
+          configReconcileOk = false;
+          scope?.setTag("handout_file_hash_reseed_failed", "true");
+          console.error(
+            `Not reseeding handout file hashes for assignment ${autograder.id} after a grader-config push: ${describeHandoutSeedResult(seedResult)}`
+          );
+        }
+      }
     } catch (err) {
-      // Don't fail the whole webhook if pawtograder.yml is missing/malformed —
-      // log it and continue so we still update the latest_autograder_sha below.
+      // Still don't fail the whole webhook if pawtograder.yml is missing/malformed — GitHub would
+      // redeliver the entire push forever. But do record that the reconcile failed, so the SHA
+      // pointer below is not advanced past a config that was never applied.
+      configReconcileOk = false;
       scope?.setTag("error_source", "pawtograder_yml_reconcile_failed");
       scope?.setTag("yml_touched_in_push", ymlTouched.toString());
       console.error("Failed to reconcile pawtograder.yml", err);
       Sentry.captureException(err, scope);
     }
-    // `payload.commits` is ordered oldest -> newest, so commits[0] is the FIRST
-    // (oldest) commit in the push, not the head. Use payload.after / head_commit
-    // so multi-commit pushes don't leave latest_autograder_sha stuck on an old SHA.
-    const newAutograderSha =
-      payload.after || payload.head_commit?.id || payload.commits.at(-1)?.id || payload.commits[0]?.id;
-    for (const autograder of autograders) {
-      const { error } = await adminSupabase
-        .from("autograder")
-        .update({
-          latest_autograder_sha: newAutograderSha
-        })
-        .eq("id", autograder.id)
-        .single();
-      if (error) {
-        Sentry.captureException(error, scope);
-        console.error(error);
+    if (!configReconcileOk) {
+      // latest_autograder_sha is what an instructor reads as "this config is live". Advancing it
+      // while `autograder.config` still holds the OLD yml is worse than not advancing: it reports
+      // that a fix has taken effect when grading is still running the previous configuration.
+      // Holding the pointer leaves the honest answer — the last good config is what is in force.
+      scope?.setTag("autograder_sha_pointer", "held");
+      console.error(
+        `Not advancing latest_autograder_sha for ${repoName}: pawtograder.yml reconcile failed. ` +
+          `The autograder still runs the last good config. Fix pawtograder.yml and push again.`
+      );
+      Sentry.withScope((s) => {
+        s.setFingerprint(["handout-pointer-held", "config"]);
+        Sentry.captureMessage(`Held latest_autograder_sha for ${repoName}: pawtograder.yml reconcile failed`, s);
+      });
+    } else {
+      // `payload.commits` is ordered oldest -> newest, so commits[0] is the FIRST
+      // (oldest) commit in the push, not the head. Use payload.after / head_commit
+      // so multi-commit pushes don't leave latest_autograder_sha stuck on an old SHA.
+      const newAutograderSha =
+        payload.after || payload.head_commit?.id || payload.commits.at(-1)?.id || payload.commits[0]?.id;
+      for (const autograder of autograders) {
+        const { error } = await adminSupabase
+          .from("autograder")
+          .update({
+            latest_autograder_sha: newAutograderSha
+          })
+          .eq("id", autograder.id)
+          .single();
+        if (error) {
+          Sentry.captureException(error, scope);
+          console.error(error);
+        }
       }
     }
   }
@@ -916,12 +1053,19 @@ async function handlePushToTemplateRepo(
 ) {
   tagScopeWithGenericPayload(scope, "push_to_template_repo", payload);
   scope?.setTag("assignments_count", assignments.length.toString());
-  //Only process on the main branch
-  if (payload.ref !== "refs/heads/main") {
-    scope?.setTag("is_main_branch", "false");
+  // Only process the repo's DEFAULT branch, which is not necessarily "main". A
+  // handout on `master` previously returned here for every push, so it never
+  // recorded latest_template_sha or assignment_handout_file_hashes — which in turn
+  // left the push-direct empty check with no handout hash to compare against, so an
+  // untouched starter push read as non-empty and was accepted. Mirrors the same fix
+  // on the student-repo path.
+  const templateDefaultBranch = payload.repository?.default_branch || "main";
+  if (payload.ref !== `refs/heads/${templateDefaultBranch}`) {
+    scope?.setTag("is_default_branch", "false");
+    scope?.setTag("repo_default_branch", templateDefaultBranch);
     return;
   }
-  scope?.setTag("is_main_branch", "true");
+  scope?.setTag("is_default_branch", "true");
   if (!payload.head_commit) {
     console.error("No head commit found in payload");
     scope.setTag("error_source", "no_head_commit");
@@ -936,14 +1080,60 @@ async function handlePushToTemplateRepo(
   // by pushing any commit (e.g. touching README) to the template repo.
   const workflowTouched = pushTouchedFile(payload, GRADER_WORKFLOW_PATH);
   scope?.setTag("workflow_touched_in_push", workflowTouched.toString());
+  // Assignments with no autograder have no grade.yml in their handout (it is
+  // stripped at creation), and nothing reads their workflow_sha. Reconciling
+  // would 404 on every push to the handout — including the very commit that
+  // removed grade.yml — so skip them. Several assignments can share a
+  // template_repo, so filter rather than bail on the first one.
+  const autogradedAssignments = assignments.filter((a) => a.has_autograder !== false);
+  scope?.setTag("autograded_assignments_count", autogradedAssignments.length.toString());
+  // ONE head resolution, used for both the workflow read below and the pointer decision
+  // further down. Reading the workflow from the unqualified head and resolving the head
+  // separately let two interleaved deliveries split the pair: B's handler could pin B and
+  // store B's hash while A's handler was between its own read and its lookup, after which A
+  // overwrote workflow_sha with A's content, saw B as current, and correctly declined to move
+  // the pointer — leaving latest_template_sha on B with workflow_sha from A. Repos synced to B
+  // then had every Actions submission rejected for a hash mismatch. Resolving once means the
+  // handler that writes the hash is the same one that decides whether its revision is current.
+  let currentHeadSha: string | undefined;
+  if (assignments[0].template_repo) {
+    try {
+      currentHeadSha = await getDefaultBranchHeadSha(assignments[0].template_repo, scope);
+    } catch (headErr) {
+      // Never block history on this check: fall through and trust the payload, which is
+      // exactly the behavior that existed before it.
+      scope?.setTag("template_head_lookup_failed", "true");
+      Sentry.captureException(headErr, scope);
+    }
+  }
+  // Defaults true so the branches that never attempt a reconcile (no template repo, or no
+  // autograded assignments using it) keep advancing the pointer exactly as before.
+  let gradeYmlReconcileOk = true;
   if (!assignments[0].template_repo) {
     Sentry.captureMessage("No matching assignment found", scope);
+  } else if (autogradedAssignments.length === 0) {
+    scope?.setTag("skipped_reason", "no_autograder_assignments_for_template_repo");
+    console.log(
+      `Skipping grade.yml hash reconcile for ${assignments[0].template_repo}: no autograded assignments use it`
+    );
   } else {
     try {
-      const file = (await getFileFromRepo(assignments[0].template_repo!, GRADER_WORKFLOW_PATH)) as {
+      // Pinned to the head resolved above, so the hash written here describes the same
+      // revision the pointer decision uses.
+      const file = (await getFileFromRepo(
+        assignments[0].template_repo!,
+        GRADER_WORKFLOW_PATH,
+        scope,
+        currentHeadSha
+      )) as {
         content: string;
       };
       if (!file.content) {
+        // Holds the pointer, same as a throw would. An empty body means workflow_sha was never
+        // recomputed for this revision, so advancing latest_template_sha would report the handout
+        // as in sync while every student Actions run built from it fails the workflow-hash check.
+        // Only the catch below set the flag, and this branch does not throw.
+        gradeYmlReconcileOk = false;
         Sentry.captureMessage(`File ${GRADER_WORKFLOW_PATH} not found for ${assignments[0].template_repo}`, scope);
       } else {
         // Remove all whitespace (spaces, tabs, newlines, etc.) before hashing
@@ -952,7 +1142,7 @@ async function handlePushToTemplateRepo(
         hash.update(contentWithoutWhitespace);
         const hashStr = hash.digest("hex");
         scope?.setTag("new_autograder_workflow_hash", hashStr);
-        for (const assignment of assignments) {
+        for (const assignment of autogradedAssignments) {
           const { error } = await adminSupabase
             .from("autograder")
             .update({
@@ -968,28 +1158,81 @@ async function handlePushToTemplateRepo(
         }
       }
     } catch (err) {
-      // Don't fail the whole webhook if grade.yml is missing — log and continue
-      // so latest_template_sha still gets updated below.
+      // Still don't fail the whole webhook if grade.yml is missing — GitHub would redeliver
+      // forever. But record the failure so the pointer below is not advanced past a revision whose
+      // workflow hash was never reconciled.
+      gradeYmlReconcileOk = false;
       scope?.setTag("error_source", "grade_yml_reconcile_failed");
       scope?.setTag("workflow_touched_in_push", workflowTouched.toString());
       console.error("Failed to reconcile grade.yml workflow hash", err);
       Sentry.captureException(err, scope);
     }
   }
+  // Only advertise a revision that IS the repo's current default-branch head.
+  //
+  // Push deliveries are asynchronous and can arrive out of order, and any operation
+  // taking two commits produces a pair that can race — the autograder disable rollback,
+  // for instance, renames the workflow back while the earlier removal commit is still in
+  // flight. Processing that stale delivery afterwards overwrote latest_template_sha with
+  // a revision the repo had already moved past, so a later student sync applied the wrong
+  // handout state: stripping grade.yml from an enabled assignment, or reinstating it on a
+  // disabled one. Earlier fixes corrected the pointer after the fact, one operation at a
+  // time; checking the head here rules out the whole class.
+  const pushedSha = payload.after || payload.head_commit?.id || payload.commits?.[0]?.id;
+  // Skip only the POINTER move, not the rest of this handler. Returning here also
+  // skipped the assignment_handout_commits and assignment_handout_file_hashes loops
+  // below, so an out-of-order delivery vanished from handout history AND never had its
+  // file hashes recorded — which lets an unchanged submission based on that revision
+  // evade empty-submission detection. History and hashes are per-revision and
+  // order-independent; only the "current head" pointer is not.
+  const isStaleDelivery = !!currentHeadSha && !!pushedSha && currentHeadSha !== pushedSha;
+  // isStaleDelivery guards against out-of-order deliveries; it says nothing about whether the
+  // reconcile succeeded. A failed grade.yml reconcile must hold the pointer for the same reason:
+  // latest_template_sha is what the repositories page renders as "in sync", so advancing it past a
+  // revision we could not reconcile tells students to pull a handout state that was never applied.
+  const holdPointer = isStaleDelivery || !gradeYmlReconcileOk;
+  if (!gradeYmlReconcileOk) {
+    scope?.setTag("template_sha_pointer", "held");
+    console.error(
+      `Not advancing latest_template_sha for ${assignments[0].template_repo}: grade.yml reconcile failed. ` +
+        `Still recording this revision's history and hashes.`
+    );
+    Sentry.withScope((s) => {
+      s.setFingerprint(["handout-pointer-held", "grade-yml"]);
+      Sentry.captureMessage(
+        `Held latest_template_sha for ${assignments[0].template_repo}: grade.yml reconcile failed`,
+        s
+      );
+    });
+  }
+  if (isStaleDelivery) {
+    scope?.setTag("stale_template_push_delivery", "true");
+    console.log(
+      `Not moving latest_template_sha for ${assignments[0].template_repo}: pushed ${pushedSha} is not the current ` +
+        `default-branch head ${currentHeadSha} (out-of-order delivery). Still recording its history and hashes.`
+    );
+  }
   for (const assignment of assignments) {
-    const { error: assignmentUpdateError } = await adminSupabase
-      .from("assignments")
-      .update({
-        latest_template_sha: payload.after || payload.head_commit?.id || payload.commits?.[0]?.id
-      })
-      .eq("id", assignment.id);
+    // Guarded around the pointer write ONLY — the assignment_handout_commits upsert
+    // further down this same loop must still run for a stale delivery.
+    const { error: assignmentUpdateError } = holdPointer
+      ? { error: null }
+      : await adminSupabase
+          .from("assignments")
+          .update({
+            latest_template_sha: pushedSha
+          })
+          .eq("id", assignment.id);
     if (assignmentUpdateError) {
       scope.setTag("error_source", "assignment_template_sha_update_failed");
       scope.setTag("error_context", "Failed to update assignment");
       Sentry.captureException(assignmentUpdateError, scope);
       throw assignmentUpdateError;
     }
-    //Store the commit for the template repo
+    //Store the commit for the template repo. A constraint violation here can never be fixed by
+    //redelivering the same push, so failing the webhook on one just loops forever (and blocks the
+    //handout file hashes below, which empty-submission detection depends on). Transient failures
+    //still throw so GitHub retries and the history isn't silently lost.
     const { error } = await adminSupabase.from("assignment_handout_commits").upsert(
       payload.commits.map((commit: GitHubCommit) => ({
         assignment_id: assignment.id,
@@ -1003,8 +1246,14 @@ async function handlePushToTemplateRepo(
     if (error) {
       scope.setTag("error_source", "assignment_handout_commits_insert_failed");
       scope.setTag("error_context", "Failed to store assignment handout commit");
+      console.error(`Failed to store handout commits for assignment ${assignment.id}`, error);
       Sentry.captureException(error, scope);
-      throw error;
+      // SQLSTATE class 23 = integrity constraint violation (duplicate key, foreign key, not
+      // null): the same payload will fail identically on every redelivery, so record it and move
+      // on. Anything else may be transient — rethrow and let GitHub redeliver.
+      if (!error.code?.startsWith("23")) {
+        throw error;
+      }
     }
   }
 
@@ -1025,48 +1274,18 @@ async function handlePushToTemplateRepo(
   };
 
   for (const assignment of assignments) {
-    try {
-      const { data: graderConfig, error: graderConfigError } = await adminSupabase
-        .from("autograder")
-        .select("config")
-        .eq("id", assignment.id)
-        .maybeSingle();
-      if (graderConfigError) {
-        Sentry.captureException(graderConfigError, scope);
-        continue;
-      }
-      const pawtograderConfig = (graderConfig?.config as unknown as PawtograderConfig) || null;
-      const expectedFiles = pawtograderConfig?.submissionFiles
-        ? [...(pawtograderConfig.submissionFiles.files || []), ...(pawtograderConfig.submissionFiles.testFiles || [])]
-        : [];
-      if (!assignment.template_repo || expectedFiles.length === 0) {
-        continue;
-      }
-
-      const { file_hashes, combined_hash } = await computeHandoutFileHashesForCommit({
-        templateRepo: assignment.template_repo,
-        commitSha,
-        expectedFiles,
-        scope,
-        caches: handoutHashCaches
-      });
-
-      const { error: upsertError } = await adminSupabase.from("assignment_handout_file_hashes").upsert(
-        {
-          assignment_id: assignment.id,
-          sha: commitSha,
-          combined_hash,
-          file_hashes,
-          class_id: assignment.class_id
-        },
-        { onConflict: "assignment_id,sha" }
-      );
-      if (upsertError) {
-        Sentry.captureException(upsertError, scope);
-      }
-    } catch (e) {
-      Sentry.captureException(e, scope);
-    }
+    // Same helper the handout-creation and grader-config flows use, so all three record
+    // identical rows. It reports rather than throwing, and the caches make repeated calls
+    // across assignments sharing a template repo cost one GitHub round trip.
+    await seedHandoutFileHashes({
+      adminSupabase,
+      assignmentId: assignment.id,
+      classId: assignment.class_id,
+      templateRepo: assignment.template_repo,
+      commitSha,
+      scope,
+      caches: handoutHashCaches
+    });
   }
 }
 
@@ -1106,24 +1325,14 @@ eventHandler.on("push", async ({ name, payload }: { name: "push"; payload: PushE
       const repoName = payload.repository.full_name;
       const adminSupabase = createClient<Database>(
         Deno.env.get("SUPABASE_URL") || "",
-        Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || ""
+        Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "",
+        { auth: REQUEST_SCOPED_AUTH_OPTIONS }
       );
       console.log(`[PUSH] repo=${repoName}`);
       //Is it a student repo?
-      const { data: studentRepo, error: studentRepoError } = await adminSupabase
-        .from("repositories")
-        .select("*")
-        .eq("repository", repoName)
-        .maybeSingle();
-      if (studentRepoError) {
-        console.error(studentRepoError);
-        scope.setTag("error_source", "student_repo_lookup_failed");
-        scope.setTag("error_context", "Error getting student repo");
-        Sentry.captureException(studentRepoError, scope);
-        throw studentRepoError;
-      }
+      const studentRepo = await findStudentRepository(adminSupabase, "github", repoName, scope);
       if (studentRepo) {
-        if (payload.ref !== "refs/heads/main") {
+        if (!isDefaultBranchPush(fromGitHubPush(payload), scope)) {
           return;
         }
         scope.setTag("student_repo", studentRepo.id.toString());
@@ -1134,6 +1343,8 @@ eventHandler.on("push", async ({ name, payload }: { name: "push"; payload: PushE
       scope.setTag("repo_type", "grader_solution");
       const { data: graderSolution, error: graderSolutionError } = await adminSupabase
         .from("autograder")
+        // Every provider: a Forgejo assignment's grader repo stays on GitHub (D6). The handler's handout
+        // reseed reads only GitHub handouts.
         .select("*")
         .eq("grader_repo", repoName);
       if (graderSolutionError) {
@@ -1152,6 +1363,7 @@ eventHandler.on("push", async ({ name, payload }: { name: "push"; payload: PushE
       const { data: templateRepo, error: templateRepoError } = await adminSupabase
         .from("assignments")
         .select("*")
+        .eq("git_provider", "github")
         .eq("template_repo", repoName);
       if (templateRepoError) {
         console.error(templateRepoError);
@@ -1167,7 +1379,7 @@ eventHandler.on("push", async ({ name, payload }: { name: "push"; payload: PushE
       }
     }
   } catch (err) {
-    Sentry.captureException(err, scope);
+    captureWebhookException(err, scope);
     throw err;
   }
 });
@@ -1182,11 +1394,13 @@ eventHandler.on("check_run", async ({ payload }: { payload: CheckRunEvent }) => 
         maybeCrash("check_run.before_db_lookup");
         const adminSupabase = createClient<Database>(
           Deno.env.get("SUPABASE_URL") || "",
-          Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || ""
+          Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "",
+          { auth: REQUEST_SCOPED_AUTH_OPTIONS }
         );
         const checkRun = await adminSupabase
           .from("repository_check_runs")
-          .select("*")
+          .select("*, repositories!inner(git_provider)")
+          .eq("repositories.git_provider", "github")
           .eq("check_run_id", payload.check_run.id)
           .maybeSingle();
         if (checkRun && checkRun.data) {
@@ -1218,7 +1432,7 @@ eventHandler.on("check_run", async ({ payload }: { payload: CheckRunEvent }) => 
             );
             maybeCrash("check_run.before_trigger_workflow");
             try {
-              await triggerWorkflow(payload.repository.full_name, payload.check_run.head_sha, "grade.yml");
+              await getGitProvider().startGrading(payload.repository.full_name, payload.check_run.head_sha);
             } catch (triggerErr) {
               // Log the error with proper fingerprinting to prevent notification storms
               const repoName = payload.repository.full_name;
@@ -1314,7 +1528,9 @@ eventHandler.on("membership", async ({ payload }: { payload: MembershipEvent }) 
   tagScopeWithGenericPayload(scope, "membership", payload);
 
   try {
-    const adminSupabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
+    const adminSupabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
+      auth: REQUEST_SCOPED_AUTH_OPTIONS
+    });
 
     // Only process when a member is added to a team
     if (payload.action !== "added") {
@@ -1365,18 +1581,17 @@ eventHandler.on("membership", async ({ payload }: { payload: MembershipEvent }) 
     const classId = classData.id;
 
     scope?.setTag("class_id", classId.toString());
-    // Find the user by GitHub username
-    const { data: userData, error: userError } = await adminSupabase
-      .from("users")
-      .select("user_id")
-      .ilike("github_username", memberGithubUsername)
-      .single();
+    // Find the user by GitHub account id, falling back to the login only for users with no recorded
+    // account id. A login matched on its own could belong to a different account that took over a
+    // released login, and confirming would then mark the original student as a team member and
+    // clear their departure marker.
+    const userData = await resolveOrgMemberUser(adminSupabase, {
+      login: memberGithubUsername,
+      id: payload.member?.id
+    });
 
-    if (userError || !userData) {
+    if (!userData) {
       scope?.setTag("github_username", memberGithubUsername);
-      if (userError) {
-        Sentry.captureException(userError, scope);
-      }
       Sentry.captureMessage(`User not found for GitHub username`, scope);
       return;
     }
@@ -1386,7 +1601,7 @@ eventHandler.on("membership", async ({ payload }: { payload: MembershipEvent }) 
     // Find the user's role in this class
     const { data: userRoleData, error: userRoleError } = await adminSupabase
       .from("user_roles")
-      .select("id, role")
+      .select("id, role, github_org_left_at")
       .eq("user_id", userId)
       .eq("class_id", classId)
       .single();
@@ -1396,18 +1611,38 @@ eventHandler.on("membership", async ({ payload }: { payload: MembershipEvent }) 
       return;
     }
 
-    // Check if the team type matches the user's role
+    // Check if the team type matches the user's role. "staff" covers every non-student role
+    // (admin/instructor/grader); admins belong on the staff team just like instructors and graders,
+    // so confirm them too rather than logging a spurious mismatch.
     const userRole = userRoleData.role;
     const isCorrectTeam =
-      (teamType === "staff" && (userRole === "instructor" || userRole === "grader")) ||
+      (teamType === "staff" && (userRole === "admin" || userRole === "instructor" || userRole === "grader")) ||
       (teamType === "student" && userRole === "student");
 
+    if (isCorrectTeam && userRoleData.github_org_left_at) {
+      // Confirming clears the self-departure marker (a trigger). A delayed team event can arrive
+      // after a newer departure from the org, so confirm a departed row only while GitHub still has
+      // the account as an active org member. Rows without a marker skip the API call.
+      const membership = await getOrgMembershipIfExists(orgName, memberGithubUsername);
+      if (!isActiveOrgMembershipOf(membership, payload.member?.id)) {
+        scope?.setTag("github_org_confirm_skipped", "not_active_org_member");
+        console.log(
+          `[github-repo-webhook] ${memberGithubUsername} joined ${teamSlug} but is not an active member of ${orgName} ` +
+            `now; leaving the self-departure marker in place`
+        );
+        return;
+      }
+    }
+
     if (isCorrectTeam) {
-      // Update github_org_confirmed to true
-      const { error: updateError } = await adminSupabase
-        .from("user_roles")
-        .update({ github_org_confirmed: true })
-        .eq("id", userRoleData.id);
+      // Update github_org_confirmed to true. For a row marked as departed, confirm only while the
+      // marker is the one read above: a self-departure recorded during the GitHub API call carries a
+      // later timestamp, and confirming would clear it through the trigger.
+      let confirm = adminSupabase.from("user_roles").update({ github_org_confirmed: true }).eq("id", userRoleData.id);
+      if (userRoleData.github_org_left_at) {
+        confirm = confirm.lte("github_org_left_at", userRoleData.github_org_left_at);
+      }
+      const { error: updateError } = await confirm;
 
       if (updateError) {
         Sentry.captureException(updateError, scope);
@@ -1426,7 +1661,240 @@ eventHandler.on("membership", async ({ payload }: { payload: MembershipEvent }) 
   }
 });
 
+/**
+ * Our user for the GitHub account an `organization` webhook names, or null if it is not one of ours.
+ * Errors THROW, so the delivery fails and GitHub redelivers it.
+ */
+async function resolveOrgMemberUser(
+  adminSupabase: SupabaseClient<Database>,
+  member: { login: string; id?: number | null }
+): Promise<{ user_id: string; github_username: string | null; github_user_id: string | null } | null> {
+  // By GitHub ACCOUNT ID first, falling back to the login. A user who renames their GitHub
+  // account and then leaves or rejoins arrives here under the new login while
+  // `users.github_username` may still hold the old one, so a login-only lookup finds nothing and the
+  // enrollment keeps a state that no longer matches GitHub. The account id is the stable identity,
+  // and it is the same one `reresolveMissingGitHubLogin` recovers renames from.
+  let userData: { user_id: string; github_username: string | null; github_user_id: string | null } | null = null;
+  const hasAccountId = member.id !== undefined && member.id !== null;
+  if (hasAccountId) {
+    const { data, error } = await adminSupabase
+      .from("users")
+      .select("user_id, github_username, github_user_id")
+      .eq("github_user_id", String(member.id))
+      .maybeSingle();
+    // Throw rather than capture-and-return. Every early return here looks to the dispatcher exactly
+    // like "handled", so it marks the delivery complete and GitHub never redelivers — and nothing
+    // else in the system corrects the row, so a transient database error would leave a departed
+    // member confirmed, or a rejoined one marked as departed. The organization handler's own catch
+    // captures with the org/user tags already on the scope.
+    if (error) throw error;
+    userData = data;
+  }
+  if (!userData) {
+    let query = adminSupabase
+      .from("users")
+      .select("user_id, github_username, github_user_id")
+      // Case-insensitive: GitHub logins are, and `users.github_username` stores whatever casing was
+      // current when the account was linked.
+      .ilike("github_username", member.login);
+    // With an account id in hand, the login fallback may only match a user whose account id we never
+    // recorded. A login can be released and taken by another account, and a user stored with a
+    // different id is that other account's previous owner, not this member.
+    if (hasAccountId) query = query.is("github_user_id", null);
+    const { data, error } = await query.maybeSingle();
+    if (error) throw error;
+    userData = data;
+  }
+  return userData;
+}
+
 // Handle organization invitation events
+/**
+ * A user left (or was removed from) a course's GitHub org.
+ *
+ * Until this handler existed, `github_org_confirmed` was a one-way latch: set true when the user
+ * joined the team, and never cleared. An enrollment whose org membership disappeared therefore
+ * looked confirmed forever, so nothing re-invited them, the team sync kept counting them as an
+ * intended member, and the student's only symptom was repo permissions that silently stopped
+ * working. Clearing both columns puts the row back into the state the ordinary invite machinery
+ * already knows how to repair: the enrollment triggers on the next role change, and the hourly
+ * membership reconciler otherwise.
+ *
+ * Only rows for classes IN THIS ORG are touched, and only live enrollments — a dropped student who
+ * is removed from the org must stay removed. This is also the shape the instructor unlink flow
+ * produces (github-user-sync removes the member, then clears the link); clearing there is harmless
+ * because every re-invite path requires a non-null github_username.
+ *
+ * A member who LEFT on their own (`sender` is the removed member) is un-confirmed but not re-invited.
+ * The RPC records the departure in `user_roles.github_org_left_at`, which keeps the hourly sweep and
+ * the stuck-membership alert away from the row until the user rejoins (handleOrgMemberAdded).
+ * Re-inviting someone who clicked "Leave organization" mails them an invitation they just declined,
+ * and it made the reconciler report the class as stuck to Sentry for a day every week until the term
+ * ended.
+ */
+async function handleOrgMemberRemoved(
+  adminSupabase: SupabaseClient<Database>,
+  organizationName: string,
+  removedUser: { login: string; id?: number | null },
+  sender: { login?: string | null; id?: number | null } | null | undefined,
+  scope: Sentry.Scope
+) {
+  const selfDeparted = isSelfDeparture(removedUser, sender);
+  scope?.setTag("org_membership_self_departed", String(selfDeparted));
+  const userData = await resolveOrgMemberUser(adminSupabase, removedUser);
+  if (!userData) {
+    // Not one of ours (an org owner, a bot, someone added out of band). Not an error.
+    return;
+  }
+
+  // GitHub does not order webhook deliveries. A self-departure delivered after the user rejoined
+  // would mark them as departed while they are a member again, and nothing would release the marker
+  // until they left and rejoined once more. If GitHub has the account as an active member now, this
+  // delivery is stale.
+  if (selfDeparted) {
+    const membership = await getOrgMembershipIfExists(organizationName, removedUser.login);
+    if (isActiveOrgMembershipOf(membership, removedUser.id)) {
+      scope?.setTag("org_membership_departure_skipped", "active_org_member");
+      console.log(
+        `[github-repo-webhook] ${removedUser.login} left ${organizationName} but is an active member again; ` +
+          `ignoring the stale departure`
+      );
+      return;
+    }
+  }
+
+  // One RPC for the whole repair: it clears the confirmation for the user's live enrollments in
+  // this org's classes and, for the classes actually in session, enqueues a forced re-invite. The
+  // enqueue matters — clearing alone would leave the student waiting for the sweep, which only
+  // reconsiders an enrollment whose invitation is a staleness period old, so someone removed days
+  // after accepting would have no repository access for the rest of that period. The window check
+  // and the org's case-insensitive match live in SQL alongside the predicate they share.
+  let { data: enqueued, error: repairError } = await adminSupabase.rpc("clear_org_membership_and_repair", {
+    p_user_id: userData.user_id,
+    p_org: organizationName,
+    p_self_departed: selfDeparted
+  });
+  // PGRST202: the database does not have the three-argument function yet, which happens while this
+  // function is deployed ahead of the 20261213120000 migration. A removal by someone else can use
+  // the two-argument function, which does the same thing. A self-departure must not: the old
+  // function re-invites, which mails the user an invitation they just declined. Throwing fails the
+  // delivery, and GitHub's redelivery records the departure once the migration is in.
+  if (repairError?.code === "PGRST202") {
+    if (selfDeparted) {
+      console.error(
+        `[github-repo-webhook] clear_org_membership_and_repair(p_self_departed) is not deployed yet; ` +
+          `not falling back for the self-departure of ${removedUser.login} from ${organizationName}, which would re-invite them`
+      );
+      throw repairError;
+    }
+    ({ data: enqueued, error: repairError } = await adminSupabase.rpc(
+      "clear_org_membership_and_repair",
+      // The generated types only know the new signature.
+      { p_user_id: userData.user_id, p_org: organizationName } as {
+        p_user_id: string;
+        p_org: string;
+        p_self_departed?: boolean;
+      }
+    ));
+  }
+  if (repairError) throw repairError;
+  scope?.setTag("org_membership_repairs_enqueued", String(enqueued ?? 0));
+  scope?.setTag("org_membership_cleared", "true");
+  console.log(
+    `[github-repo-webhook] ${removedUser.login} ${selfDeparted ? "left" : "was removed from"} ${organizationName}; ` +
+      `cleared github_org_confirmed for their live enrollments, enqueued ${enqueued ?? 0} repair(s)`
+  );
+}
+
+/**
+ * A user joined a course's GitHub org: the counterpart of a self-departure.
+ *
+ * A self-departure (handleOrgMemberRemoved) sets `user_roles.github_org_left_at`, and every
+ * automated repair skips the row while it is set. Confirming the enrollment clears it (a trigger),
+ * but confirmation happens only when the user joins the class's TEAM. An owner can add the user back
+ * to the org without assigning the team, and before this handler the row then stayed marked as
+ * departed forever, out of reach of the sweep that would have added them to the team.
+ *
+ * So an org join clears the marker for the user's live enrollments in this org's classes and, for
+ * the classes in session, enqueues the same team sync a removal does. The worker finds the user
+ * already an active org member and adds them to the team directly, and the `membership` webhook for
+ * that team confirms the enrollment. Joining the org is not proof of team membership, so
+ * `github_org_confirmed` is left alone here.
+ *
+ * Enrollments with no marker are not touched, so an ordinary first join enqueues nothing.
+ */
+async function handleOrgMemberAdded(
+  adminSupabase: SupabaseClient<Database>,
+  organizationName: string,
+  addedUser: { login: string; id?: number | null },
+  scope: Sentry.Scope
+) {
+  const userData = await resolveOrgMemberUser(adminSupabase, addedUser);
+  if (!userData) return;
+
+  // Nothing to release unless an enrollment in this org carries the marker, so an ordinary join
+  // makes no GitHub API call and no update.
+  // The newest marker is read BEFORE the GitHub API call and bounds what the RPC clears, so a
+  // self-departure committed while the call is in flight keeps its marker.
+  const { data: marked, error: markedError } = await adminSupabase
+    .from("user_roles")
+    .select("id, github_org_left_at, classes!inner(github_org)")
+    .eq("user_id", userData.user_id)
+    .ilike("classes.github_org", organizationName)
+    .not("github_org_left_at", "is", null)
+    .order("github_org_left_at", { ascending: false })
+    .limit(1);
+  if (markedError) throw markedError;
+  if (!marked || marked.length === 0) return;
+  const maxLeftAt = marked[0].github_org_left_at;
+  if (!maxLeftAt) return;
+
+  // GitHub does not order webhook deliveries. A join delivered after a newer departure would clear
+  // the marker the departure just set and queue an invitation the user declined. Only release it
+  // while GitHub has this account as an active member.
+  const membership = await getOrgMembershipIfExists(organizationName, addedUser.login);
+  if (!isActiveOrgMembershipOf(membership, addedUser.id)) {
+    scope?.setTag("org_membership_rejoin_skipped", "not_active_org_member");
+    console.log(
+      `[github-repo-webhook] ${addedUser.login} joined ${organizationName} but is not an active member now ` +
+        `(a newer departure, or a reused login); keeping the departure marker`
+    );
+    return;
+  }
+
+  // The repair runs in the async worker, which invites `users.github_username`. A user matched by
+  // account id may still have a login from before a rename, and that login may now belong to someone
+  // else, so record the login GitHub just sent before queueing it. If the write fails, queue nothing.
+  if (addedUser.login !== userData.github_username) {
+    let rename = adminSupabase
+      .from("users")
+      .update({ github_username: addedUser.login })
+      .eq("user_id", userData.user_id);
+    rename = userData.github_user_id
+      ? rename.eq("github_user_id", userData.github_user_id)
+      : rename.is("github_user_id", null);
+    const { data: renamed, error: renameError } = await rename.select("user_id");
+    if (renameError) throw renameError;
+    if (!renamed || renamed.length === 0) {
+      throw new Error(`users row for ${userData.user_id} changed its GitHub account id while handling member_added`);
+    }
+  }
+
+  const { data: enqueued, error } = await adminSupabase.rpc("clear_org_self_departure_and_repair", {
+    p_user_id: userData.user_id,
+    p_org: organizationName,
+    p_max_left_at: maxLeftAt
+  });
+  if (error) throw error;
+  scope?.setTag("org_membership_rejoin_repairs_enqueued", String(enqueued ?? 0));
+  if ((enqueued ?? 0) > 0) {
+    console.log(
+      `[github-repo-webhook] ${addedUser.login} rejoined ${organizationName} after leaving; ` +
+        `cleared the departure marker and enqueued ${enqueued} team repair(s)`
+    );
+  }
+}
+
 eventHandler.on("organization", async ({ payload }: { payload: OrganizationEvent }) => {
   // Extract organization name early for e2e-ignore guard
   const organizationName = payload.organization?.login;
@@ -1447,7 +1915,39 @@ eventHandler.on("organization", async ({ payload }: { payload: OrganizationEvent
   }
 
   try {
-    const adminSupabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
+    const adminSupabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
+      auth: REQUEST_SCOPED_AUTH_OPTIONS
+    });
+
+    // A departure is the mirror of an invitation: it must un-confirm the enrollment, or the row
+    // claims a membership that no longer exists and no repair path will ever look at it again.
+    if (payload.action === "member_removed") {
+      const removedUser = "membership" in payload ? payload.membership?.user : undefined;
+      if (removedUser?.login && organizationName) {
+        await handleOrgMemberRemoved(
+          adminSupabase,
+          organizationName,
+          { login: removedUser.login, id: removedUser.id },
+          payload.sender,
+          scope
+        );
+      }
+      return;
+    }
+
+    // A rejoin releases a self-departure marker, which nothing else clears without team membership.
+    if (payload.action === "member_added") {
+      const addedUser = "membership" in payload ? payload.membership?.user : undefined;
+      if (addedUser?.login && organizationName) {
+        await handleOrgMemberAdded(
+          adminSupabase,
+          organizationName,
+          { login: addedUser.login, id: addedUser.id },
+          scope
+        );
+      }
+      return;
+    }
 
     // Only process member invitation events
     if (payload.action !== "member_invited") {
@@ -1557,108 +2057,34 @@ async function handleWorkflowCompletionErrors(
     if (submissions && submissions.length > 0) {
       // We have submissions for this workflow run - check if they have grader results
       for (const submission of submissions) {
-        const { data: graderResult, error: graderResultError } = await adminSupabase
-          .from("grader_results")
-          .select("id")
-          .eq("submission_id", submission.id)
-          .maybeSingle();
-
-        if (graderResultError) {
-          Sentry.captureException(graderResultError, scope);
-          continue;
-        }
-
-        const hasGraderResult = graderResult !== null;
-        scope.setTag(`submission_${submission.id}_has_grader_result`, hasGraderResult.toString());
-
-        if (!hasGraderResult) {
-          const { data: userVisibleErrRows, error: userVisibleErrLookupError } = await adminSupabase
-            .from("workflow_run_error")
-            .select("id")
-            .eq("repository_id", repositoryId)
-            .eq("run_number", workflowRun.id)
-            .eq("run_attempt", workflowRun.run_attempt)
-            .eq("data->>type", "user_visible_error")
-            .limit(1);
-          if (userVisibleErrLookupError) {
-            Sentry.captureException(userVisibleErrLookupError, scope);
-          }
-          if (userVisibleErrRows && userVisibleErrRows.length > 0) {
-            scope.setTag("missing_grader_result_skipped", "user_visible_error_present");
-            continue;
-          }
-
-          const sentryMessage = "Workflow terminated without creating a grader result.";
-          const userErrorMessage =
-            "The grading container failed to terminate cleanly. This may indicate that the grading script ran out of memory or encountered an unexpected error. Please contact your instructor for assistance.";
-
-          scope.setTag("error_type", "missing_grader_result");
-          scope.setTag("workflow_run_id", workflowRun.id.toString());
-          scope.setTag("submission_id", submission.id.toString());
-          scope.setTag(
-            "github_actions_run_url",
-            `https://github.com/${repository.owner.login}/${repository.name}/actions/runs/${workflowRun.id}`
-          );
-          if (submission.repository_check_runs?.check_run_id) {
-            scope.setTag("check_run_id", submission.repository_check_runs.check_run_id.toString());
-          }
-
-          // Create workflow_run_error record
-          const { error: insertError } = await adminSupabase.from("workflow_run_error").upsert(
-            {
-              repository_id: repositoryId,
-              class_id: classId,
-              submission_id: submission.id,
-              run_number: workflowRun.id,
-              run_attempt: workflowRun.run_attempt,
-              name: userErrorMessage,
-              data: {
-                workflow_run_id: workflowRun.id,
-                workflow_conclusion: workflowRun.conclusion,
-                workflow_status: workflowRun.status,
-                check_run_id: submission.repository_check_runs?.check_run_id,
-                repository_name: repository.full_name,
-                sha: workflowRun.head_sha,
-                error_type: "missing_grader_result",
-                detected_at: new Date().toISOString(),
-                technical_details: sentryMessage
-              }
+        await recordMissingGraderResult(
+          adminSupabase,
+          {
+            repositoryId,
+            classId,
+            runNumber: workflowRun.id,
+            runAttempt: workflowRun.run_attempt,
+            submission,
+            errorData: {
+              workflow_run_id: workflowRun.id,
+              workflow_conclusion: workflowRun.conclusion,
+              workflow_status: workflowRun.status,
+              check_run_id: submission.repository_check_runs?.check_run_id,
+              repository_name: repository.full_name,
+              sha: workflowRun.head_sha
             },
-            { onConflict: "repository_id,run_number,run_attempt,name" }
-          );
-
-          if (insertError) {
-            Sentry.captureException(insertError, scope);
-          } else {
-            scope.setTag("workflow_run_error_created", "true");
-          }
-
-          const graderResultError: Json = {
-            error: userErrorMessage
-          };
-
-          // Insert a grader result with the error message
-          const { error: insertGraderResultError } = await adminSupabase.from("grader_results").insert({
-            submission_id: submission.id,
-            errors: graderResultError,
-            score: 0,
-            ret_code: 137,
-            lint_output: "",
-            lint_output_format: "text",
-            lint_passed: false,
-            profile_id: submission.profile_id,
-            assignment_group_id: submission.assignment_group_id,
-            class_id: classId
-          });
-          if (insertGraderResultError) {
-            Sentry.captureException(insertGraderResultError, scope);
-          } else {
-            scope.setTag("grader_result_created", "true");
-          }
-
-          // Log to Sentry
-          Sentry.captureMessage(sentryMessage, scope);
-        }
+            tagScope: (s) => {
+              s.setTag(
+                "github_actions_run_url",
+                `https://github.com/${repository.owner.login}/${repository.name}/actions/runs/${workflowRun.id}`
+              );
+              if (submission.repository_check_runs?.check_run_id) {
+                s.setTag("check_run_id", submission.repository_check_runs.check_run_id.toString());
+              }
+            }
+          },
+          scope
+        );
       }
     }
   } catch (error) {
@@ -1674,7 +2100,8 @@ eventHandler.on("workflow_run", async ({ payload }: { payload: WorkflowRunEvent 
 
   const adminSupabase = createClient<Database>(
     Deno.env.get("SUPABASE_URL") || "",
-    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || ""
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "",
+    { auth: REQUEST_SCOPED_AUTH_OPTIONS }
   );
 
   try {
@@ -1702,6 +2129,7 @@ eventHandler.on("workflow_run", async ({ payload }: { payload: WorkflowRunEvent 
     const { data: matchedRepo, error: repoError } = await adminSupabase
       .from("repositories")
       .select("id, class_id")
+      .eq("git_provider", "github")
       .eq("repository", repository.full_name)
       .maybeSingle();
 
@@ -1807,7 +2235,8 @@ eventHandler.on("deployment_status", async ({ payload }: { payload: DeploymentSt
 
   const adminSupabase = createClient<Database>(
     Deno.env.get("SUPABASE_URL") || "",
-    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || ""
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "",
+    { auth: REQUEST_SCOPED_AUTH_OPTIONS }
   );
 
   try {
@@ -1828,6 +2257,7 @@ eventHandler.on("deployment_status", async ({ payload }: { payload: DeploymentSt
     const { data: matchedRepo, error: repoError } = await adminSupabase
       .from("repositories")
       .select("id, class_id")
+      .eq("git_provider", "github")
       .eq("repository", repoFullName)
       .maybeSingle();
     if (repoError) {
@@ -1847,7 +2277,8 @@ eventHandler.on("deployment_status", async ({ payload }: { payload: DeploymentSt
       // head_sha silently drops deployments for push-mode submissions.
       const { data: matchedSubmission, error: submissionError } = await adminSupabase
         .from("submissions")
-        .select("class_id")
+        .select("class_id, assignments!inner(git_provider)")
+        .eq("assignments.git_provider", "github")
         .eq("repository", repoFullName)
         .or(`head_sha.eq.${sha},sha.eq.${sha}`)
         .limit(1)
@@ -1946,7 +2377,8 @@ async function handlePrSubmission(payload: PullRequestEvent, scope: Sentry.Scope
 
   const adminSupabase = createClient<Database>(
     Deno.env.get("SUPABASE_URL") || "",
-    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || ""
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "",
+    { auth: REQUEST_SCOPED_AUTH_OPTIONS }
   );
 
   // Which assignments treat this repo as their upstream/class repo? (Could be
@@ -1959,6 +2391,7 @@ async function handlePrSubmission(payload: PullRequestEvent, scope: Sentry.Scope
   const { data: assignments, error: assignmentsError } = await adminSupabase
     .from("assignments")
     .select("id, class_id, upstream_base_branch, pr_identification, pr_branch_convention")
+    .eq("git_provider", "github")
     .eq("submission_mode", "pr")
     .ilike("upstream_repo", upstreamRepoPattern);
   if (assignmentsError) {
@@ -2032,6 +2465,7 @@ async function handlePrSubmission(payload: PullRequestEvent, scope: Sentry.Scope
   const { data: repoRow, error: repoRowError } = await adminSupabase
     .from("repositories")
     .select("id, profile_id, assignment_group_id, assignment_id, class_id")
+    .eq("git_provider", "github")
     .eq("repository", headRepo)
     .maybeSingle();
   if (repoRowError) {
@@ -2250,7 +2684,8 @@ eventHandler.on("pull_request", async ({ payload }: { payload: PullRequestEvent 
 
     const adminSupabase = createClient<Database>(
       Deno.env.get("SUPABASE_URL") || "",
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || ""
+      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "",
+      { auth: REQUEST_SCOPED_AUTH_OPTIONS }
     );
 
     try {
@@ -2259,7 +2694,8 @@ eventHandler.on("pull_request", async ({ payload }: { payload: PullRequestEvent 
       // Find the repository in our database
       const { data: repo, error: repoError } = await adminSupabase
         .from("repositories")
-        .select("id, synced_handout_sha, desired_handout_sha")
+        .select("id, synced_handout_sha, desired_handout_sha, sync_data, sync_blocked_at")
+        .eq("git_provider", "github")
         .eq("repository", repoFullName)
         .maybeSingle();
 
@@ -2279,8 +2715,53 @@ eventHandler.on("pull_request", async ({ payload }: { payload: PullRequestEvent 
       const shortSha = branchName.replace("sync-to-", "");
 
       // Use the full SHA from desired_handout_sha if it matches the short SHA prefix,
-      // otherwise fall back to the short SHA (handles edge cases)
-      const syncedSha = repo.desired_handout_sha?.startsWith(shortSha) ? repo.desired_handout_sha : shortSha;
+      // otherwise fall back to the short SHA (handles edge cases). synced_handout_sha is tried
+      // too: when a LATER revision has already raised desired_handout_sha, it is the row's
+      // other recorded sha that this branch can still name in full.
+      const syncedSha = repo.desired_handout_sha?.startsWith(shortSha)
+        ? repo.desired_handout_sha
+        : repo.synced_handout_sha?.startsWith(shortSha)
+          ? repo.synced_handout_sha
+          : shortSha;
+
+      // WHICH REVISION THIS PULL REQUEST IS FOR, and why the answer decides what survives.
+      //
+      // A sync that could not be delivered records `blocked_by_student_changes` along with the
+      // revision it was blocked at and the paths that blocked it, and it carries forward the
+      // pull request an EARLIER revision opened, because that PR is still open and still the
+      // thing the student has to merge. When they merge it, this handler runs -- for the older
+      // revision. Replacing sync_data wholesale then deleted a live revision's status and its
+      // unresolved paths, while sync_blocked_at stayed set: the row read "Sync Finalizing",
+      // the instructor lost the only record of what was actually blocking, and the durable
+      // marker sat there with nothing to explain it.
+      //
+      // The branch name carries the revision as its 7-character prefix, which is what makes
+      // the two cases distinguishable at all.
+      const priorSyncData = (repo.sync_data ?? {}) as {
+        status?: string;
+        blocked_handout_sha?: string;
+        unresolved_paths?: string[];
+        last_sync_error?: string;
+        terminal_reason?: string;
+        branch_name?: string;
+      };
+      // The durable COLUMN, not a display status, is what says a person is still needed. Two
+      // outcomes set it and both carry an earlier revision's pull request: the blocked one
+      // ("every changed file is the student's own work") and a terminal failure
+      // (sync_branch_not_ours, sync_branch_moved, sync_tree_too_large). Recognizing only the
+      // first meant merging that older PR cleared the marker and overwrote a terminal
+      // failure's state -- and because desired_handout_sha already equalled the newer
+      // revision, non-forced queueing then skipped the repository as up to date while it sat
+      // on the older one.
+      const wasBlocked = repo.sync_blocked_at !== null;
+      const blockedRevision = wasBlocked ? priorSyncData.blocked_handout_sha : undefined;
+      // Only a blocker on a DIFFERENT revision survives. When the merged PR is the blocked
+      // revision's own, merging it is what resolved it. A blocker whose revision was not
+      // recorded is preserved: an unreadable marker is not a cleared one, and the failure
+      // direction has to be a repository that stays visibly stuck rather than one that
+      // reports itself finished.
+      const stillBlockedOnNewerRevision = wasBlocked && !blockedRevision?.startsWith(shortSha);
+      scope.setTag("sync_pr_merge_preserves_block", String(stillBlockedOnNewerRevision));
 
       // For "Rebase and merge" PRs, merge_commit_sha is null, so fall back to head SHA
       const effectiveMergeSha = payload.pull_request.merge_commit_sha || payload.pull_request.head.sha;
@@ -2295,7 +2776,33 @@ eventHandler.on("pull_request", async ({ payload }: { payload: PullRequestEvent 
         .update({
           synced_handout_sha: syncedSha,
           synced_repo_sha: effectiveMergeSha,
+          // The marker is cleared by a merge of the revision it was set for, and only that.
+          // A newer revision is still undelivered and still needs a person, so its retry
+          // record has to outlive an older pull request being merged.
+          ...(stillBlockedOnNewerRevision ? {} : { sync_blocked_at: null, sync_block_reason: null }),
           sync_data: {
+            // The newer revision's blocker, kept ahead of this PR's bookkeeping so a merge of
+            // an older pull request cannot report the repository as finished. Its own status
+            // is carried rather than assumed, because the two shapes are not interchangeable:
+            // one names the files the student has to apply, the other names the error class a
+            // person has to act on.
+            ...(stillBlockedOnNewerRevision
+              ? {
+                  status: priorSyncData.status,
+                  blocked_handout_sha: blockedRevision,
+                  unresolved_paths: priorSyncData.unresolved_paths,
+                  last_sync_error: priorSyncData.last_sync_error,
+                  terminal_reason: priorSyncData.terminal_reason
+                }
+              : // Nothing newer is blocked, so this merge IS the outcome -- but a sync can
+                // write some files and still leave others to the student, and those paths are
+                // recorded alongside the open pull request. They are the only record that
+                // those handout changes never arrived, and they do not stop being absent
+                // because the PR carrying the rest was merged. Carried when this merge is the
+                // pull request they were recorded with.
+                priorSyncData.branch_name === branchName && priorSyncData.unresolved_paths?.length
+                ? { unresolved_paths: priorSyncData.unresolved_paths }
+                : {}),
             pr_number: payload.pull_request.number,
             pr_url: payload.pull_request.html_url,
             pr_state: "merged",
@@ -2345,7 +2852,7 @@ export function isRegularTestUnit(unit: GradedUnit): unit is RegularTestUnit {
   return "tests" in unit && "testCount" in unit;
 }
 
-Deno.serve(async (req) => {
+serveWithSentryFlush(async (req) => {
   console.log("[ENTRY] Received webhook request");
   if (req.headers.get("Authorization") !== Deno.env.get("EVENTBRIDGE_SECRET")) {
     return Response.json(
@@ -2473,7 +2980,7 @@ Deno.serve(async (req) => {
     } catch (err) {
       console.log(`Error processing webhook for ${eventName} id ${id}`);
       console.error(err);
-      Sentry.captureException(err, scope);
+      captureWebhookException(err, scope);
 
       // Log error in Redis
       if (redis) {
@@ -2510,7 +3017,7 @@ Deno.serve(async (req) => {
   } catch (err) {
     console.log(`Error processing webhook for ${eventName} id ${id}`);
     console.error(err);
-    Sentry.captureException(err, scope);
+    captureWebhookException(err, scope);
     return Response.json(
       {
         message: "Error processing webhook"

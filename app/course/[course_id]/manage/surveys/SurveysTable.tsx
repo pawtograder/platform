@@ -1,18 +1,22 @@
 "use client";
 
 import SurveyFilterButtons from "@/components/survey/SurveyFilterButtons";
+import { reportDuplicateNamesRefusal } from "@/components/survey/publishRefusal";
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { Button } from "@/components/ui/button";
 import Link from "@/components/ui/link";
 import { MenuContent, MenuItem, MenuRoot, MenuTrigger } from "@/components/ui/menu";
 import { toaster } from "@/components/ui/toaster";
-import { useIsGrader, useIsInstructor } from "@/hooks/useClassProfiles";
+import { useCapability, useIsGrader } from "@/hooks/useClassProfiles";
+import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
 import { useAssignments, useCourseController } from "@/hooks/useCourseController";
 import { useTrackEvent } from "@/hooks/useTrackEvent";
 import type { Survey, SurveyWithCounts } from "@/types/survey";
 import { Badge, Box, Icon, Table, Text } from "@chakra-ui/react";
 import { useCallback, useMemo, useState } from "react";
 import { HiOutlineDotsHorizontal } from "react-icons/hi";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 type FilterType = "all" | "closed" | "active" | "draft";
 
@@ -22,12 +26,17 @@ type SurveysTableProps = {
 };
 
 export default function SurveysTable({ surveys, courseId }: SurveysTableProps) {
+  const errorRole = useStaffErrorRole();
   const trackEvent = useTrackEvent();
   const controller = useCourseController();
   const [activeFilter, setActiveFilter] = useState<FilterType>("all");
-  const isInstructor = useIsInstructor();
+  const canManageSurveys = useCapability("manage_surveys");
   const isGrader = useIsGrader();
   const assignments = useAssignments();
+  // This table renders the `surveys` prop, which `ManageSurveysBody` fetches on the server —
+  // there is no subscription here, so a status write is invisible until the server component
+  // re-runs. `router.refresh()` (inside this hook) is what re-runs it.
+  const revalidateServerCaches = useRevalidateServerCaches(Number(courseId));
 
   // Filter options for instructor view
   const filterOptions = useMemo(
@@ -151,14 +160,14 @@ export default function SurveysTable({ surveys, courseId }: SurveysTableProps) {
             }
           }
         } catch (error) {
-          validationErrors = `Invalid JSON configuration: ${error instanceof Error ? error.message : "Unknown error"}`;
+          validationErrors = `Invalid JSON configuration: ${getUserFacingErrorMessage(error, { role: errorRole })}`;
         }
 
-        // Update survey status using TableController - auto-refreshes UI via realtime
         await controller.surveys.update(survey.id, {
           status: validationErrors ? "draft" : "published",
           validation_errors: validationErrors
         });
+        await revalidateServerCaches({ tables: ["surveys"] });
 
         // Dismiss loading toast and show success
         toaster.dismiss(loadingToast);
@@ -186,14 +195,15 @@ export default function SurveysTable({ surveys, courseId }: SurveysTableProps) {
       } catch (error) {
         // Dismiss loading toast and show error
         toaster.dismiss(loadingToast);
+        if (reportDuplicateNamesRefusal(error)) return;
         toaster.create({
           title: "Failed to Publish Survey",
-          description: error instanceof Error ? error.message : "An unexpected error occurred",
+          description: getUserFacingErrorMessage(error, { role: errorRole }),
           type: "error"
         });
       }
     },
-    [courseId, trackEvent, controller]
+    [errorRole, courseId, trackEvent, controller, revalidateServerCaches]
   );
 
   const handleClose = useCallback(
@@ -206,10 +216,10 @@ export default function SurveysTable({ surveys, courseId }: SurveysTableProps) {
       });
 
       try {
-        // Update survey status using TableController - auto-refreshes UI via realtime
         await controller.surveys.update(survey.id, {
           status: "closed"
         });
+        await revalidateServerCaches({ tables: ["surveys"] });
 
         // Dismiss loading toast and show success
         toaster.dismiss(loadingToast);
@@ -229,12 +239,12 @@ export default function SurveysTable({ surveys, courseId }: SurveysTableProps) {
         toaster.dismiss(loadingToast);
         toaster.create({
           title: "Failed to Close Survey",
-          description: error instanceof Error ? error.message : "An unexpected error occurred",
+          description: getUserFacingErrorMessage(error, { role: errorRole }),
           type: "error"
         });
       }
     },
-    [courseId, trackEvent, controller]
+    [errorRole, courseId, trackEvent, controller, revalidateServerCaches]
   );
 
   const handleDelete = useCallback(
@@ -266,8 +276,8 @@ export default function SurveysTable({ surveys, courseId }: SurveysTableProps) {
       });
 
       try {
-        // Soft delete survey and responses atomically via RPC
-        // The RPC sets deleted_at which triggers realtime broadcast and auto-refreshes UI
+        // Soft delete survey and responses atomically via RPC. The RPC sets deleted_at; the
+        // rendered list comes from the server, so it has to be re-fetched to drop the row.
         const { error } = await controller.client.rpc("soft_delete_survey", {
           p_survey_id: survey.id,
           p_survey_logical_id: survey.survey_id
@@ -276,6 +286,7 @@ export default function SurveysTable({ surveys, courseId }: SurveysTableProps) {
         if (error) {
           throw new Error(`Failed to soft delete survey: ${error.message}`);
         }
+        await revalidateServerCaches({ tables: ["surveys"] });
 
         // Dismiss loading toast and show success
         toaster.dismiss(loadingToast);
@@ -298,12 +309,12 @@ export default function SurveysTable({ surveys, courseId }: SurveysTableProps) {
         toaster.dismiss(loadingToast);
         toaster.create({
           title: "Failed to Delete Survey",
-          description: error instanceof Error ? error.message : "An unexpected error occurred",
+          description: getUserFacingErrorMessage(error, { role: errorRole }),
           type: "error"
         });
       }
     },
-    [courseId, trackEvent, controller]
+    [errorRole, courseId, trackEvent, controller, revalidateServerCaches]
   );
 
   return (
@@ -369,7 +380,7 @@ export default function SurveysTable({ surveys, courseId }: SurveysTableProps) {
             {filteredSurveys.map((survey) => (
               <Table.Row key={survey.id} bg="bg.muted" borderColor="border">
                 <Table.Cell py={4} pl={6}>
-                  {!isInstructor && survey.status === "draft" ? (
+                  {!canManageSurveys && survey.status === "draft" ? (
                     <Text color="fg">{survey.title}</Text>
                   ) : (
                     <Link href={getSurveyLink(survey)} style={{ color: "var(--chakra-colors-blue-fg)" }}>
@@ -432,7 +443,7 @@ export default function SurveysTable({ surveys, courseId }: SurveysTableProps) {
                       </Button>
                     </MenuTrigger>
                     <MenuContent>
-                      {survey.status === "draft" && isInstructor && (
+                      {survey.status === "draft" && canManageSurveys && (
                         <>
                           <MenuItem value="edit" asChild>
                             <Link href={getEditLink(survey)}>Edit</Link>
@@ -445,7 +456,7 @@ export default function SurveysTable({ surveys, courseId }: SurveysTableProps) {
                           </MenuItem>
                         </>
                       )}
-                      {survey.status === "draft" && !isInstructor && (
+                      {survey.status === "draft" && !canManageSurveys && (
                         <MenuItem value="no-access" disabled>
                           No Actions Available
                         </MenuItem>
@@ -457,7 +468,7 @@ export default function SurveysTable({ surveys, courseId }: SurveysTableProps) {
                               View Responses
                             </Link>
                           </MenuItem>
-                          {isInstructor && (
+                          {canManageSurveys && (
                             <>
                               <MenuItem value="edit" asChild>
                                 <Link href={getEditLink(survey)}>Edit (New Version)</Link>
@@ -479,7 +490,7 @@ export default function SurveysTable({ surveys, courseId }: SurveysTableProps) {
                               View Responses
                             </Link>
                           </MenuItem>
-                          {isInstructor && (
+                          {canManageSurveys && (
                             <>
                               <MenuItem value="delete" color="red.500" onClick={() => handleDelete(survey)}>
                                 Delete

@@ -1,3 +1,5 @@
+import { CourseBugReportIdentity } from "@/components/bugReport/CourseBugReportIdentity";
+import SessionUserRecovery from "@/components/SessionUserRecovery";
 import { AuthStateProvider } from "@/hooks/useAuthState";
 import { ClassProfileProvider } from "@/hooks/useClassProfiles";
 import { createClient } from "@/utils/supabase/server";
@@ -11,7 +13,11 @@ export default async function AuthedLayout({ children }: { children: React.React
   }
   return (
     <AuthStateProvider user={user?.user}>
-      <ClassProfileProvider>{children}</ClassProfileProvider>
+      <SessionUserRecovery userId={user.user.id} />
+      <ClassProfileProvider>
+        <CourseBugReportIdentity />
+        {children}
+      </ClassProfileProvider>
     </AuthStateProvider>
   );
 }

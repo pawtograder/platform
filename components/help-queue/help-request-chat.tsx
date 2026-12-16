@@ -7,6 +7,7 @@ import { useParams, usePathname, useRouter, useSearchParams } from "next/navigat
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   BsArrowLeft,
+  BsArrowUpCircle,
   BsBoxArrowUpRight,
   BsCheck,
   BsCheckCircle,
@@ -22,7 +23,8 @@ import {
   BsShield,
   BsStar,
   BsTrash,
-  BsXCircle
+  BsXCircle,
+  BsXOctagon
 } from "react-icons/bs";
 import CreateKarmaEntryModal from "@/app/course/[course_id]/manage/office-hours/modals/createKarmaEntryModal";
 import CreateModerationActionModal from "@/app/course/[course_id]/manage/office-hours/modals/createModerationActionModal";
@@ -30,7 +32,7 @@ import { RealtimeChat } from "@/components/realtime-chat";
 import PersonAvatar from "@/components/ui/person-avatar";
 import { PopConfirm } from "@/components/ui/popconfirm";
 import { toaster } from "@/components/ui/toaster";
-import { useClassProfiles, useIsGraderOrInstructor, useIsStudent } from "@/hooks/useClassProfiles";
+import { useCapability, useClassProfiles, useIsGraderOrInstructor, useIsStudent } from "@/hooks/useClassProfiles";
 import useModalManager from "@/hooks/useModalManager";
 import { useList } from "@refinedev/core";
 import { Select } from "chakra-react-select";
@@ -39,6 +41,11 @@ import HelpRequestResolutionModal from "./help-request-resolution-modal";
 import type { HelpRequestResolutionStatus } from "@/utils/supabase/DatabaseTypes";
 import VideoCallControls from "./video-call-controls";
 import WorkSessionHistory from "./work-session-history";
+import { EscalationBadge } from "./escalation-badge";
+import { StaffEscalateDialog } from "./escalate-dialog";
+import { EscalationHistory } from "./escalation-history";
+import { useHelpRequestEscalationActions } from "@/hooks/useHelpRequestEscalationActions";
+import { isCheckInPending } from "@/lib/helpRequestEscalation";
 
 import StudentGroupPicker from "@/components/ui/student-group-picker";
 import { useAllProfilesForClass } from "@/hooks/useCourseController";
@@ -60,6 +67,9 @@ import NotificationPermissionWarning, {
 } from "@/components/notifications/notification-permission-warning";
 import { formatDistanceToNow } from "date-fns";
 import { AIHelpIconButton } from "@/components/ai-help/AIHelpButton";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
 
 /**
  * Office hours form and UI helper types
@@ -162,6 +172,7 @@ const HelpingTimer = ({ startTime }: { startTime: string }) => {
  */
 const HelpRequestAssignment = ({ request, compact = false }: { request: HelpRequest; compact?: boolean }) => {
   const { private_profile_id } = useClassProfiles();
+  const errorRole = useViewerErrorRole();
   const profiles = useAllProfilesForClass();
 
   // Get student data using individual hooks
@@ -196,12 +207,12 @@ const HelpRequestAssignment = ({ request, compact = false }: { request: HelpRequ
         } catch (error) {
           toaster.error({
             title: "Failed to log activity",
-            description: `Failed to log ${activityType} activity for student: ${error instanceof Error ? error.message : "Unknown error"}`
+            description: `Failed to log ${activityType} activity for student: ${getUserFacingErrorMessage(error, { role: errorRole })}`
           });
         }
       }
     },
-    [request.id, request.class_id, studentHelpActivity, helpRequestStudentData]
+    [request.id, request.class_id, studentHelpActivity, helpRequestStudentData, errorRole]
   );
 
   // Disable assignment actions for resolved/closed requests
@@ -499,26 +510,40 @@ const HelpRequestFileReferences = ({ request, canEdit }: { request: HelpRequest;
         }
       }
 
-      // Update help request with new submission reference and privacy
+      // Update the submission reference, and escalate privacy if the new reference set
+      // requires it. Referencing code can only ever turn privacy ON.
+      //
+      // This used to derive is_private from the reference set on every save
+      // (`is_private: hasFileReferences || hasSubmissionReference`), which meant removing
+      // the last code reference silently published a request the student had chosen to
+      // keep private. That leaked the whole conversation, not just the row: RLS on
+      // help_request_messages goes through can_access_help_request(), which reads this
+      // same flag, and the row is re-broadcast to the class:<id>:students channel.
+      //
+      // is_private is the student's own setting (the create form forces it on when a
+      // submission is referenced, and disables the checkbox), so an edit to the code
+      // references must never take it back down. A privacy downgrade is now also
+      // rejected in the database for non-staff callers, by the
+      // forbid_help_request_privacy_downgrade trigger. If we ever want to give students
+      // an explicit "make this public" control, it needs a dedicated SECURITY DEFINER
+      // RPC that re-checks who is asking and what is attached -- not a direct column
+      // write from a form-save path like this one.
       const hasFileReferences = newRefs.length > 0;
       const hasSubmissionReference = editingSubmissionId !== null;
-      const shouldBePrivate = hasFileReferences || hasSubmissionReference;
+      const mustBePrivate = hasFileReferences || hasSubmissionReference;
+      const nextIsPrivate = request.is_private || mustBePrivate;
 
       await helpRequests.update(request.id, {
         referenced_submission_id: editingSubmissionId,
-        is_private: shouldBePrivate
+        // Only send the column when it actually changes, so a no-op save can't trip the
+        // downgrade trigger or churn the realtime broadcast.
+        ...(nextIsPrivate === request.is_private ? {} : { is_private: nextIsPrivate })
       });
 
-      // Show appropriate privacy message
-      if (shouldBePrivate && !request.is_private) {
+      if (nextIsPrivate && !request.is_private) {
         toaster.success({
           title: "Privacy Updated",
           description: "Help request has been marked as private due to code references."
-        });
-      } else if (!shouldBePrivate && request.is_private) {
-        toaster.success({
-          title: "Privacy Updated",
-          description: "Help request has been made public as it no longer contains code references."
         });
       }
 
@@ -663,7 +688,9 @@ const HelpRequestFileReferences = ({ request, canEdit }: { request: HelpRequest;
                                 <HStack justify="space-between" align="center">
                                   <HStack flex={1}>
                                     <Icon as={BsFileEarmark} color="fg.muted" />
-                                    <Text fontWeight="medium">{fileName}</Text>
+                                    <ReportBlock>
+                                      <Text fontWeight="medium">{fileName}</Text>
+                                    </ReportBlock>
                                   </HStack>
                                   <HStack>
                                     <Input
@@ -763,9 +790,11 @@ const HelpRequestFileReferences = ({ request, canEdit }: { request: HelpRequest;
                                 href={`/course/${request.class_id}/assignments/${fileRef?.assignment_id}/submissions/${fileRef?.submission_id}/files?file_id=${fileRef?.submission_file_id}${fileRef?.line_number ? `#L${fileRef.line_number}` : ""}`}
                                 key={fileRef?.id}
                               >
-                                <Text fontSize="sm" _hover={{ textDecoration: "underline" }}>
-                                  {file.name}
-                                </Text>
+                                <ReportBlock>
+                                  <Text fontSize="sm" _hover={{ textDecoration: "underline" }}>
+                                    {file.name}
+                                  </Text>
+                                </ReportBlock>
                               </Link>
                               {fileRef?.line_number && (
                                 <Badge size="sm" variant="outline">
@@ -808,6 +837,7 @@ const HelpRequestStudents = ({
   const { course_id } = useParams();
 
   const isInstructorOrGrader = useIsGraderOrInstructor();
+  const errorRole = useViewerErrorRole();
 
   // Get student associations for activity logging
   const allHelpRequestStudents = useHelpRequestStudents();
@@ -834,12 +864,12 @@ const HelpRequestStudents = ({
         } catch (error) {
           toaster.error({
             title: "Failed to log activity",
-            description: `Failed to log ${activityType} activity for student: ${error instanceof Error ? error.message : "Unknown error"}`
+            description: `Failed to log ${activityType} activity for student: ${getUserFacingErrorMessage(error, { role: errorRole })}`
           });
         }
       }
     },
-    [request.id, request.class_id, studentHelpActivity, helpRequestStudentData]
+    [request.id, request.class_id, studentHelpActivity, helpRequestStudentData, errorRole]
   );
 
   // Initialize selected students when editing mode is entered
@@ -949,6 +979,7 @@ const HelpRequestStudents = ({
  * @returns JSX element for the chat interface with controls
  */
 export default function HelpRequestChat({ request_id }: { request_id: number }) {
+  const errorRole = useViewerErrorRole();
   const request = useHelpRequest(request_id);
   const { private_profile_id } = useClassProfiles();
   const isStudent = useIsStudent();
@@ -1004,12 +1035,12 @@ export default function HelpRequestChat({ request_id }: { request_id: number }) 
         } catch (error) {
           toaster.error({
             title: "Failed to log activity",
-            description: `Failed to log ${activityType} activity for student: ${error instanceof Error ? error.message : "Unknown error"}`
+            description: `Failed to log ${activityType} activity for student: ${getUserFacingErrorMessage(error, { role: errorRole })}`
           });
         }
       }
     },
-    [params.course_id, request_id, studentHelpActivity, helpRequestStudentData]
+    [params.course_id, request_id, studentHelpActivity, helpRequestStudentData, errorRole]
   );
 
   // Note: helpRequestMessages and helpRequestStudentData are already defined above
@@ -1033,6 +1064,12 @@ export default function HelpRequestChat({ request_id }: { request_id: number }) 
 
   // Check if current user is instructor or grader (not a student)
   const isInstructorOrGrader = useIsGraderOrInstructor();
+  // Staff help actions (assign, resolve as staff, karma) follow help_students.
+  // Moderation INSERT accepts help_students OR manage_office_hours.
+  // AI Help, Discord, and video Start/End stay role-based (isInstructorOrGrader).
+  const canHelpStudents = useCapability("help_students");
+  const canManageOfficeHours = useCapability("manage_office_hours");
+  const canModerate = canHelpStudents || canManageOfficeHours;
 
   // Check if notification permission warning should be shown
   const showNotificationWarning = useShowNotificationWarning();
@@ -1066,14 +1103,16 @@ export default function HelpRequestChat({ request_id }: { request_id: number }) 
 
   // Check if current user can access request management controls (resolve/close)
   const canAccessRequestControls = useMemo(() => {
-    return isInstructorOrGrader || studentIds.includes(private_profile_id!);
-  }, [isInstructorOrGrader, studentIds, private_profile_id]);
+    return canHelpStudents || studentIds.includes(private_profile_id!);
+  }, [canHelpStudents, studentIds, private_profile_id]);
 
   // Modal management for moderation, karma, feedback, and resolution actions
   const moderationModal = useModalManager();
   const karmaModal = useModalManager();
   const feedbackModal = useModalManager<{ action: "resolve" | "close" }>();
   const resolutionModal = useModalManager();
+  const { escalate, finish } = useHelpRequestEscalationActions();
+  const [escalateOpen, setEscalateOpen] = useState(false);
 
   // Generate title based on number of students - memoized to prevent recalculation
   const requestTitle = useMemo(() => {
@@ -1140,11 +1179,11 @@ export default function HelpRequestChat({ request_id }: { request_id: number }) 
       } catch (error) {
         toaster.error({
           title: "Action Failed",
-          description: `Failed to resolve the request: ${error instanceof Error ? error.message : String(error)}`
+          description: `Failed to resolve the request: ${getUserFacingErrorMessage(error, { role: errorRole })}`
         });
       }
     },
-    [helpRequests, request, private_profile_id, logActivityForAllStudents, resolutionModal]
+    [helpRequests, request, private_profile_id, logActivityForAllStudents, resolutionModal, errorRole]
   );
 
   const resolveRequest = useCallback(async () => {
@@ -1154,14 +1193,26 @@ export default function HelpRequestChat({ request_id }: { request_id: number }) 
       return;
     }
 
-    // For instructors/graders, resolve directly
-    await helpRequests.update(request_id, {
-      resolved_by: private_profile_id,
-      resolved_at: new Date().toISOString(),
-      status: "resolved"
-    });
-    await logActivityForAllStudents("request_resolved", "Request resolved by instructor");
-  }, [helpRequests, request_id, private_profile_id, logActivityForAllStudents, isStudent, resolutionModal]);
+    // For instructors/graders, resolve; a ticket someone was helping gives the student a check-in
+    const wasBeingHelped = request?.status === "in_progress";
+    if (await finish(request_id, false)) {
+      toaster.success({
+        title: "Help request resolved",
+        description: wasBeingHelped
+          ? "The student will be asked whether their problem got fixed."
+          : "This request was never picked up, so the student won't be asked to check in."
+      });
+    }
+  }, [request_id, request?.status, isStudent, resolutionModal, finish]);
+
+  const endTicket = useCallback(async () => {
+    if (await finish(request_id, true)) {
+      toaster.success({
+        title: "Ticket ended",
+        description: "This ticket is closed and can't be escalated again."
+      });
+    }
+  }, [request_id, finish]);
 
   /**
    * Open feedback modal for closed/resolved requests without existing feedback from the currently-logged in student
@@ -1251,6 +1302,7 @@ export default function HelpRequestChat({ request_id }: { request_id: number }) 
               {requestTitle}
             </Text>
             {request && <HelpRequestStatusBadge status={request.status} />}
+            {request && <EscalationBadge escalationCount={request.escalation_count} size="xs" />}
             {request?.is_private && (
               <Badge colorPalette="purple" size="xs" variant="outline">
                 Private
@@ -1270,7 +1322,7 @@ export default function HelpRequestChat({ request_id }: { request_id: number }) 
           {/* Right: Actions */}
           <HStack gap={1} flexShrink={0}>
             {/* Start Helping - Most prominent */}
-            {isInstructorOrGrader &&
+            {canHelpStudents &&
               !readOnly &&
               request &&
               !request.assignee &&
@@ -1279,16 +1331,36 @@ export default function HelpRequestChat({ request_id }: { request_id: number }) 
               )}
 
             {/* Assignment status when already assigned */}
-            {isInstructorOrGrader && !readOnly && request && request.assignee && (
-              <HelpRequestAssignment request={request} />
-            )}
+            {canHelpStudents && !readOnly && request && request.assignee && <HelpRequestAssignment request={request} />}
 
-            {/* Resolve */}
+            {/* Escalate: only the staff member currently helping */}
+            {canHelpStudents &&
+              !readOnly &&
+              request &&
+              request.status === "in_progress" &&
+              request.assignee === private_profile_id && (
+                <Tooltip content="Hand off to another TA with a note, ahead of normal requests" showArrow>
+                  <Button size="xs" colorPalette="purple" onClick={() => setEscalateOpen(true)}>
+                    <Icon as={BsArrowUpCircle} />
+                    Escalate
+                  </Button>
+                </Tooltip>
+              )}
+
+            {/* Resolve. Staff can't resolve mid-call: a resolved ticket disables End Call. */}
             {!readOnly &&
               canAccessRequestControls &&
               request &&
               request.status !== "resolved" &&
-              request.status !== "closed" && (
+              request.status !== "closed" &&
+              (canHelpStudents && request.is_video_live ? (
+                <Tooltip content="End the video call first: a resolved ticket can't end its call" showArrow>
+                  <Button size="xs" colorPalette="blue" variant="outline" disabled>
+                    <Icon as={BsCheck} />
+                    Resolve
+                  </Button>
+                </Tooltip>
+              ) : (
                 <PopConfirm
                   triggerLabel="Resolve"
                   trigger={
@@ -1298,10 +1370,44 @@ export default function HelpRequestChat({ request_id }: { request_id: number }) 
                     </Button>
                   }
                   confirmHeader="Resolve Request"
-                  confirmText="Are you sure you want to resolve this request?"
+                  confirmText={
+                    !canHelpStudents
+                      ? "Are you sure you want to resolve this request?"
+                      : request.status === "in_progress"
+                        ? "The student will be asked whether their problem got fixed, and can escalate if it wasn't."
+                        : "Nobody has picked this request up yet, so the student won't get a check-in."
+                  }
                   onConfirm={resolveRequest}
                 />
-              )}
+              ))}
+
+            {/* End ticket: final, no check-in and no further escalation. Not gated on readOnly,
+                which is true once resolved: ending a resolved ticket withdraws a pending check-in. */}
+            {canHelpStudents &&
+              !isViewingAsStudent &&
+              request &&
+              (request.status === "open" || request.status === "in_progress" || isCheckInPending(request)) &&
+              (request.is_video_live ? (
+                <Tooltip content="End the video call first: a closed ticket can't end its call" showArrow>
+                  <Button size="xs" colorPalette="red" variant="solid" disabled>
+                    <Icon as={BsXOctagon} />
+                    End ticket
+                  </Button>
+                </Tooltip>
+              ) : (
+                <PopConfirm
+                  triggerLabel="End ticket"
+                  trigger={
+                    <Button size="xs" colorPalette="red" variant="solid">
+                      <Icon as={BsXOctagon} />
+                      End ticket
+                    </Button>
+                  }
+                  confirmHeader="End ticket"
+                  confirmText="This closes the ticket for good. The student won't be asked to check in and can't escalate it."
+                  onConfirm={endTicket}
+                />
+              ))}
 
             {/* Feedback for resolved — the one affordance keyed on readOnly being true, so it
                 needs an explicit masking guard now that view-as also sets readOnly. */}
@@ -1334,41 +1440,56 @@ export default function HelpRequestChat({ request_id }: { request_id: number }) 
             )}
 
             {/* Staff-only actions */}
-            {isInstructorOrGrader && request && (
+            {request && (
               <>
-                <AIHelpIconButton
-                  contextType="help_request"
-                  resourceId={request.id}
-                  classId={request.class_id}
-                  submissionId={request.referenced_submission_id ?? undefined}
-                />
-                <DiscordMessageLink resourceType="help_request" resourceId={request.id} size="sm" variant="ghost" />
-                <Tooltip content="Moderation" showArrow>
-                  <IconButton
-                    aria-label="Moderation"
-                    size="xs"
-                    variant="ghost"
-                    colorPalette="orange"
-                    onClick={() => moderationModal.openModal()}
-                  >
-                    <Icon as={BsShield} boxSize={3} />
-                  </IconButton>
-                </Tooltip>
-                <Tooltip content="Karma" showArrow>
-                  <IconButton
-                    aria-label="Karma"
-                    size="xs"
-                    variant="ghost"
-                    colorPalette="yellow"
-                    onClick={() => karmaModal.openModal()}
-                  >
-                    <Icon as={BsStar} boxSize={3} />
-                  </IconButton>
-                </Tooltip>
+                {isInstructorOrGrader && (
+                  <>
+                    <AIHelpIconButton
+                      contextType="help_request"
+                      resourceId={request.id}
+                      classId={request.class_id}
+                      submissionId={request.referenced_submission_id ?? undefined}
+                    />
+                    <DiscordMessageLink resourceType="help_request" resourceId={request.id} size="sm" variant="ghost" />
+                  </>
+                )}
+                {canHelpStudents && (
+                  <Tooltip content="Karma" showArrow>
+                    <IconButton
+                      aria-label="Karma"
+                      size="xs"
+                      variant="ghost"
+                      colorPalette="yellow"
+                      onClick={() => karmaModal.openModal()}
+                    >
+                      <Icon as={BsStar} boxSize={3} />
+                    </IconButton>
+                  </Tooltip>
+                )}
+                {canModerate && (
+                  <Tooltip content="Moderation" showArrow>
+                    <IconButton
+                      aria-label="Moderation"
+                      size="xs"
+                      variant="ghost"
+                      colorPalette="orange"
+                      onClick={() => moderationModal.openModal()}
+                    >
+                      <Icon as={BsShield} boxSize={3} />
+                    </IconButton>
+                  </Tooltip>
+                )}
               </>
             )}
           </HStack>
         </Flex>
+
+        {/* Escalation history (staff only): context for whoever picks up an escalated ticket */}
+        {isInstructorOrGrader && request && request.escalation_count > 0 && (
+          <Box mt={2}>
+            <EscalationHistory request={request} />
+          </Box>
+        )}
 
         {/* Collapsible Details Row - Students, Code Refs, Work Sessions */}
         <Accordion.Root collapsible size="sm">
@@ -1379,7 +1500,7 @@ export default function HelpRequestChat({ request_id }: { request_id: number }) 
                 <Text>
                   {students.length} student{students.length !== 1 ? "s" : ""}
                 </Text>
-                {isInstructorOrGrader && request && (
+                {canHelpStudents && request && (
                   <>
                     <Text>•</Text>
                     <HelpRequestAssignment request={request} compact />
@@ -1437,19 +1558,40 @@ export default function HelpRequestChat({ request_id }: { request_id: number }) 
       </Flex>
 
       {/* Modals */}
-      {isInstructorOrGrader && (
+      {canHelpStudents && (
         <>
-          <CreateModerationActionModal
-            isOpen={moderationModal.isOpen}
-            onClose={moderationModal.closeModal}
-            onSuccess={handleModerationSuccess}
-          />
-          <CreateKarmaEntryModal
-            isOpen={karmaModal.isOpen}
-            onClose={karmaModal.closeModal}
-            onSuccess={handleKarmaSuccess}
-          />
+          {request && (
+            <StaffEscalateDialog
+              isOpen={escalateOpen}
+              studentLabel={requestTitle}
+              onClose={() => setEscalateOpen(false)}
+              onEscalate={async (note) => {
+                const ok = await escalate(request.id, note);
+                if (ok) {
+                  toaster.success({
+                    title: "Request escalated",
+                    description: "It's back in the queue ahead of normal requests for every TA."
+                  });
+                }
+                return ok;
+              }}
+            />
+          )}
         </>
+      )}
+      {canModerate && (
+        <CreateModerationActionModal
+          isOpen={moderationModal.isOpen}
+          onClose={moderationModal.closeModal}
+          onSuccess={handleModerationSuccess}
+        />
+      )}
+      {canHelpStudents && (
+        <CreateKarmaEntryModal
+          isOpen={karmaModal.isOpen}
+          onClose={karmaModal.closeModal}
+          onSuccess={handleKarmaSuccess}
+        />
       )}
 
       {isStudent && (

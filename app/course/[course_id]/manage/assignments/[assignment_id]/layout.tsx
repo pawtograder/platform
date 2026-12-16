@@ -1,12 +1,15 @@
 import { AssignmentProvider } from "@/hooks/useAssignment";
 import { createClientWithCaching, getUserRolesForCourse } from "@/lib/ssrUtils";
+import { classScopedTableTags } from "@/lib/next-cache-tags";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { ManageAssignmentNav } from "./ManageAssignmentNav";
 
-export async function generateMetadata({ params }: { params: Promise<{ assignment_id: string }> }) {
-  const { assignment_id } = await params;
-  const client = await createClientWithCaching({ tags: ["assignment_metadata"] });
+export async function generateMetadata({ params }: { params: Promise<{ course_id: string; assignment_id: string }> }) {
+  const { course_id, assignment_id } = await params;
+  const client = await createClientWithCaching({
+    tags: classScopedTableTags("assignments", Number(course_id))
+  });
   const { data: assignment } = await client
     .from("assignments")
     .select("title")
@@ -51,10 +54,10 @@ export default async function ManageAssignmentLayout({
   const initialData = undefined;
 
   // Fetch assignment metadata for the title
-  const client = await createClientWithCaching({ tags: ["assignment_metadata"] });
+  const client = await createClientWithCaching({ tags: classScopedTableTags("assignments", courseId) });
   const { data: assignment } = await client
     .from("assignments")
-    .select("title")
+    .select("title, assignment_type")
     .eq("id", assignmentId)
     .eq("class_id", courseId)
     .single();
@@ -65,7 +68,9 @@ export default async function ManageAssignmentLayout({
 
   return (
     <AssignmentProvider assignment_id={assignmentId} initialData={initialData}>
-      <ManageAssignmentNav assignmentTitle={assignment.title}>{children}</ManageAssignmentNav>
+      <ManageAssignmentNav assignmentTitle={assignment.title} assignmentType={assignment.assignment_type ?? "code"}>
+        {children}
+      </ManageAssignmentNav>
     </AssignmentProvider>
   );
 }

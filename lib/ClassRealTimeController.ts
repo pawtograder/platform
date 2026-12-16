@@ -6,9 +6,12 @@ import { RealtimeChannelManager, type ClassesRealtimeUpdate } from "./RealtimeCh
 import { PawtograderRealTimeController, ConnectionStatus, ChannelStatus } from "./PawtograderRealTimeController";
 
 type DatabaseTableTypes = Database["public"]["Tables"];
-type TablesThatHaveAnIDField = {
-  [K in keyof DatabaseTableTypes]: DatabaseTableTypes[K]["Row"] extends { id: number | string } ? K : never;
-}[keyof DatabaseTableTypes];
+type TablesThatHaveAnIDField =
+  | {
+      [K in keyof DatabaseTableTypes]: DatabaseTableTypes[K]["Row"] extends { id: number | string } ? K : never;
+    }[keyof DatabaseTableTypes]
+  | "role_capabilities"
+  | "capabilities";
 
 // Extend known broadcast tables to include row-level recalculation state
 type KnownBroadcastTables = TablesThatHaveAnIDField | "gradebook_row_recalc_state";
@@ -122,6 +125,10 @@ export class ClassRealTimeController implements PawtograderRealTimeController {
 
   get profileId(): string {
     return this._profileId;
+  }
+
+  get isClosed(): boolean {
+    return this._closed;
   }
   /**
    * Start the realtime controller with enhanced features
@@ -371,8 +378,12 @@ export class ClassRealTimeController implements PawtograderRealTimeController {
         ? ({ ...(message as BroadcastMessage), type: "table_change" } as BroadcastMessage)
         : message;
 
-    // Skip system and channel lifecycle messages
-    if (normalized.type === "system" || normalized.type === "channel_created") {
+    // Skip system, channel lifecycle, and classes_update messages (routed by RealtimeChannelManager.subscribeToClassesUpdate)
+    if (
+      normalized.type === "system" ||
+      normalized.type === "channel_created" ||
+      (normalized.type as string) === "classes_update"
+    ) {
       return;
     }
 
@@ -405,7 +416,7 @@ export class ClassRealTimeController implements PawtograderRealTimeController {
 
   /**
    * Subscribe to UPDATE events on this controller's course row in `public.classes`.
-   * Uses postgres_changes (classes has no broadcast trigger); managed by RealtimeChannelManager.
+   * Delivered as classes_update broadcasts on the students or staff topic; managed by RealtimeChannelManager.
    */
   subscribeToClassesUpdate(callback: (updatedCourse: ClassesRealtimeUpdate) => void): () => void {
     if (this._closed) {
@@ -415,13 +426,23 @@ export class ClassRealTimeController implements PawtograderRealTimeController {
     let unsubscribe: (() => void) | undefined;
     let cancelled = false;
 
-    void this._channelManager.subscribeToClassesUpdate(this._classId, this._client, callback).then((unsub) => {
-      if (cancelled) {
-        unsub();
-      } else {
-        unsubscribe = unsub;
-      }
-    });
+    void this._channelManager
+      .subscribeToClassesUpdate(
+        this._classId,
+        this._client,
+        callback,
+        async (channel, status, err) => {
+          await this._handleSubscriptionStateEvent(channel, status, err);
+        },
+        this._isStaff
+      )
+      .then((unsub) => {
+        if (cancelled) {
+          unsub();
+        } else {
+          unsubscribe = unsub;
+        }
+      });
 
     return () => {
       cancelled = true;
