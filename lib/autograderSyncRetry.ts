@@ -42,14 +42,15 @@ export function toastForgejoRepositoriesUnchanged(count: number | null | undefin
       count === 1 ? "has" : "have"
     } the previous setup`,
     description: hasAutograder
-      ? "The handout repository now has grade.yml, but Forgejo cannot yet sync handout changes into " +
-        "student repositories created before now, so they do not have grade.yml. Pushes to those " +
-        "repositories still create submissions for manual grading, while newly created repositories " +
-        "will run the autograder."
-      : "The grading workflow was removed from the handout repository, but Forgejo cannot yet sync " +
-        "handout changes into student repositories created before now, so they still keep their copy " +
-        "of grade.yml. Pushes to them create submissions directly, though Forgejo Actions will still " +
-        "run and fail until grade.yml is removed from those repositories.",
+      ? "The handout repository now has grade.yml, which newly created student repositories will " +
+        "receive. Because Forgejo cannot yet sync handout changes into existing repositories, any " +
+        "existing repository created without grade.yml still lacks it and will create submissions " +
+        "for manual grading on push instead of running the autograder."
+      : "The grading workflow was removed from the handout repository for newly created student " +
+        "repositories. Because Forgejo cannot yet sync handout changes into existing repositories, " +
+        "any existing repository that already has grade.yml keeps it: pushes to it create " +
+        "submissions directly, though Forgejo Actions will still run and fail until grade.yml is " +
+        "removed.",
     type: "warning"
   });
 }

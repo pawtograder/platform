@@ -30,12 +30,15 @@ function summarizeSkipReasons(
 ): string[] {
   const entries = Array.isArray(skippedSubmissions) ? skippedSubmissions : [];
   let noCheckRun = 0;
+  let noRepository = 0;
   let pendingRerun = 0;
   let other = 0;
 
   for (const entry of entries) {
-    if (entry?.reason === "no_check_run" || entry?.reason === "no_repository") {
+    if (entry?.reason === "no_check_run") {
       noCheckRun++;
+    } else if (entry?.reason === "no_repository") {
+      noRepository++;
     } else if (entry?.reason === "pending_rerun") {
       pendingRerun++;
     } else {
@@ -44,13 +47,18 @@ function summarizeSkipReasons(
   }
 
   // Account for any skipped_count not itemized in skipped_submissions.
-  const unaccounted = Math.max(0, skippedCount - (noCheckRun + pendingRerun + other));
+  const unaccounted = Math.max(0, skippedCount - (noCheckRun + noRepository + pendingRerun + other));
   other += unaccounted;
 
   const parts: string[] = [];
   if (noCheckRun > 0) {
     parts.push(
       `${noCheckRun} ${pluralize(noCheckRun, "submission was", "submissions were")} not created from a grading check run (for example, push-direct or manual submissions) and cannot be regraded via workflow dispatch`
+    );
+  }
+  if (noRepository > 0) {
+    parts.push(
+      `${noRepository} ${pluralize(noRepository, "submission has", "submissions have")} no linked repository and cannot be regraded via workflow dispatch`
     );
   }
   if (pendingRerun > 0) {

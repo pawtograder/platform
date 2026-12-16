@@ -480,7 +480,7 @@ export default function AutograderPage() {
               label="Autograder configuration for this assignment"
               helperText={
                 currentAssignment?.git_provider === "forgejo"
-                  ? "Toggling the autograder updates the grading workflow (grade.yml) in the handout repository for newly created student repositories. Because Forgejo cannot yet sync handout changes into student repositories that already exist, turning the autograder off leaves existing repositories with their copy of grade.yml (their pushes create submissions directly, though Forgejo Actions runs will fail), and turning it on leaves existing repositories without grade.yml (their pushes still create submissions for manual grading instead of running the autograder)."
+                  ? "Toggling the autograder updates the grading workflow (grade.yml) in the handout repository for newly created student repositories. Because Forgejo cannot yet sync handout changes into student repositories that already exist, turning the autograder off leaves any existing repositories that already have grade.yml with it (their pushes create submissions directly, though Forgejo Actions runs will fail), and turning it on leaves any existing repositories created without grade.yml lacking it (their pushes still create submissions for manual grading instead of running the autograder)."
                   : "Disabling the autograder removes the grading workflow from the handout repository, so no grading runs start and every push creates a submission for you to grade by hand. Student repositories that already exist keep their copy of the workflow until they are next synced with the handout."
               }
               errorText={errors.enabled?.message?.toString()}

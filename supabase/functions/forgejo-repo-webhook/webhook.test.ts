@@ -507,6 +507,7 @@ function pushDirectDeps(overrides: Partial<ForgejoPushDeps> = {}) {
       workflowChecks.push(`${repository}@${sha}`);
       return Promise.resolve(true);
     },
+    wasProvisionedWithGradeWorkflow: () => Promise.resolve(false),
     resolvePusherStanding: (_supabase, _repo, login, _scope, instanceUrl) => {
       standingCalls.push([login, instanceUrl]);
       return Promise.resolve({ isForeignStaff: false, isOwnerStaff: false });
@@ -587,14 +588,15 @@ Deno.test(
 );
 
 Deno.test(
-  "handleForgejoPush falls back to push-direct when has_autograder is on but the repo has no grade.yml",
+  "handleForgejoPush falls back to push-direct when has_autograder is on and the repo was provisioned without grade.yml",
   async () => {
     const { client, inserts } = fakeSupabase(pushDirectTables({}, { has_autograder: true }));
     const { deps, submissions, workflowChecks } = pushDirectDeps({
       hasGradeWorkflow: (_config, repository, sha) => {
         workflowChecks.push(`${repository}@${sha}`);
         return Promise.resolve(false);
-      }
+      },
+      wasProvisionedWithGradeWorkflow: () => Promise.resolve(false)
     });
     const scope = new Sentry.Scope();
     await handleForgejoPush(client, fromForgejoPush(forgejoPayload()), scope, deps);
@@ -606,20 +608,61 @@ Deno.test(
   }
 );
 
-Deno.test("handleForgejoPush still records commit history when checking grade.yml fails transiently", async () => {
+Deno.test(
+  "handleForgejoPush records a workflow error instead of falling back when grade.yml was removed from an autograded repo",
+  async () => {
+    const { client, inserts } = fakeSupabase(pushDirectTables({}, { has_autograder: true }));
+    const { deps, submissions } = pushDirectDeps({
+      hasGradeWorkflow: () => Promise.resolve(false),
+      wasProvisionedWithGradeWorkflow: () => Promise.resolve(true)
+    });
+    const scope = new Sentry.Scope();
+    const warnings = await captureConsole("warn", () =>
+      handleForgejoPush(client, fromForgejoPush(forgejoPayload()), scope, deps)
+    );
+    assertEquals(submissions, []);
+    assertEquals(scope.getScopeData().tags.skipped_reason, "grade_workflow_removed");
+    assertEquals(warnings.length, 1);
+    const checkRunInserts = inserts.filter((i) => i.table === "repository_check_runs");
+    const errorInserts = inserts.filter((i) => i.table === "workflow_run_error");
+    assertEquals(recordedShas(checkRunInserts), [PARENT, HEAD]);
+    assertEquals(errorInserts.length, 1);
+    assert(String(errorInserts[0].row.name).includes(".github/workflows/grade.yml"));
+  }
+);
+
+Deno.test("handleForgejoPush records a workflow error when grade.yml is removed in the pushed commit", async () => {
+  const payload = forgejoPayload();
+  payload.commits![0].removed = [".github/workflows/grade.yml"];
   const { client, inserts } = fakeSupabase(pushDirectTables({}, { has_autograder: true }));
-  const { deps, submissions } = pushDirectDeps({
-    hasGradeWorkflow: () => Promise.reject(new Error("Forgejo file read failed: 502 unrecognized response"))
-  });
+  const { deps, submissions, workflowChecks } = pushDirectDeps();
   const scope = new Sentry.Scope();
-  const warnings = await captureConsole("warn", () =>
-    handleForgejoPush(client, fromForgejoPush(forgejoPayload()), scope, deps)
-  );
-  assertEquals(recordedShas(inserts), [PARENT, HEAD]);
+  await captureConsole("warn", () => handleForgejoPush(client, fromForgejoPush(payload), scope, deps));
+  assertEquals(workflowChecks, []);
   assertEquals(submissions, []);
-  assertEquals(scope.getScopeData().tags.grade_workflow_check_failed, "true");
-  assertEquals(warnings.length, 1);
+  assertEquals(scope.getScopeData().tags.skipped_reason, "grade_workflow_removed");
+  const errorInserts = inserts.filter((i) => i.table === "workflow_run_error");
+  assertEquals(errorInserts.length, 1);
 });
+
+Deno.test(
+  "handleForgejoPush preserves commit history and fails delivery when checking grade.yml fails transiently",
+  async () => {
+    const { client, inserts } = fakeSupabase(pushDirectTables({}, { has_autograder: true }));
+    const { deps, submissions } = pushDirectDeps({
+      hasGradeWorkflow: () => Promise.reject(new Error("Forgejo file read failed: 502 unrecognized response"))
+    });
+    const scope = new Sentry.Scope();
+    await assertRejects(
+      () => handleForgejoPush(client, fromForgejoPush(forgejoPayload()), scope, deps),
+      Error,
+      "Could not check .github/workflows/grade.yml"
+    );
+    assertEquals(recordedShas(inserts), [PARENT, HEAD]);
+    assertEquals(submissions, []);
+    assertEquals(scope.getScopeData().tags.grade_workflow_check_failed, "true");
+  }
+);
 
 Deno.test(
   "handleForgejoPush skips the grade.yml probe for Pawtograder admin pushes when autograder is on",

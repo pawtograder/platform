@@ -17,24 +17,24 @@ describe("toastForgejoRepositoriesUnchanged", () => {
     expect(create).not.toHaveBeenCalled();
   });
 
-  it("explains that existing repos do not have grade.yml when enabling the autograder", () => {
+  it("explains conditionally that existing repos created without grade.yml still lack it when enabling", () => {
     toastForgejoRepositoriesUnchanged(1, true);
     expect(create).toHaveBeenCalledTimes(1);
     const toast = create.mock.calls[0][0];
     expect(toast.type).toBe("warning");
     expect(toast.title).toBe("1 existing student repository still has the previous setup");
-    expect(toast.description).toContain("do not have grade.yml");
+    expect(toast.description).toContain("any existing repository created without grade.yml still lacks it");
     expect(toast.description).toContain("create submissions for manual grading");
     expect(toast.description).not.toContain("keep their own copy of grade.yml");
   });
 
-  it("explains that existing repos keep their copy of grade.yml when disabling the autograder", () => {
+  it("explains conditionally that existing repos with grade.yml keep it when disabling", () => {
     toastForgejoRepositoriesUnchanged(3, false);
     expect(create).toHaveBeenCalledTimes(1);
     const toast = create.mock.calls[0][0];
     expect(toast.type).toBe("warning");
     expect(toast.title).toBe("3 existing student repositories still have the previous setup");
-    expect(toast.description).toContain("keep their copy of grade.yml");
+    expect(toast.description).toContain("any existing repository that already has grade.yml keeps it");
     expect(toast.description).toContain("create submissions directly");
   });
 });
@@ -115,6 +115,23 @@ describe("buildRerunAutograderToast", () => {
     expect(toast.description).toContain("1 submission was not created from a grading check run");
     expect(toast.description).toContain("1 already has a rerun pending");
     expect(toast.description).toContain("Workflow Runs");
+  });
+
+  it("reports no_repository separately from no_check_run", () => {
+    const toast = buildRerunAutograderToast({
+      enqueued_count: 0,
+      failed_count: 0,
+      skipped_count: 2,
+      failed_submissions: [],
+      skipped_submissions: [
+        { submission_id: 10, repository: "cs101/hw1-alice", reason: "no_check_run" },
+        { submission_id: 12, repository: null, reason: "no_repository" }
+      ],
+      total_requested: 2
+    });
+    expect(toast.type).toBe("warning");
+    expect(toast.description).toContain("1 submission was not created from a grading check run");
+    expect(toast.description).toContain("1 submission has no linked repository");
   });
 
   it("returns green success when every selected submission was enqueued", () => {
