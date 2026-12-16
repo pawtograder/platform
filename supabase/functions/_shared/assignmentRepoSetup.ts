@@ -590,7 +590,8 @@ export async function setupSolutionRepo(opts: AssignmentRepoSetupOptions): Promi
     };
   }
 
-  const graderWriteGuard = `grader_repo.is.null,grader_repo.eq."${solutionFullName.replace(/"/g, '\\"')}"`;
+  const escapedSolutionFullName = solutionFullName.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const graderWriteGuard = `grader_repo.is.null,grader_repo.eq."${escapedSolutionFullName}"`;
 
   // E2E fixtures must never hit real GitHub. The grader_repo pointer is still written: fixtures
   // and the pages they exercise key off it, and no repository exists to contradict it. The config

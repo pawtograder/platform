@@ -2009,7 +2009,8 @@ export async function insertAssignment({
   protect_require_pull_request,
   protect_required_reviewers,
   assignment_type,
-  git_provider
+  git_provider,
+  skip_repo_setup = true
 }: {
   due_date: string;
   suggested_due_date?: string;
@@ -2055,6 +2056,11 @@ export async function insertAssignment({
    * on, and leaves template_repo null: the host is locked once a handout exists.
    */
   git_provider?: "github" | "forgejo";
+  /**
+   * Defaults to true: E2E fixture seeding writes synthetic repo pointers directly and should not
+   * enqueue background handout/solution setup jobs unless a test explicitly opts in.
+   */
+  skip_repo_setup?: boolean;
 }): Promise<Assignment & { rubricParts: RubricPart[]; rubricChecks: RubricCheck[] }> {
   const currentAssignmentIdx = assignmentIdx.assignment;
   const title = name ?? `Assignment #${currentAssignmentIdx}Test`;
@@ -2130,6 +2136,7 @@ export async function insertAssignment({
     ...(git_provider !== undefined ? { git_provider } : {}),
     ...(repo_mode !== undefined ? { repo_mode } : {}),
     ...(repo_mode === "fork_from_prior_assignment" ? { source_assignment_id: source_assignment_id ?? null } : {}),
+    skip_repo_setup,
     ...protectionFields
   };
   const { data: insertedAssignmentData, error: assignmentError } = await supabase
