@@ -1,7 +1,7 @@
 import { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { recordForgejoHandoutPush } from "../_shared/forgejoHandoutCommits.ts";
-import { type ForgejoConfig, getCommit } from "../_shared/ForgejoWrapper.ts";
+import { type ForgejoConfig, getCommit, readFile } from "../_shared/ForgejoWrapper.ts";
 import { isHandoutSyncPush } from "../_shared/handoutSyncPush.ts";
 import {
   createPushDirectSubmission,
@@ -167,9 +167,21 @@ export type ForgejoPushDeps = {
   adminLogin: string | undefined;
   /** The repository's current head on `branch`. */
   getHeadSha?: (config: ForgejoConfig, repository: string, branch: string) => Promise<string>;
+  /**
+   * Whether `.github/workflows/grade.yml` exists in `repository` at `sha`. Used when an assignment
+   * has `has_autograder = true` to detect pre-toggle Forgejo repositories that never received the
+   * workflow file (because Forgejo cannot yet sync handout changes into existing student repos).
+   */
+  hasGradeWorkflow?: (config: ForgejoConfig, repository: string, sha: string) => Promise<boolean>;
   createSubmission?: typeof createPushDirectSubmission;
   resolvePusherStanding?: typeof resolvePusherStanding;
 };
+
+const GRADE_WORKFLOW_PATH = ".github/workflows/grade.yml";
+
+async function repoHasGradeWorkflow(config: ForgejoConfig, repository: string, sha: string): Promise<boolean> {
+  return (await readFile(config, repository, GRADE_WORKFLOW_PATH, sha)) !== null;
+}
 
 /** Every commit the push lists, or its head commit when the payload lists none. */
 function commitsToRecord(push: RepoPush): RepoPushCommit[] {
@@ -234,14 +246,41 @@ export async function handleForgejoPush(
     return;
   }
   const assignment = accepted.assignment;
-  if (
-    assignment?.submission_mode === "push" &&
-    assignment.has_autograder === false &&
-    assignmentHasRepository(assignment) &&
-    push.headCommit
-  ) {
-    await handlePushDirect(adminSupabase, push, studentRepo, assignment, deps, scope);
-    return;
+  if (assignment?.submission_mode === "push" && assignmentHasRepository(assignment) && push.headCommit) {
+    if (assignment.has_autograder === false) {
+      await handlePushDirect(adminSupabase, push, studentRepo, assignment, deps, scope);
+      return;
+    }
+    // Autograder is on, so Forgejo Actions normally runs grade.yml and creates the submission.
+    // However, Forgejo cannot yet sync handout changes into repositories created before the
+    // autograder was turned on: those repositories have no grade.yml, so Actions never runs and
+    // pushes would otherwise silently drop student work. Check whether the pushed commit actually
+    // contains grade.yml; if not, fall back to push-direct submission creation so work isn't lost.
+    if (deps.forgejo && !isAdminPush(push, deps.adminLogin)) {
+      const checkGradeWorkflow = deps.hasGradeWorkflow ?? repoHasGradeWorkflow;
+      let workflowPresent = true;
+      try {
+        workflowPresent = await checkGradeWorkflow(deps.forgejo, push.repository, push.headCommit.id);
+      } catch (err) {
+        // Transient Forgejo API error: don't fail the webhook delivery or drop commit history when
+        // Forgejo Actions may already be running grade.yml on its own.
+        scope.setTag("grade_workflow_check_failed", "true");
+        Sentry.captureException(err, scope);
+        console.warn(
+          `[forgejo-repo-webhook] Could not check ${GRADE_WORKFLOW_PATH} for ${push.repository}@${push.headCommit.id}; ` +
+            `assuming Forgejo Actions handles it (${err instanceof Error ? err.message : String(err)})`
+        );
+      }
+      if (!workflowPresent) {
+        scope.setTag("push_direct_fallback", "missing_grade_workflow");
+        console.log(
+          `[forgejo-repo-webhook] ${push.repository}@${push.headCommit.id} has no ${GRADE_WORKFLOW_PATH} ` +
+            `even though the assignment has has_autograder=true; falling back to push-direct submission`
+        );
+        await handlePushDirect(adminSupabase, push, studentRepo, assignment, deps, scope);
+        return;
+      }
+    }
   }
   await recordCommits(adminSupabase, studentRepo, push, scope);
 }
