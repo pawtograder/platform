@@ -101,7 +101,7 @@ Enter a positive integer (`1`, `2`, `3`, …; lower appears first) to freeze key
 
 Click **Configure** on the triage bar (or **Grading Policy** in the instructor gradebook toolbar) to open the three-tab dialog (**Display & Visibility**, **Triage Filters**, and **Policy & Ladder JSON**).
 
-- **Display & Visibility:** Toggle which student standing summary cards appear (`student_display.show_highest_reachable`, `show_completed_standing`, `show_earned_so_far`), choose the default student projection mode, and configure instructor table cell style (`pill` / `tint` / `text`), scale pill label length (`short` uses `short_label` / `full`), row style, and header distributions.
+- **Display & Visibility:** Toggle which student standing summary cards appear (`student_display.show_highest_reachable`, `show_completed_standing`, `show_earned_so_far`), choose the default student projection mode, configure which frozen standing summary columns appear next to Student Name in the instructor table (`instructor_display.summary_columns`: `headline`, `base`, `earned`, `target`), and configure instructor cell style (`pill` / `tint` / `text`), scale pill label length (`short` uses `short_label` / `full`), row style, and header distributions.
 - **Starter templates:** Load the built-in CS 4130, CS 2000, or CS 2100 template and customize the JSON.
 - **Live validation:** Validates against the exact Zod schema used by the solver and warns immediately if any referenced slug or glob matches zero columns in the gradebook.
 - **Live broadcast:** Saving broadcasts immediately to all open instructor and student gradebooks via Realtime and writes an audited snapshot to **Config History**.
@@ -118,7 +118,8 @@ Click **Configure** on the triage bar (or **Grading Policy** in the instructor g
     "cell_style": "pill", // "pill" | "tint" | "text" (default "pill")
     "label_style": "short", // "short" (uses short_label when set) | "full" (default "short")
     "row_style": "borders", // "borders" | "clean" | "zebra" (default "borders")
-    "show_header_distributions": true // compact scale distribution in column headers (default true)
+    "show_header_distributions": true, // compact scale distribution in column headers (default true)
+    "summary_columns": ["headline", "target"] // frozen standing columns: "headline" | "base" | "earned" | "target" ([] hides all)
   },
   "student_display": {
     // optional

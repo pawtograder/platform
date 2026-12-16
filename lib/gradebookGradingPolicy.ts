@@ -326,6 +326,10 @@ const RetakeBudgetSchema = z.object({
   binding_from: z.string().datetime({ offset: true }).or(z.string().date()).optional()
 });
 
+export const INSTRUCTOR_POLICY_COLUMN_IDS = ["headline", "base", "earned", "target"] as const;
+export type InstructorPolicyColumnId = (typeof INSTRUCTOR_POLICY_COLUMN_IDS)[number];
+export const DEFAULT_INSTRUCTOR_SUMMARY_COLUMNS: readonly InstructorPolicyColumnId[] = ["headline", "target"];
+
 export const GradebookInstructorDisplayV1Schema = z.object({
   /** How categorical scale cells render in the instructor table. Default `"pill"`. */
   cell_style: z.enum(["pill", "tint", "text"]).optional(),
@@ -334,7 +338,12 @@ export const GradebookInstructorDisplayV1Schema = z.object({
   /** Row separation in the instructor table. Default `"borders"`. */
   row_style: z.enum(["borders", "clean", "zebra"]).optional(),
   /** Compact scale distribution summary in column headers. Default `true`. */
-  show_header_distributions: z.boolean().optional()
+  show_header_distributions: z.boolean().optional(),
+  /**
+   * Policy standing summary columns shown frozen next to Student Name in the instructor table.
+   * Default `["headline", "target"]`; pass `[]` to hide all synthetic policy columns.
+   */
+  summary_columns: z.array(z.enum(INSTRUCTOR_POLICY_COLUMN_IDS)).optional()
 });
 
 export type GradebookInstructorDisplayV1 = z.infer<typeof GradebookInstructorDisplayV1Schema>;
@@ -343,11 +352,14 @@ export type ResolvedInstructorDisplay = Required<GradebookInstructorDisplayV1>;
 export function resolveInstructorDisplay(
   policy: GradebookGradingPolicyV1 | null | undefined
 ): ResolvedInstructorDisplay {
+  const rawSummary = policy?.instructor_display?.summary_columns;
+  const summary_columns = rawSummary === undefined ? [...DEFAULT_INSTRUCTOR_SUMMARY_COLUMNS] : [...new Set(rawSummary)];
   return {
     cell_style: policy?.instructor_display?.cell_style ?? "pill",
     label_style: policy?.instructor_display?.label_style ?? "short",
     row_style: policy?.instructor_display?.row_style ?? "borders",
-    show_header_distributions: policy?.instructor_display?.show_header_distributions ?? true
+    show_header_distributions: policy?.instructor_display?.show_header_distributions ?? true,
+    summary_columns
   };
 }
 

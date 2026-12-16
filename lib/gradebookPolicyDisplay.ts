@@ -17,6 +17,7 @@ import {
   type GradingPolicyColumn,
   type GradingPolicyEvaluation,
   type GradingPolicyStudentValue,
+  type InstructorPolicyColumnId,
   type ModifierState,
   type PrescriptionTone,
   type ProjectionMode,
@@ -279,6 +280,96 @@ export function gradeTone(policy: GradebookGradingPolicyV1, grade: string): Scal
   if (i < Math.ceil(n / 2)) return "success";
   if (i < n - 1) return "warning";
   return "danger";
+}
+
+export const INSTRUCTOR_POLICY_COLUMN_LABELS: Record<InstructorPolicyColumnId, string> = {
+  headline: "Headline",
+  base: "Base",
+  earned: "Earned so far",
+  target: "Target"
+};
+
+/**
+ * Numeric rank for sorting policy letter grades in ladder order (best tier highest, fallback 0,
+ * null/missing last).
+ */
+export function policyGradeSortRank(
+  policy: GradebookGradingPolicyV1 | null | undefined,
+  grade: string | null | undefined
+): number | null {
+  if (!policy || !grade) return null;
+  const idx = policy.tiers.findIndex((t) => t.grade === grade);
+  if (idx >= 0) return policy.tiers.length - idx;
+  return 0;
+}
+
+export type PolicyTargetSummary = {
+  grade: string | null;
+  badge: Badge;
+  /** Compact one-line summary for the instructor table cell & filter value. */
+  shortReason: string;
+  filterText: string;
+  /** Multi-line tooltip detail showing every prescription on the target tier. */
+  detail: string;
+  /** Numeric sort key placing higher reachable tiers first, then stronger status. */
+  sortKey: number;
+};
+
+const TARGET_STATUS_RANK: Record<TierEvaluation["status"], number> = {
+  locked_in: 4,
+  reachable: 3,
+  reachable_via_modifier: 2,
+  indeterminate: 1,
+  unreachable: 0
+};
+
+/** Concise target-tier summary for the instructor table's configurable "Target" column. */
+export function policyTargetSummary(
+  policy: GradebookGradingPolicyV1,
+  evaluation: GradingPolicyEvaluation
+): PolicyTargetSummary {
+  const target = evaluation.tiers.find((t) => t.isHeadline);
+  if (!target) {
+    const lowest = evaluation.tiers[evaluation.tiers.length - 1];
+    const firstLine = lowest?.prescriptions.find((p) => p.tone !== "success")?.text ?? lowest?.prescriptions[0]?.text;
+    const badge: Badge = evaluation.headlineIndeterminate
+      ? { label: "Indeterminate", tone: "neutral" }
+      : { label: "Below ladder", tone: "danger" };
+    const shortReason = firstLine ?? badge.label;
+    return {
+      grade: null,
+      badge,
+      shortReason,
+      filterText: `${evaluation.headlineGrade} · ${badge.label}`,
+      detail: lowest?.prescriptions.map((p) => p.text).join("\n") || badge.label,
+      sortKey: evaluation.headlineIndeterminate ? -1 : -2
+    };
+  }
+  const badge = tierBadge(target, evaluation);
+  const firstActionable = target.prescriptions.find((p) => p.tone !== "success");
+  const shortReason =
+    target.status === "locked_in"
+      ? badge.label
+      : target.status === "reachable_via_modifier"
+        ? firstActionable
+          ? `${badge.label} · ${firstActionable.text}`
+          : badge.label
+        : (firstActionable?.text ?? badge.label);
+  const detailLines = target.prescriptions.map((p) => p.text);
+  if (evaluation.projectedPreCapGrade && evaluation.projectedPreCapGrade !== evaluation.headlineGrade) {
+    detailLines.unshift(`Capped at ${evaluation.headlineGrade} (from ${evaluation.projectedPreCapGrade})`);
+  }
+  if (evaluation.headlineIndeterminate && evaluation.indeterminateAboveHeadline.length > 0) {
+    detailLines.unshift(`Higher tier indeterminate: ${evaluation.indeterminateAboveHeadline.join(", ")}`);
+  }
+  return {
+    grade: target.grade,
+    badge,
+    shortReason,
+    filterText: `${target.grade} · ${badge.label}`,
+    detail: detailLines.join("\n") || badge.label,
+    sortKey: (policy.tiers.length - target.index) * 10 + TARGET_STATUS_RANK[target.status]
+  };
 }
 
 /** What a modifier chip says, given the projection the student chose. */

@@ -11,6 +11,7 @@ import {
   useStudentTriage,
   InstructorTriageBar
 } from "@/app/course/[course_id]/manage/gradebook/InstructorTriageBar";
+import { PolicySummaryCell } from "@/app/course/[course_id]/manage/gradebook/PolicySummaryCell";
 import { StudentProgressPanel } from "@/app/course/[course_id]/manage/gradebook/StudentProgressInspector";
 import { WhatIf } from "@/app/course/[course_id]/gradebook/whatIf";
 import type { GradebookController } from "@/hooks/useGradebook";
@@ -53,6 +54,7 @@ type Fixture = {
 
 let fx: Fixture;
 let canShowGrades = true;
+const mockSetStudentDetailView = jest.fn();
 const gradeListeners = new Set<() => void>();
 
 jest.mock("@/hooks/useCourseController", () => ({
@@ -117,10 +119,10 @@ jest.mock("@/hooks/useGradebook", () => ({
   useGradebookColumn: (id: number) => fx.columns.find((c) => c.id === id),
   useGradebookColumnStudent: (columnId: number, studentId: string) => fx.grades.get(gradeKey(columnId, studentId)),
   useGradebookController: () => controller,
+  useStudentDetailView: () => ({ view: null, setView: mockSetStudentDetailView }),
   useAssignmentIdsForColumn: () => [],
   useLinkToAssignment: () => null,
-  useSubmissionIDForColumn: () => ({ status: "not-an-assignment" }),
-  useStudentDetailView: () => ({ view: null, setView: () => {} })
+  useSubmissionIDForColumn: () => ({ status: "not-an-assignment" })
 }));
 
 // The feedback provider fetches over Supabase and listens on realtime; these tests cover rendering only.
@@ -1248,5 +1250,66 @@ describe("instructor scale cell label_style", () => {
       </ChakraProvider>
     );
     expect(screen.getByRole("gridcell")).toHaveTextContent("Meets Expectations");
+  });
+});
+
+describe("PolicySummaryCell", () => {
+  test("renders headline, base, earned, and target cells, hides when masked, and opens inspector on click", () => {
+    useLena();
+    mockSetStudentDetailView.mockClear();
+    const policy = fx.policy.policy!;
+    const { result } = renderHook(() => {
+      const scales = useGradebookScales(fx.columns);
+      return useStudentTriage({
+        controller: controller as unknown as GradebookController,
+        studentIds: [STUDENT],
+        columns: fx.columns,
+        scales,
+        policy,
+        epoch: 0,
+        enabled: true
+      });
+    });
+    const evaluation = result.current.get(STUDENT)?.evaluation;
+    expect(evaluation).toBeDefined();
+
+    const { rerender } = render(
+      <ChakraProvider value={defaultSystem}>
+        <PolicySummaryCell kind="headline" studentId={STUDENT} policy={policy} evaluation={evaluation} />
+        <PolicySummaryCell kind="base" studentId={STUDENT} policy={policy} evaluation={evaluation} />
+        <PolicySummaryCell kind="earned" studentId={STUDENT} policy={policy} evaluation={evaluation} />
+        <PolicySummaryCell kind="target" studentId={STUDENT} policy={policy} evaluation={evaluation} />
+      </ChakraProvider>
+    );
+    const cells = screen.getAllByRole("gridcell");
+    expect(cells).toHaveLength(4);
+    expect(cells[0]).toHaveTextContent("A");
+    expect(cells[0]).toHaveTextContent("✦");
+    expect(cells[0].closest("[data-report-block]")).not.toBeNull();
+    expect(cells[1]).toHaveTextContent("C+");
+    expect(cells[2]).toHaveTextContent("1–2 unmet");
+    expect(cells[2]).toHaveTextContent("C+");
+    expect(cells[3]).toHaveTextContent("A");
+    expect(cells[3]).toHaveTextContent("✦ Via rescue");
+
+    fireEvent.click(cells[0]);
+    expect(mockSetStudentDetailView).toHaveBeenCalledWith(STUDENT);
+
+    // Masking hides all standing values cleanly.
+    canShowGrades = false;
+    try {
+      rerender(
+        <ChakraProvider value={defaultSystem}>
+          <PolicySummaryCell kind="headline" studentId={STUDENT} policy={policy} evaluation={evaluation} />
+          <PolicySummaryCell kind="target" studentId={STUDENT} policy={policy} evaluation={evaluation} />
+        </ChakraProvider>
+      );
+      for (const hiddenCell of screen.getAllByRole("gridcell")) {
+        expect(hiddenCell).toHaveTextContent("Hidden");
+        expect(hiddenCell).not.toHaveTextContent("✦");
+      }
+    } finally {
+      canShowGrades = true;
+    }
   });
 });

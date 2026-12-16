@@ -11,13 +11,15 @@ import {
   createCS4130PolicyTemplate,
   evaluateGradingPolicy,
   GradebookTriageFilterV1Schema,
+  INSTRUCTOR_POLICY_COLUMN_IDS,
   parseGradingPolicy,
   resolveInstructorDisplay,
   resolveStudentDisplay,
   type BuiltinTriageFilterId,
   type GradebookGradingPolicyV1,
   type GradebookInstructorDisplayV1,
-  type GradebookTriageFilterV1
+  type GradebookTriageFilterV1,
+  type InstructorPolicyColumnId
 } from "@/lib/gradebookGradingPolicy";
 import { defaultTriageFilterSpecs, policyColumnsFrom, TRIAGE_FILTERS } from "@/lib/gradebookPolicyDisplay";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
@@ -47,6 +49,25 @@ const TEMPLATES: { id: string; label: string; build: () => GradebookGradingPolic
 
 const BUILTIN_LABELS = new Map<string, string>(TRIAGE_FILTERS.map((f) => [f.id, f.label]));
 const TriageFilterArraySchema = z.array(GradebookTriageFilterV1Schema);
+
+const SUMMARY_COLUMN_META: Record<InstructorPolicyColumnId, { label: string; description: string }> = {
+  headline: {
+    label: "Headline grade",
+    description: "Highest reachable letter (or current standing once closed), with bonus/cap indicators."
+  },
+  base: {
+    label: "Base grade",
+    description: "Highest reachable letter without open bonuses or rescues."
+  },
+  earned: {
+    label: "Earned so far / band",
+    description: "Standing from graded work alone (includes band name when configured)."
+  },
+  target: {
+    label: "Target / next step",
+    description: "Target tier status and next actionable requirement (click any cell to open the student inspector)."
+  }
+};
 
 type Check =
   | { state: "empty" }
@@ -522,6 +543,52 @@ export function GradingPolicyDialog({
                               <Text fontSize="xs">Show compact scale distribution counts in column headers</Text>
                             </Checkbox.Label>
                           </Checkbox.Root>
+                          <Box pt={1} borderTopWidth="1px" borderColor="border.muted">
+                            <Text fontSize="xs" fontWeight="semibold" color="fg.muted" mb={1.5}>
+                              Standing columns (frozen next to Student Name)
+                            </Text>
+                            <VStack align="stretch" gap={1.5}>
+                              {INSTRUCTOR_POLICY_COLUMN_IDS.map((colId) => {
+                                const meta = SUMMARY_COLUMN_META[colId];
+                                const checked = display.summary_columns.includes(colId);
+                                return (
+                                  <Checkbox.Root
+                                    key={colId}
+                                    size="sm"
+                                    checked={checked}
+                                    onCheckedChange={(d) =>
+                                      applyPolicyUpdate((p) => {
+                                        const current = resolveInstructorDisplay(p);
+                                        const nextCols = Boolean(d.checked)
+                                          ? INSTRUCTOR_POLICY_COLUMN_IDS.filter(
+                                              (id) => id === colId || current.summary_columns.includes(id)
+                                            )
+                                          : current.summary_columns.filter((id) => id !== colId);
+                                        return {
+                                          ...p,
+                                          instructor_display: {
+                                            ...current,
+                                            summary_columns: nextCols
+                                          }
+                                        };
+                                      })
+                                    }
+                                  >
+                                    <Checkbox.HiddenInput />
+                                    <Checkbox.Control />
+                                    <Checkbox.Label>
+                                      <Text fontSize="xs" fontWeight="medium">
+                                        {meta.label}
+                                      </Text>
+                                      <Text fontSize="2xs" color="fg.muted">
+                                        {meta.description}
+                                      </Text>
+                                    </Checkbox.Label>
+                                  </Checkbox.Root>
+                                );
+                              })}
+                            </VStack>
+                          </Box>
                         </VStack>
                       </>
                     )}

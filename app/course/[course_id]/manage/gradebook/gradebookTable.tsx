@@ -32,11 +32,18 @@ import {
   useIsGradebookDataReady,
   useStudentDetailView
 } from "@/hooks/useGradebook";
-import { columnScaleOrNull, resolveInstructorDisplay } from "@/lib/gradebookGradingPolicy";
+import {
+  columnScaleOrNull,
+  resolveInstructorDisplay,
+  type InstructorPolicyColumnId
+} from "@/lib/gradebookGradingPolicy";
 import {
   cleanGroupName,
   collapsedRollupFor,
   distributionText,
+  INSTRUCTOR_POLICY_COLUMN_LABELS,
+  policyGradeSortRank,
+  policyTargetSummary,
   scaleForColumn,
   summarizeStatusCounts,
   triageFiltersFor,
@@ -131,6 +138,7 @@ import { TbEye, TbEyeOff, TbFilter } from "react-icons/tb";
 import { GradebookConfigHistoryDialog } from "./GradebookConfigHistoryDialog";
 import { GradingPolicyDialog, type GradingPolicyDialogTab } from "./GradingPolicyDialog";
 import { InstructorTriageBar, useGradebookScales, useStudentTriage } from "./InstructorTriageBar";
+import { PolicySummaryCell } from "./PolicySummaryCell";
 import { StudentProgressInspector } from "./StudentProgressInspector";
 import { ExpressionBuilder, shouldBlockSave } from "@/app/course/[course_id]/manage/gradebook/expressionBuilder";
 import type { ValidationResult } from "@/lib/gradebookExpressionTester";
@@ -425,6 +433,8 @@ const MemoizedGradebookCell = React.memo(GradebookCell);
 
 /** TanStack id of a pinned column, drawn frozen left of the scrolling area. */
 const PINNED_PREFIX = "pin_";
+/** TanStack id of a configurable policy standing column, drawn frozen right of Student Name. */
+const POLICY_COL_PREFIX = "policy_";
 /** The gradebook column id behind a plain TanStack column id (`grade_12` or `pin_12`), or null. */
 function gradebookColumnIdOf(tanstackId: string): number | null {
   return parseNumericColumnId(tanstackId, "grade_") ?? parseNumericColumnId(tanstackId, PINNED_PREFIX);
@@ -1698,7 +1708,9 @@ function GenericColumnFilter({
     if (!accessor) {
       return [];
     }
-    const ret = rowModel.rows.map((row, idx) => accessor(row.original, idx) as string);
+    const ret = rowModel.rows
+      .map((row, idx) => accessor(row.original, idx))
+      .filter((v): v is string => typeof v === "string" && v.length > 0);
     return [...new Set(ret)];
   }, [rowModel, columnModel]);
   const selectOptions = useMemo(() => uniqueValues.map((value) => ({ label: value, value })), [uniqueValues]);
@@ -1775,6 +1787,13 @@ function GenericGradebookColumnHeader({
 }) {
   const [showFilter, setShowFilter] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const isObfuscated = useObfuscatedGradesMode();
+  const isPolicyCol = columnName.startsWith(POLICY_COL_PREFIX);
+  const hideGradeControls = isObfuscated && isPolicyCol;
+
+  useEffect(() => {
+    if (hideGradeControls) setShowFilter(false);
+  }, [hideGradeControls]);
 
   // Determine if this is a section column
   const isClassSection = columnName === "class_section";
@@ -1814,16 +1833,34 @@ function GenericGradebookColumnHeader({
               </IconButton>
             </MenuTrigger>
             <MenuContent minW="120px">
-              <MenuItem value="filter" onClick={() => setShowFilter(!showFilter)}>
+              <MenuItem
+                value="filter"
+                disabled={hideGradeControls}
+                onClick={() => {
+                  if (!hideGradeControls) setShowFilter(!showFilter);
+                }}
+              >
                 <Icon as={FiFilter} boxSize={3} mr={2} />
                 {showFilter ? "Hide Filter" : "Show Filter"}
               </MenuItem>
-              <MenuItem value="asc" onClick={() => toggleSorting(false)}>
+              <MenuItem
+                value="asc"
+                disabled={hideGradeControls}
+                onClick={() => {
+                  if (!hideGradeControls) toggleSorting(false);
+                }}
+              >
                 {columnModel.getIsSorted() === "asc" && <Icon as={LuCheck} boxSize={3} mr={2} />}
                 <Icon as={LuArrowUp} boxSize={3} mr={2} />
                 Sort Ascending
               </MenuItem>
-              <MenuItem value="desc" onClick={() => toggleSorting(true)}>
+              <MenuItem
+                value="desc"
+                disabled={hideGradeControls}
+                onClick={() => {
+                  if (!hideGradeControls) toggleSorting(true);
+                }}
+              >
                 {columnModel.getIsSorted() === "desc" && <Icon as={LuCheck} boxSize={3} mr={2} />}
                 <Icon as={LuArrowDown} boxSize={3} mr={2} />
                 Sort Descending
@@ -1866,7 +1903,7 @@ function GenericGradebookColumnHeader({
               type={isClassSection ? "class" : "lab"}
             />
           )}
-          {showFilter && !isSectionColumn && (
+          {showFilter && !hideGradeControls && !isSectionColumn && (
             <GenericColumnFilter
               columnName={columnName}
               columnModel={columnModel}
@@ -1880,7 +1917,7 @@ function GenericGradebookColumnHeader({
       </Box>
       <HStack alignItems="flex-end" w="100%" px={1.5}>
         <Box flex="1" display="flex" justifyContent="flex-end">
-          {columnModel?.getIsFiltered() && (
+          {!hideGradeControls && columnModel?.getIsFiltered() && (
             <WrappedTooltip portalled content="Clear filter">
               <IconButton variant="ghost" colorPalette="gray" size="sm" onClick={() => setShowFilter(true)}>
                 <Icon as={TbFilter} />
@@ -2958,6 +2995,11 @@ export default function GradebookTable() {
   );
   const pinnedIdList = useMemo(() => (pinnedKey ? pinnedKey.split(",").map(Number) : []), [pinnedKey]);
   const pinnedIdSet = useMemo(() => new Set(pinnedIdList), [pinnedIdList]);
+  const policySummaryKey = gradingPolicy ? instructorDisplay.summary_columns.join(",") : "";
+  const policySummaryColIds = useMemo(
+    () => (policySummaryKey ? (policySummaryKey.split(",") as InstructorPolicyColumnId[]) : []),
+    [policySummaryKey]
+  );
   // Topic view (one unit per topic) vs. the group view. Defaults on once the gradebook has topics.
   const [topicViewPreferred, setTopicViewPreferred] = useState(true);
   const topicView = topicsEnabled && topics.length > 0 && topicViewPreferred;
@@ -3306,6 +3348,23 @@ export default function GradebookTable() {
    * - Collapsed: 120px (single column width)
    * - Expanded: 120px * number_of_columns_in_group
    */
+  const studentIds = useMemo(() => students.map((s) => s.private_profile_id), [students]);
+  const evalStudentIds = useMemo(
+    () => (isObfuscated ? (onlyShowGradesFor ? [onlyShowGradesFor] : []) : studentIds),
+    [isObfuscated, onlyShowGradesFor, studentIds]
+  );
+  const triage = useStudentTriage({
+    controller: gradebookController,
+    studentIds: evalStudentIds,
+    columns: gradebookColumns,
+    policy: gradingPolicy,
+    scales,
+    epoch: gradebookDataEpoch,
+    enabled: showTriage || (Boolean(gradingPolicy) && policySummaryColIds.length > 0 && evalStudentIds.length > 0)
+  });
+  const triageRef = useRef(triage);
+  triageRef.current = triage;
+
   const columns: ColumnDef<UserProfile, unknown>[] = useMemo(() => {
     const cols: ColumnDef<UserProfile, unknown>[] = [
       {
@@ -3333,6 +3392,62 @@ export default function GradebookTable() {
       const fv = scoreMapsRef.current.filterVal.get(studentId)?.get(colId) ?? null;
       return gradebookScoreFilterMatches(filterValue, gradebookScoreToFilterRawString(fv));
     };
+
+    // Configurable policy standing columns (Headline, Base, Earned so far, Target), frozen right of Student Name.
+    if (gradingPolicy) {
+      policySummaryColIds.forEach((kind) => {
+        cols.push({
+          id: `${POLICY_COL_PREFIX}${kind}`,
+          header: INSTRUCTOR_POLICY_COLUMN_LABELS[kind],
+          accessorFn: (row) => {
+            const { isObfuscated: obf, onlyShowGradesFor: onlyFor } = gradeVisibilityRef.current;
+            if (obf && onlyFor !== row.id) return null;
+            const ev = triageRef.current.get(row.id)?.evaluation;
+            if (!ev) return null;
+            if (kind === "headline") return ev.headlineGrade;
+            if (kind === "base") return ev.baseHeadlineGrade;
+            if (kind === "earned") return ev.earnedGrade;
+            return policyTargetSummary(gradingPolicy, ev).filterText;
+          },
+          sortingFn: (rowA, rowB, columnId) => {
+            const { isObfuscated: obf, onlyShowGradesFor: onlyFor } = gradeVisibilityRef.current;
+            if (kind === "target") {
+              const evA =
+                obf && onlyFor !== rowA.original.id ? undefined : triageRef.current.get(rowA.original.id)?.evaluation;
+              const evB =
+                obf && onlyFor !== rowB.original.id ? undefined : triageRef.current.get(rowB.original.id)?.evaluation;
+              return compareGradeColumnSortValues(
+                evA ? policyTargetSummary(gradingPolicy, evA).sortKey : null,
+                evB ? policyTargetSummary(gradingPolicy, evB).sortKey : null
+              );
+            }
+            return compareGradeColumnSortValues(
+              policyGradeSortRank(gradingPolicy, rowA.getValue(columnId) as string | null),
+              policyGradeSortRank(gradingPolicy, rowB.getValue(columnId) as string | null)
+            );
+          },
+          cell: ({ row }) => (
+            <PolicySummaryCell
+              kind={kind}
+              studentId={row.original.id}
+              policy={gradingPolicy}
+              evaluation={triageRef.current.get(row.original.id)?.evaluation}
+            />
+          ),
+          enableColumnFilter: true,
+          filterFn: (row, columnId, filterValue) => {
+            if (gradeVisibilityRef.current.isObfuscated) return true;
+            if (!filterValue) return true;
+            const value = String(row.getValue(columnId) ?? "");
+            if (Array.isArray(filterValue)) {
+              return filterValue.length === 0 || filterValue.some((entry) => value === String(entry));
+            }
+            return value.toLowerCase().includes(String(filterValue).toLowerCase());
+          },
+          enableSorting: true
+        });
+      });
+    }
 
     // Pinned standing columns, frozen right of the student name.
     pinnedIdList.forEach((colId, pinnedIndex) => {
@@ -3618,10 +3733,12 @@ export default function GradebookTable() {
     classSections?.data,
     labSections,
     pinnedIdList,
+    gradingPolicy,
+    policySummaryColIds,
     instructorDisplay.cell_style,
     instructorDisplay.label_style
-    // intentionally NOT depending on `scoreMaps`: accessorFn/filterFn read
-    // it via scoreMapsRef. Row-model invalidation on data ticks is driven by
+    // intentionally NOT depending on `scoreMaps` or `triage`: accessorFn/filterFn read
+    // them via scoreMapsRef / triageRef. Row-model invalidation on data ticks is driven by
     // `studentProfiles` getting a fresh array reference per epoch (see memo
     // below), which makes TanStack re-run accessor/filter/sort closures.
   ]);
@@ -3635,16 +3752,6 @@ export default function GradebookTable() {
   // stale after a realtime score update. Returning a fresh array reference
   // per epoch tick invalidates the row-model memos without rebuilding any
   // ColumnDef — accessors then run with the live scoreMapsRef values.
-  const studentIds = useMemo(() => students.map((s) => s.private_profile_id), [students]);
-  const triage = useStudentTriage({
-    controller: gradebookController,
-    studentIds,
-    columns: gradebookColumns,
-    policy: gradingPolicy,
-    scales,
-    epoch: gradebookDataEpoch,
-    enabled: showTriage
-  });
   const [triageFilterChoice, setTriageFilter] = useState<TriageFilterId>("all");
   const [policyDialogOpen, setPolicyDialogOpen] = useState(false);
   const [policyDialogTab, setPolicyDialogTab] = useState<GradingPolicyDialogTab>("policy");
@@ -3681,7 +3788,8 @@ export default function GradebookTable() {
   // not remain ordered or filtered by previously-visible grades. Preserves roster filters/sorts.
   useEffect(() => {
     if (!isObfuscated) return;
-    const isGradeColId = (id: string) => id.startsWith("grade_") || id.startsWith(PINNED_PREFIX);
+    const isGradeColId = (id: string) =>
+      id.startsWith("grade_") || id.startsWith(PINNED_PREFIX) || id.startsWith(POLICY_COL_PREFIX);
     if (table.getState().sorting.some((s) => isGradeColId(s.id))) {
       table.setSorting((prev) => {
         if (!prev.some((s) => isGradeColId(s.id))) return prev;
@@ -3756,6 +3864,10 @@ export default function GradebookTable() {
     (colId: string): number => {
       const committed = columnWidths[colId];
       if (committed !== undefined) return committed;
+      if (colId === `${POLICY_COL_PREFIX}target`) return 220;
+      if (colId === `${POLICY_COL_PREFIX}headline`) return 120;
+      if (colId === `${POLICY_COL_PREFIX}base`) return 100;
+      if (colId === `${POLICY_COL_PREFIX}earned`) return 130;
       const meta = collapsedMetaByColId.get(colId);
       if (meta?.rollupKind) return ROLLUP_COL_WIDTH;
       if (meta?.displayColumnId != null) {
@@ -3923,14 +4035,22 @@ export default function GradebookTable() {
     if (firstColumnWidth > maxFrozenWidth) return { lefts: [], width: 0 };
     const lefts = [0];
     let width = firstColumnWidth;
-    for (const id of pinnedIdList) {
-      const nextWidth = getColWidth(`${PINNED_PREFIX}${id}`);
+    for (const kind of policySummaryColIds) {
+      const nextWidth = getColWidth(`${POLICY_COL_PREFIX}${kind}`);
       if (width + nextWidth > maxFrozenWidth) break;
       lefts.push(width);
       width += nextWidth;
     }
+    if (lefts.length === 1 + policySummaryColIds.length) {
+      for (const id of pinnedIdList) {
+        const nextWidth = getColWidth(`${PINNED_PREFIX}${id}`);
+        if (width + nextWidth > maxFrozenWidth) break;
+        lefts.push(width);
+        width += nextWidth;
+      }
+    }
     return { lefts, width };
-  }, [tableViewportWidth, firstColumnWidth, pinnedIdList, getColWidth]);
+  }, [tableViewportWidth, firstColumnWidth, policySummaryColIds, pinnedIdList, getColWidth]);
   const stickyLeftFor = useCallback((frozenIdx: number) => stickyOffsets.lefts[frozenIdx], [stickyOffsets]);
   const lastStickyIndex = stickyOffsets.lefts.length - 1;
 
@@ -4521,7 +4641,12 @@ export default function GradebookTable() {
                               : undefined
                         }}
                       >
-                        {colIdx === 1 && pinnedCount > 0 && (
+                        {colIdx === 1 && policySummaryColIds.length > 0 && (
+                          <Text fontSize="xs" fontWeight="semibold" color="fg.muted" textTransform="uppercase" px={2}>
+                            Standing
+                          </Text>
+                        )}
+                        {colIdx === 1 + policySummaryColIds.length && pinnedCount > 0 && (
                           <Text fontSize="xs" fontWeight="semibold" color="fg.muted" textTransform="uppercase" px={2}>
                             Pinned
                           </Text>

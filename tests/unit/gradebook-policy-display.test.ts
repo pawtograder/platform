@@ -11,6 +11,8 @@ import {
   buildTopicMatrix,
   collapsedRollupFor,
   distributionText,
+  policyGradeSortRank,
+  policyTargetSummary,
   summarizeStatusCounts,
   triageFiltersFor,
   type PolicyColumnLike,
@@ -310,5 +312,61 @@ describe("triageFiltersFor", () => {
       });
       expect(parsed.ok).toBe(false);
     }
+  });
+});
+
+describe("instructor policy standing columns", () => {
+  test("policyGradeSortRank orders grades by ladder tier from best to fallback", () => {
+    const policy = createCS2000PolicyTemplate();
+    expect(policyGradeSortRank(policy, "A")).toBeGreaterThan(policyGradeSortRank(policy, "A-")!);
+    expect(policyGradeSortRank(policy, "A-")).toBeGreaterThan(policyGradeSortRank(policy, "B+")!);
+    expect(policyGradeSortRank(policy, "D-")).toBeGreaterThan(policyGradeSortRank(policy, "F")!);
+    expect(policyGradeSortRank(policy, "F")).toBe(0);
+    expect(policyGradeSortRank(policy, null)).toBeNull();
+  });
+
+  test("policyTargetSummary formats criteria-met, modifier-dependent, and below-ladder targets", () => {
+    const policy = createCS2100PolicyTemplate();
+    const cols = [
+      { slug: "hw-1", name: "HW 1", max_score: 100, is_locked: true },
+      { slug: "lab-1", name: "Lab 1", max_score: 100, is_locked: true },
+      { slug: "codewalk-1", name: "CW 1", max_score: 100, is_locked: true },
+      { slug: "topic-1", name: "Topic 1", max_score: 100, is_locked: true },
+      { slug: "lecture-activities", name: "Lecture", max_score: 100, is_locked: false }
+    ];
+    const metEv = evaluateGradingPolicy(policy, cols, {
+      "hw-1": 95,
+      "lab-1": 95,
+      "codewalk-1": 95,
+      "topic-1": 96,
+      "lecture-activities": 80
+    });
+    const metSummary = policyTargetSummary(policy, metEv);
+    expect(metSummary.grade).toBe("A");
+    expect(metSummary.shortReason).toBe("✓ Criteria met");
+
+    const bonusEv = evaluateGradingPolicy(policy, cols, {
+      "hw-1": 95,
+      "lab-1": 95,
+      "codewalk-1": 95,
+      "topic-1": 90,
+      "lecture-activities": null
+    });
+    const bonusSummary = policyTargetSummary(policy, bonusEv);
+    expect(bonusSummary.grade).toBe("A");
+    expect(bonusSummary.filterText).toContain("✦ Via bonus");
+    expect(metSummary.sortKey).toBeGreaterThan(bonusSummary.sortKey);
+
+    const failEv = evaluateGradingPolicy(policy, cols, {
+      "hw-1": 20,
+      "lab-1": 20,
+      "codewalk-1": 20,
+      "topic-1": 20,
+      "lecture-activities": 90
+    });
+    const failSummary = policyTargetSummary(policy, failEv);
+    expect(failSummary.grade).toBeNull();
+    expect(failSummary.badge.label).toBe("Below ladder");
+    expect(bonusSummary.sortKey).toBeGreaterThan(failSummary.sortKey);
   });
 });

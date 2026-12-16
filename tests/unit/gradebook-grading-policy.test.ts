@@ -462,7 +462,8 @@ describe("parseGradingPolicy", () => {
       cell_style: "pill",
       label_style: "short",
       row_style: "borders",
-      show_header_distributions: true
+      show_header_distributions: true,
+      summary_columns: ["headline", "target"]
     });
     const base = createCS2100PolicyTemplate();
     const parsed = parseGradingPolicy({
@@ -471,7 +472,8 @@ describe("parseGradingPolicy", () => {
         cell_style: "text",
         label_style: "full",
         row_style: "clean",
-        show_header_distributions: false
+        show_header_distributions: false,
+        summary_columns: ["headline", "earned", "headline"]
       }
     });
     expect(parsed.ok).toBe(true);
@@ -480,12 +482,19 @@ describe("parseGradingPolicy", () => {
         cell_style: "text",
         label_style: "full",
         row_style: "clean",
-        show_header_distributions: false
+        show_header_distributions: false,
+        summary_columns: ["headline", "earned"]
       });
+    }
+    const none = parseGradingPolicy({ ...base, instructor_display: { summary_columns: [] } });
+    expect(none.ok).toBe(true);
+    if (none.ok) {
+      expect(resolveInstructorDisplay(none.value).summary_columns).toEqual([]);
     }
     expect(parseGradingPolicy({ ...base, instructor_display: { cell_style: "rainbow" } }).ok).toBe(false);
     expect(parseGradingPolicy({ ...base, instructor_display: { label_style: "tiny" } }).ok).toBe(false);
     expect(parseGradingPolicy({ ...base, instructor_display: { row_style: "dotted" } }).ok).toBe(false);
+    expect(parseGradingPolicy({ ...base, instructor_display: { summary_columns: ["unknown"] } }).ok).toBe(false);
   });
 
   test("student_display defaults cleanly and validates boolean visibility options", () => {
