@@ -11,7 +11,7 @@ import { Database } from "@/utils/supabase/SupabaseTypes";
 import { COLUMNS } from "@/lib/bugReport/privacy";
 import { ALL_WHATS_NEW_IDS, type WhatsNewId } from "@/lib/whatsNew/ids";
 import { TZDate } from "@date-fns/tz";
-import { expect, Page } from "@playwright/test";
+import { expect, Page, test } from "@playwright/test";
 import { createClient } from "@supabase/supabase-js";
 import { addDays, format } from "date-fns";
 import { formatInTimeZone } from "date-fns-tz";
@@ -233,13 +233,50 @@ export async function setCourseFeature(classId: number, name: string, enabled: b
 }
 
 /**
+ * Resolves the Pawtograder application origin for the active Playwright run.
+ *
+ * Different E2E configs point at different origins (`playwright.config.ts` uses `BASE_URL`,
+ * `playwright.forgejo-coder.config.ts` uses `PAW_BASE_URL` defaulting to `http://127.0.0.1:3300`,
+ * `playwright.canvas.config.ts` uses `TOOL_BASE_URL`). Reading `test.info().project.use.baseURL`
+ * first ensures cookies and cache-revalidation calls always target the configured Pawtograder
+ * origin even when the browser is currently visiting an external IdP/Forgejo/Coder page.
+ */
+function resolvePlaywrightBaseUrl(page?: Page): string {
+  try {
+    const projectBaseUrl = test.info().project.use.baseURL;
+    if (typeof projectBaseUrl === "string" && /^https?:\/\//i.test(projectBaseUrl)) {
+      return new URL(projectBaseUrl).origin;
+    }
+  } catch {
+    // Called outside a Playwright test context (e.g., standalone helper or unit test).
+  }
+  if (page) {
+    try {
+      const current = new URL(page.url());
+      if (current.protocol === "http:" || current.protocol === "https:") {
+        return current.origin;
+      }
+    } catch {
+      // about:blank or unparseable URL
+    }
+  }
+  const envBase =
+    process.env.BASE_URL || process.env.PAW_BASE_URL || process.env.TOOL_BASE_URL || "http://localhost:3000";
+  try {
+    return new URL(envBase).origin;
+  } catch {
+    return envBase.replace(/\/$/, "");
+  }
+}
+
+/**
  * Evicts the server's cached `getCourse()` row for a class, as the production `classes` trigger
  * does through `/api/cache/invalidate`. Local and CI stacks have no `vercel_host` in the vault,
  * so that webhook never fires there; without this, a page rendered before a feature change keeps
  * the old features for the cache's 1-hour TTL. Needs a server started with `E2E_ENABLE=true`.
  */
 export async function revalidateCourseCache(classId: number): Promise<void> {
-  const baseUrl = process.env.BASE_URL || "http://localhost:3000";
+  const baseUrl = resolvePlaywrightBaseUrl();
   const res = await fetch(`${baseUrl}/api/e2e/revalidate-course`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -925,7 +962,7 @@ async function injectSupabaseSessionCookies(page: Page, testingUser: TestingUser
     return { data: cookiesJar, error: null };
   });
 
-  const baseUrl = (process.env.BASE_URL || "http://localhost:3000").replace(/\/$/, "");
+  const baseUrl = resolvePlaywrightBaseUrl(page);
   // Clear only prior Supabase auth cookies so switching users in the same context starts clean
   // without wiping any non-auth cookies a test may have set beforehand.
   await page.context().clearCookies({ name: /^sb-/ });
