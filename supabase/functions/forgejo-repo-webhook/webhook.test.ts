@@ -320,6 +320,16 @@ function tables(gitProvider = "forgejo") {
   return {
     repositories: [repositoryRow({ id: 7, repository: "cs101/hw1-alex", git_provider: gitProvider })],
     assignments: [{ id: 100, git_provider: gitProvider, submission_mode: "push", repo_mode: "individual" }],
+    user_roles: [
+      {
+        id: 1,
+        user_id: "student-user",
+        class_id: 10,
+        private_profile_id: "student-profile",
+        role: "student",
+        disabled: false
+      }
+    ],
     repository_check_runs: [] as Record<string, unknown>[]
   };
 }
@@ -464,7 +474,8 @@ const FORGEJO_CONFIG = { url: FORGEJO_URL, authorization: "Basic eA==", authSour
 
 function pushDirectTables(
   repo: Record<string, unknown> = {},
-  assignment: Record<string, unknown> = {}
+  assignment: Record<string, unknown> = {},
+  extra: Record<string, Record<string, unknown>[]> = {}
 ): Record<string, Record<string, unknown>[]> {
   return {
     repositories: [repositoryRow({ id: 7, repository: "cs101/hw1-alex", git_provider: "forgejo", ...repo })],
@@ -484,7 +495,18 @@ function pushDirectTables(
         ...assignment
       }
     ],
-    repository_check_runs: []
+    user_roles: [
+      {
+        id: 1,
+        user_id: "student-user",
+        class_id: 10,
+        private_profile_id: "student-profile",
+        role: "student",
+        disabled: false
+      }
+    ],
+    repository_check_runs: [],
+    ...extra
   };
 }
 
@@ -834,4 +856,197 @@ Deno.test("handleForgejoPush fails after recording the history when the admin AP
   );
   assertEquals(recordedShas(inserts), [PARENT, HEAD]);
   assertEquals(submissions, []);
+});
+
+// ---- D-3: dropped-student enrollment guards -----------------------------------------------------
+
+Deno.test("handleForgejoPush rejects a dropped student's push-direct push (disabled user_roles)", async () => {
+  const t = pushDirectTables(
+    {},
+    {},
+    {
+      user_roles: [
+        {
+          id: 1,
+          user_id: "student-user",
+          class_id: 10,
+          private_profile_id: "student-profile",
+          role: "student",
+          disabled: true
+        }
+      ]
+    }
+  );
+  const { client, inserts } = fakeSupabase(t);
+  const { deps, submissions } = pushDirectDeps();
+  const scope = new Sentry.Scope();
+  await handleForgejoPush(client, fromForgejoPush(forgejoPayload()), scope, deps);
+  assertEquals(inserts, []);
+  assertEquals(submissions, []);
+  assertEquals(scope.getScopeData().tags.skipped_reason, "dropped_student_push");
+  assertEquals(scope.getScopeData().tags.enrollment_check_reason, "owner_inactive");
+});
+
+Deno.test("handleForgejoPush rejects a dropped student's push on an autograded assignment too", async () => {
+  const t = pushDirectTables(
+    {},
+    { has_autograder: true },
+    {
+      user_roles: [
+        {
+          id: 1,
+          user_id: "student-user",
+          class_id: 10,
+          private_profile_id: "student-profile",
+          role: "student",
+          disabled: true
+        }
+      ]
+    }
+  );
+  const { client, inserts } = fakeSupabase(t);
+  const { deps, submissions } = pushDirectDeps();
+  const scope = new Sentry.Scope();
+  await handleForgejoPush(client, fromForgejoPush(forgejoPayload()), scope, deps);
+  assertEquals(inserts, []);
+  assertEquals(submissions, []);
+  assertEquals(scope.getScopeData().tags.skipped_reason, "dropped_student_push");
+});
+
+Deno.test("handleForgejoPush rejects a push when the owner's user_roles row is missing", async () => {
+  const t = pushDirectTables({}, {}, { user_roles: [] });
+  const { client, inserts } = fakeSupabase(t);
+  const { deps, submissions } = pushDirectDeps();
+  const scope = new Sentry.Scope();
+  await handleForgejoPush(client, fromForgejoPush(forgejoPayload()), scope, deps);
+  assertEquals(inserts, []);
+  assertEquals(submissions, []);
+  assertEquals(scope.getScopeData().tags.skipped_reason, "dropped_student_push");
+});
+
+Deno.test("handleForgejoPush rejects a group repo push when all group members are dropped", async () => {
+  const t = pushDirectTables(
+    { profile_id: null, assignment_group_id: 55 },
+    { repo_mode: "group" },
+    {
+      assignment_groups_members: [
+        { assignment_group_id: 55, profile_id: "p1" },
+        { assignment_group_id: 55, profile_id: "p2" }
+      ],
+      user_roles: [
+        { id: 1, user_id: "u1", class_id: 10, private_profile_id: "p1", role: "student", disabled: true },
+        { id: 2, user_id: "u2", class_id: 10, private_profile_id: "p2", role: "student", disabled: true }
+      ]
+    }
+  );
+  const { client, inserts } = fakeSupabase(t);
+  const { deps, submissions } = pushDirectDeps();
+  const scope = new Sentry.Scope();
+  await handleForgejoPush(client, fromForgejoPush(forgejoPayload()), scope, deps);
+  assertEquals(inserts, []);
+  assertEquals(submissions, []);
+  assertEquals(scope.getScopeData().tags.skipped_reason, "dropped_student_push");
+  assertEquals(scope.getScopeData().tags.enrollment_check_reason, "no_active_group_members");
+});
+
+Deno.test(
+  "handleForgejoPush allows a group repo push from an active member when another member is dropped",
+  async () => {
+    const t = pushDirectTables(
+      { profile_id: null, assignment_group_id: 55 },
+      { repo_mode: "group" },
+      {
+        assignment_groups_members: [
+          { assignment_group_id: 55, profile_id: "p1" },
+          { assignment_group_id: 55, profile_id: "p2" }
+        ],
+        user_roles: [
+          { id: 1, user_id: "u1", class_id: 10, private_profile_id: "p1", role: "student", disabled: false },
+          { id: 2, user_id: "u2", class_id: 10, private_profile_id: "p2", role: "student", disabled: true }
+        ],
+        git_accounts: [
+          { user_id: "u1", provider: "forgejo", instance_url: FORGEJO_URL, login: "alex" },
+          { user_id: "u2", provider: "forgejo", instance_url: FORGEJO_URL, login: "dropped-partner" }
+        ]
+      }
+    );
+    const { client, inserts } = fakeSupabase(t);
+    const { deps, submissions } = pushDirectDeps();
+    await handleForgejoPush(client, pushBy("alex"), new Sentry.Scope(), deps);
+    assertEquals(recordedShas(inserts), [PARENT, HEAD]);
+    assertEquals(submissions.length, 1);
+
+    // Pushing as the dropped member to the same group repo is rejected.
+    const t2 = pushDirectTables(
+      { profile_id: null, assignment_group_id: 55 },
+      { repo_mode: "group" },
+      {
+        assignment_groups_members: t.assignment_groups_members,
+        user_roles: t.user_roles,
+        git_accounts: t.git_accounts
+      }
+    );
+    const second = fakeSupabase(t2);
+    const secondDeps = pushDirectDeps();
+    const droppedScope = new Sentry.Scope();
+    await handleForgejoPush(second.client, pushBy("dropped-partner"), droppedScope, secondDeps.deps);
+    assertEquals(second.inserts, []);
+    assertEquals(secondDeps.submissions, []);
+    assertEquals(droppedScope.getScopeData().tags.skipped_reason, "dropped_student_push");
+    assertEquals(droppedScope.getScopeData().tags.enrollment_check_reason, "pusher_inactive");
+  }
+);
+
+Deno.test("handleForgejoPush allows a staff test repo push when the staff role is active", async () => {
+  const t = pushDirectTables(
+    { profile_id: "prof-lee-profile" },
+    {},
+    {
+      user_roles: [
+        {
+          id: 9,
+          user_id: "prof-user",
+          class_id: 10,
+          private_profile_id: "prof-lee-profile",
+          role: "instructor",
+          disabled: false
+        }
+      ],
+      git_accounts: [{ user_id: "prof-user", provider: "forgejo", instance_url: FORGEJO_URL, login: "prof-lee" }]
+    }
+  );
+  const { client, inserts } = fakeSupabase(t);
+  const { deps, submissions } = pushDirectDeps({
+    resolvePusherStanding: () => Promise.resolve({ isForeignStaff: false, isOwnerStaff: true })
+  });
+  await handleForgejoPush(client, pushBy("prof-lee"), new Sentry.Scope(), deps);
+  assertEquals(recordedShas(inserts), [PARENT, HEAD]);
+  assertEquals(submissions.length, 1);
+  assertEquals(submissions[0].opts.actorIsStaffOwner, true);
+});
+
+Deno.test("handleForgejoPush rejects a former group member who is still enrolled in the class", async () => {
+  const t = pushDirectTables(
+    { profile_id: null, assignment_group_id: 55 },
+    { repo_mode: "group" },
+    {
+      assignment_groups_members: [{ assignment_group_id: 55, profile_id: "p1" }],
+      user_roles: [
+        { id: 1, user_id: "u1", class_id: 10, private_profile_id: "p1", role: "student", disabled: false },
+        { id: 2, user_id: "u2", class_id: 10, private_profile_id: "p2", role: "student", disabled: false }
+      ],
+      git_accounts: [
+        { user_id: "u1", provider: "forgejo", instance_url: FORGEJO_URL, login: "alex" },
+        { user_id: "u2", provider: "forgejo", instance_url: FORGEJO_URL, login: "former-member" }
+      ]
+    }
+  );
+  const { client, inserts } = fakeSupabase(t);
+  const { deps, submissions } = pushDirectDeps();
+  const scope = new Sentry.Scope();
+  await handleForgejoPush(client, pushBy("former-member"), scope, deps);
+  assertEquals(inserts, []);
+  assertEquals(submissions, []);
+  assertEquals(scope.getScopeData().tags.skipped_reason, "dropped_student_push");
+  assertEquals(scope.getScopeData().tags.enrollment_check_reason, "pusher_not_in_group");
 });

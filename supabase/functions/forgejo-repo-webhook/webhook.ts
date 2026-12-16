@@ -12,6 +12,8 @@ import {
   acceptStudentRepoPush,
   assignmentHasRepository,
   findStudentRepository,
+  hasActiveRepositoryEnrollment,
+  ilikeLiteral,
   isDefaultBranchPush,
   type PushAssignment,
   recordCommitCheckRun,
@@ -259,6 +261,70 @@ function isAdminPush(push: RepoPush, adminLogin: string | undefined): boolean {
 }
 
 /**
+ * Checks whether a known Forgejo pusher has lost active enrollment in the repository's class, or
+ * is a student who no longer belongs to the repository's group/owner profile (for example, a
+ * former group member pushing before collaborator removal or token revocation completes). Staff
+ * roles are allowed through so existing foreign-staff and staff-test-repo handling still applies.
+ * Returns null when the pusher is allowed or cannot be resolved to a unique `git_accounts` row.
+ */
+async function checkForgejoPusherAccess(
+  adminSupabase: SupabaseClient<Database>,
+  studentRepo: RepositoryRow,
+  pusherName: string,
+  forgejoUrl: string | undefined,
+  scope: Sentry.Scope
+): Promise<"pusher_inactive" | "pusher_not_in_group" | "pusher_not_repo_owner" | null> {
+  if (!pusherName || !forgejoUrl) return null;
+  const { data: accounts, error: accountError } = await adminSupabase
+    .from("git_accounts")
+    .select("user_id")
+    .eq("provider", "forgejo")
+    .eq("instance_url", forgejoUrl)
+    .ilike("login", ilikeLiteral(pusherName))
+    .limit(2);
+  if (accountError) {
+    scope.setTag("error_source", "pusher_account_lookup_failed");
+    Sentry.captureException(accountError, scope);
+    throw accountError;
+  }
+  if (!accounts || accounts.length !== 1) return null;
+  const { data: activeRole, error: roleError } = await adminSupabase
+    .from("user_roles")
+    .select("id, role, private_profile_id")
+    .eq("user_id", accounts[0].user_id)
+    .eq("class_id", studentRepo.class_id)
+    .eq("disabled", false)
+    .limit(1)
+    .maybeSingle();
+  if (roleError) {
+    scope.setTag("error_source", "pusher_enrollment_lookup_failed");
+    Sentry.captureException(roleError, scope);
+    throw roleError;
+  }
+  if (!activeRole) return "pusher_inactive";
+  if (activeRole.role === "student") {
+    if (studentRepo.assignment_group_id) {
+      const { data: membership, error: membershipError } = await adminSupabase
+        .from("assignment_groups_members")
+        .select("id")
+        .eq("assignment_group_id", studentRepo.assignment_group_id)
+        .eq("profile_id", activeRole.private_profile_id)
+        .limit(1)
+        .maybeSingle();
+      if (membershipError) {
+        scope.setTag("error_source", "pusher_group_membership_lookup_failed");
+        Sentry.captureException(membershipError, scope);
+        throw membershipError;
+      }
+      if (!membership) return "pusher_not_in_group";
+    } else if (studentRepo.profile_id && activeRole.private_profile_id !== studentRepo.profile_id) {
+      return "pusher_not_repo_owner";
+    }
+  }
+  return null;
+}
+
+/**
  * Records a student's push in their commit history, or a push to a handout in the handout's. For a push-mode assignment with the autograder
  * off, a push to the default branch is also the student's submission, created here as
  * github-repo-webhook creates it for GitHub (#1110). With the autograder on, Forgejo Actions runs
@@ -284,6 +350,34 @@ export async function handleForgejoPush(
   const accepted = await acceptStudentRepoPush(adminSupabase, push, studentRepo, scope);
   if (!accepted) {
     return;
+  }
+  if (!isAdminPush(push, deps.adminLogin)) {
+    const enrollment = await hasActiveRepositoryEnrollment(adminSupabase, studentRepo, scope);
+    if (!enrollment.active) {
+      scope.setTag("skipped_reason", "dropped_student_push");
+      scope.setTag("enrollment_check_reason", enrollment.reason);
+      console.log(
+        `[forgejo-repo-webhook] Skipping push for ${push.repository}@${push.after}: no active course enrollment ` +
+          `for repository ${studentRepo.id} (${enrollment.reason})`
+      );
+      return;
+    }
+    const pusherAccessDenial = await checkForgejoPusherAccess(
+      adminSupabase,
+      studentRepo,
+      push.pusherName,
+      deps.forgejo?.url,
+      scope
+    );
+    if (pusherAccessDenial) {
+      scope.setTag("skipped_reason", "dropped_student_push");
+      scope.setTag("enrollment_check_reason", pusherAccessDenial);
+      console.log(
+        `[forgejo-repo-webhook] Skipping push for ${push.repository}@${push.after}: pusher ${push.pusherName} ` +
+          `is not authorized for repository ${studentRepo.id} in class ${studentRepo.class_id} (${pusherAccessDenial})`
+      );
+      return;
+    }
   }
   const assignment = accepted.assignment;
   if (assignment?.submission_mode === "push" && assignmentHasRepository(assignment) && push.headCommit) {

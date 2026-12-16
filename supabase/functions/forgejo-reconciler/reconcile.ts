@@ -701,13 +701,14 @@ export async function revokeDroppedTokens(
       if (!token.login) throw new Error("Missing Forgejo login for workspace token revocation");
       await revoke(config, token.login, token.repository_id, claimedAt);
 
-      // Match this pass's own claim: a re-mint plus a later pass's claim must keep that row.
-      const { error: deleteError } = await supabase
-        .from("forgejo_repo_tokens")
-        .delete()
-        .eq("id", token.id)
-        .eq("revoke_claim_id", claimId);
-      if (deleteError) throw deleteError;
+      // Match this pass's own claim: deletes the row once past the 10-minute mint grace, or records
+      // first_revoked_at so a second sweep runs after the grace window if a mint was in flight.
+      // function-grants: service-role
+      const { error: finishError } = await supabase.rpc("finish_forgejo_repo_token_revocation", {
+        p_id: token.id,
+        p_claim_id: claimId
+      });
+      if (finishError) throw finishError;
       result.revoked++;
     } catch (failure) {
       result.failures.push({ userId: token.user_id, error: failure });
