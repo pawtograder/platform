@@ -1091,6 +1091,41 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
             403
           );
         }
+        if (checkRun.user_roles?.role === "student") {
+          if (repoData.assignment_group_id) {
+            const { data: membership, error: membershipError } = await adminSupabase
+              .from("assignment_groups_members")
+              .select("id")
+              .eq("assignment_group_id", repoData.assignment_group_id)
+              .eq("profile_id", checkRun.user_roles.private_profile_id)
+              .limit(1)
+              .maybeSingle();
+            if (membershipError) {
+              Sentry.captureException(membershipError, scope);
+              throw new UserVisibleError(`Failed to verify group membership: ${membershipError.message}`);
+            }
+            if (!membership) {
+              scope?.setTag("skipped_reason", "dropped_student_submission");
+              scope?.setTag("enrollment_check_reason", "actor_not_in_group");
+              console.log(
+                `[autograder-create-submission] Rejecting submission for ${repository}@${sha}: student actor ` +
+                  `is not a member of group ${repoData.assignment_group_id}`
+              );
+              throw new UserVisibleError(
+                "Cannot create submission: you are no longer a member of this assignment group.",
+                403
+              );
+            }
+          } else if (repoData.profile_id && checkRun.user_roles.private_profile_id !== repoData.profile_id) {
+            scope?.setTag("skipped_reason", "dropped_student_submission");
+            scope?.setTag("enrollment_check_reason", "actor_not_repo_owner");
+            console.log(
+              `[autograder-create-submission] Rejecting submission for ${repository}@${sha}: student actor ` +
+                `does not own repository ${repoData.id}`
+            );
+            throw new UserVisibleError("Cannot create submission: you do not have access to this repository.", 403);
+          }
+        }
         // Check if it's too late to submit using the lab-aware due date calculation
         console.log(`Timezone: ${timeZone}`);
         console.log(`Assignment ID: ${repoData.assignment_id}`);

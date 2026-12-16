@@ -124,7 +124,7 @@ BEGIN
   DELETE FROM public.forgejo_repo_tokens t
   WHERE t.id = p_id
     AND t.revoke_claim_id = p_claim_id
-    AND t.recorded_at <= now() - interval '10 minutes';
+    AND t.revoke_claimed_at >= t.recorded_at + interval '10 minutes';
 
   UPDATE public.forgejo_repo_tokens t
   SET first_revoked_at = t.revoke_claimed_at,
