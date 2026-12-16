@@ -329,6 +329,8 @@ const RetakeBudgetSchema = z.object({
 export const GradebookInstructorDisplayV1Schema = z.object({
   /** How categorical scale cells render in the instructor table. Default `"pill"`. */
   cell_style: z.enum(["pill", "tint", "text"]).optional(),
+  /** Label length for categorical scale cells in the instructor table. Default `"short"`. */
+  label_style: z.enum(["short", "full"]).optional(),
   /** Row separation in the instructor table. Default `"borders"`. */
   row_style: z.enum(["borders", "clean", "zebra"]).optional(),
   /** Compact scale distribution summary in column headers. Default `true`. */
@@ -343,8 +345,29 @@ export function resolveInstructorDisplay(
 ): ResolvedInstructorDisplay {
   return {
     cell_style: policy?.instructor_display?.cell_style ?? "pill",
+    label_style: policy?.instructor_display?.label_style ?? "short",
     row_style: policy?.instructor_display?.row_style ?? "borders",
     show_header_distributions: policy?.instructor_display?.show_header_distributions ?? true
+  };
+}
+
+export const GradebookStudentDisplayV1Schema = z.object({
+  /** Show the "Highest reachable" standing card while tracked items remain open. Default `true`. */
+  show_highest_reachable: z.boolean().optional(),
+  /** Show the "Current standing" card once all tracked items are closed. Default `true`. */
+  show_completed_standing: z.boolean().optional(),
+  /** Show the opt-in "Earned so far" (or band) summary from graded work alone. Default `false`. */
+  show_earned_so_far: z.boolean().optional()
+});
+
+export type GradebookStudentDisplayV1 = z.infer<typeof GradebookStudentDisplayV1Schema>;
+export type ResolvedStudentDisplay = Required<GradebookStudentDisplayV1>;
+
+export function resolveStudentDisplay(policy: GradebookGradingPolicyV1 | null | undefined): ResolvedStudentDisplay {
+  return {
+    show_highest_reachable: policy?.student_display?.show_highest_reachable ?? true,
+    show_completed_standing: policy?.student_display?.show_completed_standing ?? true,
+    show_earned_so_far: policy?.student_display?.show_earned_so_far ?? false
   };
 }
 
@@ -452,6 +475,8 @@ export const GradebookGradingPolicyV1Schema = z
     fallback_grade: nonBlank.optional(),
     /** Optional instructor table presentation preferences. */
     instructor_display: GradebookInstructorDisplayV1Schema.optional(),
+    /** Optional student standing summary visibility preferences. */
+    student_display: GradebookStudentDisplayV1Schema.optional(),
     /**
      * Optional instructor triage chip configuration. When omitted, chips derive automatically
      * from the policy's modifiers and the gradebook's column scales.
@@ -3230,7 +3255,8 @@ export function createCS4130PolicyTemplate(): GradebookGradingPolicyV1 {
     version: 1,
     bonus_projection_mode: "assume_available",
     fallback_grade: "F",
-    instructor_display: { cell_style: "pill", row_style: "borders" },
+    instructor_display: { cell_style: "pill", label_style: "short", row_style: "borders" },
+    student_display: { show_earned_so_far: true },
     modifiers: [
       {
         id: "oral-check",
@@ -3293,7 +3319,7 @@ export function createCS2000PolicyTemplate(options: { retakesBindingFrom?: strin
     version: 1,
     bonus_projection_mode: "assume_available",
     fallback_grade: "F",
-    instructor_display: { cell_style: "pill", row_style: "borders" },
+    instructor_display: { cell_style: "pill", label_style: "short", row_style: "borders" },
     shared_retake_budgets: [
       {
         id: "final-retakes",
@@ -3398,7 +3424,7 @@ export function createCS2100PolicyTemplate(): GradebookGradingPolicyV1 {
     version: 1,
     bonus_projection_mode: "assume_available",
     fallback_grade: "F",
-    instructor_display: { cell_style: "pill", row_style: "borders" },
+    instructor_display: { cell_style: "pill", label_style: "short", row_style: "borders" },
     modifiers: [
       {
         id: "lecture-activity-bump",

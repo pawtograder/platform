@@ -4,6 +4,8 @@
  * progress inspector. The solver itself is covered by gradebook-grading-policy.test.ts; these
  * tests check that the UI feeds it the right values and shows what it returns.
  */
+import GradebookCell from "@/app/course/[course_id]/manage/gradebook/gradebookCell";
+import { GradebookPopoverProvider } from "@/app/course/[course_id]/manage/gradebook/GradebookPopoverProvider";
 import {
   useGradebookScales,
   useStudentTriage,
@@ -454,7 +456,7 @@ describe("Lena (CS 4130, grading week)", () => {
     expect(headlineRung()).toHaveAttribute("data-grade", "A");
     expect(rung("A")).toHaveAttribute("data-status", "reachable_via_modifier");
     expect(rung("C+")).toHaveAttribute("data-status", "locked_in");
-    expect(within(rung("C+")).getByText(/Locked in/)).toBeInTheDocument();
+    expect(within(rung("C+")).getByText(/Criteria met/)).toBeInTheDocument();
     expect(rung("C+")).toHaveTextContent("1 ≤ 2");
     expect(rung("C")).toHaveTextContent("1 ≤ 4");
     expect(rung("D")).toHaveTextContent("1 ≤ 6");
@@ -515,7 +517,7 @@ describe("Devon (CS 2000, grading week)", () => {
     renderStudent();
     expect(standingHeadline()).toHaveTextContent("A");
     expect(rung("A")).toHaveAttribute("data-status", "locked_in");
-    expect(within(rung("A")).getByText(/Locked in/)).toBeInTheDocument();
+    expect(within(rung("A")).getByText(/Criteria met/)).toBeInTheDocument();
     expect(rung("A").querySelector('[data-kind="bonus"]')).not.toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Edit hypothetical grade for Reflections bonus" }));
@@ -933,7 +935,7 @@ describe("instructor triage", () => {
     expect(screen.getByText(/Final exam \(paper\): Below Pass/)).toBeInTheDocument();
     // Headline A through the oral check; C+ without it.
     expect(screen.getByText("Target: A")).toBeInTheDocument();
-    expect(screen.getByText(/base C\+ · floor C\+/)).toBeInTheDocument();
+    expect(screen.getByText(/base C\+ · earned so far C\+/)).toBeInTheDocument();
     expect(screen.getByText("Rescue eligible")).toBeInTheDocument();
 
     const exam = fx.columns.find((column) => column.slug === "exam-paper")!;
@@ -1142,7 +1144,109 @@ test("standing strip preserves uncertainty when a higher tier is indeterminate",
   };
   renderStudent();
   expect(screen.getByText("Best confirmed")).toBeInTheDocument();
-  expect(screen.queryByText("Best reachable")).toBeNull();
+  expect(screen.queryByText("Highest reachable")).toBeNull();
   expect(screen.getByText("A indeterminate")).toBeInTheDocument();
   expect(screen.getByTestId("standing-headline")).toHaveTextContent("B");
+});
+
+describe("student standing visibility and lighter wording", () => {
+  test("never displays Guaranteed or Locked-in letter, and respects student_display toggles", () => {
+    useDevon();
+    // Default CS 2000 policy has show_earned_so_far: false, show_completed_standing: true.
+    const { unmount } = renderStudent();
+    expect(screen.getByRole("group", { name: "Current standing" })).toBeInTheDocument();
+    expect(screen.queryByText(/Guaranteed/i)).toBeNull();
+    expect(screen.queryByText(/Locked-in letter/i)).toBeNull();
+    expect(screen.queryByRole("group", { name: "Earned so far" })).toBeNull();
+    unmount();
+
+    // Enabling show_earned_so_far shows "Earned so far" (still never "Guaranteed").
+    fx.policy = {
+      policy: {
+        ...fx.policy.policy!,
+        student_display: { show_earned_so_far: true, show_completed_standing: false }
+      },
+      raw: fx.policy.raw,
+      error: null
+    };
+    const { unmount: unmount2 } = renderStudent();
+    expect(screen.getByRole("group", { name: "Earned so far" })).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Current standing" })).toBeNull();
+    expect(screen.queryByText(/Guaranteed/i)).toBeNull();
+    unmount2();
+
+    // Hiding show_highest_reachable hides the open-work headline card and collapsed ladder headline.
+    useLena();
+    fx.policy = {
+      policy: {
+        ...fx.policy.policy!,
+        student_display: { show_highest_reachable: false, show_earned_so_far: false }
+      },
+      raw: fx.policy.raw,
+      error: null
+    };
+    renderStudent();
+    expect(screen.queryByTestId("standing-headline")).toBeNull();
+    expect(screen.queryByRole("group", { name: "Highest reachable" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Band" })).toBeNull();
+  });
+});
+
+describe("instructor scale cell label_style", () => {
+  test("renders short_label when labelStyle is short and full label when labelStyle is full", () => {
+    const [col] = makeColumns([
+      {
+        id: 900,
+        slug: "skill-1",
+        name: "Skill 1",
+        max_score: 2,
+        scale: {
+          version: 1,
+          entries: [
+            { value: 2, label: "Meets Expectations", short_label: "Meets", tone: "success" },
+            { value: 1, label: "Approaching Expectations", short_label: "Appr", tone: "warning" },
+            { value: 0, label: "Not Approaching", short_label: "Not yet", tone: "danger" }
+          ]
+        }
+      }
+    ]);
+    const grades = new Map<string, Grade>();
+    grades.set(gradeKey(900, STUDENT), {
+      score: 2,
+      score_override: null,
+      released: true,
+      is_missing: false,
+      is_excused: false,
+      is_droppable: false,
+      incomplete_values: null
+    });
+    fx = {
+      columns: [col],
+      groups: [],
+      topics: [],
+      policy: { policy: null, raw: null, error: null },
+      grades,
+      features: true
+    };
+    const { rerender } = render(
+      <ChakraProvider value={defaultSystem}>
+        <GradebookPopoverProvider>
+          <GradebookCell columnId={900} studentId={STUDENT} cellStyle="pill" labelStyle="short" />
+        </GradebookPopoverProvider>
+      </ChakraProvider>
+    );
+    const shortCell = screen.getByRole("gridcell");
+    expect(shortCell).toHaveTextContent("Meets");
+    expect(shortCell).not.toHaveTextContent("Meets Expectations");
+    expect(shortCell).toHaveAttribute("aria-label", expect.stringContaining("Meets Expectations"));
+
+    rerender(
+      <ChakraProvider value={defaultSystem}>
+        <GradebookPopoverProvider>
+          <GradebookCell columnId={900} studentId={STUDENT} cellStyle="pill" labelStyle="full" />
+        </GradebookPopoverProvider>
+      </ChakraProvider>
+    );
+    expect(screen.getByRole("gridcell")).toHaveTextContent("Meets Expectations");
+  });
 });

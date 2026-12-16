@@ -3347,6 +3347,7 @@ export default function GradebookTable() {
             columnId={colId}
             studentId={row.original.id}
             cellStyle={instructorDisplay.cell_style}
+            labelStyle={instructorDisplay.label_style}
           />
         ),
         enableColumnFilter: true,
@@ -3433,6 +3434,7 @@ export default function GradebookTable() {
                 columnId={col.id}
                 studentId={row.original.id}
                 cellStyle={instructorDisplay.cell_style}
+                labelStyle={instructorDisplay.label_style}
               />
             );
           },
@@ -3480,6 +3482,7 @@ export default function GradebookTable() {
                   columnId={summaryCol.id}
                   studentId={row.original.id}
                   cellStyle={instructorDisplay.cell_style}
+                  labelStyle={instructorDisplay.label_style}
                 />
               ),
               enableColumnFilter: true,
@@ -3554,6 +3557,7 @@ export default function GradebookTable() {
                   columnId={repCol.id}
                   studentId={row.original.id}
                   cellStyle={instructorDisplay.cell_style}
+                  labelStyle={instructorDisplay.label_style}
                 />
               ),
               enableColumnFilter: true,
@@ -3582,6 +3586,7 @@ export default function GradebookTable() {
                     columnId={col.id}
                     studentId={row.original.id}
                     cellStyle={instructorDisplay.cell_style}
+                    labelStyle={instructorDisplay.label_style}
                   />
                 );
               },
@@ -3613,7 +3618,8 @@ export default function GradebookTable() {
     classSections?.data,
     labSections,
     pinnedIdList,
-    instructorDisplay.cell_style
+    instructorDisplay.cell_style,
+    instructorDisplay.label_style
     // intentionally NOT depending on `scoreMaps`: accessorFn/filterFn read
     // it via scoreMapsRef. Row-model invalidation on data ticks is driven by
     // `studentProfiles` getting a fresh array reference per epoch (see memo
@@ -4425,7 +4431,7 @@ export default function GradebookTable() {
           onConfigure={
             canManageGradebook
               ? () => {
-                  setPolicyDialogTab("triage");
+                  setPolicyDialogTab("display");
                   setPolicyDialogOpen(true);
                 }
               : undefined

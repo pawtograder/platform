@@ -232,7 +232,7 @@ export type Badge = { label: string; tone: PrescriptionTone };
 
 /** The status a ladder row shows. */
 export function tierBadge(tier: TierEvaluation, evaluation: GradingPolicyEvaluation): Badge {
-  if (tier.status === "locked_in") return { label: "✓ Locked in", tone: "success" };
+  if (tier.status === "locked_in") return { label: "✓ Criteria met", tone: "success" };
   if (tier.status === "indeterminate") {
     const hasUnknown = tier.requirements.some((r) => r.unknownSlugs?.length);
     return { label: hasUnknown ? "Evidence unavailable" : "Indeterminate", tone: "neutral" };

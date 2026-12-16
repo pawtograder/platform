@@ -40,16 +40,20 @@ export const SCALE_PRESETS: { id: string; label: string; entries: ScaleDraftEntr
     id: "exam",
     label: "4-level exam",
     entries: [
-      entry(3, "Distinction", "success"),
-      entry(2, "Credit", "info"),
-      entry(1, "Pass", "success"),
-      entry(0, "Below Pass", "danger")
+      entry(3, "Distinction", "success", "Dist"),
+      entry(2, "Credit", "info", "Cred"),
+      entry(1, "Pass", "success", "Pass"),
+      entry(0, "Below Pass", "danger", "Below")
     ]
   },
   {
     id: "skills",
     label: "3-level skills",
-    entries: [entry(2, "Meets", "success"), entry(1, "Approaching", "warning"), entry(0, "Not yet", "danger")]
+    entries: [
+      entry(2, "Meets Expectations", "success", "Meets"),
+      entry(1, "Approaching Expectations", "warning", "Appr"),
+      entry(0, "Not Approaching", "danger", "Not yet")
+    ]
   }
 ];
 

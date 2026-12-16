@@ -2,6 +2,7 @@
 
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { GRADEBOOK_WARNING_COLOR, TonePill } from "@/components/gradebook/TonePill";
+import { resolveStudentDisplay } from "@/lib/gradebookGradingPolicy";
 import { gradeTone, TONE_PALETTE } from "@/lib/gradebookPolicyDisplay";
 import type { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
 import { Box, chakra, HStack, SimpleGrid, Text, VStack } from "@chakra-ui/react";
@@ -83,8 +84,9 @@ function BandSteps({ total, reached, blocked }: { total: number; reached: number
 }
 
 /**
- * Pinned summary at the top of the student gradebook: with a ladder, the headline grade, the
- * guaranteed floor or band; then any columns the instructor pinned (`pin_order`), in order.
+ * Pinned summary at the top of the student gradebook: with a ladder, the configured standing
+ * summary cards (highest reachable / current standing, optional earned-so-far / band); then any
+ * columns the instructor pinned (`pin_order`), in order.
  */
 export function StudentStandingStrip() {
   const { columns, policy: policyState } = useStudentGradebook();
@@ -100,6 +102,7 @@ export function StudentStandingStrip() {
   const cards: ReactNode[] = [];
   if (policyState) {
     const { policy, evaluation, projectionMode } = policyState;
+    const studentDisplay = resolveStudentDisplay(policy);
     const headline = evaluation.headlineGrade;
     const headlineTier = evaluation.tiers.find((t) => t.isHeadline);
     const uncertain = evaluation.headlineIndeterminate;
@@ -107,86 +110,91 @@ export function StudentStandingStrip() {
     const withBonus = evaluation.headlineGrade !== evaluation.baseHeadlineGrade;
     const uncappedGrade = evaluation.projectedPreCapGrade;
     const higherGrades = evaluation.indeterminateAboveHeadline;
-    cards.push(
-      <KpiCard
-        key="headline"
-        block
-        label={uncertain ? "Best confirmed" : finished ? "Locked-in letter" : "Best reachable"}
-        tag={
-          uncertain ? (
-            <TonePill tone="neutral" fontSize="2xs" px={1.5}>
-              {higherGrades.length === 1 ? `${higherGrades[0]} indeterminate` : "Higher tier indeterminate"}
-            </TonePill>
-          ) : withBonus ? (
-            <TonePill tone="bonus" fontSize="2xs" px={1.5}>
-              ✦ w/ bonus
-            </TonePill>
-          ) : undefined
-        }
-        sub={
-          uncertain
-            ? `Higher ${higherGrades.length === 1 ? "tier" : "tiers"} (${higherGrades.join(", ")}) could not be determined`
-            : finished
-              ? "Locked in: nothing still open can change it"
-              : projectionMode === "assume_available"
-                ? "Assumes available bonuses and rescues are done"
-                : "Without bonuses or rescues still open"
-        }
-      >
-        <TonePill tone={gradeTone(policy, headline)} size="lg" data-testid="standing-headline">
-          {headline}
-        </TonePill>
-        {uncappedGrade && uncappedGrade !== headline && (
-          <Text as="span" fontSize="xs" fontWeight="semibold" color={GRADEBOOK_WARNING_COLOR}>
-            cap from {uncappedGrade}
-          </Text>
-        )}
-        {withBonus && (
-          <Text as="span" fontSize="xs" fontWeight="semibold" color={`${TONE_PALETTE.bonus}.fg`}>
-            base {evaluation.baseHeadlineGrade}
-          </Text>
-        )}
-      </KpiCard>
-    );
+    const showHeadlineCard = finished ? studentDisplay.show_completed_standing : studentDisplay.show_highest_reachable;
+    if (showHeadlineCard) {
+      cards.push(
+        <KpiCard
+          key="headline"
+          block
+          label={uncertain ? "Best confirmed" : finished ? "Current standing" : "Highest reachable"}
+          tag={
+            uncertain ? (
+              <TonePill tone="neutral" fontSize="2xs" px={1.5}>
+                {higherGrades.length === 1 ? `${higherGrades[0]} indeterminate` : "Higher tier indeterminate"}
+              </TonePill>
+            ) : withBonus ? (
+              <TonePill tone="bonus" fontSize="2xs" px={1.5}>
+                ✦ w/ bonus
+              </TonePill>
+            ) : undefined
+          }
+          sub={
+            uncertain
+              ? `Higher ${higherGrades.length === 1 ? "tier" : "tiers"} (${higherGrades.join(", ")}) could not be determined`
+              : finished
+                ? "Based on graded work so far; subject to course policies"
+                : projectionMode === "assume_available"
+                  ? "Assumes available bonuses and rescues are done"
+                  : "Without bonuses or rescues still open"
+          }
+        >
+          <TonePill tone={gradeTone(policy, headline)} size="lg" data-testid="standing-headline">
+            {headline}
+          </TonePill>
+          {uncappedGrade && uncappedGrade !== headline && (
+            <Text as="span" fontSize="xs" fontWeight="semibold" color={GRADEBOOK_WARNING_COLOR}>
+              cap from {uncappedGrade}
+            </Text>
+          )}
+          {withBonus && (
+            <Text as="span" fontSize="xs" fontWeight="semibold" color={`${TONE_PALETTE.bonus}.fg`}>
+              base {evaluation.baseHeadlineGrade}
+            </Text>
+          )}
+        </KpiCard>
+      );
+    }
 
-    const bands = policy.tiers.some((t) => t.band);
-    const total = policy.tiers.length;
-    const earnedIndex = evaluation.tiers.findIndex(
-      (t) => t.grade === (bands ? evaluation.earnedPreCapGrade : evaluation.earnedGrade)
-    );
-    const earnedBand = evaluation.tiers[earnedIndex]?.band;
-    const projectedBand = evaluation.tiers.find((t) => t.grade === uncappedGrade)?.band;
-    const projectedRescue = headlineTier?.via
-      .map((id) => evaluation.modifiers.find((m) => m.id === id))
-      .find((m) => m?.kind === "rescue" && m.state === "available");
-    const bandDetail = evaluation.triageFlags.capped
-      ? `Capped at ${headline}`
-      : projectedRescue && projectedBand && projectedBand !== earnedBand
-        ? `${projectedBand} via ${projectedRescue.label.toLowerCase()}`
-        : `Guaranteed letter: ${evaluation.earnedGrade}`;
-    cards.push(
-      <KpiCard
-        key="floor"
-        block
-        label={bands ? "Band" : "Guaranteed"}
-        sub={bands ? bandDetail : "Even if every open item ends at its worst"}
-      >
-        <VStack align="stretch" gap={1.5} w="100%">
-          <chakra.span fontWeight="bold" fontSize="md">
-            {bands ? (earnedBand ?? "Below the ladder") : evaluation.earnedGrade}
-          </chakra.span>
-          <BandSteps
-            total={total}
-            reached={earnedIndex < 0 ? 0 : total - earnedIndex}
-            blocked={
-              evaluation.tiers.filter(
-                (t) => t.index < (earnedIndex < 0 ? total : earnedIndex) && t.status === "unreachable"
-              ).length
-            }
-          />
-        </VStack>
-      </KpiCard>
-    );
+    if (studentDisplay.show_earned_so_far) {
+      const bands = policy.tiers.some((t) => t.band);
+      const total = policy.tiers.length;
+      const earnedIndex = evaluation.tiers.findIndex(
+        (t) => t.grade === (bands ? evaluation.earnedPreCapGrade : evaluation.earnedGrade)
+      );
+      const earnedBand = evaluation.tiers[earnedIndex]?.band;
+      const projectedBand = evaluation.tiers.find((t) => t.grade === uncappedGrade)?.band;
+      const projectedRescue = headlineTier?.via
+        .map((id) => evaluation.modifiers.find((m) => m.id === id))
+        .find((m) => m?.kind === "rescue" && m.state === "available");
+      const bandDetail = evaluation.triageFlags.capped
+        ? `Capped at ${headline}`
+        : projectedRescue && projectedBand && projectedBand !== earnedBand
+          ? `${projectedBand} via ${projectedRescue.label.toLowerCase()}`
+          : `Earned so far: ${evaluation.earnedGrade}`;
+      cards.push(
+        <KpiCard
+          key="floor"
+          block
+          label={bands ? "Band" : "Earned so far"}
+          sub={bands ? bandDetail : "Based on graded work so far"}
+        >
+          <VStack align="stretch" gap={1.5} w="100%">
+            <chakra.span fontWeight="bold" fontSize="md">
+              {bands ? (earnedBand ?? "Below the ladder") : evaluation.earnedGrade}
+            </chakra.span>
+            <BandSteps
+              total={total}
+              reached={earnedIndex < 0 ? 0 : total - earnedIndex}
+              blocked={
+                evaluation.tiers.filter(
+                  (t) => t.index < (earnedIndex < 0 ? total : earnedIndex) && t.status === "unreachable"
+                ).length
+              }
+            />
+          </VStack>
+        </KpiCard>
+      );
+    }
   }
   for (const column of pinned) {
     cards.push(
@@ -195,6 +203,7 @@ export function StudentStandingStrip() {
       </KpiCard>
     );
   }
+  if (cards.length === 0) return null;
 
   return (
     <SimpleGrid

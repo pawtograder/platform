@@ -60,11 +60,13 @@ export function IncompleteValuesList(incompleteValues: IncompleteValuesAdvice) {
 export default function GradebookCell({
   columnId,
   studentId,
-  cellStyle = "pill"
+  cellStyle = "pill",
+  labelStyle = "short"
 }: {
   columnId: number;
   studentId: string;
   cellStyle?: GradebookInstructorDisplayV1["cell_style"];
+  labelStyle?: GradebookInstructorDisplayV1["label_style"];
 }) {
   const gradebookController = useGradebookController();
   const column = useGradebookColumn(columnId);
@@ -100,6 +102,24 @@ export default function GradebookCell({
     );
   }
 
+  const hasRenderableScore =
+    Boolean(
+      studentGradebookColumn &&
+        (studentGradebookColumn.score !== undefined || studentGradebookColumn.score_override !== undefined)
+    ) && canShowGradeFor;
+  // A scaled column displays its semantic label in place of the raw number, styled according to
+  // the gradebook's `instructor_display.cell_style` ("pill", "tint", or "text") and
+  // `instructor_display.label_style` ("short" or "full"). Hidden grades are never styled semantically.
+  const scaleEntry =
+    hasRenderableScore && !studentGradebookColumn.is_missing
+      ? resolveScaleEntry(scale, studentGradebookColumn.score_override ?? studentGradebookColumn.score ?? null)
+      : null;
+  const scaleDisplayText = scaleEntry
+    ? labelStyle === "short"
+      ? (scaleEntry.short_label ?? scaleEntry.label)
+      : scaleEntry.label
+    : null;
+
   let scoreAdvice: string | undefined = undefined;
   if (canShowGradeFor) {
     if (column.score_expression) {
@@ -115,7 +135,11 @@ export default function GradebookCell({
       }
     }
     if ((column.render_expression || scale) && !scoreAdvice) {
-      scoreAdvice = `Raw score: ${studentGradebookColumn?.score_override ?? studentGradebookColumn?.score ?? "Missing"}`;
+      const rawScore = studentGradebookColumn?.score_override ?? studentGradebookColumn?.score ?? "Missing";
+      scoreAdvice =
+        scaleEntry && scaleDisplayText && scaleDisplayText !== scaleEntry.label
+          ? `${scaleEntry.label} (Raw score: ${rawScore})`
+          : `Raw score: ${rawScore}`;
     }
     if (studentGradebookColumn?.incomplete_values) {
       scoreAdvice = `${scoreAdvice ? scoreAdvice + "\n" : ""}This calculated column is missing these values: ${IncompleteValuesList(studentGradebookColumn.incomplete_values as IncompleteValuesAdvice)}`;
@@ -124,18 +148,6 @@ export default function GradebookCell({
   const isSpecial =
     studentGradebookColumn?.score_override || studentGradebookColumn?.is_excused || !studentGradebookColumn;
 
-  const hasRenderableScore =
-    Boolean(
-      studentGradebookColumn &&
-        (studentGradebookColumn.score !== undefined || studentGradebookColumn.score_override !== undefined)
-    ) && canShowGradeFor;
-  // A scaled column displays its semantic label in place of the raw number, styled according to
-  // the gradebook's `instructor_display.cell_style` ("pill", "tint", or "text"). Hidden grades
-  // are never styled semantically.
-  const scaleEntry =
-    hasRenderableScore && !studentGradebookColumn.is_missing
-      ? resolveScaleEntry(scale, studentGradebookColumn.score_override ?? studentGradebookColumn.score ?? null)
-      : null;
   const palette = scaleEntry ? TONE_PALETTE[scaleEntry.tone] : null;
   const semanticColor = scaleEntry
     ? scaleEntry.tone === "warning"
@@ -146,8 +158,8 @@ export default function GradebookCell({
   const usePill = Boolean(scaleEntry) && cellStyle === "pill";
   const useColoredText = Boolean(palette) && (cellStyle === "tint" || cellStyle === "text");
   const renderedText = hasRenderableScore
-    ? scaleEntry
-      ? scaleEntry.label
+    ? scaleDisplayText !== null
+      ? scaleDisplayText
       : gradebookController.getRendererForColumn(column.id)({
           ...studentGradebookColumn,
           max_score: column.max_score
@@ -183,6 +195,7 @@ export default function GradebookCell({
       role="gridcell"
       data-gradebook-cell-trigger=""
       data-cell-style={cellStyle}
+      data-label-style={labelStyle}
       data-column-id={String(columnId)}
       data-student-id={studentId}
       aria-label={
@@ -236,12 +249,12 @@ export default function GradebookCell({
             maxW="100%"
             overflow="hidden"
             title={scaleEntry.label}
-            px={2}
+            px={labelStyle === "short" ? 1.5 : 2}
             py={0}
             fontSize="xs"
           >
             <Text as="span" truncate>
-              {scaleEntry.label}
+              {scaleDisplayText}
             </Text>
           </TonePill>
         </Box>
@@ -250,7 +263,7 @@ export default function GradebookCell({
           truncate
           fontSize="sm"
           fontVariantNumeric="tabular-nums"
-          title={typeof renderedText === "string" ? renderedText : undefined}
+          title={scaleEntry ? scaleEntry.label : typeof renderedText === "string" ? renderedText : undefined}
           pr={hasCornerMarker ? 2.5 : undefined}
         >
           {renderedText}

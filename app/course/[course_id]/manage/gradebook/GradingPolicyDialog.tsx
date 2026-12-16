@@ -13,6 +13,7 @@ import {
   GradebookTriageFilterV1Schema,
   parseGradingPolicy,
   resolveInstructorDisplay,
+  resolveStudentDisplay,
   type BuiltinTriageFilterId,
   type GradebookGradingPolicyV1,
   type GradebookInstructorDisplayV1,
@@ -52,7 +53,7 @@ type Check =
   | { state: "invalid"; error: string }
   | { state: "valid"; policy: GradebookGradingPolicyV1; unknownSlugs: string[] };
 
-export type GradingPolicyDialogTab = "policy" | "triage";
+export type GradingPolicyDialogTab = "display" | "triage" | "policy";
 
 /**
  * Edit `gradebooks.grading_policy` (ladder, modifiers, display options, and optional custom
@@ -173,6 +174,7 @@ export function GradingPolicyDialog({
 
   const validPolicy = check.state === "valid" ? check.policy : null;
   const display = resolveInstructorDisplay(validPolicy);
+  const studentDisplay = resolveStudentDisplay(validPolicy);
 
   const effectiveSpecs: GradebookTriageFilterV1[] = validPolicy
     ? (validPolicy.triage_filters ?? defaultTriageFilterSpecs(validPolicy))
@@ -285,9 +287,246 @@ export function GradingPolicyDialog({
                 size="sm"
               >
                 <Tabs.List mb={3}>
-                  <Tabs.Trigger value="policy">Policy &amp; Ladder JSON</Tabs.Trigger>
+                  <Tabs.Trigger value="display">Display &amp; Visibility</Tabs.Trigger>
                   <Tabs.Trigger value="triage">Triage Filters</Tabs.Trigger>
+                  <Tabs.Trigger value="policy">Policy &amp; Ladder JSON</Tabs.Trigger>
                 </Tabs.List>
+
+                <Tabs.Content value="display">
+                  <VStack align="stretch" gap={3}>
+                    <Text fontSize="sm" color="fg.muted">
+                      Choose which standing summary fields students see and how categorical scale labels render in the
+                      instructor gradebook table.
+                    </Text>
+                    {!validPolicy ? (
+                      <Text fontSize="sm" color="fg.warning">
+                        Add or fix the grading policy JSON on the Policy &amp; Ladder JSON tab first to configure
+                        display and visibility settings.
+                      </Text>
+                    ) : (
+                      <>
+                        <VStack
+                          align="stretch"
+                          gap={2.5}
+                          p={3}
+                          borderWidth="1px"
+                          borderColor="border.muted"
+                          borderRadius="md"
+                          bg="bg.subtle"
+                        >
+                          <Text fontSize="xs" fontWeight="semibold" color="fg.muted" textTransform="uppercase">
+                            Student standing summary
+                          </Text>
+                          <Box maxW="320px">
+                            <Text fontSize="xs" color="fg.muted" mb={1}>
+                              Default student projection
+                            </Text>
+                            <NativeSelect.Root size="xs">
+                              <NativeSelect.Field
+                                aria-label="Default student bonus projection"
+                                value={validPolicy.bonus_projection_mode}
+                                onChange={(e) =>
+                                  applyPolicyUpdate((p) => ({
+                                    ...p,
+                                    bonus_projection_mode: e.target
+                                      .value as GradebookGradingPolicyV1["bonus_projection_mode"]
+                                  }))
+                                }
+                              >
+                                <option value="assume_available">Assume available bonuses/rescues</option>
+                                <option value="base_only">Earned only (base + upside)</option>
+                              </NativeSelect.Field>
+                              <NativeSelect.Indicator />
+                            </NativeSelect.Root>
+                          </Box>
+                          <Checkbox.Root
+                            size="sm"
+                            checked={studentDisplay.show_highest_reachable}
+                            onCheckedChange={(d) =>
+                              applyPolicyUpdate((p) => ({
+                                ...p,
+                                student_display: {
+                                  ...resolveStudentDisplay(p),
+                                  show_highest_reachable: Boolean(d.checked)
+                                }
+                              }))
+                            }
+                          >
+                            <Checkbox.HiddenInput />
+                            <Checkbox.Control />
+                            <Checkbox.Label>
+                              <Text fontSize="xs" fontWeight="medium">
+                                Show &ldquo;Highest reachable&rdquo; grade
+                              </Text>
+                              <Text fontSize="2xs" color="fg.muted">
+                                Displays the highest letter still reachable while tracked items remain open.
+                              </Text>
+                            </Checkbox.Label>
+                          </Checkbox.Root>
+                          <Checkbox.Root
+                            size="sm"
+                            checked={studentDisplay.show_completed_standing}
+                            onCheckedChange={(d) =>
+                              applyPolicyUpdate((p) => ({
+                                ...p,
+                                student_display: {
+                                  ...resolveStudentDisplay(p),
+                                  show_completed_standing: Boolean(d.checked)
+                                }
+                              }))
+                            }
+                          >
+                            <Checkbox.HiddenInput />
+                            <Checkbox.Control />
+                            <Checkbox.Label>
+                              <Text fontSize="xs" fontWeight="medium">
+                                Show &ldquo;Current standing&rdquo; once items close
+                              </Text>
+                              <Text fontSize="2xs" color="fg.muted">
+                                Displays the standing from graded work once all tracked items are closed (subject to
+                                course policies).
+                              </Text>
+                            </Checkbox.Label>
+                          </Checkbox.Root>
+                          <Checkbox.Root
+                            size="sm"
+                            checked={studentDisplay.show_earned_so_far}
+                            onCheckedChange={(d) =>
+                              applyPolicyUpdate((p) => ({
+                                ...p,
+                                student_display: {
+                                  ...resolveStudentDisplay(p),
+                                  show_earned_so_far: Boolean(d.checked)
+                                }
+                              }))
+                            }
+                          >
+                            <Checkbox.HiddenInput />
+                            <Checkbox.Control />
+                            <Checkbox.Label>
+                              <Text fontSize="xs" fontWeight="medium">
+                                Show &ldquo;Earned so far&rdquo; / band summary
+                              </Text>
+                              <Text fontSize="2xs" color="fg.muted">
+                                Optional card showing the standing from graded work alone (off by default for non-banded
+                                policies).
+                              </Text>
+                            </Checkbox.Label>
+                          </Checkbox.Root>
+                        </VStack>
+
+                        <VStack
+                          align="stretch"
+                          gap={2.5}
+                          p={3}
+                          borderWidth="1px"
+                          borderColor="border.muted"
+                          borderRadius="md"
+                          bg="bg.subtle"
+                        >
+                          <Text fontSize="xs" fontWeight="semibold" color="fg.muted" textTransform="uppercase">
+                            Instructor gradebook table
+                          </Text>
+                          <HStack gap={3} flexWrap="wrap">
+                            <Box>
+                              <Text fontSize="xs" color="fg.muted" mb={1}>
+                                Cell style
+                              </Text>
+                              <NativeSelect.Root size="xs">
+                                <NativeSelect.Field
+                                  aria-label="Instructor cell style"
+                                  value={display.cell_style}
+                                  onChange={(e) =>
+                                    applyPolicyUpdate((p) => ({
+                                      ...p,
+                                      instructor_display: {
+                                        ...resolveInstructorDisplay(p),
+                                        cell_style: e.target.value as GradebookInstructorDisplayV1["cell_style"]
+                                      }
+                                    }))
+                                  }
+                                >
+                                  <option value="pill">Colored pills</option>
+                                  <option value="tint">Tinted cells</option>
+                                  <option value="text">Plain text</option>
+                                </NativeSelect.Field>
+                                <NativeSelect.Indicator />
+                              </NativeSelect.Root>
+                            </Box>
+                            <Box>
+                              <Text fontSize="xs" color="fg.muted" mb={1}>
+                                Scale pill labels
+                              </Text>
+                              <NativeSelect.Root size="xs">
+                                <NativeSelect.Field
+                                  aria-label="Instructor scale label length"
+                                  value={display.label_style}
+                                  onChange={(e) =>
+                                    applyPolicyUpdate((p) => ({
+                                      ...p,
+                                      instructor_display: {
+                                        ...resolveInstructorDisplay(p),
+                                        label_style: e.target.value as GradebookInstructorDisplayV1["label_style"]
+                                      }
+                                    }))
+                                  }
+                                >
+                                  <option value="short">Short labels (uses short_label)</option>
+                                  <option value="full">Full labels</option>
+                                </NativeSelect.Field>
+                                <NativeSelect.Indicator />
+                              </NativeSelect.Root>
+                            </Box>
+                            <Box>
+                              <Text fontSize="xs" color="fg.muted" mb={1}>
+                                Row style
+                              </Text>
+                              <NativeSelect.Root size="xs">
+                                <NativeSelect.Field
+                                  aria-label="Instructor row style"
+                                  value={display.row_style}
+                                  onChange={(e) =>
+                                    applyPolicyUpdate((p) => ({
+                                      ...p,
+                                      instructor_display: {
+                                        ...resolveInstructorDisplay(p),
+                                        row_style: e.target.value as GradebookInstructorDisplayV1["row_style"]
+                                      }
+                                    }))
+                                  }
+                                >
+                                  <option value="borders">Subtle borders</option>
+                                  <option value="zebra">Zebra stripes</option>
+                                  <option value="clean">Clean</option>
+                                </NativeSelect.Field>
+                                <NativeSelect.Indicator />
+                              </NativeSelect.Root>
+                            </Box>
+                          </HStack>
+                          <Checkbox.Root
+                            size="sm"
+                            checked={display.show_header_distributions}
+                            onCheckedChange={(d) =>
+                              applyPolicyUpdate((p) => ({
+                                ...p,
+                                instructor_display: {
+                                  ...resolveInstructorDisplay(p),
+                                  show_header_distributions: Boolean(d.checked)
+                                }
+                              }))
+                            }
+                          >
+                            <Checkbox.HiddenInput />
+                            <Checkbox.Control />
+                            <Checkbox.Label>
+                              <Text fontSize="xs">Show compact scale distribution counts in column headers</Text>
+                            </Checkbox.Label>
+                          </Checkbox.Root>
+                        </VStack>
+                      </>
+                    )}
+                  </VStack>
+                </Tabs.Content>
 
                 <Tabs.Content value="policy">
                   <VStack align="stretch" gap={3}>
@@ -321,90 +560,6 @@ export function GradingPolicyDialog({
                         </Button>
                       ))}
                     </HStack>
-                    {validPolicy && (
-                      <HStack
-                        gap={3}
-                        flexWrap="wrap"
-                        p={2.5}
-                        borderWidth="1px"
-                        borderColor="border.muted"
-                        borderRadius="md"
-                        bg="bg.subtle"
-                      >
-                        <Box>
-                          <Text fontSize="xs" color="fg.muted" mb={1}>
-                            Default student projection
-                          </Text>
-                          <NativeSelect.Root size="xs">
-                            <NativeSelect.Field
-                              aria-label="Default student bonus projection"
-                              value={validPolicy.bonus_projection_mode}
-                              onChange={(e) =>
-                                applyPolicyUpdate((p) => ({
-                                  ...p,
-                                  bonus_projection_mode: e.target
-                                    .value as GradebookGradingPolicyV1["bonus_projection_mode"]
-                                }))
-                              }
-                            >
-                              <option value="assume_available">Assume available bonuses/rescues</option>
-                              <option value="base_only">Earned only (base + upside)</option>
-                            </NativeSelect.Field>
-                            <NativeSelect.Indicator />
-                          </NativeSelect.Root>
-                        </Box>
-                        <Box>
-                          <Text fontSize="xs" color="fg.muted" mb={1}>
-                            Instructor cell style
-                          </Text>
-                          <NativeSelect.Root size="xs">
-                            <NativeSelect.Field
-                              aria-label="Instructor cell style"
-                              value={display.cell_style}
-                              onChange={(e) =>
-                                applyPolicyUpdate((p) => ({
-                                  ...p,
-                                  instructor_display: {
-                                    ...resolveInstructorDisplay(p),
-                                    cell_style: e.target.value as GradebookInstructorDisplayV1["cell_style"]
-                                  }
-                                }))
-                              }
-                            >
-                              <option value="pill">Colored pills</option>
-                              <option value="tint">Tinted cells</option>
-                              <option value="text">Plain text</option>
-                            </NativeSelect.Field>
-                            <NativeSelect.Indicator />
-                          </NativeSelect.Root>
-                        </Box>
-                        <Box>
-                          <Text fontSize="xs" color="fg.muted" mb={1}>
-                            Instructor row style
-                          </Text>
-                          <NativeSelect.Root size="xs">
-                            <NativeSelect.Field
-                              aria-label="Instructor row style"
-                              value={display.row_style}
-                              onChange={(e) =>
-                                applyPolicyUpdate((p) => ({
-                                  ...p,
-                                  instructor_display: {
-                                    ...resolveInstructorDisplay(p),
-                                    row_style: e.target.value as GradebookInstructorDisplayV1["row_style"]
-                                  }
-                                }))
-                              }
-                            >
-                              <option value="borders">Subtle borders</option>
-                              <option value="zebra">Zebra stripes</option>
-                              <option value="clean">Clean</option>
-                            </NativeSelect.Field>
-                            <NativeSelect.Indicator />
-                          </NativeSelect.Root>
-                        </Box>
-                      </HStack>
-                    )}
                     <Textarea
                       aria-label="Grading policy JSON"
                       value={text}

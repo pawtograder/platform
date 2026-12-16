@@ -104,7 +104,7 @@ function PolicyBreakdown({
               {evaluation.headlineIndeterminate
                 ? `${evaluation.indeterminateAboveHeadline.join(", ")} indeterminate · `
                 : ""}
-              base {evaluation.baseHeadlineGrade} · floor {evaluation.earnedGrade}
+              base {evaluation.baseHeadlineGrade} · earned so far {evaluation.earnedGrade}
             </Text>
           </HStack>
           {flags.length > 0 && (

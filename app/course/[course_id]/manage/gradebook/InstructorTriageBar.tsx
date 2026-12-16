@@ -195,7 +195,7 @@ export function InstructorTriageBar({
           colorPalette="gray"
           ms="auto"
           onClick={onConfigure}
-          aria-label="Configure triage filters"
+          aria-label="Configure gradebook display and triage"
         >
           <Icon as={LuSlidersHorizontal} mr={1} />
           Configure

@@ -2,7 +2,7 @@
 
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { GRADEBOOK_WARNING_COLOR, TonePill } from "@/components/gradebook/TonePill";
-import type { Prescription } from "@/lib/gradebookGradingPolicy";
+import { resolveStudentDisplay, type Prescription } from "@/lib/gradebookGradingPolicy";
 import {
   gradeTone,
   prescriptionKind,
@@ -54,8 +54,13 @@ export function StudentGradeLadder() {
   const [expanded, setExpanded] = useState(false);
   if (!policyState) return null;
   const { policy, evaluation, projectionMode } = policyState;
+  const studentDisplay = resolveStudentDisplay(policy);
   const headlineTier = evaluation.tiers.find((t) => t.isHeadline);
   const headlineBadge = headlineTier ? tierBadge(headlineTier, evaluation) : null;
+  const headlineFinished = !evaluation.headlineIndeterminate && headlineTier?.status === "locked_in";
+  const showCollapsedHeadline = headlineFinished
+    ? studentDisplay.show_completed_standing
+    : studentDisplay.show_highest_reachable;
 
   return (
     <Box
@@ -95,7 +100,7 @@ export function StudentGradeLadder() {
             <Text as="span" fontSize="xs" fontWeight="semibold">
               What it takes for each grade
             </Text>
-            {!expanded && (
+            {!expanded && showCollapsedHeadline && (
               <ReportBlock>
                 <chakra.span display="inline-flex" alignItems="center" gap={1.5} ms={1}>
                   <TonePill tone={gradeTone(policy, evaluation.headlineGrade)} fontSize="2xs" px={1.5}>

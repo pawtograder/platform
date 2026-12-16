@@ -10,6 +10,7 @@ import {
   parseGradingPolicy,
   resolveInstructorDisplay,
   resolveScaleEntry,
+  resolveStudentDisplay,
   type GradebookColumnScaleV1,
   type GradebookGradingPolicyV1,
   type GradebookRequirementV1,
@@ -459,24 +460,58 @@ describe("parseGradingPolicy", () => {
   test("instructor_display defaults cleanly and validates enum values", () => {
     expect(resolveInstructorDisplay(null)).toEqual({
       cell_style: "pill",
+      label_style: "short",
       row_style: "borders",
       show_header_distributions: true
     });
     const base = createCS2100PolicyTemplate();
     const parsed = parseGradingPolicy({
       ...base,
-      instructor_display: { cell_style: "text", row_style: "clean", show_header_distributions: false }
+      instructor_display: {
+        cell_style: "text",
+        label_style: "full",
+        row_style: "clean",
+        show_header_distributions: false
+      }
     });
     expect(parsed.ok).toBe(true);
     if (parsed.ok) {
       expect(resolveInstructorDisplay(parsed.value)).toEqual({
         cell_style: "text",
+        label_style: "full",
         row_style: "clean",
         show_header_distributions: false
       });
     }
     expect(parseGradingPolicy({ ...base, instructor_display: { cell_style: "rainbow" } }).ok).toBe(false);
+    expect(parseGradingPolicy({ ...base, instructor_display: { label_style: "tiny" } }).ok).toBe(false);
     expect(parseGradingPolicy({ ...base, instructor_display: { row_style: "dotted" } }).ok).toBe(false);
+  });
+
+  test("student_display defaults cleanly and validates boolean visibility options", () => {
+    expect(resolveStudentDisplay(null)).toEqual({
+      show_highest_reachable: true,
+      show_completed_standing: true,
+      show_earned_so_far: false
+    });
+    const base = createCS2100PolicyTemplate();
+    const parsed = parseGradingPolicy({
+      ...base,
+      student_display: {
+        show_highest_reachable: false,
+        show_completed_standing: false,
+        show_earned_so_far: true
+      }
+    });
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(resolveStudentDisplay(parsed.value)).toEqual({
+        show_highest_reachable: false,
+        show_completed_standing: false,
+        show_earned_so_far: true
+      });
+    }
+    expect(parseGradingPolicy({ ...base, student_display: { show_earned_so_far: "yes" } }).ok).toBe(false);
   });
 });
 

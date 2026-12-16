@@ -99,10 +99,10 @@ Enter a positive integer (`1`, `2`, `3`, …; lower appears first) to freeze key
 
 ### 4. Configuring the Grading Policy (`GradebookGradingPolicyV1`)
 
-Click **Grading Policy** in the instructor gradebook toolbar to open the two-tab dialog (**Policy & Ladder JSON** and **Triage Filters**).
+Click **Configure** on the triage bar (or **Grading Policy** in the instructor gradebook toolbar) to open the three-tab dialog (**Display & Visibility**, **Triage Filters**, and **Policy & Ladder JSON**).
 
+- **Display & Visibility:** Toggle which student standing summary cards appear (`student_display.show_highest_reachable`, `show_completed_standing`, `show_earned_so_far`), choose the default student projection mode, and configure instructor table cell style (`pill` / `tint` / `text`), scale pill label length (`short` uses `short_label` / `full`), row style, and header distributions.
 - **Starter templates:** Load the built-in CS 4130, CS 2000, or CS 2100 template and customize the JSON.
-- **Quick display controls:** Dropdowns above the JSON editor update `bonus_projection_mode`, `instructor_display.cell_style`, and `instructor_display.row_style` live in the JSON.
 - **Live validation:** Validates against the exact Zod schema used by the solver and warns immediately if any referenced slug or glob matches zero columns in the gradebook.
 - **Live broadcast:** Saving broadcasts immediately to all open instructor and student gradebooks via Realtime and writes an audited snapshot to **Config History**.
 
@@ -116,8 +116,15 @@ Click **Grading Policy** in the instructor gradebook toolbar to open the two-tab
   "instructor_display": {
     // optional
     "cell_style": "pill", // "pill" | "tint" | "text" (default "pill")
+    "label_style": "short", // "short" (uses short_label when set) | "full" (default "short")
     "row_style": "borders", // "borders" | "clean" | "zebra" (default "borders")
     "show_header_distributions": true // compact scale distribution in column headers (default true)
+  },
+  "student_display": {
+    // optional
+    "show_highest_reachable": true, // show "Highest reachable" card while items are open (default true)
+    "show_completed_standing": true, // show "Current standing" once tracked items close (default true)
+    "show_earned_so_far": false // opt-in "Earned so far" / band card from graded work alone (default false)
   },
   "triage_filters": [
     /* optional array; omit to auto-derive built-in chips from policy & scales */
@@ -369,7 +376,7 @@ Click **Configure** on the Triage bar (or open **Grading Policy → Triage Filte
 
 Click any student's name in the instructor table to open the side drawer:
 
-- **Progress tab:** Headline grade, guaranteed floor, next fallback tier, active modifiers, items needing attention, and full tier-by-tier prescriptions.
+- **Progress tab:** Headline grade, earned-so-far floor, next fallback tier, active modifiers, items needing attention, and full tier-by-tier prescriptions.
 - **Preview Student View tab:** Renders that student's exact student gradebook view (including their Topic matrix and What-If simulator) so staff can answer office-hours questions without guessing what the student sees.
 
 ---
@@ -412,15 +419,15 @@ Click **Config History** in the gradebook toolbar (available to anyone with `man
 ### Reading Your Gradebook
 
 1. **Standing Summary (top strip):**
-   - **Best reachable** (or **Locked-in letter** once all items are closed): The highest letter grade you can still earn based on closed work and remaining upcoming items. If your top grade relies on a bonus or rescue, it notes your base grade too (e.g., `A · base A- · w/ bonus`).
-   - **Guaranteed:** Your current floor if every remaining open item received its minimum score.
+   - **Highest reachable** (or **Current standing** once all tracked items are closed, if enabled by your instructor): The highest letter grade you can still earn based on closed work and remaining upcoming items. If your top grade relies on a bonus or rescue, it notes your base grade too (e.g., `A · base A- · w/ bonus`).
+   - **Earned so far / Band** (optional, if enabled by your instructor): Your current standing based on graded work alone.
    - **Pinned columns:** Key course metrics your instructor pinned (such as `Course letter`, `Skills at Meets Expectations`, or `Lecture Activities`).
 2. **Modifiers Bar (bonuses, rescues, caps):**
    - Shows each modifier's live state (`✓ Earned`, `✦ Assumed if done`, `Available`, `✗ Forfeited`, `Active cap`, or `1 left before cap`).
    - Use **Assume available** vs. **Earned only** to toggle whether open bonuses/rescues count toward your headline grade.
    - Click any open modifier chip to simulate earning or forfeiting it—your ladder updates immediately.
 3. **Grade Ladder (prescriptive breakdown):**
-   - Lists every letter tier from best to worst with its status (**Locked in**, **Reachable**, **✦ Via bonus / rescue**, or **Unreachable**).
+   - Lists every letter tier from best to worst with its status (**✓ Criteria met**, **Highest reachable / Achievable**, **✦ Via bonus / rescue**, or **Unreachable**).
    - For reachable tiers, Pawtograder calculates exactly what you still need on remaining open items (for example, _"Pair Programming Sessions: need 99% on the 1 remaining item (for 70%)"_ or _"Needs 1 of 3 final-day retakes"_).
    - For unreachable tiers, it explains which requirement blocked it (for example, _"✗ Exam topics: max 91% (need 93%)"_ or _"✗ Attendance: capped at B (Sessions missed = 6)"_).
 4. **Arranging Your Items & Interactive What-If:**
