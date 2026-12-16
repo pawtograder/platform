@@ -30,9 +30,10 @@ env:
 # ref). Under pull_request_target, github.ref resolves to the repository's
 # DEFAULT branch, so keying on it alone would make every PR collide — not just
 # those against staging; prefer pull_request.number when present so each PR has
-# its own group.
+# its own group. Manual workflow_dispatch runs key on github.run_id so multiple
+# stress/soak dispatches on the same branch can run concurrently.
 concurrency:
-  group: e2e-local-${{ github.event.pull_request.number || github.ref }}
+  group: e2e-local-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
