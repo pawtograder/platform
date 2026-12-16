@@ -5,6 +5,8 @@ import Link from "@/components/ui/link";
 import { toaster, Toaster } from "@/components/ui/toaster";
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { useIsInstructor } from "@/hooks/useClassProfiles";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import {
   applyDeadlineRegrade,
   DeadlineRegradeBatch,
@@ -50,6 +52,7 @@ function DeltaBadge({ current, next }: { current: number | null; next: number | 
 export default function RegradeLateCommitsPage() {
   const { course_id, assignment_id } = useParams();
   const isInstructor = useIsInstructor();
+  const errorRole = useStaffErrorRole();
   const searchParams = useSearchParams();
   const supabase = useMemo(() => createClient(), []);
 
@@ -131,7 +134,7 @@ export default function RegradeLateCommitsPage() {
         setBatch(b);
         await refresh(b);
       } catch (e) {
-        if (!cancelled) setError(e instanceof Error ? e.message : "Failed to load regrade batch");
+        if (!cancelled) setError(getUserFacingErrorMessage(e, { role: errorRole }));
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -139,7 +142,7 @@ export default function RegradeLateCommitsPage() {
     return () => {
       cancelled = true;
     };
-  }, [supabase, assignment_id, batchParam, refresh, isInstructor]);
+  }, [supabase, assignment_id, batchParam, refresh, isInstructor, errorRole]);
 
   // Poll while any candidate is still grading.
   useEffect(() => {
@@ -182,7 +185,10 @@ export default function RegradeLateCommitsPage() {
         });
         await refresh(batch);
       } catch (e) {
-        toaster.error({ title: "Could not start grading", description: e instanceof Error ? e.message : String(e) });
+        toaster.error({
+          title: "Could not start grading",
+          description: getUserFacingErrorMessage(e, { role: errorRole })
+        });
         // The dispatch may still have gone out (a later step failed, or the
         // response was lost) with the candidate reserved as grading, so reload
         // rather than trusting the local row: that restarts polling and keeps
@@ -192,7 +198,7 @@ export default function RegradeLateCommitsPage() {
         setRowBusy(c.id, undefined);
       }
     },
-    [supabase, batch, refresh, nameFor]
+    [supabase, batch, refresh, nameFor, errorRole]
   );
 
   const doApply = useCallback(
@@ -216,12 +222,15 @@ export default function RegradeLateCommitsPage() {
         });
         await refresh(batch);
       } catch (e) {
-        toaster.error({ title: "Could not promote", description: e instanceof Error ? e.message : String(e) });
+        toaster.error({
+          title: "Could not promote",
+          description: getUserFacingErrorMessage(e, { role: errorRole })
+        });
       } finally {
         setRowBusy(c.id, undefined);
       }
     },
-    [supabase, batch, refresh, nameFor]
+    [supabase, batch, refresh, nameFor, errorRole]
   );
 
   const handleApply = useCallback(
@@ -244,12 +253,12 @@ export default function RegradeLateCommitsPage() {
         await skipDeadlineRegrade(supabase, c.id);
         await refresh(batch);
       } catch (e) {
-        toaster.error({ title: "Could not skip", description: e instanceof Error ? e.message : String(e) });
+        toaster.error({ title: "Could not skip", description: getUserFacingErrorMessage(e, { role: errorRole }) });
       } finally {
         setRowBusy(c.id, undefined);
       }
     },
-    [supabase, batch, refresh]
+    [supabase, batch, refresh, errorRole]
   );
 
   const handleStageAll = useCallback(async () => {
@@ -277,10 +286,13 @@ export default function RegradeLateCommitsPage() {
         toaster.create({ title: status === "applied" ? "Review completed" : "Dismissed", type: "info" });
         setBatch({ ...batch, status });
       } catch (e) {
-        toaster.error({ title: "Could not close batch", description: e instanceof Error ? e.message : String(e) });
+        toaster.error({
+          title: "Could not close batch",
+          description: getUserFacingErrorMessage(e, { role: errorRole })
+        });
       }
     },
-    [supabase, batch]
+    [supabase, batch, errorRole]
   );
 
   const submissionsBase = `/course/${course_id}/assignments/${assignment_id}/submissions`;

@@ -791,7 +791,7 @@ export default function EditAssignment() {
               // Surface softly; the deadline change itself succeeded.
               toaster.create({
                 title: "Could not scan for late commits",
-                description: regradeError instanceof Error ? regradeError.message : "Unknown error",
+                description: getUserFacingErrorMessage(regradeError, { role: errorRole }),
                 type: "warning",
                 action: { label: "Retry", onClick: () => void scanLateCommits() }
               });
@@ -811,7 +811,7 @@ export default function EditAssignment() {
           } catch (dismissError) {
             toaster.create({
               title: "Could not close the open late-commit review",
-              description: dismissError instanceof Error ? dismissError.message : "Unknown error",
+              description: getUserFacingErrorMessage(dismissError, { role: errorRole }),
               type: "warning"
             });
           }
