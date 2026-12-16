@@ -38,6 +38,40 @@ describe("toWorkspaceState", () => {
       { status: "failed", step: "clone", message: "Git Clone failed: repository not found" }
     ],
     [
+      {
+        status: "failed",
+        step: "clone",
+        message: "Git Clone failed: /home/coder/hw1 exists; move it aside and restart.",
+        redirect_url: "https://coder.example/@alex/repo-7",
+        agent: { lifecycle_state: "start_error", status: "connected" }
+      },
+      {
+        status: "failed",
+        step: "clone",
+        message: "Git Clone failed: /home/coder/hw1 exists; move it aside and restart.",
+        url: "https://coder.example/@alex/repo-7"
+      }
+    ],
+    [
+      {
+        status: "failed",
+        step: "clone",
+        message: "Git Clone failed: agent lost",
+        redirect_url: "https://coder.example/@alex/repo-7",
+        agent: { lifecycle_state: "start_error", status: "disconnected" }
+      },
+      { status: "failed", step: "clone", message: "Git Clone failed: agent lost" }
+    ],
+    [
+      {
+        status: "failed",
+        step: "build",
+        message: "Build failed",
+        redirect_url: "https://coder.example/@alex/repo-7"
+      },
+      { status: "failed", step: "build", message: "Build failed" }
+    ],
+    [
       { status: "needs_linking", authenticate_url: "https://coder.example/external-auth/forgejo", message: "Link it." },
       { status: "needs_linking", url: "https://coder.example/external-auth/forgejo", message: "Link it." }
     ],
@@ -50,8 +84,12 @@ describe("toWorkspaceState", () => {
       { status: "failed", step: "build", message: "Try again in a few minutes." }
     ],
     [
+      { status: "needs_github_link", message: "Link GitHub first." },
+      { status: "needs_github_link", message: "Link GitHub first." }
+    ],
+    [
       { status: "needs_org_invite", message: "Accept the invitation." },
-      { status: "failed", step: "build", message: "Accept the invitation." }
+      { status: "needs_org_invite", message: "Accept the invitation." }
     ]
   ] as [WorkspaceOpenResponse, WorkspaceState][])("maps %j", (res, expected) => {
     expect(toWorkspaceState(res)).toEqual(expected);
@@ -606,5 +644,75 @@ describe("WorkspaceStatus", () => {
     expect(screen.getByText("Ask your course staff")).toBeInTheDocument();
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
+  });
+
+  it("shows an informational prerequisite callout (not a build failure) when GitHub isn't linked", async () => {
+    const getStatus = jest
+      .fn()
+      .mockResolvedValueOnce({
+        status: "needs_github_link",
+        message: "Link your GitHub account in Pawtograder first."
+      } as WorkspaceState)
+      .mockResolvedValue({ status: "not_started" } as WorkspaceState);
+    renderCard({ getStatus, open: jest.fn() }, "github");
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Link your GitHub account to open your workspace. Link your GitHub account in Pawtograder first."
+    );
+    expect(screen.getByText("GitHub account required")).toBeInTheDocument();
+    expect(screen.queryByText(/Prepare the workspace failed/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("list")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    expect(await screen.findByRole("button", { name: "Open in Coder" })).toBeEnabled();
+  });
+
+  it("shows an informational prerequisite callout (not a build failure) when the GitHub org invite is pending", async () => {
+    const getStatus = jest
+      .fn()
+      .mockResolvedValueOnce({
+        status: "needs_org_invite",
+        message: "Accept the course's GitHub organization invitation, then open the workspace again."
+      } as WorkspaceState)
+      .mockResolvedValue({ status: "not_started" } as WorkspaceState);
+    renderCard({ getStatus, open: jest.fn() }, "github");
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Accept the course's GitHub organization invitation to open your workspace."
+    );
+    expect(screen.getByText("GitHub organization invitation pending")).toBeInTheDocument();
+    expect(screen.queryByText(/Prepare the workspace failed/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("list")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    expect(await screen.findByRole("button", { name: "Open in Coder" })).toBeEnabled();
+  });
+
+  it("offers an Open workspace link alongside Retry when a failed clone has a reachable workspace URL", async () => {
+    renderCard(
+      stubClient({
+        initial: {
+          status: "failed",
+          step: "clone",
+          message: "Git Clone failed: /home/coder/hw1 exists; move it aside and restart the workspace.",
+          url: "https://coder.example/@alex/repo-7"
+        }
+      })
+    );
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeEnabled();
+    const link = screen.getByRole("link", { name: "Open workspace (opens in a new tab)" });
+    expect(link).toHaveAttribute("href", "https://coder.example/@alex/repo-7");
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", expect.stringContaining("noopener"));
+  });
+
+  it("omits the Open workspace link on a failed clone when no reachable URL is provided", async () => {
+    renderCard(
+      stubClient({
+        initial: {
+          status: "failed",
+          step: "clone",
+          message: "Git Clone failed: repository not found"
+        }
+      })
+    );
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeEnabled();
+    expect(screen.queryByRole("link", { name: /Open workspace/ })).not.toBeInTheDocument();
   });
 });

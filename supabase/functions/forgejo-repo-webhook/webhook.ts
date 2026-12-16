@@ -12,6 +12,8 @@ import {
   acceptStudentRepoPush,
   assignmentHasRepository,
   findStudentRepository,
+  hasActiveRepositoryEnrollment,
+  ilikeLiteral,
   isDefaultBranchPush,
   type PushAssignment,
   recordCommitCheckRun,
@@ -207,6 +209,48 @@ function isAdminPush(push: RepoPush, adminLogin: string | undefined): boolean {
 }
 
 /**
+ * Checks whether a known Forgejo pusher has lost active enrollment in the repository's class
+ * (for example, a dropped member pushing to a group repository whose other members remain active).
+ * Returns false when the pusher cannot be resolved to a unique `git_accounts` row.
+ */
+async function isForgejoPusherInactive(
+  adminSupabase: SupabaseClient<Database>,
+  studentRepo: RepositoryRow,
+  pusherName: string,
+  forgejoUrl: string | undefined,
+  scope: Sentry.Scope
+): Promise<boolean> {
+  if (!pusherName || !forgejoUrl) return false;
+  const { data: accounts, error: accountError } = await adminSupabase
+    .from("git_accounts")
+    .select("user_id")
+    .eq("provider", "forgejo")
+    .eq("instance_url", forgejoUrl)
+    .ilike("login", ilikeLiteral(pusherName))
+    .limit(2);
+  if (accountError) {
+    scope.setTag("error_source", "pusher_account_lookup_failed");
+    Sentry.captureException(accountError, scope);
+    throw accountError;
+  }
+  if (!accounts || accounts.length !== 1) return false;
+  const { data: activeRole, error: roleError } = await adminSupabase
+    .from("user_roles")
+    .select("id")
+    .eq("user_id", accounts[0].user_id)
+    .eq("class_id", studentRepo.class_id)
+    .eq("disabled", false)
+    .limit(1)
+    .maybeSingle();
+  if (roleError) {
+    scope.setTag("error_source", "pusher_enrollment_lookup_failed");
+    Sentry.captureException(roleError, scope);
+    throw roleError;
+  }
+  return !activeRole;
+}
+
+/**
  * Records a student's push in their commit history, or a push to a handout in the handout's. For a push-mode assignment with the autograder
  * off, a push to the default branch is also the student's submission, created here as
  * github-repo-webhook creates it for GitHub (#1110). With the autograder on, Forgejo Actions runs
@@ -232,6 +276,27 @@ export async function handleForgejoPush(
   const accepted = await acceptStudentRepoPush(adminSupabase, push, studentRepo, scope);
   if (!accepted) {
     return;
+  }
+  if (!isAdminPush(push, deps.adminLogin)) {
+    const enrollment = await hasActiveRepositoryEnrollment(adminSupabase, studentRepo, scope);
+    if (!enrollment.active) {
+      scope.setTag("skipped_reason", "dropped_student_push");
+      scope.setTag("enrollment_check_reason", enrollment.reason);
+      console.log(
+        `[forgejo-repo-webhook] Skipping push for ${push.repository}@${push.after}: no active course enrollment ` +
+          `for repository ${studentRepo.id} (${enrollment.reason})`
+      );
+      return;
+    }
+    if (await isForgejoPusherInactive(adminSupabase, studentRepo, push.pusherName, deps.forgejo?.url, scope)) {
+      scope.setTag("skipped_reason", "dropped_student_push");
+      scope.setTag("enrollment_check_reason", "pusher_inactive");
+      console.log(
+        `[forgejo-repo-webhook] Skipping push for ${push.repository}@${push.after}: pusher ${push.pusherName} ` +
+          `does not have an active enrollment in class ${studentRepo.class_id}`
+      );
+      return;
+    }
   }
   const assignment = accepted.assignment;
   if (

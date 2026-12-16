@@ -24,6 +24,7 @@ import {
   SecondaryRateLimitError
 } from "../_shared/GitHubWrapper.ts";
 import { getGitProvider } from "../_shared/GitProvider.ts";
+import { hasActiveRepositoryEnrollment } from "../_shared/RepoPush.ts";
 import { ArchiveTooLargeError, downloadArchive, forgejoConfig } from "../_shared/ForgejoWrapper.ts";
 import { SecurityError, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
 import { attachWorkflowRunLink } from "../_shared/workflowRunUrl.ts";
@@ -936,11 +937,11 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
           );
         }
       }
-      // Helper to fetch user roles by the actor's username and class ID (works with or without check run)
+      // Helper to fetch active user roles by the actor's username and class ID (works with or without check run)
       const fetchUserRolesForActor = async (
         classId: number | null
-      ): Promise<Database["public"]["Tables"]["user_roles"]["Row"] | undefined> => {
-        if (classId == null || isPawtograderTriggered) return undefined;
+      ): Promise<{ userId: string | null; role: Database["public"]["Tables"]["user_roles"]["Row"] | undefined }> => {
+        if (classId == null || isPawtograderTriggered) return { userId: null, role: undefined };
         let userId: string | null;
         try {
           userId = await findActorUserId(adminSupabase, decoded, forgejoConfig()?.url);
@@ -948,18 +949,20 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
           Sentry.captureException(userError, scope);
           throw new UserVisibleError(`Failed to lookup user: ${(userError as { message?: string }).message}`);
         }
-        if (!userId) return undefined;
+        if (!userId) return { userId: null, role: undefined };
         const { data: userRolesData, error: userRolesError } = await adminSupabase
           .from("user_roles")
           .select("*")
           .eq("user_id", userId)
           .eq("class_id", Number(classId))
+          .eq("disabled", false)
+          .limit(1)
           .maybeSingle();
         if (userRolesError) {
           Sentry.captureException(userRolesError, scope);
           throw new UserVisibleError(`Failed to lookup user role: ${userRolesError.message}`);
         }
-        return userRolesData ?? undefined;
+        return { userId, role: userRolesData ?? undefined };
       };
 
       // Fetch check run with retry logic for race conditions
@@ -984,8 +987,13 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
         }
 
         const classId = initialCheckRun.class_id ?? repoData.assignments.class_id;
-        const userRoles = await fetchUserRolesForActor(classId as number);
-        return { ...initialCheckRun, user_roles: userRoles, hasRealCheckRun: true };
+        const actorRole = await fetchUserRolesForActor(classId as number);
+        return {
+          ...initialCheckRun,
+          user_roles: actorRole.role,
+          actor_user_id: actorRole.userId,
+          hasRealCheckRun: true
+        };
       };
 
       const CHECK_RUN_NOT_FOUND_MSG = "CHECK_RUN_NOT_FOUND_YET";
@@ -1012,7 +1020,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
           data: { repository, sha }
         });
         const classId = repoData.assignments.class_id as number;
-        const userRoles = await fetchUserRolesForActor(classId);
+        const actorRole = await fetchUserRolesForActor(classId);
         const timeZoneFromClass = (repoData.assignments as { classes?: { time_zone?: string } | null })?.classes
           ?.time_zone;
         checkRun = {
@@ -1026,7 +1034,8 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
           auto_promote_result: null,
           triggered_by: null,
           classes: { time_zone: timeZoneFromClass ?? "America/New_York" },
-          user_roles: userRoles,
+          user_roles: actorRole.role,
+          actor_user_id: actorRole.userId,
           hasRealCheckRun: false
         } as unknown as NonNullable<Awaited<ReturnType<typeof fetchCheckRun>>> & { hasRealCheckRun: boolean };
       }
@@ -1057,6 +1066,45 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
 
       // Validate that the submission can be created
       if (!isRegressionRerun && !isStaffTriggeredSubmission) {
+        const enrollmentCheck = await hasActiveRepositoryEnrollment(adminSupabase, repoData, scope);
+        if (!enrollmentCheck.active) {
+          scope?.setTag("skipped_reason", "dropped_student_submission");
+          scope?.setTag("enrollment_check_reason", enrollmentCheck.reason);
+          console.log(
+            `[autograder-create-submission] Rejecting submission for ${repository}@${sha}: no active course enrollment ` +
+              `for repository ${repoData.id} (${enrollmentCheck.reason})`
+          );
+          throw new UserVisibleError(
+            "Cannot create submission: your enrollment in this course is no longer active.",
+            403
+          );
+        }
+        if (checkRun.actor_user_id && !checkRun.user_roles) {
+          const { data: disabledRole, error: disabledRoleError } = await adminSupabase
+            .from("user_roles")
+            .select("id")
+            .eq("user_id", checkRun.actor_user_id)
+            .eq("class_id", repoData.class_id)
+            .eq("disabled", true)
+            .limit(1)
+            .maybeSingle();
+          if (disabledRoleError) {
+            Sentry.captureException(disabledRoleError, scope);
+            throw new UserVisibleError(`Failed to verify course enrollment: ${disabledRoleError.message}`);
+          }
+          if (disabledRole) {
+            scope?.setTag("skipped_reason", "dropped_student_submission");
+            scope?.setTag("enrollment_check_reason", "actor_disabled");
+            console.log(
+              `[autograder-create-submission] Rejecting submission for ${repository}@${sha}: actor has a disabled ` +
+                `enrollment in class ${repoData.class_id}`
+            );
+            throw new UserVisibleError(
+              "Cannot create submission: your enrollment in this course is no longer active.",
+              403
+            );
+          }
+        }
         // Check if it's too late to submit using the lab-aware due date calculation
         console.log(`Timezone: ${timeZone}`);
         console.log(`Assignment ID: ${repoData.assignment_id}`);

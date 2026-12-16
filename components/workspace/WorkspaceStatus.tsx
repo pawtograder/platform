@@ -11,7 +11,7 @@ import {
 } from "@/lib/workspaceStatus";
 import { Alert, Box, Button, Heading, HStack, Icon, Skeleton, Spinner, Text, VStack } from "@chakra-ui/react";
 import { useCallback, useEffect, useRef } from "react";
-import { LuCheck, LuCircle, LuCodeXml, LuLink, LuRotateCcw, LuX } from "react-icons/lu";
+import { LuCheck, LuCircle, LuCodeXml, LuExternalLink, LuLink, LuRotateCcw, LuX } from "react-icons/lu";
 
 type StepMark = "done" | "running" | "failed" | "pending";
 
@@ -80,6 +80,10 @@ function statusText(state: WorkspaceState, providerLabel: string): string {
       return `Workspace not ready: ${workspaceStepLabel(state.step)} failed.`;
     case "needs_linking":
       return `Link your ${providerLabel} account to open your workspace.`;
+    case "needs_github_link":
+      return "Link your GitHub account to open your workspace.";
+    case "needs_org_invite":
+      return "Accept the course's GitHub organization invitation to open your workspace.";
     case "unavailable":
       return state.message;
     case "account_conflict":
@@ -198,6 +202,24 @@ export function WorkspaceStatus({
                 </Alert.Content>
               </Alert.Root>
             )}
+            {state.status === "needs_github_link" && (
+              <Alert.Root status="info">
+                <Alert.Indicator />
+                <Alert.Content>
+                  <Alert.Title>GitHub account required</Alert.Title>
+                  <Alert.Description>{state.message}</Alert.Description>
+                </Alert.Content>
+              </Alert.Root>
+            )}
+            {state.status === "needs_org_invite" && (
+              <Alert.Root status="info">
+                <Alert.Indicator />
+                <Alert.Content>
+                  <Alert.Title>GitHub organization invitation pending</Alert.Title>
+                  <Alert.Description>{state.message}</Alert.Description>
+                </Alert.Content>
+              </Alert.Root>
+            )}
             {state.status === "account_conflict" && (
               <Alert.Root status="error">
                 <Alert.Indicator />
@@ -207,7 +229,7 @@ export function WorkspaceStatus({
                 </Alert.Content>
               </Alert.Root>
             )}
-            <HStack>
+            <HStack flexWrap="wrap">
               {state.status === "not_started" && (
                 <Button size="sm" colorPalette="blue" loading={pending} onClick={() => runAndKeepFocus(open)}>
                   <LuCodeXml />
@@ -264,6 +286,18 @@ export function WorkspaceStatus({
                   I&apos;ve linked my account
                 </Button>
               )}
+              {(state.status === "needs_github_link" || state.status === "needs_org_invite") && (
+                <Button
+                  size="sm"
+                  colorPalette="blue"
+                  variant="outline"
+                  loading={pending}
+                  onClick={() => runAndKeepFocus(reload)}
+                >
+                  <LuRotateCcw />
+                  Check again
+                </Button>
+              )}
               {state.status === "failed" && (
                 <Button
                   size="sm"
@@ -274,6 +308,18 @@ export function WorkspaceStatus({
                 >
                   <LuRotateCcw />
                   Retry
+                </Button>
+              )}
+              {state.status === "failed" && state.step === "clone" && state.url && (
+                <Button size="sm" variant="outline" asChild>
+                  <a href={state.url} target="_blank" rel="noopener noreferrer">
+                    <LuExternalLink />
+                    Open workspace
+                    <Text as="span" srOnly>
+                      {" "}
+                      (opens in a new tab)
+                    </Text>
+                  </a>
                 </Button>
               )}
             </HStack>
