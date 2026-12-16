@@ -182,6 +182,24 @@ describe("write-task predicates", () => {
     expect(blankComment.success).toBe(false);
   });
 
+  it("survey-complete validates q3 checkbox answers against the seeded choices", async () => {
+    for (const badTopics of [[null], ["not-a-choice"], ["Graphs", "not-a-choice"]]) {
+      const result = await SURVEY_COMPLETE_TASK.predicate(
+        null,
+        ctx({ queryRow: async () => ({ is_submitted: true, response: { ...goodResponse, q3: badTopics } }) })
+      );
+      expect(result.success).toBe(false);
+      expect(result.detail).toContain("q3 (topics)");
+    }
+    const allValid = await SURVEY_COMPLETE_TASK.predicate(
+      null,
+      ctx({
+        queryRow: async () => ({ is_submitted: true, response: { ...goodResponse, q3: ["Graphs", "DP", "Systems"] } })
+      })
+    );
+    expect(allValid.success).toBe(true);
+  });
+
   it("survey-complete accepts the name in any casing — it travels through real keystrokes", async () => {
     const result = await SURVEY_COMPLETE_TASK.predicate(
       null,

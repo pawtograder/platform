@@ -56,16 +56,17 @@ describe("installSessionUserRecovery", () => {
    * a `setSession` that changes what `getSession` reports *without* emitting —
    * that silence is exactly the server-action sign-in the poll exists for.
    */
-  function fakeClient() {
+  function fakeClient(initialUserId: string | null = "user-a") {
     type Session = { user: { id: string } } | null;
     let handler: ((event: string, session: Session) => void) | undefined;
-    let session: Session = null;
+    const sessionFor = (userId: string | null): Session => (userId === null ? null : { user: { id: userId } });
+    let session: Session = sessionFor(initialUserId);
     // The discriminator between "signed out" and "a refresh failed": supabase-js
     // reports the latter as an error alongside the null session.
     let error: unknown = null;
     let rejects = false;
+    let pendingResolver: ((value: { data: { session: Session }; error: unknown }) => void) | null = null;
     const unsubscribe = jest.fn();
-    const sessionFor = (userId: string | null): Session => (userId === null ? null : { user: { id: userId } });
     const client = {
       auth: {
         onAuthStateChange: (cb: typeof handler) => {
@@ -73,6 +74,11 @@ describe("installSessionUserRecovery", () => {
           return { data: { subscription: { unsubscribe } } };
         },
         getSession: async () => {
+          if (pendingResolver) {
+            return new Promise<{ data: { session: Session }; error: unknown }>((resolve) => {
+              pendingResolver = resolve;
+            });
+          }
           if (rejects) throw new Error("network down");
           return { data: { session }, error };
         }
@@ -91,6 +97,15 @@ describe("installSessionUserRecovery", () => {
       },
       setRejects: (value: boolean) => {
         rejects = value;
+      },
+      /** Hold the next getSession() call open until resolvePendingGetSession() is called. */
+      holdNextGetSession: () => {
+        pendingResolver = () => {};
+      },
+      resolvePendingGetSession: (userId: string | null, err: unknown = null) => {
+        const resolve = pendingResolver;
+        pendingResolver = null;
+        resolve?.({ data: { session: sessionFor(userId) }, error: err });
       },
       emit: (userId: string | null) => {
         session = sessionFor(userId);
@@ -448,6 +463,51 @@ describe("installSessionUserRecovery", () => {
       expect(reloadCalls).toBe(0);
     } finally {
       spy.mockRestore();
+      jest.useRealTimers();
+    }
+  });
+
+  it("checks immediately on install when another tab signed out before mount", async () => {
+    jest.useFakeTimers();
+    try {
+      const { client } = fakeClient(null);
+      const uninstall = installSessionUserRecovery({
+        client,
+        renderedUserId: "user-a",
+        reload,
+        pollIntervalMs: 60_000
+      });
+
+      // Must not wait for the first 60s poll tick.
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(reloadCalls).toBe(1);
+
+      uninstall();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("ignores an in-flight getSession() that resolves after uninstall", async () => {
+    jest.useFakeTimers();
+    try {
+      const { client, holdNextGetSession, resolvePendingGetSession } = fakeClient("user-a");
+      holdNextGetSession();
+      const uninstall = installSessionUserRecovery({
+        client,
+        renderedUserId: "user-a",
+        reload,
+        pollIntervalMs: 60_000
+      });
+
+      // Component unmounts while the initial session read is still pending.
+      uninstall();
+      resolvePendingGetSession(null);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(reloadCalls).toBe(0);
+    } finally {
       jest.useRealTimers();
     }
   });

@@ -257,7 +257,10 @@ export function installSessionUserRecovery({
 }): () => void {
   if (typeof window === "undefined") return () => {};
 
+  let disposed = false;
+
   const check = (sessionUserId: string | null | undefined) => {
+    if (disposed) return;
     if (!renderedUserId || !sessionUserId) return;
     if (!isForeignSessionUser(renderedUserId, sessionUserId)) {
       // The tab holds a real session for the user it was rendered for, so it is
@@ -287,10 +290,11 @@ export function installSessionUserRecovery({
   // no session yet, and treating that as a sign-out would reload the sign-in
   // page. A poll tick, by contrast, is a positive statement about *now*.
   const checkNow = () => {
-    if (document.visibilityState !== "visible") return;
+    if (disposed || document.visibilityState !== "visible") return;
     void client.auth
       .getSession()
       .then(({ data: { session }, error }) => {
+        if (disposed) return;
         const sessionUserId = session?.user?.id;
         if (sessionUserId) {
           check(sessionUserId);
@@ -319,7 +323,15 @@ export function installSessionUserRecovery({
   const onVisible = () => checkNow();
   document.addEventListener("visibilitychange", onVisible);
 
+  // Close the SSR-to-hydration gap too: if another tab signed out after this
+  // page was server-rendered and before this effect mounted, INITIAL_SESSION's
+  // null session is intentionally ignored and no visibilitychange will fire
+  // while the tab is already visible. Check once immediately on install rather
+  // than leaving rendered private data visible for a full poll interval.
+  checkNow();
+
   return () => {
+    disposed = true;
     data.subscription.unsubscribe();
     window.clearInterval(poll);
     document.removeEventListener("visibilitychange", onVisible);

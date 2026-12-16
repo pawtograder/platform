@@ -686,11 +686,15 @@ interface SweepSignature {
   kind: "none" | "safe" | "radio" | "value";
   key: string;
   value: string;
+  /** True when the focused DOM node is strictly identical to the node saved by
+   *  the previous `remember=true` sweep probe (so two distinct controls sharing
+   *  the same `kind:key` never hit each other's focus-mode exit cache). */
+  sameElement: boolean;
 }
 
 /** No selection at all — distinct from a control whose value is the empty
  *  string, which is why it is a sentinel rather than "". */
-const SWEEP_NO_SELECTION = " none";
+const SWEEP_NO_SELECTION = "\u0000none";
 
 /**
  * Page-side expression reading the ANSWER the focused arrow-mutable control
@@ -712,9 +716,11 @@ const SWEEP_NO_SELECTION = " none";
 function sweepSignatureJs(remember: boolean): string {
   return `(() => {
     const NONE = ${JSON.stringify(SWEEP_NO_SELECTION)};
-    const el = ${remember ? "document.activeElement" : `window[${JSON.stringify(SWEEP_ELEMENT_KEY)}] || document.activeElement`};
+    const prev = window[${JSON.stringify(SWEEP_ELEMENT_KEY)}];
+    const el = ${remember ? "document.activeElement" : "prev || document.activeElement"};
     ${remember ? `window[${JSON.stringify(SWEEP_ELEMENT_KEY)}] = el;` : ""}
-    const out = (kind, key, value) => JSON.stringify({ kind: kind, key: key, value: value });
+    const sameElement = Boolean(el && el === prev);
+    const out = (kind, key, value) => JSON.stringify({ kind: kind, key: key, value: value, sameElement: sameElement });
     if (!el || el === document.body || !el.matches) return out('none', '', '');
     if (!el.matches(${JSON.stringify(ARROW_MUTABLE_SELECTOR)})) return out('safe', el.tagName, '');
     if (el.tagName === 'INPUT' && el.type === 'radio') {
@@ -734,9 +740,14 @@ function parseSweepSignature(raw: string): SweepSignature | null {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== "object" || parsed === null) return null;
-    const { kind, key, value } = parsed as Partial<SweepSignature>;
+    const { kind, key, value, sameElement } = parsed as Partial<SweepSignature>;
     if (kind !== "none" && kind !== "safe" && kind !== "radio" && kind !== "value") return null;
-    return { kind, key: typeof key === "string" ? key : "", value: typeof value === "string" ? value : "" };
+    return {
+      kind,
+      key: typeof key === "string" ? key : "",
+      value: typeof value === "string" ? value : "",
+      sameElement: sameElement === true
+    };
   } catch {
     return null;
   }
@@ -1459,6 +1470,7 @@ export class NvdaHarness implements AtDriver {
   }
 
   private async enterWebArea(): Promise<void> {
+    this.sweepFocusModeExitKey = null;
     dismissSecurityDialog();
     const focused = await this.focusBrowserWindow();
     this.debug("focusWebArea: browser focused", { focused });
@@ -1561,6 +1573,7 @@ export class NvdaHarness implements AtDriver {
    * item, and the sweep budget ends it.
    */
   async moveToControl(direction: ControlHopDirection): Promise<void> {
+    this.sweepFocusModeExitKey = null;
     const kc = this.nvda.keyboardCommands;
     const gesture = direction === "next" ? kc.moveToNextFormField : kc.moveToPreviousFormField;
     // No "from" reading here on purpose: itemText() is a round trip, replayPlan
@@ -2814,10 +2827,13 @@ export class NvdaHarness implements AtDriver {
     // value) are the overwhelmingly common readings on a reading sweep, and both
     // exit before spending a single extra gesture. An unreadable probe exits the
     // same way: no evidence is not evidence of danger.
-    if (!before || (before.kind !== "radio" && before.kind !== "value")) return arrow();
-    const { kind, key, value } = before;
+    if (!before || (before.kind !== "radio" && before.kind !== "value")) {
+      this.sweepFocusModeExitKey = null;
+      return arrow();
+    }
+    const { kind, key, value, sameElement } = before;
 
-    // Escape ONLY on the first sweep step for a given focused control.
+    // Escape ONLY on the first sweep step for a given focused control episode.
     //
     // Browse-mode arrows move the review cursor and leave DOM focus where it is,
     // so once we have left focus mode this probe keeps reporting the same
@@ -2825,12 +2841,16 @@ export class NvdaHarness implements AtDriver {
     // not a no-op: NVDA is already in browse mode, so the key reaches the PAGE,
     // and a control inside a dialog or popover would have that UI dismissed by
     // the very sweep that is supposed to be reading it (raised in review).
-    // The before/after check below is what actually protects the answer, so
-    // skipping the repeat costs nothing.
+    //
+    // Scoping the cache by both `sameElement` (DOM node identity) AND clearing
+    // it on every non-sweep command / control hop / focus-loss ensures that
+    // focusing another control with the same `kind:key`, or revisiting the same
+    // control after an activation re-enters focus mode, still exits focus mode.
     const focusKey = `${kind}:${key}`;
-    const alreadyLeft = this.sweepFocusModeExitKey === focusKey;
+    const alreadyLeft = this.sweepFocusModeExitKey === focusKey && sameElement;
     let leftFocusMode = alreadyLeft;
     if (!alreadyLeft) {
+      this.sweepFocusModeExitKey = null;
       this.debug("sweep: focus is on an arrow-mutable control — leaving focus mode before arrowing", {
         command,
         kind,
@@ -2843,12 +2863,17 @@ export class NvdaHarness implements AtDriver {
         this.nvda.perform(this.nvda.keyboardCommands.exitFocusMode, { capture: "initial" }),
         FOCUS_RUNG_TIMEOUT_MS
       ).catch((e) => {
+        // Do NOT swallow a timeout and queue `arrow()` behind a hung Guidepup
+        // Escape: Guidepup's client queue is serial, so an abandoned
+        // Escape+arrow chain can resume against a retry's fresh page and mutate
+        // a control outside that attempt's bookkeeping.
+        if (e instanceof NvdaCommandTimeoutError) throw e;
         leftFocusMode = false;
         this.debug("sweep: exitFocusMode threw — arrowing anyway, the check below is the real guard", {
           error: String(e)
         });
       });
-      this.sweepFocusModeExitKey = focusKey;
+      if (leftFocusMode) this.sweepFocusModeExitKey = focusKey;
     }
 
     await arrow();
@@ -2857,6 +2882,9 @@ export class NvdaHarness implements AtDriver {
     // An unreadable after-reading is not a mutation: a lost host probe has never
     // been treated as proof of failure anywhere else in this file either.
     if (!after || after.kind !== kind || after.value === value) return;
+    // The arrow mutated the control, so we were not out of focus mode; drop the
+    // cache so any subsequent sweep step attempts Escape again.
+    this.sweepFocusModeExitKey = null;
     const afterValue = after.value;
 
     const restore = await this.hostEval(sweepRestoreJs(kind, key, value)).catch((e) => `threw|${String(e)}`);
@@ -3059,6 +3087,13 @@ export class NvdaHarness implements AtDriver {
   }
 
   private async execute(command: AtCommand, arg?: string, context?: AtStepContext): Promise<void> {
+    // Any command that can move focus or enter focus mode invalidates the
+    // sweep's "already exited focus mode on this control" cache. `observe` is a
+    // read-only no-op often interleaved inside sweeps, so keep the cache across
+    // it and the arrow commands themselves.
+    if (command !== "next" && command !== "previous" && command !== "readNext" && command !== "observe") {
+      this.sweepFocusModeExitKey = null;
+    }
     const nvda = this.nvda;
     const kc = nvda.keyboardCommands;
     const opts = this.commandOptions;

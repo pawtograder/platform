@@ -16,7 +16,12 @@
  * a11y-judge-report / a11y-judge-evidence tests).
  */
 import { describeSweepMutation, renderSummary, type TaskReport } from "../../tools/a11y-judge/nvda/report";
-import { ACT_LINE_NAMES_A_CONTROL, type SweepMutation } from "../../tools/a11y-judge/nvda/nvdaHarness";
+import {
+  ACT_LINE_NAMES_A_CONTROL,
+  NvdaCommandTimeoutError,
+  NvdaHarness,
+  type SweepMutation
+} from "../../tools/a11y-judge/nvda/nvdaHarness";
 
 function mutation(overrides: Partial<SweepMutation> = {}): SweepMutation {
   return {
@@ -142,5 +147,98 @@ describe("renderSummary sweep-mutation section", () => {
     expect(summary).toContain("step 10");
     expect(summary).toContain("step 11");
     expect(summary).toContain("previous");
+  });
+});
+
+describe("NvdaHarness arrowSweep focus-mode exit cache and timeout handling", () => {
+  function makeHarness(options: {
+    hostEval: (js: string) => Promise<string>;
+    perform?: (cmd: unknown, opts?: unknown) => Promise<void>;
+    next?: (opts?: unknown) => Promise<void>;
+    act?: (opts?: unknown) => Promise<void>;
+  }) {
+    const perform = jest.fn(options.perform ?? (async () => {}));
+    const next = jest.fn(options.next ?? (async () => {}));
+    const act = jest.fn(options.act ?? (async () => {}));
+    const harness = new NvdaHarness({ hostEval: options.hostEval });
+    const fakeNvda = {
+      keyboardCommands: {
+        exitFocusMode: { name: "exitFocusMode" },
+        moveToNextFormField: { name: "moveToNextFormField", representation: "F" },
+        moveToPreviousFormField: { name: "moveToPreviousFormField", representation: "Shift+F" }
+      },
+      perform,
+      next,
+      previous: jest.fn(async () => {}),
+      act,
+      spokenPhraseLog: jest.fn(async () => ["Just right"]),
+      itemTextLog: jest.fn(async () => ["Just right"]),
+      itemText: jest.fn(async () => "Just right")
+    };
+    (harness as unknown as { nvdaInstance: unknown }).nvdaInstance = fakeNvda;
+    return { harness, perform, next, act };
+  }
+
+  it("caches exitFocusMode only for the same focused element and clears it across non-sweep commands and hops", async () => {
+    // Each arrowSweep calls hostEval twice: before (remember=true) and after (remember=false).
+    const readings = [
+      // 1st next on radio el1: first encounter (sameElement=false) -> exits focus mode
+      JSON.stringify({ kind: "radio", key: "q2", value: "Just right", sameElement: false }),
+      JSON.stringify({ kind: "radio", key: "q2", value: "Just right", sameElement: true }),
+      // 2nd next on same radio el1 (sameElement=true) -> cache hit, no repeat Escape
+      JSON.stringify({ kind: "radio", key: "q2", value: "Just right", sameElement: true }),
+      JSON.stringify({ kind: "radio", key: "q2", value: "Just right", sameElement: true }),
+      // 3rd next on a DIFFERENT radio el2 with the same name/key (sameElement=false) -> must exit focus mode again
+      JSON.stringify({ kind: "radio", key: "q2", value: "Just right", sameElement: false }),
+      JSON.stringify({ kind: "radio", key: "q2", value: "Just right", sameElement: true }),
+      // 4th next after `act` re-activates el2 (sameElement=true, but cache was cleared) -> must exit focus mode again
+      JSON.stringify({ kind: "radio", key: "q2", value: "Just right", sameElement: true }),
+      JSON.stringify({ kind: "radio", key: "q2", value: "Just right", sameElement: true }),
+      // 5th next after `moveToControl` (sameElement=true, but cache was cleared) -> must exit focus mode again
+      JSON.stringify({ kind: "radio", key: "q2", value: "Just right", sameElement: true }),
+      JSON.stringify({ kind: "radio", key: "q2", value: "Just right", sameElement: true })
+    ];
+    let idx = 0;
+    const { harness, perform, next } = makeHarness({
+      hostEval: async () => readings[idx++] ?? ""
+    });
+
+    await harness.run("next");
+    await harness.run("observe"); // read-only observe must NOT invalidate the cache
+    await harness.run("next");
+    expect(perform).toHaveBeenCalledTimes(1);
+
+    await harness.run("next");
+    expect(perform).toHaveBeenCalledTimes(2);
+
+    await harness.run("act");
+    await harness.run("next");
+    expect(perform).toHaveBeenCalledTimes(3);
+
+    await harness.moveToControl("next");
+    // moveToControl itself calls perform once (moveToNextFormField)
+    expect(perform).toHaveBeenCalledTimes(4);
+    await harness.run("next");
+    expect(perform).toHaveBeenCalledTimes(5);
+    expect(next).toHaveBeenCalledTimes(5);
+  });
+
+  it("propagates exitFocusMode timeout instead of queueing the arrow behind a hung Escape", async () => {
+    jest.useFakeTimers();
+    try {
+      const { harness, next } = makeHarness({
+        hostEval: async () => JSON.stringify({ kind: "radio", key: "q2", value: "Just right", sameElement: false }),
+        perform: () => new Promise<void>(() => {}) // never resolves
+      });
+
+      const runPromise = harness.run("next");
+      // Attach rejection assertion before advancing timers so Node never flags an unhandled rejection.
+      const assertion = expect(runPromise).rejects.toThrow(NvdaCommandTimeoutError);
+      await jest.advanceTimersByTimeAsync(4_500);
+      await assertion;
+      expect(next).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

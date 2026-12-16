@@ -120,10 +120,15 @@ export const SURVEY_COMPLETE_TASK: TaskDefinition = {
       problems.push(`q1 (name) is ${JSON.stringify(response.q1 ?? null)}, expected "Ada Lovelace"`);
     }
     // q3 — checkbox group. The prompt says "at least one", so the assertion is
-    // the same shape: a non-empty array drawn from the seeded choices.
+    // the same shape: a non-empty array drawn exclusively from the seeded
+    // choices (`AGENT_SURVEY_JSON` in tests/e2e/a11yAgentSeeding.ts).
+    const seededTopics = new Set(["Graphs", "DP", "Systems"]);
     const q3 = Array.isArray(response.q3) ? response.q3 : [];
-    if (q3.length === 0) {
-      problems.push(`q3 (topics) is ${JSON.stringify(response.q3 ?? null)}, expected at least one topic`);
+    const invalidTopics = q3.filter((item) => typeof item !== "string" || !seededTopics.has(item));
+    if (q3.length === 0 || invalidTopics.length > 0) {
+      problems.push(
+        `q3 (topics) is ${JSON.stringify(response.q3 ?? null)}, expected at least one seeded topic (${[...seededTopics].join(", ")})`
+      );
     }
     // q4 — the prompt asks for "a short comment" without dictating its text, so
     // only its presence can be asserted.
