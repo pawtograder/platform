@@ -10,6 +10,7 @@ import { getStudentFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 export const ESCALATION_NOTE_MAX_LENGTH = 500;
 
 type QueueOrderFields = { escalation_count: number; created_at: string };
+type WaitingQueueRequest = QueueOrderFields & { id: number; status: string; help_queue: number };
 
 export function isEscalated(request: Pick<QueueOrderFields, "escalation_count">): boolean {
   return request.escalation_count > 0;
@@ -23,6 +24,66 @@ export function compareHelpRequestQueueOrder(a: QueueOrderFields, b: QueueOrderF
   const escalatedDiff = Number(isEscalated(b)) - Number(isEscalated(a));
   if (escalatedDiff !== 0) return escalatedDiff;
   return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
+}
+
+/**
+ * 1-based place among currently waiting (`open`) requests in the same queue, ordered by
+ * `compareHelpRequestQueueOrder`. Returns 0 when the request is not waiting (e.g. `in_progress`,
+ * `resolved`, or `closed`) or is absent from `requests`.
+ *
+ * Students only see public requests and their own private requests via RLS, so this count reflects
+ * visible waiting requests only. Both the displayed queue position and the turn alert use this
+ * helper so they always agree.
+ */
+export function getWaitingQueuePosition(
+  request: Pick<WaitingQueueRequest, "id" | "status" | "help_queue"> | null | undefined,
+  requests: readonly WaitingQueueRequest[]
+): number {
+  if (!request || request.status !== "open") return 0;
+  const waiting = requests
+    .filter((r) => r.help_queue === request.help_queue && r.status === "open")
+    .sort(compareHelpRequestQueueOrder);
+  const index = waiting.findIndex((r) => r.id === request.id);
+  return index >= 0 ? index + 1 : 0;
+}
+
+/**
+ * Computes 1-based waiting positions for all `open` requests in a single pass by grouping per
+ * queue and sorting each queue once (O(N log N) instead of O(N^2 log N)).
+ */
+export function getWaitingQueuePositionsById(requests: readonly WaitingQueueRequest[]): Map<number, number> {
+  const waitingByQueue = new Map<number, WaitingQueueRequest[]>();
+  for (const request of requests) {
+    if (request.status !== "open") continue;
+    const list = waitingByQueue.get(request.help_queue);
+    if (list) {
+      list.push(request);
+    } else {
+      waitingByQueue.set(request.help_queue, [request]);
+    }
+  }
+  const positions = new Map<number, number>();
+  for (const waiting of waitingByQueue.values()) {
+    waiting.sort(compareHelpRequestQueueOrder);
+    for (let i = 0; i < waiting.length; i += 1) {
+      positions.set(waiting[i].id, i + 1);
+    }
+  }
+  return positions;
+}
+
+/**
+ * Extracts the request id when the viewer is on the dedicated student request detail page
+ * (`/course/:courseId/office-hours/:queueId/:requestId`), which mounts its own turn and
+ * check-in alerts. Returns null on all other routes (including `/office-hours/request/:id`
+ * and `/manage/office-hours/request/:id`).
+ */
+export function parseOfficeHoursRequestPageId(pathname: string | null | undefined): number | null {
+  if (!pathname) return null;
+  const match = pathname.match(/^\/course\/[^/]+\/office-hours\/\d+\/(\d+)\/?$/);
+  if (!match) return null;
+  const id = Number(match[1]);
+  return Number.isSafeInteger(id) ? id : null;
 }
 
 /**
@@ -116,24 +177,75 @@ export function escalationBadgeLabel(escalationCount: number): string | null {
 /** HINT that answer_help_request_check_in sets when "not fixed" would give the student two open solo requests in one queue. */
 export const SOLO_REOPEN_CONFLICT_HINT = "help_request_solo_reopen_conflict";
 
+/** HINT that answer_help_request_check_in sets when the check-in was already answered or closed. */
+export const CHECK_IN_ALREADY_ANSWERED_HINT = "help_request_check_in_already_answered";
+
+/** HINT that answer_help_request_check_in sets when the check-in window expired before submission. */
+export const CHECK_IN_EXPIRED_HINT = "help_request_check_in_expired";
+
 /** Used only if the error arrives without the blocking request's id. */
 export const SOLO_REOPEN_CONFLICT_MESSAGE =
   "You already have another open request of your own in this queue. Finish or close it first, then answer this check-in again.";
+
+const LEGACY_CHECK_IN_STALE_RE =
+  /no longer waiting for a check-in|check-in has already been answered|check-in window has expired/i;
+
+function readErrorField(error: unknown, key: "code" | "hint" | "details" | "message"): string | undefined {
+  if (typeof error !== "object" || error === null || !(key in error)) return undefined;
+  const value = (error as Record<string, unknown>)[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+/**
+ * True when `answer_help_request_check_in` rejected the submission because another group member
+ * already answered, staff closed the ticket, or the check-in window lapsed. These are expected
+ * concurrency / timing outcomes — not app bugs — so the UI shows an info toast instead of a
+ * reportable error.
+ */
+export function isCheckInNoLongerPendingError(error: unknown): boolean {
+  const hint = readErrorField(error, "hint");
+  if (hint === CHECK_IN_ALREADY_ANSWERED_HINT || hint === CHECK_IN_EXPIRED_HINT) return true;
+  const code = readErrorField(error, "code");
+  const message = readErrorField(error, "message");
+  return code === "22023" && Boolean(message && LEGACY_CHECK_IN_STALE_RE.test(message));
+}
+
+export function isSoloReopenConflictError(error: unknown): boolean {
+  return readErrorField(error, "hint") === SOLO_REOPEN_CONFLICT_HINT;
+}
 
 /**
  * Student-facing text for a failed check-in answer. The solo-request conflict gets its own copy,
  * because the generic 23505 text says to refresh, and refreshing doesn't close the other request.
  * The blocker is a specific request (same queue and privacy, no other students), and the student
  * may have other open requests in the queue, so the copy names it as "Request #id", the label the
- * office hours header shows. Every other error goes through getStudentFacingErrorMessage.
+ * office hours header shows. Already-answered and expired check-in races get plain, non-alarmist
+ * copy. Every other error goes through getStudentFacingErrorMessage.
  */
 export function checkInErrorMessage(error: unknown): string {
-  if (typeof error === "object" && error !== null && (error as { hint?: unknown }).hint === SOLO_REOPEN_CONFLICT_HINT) {
-    const details = (error as { details?: unknown }).details;
-    if (typeof details === "string" && /^\d+$/.test(details)) {
+  const hint = readErrorField(error, "hint");
+  const details = readErrorField(error, "details");
+
+  if (hint === SOLO_REOPEN_CONFLICT_HINT) {
+    if (details && /^\d+$/.test(details)) {
       return `Your Request #${details} is still open in this queue. Finish or close it first, then answer this check-in again.`;
     }
     return SOLO_REOPEN_CONFLICT_MESSAGE;
+  }
+  if (hint === CHECK_IN_EXPIRED_HINT) {
+    return "This check-in window has expired, so your request stays resolved.";
+  }
+  if (hint === CHECK_IN_ALREADY_ANSWERED_HINT) {
+    if (details === "closed") {
+      return "Course staff already closed this request.";
+    }
+    if (details === "group") {
+      return "A group member already answered this check-in.";
+    }
+    return "This check-in was already answered.";
+  }
+  if (isCheckInNoLongerPendingError(error)) {
+    return "This check-in was already answered or has expired.";
   }
   return getStudentFacingErrorMessage(error);
 }
