@@ -282,3 +282,138 @@ Deno.test(
     assertEquals(normal.state[0].data.cleanup_lease_id, undefined);
   }
 );
+
+Deno.test(
+  "withEmptySubmissionCleanupLease: retries transient release errors, surfaces persistent failure without masking callback errors, and ignores ownership change",
+  async () => {
+    function makeReleaseClient(opts: {
+      rows: { id: string; submission_id: number; data: Record<string, unknown> }[];
+      failReleaseAttempts?: number;
+    }) {
+      const state = opts.rows.map((r) => ({ ...r, data: { ...r.data } }));
+      let updateCalls = 0;
+      let releaseAttempts = 0;
+      const client = {
+        from(table: string) {
+          if (table === "submission_files") {
+            const q = {
+              select: () => q,
+              eq: () => q,
+              limit: () => Promise.resolve({ data: [{ id: 1 }], error: null })
+            };
+            return q;
+          }
+          if (table !== "workflow_run_error") throw new Error(`unexpected table ${table}`);
+          let mode: "select" | "update" = "select";
+          let patch: Record<string, unknown> = {};
+          const eqFilters: [string, unknown][] = [];
+          const isFilters: [string, unknown][] = [];
+          const matchRow = (r: { id: string; submission_id: number; data: Record<string, unknown> }) => {
+            for (const [col, val] of eqFilters) {
+              if (col.startsWith("data->>")) {
+                if (r.data[col.slice("data->>".length)] !== val) return false;
+              } else if ((r as Record<string, unknown>)[col] !== val) return false;
+            }
+            for (const [col, val] of isFilters) {
+              if (col.startsWith("data->>")) {
+                const k = col.slice("data->>".length);
+                if (val === null && r.data[k] !== undefined && r.data[k] !== null) return false;
+              }
+            }
+            return true;
+          };
+          const q = {
+            select() {
+              if (mode === "update") {
+                updateCalls++;
+                const isRelease = updateCalls > 1;
+                if (isRelease) {
+                  releaseAttempts++;
+                  if (opts.failReleaseAttempts && releaseAttempts <= opts.failReleaseAttempts) {
+                    return Promise.resolve({ data: null, error: { message: "transient db blip" } });
+                  }
+                }
+                const matched = state.filter(matchRow);
+                for (const r of matched) Object.assign(r, patch);
+                return Promise.resolve({ data: matched.map((r) => ({ id: r.id })), error: null });
+              }
+              return q;
+            },
+            update(p: Record<string, unknown>) {
+              mode = "update";
+              patch = p;
+              return q;
+            },
+            eq(col: string, val: unknown) {
+              eqFilters.push([col, val]);
+              return q;
+            },
+            is(col: string, val: unknown) {
+              isFilters.push([col, val]);
+              return q;
+            },
+            then(resolve: (v: { data: unknown[]; error: null }) => void) {
+              return Promise.resolve({ data: state.filter(matchRow), error: null }).then(resolve);
+            }
+          };
+          return q;
+        }
+      };
+      // deno-lint-ignore no-explicit-any
+      return { client: client as any, state, getReleaseAttempts: () => releaseAttempts };
+    }
+
+    // 1. Transient release failure succeeds on retry while lease ID still matches.
+    const transient = makeReleaseClient({
+      rows: [{ id: "err-1", submission_id: 99, data: { error_type: "empty_submission" } }],
+      failReleaseAttempts: 2
+    });
+    const resTransient = await withEmptySubmissionCleanupLease(transient.client, 99, () => Promise.resolve("ok"));
+    assertEquals(resTransient, { ran: true, value: "ok" });
+    assertEquals(transient.getReleaseAttempts(), 3);
+    assertEquals(transient.state[0].data.cleanup_lease_id, undefined);
+
+    // 2. Persistent release failure surfaces error instead of silently returning { ran: true }.
+    const persistent = makeReleaseClient({
+      rows: [{ id: "err-1", submission_id: 99, data: { error_type: "empty_submission" } }],
+      failReleaseAttempts: 10
+    });
+    await assertRejects(
+      () => withEmptySubmissionCleanupLease(persistent.client, 99, () => Promise.resolve("ok")),
+      Error,
+      "transient db blip"
+    );
+    assertEquals(persistent.getReleaseAttempts(), 3);
+
+    // 3. Persistent release failure never masks an error thrown by the callback.
+    const maskedCheck = makeReleaseClient({
+      rows: [{ id: "err-1", submission_id: 99, data: { error_type: "empty_submission" } }],
+      failReleaseAttempts: 10
+    });
+    await assertRejects(
+      () =>
+        withEmptySubmissionCleanupLease(maskedCheck.client, 99, () => {
+          return Promise.reject(new Error("callback boom"));
+        }),
+      Error,
+      "callback boom"
+    );
+    assertEquals(maskedCheck.getReleaseAttempts(), 3);
+
+    // 4. Zero-row release after ownership changed is a no-op and never clears the new owner's lease.
+    const stolen = makeReleaseClient({
+      rows: [{ id: "err-1", submission_id: 99, data: { error_type: "empty_submission" } }]
+    });
+    const resStolen = await withEmptySubmissionCleanupLease(stolen.client, 99, () => {
+      // Simulate another holder replacing the lease before this callback finishes.
+      stolen.state[0].data = {
+        error_type: "empty_submission",
+        cleanup_lease_id: "new-owner-lease",
+        cleanup_leased_at: new Date().toISOString()
+      };
+      return Promise.resolve("done");
+    });
+    assertEquals(resStolen, { ran: true, value: "done" });
+    assertEquals(stolen.state[0].data.cleanup_lease_id, "new-owner-lease");
+  }
+);

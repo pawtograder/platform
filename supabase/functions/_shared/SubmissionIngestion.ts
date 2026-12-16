@@ -340,6 +340,12 @@ export type IngestScope = {
    * files written by a successor under the same submission id and paths.
    */
   canRollback?: () => Promise<boolean>;
+  /**
+   * Optional unique attempt identifier (e.g. a recovery claim's `runId`). When set, binary storage
+   * objects are isolated under `.../files/attempts/<id>/...` and uploaded with `upsert: false`, so
+   * a stale worker can neither overwrite nor roll back a successor's binary blobs.
+   */
+  storageAttemptId?: string;
   scope?: Sentry.Scope;
 };
 
@@ -390,6 +396,8 @@ export async function downloadForgejoSubmissionZip(
 export type IngestResult = {
   combinedHash: string;
   isEmpty: boolean | null;
+  createdFileIds: number[];
+  createdStorageKeys: string[];
 };
 
 /**
@@ -565,6 +573,7 @@ export async function ingestSubmissionFilesFromZip(params: IngestFromZipParams):
     emptyHashFilter,
     onBeforeFileWrite,
     canRollback,
+    storageAttemptId,
     scope
   } = params;
 
@@ -596,15 +605,18 @@ export async function ingestSubmissionFilesFromZip(params: IngestFromZipParams):
   });
 
   const storageProfileKey = profileId || groupId;
+  const attemptSegment = storageAttemptId ? sanitizeSegmentForSupabaseStorage(storageAttemptId) : null;
   const file_hashes: Record<string, string> = {};
   const usedBinaryStorageRelPaths = new Set<string>();
 
   // One in-flight file buffer at a time (zipball is already fully buffered).
   //
-  // Track the storage objects and DB rows created so far so we can roll them back if any later
-  // file fails. Without this, a failure on file N leaves a partial submission_files set (and
-  // orphaned storage blobs) attached to the submission while the caller surfaces only an error.
+  // Track the storage objects and DB row IDs created so far so we can roll them back if any later
+  // file fails. Scoping DB rollback to the exact row IDs created by this attempt (and storage
+  // objects to `storageAttemptId` when set) ensures even a stale worker cannot delete rows or
+  // blobs published by a successor.
   const createdStorageKeys: string[] = [];
+  const createdFileIds: number[] = [];
   const createdFileNames: string[] = [];
   try {
     for (const zipEntry of files) {
@@ -632,49 +644,61 @@ export async function ingestSubmissionFilesFromZip(params: IngestFromZipParams):
 
         const ext = getFileExtension(logicalPath);
         const mimeType = MIME_TYPES[ext] || "application/octet-stream";
-        const storageKey = `classes/${classId}/profiles/${storageProfileKey}/submissions/${submissionId}/files/${storageRelPath}`;
+        const storageKey = attemptSegment
+          ? `classes/${classId}/profiles/${storageProfileKey}/submissions/${submissionId}/files/attempts/${attemptSegment}/${storageRelPath}`
+          : `classes/${classId}/profiles/${storageProfileKey}/submissions/${submissionId}/files/${storageRelPath}`;
 
         const { error: storageError } = await adminSupabase.storage
           .from("submission-files")
-          .upload(storageKey, contents, { contentType: mimeType, upsert: true });
+          .upload(storageKey, contents, { contentType: mimeType, upsert: !attemptSegment });
         if (storageError) {
           Sentry.captureException(storageError, scope);
           throw new Error(`Failed to upload binary file "${logicalPath}" to storage: ${storageError.message}`);
         }
         createdStorageKeys.push(storageKey);
 
-        const { error: dbError } = await adminSupabase.from("submission_files").insert({
-          submission_id: submissionId,
-          name: logicalPath,
-          profile_id: profileId,
-          assignment_group_id: groupId,
-          contents: null,
-          class_id: classId,
-          is_binary: true,
-          file_size: contents.length,
-          mime_type: mimeType,
-          storage_key: storageKey
-        });
+        const { data: insertedBin, error: dbError } = await adminSupabase
+          .from("submission_files")
+          .insert({
+            submission_id: submissionId,
+            name: logicalPath,
+            profile_id: profileId,
+            assignment_group_id: groupId,
+            contents: null,
+            class_id: classId,
+            is_binary: true,
+            file_size: contents.length,
+            mime_type: mimeType,
+            storage_key: storageKey
+          })
+          .select("id");
         if (dbError) {
           Sentry.captureException(dbError, scope);
           throw new Error(`Failed to insert binary file record for "${logicalPath}": ${dbError.message}`);
         }
+        const binId = insertedBin?.[0]?.id;
+        if (typeof binId === "number") createdFileIds.push(binId);
         createdFileNames.push(logicalPath);
       } else {
-        const { error: textFileError } = await adminSupabase.from("submission_files").insert({
-          submission_id: submissionId,
-          name,
-          profile_id: profileId,
-          assignment_group_id: groupId,
-          contents: contents.toString("utf-8"),
-          class_id: classId,
-          is_binary: false,
-          file_size: contents.length
-        });
+        const { data: insertedText, error: textFileError } = await adminSupabase
+          .from("submission_files")
+          .insert({
+            submission_id: submissionId,
+            name,
+            profile_id: profileId,
+            assignment_group_id: groupId,
+            contents: contents.toString("utf-8"),
+            class_id: classId,
+            is_binary: false,
+            file_size: contents.length
+          })
+          .select("id");
         if (textFileError) {
           Sentry.captureException(textFileError, scope);
           throw new Error(`Failed to insert text submission file "${name}": ${textFileError.message}`);
         }
+        const textId = insertedText?.[0]?.id;
+        if (typeof textId === "number") createdFileIds.push(textId);
         createdFileNames.push(name);
       }
     }
@@ -690,20 +714,35 @@ export async function ingestSubmissionFilesFromZip(params: IngestFromZipParams):
     }
     // Best-effort rollback of everything written so far, then re-throw the original error so the
     // caller still sees the failure — but without a half-written submission_files set left behind.
-    if (createdStorageKeys.length > 0) {
-      const { error: removeError } = await adminSupabase.storage.from("submission-files").remove(createdStorageKeys);
+    for (let i = 0; i < createdStorageKeys.length; i += 1000) {
+      const { error: removeError } = await adminSupabase.storage
+        .from("submission-files")
+        .remove(createdStorageKeys.slice(i, i + 1000));
       if (removeError) {
         Sentry.captureException(removeError, scope);
       }
     }
-    if (createdFileNames.length > 0) {
-      const { error: deleteError } = await adminSupabase
-        .from("submission_files")
-        .delete()
-        .eq("submission_id", submissionId)
-        .in("name", createdFileNames);
-      if (deleteError) {
-        Sentry.captureException(deleteError, scope);
+    if (createdFileIds.length > 0) {
+      for (let i = 0; i < createdFileIds.length; i += 100) {
+        const { error: deleteError } = await adminSupabase
+          .from("submission_files")
+          .delete()
+          .eq("submission_id", submissionId)
+          .in("id", createdFileIds.slice(i, i + 100));
+        if (deleteError) {
+          Sentry.captureException(deleteError, scope);
+        }
+      }
+    } else if (createdFileNames.length > 0) {
+      for (let i = 0; i < createdFileNames.length; i += 100) {
+        const { error: deleteError } = await adminSupabase
+          .from("submission_files")
+          .delete()
+          .eq("submission_id", submissionId)
+          .in("name", createdFileNames.slice(i, i + 100));
+        if (deleteError) {
+          Sentry.captureException(deleteError, scope);
+        }
       }
     }
     throw err;
@@ -763,7 +802,7 @@ export async function ingestSubmissionFilesFromZip(params: IngestFromZipParams):
     }
   }
 
-  return { combinedHash, isEmpty };
+  return { combinedHash, isEmpty, createdFileIds, createdStorageKeys };
 }
 
 /**

@@ -80,6 +80,16 @@ type FakeErrorRow = {
   data: Record<string, unknown>;
 };
 
+type FakeAuditRow = {
+  id: number;
+  created_at: string;
+  class_id: number;
+  user_id: string | null;
+  table: string;
+  old: Record<string, unknown> | null;
+  new: Record<string, unknown> | null;
+};
+
 type RpcCall = {
   fn: string;
   args: Record<string, unknown>;
@@ -88,6 +98,7 @@ type RpcCall = {
 function makeFakeSupabase(opts: {
   submissions: FakeSubmissionRow[];
   errors?: FakeErrorRow[];
+  auditRows?: FakeAuditRow[];
   submissionFiles?: {
     id: number;
     submission_id: number;
@@ -99,7 +110,7 @@ function makeFakeSupabase(opts: {
   failHandoutLookup?: boolean;
   failSecondFileInsert?: (onBeforeFail?: () => void) => boolean;
   onSecondFileInsertFail?: () => void;
-  failNextMarkerUpdate?: () => void;
+  failNextMarkerUpdate?: () => { error?: { message: string } } | void;
   groupMemberships?: { assignment_id: number; profile_id: string; assignment_group_id: number }[];
   promoteHandler?: (args: { p_submission_id: number; p_expected_active_submission_id?: number }) => {
     data: string | null;
@@ -109,19 +120,68 @@ function makeFakeSupabase(opts: {
 }) {
   const submissions = opts.submissions.map((s) => ({ ...s }));
   const errors = (opts.errors ?? []).map((e) => ({ is_private: false, ...e, data: { ...e.data } }));
+  const auditRows: FakeAuditRow[] = (opts.auditRows ?? []).map((a) => ({ ...a }));
   const handoutHashes = opts.handoutHashes ?? new Set<string>();
   const groupMemberships = opts.groupMemberships ?? [];
   const submissionFiles = (opts.submissionFiles ?? []).map((f) => ({ ...f }));
+  const storageUploads: { key: string; upsert?: boolean }[] = [];
+  const storageRemoved: string[] = [];
   const rpcCalls: RpcCall[] = [];
   const operationLog: string[] = [];
   let nextFileId = submissionFiles.reduce((max, f) => Math.max(max, f.id), 0) + 1;
+  let nextAuditId = auditRows.reduce((max, a) => Math.max(max, a.id), 0) + 1;
+  let auditClockMs = Date.parse("2026-12-16T12:00:00.000Z");
   let fileInsertCount = 0;
+
+  function recordSubmissionAudit(
+    oldRow: FakeSubmissionRow,
+    newRow: FakeSubmissionRow,
+    userId: string | null = null
+  ): FakeAuditRow {
+    auditClockMs += 1000;
+    const row: FakeAuditRow = {
+      id: nextAuditId++,
+      created_at: new Date(auditClockMs).toISOString(),
+      class_id: newRow.class_id,
+      user_id: userId,
+      table: "submissions",
+      old: { ...oldRow },
+      new: { ...newRow }
+    };
+    auditRows.push(row);
+    return row;
+  }
+
+  function simulateStaffActivation(submissionId: number, staffUserId = "staff-user-1") {
+    const target = submissions.find((s) => s.id === submissionId);
+    if (!target) throw new Error(`Submission ${submissionId} not found`);
+    for (const s of submissions) {
+      if (
+        s.assignment_id === target.assignment_id &&
+        s.is_active &&
+        s.id !== target.id &&
+        (target.assignment_group_id !== null
+          ? s.assignment_group_id === target.assignment_group_id
+          : s.assignment_group_id === null && s.profile_id === target.profile_id)
+      ) {
+        const before = { ...s };
+        s.is_active = false;
+        recordSubmissionAudit(before, s, staffUserId);
+      }
+    }
+    const beforeTarget = { ...target };
+    target.is_active = true;
+    recordSubmissionAudit(beforeTarget, target, staffUserId);
+  }
 
   function matchesGeneric(
     row: Record<string, unknown>,
     eqFilters: [string, unknown][],
     isFilters: [string, unknown][],
-    inFilters: [string, unknown[]][]
+    inFilters: [string, unknown[]][],
+    gtFilters: [string, number][] = [],
+    gteFilters: [string, string][] = [],
+    notNullCols: string[] = []
   ): boolean {
     for (const [col, val] of eqFilters) {
       if (col.includes("->>")) {
@@ -144,6 +204,15 @@ function makeFakeSupabase(opts: {
     for (const [col, vals] of inFilters) {
       if (!vals.includes(row[col])) return false;
     }
+    for (const [col, val] of gtFilters) {
+      if (typeof row[col] !== "number" || (row[col] as number) <= val) return false;
+    }
+    for (const [col, val] of gteFilters) {
+      if (typeof row[col] !== "string" || (row[col] as string) < val) return false;
+    }
+    for (const col of notNullCols) {
+      if (row[col] === null || row[col] === undefined) return false;
+    }
     return true;
   }
 
@@ -151,8 +220,14 @@ function makeFakeSupabase(opts: {
     storage: {
       from() {
         return {
-          upload: () => Promise.resolve({ error: null }),
-          remove: () => Promise.resolve({ error: null })
+          upload: (key: string, _contents: unknown, uploadOpts?: { upsert?: boolean }) => {
+            storageUploads.push({ key, upsert: uploadOpts?.upsert });
+            return Promise.resolve({ error: null });
+          },
+          remove: (keys: string[]) => {
+            storageRemoved.push(...keys);
+            return Promise.resolve({ error: null });
+          }
         };
       }
     },
@@ -188,8 +263,14 @@ function makeFakeSupabase(opts: {
       if (expectedId !== undefined && activeOther && activeOther.id !== expectedId) {
         return Promise.resolve({ data: "superseded", error: null });
       }
-      if (activeOther) activeOther.is_active = false;
+      if (activeOther) {
+        const beforeOther = { ...activeOther };
+        activeOther.is_active = false;
+        recordSubmissionAudit(beforeOther, activeOther, null);
+      }
+      const beforeTarget = { ...target };
       target.is_active = true;
+      recordSubmissionAudit(beforeTarget, target, null);
       return Promise.resolve({ data: "promoted", error: null });
     },
     from(table: string) {
@@ -260,17 +341,26 @@ function makeFakeSupabase(opts: {
             fileInsertCount++;
             if (fileInsertCount === 2 && opts.failSecondFileInsert?.()) {
               opts.onSecondFileInsertFail?.();
-              return Promise.resolve({ error: { message: "transient DB insert error" } });
+              return {
+                select: () => Promise.resolve({ data: null, error: { message: "transient DB insert error" } }),
+                then: (resolve: (v: { data: null; error: { message: string } }) => void) =>
+                  Promise.resolve({ data: null, error: { message: "transient DB insert error" } }).then(resolve)
+              };
             }
             operationLog.push(`insert_file:${row.submission_id}:${row.name}`);
+            const id = nextFileId++;
             submissionFiles.push({
-              id: nextFileId++,
+              id,
               submission_id: row.submission_id,
               name: row.name,
               is_binary: row.is_binary,
               storage_key: row.storage_key ?? null
             });
-            return Promise.resolve({ error: null });
+            return {
+              select: () => Promise.resolve({ data: [{ id }], error: null }),
+              then: (resolve: (v: { data: { id: number }[]; error: null }) => void) =>
+                Promise.resolve({ data: [{ id }], error: null }).then(resolve)
+            };
           },
           eq(col: string, val: unknown) {
             filters[col] = val;
@@ -297,6 +387,8 @@ function makeFakeSupabase(opts: {
               for (let i = submissionFiles.length - 1; i >= 0; i--) {
                 const f = submissionFiles[i];
                 if (filters.submission_id !== undefined && f.submission_id !== filters.submission_id) continue;
+                const inIds = filters["in:id"] as number[] | undefined;
+                if (inIds && !inIds.includes(f.id)) continue;
                 const inNames = filters["in:name"] as string[] | undefined;
                 if (inNames && !inNames.includes(f.name)) continue;
                 submissionFiles.splice(i, 1);
@@ -315,7 +407,10 @@ function makeFakeSupabase(opts: {
         const isFilters: [string, unknown][] = [];
         const inFilters: [string, unknown[]][] = [];
         const applyUpdate = () => {
-          opts.failNextMarkerUpdate?.();
+          const override = opts.failNextMarkerUpdate?.();
+          if (override?.error) {
+            return { matched: [] as FakeErrorRow[], error: override.error };
+          }
           const matched = errors.filter((e) =>
             matchesGeneric(e as unknown as Record<string, unknown>, eqFilters, isFilters, inFilters)
           );
@@ -325,12 +420,13 @@ function makeFakeSupabase(opts: {
               `update_marker:${row.submission_id}:${(row.data as { error_type?: string }).error_type}:private=${row.is_private}`
             );
           }
-          return matched;
+          return { matched, error: null as { message: string } | null };
         };
         const q = {
           select() {
             if (mode === "update") {
-              const matched = applyUpdate();
+              const { matched, error } = applyUpdate();
+              if (error) return Promise.resolve({ data: null, error });
               return Promise.resolve({ data: matched.map((r) => ({ id: r.id })), error: null });
             }
             mode = "select";
@@ -374,8 +470,8 @@ function makeFakeSupabase(opts: {
           },
           then(resolve: (v: { error: { message: string } | null }) => void) {
             if (mode === "update") {
-              applyUpdate();
-              return Promise.resolve({ error: null }).then(resolve);
+              const { error } = applyUpdate();
+              return Promise.resolve({ error }).then(resolve);
             }
             if (mode === "delete") {
               const inIds = inFilters.find(([c]) => c === "submission_id")?.[1] as number[] | undefined;
@@ -409,7 +505,9 @@ function makeFakeSupabase(opts: {
             matchesGeneric(s as unknown as Record<string, unknown>, eqFilters, isFilters, [])
           );
           for (const row of matched) {
+            const before = { ...row };
             Object.assign(row, patch);
+            recordSubmissionAudit(before, row, null);
             operationLog.push(`update_sub:${row.id}:${JSON.stringify(patch)}`);
           }
           return matched;
@@ -463,6 +561,87 @@ function makeFakeSupabase(opts: {
         return q;
       }
 
+      if (table === "audit") {
+        const eqFilters: [string, unknown][] = [];
+        const isFilters: [string, unknown][] = [];
+        const gtFilters: [string, number][] = [];
+        const gteFilters: [string, string][] = [];
+        const notNullCols: string[] = [];
+        const orders: { col: string; ascending: boolean }[] = [];
+        const q = {
+          select() {
+            return q;
+          },
+          eq(col: string, val: unknown) {
+            eqFilters.push([col, val]);
+            return q;
+          },
+          gt(col: string, val: number) {
+            gtFilters.push([col, val]);
+            return q;
+          },
+          gte(col: string, val: string) {
+            gteFilters.push([col, val]);
+            return q;
+          },
+          not(col: string, op: string, val: unknown) {
+            if (op === "is" && val === null) notNullCols.push(col);
+            return q;
+          },
+          order(col: string, o?: { ascending?: boolean }) {
+            orders.push({ col, ascending: o?.ascending ?? true });
+            return q;
+          },
+          limit(n: number) {
+            const rows = auditRows
+              .filter((a) =>
+                matchesGeneric(
+                  a as unknown as Record<string, unknown>,
+                  eqFilters,
+                  isFilters,
+                  [],
+                  gtFilters,
+                  gteFilters,
+                  notNullCols
+                )
+              )
+              .sort((a, b) => {
+                for (const { col, ascending } of orders) {
+                  const av = (a as Record<string, unknown>)[col] as number | string;
+                  const bv = (b as Record<string, unknown>)[col] as number | string;
+                  if (av !== bv) return ascending ? (av < bv ? -1 : 1) : av < bv ? 1 : -1;
+                }
+                return 0;
+              });
+            return Promise.resolve({ data: rows.slice(0, n), error: null });
+          },
+          range(from: number, to: number) {
+            const rows = auditRows
+              .filter((a) =>
+                matchesGeneric(
+                  a as unknown as Record<string, unknown>,
+                  eqFilters,
+                  isFilters,
+                  [],
+                  gtFilters,
+                  gteFilters,
+                  notNullCols
+                )
+              )
+              .sort((a, b) => {
+                for (const { col, ascending } of orders) {
+                  const av = (a as Record<string, unknown>)[col] as number | string;
+                  const bv = (b as Record<string, unknown>)[col] as number | string;
+                  if (av !== bv) return ascending ? (av < bv ? -1 : 1) : av < bv ? 1 : -1;
+                }
+                return 0;
+              });
+            return Promise.resolve({ data: rows.slice(from, to + 1), error: null });
+          }
+        };
+        return q;
+      }
+
       throw new Error(`Unexpected table ${table}`);
     }
   };
@@ -472,9 +651,14 @@ function makeFakeSupabase(opts: {
     client: client as any,
     submissions,
     errors,
+    auditRows,
     submissionFiles,
+    storageUploads,
+    storageRemoved,
     rpcCalls,
-    operationLog
+    operationLog,
+    recordSubmissionAudit,
+    simulateStaffActivation
   };
 }
 
@@ -1239,7 +1423,19 @@ Deno.test("reconcileActive: respects superseded status and skips inactive ingest
   const fake = makeFakeSupabase({
     submissions: [pendingNewer, recovered],
     errors: [{ id: "err-1", submission_id: 502, data: { error_type: "empty_submission" } }],
-    promoteHandler: () => ({ data: "superseded", error: null })
+    promoteHandler: () => {
+      // Simulate a different accepted push winning the active slot concurrently.
+      fake.submissions.push({
+        ...recovered,
+        id: 504,
+        sha: "ddddddd444444",
+        ordinal: 4,
+        is_active: true,
+        is_empty_submission: false,
+        ingestion_pending: false
+      });
+      return { data: "superseded", error: null };
+    }
   });
   const zipBuf = await makeZip({ "src/main.ts": "export const ok = true;\n" });
   const tally = emptyTally();
@@ -1972,5 +2168,1127 @@ Deno.test(
     // Because `stillOwnsRecoveryClaim` returned false, rollback skipped deleting `src/a.ts`!
     assertEquals(fake.submissionFiles.length, 1);
     assertEquals(fake.submissionFiles[0].name, "src/a.ts");
+  }
+);
+
+Deno.test(
+  "reconcileActive: defers when superseded push was rejected and restored expectedActiveId, but preserves a different accepted push",
+  async () => {
+    const subA: FakeSubmissionRow = {
+      id: 901,
+      class_id: 1,
+      assignment_id: 7,
+      profile_id: "p-1",
+      assignment_group_id: null,
+      repository: "org/repo",
+      sha: "1111111abcdef",
+      ordinal: 1,
+      is_active: true,
+      is_not_graded: false,
+      is_empty_submission: false,
+      ingestion_pending: false,
+      created_at: "2026-09-30T00:00:00Z"
+    };
+    const subB: FakeSubmissionRow = {
+      ...subA,
+      id: 902,
+      sha: "2222222abcdef",
+      ordinal: 2,
+      is_active: false,
+      is_empty_submission: false
+    };
+
+    // Case 1: RPC returns 'superseded' because in-flight push C temporarily took the slot, then C
+    // was rejected and restored A (`active.id === expectedActiveId`, `ingestion_pending = false`)
+    // before the follow-up probe. Must DEFER (keep marker) so a retry promotes B!
+    let transientSupersedeOnce = true;
+    const fakeRestored = makeFakeSupabase({
+      submissions: [subA, subB],
+      errors: [
+        {
+          id: "err-902",
+          submission_id: 902,
+          is_private: true,
+          data: { error_type: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE, displaced_submission_id: 901 }
+        }
+      ],
+      promoteHandler: ({ p_submission_id, p_expected_active_submission_id }) => {
+        if (transientSupersedeOnce) {
+          transientSupersedeOnce = false;
+          // Push C was rejected and restored A before the follow-up probe runs (user_id = null).
+          const a = fakeRestored.submissions.find((s) => s.id === 901)!;
+          fakeRestored.recordSubmissionAudit({ ...a, is_active: false }, { ...a, is_active: true }, null);
+          return { data: "superseded", error: null };
+        }
+        assertEquals(p_submission_id, 902);
+        assertEquals(p_expected_active_submission_id, 901);
+        fakeRestored.submissions.find((s) => s.id === 901)!.is_active = false;
+        fakeRestored.submissions.find((s) => s.id === 902)!.is_active = true;
+        return { data: "promoted", error: null };
+      }
+    });
+
+    const tally1 = emptyTally();
+    const markerInfo1 = new Map<number, CandidateMarkerInfo>([
+      [902, { state: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE, reconciliationCompleted: false }]
+    ]);
+    await processSubmitter(
+      fakeRestored.client,
+      [subB],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set(),
+        apply: true,
+        cloneRepo: () => Promise.reject(new Error("must not clone"))
+      },
+      tally1,
+      markerInfo1
+    );
+    // Deferred: marker retained and unreconciled!
+    assertEquals(tally1.error, 1);
+    assertEquals(fakeRestored.errors.length, 1);
+    assertEquals(fakeRestored.errors[0].data.reconciliation_completed, undefined);
+    assertEquals(fakeRestored.submissions.find((s) => s.id === 901)?.is_active, true);
+
+    // Retry promotes B cleanly and removes the marker!
+    const tally1Retry = emptyTally();
+    const markerInfo1Retry = new Map<number, CandidateMarkerInfo>([
+      [
+        902,
+        {
+          state: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE,
+          reconciliationCompleted: false,
+          expectedActiveSubmissionId: 901
+        }
+      ]
+    ]);
+    await processSubmitter(
+      fakeRestored.client,
+      [subB],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set(),
+        apply: true,
+        cloneRepo: () => Promise.reject(new Error("must not clone"))
+      },
+      tally1Retry,
+      markerInfo1Retry
+    );
+    assertEquals(tally1Retry.error, 0);
+    assertEquals(fakeRestored.submissions.find((s) => s.id === 902)?.is_active, true);
+    assertEquals(fakeRestored.errors.length, 0);
+
+    // Case 2: RPC returns 'superseded' and a DIFFERENT accepted push C won the slot concurrently
+    // (`active.id === 903 !== expectedActiveId`). Must preserve C and remove B's marker.
+    const subC: FakeSubmissionRow = {
+      ...subA,
+      id: 903,
+      sha: "3333333abcdef",
+      ordinal: 3,
+      is_active: true
+    };
+    const fakeAccepted = makeFakeSupabase({
+      submissions: [subA, subB],
+      errors: [
+        {
+          id: "err-902",
+          submission_id: 902,
+          is_private: true,
+          data: { error_type: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE, displaced_submission_id: 901 }
+        }
+      ],
+      promoteHandler: () => {
+        fakeAccepted.submissions.find((s) => s.id === 901)!.is_active = false;
+        fakeAccepted.submissions.push({ ...subC });
+        return { data: "superseded", error: null };
+      }
+    });
+    const tally2 = emptyTally();
+    await processSubmitter(
+      fakeAccepted.client,
+      [subB],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set(),
+        apply: true,
+        cloneRepo: () => Promise.reject(new Error("must not clone"))
+      },
+      tally2,
+      new Map([[902, { state: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE, reconciliationCompleted: false }]])
+    );
+    assertEquals(tally2.error, 0);
+    assertEquals(fakeAccepted.submissions.find((s) => s.id === 903)?.is_active, true);
+    assertEquals(fakeAccepted.errors.length, 0);
+  }
+);
+
+Deno.test(
+  "processSubmitter: multi-pass recovery advances B -> C while still preserving intervening staff selections",
+  async () => {
+    const subA: FakeSubmissionRow = {
+      id: 911,
+      class_id: 1,
+      assignment_id: 7,
+      profile_id: "p-1",
+      assignment_group_id: null,
+      repository: "org/repo",
+      sha: "aaaaaaa111111",
+      ordinal: 1,
+      is_active: true,
+      is_not_graded: false,
+      is_empty_submission: false,
+      ingestion_pending: false,
+      created_at: "2026-09-30T00:00:00Z"
+    };
+    const subB: FakeSubmissionRow = {
+      ...subA,
+      id: 912,
+      sha: "bbbbbbb222222",
+      ordinal: 2,
+      is_active: false,
+      is_empty_submission: true
+    };
+    const subC: FakeSubmissionRow = {
+      ...subA,
+      id: 913,
+      sha: "ccccccc333333",
+      ordinal: 3,
+      is_active: false,
+      is_empty_submission: true
+    };
+    const zipB = await makeZip({ "src/main.ts": "export const b = 2;\n" });
+    const zipC = await makeZip({ "src/main.ts": "export const c = 3;\n", "src/extra.py": "x = 3\n" });
+    const hashCUnderPass1Globs = combinedHash({
+      "src/main.ts": sha256Hex(Buffer.from("export const c = 3;\n", "utf-8"))
+    });
+
+    // Sub-case 1: Pass 1 recovers B (C still matches handout under Pass 1 globs), then Pass 2
+    // fixes globs and recovers C -> C advances over Pass 1's recovery-made activation of B!
+    const fakeMulti = makeFakeSupabase({
+      submissions: [subA, subB, subC],
+      errors: [
+        { id: "err-912", submission_id: 912, data: { error_type: "empty_submission", displaced_submission_id: 911 } },
+        { id: "err-913", submission_id: 913, data: { error_type: "empty_submission", displaced_submission_id: 911 } }
+      ],
+      handoutHashes: new Set([hashCUnderPass1Globs])
+    });
+    const tallyPass1 = emptyTally();
+    await processSubmitter(
+      fakeMulti.client,
+      [subB, subC],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set([hashCUnderPass1Globs]),
+        apply: true,
+        cloneRepo: (_repo, sha) => Promise.resolve(sha === subB.sha ? zipB : zipC)
+      },
+      tallyPass1
+    );
+    assertEquals(tallyPass1.recovered, 1);
+    assertEquals(tallyPass1.still_empty, 1);
+    assertEquals(fakeMulti.submissions.find((s) => s.id === 912)?.is_active, true);
+    // C's marker kept its original displaced_submission_id (911) and gained recovery_baseline_active_id (912).
+    assertEquals(fakeMulti.errors.length, 1);
+    assertEquals(fakeMulti.errors[0].data.displaced_submission_id, 911);
+    assertEquals(fakeMulti.errors[0].data.recovery_baseline_active_id, 912);
+
+    // Pass 2: config fixed to include .py -> C no longer matches handout and advances active B -> C!
+    const tallyPass2 = emptyTally();
+    await processSubmitter(
+      fakeMulti.client,
+      [subC],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts") || p.endsWith(".py"),
+        handoutHashes: new Set(),
+        apply: true,
+        cloneRepo: () => Promise.resolve(zipC)
+      },
+      tallyPass2
+    );
+    assertEquals(tallyPass2.recovered, 1);
+    assertEquals(tallyPass2.error, 0);
+    assertEquals(fakeMulti.submissions.find((s) => s.id === 913)?.is_active, true);
+    assertEquals(fakeMulti.submissions.find((s) => s.id === 912)?.is_active, false);
+    assertEquals(fakeMulti.errors.length, 0);
+
+    // Sub-case 2: Pass 1 activates B, then staff manually selects A before Pass 2 recovers C ->
+    // Pass 2 MUST preserve staff's selection of A!
+    const fakeStaffOverride = makeFakeSupabase({
+      submissions: [subA, subB, subC],
+      errors: [
+        { id: "err-912", submission_id: 912, data: { error_type: "empty_submission", displaced_submission_id: 911 } },
+        { id: "err-913", submission_id: 913, data: { error_type: "empty_submission", displaced_submission_id: 911 } }
+      ],
+      handoutHashes: new Set([hashCUnderPass1Globs])
+    });
+    await processSubmitter(
+      fakeStaffOverride.client,
+      [subB, subC],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set([hashCUnderPass1Globs]),
+        apply: true,
+        cloneRepo: (_repo, sha) => Promise.resolve(sha === subB.sha ? zipB : zipC)
+      },
+      emptyTally()
+    );
+    assertEquals(fakeStaffOverride.submissions.find((s) => s.id === 912)?.is_active, true);
+    // Staff explicitly selects A after Pass 1.
+    fakeStaffOverride.simulateStaffActivation(911, "staff-1");
+    assertEquals(fakeStaffOverride.submissions.find((s) => s.id === 911)?.is_active, true);
+
+    const tallyPass2Staff = emptyTally();
+    await processSubmitter(
+      fakeStaffOverride.client,
+      [subC],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts") || p.endsWith(".py"),
+        handoutHashes: new Set(),
+        apply: true,
+        cloneRepo: () => Promise.resolve(zipC)
+      },
+      tallyPass2Staff
+    );
+    assertEquals(tallyPass2Staff.recovered, 1);
+    assertEquals(tallyPass2Staff.error, 0);
+    // Staff's selection of A is preserved!
+    assertEquals(fakeStaffOverride.submissions.find((s) => s.id === 911)?.is_active, true);
+    assertEquals(fakeStaffOverride.submissions.find((s) => s.id === 913)?.is_active, false);
+
+    // Sub-case 3: Pass 1 activates B, then staff selects A and explicitly re-selects B ->
+    // Pass 2 detects staff's user_id audit row on B and preserves B!
+    const fakeStaffReselectB = makeFakeSupabase({
+      submissions: [subA, subB, subC],
+      errors: [
+        { id: "err-912", submission_id: 912, data: { error_type: "empty_submission", displaced_submission_id: 911 } },
+        { id: "err-913", submission_id: 913, data: { error_type: "empty_submission", displaced_submission_id: 911 } }
+      ],
+      handoutHashes: new Set([hashCUnderPass1Globs])
+    });
+    await processSubmitter(
+      fakeStaffReselectB.client,
+      [subB, subC],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set([hashCUnderPass1Globs]),
+        apply: true,
+        cloneRepo: (_repo, sha) => Promise.resolve(sha === subB.sha ? zipB : zipC)
+      },
+      emptyTally()
+    );
+    fakeStaffReselectB.simulateStaffActivation(911, "staff-1");
+    fakeStaffReselectB.simulateStaffActivation(912, "staff-1");
+
+    const tallyPass2ReselectB = emptyTally();
+    await processSubmitter(
+      fakeStaffReselectB.client,
+      [subC],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts") || p.endsWith(".py"),
+        handoutHashes: new Set(),
+        apply: true,
+        cloneRepo: () => Promise.resolve(zipC)
+      },
+      tallyPass2ReselectB
+    );
+    assertEquals(tallyPass2ReselectB.recovered, 1);
+    assertEquals(tallyPass2ReselectB.error, 0);
+    assertEquals(fakeStaffReselectB.submissions.find((s) => s.id === 912)?.is_active, true);
+    assertEquals(fakeStaffReselectB.submissions.find((s) => s.id === 913)?.is_active, false);
+  }
+);
+
+Deno.test("recoverOne: captures lease timestamp at claim acquisition after preflight ZIP inspection", async () => {
+  const sub: FakeSubmissionRow = {
+    id: 921,
+    class_id: 1,
+    assignment_id: 7,
+    profile_id: "p-1",
+    assignment_group_id: null,
+    repository: "org/repo",
+    sha: "aaaaaaa111111",
+    ordinal: 1,
+    is_active: false,
+    is_not_graded: false,
+    is_empty_submission: true,
+    ingestion_pending: false,
+    created_at: "2026-09-30T00:00:00Z"
+  };
+  const zipBuf = await makeZip({ "src/main.ts": "export const x = 1;\n" });
+  let clockMs = Date.parse("2026-12-16T10:00:00.000Z");
+  let observedClaimedAt: unknown = null;
+  const fake = makeFakeSupabase({
+    submissions: [sub],
+    errors: [{ id: "err-921", submission_id: 921, data: { error_type: "empty_submission" } }],
+    failNextMarkerUpdate: () => {
+      // Record recovery_claimed_at right after claim acquisition (on the second marker update).
+      if (fake.errors[0].data.recovery_claimed_at) {
+        observedClaimedAt = fake.errors[0].data.recovery_claimed_at;
+      }
+    }
+  });
+
+  const outcome = await recoverOne(fake.client, sub, {
+    assignmentId: 7,
+    matcher: (p) => {
+      // Simulate a 15-minute pause during preflight ZIP inspection.
+      clockMs += 15 * 60 * 1000;
+      return p.endsWith(".ts");
+    },
+    handoutHashes: new Set(),
+    apply: true,
+    runId: "fresh-ts-run",
+    now: () => clockMs,
+    cloneRepo: () => Promise.resolve(zipBuf)
+  });
+
+  assertEquals(outcome, "recovered");
+  // Must reflect the post-preflight acquisition timestamp (>= 10:15Z), not the stale 10:00Z timestamp!
+  assertEquals(typeof observedClaimedAt, "string");
+  assertEquals(Date.parse(observedClaimedAt as string) >= Date.parse("2026-12-16T10:15:00.000Z"), true);
+});
+
+Deno.test(
+  "recoverOne: keeps is_empty_submission consistent with marker across failed transitions and empty reverts",
+  async () => {
+    const sub: FakeSubmissionRow = {
+      id: 931,
+      class_id: 1,
+      assignment_id: 7,
+      profile_id: "p-1",
+      assignment_group_id: null,
+      repository: "org/repo",
+      sha: "aaaaaaa111111",
+      ordinal: 1,
+      is_active: false,
+      is_not_graded: false,
+      is_empty_submission: true,
+      ingestion_pending: false,
+      created_at: "2026-09-30T00:00:00Z"
+    };
+    const zipBuf = await makeZip({ "src/main.ts": "export const x = 1;\n" });
+    const zipHash = combinedHash({ "src/main.ts": sha256Hex(Buffer.from("export const x = 1;\n", "utf-8")) });
+
+    // Case 1: Transition from `empty_submission_recovering` to `empty_submission_recovery_pending`
+    // fails -> `is_empty_submission` MUST remain `true`.
+    let markerUpdates = 0;
+    const fakeFailPending = makeFakeSupabase({
+      submissions: [sub],
+      errors: [{ id: "err-931", submission_id: 931, data: { error_type: "empty_submission" } }],
+      failNextMarkerUpdate: () => {
+        markerUpdates++;
+        if (markerUpdates === 2) {
+          return { error: { message: "transient marker transition error" } };
+        }
+      }
+    });
+    await assertRejects(() =>
+      recoverOne(fakeFailPending.client, sub, {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set(),
+        apply: true,
+        runId: "run-fail-pending",
+        cloneRepo: () => Promise.resolve(zipBuf)
+      })
+    );
+    assertEquals(fakeFailPending.submissions[0].is_empty_submission, true);
+    assertEquals(fakeFailPending.errors[0].data.error_type, EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE);
+
+    // Case 2: Pre-existing `empty_submission_recovering` row whose `is_empty_submission` was left
+    // `false` by an older crash, and a config change makes the commit match the handout -> retry
+    // restores BOTH public `empty_submission` AND `is_empty_submission = true`!
+    const fakeMismatch = makeFakeSupabase({
+      submissions: [{ ...sub, is_empty_submission: false }],
+      errors: [
+        {
+          id: "err-931",
+          submission_id: 931,
+          is_private: true,
+          data: {
+            error_type: EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE,
+            recovery_run_id: "crashed-run",
+            recovery_claimed_at: new Date(Date.now() - RECOVERY_CLAIM_STALE_MS - 1000).toISOString()
+          }
+        }
+      ],
+      submissionFiles: [{ id: 1, submission_id: 931, name: "src/main.ts", is_binary: false, storage_key: null }]
+    });
+    const outcomeEmpty = await recoverOne(
+      fakeMismatch.client,
+      sub,
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set([zipHash]),
+        apply: true,
+        cloneRepo: () => Promise.resolve(zipBuf)
+      },
+      EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE
+    );
+    assertEquals(outcomeEmpty, "still_empty");
+    assertEquals(fakeMismatch.submissions[0].is_empty_submission, true);
+    assertEquals(fakeMismatch.errors[0].data.error_type, "empty_submission");
+    assertEquals(fakeMismatch.errors[0].is_private, false);
+    assertEquals(fakeMismatch.submissionFiles.length, 0);
+
+    // Case 3: Resuming `empty_submission_recovery_pending` when `is_empty_submission` is still
+    // `true` (e.g. crash between marker transition and flag clear) sets `is_empty_submission = false`.
+    const fakePendingResume = makeFakeSupabase({
+      submissions: [{ ...sub, is_empty_submission: true }],
+      errors: [
+        {
+          id: "err-931",
+          submission_id: 931,
+          is_private: true,
+          data: { error_type: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE }
+        }
+      ]
+    });
+    const outcomeResume = await recoverOne(
+      fakePendingResume.client,
+      sub,
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set(),
+        apply: true,
+        cloneRepo: () => Promise.reject(new Error("must not clone"))
+      },
+      EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE
+    );
+    assertEquals(outcomeResume, "recovered");
+    assertEquals(fakePendingResume.submissions[0].is_empty_submission, false);
+  }
+);
+
+Deno.test(
+  "processSubmitter: does not replay promotion over a later staff re-selection of the same row A after crash",
+  async () => {
+    const subA: FakeSubmissionRow = {
+      id: 941,
+      class_id: 1,
+      assignment_id: 7,
+      profile_id: "p-1",
+      assignment_group_id: null,
+      repository: "org/repo",
+      sha: "aaaaaaa111111",
+      ordinal: 1,
+      is_active: true,
+      is_not_graded: false,
+      is_empty_submission: false,
+      ingestion_pending: false,
+      created_at: "2026-09-30T00:00:00Z"
+    };
+    const subB: FakeSubmissionRow = {
+      ...subA,
+      id: 942,
+      sha: "bbbbbbb222222",
+      ordinal: 2,
+      is_active: false,
+      is_empty_submission: true
+    };
+    const zipBuf = await makeZip({ "src/main.ts": "export const b = 2;\n" });
+
+    // Run 1 recovers B, promotes B over A (recording audit rows for A->false and B->true), and
+    // crashes BEFORE marking `reconciliation_completed = true` (simulated by failing marker patch).
+    let markerUpdates = 0;
+    const fake = makeFakeSupabase({
+      submissions: [subA, subB],
+      errors: [
+        { id: "err-942", submission_id: 942, data: { error_type: "empty_submission", displaced_submission_id: 941 } }
+      ],
+      failNextMarkerUpdate: () => {
+        markerUpdates++;
+        // Update 1: claim recovering, Update 2: release recovery_pending, Update 3: persist expected_active_submission_id,
+        // Update 4: patch reconciliation_completed -> fail to simulate crash right after RPC commits!
+        if (markerUpdates === 4) {
+          return { error: { message: "simulated crash before reconciliation_completed" } };
+        }
+      }
+    });
+
+    const tallyRun1 = emptyTally();
+    await processSubmitter(
+      fake.client,
+      [subB],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set(),
+        apply: true,
+        cloneRepo: () => Promise.resolve(zipBuf)
+      },
+      tallyRun1
+    );
+    // Promotion committed in Run 1, but marker cleanup failed before reconciliation_completed!
+    assertEquals(fake.submissions.find((s) => s.id === 942)?.is_active, true);
+    assertEquals(fake.rpcCalls.length, 1);
+    assertEquals(fake.errors.length, 1);
+    assertEquals(fake.errors[0].data.expected_active_submission_id, 941);
+    assertEquals(fake.errors[0].data.reconciliation_completed, undefined);
+    assertEquals(typeof fake.errors[0].data.reconciliation_audit_id, "number");
+
+    // Staff manually selects A again!
+    fake.simulateStaffActivation(941, "staff-user-42");
+    assertEquals(fake.submissions.find((s) => s.id === 941)?.is_active, true);
+    assertEquals(fake.submissions.find((s) => s.id === 942)?.is_active, false);
+
+    // Dry-run preview must agree with --apply (would skip rather than would set).
+    const dryPreview = await reconcileActive(fake.client, 7, subB, false, new Set([942]), new Map([[942, 941]]));
+    assertEquals(dryPreview.deferred, false);
+    assertEquals(dryPreview.message.startsWith("would skip"), true);
+
+    // Run 2 retries -> inspects `public.audit`, sees B was ALREADY promoted in Run 1 after
+    // `reconciliation_audit_id`, does NOT call `submission_promote_to_active` again, preserves A,
+    // and cleans up B's marker!
+    const tallyRun2 = emptyTally();
+    const markerInfoRun2 = new Map<number, CandidateMarkerInfo>([
+      [
+        942,
+        {
+          state: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE,
+          reconciliationCompleted: false,
+          expectedActiveSubmissionId: 941
+        }
+      ]
+    ]);
+    await processSubmitter(
+      fake.client,
+      [subB],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set(),
+        apply: true,
+        cloneRepo: () => Promise.reject(new Error("must not clone"))
+      },
+      tallyRun2,
+      markerInfoRun2
+    );
+
+    assertEquals(tallyRun2.error, 0);
+    // No second promotion RPC call!
+    assertEquals(fake.rpcCalls.length, 1);
+    // Staff's selection of A remains active!
+    assertEquals(fake.submissions.find((s) => s.id === 941)?.is_active, true);
+    assertEquals(fake.submissions.find((s) => s.id === 942)?.is_active, false);
+    assertEquals(fake.errors.length, 0);
+  }
+);
+
+Deno.test(
+  "recoverOne: isolates binary storage keys per claim runId and scopes clearFiles/post-ingest cleanup by row ID",
+  async () => {
+    const sub: FakeSubmissionRow = {
+      id: 951,
+      class_id: 1,
+      assignment_id: 7,
+      profile_id: "p-1",
+      assignment_group_id: null,
+      repository: "org/repo",
+      sha: "aaaaaaa111111",
+      ordinal: 1,
+      is_active: false,
+      is_not_graded: false,
+      is_empty_submission: true,
+      ingestion_pending: false,
+      created_at: "2026-09-30T00:00:00Z"
+    };
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    const zipBuf = await makeZip({
+      "src/main.ts": "export const x = 1;\n",
+      "assets/pic.png": pngBytes
+    });
+
+    const fake = makeFakeSupabase({
+      submissions: [sub],
+      errors: [{ id: "err-951", submission_id: 951, data: { error_type: "empty_submission" } }]
+    });
+
+    const outcome = await recoverOne(fake.client, sub, {
+      assignmentId: 7,
+      matcher: (p) => p.endsWith(".ts"),
+      handoutHashes: new Set(),
+      apply: true,
+      runId: "attempt-run-951",
+      cloneRepo: () => Promise.resolve(zipBuf)
+    });
+
+    assertEquals(outcome, "recovered");
+    assertEquals(fake.storageUploads.length, 1);
+    assertEquals(
+      fake.storageUploads[0].key,
+      "classes/1/profiles/p-1/submissions/951/files/attempts/attempt-run-951/assets/pic.png"
+    );
+    assertEquals(fake.storageUploads[0].upsert, false);
+  }
+);
+
+Deno.test(
+  "processSubmitter: preserves force-push A->B reactivation, anchors crash-retry baselines to original promotion audit, and defers baseline advancement while a newer marker holds a cleanup lease",
+  async () => {
+    const subA: FakeSubmissionRow = {
+      id: 961,
+      class_id: 1,
+      assignment_id: 7,
+      profile_id: "p-1",
+      assignment_group_id: null,
+      repository: "org/repo",
+      sha: "aaaaaaa111111",
+      ordinal: 1,
+      is_active: true,
+      is_not_graded: false,
+      is_empty_submission: false,
+      ingestion_pending: false,
+      created_at: "2026-09-30T00:00:00Z"
+    };
+    const subB: FakeSubmissionRow = {
+      ...subA,
+      id: 962,
+      sha: "bbbbbbb222222",
+      ordinal: 2,
+      is_active: false,
+      is_empty_submission: true
+    };
+    const subC: FakeSubmissionRow = {
+      ...subA,
+      id: 963,
+      sha: "ccccccc333333",
+      ordinal: 3,
+      is_active: false,
+      is_empty_submission: true
+    };
+    const zipB = await makeZip({ "src/main.ts": "export const b = 2;\n" });
+    const zipC = await makeZip({ "src/main.ts": "export const c = 3;\n", "src/extra.py": "x = 3\n" });
+    const hashCUnderPass1Globs = combinedHash({
+      "src/main.ts": sha256Hex(Buffer.from("export const c = 3;\n", "utf-8"))
+    });
+
+    // Case 1: Force-push revert to A then back to B (service-role, user_id = null) after Pass 1
+    // promoted B -> Pass 2 MUST preserve B instead of overwriting it with C!
+    const fakeForcePush = makeFakeSupabase({
+      submissions: [subA, subB, subC],
+      errors: [
+        { id: "err-962", submission_id: 962, data: { error_type: "empty_submission", displaced_submission_id: 961 } },
+        { id: "err-963", submission_id: 963, data: { error_type: "empty_submission", displaced_submission_id: 961 } }
+      ],
+      handoutHashes: new Set([hashCUnderPass1Globs])
+    });
+    await processSubmitter(
+      fakeForcePush.client,
+      [subB, subC],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set([hashCUnderPass1Globs]),
+        apply: true,
+        cloneRepo: (_repo, sha) => Promise.resolve(sha === subB.sha ? zipB : zipC)
+      },
+      emptyTally()
+    );
+    assertEquals(fakeForcePush.submissions.find((s) => s.id === 962)?.is_active, true);
+    // Simulate service-role force-push revert to A, then force-push back to B (user_id = null).
+    const rowA = fakeForcePush.submissions.find((s) => s.id === 961)!;
+    const rowB = fakeForcePush.submissions.find((s) => s.id === 962)!;
+    fakeForcePush.recordSubmissionAudit({ ...rowB, is_active: true }, { ...rowB, is_active: false }, null);
+    fakeForcePush.recordSubmissionAudit({ ...rowA, is_active: false }, { ...rowA, is_active: true }, null);
+    fakeForcePush.recordSubmissionAudit({ ...rowA, is_active: true }, { ...rowA, is_active: false }, null);
+    fakeForcePush.recordSubmissionAudit({ ...rowB, is_active: false }, { ...rowB, is_active: true }, null);
+
+    const tallyForcePush = emptyTally();
+    await processSubmitter(
+      fakeForcePush.client,
+      [subC],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts") || p.endsWith(".py"),
+        handoutHashes: new Set(),
+        apply: true,
+        cloneRepo: () => Promise.resolve(zipC)
+      },
+      tallyForcePush
+    );
+    assertEquals(tallyForcePush.recovered, 1);
+    assertEquals(tallyForcePush.error, 0);
+    assertEquals(fakeForcePush.submissions.find((s) => s.id === 962)?.is_active, true);
+    assertEquals(fakeForcePush.submissions.find((s) => s.id === 963)?.is_active, false);
+
+    // Case 2: Pass 1 promotes B while C holds a webhook `cleanup_lease_id` -> Pass 1 MUST defer
+    // advancing C's baseline (keeping B's pending marker) so releasing C's lease cannot discard it;
+    // then staff selects A and re-selects B before Pass 1 retries -> retry anchors C's baseline to
+    // B's ORIGINAL promotion audit ID, so Pass 2 STILL preserves staff-selected B!
+    const fakeLeased = makeFakeSupabase({
+      submissions: [subA, subB, subC],
+      errors: [
+        { id: "err-962", submission_id: 962, data: { error_type: "empty_submission", displaced_submission_id: 961 } },
+        {
+          id: "err-963",
+          submission_id: 963,
+          data: {
+            error_type: "empty_submission",
+            displaced_submission_id: 961,
+            cleanup_lease_id: "active-webhook-lease",
+            cleanup_leased_at: new Date().toISOString()
+          }
+        }
+      ],
+      handoutHashes: new Set([hashCUnderPass1Globs])
+    });
+    const tallyLeased = emptyTally();
+    await processSubmitter(
+      fakeLeased.client,
+      [subB, subC],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set([hashCUnderPass1Globs]),
+        apply: true,
+        cloneRepo: (_repo, sha) => Promise.resolve(sha === subB.sha ? zipB : zipC)
+      },
+      tallyLeased
+    );
+    // B was promoted, C was NOT mutated while leased, and B's pending marker was retained!
+    assertEquals(fakeLeased.submissions.find((s) => s.id === 962)?.is_active, true);
+    assertEquals(tallyLeased.error, 1);
+    const errC = fakeLeased.errors.find((e) => e.submission_id === 963)!;
+    assertEquals(errC.data.recovery_baseline_active_id, undefined);
+    assertEquals(
+      fakeLeased.errors.some((e) => e.submission_id === 962),
+      true
+    );
+
+    // Webhook releases C's lease (overwriting with pre-lease data), AND staff selects A then re-selects B.
+    delete errC.data.cleanup_lease_id;
+    delete errC.data.cleanup_leased_at;
+    fakeLeased.simulateStaffActivation(961, "staff-1");
+    fakeLeased.simulateStaffActivation(962, "staff-1");
+
+    // Pass 1 retry runs: sees B is already active, anchors C's baseline to B's ORIGINAL promotion
+    // audit ID (BEFORE staff's A->B selections!), and deletes B's pending marker.
+    const tallyRetry = emptyTally();
+    await processSubmitter(
+      fakeLeased.client,
+      [subB, subC],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set([hashCUnderPass1Globs]),
+        apply: true,
+        cloneRepo: (_repo, sha) => Promise.resolve(sha === subB.sha ? zipB : zipC)
+      },
+      tallyRetry,
+      new Map([
+        [
+          962,
+          {
+            state: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE,
+            reconciliationCompleted: false,
+            expectedActiveSubmissionId: 961
+          }
+        ],
+        [963, { state: "empty_submission", reconciliationCompleted: false }]
+      ])
+    );
+    assertEquals(tallyRetry.error, 0);
+    assertEquals(errC.data.recovery_baseline_active_id, 962);
+    assertEquals(
+      fakeLeased.errors.some((e) => e.submission_id === 962),
+      false
+    );
+
+    // Pass 2 recovers C -> sees staff's re-selection of B occurred AFTER the anchored promotion
+    // audit ID and preserves B!
+    const tallyPass2 = emptyTally();
+    await processSubmitter(
+      fakeLeased.client,
+      [subC],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts") || p.endsWith(".py"),
+        handoutHashes: new Set(),
+        apply: true,
+        cloneRepo: () => Promise.resolve(zipC)
+      },
+      tallyPass2
+    );
+    assertEquals(tallyPass2.recovered, 1);
+    assertEquals(tallyPass2.error, 0);
+    assertEquals(fakeLeased.submissions.find((s) => s.id === 962)?.is_active, true);
+    assertEquals(fakeLeased.submissions.find((s) => s.id === 963)?.is_active, false);
+  }
+);
+
+Deno.test(
+  "processSubmitter: reconciles deferred baseline when C becomes recoverable, preserves staff activation of B before RPC, reclaims expired cleanup lease, and preserves pre-RPC force-push reactivation",
+  async () => {
+    const subA: FakeSubmissionRow = {
+      id: 971,
+      class_id: 1,
+      assignment_id: 7,
+      profile_id: "p-1",
+      assignment_group_id: null,
+      repository: "org/repo",
+      sha: "aaaaaaa111111",
+      ordinal: 1,
+      is_active: true,
+      is_not_graded: false,
+      is_empty_submission: false,
+      ingestion_pending: false,
+      created_at: "2026-09-30T00:00:00Z"
+    };
+    const subB: FakeSubmissionRow = {
+      ...subA,
+      id: 972,
+      sha: "bbbbbbb222222",
+      ordinal: 2,
+      is_active: false,
+      is_empty_submission: true
+    };
+    const subC: FakeSubmissionRow = {
+      ...subA,
+      id: 973,
+      sha: "ccccccc333333",
+      ordinal: 3,
+      is_active: false,
+      is_empty_submission: true
+    };
+    const zipB = await makeZip({ "src/main.ts": "export const b = 2;\n" });
+    const zipC = await makeZip({ "src/main.ts": "export const c = 3;\n", "src/extra.py": "x = 3\n" });
+    const hashCUnderPass1Globs = combinedHash({
+      "src/main.ts": sha256Hex(Buffer.from("export const c = 3;\n", "utf-8"))
+    });
+
+    // 1. Pass 1 promotes B while C holds a live cleanup lease -> B keeps pending marker, C keeps
+    // displaced A. Then C's lease releases AND config is fixed so C is now recoverable on the very
+    // next run -> reconciling B's deferred baseline lets C advance over B!
+    const fakeDeferredThenFixed = makeFakeSupabase({
+      submissions: [subA, subB, subC],
+      errors: [
+        { id: "err-972", submission_id: 972, data: { error_type: "empty_submission", displaced_submission_id: 971 } },
+        {
+          id: "err-973",
+          submission_id: 973,
+          data: {
+            error_type: "empty_submission",
+            displaced_submission_id: 971,
+            cleanup_lease_id: "live-lease",
+            cleanup_leased_at: new Date().toISOString()
+          }
+        }
+      ],
+      handoutHashes: new Set([hashCUnderPass1Globs])
+    });
+    const tallyDeferred = emptyTally();
+    await processSubmitter(
+      fakeDeferredThenFixed.client,
+      [subB, subC],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set([hashCUnderPass1Globs]),
+        apply: true,
+        cloneRepo: (_repo, sha) => Promise.resolve(sha === subB.sha ? zipB : zipC)
+      },
+      tallyDeferred
+    );
+    assertEquals(tallyDeferred.error, 1);
+    assertEquals(fakeDeferredThenFixed.submissions.find((s) => s.id === 972)?.is_active, true);
+    // Lease ends and config is fixed before retry: C is now recoverable alongside B's pending marker.
+    const err973 = fakeDeferredThenFixed.errors.find((e) => e.submission_id === 973)!;
+    delete err973.data.cleanup_lease_id;
+    delete err973.data.cleanup_leased_at;
+    const tallyCombined = emptyTally();
+    await processSubmitter(
+      fakeDeferredThenFixed.client,
+      [subB, subC],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts") || p.endsWith(".py"),
+        handoutHashes: new Set(),
+        apply: true,
+        cloneRepo: () => Promise.resolve(zipC)
+      },
+      tallyCombined,
+      new Map([
+        [
+          972,
+          {
+            state: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE,
+            reconciliationCompleted: false,
+            expectedActiveSubmissionId: 971
+          }
+        ],
+        [973, { state: "empty_submission", reconciliationCompleted: false }]
+      ])
+    );
+    assertEquals(tallyCombined.error, 0);
+    assertEquals(fakeDeferredThenFixed.submissions.find((s) => s.id === 973)?.is_active, true);
+    assertEquals(fakeDeferredThenFixed.errors.length, 0);
+
+    // 2. Run 1 persists expected_active_submission_id on B and crashes BEFORE promotion RPC; staff
+    // manually activates B (`user_id = "staff-1"`). Retry sees B active via staff (NOT recovery),
+    // so it does NOT advance C's baseline to B -> Pass 2 preserves staff-selected B!
+    const fakeStaffActivatedB = makeFakeSupabase({
+      submissions: [{ ...subA, is_active: true }, { ...subB, is_empty_submission: false }, subC],
+      errors: [
+        {
+          id: "err-972",
+          submission_id: 972,
+          is_private: true,
+          data: {
+            error_type: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE,
+            displaced_submission_id: 971,
+            expected_active_submission_id: 971,
+            reconciliation_audit_id: 0
+          }
+        },
+        { id: "err-973", submission_id: 973, data: { error_type: "empty_submission", displaced_submission_id: 971 } }
+      ],
+      handoutHashes: new Set([hashCUnderPass1Globs])
+    });
+    fakeStaffActivatedB.simulateStaffActivation(972, "staff-1");
+    await processSubmitter(
+      fakeStaffActivatedB.client,
+      [subB, subC],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set([hashCUnderPass1Globs]),
+        apply: true,
+        cloneRepo: () => Promise.resolve(zipC)
+      },
+      emptyTally(),
+      new Map([
+        [
+          972,
+          {
+            state: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE,
+            reconciliationCompleted: false,
+            expectedActiveSubmissionId: 971
+          }
+        ],
+        [973, { state: "empty_submission", reconciliationCompleted: false }]
+      ])
+    );
+    // C's baseline MUST NOT have been advanced to B because staff activated B!
+    const err973Staff = fakeStaffActivatedB.errors.find((e) => e.submission_id === 973)!;
+    assertEquals(err973Staff.data.recovery_baseline_active_id, undefined);
+    // Pass 2 recovers C -> preserves staff-selected B!
+    await processSubmitter(
+      fakeStaffActivatedB.client,
+      [subC],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts") || p.endsWith(".py"),
+        handoutHashes: new Set(),
+        apply: true,
+        cloneRepo: () => Promise.resolve(zipC)
+      },
+      emptyTally()
+    );
+    assertEquals(fakeStaffActivatedB.submissions.find((s) => s.id === 972)?.is_active, true);
+    assertEquals(fakeStaffActivatedB.submissions.find((s) => s.id === 973)?.is_active, false);
+
+    // 3. Expired cleanup lease (> RECOVERY_CLAIM_STALE_MS old) on C is reclaimed during baseline
+    // advancement so a crashed webhook never blocks Pass 1 cleanup forever.
+    const nowMs = Date.parse("2026-12-16T12:00:00.000Z");
+    const fakeExpiredLease = makeFakeSupabase({
+      submissions: [subA, subB, subC],
+      errors: [
+        { id: "err-972", submission_id: 972, data: { error_type: "empty_submission", displaced_submission_id: 971 } },
+        {
+          id: "err-973",
+          submission_id: 973,
+          data: {
+            error_type: "empty_submission",
+            displaced_submission_id: 971,
+            cleanup_lease_id: "crashed-webhook-lease",
+            cleanup_leased_at: new Date(nowMs - RECOVERY_CLAIM_STALE_MS - 5000).toISOString()
+          }
+        }
+      ],
+      handoutHashes: new Set([hashCUnderPass1Globs])
+    });
+    const tallyExpired = emptyTally();
+    await processSubmitter(
+      fakeExpiredLease.client,
+      [subB, subC],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set([hashCUnderPass1Globs]),
+        apply: true,
+        now: () => nowMs,
+        cloneRepo: (_repo, sha) => Promise.resolve(sha === subB.sha ? zipB : zipC)
+      },
+      tallyExpired
+    );
+    assertEquals(tallyExpired.error, 0);
+    const err973Expired = fakeExpiredLease.errors.find((e) => e.submission_id === 973)!;
+    assertEquals(err973Expired.data.cleanup_lease_id, undefined);
+    assertEquals(err973Expired.data.recovery_baseline_active_id, 972);
+
+    // 4. Pre-RPC crash + force-push to older submission X and back to A (`user_id = null`) ->
+    // retry detects intentional force-push reactivation of A and skips promoting B!
+    const subX: FakeSubmissionRow = { ...subA, id: 970, sha: "0000000abcdef", ordinal: 0, is_active: false };
+    const fakePreRpcForcePush = makeFakeSupabase({
+      submissions: [subX, { ...subA, is_active: true }, { ...subB, is_empty_submission: false }],
+      errors: [
+        {
+          id: "err-972",
+          submission_id: 972,
+          is_private: true,
+          data: {
+            error_type: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE,
+            displaced_submission_id: 971,
+            expected_active_submission_id: 971,
+            reconciliation_audit_id: 0
+          }
+        }
+      ]
+    });
+    // Force-push to X then back to A (both service-role, user_id = null).
+    fakePreRpcForcePush.recordSubmissionAudit({ ...subA, is_active: true }, { ...subA, is_active: false }, null);
+    fakePreRpcForcePush.recordSubmissionAudit({ ...subX, is_active: false }, { ...subX, is_active: true }, null);
+    fakePreRpcForcePush.recordSubmissionAudit({ ...subX, is_active: true }, { ...subX, is_active: false }, null);
+    fakePreRpcForcePush.recordSubmissionAudit({ ...subA, is_active: false }, { ...subA, is_active: true }, null);
+
+    const tallyPreRpc = emptyTally();
+    await processSubmitter(
+      fakePreRpcForcePush.client,
+      [subB],
+      {
+        assignmentId: 7,
+        matcher: (p) => p.endsWith(".ts"),
+        handoutHashes: new Set(),
+        apply: true,
+        cloneRepo: () => Promise.reject(new Error("must not clone"))
+      },
+      tallyPreRpc,
+      new Map([
+        [
+          972,
+          {
+            state: EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE,
+            reconciliationCompleted: false,
+            expectedActiveSubmissionId: 971
+          }
+        ]
+      ])
+    );
+    assertEquals(tallyPreRpc.error, 0);
+    assertEquals(fakePreRpcForcePush.rpcCalls.length, 0);
+    assertEquals(fakePreRpcForcePush.submissions.find((s) => s.id === 971)?.is_active, true);
+    assertEquals(fakePreRpcForcePush.errors.length, 0);
   }
 );

@@ -310,7 +310,7 @@ async function claimForRecovery(
   supabase: SupabaseClient<Database>,
   submissionId: number,
   runId: string,
-  nowMs: number
+  nowFn: () => number
 ): Promise<RecoveryClaim> {
   const rows = await fetchAll((from, to) =>
     supabase.from("workflow_run_error").select("id, data").eq("submission_id", submissionId).order("id").range(from, to)
@@ -324,6 +324,7 @@ async function claimForRecovery(
       `Submission ${submissionId} has no claimable empty_submission marker (already recovered or changed concurrently)`
     );
   }
+  const nowMs = nowFn();
   const existingData = asDataObject(candidate.data);
   const currentType = existingData.error_type as string;
 
@@ -356,6 +357,8 @@ async function claimForRecovery(
   delete baseData.recovery_claimed_at;
   delete baseData.reconciliation_completed;
   delete baseData.expected_active_submission_id;
+  delete baseData.reconciliation_audit_id;
+  delete baseData.reconciliation_audit_at;
 
   const claimedData: Record<string, Json | undefined> = {
     ...baseData,
@@ -363,6 +366,11 @@ async function claimForRecovery(
     recovery_run_id: runId,
     recovery_claimed_at: new Date(nowMs).toISOString()
   };
+
+  const prevBaselineId =
+    typeof existingData.recovery_baseline_active_id === "number" ? existingData.recovery_baseline_active_id : null;
+  const prevBaselineAuditId =
+    typeof existingData.recovery_baseline_audit_id === "number" ? existingData.recovery_baseline_audit_id : null;
 
   let q = supabase
     .from("workflow_run_error")
@@ -375,6 +383,15 @@ async function claimForRecovery(
   q = prevClaimedAtStr
     ? q.eq("data->>recovery_claimed_at", prevClaimedAtStr)
     : q.is("data->>recovery_claimed_at", null);
+  // Fence against concurrent recovery baseline writes so acquiring this claim never drops them.
+  q =
+    prevBaselineId !== null
+      ? q.eq("data->>recovery_baseline_active_id", String(prevBaselineId))
+      : q.is("data->>recovery_baseline_active_id", null);
+  q =
+    prevBaselineAuditId !== null
+      ? q.eq("data->>recovery_baseline_audit_id", String(prevBaselineAuditId))
+      : q.is("data->>recovery_baseline_audit_id", null);
 
   const { data: updated, error } = await q.select("id");
   if (error) throw error;
@@ -453,14 +470,134 @@ async function releaseRecoveryClaim(
   }
 }
 
+async function getSubmissionAuditWatermark(
+  supabase: SupabaseClient<Database>,
+  classId: number
+): Promise<AuditWatermark> {
+  const { data, error } = await supabase
+    .from("audit")
+    .select("id, created_at")
+    .eq("class_id", classId)
+    .eq("table", "submissions")
+    .order("created_at", { ascending: false })
+    .order("id", { ascending: false })
+    .limit(1);
+  if (error) throw error;
+  const latest = data?.[0];
+  return {
+    id: typeof latest?.id === "number" ? latest.id : 0,
+    createdAt: typeof latest?.created_at === "string" ? latest.created_at : null
+  };
+}
+
+type AuditWatermark = { id: number; createdAt: string | null };
+type ActivationAuditRow = AuditWatermark & { userId: string | null };
+
+/**
+ * Find the earliest `is_active: false -> true` audit row for `submissionId` after `since`.
+ * Used both to detect whether a recovery promotion already committed before a crash (and verify
+ * whether it was a service-role promotion vs. a manual staff activation) and to anchor
+ * `recovery_baseline_audit_id` to the exact promotion transaction (never a later retry timestamp).
+ */
+async function findFirstSubmissionActivationAuditSince(
+  supabase: SupabaseClient<Database>,
+  classId: number,
+  submissionId: number,
+  since: AuditWatermark,
+  opts?: { userInitiatedOnly?: boolean }
+): Promise<ActivationAuditRow | null> {
+  let q = supabase
+    .from("audit")
+    .select("id, created_at, user_id")
+    .eq("class_id", classId)
+    .eq("table", "submissions")
+    .gt("id", since.id)
+    .eq("old->>is_active", "false")
+    .eq("new->>is_active", "true")
+    .eq("new->>id", String(submissionId))
+    .order("created_at", { ascending: true })
+    .order("id", { ascending: true });
+  if (since.createdAt) {
+    q = q.gte("created_at", since.createdAt);
+  }
+  if (opts?.userInitiatedOnly) {
+    q = q.not("user_id", "is", null);
+  }
+  const { data, error } = await q.limit(1);
+  if (error) throw error;
+  const row = data?.[0];
+  if (!row || typeof row.id !== "number") return null;
+  return {
+    id: row.id,
+    createdAt: typeof row.created_at === "string" ? row.created_at : null,
+    userId: typeof row.user_id === "string" ? row.user_id : null
+  };
+}
+
+/**
+ * Determine whether `currentId` (previously activated by an earlier recovery pass at `since`) was
+ * subsequently re-selected intentionally by either:
+ * - a manual staff/student activation (`user_id IS NOT NULL`), or
+ * - a force-push revert to another existing submission of the same submitter followed by a
+ *   force-push back to `currentId` (an `is_active: false -> true` UPDATE on another row of this
+ *   submitter followed by an `is_active: false -> true` UPDATE on `currentId`).
+ *
+ * A new rejected push that was inserted (`INSERT`, `old IS NULL`) and then restored `currentId`
+ * does NOT trigger this guard because no other existing row underwent an `UPDATE false -> true`.
+ */
+async function hasIntentionalReactivationSince(
+  supabase: SupabaseClient<Database>,
+  classId: number,
+  submitterRowIds: Set<number>,
+  currentId: number,
+  since: AuditWatermark
+): Promise<boolean> {
+  const rows = await fetchAll((from, to) => {
+    let q = supabase
+      .from("audit")
+      .select("id, user_id, new")
+      .eq("class_id", classId)
+      .eq("table", "submissions")
+      .gt("id", since.id)
+      .eq("old->>is_active", "false")
+      .eq("new->>is_active", "true")
+      .order("id", { ascending: true });
+    if (since.createdAt) {
+      q = q.gte("created_at", since.createdAt);
+    }
+    return q.range(from, to);
+  });
+
+  let sawOtherSubmitterRowActivated = false;
+  for (const row of rows) {
+    const newObj = asDataObject(row.new);
+    const rawId = newObj.id;
+    const subId = typeof rawId === "number" ? rawId : typeof rawId === "string" ? Number(rawId) : NaN;
+    if (!Number.isFinite(subId) || !submitterRowIds.has(subId)) continue;
+    if (subId === currentId) {
+      if (row.user_id !== null && row.user_id !== undefined) return true;
+      if (sawOtherSubmitterRowActivated) return true;
+    } else {
+      sawOtherSubmitterRowActivated = true;
+    }
+  }
+  return false;
+}
+
 type PendingMarkerClaimResult =
-  | { status: "claimed"; expectedActiveId: number }
+  | {
+      status: "claimed";
+      expectedActiveId: number;
+      wasAlreadyPersisted: boolean;
+      auditWatermark: AuditWatermark | null;
+    }
   | { status: "already_reconciled" }
   | { status: "contended" };
 
 /**
- * Conditionally verify and record `expected_active_submission_id` on an unreconciled
- * `empty_submission_recovery_pending` marker for `submissionId`.
+ * Conditionally verify and record `expected_active_submission_id` (plus the pre-promotion `audit`
+ * watermark on the first attempt) on an unreconciled `empty_submission_recovery_pending` marker
+ * for `submissionId`.
  * - `"claimed"`: this run recorded/verified `expectedActiveId` on a live unreconciled marker.
  * - `"already_reconciled"`: the marker is already gone or has `reconciliation_completed = true`.
  * - `"contended"`: another live run modified the still-unreconciled marker concurrently; defer
@@ -468,6 +605,7 @@ type PendingMarkerClaimResult =
  */
 async function claimPendingMarkerForReconciliation(
   supabase: SupabaseClient<Database>,
+  classId: number,
   submissionId: number,
   proposedExpectedActiveId: number
 ): Promise<PendingMarkerClaimResult> {
@@ -479,11 +617,36 @@ async function claimPendingMarkerForReconciliation(
 
   const existingExpected =
     typeof existingData.expected_active_submission_id === "number" ? existingData.expected_active_submission_id : null;
+  const wasAlreadyPersisted = existingExpected !== null;
   const expectedToUse = existingExpected ?? proposedExpectedActiveId;
+
+  let auditWatermark: AuditWatermark | null = null;
+  if (wasAlreadyPersisted) {
+    if (typeof existingData.reconciliation_audit_id === "number") {
+      auditWatermark = {
+        id: existingData.reconciliation_audit_id,
+        createdAt:
+          typeof existingData.reconciliation_audit_at === "string" ? existingData.reconciliation_audit_at : null
+      };
+    }
+  } else {
+    auditWatermark = await getSubmissionAuditWatermark(supabase, classId);
+  }
+
+  const nextData: Record<string, Json | undefined> = {
+    ...existingData,
+    expected_active_submission_id: expectedToUse
+  };
+  if (!wasAlreadyPersisted && auditWatermark !== null) {
+    nextData.reconciliation_audit_id = auditWatermark.id;
+    if (auditWatermark.createdAt) {
+      nextData.reconciliation_audit_at = auditWatermark.createdAt;
+    }
+  }
 
   let q = supabase
     .from("workflow_run_error")
-    .update({ data: { ...existingData, expected_active_submission_id: expectedToUse } })
+    .update({ data: nextData })
     .eq("id", pendingRow.id)
     .eq("data->>error_type", EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE)
     .is("data->>reconciliation_completed", null);
@@ -494,7 +657,7 @@ async function claimPendingMarkerForReconciliation(
   const { data: updated, error } = await q.select("id");
   if (error) throw error;
   if (updated && updated.length === 1) {
-    return { status: "claimed", expectedActiveId: expectedToUse };
+    return { status: "claimed", expectedActiveId: expectedToUse, wasAlreadyPersisted, auditWatermark };
   }
 
   // Re-read to distinguish a completed reconciliation from another live run winning the CAS.
@@ -506,6 +669,171 @@ async function claimPendingMarkerForReconciliation(
     return { status: "already_reconciled" };
   }
   return { status: "contended" };
+}
+
+/**
+ * Record durable recovery-activation provenance on newer still-rejected markers of the same
+ * submitter after `promoted` replaces `previousExpectedActiveId`. A later config fix that recovers
+ * a newer push C can then distinguish Pass 1's recovery-made activation of B from an intentional
+ * staff selection or force-push revert, without mutating the original `displaced_submission_id`.
+ *
+ * Safety invariants:
+ * - Anchors `recovery_baseline_audit_id` to the original recovery promotion audit row (found via
+ *   `promotionAuditSince`) so crash retries cannot skip intervening staff/force-push activations.
+ * - Unless `verifiedPromotedInThisCall` is true (this call just got `status === "promoted"`),
+ *   requires the first activation audit row after `promotionAuditSince` to have `userId === null`
+ *   so a manual staff activation of `promoted` is never mislabeled as recovery-made.
+ * - Defers (returning `{ deferred: true }`) if a newer marker holds a LIVE `cleanup_lease_id`
+ *   (< `RECOVERY_CLAIM_STALE_MS`) or any `recovery_run_id`, so that lease holder's later snapshot
+ *   release can never overwrite the newly written baseline; expired `cleanup_lease_id`s are
+ *   reclaimed conditionally via CAS so a crashed webhook cannot block baseline advancement forever.
+ */
+async function advanceRecoveryBaselines(
+  supabase: SupabaseClient<Database>,
+  classId: number,
+  submitterRows: { id: number; ordinal: number; ingestion_pending?: boolean }[],
+  promoted: { id: number; ordinal: number },
+  previousExpectedActiveId: number,
+  promotionAuditSince: AuditWatermark | null,
+  opts?: { verifiedPromotedInThisCall?: boolean; nowMs?: number }
+): Promise<{ deferred: boolean; reason?: string }> {
+  const newerIds = submitterRows
+    .filter(
+      (r) =>
+        !r.ingestion_pending && (r.ordinal > promoted.ordinal || (r.ordinal === promoted.ordinal && r.id > promoted.id))
+    )
+    .map((r) => r.id);
+  if (newerIds.length === 0) return { deferred: false };
+
+  const anchoredPromoAudit = promotionAuditSince
+    ? await findFirstSubmissionActivationAuditSince(supabase, classId, promoted.id, promotionAuditSince)
+    : null;
+  if (!opts?.verifiedPromotedInThisCall) {
+    // Only record recovery-made provenance when audit confirms `promoted` was actually activated by
+    // service-role recovery (not manually activated by staff before our promotion RPC ever ran).
+    if (!anchoredPromoAudit || anchoredPromoAudit.userId !== null) {
+      return { deferred: false };
+    }
+  }
+
+  const errorRows = await loadWorkflowErrorRows(supabase, newerIds);
+  const promotedIntoEmptySlot = previousExpectedActiveId === promoted.id;
+  const nowMs = opts?.nowMs ?? Date.now();
+  const matchingRows: {
+    row: WorkflowErrorRow;
+    existingData: Record<string, Json | undefined>;
+    errorType: string;
+    existingRecoveryBaseline: number | null;
+    expiredLeaseId: string | null;
+    expiredLeasedAtStr: string | null;
+  }[] = [];
+
+  for (const row of errorRows) {
+    const existingData = asDataObject(row.data);
+    const errorType = typeof existingData.error_type === "string" ? existingData.error_type : null;
+    if (
+      errorType !== "empty_submission" &&
+      errorType !== EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE &&
+      errorType !== EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE
+    ) {
+      continue;
+    }
+    const existingRecoveryBaseline =
+      typeof existingData.recovery_baseline_active_id === "number" ? existingData.recovery_baseline_active_id : null;
+    const existingDisplaced =
+      typeof existingData.displaced_submission_id === "number" ? existingData.displaced_submission_id : null;
+    const effectiveBaseline = existingRecoveryBaseline ?? existingDisplaced;
+
+    const matchesPrevious = promotedIntoEmptySlot
+      ? effectiveBaseline === null
+      : effectiveBaseline === previousExpectedActiveId;
+    if (!matchesPrevious) continue;
+
+    if (typeof existingData.recovery_run_id === "string") {
+      return {
+        deferred: true,
+        reason: `newer submission ${row.submission_id} currently holds an active recovery claim`
+      };
+    }
+
+    let expiredLeaseId: string | null = null;
+    let expiredLeasedAtStr: string | null = null;
+    if (typeof existingData.cleanup_lease_id === "string") {
+      const leasedAtStr = typeof existingData.cleanup_leased_at === "string" ? existingData.cleanup_leased_at : null;
+      const leasedAtMs = leasedAtStr ? Date.parse(leasedAtStr) : NaN;
+      if (Number.isFinite(leasedAtMs) && nowMs - leasedAtMs < RECOVERY_CLAIM_STALE_MS) {
+        return {
+          deferred: true,
+          reason: `newer submission ${row.submission_id} currently holds an active cleanup lease`
+        };
+      }
+      expiredLeaseId = existingData.cleanup_lease_id;
+      expiredLeasedAtStr = leasedAtStr;
+    }
+
+    matchingRows.push({
+      row,
+      existingData,
+      errorType,
+      existingRecoveryBaseline,
+      expiredLeaseId,
+      expiredLeasedAtStr
+    });
+  }
+
+  if (matchingRows.length === 0) return { deferred: false };
+
+  const watermark: AuditWatermark = anchoredPromoAudit ?? (await getSubmissionAuditWatermark(supabase, classId));
+
+  for (const {
+    row,
+    existingData,
+    errorType,
+    existingRecoveryBaseline,
+    expiredLeaseId,
+    expiredLeasedAtStr
+  } of matchingRows) {
+    const nextData: Record<string, Json | undefined> = {
+      ...existingData,
+      recovery_baseline_active_id: promoted.id,
+      recovery_baseline_audit_id: watermark.id,
+      ...(watermark.createdAt ? { recovery_baseline_audit_at: watermark.createdAt } : {})
+    };
+    if (expiredLeaseId !== null) {
+      delete nextData.cleanup_lease_id;
+      delete nextData.cleanup_leased_at;
+    }
+
+    let q = supabase
+      .from("workflow_run_error")
+      .update({ data: nextData })
+      .eq("id", row.id)
+      .eq("data->>error_type", errorType)
+      .is("data->>recovery_run_id", null);
+    if (expiredLeaseId !== null) {
+      q = q.eq("data->>cleanup_lease_id", expiredLeaseId);
+      q =
+        expiredLeasedAtStr !== null
+          ? q.eq("data->>cleanup_leased_at", expiredLeasedAtStr)
+          : q.is("data->>cleanup_leased_at", null);
+    } else {
+      q = q.is("data->>cleanup_lease_id", null);
+    }
+    q =
+      existingRecoveryBaseline !== null
+        ? q.eq("data->>recovery_baseline_active_id", String(existingRecoveryBaseline))
+        : q.is("data->>recovery_baseline_active_id", null);
+
+    const { data: updated, error } = await q.select("id");
+    if (error) throw error;
+    if (!updated || updated.length !== 1) {
+      return {
+        deferred: true,
+        reason: `newer submission ${row.submission_id} marker changed concurrently while advancing recovery baseline to ${promoted.id}`
+      };
+    }
+  }
+  return { deferred: false };
 }
 
 /** Update fields on `empty_submission_recovery_pending` markers for a set of submissions. */
@@ -527,8 +855,14 @@ async function patchRecoveryPendingMarkers(
   }
 }
 
-/** Remove a submission's files (storage blobs first, since the rows are the only record of the keys). */
-async function clearFiles(supabase: SupabaseClient<Database>, submissionId: number, claim?: RecoveryClaim) {
+/** Remove specific storage blobs and `submission_files` row IDs, fenced on `claim` ownership. */
+async function clearSpecificFiles(
+  supabase: SupabaseClient<Database>,
+  submissionId: number,
+  fileIds: number[],
+  storageKeys: string[],
+  claim?: RecoveryClaim
+) {
   const assertOwned = async () => {
     if (claim && !(await stillOwnsRecoveryClaim(supabase, claim))) {
       throw new IngestionOwnershipLostError(
@@ -537,25 +871,72 @@ async function clearFiles(supabase: SupabaseClient<Database>, submissionId: numb
     }
   };
   await assertOwned();
-  const bins = await fetchAll((from, to) =>
+  // Storage remove takes at most 1000 keys per call.
+  for (let i = 0; i < storageKeys.length; i += PAGE_SIZE) {
+    await assertOwned();
+    const { error } = await supabase.storage.from("submission-files").remove(storageKeys.slice(i, i + PAGE_SIZE));
+    if (error) throw error;
+  }
+  for (let i = 0; i < fileIds.length; i += 100) {
+    await assertOwned();
+    const { error } = await supabase
+      .from("submission_files")
+      .delete()
+      .eq("submission_id", submissionId)
+      .in("id", fileIds.slice(i, i + 100));
+    if (error) throw error;
+  }
+}
+
+/**
+ * Remove a submission's existing files (storage blobs first, since the rows are the only record of
+ * the keys). Snapshots existing row IDs while owning `claim` and deletes only those specific IDs so
+ * a stale worker can never delete rows published later by a successor.
+ */
+async function clearFiles(supabase: SupabaseClient<Database>, submissionId: number, claim?: RecoveryClaim) {
+  if (claim && !(await stillOwnsRecoveryClaim(supabase, claim))) {
+    throw new IngestionOwnershipLostError(
+      `Lost recovery claim on workflow_run_error ${claim.rowId} before clearing files for submission ${submissionId}`
+    );
+  }
+  const existing = await fetchAll((from, to) =>
     supabase
       .from("submission_files")
-      .select("id, storage_key")
+      .select("id, is_binary, storage_key")
       .eq("submission_id", submissionId)
-      .eq("is_binary", true)
       .order("id")
       .range(from, to)
   );
-  const keys = bins.map((b) => b.storage_key).filter((k): k is string => !!k);
-  // Storage remove takes at most 1000 keys per call.
-  for (let i = 0; i < keys.length; i += PAGE_SIZE) {
-    await assertOwned();
-    const { error } = await supabase.storage.from("submission-files").remove(keys.slice(i, i + PAGE_SIZE));
-    if (error) throw error;
+  const fileIds = existing.map((f) => f.id);
+  const keys = existing.filter((f) => f.is_binary && f.storage_key).map((f) => f.storage_key as string);
+  await clearSpecificFiles(supabase, submissionId, fileIds, keys, claim);
+}
+
+/**
+ * Update `submissions.is_empty_submission` while asserting `ingestion_pending = false` (and, when
+ * provided, that `claim` is still owned by this run).
+ */
+async function setEmptySubmissionFlag(
+  supabase: SupabaseClient<Database>,
+  submissionId: number,
+  isEmpty: boolean,
+  claim?: RecoveryClaim
+): Promise<void> {
+  if (claim && !(await stillOwnsRecoveryClaim(supabase, claim))) {
+    throw new IngestionOwnershipLostError(
+      `Lost recovery claim on workflow_run_error ${claim.rowId} before updating is_empty_submission for submission ${submissionId}`
+    );
   }
-  await assertOwned();
-  const { error } = await supabase.from("submission_files").delete().eq("submission_id", submissionId);
-  if (error) throw error;
+  const { data: updatedSub, error: flagErr } = await supabase
+    .from("submissions")
+    .update({ is_empty_submission: isEmpty })
+    .eq("id", submissionId)
+    .eq("ingestion_pending", false)
+    .select("id");
+  if (flagErr) throw flagErr;
+  if (!updatedSub || updatedSub.length !== 1) {
+    throw new Error(`Submission ${submissionId} became ingestion_pending concurrently during recovery`);
+  }
 }
 
 /** Delete `empty_submission_recovery_pending` markers for completed recoveries in chunks. */
@@ -602,8 +983,12 @@ export async function recoverOne(
 
   // Already completely re-ingested in an earlier interrupted run (awaiting activation or marker
   // cleanup). Resume without deleting or rewriting files, preserving file IDs and never leaving an
-  // already-activated submission fileless.
+  // already-activated submission fileless. Re-apply `is_empty_submission = false` idempotently in
+  // case the earlier run stopped after advancing the marker and before clearing the flag.
   if (markerState === EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE) {
+    if (ctx.apply) {
+      await setEmptySubmissionFlag(supabase, sub.id, false);
+    }
     return ctx.apply ? "recovered" : "would_recover";
   }
 
@@ -614,7 +999,6 @@ export async function recoverOne(
   const zipBuffer = await clone(sub.repository!, sub.sha!, scope);
   const runId = ctx.runId ?? crypto.randomUUID();
   const nowFn = ctx.now ?? Date.now;
-  const nowMs = nowFn();
   const claimRenewMs = ctx.claimRenewMs ?? RECOVERY_CLAIM_RENEW_MS;
 
   // Pre-classify in memory with the exact ingestion size limits before claiming or touching DB.
@@ -622,8 +1006,9 @@ export async function recoverOne(
     const hash = await computeEmptyCheckHashFromZip(zipBuffer, ctx.matcher, ctx.zipLimits);
     if (hash !== null && ctx.handoutHashes.has(hash)) {
       if (ctx.apply && markerState === EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE) {
-        const claim = await claimForRecovery(supabase, sub.id, runId, nowMs);
+        const claim = await claimForRecovery(supabase, sub.id, runId, nowFn);
         await clearFiles(supabase, sub.id, claim);
+        await setEmptySubmissionFlag(supabase, sub.id, true, claim);
         await releaseRecoveryClaim(supabase, claim, "empty_submission", false);
       }
       return "still_empty";
@@ -631,8 +1016,9 @@ export async function recoverOne(
   } catch (e) {
     if (e instanceof SubmissionTooLargeError || e instanceof SubmissionFileTooLargeError) {
       if (ctx.apply && markerState === EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE) {
-        const claim = await claimForRecovery(supabase, sub.id, runId, nowMs);
+        const claim = await claimForRecovery(supabase, sub.id, runId, nowFn);
         await clearFiles(supabase, sub.id, claim);
+        await setEmptySubmissionFlag(supabase, sub.id, true, claim);
         await releaseRecoveryClaim(supabase, claim, "empty_submission", false);
       }
       return "too_large";
@@ -644,15 +1030,18 @@ export async function recoverOne(
     return "would_recover";
   }
 
-  // Acquire exclusive CAS claim BEFORE clearing or writing files. Fails closed if another live
-  // recovery run, webhook cleanup lease, or completed recovery already touched this marker.
-  const claim = await claimForRecovery(supabase, sub.id, runId, nowMs);
+  // Acquire exclusive CAS claim BEFORE clearing or writing files, using a fresh timestamp taken at
+  // acquisition (after preflight ZIP inspection). Fails closed if another live recovery run,
+  // webhook cleanup lease, or completed recovery already touched this marker.
+  const claim = await claimForRecovery(supabase, sub.id, runId, nowFn);
 
   // Leftovers from an interrupted run would collide with the re-ingest.
   await clearFiles(supabase, sub.id, claim);
   let isEmpty: boolean | null;
+  let createdFileIds: number[];
+  let createdStorageKeys: string[];
   try {
-    ({ isEmpty } = await ingestSubmissionFilesFromZip({
+    ({ isEmpty, createdFileIds, createdStorageKeys } = await ingestSubmissionFilesFromZip({
       adminSupabase: supabase,
       zipBuffer,
       submissionId: sub.id,
@@ -661,44 +1050,38 @@ export async function recoverOne(
       groupId: sub.assignment_group_id,
       detectEmptyForAssignmentId: ctx.assignmentId,
       emptyHashFilter: ctx.matcher,
+      storageAttemptId: claim.runId,
       onBeforeFileWrite: () => renewRecoveryClaimIfNeeded(supabase, claim, nowFn(), claimRenewMs),
       canRollback: () => stillOwnsRecoveryClaim(supabase, claim),
       scope
     }));
   } catch (e) {
-    // Ingestion rolls back its own partial writes on failure; restore the rejection marker on
-    // size-limit rejections so the row remains an explained rejection.
+    // Ingestion rolls back its own partial writes on failure; restore the rejection marker and
+    // empty flag on size-limit rejections so the row remains an explained rejection.
     if (e instanceof SubmissionTooLargeError || e instanceof SubmissionFileTooLargeError) {
+      await setEmptySubmissionFlag(supabase, sub.id, true, claim);
       await releaseRecoveryClaim(supabase, claim, "empty_submission", false);
       return "too_large";
     }
     throw e;
   }
   if (isEmpty !== false) {
-    // Still identical to the handout (or the lookup failed): back to a fileless rejection, fencing
-    // cleanup against claim expiration so a stalled handout lookup cannot delete a successor's files.
-    await clearFiles(supabase, sub.id, claim);
+    // Still identical to the handout (or the lookup failed): clean up only this attempt's created
+    // rows/blobs (fenced on claim ownership), ensure `is_empty_submission = true`, and restore the
+    // public `empty_submission` marker.
+    await clearSpecificFiles(supabase, sub.id, createdFileIds, createdStorageKeys, claim);
+    await setEmptySubmissionFlag(supabase, sub.id, true, claim);
     await releaseRecoveryClaim(supabase, claim, "empty_submission", false);
     return isEmpty === true ? "still_empty" : "unknown";
   }
 
-  // Only clear `is_empty_submission` when `ingestion_pending` is still false; never clear an
-  // incomplete marker that a concurrent webhook wrote.
-  const { data: updatedSub, error: flagErr } = await supabase
-    .from("submissions")
-    .update({ is_empty_submission: false })
-    .eq("id", sub.id)
-    .eq("ingestion_pending", false)
-    .select("id");
-  if (flagErr) throw flagErr;
-  if (!updatedSub || updatedSub.length !== 1) {
-    throw new Error(`Submission ${sub.id} became ingestion_pending concurrently during recovery`);
-  }
-
-  // Advance to private `empty_submission_recovery_pending`: webhooks no longer see a rejection
-  // (so redeliveries never strip files or deactivate the row), while retries still discover the
-  // submitter and resume directly at activation / marker cleanup without clearing completed files.
+  // Advance to private `empty_submission_recovery_pending` FIRST (conditioned on still owning
+  // `claim.runId`), then clear `is_empty_submission = false` (asserting `ingestion_pending = false`).
+  // If the marker CAS fails, `is_empty_submission` remains `true` (no flag/marker mismatch); if the
+  // flag clear fails after the marker advances, the retry resumes in the recovery-pending branch
+  // and clears `is_empty_submission = false` before activation or marker cleanup.
   await releaseRecoveryClaim(supabase, claim, EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE, true);
+  await setEmptySubmissionFlag(supabase, sub.id, false);
   return "recovered";
 }
 
@@ -729,7 +1112,9 @@ export async function reconcileActive(
   /** Ids recovered in this run (dry-run or apply before marker cleanup). */
   assumeRecovered: Set<number>,
   /** Expected active submission ids persisted from earlier interrupted attempts, keyed by target submission id. */
-  persistedExpectedBySubId?: Map<number, number>
+  persistedExpectedBySubId?: Map<number, number>,
+  /** Optional clock for lease-expiry checks during baseline advancement (defaults to `Date.now`). */
+  now?: () => number
 ): Promise<ReconcileResult> {
   if (!sample.assignment_group_id && sample.profile_id) {
     const { data: membership, error: memberErr } = await supabase
@@ -788,17 +1173,63 @@ export async function reconcileActive(
   const isGradeable = (r: (typeof rows)[number]) =>
     Boolean(r.sha) && !r.is_not_graded && !r.ingestion_pending && !hasBlockingError(rejections, r.id);
 
+  const nowMs = (now ?? Date.now)();
+  const submitterRowIds = new Set(rows.map((r) => r.id));
+
   const desired = rows.find(isGradeable);
   if (!desired) return { deferred: false, message: `no gradeable push; active stays ${describe(current)}` };
-  if (current?.id === desired.id) return { deferred: false, message: `active already ${describe(desired)}` };
+  if (current?.id === desired.id) {
+    if (apply && assumeRecovered.has(desired.id)) {
+      let previousExpected = persistedExpectedBySubId?.get(desired.id);
+      let promotionAuditSince: AuditWatermark | null = null;
+      const desiredErrors = await loadWorkflowErrorRows(supabase, [desired.id]);
+      for (const r of desiredErrors) {
+        const d = asDataObject(r.data);
+        if (d.error_type !== EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE) continue;
+        if (previousExpected === undefined && typeof d.expected_active_submission_id === "number") {
+          previousExpected = d.expected_active_submission_id;
+        }
+        if (typeof d.reconciliation_audit_id === "number") {
+          promotionAuditSince = {
+            id: d.reconciliation_audit_id,
+            createdAt: typeof d.reconciliation_audit_at === "string" ? d.reconciliation_audit_at : null
+          };
+        }
+      }
+      if (previousExpected !== undefined) {
+        const adv = await advanceRecoveryBaselines(
+          supabase,
+          sample.class_id,
+          rows,
+          desired,
+          previousExpected,
+          promotionAuditSince,
+          { verifiedPromotedInThisCall: false, nowMs }
+        );
+        if (adv.deferred) {
+          return {
+            deferred: true,
+            message: `deferred marker cleanup for ${describe(desired)} (${adv.reason})`
+          };
+        }
+      }
+    }
+    return { deferred: false, message: `active already ${describe(desired)}` };
+  }
 
   // Preserve an existing valid gradeable activation (e.g. a force-push revert to an earlier
   // accepted commit, or a manual staff selection):
   //   1. If the newest gradeable push was already accepted before recovery ran, keep `current`.
-  //   2. If the newest recovered push recorded which submission it originally displaced
-  //      (`displaced_submission_id`) and `current.id` is a DIFFERENT valid gradeable submission
-  //      (not that displaced submission), an intentional revert or manual selection happened AFTER
-  //      the rejection — preserve `current` rather than overwriting it.
+  //   2. If `current` itself still carries an unreconciled `empty_submission_recovery_pending`
+  //      marker from an earlier pass whose baseline advancement was deferred while `desired` held
+  //      a cleanup lease, reconcile `current`'s pending baseline onto newer markers first so
+  //      `desired` recognizes `current` as a recovery-made activation rather than an intentional
+  //      selection (while still verifying `user_id === null` provenance via `public.audit`).
+  //   3. Compare `current.id` against the durable activation baseline for `desired`:
+  //      `recovery_baseline_active_id` falling back to `displaced_submission_id`. If `current.id`
+  //      differs from that baseline, preserve `current`. If `current.id` matches a recovery-made
+  //      baseline, check `public.audit` for a subsequent intentional re-activation (staff
+  //      selection OR force-push to another row then back to `current.id`).
   if (current && isGradeable(current)) {
     if (!assumeRecovered.has(desired.id)) {
       return {
@@ -806,25 +1237,171 @@ export async function reconcileActive(
         message: `active stays ${describe(current)} (preserving existing gradeable activation over older recovered history)`
       };
     }
-    const desiredErrors = await loadWorkflowErrorRows(supabase, [desired.id]);
-    let displacedId: number | null = null;
-    for (const r of desiredErrors) {
-      const d = asDataObject(r.data);
-      if (typeof d.displaced_submission_id === "number") {
-        displacedId = d.displaced_submission_id;
-        break;
+
+    let inMemoryDeferredBaseline: { activeId: number; audit: AuditWatermark } | null = null;
+    if (assumeRecovered.has(current.id)) {
+      const currentErrors = await loadWorkflowErrorRows(supabase, [current.id]);
+      let currentExpected = persistedExpectedBySubId?.get(current.id);
+      let currentPromoSince: AuditWatermark | null = null;
+      let hasUnreconciledCurrentPending = false;
+      for (const r of currentErrors) {
+        const d = asDataObject(r.data);
+        if (d.error_type !== EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE || d.reconciliation_completed === true) {
+          continue;
+        }
+        hasUnreconciledCurrentPending = true;
+        if (currentExpected === undefined && typeof d.expected_active_submission_id === "number") {
+          currentExpected = d.expected_active_submission_id;
+        }
+        if (typeof d.reconciliation_audit_id === "number") {
+          currentPromoSince = {
+            id: d.reconciliation_audit_id,
+            createdAt: typeof d.reconciliation_audit_at === "string" ? d.reconciliation_audit_at : null
+          };
+        }
+      }
+      if (hasUnreconciledCurrentPending && currentExpected !== undefined && currentPromoSince !== null) {
+        if (apply) {
+          const adv = await advanceRecoveryBaselines(
+            supabase,
+            sample.class_id,
+            rows,
+            current,
+            currentExpected,
+            currentPromoSince,
+            { verifiedPromotedInThisCall: false, nowMs }
+          );
+          if (adv.deferred) {
+            return {
+              deferred: true,
+              message: `deferred reconciliation of ${describe(desired)} (${adv.reason})`
+            };
+          }
+        } else {
+          const promoAudit = await findFirstSubmissionActivationAuditSince(
+            supabase,
+            sample.class_id,
+            current.id,
+            currentPromoSince
+          );
+          if (promoAudit && promoAudit.userId === null) {
+            inMemoryDeferredBaseline = {
+              activeId: current.id,
+              audit: { id: promoAudit.id, createdAt: promoAudit.createdAt }
+            };
+          }
+        }
       }
     }
-    if (displacedId !== null && current.id !== displacedId) {
+
+    const desiredErrors = await loadWorkflowErrorRows(supabase, [desired.id]);
+    let displacedId: number | null = null;
+    let recoveryBaselineId: number | null = null;
+    let recoveryBaselineAudit: AuditWatermark | null = null;
+    for (const r of desiredErrors) {
+      const d = asDataObject(r.data);
+      if (typeof d.recovery_baseline_active_id === "number") {
+        recoveryBaselineId = d.recovery_baseline_active_id;
+        if (typeof d.recovery_baseline_audit_id === "number") {
+          recoveryBaselineAudit = {
+            id: d.recovery_baseline_audit_id,
+            createdAt: typeof d.recovery_baseline_audit_at === "string" ? d.recovery_baseline_audit_at : null
+          };
+        }
+      }
+      if (typeof d.displaced_submission_id === "number" && displacedId === null) {
+        displacedId = d.displaced_submission_id;
+      }
+    }
+    if (recoveryBaselineId === null && inMemoryDeferredBaseline !== null) {
+      const currentExpected = persistedExpectedBySubId?.get(current.id);
+      if (
+        (currentExpected === current.id && displacedId === null) ||
+        (currentExpected !== undefined && displacedId === currentExpected)
+      ) {
+        recoveryBaselineId = inMemoryDeferredBaseline.activeId;
+        recoveryBaselineAudit = inMemoryDeferredBaseline.audit;
+      }
+    }
+    const baselineActiveId = recoveryBaselineId ?? displacedId;
+    if (baselineActiveId !== null && current.id !== baselineActiveId) {
       return {
         deferred: false,
-        message: `active stays ${describe(current)} (preserving intentional activation made after #${desired.ordinal} displaced ${displacedId})`
+        message: `active stays ${describe(current)} (preserving intentional activation made after #${desired.ordinal} baseline ${baselineActiveId})`
       };
+    }
+    if (recoveryBaselineId !== null && current.id === recoveryBaselineId && recoveryBaselineAudit !== null) {
+      const intentionallyReactivated = await hasIntentionalReactivationSince(
+        supabase,
+        sample.class_id,
+        submitterRowIds,
+        current.id,
+        recoveryBaselineAudit
+      );
+      if (intentionallyReactivated) {
+        return {
+          deferred: false,
+          message: `active stays ${describe(current)} (preserving intentional re-activation made after earlier recovery)`
+        };
+      }
     }
   }
 
   const change = `active ${describe(current)} -> ${describe(desired)}`;
-  if (!apply) return { deferred: false, message: `would set ${change}` };
+  if (!apply) {
+    if (assumeRecovered.has(desired.id)) {
+      const pendingRows = await loadWorkflowErrorRows(supabase, [desired.id]);
+      const pending = pendingRows.find(
+        (r) => asDataObject(r.data).error_type === EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE
+      );
+      if (pending) {
+        const pd = asDataObject(pending.data);
+        if (pd.reconciliation_completed === true) {
+          return {
+            deferred: false,
+            message: `would skip ${change} (recovery marker already reconciled)`
+          };
+        }
+        const persistedExpected =
+          typeof pd.expected_active_submission_id === "number" ? pd.expected_active_submission_id : null;
+        const persistedAuditId = typeof pd.reconciliation_audit_id === "number" ? pd.reconciliation_audit_id : null;
+        if (persistedExpected !== null && persistedAuditId !== null) {
+          const watermark: AuditWatermark = {
+            id: persistedAuditId,
+            createdAt: typeof pd.reconciliation_audit_at === "string" ? pd.reconciliation_audit_at : null
+          };
+          const firstDesiredActivation = await findFirstSubmissionActivationAuditSince(
+            supabase,
+            sample.class_id,
+            desired.id,
+            watermark
+          );
+          if (firstDesiredActivation !== null) {
+            return {
+              deferred: false,
+              message: `would skip ${change} (${describe(desired)} was already promoted in an earlier attempt; preserving later activation)`
+            };
+          }
+          if (persistedExpected !== desired.id) {
+            const expectedIntentionallyReactivated = await hasIntentionalReactivationSince(
+              supabase,
+              sample.class_id,
+              submitterRowIds,
+              persistedExpected,
+              watermark
+            );
+            if (expectedIntentionallyReactivated) {
+              return {
+                deferred: false,
+                message: `would skip ${change} (expected active ${persistedExpected} was intentionally re-activated after reconciliation started)`
+              };
+            }
+          }
+        }
+      }
+    }
+    return { deferred: false, message: `would set ${change}` };
+  }
 
   // Reuse the expected active id persisted specifically for `desired.id` on an earlier interrupted
   // attempt, and require a live unreconciled `empty_submission_recovery_pending` marker for
@@ -834,8 +1411,14 @@ export async function reconcileActive(
   const proposedExpectedActiveId =
     persistedForDesired !== undefined ? persistedForDesired : current ? current.id : desired.id;
   let expectedActiveId = proposedExpectedActiveId;
+  let claimedAuditWatermark: AuditWatermark | null = null;
   if (assumeRecovered.has(desired.id)) {
-    const claimed = await claimPendingMarkerForReconciliation(supabase, desired.id, proposedExpectedActiveId);
+    const claimed = await claimPendingMarkerForReconciliation(
+      supabase,
+      sample.class_id,
+      desired.id,
+      proposedExpectedActiveId
+    );
     if (claimed.status === "already_reconciled") {
       return {
         deferred: false,
@@ -849,6 +1432,57 @@ export async function reconcileActive(
       };
     }
     expectedActiveId = claimed.expectedActiveId;
+    claimedAuditWatermark = claimed.auditWatermark;
+
+    // On a retry of an interrupted reconciliation, inspect `public.audit` (written atomically in
+    // the same transaction as `submission_promote_to_active` / `submission_set_active`) so we never
+    // replay a promotion over a later staff re-selection or force-push revert of the same row.
+    if (claimed.wasAlreadyPersisted && claimed.auditWatermark !== null) {
+      const firstDesiredActivation = await findFirstSubmissionActivationAuditSince(
+        supabase,
+        sample.class_id,
+        desired.id,
+        claimed.auditWatermark
+      );
+      if (firstDesiredActivation !== null) {
+        if (firstDesiredActivation.userId === null) {
+          const adv = await advanceRecoveryBaselines(
+            supabase,
+            sample.class_id,
+            rows,
+            desired,
+            expectedActiveId,
+            claimed.auditWatermark,
+            { verifiedPromotedInThisCall: false, nowMs }
+          );
+          if (adv.deferred) {
+            return {
+              deferred: true,
+              message: `deferred marker cleanup for ${describe(desired)} (${adv.reason})`
+            };
+          }
+        }
+        return {
+          deferred: false,
+          message: `skipped ${change} (${describe(desired)} was already promoted in an earlier attempt; preserving later activation)`
+        };
+      }
+      if (expectedActiveId !== desired.id) {
+        const expectedIntentionallyReactivated = await hasIntentionalReactivationSince(
+          supabase,
+          sample.class_id,
+          submitterRowIds,
+          expectedActiveId,
+          claimed.auditWatermark
+        );
+        if (expectedIntentionallyReactivated) {
+          return {
+            deferred: false,
+            message: `skipped ${change} (expected active ${expectedActiveId} was intentionally re-activated after reconciliation started)`
+          };
+        }
+      }
+    }
   }
 
   // Conditional promotion via submission_promote_to_active: passing `expectedActiveId` demotes only
@@ -867,12 +1501,48 @@ export async function reconcileActive(
     }
     throw new Error(`set active failed, ${change}: ${error.message}`);
   }
-  if (status === "promoted") return { deferred: false, message: `set ${change}` };
-  if (status === "already_active") return { deferred: false, message: `active already ${describe(desired)}` };
+  if (status === "promoted") {
+    if (assumeRecovered.has(desired.id)) {
+      const adv = await advanceRecoveryBaselines(
+        supabase,
+        sample.class_id,
+        rows,
+        desired,
+        expectedActiveId,
+        claimedAuditWatermark,
+        { verifiedPromotedInThisCall: true, nowMs }
+      );
+      if (adv.deferred) {
+        return { deferred: true, message: `set ${change}, but deferred marker cleanup (${adv.reason})` };
+      }
+    }
+    return { deferred: false, message: `set ${change}` };
+  }
+  if (status === "already_active") {
+    if (assumeRecovered.has(desired.id)) {
+      const adv = await advanceRecoveryBaselines(
+        supabase,
+        sample.class_id,
+        rows,
+        desired,
+        expectedActiveId,
+        claimedAuditWatermark,
+        { verifiedPromotedInThisCall: false, nowMs }
+      );
+      if (adv.deferred) {
+        return { deferred: true, message: `deferred marker cleanup for ${describe(desired)} (${adv.reason})` };
+      }
+    }
+    return { deferred: false, message: `active already ${describe(desired)}` };
+  }
   if (status === "superseded") {
-    // Recheck the active row: if a new push took the active slot while still `ingestion_pending`,
-    // defer marker cleanup because that push might still be rejected and restore the pre-recovery
-    // submission rather than the recovered one.
+    // Recheck the active row:
+    // - If a new push took the active slot while still `ingestion_pending`, defer marker cleanup
+    //   because that push might still be rejected and restore the pre-recovery row.
+    // - If the active slot is empty or `expectedActiveId` is back in the slot, the superseding
+    //   push was rejected and restored the previous row between the RPC and this probe — keep
+    //   reconciliation pending so a retry reconciles cleanly.
+    // - If a DIFFERENT accepted push/manual selection won the slot, preserve it.
     const activeRows = await fetchAll((from, to) => {
       const q = supabase
         .from("submissions")
@@ -890,6 +1560,35 @@ export async function reconcileActive(
         deferred: true,
         message: `deferred ${change} (superseded by in-flight push #${active.ordinal} (${active.id}) with ingestion_pending = true)`
       };
+    }
+    if (!active) {
+      return {
+        deferred: true,
+        message: `deferred ${change} (superseded transiently, active slot is now empty; retry reconciliation)`
+      };
+    }
+    if (active.id === expectedActiveId) {
+      return {
+        deferred: true,
+        message: `deferred ${change} (superseded transiently; expected active #${active.ordinal} (${active.id}) was restored; retry reconciliation)`
+      };
+    }
+    if (active.id === desired.id) {
+      if (assumeRecovered.has(desired.id)) {
+        const adv = await advanceRecoveryBaselines(
+          supabase,
+          sample.class_id,
+          rows,
+          desired,
+          expectedActiveId,
+          claimedAuditWatermark,
+          { verifiedPromotedInThisCall: false, nowMs }
+        );
+        if (adv.deferred) {
+          return { deferred: true, message: `deferred marker cleanup for ${describe(desired)} (${adv.reason})` };
+        }
+      }
+      return { deferred: false, message: `active already ${describe(desired)}` };
     }
     return { deferred: false, message: `skipped ${change} (superseded by concurrent activation)` };
   }
@@ -957,7 +1656,8 @@ export async function processSubmitter(
         rows[0],
         ctx.apply,
         needsReconcileIds,
-        persistedExpectedBySubId
+        persistedExpectedBySubId,
+        ctx.now
       );
     } catch (e) {
       tally.error++;

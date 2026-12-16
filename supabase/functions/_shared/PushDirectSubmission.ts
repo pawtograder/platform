@@ -1905,6 +1905,11 @@ export async function withEmptySubmissionCleanupLease<T>(
     throw new Error(`Submission ${submissionId} empty_submission cleanup already in progress; retry delivery later`);
   }
 
+  const prevBaselineId =
+    typeof existingData.recovery_baseline_active_id === "number" ? existingData.recovery_baseline_active_id : null;
+  const prevBaselineAuditId =
+    typeof existingData.recovery_baseline_audit_id === "number" ? existingData.recovery_baseline_audit_id : null;
+
   const leaseId = crypto.randomUUID();
   const leasedData = {
     ...existingData,
@@ -1922,26 +1927,75 @@ export async function withEmptySubmissionCleanupLease<T>(
   claimQuery = prevLeasedAtStr
     ? claimQuery.eq("data->>cleanup_leased_at", prevLeasedAtStr)
     : claimQuery.is("data->>cleanup_leased_at", null);
+  // Fence against a concurrent recovery run advancing recovery_baseline_* between our read and CAS
+  // write so acquiring/releasing this lease can never clobber newly persisted activation provenance.
+  claimQuery =
+    prevBaselineId !== null
+      ? claimQuery.eq("data->>recovery_baseline_active_id", String(prevBaselineId))
+      : claimQuery.is("data->>recovery_baseline_active_id", null);
+  claimQuery =
+    prevBaselineAuditId !== null
+      ? claimQuery.eq("data->>recovery_baseline_audit_id", String(prevBaselineAuditId))
+      : claimQuery.is("data->>recovery_baseline_audit_id", null);
   const { data: claimed, error: claimErr } = await claimQuery.select("id");
   if (claimErr) throw claimErr;
   if (!claimed || claimed.length !== 1) {
     throw new Error(`Submission ${submissionId} marker changed concurrently before cleanup; retry delivery later`);
   }
 
+  const releasedData = { ...existingData };
+  delete releasedData.cleanup_lease_id;
+  delete releasedData.cleanup_leased_at;
+
+  const releaseLease = async (): Promise<void> => {
+    const maxAttempts = 3;
+    let lastError: unknown = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const { error: releaseErr } = await adminSupabase
+        .from("workflow_run_error")
+        .update({ data: releasedData as Database["public"]["Tables"]["workflow_run_error"]["Update"]["data"] })
+        .eq("id", emptyRow.id)
+        .eq("data->>error_type", "empty_submission")
+        .eq("data->>cleanup_lease_id", leaseId)
+        .select("id");
+      if (!releaseErr) {
+        // 1 row updated = released; 0 rows updated = ownership already changed (no-op, never clear new owner's lease).
+        return;
+      }
+      lastError = releaseErr;
+    }
+    throw lastError instanceof Error
+      ? lastError
+      : new Error(
+          `Failed to release empty_submission cleanup lease for submission ${submissionId}: ${
+            (lastError as { message?: string } | null)?.message ?? String(lastError)
+          }`
+        );
+  };
+
+  let value: T | undefined;
+  let callbackError: unknown;
+  let hasCallbackError = false;
   try {
-    const value = await fn();
-    return { ran: true, value };
-  } finally {
-    const releasedData = { ...existingData };
-    delete releasedData.cleanup_lease_id;
-    delete releasedData.cleanup_leased_at;
-    await adminSupabase
-      .from("workflow_run_error")
-      .update({ data: releasedData as Database["public"]["Tables"]["workflow_run_error"]["Update"]["data"] })
-      .eq("id", emptyRow.id)
-      .eq("data->>error_type", "empty_submission")
-      .eq("data->>cleanup_lease_id", leaseId);
+    value = await fn();
+  } catch (err) {
+    callbackError = err;
+    hasCallbackError = true;
   }
+
+  try {
+    await releaseLease();
+  } catch (releaseErr) {
+    if (!hasCallbackError) {
+      throw releaseErr;
+    }
+    Sentry.captureException(releaseErr);
+  }
+
+  if (hasCallbackError) {
+    throw callbackError;
+  }
+  return { ran: true, value };
 }
 
 /**
