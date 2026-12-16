@@ -34,6 +34,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { FaExclamationCircle, FaPencilAlt, FaRegStar, FaReply, FaStar, FaThumbtack } from "react-icons/fa";
 import { DiscussionThread, DiscussionThreadReply } from "../discussion_thread";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { parseUtcTimestamp } from "@/lib/parseUtcTimestamp";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
 
@@ -114,7 +115,7 @@ function ThreadHeader({ thread, topic }: { thread: DiscussionThreadType; topic: 
                 data-visual-test="transparent"
                 data-visual-placeholder="relative-time"
               >
-                Edited {formatRelative(new Date(thread.edited_at), new Date())}
+                Edited {formatRelative(parseUtcTimestamp(thread.edited_at), new Date())}
               </Text>
             )}
           </VStack>

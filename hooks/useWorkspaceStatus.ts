@@ -42,12 +42,12 @@ export function useWorkspaceStatus(client: WorkspaceClient, assignmentId: number
   }, [client, assignmentId]);
 
   // Runs a user action (Open, Retry, Try again) with a pending flag, ignoring repeat clicks.
-  const runAction = useCallback(async (action: () => Promise<void>) => {
-    if (pendingRef.current) return;
+  const runAction = useCallback(async <T>(action: () => Promise<T>): Promise<T | undefined> => {
+    if (pendingRef.current) return undefined;
     pendingRef.current = true;
     setPending(true);
     try {
-      await action();
+      return await action();
     } finally {
       pendingRef.current = false;
       setPending(false);
@@ -99,21 +99,25 @@ export function useWorkspaceStatus(client: WorkspaceClient, assignmentId: number
 
   const open = useCallback(
     () =>
-      runAction(async () => {
+      runAction(async (): Promise<WorkspaceState | undefined> => {
         const seq = ++latestRequest.current;
         setError(null);
         try {
           const next = await client.open(assignmentId);
-          if (seq === latestRequest.current) setState(next);
+          if (seq === latestRequest.current) {
+            setState(next);
+            return next;
+          }
         } catch (e) {
           if (seq === latestRequest.current) setError(errorMessage(e));
         }
+        return undefined;
       }),
     [runAction, client, assignmentId]
   );
 
   /** Checks the status again, for when the first lookup failed. */
-  const reload = useCallback(() => runAction(refresh), [runAction, refresh]);
+  const reload = useCallback(() => runAction(refresh).then(() => undefined), [runAction, refresh]);
 
   return { state, error, pending, open, reload };
 }
