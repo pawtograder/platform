@@ -725,8 +725,10 @@ function sweepSignatureJs(remember: boolean): string {
     if (!el.matches(${JSON.stringify(ARROW_MUTABLE_SELECTOR)})) return out('safe', el.tagName, '');
     if (el.tagName === 'INPUT' && el.type === 'radio') {
       if (!el.name) return out('radio', '<unnamed>', el.checked ? el.value : NONE);
-      const scope = el.form || document;
-      const picked = [...scope.querySelectorAll('input[type=radio]')].find((r) => r.name === el.name && r.checked);
+      const root = el.getRootNode ? el.getRootNode() : document;
+      const picked = [...root.querySelectorAll('input[type=radio]')].find(
+        (r) => r.form === el.form && r.name === el.name && r.checked
+      );
       return out('radio', el.name, picked ? picked.value : NONE);
     }
     return out('value', el.name || el.id || el.tagName, String(el.value == null ? '' : el.value));
@@ -771,8 +773,10 @@ function sweepRestoreJs(kind: string, key: string, value: string): string {
     if (!el || !el.isConnected) return 'no-element|';
     const fire = (n) => { n.dispatchEvent(new Event('input', { bubbles: true })); n.dispatchEvent(new Event('change', { bubbles: true })); };
     if (kind === 'radio') {
-      const scope = el.form || document;
-      const group = [...scope.querySelectorAll('input[type=radio]')].filter((r) => r.name === key);
+      const root = el.getRootNode ? el.getRootNode() : document;
+      const group = [...root.querySelectorAll('input[type=radio]')].filter(
+        (r) => r.form === el.form && r.name === key
+      );
       if (!group.length) return 'no-group|' + key;
       // No target: the group had NO selection before the arrow. Uncheck every
       // member and notify on each, but say so — this is DOM-only, and a
@@ -3084,7 +3088,9 @@ export class NvdaHarness implements AtDriver {
     // ("Just right, radio button, not checked"), which is exactly the name the
     // line read omitted.
     const { content } = nvdaCursorTokens(item);
-    // EVERY milestone word must be present, not merely one. Overlap alone is far
+    // Require BOTH that the hop announced a control (not the stale bare-label
+    // tail left over if moveToControl failed or spoke nothing) AND that EVERY
+    // milestone word is present. Overlap alone is far
     // too weak for a gesture that picks WHICH control gets activated: in run
     // 31270612942 a milestone of "privacy (optional)" shared its one word
     // "optional" with "Reference Assignment (Optional), combo box" and this hop
@@ -3092,8 +3098,9 @@ export class NvdaHarness implements AtDriver {
     // checkbox and the whole help-request task failed. Overlap is the right rule
     // for judgeCursorOracle, which only has to decide whether two readings
     // describe the same place; it is the wrong rule here.
+    const announcedControl = ACT_LINE_NAMES_A_CONTROL.test(item);
     const missing = wanted.tokens.filter((token) => !content.includes(token));
-    if (missing.length === 0) {
+    if (announcedControl && missing.length === 0) {
       this.debug("act: retargeted onto the control the milestone names", {
         item: item.slice(0, 120),
         matched: wanted.tokens
@@ -3103,6 +3110,7 @@ export class NvdaHarness implements AtDriver {
     this.debug("act: RETARGET FAILED — not firing Enter, which would activate the wrong control", {
       milestone,
       landedOn: item.slice(0, 120),
+      announcedControl,
       wanted: wanted.tokens,
       missing
     });

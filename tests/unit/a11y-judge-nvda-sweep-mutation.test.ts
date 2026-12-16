@@ -350,6 +350,95 @@ describe("NvdaHarness arrowSweep focus-mode exit cache and timeout handling", ()
     expect(perform).not.toHaveBeenCalled();
   });
 
+  it("does not press Enter a second time when moveToControl leaves stale bare-label speech", async () => {
+    const { harness, act, perform } = makeHarness({
+      hostEval: async () => "checked:",
+      perform: async () => {
+        throw new Error("quick-nav failed");
+      }
+    });
+    const fakeNvda = (harness as unknown as { nvdaInstance: Record<string, unknown> }).nvdaInstance;
+    fakeNvda.itemText = jest.fn(async () => "Just right");
+    fakeNvda.spokenPhraseLog = jest.fn(async () => ["Just right"]);
+    fakeNvda.itemTextLog = jest.fn(async () => ["Just right"]);
+    (
+      harness as unknown as {
+        cursorChecks: Array<{
+          stepIndex: number;
+          command: string;
+          milestone: string;
+          reply: string;
+          verdict: string;
+          objectTokens: string[];
+          milestoneTokens: string[];
+          overlap: string[];
+        }>;
+      }
+    ).cursorChecks.push({
+      stepIndex: 0,
+      command: "act",
+      milestone: "just right",
+      reply: "label",
+      verdict: "abstained",
+      objectTokens: [],
+      milestoneTokens: ["just", "right"],
+      overlap: []
+    });
+
+    await (
+      harness as unknown as { execute: (cmd: string, arg?: string, ctx?: { milestone?: string }) => Promise<void> }
+    ).execute("act", undefined, { milestone: "just right" });
+
+    expect(perform).toHaveBeenCalledTimes(1);
+    expect(act).toHaveBeenCalledTimes(1);
+  });
+
+  it("scopes radio group detection and restoration by form ownership", async () => {
+    // A form-owned radio group and a formless radio group sharing the same name="q2",
+    // plus an external input associated with the form via the HTML `form` attribute.
+    document.body.innerHTML = `
+      <form id="f1">
+        <input type="radio" name="q2" value="Form A" checked />
+      </form>
+      <input type="radio" name="q2" form="f1" value="Form B" />
+      <input type="radio" name="q2" value="Loose A" checked />
+      <input type="radio" name="q2" value="Loose B" />
+    `;
+    const allRadios = [...document.querySelectorAll<HTMLInputElement>('input[type="radio"]')];
+    const [formA, formB, looseA, looseB] = allRadios;
+    expect(formA.form).not.toBeNull();
+    expect(formB.form).toBe(formA.form);
+    expect(looseA.form).toBeNull();
+    looseA.focus();
+
+    const { harness } = makeHarness({
+      hostEval: async (js) => String((0, eval)(js) ?? ""),
+      next: async () => {
+        looseB.checked = true;
+      }
+    });
+
+    await harness.run("next");
+    const [looseMutation] = harness.takeSweepMutations();
+    expect(looseMutation).toMatchObject({ before: "Loose A", after: "Loose B", restored: true });
+    expect(looseA.checked).toBe(true);
+    expect(formA.checked).toBe(true);
+
+    // Now test the form-owned radio group where the mutated member is outside <form> via form="f1".
+    formA.focus();
+    const { harness: formHarness } = makeHarness({
+      hostEval: async (js) => String((0, eval)(js) ?? ""),
+      next: async () => {
+        formA.checked = false;
+        formB.checked = true;
+      }
+    });
+    await formHarness.run("next");
+    const [formMutation] = formHarness.takeSweepMutations();
+    expect(formMutation).toMatchObject({ before: "Form A", after: "Form B", restored: true });
+    expect(formA.checked).toBe(true);
+  });
+
   it("propagates exitFocusMode timeout instead of queueing the arrow behind a hung Escape", async () => {
     jest.useFakeTimers();
     try {
