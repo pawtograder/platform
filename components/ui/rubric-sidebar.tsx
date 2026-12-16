@@ -69,7 +69,8 @@ import {
   useSubmissionController,
   useSubmissionMaybe,
   useSubmissionReviewForRubric,
-  useSubmissionReviewOrGradingReview
+  useSubmissionReviewOrGradingReview,
+  useSubmissionReviews
 } from "@/hooks/useSubmission";
 import {
   useActiveReviewAssignment,
@@ -86,6 +87,7 @@ import {
   getUserFacingErrorMessage,
   GRADING_FEEDBACK_RELEASED_GRADER_MESSAGE
 } from "@/lib/studentFacingErrorMessages";
+import { useSubmissionCriterionAnswerKeys, type SubmissionCriterionAnswerKey } from "@/hooks/usePrairieTestExam";
 import { useIsTableControllerReady } from "@/lib/TableController";
 import { parseAppliedExamPoints } from "@/lib/rubric/pointsSanitize";
 import { partAssignToStudentUnresolved, showAssignToStudentSelector } from "@/lib/rubricGradingCompletion";
@@ -565,43 +567,227 @@ export function ReviewRoundTag({ submission_review_id }: { submission_review_id:
   );
 }
 
-// New component to display referenced feedback
-function ReferencedFeedbackDisplay({ referencing_check_id }: { referencing_check_id: number }) {
+const SubmissionAnswerKeysContext = createContext<Map<number, SubmissionCriterionAnswerKey>>(new Map());
+
+function CriterionAnswerKeyCallout({ answerKey }: { answerKey: SubmissionCriterionAnswerKey }) {
+  const [open, setOpen] = useState(true);
+  const submission = useSubmissionMaybe();
+  const pathname = usePathname();
+  const existingSearchParams = useSearchParams();
+  const meta =
+    answerKey.metadata && typeof answerKey.metadata === "object" && !Array.isArray(answerKey.metadata)
+      ? (answerKey.metadata as Record<string, unknown>)
+      : null;
+  const metaFile = typeof meta?.file === "string" ? meta.file : null;
+  const metaLine = typeof meta?.line === "number" ? meta.line : null;
+
+  const matchedFile = useMemo(() => {
+    if (!metaFile || !submission?.submission_files) return undefined;
+    return (
+      submission.submission_files.find((f) => f.name === metaFile) ??
+      submission.submission_files.find((f) => f.name.endsWith(`/${metaFile}`))
+    );
+  }, [metaFile, submission?.submission_files]);
+
+  const navHref = useMemo(() => {
+    if (!matchedFile) return null;
+    const qp = new URLSearchParams(existingSearchParams.toString());
+    qp.set("file_id", String(matchedFile.id));
+    const baseUrl = linkToSubPage(pathname, "files", qp);
+    return metaLine != null ? `${baseUrl}#L${metaLine}` : baseUrl;
+  }, [matchedFile, existingSearchParams, pathname, metaLine]);
+
+  return (
+    <Box
+      mt={2}
+      mb={2}
+      p={2}
+      borderWidth="1px"
+      borderColor="border.info"
+      borderRadius="md"
+      bg="bg.info"
+      data-testid="criterion-answer-key"
+    >
+      <HStack justify="space-between" align="center" mb={open ? 1.5 : 0}>
+        <HStack gap={1.5} flexWrap="wrap">
+          <Tag.Root size="sm" colorPalette="purple">
+            <Tag.Label>Answer Key (Staff Only)</Tag.Label>
+          </Tag.Root>
+          {metaFile &&
+            (navHref && matchedFile ? (
+              <Link
+                href={navHref}
+                prefetch={true}
+                onClick={(e) => {
+                  if (pathname.includes("/files")) {
+                    e.preventDefault();
+                    window.dispatchEvent(
+                      new CustomEvent("pawto:files-select", {
+                        detail: {
+                          fileId: matchedFile.id,
+                          ...(metaLine != null ? { hash: `L${metaLine}` } : {})
+                        }
+                      })
+                    );
+                  }
+                }}
+              >
+                <Text fontSize="xs" color="fg.info" fontFamily="mono" textDecoration="underline">
+                  {metaFile}
+                  {metaLine != null ? `:${metaLine}` : ""}
+                </Text>
+              </Link>
+            ) : (
+              <Text fontSize="xs" color="fg.muted" fontFamily="mono">
+                {metaFile}
+                {metaLine != null ? `:${metaLine}` : ""}
+              </Text>
+            ))}
+        </HStack>
+        <Button size="2xs" variant="ghost" onClick={() => setOpen((v) => !v)}>
+          {open ? "Hide" : "Show"}
+        </Button>
+      </HStack>
+      {open && (
+        <ReportBlock>
+          <Box fontSize="sm">
+            <Markdown style={RUBRIC_DESCRIPTION_STYLE}>{answerKey.content}</Markdown>
+          </Box>
+        </ReportBlock>
+      )}
+    </Box>
+  );
+}
+
+// New component to display referenced feedback (grouped by student owner for per-student self-reviews)
+function ReferencedFeedbackDisplay({
+  referencing_check_id,
+  targetStudentProfileId
+}: {
+  referencing_check_id: number;
+  targetStudentProfileId?: string | null;
+}) {
   const referencedFeedback = useReferencedRubricCheckInstances(referencing_check_id);
+  const submissionReviews = useSubmissionReviews();
+  const [showOtherStudents, setShowOtherStudents] = useState(false);
 
   if (!referencedFeedback || referencedFeedback.length === 0) {
     return null;
   }
 
+  const distinctOwners = Array.from(
+    new Set(referencedFeedback.map((inst) => inst.reviewOwnerProfileId).filter((id): id is string => Boolean(id)))
+  );
+  const hasPerStudentReviews = distinctOwners.length > 0;
+
+  const renderCard = (instance: (typeof referencedFeedback)[number], index: number) => (
+    <Box
+      key={`${instance.id}-${index}`}
+      p={2}
+      borderWidth="1px"
+      borderRadius="md"
+      borderColor="border.default"
+      bg="bg.canvas"
+    >
+      <VStack alignItems="flex-start" mb={1.5}>
+        <ReferencedFeedbackHeader check_id={instance.rubric_check_id!} />
+        {isLineComment(instance) && <SubmissionFileCommentLink comment={instance} />}
+        {isArtifactComment(instance) && <SubmissionArtifactCommentLink comment={instance} />}
+        <ReviewRoundTag submission_review_id={instance.submission_review_id!} />
+      </VStack>
+      <HStack gap={1.5} alignItems="center" mb={1.5}>
+        <PersonName uid={instance.reviewOwnerProfileId ?? instance.author} size="2xs" showAvatar={true} />
+        <ReportBlock>
+          <Text fontSize="xs" color="fg.muted">
+            {instance.points != null && ` (${instance.points > 0 ? "+" : ""}${instance.points} pts)`}
+          </Text>
+        </ReportBlock>
+      </HStack>
+      <ReportBlock>
+        <Box fontSize="sm">
+          <Markdown style={RUBRIC_DESCRIPTION_STYLE}>{instance.comment}</Markdown>
+        </Box>
+      </ReportBlock>
+    </Box>
+  );
+
+  if (!hasPerStudentReviews) {
+    return (
+      <Box mt={3} p={2} borderTop="1px dashed" borderColor="border.subtle" bg="bg.subtle">
+        <Text fontWeight="bold" fontSize="sm" mb={2} color="fg.default">
+          Related Feedback from Other Reviews:
+        </Text>
+        <VStack gap={3} alignItems="stretch">
+          {referencedFeedback.map(renderCard)}
+        </VStack>
+      </Box>
+    );
+  }
+
+  // Group per-student self-review comments by review owner; when targetStudentProfileId is set
+  // (assign_to_student / individual grading part), prioritize that student and fold teammates.
+  const orderedOwners = targetStudentProfileId
+    ? [
+        ...distinctOwners.filter((id) => id === targetStudentProfileId),
+        ...distinctOwners.filter((id) => id !== targetStudentProfileId)
+      ]
+    : distinctOwners;
+
+  const visibleOwners =
+    targetStudentProfileId && !showOtherStudents
+      ? orderedOwners.filter((id) => id === targetStudentProfileId)
+      : orderedOwners;
+  const hiddenOtherCount = targetStudentProfileId
+    ? orderedOwners.filter((id) => id !== targetStudentProfileId).length
+    : 0;
+  const unownedComments = referencedFeedback.filter((inst) => !inst.reviewOwnerProfileId);
+
   return (
     <Box mt={3} p={2} borderTop="1px dashed" borderColor="border.subtle" bg="bg.subtle">
-      <Text fontWeight="bold" fontSize="sm" mb={2} color="fg.default">
-        Related Feedback from Other Reviews:
-      </Text>
+      <HStack justify="space-between" align="center" mb={2}>
+        <Text fontWeight="bold" fontSize="sm" color="fg.default">
+          Related Feedback by Student:
+        </Text>
+        {hiddenOtherCount > 0 && (
+          <Button size="2xs" variant="ghost" onClick={() => setShowOtherStudents((v) => !v)}>
+            {showOtherStudents
+              ? "Hide teammates"
+              : `Show ${hiddenOtherCount} teammate${hiddenOtherCount === 1 ? "" : "s"}`}
+          </Button>
+        )}
+      </HStack>
       <VStack gap={3} alignItems="stretch">
-        {referencedFeedback.map((instance, index) => (
-          <Box key={index} p={2} borderWidth="1px" borderRadius="md" borderColor="border.default" bg="bg.canvas">
-            <VStack alignItems="flex-start" mb={1.5}>
-              <ReferencedFeedbackHeader check_id={instance.rubric_check_id!} />
-              {isLineComment(instance) && <SubmissionFileCommentLink comment={instance} />}
-              {isArtifactComment(instance) && <SubmissionArtifactCommentLink comment={instance} />}
-              <ReviewRoundTag submission_review_id={instance.submission_review_id!} />
-            </VStack>
-            <HStack gap={1.5} alignItems="center" mb={1.5}>
-              <PersonName uid={instance.author} size="2xs" showAvatar={true} />
-              <ReportBlock>
-                <Text fontSize="xs" color="fg.muted">
-                  {instance.points != null && ` (${instance.points > 0 ? "+" : ""}${instance.points} pts)`}
-                </Text>
-              </ReportBlock>
-            </HStack>
-            <ReportBlock>
-              <Box fontSize="sm">
-                <Markdown style={RUBRIC_DESCRIPTION_STYLE}>{instance.comment}</Markdown>
-              </Box>
-            </ReportBlock>
-          </Box>
-        ))}
+        {visibleOwners.map((ownerId) => {
+          const ownerItems = referencedFeedback.filter((inst) => inst.reviewOwnerProfileId === ownerId);
+          const ownerReviewIds = new Set(ownerItems.map((inst) => inst.submission_review_id).filter(Boolean));
+          const ownerReview = submissionReviews?.find(
+            (sr) => sr.review_owner_profile_id === ownerId && (ownerReviewIds.size === 0 || ownerReviewIds.has(sr.id))
+          );
+          const completionBadge = ownerReview?.completed_at
+            ? ownerReview.completed_by != null
+              ? { label: "Submitted", palette: "green" as const }
+              : { label: "Auto-closed", palette: "purple" as const }
+            : { label: "In Progress", palette: "orange" as const };
+          return (
+            <Box key={ownerId} p={2} borderWidth="1px" borderRadius="md" borderColor="border.muted" bg="bg.subtle">
+              <HStack gap={2} mb={1.5} flexWrap="wrap">
+                <PersonName uid={ownerId} size="xs" showAvatar={true} />
+                {ownerId === targetStudentProfileId && (
+                  <Tag.Root size="sm" colorPalette="blue">
+                    <Tag.Label>Assigned Student</Tag.Label>
+                  </Tag.Root>
+                )}
+                <Tag.Root size="sm" colorPalette={completionBadge.palette}>
+                  <Tag.Label>{completionBadge.label}</Tag.Label>
+                </Tag.Root>
+              </HStack>
+              <VStack gap={2} alignItems="stretch">
+                {ownerItems.map(renderCard)}
+              </VStack>
+            </Box>
+          );
+        })}
+        {unownedComments.map(renderCard)}
       </VStack>
     </Box>
   );
@@ -794,7 +980,9 @@ export function RubricCheckAnnotation({
       {/* Reference editing is now part of the rubric editor GUI (CheckRow). */}
 
       {/* Show referenced feedback for grading mode */}
-      {!isPreviewMode && gradingIsPermitted && <ReferencedFeedbackDisplay referencing_check_id={check.id} />}
+      {!isPreviewMode && gradingIsPermitted && (
+        <ReferencedFeedbackDisplay referencing_check_id={check.id} targetStudentProfileId={targetStudentProfileId} />
+      )}
     </Box>
   );
 }
@@ -1145,7 +1333,9 @@ export function RubricCheckGlobal({
       {/* Reference editing is now part of the rubric editor GUI (CheckRow). */}
 
       {/* Show referenced feedback for grading mode */}
-      {!isPreviewMode && gradingIsPermitted && <ReferencedFeedbackDisplay referencing_check_id={check.id} />}
+      {!isPreviewMode && gradingIsPermitted && (
+        <ReferencedFeedbackDisplay referencing_check_id={check.id} targetStudentProfileId={targetStudentProfileId} />
+      )}
     </Box>
   );
 }
@@ -1376,6 +1566,8 @@ export function RubricCriteria({
   targetStudentProfileId?: string | null;
 }) {
   const showDescriptions = useContext(RubricDescriptionsContext);
+  const answerKeysByCriterionId = useContext(SubmissionAnswerKeysContext);
+  const answerKey = answerKeysByCriterionId.get(criteria.id);
   const reviewForThisRubric = useSubmissionReviewForRubric(currentRubricId);
   const comments = useRubricCriteriaInstances({
     criteria: criteria,
@@ -1448,6 +1640,7 @@ export function RubricCriteria({
             <RubricDescription text={criteria.description} />
           </Fieldset.HelperText>
         )}
+        {isGrader && answerKey && <CriterionAnswerKeyCallout answerKey={answerKey} />}
         {isLockedByRelease(reviewForThisRubric?.released) && (
           <Alert status="warning" variant="subtle" borderRadius="md" mb={2} title="Grading is locked">
             {GRADING_FEEDBACK_RELEASED_GRADER_MESSAGE}
@@ -2179,6 +2372,7 @@ export function RubricSidebar({ rubricId }: { rubricId: number }) {
   const viewOnly = !isGrader && !reviewForThisRubric;
   const rubricParts = useRubricParts(rubricId);
   const submission = useSubmissionMaybe();
+  const { answerKeysByCriterionId } = useSubmissionCriterionAnswerKeys(submission?.id, isGrader && Boolean(submission));
   const isGroupSubmission = Boolean(submission?.assignment_group_id);
   const { assignmentGroupsWithMembers } = useCourseController();
   const assignmentGroupsTableReady = useIsTableControllerReady(assignmentGroupsWithMembers);
@@ -2236,90 +2430,92 @@ export function RubricSidebar({ rubricId }: { rubricId: number }) {
   }
 
   return (
-    <Box p={0} ml={0}>
-      <VStack align="start" w="100%">
-        <Text fontSize="lg" fontWeight="semibold">
-          {rubric.name}
-        </Text>
-        {viewOnly && (
-          <Text fontSize="sm" color="text.muted" mb={2}>
-            This rubric is informational only. Your submission has not been graded yet. Once it is graded, you will see
-            how this rubric was applied to grade your submission.
+    <SubmissionAnswerKeysContext.Provider value={answerKeysByCriterionId}>
+      <Box p={0} ml={0}>
+        <VStack align="start" w="100%">
+          <Text fontSize="lg" fontWeight="semibold">
+            {rubric.name}
           </Text>
-        )}
-        {activeAssignmentReview && (
-          <Box fontSize="sm" color="text.muted" mb={2}>
-            {activeAssignmentReview.due_date && (
-              <Text>
-                Due: <TimeZoneAwareDate date={activeAssignmentReview.due_date} format="full" />
-              </Text>
-            )}
-            {activeAssignmentReview.release_date && (
-              <Text>
-                Grades Release: <TimeZoneAwareDate date={activeAssignmentReview.release_date} format="full" />
-              </Text>
-            )}
-          </Box>
-        )}
-        {!groupMembersContextReady ? (
-          <Skeleton height="220px" width="100%" mt={2} aria-label="Loading group roster for rubric" />
-        ) : (
-          withEntireGroupRuns(
-            segmentRubricSidebarParts(partsToDisplay, hasGroupMembers),
-            hasGroupMembers && partsToDisplay.some((p) => p.is_individual_grading)
-          ).map((segment) => {
-            if (segment.type === "individual_run") {
+          {viewOnly && (
+            <Text fontSize="sm" color="text.muted" mb={2}>
+              This rubric is informational only. Your submission has not been graded yet. Once it is graded, you will
+              see how this rubric was applied to grade your submission.
+            </Text>
+          )}
+          {activeAssignmentReview && (
+            <Box fontSize="sm" color="text.muted" mb={2}>
+              {activeAssignmentReview.due_date && (
+                <Text>
+                  Due: <TimeZoneAwareDate date={activeAssignmentReview.due_date} format="full" />
+                </Text>
+              )}
+              {activeAssignmentReview.release_date && (
+                <Text>
+                  Grades Release: <TimeZoneAwareDate date={activeAssignmentReview.release_date} format="full" />
+                </Text>
+              )}
+            </Box>
+          )}
+          {!groupMembersContextReady ? (
+            <Skeleton height="220px" width="100%" mt={2} aria-label="Loading group roster for rubric" />
+          ) : (
+            withEntireGroupRuns(
+              segmentRubricSidebarParts(partsToDisplay, hasGroupMembers),
+              hasGroupMembers && partsToDisplay.some((p) => p.is_individual_grading)
+            ).map((segment) => {
+              if (segment.type === "individual_run") {
+                return (
+                  <IndividualGradingRunBlock
+                    key={segment.parts.map((p) => p.id).join("-")}
+                    parts={segment.parts}
+                    groupMembers={resolvedGroupMembers}
+                    assignmentId={assignmentController.assignment.id}
+                    classId={assignmentController.assignment.class_id}
+                    currentRubricId={rubric?.id}
+                  />
+                );
+              }
+              if (segment.type === "entire_group_run") {
+                return (
+                  <EntireGroupRubricBlock
+                    key={segment.parts.map((p) => p.id).join("-")}
+                    parts={segment.parts}
+                    assignmentId={assignmentController.assignment.id}
+                    classId={assignmentController.assignment.class_id}
+                    currentRubricId={rubric?.id}
+                  />
+                );
+              }
+              const part = segment.part;
+              // groupMembersContextReady is true in this branch. An empty group still gets the
+              // selector: completion needs a decision, and Skip is the one available.
+              if (
+                showAssignToStudentSelector({ part, isGroupSubmission, groupMembersLoaded: groupMembersContextReady })
+              ) {
+                return (
+                  <AssignToStudentPart
+                    key={part.name + "-" + part.id}
+                    part={part}
+                    groupMembers={resolvedGroupMembers}
+                    assignmentId={assignmentController.assignment.id}
+                    classId={assignmentController.assignment.class_id}
+                    currentRubricId={rubric?.id}
+                  />
+                );
+              }
               return (
-                <IndividualGradingRunBlock
-                  key={segment.parts.map((p) => p.id).join("-")}
-                  parts={segment.parts}
-                  groupMembers={resolvedGroupMembers}
-                  assignmentId={assignmentController.assignment.id}
-                  classId={assignmentController.assignment.class_id}
-                  currentRubricId={rubric?.id}
-                />
-              );
-            }
-            if (segment.type === "entire_group_run") {
-              return (
-                <EntireGroupRubricBlock
-                  key={segment.parts.map((p) => p.id).join("-")}
-                  parts={segment.parts}
-                  assignmentId={assignmentController.assignment.id}
-                  classId={assignmentController.assignment.class_id}
-                  currentRubricId={rubric?.id}
-                />
-              );
-            }
-            const part = segment.part;
-            // groupMembersContextReady is true in this branch. An empty group still gets the
-            // selector: completion needs a decision, and Skip is the one available.
-            if (
-              showAssignToStudentSelector({ part, isGroupSubmission, groupMembersLoaded: groupMembersContextReady })
-            ) {
-              return (
-                <AssignToStudentPart
+                <RubricPart
                   key={part.name + "-" + part.id}
                   part={part}
-                  groupMembers={resolvedGroupMembers}
                   assignmentId={assignmentController.assignment.id}
                   classId={assignmentController.assignment.class_id}
                   currentRubricId={rubric?.id}
                 />
               );
-            }
-            return (
-              <RubricPart
-                key={part.name + "-" + part.id}
-                part={part}
-                assignmentId={assignmentController.assignment.id}
-                classId={assignmentController.assignment.class_id}
-                currentRubricId={rubric?.id}
-              />
-            );
-          })
-        )}
-      </VStack>
-    </Box>
+            })
+          )}
+        </VStack>
+      </Box>
+    </SubmissionAnswerKeysContext.Provider>
   );
 }

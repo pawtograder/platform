@@ -30,6 +30,8 @@ export type SubmissionReviewContextType = {
   activeReviewAssignmentId: number | undefined;
   setActiveReviewAssignmentId: (id: number | undefined) => void;
   activeSubmissionReviewId: number | undefined;
+  /** Non-undefined ONLY when the review was explicitly selected via URL or review assignment (not a provider default). */
+  explicitSubmissionReviewId: number | undefined;
   setActiveSubmissionReviewId: (id: number | undefined) => void;
   activeRubricId: number | undefined;
   setActiveRubricId: (id: number | undefined) => void;
@@ -192,24 +194,53 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
     ignoreReviewParam
   ]);
 
-  // Derive activeSubmissionReviewId primarily from URL, then RA, then defaults
-  const activeSubmissionReviewId: number | undefined = useMemo(() => {
+  // Explicit review selection from URL params ONLY (`selected_review_id` or `review_assignment_id`),
+  // never an auto-selected fallback (Codex H5).
+  const explicitSubmissionReviewId: number | undefined = useMemo(() => {
     if (selectedReviewIdParam) {
       const id = parseInt(selectedReviewIdParam, 10);
       return Number.isFinite(id) ? id : undefined;
     }
-    if (activeReviewAssignmentId) {
-      const ra = myAssignedReviews.find((r) => r.id === activeReviewAssignmentId);
-      return ra?.submission_review_id ?? undefined;
+    if (!ignoreReviewParam && reviewAssignmentIdParam) {
+      const raId = parseInt(reviewAssignmentIdParam, 10);
+      if (Number.isFinite(raId)) {
+        const ra = myAssignedReviews.find((r) => r.id === raId);
+        return ra?.submission_review_id ?? undefined;
+      }
     }
-    // Fallbacks
+    return undefined;
+  }, [selectedReviewIdParam, ignoreReviewParam, reviewAssignmentIdParam, myAssignedReviews]);
+
+  // Derive activeSubmissionReviewId primarily from explicit URL selection, then unambiguous RA, then defaults
+  const activeSubmissionReviewId: number | undefined = useMemo(() => {
+    if (explicitSubmissionReviewId !== undefined) {
+      return explicitSubmissionReviewId;
+    }
+    if (activeReviewAssignmentId) {
+      const incompleteRas = myAssignedReviews.filter((r) => !r.completed_at);
+      const distinctIncompleteReviewIds = new Set(incompleteRas.map((r) => r.submission_review_id));
+      // Only auto-follow an implicit incomplete RA if it is unambiguous (single review target)
+      if (distinctIncompleteReviewIds.size <= 1) {
+        const ra = myAssignedReviews.find((r) => r.id === activeReviewAssignmentId);
+        if (ra?.submission_review_id) return ra.submission_review_id;
+      }
+    }
+    // Fallbacks: prefer shared grading review; never arbitrarily pick writableReviews[0] when
+    // multiple distinct student-owned reviews exist without an explicit selection (Codex H5).
     const gradingWritable = writableReviews?.find((wr) => wr.id === submission.grading_review_id);
     if (gradingWritable) return gradingWritable.id;
+    const distinctOwners = new Set(
+      (writableReviews ?? []).map((wr) => wr.review_owner_profile_id).filter((id): id is string => Boolean(id))
+    );
+    if (distinctOwners.size > 1) {
+      const sharedWritable = writableReviews?.find((wr) => wr.review_owner_profile_id == null);
+      return sharedWritable?.id ?? submission.grading_review_id ?? undefined;
+    }
     return writableReviews && writableReviews.length > 0
       ? writableReviews[0].id
       : (submission.grading_review_id ?? undefined);
   }, [
-    selectedReviewIdParam,
+    explicitSubmissionReviewId,
     activeReviewAssignmentId,
     myAssignedReviews,
     writableReviews,
@@ -328,6 +359,7 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
     activeReviewAssignmentId,
     setActiveReviewAssignmentId,
     activeSubmissionReviewId,
+    explicitSubmissionReviewId,
     setActiveSubmissionReviewId,
     activeRubricId,
     setActiveRubricId,
@@ -528,7 +560,15 @@ export function useDefaultWritableSubmissionReview() {
   const writableReviews = useWritableSubmissionReviews();
   return useMemo(() => {
     if (activeReview && writableReviews?.some((r) => r.id === activeReview.id)) return activeReview;
-    return writableReviews?.[0];
+    if (!writableReviews || writableReviews.length === 0) return undefined;
+    // Never arbitrarily pick writableReviews[0] when multiple distinct student-owned reviews exist (Codex H5)
+    const distinctOwners = new Set(
+      writableReviews.map((r) => r.review_owner_profile_id).filter((id): id is string => Boolean(id))
+    );
+    if (distinctOwners.size > 1) {
+      return writableReviews.find((r) => r.review_owner_profile_id == null);
+    }
+    return writableReviews[0];
   }, [activeReview, writableReviews]);
 }
 
@@ -553,6 +593,16 @@ export function useActiveSubmissionReviewId() {
   const ctx = useContext(SubmissionReviewContext);
   if (!ctx) throw new Error("useActiveSubmissionReviewId must be used within a SubmissionReviewProvider");
   return ctx.activeSubmissionReviewId;
+}
+
+export function useOptionalActiveSubmissionReviewId() {
+  const ctx = useContext(SubmissionReviewContext);
+  return ctx?.activeSubmissionReviewId;
+}
+
+export function useOptionalExplicitSubmissionReviewId() {
+  const ctx = useContext(SubmissionReviewContext);
+  return ctx?.explicitSubmissionReviewId;
 }
 
 export function useSetActiveSubmissionReviewId() {

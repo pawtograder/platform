@@ -2,7 +2,9 @@
 
 import { SubmissionFile } from "@/utils/supabase/DatabaseTypes";
 import { createClient } from "@/utils/supabase/client";
+import { useAssignmentPrairieTestExam } from "@/hooks/usePrairieTestExam";
 import { Box, Flex, HStack, Icon, Spinner, Text } from "@chakra-ui/react";
+import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
 import { FaDownload, FaFile } from "react-icons/fa";
 import DownloadLink from "./download-link";
@@ -20,6 +22,11 @@ function formatFileSize(bytes: number | null): string {
 }
 
 export default function BinaryFilePreview({ file }: { file: SubmissionFile }) {
+  const params = useParams();
+  const assignmentId = params?.assignment_id ? Number(params.assignment_id) : undefined;
+  const { exam: prairieTestExam, loading: examLoading } = useAssignmentPrairieTestExam(assignmentId);
+  const useAuthenticatedProxy = Boolean(prairieTestExam?.enabled);
+
   const [signedUrl, setSignedUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -28,9 +35,22 @@ export default function BinaryFilePreview({ file }: { file: SubmissionFile }) {
     let isMounted = true;
 
     async function loadFile() {
+      if (examLoading) {
+        return;
+      }
       if (!file.storage_key) {
         if (isMounted) {
           setError("No storage key for this binary file");
+          setLoading(false);
+        }
+        return;
+      }
+
+      if (useAuthenticatedProxy) {
+        // Stream via live-RLS authenticated proxy so no 24h signed URL can outlive an exam window
+        if (isMounted) {
+          setSignedUrl(`/api/submissions/${file.submission_id}/files/${file.id}`);
+          setError(null);
           setLoading(false);
         }
         return;
@@ -62,7 +82,7 @@ export default function BinaryFilePreview({ file }: { file: SubmissionFile }) {
     return () => {
       isMounted = false;
     };
-  }, [file.storage_key]);
+  }, [file.id, file.submission_id, file.storage_key, examLoading, useAuthenticatedProxy]);
 
   return (
     <Box border="1px solid" borderColor="border.emphasized" borderRadius="md" m={2} w="100%">

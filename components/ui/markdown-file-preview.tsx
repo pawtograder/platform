@@ -19,6 +19,7 @@ import {
   useRubricAnnotationTargetMeta
 } from "@/hooks/useRubricAnnotationTargetMeta";
 import { useSubmission, useSubmissionController, useSubmissionFileComments } from "@/hooks/useSubmission";
+import { useAssignmentPrairieTestExam } from "@/hooks/usePrairieTestExam";
 import { useActiveReviewAssignmentId, useActiveSubmissionReview } from "@/hooks/useSubmissionReview";
 import { RubricCheck, RubricCriteria, SubmissionFile, SubmissionFileComment } from "@/utils/supabase/DatabaseTypes";
 import type { SubmissionWithGraderResultsAndFiles } from "@/utils/supabase/DatabaseTypes";
@@ -900,6 +901,8 @@ export default function MarkdownFilePreview({ file, allFiles, onNavigateToFile }
 
   const allComments = useSubmissionFileComments({ file_id: file.id, onEnter: onCommentsEnter });
   const comments = allComments;
+  const { exam: prairieTestExam, loading: examLoading } = useAssignmentPrairieTestExam(submission?.assignment_id);
+  const useAuthenticatedProxy = Boolean(prairieTestExam?.enabled);
 
   // Build a lookup map of all files by their name/path
   const fileMap = useMemo(() => {
@@ -912,6 +915,9 @@ export default function MarkdownFilePreview({ file, allFiles, onNavigateToFile }
 
   // Find all image references in the markdown and pre-resolve them
   useEffect(() => {
+    if (examLoading) {
+      return;
+    }
     let cancelled = false;
 
     async function resolveImages() {
@@ -940,9 +946,13 @@ export default function MarkdownFilePreview({ file, allFiles, onNavigateToFile }
 
         if (matchingFile) {
           if (matchingFile.is_binary && matchingFile.storage_key) {
-            const signedUrl = await fetchBinaryFileSignedUrl(matchingFile.storage_key);
-            if (signedUrl) {
-              resolved[imgPath] = signedUrl;
+            if (useAuthenticatedProxy) {
+              resolved[imgPath] = `/api/submissions/${matchingFile.submission_id}/files/${matchingFile.id}`;
+            } else {
+              const signedUrl = await fetchBinaryFileSignedUrl(matchingFile.storage_key);
+              if (signedUrl) {
+                resolved[imgPath] = signedUrl;
+              }
             }
           } else if (!matchingFile.is_binary && matchingFile.contents && isImageFile(matchingFile.name)) {
             // SVG or text-based image stored inline
@@ -964,7 +974,7 @@ export default function MarkdownFilePreview({ file, allFiles, onNavigateToFile }
     return () => {
       cancelled = true;
     };
-  }, [content, file.name, fileMap]);
+  }, [content, file.name, fileMap, examLoading, useAuthenticatedProxy]);
 
   // Custom components for ReactMarkdown (block elements wrapped for line comments)
   const components = useMemo(

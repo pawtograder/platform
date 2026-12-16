@@ -33,7 +33,11 @@ import { useShow } from "@refinedev/core";
 import { SupabaseClient } from "@supabase/supabase-js";
 import { useParams } from "next/navigation";
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { SubmissionReviewProvider } from "./useSubmissionReview";
+import {
+  SubmissionReviewProvider,
+  useActiveReviewAssignmentId,
+  useOptionalExplicitSubmissionReviewId
+} from "./useSubmissionReview";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
 
@@ -861,6 +865,11 @@ export function useSubmissionController(): SubmissionController {
   return ctx.submissionController;
 }
 
+export function useSubmissionControllerMaybe(): SubmissionController | undefined {
+  const ctx = useContext(SubmissionContext);
+  return ctx?.submissionController;
+}
+
 export type ReviewAssignmentWithDetails = Database["public"]["Tables"]["review_assignments"]["Row"] & {
   rubrics?: Database["public"]["Tables"]["rubrics"]["Row"] & {
     rubric_parts?: HydratedRubricPart[];
@@ -892,25 +901,47 @@ export function useReferencedRubricCheckInstances(referencing_check_id: number |
   const fileComments = useSubmissionFileComments({});
   const submissionComments = useSubmissionComments({});
   const artifactComments = useSubmissionArtifactComments({});
+  const submissionReviews = useSubmissionReviews();
 
   const referencingCheckReferences = useReferencingRubricChecks(referencing_check_id);
 
   const allRelevantComments = useMemo(() => {
     const referencedCheckIds = referencingCheckReferences?.map((ref) => ref.referenced_rubric_check_id);
-    const relevantFileComments = fileComments.filter(
-      (comment) =>
-        comment.rubric_check_id && referencedCheckIds?.includes(comment.rubric_check_id) && comment.deleted_at === null
-    );
-    const relevantSubmissionComments = submissionComments.filter(
-      (comment) =>
-        comment.rubric_check_id && referencedCheckIds?.includes(comment.rubric_check_id) && comment.deleted_at === null
-    );
-    const relevantArtifactComments = artifactComments.filter(
-      (comment) =>
-        comment.rubric_check_id && referencedCheckIds?.includes(comment.rubric_check_id) && comment.deleted_at === null
-    );
+    const ownerByReviewId = new Map<number, string | null>();
+    for (const sr of submissionReviews ?? []) {
+      ownerByReviewId.set(sr.id, sr.review_owner_profile_id ?? null);
+    }
+    const attachOwner = <T extends { submission_review_id: number | null }>(c: T) => ({
+      ...c,
+      reviewOwnerProfileId:
+        c.submission_review_id != null ? (ownerByReviewId.get(c.submission_review_id) ?? null) : null
+    });
+    const relevantFileComments = fileComments
+      .filter(
+        (comment) =>
+          comment.rubric_check_id &&
+          referencedCheckIds?.includes(comment.rubric_check_id) &&
+          comment.deleted_at === null
+      )
+      .map(attachOwner);
+    const relevantSubmissionComments = submissionComments
+      .filter(
+        (comment) =>
+          comment.rubric_check_id &&
+          referencedCheckIds?.includes(comment.rubric_check_id) &&
+          comment.deleted_at === null
+      )
+      .map(attachOwner);
+    const relevantArtifactComments = artifactComments
+      .filter(
+        (comment) =>
+          comment.rubric_check_id &&
+          referencedCheckIds?.includes(comment.rubric_check_id) &&
+          comment.deleted_at === null
+      )
+      .map(attachOwner);
     return [...relevantFileComments, ...relevantSubmissionComments, ...relevantArtifactComments];
-  }, [fileComments, submissionComments, artifactComments, referencingCheckReferences]);
+  }, [fileComments, submissionComments, artifactComments, submissionReviews, referencingCheckReferences]);
 
   return allRelevantComments;
 }
@@ -921,6 +952,10 @@ export function useSubmissionReviewForRubric(rubricId?: number | null): Submissi
   const submission = controller?.submission;
   const reviews = useSubmissionReviews();
   const isReadOnly = useIsReadOnly();
+  const { role } = useClassProfiles();
+  const explicitSubmissionReviewId = useOptionalExplicitSubmissionReviewId();
+  const activeReviewAssignmentId = useActiveReviewAssignmentId();
+  const myAssignments = useMyReviewAssignments(submission?.id);
 
   const [submissionReview, setSubmissionReview] = useState<SubmissionReview | undefined>(undefined);
 
@@ -929,17 +964,43 @@ export function useSubmissionReviewForRubric(rubricId?: number | null): Submissi
       setSubmissionReview(undefined);
       return;
     }
-    const desiredReview = reviews?.find(
+    const matching = (reviews ?? []).filter(
       (review) => review.submission_id === submission.id && review.rubric_id === rubricId
     );
+    // Prefer explicitly selected submission_review_id (URL param `selected_review_id` or `review_assignment_id`),
+    // then an unambiguous active review_assignment, then current user's student-owned review, then shared review.
+    // Never arbitrarily pick matching[0] when multiple distinct student-owned reviews exist (Codex H5).
+    const matchingRas = myAssignments.filter((ra) => ra.rubric_id === rubricId);
+    const distinctRaReviewIds = new Set(matchingRas.map((ra) => ra.submission_review_id));
+    const activeRa =
+      activeReviewAssignmentId && (explicitSubmissionReviewId != null || distinctRaReviewIds.size <= 1)
+        ? matchingRas.find((ra) => ra.id === activeReviewAssignmentId)
+        : undefined;
+    const desiredReview =
+      (explicitSubmissionReviewId != null ? matching.find((r) => r.id === explicitSubmissionReviewId) : undefined) ??
+      (activeRa ? matching.find((r) => r.id === activeRa.submission_review_id) : undefined) ??
+      matching.find((r) => r.review_owner_profile_id === role.private_profile_id) ??
+      matching.find((r) => r.review_owner_profile_id == null) ??
+      (matching.length === 1 ? matching[0] : undefined);
     if (desiredReview) {
       setSubmissionReview(desiredReview);
       const { unsubscribe } = controller.submission_reviews.getById(desiredReview.id, (updatedReview) => {
         setSubmissionReview(updatedReview);
       });
       return () => unsubscribe();
+    } else {
+      setSubmissionReview(undefined);
     }
-  }, [rubricId, submission, controller, reviews]);
+  }, [
+    rubricId,
+    submission,
+    controller,
+    reviews,
+    explicitSubmissionReviewId,
+    activeReviewAssignmentId,
+    myAssignments,
+    role.private_profile_id
+  ]);
 
   // Mirror the same release gate the singular review hooks already apply: a real student
   // wouldn't see an unreleased review row, so the rubric sidebar's per-rubric review (and
@@ -1004,7 +1065,9 @@ export function useWritableSubmissionReviews(rubric_id?: number) {
       (sr) =>
         writableRubrics.some((r) => r.id === sr.rubric_id) &&
         (rubric_id === undefined || sr.rubric_id === rubric_id) &&
-        (isStaff || !sr.completed_at)
+        (isStaff ||
+          (!sr.completed_at &&
+            (sr.review_owner_profile_id == null || sr.review_owner_profile_id === role.private_profile_id)))
     );
     //Make sure no duplicates by review id
     const uniqueReviews = ret?.filter((sr, index, self) => index === self.findIndex((t) => t.id === sr.id));

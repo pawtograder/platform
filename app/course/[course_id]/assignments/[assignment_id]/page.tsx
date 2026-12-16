@@ -10,6 +10,7 @@ import AssignmentLeaderboard from "@/components/ui/assignment-leaderboard";
 import Markdown from "@/components/ui/markdown";
 import { NotGradedSubmissionIcon } from "@/components/ui/not-graded-submission-icon";
 import SelfReviewNotice from "@/components/ui/self-review-notice";
+import { useAssignmentPrairieTestExam } from "@/hooks/usePrairieTestExam";
 import { SurveyStatusBanner } from "@/components/ui/survey-status-banner";
 import { useAssignmentController } from "@/hooks/useAssignment";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
@@ -208,6 +209,10 @@ export default function AssignmentPage() {
   const submissionsUsed = autograderRow?.submissions_used ?? 0;
   const submissionsRemaining = autograderRow?.submissions_remaining ?? 0;
 
+  const { exam: prairieTestExam, loading: prairieTestExamLoading } = useAssignmentPrairieTestExam(
+    Number(assignment_id) || undefined
+  );
+
   if (!assignment) {
     return <Skeleton height="40" width="100%" />;
   }
@@ -223,6 +228,7 @@ export default function AssignmentPage() {
   // an unrelated file upload, and an accidental upload would create an active grading submission
   // alongside the real quiz/exam/survey flow.
   const isCodeAssignment = (assignment.assignment_type ?? "code") === "code";
+  const studentUploadsDisabled = Boolean(prairieTestExam?.enabled && prairieTestExam.disallow_student_uploads);
   const noAutograder =
     assignment.has_autograder === false ||
     assignment.repo_mode === "none" ||
@@ -270,7 +276,19 @@ export default function AssignmentPage() {
           ) : isPrMode ? (
             <></>
           ) : assignment.repo_mode === "none" ? (
-            <UploadSubmission assignmentId={Number(assignment_id)} onUploaded={() => refetchSubmissions()} />
+            prairieTestExamLoading ? (
+              <Skeleton height="24" m={4} maxW="4xl" />
+            ) : studentUploadsDisabled ? (
+              <Alert.Root status="info" flexDirection="column" m={4} maxW="4xl">
+                <Alert.Title>Proctored PrairieTest CBTF Exam</Alert.Title>
+                <Alert.Description>
+                  Your instructor provisions a unique exam submission for you. Both your exam submission and review
+                  rubric will appear once you check in at your scheduled PrairieTest CBTF session.
+                </Alert.Description>
+              </Alert.Root>
+            ) : (
+              <UploadSubmission assignmentId={Number(assignment_id)} onUploaded={() => refetchSubmissions()} />
+            )
           ) : assignment.repo_mode === "no_submission" ? (
             <Alert.Root status="info" flexDirection="column" m={4} maxW="4xl">
               <Alert.Title>No submission required</Alert.Title>

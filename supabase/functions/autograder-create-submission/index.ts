@@ -119,6 +119,18 @@ async function safeCleanupRejectedSubmission(params: {
   submissionId: number;
 }) {
   const { adminSupabase, submissionId } = params;
+  // A student who checked in for a PrairieTest exam with no submission has a waiting attempt, and the
+  // insert trigger binds (and may freeze) this new row to it. Release that first: a frozen row cannot
+  // be deactivated, and the attempt references the reviews deleted below.
+  const { error: releaseErr } = await adminSupabase.rpc("release_prairietest_exam_submission", {
+    p_submission_id: submissionId
+  });
+  if (releaseErr) {
+    throw new Error(
+      `Cleanup failed (release PrairieTest attempt): submission_id=${submissionId}: ${releaseErr.message}`
+    );
+  }
+
   // Break circular-ish references: submissions.grading_review_id -> submission_reviews
   const { error: updateErr } = await adminSupabase
     .from("submissions")

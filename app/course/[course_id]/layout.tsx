@@ -44,6 +44,7 @@ const ProtectedLayout = async ({
   const { course_id } = await params;
   const headersList = await headers();
   const user_id = headersList.get("X-User-ID");
+  const isCbtfLockdown = headersList.get("X-CBTF-Lockdown") === "1";
   if (!user_id) {
     redirect("/");
   }
@@ -53,10 +54,9 @@ const ProtectedLayout = async ({
   }
 
   // Staff pages should stream quickly even for very large classes; avoid blocking layout render
-  // on a full table prefetch bundle. When an instructor is viewing as a student, skip the
-  // role-keyed prefetch (it is not scoped to the target profile) and let controllers load
-  // the student's data client-side.
-  const shouldPrefetchCourseData = user_role.role === "student" && !user_role.isViewingAs;
+  // on a full table prefetch bundle. When an instructor is viewing as a student, or when a
+  // student is under CBTF lockdown, skip the service-role prefetch so RLS enforces lockdown.
+  const shouldPrefetchCourseData = user_role.role === "student" && !user_role.isViewingAs && !isCbtfLockdown;
   const initialData = shouldPrefetchCourseData
     ? await fetchCourseControllerData(Number.parseInt(course_id), user_role.role)
     : undefined;
@@ -91,7 +91,7 @@ const ProtectedLayout = async ({
                   <GlobalSearchProvider>
                     <KeyboardShortcutsProvider courseId={Number.parseInt(course_id)}>
                       <ViewAsBanner />
-                      <DynamicCourseNav />
+                      {!isCbtfLockdown && <DynamicCourseNav />}
                       <Box
                         as="main"
                         id="main-content"
@@ -104,8 +104,8 @@ const ProtectedLayout = async ({
                       >
                         {children}
                       </Box>
-                      <FloatingHelpRequestWidget />
-                      <EscalationCheckInDialog />
+                      {!isCbtfLockdown && <FloatingHelpRequestWidget />}
+                      {!isCbtfLockdown && <EscalationCheckInDialog />}
                     </KeyboardShortcutsProvider>
                   </GlobalSearchProvider>
                 </HelpDrawerProvider>

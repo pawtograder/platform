@@ -18,6 +18,7 @@ export default async function AssignmentLayout({
 
   const headersList = await headers();
   const user_id = headersList.get("X-User-ID");
+  const isCbtfLockdown = headersList.get("X-CBTF-Lockdown") === "1";
   if (!user_id) {
     redirect("/");
   }
@@ -64,9 +65,27 @@ export default async function AssignmentLayout({
     }
   }
 
+  // Never use the service-role SSR prefetch for PrairieTest-linked assignments or CBTF
+  // lockdown sessions (Codex H6): students must hydrate through their authenticated browser
+  // client so live RLS (window + CIDR + deny_access) is strictly enforced.
+  let isPrairieTestExam = false;
+  if (!isStaff && !isCbtfLockdown) {
+    const ptClient = await createClientWithCaching({ revalidate: 0 });
+    const { data: ptRow } = await ptClient
+      .from("assignment_prairietest_exams")
+      .select("enabled")
+      .eq("assignment_id", assignmentId)
+      .maybeSingle();
+    isPrairieTestExam = Boolean(ptRow?.enabled);
+  }
+
   // Keep instructor/grader assignment pages responsive for very large classes by
-  // skipping heavyweight SSR prefetch. Students retain SSR prefetch for faster first paint.
-  const initialData = isStaff ? undefined : await fetchAssignmentControllerData(assignmentId, false);
+  // skipping heavyweight SSR prefetch. Students retain SSR prefetch for faster first paint,
+  // except on PrairieTest exams / CBTF lockdown where client-side RLS hydration is required.
+  const initialData =
+    isStaff || isCbtfLockdown || isPrairieTestExam
+      ? undefined
+      : await fetchAssignmentControllerData(assignmentId, false);
   return (
     <AssignmentProvider assignment_id={assignmentId} initialData={initialData}>
       {children}

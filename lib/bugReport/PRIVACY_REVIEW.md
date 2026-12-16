@@ -54,6 +54,7 @@ These choices affect many entries. The draft makes a call on each, and a reviewe
 ## Known gaps
 
 - `app/course/[course_id]/assignments/[assignment_id]/submissions/[submissions_id]/files/page.tsx` calls the `submission-serve-artifact` edge function directly, not through a wrapper in `lib/edgeFunctions.ts`. The select parser reports its response as unclassified.
+- `prairietest-webhook` has no entry in EDGE_FUNCTIONS: PrairieTest calls it, not the browser, so it has no wrapper in `lib/edgeFunctions.ts`. Its responses carry only a status. The RPCs it calls are classified under RPCS.
 - JSONPath cannot express keys of dynamic objects, such as objects keyed by student id. Such values are classified through their parent path.
 
 ## Keeping it current

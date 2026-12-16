@@ -80,6 +80,13 @@ const LinkItems = (courseId: number, assignmentId: number): NavItem[] => [
     capability: "manage_rubrics"
   },
   {
+    label: "PrairieTest Exam",
+    href: `/course/${courseId}/manage/assignments/${assignmentId}/prairietest`,
+    icon: FaShieldAlt,
+    capability: "manage_prairietest_exams",
+    types: ["code"]
+  },
+  {
     label: "Test Assignment",
     href: `/course/${courseId}/manage/assignments/${assignmentId}/test`,
     icon: FaPlay,

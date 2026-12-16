@@ -1754,7 +1754,16 @@ async function restorePreviousThenRetireCollect(
     }
     return { retired, restoreFailed, restoreErr };
   }
-  await restore(true);
+  // The restore demotes the rejected row, which a PrairieTest freeze would refuse.
+  try {
+    await releasePrairieTestExamSubmission(adminSupabase, rejectedSubmissionId);
+    await restore(true);
+  } catch (e) {
+    scope.setTag("release_prairietest_exam_submission_failed", "true");
+    Sentry.captureException(e, scope);
+    restoreFailed = true;
+    restoreErr = e;
+  }
   const retired = await retire();
   return { retired, restoreFailed, restoreErr };
 }
@@ -1778,6 +1787,21 @@ async function restorePreviousThenRetire(
   );
   if (restoreFailed) throw restoreErr;
   return retired;
+}
+
+/**
+ * Release any PrairieTest exam attempt bound to a rejected push-direct row: unfreeze it, drop its exam
+ * review assignments and answer keys, and return the attempt to waiting_for_submission. A row still
+ * ingesting is never bound (sync_prairietest_exam_attempt skips ingestion_pending), so this is a no-op
+ * unless the row was already complete; it must run before the row is demoted, because a frozen
+ * submission cannot be deactivated. Throws on failure.
+ */
+async function releasePrairieTestExamSubmission(
+  adminSupabase: SupabaseClient<Database>,
+  submissionId: number
+): Promise<void> {
+  const { error } = await adminSupabase.rpc("release_prairietest_exam_submission", { p_submission_id: submissionId });
+  if (error) throw error;
 }
 
 /**
@@ -1856,6 +1880,9 @@ async function deactivateRejectedSubmission(
   scope: Sentry.Scope
 ): Promise<boolean> {
   try {
+    // As cleanupPushDirectSubmission does: a frozen row cannot be deactivated, and an attempt bound to
+    // it would keep pointing at files removed below.
+    await releasePrairieTestExamSubmission(adminSupabase, submissionId);
     await removeRejectedSubmissionFiles(adminSupabase, submissionId);
 
     // Deactivating is the last step of retaining a rejection, so it also marks the row complete.
@@ -1897,6 +1924,11 @@ async function cleanupPushDirectSubmission(
   scope: Sentry.Scope
 ): Promise<boolean> {
   try {
+    // A student who checked in for a PrairieTest exam with no submission has a waiting attempt, and
+    // the insert trigger binds (and may freeze) this new row to it. Release that first: a frozen row
+    // cannot be deactivated, and the attempt references the reviews deleted below.
+    await releasePrairieTestExamSubmission(adminSupabase, submissionId);
+
     // Break the submissions -> submission_reviews reference FIRST. The submissions
     // AFTER-INSERT hook provisions a grading review and points
     // submissions.grading_review_id at it, so deleting the submission row while

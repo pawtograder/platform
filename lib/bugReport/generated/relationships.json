@@ -311,6 +311,65 @@
     "kind": "view",
     "fks": [{ "name": "assignments_class_id_fkey", "columns": ["class_id"], "ref": "classes" }]
   },
+  "assignment_prairietest_exams": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "assignment_prairietest_exams_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignment_overview"
+      },
+      { "name": "assignment_prairietest_exams_assignment_id_fkey", "columns": ["assignment_id"], "ref": "assignments" },
+      {
+        "name": "assignment_prairietest_exams_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignments_with_effective_due_dates"
+      },
+      {
+        "name": "assignment_prairietest_exams_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "submissions_with_grades_for_assignment_and_regression_test"
+      },
+      { "name": "assignment_prairietest_exams_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      {
+        "name": "assignment_prairietest_exams_release_rubric_id_fkey",
+        "columns": ["release_rubric_id"],
+        "ref": "rubrics"
+      }
+    ]
+  },
+  "assignment_prairietest_overrides": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "assignment_prairietest_overrides_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignment_overview"
+      },
+      {
+        "name": "assignment_prairietest_overrides_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignments"
+      },
+      {
+        "name": "assignment_prairietest_overrides_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignments_with_effective_due_dates"
+      },
+      {
+        "name": "assignment_prairietest_overrides_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "submissions_with_grades_for_assignment_and_regression_test"
+      },
+      { "name": "assignment_prairietest_overrides_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      { "name": "assignment_prairietest_overrides_profile_id_fkey", "columns": ["profile_id"], "ref": "profiles" },
+      {
+        "name": "assignment_prairietest_overrides_profile_id_fkey",
+        "columns": ["profile_id"],
+        "ref": "submissions_with_grades_for_assignment_nice"
+      }
+    ]
+  },
   "assignment_self_review_settings": {
     "kind": "table",
     "fks": [{ "name": "self_review_settings_class_fkey", "columns": ["class_id"], "ref": "classes" }]
@@ -490,6 +549,10 @@
       },
       { "name": "coder_workspaces_user_id_fkey", "columns": ["user_id"], "ref": "users" }
     ]
+  },
+  "course_prairietest_configs": {
+    "kind": "table",
+    "fks": [{ "name": "course_prairietest_configs_class_id_fkey", "columns": ["class_id"], "ref": "classes" }]
   },
   "discord_async_errors": { "kind": "table", "fks": [] },
   "discord_async_worker_dlq_messages": {
@@ -1631,6 +1694,88 @@
   "permissions": { "kind": "table", "fks": [] },
   "pg_buffercache": { "kind": "view", "fks": [] },
   "pr_base_tree_cache": { "kind": "table", "fks": [] },
+  "prairietest_allow_access": {
+    "kind": "table",
+    "fks": [
+      { "name": "prairietest_allow_access_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      {
+        "name": "prairietest_allow_access_resolved_profile_id_fkey",
+        "columns": ["resolved_profile_id"],
+        "ref": "profiles"
+      },
+      {
+        "name": "prairietest_allow_access_resolved_profile_id_fkey",
+        "columns": ["resolved_profile_id"],
+        "ref": "submissions_with_grades_for_assignment_nice"
+      }
+    ]
+  },
+  "prairietest_deny_access": {
+    "kind": "table",
+    "fks": [{ "name": "prairietest_deny_access_class_id_fkey", "columns": ["class_id"], "ref": "classes" }]
+  },
+  "prairietest_exam_attempts": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "prairietest_exam_attempts_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignment_overview"
+      },
+      { "name": "prairietest_exam_attempts_assignment_id_fkey", "columns": ["assignment_id"], "ref": "assignments" },
+      {
+        "name": "prairietest_exam_attempts_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignments_with_effective_due_dates"
+      },
+      {
+        "name": "prairietest_exam_attempts_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "submissions_with_grades_for_assignment_and_regression_test"
+      },
+      { "name": "prairietest_exam_attempts_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      {
+        "name": "prairietest_exam_attempts_review_assignment_id_fkey",
+        "columns": ["review_assignment_id"],
+        "ref": "review_assignments"
+      },
+      {
+        "name": "prairietest_exam_attempts_student_profile_id_fkey",
+        "columns": ["student_profile_id"],
+        "ref": "profiles"
+      },
+      {
+        "name": "prairietest_exam_attempts_student_profile_id_fkey",
+        "columns": ["student_profile_id"],
+        "ref": "submissions_with_grades_for_assignment_nice"
+      },
+      { "name": "prairietest_exam_attempts_submission_id_fkey", "columns": ["submission_id"], "ref": "submissions" },
+      {
+        "name": "prairietest_exam_attempts_submission_id_fkey",
+        "columns": ["submission_id"],
+        "ref": "submissions_agg"
+      },
+      {
+        "name": "prairietest_exam_attempts_submission_id_fkey",
+        "columns": ["submission_id"],
+        "ref": "submissions_with_grades_for_assignment_and_regression_test"
+      },
+      {
+        "name": "prairietest_exam_attempts_submission_id_fkey",
+        "columns": ["submission_id"],
+        "ref": "submissions_with_grades_for_assignment_nice"
+      },
+      {
+        "name": "prairietest_exam_attempts_submission_review_id_fkey",
+        "columns": ["submission_review_id"],
+        "ref": "submission_reviews"
+      }
+    ]
+  },
+  "prairietest_webhook_events": {
+    "kind": "table",
+    "fks": [{ "name": "prairietest_webhook_events_class_id_fkey", "columns": ["class_id"], "ref": "classes" }]
+  },
   "profiles": { "kind": "table", "fks": [] },
   "push_direct_promotion_versions": {
     "kind": "table",
@@ -2279,6 +2424,37 @@
       }
     ]
   },
+  "submission_criterion_answer_keys": {
+    "kind": "table",
+    "fks": [
+      { "name": "submission_criterion_answer_keys_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      {
+        "name": "submission_criterion_answer_keys_rubric_criteria_id_fkey",
+        "columns": ["rubric_criteria_id"],
+        "ref": "rubric_criteria"
+      },
+      {
+        "name": "submission_criterion_answer_keys_submission_id_fkey",
+        "columns": ["submission_id"],
+        "ref": "submissions"
+      },
+      {
+        "name": "submission_criterion_answer_keys_submission_id_fkey",
+        "columns": ["submission_id"],
+        "ref": "submissions_agg"
+      },
+      {
+        "name": "submission_criterion_answer_keys_submission_id_fkey",
+        "columns": ["submission_id"],
+        "ref": "submissions_with_grades_for_assignment_and_regression_test"
+      },
+      {
+        "name": "submission_criterion_answer_keys_submission_id_fkey",
+        "columns": ["submission_id"],
+        "ref": "submissions_with_grades_for_assignment_nice"
+      }
+    ]
+  },
   "submission_file_comments": {
     "kind": "table",
     "fks": [
@@ -2629,6 +2805,16 @@
       {
         "name": "submission_reviews_meta_grader_fkey",
         "columns": ["meta_grader"],
+        "ref": "submissions_with_grades_for_assignment_nice"
+      },
+      {
+        "name": "submission_reviews_review_owner_profile_id_fkey",
+        "columns": ["review_owner_profile_id"],
+        "ref": "profiles"
+      },
+      {
+        "name": "submission_reviews_review_owner_profile_id_fkey",
+        "columns": ["review_owner_profile_id"],
         "ref": "submissions_with_grades_for_assignment_nice"
       },
       { "name": "submission_reviews_rubric_id_fkey", "columns": ["rubric_id"], "ref": "rubrics" },

@@ -322,6 +322,14 @@ verify_jwt = false
 import_map = "./functions/forgejo-repo-webhook/deno.json"
 entrypoint = "./functions/forgejo-repo-webhook/index.ts"
 
+[functions.prairietest-webhook]
+enabled = true
+# Called by PrairieTest; authenticated by the PrairieTest-Signature HMAC made with the course's
+# Vault-stored secret (looked up from the URL token), not a JWT.
+verify_jwt = false
+import_map = "./functions/prairietest-webhook/deno.json"
+entrypoint = "./functions/prairietest-webhook/index.ts"
+
 [functions.github-repo-configure-webhook]
 enabled = true
 verify_jwt = false

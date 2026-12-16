@@ -10,6 +10,33 @@ import {
 } from "@/tests/e2e/TestingUtils";
 import type { TestingUser } from "@/tests/e2e/TestingUtils";
 
+// Shared reviews are unique by (submission_id, rubric_id) only among rows with no
+// review_owner_profile_id (a partial unique index, since PrairieTest exam self-reviews are one per
+// student). PostgREST's on_conflict cannot name that predicate, so update the shared review if it
+// exists and insert it otherwise.
+async function upsertSharedReview(review: {
+  class_id: number;
+  submission_id: number;
+  rubric_id: number;
+  name: string;
+  released: boolean;
+}): Promise<{ id: number }> {
+  const { data: existing, error: findError } = await supabase
+    .from("submission_reviews")
+    .select("id")
+    .eq("submission_id", review.submission_id)
+    .eq("rubric_id", review.rubric_id)
+    .is("review_owner_profile_id", null)
+    .maybeSingle();
+  if (findError) throw new Error(`Failed to look up review: ${findError.message}`);
+  const write = existing
+    ? supabase.from("submission_reviews").update(review).eq("id", existing.id)
+    : supabase.from("submission_reviews").insert({ ...review, total_score: 0, total_autograde_score: 0, tweak: 0 });
+  const { data, error } = await write.select("id").single();
+  if (error) throw new Error(`Failed to write review: ${error.message}`);
+  return data;
+}
+
 // DB-integration test for `get_student_submission_feedback`, which drives the gradebook's
 // "feedback available" indicators and the submission page's graded-submissions banner.
 //
@@ -310,24 +337,13 @@ test.describe("get_student_submission_feedback", () => {
     test("submission_review_rubric_id_for_released_comment returns NULL unless a comment on the review is released", async () => {
       const { submissionId, rubricId } = await setUp("helper");
       // Adding the rubric already created a review for this submission; make sure it is unreleased.
-      const { data: review, error: reviewError } = await supabase
-        .from("submission_reviews")
-        .upsert(
-          {
-            class_id: classId,
-            submission_id: submissionId,
-            rubric_id: rubricId,
-            name: "unreleased code walk",
-            released: false,
-            total_score: 0,
-            total_autograde_score: 0,
-            tweak: 0
-          },
-          { onConflict: "submission_id,rubric_id" }
-        )
-        .select("id")
-        .single();
-      if (reviewError) throw new Error(`Failed to create review: ${reviewError.message}`);
+      const review = await upsertSharedReview({
+        class_id: classId,
+        submission_id: submissionId,
+        rubric_id: rubricId,
+        name: "unreleased code walk",
+        released: false
+      });
 
       const lookup = async (user: TestingUser, submission: number) => {
         const client = await createAuthenticatedClient(user);
@@ -421,24 +437,13 @@ test.describe("get_student_submission_feedback", () => {
     { reviewReleased = true }: { reviewReleased?: boolean } = {}
   ) {
     // Submission creation already makes a review per rubric (e.g. the self-review), so reuse it.
-    const { data: review, error: reviewError } = await supabase
-      .from("submission_reviews")
-      .upsert(
-        {
-          class_id: classId,
-          submission_id: submissionId,
-          rubric_id: rubricId,
-          name: text,
-          released: reviewReleased,
-          total_score: 0,
-          total_autograde_score: 0,
-          tweak: 0
-        },
-        { onConflict: "submission_id,rubric_id" }
-      )
-      .select("id")
-      .single();
-    if (reviewError) throw new Error(`Failed to create review: ${reviewError.message}`);
+    const review = await upsertSharedReview({
+      class_id: classId,
+      submission_id: submissionId,
+      rubric_id: rubricId,
+      name: text,
+      released: reviewReleased
+    });
     const { error } = await supabase.from("submission_comments").insert({
       class_id: classId,
       submission_id: submissionId,

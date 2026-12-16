@@ -69,6 +69,12 @@ export const CAPABILITY_CATALOG = {
     label: "Manage due date exceptions",
     info: "Allows granting students due date exceptions on the Manage Due Date Exceptions page."
   },
+  manage_prairietest_exams: {
+    area: "Manage Assignments",
+    section: "Exams",
+    label: "Manage PrairieTest exams",
+    info: "Allows configuring the course's PrairieTest webhook, linking assignments to PrairieTest exams, viewing CBTF sessions and webhook deliveries, managing DAS and manual exam-window overrides, and unfreezing submissions held for an exam."
+  },
   manage_student_repositories: {
     area: "Manage Assignments",
     section: "Repository status",
