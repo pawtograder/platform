@@ -1,5 +1,7 @@
 "use client";
 
+import { Alert } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
 import { toaster } from "@/components/ui/toaster";
 import {
   restoreAutograderFlag,
@@ -14,11 +16,11 @@ import { FORGEJO_DETACH_REASON } from "@/lib/gitProviderOptions";
 import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
 import { createClient } from "@/utils/supabase/client";
 import { AssignmentGradingReminderContacts, SelfReviewSettings } from "@/utils/supabase/DatabaseTypes";
-import { Box, Heading } from "@chakra-ui/react";
+import { Box, Heading, HStack, Text } from "@chakra-ui/react";
 import { useList, useOne, useUpdate } from "@refinedev/core";
 import { useForm } from "@refinedev/react-hook-form";
 import { useParams } from "next/navigation";
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { FieldValues } from "react-hook-form";
 import AssignmentForm, { AssignmentFormValues, normalizeCcEmails, normalizeProfileIdSubset } from "../../new/form";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
@@ -30,13 +32,20 @@ export default function EditAssignment() {
   const form = useForm<AssignmentFormValues>({
     refineCoreProps: { resource: "assignments", action: "edit", id: Number.parseInt(assignment_id as string) }
   });
-  const { reset, refineCore } = form;
+  const { reset, setValue, getValues, refineCore } = form;
   const queryData = refineCore.query?.data?.data;
   const { mutate: update, mutateAsync: updateAsync } = useUpdate();
+  const parsedAssignmentId = Number.parseInt(assignment_id as string);
+  const contactsSeededForIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    contactsSeededForIdRef.current = null;
+  }, [parsedAssignmentId]);
 
   useEffect(() => {
     if (queryData) {
       const values = queryData as AssignmentFormValues;
+      const preserveSeededContacts = contactsSeededForIdRef.current === parsedAssignmentId;
       reset({
         ...values,
         grading_default_profile_id: values.grading_default_profile_id ?? null,
@@ -48,16 +57,19 @@ export default function EditAssignment() {
         ),
         late_grading_reminders_enabled: values.late_grading_reminders_enabled ?? false,
         late_grading_reminder_interval_hours: values.late_grading_reminder_interval_hours ?? 12,
-        late_grading_reply_to: null,
-        late_grading_cc_emails: { emails: [] }
+        late_grading_reply_to: preserveSeededContacts ? (getValues("late_grading_reply_to") ?? null) : null,
+        late_grading_cc_emails: preserveSeededContacts
+          ? normalizeCcEmails(getValues("late_grading_cc_emails"))
+          : { emails: [] }
       });
     }
-  }, [queryData, reset]);
+  }, [queryData, reset, getValues, parsedAssignmentId]);
 
-  const parsedAssignmentId = Number.parseInt(assignment_id as string);
   const {
     data: reminderContactsData,
-    isFetched: reminderContactsFetched,
+    isSuccess: reminderContactsSuccess,
+    isError: reminderContactsError,
+    error: reminderContactsLoadError,
     refetch: refetchReminderContacts
   } = useList<AssignmentGradingReminderContacts>({
     resource: "assignment_grading_reminder_contacts",
@@ -65,18 +77,21 @@ export default function EditAssignment() {
     pagination: { pageSize: 1 },
     queryOptions: { enabled: Number.isFinite(parsedAssignmentId) }
   });
+  const reminderContactsLoaded = reminderContactsSuccess && !reminderContactsError;
   const reminderContact = reminderContactsData?.data?.[0];
   useEffect(() => {
-    if (queryData && reminderContactsFetched) {
-      form.setValue("late_grading_reply_to", reminderContact?.late_grading_reply_to ?? null);
-      form.setValue("late_grading_cc_emails", normalizeCcEmails(reminderContact?.late_grading_cc_emails));
+    if (queryData && reminderContactsLoaded && contactsSeededForIdRef.current !== parsedAssignmentId) {
+      setValue("late_grading_reply_to", reminderContact?.late_grading_reply_to ?? null);
+      setValue("late_grading_cc_emails", normalizeCcEmails(reminderContact?.late_grading_cc_emails));
+      contactsSeededForIdRef.current = parsedAssignmentId;
     }
   }, [
     queryData,
-    form,
-    reminderContactsFetched,
+    parsedAssignmentId,
+    reminderContactsLoaded,
     reminderContact?.late_grading_reply_to,
-    reminderContact?.late_grading_cc_emails
+    reminderContact?.late_grading_cc_emails,
+    setValue
   ]);
 
   const selfReviewSettingId = queryData?.self_review_setting_id;
@@ -139,8 +154,9 @@ export default function EditAssignment() {
         values.eval_config = undefined;
         values.allow_early = undefined;
         values.deadline_offset = undefined;
+        const remindersEnabled = values.late_grading_reminders_enabled === true;
         const reminderInterval = values.late_grading_reminder_interval_hours;
-        values.late_grading_reminder_interval_hours = values.late_grading_reminders_enabled
+        const reminderIntervalValue = remindersEnabled
           ? typeof reminderInterval === "number" && Number.isFinite(reminderInterval)
             ? reminderInterval
             : 12
@@ -149,6 +165,13 @@ export default function EditAssignment() {
           typeof values.late_grading_reply_to === "string" ? values.late_grading_reply_to.trim() : "";
         const reminderReplyTo = replyTrimmed.length > 0 ? replyTrimmed : null;
         const reminderCcEmails = normalizeCcEmails(values.late_grading_cc_emails);
+        const shouldWriteContacts =
+          reminderContactsLoaded || reminderReplyTo !== null || reminderCcEmails.emails.length > 0;
+        // Persist reminder settings and staff-only contacts atomically via
+        // save_assignment_grading_reminders below so cron cannot observe reminders
+        // enabled with stale contact addresses.
+        values.late_grading_reminders_enabled = undefined;
+        values.late_grading_reminder_interval_hours = undefined;
         values.late_grading_reply_to = undefined;
         values.late_grading_cc_emails = undefined;
 
@@ -423,20 +446,26 @@ export default function EditAssignment() {
           }
           throw saveError;
         }
-        if (reminderContactsFetched || reminderReplyTo !== null || reminderCcEmails.emails.length > 0) {
-          const { error: contactsError } = await supabase.from("assignment_grading_reminder_contacts").upsert(
-            {
-              assignment_id: parsedAssignmentId,
-              class_id: Number.parseInt(course_id as string),
-              late_grading_reply_to: reminderReplyTo,
-              late_grading_cc_emails: reminderCcEmails
-            },
-            { onConflict: "assignment_id" }
-          );
-          if (contactsError) {
-            throw new Error(contactsError.message);
+        // Save late grading reminder settings + staff-only contacts in one database
+        // transaction. Report failures separately so a contact/reminder write error
+        // never skips required GitHub/Forgejo workflow synchronization below.
+        let reminderSaveError: string | null = null;
+        try {
+          const { error: remindersError } = await supabase.rpc("save_assignment_grading_reminders", {
+            p_assignment_id: parsedAssignmentId,
+            p_late_grading_reminders_enabled: remindersEnabled,
+            p_late_grading_reminder_interval_hours: reminderIntervalValue,
+            p_update_contacts: shouldWriteContacts,
+            p_late_grading_reply_to: reminderReplyTo,
+            p_late_grading_cc_emails: reminderCcEmails
+          });
+          if (remindersError) {
+            reminderSaveError = getUserFacingErrorMessage(remindersError, { role: errorRole });
+          } else if (shouldWriteContacts) {
+            await refetchReminderContacts();
           }
-          await refetchReminderContacts();
+        } catch (err) {
+          reminderSaveError = getUserFacingErrorMessage(err, { role: errorRole });
         }
         // Also drops the Router Cache: the edited title/due date is rendered by the server
         // components behind the assignments list and the manage-assignment header, so without
@@ -805,11 +834,19 @@ export default function EditAssignment() {
             forgejoSyncResult?.has_autograder ?? values.has_autograder
           );
         }
-        toaster.create({
-          title: "Assignment Updated",
-          description: "The assignment has been successfully updated.",
-          type: "success"
-        });
+        if (reminderSaveError) {
+          toaster.create({
+            title: "Reminder settings not saved",
+            description: `Your other assignment changes were saved, but late grading reminder settings and contact addresses were not updated: ${reminderSaveError}`,
+            type: "error"
+          });
+        } else {
+          toaster.create({
+            title: "Assignment Updated",
+            description: "The assignment has been successfully updated.",
+            type: "success"
+          });
+        }
         if (webhookError) {
           toaster.create({
             title: "Could not re-point the handout repository",
@@ -832,7 +869,7 @@ export default function EditAssignment() {
       parsedAssignmentId,
       course_id,
       selfReviewSettingId,
-      reminderContactsFetched,
+      reminderContactsLoaded,
       refetchReminderContacts,
       update,
       updateAsync,
@@ -849,6 +886,20 @@ export default function EditAssignment() {
   return (
     <Box>
       <Heading size="md">Edit Assignment</Heading>
+      {reminderContactsError && (
+        <Alert status="warning" title="Could not load reminder contact settings" my={3}>
+          <HStack justify="space-between" align="center" flexWrap="wrap" gap={2}>
+            <Text fontSize="sm">
+              Existing reply-to and CC addresses could not be loaded (
+              {getUserFacingErrorMessage(reminderContactsLoadError, { role: errorRole })}). Saving will preserve any
+              existing contacts unless you enter new ones or reload.
+            </Text>
+            <Button size="xs" variant="outline" onClick={() => void refetchReminderContacts()}>
+              Retry
+            </Button>
+          </HStack>
+        </Alert>
+      )}
       <AssignmentForm form={form} onSubmit={onFinish} />
     </Box>
   );

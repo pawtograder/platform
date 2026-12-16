@@ -140,6 +140,8 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "assignment_pending_auto_assign_submissions.assignment_id": "none",
   "assignment_pending_auto_assign_submissions.class_id": "none",
   "assignment_pending_auto_assign_submissions.created_at": "none",
+  "assignment_pending_auto_assign_submissions.generation": "none",
+  "assignment_pending_auto_assign_submissions.queued_after_deadline": "none",
   "assignment_pending_auto_assign_submissions.submission_id": "none",
   "assignment_overview.active_submissions_count": "none",
   "assignment_overview.class_id": "none",
@@ -3238,6 +3240,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   safe_regex_match: "none",
   // UNCERTAIN: pure helper; output is a sanitized fragment of a repo name (group name, slug, or possibly username)
   sanitize_repo_name_component: "handle",
+  save_assignment_grading_reminders: "none",
   save_error_pin: "none",
   save_forgejo_group_repo: "none",
   // DRAFT: new entry, review and remove this comment

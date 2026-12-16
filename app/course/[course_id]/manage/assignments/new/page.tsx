@@ -294,8 +294,10 @@ export default function NewAssignmentPage() {
               auto_assign_assignee_pool: assigneePool,
               auto_assign_review_due_hours: reviewDueHoursValue,
               auto_assign_grader_subset_private_profile_ids: graderSubset,
-              late_grading_reminders_enabled: remindersEnabled,
-              late_grading_reminder_interval_hours: reminderIntervalValue,
+              // Leave reminders off on the initial insert so save_assignment_grading_reminders
+              // enables reminders and persists staff-only contacts in a single transaction.
+              late_grading_reminders_enabled: false,
+              late_grading_reminder_interval_hours: null,
               repo_mode: repoMode,
               source_assignment_id: isFork ? getValues("source_assignment_id") || null : null,
               // DB constraint `assignments_no_protection_when_no_repo` rejects non-default
@@ -336,20 +338,19 @@ export default function NewAssignmentPage() {
               description: error?.message ?? "The assignment was not created. Please try again."
             });
           } else {
-            if (replyToValue !== null || ccEmailsValue.emails.length > 0) {
-              const { error: contactsError } = await supabase.from("assignment_grading_reminder_contacts").upsert(
-                {
-                  assignment_id: data.id,
-                  class_id: Number.parseInt(course_id as string),
-                  late_grading_reply_to: replyToValue,
-                  late_grading_cc_emails: ccEmailsValue
-                },
-                { onConflict: "assignment_id" }
-              );
-              if (contactsError) {
+            if (remindersEnabled || replyToValue !== null || ccEmailsValue.emails.length > 0) {
+              const { error: remindersError } = await supabase.rpc("save_assignment_grading_reminders", {
+                p_assignment_id: data.id,
+                p_late_grading_reminders_enabled: remindersEnabled,
+                p_late_grading_reminder_interval_hours: reminderIntervalValue,
+                p_update_contacts: true,
+                p_late_grading_reply_to: replyToValue,
+                p_late_grading_cc_emails: ccEmailsValue
+              });
+              if (remindersError) {
                 toaster.create({
-                  title: "Reminder contact settings were not saved",
-                  description: getUserFacingErrorMessage(contactsError, { role: errorRole }),
+                  title: "Late grading reminder settings were not saved",
+                  description: getUserFacingErrorMessage(remindersError, { role: errorRole }),
                   type: "warning"
                 });
               }

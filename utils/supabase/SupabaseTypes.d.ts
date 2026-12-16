@@ -1206,18 +1206,24 @@ export type Database = {
           assignment_id: number;
           class_id: number;
           created_at: string;
+          generation: number;
+          queued_after_deadline: boolean;
           submission_id: number;
         };
         Insert: {
           assignment_id: number;
           class_id: number;
           created_at?: string;
+          generation?: number;
+          queued_after_deadline?: boolean;
           submission_id: number;
         };
         Update: {
           assignment_id?: number;
           class_id?: number;
           created_at?: string;
+          generation?: number;
+          queued_after_deadline?: boolean;
           submission_id?: number;
         };
         Relationships: [
@@ -16378,6 +16384,17 @@ export type Database = {
         Returns: boolean;
       };
       sanitize_repo_name_component: { Args: { raw: string }; Returns: string };
+      save_assignment_grading_reminders: {
+        Args: {
+          p_assignment_id: number;
+          p_late_grading_cc_emails: Json;
+          p_late_grading_reminder_interval_hours: number | null;
+          p_late_grading_reminders_enabled: boolean;
+          p_late_grading_reply_to: string | null;
+          p_update_contacts: boolean;
+        };
+        Returns: undefined;
+      };
       save_error_pin: {
         Args: { p_error_pin: Json; p_rules: Json };
         Returns: Json;

@@ -67,6 +67,7 @@ type GradingCcEmails = {
 };
 
 export const PG_INT_MAX = 2_147_483_647;
+export const MAX_REVIEW_DUE_HOURS = 8_760;
 
 export type AssignmentFormValues = Omit<
   Assignment,
@@ -1533,7 +1534,7 @@ function GradingAutomationSubform({
                   {...register("auto_assign_review_due_hours", {
                     required: autoAssignAtDeadline ? "This is required when auto assign is enabled" : false,
                     min: { value: 0, message: "Must be at least 0 hours" },
-                    max: { value: PG_INT_MAX, message: `Must be at most ${PG_INT_MAX} hours` },
+                    max: { value: MAX_REVIEW_DUE_HOURS, message: `Must be at most ${MAX_REVIEW_DUE_HOURS} hours` },
                     validate: (value) =>
                       value === null || value === undefined || Number.isInteger(value) || "Must be a whole number",
                     setValueAs: numberInputValueAs(72)

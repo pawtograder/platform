@@ -56,7 +56,9 @@ CREATE TABLE IF NOT EXISTS public.grading_assignment_default_profiles (
   CONSTRAINT grading_assignment_default_profiles_grader_subset_ids_check CHECK (
     public.jsonb_is_string_array(auto_assign_grader_subset_private_profile_ids)
   ),
-  CONSTRAINT grading_assignment_default_profiles_due_hours_check CHECK (auto_assign_review_due_hours >= 0),
+  CONSTRAINT grading_assignment_default_profiles_due_hours_check CHECK (
+    auto_assign_review_due_hours >= 0 AND auto_assign_review_due_hours <= 8760
+  ),
   CONSTRAINT grading_assignment_default_profiles_reminder_interval_check CHECK (
     (NOT late_grading_reminders_enabled)
     OR (late_grading_reminder_interval_hours IS NOT NULL AND late_grading_reminder_interval_hours > 0)
@@ -187,7 +189,7 @@ BEGIN
   ) THEN
     ALTER TABLE public.assignments
       ADD CONSTRAINT assignments_auto_assign_review_due_hours_check
-      CHECK (auto_assign_review_due_hours >= 0);
+      CHECK (auto_assign_review_due_hours >= 0 AND auto_assign_review_due_hours <= 8760);
   END IF;
 
   IF NOT EXISTS (
@@ -320,16 +322,18 @@ WITH CHECK (true);
 CREATE INDEX IF NOT EXISTS idx_assignment_grading_automation_state_class_id
   ON public.assignment_grading_automation_state (class_id);
 
--- Outbox for post-deadline submissions queued by trg_auto_assign_review_on_submission
+-- Outbox for ready submissions queued by trg_auto_assign_review_on_submission
 -- and drained asynchronously by run_assignment_grading_automation(). Keeps reviewer
 -- selection out of the student submission write transaction and preserves retryability
--- if a configured grader is temporarily unavailable. Intentionally holds no FK to
--- public.submissions so submission deletion paths stay decoupled (orphan rows are pruned
--- by the worker).
+-- if a configured grader or rubric is temporarily unavailable or if an upload crosses
+-- the deadline boundary. Intentionally holds no FK to public.submissions so submission
+-- deletion paths stay decoupled (orphan rows are pruned by the worker).
 CREATE TABLE IF NOT EXISTS public.assignment_pending_auto_assign_submissions (
   submission_id bigint PRIMARY KEY,
   assignment_id bigint NOT NULL REFERENCES public.assignments(id) ON DELETE CASCADE,
   class_id bigint NOT NULL REFERENCES public.classes(id) ON DELETE CASCADE,
+  generation bigint NOT NULL DEFAULT 1,
+  queued_after_deadline boolean NOT NULL DEFAULT false,
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -349,6 +353,84 @@ WITH CHECK (true);
 
 CREATE INDEX IF NOT EXISTS idx_assignment_pending_auto_assign_submissions_assignment_id
   ON public.assignment_pending_auto_assign_submissions (assignment_id);
+
+-- Speeds up reminder eligibility checks against actual stored review_assignments.due_date.
+CREATE INDEX IF NOT EXISTS idx_review_assignments_incomplete_assignment_due
+  ON public.review_assignments (assignment_id, due_date)
+  WHERE completed_at IS NULL;
+
+-- Atomically persist per-assignment late grading reminder settings together with
+-- staff-only reminder contact addresses so the reminder runner can never observe
+-- reminders enabled with stale contacts (and a contact write failure rolls back both).
+CREATE OR REPLACE FUNCTION public.save_assignment_grading_reminders(
+  p_assignment_id bigint,
+  p_late_grading_reminders_enabled boolean,
+  p_late_grading_reminder_interval_hours integer,
+  p_update_contacts boolean,
+  p_late_grading_reply_to text,
+  p_late_grading_cc_emails jsonb
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO public
+AS $$
+DECLARE
+  v_class_id bigint;
+  v_reply_to text;
+  v_cc_emails jsonb;
+BEGIN
+  SELECT a.class_id
+  INTO v_class_id
+  FROM public.assignments a
+  WHERE a.id = p_assignment_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Assignment % not found', p_assignment_id
+      USING ERRCODE = 'no_data_found';
+  END IF;
+
+  IF auth.role() IS DISTINCT FROM 'service_role'
+     AND NOT (v_class_id IN (SELECT public.user_class_ids_with_capability('manage_assignments'))) THEN
+    RAISE EXCEPTION 'Access denied: manage_assignments capability required'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+
+  IF p_update_contacts THEN
+    v_reply_to := NULLIF(btrim(COALESCE(p_late_grading_reply_to, '')), '');
+    v_cc_emails := COALESCE(p_late_grading_cc_emails, jsonb_build_object('emails', jsonb_build_array()));
+
+    INSERT INTO public.assignment_grading_reminder_contacts (
+      assignment_id,
+      class_id,
+      late_grading_reply_to,
+      late_grading_cc_emails
+    ) VALUES (
+      p_assignment_id,
+      v_class_id,
+      v_reply_to,
+      v_cc_emails
+    )
+    ON CONFLICT (assignment_id) DO UPDATE SET
+      class_id = EXCLUDED.class_id,
+      late_grading_reply_to = EXCLUDED.late_grading_reply_to,
+      late_grading_cc_emails = EXCLUDED.late_grading_cc_emails,
+      updated_at = now();
+  END IF;
+
+  UPDATE public.assignments
+  SET late_grading_reminders_enabled = p_late_grading_reminders_enabled,
+      late_grading_reminder_interval_hours = CASE
+        WHEN p_late_grading_reminders_enabled THEN p_late_grading_reminder_interval_hours
+        ELSE NULL
+      END
+  WHERE id = p_assignment_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.save_assignment_grading_reminders(bigint, boolean, integer, boolean, text, jsonb) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.save_assignment_grading_reminders(bigint, boolean, integer, boolean, text, jsonb) TO authenticated, service_role;
 
 DO $$
 BEGIN
@@ -734,6 +816,7 @@ DECLARE
   v_added_for_submission boolean;
   v_unassigned_count integer := 0;
   v_assigned_total integer := 0;
+  v_retargeted_count integer := 0;
 BEGIN
   SELECT *
   INTO v_assignment
@@ -895,18 +978,68 @@ BEGIN
       CONTINUE;
     END IF;
 
-    -- Recheck under the lock whether this submitter already received a review assignment.
+    -- Recheck under the lock whether the currently active submission already has a review assignment.
     IF EXISTS (
       SELECT 1
+      FROM public.review_assignments ra
+      WHERE ra.assignment_id = v_assignment.id
+        AND ra.rubric_id = v_assignment.grading_rubric_id
+        AND ra.submission_id = v_active_sub.sid
+    ) THEN
+      CONTINUE;
+    END IF;
+
+    -- If a concurrent deactivation/activation left a review assignment stranded on an
+    -- inactive submission for this submitter, retarget it onto the active submission.
+    WITH stranded_ra AS (
+      SELECT DISTINCT ON (ra.assignee_profile_id)
+        ra.id AS review_assignment_id
       FROM public.review_assignments ra
       JOIN public.submissions s ON s.id = ra.submission_id
       WHERE ra.assignment_id = v_assignment.id
         AND ra.rubric_id = v_assignment.grading_rubric_id
+        AND s.id <> v_active_sub.sid
+        AND s.is_active = false
         AND (
           (v_active_sub.agid IS NOT NULL AND s.assignment_group_id = v_active_sub.agid)
           OR (v_active_sub.agid IS NULL AND s.assignment_group_id IS NULL AND s.profile_id = v_active_sub.pid)
         )
-    ) THEN
+      ORDER BY ra.assignee_profile_id, ra.id DESC
+    ),
+    ensured_sr AS (
+      INSERT INTO public.submission_reviews (
+        submission_id,
+        rubric_id,
+        class_id,
+        name,
+        total_score,
+        total_autograde_score,
+        tweak
+      )
+      SELECT
+        v_active_sub.sid,
+        v_assignment.grading_rubric_id,
+        v_assignment.class_id,
+        (SELECT r.name FROM public.rubrics r WHERE r.id = v_assignment.grading_rubric_id),
+        0,
+        0,
+        0
+      WHERE EXISTS (SELECT 1 FROM stranded_ra)
+      ON CONFLICT (submission_id, rubric_id) DO UPDATE SET tweak = public.submission_reviews.tweak
+      RETURNING id
+    )
+    UPDATE public.review_assignments ra
+    SET submission_id = v_active_sub.sid,
+        submission_review_id = sr.id,
+        completed_at = NULL,
+        completed_by = NULL
+    FROM stranded_ra sra
+    CROSS JOIN ensured_sr sr
+    WHERE ra.id = sra.review_assignment_id;
+
+    GET DIAGNOSTICS v_retargeted_count = ROW_COUNT;
+    IF v_retargeted_count > 0 THEN
+      v_assigned_total := v_assigned_total + v_retargeted_count;
       CONTINUE;
     END IF;
 
@@ -1088,7 +1221,8 @@ BEGIN
       RETURN -1;
     END IF;
 
-    v_assigned_total := COALESCE((v_result->>'assignments_created')::integer, 0)
+    v_assigned_total := v_assigned_total
+      + COALESCE((v_result->>'assignments_created')::integer, 0)
       + COALESCE((v_result->>'assignments_updated')::integer, 0);
   END IF;
 
@@ -1180,6 +1314,7 @@ BEGIN
       -- Use IS DISTINCT FROM so a NULL sr.grader does not turn the predicate NULL.
       AND (sr.completed_at IS NULL OR sr.grader IS DISTINCT FROM ra.assignee_profile_id)
       AND COALESCE(ra.due_date, v_assignment.due_date) <= now()
+      AND COALESCE(ra.due_date, v_assignment.due_date) >= now() - make_interval(days => 30)
       AND (v_assignment.grading_rubric_id IS NULL OR ra.rubric_id = v_assignment.grading_rubric_id)
       AND ur.disabled = false
       AND ur.role IN ('grader', 'instructor')
@@ -1250,11 +1385,24 @@ DECLARE
   c_reminder_window_days constant integer := 30;
   c_pending_submission_window_days constant integer := 30;
 BEGIN
-  -- Prune any queued late submissions belonging to archived assignments.
+  -- Prune queued rows belonging to archived assignments or pre-deadline activations
+  -- whose 7-day auto-assign window closed without ever running the deadline batch.
   DELETE FROM public.assignment_pending_auto_assign_submissions p
   USING public.assignments a
   WHERE p.assignment_id = a.id
-    AND a.archived_at IS NOT NULL;
+    AND (
+      a.archived_at IS NOT NULL
+      OR (
+        NOT p.queued_after_deadline
+        AND a.due_date < now() - make_interval(days => c_auto_assign_window_days)
+        AND NOT EXISTS (
+          SELECT 1
+          FROM public.assignment_grading_automation_state s
+          WHERE s.assignment_id = a.id
+            AND s.auto_assigned_at IS NOT NULL
+        )
+      )
+    );
 
   FOR v_assignment IN
     SELECT
@@ -1273,25 +1421,42 @@ BEGIN
           AND a.due_date >= now() - make_interval(days => c_auto_assign_window_days)
         )
         OR
-        -- Pending post-deadline submissions queued by the submission activation trigger
-        -- (reconciled independently of auto_assigned_at and the 7-day batch window).
+        -- Pending ready submissions queued by the submission activation trigger:
+        -- post-deadline submissions stay eligible independently of auto_assigned_at
+        -- and the 7-day batch window; pre-deadline submissions that crossed the
+        -- deadline stay eligible while the deadline batch ran or is within 7 days.
         EXISTS (
           SELECT 1
           FROM public.assignment_pending_auto_assign_submissions p
           WHERE p.assignment_id = a.id
+            AND (
+              p.queued_after_deadline
+              OR s.auto_assigned_at IS NOT NULL
+              OR a.due_date >= now() - make_interval(days => c_auto_assign_window_days)
+            )
         )
         OR
-        -- Reminders: bounded by the configured review deadline (not a.due_date alone),
+        -- Reminders: bounded by the actual stored review deadlines of incomplete
+        -- review assignments (matching queue_late_grading_reminders_for_assignment),
         -- and only consider rows whose reminder interval has elapsed.
         (
           a.late_grading_reminders_enabled
           AND COALESCE(a.late_grading_reminder_interval_hours, 0) > 0
-          AND a.due_date + make_interval(hours => LEAST(GREATEST(a.auto_assign_review_due_hours, 0), 8760))
-                >= now() - make_interval(days => c_reminder_window_days)
           AND (
             s.last_reminder_sent_at IS NULL
             OR s.last_reminder_sent_at
                  + make_interval(hours => a.late_grading_reminder_interval_hours) <= now()
+          )
+          AND EXISTS (
+            SELECT 1
+            FROM public.review_assignments ra
+            LEFT JOIN public.submission_reviews sr ON sr.id = ra.submission_review_id
+            WHERE ra.assignment_id = a.id
+              AND ra.completed_at IS NULL
+              AND (sr.completed_at IS NULL OR sr.grader IS DISTINCT FROM ra.assignee_profile_id)
+              AND (a.grading_rubric_id IS NULL OR ra.rubric_id = a.grading_rubric_id)
+              AND COALESCE(ra.due_date, a.due_date) <= now()
+              AND COALESCE(ra.due_date, a.due_date) >= now() - make_interval(days => c_reminder_window_days)
           )
         )
       )
@@ -1301,19 +1466,9 @@ BEGIN
     -- abort the whole cron run and permanently wedge automation for every other
     -- assignment.
     BEGIN
-      INSERT INTO public.assignment_grading_automation_state (assignment_id, class_id)
-      VALUES (v_assignment.id, v_assignment.class_id)
-      ON CONFLICT (assignment_id) DO NOTHING;
-
-      SELECT s.auto_assigned_at, s.last_reminder_sent_at
-      INTO v_state
-      FROM public.assignment_grading_automation_state s
-      WHERE s.assignment_id = v_assignment.id
-      FOR UPDATE;
-
-      -- Re-read and share-lock the current assignment row so concurrent edits to
-      -- due_date, auto_assign_at_deadline, archived_at, or reminder interval are
-      -- always honored before taking action or stamping completion.
+      -- Lock and revalidate the assignment BEFORE inserting/locking its automation
+      -- state row so cron and assignment deletion always acquire locks in the same
+      -- order (assignments first, then assignment_grading_automation_state).
       SELECT *
       INTO v_current_assignment
       FROM public.assignments a
@@ -1327,6 +1482,16 @@ BEGIN
         CONTINUE;
       END IF;
 
+      INSERT INTO public.assignment_grading_automation_state (assignment_id, class_id)
+      VALUES (v_current_assignment.id, v_current_assignment.class_id)
+      ON CONFLICT (assignment_id) DO NOTHING;
+
+      SELECT s.auto_assigned_at, s.last_reminder_sent_at
+      INTO v_state
+      FROM public.assignment_grading_automation_state s
+      WHERE s.assignment_id = v_current_assignment.id
+      FOR UPDATE;
+
       -- Step A: Deadline batch auto-assign.
       IF v_current_assignment.auto_assign_at_deadline
          AND v_state.auto_assigned_at IS NULL
@@ -1337,7 +1502,8 @@ BEGIN
           UPDATE public.assignment_grading_automation_state
           SET auto_assigned_at = now(),
               updated_at = now()
-          WHERE assignment_id = v_current_assignment.id;
+          WHERE assignment_id = v_current_assignment.id
+          RETURNING auto_assigned_at, last_reminder_sent_at INTO v_state;
           IF v_auto_assigned_count > 0 THEN
             RAISE LOG 'Auto-assigned grading for assignment %: created/updated=%', v_current_assignment.id, v_auto_assigned_count;
           ELSE
@@ -1348,43 +1514,67 @@ BEGIN
         END IF;
       END IF;
 
-      -- Step B: Drain queued post-deadline submissions independently of auto_assigned_at.
+      -- Step B: Drain queued submissions independently of auto_assigned_at,
+      -- deleting only the exact activation generation we observed and processed.
       IF v_current_assignment.due_date <= now() THEN
         IF NOT v_current_assignment.auto_assign_at_deadline THEN
           DELETE FROM public.assignment_pending_auto_assign_submissions
           WHERE assignment_id = v_current_assignment.id;
         ELSE
           FOR v_pending IN
-            SELECT p.submission_id, p.created_at
+            SELECT p.submission_id, p.generation, p.queued_after_deadline, p.created_at
             FROM public.assignment_pending_auto_assign_submissions p
             WHERE p.assignment_id = v_current_assignment.id
             ORDER BY p.created_at, p.submission_id
           LOOP
-            IF v_pending.created_at < now() - make_interval(days => c_pending_submission_window_days) THEN
+            IF NOT (
+              v_pending.queued_after_deadline
+              OR v_state.auto_assigned_at IS NOT NULL
+              OR v_current_assignment.due_date >= now() - make_interval(days => c_auto_assign_window_days)
+            ) THEN
               DELETE FROM public.assignment_pending_auto_assign_submissions
-              WHERE submission_id = v_pending.submission_id;
+              WHERE submission_id = v_pending.submission_id
+                AND generation = v_pending.generation;
+              CONTINUE;
+            END IF;
+
+            IF GREATEST(v_pending.created_at, v_current_assignment.due_date)
+                 < now() - make_interval(days => c_pending_submission_window_days) THEN
+              DELETE FROM public.assignment_pending_auto_assign_submissions
+              WHERE submission_id = v_pending.submission_id
+                AND generation = v_pending.generation;
               CONTINUE;
             END IF;
 
             v_sub_assigned_count := public.auto_assign_grading_review_for_submission(v_pending.submission_id);
             IF v_sub_assigned_count >= 0 THEN
               DELETE FROM public.assignment_pending_auto_assign_submissions
-              WHERE submission_id = v_pending.submission_id;
+              WHERE submission_id = v_pending.submission_id
+                AND generation = v_pending.generation;
             END IF;
           END LOOP;
         END IF;
       END IF;
 
-      -- Step C: Late grading reminders.
+      -- Step C: Late grading reminders (bounded by actual stored review deadlines).
       IF v_current_assignment.late_grading_reminders_enabled
          AND COALESCE(v_current_assignment.late_grading_reminder_interval_hours, 0) > 0
          AND v_current_assignment.due_date <= now()
-         AND v_current_assignment.due_date + make_interval(hours => LEAST(GREATEST(v_current_assignment.auto_assign_review_due_hours, 0), 8760))
-               >= now() - make_interval(days => c_reminder_window_days)
          AND (
            v_state.last_reminder_sent_at IS NULL
            OR v_state.last_reminder_sent_at
                 + make_interval(hours => v_current_assignment.late_grading_reminder_interval_hours) <= now()
+         )
+         AND EXISTS (
+           SELECT 1
+           FROM public.review_assignments ra
+           LEFT JOIN public.submission_reviews sr ON sr.id = ra.submission_review_id
+           WHERE ra.assignment_id = v_current_assignment.id
+             AND ra.completed_at IS NULL
+             AND (sr.completed_at IS NULL OR sr.grader IS DISTINCT FROM ra.assignee_profile_id)
+             AND (v_current_assignment.grading_rubric_id IS NULL OR ra.rubric_id = v_current_assignment.grading_rubric_id)
+             AND COALESCE(ra.due_date, v_current_assignment.due_date) <= now()
+             AND COALESCE(ra.due_date, v_current_assignment.due_date) >= now() - make_interval(days => c_reminder_window_days)
          ) THEN
         v_reminder_count := public.queue_late_grading_reminders_for_assignment(v_current_assignment.id);
         -- Only advance the reminder clock when at least one overdue reminder was
@@ -1441,6 +1631,7 @@ DECLARE
   v_lab_section_id bigint;
   v_leader_id uuid;
   v_mentor_id uuid;
+  v_retargeted_count integer := 0;
 BEGIN
   SELECT s.id, s.profile_id, s.assignment_group_id, s.assignment_id, s.class_id, s.is_active,
          s.ingestion_pending, s.submitted_via
@@ -1501,14 +1692,29 @@ BEGIN
     RETURN 0;
   END IF;
 
-  -- Skip if this student/group already has a review_assignment for this
-  -- assignment+rubric (on any submission).
+  -- Skip if the currently active submission already has a review_assignment for this
+  -- assignment+rubric.
   IF EXISTS (
     SELECT 1
+    FROM public.review_assignments ra
+    WHERE ra.assignment_id = v_assignment.id
+      AND ra.rubric_id = v_assignment.grading_rubric_id
+      AND ra.submission_id = v_active_sub.id
+  ) THEN
+    RETURN 0;
+  END IF;
+
+  -- If a concurrent deactivation/activation left a review assignment stranded on an
+  -- inactive submission for this submitter, retarget it onto the active submission.
+  WITH stranded_ra AS (
+    SELECT DISTINCT ON (ra.assignee_profile_id)
+      ra.id AS review_assignment_id
     FROM public.review_assignments ra
     JOIN public.submissions s ON s.id = ra.submission_id
     WHERE ra.assignment_id = v_assignment.id
       AND ra.rubric_id = v_assignment.grading_rubric_id
+      AND s.id <> v_active_sub.id
+      AND s.is_active = false
       AND (
         (v_active_sub.assignment_group_id IS NOT NULL
           AND s.assignment_group_id = v_active_sub.assignment_group_id)
@@ -1516,8 +1722,42 @@ BEGIN
           AND s.assignment_group_id IS NULL
           AND s.profile_id = v_active_sub.profile_id)
       )
-  ) THEN
-    RETURN 0;
+    ORDER BY ra.assignee_profile_id, ra.id DESC
+  ),
+  ensured_sr AS (
+    INSERT INTO public.submission_reviews (
+      submission_id,
+      rubric_id,
+      class_id,
+      name,
+      total_score,
+      total_autograde_score,
+      tweak
+    )
+    SELECT
+      v_active_sub.id,
+      v_assignment.grading_rubric_id,
+      v_assignment.class_id,
+      (SELECT r.name FROM public.rubrics r WHERE r.id = v_assignment.grading_rubric_id),
+      0,
+      0,
+      0
+    WHERE EXISTS (SELECT 1 FROM stranded_ra)
+    ON CONFLICT (submission_id, rubric_id) DO UPDATE SET tweak = public.submission_reviews.tweak
+    RETURNING id
+  )
+  UPDATE public.review_assignments ra
+  SET submission_id = v_active_sub.id,
+      submission_review_id = sr.id,
+      completed_at = NULL,
+      completed_by = NULL
+  FROM stranded_ra sra
+  CROSS JOIN ensured_sr sr
+  WHERE ra.id = sra.review_assignment_id;
+
+  GET DIAGNOSTICS v_retargeted_count = ROW_COUNT;
+  IF v_retargeted_count > 0 THEN
+    RETURN v_retargeted_count;
   END IF;
 
   v_review_due_date :=
@@ -1753,9 +1993,12 @@ BEGIN
 END;
 $$;
 
--- Enqueue post-deadline ready submissions for asynchronous review assignment by
+-- Enqueue ready submissions for asynchronous review assignment by
 -- run_assignment_grading_automation(). Keeps review/submission_review lock waits
--- completely out of the student submission write transaction.
+-- completely out of the student submission write transaction, records activations
+-- even if the rubric is not yet configured or the transaction crosses the deadline,
+-- and bumps generation on reactivation so in-flight worker deletes never discard a
+-- newer activation.
 CREATE OR REPLACE FUNCTION public.trigger_auto_assign_review_on_submission()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -1764,28 +2007,37 @@ SET search_path TO public, pg_temp
 AS $$
 DECLARE
   v_should_queue boolean := false;
+  v_is_past_deadline boolean := false;
 BEGIN
-  SELECT true
-  INTO v_should_queue
+  SELECT true, (a.due_date <= clock_timestamp())
+  INTO v_should_queue, v_is_past_deadline
   FROM public.assignments a
   WHERE a.id = NEW.assignment_id
     AND a.archived_at IS NULL
     AND a.auto_assign_at_deadline = true
-    AND a.grading_rubric_id IS NOT NULL
-    AND a.due_date <= now()
     AND (a.repo_mode = 'no_submission' OR NEW.submitted_via IS DISTINCT FROM 'manual');
 
   IF COALESCE(v_should_queue, false) THEN
     INSERT INTO public.assignment_pending_auto_assign_submissions (
       submission_id,
       assignment_id,
-      class_id
+      class_id,
+      generation,
+      queued_after_deadline,
+      created_at
     ) VALUES (
       NEW.id,
       NEW.assignment_id,
-      NEW.class_id
+      NEW.class_id,
+      1,
+      COALESCE(v_is_past_deadline, false),
+      now()
     )
-    ON CONFLICT (submission_id) DO NOTHING;
+    ON CONFLICT (submission_id) DO UPDATE SET
+      generation = public.assignment_pending_auto_assign_submissions.generation + 1,
+      queued_after_deadline = public.assignment_pending_auto_assign_submissions.queued_after_deadline
+        OR EXCLUDED.queued_after_deadline,
+      created_at = now();
   END IF;
 
   RETURN NEW;

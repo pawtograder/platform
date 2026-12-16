@@ -17,6 +17,7 @@ import type {
   UserRoleWithPrivateProfileAndUser
 } from "@/utils/supabase/DatabaseTypes";
 import {
+  MAX_REVIEW_DUE_HOURS,
   normalizeProfileIdSubset,
   normalizeCcEmails,
   numberInputValueAs,
@@ -500,7 +501,10 @@ export default function GradingAssignmentDefaultsPage() {
                           step={1}
                           {...register("auto_assign_review_due_hours", {
                             min: { value: 0, message: "Must be at least 0 hours" },
-                            max: { value: PG_INT_MAX, message: `Must be at most ${PG_INT_MAX} hours` },
+                            max: {
+                              value: MAX_REVIEW_DUE_HOURS,
+                              message: `Must be at most ${MAX_REVIEW_DUE_HOURS} hours`
+                            },
                             validate: (value) =>
                               value === null ||
                               value === undefined ||

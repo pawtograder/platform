@@ -355,9 +355,6 @@ test("auto-assign 'graders' pool assigns submissions and queues reminder emails 
     class_id: course.id
   });
 
-  await supabase.from("emails").delete().eq("class_id", course.id);
-  await supabase.from("email_batches").delete().eq("class_id", course.id);
-
   const { error: runAutomationError } = await supabase.rpc("run_assignment_grading_automation");
   expect(runAutomationError).toBeNull();
 
@@ -1343,8 +1340,9 @@ test("late submission after deadline is queued at submission time and auto-assig
     assignment_slug: `e2e-late-submission-${suffix}`
   });
 
-  // Pre-deadline configuration: submission inserted now should NOT be queued or auto-assigned
-  // by the trigger, because the deadline is still in the future.
+  // Pre-deadline configuration: ready submission is recorded in the outbox so uploads
+  // crossing the deadline are never lost, but automation must defer assigning it while
+  // the deadline is still in the future.
   await configureAutoAssign(a.id, {
     auto_assign_at_deadline: true,
     auto_assign_assignee_pool: "graders",
@@ -1358,8 +1356,11 @@ test("late submission after deadline is queued at submission time and auto-assig
     class_id: course.id
   });
 
-  // Trigger must NOT fire on this pre-deadline submission.
+  // Pre-deadline: running automation must defer this submission until the deadline passes.
   {
+    const { error: preRpcError } = await supabase.rpc("run_assignment_grading_automation");
+    expect(preRpcError).toBeNull();
+
     const { data: preRows, error: preErr } = await supabase
       .from("review_assignments")
       .select("submission_id")
@@ -1367,13 +1368,6 @@ test("late submission after deadline is queued at submission time and auto-assig
       .eq("rubric_id", a.grading_rubric_id!);
     expect(preErr).toBeNull();
     expect(preRows!.length).toBe(0);
-
-    const { data: preQueued, error: preQueuedErr } = await supabase
-      .from("assignment_pending_auto_assign_submissions")
-      .select("submission_id")
-      .eq("submission_id", earlySub.submission_id);
-    expect(preQueuedErr).toBeNull();
-    expect(preQueued!.length).toBe(0);
   }
 
   // Now flip the deadline to the past, simulating a student with a due-date extension who is
@@ -1828,15 +1822,21 @@ test("late grading reminders skip assignments past the 30-day reminder window", 
     class_id: course.id
   });
 
-  // Out-of-window: assign the incomplete review while the deadline is 1 day ago,
-  // then push the deadline to 31 days ago so the assignment falls outside the 30-day window.
+  // Out-of-window: assign the incomplete review while reminders are still off, then push
+  // both the assignment deadline and the review's due_date to 31 days ago before enabling
+  // reminders so the review falls outside the 30-day reminder window (and no concurrent
+  // runner can fire a reminder before backdating).
   const aOut = await insertAssignment({
     class_id: course.id,
     due_date: addDays(new Date(), 1).toISOString(),
     name: `E2E Reminder Old ${suffix}`,
     assignment_slug: `e2e-reminder-old-${suffix}`
   });
-  await configureAutoAssign(aOut.id, reminderConfig);
+  await configureAutoAssign(aOut.id, {
+    ...reminderConfig,
+    late_grading_reminders_enabled: false,
+    late_grading_reminder_interval_hours: null
+  });
   const outSub = await insertPreBakedSubmission({
     student_profile_id: studentOutWindow.private_profile_id,
     assignment_id: aOut.id,
@@ -1847,18 +1847,26 @@ test("late grading reminders skip assignments past the 30-day reminder window", 
   });
   expect(assignOutErr).toBeNull();
   const oldDueDate = addDays(new Date(), -31).toISOString();
+  const { data: updatedOldRa, error: updatedOldRaErr } = await supabase
+    .from("review_assignments")
+    .update({ due_date: oldDueDate })
+    .eq("assignment_id", aOut.id)
+    .select("id, due_date");
+  expect(updatedOldRaErr).toBeNull();
+  expect(updatedOldRa!.length).toBeGreaterThan(0);
   const { data: updatedOld, error: updatedOldErr } = await supabase
     .from("assignments")
-    .update({ due_date: oldDueDate })
+    .update({
+      due_date: oldDueDate,
+      late_grading_reminders_enabled: true,
+      late_grading_reminder_interval_hours: 12
+    })
     .eq("id", aOut.id)
     .select("id, due_date")
     .single();
   expect(updatedOldErr).toBeNull();
   expect(updatedOld).not.toBeNull();
   expect(new Date(updatedOld!.due_date).getTime()).toBe(new Date(oldDueDate).getTime());
-
-  await supabase.from("emails").delete().eq("class_id", course.id);
-  await supabase.from("email_batches").delete().eq("class_id", course.id);
 
   const { error: rpcError } = await supabase.rpc("run_assignment_grading_automation");
   expect(rpcError).toBeNull();
