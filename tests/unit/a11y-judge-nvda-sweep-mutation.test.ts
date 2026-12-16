@@ -164,6 +164,7 @@ describe("NvdaHarness arrowSweep focus-mode exit cache and timeout handling", ()
     const fakeNvda = {
       keyboardCommands: {
         exitFocusMode: { name: "exitFocusMode" },
+        moveToNextHeading: { name: "moveToNextHeading" },
         moveToNextFormField: { name: "moveToNextFormField", representation: "F" },
         moveToPreviousFormField: { name: "moveToPreviousFormField", representation: "Shift+F" }
       },
@@ -205,22 +206,101 @@ describe("NvdaHarness arrowSweep focus-mode exit cache and timeout handling", ()
 
     await harness.run("next");
     await harness.run("observe"); // read-only observe must NOT invalidate the cache
+    await harness.run("moveToNextHeading"); // browse-only navigation must NOT invalidate the cache
     await harness.run("next");
-    expect(perform).toHaveBeenCalledTimes(1);
-
-    await harness.run("next");
+    // 1 exitFocusMode + 1 moveToNextHeading = 2 perform calls (no repeat exitFocusMode)
     expect(perform).toHaveBeenCalledTimes(2);
 
-    await harness.run("act");
     await harness.run("next");
     expect(perform).toHaveBeenCalledTimes(3);
 
+    await harness.run("act");
+    await harness.run("next");
+    expect(perform).toHaveBeenCalledTimes(4);
+
     await harness.moveToControl("next");
     // moveToControl itself calls perform once (moveToNextFormField)
-    expect(perform).toHaveBeenCalledTimes(4);
-    await harness.run("next");
     expect(perform).toHaveBeenCalledTimes(5);
+    await harness.run("next");
+    expect(perform).toHaveBeenCalledTimes(6);
     expect(next).toHaveBeenCalledTimes(5);
+  });
+
+  it("captures and restores all selected options on a multiple select", async () => {
+    document.body.innerHTML = `
+      <select name="topics" multiple>
+        <option value="Graphs" selected>Graphs</option>
+        <option value="DP" selected>DP</option>
+        <option value="Systems">Systems</option>
+      </select>
+    `;
+    const select = document.querySelector<HTMLSelectElement>("select")!;
+    select.focus();
+
+    const { harness } = makeHarness({
+      hostEval: async (js) => String((0, eval)(js) ?? ""),
+      next: async () => {
+        // First option stays selected ("Graphs"), but second option changes from DP to Systems.
+        select.options[1].selected = false;
+        select.options[2].selected = true;
+      }
+    });
+
+    await harness.run("next");
+    const [mut] = harness.takeSweepMutations();
+    expect(mut).toMatchObject({
+      kind: "value",
+      key: "topics",
+      before: JSON.stringify(["0:Graphs", "1:DP"]),
+      after: JSON.stringify(["0:Graphs", "2:Systems"]),
+      restored: true
+    });
+    expect([...select.options].map((o) => o.selected)).toEqual([true, true, false]);
+  });
+
+  it("stops an abandoned readNext sweep after run() times out", async () => {
+    jest.useFakeTimers();
+    try {
+      const deferred: { resolve: ((v: string) => void) | null } = { resolve: null };
+      let probeCalls = 0;
+      const next = jest.fn(async () => {});
+      const perform = jest.fn(async () => {});
+      const harness = new NvdaHarness({
+        commandTimeoutMs: 500,
+        hostEval: () => {
+          probeCalls += 1;
+          return new Promise<string>((resolve) => {
+            deferred.resolve = resolve;
+          });
+        }
+      });
+      (harness as unknown as { nvdaInstance: unknown }).nvdaInstance = {
+        keyboardCommands: { exitFocusMode: { name: "exitFocusMode" } },
+        perform,
+        next,
+        previous: jest.fn(async () => {}),
+        act: jest.fn(async () => {}),
+        spokenPhraseLog: jest.fn(async () => []),
+        itemTextLog: jest.fn(async () => []),
+        itemText: jest.fn(async () => "")
+      };
+
+      const runPromise = harness.run("readNext", "3");
+      const assertion = expect(runPromise).rejects.toThrow(NvdaCommandTimeoutError);
+      await jest.advanceTimersByTimeAsync(600);
+      await assertion;
+
+      // Now the hung host probe finally resolves — the invalidated sweep must NOT issue Escape or next().
+      deferred.resolve?.(JSON.stringify({ kind: "radio", key: "q2", value: "Just right", sameElement: false }));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(probeCalls).toBe(1);
+      expect(perform).not.toHaveBeenCalled();
+      expect(next).not.toHaveBeenCalled();
+      expect(harness.takeSweepMutations()).toEqual([]);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it("checks for sweep mutations and records them even when the arrow gesture rejects", async () => {

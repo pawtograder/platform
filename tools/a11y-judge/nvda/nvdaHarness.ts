@@ -731,6 +731,10 @@ function sweepSignatureJs(remember: boolean): string {
       );
       return out('radio', el.name, picked ? picked.value : NONE);
     }
+    if (el.tagName === 'SELECT' && el.multiple) {
+      const picked = [...el.options].map((o, i) => (o.selected ? i + ':' + o.value : null)).filter(Boolean);
+      return out('value', el.name || el.id || el.tagName, JSON.stringify(picked));
+    }
     return out('value', el.name || el.id || el.tagName, String(el.value == null ? '' : el.value));
   })()`;
 }
@@ -797,6 +801,15 @@ function sweepRestoreJs(kind: string, key: string, value: string): string {
         return 'restored-dom-only|' + key + '|' + target.value;
       }
       return 'restored|' + key + '|' + target.value;
+    }
+    if (el.tagName === 'SELECT' && el.multiple) {
+      let wanted = [];
+      try { wanted = JSON.parse(want); } catch { return 'bad-multiselect|' + key; }
+      const wantSet = new Set(wanted);
+      [...el.options].forEach((o, i) => { o.selected = wantSet.has(i + ':' + o.value); });
+      fire(el);
+      const now = [...el.options].map((o, i) => (o.selected ? i + ':' + o.value : null)).filter(Boolean);
+      return 'restored|' + key + '|' + JSON.stringify(now);
     }
     const proto = el.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, 'value');
@@ -1353,6 +1366,10 @@ export class NvdaHarness implements AtDriver {
   /** Which focused control this sweep has already left focus mode for, so the
    *  Escape fires once rather than on every step (see arrowSweep). */
   private sweepFocusModeExitKey: string | null = null;
+  /** Monotonic generation incremented on every attempt reset and command
+   *  timeout so an abandoned arrowSweep/readNext cannot keep issuing gestures,
+   *  DOM restores, or mutation records against a retry's fresh page. */
+  private sweepGeneration = 0;
   /** The interrogation the CURRENT command performed, if any — consumed by
    *  undoOracleEcho and cleared at the top of every run(). */
   private oracleEcho: CursorOracleReply | null = null;
@@ -1442,6 +1459,7 @@ export class NvdaHarness implements AtDriver {
     this.cursorChecks = [];
     this.sweepMutations = [];
     this.sweepFocusModeExitKey = null;
+    this.sweepGeneration++;
     this.oracleEcho = null;
     this.cursorGate = null;
     await this.enterWebArea();
@@ -2608,7 +2626,11 @@ export class NvdaHarness implements AtDriver {
       const budget = command === "type" ? this.commandTimeoutMs + (arg?.length ?? 0) * 1000 : this.commandTimeoutMs;
       await this.withTimeout(command, this.execute(command, arg, context), budget);
     } catch (e) {
-      if (e instanceof NvdaCommandTimeoutError || e instanceof NvdaUnsupportedCommandError) throw e;
+      if (e instanceof NvdaCommandTimeoutError) {
+        this.sweepGeneration++;
+        throw e;
+      }
+      if (e instanceof NvdaUnsupportedCommandError) throw e;
       error = e instanceof Error ? e.message : String(e);
       // replayPlan ignores observation.error, so a `type` that threw part-way up
       // the ladder recorded no fidelity at all and read as a clean step. It
@@ -2832,10 +2854,16 @@ export class NvdaHarness implements AtDriver {
    * floor: the probes are host-side, and a driver without one has never been able
    * to see this.
    */
-  private async arrowSweep(command: "next" | "previous" | "readNext", arrow: () => Promise<void>): Promise<void> {
+  private async arrowSweep(
+    command: "next" | "previous" | "readNext",
+    arrow: () => Promise<void>,
+    gen = this.sweepGeneration
+  ): Promise<void> {
+    if (gen !== this.sweepGeneration) return;
     if (!this.hostEval) return arrow();
 
     const before = parseSweepSignature(await this.hostEval(sweepSignatureJs(true)).catch(() => ""));
+    if (gen !== this.sweepGeneration) return;
     // 'none' (nothing focused) and 'safe' (focused, but arrows do not change its
     // value) are the overwhelmingly common readings on a reading sweep, and both
     // exit before spending a single extra gesture. An unreadable probe exits the
@@ -2856,9 +2884,10 @@ export class NvdaHarness implements AtDriver {
     // the very sweep that is supposed to be reading it (raised in review).
     //
     // Scoping the cache by both `sameElement` (DOM node identity) AND clearing
-    // it on every non-sweep command / control hop / focus-loss ensures that
-    // focusing another control with the same `kind:key`, or revisiting the same
-    // control after an activation re-enters focus mode, still exits focus mode.
+    // it on commands that can enter focus mode / control hops / focus-loss
+    // ensures that focusing another control with the same `kind:key`, or
+    // revisiting the same control after an activation re-enters focus mode,
+    // still exits focus mode without re-sending Escape after browse-only moves.
     const focusKey = `${kind}:${key}`;
     const alreadyLeft = this.sweepFocusModeExitKey === focusKey && sameElement;
     let leftFocusMode = alreadyLeft;
@@ -2886,6 +2915,7 @@ export class NvdaHarness implements AtDriver {
           error: String(e)
         });
       });
+      if (gen !== this.sweepGeneration) return;
       if (leftFocusMode) this.sweepFocusModeExitKey = focusKey;
     }
 
@@ -2896,8 +2926,10 @@ export class NvdaHarness implements AtDriver {
       if (e instanceof NvdaCommandTimeoutError || e instanceof NvdaUnsupportedCommandError) throw e;
       arrowError = e;
     }
+    if (gen !== this.sweepGeneration) return;
 
     const after = parseSweepSignature(await this.hostEval(sweepSignatureJs(false)).catch(() => ""));
+    if (gen !== this.sweepGeneration) return;
     // An unreadable after-reading is not a mutation: a lost host probe has never
     // been treated as proof of failure anywhere else in this file either.
     if (!after || after.kind !== kind || after.value === value) {
@@ -2910,7 +2942,9 @@ export class NvdaHarness implements AtDriver {
     const afterValue = after.value;
 
     const restore = await this.hostEval(sweepRestoreJs(kind, key, value)).catch((e) => `threw|${String(e)}`);
+    if (gen !== this.sweepGeneration) return;
     const confirmed = parseSweepSignature(await this.hostEval(sweepSignatureJs(false)).catch(() => ""));
+    if (gen !== this.sweepGeneration) return;
     // Clearing a radio group back to "no selection", or falling back to a
     // DOM-only radio setter when click() didn't check the target, cannot be
     // confirmed against framework models (e.g. SurveyJS re-derives state from
@@ -3118,11 +3152,22 @@ export class NvdaHarness implements AtDriver {
   }
 
   private async execute(command: AtCommand, arg?: string, context?: AtStepContext): Promise<void> {
-    // Any command that can move focus or enter focus mode invalidates the
-    // sweep's "already exited focus mode on this control" cache. `observe` is a
-    // read-only no-op often interleaved inside sweeps, so keep the cache across
-    // it and the arrow commands themselves.
-    if (command !== "next" && command !== "previous" && command !== "readNext" && command !== "observe") {
+    // Only commands that can activate a control or enter/toggle focus mode
+    // invalidate the sweep's "already exited focus mode on this control" cache.
+    // Browse-only navigation (arrows, observe, heading/link/landmark quick-nav,
+    // restartFromTop) keeps NVDA in browse mode while DOM focus may remain on
+    // the same radio, so keeping the cache avoids sending a spurious Escape to
+    // the page; if DOM focus DOES move to another node, `sameElement` invalidates
+    // the cache automatically.
+    if (
+      command === "act" ||
+      command === "interact" ||
+      command === "stopInteracting" ||
+      command === "press" ||
+      command === "pressKey" ||
+      command === "type" ||
+      command === "moveToNextForm"
+    ) {
       this.sweepFocusModeExitKey = null;
     }
     const nvda = this.nvda;
@@ -3563,7 +3608,11 @@ export class NvdaHarness implements AtDriver {
         // unguarded, which is why q2 kept coming back "Too slow" long after the
         // `act` had correctly selected "Just right" (run 31315071708), and why
         // the original #913 log shows 27-28 announcements of each option.
-        for (let i = 0; i < n; i++) await this.arrowSweep("readNext", () => nvda.next(opts));
+        const gen = this.sweepGeneration;
+        for (let i = 0; i < n; i++) {
+          if (gen !== this.sweepGeneration) return;
+          await this.arrowSweep("readNext", () => nvda.next(opts), gen);
+        }
         return;
       }
       case "restartFromTop":
