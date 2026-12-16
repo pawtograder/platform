@@ -800,11 +800,15 @@ jobs:
 
       # Cheap CPU evidence for sizing PLAYWRIGHT_WORKERS: samples this container's
       # cgroup usage/throttling every 15s while Playwright runs. Printed by the
-      # stop step and uploaded with server-logs.
+      # stop step and uploaded with server-logs. Also probes the header logo through
+      # the image optimizer and as a static file (5s cap each): some chromium-1/webkit-1
+      # runs have had /_next/image?url=/Logo-Light.png stop answering mid-run.
       - name: Start CPU sampler
         run: |
           nohup bash -c 'while :; do
-            echo "$(date -u +%H:%M:%S) $(tr "\n" " " < /sys/fs/cgroup/cpu.stat 2>/dev/null) load=$(cut -d" " -f1-3 /proc/loadavg)"
+            img=$(curl -s -o /dev/null --max-time 5 -w "%{http_code}/%{time_total}" "http://localhost:3001/_next/image?url=%2FLogo-Light.png&w=32&q=75")
+            png=$(curl -s -o /dev/null --max-time 5 -w "%{http_code}/%{time_total}" "http://localhost:3001/Logo-Light.png")
+            echo "$(date -u +%H:%M:%S) $(tr "\n" " " < /sys/fs/cgroup/cpu.stat 2>/dev/null) load=$(cut -d" " -f1-3 /proc/loadavg) img=$img png=$png"
             sleep 15
           done' > $RUN_TMP/cpu.log 2>&1 &
           echo $! > $RUN_TMP/cpu-sampler.pid
