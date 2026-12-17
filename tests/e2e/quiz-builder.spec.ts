@@ -38,20 +38,32 @@ test.describe("Quiz builder", () => {
 
     await page.getByRole("button", { name: "Save & generate" }).click();
 
-    // wait for the exam to be created by the builder
+    // wait for the exam, its questions, and rubric scaffolding to finish persisting
+    // (generateAndUploadExamTemplate upserts `exams` before uploading the PDF, upserting
+    // questions/regions, and syncing rubric criteria).
+    const rubricId = assignment.grading_rubric_id as number;
     await expect
       .poll(
         async () => {
-          const { data } = await supabase
+          const { data: ex } = await supabase
             .from("exams")
-            .select("id, template_source_type, delivery_mode")
+            .select("id, template_source_type")
             .eq("assignment_id", assignment.id)
             .maybeSingle();
-          return data?.template_source_type ?? null;
+          if (ex?.template_source_type !== "generated") return false;
+          const [{ count: qCount }, { count: cCount }] = await Promise.all([
+            supabase.from("exam_questions").select("id", { count: "exact", head: true }).eq("exam_id", ex.id),
+            supabase
+              .from("rubric_criteria")
+              .select("id", { count: "exact", head: true })
+              .eq("rubric_id", rubricId)
+              .not("exam_question_id", "is", null)
+          ]);
+          return (qCount ?? 0) > 0 && (cCount ?? 0) > 0;
         },
-        { timeout: 60_000, intervals: [1000, 2000, 3000] }
+        { timeout: 60_000, intervals: [500, 1000, 2000] }
       )
-      .toBe("generated");
+      .toBe(true);
 
     const { data: exam } = await supabase
       .from("exams")
@@ -82,7 +94,6 @@ test.describe("Quiz builder", () => {
 
     // rubric scaffolded from the question tree (back-reference present). The numeric leaf is
     // auto-graded in an in-app quiz, so it gets a criterion but no manual check.
-    const rubricId = assignment.grading_rubric_id as number;
     const linked = (rows: { exam_question_id: number | null }[] | null) =>
       (rows ?? []).some((r) => r.exam_question_id != null);
     const { data: criteria } = await supabase

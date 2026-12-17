@@ -78,27 +78,51 @@ test("I2: a key the schema lacks, added to a live response, fails the unmodified
   });
   const tracer = new TaintTracer({ registry });
   await tracer.attachContext(context);
-  await context.route("**/rest/v1/user_roles?*", async (route) => {
-    const response = await route.fetch();
-    let body: unknown;
+  let userRolesPatched = false;
+  const userRolesPattern = "**/rest/v1/user_roles?*";
+  await context.route(userRolesPattern, async (route) => {
     try {
-      body = await response.json();
+      const response = await route.fetch();
+      let body: unknown;
+      try {
+        body = await response.json();
+      } catch {
+        return await route.fulfill({ response });
+      }
+      let patchedCount = 0;
+      const add = (row: unknown) => {
+        if (row && typeof row === "object") {
+          patchedCount++;
+          return { ...(row as object), i2_probe_column: probe.text };
+        }
+        return row;
+      };
+      const patched = Array.isArray(body) ? body.map(add) : add(body);
+      await route.fulfill({ response, json: patched });
+      if (patchedCount > 0) userRolesPatched = true;
     } catch {
-      return route.fulfill({ response });
+      // A background refetch can still be in flight when the test tears down its context.
     }
-    const add = (row: unknown) =>
-      row && typeof row === "object" ? { ...(row as object), i2_probe_column: probe.text } : row;
-    const patched = Array.isArray(body) ? body.map(add) : add(body);
-    await route.fulfill({ response, json: patched });
   });
-  await loginAsUser(page, seed.instructor, seed.course);
-  await page.goto(seed.routes.manageEnrollments);
-  await page.waitForLoadState("networkidle").catch(() => {});
-  await tracer.flush();
-  const failures = checkObserved(tracer.observedFlows()).map((f) => f.message);
-  expect(failures.join("\n")).toMatch(
-    /user_roles\.i2_probe_column from rest:\S+ carried a free_text canary on \/course/
-  );
+  try {
+    await loginAsUser(page, seed.instructor, seed.course, true, { navigateTo: false });
+    await page.goto(seed.routes.manageEnrollments);
+    await expect.poll(() => userRolesPatched, { timeout: 20_000 }).toBe(true);
+    await page.waitForLoadState("networkidle").catch(() => {});
+    await expect
+      .poll(
+        async () => {
+          await tracer.flush();
+          return checkObserved(tracer.observedFlows())
+            .map((f) => f.message)
+            .join("\n");
+        },
+        { timeout: 20_000 }
+      )
+      .toMatch(/user_roles\.i2_probe_column from rest:\S+ carried a free_text canary on \/course/);
+  } finally {
+    await context.unroute(userRolesPattern).catch(() => {});
+  }
 });
 
 test("I3: a name inside data-report-unmask fails, naming the component", async ({ page, context }) => {

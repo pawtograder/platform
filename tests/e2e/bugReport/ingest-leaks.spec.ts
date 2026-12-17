@@ -89,7 +89,7 @@ type TaintStats = { taint: { patterns: number; chars: number }; ingest: Record<s
 
 async function openRecorded(page: Page, user: TestingUser, url: string): Promise<void> {
   await enableBugReports(page, seed.course.id, POLICY);
-  await loginAsUser(page, user, seed.course);
+  await loginAsUser(page, user, seed.course, true, { navigateTo: false });
   await page.goto(url);
   await waitForRecorderState(page, "recording");
   await page.waitForFunction(() => window.__bugReportTaint !== undefined);
@@ -370,7 +370,7 @@ test("flag off on a listed route: no response is cloned, nothing is armed", asyn
     { role: "student", class_id: course.id, name: "Flag Off Student", useMagicLink: true }
   ]);
   await countClones(page);
-  await loginAsUser(page, student, course);
+  await loginAsUser(page, student, course, true, { navigateTo: false });
   // Listed in the production policy; the flag is off by default.
   await page.goto(`/course/${course.id}/discussion`);
   await page.waitForLoadState("networkidle").catch(() => undefined);
