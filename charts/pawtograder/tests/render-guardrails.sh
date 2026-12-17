@@ -3720,6 +3720,14 @@ elif [ "$(grep -cF "name: SENTRY_ENVIRONMENT" "$OUTFILE")" -ne 1 ] \
   || ! grep -qF "custom-env" "$OUTFILE"; then
   echo "FAIL [$label]: expected a single SENTRY_ENVIRONMENT entry from extraEnv"; FAILED=1
 else echo "ok   [$label]"; fi
+label="sentry: values-staging sets web SENTRY_ENVIRONMENT=staging"
+if ! helm template pawtograder "$CHART" -n pawtograder-staging -f "$CHART/examples/values-staging.yaml" \
+  --show-only templates/web.yaml >"$OUTFILE" 2>"$ERRFILE"; then
+  echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+elif ! grep -qF "name: SENTRY_ENVIRONMENT" "$OUTFILE" \
+  || ! grep -qF 'value: "staging"' "$OUTFILE"; then
+  echo "FAIL [$label]: expected SENTRY_ENVIRONMENT=staging in staging web Deployment"; FAILED=1
+else echo "ok   [$label]"; fi
 
 echo
 

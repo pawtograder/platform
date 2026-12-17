@@ -74,7 +74,11 @@ import * as Sentry from "@sentry/nextjs";
 import * as YAML from "yaml";
 import { configureMonacoWorkers } from "@/lib/monacoWorkers";
 import { findIneffectivePartModes, isGroupAssignment, rubricPartModeLabel } from "@/lib/rubric/partModeWarnings";
-import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import {
+  getUserFacingErrorMessage,
+  isExpectedUserError,
+  reportUnexpectedError
+} from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 const REVIEW_ROUNDS_AVAILABLE: Array<NonNullable<HydratedRubric["review_round"]>> = [
@@ -349,6 +353,7 @@ const MemoizedRubricSidebar = memo(RubricSidebar);
  * Provides a YAML editor with schema validation, a live rubric preview, and controls for switching between review rounds, loading demo templates, resetting, and saving. Manages rubric state, detects unsaved changes, and synchronizes rubric data with the backend, supporting creation, update, and deletion of rubric parts, criteria, and checks.
  */
 function InnerRubricPage() {
+  const errorRole = useStaffErrorRole();
   const assignmentController = useAssignmentController();
   const assignment_id = String(assignmentController.assignment?.id || "");
   const { colorMode } = useColorMode();
@@ -1490,7 +1495,7 @@ function InnerRubricPage() {
             p_removed_check_ids: liveRemovedIds
           });
           if (previewError) {
-            throw new Error(previewError.message);
+            throw previewError;
           }
           const refreshedPreview = parseRubricCheckDeletionPreview(previewRaw);
           if (refreshedPreview.checks.length > 0) {
@@ -1513,11 +1518,11 @@ function InnerRubricPage() {
             p_rubric: args.payload as never
           });
           if (retryError) {
-            throw new Error(retryError.message);
+            throw retryError;
           }
           return finalizeSavedRubric(args.savedRound, retryData, args.capturedRevision);
         }
-        throw new Error(error.message);
+        throw error;
       }
 
       return finalizeSavedRubric(args.savedRound, data, args.capturedRevision);
@@ -1755,7 +1760,7 @@ function InnerRubricPage() {
           p_removed_check_ids: removedCheckIds
         });
         if (previewError) {
-          throw new Error(previewError.message);
+          throw previewError;
         }
         const preview = parseRubricCheckDeletionPreview(previewRaw);
         if (preview.checks.length > 0) {
@@ -1792,30 +1797,43 @@ function InnerRubricPage() {
     ]
   );
 
-  const handleSaveError = useCallback((saveError: unknown) => {
-    if (saveError instanceof NegativePointsError || saveError instanceof RubricSaveConflictError) {
-      // A rubric-authoring mistake or a save conflict, not a fault: show the message and
-      // do not report it to Sentry as "an unexpected error occurred".
-      toaster.error({
-        title: "Cannot save rubric",
-        description: saveError.message,
-        duration: 15000,
-        meta: { closable: true }
-      });
-    } else {
-      Sentry.captureException(saveError);
-      console.error(saveError);
-      toaster.error({
-        title: "Failed to save rubric",
-        description:
-          saveError instanceof Error
-            ? `An unexpected error occurred: ${saveError.message}`
-            : "An unknown error occurred during the save process.",
-        duration: 15000,
-        meta: { closable: true }
-      });
-    }
-  }, []);
+  const handleSaveError = useCallback(
+    (saveError: unknown) => {
+      if (saveError instanceof NegativePointsError || saveError instanceof RubricSaveConflictError) {
+        // A rubric-authoring mistake or a save conflict, not a fault: show the message and
+        // do not report it to Sentry as "an unexpected error occurred".
+        toaster.error({
+          title: "Cannot save rubric",
+          description: saveError.message,
+          duration: 15000,
+          meta: { closable: true }
+        });
+      } else {
+        // A permission refusal (42501, e.g. manage_rubrics revoked mid-session) is expected,
+        // so keep it out of Sentry and show the user-facing permission message directly.
+        reportUnexpectedError(
+          saveError,
+          { operation: "save_rubric", assignment_id: Number(assignment_id) || undefined },
+          { expected: ["42501"] }
+        );
+        const expected = isExpectedUserError(saveError, { expected: ["42501"] });
+        if (!expected) {
+          console.error(saveError);
+        }
+        toaster.error({
+          title: "Failed to save rubric",
+          description: expected
+            ? getUserFacingErrorMessage(saveError, { role: errorRole })
+            : saveError instanceof Error
+              ? `An unexpected error occurred: ${saveError.message}`
+              : getUserFacingErrorMessage(saveError, { role: errorRole }),
+          duration: 15000,
+          meta: { closable: true }
+        });
+      }
+    },
+    [assignment_id, errorRole]
+  );
 
   const handleSaveSuccess = useCallback((result: { summary: string; report: DeletedRubricChecksReport | null }) => {
     // Long-lived toast so the instructor has time to read what
@@ -1851,7 +1869,7 @@ function InnerRubricPage() {
         p_removed_check_ids: liveRemovedIds
       });
       if (previewError) {
-        throw new Error(previewError.message);
+        throw previewError;
       }
       if (pendingDeleteConfirmationRef.current !== targetConfirmation) {
         return;

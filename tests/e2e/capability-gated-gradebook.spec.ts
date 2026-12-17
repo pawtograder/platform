@@ -175,10 +175,15 @@ test.describe("gradebook controls gated by manage_gradebook", () => {
     );
   }
 
-  test("a grader is sent away from the gradebook and doesn't find it anywhere", async ({ page }) => {
+  test("a grader is told they have no access to the gradebook and doesn't find it anywhere", async ({ page }) => {
     await loginAsUser(page, grader, course, true, { navigateTo: false });
     await gotoWithCapabilities(page, `/course/${course.id}/manage/gradebook`);
-    await expect(page).toHaveURL(new RegExp(`/course/${course.id}$`));
+    await expect(page.getByRole("heading", { name: "You do not have access to this page" })).toBeVisible({
+      timeout: 60_000
+    });
+    await expect(page).toHaveURL(new RegExp(`/course/${course.id}/manage/gradebook$`));
+    await expect(page.getByRole("link", { name: "Go to Course Home" })).toHaveAttribute("href", `/course/${course.id}`);
+    await expect(tableRegion(page)).toHaveCount(0);
     await expectGradebookLink(page, false);
     await expectSearchEntry(page, false);
     await expectGradesCard(page, false);
