@@ -26,18 +26,40 @@ export function LiveAnnouncer({ children }: { children?: React.ReactNode }) {
   const [assertiveMessage, setAssertiveMessage] = React.useState("");
   const politeTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const assertiveTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const politeRafs = React.useRef<number[]>([]);
+  const assertiveRafs = React.useRef<number[]>([]);
+
+  const scheduleSet = (
+    setter: React.Dispatch<React.SetStateAction<string>>,
+    rafsRef: React.MutableRefObject<number[]>,
+    message: string
+  ) => {
+    for (const id of rafsRef.current) cancelAnimationFrame(id);
+    rafsRef.current = [];
+    // Wait two animation frames after clearing so the empty state actually commits and paints
+    // before the replacement text lands; a single rAF can coalesce with React's commit, causing
+    // screen readers (and MutationObservers) to miss repeated identical announcements.
+    const r1 = requestAnimationFrame(() => {
+      const r2 = requestAnimationFrame(() => {
+        rafsRef.current = [];
+        setter(message);
+      });
+      rafsRef.current = [r2];
+    });
+    rafsRef.current = [r1];
+  };
 
   const announce = React.useCallback<AnnounceFn>((message, opts) => {
     if (!message) return;
     const priority = opts?.priority ?? "polite";
     if (priority === "assertive") {
       setAssertiveMessage("");
-      requestAnimationFrame(() => setAssertiveMessage(message));
+      scheduleSet(setAssertiveMessage, assertiveRafs, message);
       if (assertiveTimer.current) clearTimeout(assertiveTimer.current);
       assertiveTimer.current = setTimeout(() => setAssertiveMessage(""), 1500);
     } else {
       setPoliteMessage("");
-      requestAnimationFrame(() => setPoliteMessage(message));
+      scheduleSet(setPoliteMessage, politeRafs, message);
       if (politeTimer.current) clearTimeout(politeTimer.current);
       politeTimer.current = setTimeout(() => setPoliteMessage(""), 1500);
     }
@@ -47,6 +69,8 @@ export function LiveAnnouncer({ children }: { children?: React.ReactNode }) {
     () => () => {
       if (politeTimer.current) clearTimeout(politeTimer.current);
       if (assertiveTimer.current) clearTimeout(assertiveTimer.current);
+      for (const id of politeRafs.current) cancelAnimationFrame(id);
+      for (const id of assertiveRafs.current) cancelAnimationFrame(id);
     },
     []
   );

@@ -93,15 +93,15 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
 
   // Whether this student can currently see their grade for this cell. The instructor view renders
   // the private row; its `released` flag mirrors what the student sees (false → "In Progress").
-  const releasedToStudent = Boolean(studentGradebookColumn?.released);
-  const instructorHasScore = studentGradebookColumn?.score != null || studentGradebookColumn?.score_override != null;
-  const hasOverride = studentGradebookColumn?.score_override != null;
+  const releasedToStudent = Boolean(studentGradebookColumn.released);
+  const instructorHasScore = studentGradebookColumn.score != null || studentGradebookColumn.score_override != null;
+  const hasScoreOverride = studentGradebookColumn.score_override != null;
   // Student view differs from what staff see: a (non-staff-only) grade the instructor can see but
   // the student cannot yet, because it is not released to them. On a normal calculated column,
   // score_override syncs directly to the public row (sync_private_gradebook_column_student_fields_for_calculated_columns)
   // and the student gradebook displays it immediately regardless of `released`, so it is NOT hidden.
   // Instructor-only columns are hidden from students entirely (flagged by their own header badge).
-  const visibleViaCalculatedOverride = Boolean(column.score_expression && !column.instructor_only && hasOverride);
+  const visibleViaCalculatedOverride = Boolean(column.score_expression && !column.instructor_only && hasScoreOverride);
   const studentViewDiffers =
     canShowGradeFor &&
     !column.instructor_only &&
@@ -113,24 +113,25 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
   if (canShowGradeFor) {
     if (column.score_expression) {
       scoreAdvice = `This column is automatically calculated.`;
-    } else if (studentGradebookColumn?.score_override) {
-      if (studentGradebookColumn.score) {
-        scoreAdvice = `This column has been overridden from ${studentGradebookColumn.score} to ${studentGradebookColumn.score_override}`;
-      } else {
-        scoreAdvice = `This column has been overridden from undefined to ${studentGradebookColumn.score_override}`;
-      }
+    }
+    if (hasScoreOverride) {
+      let overrideAdvice =
+        studentGradebookColumn.score != null
+          ? `This column has been overridden from ${studentGradebookColumn.score} to ${studentGradebookColumn.score_override}`
+          : `This column has been overridden from undefined to ${studentGradebookColumn.score_override}`;
       if (studentGradebookColumn.score_override_note) {
-        scoreAdvice += ` with note: ${studentGradebookColumn.score_override_note}`;
+        overrideAdvice += ` with note: ${studentGradebookColumn.score_override_note}`;
       }
+      scoreAdvice = scoreAdvice ? `${scoreAdvice}\n${overrideAdvice}` : overrideAdvice;
     }
     if (column.render_expression && !scoreAdvice) {
-      scoreAdvice = `Raw score: ${studentGradebookColumn?.score_override ?? studentGradebookColumn?.score ?? "Missing"}`;
+      scoreAdvice = `Raw score: ${studentGradebookColumn.score_override ?? studentGradebookColumn.score ?? "Missing"}`;
     }
-    if (studentGradebookColumn?.incomplete_values) {
+    if (studentGradebookColumn.incomplete_values) {
       scoreAdvice = `${scoreAdvice ? scoreAdvice + "\n" : ""}This calculated column is missing these values: ${IncompleteValuesList(studentGradebookColumn.incomplete_values as IncompleteValuesAdvice)}`;
     }
     // Clarify student visibility, especially for overrides on calculated columns (issue #499).
-    if (column.score_expression && hasOverride) {
+    if (column.score_expression && hasScoreOverride) {
       // A staff-only calculated column stays hidden until the column itself is released; a normal
       // calculated column's override syncs straight to the public row and is visible immediately.
       const visibilityNote = column.instructor_only
@@ -143,8 +144,7 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
       scoreAdvice = `${scoreAdvice ? scoreAdvice + "\n" : ""}Students currently see: In Progress (not yet released).`;
     }
   }
-  const isSpecial =
-    studentGradebookColumn?.score_override || studentGradebookColumn?.is_excused || !studentGradebookColumn;
+  const isSpecial = hasScoreOverride || Boolean(studentGradebookColumn.is_excused);
 
   const hasRenderableScore =
     Boolean(
@@ -188,11 +188,20 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
       onMouseLeave={() => setHovered(false)}
       onKeyDown={onKeyDown}
     >
-      {canShowGradeFor && isSpecial && (
+      {canShowGradeFor && (isSpecial || studentGradebookColumn?.incomplete_values) && (
         <Float placement="top-end" offset={3}>
-          <Box color="red.500" fontWeight="bold" fontSize="lg" pointerEvents="none">
-            *
-          </Box>
+          <HStack gap={0.5} pointerEvents="none">
+            {isSpecial && (
+              <Box color="red.500" fontWeight="bold" fontSize="lg" data-testid="override-indicator">
+                *
+              </Box>
+            )}
+            {studentGradebookColumn?.incomplete_values && (
+              <Box color="blue.500" fontWeight="bold" fontSize="lg" data-testid="incomplete-indicator">
+                *
+              </Box>
+            )}
+          </HStack>
         </Float>
       )}
       {canShowGradeFor && studentGradebookColumn?.is_recalculating && (
@@ -206,13 +215,6 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
         <Float placement="bottom-start" offset={2}>
           <Box color="fg.muted" pointerEvents="none" title="Students see a different value than you">
             <Icon as={TbEyeOff} size="sm" />
-          </Box>
-        </Float>
-      )}
-      {canShowGradeFor && studentGradebookColumn?.incomplete_values && (
-        <Float placement="top-end" offset={3}>
-          <Box color="blue.500" fontWeight="bold" fontSize="lg" pointerEvents="none">
-            *
           </Box>
         </Float>
       )}
