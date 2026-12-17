@@ -61,7 +61,11 @@ CREATE TABLE IF NOT EXISTS public.grading_assignment_default_profiles (
   ),
   CONSTRAINT grading_assignment_default_profiles_reminder_interval_check CHECK (
     (NOT late_grading_reminders_enabled)
-    OR (late_grading_reminder_interval_hours IS NOT NULL AND late_grading_reminder_interval_hours > 0)
+    OR (
+      late_grading_reminder_interval_hours IS NOT NULL
+      AND late_grading_reminder_interval_hours > 0
+      AND late_grading_reminder_interval_hours <= 672
+    )
   ),
   CONSTRAINT grading_assignment_default_profiles_name_nonempty_check CHECK (btrim(name) <> ''),
   CONSTRAINT grading_assignment_default_profiles_cc_emails_check CHECK (
@@ -199,7 +203,11 @@ BEGIN
       ADD CONSTRAINT assignments_late_grading_reminder_interval_check
       CHECK (
         (NOT late_grading_reminders_enabled)
-        OR (late_grading_reminder_interval_hours IS NOT NULL AND late_grading_reminder_interval_hours > 0)
+        OR (
+          late_grading_reminder_interval_hours IS NOT NULL
+          AND late_grading_reminder_interval_hours > 0
+          AND late_grading_reminder_interval_hours <= 672
+        )
       );
   END IF;
 END $$;
@@ -362,6 +370,9 @@ CREATE INDEX IF NOT EXISTS idx_review_assignments_incomplete_assignment_due
 -- Atomically persist per-assignment late grading reminder settings together with
 -- staff-only reminder contact addresses so the reminder runner can never observe
 -- reminders enabled with stale contacts (and a contact write failure rolls back both).
+-- Returns the resulting assignments.updated_at so callers that run follow-up sync
+-- rollbacks (e.g. Forgejo autograder sync) hold an accurate concurrency marker.
+DROP FUNCTION IF EXISTS public.save_assignment_grading_reminders(bigint, boolean, integer, boolean, text, jsonb);
 CREATE OR REPLACE FUNCTION public.save_assignment_grading_reminders(
   p_assignment_id bigint,
   p_late_grading_reminders_enabled boolean,
@@ -370,7 +381,7 @@ CREATE OR REPLACE FUNCTION public.save_assignment_grading_reminders(
   p_late_grading_reply_to text,
   p_late_grading_cc_emails jsonb
 )
-RETURNS void
+RETURNS timestamptz
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path TO public
@@ -379,6 +390,7 @@ DECLARE
   v_class_id bigint;
   v_reply_to text;
   v_cc_emails jsonb;
+  v_updated_at timestamptz;
 BEGIN
   SELECT a.class_id
   INTO v_class_id
@@ -395,6 +407,16 @@ BEGIN
      AND NOT (v_class_id IN (SELECT public.user_class_ids_with_capability('manage_assignments'))) THEN
     RAISE EXCEPTION 'Access denied: manage_assignments capability required'
       USING ERRCODE = 'insufficient_privilege';
+  END IF;
+
+  IF p_late_grading_reminders_enabled
+     AND (
+       p_late_grading_reminder_interval_hours IS NULL
+       OR p_late_grading_reminder_interval_hours <= 0
+       OR p_late_grading_reminder_interval_hours > 672
+     ) THEN
+    RAISE EXCEPTION 'late_grading_reminder_interval_hours must be between 1 and 672 when reminders are enabled'
+      USING ERRCODE = 'check_violation';
   END IF;
 
   IF p_update_contacts THEN
@@ -425,7 +447,10 @@ BEGIN
         WHEN p_late_grading_reminders_enabled THEN p_late_grading_reminder_interval_hours
         ELSE NULL
       END
-  WHERE id = p_assignment_id;
+  WHERE id = p_assignment_id
+  RETURNING updated_at INTO v_updated_at;
+
+  RETURN v_updated_at;
 END;
 $$;
 
@@ -989,60 +1014,6 @@ BEGIN
       CONTINUE;
     END IF;
 
-    -- If a concurrent deactivation/activation left a review assignment stranded on an
-    -- inactive submission for this submitter, retarget it onto the active submission.
-    WITH stranded_ra AS (
-      SELECT DISTINCT ON (ra.assignee_profile_id)
-        ra.id AS review_assignment_id
-      FROM public.review_assignments ra
-      JOIN public.submissions s ON s.id = ra.submission_id
-      WHERE ra.assignment_id = v_assignment.id
-        AND ra.rubric_id = v_assignment.grading_rubric_id
-        AND s.id <> v_active_sub.sid
-        AND s.is_active = false
-        AND (
-          (v_active_sub.agid IS NOT NULL AND s.assignment_group_id = v_active_sub.agid)
-          OR (v_active_sub.agid IS NULL AND s.assignment_group_id IS NULL AND s.profile_id = v_active_sub.pid)
-        )
-      ORDER BY ra.assignee_profile_id, ra.id DESC
-    ),
-    ensured_sr AS (
-      INSERT INTO public.submission_reviews (
-        submission_id,
-        rubric_id,
-        class_id,
-        name,
-        total_score,
-        total_autograde_score,
-        tweak
-      )
-      SELECT
-        v_active_sub.sid,
-        v_assignment.grading_rubric_id,
-        v_assignment.class_id,
-        (SELECT r.name FROM public.rubrics r WHERE r.id = v_assignment.grading_rubric_id),
-        0,
-        0,
-        0
-      WHERE EXISTS (SELECT 1 FROM stranded_ra)
-      ON CONFLICT (submission_id, rubric_id) DO UPDATE SET tweak = public.submission_reviews.tweak
-      RETURNING id
-    )
-    UPDATE public.review_assignments ra
-    SET submission_id = v_active_sub.sid,
-        submission_review_id = sr.id,
-        completed_at = NULL,
-        completed_by = NULL
-    FROM stranded_ra sra
-    CROSS JOIN ensured_sr sr
-    WHERE ra.id = sra.review_assignment_id;
-
-    GET DIAGNOSTICS v_retargeted_count = ROW_COUNT;
-    IF v_retargeted_count > 0 THEN
-      v_assigned_total := v_assigned_total + v_retargeted_count;
-      CONTINUE;
-    END IF;
-
     -- Resolve the submitter + any group members so we can honor both self-grading
     -- exclusions (across all profiles of the same user) and declared grading conflicts,
     -- matching buildConflictExclusions in the CLI and manual bulk-assign.
@@ -1100,6 +1071,126 @@ BEGIN
       UNION
       SELECT pid FROM conflict_profiles
     ) all_excluded;
+
+    -- If a concurrent deactivation/activation left a review assignment stranded on an
+    -- inactive submission for this submitter, retarget it onto the active submission
+    -- ONLY when the assignee is still eligible under normal selection rules (active,
+    -- grade_submissions capability, pool/subset match, and not conflicted/excluded).
+    -- Otherwise leave it unmoved so normal eligible-grader selection runs (or retries).
+    WITH stranded_ra AS (
+      SELECT DISTINCT ON (ra.assignee_profile_id)
+        ra.id AS review_assignment_id
+      FROM public.review_assignments ra
+      JOIN public.submissions s ON s.id = ra.submission_id
+      JOIN public.user_roles ur
+        ON ur.private_profile_id = ra.assignee_profile_id
+       AND ur.class_id = v_assignment.class_id
+       AND ur.disabled = false
+       AND EXISTS (
+         SELECT 1
+         FROM public.role_capabilities rc
+         WHERE rc.role_id = ur.class_role_id
+           AND rc.capability = 'grade_submissions'
+       )
+      WHERE ra.assignment_id = v_assignment.id
+        AND ra.rubric_id = v_assignment.grading_rubric_id
+        AND s.id <> v_active_sub.sid
+        AND s.is_active = false
+        AND NOT (ra.assignee_profile_id = ANY(v_excluded_profiles))
+        AND (
+          (v_active_sub.agid IS NOT NULL AND s.assignment_group_id = v_active_sub.agid)
+          OR (v_active_sub.agid IS NULL AND s.assignment_group_id IS NULL AND s.profile_id = v_active_sub.pid)
+        )
+        AND (
+          (
+            v_assignment.auto_assign_assignee_pool = 'graders'
+            AND ur.role = 'grader'
+            AND (
+              COALESCE(jsonb_array_length(v_assignment.auto_assign_grader_subset_private_profile_ids), 0) = 0
+              OR EXISTS (
+                SELECT 1
+                FROM jsonb_array_elements_text(v_assignment.auto_assign_grader_subset_private_profile_ids) AS subset_id(txt)
+                WHERE subset_id.txt IS NOT NULL
+                  AND btrim(subset_id.txt) <> ''
+                  AND subset_id.txt ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+                  AND subset_id.txt::uuid = ra.assignee_profile_id
+              )
+            )
+          )
+          OR (
+            v_assignment.auto_assign_assignee_pool = 'instructors'
+            AND ur.role = 'instructor'
+          )
+          OR (
+            v_assignment.auto_assign_assignee_pool = 'instructors_and_graders'
+            AND ur.role IN ('grader', 'instructor')
+          )
+          OR (
+            v_assignment.auto_assign_assignee_pool = 'lab_leaders'
+            AND ur.role IN ('grader', 'instructor')
+            AND EXISTS (
+              SELECT 1
+              FROM public.lab_section_leaders lsl
+              JOIN public.user_roles ur_stu
+                ON ur_stu.class_id = v_assignment.class_id
+               AND ur_stu.lab_section_id = lsl.lab_section_id
+               AND ur_stu.private_profile_id = ANY(v_student_profiles)
+              WHERE lsl.class_id = v_assignment.class_id
+                AND lsl.profile_id = ra.assignee_profile_id
+            )
+          )
+          OR (
+            v_assignment.auto_assign_assignee_pool = 'group_mentors'
+            AND ur.role IN ('grader', 'instructor')
+            AND v_active_sub.agid IS NOT NULL
+            AND EXISTS (
+              SELECT 1
+              FROM public.assignment_groups ag
+              WHERE ag.id = v_active_sub.agid
+                AND ag.class_id = v_assignment.class_id
+                AND ag.assignment_id = v_assignment.id
+                AND ag.mentor_profile_id = ra.assignee_profile_id
+            )
+          )
+        )
+      ORDER BY ra.assignee_profile_id, ra.id DESC
+    ),
+    ensured_sr AS (
+      INSERT INTO public.submission_reviews (
+        submission_id,
+        rubric_id,
+        class_id,
+        name,
+        total_score,
+        total_autograde_score,
+        tweak
+      )
+      SELECT
+        v_active_sub.sid,
+        v_assignment.grading_rubric_id,
+        v_assignment.class_id,
+        (SELECT r.name FROM public.rubrics r WHERE r.id = v_assignment.grading_rubric_id),
+        0,
+        0,
+        0
+      WHERE EXISTS (SELECT 1 FROM stranded_ra)
+      ON CONFLICT (submission_id, rubric_id) DO UPDATE SET tweak = public.submission_reviews.tweak
+      RETURNING id
+    )
+    UPDATE public.review_assignments ra
+    SET submission_id = v_active_sub.sid,
+        submission_review_id = sr.id,
+        completed_at = NULL,
+        completed_by = NULL
+    FROM stranded_ra sra
+    CROSS JOIN ensured_sr sr
+    WHERE ra.id = sra.review_assignment_id;
+
+    GET DIAGNOSTICS v_retargeted_count = ROW_COUNT;
+    IF v_retargeted_count > 0 THEN
+      v_assigned_total := v_assigned_total + v_retargeted_count;
+      CONTINUE;
+    END IF;
 
     v_added_for_submission := false;
 
@@ -1704,62 +1795,6 @@ BEGIN
     RETURN 0;
   END IF;
 
-  -- If a concurrent deactivation/activation left a review assignment stranded on an
-  -- inactive submission for this submitter, retarget it onto the active submission.
-  WITH stranded_ra AS (
-    SELECT DISTINCT ON (ra.assignee_profile_id)
-      ra.id AS review_assignment_id
-    FROM public.review_assignments ra
-    JOIN public.submissions s ON s.id = ra.submission_id
-    WHERE ra.assignment_id = v_assignment.id
-      AND ra.rubric_id = v_assignment.grading_rubric_id
-      AND s.id <> v_active_sub.id
-      AND s.is_active = false
-      AND (
-        (v_active_sub.assignment_group_id IS NOT NULL
-          AND s.assignment_group_id = v_active_sub.assignment_group_id)
-        OR (v_active_sub.assignment_group_id IS NULL
-          AND s.assignment_group_id IS NULL
-          AND s.profile_id = v_active_sub.profile_id)
-      )
-    ORDER BY ra.assignee_profile_id, ra.id DESC
-  ),
-  ensured_sr AS (
-    INSERT INTO public.submission_reviews (
-      submission_id,
-      rubric_id,
-      class_id,
-      name,
-      total_score,
-      total_autograde_score,
-      tweak
-    )
-    SELECT
-      v_active_sub.id,
-      v_assignment.grading_rubric_id,
-      v_assignment.class_id,
-      (SELECT r.name FROM public.rubrics r WHERE r.id = v_assignment.grading_rubric_id),
-      0,
-      0,
-      0
-    WHERE EXISTS (SELECT 1 FROM stranded_ra)
-    ON CONFLICT (submission_id, rubric_id) DO UPDATE SET tweak = public.submission_reviews.tweak
-    RETURNING id
-  )
-  UPDATE public.review_assignments ra
-  SET submission_id = v_active_sub.id,
-      submission_review_id = sr.id,
-      completed_at = NULL,
-      completed_by = NULL
-  FROM stranded_ra sra
-  CROSS JOIN ensured_sr sr
-  WHERE ra.id = sra.review_assignment_id;
-
-  GET DIAGNOSTICS v_retargeted_count = ROW_COUNT;
-  IF v_retargeted_count > 0 THEN
-    RETURN v_retargeted_count;
-  END IF;
-
   v_review_due_date :=
     v_assignment.due_date + make_interval(hours => LEAST(GREATEST(v_assignment.auto_assign_review_due_hours, 0), 8760));
 
@@ -1843,6 +1878,128 @@ BEGIN
     UNION
     SELECT pid FROM conflict_profiles
   ) all_excluded;
+
+  -- If a concurrent deactivation/activation left a review assignment stranded on an
+  -- inactive submission for this submitter, retarget it onto the active submission
+  -- ONLY when the assignee is still eligible under normal selection rules (active,
+  -- grade_submissions capability, pool/subset match, and not conflicted/excluded).
+  -- Otherwise leave it unmoved so normal eligible-grader selection runs (or returns -1).
+  WITH stranded_ra AS (
+    SELECT DISTINCT ON (ra.assignee_profile_id)
+      ra.id AS review_assignment_id
+    FROM public.review_assignments ra
+    JOIN public.submissions s ON s.id = ra.submission_id
+    JOIN public.user_roles ur
+      ON ur.private_profile_id = ra.assignee_profile_id
+     AND ur.class_id = v_assignment.class_id
+     AND ur.disabled = false
+     AND EXISTS (
+       SELECT 1
+       FROM public.role_capabilities rc
+       WHERE rc.role_id = ur.class_role_id
+         AND rc.capability = 'grade_submissions'
+     )
+    WHERE ra.assignment_id = v_assignment.id
+      AND ra.rubric_id = v_assignment.grading_rubric_id
+      AND s.id <> v_active_sub.id
+      AND s.is_active = false
+      AND NOT (ra.assignee_profile_id = ANY(v_excluded_profiles))
+      AND (
+        (v_active_sub.assignment_group_id IS NOT NULL
+          AND s.assignment_group_id = v_active_sub.assignment_group_id)
+        OR (v_active_sub.assignment_group_id IS NULL
+          AND s.assignment_group_id IS NULL
+          AND s.profile_id = v_active_sub.profile_id)
+      )
+      AND (
+        (
+          v_assignment.auto_assign_assignee_pool = 'graders'
+          AND ur.role = 'grader'
+          AND (
+            COALESCE(jsonb_array_length(v_assignment.auto_assign_grader_subset_private_profile_ids), 0) = 0
+            OR EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements_text(v_assignment.auto_assign_grader_subset_private_profile_ids) AS subset_id(txt)
+              WHERE subset_id.txt IS NOT NULL
+                AND btrim(subset_id.txt) <> ''
+                AND subset_id.txt ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+                AND subset_id.txt::uuid = ra.assignee_profile_id
+            )
+          )
+        )
+        OR (
+          v_assignment.auto_assign_assignee_pool = 'instructors'
+          AND ur.role = 'instructor'
+        )
+        OR (
+          v_assignment.auto_assign_assignee_pool = 'instructors_and_graders'
+          AND ur.role IN ('grader', 'instructor')
+        )
+        OR (
+          v_assignment.auto_assign_assignee_pool = 'lab_leaders'
+          AND ur.role IN ('grader', 'instructor')
+          AND EXISTS (
+            SELECT 1
+            FROM public.lab_section_leaders lsl
+            JOIN public.user_roles ur_stu
+              ON ur_stu.class_id = v_assignment.class_id
+             AND ur_stu.lab_section_id = lsl.lab_section_id
+             AND ur_stu.private_profile_id = ANY(v_student_profiles)
+            WHERE lsl.class_id = v_assignment.class_id
+              AND lsl.profile_id = ra.assignee_profile_id
+          )
+        )
+        OR (
+          v_assignment.auto_assign_assignee_pool = 'group_mentors'
+          AND ur.role IN ('grader', 'instructor')
+          AND v_active_sub.assignment_group_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1
+            FROM public.assignment_groups ag
+            WHERE ag.id = v_active_sub.assignment_group_id
+              AND ag.class_id = v_assignment.class_id
+              AND ag.assignment_id = v_assignment.id
+              AND ag.mentor_profile_id = ra.assignee_profile_id
+          )
+        )
+      )
+    ORDER BY ra.assignee_profile_id, ra.id DESC
+  ),
+  ensured_sr AS (
+    INSERT INTO public.submission_reviews (
+      submission_id,
+      rubric_id,
+      class_id,
+      name,
+      total_score,
+      total_autograde_score,
+      tweak
+    )
+    SELECT
+      v_active_sub.id,
+      v_assignment.grading_rubric_id,
+      v_assignment.class_id,
+      (SELECT r.name FROM public.rubrics r WHERE r.id = v_assignment.grading_rubric_id),
+      0,
+      0,
+      0
+    WHERE EXISTS (SELECT 1 FROM stranded_ra)
+    ON CONFLICT (submission_id, rubric_id) DO UPDATE SET tweak = public.submission_reviews.tweak
+    RETURNING id
+  )
+  UPDATE public.review_assignments ra
+  SET submission_id = v_active_sub.id,
+      submission_review_id = sr.id,
+      completed_at = NULL,
+      completed_by = NULL
+  FROM stranded_ra sra
+  CROSS JOIN ensured_sr sr
+  WHERE ra.id = sra.review_assignment_id;
+
+  GET DIAGNOSTICS v_retargeted_count = ROW_COUNT;
+  IF v_retargeted_count > 0 THEN
+    RETURN v_retargeted_count;
+  END IF;
 
   IF v_assignment.auto_assign_assignee_pool IN ('graders', 'instructors', 'instructors_and_graders') THEN
     SELECT picked.private_profile_id

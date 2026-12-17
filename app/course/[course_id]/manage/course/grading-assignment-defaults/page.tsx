@@ -17,11 +17,11 @@ import type {
   UserRoleWithPrivateProfileAndUser
 } from "@/utils/supabase/DatabaseTypes";
 import {
+  MAX_REMINDER_INTERVAL_HOURS,
   MAX_REVIEW_DUE_HOURS,
   normalizeProfileIdSubset,
   normalizeCcEmails,
-  numberInputValueAs,
-  PG_INT_MAX
+  numberInputValueAs
 } from "../../assignments/new/form";
 import {
   Box,
@@ -551,7 +551,10 @@ export default function GradingAssignmentDefaultsPage() {
                           {...register("late_grading_reminder_interval_hours", {
                             required: "Reminder interval is required when reminders are enabled",
                             min: { value: 1, message: "Must be at least 1 hour" },
-                            max: { value: PG_INT_MAX, message: `Must be at most ${PG_INT_MAX} hours` },
+                            max: {
+                              value: MAX_REMINDER_INTERVAL_HOURS,
+                              message: `Must be at most ${MAX_REMINDER_INTERVAL_HOURS} hours (28 days)`
+                            },
                             validate: (value) =>
                               value === null ||
                               value === undefined ||

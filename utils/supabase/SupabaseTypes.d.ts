@@ -16400,7 +16400,7 @@ export type Database = {
           p_late_grading_reply_to: string | null;
           p_update_contacts: boolean;
         };
-        Returns: undefined;
+        Returns: string;
       };
       save_error_pin: {
         Args: { p_error_pin: Json; p_rules: Json };

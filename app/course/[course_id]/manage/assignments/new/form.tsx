@@ -66,8 +66,10 @@ type GradingCcEmails = {
   emails: string[];
 };
 
-export const PG_INT_MAX = 2_147_483_647;
 export const MAX_REVIEW_DUE_HOURS = 8_760;
+// Cap reminder intervals below the 30-day (720h) recipient lookback window with a 48h
+// cron margin so a newly overdue review can never age out before its first reminder.
+export const MAX_REMINDER_INTERVAL_HOURS = 672;
 
 export type AssignmentFormValues = Omit<
   Assignment,
@@ -1272,8 +1274,8 @@ function GradingAutomationSubform({
       );
       setValue("late_grading_reminders_enabled", profile.late_grading_reminders_enabled);
       setValue("late_grading_reminder_interval_hours", profile.late_grading_reminder_interval_hours);
-      setValue("late_grading_reply_to", profile.late_grading_reply_to);
-      setValue("late_grading_cc_emails", normalizeCcEmails(profile.late_grading_cc_emails));
+      setValue("late_grading_reply_to", profile.late_grading_reply_to, { shouldDirty: true });
+      setValue("late_grading_cc_emails", normalizeCcEmails(profile.late_grading_cc_emails), { shouldDirty: true });
     },
     [setValue]
   );
@@ -1579,7 +1581,10 @@ function GradingAutomationSubform({
                   {...register("late_grading_reminder_interval_hours", {
                     required: remindersEnabled ? "This is required when reminders are enabled" : false,
                     min: { value: 1, message: "Must be at least 1 hour" },
-                    max: { value: PG_INT_MAX, message: `Must be at most ${PG_INT_MAX} hours` },
+                    max: {
+                      value: MAX_REMINDER_INTERVAL_HOURS,
+                      message: `Must be at most ${MAX_REMINDER_INTERVAL_HOURS} hours (28 days)`
+                    },
                     validate: (value) =>
                       value === null || value === undefined || Number.isInteger(value) || "Must be a whole number",
                     setValueAs: numberInputValueAs(null)

@@ -32,20 +32,48 @@ export default function EditAssignment() {
   const form = useForm<AssignmentFormValues>({
     refineCoreProps: { resource: "assignments", action: "edit", id: Number.parseInt(assignment_id as string) }
   });
-  const { reset, setValue, getValues, refineCore } = form;
+  const { reset, setValue, getValues, getFieldState, watch, refineCore } = form;
   const queryData = refineCore.query?.data?.data;
   const { mutate: update, mutateAsync: updateAsync } = useUpdate();
   const parsedAssignmentId = Number.parseInt(assignment_id as string);
   const contactsSeededForIdRef = useRef<number | null>(null);
+  const isSeedingContactsRef = useRef(false);
+  // Tracks user-typed AND profile-applied (setValue) changes to each contact field so
+  // a delayed or retried first contact read never overwrites replacement addresses.
+  const userModifiedContactsRef = useRef<{ replyTo: boolean; ccEmails: boolean }>({
+    replyTo: false,
+    ccEmails: false
+  });
 
   useEffect(() => {
     contactsSeededForIdRef.current = null;
+    userModifiedContactsRef.current = { replyTo: false, ccEmails: false };
   }, [parsedAssignmentId]);
+
+  useEffect(() => {
+    const subscription = watch((_, { name }) => {
+      if (isSeedingContactsRef.current) return;
+      if (name === "late_grading_reply_to") {
+        userModifiedContactsRef.current.replyTo = true;
+      } else if (name === "late_grading_cc_emails") {
+        userModifiedContactsRef.current.ccEmails = true;
+      }
+    });
+    return () => subscription.unsubscribe();
+  }, [watch]);
 
   useEffect(() => {
     if (queryData) {
       const values = queryData as AssignmentFormValues;
       const preserveSeededContacts = contactsSeededForIdRef.current === parsedAssignmentId;
+      const preserveReplyTo =
+        preserveSeededContacts ||
+        userModifiedContactsRef.current.replyTo ||
+        getFieldState("late_grading_reply_to").isDirty;
+      const preserveCcEmails =
+        preserveSeededContacts ||
+        userModifiedContactsRef.current.ccEmails ||
+        getFieldState("late_grading_cc_emails").isDirty;
       reset({
         ...values,
         grading_default_profile_id: values.grading_default_profile_id ?? null,
@@ -57,13 +85,13 @@ export default function EditAssignment() {
         ),
         late_grading_reminders_enabled: values.late_grading_reminders_enabled ?? false,
         late_grading_reminder_interval_hours: values.late_grading_reminder_interval_hours ?? 12,
-        late_grading_reply_to: preserveSeededContacts ? (getValues("late_grading_reply_to") ?? null) : null,
-        late_grading_cc_emails: preserveSeededContacts
+        late_grading_reply_to: preserveReplyTo ? (getValues("late_grading_reply_to") ?? null) : null,
+        late_grading_cc_emails: preserveCcEmails
           ? normalizeCcEmails(getValues("late_grading_cc_emails"))
           : { emails: [] }
       });
     }
-  }, [queryData, reset, getValues, parsedAssignmentId]);
+  }, [queryData, reset, getValues, getFieldState, parsedAssignmentId]);
 
   const {
     data: reminderContactsData,
@@ -81,8 +109,21 @@ export default function EditAssignment() {
   const reminderContact = reminderContactsData?.data?.[0];
   useEffect(() => {
     if (queryData && reminderContactsLoaded && contactsSeededForIdRef.current !== parsedAssignmentId) {
-      setValue("late_grading_reply_to", reminderContact?.late_grading_reply_to ?? null);
-      setValue("late_grading_cc_emails", normalizeCcEmails(reminderContact?.late_grading_cc_emails));
+      const replyToUntouched =
+        !userModifiedContactsRef.current.replyTo && !getFieldState("late_grading_reply_to").isDirty;
+      const ccEmailsUntouched =
+        !userModifiedContactsRef.current.ccEmails && !getFieldState("late_grading_cc_emails").isDirty;
+      isSeedingContactsRef.current = true;
+      try {
+        if (replyToUntouched) {
+          setValue("late_grading_reply_to", reminderContact?.late_grading_reply_to ?? null);
+        }
+        if (ccEmailsUntouched) {
+          setValue("late_grading_cc_emails", normalizeCcEmails(reminderContact?.late_grading_cc_emails));
+        }
+      } finally {
+        isSeedingContactsRef.current = false;
+      }
       contactsSeededForIdRef.current = parsedAssignmentId;
     }
   }, [
@@ -91,7 +132,8 @@ export default function EditAssignment() {
     reminderContactsLoaded,
     reminderContact?.late_grading_reply_to,
     reminderContact?.late_grading_cc_emails,
-    setValue
+    setValue,
+    getFieldState
   ]);
 
   const selfReviewSettingId = queryData?.self_review_setting_id;
@@ -451,18 +493,33 @@ export default function EditAssignment() {
         // never skips required GitHub/Forgejo workflow synchronization below.
         let reminderSaveError: string | null = null;
         try {
-          const { error: remindersError } = await supabase.rpc("save_assignment_grading_reminders", {
-            p_assignment_id: parsedAssignmentId,
-            p_late_grading_reminders_enabled: remindersEnabled,
-            p_late_grading_reminder_interval_hours: reminderIntervalValue,
-            p_update_contacts: shouldWriteContacts,
-            p_late_grading_reply_to: reminderReplyTo,
-            p_late_grading_cc_emails: reminderCcEmails
-          });
+          const { data: remindersUpdatedAt, error: remindersError } = await supabase.rpc(
+            "save_assignment_grading_reminders",
+            {
+              p_assignment_id: parsedAssignmentId,
+              p_late_grading_reminders_enabled: remindersEnabled,
+              p_late_grading_reminder_interval_hours: reminderIntervalValue,
+              p_update_contacts: shouldWriteContacts,
+              p_late_grading_reply_to: reminderReplyTo,
+              p_late_grading_cc_emails: reminderCcEmails
+            }
+          );
           if (remindersError) {
             reminderSaveError = getUserFacingErrorMessage(remindersError, { role: errorRole });
-          } else if (shouldWriteContacts) {
-            await refetchReminderContacts();
+          } else {
+            // The RPC updated public.assignments (advancing updated_at), so refresh the
+            // rollback marker used by Forgejo's restoreAutograderFlag concurrency guard.
+            if (typeof remindersUpdatedAt === "string" && remindersUpdatedAt.length > 0) {
+              savedRowUpdatedAt = remindersUpdatedAt;
+            }
+            if (shouldWriteContacts) {
+              contactsSeededForIdRef.current = parsedAssignmentId;
+              await refetchReminderContacts();
+            }
+            // Reload the assignment detail after the reminder RPC commits so Refine's
+            // earlier invalidation read cannot revert the form's reminder fields to stale values.
+            await form.refineCore.query?.refetch?.();
+            userModifiedContactsRef.current = { replyTo: false, ccEmails: false };
           }
         } catch (err) {
           reminderSaveError = getUserFacingErrorMessage(err, { role: errorRole });
