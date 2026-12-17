@@ -2836,6 +2836,10 @@ forgejo:
       rm -f /data/gitea/templates/custom/header.tmpl
     fi
   gitea:
+    podAnnotations:
+      # Bump whenever files/forgejo/header.tmpl changes so helm upgrade rolls Forgejo
+      # and initPreScript copies the updated header.tmpl to /data/gitea/templates/custom/.
+      pawtograder.net/forgejo-header-template-revision: "2"
     admin:
       existingSecret: pawtograder-forgejo-admin
       passwordMode: keepUpdated
