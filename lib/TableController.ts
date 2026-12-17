@@ -179,7 +179,7 @@ const TABLE_TO_CHANNEL_MAP: Partial<Record<TablesThatHaveAnIDField, ChannelType[
   help_request_file_references: ["help_request"],
   help_request_message_read_receipts: ["help_request"],
   help_request_messages: ["help_request"],
-  help_request_students: ["help_request"],
+  help_request_students: ["help_request", "user"],
   student_help_activity: ["help_request"],
 
   // Discord integration tables (staff-only, broadcast on staff channel)
@@ -807,6 +807,7 @@ export default class TableController<
   private _closed: boolean = false;
   private _realtimeFilter: RealtimeFilter<RelationName> | null = null;
   private _shouldRefetchUncachedIdOnly: ((id: IDType) => boolean) | null = null;
+  private _fullRefetchOnReconnect: boolean = false;
   /**
    * Optional select clause to use when fetching a single row (e.g., after realtime events).
    * This enables preserving joined columns for controllers initialized with joined selects.
@@ -1507,7 +1508,7 @@ export default class TableController<
       return;
     }
     this._lastFetchTimestamp = Date.now();
-    if (this._maxUpdatedAtMs != null) {
+    if (this._maxUpdatedAtMs != null && !this._fullRefetchOnReconnect) {
       await this._refetchSinceMaxUpdatedAt();
       return;
     }
@@ -1818,7 +1819,8 @@ export default class TableController<
     enableAutoRefetch,
     autoFetchMissingRows,
     debounceJitter,
-    shouldRefetchUncachedIdOnly
+    shouldRefetchUncachedIdOnly,
+    fullRefetchOnReconnect
   }: {
     query: PostgrestFilterBuilder<
       Database["public"],
@@ -1873,6 +1875,8 @@ export default class TableController<
      * always refetched, so updates and RLS evictions still apply. Inserts are unaffected.
      */
     shouldRefetchUncachedIdOnly?: (id: IDType) => boolean;
+    /** When true, reconnect refetches replace the full row set instead of using updated_at watermark so hard deletes while offline are reconciled. */
+    fullRefetchOnReconnect?: boolean;
   }) {
     this._onError = onError;
     this._keyColumns = keyColumns;
@@ -1886,6 +1890,7 @@ export default class TableController<
     this._selectForSingleRow = selectForSingleRow;
     this._realtimeFilter = realtimeFilter || null;
     this._shouldRefetchUncachedIdOnly = shouldRefetchUncachedIdOnly ?? null;
+    this._fullRefetchOnReconnect = fullRefetchOnReconnect ?? false;
     this._debounceInterval = debounceInterval || 500;
     // Default jitter reduced from 5000ms to 500ms to improve perceived responsiveness
     // while still providing some thundering herd protection
@@ -2053,6 +2058,14 @@ export default class TableController<
           }
           // Don't call listener(undefined) - let the hook keep its initial value if we don't have data yet
         });
+        // Mark any relevant channel that was already joined before initial load finished so a
+        // subsequent disconnect + reconnect is classified as a reconnection rather than a first-time
+        // join (regardless of whether this controller hydrated from SSR initialData or a DB query).
+        for (const [name, state] of this._lastChannelStates) {
+          if (state === "joined") {
+            this._channelsCompletedInitialConnection.add(name);
+          }
+        }
         // If we hydrated from initialData AND every relevant channel is
         // already joined at construction time (subscribeToStatus only fires
         // on *changes*, so the listener won't be invoked when the channel was
@@ -2073,14 +2086,6 @@ export default class TableController<
         ) {
           this._needsCatchUpAfterInitialDataHydration = false;
           this._postSsrCatchUpDone = true;
-          // Mark each already-joined relevant channel so subsequent state
-          // changes are correctly classified as reconnections rather than
-          // first-time joins.
-          for (const [name, state] of this._lastChannelStates) {
-            if (state === "joined") {
-              this._channelsCompletedInitialConnection.add(name);
-            }
-          }
           void this._refetchAllData();
         }
         resolve();

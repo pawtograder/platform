@@ -32,7 +32,7 @@ export default function EditAssignment() {
   });
   const { reset, refineCore } = form;
   const queryData = refineCore.query?.data?.data;
-  const { mutate: update, mutateAsync: updateAsync } = useUpdate();
+  const { mutateAsync: updateAsync } = useUpdate();
 
   useEffect(() => {
     if (queryData) {
@@ -74,29 +74,22 @@ export default function EditAssignment() {
     async (values: FieldValues) => {
       try {
         const supabase = createClient();
-        // Without the id from the loaded assignment there is no row to write to;
-        // sending `id: undefined` would just make the update fail server-side.
-        if (values && selfReviewSettingId !== undefined) {
-          const isEnabled = values.eval_config == "use_eval";
-          update(
-            {
-              resource: "assignment_self_review_settings",
-              id: selfReviewSettingId,
-              values: {
-                enabled: isEnabled,
-                deadline_offset: isEnabled ? values.deadline_offset : null,
-                allow_early: isEnabled ? values.allow_early : null,
-                release_at: isEnabled ? values.self_review_release_at || null : null,
-                class_id: course_id
-              }
-            },
-            {
-              onError: (error) => {
-                toaster.error({ title: "Error creating self review settings", description: error.message });
-              }
-            }
-          );
-        }
+        // Capture self-review values before stripping them from the assignment payload,
+        // then write them only after the assignment update itself succeeds so a refused
+        // assignment edit never fires a second error toast or partially mutates settings.
+        const selfReviewValues =
+          values && selfReviewSettingId !== undefined
+            ? (() => {
+                const isEnabled = values.eval_config == "use_eval";
+                return {
+                  enabled: isEnabled,
+                  deadline_offset: isEnabled ? values.deadline_offset : null,
+                  allow_early: isEnabled ? values.allow_early : null,
+                  release_at: isEnabled ? values.self_review_release_at || null : null,
+                  class_id: course_id
+                };
+              })()
+            : null;
         values.eval_config = undefined;
         values.allow_early = undefined;
         values.deadline_offset = undefined;
@@ -365,6 +358,22 @@ export default function EditAssignment() {
             }
           }
           throw saveError;
+        }
+        let selfReviewUpdateFailed = false;
+        if (selfReviewValues && selfReviewSettingId !== undefined) {
+          try {
+            await updateAsync({
+              resource: "assignment_self_review_settings",
+              id: selfReviewSettingId,
+              values: selfReviewValues
+            });
+          } catch (selfReviewError) {
+            selfReviewUpdateFailed = true;
+            toaster.error({
+              title: "Error updating self review settings",
+              description: getUserFacingErrorMessage(selfReviewError, { role: errorRole })
+            });
+          }
         }
         // Also drops the Router Cache: the edited title/due date is rendered by the server
         // components behind the assignments list and the manage-assignment header, so without
@@ -733,11 +742,13 @@ export default function EditAssignment() {
             forgejoSyncResult?.has_autograder ?? values.has_autograder
           );
         }
-        toaster.create({
-          title: "Assignment Updated",
-          description: "The assignment has been successfully updated.",
-          type: "success"
-        });
+        if (!selfReviewUpdateFailed) {
+          toaster.create({
+            title: "Assignment Updated",
+            description: "The assignment has been successfully updated.",
+            type: "success"
+          });
+        }
         if (webhookError) {
           toaster.create({
             title: "Could not re-point the handout repository",
@@ -759,7 +770,6 @@ export default function EditAssignment() {
       assignment_id,
       course_id,
       selfReviewSettingId,
-      update,
       updateAsync,
       queryData?.has_autograder,
       queryData?.git_provider,

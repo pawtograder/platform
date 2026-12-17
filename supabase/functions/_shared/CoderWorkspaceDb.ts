@@ -56,15 +56,23 @@ export function supabaseWorkspaceDb(admin: SupabaseClient<Database>): WorkspaceD
       );
     },
     async getEnrollment(userId, classId) {
-      return check(
+      const row = check(
         await admin
           .from("user_roles")
-          .select("private_profile_id, disabled, github_org_confirmed")
+          .select("private_profile_id, disabled, github_org_confirmed, profiles!private_profile_id(name)")
           .eq("user_id", userId)
           .eq("class_id", classId)
           .maybeSingle(),
         "Enrollment lookup"
       );
+      if (!row) return null;
+      const profile = row.profiles as { name?: string | null } | null;
+      return {
+        private_profile_id: row.private_profile_id,
+        disabled: row.disabled,
+        github_org_confirmed: row.github_org_confirmed,
+        profile_name: profile?.name ?? null
+      };
     },
     async getCourseFeatures(classId) {
       return check(await admin.from("classes").select("features").eq("id", classId).maybeSingle(), "Course lookup")

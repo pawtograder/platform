@@ -1,6 +1,7 @@
 "use client";
 
 import { useClassSections, useCourseController, useLabSections } from "@/hooks/useCourseController";
+import { useUserProfile } from "@/hooks/useUserProfiles";
 import type { UserRoleWithPrivateProfileAndUser } from "@/utils/supabase/DatabaseTypes";
 import { useFindTableControllerValue } from "@/lib/TableController";
 import { HStack, Icon } from "@chakra-ui/react";
@@ -27,6 +28,20 @@ export default function StudentSummaryTrigger({
     [student_id]
   );
   const userRole = useFindTableControllerValue(controller.userRolesWithProfiles, matcher);
+  const profile = useUserProfile(student_id);
+
+  const studentName = useMemo(() => {
+    const candidates = [userRole?.profiles?.name, userRole?.profiles?.short_name, profile?.name];
+    for (const candidate of candidates) {
+      const trimmed = candidate?.trim();
+      if (trimmed) return trimmed;
+    }
+    return null;
+  }, [userRole?.profiles?.name, userRole?.profiles?.short_name, profile?.name]);
+
+  const ariaLabel = studentName
+    ? `Open student summary for ${studentName} in new tab`
+    : "Open student summary in new tab";
 
   const tooltipContent = useMemo(() => {
     const parts: string[] = [];
@@ -52,7 +67,7 @@ export default function StudentSummaryTrigger({
         href={`/course/${course_id}/manage/student/${encodeURIComponent(student_id)}`}
         target="_blank"
         rel="noopener noreferrer"
-        aria-label={`Open student ${student_id} in new tab`}
+        aria-label={ariaLabel}
         variant="plain"
         _hover={{ bg: "bg.muted", textDecoration: "none" }}
         transition="background-color 0.12s"
