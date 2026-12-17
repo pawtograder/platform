@@ -3206,6 +3206,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   set_course_gemini_key: "none",
   set_discussion_thread_topic: "none",
   set_discussion_thread_visibility: "none",
+  set_gradebook_column_students_released: "none",
   set_pr_state: "none",
   sis_sync_enrollment: "none",
   soft_delete_survey: "none",

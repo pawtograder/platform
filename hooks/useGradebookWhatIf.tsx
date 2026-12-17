@@ -10,6 +10,7 @@ import { Spinner } from "@chakra-ui/react";
 import * as Sentry from "@sentry/nextjs";
 import { toaster } from "@/components/ui/toaster";
 import {
+  assignmentRoundReleased,
   dedupeIncompleteValues,
   pushMissingDependenciesToContext
 } from "@/supabase/functions/gradebook-column-recalculate/expression/shared";
@@ -30,7 +31,12 @@ export type ExpressionContext = {
   class_id: number;
 };
 //These functions should be called with a context object as the first argument
-export const ContextFunctions = [...COMMON_CONTEXT_FUNCTIONS, "gradebook_columns", "assignments"];
+export const ContextFunctions = [
+  ...COMMON_CONTEXT_FUNCTIONS,
+  "gradebook_columns",
+  "assignments",
+  "assignment_released"
+];
 
 export type { IncompleteValuesAdvice } from "@/supabase/functions/gradebook-column-recalculate/expression/shared";
 
@@ -47,6 +53,8 @@ export type GradebookColumnStudentWithMaxScore = Omit<GradebookColumnStudent, "s
   score: number;
   max_score: number;
   column_slug: string;
+  /** Actual per-student release flag prior to what-if/override substitutions. See `is_released(...)`. */
+  is_released?: boolean;
 };
 
 type AssignmentForStudentDashboard =
@@ -60,6 +68,9 @@ class GradebookWhatIfController {
   private _userSetWhatIfColumns = new Set<number>();
   private _gradebookUnsubscribe: (() => void) | null = null;
   private _assignments: AssignmentForStudentDashboard[] = [];
+  // Per-assignment slug → review round → public (released) score, loaded from
+  // submissions_with_reviews_by_round_for_assignment when any column uses assignment_released().
+  private _assignmentPublicScoresBySlug: Map<string, Record<string, number | undefined>> = new Map();
   // Track shown errors to avoid spamming the user with duplicate toasts (scoped per controller instance)
   private _shownExpressionErrors = new Set<string>();
 
@@ -104,6 +115,37 @@ class GradebookWhatIfController {
       });
     // Initialize with current grades from the gradebook
     const allColumns = this.gradebookController.columns as GradebookColumnWithEntries[];
+    const needsAssignmentRelease = allColumns.some((c) => c.score_expression?.includes("assignment_released"));
+    if (needsAssignmentRelease) {
+      client
+        .from("submissions_with_reviews_by_round_for_assignment")
+        .select("assignment_slug, scores_by_round_public")
+        .eq("class_id", this.gradebookController.class_id)
+        .eq("student_private_profile_id", this.private_profile_id)
+        .then(({ data, error }) => {
+          if (error) {
+            // eslint-disable-next-line no-console
+            console.error("Failed to load per-round assignment release state for what-if:", error);
+            this._assignmentPublicScoresBySlug = new Map();
+          } else {
+            const bySlug = new Map<string, Record<string, number | undefined>>();
+            for (const row of data ?? []) {
+              if (!row.assignment_slug) continue;
+              const raw = row.scores_by_round_public as Record<string, number | null> | null;
+              const publicByRound: Record<string, number | undefined> = {};
+              if (raw && typeof raw === "object") {
+                for (const [round, score] of Object.entries(raw)) {
+                  publicByRound[round] = score === null ? undefined : Number(score);
+                }
+              }
+              bySlug.set(row.assignment_slug, publicByRound);
+            }
+            this._assignmentPublicScoresBySlug = bySlug;
+          }
+          this.recalculateDependentColumns();
+          this.notify();
+        });
+    }
     for (const column of allColumns) {
       const columnStudent = this.gradebookController.getGradebookColumnStudent(column.id, this.private_profile_id);
       // Initialize grade entry for all columns, even if student doesn't have an existing entry
@@ -325,7 +367,8 @@ class GradebookWhatIfController {
             }
             //Determine which score to use
             let score: number | undefined;
-            let released = columnStudent?.released ?? false;
+            const actualReleased = columnStudent?.released ?? false;
+            let released = actualReleased;
             let is_missing = columnStudent?.is_missing ?? true;
             if (TRACE_WHAT_IF_CALCULATIONS) {
               console.log("===========Getting Score For Column =============");
@@ -385,6 +428,7 @@ class GradebookWhatIfController {
               gradebook_id: column.gradebook_id,
               id: thisColumn!.id,
               released: released,
+              is_released: actualReleased,
               score_override_note: null,
               student_id: this.private_profile_id,
               max_score: thisColumn?.max_score ?? 0,
@@ -487,6 +531,21 @@ class GradebookWhatIfController {
           const ret = findOne(assignmentSlug);
           return ret;
         }
+      }) as ImportFunction;
+      // assignment_released(slug, round?): resolve real per-round student release from
+      // submissions_with_reviews_by_round_for_assignment.scores_by_round_public using the same
+      // assignmentRoundReleased helper as server recalculation (DependencySource.ts). Literal-slug
+      // match only (no glob), defaulting round to 'grading-review'.
+      imports["assignment_released"] = ((
+        _context: ExpressionContext,
+        assignmentSlug: string | string[],
+        round?: unknown
+      ) => {
+        const requestedRound = typeof round === "string" ? round : "grading-review";
+        const releasedFor = (slug: string) =>
+          assignmentRoundReleased(this._assignmentPublicScoresBySlug.get(slug), requestedRound);
+        if (Array.isArray(assignmentSlug)) return assignmentSlug.map(releasedFor);
+        return releasedFor(assignmentSlug);
       }) as ImportFunction;
       // Client what-if runs in the student UI: users only see public-facing grades and
       // is_private_calculation is always false here. Server-side recalculation sets

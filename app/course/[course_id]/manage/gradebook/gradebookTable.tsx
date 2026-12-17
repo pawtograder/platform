@@ -19,6 +19,7 @@ import {
 } from "@/hooks/useCourseController";
 import {
   useAreAllDependenciesReleased,
+  useHasAssignmentDependencies,
   useGradebookColumn,
   useGradebookColumnGrades,
   useGradebookColumnGroups,
@@ -91,7 +92,7 @@ import { Select } from "chakra-react-select";
 import { LucideInfo } from "lucide-react";
 import { useParams } from "next/navigation";
 import pluralize from "pluralize";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { FieldValues } from "react-hook-form";
 import { FaLock } from "react-icons/fa";
 import { FaLockOpen } from "react-icons/fa6";
@@ -1768,6 +1769,330 @@ function GenericGradebookColumnHeader({
   );
 }
 
+type ReleaseSectionGroup = { id: number | null; name: string; studentIds: string[]; released: number };
+
+// Unified header release-badge status for a single gradebook column (see GradebookColumnHeader).
+type ReleaseStatus =
+  | { kind: "staff_only" }
+  | { kind: "calculated"; allReleased: boolean | null }
+  | { kind: "released" }
+  | { kind: "not_released" }
+  | { kind: "mixed"; released: number; total: number };
+
+type ProfileSectionData = {
+  classSection: { id: number | null; name: string };
+  labSection: { id: number | null; name: string };
+};
+
+/**
+ * Maps each enrolled student's private_profile_id to their class- and lab-section id+name.
+ * Shared by GradebookTable (the section grouping columns) and ReleaseStatsModal (the per-section
+ * release breakdown) so the class/lab-section fetch and role iteration live in exactly one place.
+ */
+function useProfileIdToSectionData(): Record<string, ProfileSectionData> {
+  const { course_id } = useParams();
+  const students = useAllStudentRoles();
+  const courseController = useCourseController();
+  const { data: classSections } = useList<ClassSection>({
+    resource: "class_sections",
+    filters: [{ field: "class_id", operator: "eq", value: course_id as string }],
+    queryOptions: { staleTime: Infinity, cacheTime: Infinity },
+    pagination: { pageSize: 1000 }
+  });
+  const { data: labSections } = courseController.listLabSections();
+  return useMemo(() => {
+    const map: Record<string, ProfileSectionData> = {};
+    students.forEach((role) => {
+      if (role.role !== "student") return;
+      const classSection = classSections?.data?.find((s) => s.id === role.class_section_id);
+      const labSection = labSections?.find((s) => s.id === role.lab_section_id);
+      map[role.private_profile_id] = {
+        classSection: { id: role.class_section_id ?? null, name: classSection?.name ?? "No Section" },
+        labSection: { id: role.lab_section_id ?? null, name: labSection?.name ?? "No Lab Section" }
+      };
+    });
+    return map;
+  }, [students, classSections?.data, labSections]);
+}
+
+/**
+ * Single entry point for the per-student release RPC (set_gradebook_column_students_released),
+ * shared by the column header's "Release visible" action and the release-details modal so the
+ * RPC contract, busy state, and toast/error handling live in one place. Pass custom toast copy via
+ * `opts` where the call site needs more specific wording.
+ */
+function useSetColumnStudentsReleased(columnId: number) {
+  const supabase = useMemo(() => createClient(), []);
+  const errorRole = useStaffErrorRole();
+  const [isBusy, setIsBusy] = useState(false);
+  const setReleased = useCallback(
+    async (studentIds: string[], released: boolean, opts?: { successTitle?: string; successDescription?: string }) => {
+      if (studentIds.length === 0) return;
+      setIsBusy(true);
+      try {
+        const { error } = await supabase.rpc("set_gradebook_column_students_released", {
+          p_column_id: columnId,
+          p_student_ids: studentIds,
+          p_released: released
+        });
+        if (error) throw error;
+        toaster.create({
+          title: opts?.successTitle ?? (released ? "Released" : "Unreleased"),
+          description:
+            opts?.successDescription ??
+            `${released ? "Released" : "Unreleased"} for ${studentIds.length} student${
+              studentIds.length === 1 ? "" : "s"
+            }.`,
+          type: "success"
+        });
+      } catch (error) {
+        toaster.create({
+          title: released ? "Failed to release" : "Failed to unrelease",
+          description: getUserFacingErrorMessage(error, { role: errorRole }),
+          type: "error"
+        });
+      } finally {
+        setIsBusy(false);
+      }
+    },
+    [columnId, errorRole, supabase]
+  );
+  return { setReleased, isBusy };
+}
+
+/**
+ * One authoritative released flag per enrolled student for a column. Grades carry at most one row
+ * per student here (pickGradebookEntryForCaller already prefers the private row), but we still key
+ * by student and seed the whole roster so a student without a gradebook_column_students row counts
+ * as not-released rather than being invisible. Shared by the header badge and the release modal so
+ * their "N of M" totals agree.
+ */
+function useColumnReleasedByStudent(columnId: number): Map<string, boolean> {
+  const grades = useGradebookColumnGrades(columnId);
+  const students = useAllStudentRoles();
+  return useMemo(() => {
+    const m = new Map<string, boolean>();
+    for (const g of grades) {
+      if (!g.student_id) continue;
+      if (!m.has(g.student_id) || g.is_private) m.set(g.student_id, Boolean(g.released));
+    }
+    for (const role of students) {
+      if (role.role === "student" && !m.has(role.private_profile_id)) m.set(role.private_profile_id, false);
+    }
+    return m;
+  }, [grades, students]);
+}
+
+/**
+ * Detailed release breakdown for a single (normal) gradebook column: overall released/not totals
+ * plus a per class-section and per lab-section breakdown, with inline release/unrelease actions.
+ * Surfaces exactly which students can see their grade so instructors can reconcile a "mixed" column.
+ */
+function ReleaseStatsModal({
+  columnId,
+  visibleStudentIds,
+  onClose
+}: {
+  columnId: number;
+  visibleStudentIds: string[];
+  onClose: () => void;
+}) {
+  const column = useGradebookColumn(columnId);
+  const profileIdToSectionData = useProfileIdToSectionData();
+  const { setReleased: apply, isBusy } = useSetColumnStudentsReleased(columnId);
+  const releasedByStudent = useColumnReleasedByStudent(columnId);
+  // Per-student release calls set_gradebook_column_students_released, which requires manage_gradebook (#1010).
+  const canManageGradebook = useCapability("manage_gradebook");
+
+  const buildGroups = useCallback(
+    (kind: "class" | "lab"): ReleaseSectionGroup[] => {
+      const byKey = new Map<string, ReleaseSectionGroup>();
+      for (const [studentId, released] of releasedByStudent) {
+        const sec = profileIdToSectionData[studentId];
+        const section = kind === "class" ? sec?.classSection : sec?.labSection;
+        const id = section?.id ?? null;
+        const name = section?.name ?? (kind === "class" ? "No Section" : "No Lab Section");
+        const key = String(id ?? `none:${name}`);
+        const group = byKey.get(key) ?? { id, name, studentIds: [], released: 0 };
+        group.studentIds.push(studentId);
+        if (released) group.released += 1;
+        byKey.set(key, group);
+      }
+      return Array.from(byKey.values()).sort((a, b) => a.name.localeCompare(b.name));
+    },
+    [releasedByStudent, profileIdToSectionData]
+  );
+
+  const totalStudents = releasedByStudent.size;
+  const totalReleased = useMemo(
+    () => Array.from(releasedByStudent.values()).filter(Boolean).length,
+    [releasedByStudent]
+  );
+  const classGroups = useMemo(() => buildGroups("class"), [buildGroups]);
+  const labGroups = useMemo(() => buildGroups("lab"), [buildGroups]);
+
+  const renderSectionTable = (label: string, groups: ReleaseSectionGroup[]) => (
+    <Box>
+      <Text fontWeight="semibold" fontSize="sm" mb={1}>
+        {label}
+      </Text>
+      <Table.Root size="sm" variant="outline">
+        <Table.Header>
+          <Table.Row>
+            <Table.ColumnHeader>Section</Table.ColumnHeader>
+            <Table.ColumnHeader textAlign="end">Released</Table.ColumnHeader>
+            {canManageGradebook && <Table.ColumnHeader textAlign="end">Actions</Table.ColumnHeader>}
+          </Table.Row>
+        </Table.Header>
+        <Table.Body>
+          {groups.map((g) => {
+            const allReleased = g.released === g.studentIds.length;
+            const noneReleased = g.released === 0;
+            return (
+              <Table.Row key={`${label}-${g.id ?? g.name}`}>
+                <Table.Cell>{g.name}</Table.Cell>
+                <Table.Cell textAlign="end">
+                  <Text
+                    as="span"
+                    color={allReleased ? "fg.success" : noneReleased ? "fg.muted" : "fg.warning"}
+                    fontWeight="medium"
+                  >
+                    {g.released}/{g.studentIds.length}
+                  </Text>
+                </Table.Cell>
+                {canManageGradebook && (
+                  <Table.Cell textAlign="end">
+                    <HStack gap={1} justify="flex-end">
+                      <Button
+                        size="2xs"
+                        variant="outline"
+                        colorPalette="green"
+                        disabled={isBusy || allReleased}
+                        onClick={() => apply(g.studentIds, true)}
+                      >
+                        Release
+                      </Button>
+                      <Button
+                        size="2xs"
+                        variant="outline"
+                        colorPalette="orange"
+                        disabled={isBusy || noneReleased}
+                        onClick={() => apply(g.studentIds, false)}
+                      >
+                        Unrelease
+                      </Button>
+                    </HStack>
+                  </Table.Cell>
+                )}
+              </Table.Row>
+            );
+          })}
+        </Table.Body>
+      </Table.Root>
+    </Box>
+  );
+
+  return (
+    <Dialog.Root open onOpenChange={(d) => (!d.open ? onClose() : undefined)} size="lg" lazyMount>
+      <Dialog.Backdrop />
+      <Dialog.Positioner>
+        <Dialog.Content>
+          <Dialog.Header>
+            <Dialog.Title>Release details — {column?.name}</Dialog.Title>
+          </Dialog.Header>
+          <Dialog.Body>
+            <VStack align="stretch" gap={4}>
+              <HStack justify="space-between">
+                <Text fontSize="sm" color="fg.muted">
+                  {totalStudents === 0
+                    ? "No students enrolled."
+                    : totalReleased === totalStudents
+                      ? "All students can see their grade."
+                      : totalReleased === 0
+                        ? "No students can see their grade yet."
+                        : `${totalReleased} of ${totalStudents} students can see their grade (mixed).`}
+                </Text>
+                {canManageGradebook && (
+                  <HStack gap={1}>
+                    <Button
+                      size="xs"
+                      colorPalette="green"
+                      variant="subtle"
+                      disabled={isBusy || totalStudents === 0 || totalReleased === totalStudents}
+                      onClick={() => apply(Array.from(releasedByStudent.keys()), true)}
+                    >
+                      Release all
+                    </Button>
+                    <Button
+                      size="xs"
+                      colorPalette="orange"
+                      variant="subtle"
+                      disabled={isBusy || totalStudents === 0 || totalReleased === 0}
+                      onClick={() => apply(Array.from(releasedByStudent.keys()), false)}
+                    >
+                      Unrelease all
+                    </Button>
+                  </HStack>
+                )}
+              </HStack>
+              {visibleStudentIds.length > 0 && visibleStudentIds.length < totalStudents && (
+                <HStack justify="space-between">
+                  <Text fontSize="sm" color="fg.muted">
+                    Currently filtered view: {visibleStudentIds.length} student
+                    {visibleStudentIds.length === 1 ? "" : "s"}
+                  </Text>
+                  {canManageGradebook && (
+                    <HStack gap={1}>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        colorPalette="green"
+                        disabled={isBusy}
+                        onClick={() => apply(visibleStudentIds, true)}
+                      >
+                        Release visible
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        colorPalette="orange"
+                        disabled={isBusy}
+                        onClick={() => apply(visibleStudentIds, false)}
+                      >
+                        Unrelease visible
+                      </Button>
+                    </HStack>
+                  )}
+                </HStack>
+              )}
+              {classGroups.length > 0 && renderSectionTable("By class section", classGroups)}
+              {labGroups.length > 0 && renderSectionTable("By lab section", labGroups)}
+            </VStack>
+          </Dialog.Body>
+          <Dialog.Footer>
+            <Button variant="ghost" onClick={onClose}>
+              Close
+            </Button>
+          </Dialog.Footer>
+        </Dialog.Content>
+      </Dialog.Positioner>
+    </Dialog.Root>
+  );
+}
+
+/**
+ * Provides the student private_profile_ids currently visible after row filters (e.g. a section
+ * filter) to column headers, without threading props through the drag-and-drop header wrappers.
+ */
+type GradebookVisibleStudents = { visibleStudentIds: string[]; totalStudentCount: number };
+const GradebookVisibleStudentsContext = createContext<GradebookVisibleStudents>({
+  visibleStudentIds: [],
+  totalStudentCount: 0
+});
+function useGradebookVisibleStudents(): GradebookVisibleStudents {
+  return useContext(GradebookVisibleStudentsContext);
+}
+
 function GradebookColumnHeader({
   column_id,
   isSorted,
@@ -1783,10 +2108,12 @@ function GradebookColumnHeader({
   columnModel: Column<UserProfile, unknown>;
   dragHandle?: React.ReactNode;
 }) {
+  const { visibleStudentIds } = useGradebookVisibleStudents();
   const errorRole = useStaffErrorRole();
   const column = useGradebookColumn(column_id);
   const gradebookController = useGradebookController();
   const areAllDependenciesReleased = useAreAllDependenciesReleased(column_id);
+  const hasAssignmentDependencies = useHasAssignmentDependencies(column_id);
   const allGrades = useGradebookColumnGrades(column_id);
 
   // Check for mixed release status (some students have released grades, others don't)
@@ -1799,6 +2126,48 @@ function GradebookColumnHeader({
     // Mixed status: some but not all grades are released
     return releasedCount > 0 && releasedCount < totalCount;
   }, [allGrades]);
+
+  // Unified release status used by the header badge. Applies to every column type so instructors
+  // can tell at a glance what students see (issue #524). For normal columns it is derived from the
+  // per-student rows (so a per-section release reads as "mixed"); calculated columns follow their
+  // dependencies; staff-only columns are hidden until released.
+  const isRefetching = useGradebookRefetchStatus();
+  // One authoritative released flag per enrolled student (roster-seeded), shared with the release
+  // modal so the badge's "N of M" matches the modal's breakdown.
+  const releasedByStudent = useColumnReleasedByStudent(column_id);
+  const liveReleaseStatus = useMemo((): ReleaseStatus => {
+    if (column.instructor_only) return { kind: "staff_only" };
+    if (column.score_expression) {
+      return {
+        kind: "calculated",
+        allReleased: hasAssignmentDependencies ? null : areAllDependenciesReleased
+      };
+    }
+    const total = releasedByStudent.size;
+    const releasedCount = Array.from(releasedByStudent.values()).filter(Boolean).length;
+    if (total === 0) return { kind: column.released ? "released" : "not_released" };
+    if (releasedCount === 0) return { kind: "not_released" };
+    if (releasedCount === total) return { kind: "released" };
+    return { kind: "mixed", released: releasedCount, total };
+  }, [
+    column.instructor_only,
+    column.score_expression,
+    column.released,
+    areAllDependenciesReleased,
+    hasAssignmentDependencies,
+    releasedByStudent
+  ]);
+  // During a refetch, useGradebookColumnGrades blanks to [] to avoid showing partial data. For a
+  // normal column that would make `total === 0` momentarily fall back to column.released and flip a
+  // mixed/released badge to "Not released". Retain the last computed status across that transient
+  // blank instead of downgrading it.
+  const lastStableStatusRef = useRef<ReleaseStatus>(liveReleaseStatus);
+  const isBlankingRefetch =
+    isRefetching && !column.instructor_only && !column.score_expression && allGrades.length === 0;
+  if (!isBlankingRefetch) {
+    lastStableStatusRef.current = liveReleaseStatus;
+  }
+  const releaseStatus = isBlankingRefetch ? lastStableStatusRef.current : liveReleaseStatus;
   const [isEditing, setIsEditing] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [isConvertingMissing, setIsConvertingMissing] = useState(false);
@@ -1812,6 +2181,9 @@ function GradebookColumnHeader({
   const columnGroupActions = useColumnGroupActions();
   const [isReleasing, setIsReleasing] = useState(false);
   const [isUnreleasing, setIsUnreleasing] = useState(false);
+  const [showReleaseStats, setShowReleaseStats] = useState(false);
+  const { setReleased: setColumnStudentsReleased, isBusy: isReleasingVisible } =
+    useSetColumnStudentsReleased(column_id);
   // Editing, moving, releasing and deleting a column need manage_gradebook (#1010).
   const canManageGradebook = useCapability("manage_gradebook");
   // Convert Missing to 0 writes cells, which also needs manage_gradebook (hidden if it's turned off mid-session).
@@ -2003,6 +2375,31 @@ function GradebookColumnHeader({
     }
   }, [errorRole, column_id, column, supabase, gradebookController]);
 
+  // Per-section / per-visible release: acts on the students currently visible after row filters
+  // (e.g. a lab-section filter). Only valid for normal columns — calculated columns derive their
+  // release from dependencies, and instructor-only columns use the permanent atomic release path.
+  const canReleasePerStudent = !column.score_expression && !column.instructor_only;
+  const releaseVisible = useCallback(
+    (released: boolean) => {
+      const studentIds = visibleStudentIds ?? [];
+      if (studentIds.length === 0) {
+        toaster.create({
+          title: "No visible students",
+          description: "There are no students in the current filtered view to update.",
+          type: "warning"
+        });
+        return;
+      }
+      return setColumnStudentsReleased(studentIds, released, {
+        successTitle: released ? "Released to visible students" : "Unreleased for visible students",
+        successDescription: `${released ? "Released" : "Unreleased"} "${column.name}" for ${studentIds.length} student${
+          studentIds.length === 1 ? "" : "s"
+        }.`
+      });
+    },
+    [setColumnStudentsReleased, column.name, visibleStudentIds]
+  );
+
   const toolTipText = useMemo(() => {
     const ret: string[] = [];
     if (column.description) {
@@ -2010,7 +2407,9 @@ function GradebookColumnHeader({
     }
     if (column.score_expression) {
       ret.push(`Auto-calculated using: ${column.score_expression}`);
-      if (areAllDependenciesReleased) {
+      if (hasAssignmentDependencies) {
+        ret.push("Students see this value calculated based on released dependencies");
+      } else if (areAllDependenciesReleased) {
         ret.push("Students see the same calculation as you");
       } else {
         ret.push("Some dependencies are not released - students cannot see the same calculation that you see");
@@ -2030,8 +2429,10 @@ function GradebookColumnHeader({
       ret.push(`Rendered as ${column.render_expression}`);
     }
     if (!column.score_expression && !column.instructor_only) {
-      if (column.released) {
-        ret.push("Released to students");
+      if (releaseStatus.kind === "mixed") {
+        ret.push(`Mixed: ${releaseStatus.released}/${releaseStatus.total} students can see their grade`);
+      } else if (releaseStatus.kind === "released") {
+        ret.push("Released to all students");
       } else {
         ret.push("Not released to students");
       }
@@ -2043,7 +2444,7 @@ function GradebookColumnHeader({
         ))}
       </VStack>
     );
-  }, [column, areAllDependenciesReleased, hasMixedReleaseStatus, allGrades]);
+  }, [column, areAllDependenciesReleased, hasAssignmentDependencies, hasMixedReleaseStatus, allGrades, releaseStatus]);
 
   return (
     <VStack gap={0} alignItems="stretch" w="100%" minH="48px" height="100%">
@@ -2086,6 +2487,13 @@ function GradebookColumnHeader({
           onClose={() => {
             setIsConvertingMissing(false);
           }}
+        />
+      )}
+      {showReleaseStats && (
+        <ReleaseStatsModal
+          columnId={column_id}
+          visibleStudentIds={visibleStudentIds}
+          onClose={() => setShowReleaseStats(false)}
         />
       )}
 
@@ -2201,6 +2609,32 @@ function GradebookColumnHeader({
                     {isUnreleasing ? <Spinner size="xs" mr={2} /> : <Icon as={LuX} boxSize={3} mr={2} />}
                     Unrelease Column
                   </MenuItem>
+                  {canReleasePerStudent && (
+                    <>
+                      <MenuItem
+                        value="releaseVisible"
+                        onClick={() => releaseVisible(true)}
+                        disabled={isReleasingVisible || (visibleStudentIds?.length ?? 0) === 0}
+                        _disabled={{ opacity: 0.5, cursor: "not-allowed" }}
+                      >
+                        {isReleasingVisible ? <Spinner size="xs" mr={2} /> : <Icon as={TbEye} boxSize={3} mr={2} />}
+                        Release visible students ({visibleStudentIds?.length ?? 0})
+                      </MenuItem>
+                      <MenuItem
+                        value="unreleaseVisible"
+                        onClick={() => releaseVisible(false)}
+                        disabled={isReleasingVisible || (visibleStudentIds?.length ?? 0) === 0}
+                        _disabled={{ opacity: 0.5, cursor: "not-allowed" }}
+                      >
+                        {isReleasingVisible ? <Spinner size="xs" mr={2} /> : <Icon as={TbEyeOff} boxSize={3} mr={2} />}
+                        Unrelease visible students ({visibleStudentIds?.length ?? 0})
+                      </MenuItem>
+                      <MenuItem value="releaseDetails" onClick={() => setShowReleaseStats(true)}>
+                        <Icon as={LucideInfo} boxSize={3} mr={2} />
+                        Release details…
+                      </MenuItem>
+                    </>
+                  )}
                 </>
               )}
               {canManageGradebook && <MenuSeparator />}
@@ -2282,35 +2716,99 @@ function GradebookColumnHeader({
                   </Tooltip.Root>
                 </Box>
               )}
-              {column.instructor_only ? (
+              {releaseStatus.kind === "staff_only" ? (
                 <Box position="relative" zIndex={10000}>
                   <WrappedTooltip portalled content="Staff-only: hidden from students until released">
                     <Icon as={LucideInfo} size="sm" color="purple.500" />
                   </WrappedTooltip>
                 </Box>
-              ) : column.score_expression ? (
+              ) : releaseStatus.kind === "calculated" ? (
                 <Box position="relative" zIndex={10000}>
                   <WrappedTooltip
                     portalled
-                    content="Visibility: Students see this value calculated based on released dependencies"
+                    content={
+                      releaseStatus.allReleased === null
+                        ? "Visibility: Students see this value calculated based on released dependencies"
+                        : releaseStatus.allReleased
+                          ? "Calculated: students see the same value (all dependencies are released)"
+                          : "Calculated: partially visible — some dependencies are not released, so students see a different value than you"
+                    }
                   >
-                    <Icon as={LucideInfo} size="sm" color="blue.500" />
+                    <Icon
+                      as={releaseStatus.allReleased === true ? FaLockOpen : LucideInfo}
+                      size="sm"
+                      color={
+                        releaseStatus.allReleased === null
+                          ? "blue.500"
+                          : releaseStatus.allReleased
+                            ? "green.500"
+                            : "yellow.600"
+                      }
+                    />
                   </WrappedTooltip>
                 </Box>
-              ) : hasMixedReleaseStatus ? (
-                <Box position="relative" zIndex={100}>
-                  <WrappedTooltip portalled content="Some students have released grades, others don't">
+              ) : releaseStatus.kind === "mixed" ? (
+                <Box
+                  as="button"
+                  position="relative"
+                  zIndex={100}
+                  cursor="pointer"
+                  bg="transparent"
+                  border="none"
+                  onClick={() => setShowReleaseStats(true)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setShowReleaseStats(true);
+                    }
+                  }}
+                  aria-label="View release details"
+                >
+                  <WrappedTooltip
+                    portalled
+                    content={`Mixed: ${releaseStatus.released} of ${releaseStatus.total} students can see their grade — click for details`}
+                  >
                     <Icon as={LucideInfo} size="sm" color="red.500" />
                   </WrappedTooltip>
                 </Box>
-              ) : column.released ? (
-                <Box position="relative" zIndex={100}>
-                  <WrappedTooltip portalled content="Released to students">
+              ) : releaseStatus.kind === "released" ? (
+                <Box
+                  as="button"
+                  position="relative"
+                  zIndex={100}
+                  cursor="pointer"
+                  bg="transparent"
+                  border="none"
+                  onClick={() => setShowReleaseStats(true)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setShowReleaseStats(true);
+                    }
+                  }}
+                  aria-label="View release details"
+                >
+                  <WrappedTooltip portalled content="Released to all students">
                     <Icon as={FaLockOpen} size="sm" color="green.500" />
                   </WrappedTooltip>
                 </Box>
               ) : (
-                <Box position="relative" zIndex={100}>
+                <Box
+                  as="button"
+                  position="relative"
+                  zIndex={100}
+                  cursor="pointer"
+                  bg="transparent"
+                  border="none"
+                  onClick={() => setShowReleaseStats(true)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setShowReleaseStats(true);
+                    }
+                  }}
+                  aria-label="View release details"
+                >
                   <WrappedTooltip portalled content="Not released to students">
                     <Icon as={FaLock} size="sm" color="orange.500" />
                   </WrappedTooltip>
@@ -2708,35 +3206,8 @@ export default function GradebookTable() {
   // Get lab sections from course controller
   const { data: labSections } = courseController.listLabSections();
 
-  // Map profile id to section ids and names
-  const profileIdToSectionData = useMemo(() => {
-    const map: Record<
-      string,
-      {
-        classSection: { id: number | null; name: string };
-        labSection: { id: number | null; name: string };
-      }
-    > = {};
-
-    students.forEach((role) => {
-      if (role.role === "student") {
-        const classSection = classSections?.data?.find((s) => s.id === role.class_section_id);
-        const labSection = labSections?.find((s) => s.id === role.lab_section_id);
-
-        map[role.private_profile_id] = {
-          classSection: {
-            id: role.class_section_id ?? null,
-            name: classSection?.name ?? "No Section"
-          },
-          labSection: {
-            id: role.lab_section_id ?? null,
-            name: labSection?.name ?? "No Lab Section"
-          }
-        };
-      }
-    });
-    return map;
-  }, [students, classSections?.data, labSections]);
+  // Map profile id to section ids and names (shared with ReleaseStatsModal).
+  const profileIdToSectionData = useProfileIdToSectionData();
 
   const columnsForGrouping: GradebookGroupedColumnRef[] = gradebookColumns.map((col) => ({
     id: col.id,
@@ -3177,6 +3648,16 @@ export default function GradebookTable() {
   const headerGroups = table.getHeaderGroups();
   const rowModel = table.getRowModel();
   const coreRowModel = table.getCoreRowModel();
+
+  // Students currently visible after row filters (e.g. a section filter). Used by the per-column
+  // "Release/Unrelease visible students" actions and the release-details modal.
+  const filteredRows = table.getFilteredRowModel().rows;
+  const visibleStudentIds = useMemo(() => filteredRows.map((r) => r.original.id), [filteredRows]);
+  const totalStudentCount = coreRowModel.rows.length;
+  const visibleStudentsCtx = useMemo<GradebookVisibleStudents>(
+    () => ({ visibleStudentIds, totalStudentCount }),
+    [visibleStudentIds, totalStudentCount]
+  );
 
   const visibleLeafColumns = table.getVisibleLeafColumns();
   const firstGradeColIdx = visibleLeafColumns.findIndex((c) => c.id.startsWith("grade_"));
@@ -4241,7 +4722,11 @@ export default function GradebookTable() {
 
   return (
     <ColumnGroupsContext.Provider value={columnGroupsContextValue}>
-      <TopicsContext.Provider value={topicsContextValue}>{gradebookTableBody}</TopicsContext.Provider>
+      <TopicsContext.Provider value={topicsContextValue}>
+        <GradebookVisibleStudentsContext.Provider value={visibleStudentsCtx}>
+          {gradebookTableBody}
+        </GradebookVisibleStudentsContext.Provider>
+      </TopicsContext.Provider>
     </ColumnGroupsContext.Provider>
   );
 }

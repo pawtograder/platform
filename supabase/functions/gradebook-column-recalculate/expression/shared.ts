@@ -108,3 +108,15 @@ export function dedupeIncompleteValues(
       : incompleteValues.not_released
   };
 }
+
+/**
+ * Pure release check for an assignment round: a round is "released" to the student exactly when
+ * the public (student-visible) score for that round is present. Unreleased rounds are omitted from
+ * `scores_by_round_public`, so an undefined/missing public value means not-yet-released.
+ */
+export function assignmentRoundReleased(
+  publicByRound: Record<string, number | undefined> | undefined,
+  round: string
+): boolean {
+  return !!publicByRound && publicByRound[round] !== undefined;
+}

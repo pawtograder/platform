@@ -16122,6 +16122,10 @@ export type Database = {
         Args: { p_instructors_only: boolean; p_thread_id: number };
         Returns: undefined;
       };
+      set_gradebook_column_students_released: {
+        Args: { p_column_id: number; p_released: boolean; p_student_ids: Json };
+        Returns: undefined;
+      };
       set_pr_state: {
         Args: {
           p_assignment_id: number;
