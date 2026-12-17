@@ -176,7 +176,7 @@ test.describe("gradebook controls gated by manage_gradebook", () => {
   }
 
   test("a grader is sent away from the gradebook and doesn't find it anywhere", async ({ page }) => {
-    await loginAsUser(page, grader, course);
+    await loginAsUser(page, grader, course, true, { navigateTo: false });
     await gotoWithCapabilities(page, `/course/${course.id}/manage/gradebook`);
     await expect(page).toHaveURL(new RegExp(`/course/${course.id}$`));
     await expectGradebookLink(page, false);
@@ -185,7 +185,7 @@ test.describe("gradebook controls gated by manage_gradebook", () => {
   });
 
   test("a Head TA with manage_gradebook sees the gradebook, its controls and the Grades card", async ({ page }) => {
-    await loginAsUser(page, headTa, course);
+    await loginAsUser(page, headTa, course, true, { navigateTo: false });
     await openGradebook(page);
     await expectControls(page, true);
     await expectGradebookLink(page, true);
@@ -195,7 +195,7 @@ test.describe("gradebook controls gated by manage_gradebook", () => {
   });
 
   test("an instructor still sees all of it", async ({ page }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openGradebook(page);
     await expectControls(page, true);
     await expectGradebookLink(page, true);
@@ -208,7 +208,7 @@ test.describe("gradebook controls gated by manage_gradebook", () => {
   // capability, so their link mustn't depend on that lookup.
   test("an instructor keeps the Gradebook link when the capability lookup fails", async ({ page }) => {
     await page.route("**/rpc/user_class_capabilities*", (route) => route.fulfill({ status: 500, body: "{}" }));
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}`);
     await expectGradebookLink(page, true);
   });
@@ -216,7 +216,7 @@ test.describe("gradebook controls gated by manage_gradebook", () => {
   // The header is chosen by role, so losing manage_gradebook only hides the drag handles; it doesn't
   // remount the headers and close a dialog a Head TA has open.
   test("a Head TA's open column dialog stays open when manage_gradebook is turned off", async ({ page }) => {
-    await loginAsUser(page, headTa, course);
+    await loginAsUser(page, headTa, course, true, { navigateTo: false });
     await openGradebook(page);
     const dragHandles = tableRegion(page).locator('[aria-label="Drag to reorder column"]');
     await expect(dragHandles.first()).toBeAttached();
@@ -269,7 +269,7 @@ test.describe("gradebook controls gated by manage_gradebook", () => {
       ).error
     ).toBeNull();
 
-    await loginAsUser(page, headTa, course);
+    await loginAsUser(page, headTa, course, true, { navigateTo: false });
     await openGradebook(page);
     const dragHandles = tableRegion(page).locator('[aria-label="Drag to reorder column"]');
     await expect(dragHandles.first()).toBeAttached();

@@ -30,11 +30,20 @@ import { Database } from "@/utils/supabase/SupabaseTypes";
 const TIMEOUT_MS = 180_000;
 const POLL_INTERVAL_MS = 1_000;
 // Once we see a successful probe pass, keep probing until the cache has
-// been quiet (no errors) for this long. Otherwise we can return on the
-// FIRST quiet window and miss the realtime tenant-migrations storm that
-// hits 30–60s after the cluster reports ready — exactly when the suite
-// has started spawning workers.
-const STEADY_STATE_MS = 30_000;
+// been quiet (no errors) for this long on remote/deployed previews, where
+// realtime tenant migrations can hit 30-60s after the cluster reports ready.
+// Local `supabase start` stacks have already finished all migrations and
+// health checks before Playwright starts, so a single clean pass suffices.
+const REMOTE_STEADY_STATE_MS = 30_000;
+
+function isLocalSupabaseUrl(url: string): boolean {
+  try {
+    const { hostname } = new URL(url);
+    return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1";
+  } catch {
+    return false;
+  }
+}
 
 export default async function globalSetup() {
   const url = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -47,6 +56,7 @@ export default async function globalSetup() {
     console.warn("[wait-for-schema-cache] SUPABASE_URL/SERVICE_ROLE_KEY unset; skipping");
     return;
   }
+  const steadyStateMs = isLocalSupabaseUrl(url) ? 0 : REMOTE_STEADY_STATE_MS;
 
   // Type-erased: this helper calls RPCs (metrics_workflow_runs_by_conclusion)
   // whose signatures land via migration. SupabaseTypes.d.ts only regenerates
@@ -116,12 +126,14 @@ export default async function globalSetup() {
 
     if (firstSuccessAt === undefined) {
       firstSuccessAt = Date.now();
-      // eslint-disable-next-line no-console
-      console.log(
-        `[wait-for-schema-cache] first success after ${attempts} attempt(s); now requiring ${STEADY_STATE_MS}ms of quiet`
-      );
+      if (steadyStateMs > 0) {
+        // eslint-disable-next-line no-console
+        console.log(
+          `[wait-for-schema-cache] first success after ${attempts} attempt(s); now requiring ${steadyStateMs}ms of quiet`
+        );
+      }
     }
-    if (Date.now() - firstSuccessAt >= STEADY_STATE_MS) {
+    if (Date.now() - firstSuccessAt >= steadyStateMs) {
       // eslint-disable-next-line no-console
       console.log(
         `[wait-for-schema-cache] settled after ${attempts} attempt(s), ${Date.now() - started}ms total ` +
@@ -133,7 +145,7 @@ export default async function globalSetup() {
   }
 
   throw new Error(
-    `[wait-for-schema-cache] PostgREST schema cache did not stay quiet for ${STEADY_STATE_MS}ms ` +
+    `[wait-for-schema-cache] PostgREST schema cache did not stay quiet for ${steadyStateMs}ms ` +
       `within ${TIMEOUT_MS}ms (${attempts} attempts). Last error: ${lastError}`
   );
 }
