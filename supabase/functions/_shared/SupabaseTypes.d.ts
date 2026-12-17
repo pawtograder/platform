@@ -429,6 +429,135 @@ export type Database = {
           }
         ];
       };
+      assignment_grading_automation_state: {
+        Row: {
+          assignment_id: number;
+          auto_assigned_at: string | null;
+          class_id: number;
+          created_at: string;
+          last_reminder_recipient_count: number;
+          last_reminder_sent_at: string | null;
+          updated_at: string;
+        };
+        Insert: {
+          assignment_id: number;
+          auto_assigned_at?: string | null;
+          class_id: number;
+          created_at?: string;
+          last_reminder_recipient_count?: number;
+          last_reminder_sent_at?: string | null;
+          updated_at?: string;
+        };
+        Update: {
+          assignment_id?: number;
+          auto_assigned_at?: string | null;
+          class_id?: number;
+          created_at?: string;
+          last_reminder_recipient_count?: number;
+          last_reminder_sent_at?: string | null;
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "assignment_grading_automation_state_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: true;
+            referencedRelation: "assignment_overview";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_grading_automation_state_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: true;
+            referencedRelation: "assignments";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_grading_automation_state_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: true;
+            referencedRelation: "assignments_with_effective_due_dates";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_grading_automation_state_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: true;
+            referencedRelation: "submissions_with_grades_for_assignment_and_regression_test";
+            referencedColumns: ["assignment_id"];
+          },
+          {
+            foreignKeyName: "assignment_grading_automation_state_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
+      assignment_grading_reminder_contacts: {
+        Row: {
+          assignment_id: number;
+          class_id: number;
+          created_at: string;
+          late_grading_cc_emails: Pii<"email", Json>;
+          late_grading_reply_to: Pii<"email", string> | null;
+          updated_at: string;
+        };
+        Insert: {
+          assignment_id: number;
+          class_id: number;
+          created_at?: string;
+          late_grading_cc_emails?: Json;
+          late_grading_reply_to?: string | null;
+          updated_at?: string;
+        };
+        Update: {
+          assignment_id?: number;
+          class_id?: number;
+          created_at?: string;
+          late_grading_cc_emails?: Json;
+          late_grading_reply_to?: string | null;
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "assignment_grading_reminder_contacts_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: true;
+            referencedRelation: "assignment_overview";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_grading_reminder_contacts_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: true;
+            referencedRelation: "assignments";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_grading_reminder_contacts_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: true;
+            referencedRelation: "assignments_with_effective_due_dates";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_grading_reminder_contacts_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: true;
+            referencedRelation: "submissions_with_grades_for_assignment_and_regression_test";
+            referencedColumns: ["assignment_id"];
+          },
+          {
+            foreignKeyName: "assignment_grading_reminder_contacts_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
       assignment_group_invitations: {
         Row: {
           assignment_group_id: number;
@@ -1072,6 +1201,69 @@ export type Database = {
           }
         ];
       };
+      assignment_pending_auto_assign_submissions: {
+        Row: {
+          assignment_id: number;
+          class_id: number;
+          created_at: string;
+          generation: number;
+          queued_after_deadline: boolean;
+          submission_id: number;
+        };
+        Insert: {
+          assignment_id: number;
+          class_id: number;
+          created_at?: string;
+          generation?: number;
+          queued_after_deadline?: boolean;
+          submission_id: number;
+        };
+        Update: {
+          assignment_id?: number;
+          class_id?: number;
+          created_at?: string;
+          generation?: number;
+          queued_after_deadline?: boolean;
+          submission_id?: number;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "assignment_pending_auto_assign_submissions_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignment_overview";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_pending_auto_assign_submissions_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignments";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_pending_auto_assign_submissions_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignments_with_effective_due_dates";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_pending_auto_assign_submissions_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_and_regression_test";
+            referencedColumns: ["assignment_id"];
+          },
+          {
+            foreignKeyName: "assignment_pending_auto_assign_submissions_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
       assignment_self_review_settings: {
         Row: {
           allow_early: boolean | null;
@@ -1113,6 +1305,10 @@ export type Database = {
           allow_student_formed_groups: boolean | null;
           archived_at: string | null;
           assignment_type: Database["public"]["Enums"]["assignment_type"];
+          auto_assign_assignee_pool: string;
+          auto_assign_at_deadline: boolean;
+          auto_assign_grader_subset_private_profile_ids: Json;
+          auto_assign_review_due_hours: number;
           autograder_points: number | null;
           class_id: number;
           created_at: string;
@@ -1122,6 +1318,7 @@ export type Database = {
           git_provider: string;
           gradebook_column_id: number | null;
           grader_pseudonymous_mode: boolean;
+          grading_default_profile_id: number | null;
           grading_rubric_id: number | null;
           group_config: Database["public"]["Enums"]["assignment_group_mode"];
           group_formation_deadline: string | null;
@@ -1129,6 +1326,8 @@ export type Database = {
           has_autograder: boolean;
           has_handgrader: boolean;
           id: number;
+          late_grading_reminder_interval_hours: number | null;
+          late_grading_reminders_enabled: boolean;
           latest_template_sha: string | null;
           max_group_size: number | null;
           max_late_tokens: number;
@@ -1166,6 +1365,10 @@ export type Database = {
           allow_student_formed_groups?: boolean | null;
           archived_at?: string | null;
           assignment_type?: Database["public"]["Enums"]["assignment_type"];
+          auto_assign_assignee_pool?: string;
+          auto_assign_at_deadline?: boolean;
+          auto_assign_grader_subset_private_profile_ids?: Json;
+          auto_assign_review_due_hours?: number;
           autograder_points?: number | null;
           class_id: number;
           created_at?: string;
@@ -1175,6 +1378,7 @@ export type Database = {
           git_provider?: string;
           gradebook_column_id?: number | null;
           grader_pseudonymous_mode?: boolean;
+          grading_default_profile_id?: number | null;
           grading_rubric_id?: number | null;
           group_config: Database["public"]["Enums"]["assignment_group_mode"];
           group_formation_deadline?: string | null;
@@ -1182,6 +1386,8 @@ export type Database = {
           has_autograder?: boolean;
           has_handgrader?: boolean;
           id?: number;
+          late_grading_reminder_interval_hours?: number | null;
+          late_grading_reminders_enabled?: boolean;
           latest_template_sha?: string | null;
           max_group_size?: number | null;
           max_late_tokens?: number;
@@ -1219,6 +1425,10 @@ export type Database = {
           allow_student_formed_groups?: boolean | null;
           archived_at?: string | null;
           assignment_type?: Database["public"]["Enums"]["assignment_type"];
+          auto_assign_assignee_pool?: string;
+          auto_assign_at_deadline?: boolean;
+          auto_assign_grader_subset_private_profile_ids?: Json;
+          auto_assign_review_due_hours?: number;
           autograder_points?: number | null;
           class_id?: number;
           created_at?: string;
@@ -1228,6 +1438,7 @@ export type Database = {
           git_provider?: string;
           gradebook_column_id?: number | null;
           grader_pseudonymous_mode?: boolean;
+          grading_default_profile_id?: number | null;
           grading_rubric_id?: number | null;
           group_config?: Database["public"]["Enums"]["assignment_group_mode"];
           group_formation_deadline?: string | null;
@@ -1235,6 +1446,8 @@ export type Database = {
           has_autograder?: boolean;
           has_handgrader?: boolean;
           id?: number;
+          late_grading_reminder_interval_hours?: number | null;
+          late_grading_reminders_enabled?: boolean;
           latest_template_sha?: string | null;
           max_group_size?: number | null;
           max_late_tokens?: number;
@@ -1274,6 +1487,13 @@ export type Database = {
             isOneToOne: false;
             referencedRelation: "classes";
             referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignments_grading_default_profile_id_fkey";
+            columns: ["grading_default_profile_id", "class_id"];
+            isOneToOne: false;
+            referencedRelation: "grading_assignment_default_profiles";
+            referencedColumns: ["id", "class_id"];
           },
           {
             foreignKeyName: "assignments_meta_grading_rubric_id_fkey";
@@ -5636,6 +5856,65 @@ export type Database = {
             isOneToOne: false;
             referencedRelation: "submissions_with_grades_for_assignment_nice";
             referencedColumns: ["student_private_profile_id"];
+          }
+        ];
+      };
+      grading_assignment_default_profiles: {
+        Row: {
+          auto_assign_assignee_pool: string;
+          auto_assign_at_deadline: boolean;
+          auto_assign_grader_subset_private_profile_ids: Json;
+          auto_assign_review_due_hours: number;
+          class_id: number;
+          created_at: string;
+          description: string | null;
+          id: number;
+          late_grading_cc_emails: Pii<"email", Json>;
+          late_grading_reminder_interval_hours: number | null;
+          late_grading_reminders_enabled: boolean;
+          late_grading_reply_to: Pii<"email", string> | null;
+          name: string;
+          updated_at: string;
+        };
+        Insert: {
+          auto_assign_assignee_pool?: string;
+          auto_assign_at_deadline?: boolean;
+          auto_assign_grader_subset_private_profile_ids?: Json;
+          auto_assign_review_due_hours?: number;
+          class_id: number;
+          created_at?: string;
+          description?: string | null;
+          id?: number;
+          late_grading_cc_emails?: Json;
+          late_grading_reminder_interval_hours?: number | null;
+          late_grading_reminders_enabled?: boolean;
+          late_grading_reply_to?: string | null;
+          name: string;
+          updated_at?: string;
+        };
+        Update: {
+          auto_assign_assignee_pool?: string;
+          auto_assign_at_deadline?: boolean;
+          auto_assign_grader_subset_private_profile_ids?: Json;
+          auto_assign_review_due_hours?: number;
+          class_id?: number;
+          created_at?: string;
+          description?: string | null;
+          id?: number;
+          late_grading_cc_emails?: Json;
+          late_grading_reminder_interval_hours?: number | null;
+          late_grading_reminders_enabled?: boolean;
+          late_grading_reply_to?: string | null;
+          name?: string;
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "grading_assignment_default_profiles_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
           }
         ];
       };
@@ -13232,6 +13511,16 @@ export type Database = {
       };
     };
     Functions: {
+      _bulk_assign_reviews_internal: {
+        Args: {
+          p_assignment_id: number;
+          p_class_id: number;
+          p_draft_assignments: Json;
+          p_due_date: string;
+          p_rubric_id: number;
+        };
+        Returns: Json;
+      };
       _calculate_effective_due_date: {
         Args: { assignment_id_param: number; student_profile_id_param: string };
         Returns: string;
@@ -13763,6 +14052,14 @@ export type Database = {
         | { Args: { poll__id: number }; Returns: boolean }
         | { Args: { class__id: number; poll__id: number }; Returns: boolean };
       authorizeforprofile: { Args: { profile_id: string }; Returns: boolean };
+      auto_assign_grading_review_for_submission: {
+        Args: { p_submission_id: number };
+        Returns: number;
+      };
+      auto_assign_grading_reviews_for_assignment: {
+        Args: { p_assignment_id: number };
+        Returns: number;
+      };
       authorizeforprofile_in_class: {
         Args: { p_class_id: number; p_profile_id: string };
         Returns: boolean;
@@ -15601,6 +15898,10 @@ export type Database = {
         Args: { _person_id: string; _student_id: string };
         Returns: boolean;
       };
+      jsonb_is_string_array: {
+        Args: { p: Json };
+        Returns: boolean;
+      };
       kick_forgejo_reconciler: { Args: never; Returns: undefined };
       leave_forgejo_assignment_group: {
         Args: { p_membership_id: number };
@@ -15873,6 +16174,10 @@ export type Database = {
         Args: { p_class_ids: number[]; p_repositories: string[] };
         Returns: number;
       };
+      queue_late_grading_reminders_for_assignment: {
+        Args: { p_assignment_id: number };
+        Returns: number;
+      };
       queue_repository_syncs: {
         Args: { p_force?: boolean; p_repository_ids: number[] };
         Returns: Json;
@@ -16071,6 +16376,7 @@ export type Database = {
         Args: { p_data: Json };
         Returns: boolean;
       };
+      run_assignment_grading_automation: { Args: never; Returns: undefined };
       safe_broadcast: {
         Args: {
           p_channel: string;
@@ -16085,6 +16391,17 @@ export type Database = {
         Returns: boolean;
       };
       sanitize_repo_name_component: { Args: { raw: string }; Returns: string };
+      save_assignment_grading_reminders: {
+        Args: {
+          p_assignment_id: number;
+          p_late_grading_cc_emails: Json;
+          p_late_grading_reminder_interval_hours: number | null;
+          p_late_grading_reminders_enabled: boolean;
+          p_late_grading_reply_to: string | null;
+          p_update_contacts: boolean;
+        };
+        Returns: string;
+      };
       save_error_pin: {
         Args: { p_error_pin: Json; p_rules: Json };
         Returns: Json;

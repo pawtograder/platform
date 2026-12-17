@@ -8,6 +8,7 @@ import { ChakraProvider, defaultSystem, Fieldset } from "@chakra-ui/react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useForm } from "react-hook-form";
 import type { UseFormReturnType } from "@refinedev/react-hook-form";
+import type { AssignmentFormValues } from "@/app/course/[course_id]/manage/assignments/new/form";
 import RepositoryHostPicker, {
   useSyncCourseDefaultGitProvider
 } from "@/app/course/[course_id]/manage/assignments/new/repositoryHostPicker";
@@ -230,7 +231,7 @@ jest.mock("@/utils/supabase/client", () => ({
 let formRef: UseFormReturnType<Assignment> | undefined;
 
 function Harness({ defaults, saved }: { defaults: Partial<Assignment>; saved?: Partial<Assignment> }) {
-  const rhf = useForm<Assignment>({ defaultValues: defaults as Assignment });
+  const rhf = useForm<AssignmentFormValues>({ defaultValues: defaults as AssignmentFormValues });
   const form = {
     ...rhf,
     refineCore: { query: saved ? { data: { data: saved } } : undefined }
@@ -364,8 +365,8 @@ describe("course default repository host (#1388)", () => {
     };
   }) {
     const courseDefault = defaultGitProviderForCourse(course);
-    const rhf = useForm<Assignment>({
-      defaultValues: { assignment_type: "code", git_provider: courseDefault } as Assignment
+    const rhf = useForm<AssignmentFormValues>({
+      defaultValues: { assignment_type: "code", git_provider: courseDefault } as AssignmentFormValues
     });
     const form = {
       ...rhf,

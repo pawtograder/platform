@@ -129,6 +129,18 @@ async function safeCleanupRejectedSubmission(params: {
     throw new Error(`Cleanup failed (update submissions): submission_id=${submissionId}: ${updateErr.message}`);
   }
 
+  // Delete any auto-assigned review assignments before deleting submission_reviews,
+  // since review_assignments_submission_review_id_fkey is NO ACTION.
+  const { error: reviewAssignmentsErr } = await adminSupabase
+    .from("review_assignments")
+    .delete()
+    .eq("submission_id", submissionId);
+  if (reviewAssignmentsErr) {
+    throw new Error(
+      `Cleanup failed (delete review_assignments): submission_id=${submissionId}: ${reviewAssignmentsErr.message}`
+    );
+  }
+
   // Delete any auto-created review row(s) for this submission.
   const { error: reviewsErr } = await adminSupabase
     .from("submission_reviews")

@@ -1911,6 +1911,12 @@ async function cleanupPushDirectSubmission(
       .eq("id", submissionId);
     if (unlinkErr) throw unlinkErr;
 
+    const { error: reviewAssignmentsErr } = await adminSupabase
+      .from("review_assignments")
+      .delete()
+      .eq("submission_id", submissionId);
+    if (reviewAssignmentsErr) throw reviewAssignmentsErr;
+
     const { error: reviewsErr } = await adminSupabase
       .from("submission_reviews")
       .delete()

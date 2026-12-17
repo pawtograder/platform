@@ -215,6 +215,14 @@ const LinkItems = (courseID: number) => [
       },
       { name: "Grading Conflicts", icon: FiAlertCircle, target: `/course/${courseID}/manage/course/grading-conflicts` },
       {
+        name: "Grading Assignment Defaults",
+        // Shown from the capability tables (#1010), so a Head TA with manage_review_assignments
+        // can configure the grading automation profiles the database lets them manage.
+        capability: "manage_review_assignments",
+        icon: FiClock,
+        target: `/course/${courseID}/manage/course/grading-assignment-defaults`
+      },
+      {
         name: "Due Date Extensions",
         // Shown from the capability tables (#1010): graders hold grant_extensions by default.
         capability: "grant_extensions",

@@ -5,13 +5,13 @@ import { assignmentCreateHandoutRepo, assignmentCreateSolutionRepo } from "@/lib
 import { cloudWorkspacesEnabled, defaultGitProviderForCourse } from "@/lib/gitProviderOptions";
 import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
 import { createClient } from "@/utils/supabase/client";
-import { Assignment, CourseWithFeatures } from "@/utils/supabase/DatabaseTypes";
+import { CourseWithFeatures } from "@/utils/supabase/DatabaseTypes";
 import { useCreate } from "@refinedev/core";
 import { useForm } from "@refinedev/react-hook-form";
 import { useParams } from "next/navigation";
 import { useCallback } from "react";
 import type { FieldValues } from "react-hook-form";
-import CreateAssignment from "./form";
+import CreateAssignment, { AssignmentFormValues, normalizeCcEmails, normalizeProfileIdSubset } from "./form";
 import { useSelectedGitProvider, useSyncCourseDefaultGitProvider } from "./repositoryHostPicker";
 import { Box, Heading, Text } from "@chakra-ui/react";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
@@ -23,12 +23,21 @@ export default function NewAssignmentPage() {
   const course = useCourse() as CourseWithFeatures;
   const cloudWorkspacesOn = cloudWorkspacesEnabled(course?.features);
   const courseDefaultProvider = defaultGitProviderForCourse(course);
-  const form = useForm<Assignment>({
+  const form = useForm<AssignmentFormValues>({
     refineCoreProps: { resource: "assignments", action: "create" },
     defaultValues: {
       allow_not_graded_submissions: true,
       permit_empty_submissions: false,
       require_tokens_before_due_date: true,
+      grading_default_profile_id: null,
+      auto_assign_at_deadline: false,
+      auto_assign_assignee_pool: "graders",
+      auto_assign_review_due_hours: 72,
+      auto_assign_grader_subset_private_profile_ids: [],
+      late_grading_reminders_enabled: false,
+      late_grading_reminder_interval_hours: 12,
+      late_grading_reply_to: null,
+      late_grading_cc_emails: { emails: [] },
       // Default the group-formation method so the Groups subform's <select>
       // reflects a real selection instead of an empty (apparently unselected)
       // value. `false` = instructor-formed groups, matching how the rest of the
@@ -193,6 +202,26 @@ export default function NewAssignmentPage() {
             return;
           }
 
+          const remindersEnabled = values.late_grading_reminders_enabled ?? false;
+          const assigneePool = values.auto_assign_assignee_pool ?? "graders";
+          const graderSubset =
+            assigneePool === "graders"
+              ? normalizeProfileIdSubset(values.auto_assign_grader_subset_private_profile_ids)
+              : [];
+          const replyToRaw = values.late_grading_reply_to;
+          const replyToTrimmed = typeof replyToRaw === "string" ? replyToRaw.trim() : "";
+          const replyToValue = replyToTrimmed.length > 0 ? replyToTrimmed : null;
+          const ccEmailsValue = normalizeCcEmails(values.late_grading_cc_emails);
+          const reminderIntervalRaw = values.late_grading_reminder_interval_hours;
+          const reminderIntervalValue = remindersEnabled
+            ? typeof reminderIntervalRaw === "number" && Number.isFinite(reminderIntervalRaw)
+              ? reminderIntervalRaw
+              : 12
+            : null;
+          const reviewDueHoursRaw = values.auto_assign_review_due_hours;
+          const reviewDueHoursValue =
+            typeof reviewDueHoursRaw === "number" && Number.isFinite(reviewDueHoursRaw) ? reviewDueHoursRaw : 72;
+
           const isFork = repoMode === "fork_from_prior_assignment";
           // PR-mode identification: "branch_convention" is only meaningful with a non-empty
           // regex. If the convention is blank, fall back to "base_branch" so we never persist an
@@ -220,7 +249,7 @@ export default function NewAssignmentPage() {
               max_late_tokens: getValues("max_late_tokens") || null,
               require_tokens_before_due_date: getValues("require_tokens_before_due_date") !== false,
               allow_not_graded_submissions: getValues("allow_not_graded_submissions"),
-              permit_empty_submissions: false,
+              permit_empty_submissions: values.permit_empty_submissions === true,
               total_points: getValues("total_points"),
               template_repo: isNoRepo ? null : getValues("template_repo"),
               submission_files: getValues("submission_files"),
@@ -260,6 +289,15 @@ export default function NewAssignmentPage() {
               regrade_deadline: values.regrade_deadline || null,
               self_review_setting_id: selfReviewSettingId as number,
               group_formation_deadline: isCode ? values.group_formation_deadline || null : null,
+              grading_default_profile_id: values.grading_default_profile_id ?? null,
+              auto_assign_at_deadline: values.auto_assign_at_deadline ?? false,
+              auto_assign_assignee_pool: assigneePool,
+              auto_assign_review_due_hours: reviewDueHoursValue,
+              auto_assign_grader_subset_private_profile_ids: graderSubset,
+              // Leave reminders off on the initial insert so save_assignment_grading_reminders
+              // enables reminders and persists staff-only contacts in a single transaction.
+              late_grading_reminders_enabled: false,
+              late_grading_reminder_interval_hours: null,
               repo_mode: repoMode,
               source_assignment_id: isFork ? getValues("source_assignment_id") || null : null,
               // DB constraint `assignments_no_protection_when_no_repo` rejects non-default
@@ -300,6 +338,23 @@ export default function NewAssignmentPage() {
               description: error?.message ?? "The assignment was not created. Please try again."
             });
           } else {
+            if (remindersEnabled || replyToValue !== null || ccEmailsValue.emails.length > 0) {
+              const { error: remindersError } = await supabase.rpc("save_assignment_grading_reminders", {
+                p_assignment_id: data.id,
+                p_late_grading_reminders_enabled: remindersEnabled,
+                p_late_grading_reminder_interval_hours: reminderIntervalValue,
+                p_update_contacts: true,
+                p_late_grading_reply_to: replyToValue,
+                p_late_grading_cc_emails: ccEmailsValue
+              });
+              if (remindersError) {
+                toaster.create({
+                  title: "Late grading reminder settings were not saved",
+                  description: getUserFacingErrorMessage(remindersError, { role: errorRole }),
+                  type: "warning"
+                });
+              }
+            }
             if (willCreateRepos) {
               await assignmentCreateHandoutRepo(
                 { assignment_id: data.id, class_id: Number.parseInt(course_id as string) },

@@ -15,19 +15,22 @@ import {
 } from "@/lib/gitProviderOptions";
 import { createClient } from "@/utils/supabase/client";
 import { Assignment, CourseWithFeatures } from "@/utils/supabase/DatabaseTypes";
+import type { AssignmentFormValues } from "./form";
 import { Fieldset, NativeSelectField, NativeSelectRoot, Text } from "@chakra-ui/react";
 import { UseFormReturnType } from "@refinedev/react-hook-form";
 import { useEffect, useRef, useState } from "react";
 import { Controller } from "react-hook-form";
 
+type AssignmentHostForm = UseFormReturnType<Assignment> | UseFormReturnType<AssignmentFormValues>;
+
 /** The row the edit form was loaded with, or undefined on the create form. */
-export function useSavedAssignment(form: UseFormReturnType<Assignment>): Assignment | undefined {
+export function useSavedAssignment(form: AssignmentHostForm): Assignment | undefined {
   return form.refineCore.query?.data?.data as Assignment | undefined;
 }
 
 /** The current host choice. Falls back to GitHub when unset. */
-export function useSelectedGitProvider(form: UseFormReturnType<Assignment>): string {
-  return form.watch("git_provider") ?? "github";
+export function useSelectedGitProvider(form: AssignmentHostForm): string {
+  return (form as UseFormReturnType<Assignment>).watch("git_provider") ?? "github";
 }
 
 /**
@@ -35,10 +38,10 @@ export function useSelectedGitProvider(form: UseFormReturnType<Assignment>): str
  * changes it manually. Never called on the edit form, so existing assignments keep their host.
  */
 export function useSyncCourseDefaultGitProvider(
-  form: UseFormReturnType<Assignment>,
+  form: AssignmentHostForm,
   courseDefaultProvider: GitProviderName
 ): void {
-  const { watch, getValues, setValue } = form;
+  const { watch, getValues, setValue } = form as UseFormReturnType<Assignment>;
   const userChoseRef = useRef(false);
   const syncingRef = useRef(false);
 
@@ -121,15 +124,16 @@ function useHostLockState(saved: Assignment | undefined): HostLockState {
  * Repository host picker for Create and Edit Assignment (#1091). Shown for code assignments in a
  * course with Cloud workspaces on. Self-contained so Forgejo handout creation can extend it.
  */
-export default function RepositoryHostPicker({ form }: { form: UseFormReturnType<Assignment> }) {
+export default function RepositoryHostPicker({ form }: { form: AssignmentHostForm }) {
+  const typedForm = form as UseFormReturnType<Assignment>;
   const course = useCourse() as CourseWithFeatures | undefined;
   const flagEnabled = cloudWorkspacesEnabled(course?.features);
   const saved = useSavedAssignment(form);
   const savedHost: SavedHostValues | undefined = saved;
   const provider = useSelectedGitProvider(form);
-  const assignmentType = form.watch("assignment_type");
-  const repoMode = form.watch("repo_mode");
-  const submissionMode = form.watch("submission_mode");
+  const assignmentType = typedForm.watch("assignment_type");
+  const repoMode = typedForm.watch("repo_mode");
+  const submissionMode = typedForm.watch("submission_mode");
   const lockState = useHostLockState(saved);
 
   const visible = showRepositoryHostPicker({ flagEnabled, assignmentType, savedProvider: saved?.git_provider });
@@ -149,7 +153,7 @@ export default function RepositoryHostPicker({ form }: { form: UseFormReturnType
     <Fieldset.Content>
       <Controller
         name="git_provider"
-        control={form.control}
+        control={typedForm.control}
         rules={{ validate: () => conflictsRef.current[0] ?? true }}
         render={({ field, fieldState }) => (
           <Field
