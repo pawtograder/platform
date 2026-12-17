@@ -478,9 +478,10 @@ first owner's. Fix the cause and reapply the release to rerun the hook.
 On create or restart through Pawtograder, `workspace-open` looks up the
 student's Forgejo login on the configured instance. It records the grant in
 `forgejo_repo_tokens`, mints a token scoped to that repo, and uses a short-lived
-Coder user key to write `git_credentials_repo_<repository id>` and `git_email`.
-Coder writes them at startup to `/home/coder/.git-credentials-<owner>--<repo>`
-and `/home/coder/.git-email`. Coder puts all of the owner's secrets in each of
+Coder user key to write `git_credentials_repo_<repository id>`, `git_email`, and
+(when the student has a display name) `git_name`. Coder writes them at startup
+to `/home/coder/.git-credentials-<owner>--<repo>`, `/home/coder/.git-email`, and
+`/home/coder/.git-name`. Coder puts all of the owner's secrets in each of
 their workspaces. Each Forgejo token is scoped to its own repo.
 
 For `credentials_unavailable`, check the student's Forgejo login, live check
@@ -772,10 +773,9 @@ JSON `true` counts. With it on, assignment forms show the picker for code
 assignments (#1313), and the roster, reconciler and `workspace-open` act on the
 class. Turning it on enqueues a pass. With it off, an assignment already on
 Forgejo still shows the picker. A fork keeps its source's host, and no
-assignment changes host once it has a handout, grader or repository. A Forgejo
-assignment can't be deleted. To delete one, first switch it to GitHub, which
-requires no repositories, no `template_repo` and no grader repository. Its
-fork source, and every assignment forked from it, must also be on GitHub.
+assignment changes host once it has a handout, grader or repository. Forgejo
+assignments can be deleted directly (#1398); deletion cleans up their Forgejo
+repositories the same way GitHub assignment deletion does.
 
 ## Flags at `1696ad7a`
 

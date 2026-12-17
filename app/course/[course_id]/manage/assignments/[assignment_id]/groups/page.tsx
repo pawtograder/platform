@@ -724,7 +724,11 @@ function TableByGroups({
       await assignmentGroupsWithMembers.update(groupId, { mentor_profile_id: mentorProfileId });
       toaster.create({ title: "Mentor updated", type: "success" });
     } catch (e) {
-      Sentry.captureException(e);
+      reportUnexpectedError(
+        e,
+        { operation: "update_group_mentor", group_id: groupId, assignment_id: assignment.id },
+        { expected: ["42501"] }
+      );
       toaster.create({
         title: "Error updating mentor",
         description: getUserFacingErrorMessage(e, { role: errorRole }),
