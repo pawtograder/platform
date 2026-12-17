@@ -431,11 +431,54 @@ BEGIN
         v_target_released := COALESCE((v_vis->>'released')::boolean, v_col.released);
         v_target_io := COALESCE((v_vis->>'instructor_only')::boolean, v_col.instructor_only);
         IF v_col.instructor_only AND NOT v_target_io AND v_target_released AND NOT v_col.released THEN
-          -- A genuine release of an instructor-only column: release while still instructor_only so
-          -- the private -> public snapshot sync runs (as release_instructor_only_gradebook_column
-          -- does), then clear the flag.
-          UPDATE public.gradebook_columns SET released = true WHERE id = v_col.id;
-          UPDATE public.gradebook_columns SET instructor_only = false WHERE id = v_col.id;
+          -- A genuine release of an instructor-only column (mirroring
+          -- release_instructor_only_gradebook_column):
+          IF v_new_score_expr IS NOT NULL THEN
+            -- Calculated column: lock private cells in deterministic id order, scrub any stale
+            -- calculated fields on student rows (is_private = false) without leaking staff-computed
+            -- scores, carry over explicit staff overrides/flags, and atomically flip released and
+            -- instructor_only so student-side recalculation runs from released inputs only.
+            PERFORM 1
+            FROM public.gradebook_column_students
+            WHERE gradebook_column_id = v_col.id
+              AND is_private = true
+            ORDER BY id
+            FOR UPDATE;
+
+            UPDATE public.gradebook_column_students AS pub
+            SET
+              score = NULL,
+              incomplete_values = NULL,
+              is_missing = false,
+              released = false,
+              score_override = priv.score_override,
+              is_droppable = priv.is_droppable,
+              is_excused = priv.is_excused
+            FROM public.gradebook_column_students AS priv
+            WHERE pub.gradebook_column_id = v_col.id
+              AND pub.is_private = false
+              AND priv.gradebook_column_id = v_col.id
+              AND priv.student_id = pub.student_id
+              AND priv.is_private = true
+              AND (
+                pub.score IS NOT NULL
+                OR pub.incomplete_values IS NOT NULL
+                OR pub.is_missing IS DISTINCT FROM false
+                OR pub.released IS DISTINCT FROM false
+                OR pub.score_override IS DISTINCT FROM priv.score_override
+                OR pub.is_droppable IS DISTINCT FROM priv.is_droppable
+                OR pub.is_excused IS DISTINCT FROM priv.is_excused
+              );
+
+            UPDATE public.gradebook_columns
+            SET released = true, instructor_only = false
+            WHERE id = v_col.id;
+          ELSE
+            -- Manual column: release while still instructor_only so the private -> public snapshot
+            -- sync runs, then clear the flag.
+            UPDATE public.gradebook_columns SET released = true WHERE id = v_col.id;
+            UPDATE public.gradebook_columns SET instructor_only = false WHERE id = v_col.id;
+          END IF;
           v_released := v_released + 1;
         ELSIF (v_col.released, v_col.instructor_only) IS DISTINCT FROM (v_target_released, v_target_io) THEN
           -- Includes clearing instructor_only on an unreleased column: it stays unreleased.

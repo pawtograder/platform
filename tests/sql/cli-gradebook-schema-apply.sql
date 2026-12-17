@@ -1,5 +1,5 @@
 -- Disposable-database fixture for cli_gradebook_schema_apply
--- (supabase/migrations/20261214020100_cli_gradebook_schema_apply.sql).
+-- (supabase/migrations/20261217080100_cli_gradebook_schema_apply.sql).
 --
 -- Run against a fully migrated, disposable Supabase database, never production:
 --   psql "$DISPOSABLE_DB_URL" -v ON_ERROR_STOP=1 -f tests/sql/cli-gradebook-schema-apply.sql
@@ -705,6 +705,55 @@ BEGIN
     'expected_features', jsonb_build_object('gradebook-topics', true, 'gradebook-column-groups', true)));
   IF (SELECT description FROM public.gradebooks WHERE id = (SELECT v FROM fx WHERE k = 'gb')) IS DISTINCT FROM 'flag ok' THEN
     RAISE EXCEPTION 'matching expected_features did not apply';
+  END IF;
+END $$;
+
+-- Releasing a calculated instructor_only column via schema apply mirrors
+-- release_instructor_only_gradebook_column (#1500): scrubs stale calculated fields on student
+-- rows without copying staff-computed score, carries over score_override/is_droppable/is_excused,
+-- and flips released = true, instructor_only = false.
+DO $$
+DECLARE
+  v_col_id bigint;
+  v_pub public.gradebook_column_students;
+BEGIN
+  PERFORM pg_temp.apply(jsonb_build_object('columns_create', jsonb_build_array(jsonb_build_object(
+    'slug', 'io-calc', 'name', 'IO Calc', 'max_score', 10,
+    'score_expression', 'gradebook_columns("a")',
+    'dependencies', jsonb_build_object('gradebook_columns', jsonb_build_array('a')),
+    'instructor_only', true, 'released', false))));
+  v_col_id := (pg_temp.col('io-calc')).id;
+
+  UPDATE public.gradebook_column_students
+  SET score = 9, score_override = 7.5, is_droppable = true, is_excused = true, is_missing = false
+  WHERE gradebook_column_id = v_col_id AND is_private = true;
+
+  UPDATE public.gradebook_column_students
+  SET score = 99, incomplete_values = '{"stale":true}'::jsonb, is_missing = true, released = true
+  WHERE gradebook_column_id = v_col_id AND is_private = false;
+
+  PERFORM pg_temp.apply(jsonb_build_object('columns_update', jsonb_build_array(jsonb_build_object(
+    'id', v_col_id, 'slug', 'io-calc', 'set', '{}'::jsonb,
+    'visibility', jsonb_build_object('released', true, 'instructor_only', false)))));
+
+  IF (pg_temp.col('io-calc')).instructor_only OR NOT (pg_temp.col('io-calc')).released THEN
+    RAISE EXCEPTION 'io-calc was not released cleanly';
+  END IF;
+
+  SELECT * INTO v_pub FROM public.gradebook_column_students
+  WHERE gradebook_column_id = v_col_id AND is_private = false
+  LIMIT 1;
+  IF v_pub.id IS NULL THEN
+    RAISE EXCEPTION 'io-calc has no public cell';
+  END IF;
+  IF v_pub.score IS NOT NULL OR v_pub.incomplete_values IS NOT NULL
+     OR v_pub.is_missing IS DISTINCT FROM false OR v_pub.released IS DISTINCT FROM false
+     OR v_pub.score_override IS DISTINCT FROM 7.5
+     OR v_pub.is_droppable IS DISTINCT FROM true
+     OR v_pub.is_excused IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'io-calc public cell mismatch after release: score=%, incomplete=%, missing=%, released=%, override=%, droppable=%, excused=%',
+      v_pub.score, v_pub.incomplete_values, v_pub.is_missing, v_pub.released,
+      v_pub.score_override, v_pub.is_droppable, v_pub.is_excused;
   END IF;
 END $$;
 
