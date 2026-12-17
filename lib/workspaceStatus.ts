@@ -30,10 +30,15 @@ export type WorkspaceState =
   // `restarting`: workspace-open is stopping a broken workspace to start it again.
   | { status: "starting"; step: WorkspaceStepId; restarting?: boolean }
   | { status: "ready"; url: string }
-  | { status: "failed"; step: WorkspaceStepId; message: string }
+  // `url` is set on clone failures when the Coder agent is still connected, so the student can
+  // reach the workspace terminal to move a conflicting directory aside before retrying.
+  | { status: "failed"; step: WorkspaceStepId; message: string; url?: string }
   // The student has to link their Git host account (Forgejo or GitHub) in Coder once, at `url`, before the
   // clone can run.
   | { status: "needs_linking"; url: string; message: string }
+  // GitHub prerequisites that must be completed before opening a GitHub workspace (not a failure).
+  | { status: "needs_github_link"; message: string }
+  | { status: "needs_org_invite"; message: string }
   // The student's Coder account isn't bound to their Pawtograder login; only staff can fix it.
   | { status: "account_conflict"; message: string };
 
@@ -69,8 +74,16 @@ export function toWorkspaceState(res: WorkspaceOpenResponse): WorkspaceState {
     case "ready":
       if (!res.redirect_url) throw new Error("The workspace is ready but has no editor link.");
       return { status: "ready", url: res.redirect_url };
-    case "failed":
-      return { status: "failed", step, message: res.message || "The workspace could not start." };
+    case "failed": {
+      const canOpenWorkspace =
+        step === "clone" && Boolean(res.redirect_url) && (res.agent === undefined || res.agent?.status === "connected");
+      return {
+        status: "failed",
+        step,
+        message: res.message || "The workspace could not start.",
+        ...(canOpenWorkspace ? { url: res.redirect_url } : {})
+      };
+    }
     case "needs_linking": {
       const url = res.authenticate_url ?? res.redirect_url;
       if (!url) throw new Error("The workspace needs your account linked, but sent no link.");
@@ -88,11 +101,18 @@ export function toWorkspaceState(res: WorkspaceOpenResponse): WorkspaceState {
         step: "build",
         message: res.message || "The workspace couldn't be given access to your repository."
       };
-    case "needs_org_invite":
-      // Nothing was built. The message says to accept the invitation, and Retry opens again.
+    case "needs_github_link":
+      // Nothing was built. The student hasn't linked GitHub in Pawtograder yet.
       return {
-        status: "failed",
-        step: "build",
+        status: "needs_github_link",
+        message:
+          res.message ||
+          "Link your GitHub account in Pawtograder, then accept the course's GitHub organization invitation to open your workspace."
+      };
+    case "needs_org_invite":
+      // Nothing was built. The student linked GitHub but hasn't accepted the org invitation yet.
+      return {
+        status: "needs_org_invite",
         message: res.message || "Accept the course's GitHub organization invitation, then open the workspace again."
       };
     case "account_conflict":

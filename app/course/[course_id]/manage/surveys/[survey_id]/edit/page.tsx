@@ -5,7 +5,7 @@ import { useTrackEvent } from "@/hooks/useTrackEvent";
 import { createClient } from "@/utils/supabase/client";
 import { useForm } from "@refinedev/react-hook-form";
 import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
-import { reportDuplicateNamesRefusal } from "@/components/survey/publishRefusal";
+import { saveEditedSurvey } from "@/components/survey/editSurveySave";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useState, useRef } from "react";
 import SurveyForm from "../../new/form";
@@ -16,7 +16,9 @@ import type { SurveyAnalyticsConfig } from "@/types/survey-analytics";
 import type { Tables } from "@/utils/supabase/SupabaseTypes";
 import { TZDate } from "@date-fns/tz";
 import { formatInTimeZone } from "date-fns-tz";
-import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { getErrorMessage } from "@/lib/errorMessage";
+import { refusedWriteError } from "@/lib/refusedWriteError";
+import { reportUnexpectedError } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 type SurveyFormData = {
@@ -260,8 +262,13 @@ export default function EditSurveyPage() {
             .single();
 
           if (error || !data) {
-            console.error("Draft save error:", error);
-            throw new Error(error?.message || "Failed to save draft");
+            const draftError = error ?? refusedWriteError("update");
+            reportUnexpectedError(
+              draftError,
+              { operation: "save_survey_draft", survey_id: rawSurveyId, course_id: Number(course_id) },
+              { expected: ["42501", "PGRST116"] }
+            );
+            throw draftError;
           }
 
           // Handle survey assignments for drafts
@@ -378,79 +385,76 @@ export default function EditSurveyPage() {
           try {
             JSON.parse(parsedJson);
           } catch (err) {
-            validationErrors = `Invalid JSON configuration: ${getUserFacingErrorMessage(err, { role: errorRole })}`;
+            validationErrors = `Invalid JSON configuration: ${getErrorMessage(err, { role: errorRole })}`;
           }
 
-          // Update the survey
-          const { data, error } = await supabase
-            .from("surveys")
-            .update({
+          const saveResult = await saveEditedSurvey({
+            surveyId: rawSurveyId,
+            courseId: Number(course_id),
+            currentStatus: surveyData?.status,
+            fields: {
               title: values.title as string,
               description: (values.description as string) || null,
               json: parsedJson,
-              status: validationErrors ? "draft" : (values.status as SurveyFormData["status"]),
               allow_response_editing: values.allow_response_editing as boolean,
               due_date: convertDueDateToISO(values.due_date as string),
               available_at: convertDueDateToISO(values.available_at as string),
               assignment_id: values.assignment_id ? Number(values.assignment_id) : null,
-              validation_errors: validationErrors,
               assigned_to_all: Boolean(values.assigned_to_all),
               series_id: values.series_id ? values.series_id : null,
               series_ordinal: values.series_ordinal != null ? Number(values.series_ordinal) : null,
               analytics_config: values.analytics_config ?? null
-            })
-            .eq("id", rawSurveyId)
-            .select("id, survey_id")
-            .single();
+            },
+            rawJson: getFormJsonString(values.json),
+            requestedStatus: values.status as SurveyFormData["status"],
+            validationErrors,
+            errorRole,
+            executeUpdate: async (updateFields) => {
+              const { data: updatedData, error: updateError } = await supabase
+                .from("surveys")
+                .update(updateFields)
+                .eq("id", rawSurveyId)
+                .select("id, survey_id")
+                .single();
+              return { data: updatedData, error: updateError };
+            }
+          });
 
-          // The database refused to publish (or keep published) a survey whose questions share
-          // a name. Saving it as a draft instead, as below, would unpublish a live survey, so
-          // report the refusal and leave the survey as it was.
-          if (reportDuplicateNamesRefusal(error)) {
+          if (saveResult.kind === "duplicate_names_refusal") {
             toaster.dismiss(loadingToast);
             return;
           }
 
-          if (error || !data) {
-            // If database error, try to save as draft with error flag
-            try {
-              const fallbackData = await supabase
-                .from("surveys")
-                .update({
-                  title: values.title as string,
-                  description: (values.description as string) || null,
-                  json: values.json as string,
-                  status: "draft",
-                  allow_response_editing: values.allow_response_editing as boolean,
-                  due_date: convertDueDateToISO(values.due_date as string),
-                  available_at: convertDueDateToISO(values.available_at as string),
-                  assignment_id: values.assignment_id ? Number(values.assignment_id) : null,
-                  validation_errors: `Database error: ${error?.message || "Unknown error"}`,
-                  assigned_to_all: Boolean(values.assigned_to_all),
-                  series_id: values.series_id ? values.series_id : null,
-                  series_ordinal: values.series_ordinal != null ? Number(values.series_ordinal) : null,
-                  analytics_config: values.analytics_config ?? null
-                })
-                .eq("id", rawSurveyId)
-                .select("id, survey_id")
-                .single();
-              if (fallbackData.error) {
-                throw new Error(fallbackData.error.message);
-              }
-
-              // Dismiss loading toast and inform user
-              toaster.dismiss(loadingToast);
-              toaster.create({
-                title: "Survey Saved as Draft",
-                description: "There was an issue with the requested update. Your survey was saved as a draft.",
-                type: "warning"
-              });
-              await revalidateServerCaches({ tables: ["surveys"], navigateTo: `/course/${course_id}/manage/surveys` });
-            } catch (fallbackError) {
-              throw new Error(`Failed to update survey: ${error?.message || fallbackError || "Unknown error"}`);
-            }
+          if (saveResult.kind === "invalid_published_json") {
+            toaster.dismiss(loadingToast);
+            toaster.error({
+              title: "Cannot update published survey",
+              description: saveResult.message
+            });
             return;
           }
+
+          if (saveResult.kind === "saved_as_draft_fallback") {
+            toaster.dismiss(loadingToast);
+            toaster.create({
+              title: "Survey Saved as Draft",
+              description: "There was an issue with the requested update. Your survey was saved as a draft.",
+              type: "warning"
+            });
+            await revalidateServerCaches({ tables: ["surveys"], navigateTo: `/course/${course_id}/manage/surveys` });
+            return;
+          }
+
+          if (saveResult.kind === "error") {
+            toaster.dismiss(loadingToast);
+            toaster.error({
+              title: "Error updating survey",
+              description: saveResult.message
+            });
+            return;
+          }
+
+          const { data } = saveResult;
           // Handle survey assignments if not assigned to all students
           if (!values.assigned_to_all && values.assigned_students && values.assigned_students.length > 0) {
             const { error: assignmentError } = await supabase.rpc("create_survey_assignments", {
@@ -460,10 +464,9 @@ export default function EditSurveyPage() {
 
             if (assignmentError) {
               console.error("[EditSurvey] Assignment error:", assignmentError);
-              console.error("[EditSurvey] profile_ids passed:", JSON.stringify(values.assigned_students));
               toaster.error({
                 title: "Warning",
-                description: `Error: ${assignmentError.message}`
+                description: getErrorMessage(assignmentError, { role: errorRole })
               });
             }
           } else if (values.assigned_to_all) {
@@ -513,17 +516,22 @@ export default function EditSurveyPage() {
           // Redirect to manage surveys page
           await revalidateServerCaches({ tables: ["surveys"], navigateTo: `/course/${course_id}/manage/surveys` });
         } catch (error) {
+          reportUnexpectedError(
+            error,
+            { operation: "update_survey", survey_id: rawSurveyId, course_id: Number(course_id) },
+            { expected: ["42501", "PGRST116"] }
+          );
           // Dismiss loading toast and show error
           toaster.dismiss(loadingToast);
           toaster.error({
             title: "Error updating survey",
-            description: getUserFacingErrorMessage(error, { role: errorRole })
+            description: getErrorMessage(error, { role: errorRole })
           });
         }
       }
       await update();
     },
-    [errorRole, course_id, trackEvent, rawSurveyId, convertDueDateToISO, revalidateServerCaches]
+    [errorRole, course_id, surveyData?.status, trackEvent, rawSurveyId, convertDueDateToISO, revalidateServerCaches]
   );
 
   if (!canManageSurveys || isLoading) {

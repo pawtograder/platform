@@ -992,6 +992,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "forgejo_repo_archives.queued_at": "none",
   // Student repo names end in a Forgejo login, and group repo names in a name students choose.
   "forgejo_repo_archives.repository": "free_text",
+  "forgejo_repo_tokens.first_revoked_at": "none",
   "forgejo_repo_tokens.id": "none",
   "forgejo_repo_tokens.instance_url": "none",
   "forgejo_repo_tokens.recorded_at": "none",
@@ -2660,6 +2661,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   finalize_submission_early: "none",
   // void: removes the queued row, or marks the repo for re-granting when the student rejoined.
   finish_forgejo_group_repo_revocation: "none",
+  // void: removes the tracking row past the 10-minute mint grace, or records first_revoked_at for a second sweep.
+  finish_forgejo_repo_token_revocation: "none",
   finish_help_request: "none",
   fix_assignment_repo_permissions: {
     $: "none",

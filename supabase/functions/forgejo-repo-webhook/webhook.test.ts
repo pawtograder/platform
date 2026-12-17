@@ -320,6 +320,16 @@ function tables(gitProvider = "forgejo") {
   return {
     repositories: [repositoryRow({ id: 7, repository: "cs101/hw1-alex", git_provider: gitProvider })],
     assignments: [{ id: 100, git_provider: gitProvider, submission_mode: "push", repo_mode: "individual" }],
+    user_roles: [
+      {
+        id: 1,
+        user_id: "student-user",
+        class_id: 10,
+        private_profile_id: "student-profile",
+        role: "student",
+        disabled: false
+      }
+    ],
     repository_check_runs: [] as Record<string, unknown>[]
   };
 }
@@ -464,7 +474,8 @@ const FORGEJO_CONFIG = { url: FORGEJO_URL, authorization: "Basic eA==", authSour
 
 function pushDirectTables(
   repo: Record<string, unknown> = {},
-  assignment: Record<string, unknown> = {}
+  assignment: Record<string, unknown> = {},
+  extra: Record<string, Record<string, unknown>[]> = {}
 ): Record<string, Record<string, unknown>[]> {
   return {
     repositories: [repositoryRow({ id: 7, repository: "cs101/hw1-alex", git_provider: "forgejo", ...repo })],
@@ -484,7 +495,18 @@ function pushDirectTables(
         ...assignment
       }
     ],
-    repository_check_runs: []
+    user_roles: [
+      {
+        id: 1,
+        user_id: "student-user",
+        class_id: 10,
+        private_profile_id: "student-profile",
+        role: "student",
+        disabled: false
+      }
+    ],
+    repository_check_runs: [],
+    ...extra
   };
 }
 
@@ -495,6 +517,7 @@ function pushDirectDeps(overrides: Partial<ForgejoPushDeps> = {}) {
   const submissions: SubmissionCall[] = [];
   const standingCalls: unknown[][] = [];
   const headCalls: string[] = [];
+  const workflowChecks: string[] = [];
   const deps: ForgejoPushDeps = {
     forgejo: FORGEJO_CONFIG,
     adminLogin: "pawtograder-admin",
@@ -502,6 +525,11 @@ function pushDirectDeps(overrides: Partial<ForgejoPushDeps> = {}) {
       headCalls.push(`${repository}@${branch}`);
       return Promise.resolve(HEAD);
     },
+    hasGradeWorkflow: (_config, repository, sha) => {
+      workflowChecks.push(`${repository}@${sha}`);
+      return Promise.resolve(true);
+    },
+    wasProvisionedWithGradeWorkflow: () => Promise.resolve(false),
     resolvePusherStanding: (_supabase, _repo, login, _scope, instanceUrl) => {
       standingCalls.push([login, instanceUrl]);
       return Promise.resolve({ isForeignStaff: false, isOwnerStaff: false });
@@ -512,7 +540,7 @@ function pushDirectDeps(overrides: Partial<ForgejoPushDeps> = {}) {
     },
     ...overrides
   };
-  return { deps, submissions, standingCalls, headCalls };
+  return { deps, submissions, standingCalls, headCalls, workflowChecks };
 }
 
 function pushBy(login: string, payload = forgejoPayload()): RepoPush {
@@ -568,14 +596,133 @@ Deno.test("handleForgejoPush creates a push-direct submission for the student's 
   );
 });
 
-Deno.test("handleForgejoPush leaves submissions to Forgejo Actions when the autograder is on", async () => {
-  const { client, inserts } = fakeSupabase(pushDirectTables({}, { has_autograder: true }));
-  const { deps, submissions, headCalls } = pushDirectDeps();
-  await handleForgejoPush(client, fromForgejoPush(forgejoPayload()), new Sentry.Scope(), deps);
-  assertEquals(recordedShas(inserts), [PARENT, HEAD]);
+Deno.test(
+  "handleForgejoPush leaves submissions to Forgejo Actions when the autograder is on and grade.yml exists",
+  async () => {
+    const { client, inserts } = fakeSupabase(pushDirectTables({}, { has_autograder: true }));
+    const { deps, submissions, headCalls, workflowChecks } = pushDirectDeps();
+    await handleForgejoPush(client, fromForgejoPush(forgejoPayload()), new Sentry.Scope(), deps);
+    assertEquals(workflowChecks, [`cs101/hw1-alex@${HEAD}`]);
+    assertEquals(recordedShas(inserts), [PARENT, HEAD]);
+    assertEquals(submissions, []);
+    assertEquals(headCalls, []);
+  }
+);
+
+Deno.test(
+  "handleForgejoPush falls back to push-direct when has_autograder is on and the repo was provisioned without grade.yml",
+  async () => {
+    const { client, inserts } = fakeSupabase(pushDirectTables({}, { has_autograder: true }));
+    const { deps, submissions, workflowChecks } = pushDirectDeps({
+      hasGradeWorkflow: (_config, repository, sha) => {
+        workflowChecks.push(`${repository}@${sha}`);
+        return Promise.resolve(false);
+      },
+      wasProvisionedWithGradeWorkflow: () => Promise.resolve(false)
+    });
+    const scope = new Sentry.Scope();
+    await handleForgejoPush(client, fromForgejoPush(forgejoPayload()), scope, deps);
+    assertEquals(workflowChecks, [`cs101/hw1-alex@${HEAD}`]);
+    assertEquals(recordedShas(inserts), [PARENT, HEAD]);
+    assertEquals(submissions.length, 1);
+    assertEquals(submissions[0].push.sha, HEAD);
+    assertEquals(scope.getScopeData().tags.push_direct_fallback, "missing_grade_workflow");
+  }
+);
+
+Deno.test(
+  "handleForgejoPush records a workflow error instead of falling back when grade.yml was removed from an autograded repo",
+  async () => {
+    const { client, inserts, upserts } = fakeSupabase(pushDirectTables({}, { has_autograder: true }));
+    const { deps, submissions } = pushDirectDeps({
+      hasGradeWorkflow: () => Promise.resolve(false),
+      wasProvisionedWithGradeWorkflow: () => Promise.resolve(true)
+    });
+    const scope = new Sentry.Scope();
+    const warnings = await captureConsole("warn", () =>
+      handleForgejoPush(client, fromForgejoPush(forgejoPayload()), scope, deps)
+    );
+    assertEquals(submissions, []);
+    assertEquals(scope.getScopeData().tags.skipped_reason, "grade_workflow_removed");
+    assertEquals(warnings.length, 1);
+    assertEquals(recordedShas(inserts), [PARENT, HEAD]);
+    assertEquals(upserts.length, 1);
+    assertEquals(upserts[0].table, "workflow_run_error");
+    assertEquals(upserts[0].row.run_number, 0);
+    assertEquals(upserts[0].row.run_attempt, 0);
+    assert(String(upserts[0].row.name).includes(".github/workflows/grade.yml"));
+  }
+);
+
+Deno.test("handleForgejoPush records a workflow error when grade.yml is removed in the pushed commit", async () => {
+  const payload = forgejoPayload();
+  payload.commits![0].removed = [".github/workflows/grade.yml"];
+  const { client, upserts } = fakeSupabase(pushDirectTables({}, { has_autograder: true }));
+  let originChecks = 0;
+  const { deps, submissions } = pushDirectDeps({
+    hasGradeWorkflow: () => Promise.resolve(false),
+    wasProvisionedWithGradeWorkflow: () => {
+      originChecks++;
+      return Promise.resolve(false);
+    }
+  });
+  const scope = new Sentry.Scope();
+  await captureConsole("warn", () => handleForgejoPush(client, fromForgejoPush(payload), scope, deps));
+  assertEquals(originChecks, 0);
   assertEquals(submissions, []);
-  assertEquals(headCalls, []);
+  assertEquals(scope.getScopeData().tags.skipped_reason, "grade_workflow_removed");
+  assertEquals(upserts.length, 1);
+  assertEquals(upserts[0].table, "workflow_run_error");
 });
+
+Deno.test(
+  "handleForgejoPush does not record a missing-workflow error when a multi-commit push removes and restores grade.yml",
+  async () => {
+    const payload = forgejoPayload();
+    payload.commits![1].removed = [".github/workflows/grade.yml"];
+    const { client, inserts, upserts } = fakeSupabase(pushDirectTables({}, { has_autograder: true }));
+    const { deps, submissions } = pushDirectDeps({
+      hasGradeWorkflow: () => Promise.resolve(true)
+    });
+    const scope = new Sentry.Scope();
+    await handleForgejoPush(client, fromForgejoPush(payload), scope, deps);
+    assertEquals(recordedShas(inserts), [PARENT, HEAD]);
+    assertEquals(submissions, []);
+    assertEquals(upserts, []);
+    assertEquals(scope.getScopeData().tags.skipped_reason, undefined);
+  }
+);
+
+Deno.test(
+  "handleForgejoPush preserves commit history and fails delivery when checking grade.yml fails transiently",
+  async () => {
+    const { client, inserts } = fakeSupabase(pushDirectTables({}, { has_autograder: true }));
+    const { deps, submissions } = pushDirectDeps({
+      hasGradeWorkflow: () => Promise.reject(new Error("Forgejo file read failed: 502 unrecognized response"))
+    });
+    const scope = new Sentry.Scope();
+    await assertRejects(
+      () => handleForgejoPush(client, fromForgejoPush(forgejoPayload()), scope, deps),
+      Error,
+      "Could not check .github/workflows/grade.yml"
+    );
+    assertEquals(recordedShas(inserts), [PARENT, HEAD]);
+    assertEquals(submissions, []);
+    assertEquals(scope.getScopeData().tags.grade_workflow_check_failed, "true");
+  }
+);
+
+Deno.test(
+  "handleForgejoPush skips the grade.yml probe for Pawtograder admin pushes when autograder is on",
+  async () => {
+    const { client, inserts } = fakeSupabase(pushDirectTables({}, { has_autograder: true }));
+    const { deps, submissions, workflowChecks } = pushDirectDeps();
+    await handleForgejoPush(client, pushBy("pawtograder-admin"), new Sentry.Scope(), deps);
+    assertEquals(workflowChecks, []);
+    assertEquals(recordedShas(inserts), [PARENT, HEAD]);
+    assertEquals(submissions, []);
+  }
+);
 
 Deno.test(
   "handleForgejoPush makes no submission for another branch, a pr-mode or a no-repository assignment",
@@ -709,4 +856,197 @@ Deno.test("handleForgejoPush fails after recording the history when the admin AP
   );
   assertEquals(recordedShas(inserts), [PARENT, HEAD]);
   assertEquals(submissions, []);
+});
+
+// ---- D-3: dropped-student enrollment guards -----------------------------------------------------
+
+Deno.test("handleForgejoPush rejects a dropped student's push-direct push (disabled user_roles)", async () => {
+  const t = pushDirectTables(
+    {},
+    {},
+    {
+      user_roles: [
+        {
+          id: 1,
+          user_id: "student-user",
+          class_id: 10,
+          private_profile_id: "student-profile",
+          role: "student",
+          disabled: true
+        }
+      ]
+    }
+  );
+  const { client, inserts } = fakeSupabase(t);
+  const { deps, submissions } = pushDirectDeps();
+  const scope = new Sentry.Scope();
+  await handleForgejoPush(client, fromForgejoPush(forgejoPayload()), scope, deps);
+  assertEquals(inserts, []);
+  assertEquals(submissions, []);
+  assertEquals(scope.getScopeData().tags.skipped_reason, "dropped_student_push");
+  assertEquals(scope.getScopeData().tags.enrollment_check_reason, "owner_inactive");
+});
+
+Deno.test("handleForgejoPush rejects a dropped student's push on an autograded assignment too", async () => {
+  const t = pushDirectTables(
+    {},
+    { has_autograder: true },
+    {
+      user_roles: [
+        {
+          id: 1,
+          user_id: "student-user",
+          class_id: 10,
+          private_profile_id: "student-profile",
+          role: "student",
+          disabled: true
+        }
+      ]
+    }
+  );
+  const { client, inserts } = fakeSupabase(t);
+  const { deps, submissions } = pushDirectDeps();
+  const scope = new Sentry.Scope();
+  await handleForgejoPush(client, fromForgejoPush(forgejoPayload()), scope, deps);
+  assertEquals(inserts, []);
+  assertEquals(submissions, []);
+  assertEquals(scope.getScopeData().tags.skipped_reason, "dropped_student_push");
+});
+
+Deno.test("handleForgejoPush rejects a push when the owner's user_roles row is missing", async () => {
+  const t = pushDirectTables({}, {}, { user_roles: [] });
+  const { client, inserts } = fakeSupabase(t);
+  const { deps, submissions } = pushDirectDeps();
+  const scope = new Sentry.Scope();
+  await handleForgejoPush(client, fromForgejoPush(forgejoPayload()), scope, deps);
+  assertEquals(inserts, []);
+  assertEquals(submissions, []);
+  assertEquals(scope.getScopeData().tags.skipped_reason, "dropped_student_push");
+});
+
+Deno.test("handleForgejoPush rejects a group repo push when all group members are dropped", async () => {
+  const t = pushDirectTables(
+    { profile_id: null, assignment_group_id: 55 },
+    { repo_mode: "group" },
+    {
+      assignment_groups_members: [
+        { assignment_group_id: 55, profile_id: "p1" },
+        { assignment_group_id: 55, profile_id: "p2" }
+      ],
+      user_roles: [
+        { id: 1, user_id: "u1", class_id: 10, private_profile_id: "p1", role: "student", disabled: true },
+        { id: 2, user_id: "u2", class_id: 10, private_profile_id: "p2", role: "student", disabled: true }
+      ]
+    }
+  );
+  const { client, inserts } = fakeSupabase(t);
+  const { deps, submissions } = pushDirectDeps();
+  const scope = new Sentry.Scope();
+  await handleForgejoPush(client, fromForgejoPush(forgejoPayload()), scope, deps);
+  assertEquals(inserts, []);
+  assertEquals(submissions, []);
+  assertEquals(scope.getScopeData().tags.skipped_reason, "dropped_student_push");
+  assertEquals(scope.getScopeData().tags.enrollment_check_reason, "no_active_group_members");
+});
+
+Deno.test(
+  "handleForgejoPush allows a group repo push from an active member when another member is dropped",
+  async () => {
+    const t = pushDirectTables(
+      { profile_id: null, assignment_group_id: 55 },
+      { repo_mode: "group" },
+      {
+        assignment_groups_members: [
+          { assignment_group_id: 55, profile_id: "p1" },
+          { assignment_group_id: 55, profile_id: "p2" }
+        ],
+        user_roles: [
+          { id: 1, user_id: "u1", class_id: 10, private_profile_id: "p1", role: "student", disabled: false },
+          { id: 2, user_id: "u2", class_id: 10, private_profile_id: "p2", role: "student", disabled: true }
+        ],
+        git_accounts: [
+          { user_id: "u1", provider: "forgejo", instance_url: FORGEJO_URL, login: "alex" },
+          { user_id: "u2", provider: "forgejo", instance_url: FORGEJO_URL, login: "dropped-partner" }
+        ]
+      }
+    );
+    const { client, inserts } = fakeSupabase(t);
+    const { deps, submissions } = pushDirectDeps();
+    await handleForgejoPush(client, pushBy("alex"), new Sentry.Scope(), deps);
+    assertEquals(recordedShas(inserts), [PARENT, HEAD]);
+    assertEquals(submissions.length, 1);
+
+    // Pushing as the dropped member to the same group repo is rejected.
+    const t2 = pushDirectTables(
+      { profile_id: null, assignment_group_id: 55 },
+      { repo_mode: "group" },
+      {
+        assignment_groups_members: t.assignment_groups_members,
+        user_roles: t.user_roles,
+        git_accounts: t.git_accounts
+      }
+    );
+    const second = fakeSupabase(t2);
+    const secondDeps = pushDirectDeps();
+    const droppedScope = new Sentry.Scope();
+    await handleForgejoPush(second.client, pushBy("dropped-partner"), droppedScope, secondDeps.deps);
+    assertEquals(second.inserts, []);
+    assertEquals(secondDeps.submissions, []);
+    assertEquals(droppedScope.getScopeData().tags.skipped_reason, "dropped_student_push");
+    assertEquals(droppedScope.getScopeData().tags.enrollment_check_reason, "pusher_inactive");
+  }
+);
+
+Deno.test("handleForgejoPush allows a staff test repo push when the staff role is active", async () => {
+  const t = pushDirectTables(
+    { profile_id: "prof-lee-profile" },
+    {},
+    {
+      user_roles: [
+        {
+          id: 9,
+          user_id: "prof-user",
+          class_id: 10,
+          private_profile_id: "prof-lee-profile",
+          role: "instructor",
+          disabled: false
+        }
+      ],
+      git_accounts: [{ user_id: "prof-user", provider: "forgejo", instance_url: FORGEJO_URL, login: "prof-lee" }]
+    }
+  );
+  const { client, inserts } = fakeSupabase(t);
+  const { deps, submissions } = pushDirectDeps({
+    resolvePusherStanding: () => Promise.resolve({ isForeignStaff: false, isOwnerStaff: true })
+  });
+  await handleForgejoPush(client, pushBy("prof-lee"), new Sentry.Scope(), deps);
+  assertEquals(recordedShas(inserts), [PARENT, HEAD]);
+  assertEquals(submissions.length, 1);
+  assertEquals(submissions[0].opts.actorIsStaffOwner, true);
+});
+
+Deno.test("handleForgejoPush rejects a former group member who is still enrolled in the class", async () => {
+  const t = pushDirectTables(
+    { profile_id: null, assignment_group_id: 55 },
+    { repo_mode: "group" },
+    {
+      assignment_groups_members: [{ assignment_group_id: 55, profile_id: "p1" }],
+      user_roles: [
+        { id: 1, user_id: "u1", class_id: 10, private_profile_id: "p1", role: "student", disabled: false },
+        { id: 2, user_id: "u2", class_id: 10, private_profile_id: "p2", role: "student", disabled: false }
+      ],
+      git_accounts: [
+        { user_id: "u1", provider: "forgejo", instance_url: FORGEJO_URL, login: "alex" },
+        { user_id: "u2", provider: "forgejo", instance_url: FORGEJO_URL, login: "former-member" }
+      ]
+    }
+  );
+  const { client, inserts } = fakeSupabase(t);
+  const { deps, submissions } = pushDirectDeps();
+  const scope = new Sentry.Scope();
+  await handleForgejoPush(client, pushBy("former-member"), scope, deps);
+  assertEquals(inserts, []);
+  assertEquals(submissions, []);
+  assertEquals(scope.getScopeData().tags.skipped_reason, "dropped_student_push");
+  assertEquals(scope.getScopeData().tags.enrollment_check_reason, "pusher_not_in_group");
 });

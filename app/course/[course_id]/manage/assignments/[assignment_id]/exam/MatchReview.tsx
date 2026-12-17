@@ -190,14 +190,20 @@ export default function MatchReview({
       update = asShown(update, "matched_profile_id", row.matched_profile_id);
       const { data, error } = await update.select("id");
       if (error) {
-        toaster.error({ title: "Update failed", description: error.message });
+        toaster.error({
+          title: "Update failed",
+          description: getUserFacingErrorMessage(error, { role: errorRole })
+        });
+        // A refusal (e.g. another staff member started finalizing) means the batch status may have moved on.
+        await load();
+        await onBatchChanged();
         return;
       }
       if (!data?.length) toaster.error({ title: "This exam changed while you were choosing. Check it again." });
       setPendingAck((p) => (p?.id === id ? null : p));
       await load();
     },
-    [rows, load]
+    [rows, load, onBatchChanged, errorRole]
   );
 
   // One searchable option list for every row, sorted the way the roster is (#1270).
@@ -296,13 +302,18 @@ export default function MatchReview({
       const { data, error } = await update.select("id");
       if (acknowledged) closePrompt(id);
       if (error) {
-        toaster.error({ title: "Confirm failed", description: error.message });
+        toaster.error({
+          title: "Confirm failed",
+          description: getUserFacingErrorMessage(error, { role: errorRole })
+        });
+        await load();
+        await onBatchChanged();
         return;
       }
       if (!data?.length) toaster.error({ title: "This exam's match changed. Check it again before confirming." });
       await load();
     },
-    [rows, load, needsAcknowledgment, closePrompt]
+    [rows, load, onBatchChanged, needsAcknowledgment, closePrompt, errorRole]
   );
 
   const viewScan = useCallback(async (row: Scanned) => {
@@ -348,13 +359,18 @@ export default function MatchReview({
       update = asShown(update, "matched_profile_id", row.matched_profile_id);
       const { data, error } = await update.select("id");
       if (error) {
-        toaster.error({ title: "Skip failed", description: error.message });
+        toaster.error({
+          title: "Skip failed",
+          description: getUserFacingErrorMessage(error, { role: errorRole })
+        });
+        await load();
+        await onBatchChanged();
         return;
       }
       if (!data?.length) toaster.error({ title: "This exam changed before it was skipped. Check it again." });
       await load();
     },
-    [rows, load]
+    [rows, load, onBatchChanged, errorRole]
   );
 
   const createSubmissions = useCallback(async () => {

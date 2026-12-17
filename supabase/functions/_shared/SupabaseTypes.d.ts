@@ -4667,6 +4667,7 @@ export type Database = {
       };
       forgejo_repo_tokens: {
         Row: {
+          first_revoked_at: string | null;
           id: number;
           instance_url: string;
           recorded_at: string;
@@ -4676,6 +4677,7 @@ export type Database = {
           user_id: string;
         };
         Insert: {
+          first_revoked_at?: string | null;
           id?: never;
           instance_url: string;
           recorded_at?: string;
@@ -4685,6 +4687,7 @@ export type Database = {
           user_id: string;
         };
         Update: {
+          first_revoked_at?: string | null;
           id?: never;
           instance_url?: string;
           recorded_at?: string;
@@ -14913,6 +14916,10 @@ export type Database = {
           p_id: number;
           p_profile_id: string;
         };
+        Returns: undefined;
+      };
+      finish_forgejo_repo_token_revocation: {
+        Args: { p_claim_id: number; p_id: number };
         Returns: undefined;
       };
       finish_help_request: {

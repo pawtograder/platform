@@ -32,8 +32,8 @@ export async function retryAutograderSync(target: SyncTarget): Promise<void> {
 }
 
 /**
- * Existing Forgejo student repositories keep their own grade.yml, so a handout change does not
- * reach them. Warns when the sync reports any.
+ * Existing Forgejo student repositories cannot yet receive handout syncs, so a toggle on the
+ * handout does not add or remove grade.yml in them. Warns when the sync reports any.
  */
 export function toastForgejoRepositoriesUnchanged(count: number | null | undefined, hasAutograder: boolean): void {
   if (!count || count <= 0) return;
@@ -42,11 +42,15 @@ export function toastForgejoRepositoriesUnchanged(count: number | null | undefin
       count === 1 ? "has" : "have"
     } the previous setup`,
     description: hasAutograder
-      ? "The handout repository was updated, but Forgejo repositories created before now keep their " +
-        "own copy of grade.yml, so pushes to them are still not graded. Only repositories created " +
-        "from now on get the autograder."
-      : "The handout repository was updated, but Forgejo repositories created before now keep their " +
-        "live grade.yml, so pushes to them still start a grading run.",
+      ? "The handout repository now has grade.yml, which newly created student repositories will " +
+        "receive. Because Forgejo cannot yet sync handout changes into existing repositories, any " +
+        "existing repository created without grade.yml still lacks it and will create submissions " +
+        "for manual grading on push instead of running the autograder."
+      : "The grading workflow was removed from the handout repository for newly created student " +
+        "repositories. Because Forgejo cannot yet sync handout changes into existing repositories, " +
+        "any existing repository that already has grade.yml keeps it: pushes to it create " +
+        "submissions directly, though Forgejo Actions will still run and fail until grade.yml is " +
+        "removed.",
     type: "warning"
   });
 }

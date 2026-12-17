@@ -167,6 +167,7 @@ test.describe("An end-to-end grading workflow self-review to grading", () => {
     await expect(page.getByRole("heading", { name: /Upcoming Assignments|Assignment Grading Overview/ })).toBeVisible();
     await page.locator("#primary-nav").getByRole("link").filter({ hasText: "Assignments" }).click();
     await page.waitForURL("**/assignments");
+    await expect(page.getByRole("heading", { name: "Assignments", exact: true })).toBeVisible();
     await page.goto(`/course/${course.id}/assignments/${assignment!.id}`);
 
     await expect(page.getByText(/Self Review Notice|Self Review Now Due/)).toBeVisible();
@@ -394,6 +395,11 @@ test.describe("An end-to-end grading workflow self-review to grading", () => {
     await page.waitForURL("**/assignments");
     await page.getByRole("link", { name: assignment!.title, exact: true }).click();
     await page.getByRole("link", { name: "1", exact: true }).click();
+    // Wait for the default Grade tab redirect to finish committing before clicking
+    // Autograder Detail; clicking mid-transition on WebKit can update the URL to /results
+    // while leaving the /grade segment rendered.
+    await expect(page).toHaveURL(/\/submissions\/\d+\/grade(?:\?.*)?$/);
+    await expect(page.getByRole("heading", { name: "Hand grading" })).toBeVisible();
 
     // Released submissions now default students to the Grade tab; switch to the autograder
     // detail (results) view that this test exercises.

@@ -127,10 +127,17 @@ Deno.test("disable: a handout without grade.yml is left alone", async () => {
 
 type Sharer = {
   id: number;
+  class_id?: number;
   has_autograder: boolean | null;
   submission_mode: string | null;
   repo_mode: string;
   template_repo: string;
+};
+
+type FakeSupabaseExtras = {
+  staffProfileIds?: string[];
+  staffRepoCount?: number;
+  staffRolesError?: { message: string } | null;
 };
 
 function fakeSupabase(
@@ -138,7 +145,8 @@ function fakeSupabase(
   repoCount = 0,
   repoCountError: { message: string } | null = null,
   failingWrite: string | null = null,
-  hashes: Record<number, string | null> = {}
+  hashes: Record<number, string | null> = {},
+  extras: FakeSupabaseExtras = {}
 ) {
   const writes: { table: string; values: Record<string, unknown>; filters: string[] }[] = [];
   const hooks: { onWrite?: (table: string, values: Record<string, unknown>) => void } = {};
@@ -148,15 +156,30 @@ function fakeSupabase(
       return {
         select(columns: string) {
           reads.push(`${table}: ${columns}`);
-          const result =
-            table === "repositories"
-              ? { data: null, count: repoCountError ? null : repoCount, error: repoCountError }
-              : { data: sharers, count: null, error: null };
+          let filteredByProfileId = false;
           const chain: Record<string, unknown> = {
-            then: (done: (r: unknown) => void) => done(result)
+            then: (done: (r: unknown) => void) => {
+              if (table === "repositories") {
+                const count = filteredByProfileId ? (extras.staffRepoCount ?? 0) : repoCount;
+                done({ data: null, count: repoCountError ? null : count, error: repoCountError });
+                return;
+              }
+              if (table === "user_roles") {
+                done({
+                  data: extras.staffRolesError
+                    ? null
+                    : (extras.staffProfileIds ?? []).map((private_profile_id) => ({ private_profile_id })),
+                  count: null,
+                  error: extras.staffRolesError ?? null
+                });
+                return;
+              }
+              done({ data: sharers, count: null, error: null });
+            }
           };
           for (const op of ["eq", "neq", "ilike", "in"]) {
             chain[op] = (column: string, value: unknown) => {
+              if (op === "in" && column === "profile_id") filteredByProfileId = true;
               reads.push(`${op} ${column} ${Array.isArray(value) ? value.join(",") : value}`);
               return chain;
             };
@@ -571,4 +594,37 @@ Deno.test("sync: a disable whose commit response was lost still warns about exis
   assertEquals(result.has_autograder, false);
   assertEquals(result.record_error, undefined);
   assertEquals(result.existing_repositories_unchanged, 5);
+});
+
+Deno.test("sync: staff test repositories are excluded from the unchanged student repository count", async () => {
+  // Only the instructor's own test repository exists: reported student repo count must be 0.
+  const onlyStaff = fakeSupabase([], 1, null, null, {}, { staffProfileIds: ["staff-profile-1"], staffRepoCount: 1 });
+  const resultOnlyStaff = await syncForgejoAssignmentWorkflow(
+    onlyStaff.client,
+    config,
+    assignment,
+    true,
+    server,
+    stubRepo({}).ops
+  );
+  assertEquals(resultOnlyStaff.existing_repositories_unchanged, 0);
+
+  // 1 staff test repo + 3 student repos = 4 total rows -> reports 3 student repos.
+  const mixed = fakeSupabase([], 4, null, null, {}, { staffProfileIds: ["staff-profile-1"], staffRepoCount: 1 });
+  const resultMixed = await syncForgejoAssignmentWorkflow(
+    mixed.client,
+    config,
+    assignment,
+    true,
+    server,
+    stubRepo({}).ops
+  );
+  assertEquals(resultMixed.existing_repositories_unchanged, 3);
+});
+
+Deno.test("sync: a failed staff role lookup fails before the handout is modified", async () => {
+  const { client, writes } = fakeSupabase([], 2, null, null, {}, { staffRolesError: { message: "roles failed" } });
+  const { ops, changes } = stubRepo({});
+  await assertRejects(() => syncForgejoAssignmentWorkflow(client, config, assignment, true, server, ops));
+  assertEquals([writes, changes], [[], []]);
 });
