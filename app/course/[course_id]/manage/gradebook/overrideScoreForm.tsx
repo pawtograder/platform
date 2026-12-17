@@ -13,6 +13,8 @@ import { Box, Button, HStack, Heading, Input, Link, Separator, Text, VStack } fr
 import { useEffect } from "react";
 import { useForm } from "react-hook-form";
 
+const CONVERT_MISSING_TO_ZERO_NOTE = "Missing value converted to 0";
+
 export function OverrideScoreForm({
   studentGradebookColumn,
   onSuccess,
@@ -36,7 +38,7 @@ export function OverrideScoreForm({
     setFocus,
     handleSubmit,
     watch,
-    formState: { errors, isSubmitting }
+    formState: { errors, isSubmitting, dirtyFields }
   } = useForm<Partial<GradebookColumnStudent>>({
     defaultValues: {
       is_droppable: studentGradebookColumn.is_droppable,
@@ -44,7 +46,7 @@ export function OverrideScoreForm({
       is_missing: studentGradebookColumn.is_missing,
       score_override: studentGradebookColumn.score_override ?? undefined,
       score: studentGradebookColumn.score ?? undefined,
-      score_override_note: studentGradebookColumn.score_override_note ?? undefined
+      score_override_note: studentGradebookColumn.score_override_note ?? ""
     }
   });
 
@@ -99,17 +101,54 @@ export function OverrideScoreForm({
 
     if (values.is_droppable !== undefined) updatePayload.is_droppable = values.is_droppable;
     if (values.is_excused !== undefined) updatePayload.is_excused = values.is_excused;
-    if (values.score_override_note !== undefined) updatePayload.score_override_note = values.score_override_note;
+
+    const effectiveMissing =
+      values.is_missing !== undefined ? (forceMissingOff ? false : values.is_missing) : undefined;
+    const effectiveScore =
+      values.score !== undefined ? (values.is_missing && !forceMissingOff ? null : normalizedScore) : undefined;
+
+    if (isAutoCalculated) {
+      if (!hasActualOverride) {
+        // Clearing score_override leaves no override, so clear any override note too.
+        updatePayload.score_override_note = null;
+      } else {
+        const trimmedNote = typeof values.score_override_note === "string" ? values.score_override_note.trim() : "";
+        if (dirtyFields.score_override_note) {
+          updatePayload.score_override_note = trimmedNote.length > 0 ? trimmedNote : null;
+        } else if (
+          trimmedNote === CONVERT_MISSING_TO_ZERO_NOTE &&
+          (dirtyFields.score_override || normalizedOverride !== 0)
+        ) {
+          // Drop the auto-generated Convert Missing to 0 note when replacing the 0 override
+          // unless the staff member explicitly edited the note.
+          updatePayload.score_override_note = null;
+        } else {
+          updatePayload.score_override_note = trimmedNote.length > 0 ? trimmedNote : null;
+        }
+      }
+    } else {
+      // Manual columns have no override note input; clear any stale note (including a concurrent
+      // "Missing value converted to 0" write) whenever the score changes, is cleared/missing, or is
+      // non-zero with the auto-generated note still attached.
+      if (
+        dirtyFields.score ||
+        effectiveMissing === true ||
+        !hasActualScore ||
+        (studentGradebookColumn.score_override_note === CONVERT_MISSING_TO_ZERO_NOTE && effectiveScore !== 0)
+      ) {
+        updatePayload.score_override_note = null;
+      }
+    }
 
     // Only include score/score_override/is_missing when explicitly set
-    if (values.score !== undefined) {
-      updatePayload.score = values.is_missing && !forceMissingOff ? null : normalizedScore;
+    if (effectiveScore !== undefined) {
+      updatePayload.score = effectiveScore;
     }
     if (values.score_override !== undefined) {
       updatePayload.score_override = normalizedOverride;
     }
-    if (values.is_missing !== undefined) {
-      updatePayload.is_missing = forceMissingOff ? false : values.is_missing;
+    if (effectiveMissing !== undefined) {
+      updatePayload.is_missing = effectiveMissing;
     }
 
     await save(updatePayload);
@@ -219,7 +258,13 @@ export function OverrideScoreForm({
             {showWarning ? "Override" : "Update"}
           </Button>
           {showWarning && (
-            <Button size="xs" colorPalette="orange" variant="surface" onClick={() => save({ score_override: null })}>
+            <Button
+              size="xs"
+              colorPalette="orange"
+              variant="surface"
+              disabled={isSubmitting}
+              onClick={() => save({ score_override: null, score_override_note: null })}
+            >
               Reset
             </Button>
           )}
