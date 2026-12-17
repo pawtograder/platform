@@ -2429,12 +2429,18 @@ export function RubricSidebar({ rubricId }: { rubricId: number }) {
     );
   }
 
+  const isStudentPrairieTestExam = !isGrader && activeAssignmentReview?.deadline_source === "prairietest";
+  const displayRubricName =
+    isStudentPrairieTestExam && rubric.name.trim().toLowerCase() === "self-review rubric"
+      ? "Exam Checklist"
+      : rubric.name;
+
   return (
     <SubmissionAnswerKeysContext.Provider value={answerKeysByCriterionId}>
       <Box p={0} ml={0}>
         <VStack align="start" w="100%">
           <Text fontSize="lg" fontWeight="semibold">
-            {rubric.name}
+            {displayRubricName}
           </Text>
           {viewOnly && (
             <Text fontSize="sm" color="text.muted" mb={2}>
@@ -2442,7 +2448,7 @@ export function RubricSidebar({ rubricId }: { rubricId: number }) {
               see how this rubric was applied to grade your submission.
             </Text>
           )}
-          {activeAssignmentReview && (
+          {activeAssignmentReview && !isStudentPrairieTestExam && (
             <Box fontSize="sm" color="text.muted" mb={2}>
               {activeAssignmentReview.due_date && (
                 <Text>

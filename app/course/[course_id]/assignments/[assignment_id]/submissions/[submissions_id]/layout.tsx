@@ -1905,6 +1905,7 @@ function RubricView({
   const isGraderOrInstructor = useIsGraderOrInstructor();
   const activeReviewAssignmentId = useActiveReviewAssignmentId();
   const scrollRootRef = useRef<HTMLDivElement>(null);
+  const { exam: prairieTestExam } = useAssignmentPrairieTestExam(submission.assignment_id);
 
   const reviewAssignment = useReviewAssignment(activeReviewAssignmentId);
   const rubric = useRubricById(reviewAssignment?.rubric_id);
@@ -1925,10 +1926,18 @@ function RubricView({
   const showPerStudentGradingTotals =
     gradingReview?.per_student_grading_totals &&
     isNonEmptyPerStudentGradingTotals(gradingReview.per_student_grading_totals);
+  const isStudentPrairieTestExam =
+    !isGraderOrInstructor &&
+    Boolean(
+      prairieTestExam?.enabled &&
+        (reviewAssignment?.deadline_source === "prairietest" || rubric?.review_round === "self-review")
+    );
+  const hideAutograderResultsForExam =
+    isStudentPrairieTestExam && (assignment.has_autograder === false || assignment.repo_mode === "none");
   // An exam is graded question by question from the rubric, so it comes straight after the score
   // instead of after the tweak, release and automated check blocks, where it started below the
   // fold and a grader scrolled for every answer (#1268). Other assignments keep the order they had.
-  const rubricFirst = assignment.assignment_type === "exam";
+  const rubricFirst = assignment.assignment_type === "exam" || isStudentPrairieTestExam;
 
   return (
     <Box
@@ -1958,32 +1967,81 @@ function RubricView({
           <Skeleton height="100px" />
         )}
         {!isGraderOrInstructor && activeReviewAssignmentId && reviewAssignment && (
-          <Box mb={2} p={2} borderWidth="1px" borderRadius="md" borderColor="border.default">
-            <Heading as="h2" size="md">
-              Review Task: {rubric?.name} ({rubric?.review_round})
-            </Heading>
-            {rubricPartsAdvice && <Text fontSize="sm">Only grading rubric part(s): {rubricPartsAdvice}</Text>}
-            <Text fontSize="sm">
-              Assigned to:{" "}
-              {reviewAssignment.assignee_profile_id ? (
-                <PersonName uid={reviewAssignment.assignee_profile_id} showAvatar={false} />
-              ) : (
-                "N/A"
-              )}
-            </Text>
-            <Text fontSize="sm" data-visual-test="transparent" data-visual-placeholder="review-status">
-              Due:{" "}
-              {reviewAssignment.due_date ? (
-                <TimeZoneAwareDate date={reviewAssignment.due_date} format="MMM d, h:mm a" />
-              ) : (
-                "N/A"
-              )}
-            </Text>
-            {reviewAssignment.release_date && (
-              <Text fontSize="sm">
-                Grading visible to student after:{" "}
-                <TimeZoneAwareDate date={reviewAssignment.release_date} format="MMM d, h:mm a" />
-              </Text>
+          <Box
+            mb={2}
+            p={3}
+            borderWidth="1px"
+            borderRadius="md"
+            borderColor={isStudentPrairieTestExam ? "border.info" : "border.default"}
+            bg={isStudentPrairieTestExam ? "bg.info" : undefined}
+            w="100%"
+          >
+            {isStudentPrairieTestExam ? (
+              <VStack align="start" gap={1.5}>
+                <Heading as="h2" size="md">
+                  Proctored CBTF Exam
+                </Heading>
+                <Text fontSize="sm">
+                  Review the files on the left and complete each required item in the exam checklist below. Click any
+                  line of code to add a line annotation, or apply checks directly in this panel.
+                </Text>
+                <Text fontSize="xs" color="fg.muted">
+                  Click <strong>Submit Exam</strong> when finished. Any annotations you save are also automatically
+                  recorded when your exam session ends.
+                </Text>
+                {rubricPartsAdvice && (
+                  <Text fontSize="xs" color="fg.muted">
+                    Exam section(s): {rubricPartsAdvice}
+                  </Text>
+                )}
+                <Text
+                  fontSize="xs"
+                  color="fg.muted"
+                  data-visual-test="transparent"
+                  data-visual-placeholder="review-status"
+                >
+                  Student:{" "}
+                  {reviewAssignment.assignee_profile_id ? (
+                    <PersonName uid={reviewAssignment.assignee_profile_id} showAvatar={false} />
+                  ) : (
+                    "N/A"
+                  )}
+                  {reviewAssignment.due_date ? (
+                    <>
+                      {" · "}Session ends: <TimeZoneAwareDate date={reviewAssignment.due_date} format="MMM d, h:mm a" />
+                    </>
+                  ) : null}
+                </Text>
+              </VStack>
+            ) : (
+              <>
+                <Heading as="h2" size="md">
+                  Review Task: {rubric?.name} ({rubric?.review_round})
+                </Heading>
+                {rubricPartsAdvice && <Text fontSize="sm">Only grading rubric part(s): {rubricPartsAdvice}</Text>}
+                <Text fontSize="sm">
+                  Assigned to:{" "}
+                  {reviewAssignment.assignee_profile_id ? (
+                    <PersonName uid={reviewAssignment.assignee_profile_id} showAvatar={false} />
+                  ) : (
+                    "N/A"
+                  )}
+                </Text>
+                <Text fontSize="sm" data-visual-test="transparent" data-visual-placeholder="review-status">
+                  Due:{" "}
+                  {reviewAssignment.due_date ? (
+                    <TimeZoneAwareDate date={reviewAssignment.due_date} format="MMM d, h:mm a" />
+                  ) : (
+                    "N/A"
+                  )}
+                </Text>
+                {reviewAssignment.release_date && (
+                  <Text fontSize="sm">
+                    Grading visible to student after:{" "}
+                    <TimeZoneAwareDate date={reviewAssignment.release_date} format="MMM d, h:mm a" />
+                  </Text>
+                )}
+              </>
             )}
           </Box>
         )}
@@ -2023,7 +2081,7 @@ function RubricView({
         <SubmissionReviewScoreTweak showSplitStudentTotals={Boolean(showPerStudentGradingTotals)} />
         {!activeReviewAssignmentId && !gradingReview && <UnGradedGradingSummary />}
         {isGraderOrInstructor && <ReviewActions />}
-        <TestResults />
+        {!hideAutograderResultsForExam && <TestResults />}
         <SubmissionRegradeRequestsPanel submissionId={submission.id} />
         {!rubricFirst && <ListOfRubricsInSidebar scrollRootRef={scrollRootRef} />}
         <Comments />
@@ -2635,13 +2693,15 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
             active review assignment's actions; for students also the deadlines and Finalize. */}
           <HStack gap={3} px={2} py={1} flexWrap="wrap" justifyContent="flex-end" alignItems="center">
             <SubmissionReviewToolbar />
-            {!isGraderOrInstructor && (
+            {!isGraderOrInstructor && !prairieTestExam?.enabled && (
               <Box fontSize="sm" data-testid="student-due-date">
                 <AssignmentDueDate assignment={assignment} showLateTokenButton={true} showDue={true} compact />
               </Box>
             )}
             {/* Finalizing acts on the active submission, so it is offered on that one only. */}
-            {!isGraderOrInstructor && isViewedSubmissionActive && <SelfReviewDueDateInformation variant="compact" />}
+            {!isGraderOrInstructor && !prairieTestExam?.enabled && isViewedSubmissionActive && (
+              <SelfReviewDueDateInformation variant="compact" />
+            )}
           </HStack>
         </Box>
         {isNoSubmissionAssignment && !isSurveySubPage ? (

@@ -73,14 +73,16 @@ function ReviewAssignmentStatus({ reviewAssignmentId }: { reviewAssignmentId: nu
     .filter(Boolean)
     .join(", ");
   if (!reviewAssignment) return null;
+  const isPrairieTest = reviewAssignment.deadline_source === "prairietest";
   return (
     <>
       {parts && <span>(on {parts})</span>}
       {reviewAssignment.completed_at ? (
-        <span>· completed</span>
+        <span>· {isPrairieTest ? "submitted" : "completed"}</span>
       ) : (
         <span data-visual-test="transparent" data-visual-placeholder="review-status">
-          · due <TimeZoneAwareDate date={reviewAssignment.due_date} format="MMM d, h:mm a" />
+          · {isPrairieTest ? "ends" : "due"}{" "}
+          <TimeZoneAwareDate date={reviewAssignment.due_date} format="MMM d, h:mm a" />
         </span>
       )}
     </>
@@ -350,11 +352,13 @@ function useAfterCompletion(completingSubmissionReviewId?: number) {
 function CompleteButtons({
   canGoToNext,
   isLoading,
-  onComplete
+  onComplete,
+  completeLabel = "Complete"
 }: {
   canGoToNext: boolean;
   isLoading: boolean;
   onComplete: (goToNext: boolean) => void;
+  completeLabel?: string;
 }) {
   return (
     <HStack gap={2} w="100%" flexWrap="wrap">
@@ -364,7 +368,7 @@ function CompleteButtons({
         loading={isLoading}
         onClick={() => onComplete(false)}
       >
-        Complete
+        {completeLabel}
       </Button>
       {canGoToNext && (
         <Button variant="solid" colorPalette="green" loading={isLoading} onClick={() => onComplete(true)}>
@@ -386,7 +390,8 @@ function CompleteReviewAssignmentDialog({
   isLoading,
   setIsLoading,
   canGoToNext,
-  onCompleted
+  onCompleted,
+  isPrairieTestExam = false
 }: {
   reviewAssignment: {
     id: number;
@@ -410,6 +415,7 @@ function CompleteReviewAssignmentDialog({
   isReleased: boolean;
   isLoading: boolean;
   setIsLoading: (loading: boolean) => void;
+  isPrairieTestExam?: boolean;
 }) {
   const { private_profile_id } = useClassProfiles();
   const { reviewAssignments } = useAssignmentController();
@@ -417,14 +423,16 @@ function CompleteReviewAssignmentDialog({
   return (
     <Popover.Content>
       <Popover.Header>
-        <Heading size="sm">Complete Review Assignment</Heading>
+        <Heading size="sm">{isPrairieTestExam ? "Submit Proctored Exam" : "Complete Review Assignment"}</Heading>
       </Popover.Header>
       <Popover.Body>
         <VStack alignItems="flex-start" gap={2}>
           {missing_required_checks.length > 0 && (
             <VStack alignItems="flex-start" gap={1}>
               <Text fontSize="sm" fontWeight="medium" color="fg.error">
-                Missing Required Checks ({missing_required_checks.length}):
+                {isPrairieTestExam
+                  ? `Missing Required Exam Items (${missing_required_checks.length}):`
+                  : `Missing Required Checks (${missing_required_checks.length}):`}
               </Text>
               <List.Root variant="plain">
                 {missing_required_checks.map((check) => (
@@ -443,7 +451,9 @@ function CompleteReviewAssignmentDialog({
           {missing_required_criteria.length > 0 && (
             <VStack alignItems="flex-start" gap={1}>
               <Text fontSize="sm" fontWeight="medium" color="fg.error">
-                Incomplete Required Criteria ({missing_required_criteria.length}):
+                {isPrairieTestExam
+                  ? `Incomplete Required Exam Sections (${missing_required_criteria.length}):`
+                  : `Incomplete Required Criteria (${missing_required_criteria.length}):`}
               </Text>
               <List.Root variant="plain">
                 {missing_required_criteria.map((item) => (
@@ -462,49 +472,63 @@ function CompleteReviewAssignmentDialog({
           )}
           {(missing_required_checks.length > 0 || missing_required_criteria.length > 0) && (
             <Text fontSize="sm" color="fg.error">
-              You must complete all required checks and criteria before marking this review assignment as complete.
+              {isPrairieTestExam
+                ? "Complete all required exam items above before submitting your exam."
+                : "You must complete all required checks and criteria before marking this review assignment as complete."}
             </Text>
           )}
           {missing_required_checks.length == 0 && missing_required_criteria.length == 0 && (
-            <CompleteButtons
-              canGoToNext={canGoToNext}
-              isLoading={isLoading}
-              onComplete={async (goToNext) => {
-                try {
-                  setIsLoading(true);
-                  if (isReleased) {
-                    toaster.warning({
-                      title: "Grade already released",
-                      description:
-                        "This grade is already released to students. You can still mark this review complete."
+            <>
+              {isPrairieTestExam && (
+                <Text fontSize="sm" color="fg.muted">
+                  Once submitted, your exam annotations will be locked for grading.
+                </Text>
+              )}
+              <CompleteButtons
+                canGoToNext={canGoToNext}
+                isLoading={isLoading}
+                completeLabel={isPrairieTestExam ? "Submit Exam" : "Complete"}
+                onComplete={async (goToNext) => {
+                  try {
+                    setIsLoading(true);
+                    if (isReleased) {
+                      toaster.warning({
+                        title: "Grade already released",
+                        description:
+                          "This grade is already released to students. You can still mark this review complete."
+                      });
+                    }
+                    await reviewAssignments.update(reviewAssignment.id, {
+                      completed_at: new Date().toISOString(),
+                      completed_by: private_profile_id
                     });
-                  }
-                  await reviewAssignments.update(reviewAssignment.id, {
-                    completed_at: new Date().toISOString(),
-                    completed_by: private_profile_id
-                  });
 
-                  toaster.success({
-                    title: "Review assignment marked as complete",
-                    description: "Your review assignment has been marked as complete."
-                  });
-                  onCompleted?.(goToNext);
-                } catch (error) {
-                  console.error("Error marking review assignment as complete", error);
-                  // Extract error message from Supabase error
-                  const errorMessage =
-                    error instanceof Error
-                      ? error.message
-                      : "An error occurred while marking the review assignment as complete. Please double-check that all required checks are completed and try again.";
-                  toaster.error({
-                    title: "Cannot complete review assignment",
-                    description: errorMessage
-                  });
-                } finally {
-                  setIsLoading(false);
-                }
-              }}
-            />
+                    toaster.success({
+                      title: isPrairieTestExam ? "Exam submitted" : "Review assignment marked as complete",
+                      description: isPrairieTestExam
+                        ? "Your exam annotations have been submitted and locked for grading."
+                        : "Your review assignment has been marked as complete."
+                    });
+                    onCompleted?.(goToNext);
+                  } catch (error) {
+                    console.error("Error marking review assignment as complete", error);
+                    // Extract error message from Supabase error
+                    const errorMessage =
+                      error instanceof Error
+                        ? error.message
+                        : isPrairieTestExam
+                          ? "Could not submit your exam. Please verify all required items are completed and try again."
+                          : "An error occurred while marking the review assignment as complete. Please double-check that all required checks are completed and try again.";
+                    toaster.error({
+                      title: isPrairieTestExam ? "Cannot submit exam" : "Cannot complete review assignment",
+                      description: errorMessage
+                    });
+                  } finally {
+                    setIsLoading(false);
+                  }
+                }}
+              />
+            </>
           )}
         </VStack>
       </Popover.Body>
@@ -517,8 +541,18 @@ function CompleteReviewAssignmentDialog({
  * Only checks the rubric parts assigned to the review assignment.
  */
 export function CompleteReviewAssignmentButton({ size = "md" }: { size?: "sm" | "md" } = {}) {
+  const isStudent = useIsStudent();
   const activeReviewAssignmentId = useActiveReviewAssignmentId();
   const reviewAssignment = useReviewAssignment(activeReviewAssignmentId);
+  const isPrairieTestExam = isStudent && reviewAssignment?.deadline_source === "prairietest";
+  const actionLabel = isPrairieTestExam ? "Submit Exam" : "Complete Review Assignment";
+  const completedLabel = isPrairieTestExam
+    ? reviewAssignment?.completion_source === "expired"
+      ? "Exam Ended (Saved)"
+      : reviewAssignment?.completion_source === "revoked"
+        ? "Exam Closed"
+        : "Exam Submitted"
+    : "Review Assignment Completed";
   // The optional lists are not consumed here — the dialog below renders only the required ones.
   const {
     missing_required_checks,
@@ -540,7 +574,7 @@ export function CompleteReviewAssignmentButton({ size = "md" }: { size?: "sm" | 
     // Render a loading state or disabled button if already completed
     return (
       <Button size={size} variant="surface" loading={!reviewAssignment?.completed_at}>
-        {reviewAssignment?.completed_at ? "Review Assignment Completed" : "Complete Review Assignment"}
+        {reviewAssignment?.completed_at ? completedLabel : actionLabel}
       </Button>
     );
   }
@@ -551,7 +585,7 @@ export function CompleteReviewAssignmentButton({ size = "md" }: { size?: "sm" | 
     return (
       <Tooltip content={unassignedAssignToStudentMessage(unassigned_assign_to_student_parts)}>
         <Button variant="surface" disabled>
-          Complete Review Assignment
+          {actionLabel}
         </Button>
       </Tooltip>
     );
@@ -565,7 +599,7 @@ export function CompleteReviewAssignmentButton({ size = "md" }: { size?: "sm" | 
     return (
       <Tooltip content="This submission has no students to grade (its assignment group is empty), so per-student checks cannot be verified. Add the group's member(s) back to the assignment group, or turn off per-student grading for the rubric part.">
         <Button size={size} variant="surface" disabled>
-          Complete Review Assignment
+          {actionLabel}
         </Button>
       </Tooltip>
     );
@@ -575,7 +609,7 @@ export function CompleteReviewAssignmentButton({ size = "md" }: { size?: "sm" | 
     <Popover.Root lazyMount>
       <Popover.Trigger asChild>
         <Button size={size} variant="solid" colorPalette="green">
-          Complete Review Assignment
+          {actionLabel}
         </Button>
       </Popover.Trigger>
       <Popover.Positioner>
@@ -588,6 +622,7 @@ export function CompleteReviewAssignmentButton({ size = "md" }: { size?: "sm" | 
           setIsLoading={setIsLoading}
           canGoToNext={canGoToNext}
           onCompleted={afterCompletion}
+          isPrairieTestExam={isPrairieTestExam}
         />
       </Popover.Positioner>
     </Popover.Root>
@@ -851,13 +886,15 @@ function ReviewAssignmentActions({ showsPicker }: { showsPicker: boolean }) {
   // A completed assignment has nothing left to complete, so its completion line shows whichever
   // review is on screen: a student reading their grading results still sees the self-review done.
   if (activeReviewAssignment && activeReviewAssignment.completed_at) {
+    const isPrairieTest = isStudent && activeReviewAssignment.deadline_source === "prairietest";
     if (isStudent) {
       return activeReviewAssignment.completed_by || activeReviewAssignment.completion_source ? (
         <CompletedReviewChip
-          rubricName={rubric?.name ?? "Review"}
+          rubricName={isPrairieTest ? "Exam" : (rubric?.name ?? "Review")}
           completedAt={activeReviewAssignment.completed_at}
           completedBy={activeReviewAssignment.completed_by}
           completionSource={activeReviewAssignment.completion_source}
+          isPrairieTestExam={isPrairieTest}
         />
       ) : null;
     }
@@ -896,12 +933,14 @@ function ReviewAssignmentActions({ showsPicker }: { showsPicker: boolean }) {
     return null;
   }
 
+  const isPrairieTestToolbar = isStudent && activeReviewAssignment?.deadline_source === "prairietest";
+
   return (
     <HStack gap={2} flexWrap="wrap" justifyContent="flex-end">
       {activeReviewAssignment && !showsPicker && (
         <Text fontSize="sm" display="inline-flex" gap={1} flexWrap="wrap" aria-label="Your review">
           <Text as="span" fontWeight="semibold">
-            {rubric?.name}
+            {isPrairieTestToolbar ? "Proctored Exam" : rubric?.name}
           </Text>
           <Text as="span" color="fg.muted" display="inline-flex" gap={1}>
             <ReviewAssignmentStatus reviewAssignmentId={activeReviewAssignment.id} />
@@ -923,12 +962,14 @@ function CompletedReviewChip({
   rubricName,
   completedAt,
   completedBy,
-  completionSource
+  completionSource,
+  isPrairieTestExam = false
 }: {
   rubricName: string;
   completedAt: string;
   completedBy: string | null;
   completionSource?: string | null;
+  isPrairieTestExam?: boolean;
 }) {
   const isExpired = completionSource === "expired";
   const isRevoked = completionSource === "revoked";
@@ -946,10 +987,16 @@ function CompletedReviewChip({
     </>
   );
   const label = isExpired
-    ? `${rubricName} expired (saved)`
+    ? isPrairieTestExam
+      ? "Exam ended (annotations saved)"
+      : `${rubricName} expired (saved)`
     : isRevoked
-      ? `${rubricName} closed`
-      : `${rubricName} completed`;
+      ? isPrairieTestExam
+        ? "Exam session closed"
+        : `${rubricName} closed`
+      : isPrairieTestExam
+        ? "Exam submitted"
+        : `${rubricName} completed`;
   return (
     <Tooltip
       content={
@@ -994,12 +1041,14 @@ function AssignedReviewHistory({ review_assignment_id }: { review_assignment_id:
     return <></>;
   }
   if (isStudent) {
+    const isPrairieTest = reviewAssignment.deadline_source === "prairietest";
     return (
       <CompletedReviewChip
-        rubricName={rubric.name}
+        rubricName={isPrairieTest ? "Exam" : rubric.name}
         completedAt={submissionReview.completed_at}
         completedBy={submissionReview.completed_by}
         completionSource={reviewAssignment.completion_source}
+        isPrairieTestExam={isPrairieTest}
       />
     );
   }
