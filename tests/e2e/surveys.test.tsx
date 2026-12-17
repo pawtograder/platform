@@ -106,7 +106,7 @@ test.describe("Surveys Page", () => {
     }
   };
 
-  test.beforeEach(async () => {
+  test.beforeAll(async () => {
     course = await createClass();
     const users = await createUsersInClass([
       { role: "student", class_id: course.id, name: "Survey Student A", useMagicLink: true },
@@ -115,6 +115,9 @@ test.describe("Surveys Page", () => {
       { role: "grader", class_id: course.id, name: "Survey Grader", useMagicLink: true }
     ]);
     [studentA, studentB, instructor, grader] = users;
+  });
+
+  test.beforeEach(async () => {
     await clearCourseSurveys();
   });
   test.afterEach(async ({ logMagicLinksOnFailure }) => {
@@ -122,7 +125,7 @@ test.describe("Surveys Page", () => {
   });
 
   test("student sees empty state when no surveys exist", async ({ page }) => {
-    await loginAsUser(page, studentA, course);
+    await loginAsUser(page, studentA, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/surveys`);
 
     await expect(page.getByRole("heading", { name: "No Surveys Available" })).toBeVisible();
@@ -136,7 +139,7 @@ test.describe("Surveys Page", () => {
       status: "published"
     });
 
-    await loginAsUser(page, studentA, course);
+    await loginAsUser(page, studentA, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/surveys`);
 
     await expect(page.getByRole("heading", { name: "Course Surveys" })).toBeVisible();
@@ -154,7 +157,7 @@ test.describe("Surveys Page", () => {
       status: "draft"
     });
 
-    await loginAsUser(page, studentA, course);
+    await loginAsUser(page, studentA, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/surveys`);
 
     await expect(page.getByRole("heading", { name: "No Surveys Available" })).toBeVisible();
@@ -169,7 +172,7 @@ test.describe("Surveys Page", () => {
       status: "closed"
     });
 
-    await loginAsUser(page, studentA, course);
+    await loginAsUser(page, studentA, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/surveys`);
 
     await expect(page.getByRole("heading", { name: "No Surveys Available" })).toBeVisible();
@@ -201,7 +204,7 @@ test.describe("Surveys Page", () => {
       throw new Error(`Failed to seed survey assignment: ${assignmentError.message}`);
     }
 
-    await loginAsUser(page, studentA, course);
+    await loginAsUser(page, studentA, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/surveys`);
 
     await expect(page.getByText("All Students Survey")).toBeVisible();
@@ -233,7 +236,7 @@ test.describe("Surveys Page", () => {
       throw new Error(`Failed to seed survey assignment: ${assignmentError.message}`);
     }
 
-    await loginAsUser(page, studentB, course);
+    await loginAsUser(page, studentB, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/surveys`);
 
     await expect(page.getByText("All Students Survey")).toBeVisible();
@@ -282,7 +285,7 @@ test.describe("Surveys Page", () => {
   });
 
   test("instructor can open create survey form from manage page", async ({ page }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/surveys`);
 
     await page
@@ -300,7 +303,7 @@ test.describe("Surveys Page", () => {
       status: "draft"
     });
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/surveys`);
 
     const row = page.getByRole("row", { name: new RegExp(draftTitle) }).first();
@@ -326,7 +329,7 @@ test.describe("Surveys Page", () => {
       status: "published"
     });
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
 
     // A draft has no responses yet, so its title still opens the editor.
     await page.goto(`/course/${course.id}/manage/surveys`);
@@ -345,7 +348,7 @@ test.describe("Surveys Page", () => {
   });
 
   test("student dashboard shows no active surveys when none exist", async ({ page }) => {
-    await loginAsUser(page, studentA, course);
+    await loginAsUser(page, studentA, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}`);
 
     await expect(page.getByRole("heading", { name: "Active Surveys" })).toBeVisible();
@@ -399,7 +402,7 @@ test.describe("Surveys Page", () => {
       updated_at: nowIso
     });
 
-    await loginAsUser(page, studentA, course);
+    await loginAsUser(page, studentA, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}`);
 
     const activeSurveysHeading = page.getByRole("heading", { name: "Active Surveys" });
@@ -423,7 +426,7 @@ test.describe("Surveys Page", () => {
   });
 
   test.skip("survey builder saves default JSON on create", async ({ page }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/surveys/new`);
 
     await page.getByRole("button", { name: "Open Visual Builder" }).click();
@@ -442,7 +445,7 @@ test.describe("Surveys Page", () => {
   });
 
   test("response editing checkbox is labeled and described", async ({ page }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/surveys/new`);
 
     const checkbox = page.getByRole("checkbox", { name: "Let students edit their responses after submitting" });
@@ -460,7 +463,7 @@ test.describe("Surveys Page", () => {
       status: "draft"
     });
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/surveys`);
 
     const row = page.getByRole("row", { name: new RegExp(draftTitle) }).first();
@@ -493,7 +496,7 @@ test.describe("Surveys Page", () => {
       status: "published"
     });
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/surveys`);
 
     const row = page.getByRole("row", { name: new RegExp(title) }).first();
@@ -526,7 +529,7 @@ test.describe("Surveys Page", () => {
       status: "closed"
     });
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/surveys`);
 
     await page.getByRole("link", { name: closedTitle }).click();
@@ -568,7 +571,7 @@ test.describe("Surveys Page", () => {
       throw new Error(`Failed to seed survey response: ${respError.message}`);
     }
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/surveys/${survey.survey_id}/responses`);
 
     await expect(page.getByRole("heading", { name: /Survey Responses/i })).toBeVisible();
@@ -605,7 +608,7 @@ test.describe("Surveys Page", () => {
       throw new Error(`Failed to seed survey response: ${respError.message}`);
     }
 
-    await loginAsUser(page, grader, course);
+    await loginAsUser(page, grader, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/surveys/${survey.survey_id}/responses`);
 
     await expect(page.getByRole("heading", { name: /Survey Responses/i })).toBeVisible();
@@ -632,7 +635,7 @@ test.describe("Surveys Page", () => {
       json: surveyJson
     });
 
-    await loginAsUser(page, studentA, course);
+    await loginAsUser(page, studentA, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/surveys`);
 
     // Open the survey from the student list
@@ -686,7 +689,7 @@ test.describe("Surveys Page", () => {
         }
       });
 
-      await loginAsUser(page, studentA, course);
+      await loginAsUser(page, studentA, course, true, { navigateTo: false });
       await page.goto(`/course/${course.id}/surveys/${survey.id}`);
       await page.getByRole("textbox", { name: "Question 1" }).fill("Answer before reload");
 
@@ -711,7 +714,7 @@ test.describe("Surveys Page", () => {
       json: { pages: [{ name: "page1", elements: [{ type: "text", name: "q1", title: "Question 1" }] }] }
     });
 
-    await loginAsUser(page, studentA, course);
+    await loginAsUser(page, studentA, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/surveys/${survey.id}`);
     await page.getByRole("textbox", { name: "Question 1" }).fill("Answer without completing");
     await expect
@@ -732,7 +735,7 @@ test.describe("Surveys Page", () => {
       json: { pages: [{ name: "page1", elements: [{ type: "text", name: "q1", title: "Question 1" }] }] }
     });
 
-    await loginAsUser(page, studentA, course);
+    await loginAsUser(page, studentA, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/surveys/${survey.id}`);
     await page.getByRole("textbox", { name: "Question 1" }).fill("Submitted answer");
     await page.getByRole("button", { name: "Complete" }).click();
@@ -798,7 +801,7 @@ test.describe("Surveys Page", () => {
       json: surveyJson
     });
 
-    await loginAsUser(page, studentA, course);
+    await loginAsUser(page, studentA, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/surveys/${survey.id}`);
 
     const questionHeading = page.getByRole("heading", { level: 2, name: /which reading order is correct/i });
@@ -869,7 +872,7 @@ test.describe("Surveys Page", () => {
     }
 
     // Student survey page
-    await loginAsUser(page, studentA, course);
+    await loginAsUser(page, studentA, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/surveys/${published.id}`);
     const studentSurvey = page.locator(".sd-root-modern");
     await expect(studentSurvey.getByRole("textbox", { name: "Question 1" })).toBeVisible();
@@ -878,7 +881,7 @@ test.describe("Surveys Page", () => {
 
     // Instructor's Student Preview from the survey form
     await page.context().clearCookies();
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/surveys/${draft.id}/edit`);
     await page.getByRole("button", { name: "Preview as Student" }).click();
     const preview = page.getByRole("dialog");
@@ -965,7 +968,7 @@ test.describe("Surveys Page", () => {
       throw new Error(`Failed to update new response submitted_at: ${newUpdateError.message}`);
     }
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/surveys/${survey.survey_id}/responses`);
 
     await page.getByRole("button", { name: /Filters/i }).click();
@@ -1004,7 +1007,7 @@ test.describe("Surveys Page", () => {
       submitted_at: "2025-02-01T00:00:00.000Z"
     });
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/surveys/${survey.survey_id}/responses`);
 
     await expect(page.getByRole("button", { name: /Export to CSV/i })).toBeVisible();
@@ -1038,7 +1041,7 @@ test.describe("Surveys Page", () => {
       submitted_at: "2025-02-01T00:00:00.000Z"
     });
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/surveys/${survey.survey_id}/responses`);
 
     await page.getByRole("button", { name: /Filters/i }).click();
@@ -1058,7 +1061,7 @@ test.describe("Surveys Page", () => {
       status: "published"
     });
 
-    await loginAsUser(page, grader, course);
+    await loginAsUser(page, grader, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/surveys`);
 
     await expect(page.getByRole("link", { name: /\+ Create New Survey/ })).not.toBeVisible();
@@ -1072,7 +1075,7 @@ test.describe("Surveys Page", () => {
   });
 
   test("visual builder supports multi-page, multi-question surveys", async ({ page }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/surveys/new`);
 
     await page.getByRole("button", { name: /Open Visual Builder/i }).click();
@@ -1130,7 +1133,7 @@ test.describe("Surveys Page", () => {
   });
 
   test("visual builder allows editing page name and choice text", async ({ page }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/surveys/new`);
 
     await page.getByRole("button", { name: /Open Visual Builder/i }).click();
@@ -1260,7 +1263,7 @@ test.describe("Survey autosave order", () => {
       page
     }) => {
       const survey = await seedOneQuestionSurvey(`Slow Autosave Survey (${slowAutosave})`, false);
-      await loginAsUser(page, student, course);
+      await loginAsUser(page, student, course, true, { navigateTo: false });
       const { writesInServerOrder, release } = await holdFirstResponseWrite(page, {
         abortFirst: slowAutosave === "fails"
       });
@@ -1282,7 +1285,7 @@ test.describe("Survey autosave order", () => {
     // Editing on, so RLS lets a late draft write through to the survey_response_no_unsubmit
     // trigger, which refuses it. The submission survives either way; the client must not send it.
     const survey = await seedOneQuestionSurvey("Complete Behind Autosave Survey", true);
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     const { writesInServerOrder, release } = await holdFirstResponseWrite(page);
 
     await queueAutosavesBehindHeldOne(page, survey.id, "Final answer");
@@ -1305,7 +1308,7 @@ test.describe("Survey autosave order", () => {
   test("Complete pressed inside the debounce sends only the submission, with the newest answer", async ({ page }) => {
     // Editing on, so a late write would go through instead of being refused.
     const survey = await seedOneQuestionSurvey("Complete Inside Debounce Survey", true);
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     const writes: { is_submitted: boolean; q1?: string }[] = [];
     page.on("request", (request) => {
       if (request.method() !== "POST" || !request.url().includes("/rest/v1/survey_responses")) return;

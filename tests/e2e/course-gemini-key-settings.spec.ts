@@ -137,7 +137,7 @@ test.describe("Course Settings: Gemini API key (#1126)", () => {
     page
   }) => {
     await setCourseFeature(course.id, GEMINI_KEY_FEATURE, true);
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openKeyPage(page, course.id);
     await expectStatus(page, "Enabled", "Not configured");
     await expect(page.getByText(/does not check it with Google and does not turn on AI grading/)).toBeVisible();
@@ -199,7 +199,7 @@ test.describe("Course Settings: Gemini API key (#1126)", () => {
     page
   }) => {
     await setCourseFeature(course.id, GEMINI_KEY_FEATURE, true);
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await recordLiveAnnouncements(page);
     await page.route(STATUS_RPC, (route) => route.abort("failed"));
     await openKeyPage(page, course.id);
@@ -224,7 +224,7 @@ test.describe("Course Settings: Gemini API key (#1126)", () => {
 
   test("a status read after a save that never answers ends in 'unavailable' with Retry", async ({ page }) => {
     await setCourseFeature(course.id, GEMINI_KEY_FEATURE, true);
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openKeyPage(page, course.id);
     await expectStatus(page, "Enabled", "Not configured");
 
@@ -250,7 +250,7 @@ test.describe("Course Settings: Gemini API key (#1126)", () => {
 
   test("a committed save whose response is lost is not shown as a success", async ({ page }) => {
     await setCourseFeature(course.id, GEMINI_KEY_FEATURE, true);
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openKeyPage(page, course.id);
 
     let committedStatus = -1;
@@ -281,7 +281,7 @@ test.describe("Course Settings: Gemini API key (#1126)", () => {
 
   test("a committed removal whose response is lost is not shown as a success", async ({ page }) => {
     await setCourseFeature(course.id, GEMINI_KEY_FEATURE, true);
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openKeyPage(page, course.id);
     await page.getByTestId("gemini-key-input").fill(syntheticKey());
     await page.getByTestId("gemini-key-save").click();
@@ -305,7 +305,7 @@ test.describe("Course Settings: Gemini API key (#1126)", () => {
 
   test("a committed save with an unrecognized response body is not shown as a success", async ({ page }) => {
     await setCourseFeature(course.id, GEMINI_KEY_FEATURE, true);
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openKeyPage(page, course.id);
 
     let committedStatus = -1;
@@ -333,7 +333,7 @@ test.describe("Course Settings: Gemini API key (#1126)", () => {
 
   test("backend rejections show fixed messages and keep the stored key", async ({ page }) => {
     await setCourseFeature(course.id, GEMINI_KEY_FEATURE, true);
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openKeyPage(page, course.id);
     const kept = syntheticKey();
     await page.getByTestId("gemini-key-input").fill(kept);
@@ -370,7 +370,7 @@ test.describe("Course Settings: Gemini API key (#1126)", () => {
     await createUserInClass({ role: "instructor", class_id: other.id, email: instructor.email });
     await setCourseFeature(course.id, GEMINI_KEY_FEATURE, true);
     await setCourseFeature(other.id, GEMINI_KEY_FEATURE, true);
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openKeyPage(page, course.id);
     await page.getByTestId("gemini-key-input").fill(syntheticKey());
     await page.getByTestId("gemini-key-save").click();
@@ -422,7 +422,7 @@ test.describe("Course Settings: Gemini API key (#1126)", () => {
     page.on("request", (r) => {
       if (/\/rpc\/(get|set|remove)_course_gemini_key/.test(r.url())) rpcCalls.push(r.url());
     });
-    await loginAsUser(page, grader, course);
+    await loginAsUser(page, grader, course, true, { navigateTo: false });
     await page.goto(keyPage(course.id));
     await expect(page.getByText("Access denied. This page is only available to instructors.")).toBeVisible();
     await expect(page.getByTestId("gemini-key-status")).toHaveCount(0);
@@ -430,14 +430,14 @@ test.describe("Course Settings: Gemini API key (#1126)", () => {
 
     const student = await createUserInClass({ role: "student", class_id: course.id });
     await page.context().clearCookies();
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     await page.goto(keyPage(course.id));
     await expect(page).not.toHaveURL(/gemini-api-key/);
   });
 
   test("the page has no axe violations and announces outcomes", async ({ page }) => {
     await setCourseFeature(course.id, GEMINI_KEY_FEATURE, true);
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openKeyPage(page, course.id);
     await expectStatus(page, "Enabled", "Not configured");
     const results = await new AxeBuilder({ page: page as unknown as PlaywrightCorePage })

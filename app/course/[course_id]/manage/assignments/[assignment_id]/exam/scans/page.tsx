@@ -4,7 +4,12 @@ import { ExamFeatureGate } from "../ExamFeatureGate";
 
 import { toaster } from "@/components/ui/toaster";
 import { uploadExamScanBatch } from "@/lib/exam/examClient";
-import { scanBatchStatus } from "@/lib/exam/scanBatchStatus";
+import {
+  canProcessScanBatch,
+  isIncompleteScanUpload,
+  scanBatchPollIntervalMs,
+  scanBatchStatus
+} from "@/lib/exam/scanBatchStatus";
 import { createClient } from "@/utils/supabase/client";
 import { Badge, Box, Button, Heading, HStack, Input, Spinner, Text, VStack } from "@chakra-ui/react";
 import NextLink from "next/link";
@@ -16,11 +21,8 @@ import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 type Batch = { id: number; status: string; total_pages: number; pages_per_exam: number; error: string | null };
 
-const POLL_MS = 4000;
-
-/** exam_scan_batches.error as lib/exam/examClient.ts writes it when pages failed to upload. */
 function isIncompleteUpload(b: Batch) {
-  return b.status === "error" && (b.error ?? "").startsWith("incomplete upload");
+  return isIncompleteScanUpload(b.status, b.error);
 }
 
 function isReviewableBatch(b: Batch) {
@@ -131,7 +133,8 @@ function ExamScansPageContent() {
       );
       // Keep one assignment-level active-submission snapshot shared by all MatchReview tables on
       // this page, awaited so the poll guard holds until the paginated lookup completes. Clear any
-      // stale lookup error once no batch needs duplicate checks so completed/incomplete pages stop polling.
+      // stale lookup error once no batch needs duplicate checks so completed/incomplete pages return
+      // to idle polling.
       if (loaded.some(needsDuplicateCheck)) {
         await loadActiveSubmissions();
       } else {
@@ -167,36 +170,44 @@ function ExamScansPageContent() {
     load();
   }, [load]);
 
-  // Poll while the worker is moving a batch on by itself. A hidden tab skips its ticks and catches
-  // up as soon as it is shown again.
-  // A tick is skipped while the previous poll is still out: if each request takes longer than
-  // POLL_MS, the next one would supersede it before it lands and nothing would ever update.
+  // Poll fast while the worker is moving a batch on by itself or recovering from a failed refresh,
+  // and at a slower background cadence while idle so side-by-side staff browsers stay in sync on
+  // concurrent Process/Retry/Create actions. Always refresh on tab visibility or window focus.
+  // A hidden tab skips its ticks and catches up as soon as it is shown again.
+  // A tick is skipped while a previous poll or local mutation is in flight: if each request takes
+  // longer than the poll interval, the next one would supersede it before it lands and nothing
+  // would ever update.
   const working = useMemo(() => batches.some((b) => scanBatchStatus(b.status).working), [batches]);
-  const hasReviewableBatches = useMemo(() => batches.some(isReviewableBatch), [batches]);
-  // A failed refresh is a reason to keep polling too. Otherwise the page can stop on a stale status
-  // it never re-reads: Create queues the work and moves the batch to finalizing, but if the reload
-  // after it fails, the page still shows review, polls nothing, and Create stays disabled (#1262).
-  // Also poll while batches are in review/error so cross-tab finalization updates both batch state
-  // and the shared active-submission snapshot together (avoiding false duplicate warnings if
-  // another staff member finalizes the same batch in another tab).
+  // A failed refresh (batch list, page counts, or shared active submissions lookup) is a reason to
+  // keep polling fast too. Otherwise the page can stop on a stale status it never re-reads: Create
+  // queues the work and moves the batch to finalizing, but if the reload after it fails, the page
+  // still shows review, polls slowly, and Create stays disabled (#1262).
+  // Idle batches (including review/error) still poll at IDLE_SCAN_POLL_MS and refresh on focus /
+  // visibility so cross-tab finalization updates both batch state and the shared active-submission
+  // snapshot together.
   const refreshFailed = refreshError !== null || activeSubmissionsError !== null;
+  const pollMs = scanBatchPollIntervalMs({ working, refreshFailed });
   const polling = useRef(false);
   useEffect(() => {
-    if (!examId || !(working || refreshFailed || hasReviewableBatches)) return;
+    if (!examId) return;
     const refreshIfVisible = () => {
-      if (document.visibilityState !== "visible" || polling.current) return;
+      if (document.visibilityState !== "visible" || polling.current || processingRef.current) {
+        return;
+      }
       polling.current = true;
       void loadBatches(examId).finally(() => {
         polling.current = false;
       });
     };
-    const t = setInterval(refreshIfVisible, POLL_MS);
+    const t = setInterval(refreshIfVisible, pollMs);
     document.addEventListener("visibilitychange", refreshIfVisible);
+    window.addEventListener("focus", refreshIfVisible);
     return () => {
       clearInterval(t);
       document.removeEventListener("visibilitychange", refreshIfVisible);
+      window.removeEventListener("focus", refreshIfVisible);
     };
-  }, [examId, working, refreshFailed, hasReviewableBatches, loadBatches]);
+  }, [examId, pollMs, loadBatches]);
 
   const onUpload = useCallback(async () => {
     if (!examId) return;
@@ -229,17 +240,31 @@ function ExamScansPageContent() {
       try {
         const supabase = createClient();
         const { error } = await supabase.rpc("enqueue_exam_process_batch", { p_batch_id: batchId });
-        if (error) toaster.error({ title: "Process failed", description: error.message });
-        else {
+        if (error) {
+          toaster.error({
+            title: "Process failed",
+            description: getUserFacingErrorMessage(error, { role: errorRole })
+          });
+        } else {
           toaster.success({ title: "Processing started" });
-          if (examId) await loadBatches(examId);
         }
+      } catch (e) {
+        toaster.error({
+          title: "Process failed",
+          description: getUserFacingErrorMessage(e, { role: errorRole })
+        });
       } finally {
-        processingRef.current = false;
-        setProcessingId(null);
+        try {
+          // Always reload even on refusal/error (e.g. another staff member already moved the batch
+          // to ocr, review, or completed) so the page reflects the current state instead of staying stale.
+          if (examId) await loadBatches(examId);
+        } finally {
+          processingRef.current = false;
+          setProcessingId(null);
+        }
       }
     },
-    [examId, loadBatches]
+    [examId, loadBatches, errorRole]
   );
 
   if (loading) return <Spinner />;
@@ -300,13 +325,15 @@ function ExamScansPageContent() {
                     {b.total_pages} pages · {b.pages_per_exam}/exam
                   </Text>
                 </HStack>
-                {/* An incomplete upload cannot be processed (the RPC refuses it); it has to be uploaded again. */}
-                {(b.status === "uploaded" || (b.status === "error" && !isIncompleteUpload(b))) && (
+                {/* An incomplete upload cannot be processed (the RPC refuses it); it has to be uploaded again.
+                    Also disable Process while a local upload is still persisting pages so a background refresh
+                    cannot let staff click Process on a half-uploaded batch. */}
+                {canProcessScanBatch(b.status, b.error) && (
                   <Button
                     size="xs"
                     onClick={() => process(b.id)}
                     loading={processingId === b.id}
-                    disabled={processingId !== null}
+                    disabled={processingId !== null || uploading}
                   >
                     {b.status === "error" ? "Retry processing" : "Process (OCR + match)"}
                   </Button>
