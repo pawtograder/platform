@@ -7,6 +7,7 @@ import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { useCourseController } from "@/hooks/useCourseController";
 import { useTableControllerTable } from "@/hooks/useTableControllerTable";
 import { rerunGrader } from "@/lib/edgeFunctions";
+import { buildRerunAutograderToast } from "@/lib/rerunAutograderToast";
 import TableController from "@/lib/TableController";
 import { useTimeZone } from "@/lib/TimeZoneProvider";
 import { createClient } from "@/utils/supabase/client";
@@ -944,7 +945,7 @@ function SubmissionGraderTable({ autograder_repo }: { autograder_repo: string })
               setRegrading(true);
               try {
                 const graderSha = manualSha.trim() || selectedCommit?.value || undefined;
-                await rerunGrader(
+                const result = await rerunGrader(
                   {
                     submission_ids: selectedRows,
                     class_id: course.id,
@@ -954,10 +955,7 @@ function SubmissionGraderTable({ autograder_repo }: { autograder_repo: string })
                   supabase
                 );
                 await tableController?.refetchAll();
-                toaster.success({
-                  title: "Regrading started",
-                  description: "This may take a while... Use the Workflow Runs page to view the complete status."
-                });
+                toaster.create(buildRerunAutograderToast(result));
               } catch (error) {
                 toaster.error({
                   title: "Error regrading",

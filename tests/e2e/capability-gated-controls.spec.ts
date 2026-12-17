@@ -180,7 +180,7 @@ test.describe("controls gated by capabilities", () => {
   }
 
   test("a grader sees their own grading assignments read-only, without the actions", async ({ page }) => {
-    await loginAsUser(page, grader, course);
+    await loginAsUser(page, grader, course, true, { navigateTo: false });
     await openReviewsTable(page);
     await expect(page.getByRole("link", { name: "Grading Assignments" }).first()).toBeVisible();
     await expect(page.getByRole("heading", { name: "Assignment Management" })).toHaveCount(0);
@@ -197,7 +197,7 @@ test.describe("controls gated by capabilities", () => {
   });
 
   test("a grader who opens Bulk Assign or Reassign is told they have no access", async ({ page }) => {
-    await loginAsUser(page, grader, course);
+    await loginAsUser(page, grader, course, true, { navigateTo: false });
     for (const subpage of ["bulk-assign", "reassign"]) {
       await gotoWithCapabilities(page, `${reviewsUrl()}/${subpage}`, NO_ACCESS);
       await expect(page, subpage).toHaveURL(new RegExp(`${reviewsUrl()}/${subpage}$`));
@@ -206,7 +206,7 @@ test.describe("controls gated by capabilities", () => {
   });
 
   test("an instructor sees the review-assignment actions as before", async ({ page }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openReviewsTable(page);
     // Every grading assignment, including the one assigned to the instructor.
     await expect(page.getByText(otherStudent.private_profile_name).first()).toBeVisible();
@@ -228,7 +228,7 @@ test.describe("controls gated by capabilities", () => {
   });
 
   test("a grader sees Manage Groups read-only", async ({ page }) => {
-    await loginAsUser(page, grader, course);
+    await loginAsUser(page, grader, course, true, { navigateTo: false });
     await openGroupsByGroup(page);
     await expect(page.getByRole("link", { name: "Manage Groups" }).first()).toBeVisible();
     await expect(page.getByRole("button", { name: "Export as CSV" }).first()).toBeVisible();
@@ -241,7 +241,7 @@ test.describe("controls gated by capabilities", () => {
   });
 
   test("an instructor can still change groups and publish", async ({ page }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openGroupsByGroup(page);
     for (const name of GROUP_ACTIONS) {
       await expect(page.getByRole("button", { name }).first(), name).toBeVisible();
@@ -273,7 +273,7 @@ test.describe("controls gated by capabilities", () => {
     expect(addError).toBeNull();
 
     try {
-      await loginAsUser(page, grader, course);
+      await loginAsUser(page, grader, course, true, { navigateTo: false });
       await openReviewsTable(page);
       for (const name of REVIEW_LINKS) {
         await expect(page.getByRole("link", { name }), name).toBeVisible();
@@ -360,7 +360,7 @@ test.describe("flashcard controls gated by manage_flashcards", () => {
   test("a grader without manage_flashcards can view decks through the nav without management controls", async ({
     page
   }) => {
-    await loginAsUser(page, graderWithout, course);
+    await loginAsUser(page, graderWithout, course, true, { navigateTo: false });
     await gotoWhenCapabilitiesLoaded(
       page,
       course.id,
@@ -381,7 +381,7 @@ test.describe("flashcard controls gated by manage_flashcards", () => {
   test("a grader without manage_flashcards does not see add, edit or delete card controls on the deck page", async ({
     page
   }) => {
-    await loginAsUser(page, graderWithout, course);
+    await loginAsUser(page, graderWithout, course, true, { navigateTo: false });
     await gotoWhenCapabilitiesLoaded(
       page,
       course.id,
@@ -398,7 +398,7 @@ test.describe("flashcard controls gated by manage_flashcards", () => {
   });
 
   test("a default grader with manage_flashcards sees the deck and card controls", async ({ page }) => {
-    await loginAsUser(page, plainGrader, course);
+    await loginAsUser(page, plainGrader, course, true, { navigateTo: false });
     await gotoWhenCapabilitiesLoaded(
       page,
       course.id,
@@ -496,7 +496,7 @@ test.describe("survey controls gated by manage_surveys", () => {
   });
 
   test("a grader without manage_surveys does not see Create New Survey or Manage Series", async ({ page }) => {
-    await loginAsUser(page, graderWithout, course);
+    await loginAsUser(page, graderWithout, course, true, { navigateTo: false });
     const capabilities = page.waitForResponse((r) => r.url().includes("/rpc/user_class_capabilities") && r.ok());
     await gotoCourseUrlWhenHeadingVisible(page, `/course/${course.id}/manage/surveys`, "Manage Surveys");
     await capabilities;
@@ -508,7 +508,7 @@ test.describe("survey controls gated by manage_surveys", () => {
   });
 
   test("a default grader is redirected from the new-survey and edit pages", async ({ page }) => {
-    await loginAsUser(page, plainGrader, course);
+    await loginAsUser(page, plainGrader, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/surveys/new`);
     await expect(page).toHaveURL(new RegExp(`/course/${course.id}/manage/surveys/?$`));
 
@@ -519,7 +519,7 @@ test.describe("survey controls gated by manage_surveys", () => {
   test("a custom-role grader without manage_surveys is redirected from the new-survey and edit pages", async ({
     page
   }) => {
-    await loginAsUser(page, graderWithout, course);
+    await loginAsUser(page, graderWithout, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/surveys/new`);
     await expect(page).toHaveURL(new RegExp(`/course/${course.id}/manage/surveys/?$`));
 
@@ -528,7 +528,7 @@ test.describe("survey controls gated by manage_surveys", () => {
   });
 
   test("a grader with manage_surveys can open the new-survey and edit pages", async ({ page }) => {
-    await loginAsUser(page, graderWith, course);
+    await loginAsUser(page, graderWith, course, true, { navigateTo: false });
     const capabilities = page.waitForResponse((r) => r.url().includes("/rpc/user_class_capabilities") && r.ok());
     await page.goto(`/course/${course.id}/manage/surveys/new`);
     await capabilities;
@@ -594,7 +594,7 @@ test.describe("poll controls gated by run_polls", () => {
   });
 
   test("a grader without run_polls does not see Create Poll or Open/Delete actions", async ({ page }) => {
-    await loginAsUser(page, graderWithout, course);
+    await loginAsUser(page, graderWithout, course, true, { navigateTo: false });
     const capabilities = page.waitForResponse((r) => r.url().includes("/rpc/user_class_capabilities") && r.ok());
     await gotoCourseUrlWhenHeadingVisible(page, `/course/${course.id}/manage/polls`, "Manage Polls");
     await capabilities;
@@ -609,7 +609,7 @@ test.describe("poll controls gated by run_polls", () => {
   });
 
   test("a grader without run_polls does not see Start/Stop and is redirected from new poll", async ({ page }) => {
-    await loginAsUser(page, graderWithout, course);
+    await loginAsUser(page, graderWithout, course, true, { navigateTo: false });
     const capabilities = page.waitForResponse((r) => r.url().includes("/rpc/user_class_capabilities") && r.ok());
     await page.goto(`/course/${course.id}/manage/polls/${pollId}/responses`);
     await capabilities;
@@ -624,7 +624,7 @@ test.describe("poll controls gated by run_polls", () => {
   });
 
   test("a default grader with run_polls sees Start/Stop and can open the new-poll page", async ({ page }) => {
-    await loginAsUser(page, plainGrader, course);
+    await loginAsUser(page, plainGrader, course, true, { navigateTo: false });
     const capabilities = page.waitForResponse((r) => r.url().includes("/rpc/user_class_capabilities") && r.ok());
     await page.goto(`/course/${course.id}/manage/polls/${pollId}/responses`);
     await capabilities;
@@ -786,7 +786,7 @@ test.describe("office hours controls gated by help_students and manage_office_ho
   }
 
   test("a grader without help_students does not see Create New Queue", async ({ page }) => {
-    await loginAsUser(page, graderWithoutHelp, course);
+    await loginAsUser(page, graderWithoutHelp, course, true, { navigateTo: false });
     await gotoWithCapabilities(page, `/course/${course.id}/manage/office-hours/settings/queues`);
     await expect(page.getByRole("heading", { name: "Help Queues" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Create New Queue", exact: true })).toHaveCount(0);
@@ -796,7 +796,7 @@ test.describe("office hours controls gated by help_students and manage_office_ho
   test("a grader without help_students does not see Start Working, End/Delete assignment, or karma writes", async ({
     page
   }) => {
-    await loginAsUser(page, graderWithoutHelp, course);
+    await loginAsUser(page, graderWithoutHelp, course, true, { navigateTo: false });
 
     await gotoWithCapabilities(page, `/course/${course.id}/manage/office-hours`);
     await expect(page.getByRole("heading", { name: "Help Queues" })).toBeVisible();
@@ -823,7 +823,7 @@ test.describe("office hours controls gated by help_students and manage_office_ho
       help_queue_id: queueId,
       ta_profile_id: graderWithoutHelp.private_profile_id
     });
-    await loginAsUser(page, graderWithoutHelp, course);
+    await loginAsUser(page, graderWithoutHelp, course, true, { navigateTo: false });
     await gotoWithCapabilities(page, `/course/${course.id}/manage/office-hours`);
     // On shift, the page shows the working view, and the header carries Stop Working with a count.
     await expect(page.getByRole("heading", { name: "Requests I'm Responsible For" })).toBeVisible();
@@ -845,7 +845,7 @@ test.describe("office hours controls gated by help_students and manage_office_ho
   });
 
   test("a grader with only manage_office_hours sees Moderation in a request chat", async ({ page }) => {
-    await loginAsUser(page, graderManageOnly, course);
+    await loginAsUser(page, graderManageOnly, course, true, { navigateTo: false });
     await gotoWithCapabilities(page, `/course/${course.id}/manage/office-hours/request/${helpRequestId}`);
     await expect(page.getByText(`Request #${helpRequestId}`)).toBeVisible();
     await expect(page.getByRole("button", { name: "Moderation" })).toBeVisible();
@@ -853,7 +853,7 @@ test.describe("office hours controls gated by help_students and manage_office_ho
   });
 
   test("a grader without help_students sees no Escalate, Resolve or End ticket in a request chat", async ({ page }) => {
-    await loginAsUser(page, graderWithoutHelp, course);
+    await loginAsUser(page, graderWithoutHelp, course, true, { navigateTo: false });
     await gotoWithCapabilities(page, `/course/${course.id}/manage/office-hours/request/${withoutHelpRequestId}`);
     await expect(page.getByText(`Request #${withoutHelpRequestId}`)).toBeVisible();
     await expect(page.getByRole("button", { name: "Escalate" })).toHaveCount(0);
@@ -864,7 +864,7 @@ test.describe("office hours controls gated by help_students and manage_office_ho
   test("a default grader with help_students sees Escalate, Resolve and End ticket on their request", async ({
     page
   }) => {
-    await loginAsUser(page, plainGrader, course);
+    await loginAsUser(page, plainGrader, course, true, { navigateTo: false });
     await gotoWithCapabilities(page, `/course/${course.id}/manage/office-hours/request/${plainGraderRequestId}`);
     await expect(page.getByText(`Request #${plainGraderRequestId}`)).toBeVisible();
     await expect(page.getByRole("button", { name: "Escalate" }).first()).toBeVisible();
@@ -873,7 +873,7 @@ test.describe("office hours controls gated by help_students and manage_office_ho
   });
 
   test("a default grader with help_students sees Create New Queue", async ({ page }) => {
-    await loginAsUser(page, plainGrader, course);
+    await loginAsUser(page, plainGrader, course, true, { navigateTo: false });
     await gotoWithCapabilities(page, `/course/${course.id}/manage/office-hours/settings/queues`);
     await expect(page.getByRole("heading", { name: "Help Queues" })).toBeVisible();
     // Header create is always shown when capable; empty-state may also show before queues load.
@@ -881,7 +881,7 @@ test.describe("office hours controls gated by help_students and manage_office_ho
   });
 
   test("a grader without manage_office_hours can open templates settings but not create", async ({ page }) => {
-    await loginAsUser(page, plainGrader, course);
+    await loginAsUser(page, plainGrader, course, true, { navigateTo: false });
     await gotoWithCapabilities(page, `/course/${course.id}/manage/office-hours/settings/templates`);
     await expect(page.getByRole("heading", { name: "Help Request Templates" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Create New Template", exact: true })).toHaveCount(0);
@@ -889,7 +889,7 @@ test.describe("office hours controls gated by help_students and manage_office_ho
   });
 
   test("an instructor with manage_office_hours can open templates settings", async ({ page }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await gotoWithCapabilities(page, `/course/${course.id}/manage/office-hours/settings/templates`);
     await expect(page.getByRole("heading", { name: "Help Request Templates" })).toBeVisible();
     // Header and empty-state both offer a create button; match the header by exact name.

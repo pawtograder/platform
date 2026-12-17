@@ -391,6 +391,7 @@ export type WorkspaceOpenResponse = {
    * on. Keep polling workspace-status while it reads `restarting`. `account_conflict`: the student's
    * Coder account can't be signed in to and staff have to remove it; `message` says so.
    * `credentials_unavailable`: the workspace couldn't be given a token for the repository or the commit email, so it wasn't started; `message` says whether to wait or retry.
+   * `needs_github_link`: the student hasn't linked a GitHub account to Pawtograder yet; nothing was started.
    * `needs_org_invite`: the student hasn't accepted the course's GitHub organization invitation,
    * so GitHub wouldn't let them read their own repository; nothing was started.
    */
@@ -404,16 +405,22 @@ export type WorkspaceOpenResponse = {
     | "unavailable"
     | "account_conflict"
     | "credentials_unavailable"
+    | "needs_github_link"
     | "needs_org_invite";
   step?: WorkspaceStep;
   message?: string;
   /** ready: VS Code. starting and failed: the workspace's Coder page. needs_linking: authenticate_url. */
   redirect_url?: string;
   /**
-   * needs_linking: Coder's OIDC sign-in, which goes on to link the student's Forgejo account, so a
-   * student with no Coder session ends up linked too.
+   * needs_linking: Coder's OIDC sign-in, which goes on to link the student's Git host account when
+   * external auth is required, so a student with no Coder session ends up linked too.
    */
   authenticate_url?: string;
+  /**
+   * needs_linking: whether the step is signing in to Coder itself (`"coder"`) or linking a Git
+   * provider in Coder (`"git_provider"`).
+   */
+  link_target?: "coder" | "git_provider";
   coder_user_id?: string;
   workspace_id?: string;
   workspace_name?: string;

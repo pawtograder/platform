@@ -2,7 +2,11 @@
 
 import {
   AppealGrantedCell,
+  isRubricCheckDeletedForRegrade,
   RegradeRequestContextLink,
+  REMOVED_RUBRIC_CHECK_FILTER_VALUE,
+  REMOVED_RUBRIC_CHECK_LABEL,
+  RubricCheckRemovedBadge,
   StatusCell,
   StudentOrGroupLabel
 } from "@/components/regrade-requests/InstructorRegradeTableShared";
@@ -29,21 +33,27 @@ type RegradeRequestRow = GetResult<
   Database["public"]["Tables"]["submission_regrade_requests"]["Row"],
   "submission_regrade_requests",
   Database["public"]["Tables"]["submission_regrade_requests"]["Relationships"],
-  "*, submission_file_comments!submission_file_comments_regrade_request_id_fkey(rubric_check_id), submission_artifact_comments!submission_artifact_comments_regrade_request_id_fkey(rubric_check_id), submission_comments!submission_comments_regrade_request_id_fkey(rubric_check_id), submissions!inner(id, profiles(name), assignment_groups(assignment_groups_members(profiles!assignment_groups_members_profile_id_fkey(name))))"
+  "*, submission_file_comments!submission_file_comments_regrade_request_id_fkey(rubric_check_id, deleted_at), submission_artifact_comments!submission_artifact_comments_regrade_request_id_fkey(rubric_check_id, deleted_at), submission_comments!submission_comments_regrade_request_id_fkey(rubric_check_id, deleted_at), submissions!inner(id, profiles(name), assignment_groups(assignment_groups_members(profiles!assignment_groups_members_profile_id_fkey(name))))"
 >;
 
 /**
- * Displays the name of the rubric check associated with a regrade request row.
- *
- * Determines the rubric check ID from the first available comment in the row and fetches its details to display the rubric check name.
+ * Displays the name of the rubric check associated with a regrade request row,
+ * or a clear badge when the rubric check has been deleted.
  */
 function RubricCheckCell({ row }: { row: RegradeRequestRow }) {
   const rubricCheckId =
-    row.submission_file_comments?.[0]?.rubric_check_id ||
-    row.submission_artifact_comments?.[0]?.rubric_check_id ||
-    row.submission_comments?.[0]?.rubric_check_id;
+    row.submission_file_comments?.[0]?.rubric_check_id ??
+    row.submission_artifact_comments?.[0]?.rubric_check_id ??
+    row.submission_comments?.[0]?.rubric_check_id ??
+    row.rubric_check_id;
   const rubricCheck = useRubricCheck(rubricCheckId);
-  return <Text>{rubricCheck?.name}</Text>;
+  if (rubricCheck?.name) {
+    return <Text>{rubricCheck.name}</Text>;
+  }
+  if (isRubricCheckDeletedForRegrade(row)) {
+    return <RubricCheckRemovedBadge />;
+  }
+  return <Text color="fg.muted">—</Text>;
 }
 
 /**
@@ -88,14 +98,14 @@ export default function RegradeRequestsTable() {
   );
 
   // Create options for rubric check filter
-  const rubricCheckOptions = useMemo(
-    () =>
-      allRubricChecks.map((check) => ({
-        label: check.name,
-        value: check.id.toString()
-      })),
-    [allRubricChecks]
-  );
+  const rubricCheckOptions = useMemo(() => {
+    const base = allRubricChecks.map((check) => ({
+      label: check.name,
+      value: check.id.toString()
+    }));
+    base.push({ label: REMOVED_RUBRIC_CHECK_LABEL, value: REMOVED_RUBRIC_CHECK_FILTER_VALUE });
+    return base;
+  }, [allRubricChecks]);
 
   // Server filters for initial data fetching
   const serverFilters = useMemo(
@@ -109,7 +119,13 @@ export default function RegradeRequestsTable() {
         id: "status",
         accessorKey: "status",
         header: "Status",
-        cell: ({ getValue }) => <StatusCell status={getValue() as RegradeStatus} />,
+        cell: ({ row }) => (
+          <StatusCell
+            status={row.original.status as RegradeStatus}
+            resolutionReason={row.original.resolution_reason}
+            isRubricCheckDeleted={isRubricCheckDeletedForRegrade(row.original)}
+          />
+        ),
         enableColumnFilter: true,
         filterFn: (row, id, filterValue) => {
           if (!filterValue || (Array.isArray(filterValue) && filterValue.length === 0)) return true;
@@ -122,11 +138,14 @@ export default function RegradeRequestsTable() {
         header: "Rubric Check",
         accessorFn: (row) => {
           const rubricCheckId =
-            row.submission_file_comments?.[0]?.rubric_check_id ||
-            row.submission_artifact_comments?.[0]?.rubric_check_id ||
-            row.submission_comments?.[0]?.rubric_check_id;
+            row.submission_file_comments?.[0]?.rubric_check_id ??
+            row.submission_artifact_comments?.[0]?.rubric_check_id ??
+            row.submission_comments?.[0]?.rubric_check_id ??
+            row.rubric_check_id;
           const rubricCheck = allRubricChecks.find((c) => c.id === rubricCheckId);
-          return rubricCheck?.name || "";
+          if (rubricCheck?.name) return rubricCheck.name;
+          if (isRubricCheckDeletedForRegrade(row)) return REMOVED_RUBRIC_CHECK_LABEL;
+          return "";
         },
         cell: ({ row }) => <RubricCheckCell row={row.original} />,
         enableColumnFilter: true,
@@ -134,10 +153,16 @@ export default function RegradeRequestsTable() {
           if (!filterValue || (Array.isArray(filterValue) && filterValue.length === 0)) return true;
           const filterValues = Array.isArray(filterValue) ? filterValue : [filterValue];
           const rubricCheckId =
-            row.original.submission_file_comments?.[0]?.rubric_check_id ||
-            row.original.submission_artifact_comments?.[0]?.rubric_check_id ||
-            row.original.submission_comments?.[0]?.rubric_check_id;
-          return filterValues.includes(rubricCheckId?.toString());
+            row.original.submission_file_comments?.[0]?.rubric_check_id ??
+            row.original.submission_artifact_comments?.[0]?.rubric_check_id ??
+            row.original.submission_comments?.[0]?.rubric_check_id ??
+            row.original.rubric_check_id;
+          if (rubricCheckId != null) {
+            return filterValues.includes(rubricCheckId.toString());
+          }
+          return isRubricCheckDeletedForRegrade(row.original)
+            ? filterValues.includes(REMOVED_RUBRIC_CHECK_FILTER_VALUE)
+            : false;
         }
       },
       {
@@ -311,9 +336,9 @@ export default function RegradeRequestsTable() {
     serverFilters,
     select: `
       *,
-      submission_file_comments!submission_file_comments_regrade_request_id_fkey(rubric_check_id),
-      submission_artifact_comments!submission_artifact_comments_regrade_request_id_fkey(rubric_check_id),
-      submission_comments!submission_comments_regrade_request_id_fkey(rubric_check_id),
+      submission_file_comments!submission_file_comments_regrade_request_id_fkey(rubric_check_id, deleted_at),
+      submission_artifact_comments!submission_artifact_comments_regrade_request_id_fkey(rubric_check_id, deleted_at),
+      submission_comments!submission_comments_regrade_request_id_fkey(rubric_check_id, deleted_at),
       submissions!inner(
           id,
           profiles(name),

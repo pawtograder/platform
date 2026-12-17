@@ -17,7 +17,38 @@ const SCAN_BATCH_STATUS: Record<ScanBatchStatus, StatusInfo> = {
   error: { label: "Failed", colorPalette: "red", working: false }
 };
 
+export const ACTIVE_SCAN_POLL_MS = 4000;
+export const IDLE_SCAN_POLL_MS = 15000;
+
 export function scanBatchStatus(status: string): StatusInfo {
   // An unknown value (a status added later) still renders, as itself, and is not polled.
   return SCAN_BATCH_STATUS[status as ScanBatchStatus] ?? { label: status, colorPalette: "gray", working: false };
+}
+
+/**
+ * Polling cadence for the Scan & Match page: fast while the worker is actively progressing a batch
+ * or recovering from a failed refresh, and a slower background cadence while idle so side-by-side
+ * staff browsers stay in sync on concurrent Process/Retry/Create actions.
+ */
+export function scanBatchPollIntervalMs({
+  working,
+  refreshFailed
+}: {
+  working: boolean;
+  refreshFailed: boolean;
+}): number {
+  return working || refreshFailed ? ACTIVE_SCAN_POLL_MS : IDLE_SCAN_POLL_MS;
+}
+
+/** exam_scan_batches.error as lib/exam/examClient.ts writes it when pages failed to upload. */
+export function isIncompleteScanUpload(status: string, error: string | null | undefined): boolean {
+  return status === "error" && (error ?? "").startsWith("incomplete upload");
+}
+
+/**
+ * True when a batch may be passed to enqueue_exam_process_batch (first run or retry of a complete
+ * upload). Mirrors the RPC and CLI status guard: 'review' and 'completed' cannot be reprocessed.
+ */
+export function canProcessScanBatch(status: string, error: string | null | undefined): boolean {
+  return status === "uploaded" || (status === "error" && !isIncompleteScanUpload(status, error));
 }
