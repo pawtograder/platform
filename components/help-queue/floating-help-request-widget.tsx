@@ -51,32 +51,43 @@ export function FloatingHelpRequestWidget() {
     return pathname.includes("/office-hours");
   }, [pathname]);
 
-  // Get queue with ordinal 0 (default queue)
-  const defaultQueue = useMemo(() => {
-    return allHelpQueues.find((queue) => queue.ordinal === 0);
-  }, [allHelpQueues]);
+  // Check if any available active queue is currently staffed
+  const staffedQueueIds = useMemo(() => {
+    const availableActiveIds = new Set(
+      allHelpQueues.filter((queue) => queue.available && queue.is_active).map((queue) => queue.id)
+    );
+    return new Set(
+      allHelpQueueAssignments
+        .filter(
+          (assignment) =>
+            assignment.is_active && !assignment.ended_at && availableActiveIds.has(assignment.help_queue_id)
+        )
+        .map((assignment) => assignment.help_queue_id)
+    );
+  }, [allHelpQueues, allHelpQueueAssignments]);
 
-  // Check if default queue is staffed
-  const isDefaultQueueStaffed = useMemo(() => {
-    if (!defaultQueue) return false;
-    const activeAssignments = allHelpQueueAssignments.filter((assignment) => assignment.is_active);
-    return activeAssignments.some((assignment) => assignment.help_queue_id === defaultQueue.id);
-  }, [defaultQueue, allHelpQueueAssignments]);
+  const isAnyQueueStaffed = staffedQueueIds.size > 0;
 
-  // Count open help requests
+  // Count active help requests in staffed queues
   const openRequestCount = useMemo(() => {
-    return allHelpRequests.filter((request) => request.status === "open" || request.status === "in_progress").length;
-  }, [allHelpRequests]);
+    return allHelpRequests.filter(
+      (request) =>
+        staffedQueueIds.has(request.help_queue) && (request.status === "open" || request.status === "in_progress")
+    ).length;
+  }, [allHelpRequests, staffedQueueIds]);
 
   // Determine status subtitle for the Get Help button
   const statusSubtitle = useMemo(() => {
-    if (isDefaultQueueStaffed && openRequestCount === 0) {
+    if (!isAnyQueueStaffed) {
+      return null;
+    }
+    if (openRequestCount === 0) {
       return "Staff ready now!";
     } else if (openRequestCount > 0 && openRequestCount < 5) {
       return "Queue is short";
     }
     return null;
-  }, [isDefaultQueueStaffed, openRequestCount]);
+  }, [isAnyQueueStaffed, openRequestCount]);
 
   const tooltipText = "Text chat or video chat with a TA right now!";
 
@@ -313,12 +324,20 @@ export function FloatingHelpRequestWidget() {
                   _dark={{ color: unreadCount > 0 ? "red.400" : undefined }}
                 >
                   {unreadCount > 0 ? (
-                    <>
-                      {unreadCount} unread message{unreadCount !== 1 ? "s" : ""} • Position #
-                      {activeRequest.queuePosition}
-                    </>
-                  ) : (
+                    activeRequest.queuePosition > 0 ? (
+                      <>
+                        {unreadCount} unread message{unreadCount !== 1 ? "s" : ""} • Position #
+                        {activeRequest.queuePosition}
+                      </>
+                    ) : (
+                      <>
+                        {unreadCount} unread message{unreadCount !== 1 ? "s" : ""} • In progress
+                      </>
+                    )
+                  ) : activeRequest.queuePosition > 0 ? (
                     `Position #${activeRequest.queuePosition} in ${activeRequest.queueName}`
+                  ) : (
+                    `In progress in ${activeRequest.queueName}`
                   )}
                 </Text>
               </Stack>
@@ -373,9 +392,11 @@ export function FloatingHelpRequestWidget() {
                 bg="bg.subtle"
               >
                 <HStack gap={2} flex="1" minW={0}>
-                  <Badge colorPalette={statusColor} variant="solid" size="sm">
-                    #{activeRequest.queuePosition}
-                  </Badge>
+                  {activeRequest.queuePosition > 0 && (
+                    <Badge colorPalette={statusColor} variant="solid" size="sm">
+                      #{activeRequest.queuePosition}
+                    </Badge>
+                  )}
                   <Text fontWeight="semibold" fontSize="sm" truncate>
                     {activeRequest.queueName}
                   </Text>

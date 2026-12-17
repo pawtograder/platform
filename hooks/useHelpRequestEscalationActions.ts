@@ -2,7 +2,11 @@
 
 import { toaster } from "@/components/ui/toaster";
 import { useOfficeHoursController } from "@/hooks/useOfficeHoursRealtime";
-import { checkInErrorMessage } from "@/lib/helpRequestEscalation";
+import {
+  checkInErrorMessage,
+  isCheckInNoLongerPendingError,
+  isSoloReopenConflictError
+} from "@/lib/helpRequestEscalation";
 import { getStudentFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { createClient } from "@/utils/supabase/client";
 import { useCallback, useMemo } from "react";
@@ -51,18 +55,41 @@ export function useHelpRequestEscalationActions() {
           endTicket ? "Could not end ticket" : "Could not resolve request"
         ),
       /** Student's answer to "Did your problem get fixed?". A note is required when it was not. */
-      answerCheckIn: (requestId: number, fixed: boolean, note?: string) =>
-        run(
-          requestId,
-          () =>
-            supabase.rpc("answer_help_request_check_in", {
-              p_help_request_id: requestId,
-              p_fixed: fixed,
-              p_note: note
-            }),
-          fixed ? "Could not close your request" : "Could not escalate your request",
-          checkInErrorMessage
-        )
+      answerCheckIn: async (
+        requestId: number,
+        fixed: boolean,
+        note?: string,
+        options?: { onAlreadyHandled?: () => void }
+      ) => {
+        const { error } = await supabase.rpc("answer_help_request_check_in", {
+          p_help_request_id: requestId,
+          p_fixed: fixed,
+          p_note: note
+        });
+        if (error) {
+          if (isCheckInNoLongerPendingError(error)) {
+            // Expected concurrency or expiry race (e.g. a group member answered first or the
+            // window expired): show a friendly info toast (no "Report this" button, no Sentry
+            // capture), notify the caller so the dialog dismisses immediately even if the client
+            // clock lags behind the server, and refetch the row.
+            toaster.info({
+              title: "Check-in already handled",
+              description: checkInErrorMessage(error)
+            });
+            options?.onAlreadyHandled?.();
+            await controller.helpRequests.refetchByIds([requestId]);
+            return false;
+          }
+          toaster.error({
+            title: fixed ? "Could not close your request" : "Could not escalate your request",
+            description: checkInErrorMessage(error),
+            ...(isSoloReopenConflictError(error) ? { meta: { reportable: false } } : {})
+          });
+          return false;
+        }
+        await controller.helpRequests.refetchByIds([requestId]);
+        return true;
+      }
     };
-  }, [run]);
+  }, [run, controller]);
 }

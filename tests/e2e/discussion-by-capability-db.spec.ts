@@ -632,7 +632,8 @@ test.describe("Discussion moderation follows moderate_discussion (#1010)", () =>
       .select("edited_at")
       .single();
     expect(edited.error).toBeNull();
-    expect(new Date(edited.data!.edited_at + "Z").getUTCFullYear(), "the server's edit time").toBeGreaterThan(2020);
+    expect(edited.data!.edited_at, "edited_at carries a timezone offset").toMatch(/(?:Z|[+-]\d{2}(?::\d{2})?)$/i);
+    expect(new Date(edited.data!.edited_at!).getUTCFullYear(), "the server's edit time").toBeGreaterThan(2020);
   });
 
   test("a like goes only on a post you can see in your class, and can't be moved", async () => {

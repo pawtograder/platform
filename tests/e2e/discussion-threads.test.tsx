@@ -247,6 +247,9 @@ test.describe("Discussion Thread Page", () => {
     await expect(page.getByText("Reply")).toBeVisible();
     await expect(page.getByText("Edit")).toBeVisible();
     await expect(page.getByRole("button").filter({ hasText: "Unfollow" })).toBeVisible();
+    // The "More in <topic>" sidebar's reply count arrives by realtime after the reply renders; a
+    // capture taken first shows "0 replies".
+    await expect(page.getByText(/^1 replies/)).toBeVisible();
     await visualScreenshot(page, "After Instructor Replied to Public Thread");
   });
 });
