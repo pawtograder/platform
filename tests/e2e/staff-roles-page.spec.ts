@@ -53,8 +53,20 @@ test.describe("Staff & Roles page", () => {
   }
 
   async function showCapabilities(page: Page, name = "Grader") {
-    await page.getByRole("link", { name: "Roles & Capabilities", exact: true }).click();
-    await page.getByRole("combobox", { name: "Role capabilities", exact: true }).selectOption({ label: name });
+    // Only navigate to /capabilities when coming from another tab; clicking the link while already
+    // on /capabilities?role=<id> starts an async Next.js transition that drops `?role=` and can
+    // race with a subsequent switch toggle (writing to the default Grader role instead).
+    if (!new URL(page.url()).pathname.endsWith("/capabilities")) {
+      await page.getByRole("link", { name: "Roles & Capabilities", exact: true }).click();
+      await page.waitForURL(/\/manage\/course\/roles\/capabilities(?:\?|$)/);
+    }
+    const select = page.getByRole("combobox", { name: "Role capabilities", exact: true });
+    await expect(select).toBeVisible();
+    const [selectedValue] = await select.selectOption({ label: name });
+    await expect(select).toHaveValue(selectedValue);
+    await expect(page.getByRole("region", { name: "Staff members on this role", exact: true })).toContainText(
+      ` on ${name}`
+    );
   }
 
   async function showStaff(page: Page) {
@@ -98,7 +110,7 @@ test.describe("Staff & Roles page", () => {
   }
 
   test("a grader is told only instructors can manage staff roles, and sees no controls", async ({ page }) => {
-    await loginAsUser(page, grader, course);
+    await loginAsUser(page, grader, course, true, { navigateTo: false });
     await openRolesPage(page);
     await expect(page.getByText("Only instructors can manage staff roles.")).toBeVisible();
     await expect(page.getByRole("button", { name: "Create a role" })).toHaveCount(0);
@@ -106,7 +118,7 @@ test.describe("Staff & Roles page", () => {
   });
 
   test("an instructor sees the Grader role, every grader, and no way to hand out manage_roles", async ({ page }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openRolesPage(page);
     await showCapabilities(page);
     await expect(page.getByRole("switch", { name: "Grader: Manage assignments" })).not.toBeChecked();
@@ -141,10 +153,10 @@ test.describe("Staff & Roles page", () => {
     const name = `Live role ${Date.now()}`;
     const renamed = `${name} renamed`;
     try {
-      await loginAsUser(page, instructor, course);
+      await loginAsUser(page, instructor, course, true, { navigateTo: false });
       await openRolesPage(page);
       await page.getByRole("button", { name: "Edit a role", exact: true }).click();
-      await loginAsUser(writer, otherInstructor, course);
+      await loginAsUser(writer, otherInstructor, course, true, { navigateTo: false });
       await openRolesPage(writer);
       await writer.getByRole("button", { name: "Create a role" }).click();
       await writer.getByRole("dialog").getByLabel("Role name").fill(name);
@@ -177,7 +189,7 @@ test.describe("Staff & Roles page", () => {
   for (const operation of ["create", "rename", "delete"] as const) {
     test(`${operation} dialog stays open during a pending write`, async ({ page }) => {
       const name = `Pending ${operation} ${Date.now()}`;
-      await loginAsUser(page, instructor, course);
+      await loginAsUser(page, instructor, course, true, { navigateTo: false });
       await openRolesPage(page);
       if (operation !== "create") {
         expect((await supabase.from("class_roles").insert({ class_id: course.id, name })).error).toBeNull();
@@ -239,11 +251,11 @@ test.describe("Staff & Roles page", () => {
     const context = await browser.newContext();
     const enrollmentPage = await context.newPage();
     try {
-      await loginAsUser(page, instructor, course);
+      await loginAsUser(page, instructor, course, true, { navigateTo: false });
       await openRolesPage(page);
       await showStaff(page);
       const select = page.getByRole("combobox", { name: `Role for ${member.private_profile_name}` });
-      await loginAsUser(enrollmentPage, instructor, course);
+      await loginAsUser(enrollmentPage, instructor, course, true, { navigateTo: false });
       await enrollmentPage.goto(`/course/${course.id}/manage/course/enrollments`);
       const row = enrollmentPage.getByRole("row").filter({ hasText: member.email });
       await expect(row.getByRole("cell", { name: "Grader", exact: true })).toBeVisible();
@@ -284,7 +296,7 @@ test.describe("Staff & Roles page", () => {
   });
 
   test("a new role needs a name that isn't taken", async ({ page }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openRolesPage(page);
     await page.getByRole("button", { name: "Create a role" }).click();
     const dialog = page.getByRole("dialog");
@@ -308,7 +320,7 @@ test.describe("Staff & Roles page", () => {
     try {
       // Do not forward the websocket connection, so this page receives no broadcasts.
       await page.routeWebSocket("**/realtime/v1/websocket*", () => {});
-      await loginAsUser(page, instructor, course);
+      await loginAsUser(page, instructor, course, true, { navigateTo: false });
       await openRolesPage(page);
       await showCapabilities(page, name);
       const labels = ["Manage assignments", "Publish groups", "Manage grading assignments"];
@@ -349,7 +361,7 @@ test.describe("Staff & Roles page", () => {
   });
 
   test("an instructor creates a role, turns a capability on, and it is saved", async ({ page }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openRolesPage(page);
     // Sibling PRs may put capabilities on the default grader role; record them so we assert
     // this page left them alone rather than assuming the list is empty.
@@ -388,15 +400,18 @@ test.describe("Staff & Roles page", () => {
     page,
     browser
   }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openRolesPage(page);
+    await showStaff(page);
+    const select = page.getByRole("combobox", { name: `Role for ${grader.private_profile_name}` });
+    await expect(select).toBeVisible();
+    // Attach the listener only after the staff table has loaded so the initial bulk
+    // GET /rest/v1/user_roles from showStaff() is never misattributed to the dropdown update.
     const enrollmentReads: URL[] = [];
     page.on("request", (request) => {
       const url = new URL(request.url());
       if (request.method() === "GET" && url.pathname.endsWith("/rest/v1/user_roles")) enrollmentReads.push(url);
     });
-    await showStaff(page);
-    const select = page.getByRole("combobox", { name: `Role for ${grader.private_profile_name}` });
     await select.selectOption({ label: roleName });
     const roleId = await customRoleId(roleName);
     await expect
@@ -418,7 +433,7 @@ test.describe("Staff & Roles page", () => {
     const graderContext = await browser.newContext();
     const graderPage = await graderContext.newPage();
     try {
-      await loginAsUser(graderPage, grader, course);
+      await loginAsUser(graderPage, grader, course, true, { navigateTo: false });
       const capabilities = graderPage.waitForResponse(
         (r) => r.url().includes("/rpc/user_class_capabilities") && r.ok()
       );
@@ -432,7 +447,7 @@ test.describe("Staff & Roles page", () => {
   });
 
   test("a role with people on it can't be deleted from the page", async ({ page }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openRolesPage(page);
     await editRole(page, roleName);
     await page.getByRole("button", { name: `Delete ${roleName}` }).click();
@@ -451,7 +466,7 @@ test.describe("Staff & Roles page", () => {
   });
 
   test("an instructor renames the role, moves the grader back, and deletes it", async ({ page }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openRolesPage(page);
     await editRole(page, roleName);
     await page.getByRole("button", { name: `Rename ${roleName}` }).click();
@@ -482,7 +497,7 @@ test.describe("Staff & Roles page", () => {
     const disabledOnlyRole = `Removed member ${Date.now().toString(36)}`;
     let roleId: number | undefined;
     try {
-      await loginAsUser(page, instructor, course);
+      await loginAsUser(page, instructor, course, true, { navigateTo: false });
       await openRolesPage(page);
       await page.getByRole("button", { name: "Create a role" }).click();
       const createDialog = page.getByRole("dialog");
@@ -568,7 +583,7 @@ test.describe("Staff & Roles page", () => {
     const name = `One step ${Date.now().toString(36)}`;
     let roleId: number | undefined;
     try {
-      await loginAsUser(page, instructor, course);
+      await loginAsUser(page, instructor, course, true, { navigateTo: false });
       await openRolesPage(page);
       const graderCaps = await roleCapabilities(graderRoleId);
       expect(graderCaps).not.toContain("manage_gradebook");
@@ -613,7 +628,7 @@ test.describe("Staff & Roles page", () => {
       .single();
     expect(error).toBeNull();
     try {
-      await loginAsUser(page, instructor, course);
+      await loginAsUser(page, instructor, course, true, { navigateTo: false });
       await openRolesPage(page);
       await showStaff(page);
       const filter = page.getByLabel("Filter by role");
@@ -641,7 +656,7 @@ test.describe("Staff & Roles page", () => {
   });
 
   test("the guide shows on the first visit, closes, and comes back from How to use Staff & Roles", async ({ page }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openRolesPage(page, { guide: true });
     const guide = page.getByRole("region", { name: "Welcome to Staff & Roles" });
     await expect(guide).toBeVisible();
@@ -660,7 +675,7 @@ test.describe("Staff & Roles page", () => {
   });
 
   test("a change the database refuses is shown as not saved, and the toggle goes back", async ({ page }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openRolesPage(page);
     const graderCapsBefore = await roleCapabilities(graderRoleId);
     await showCapabilities(page);

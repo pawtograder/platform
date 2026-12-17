@@ -2,9 +2,11 @@
  * #1329: Process must not queue a batch again while it is already being processed.
  *
  * enqueue_exam_process_batch sends one OCR job per page plus a match job. Before the guard
- * (20261122123000_exam_process_batch_status_guard.sql), a second call while the batch was still in
- * ocr or matching sent the whole round again, and every extra OCR job is a paid Vision call. It now
- * locks the batch row and refuses ocr, matching, finalizing and completed.
+ * (20261122123000_exam_process_batch_status_guard.sql, tightened in
+ * 20261216040000_exam_process_batch_reject_review.sql), a second call while the batch was still in
+ * ocr, matching or review sent the whole round again, re-spending paid Vision/Gemini calls and
+ * overwriting unconfirmed student matches. It now locks the batch row and refuses ocr, matching,
+ * review, finalizing and completed (only uploaded and error are allowed).
  *
  * The RPC also wakes the worker, which can move the batch along between two calls. So the accepted
  * cases run as the grader in a transaction that is rolled back (the worker never sees them), and the
@@ -25,6 +27,7 @@ const PNG_1x1 = Buffer.from(
 const PAGES = 2; // two one-page exams, so one round is 2 OCR jobs + 1 match job
 const ONE_ROUND = PAGES + 1;
 const BUSY = /already being processed/;
+const READY_FOR_REVIEW = /already been processed and is ready for review/;
 
 type BatchStatus = "uploaded" | "ocr" | "matching" | "review" | "finalizing" | "completed" | "error";
 
@@ -93,7 +96,7 @@ const processAs = (client: Client, batchId: number) =>
   client.query<{ n: number }>("SELECT public.enqueue_exam_process_batch($1) AS n", [batchId]);
 
 test.describe("Process is refused while the batch is already being processed (#1329)", () => {
-  for (const status of ["ocr", "matching", "finalizing", "completed"] as const) {
+  for (const status of ["ocr", "matching", "review", "finalizing", "completed"] as const) {
     test(`a batch in ${status} is refused and nothing is queued`, async () => {
       const { grader, batchId } = await seedBatch(status);
       const staff = await createAuthenticatedClient(grader);
@@ -101,7 +104,9 @@ test.describe("Process is refused while the batch is already being processed (#1
       try {
         const { error } = await staff.rpc("enqueue_exam_process_batch", { p_batch_id: batchId });
         expect(error?.code).toBe("P0001");
-        expect(error?.message).toMatch(status === "completed" ? /is completed/ : BUSY);
+        expect(error?.message).toMatch(
+          status === "completed" ? /is completed/ : status === "review" ? READY_FOR_REVIEW : BUSY
+        );
         expect(await statusIn(client, batchId)).toBe(status);
         expect(await sentFor(client, batchId)).toBe(0);
       } finally {
@@ -110,7 +115,7 @@ test.describe("Process is refused while the batch is already being processed (#1
     });
   }
 
-  for (const status of ["uploaded", "review", "error"] as const) {
+  for (const status of ["uploaded", "error"] as const) {
     test(`a batch in ${status} is accepted and queued once`, async () => {
       const { grader, batchId } = await seedBatch(status);
       const client = await privilegedClient();

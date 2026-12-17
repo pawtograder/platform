@@ -83,13 +83,13 @@ test.describe("rubric editing gated by manage_rubrics", () => {
   const rubricEditor = (page: Page) => page.getByRole("region", { name: "Rubric Editor" });
 
   test("a grader doesn't see Configure Rubric", async ({ page }) => {
-    await loginAsUser(page, grader, course);
+    await loginAsUser(page, grader, course, true, { navigateTo: false });
     await openAssignmentHome(page);
     await expect(page.getByRole("link", { name: "Configure Rubric" })).toHaveCount(0);
   });
 
   test("a grader who opens the rubric page by URL is told they have no access", async ({ page }) => {
-    await loginAsUser(page, grader, course);
+    await loginAsUser(page, grader, course, true, { navigateTo: false });
     await page.goto(`${assignmentUrl()}/rubric`);
     await expect(page.getByRole("heading", { name: "You do not have access to this page" })).toBeVisible({
       timeout: 60_000
@@ -100,20 +100,20 @@ test.describe("rubric editing gated by manage_rubrics", () => {
   });
 
   test("a Head TA with manage_rubrics who opens the rubric page by URL gets the editor", async ({ page }) => {
-    await loginAsUser(page, headTa, course);
+    await loginAsUser(page, headTa, course, true, { navigateTo: false });
     await page.goto(`${assignmentUrl()}/rubric`);
     await expect(rubricEditor(page)).toBeVisible({ timeout: 60_000 });
     await expect(page).toHaveURL(new RegExp(`${assignmentUrl()}/rubric$`));
   });
 
   test("an instructor still sees Configure Rubric", async ({ page }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await openAssignmentHome(page);
     await expect(page.getByRole("link", { name: "Configure Rubric" }).first()).toBeVisible();
   });
 
   test("a Head TA with manage_rubrics sees Configure Rubric and saves an edit", async ({ page }) => {
-    await loginAsUser(page, headTa, course);
+    await loginAsUser(page, headTa, course, true, { navigateTo: false });
     await openAssignmentHome(page);
     await page.getByRole("link", { name: "Configure Rubric" }).first().click();
 
@@ -143,7 +143,7 @@ test.describe("rubric editing gated by manage_rubrics", () => {
   // Editing an existing rubric after switching round tabs still saves to it: only a draft that
   // started as a new rubric is refused when one now exists.
   test("a Head TA's edit still saves after switching round tabs and back", async ({ page }) => {
-    await loginAsUser(page, headTa, course);
+    await loginAsUser(page, headTa, course, true, { navigateTo: false });
     await page.goto(`${assignmentUrl()}/rubric`);
     const gradingTab = rubricEditor(page).getByRole("tab", {
       name: /^\s*Grading Review\s*(\*\s*\(Unsaved Changes\))?\s*$/i
@@ -181,7 +181,7 @@ test.describe("rubric editing gated by manage_rubrics", () => {
   // on screen keeps its new-rubric draft, its Save button and its guard, so it can't save over a
   // rubric someone else created for that round in the meantime.
   test("a save that finishes on another round leaves that round's new-rubric draft guarded", async ({ page }) => {
-    await loginAsUser(page, headTa, course);
+    await loginAsUser(page, headTa, course, true, { navigateTo: false });
     await page.goto(`${assignmentUrl()}/rubric`);
     const tab = (label: string) =>
       rubricEditor(page).getByRole("tab", {

@@ -94,7 +94,7 @@ test.describe("Manage Assignments shows a TA only what their role can use", () =
   const sideMenu = (page: Page) => page.getByRole("navigation", { name: "Assignment management" });
 
   test("a Lab TA's side menu lists only the pages their capabilities cover", async ({ page }) => {
-    await loginAsUser(page, labTa, course);
+    await loginAsUser(page, labTa, course, true, { navigateTo: false });
     await gotoLoaded(page, assignmentUrl(), /^Assignment:/);
     await expect(sideMenu(page).getByRole("link")).toHaveText([
       "Assignment Home",
@@ -107,7 +107,7 @@ test.describe("Manage Assignments shows a TA only what their role can use", () =
   });
 
   test("a Lab TA who opens a saved link to a page they can't use is told so, with a way back", async ({ page }) => {
-    await loginAsUser(page, labTa, course);
+    await loginAsUser(page, labTa, course, true, { navigateTo: false });
     for (const subpage of ["edit", "test", "regrade-requests", "repositories", "test-insights"]) {
       await page.goto(`${assignmentUrl()}/${subpage}`);
       await expect(page.getByRole("heading", { name: NO_ACCESS }), subpage).toBeVisible({ timeout: 60_000 });
@@ -121,7 +121,7 @@ test.describe("Manage Assignments shows a TA only what their role can use", () =
   });
 
   test("a TA who can grade can try the assignment, but Test Insights needs Manage assignments", async ({ page }) => {
-    await loginAsUser(page, gradingTa, course);
+    await loginAsUser(page, gradingTa, course, true, { navigateTo: false });
     await gotoLoaded(page, assignmentUrl(), /^Assignment:/);
     // Due date exceptions, grading assignments and groups are readable by every grader.
     await expect(sideMenu(page).getByRole("link")).toHaveText([
@@ -136,14 +136,14 @@ test.describe("Manage Assignments shows a TA only what their role can use", () =
   });
 
   test("Grading Assignments opens on a tab a Lab TA can use", async ({ page }) => {
-    await loginAsUser(page, labTa, course);
+    await loginAsUser(page, labTa, course, true, { navigateTo: false });
     await gotoLoaded(page, `${assignmentUrl()}/reviews`, "Manage Review Assignments");
     await expect(page.getByRole("tab", { name: "All Assignments" })).toHaveAttribute("aria-selected", "true");
     await expect(page.getByRole("tab", { name: "Grading Progress Dashboard" })).toHaveCount(0);
   });
 
   test("the Manage Assignments toolbar hides what a Lab TA can't use", async ({ page }) => {
-    await loginAsUser(page, labTa, course);
+    await loginAsUser(page, labTa, course, true, { navigateTo: false });
     const lookup = page.waitForResponse((r) => r.url().includes("/rpc/user_class_capabilities") && r.ok());
     await page.goto(listUrl());
     await expect(page.getByRole("link", { name: assignmentName }).first()).toBeVisible({ timeout: 60_000 });
@@ -155,7 +155,7 @@ test.describe("Manage Assignments shows a TA only what their role can use", () =
   });
 
   test("a TA with no Manage Assignments capability has no tab, and a saved link says why", async ({ page }) => {
-    await loginAsUser(page, officeHoursTa, course);
+    await loginAsUser(page, officeHoursTa, course, true, { navigateTo: false });
     await gotoLoaded(page, assignmentUrl(), NO_ACCESS);
     await expect(page.getByRole("navigation", { name: "Course navigation" }).first()).toBeVisible();
     await expect(page.getByRole("link", { name: "Manage Assignments" })).toHaveCount(0);
@@ -164,7 +164,7 @@ test.describe("Manage Assignments shows a TA only what their role can use", () =
   });
 
   test("an instructor still sees every item, the dashboard tab and Sync Staff Team", async ({ page }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await gotoLoaded(page, assignmentUrl(), /^Assignment:/);
     for (const name of [
       "Edit Assignment",

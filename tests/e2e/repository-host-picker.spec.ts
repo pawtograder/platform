@@ -149,7 +149,7 @@ test.describe("Repository host picker and GitHub prompts", () => {
   test("a student sees no GitHub banner on a Forgejo assignment and still sees it on a GitHub one", async ({
     page
   }) => {
-    await loginAsUser(page, student, flagOn);
+    await loginAsUser(page, student, flagOn, true, { navigateTo: false });
 
     await openStudentAssignment(page, githubAssignment);
     await expect(page.getByText(BANNER)).toBeVisible();
@@ -165,7 +165,7 @@ test.describe("Repository host picker and GitHub prompts", () => {
   });
 
   test("an instructor in a flag-off class sees no host picker", async ({ page }) => {
-    await loginAsUser(page, instructorOff, flagOff);
+    await loginAsUser(page, instructorOff, flagOff, true, { navigateTo: false });
     await page.goto(`/course/${flagOff.id}/manage/assignments/new`);
     await expect(page.getByRole("heading", { name: "Create New Assignment" })).toBeVisible();
     await expect(page.locator('select[name="repo_mode"]')).toBeVisible();
@@ -173,7 +173,7 @@ test.describe("Repository host picker and GitHub prompts", () => {
   });
 
   test("an instructor in a flag-on class picks Forgejo and sees the unsupported options disabled", async ({ page }) => {
-    await loginAsUser(page, instructorOn, flagOn);
+    await loginAsUser(page, instructorOn, flagOn, true, { navigateTo: false });
     await page.goto(`/course/${flagOn.id}/manage/assignments/new`);
     await expect(page.getByRole("heading", { name: "Create New Assignment" })).toBeVisible();
 
@@ -233,7 +233,7 @@ test.describe("Repository host picker and GitHub prompts", () => {
   });
 
   test("a fork mode chosen on GitHub blocks the save after switching to Forgejo", async ({ page }) => {
-    await loginAsUser(page, instructorOn, flagOn);
+    await loginAsUser(page, instructorOn, flagOn, true, { navigateTo: false });
     await page.goto(`/course/${flagOn.id}/manage/assignments/new`);
     await expect(page.getByRole("heading", { name: "Create New Assignment" })).toBeVisible();
     const slug = `fjblk${suffix}`.slice(0, 15);
@@ -265,7 +265,7 @@ test.describe("Repository host picker and GitHub prompts", () => {
   });
 
   test("the host is locked on an assignment that has repositories", async ({ page }) => {
-    await loginAsUser(page, instructorOn, flagOn);
+    await loginAsUser(page, instructorOn, flagOn, true, { navigateTo: false });
     await page.goto(`/course/${flagOn.id}/manage/assignments/${githubAssignment.id}/edit`);
     await expect(page.getByRole("heading", { name: "Edit Assignment" })).toBeVisible();
     await expect(
@@ -286,7 +286,7 @@ test.describe("Repository host picker and GitHub prompts", () => {
   });
 
   test("the host can still change on an assignment without repositories", async ({ page }) => {
-    await loginAsUser(page, instructorOn, flagOn);
+    await loginAsUser(page, instructorOn, flagOn, true, { navigateTo: false });
     await page.goto(`/course/${flagOn.id}/manage/assignments/${emptyAssignment.id}/edit`);
     await expect(page.getByRole("heading", { name: "Edit Assignment" })).toBeVisible();
     // The picker reads github and is enabled before the row loads too, so wait for the row first.
@@ -309,7 +309,7 @@ test.describe("Repository host picker and GitHub prompts", () => {
   });
 
   test("editing the title of a Forgejo assignment that has a handout saves without GitHub calls", async ({ page }) => {
-    await loginAsUser(page, instructorOn, flagOn);
+    await loginAsUser(page, instructorOn, flagOn, true, { navigateTo: false });
     await page.goto(`/course/${flagOn.id}/manage/assignments/${forgejoWithHandout.id}/edit`);
     await expect(page.getByRole("heading", { name: "Edit Assignment" })).toBeVisible();
     await expect(visiblePicker(page)).toHaveValue("forgejo", { timeout: 30_000 });
@@ -351,7 +351,7 @@ test.describe("Repository host picker and GitHub prompts", () => {
   });
 
   test("the Autograder page sets up a Forgejo assignment's GitHub grader repo", async ({ page }) => {
-    await loginAsUser(page, instructorOn, flagOn);
+    await loginAsUser(page, instructorOn, flagOn, true, { navigateTo: false });
     await page.goto(`/course/${flagOn.id}/manage/assignments/${forgejoWithHandout.id}/autograder`);
     const reason = /The grader repository for a Forgejo assignment stays on GitHub/;
     await expect(page.getByText(reason).filter({ visible: true })).toBeVisible({ timeout: 60_000 });
@@ -364,7 +364,7 @@ test.describe("Repository host picker and GitHub prompts", () => {
   });
 
   test("the instructor's assignment list badges the Forgejo assignment", async ({ page }) => {
-    await loginAsUser(page, instructorOn, flagOn);
+    await loginAsUser(page, instructorOn, flagOn, true, { navigateTo: false });
     await page.goto(`/course/${flagOn.id}/manage/assignments`);
     const forgejoRow = page.getByRole("row").filter({ hasText: forgejoAssignment.title });
     await expect(forgejoRow.getByText("Forgejo", { exact: true })).toBeVisible({ timeout: 60_000 });
@@ -373,7 +373,7 @@ test.describe("Repository host picker and GitHub prompts", () => {
   });
 
   test("the assignment page shows a Forgejo assignment's real repos, not GitHub guesses", async ({ page }) => {
-    await loginAsUser(page, instructorOn, flagOn);
+    await loginAsUser(page, instructorOn, flagOn, true, { navigateTo: false });
     await page.goto(`/course/${flagOn.id}/manage/assignments/${forgejoWithHandout.id}`);
     // No grader repo is set, so nothing is guessed from the course's GitHub org.
     await expect(page.getByText("No grader repository").first()).toBeVisible({ timeout: 60_000 });
@@ -385,7 +385,7 @@ test.describe("Repository host picker and GitHub prompts", () => {
   });
 
   test("Repository Status describes a Forgejo assignment's repos, not GitHub's", async ({ page }) => {
-    await loginAsUser(page, instructorOn, flagOn);
+    await loginAsUser(page, instructorOn, flagOn, true, { navigateTo: false });
     await page.goto(`/course/${flagOn.id}/manage/assignments/${forgejoWithHandout.id}/repositories`);
     await expect(page.getByText(/Student repositories are created on Forgejo from the handout/).first()).toBeVisible({
       timeout: 60_000
@@ -408,7 +408,7 @@ test.describe("Repository host picker and GitHub prompts", () => {
         })
       ).error
     ).toBeNull();
-    await loginAsUser(page, student, flagOn);
+    await loginAsUser(page, student, flagOn, true, { navigateTo: false });
     await page.goto(`/course/${flagOn.id}/assignments`);
     await expect(page.getByRole("cell", { name: repository, exact: true }).first()).toBeVisible({ timeout: 60_000 });
     // The header row's cells have the cell role, not columnheader.
@@ -417,7 +417,7 @@ test.describe("Repository host picker and GitHub prompts", () => {
   });
 
   test("Rerun Autograder explains a missing grader repo, then describes Forgejo runs", async ({ page }) => {
-    await loginAsUser(page, instructorOn, flagOn);
+    await loginAsUser(page, instructorOn, flagOn, true, { navigateTo: false });
     // forgejoWithHandout has no grader repository.
     await page.goto(`/course/${flagOn.id}/manage/assignments/${forgejoWithHandout.id}/rerun-autograder`);
     const noGrader = page.getByTestId("rerun-autograder-no-grader-repo").filter({ visible: true });

@@ -66,7 +66,7 @@ test.describe("Scan & Match progress and refresh (#1262)", () => {
       .eq("id", firstPage!.id);
     expect(readErr).toBeNull();
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
     const loads = countLoads(page);
     const status = page.getByRole("status").filter({ hasText: "Reading pages" });
@@ -116,7 +116,7 @@ test.describe("Scan & Match progress and refresh (#1262)", () => {
       (await supabase.from("exam_scan_batches").update({ status: "finalizing" }).eq("id", batchId)).error
     ).toBeNull();
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
     await expect(page.getByRole("status").filter({ hasText: "Creating submissions" })).toContainText("0 of 2");
     await expect(page.getByRole("button", { name: /Create \d+ submission/ })).toBeDisabled();
@@ -136,7 +136,7 @@ test.describe("Scan & Match progress and refresh (#1262)", () => {
     const { course, instructor, assignment, batchId } = await seedUploadedBatch("finalize");
     await processToReview(batchId);
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
     const loads = countLoads(page);
     for (const n of [1, 2]) {
@@ -192,7 +192,7 @@ test.describe("Confirming a student the scan does not name (#1265)", () => {
     const [clark] = extras;
     await processToReview(batchId);
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
     const row = examRow(page, 1);
     await pickStudent(page, 1, "Clark Johnson");
@@ -241,7 +241,7 @@ test.describe("Confirming a student the scan does not name (#1265)", () => {
       match_confidence: 0.9
     });
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
     await examRow(page, 1).getByRole("button", { name: "Confirm" }).click();
     await expect.poll(async () => (await scannedRow(batchId, 0)).match_status).toBe("confirmed");
@@ -264,7 +264,7 @@ test.describe("Confirming a student the scan does not name (#1265)", () => {
     // The written name fits both Alices, so only the SIS id picked this one.
     expect(await scannedRow(batchId, 0)).toMatchObject({ matched_profile_id: alice.private_profile_id });
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
     await examRow(page, 1).getByRole("button", { name: "Confirm" }).click();
     await expect(examRow(page, 1).getByRole("alert")).toContainText("More than one student is named “Alice Smith”");
@@ -276,7 +276,7 @@ test.describe("Confirming a student the scan does not name (#1265)", () => {
     const { course, instructor, alice, assignment, batchId } = await seedUploadedBatch("view scan");
     await processToReview(batchId);
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
     await examRow(page, 1).getByRole("button", { name: "View scan" }).click();
     const dialog = page.getByRole("dialog", { name: "Scan of exam #1" });
@@ -342,7 +342,7 @@ test.describe("Match review after an error (#1270)", () => {
   test("an errored batch shows its matches, and Create finishes the confirmed exams", async ({ page }) => {
     test.setTimeout(180_000);
     const { course, instructor, assignment, batchId } = await erroredBatch("error create", "both");
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
     const loads = countLoads(page);
     await expect(page.getByText("Failed", { exact: true }).filter({ visible: true })).toBeVisible();
@@ -371,7 +371,7 @@ test.describe("Match review after an error (#1270)", () => {
   test("Retry processing goes back to review and keeps the confirmed match", async ({ page }) => {
     test.setTimeout(180_000);
     const { course, instructor, alice, bob, assignment, batchId } = await erroredBatch("error retry", "alice");
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
     await page.getByRole("button", { name: "Retry processing" }).click();
     await expect
@@ -398,7 +398,7 @@ test.describe("Match review after an error (#1270)", () => {
   }) => {
     test.setTimeout(180_000);
     const { course, instructor, alice, assignment, batchId } = await erroredBatch("stale create", "alice");
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
     const create = page.getByRole("button", { name: "Create 1 submission(s)" });
     await expect(create).toBeEnabled();
@@ -434,7 +434,7 @@ test.describe("An upload that fails part-way (#1270)", () => {
   /** An exam whose only batch is uploaded and idle (nothing polls), open on the Scans page with the list loaded. */
   async function idleScansPage(page: Page, label: string) {
     const seeded = await seedUploadedBatch(label);
-    await loginAsUser(page, seeded.instructor, seeded.course);
+    await loginAsUser(page, seeded.instructor, seeded.course, true, { navigateTo: false });
     await page.goto(`/course/${seeded.course.id}/manage/assignments/${seeded.assignment.id}/exam/scans`);
     await expect(page.getByRole("heading", { name: `Batch #${seeded.batchId}`, exact: true })).toBeVisible();
     // A two-page scan; the real upload helper rasterizes it in the browser.
@@ -575,7 +575,7 @@ test.describe("A Confirm from a screen that is out of date (#1270)", () => {
     const { id } = await scannedRow(batchId, 0);
 
     // The first grader's screen: exam #1 suggested for Alice.
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
     const row = examRow(page, 1);
     await expect(row.getByText("suggested")).toBeVisible();
@@ -625,7 +625,7 @@ test.describe("A Confirm from a screen that is out of date (#1270)", () => {
   }) => {
     test.setTimeout(150_000);
     const { course, instructor, alice, assignment, batchId } = await suggestedAlice("double confirm");
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/exam/scans`);
     const row = examRow(page, 1);
     await expect(row.getByText("suggested")).toBeVisible();

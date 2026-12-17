@@ -43,7 +43,10 @@ const MAX_RATE_LIMIT_RETRIES = 20;
 // is still outstanding the match message re-queues itself with this delay, bounded by
 // MAX_OCR_WAIT_RETRIES -- ~15 min, comfortably longer than OCR of a large batch, after which
 // it is treated as a real failure so the batch surfaces an error instead of waiting forever.
-const OCR_WAIT_SECONDS = 30;
+// Under E2E with the fake vision provider, OCR finishes in milliseconds so a 1s requeue delay
+// avoids stalling tests for 30s when `match` races `process_page`.
+const OCR_WAIT_SECONDS =
+  Deno.env.get("E2E_ENABLE") === "true" && Deno.env.get("EXAM_VISION_PROVIDER") === "fake" ? 1 : 30;
 const MAX_OCR_WAIT_RETRIES = 30;
 
 type QueueMessage = {
