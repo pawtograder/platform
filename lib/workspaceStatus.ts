@@ -24,6 +24,28 @@ export const WORKSPACE_STEPS = [
 
 export type WorkspaceStepId = (typeof WORKSPACE_STEPS)[number]["id"];
 
+export type WorkspaceLinkTarget = "coder" | "git_provider";
+
+/**
+ * Resolves whether a `needs_linking` reply is asking the student to sign in to Coder itself
+ * (`"coder"`) or link a Git host account in Coder (`"git_provider"`). Prefers the explicit
+ * `link_target` from `workspace-open`, falling back to inspecting the Coder OIDC callback's
+ * `redirect` query parameter so older replies still render accurate copy.
+ */
+export function inferWorkspaceLinkTarget(url: string, explicit?: WorkspaceLinkTarget): WorkspaceLinkTarget {
+  if (explicit === "coder" || explicit === "git_provider") return explicit;
+  try {
+    const parsed = new URL(url);
+    if (parsed.pathname === "/api/v2/users/oidc/callback") {
+      const redirect = parsed.searchParams.get("redirect") ?? "/";
+      return redirect.startsWith("/external-auth/") ? "git_provider" : "coder";
+    }
+  } catch {
+    // Non-URL string; fall back to git_provider.
+  }
+  return "git_provider";
+}
+
 export type WorkspaceState =
   | { status: "unavailable"; message: string }
   | { status: "not_started" }
@@ -33,9 +55,9 @@ export type WorkspaceState =
   // `url` is set on clone failures when the Coder agent is still connected, so the student can
   // reach the workspace terminal to move a conflicting directory aside before retrying.
   | { status: "failed"; step: WorkspaceStepId; message: string; url?: string }
-  // The student has to link their Git host account (Forgejo or GitHub) in Coder once, at `url`, before the
-  // clone can run.
-  | { status: "needs_linking"; url: string; message: string }
+  // The student has to sign in to Coder or link their Git host account in Coder once, at `url`,
+  // before the workspace can start.
+  | { status: "needs_linking"; url: string; message: string; linkTarget?: WorkspaceLinkTarget }
   // GitHub prerequisites that must be completed before opening a GitHub workspace (not a failure).
   | { status: "needs_github_link"; message: string }
   | { status: "needs_org_invite"; message: string }
@@ -87,10 +109,16 @@ export function toWorkspaceState(res: WorkspaceOpenResponse): WorkspaceState {
     case "needs_linking": {
       const url = res.authenticate_url ?? res.redirect_url;
       if (!url) throw new Error("The workspace needs your account linked, but sent no link.");
+      const linkTarget = inferWorkspaceLinkTarget(url, res.link_target);
       return {
         status: "needs_linking",
         url,
-        message: res.message || "Link your account in Coder, then open the workspace again."
+        message:
+          res.message ||
+          (linkTarget === "coder"
+            ? "Sign in to Coder, then open the workspace again."
+            : "Link your account in Coder, then open the workspace again."),
+        linkTarget
       };
     }
     case "credentials_unavailable":

@@ -7,6 +7,7 @@ import {
   formatDeletedChecksCsv,
   formatFullDeletionReportMarkdown,
   formatGraderFollowUpMessage,
+  formatRegradeDecisionSummary,
   groupDeletionsByGrader,
   parseDeletedRubricChecksReport,
   parseRubricCheckDeletionPreview,
@@ -251,6 +252,11 @@ describe("lib/rubric/deletionReport", () => {
         commentCount: 3,
         releasedSubmissionCount: 1, // 500 counted once across both checks
         activeRegradeCount: 1,
+        openRegradeCount: 2,
+        escalatedRegradeCount: 0,
+        resolvedRegradeCount: 0,
+        closedRegradeCount: 0,
+        totalAffectedRegradeCount: 2,
         bareRegradeCount: 1,
         distinctGraderCount: 2 // grader-1 and grader-2
       });
@@ -408,6 +414,122 @@ describe("lib/rubric/deletionReport", () => {
       expect(parseDeletedRubricChecksReport({ checks: [] })).toBeNull();
       const parsed = parseDeletedRubricChecksReport(report);
       expect(parsed?.checks).toHaveLength(2);
+    });
+
+    it("formats resolved and escalated regrade decisions in summaries, Markdown, and CSV", () => {
+      expect(
+        formatRegradeDecisionSummary({
+          regrade_request_id: 213,
+          status: "resolved",
+          initial_points: 3,
+          resolved_points: 8,
+          closed_points: null
+        })
+      ).toBe("Regrade resolved (+5 pts, 3 → 8)");
+
+      expect(
+        formatRegradeDecisionSummary({
+          regrade_request_id: 215,
+          status: "resolved",
+          initial_points: 0.1,
+          resolved_points: 0.3,
+          closed_points: null
+        })
+      ).toBe("Regrade resolved (+0.2 pts, 0.1 → 0.3)");
+
+      expect(
+        formatRegradeDecisionSummary({
+          regrade_request_id: 214,
+          status: "escalated",
+          initial_points: 5,
+          resolved_points: 5,
+          closed_points: null
+        })
+      ).toBe("Regrade escalated");
+
+      const regradeReport: DeletedRubricChecksReport = {
+        ...report,
+        checks: [
+          {
+            ...sampleImpactChecks[0],
+            open_regrade_request_count: 1,
+            escalated_regrade_request_count: 1,
+            resolved_regrade_request_count: 1,
+            closed_regrade_request_count: 1,
+            applications: [
+              {
+                ...sampleImpactChecks[0].applications[0],
+                points: 8,
+                regrade_request: {
+                  regrade_request_id: 213,
+                  status: "resolved",
+                  initial_points: 3,
+                  resolved_points: 8,
+                  closed_points: null
+                }
+              }
+            ]
+          }
+        ]
+      };
+
+      const totals = computeDeletionTotals(regradeReport.checks);
+      expect(totals.openRegradeCount).toBe(1);
+      expect(totals.escalatedRegradeCount).toBe(1);
+      expect(totals.resolvedRegradeCount).toBe(1);
+      expect(totals.closedRegradeCount).toBe(1);
+      expect(totals.totalAffectedRegradeCount).toBe(4);
+
+      const keys = extractActiveItemKeys({
+        previewed_at: "2026-12-16T00:00:00Z",
+        checks: regradeReport.checks
+      });
+      expect(keys).toContain("comment_regrade:213:resolved");
+
+      const md = formatFullDeletionReportMarkdown(regradeReport, {
+        assignmentTitle: "HW1",
+        courseId: 2,
+        assignmentId: 9
+      });
+      expect(md).toContain(
+        "Regrade impact: 1 resolved regrade decision undone, 1 closed regrade decision undone, 1 escalated regrade request affected."
+      );
+      expect(md).toContain("[Regrade resolved (+5 pts, 3 → 8)]");
+
+      const csv = formatDeletedChecksCsv(regradeReport, { courseId: 2, assignmentId: 9 });
+      expect(csv).toContain(",213,resolved,");
+    });
+
+    it("does not double-count bare regrades in legacy previews where active_regrade_request_count includes bare requests", () => {
+      const legacyCheck = {
+        ...sampleImpactChecks[1],
+        active_regrade_request_count: 1,
+        bare_regrade_request_count: 1,
+        bare_regrade_requests: [
+          {
+            ...sampleImpactChecks[1].bare_regrade_requests[0],
+            status: "opened"
+          }
+        ]
+      };
+      const totals = computeDeletionTotals([legacyCheck]);
+      expect(totals.openRegradeCount).toBe(1);
+      expect(totals.escalatedRegradeCount).toBe(0);
+      expect(totals.totalAffectedRegradeCount).toBe(1);
+
+      const legacyEscalated = {
+        ...legacyCheck,
+        bare_regrade_requests: [
+          {
+            ...legacyCheck.bare_regrade_requests[0],
+            status: "escalated"
+          }
+        ]
+      };
+      const escalatedTotals = computeDeletionTotals([legacyEscalated]);
+      expect(escalatedTotals.openRegradeCount).toBe(0);
+      expect(escalatedTotals.escalatedRegradeCount).toBe(1);
+      expect(escalatedTotals.totalAffectedRegradeCount).toBe(1);
     });
   });
 });
