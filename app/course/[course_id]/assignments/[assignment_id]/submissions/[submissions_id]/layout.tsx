@@ -2433,7 +2433,14 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
               graderInterface={isStaffGradeRoute}
             />
             <SubmissionHistory submission={submission} />
-            <HStack gap={1} flexWrap="wrap" data-testid="submission-status-chips">
+            {/* Busy until the history query settles: until then only "Active" can show (see
+                currentChips), and the graded chip appears after. */}
+            <HStack
+              gap={1}
+              flexWrap="wrap"
+              data-testid="submission-status-chips"
+              aria-busy={submissionHistory.isLoading || undefined}
+            >
               <StatusChips chips={currentChips} />
             </HStack>
             <SubmissionNoticeChips notices={headerNotices.filter((notice) => !notice.prominent)} />
