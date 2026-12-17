@@ -46,7 +46,8 @@ test.beforeAll(async () => {
     class_id: course.id,
     due_date: addDays(new Date(), 7).toISOString(),
     name: `E2E Grading Assignment ${profileNameSuffix}`,
-    assignment_slug: `gd-${Math.random().toString(36).slice(2, 10)}`
+    assignment_slug: `gd-${Math.random().toString(36).slice(2, 10)}`,
+    repo_mode: "none"
   });
 });
 
