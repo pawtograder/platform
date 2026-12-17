@@ -8,8 +8,8 @@ export async function generateMetadata() {
   };
 }
 
-import { Button } from "@/components/ui/button";
 import Link from "@/components/ui/link";
+import { SubmitButton } from "@/components/ui/submit-button";
 import { termToTermText } from "@/components/ui/semesterText";
 import { fetchUserCoursesWithClasses } from "@/lib/ssr-platform-data";
 import { createClient } from "@/utils/supabase/server";
@@ -63,7 +63,9 @@ export default async function ProtectedPage() {
           <Box fontSize="2xl" fontWeight="bold" color="colorPalette.fg">
             {branding.name}
           </Box>
-          <Button onClick={signOutAction}>Sign out</Button>
+          <form action={signOutAction}>
+            <SubmitButton pendingText="Signing out…">Sign out</SubmitButton>
+          </form>
         </Flex>
       </Box>
       <Box as="main" id="main-content" tabIndex={-1} width="100%" px={{ base: 4, md: 4 }}>
