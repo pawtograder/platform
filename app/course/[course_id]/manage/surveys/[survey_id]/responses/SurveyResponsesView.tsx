@@ -9,7 +9,7 @@ import type { SurveyAnalyticsConfig } from "@/types/survey-analytics";
 import type { Survey, SurveyResponseWithProfile } from "@/types/survey";
 import { Badge, Box, Button, Container, Heading, HStack, Icon, Input, Table, Text, VStack } from "@chakra-ui/react";
 import { TZDate } from "@date-fns/tz";
-import { differenceInDays, differenceInHours, isPast, isWithinInterval, parseISO } from "date-fns";
+import { differenceInDays, differenceInHours, isWithinInterval, parseISO } from "date-fns";
 import { formatInTimeZone } from "date-fns-tz";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -33,24 +33,103 @@ type SurveyResponsesViewProps = {
 };
 
 /**
- * Gets question names and titles from survey JSON in page order for dynamic column headers
+ * Gets question answer keys and titles from survey JSON in page order for dynamic column headers.
+ * Uses `q.getValueName()` so questions configured with `valueName` match their stored response keys,
+ * and also records SurveyJS's comment suffix (default `-Comment`) so auxiliary Other/comment keys
+ * are recognized as belonging to current questions.
  */
-function getOrderedQuestions(surveyJson: Survey["json"]): { names: string[]; titles: Record<string, string> } {
+function getOrderedQuestions(surveyJson: Survey["json"]): {
+  names: string[];
+  titles: Record<string, string>;
+  commentKeyByQuestion: Record<string, string>;
+  commentTitles: Record<string, string>;
+  calculatedNames: string[];
+} {
   const names: string[] = [];
-  const titles: Record<string, string> = {};
+  const titles: Record<string, string> = Object.create(null);
+  const commentKeyByQuestion: Record<string, string> = Object.create(null);
+  const commentTitles: Record<string, string> = Object.create(null);
+  const calculatedNames: string[] = [];
   try {
     const survey = new Model(surveyJson);
+    const commentSuffix = survey.commentSuffix || "-Comment";
     // getAllQuestions() returns questions page by page, maintaining the survey flow
     survey.getAllQuestions().forEach((q) => {
-      if (q.name) {
-        names.push(q.name);
-        titles[q.name] = q.title || q.name;
+      const key = q.getValueName() || q.name;
+      if (key) {
+        const label = q.title || q.name || key;
+        if (!Object.prototype.hasOwnProperty.call(titles, key)) {
+          names.push(key);
+          titles[key] = label;
+        } else if (!titles[key].split(" / ").includes(label)) {
+          titles[key] = `${titles[key]} / ${label}`;
+        }
+        const commentKey = `${key}${commentSuffix}`;
+        commentKeyByQuestion[key] = commentKey;
+        commentTitles[commentKey] = `${titles[key]} (comment)`;
+      }
+    });
+    // Calculated values with includeIntoResult write into model.data without appearing in getAllQuestions().
+    survey.calculatedValues?.forEach((cv) => {
+      if (cv.includeIntoResult && cv.name && !Object.prototype.hasOwnProperty.call(titles, cv.name)) {
+        calculatedNames.push(cv.name);
+        titles[cv.name] = cv.name;
       }
     });
   } catch {
     /* ignore */
   }
-  return { names, titles };
+  return { names, titles, commentKeyByQuestion, commentTitles, calculatedNames };
+}
+
+/**
+ * Gets question answer keys and titles from the current survey JSON in page order, plus any
+ * auxiliary SurveyJS comment keys, calculated result keys, and additional response keys stored
+ * in existing responses (e.g. from earlier revisions) so answers remain visible in the table and
+ * CSV export without mislabeling current fields.
+ */
+export function getAllResponseQuestionColumns(
+  surveyJson: Survey["json"],
+  responses: ReadonlyArray<{ response?: unknown }>
+): { names: string[]; titles: Record<string, string> } {
+  const { names, titles, commentKeyByQuestion, commentTitles, calculatedNames } = getOrderedQuestions(surveyJson);
+  const seen = new Set([...names, ...calculatedNames]);
+  const presentCommentKeys = new Set<string>();
+  const unmatchedNames: string[] = [];
+  for (const resp of responses) {
+    const answers = resp.response;
+    if (answers && typeof answers === "object" && !Array.isArray(answers)) {
+      for (const key of Object.keys(answers as Record<string, unknown>)) {
+        if (seen.has(key)) continue;
+        if (Object.prototype.hasOwnProperty.call(commentTitles, key)) {
+          presentCommentKeys.add(key);
+          continue;
+        }
+        seen.add(key);
+        unmatchedNames.push(key);
+      }
+    }
+  }
+
+  const orderedNames: string[] = [];
+  for (const name of names) {
+    orderedNames.push(name);
+    const commentKey = commentKeyByQuestion[name];
+    if (commentKey && presentCommentKeys.has(commentKey) && !seen.has(commentKey)) {
+      seen.add(commentKey);
+      orderedNames.push(commentKey);
+      titles[commentKey] = commentTitles[commentKey];
+    }
+  }
+  for (const calcName of calculatedNames) {
+    orderedNames.push(calcName);
+  }
+
+  unmatchedNames.sort((a, b) => a.localeCompare(b));
+  for (const key of unmatchedNames) {
+    titles[key] = `${key} (additional field)`;
+  }
+  return { names: [...orderedNames, ...unmatchedNames], titles };
 }
 
 /**
@@ -118,11 +197,61 @@ function escapeCSVValue(value: unknown): string {
   return stringValue;
 }
 
+export type TimeRemainingDisplay = {
+  label: string;
+  isUrgentOrPast: boolean;
+  isLessThan24Hours: boolean;
+};
+
+/**
+ * Formats the TIME REMAINING summary card for a survey.
+ * Only a survey whose status is actually `"closed"` renders `"Closed"`; a published
+ * (or draft) survey past its soft due date renders `"Overdue"`, since students can
+ * still submit late responses.
+ */
+export function getSurveyTimeRemaining(
+  surveyStatus: Survey["status"],
+  surveyDueDate: Survey["due_date"],
+  currentTime: Date
+): TimeRemainingDisplay {
+  if (surveyStatus === "closed") {
+    return { label: "Closed", isUrgentOrPast: true, isLessThan24Hours: false };
+  }
+
+  if (!surveyDueDate) {
+    return { label: "—", isUrgentOrPast: false, isLessThan24Hours: false };
+  }
+
+  const dueDate = new Date(surveyDueDate);
+  if (dueDate.getTime() <= currentTime.getTime()) {
+    return { label: "Overdue", isUrgentOrPast: true, isLessThan24Hours: false };
+  }
+
+  const totalHoursLeft = differenceInHours(dueDate, currentTime);
+  const daysLeft = differenceInDays(dueDate, currentTime);
+  const hoursLeft = totalHoursLeft % 24;
+  const isLessThan24Hours = totalHoursLeft < 24;
+
+  let label: string;
+  if (daysLeft > 0) {
+    label = `${daysLeft} day${daysLeft !== 1 ? "s" : ""}${hoursLeft > 0 ? `, ${hoursLeft}h` : ""}`;
+  } else if (hoursLeft > 0) {
+    const minutesLeft = Math.floor((dueDate.getTime() - currentTime.getTime()) / (1000 * 60)) % 60;
+    label = `${hoursLeft}h${minutesLeft > 0 ? ` ${minutesLeft}m` : ""}`;
+  } else {
+    const minutesLeft = Math.floor((dueDate.getTime() - currentTime.getTime()) / (1000 * 60));
+    label = minutesLeft > 0 ? `${minutesLeft}m` : "Less than 1m";
+  }
+
+  return { label, isUrgentOrPast: false, isLessThan24Hours };
+}
+
 export default function SurveyResponsesView({
   courseId,
   surveyDbId,
   surveyTitle,
   surveyVersion,
+  surveyStatus,
   surveyJson,
   surveyDueDate,
   initialResponses,
@@ -168,10 +297,10 @@ export default function SurveyResponsesView({
 
   const totalResponses = responses.length;
 
-  // Get dynamic question columns from survey JSON in page order
+  // Get dynamic question columns from survey JSON in page order, plus any additional response keys
   const { names: allQuestionNames, titles: questionTitles } = useMemo(() => {
-    return getOrderedQuestions(surveyJson);
-  }, [surveyJson]);
+    return getAllResponseQuestionColumns(surveyJson, responses);
+  }, [surveyJson, responses]);
 
   const visibleQuestions = useMemo(() => {
     if (selectedQuestions.length === 0) {
@@ -241,38 +370,18 @@ export default function SurveyResponsesView({
     });
   }, []);
 
-  const responseRate = totalStudents > 0 ? ((filteredResponses.length / totalStudents) * 100).toFixed(0) : 0;
+  const distinctRespondentCount = useMemo(
+    () => new Set(filteredResponses.map((r) => r.profile_id)).size,
+    [filteredResponses]
+  );
+  const responseRate = totalStudents > 0 ? ((distinctRespondentCount / totalStudents) * 100).toFixed(0) : 0;
 
   // Calculate time remaining until deadline
-  let timeRemaining = "—";
-  let isOverdue = false;
-  let isLessThan24Hours = false;
-  if (surveyDueDate) {
-    const dueDate = new Date(surveyDueDate);
-
-    if (isPast(dueDate)) {
-      timeRemaining = "Closed";
-      isOverdue = true;
-    } else {
-      const totalHoursLeft = differenceInHours(dueDate, currentTime);
-      const daysLeft = differenceInDays(dueDate, currentTime);
-      const hoursLeft = totalHoursLeft % 24;
-
-      if (totalHoursLeft < 24) {
-        isLessThan24Hours = true;
-      }
-
-      if (daysLeft > 0) {
-        timeRemaining = `${daysLeft} day${daysLeft !== 1 ? "s" : ""}${hoursLeft > 0 ? `, ${hoursLeft}h` : ""}`;
-      } else if (hoursLeft > 0) {
-        const minutesLeft = Math.floor((dueDate.getTime() - currentTime.getTime()) / (1000 * 60)) % 60;
-        timeRemaining = `${hoursLeft}h${minutesLeft > 0 ? ` ${minutesLeft}m` : ""}`;
-      } else {
-        const minutesLeft = Math.floor((dueDate.getTime() - currentTime.getTime()) / (1000 * 60));
-        timeRemaining = minutesLeft > 0 ? `${minutesLeft}m` : "Less than 1m";
-      }
-    }
-  }
+  const {
+    label: timeRemaining,
+    isUrgentOrPast: isOverdue,
+    isLessThan24Hours
+  } = getSurveyTimeRemaining(surveyStatus, surveyDueDate, currentTime);
 
   const exportToCSV = useCallback(() => {
     if (filteredResponses.length === 0) {
@@ -487,7 +596,7 @@ export default function SurveyResponsesView({
       </VStack>
 
       <Text color="fg" mb={6}>
-        Viewing all responses for version {surveyVersion}
+        Viewing responses for this survey (v{surveyVersion})
       </Text>
 
       {/* Summary Cards */}
