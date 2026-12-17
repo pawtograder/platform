@@ -38,6 +38,33 @@ type RepoFileEditorProps = {
 const PAWTOGRADER_SCHEMA_URI = "https://pawtograder.com/schemas/pawtograder.yml.json";
 const GITHUB_WORKFLOW_SCHEMA_URI = "https://json.schemastore.org/github-workflow.json";
 
+type YamlSchemaEntry = { uri: string; fileMatch: string[]; schema: Record<string, unknown> };
+
+// monaco-yaml registers process-global language providers and a single "yaml" marker owner on
+// the shared monaco instance. Multiple simultaneously mounted RepoFileEditor instances (such as
+// desktop + mobile responsive layouts in ManageAssignmentNav, or side-by-side editors on the
+// GitHub org admin page) must share one configureMonacoYaml instance and merge their schemas;
+// otherwise separate instances race on the same "yaml" marker owner and overwrite each other's
+// schema diagnostics with [].
+let sharedMonacoYaml: import("monaco-yaml").MonacoYaml | null = null;
+let sharedMonacoYamlSchemaKey: string | null = null;
+const activeInstanceSchemas = new Map<symbol, YamlSchemaEntry[]>();
+
+function buildMergedYamlSchemas(): { schemas: YamlSchemaEntry[]; key: string } {
+  const seen = new Set<string>();
+  const schemas: YamlSchemaEntry[] = [];
+  for (const entries of activeInstanceSchemas.values()) {
+    for (const entry of entries) {
+      const k = `${entry.uri}|${entry.fileMatch.join(",")}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        schemas.push(entry);
+      }
+    }
+  }
+  return { schemas, key: [...seen].sort().join(";") };
+}
+
 /** `# yaml-language-server: $schema=<url>` — the inline schema directive the yaml LS honours. */
 const SCHEMA_MODELINE_RE = /^#\s*yaml-language-server:\s*.*\$schema=(\S+)/m;
 
@@ -122,7 +149,10 @@ export default function RepoFileEditor({
   const monacoRef = useRef<Monaco | null>(null);
   const editorRef = useRef<import("monaco-editor").editor.IStandaloneCodeEditor | null>(null);
   const disposablesRef = useRef<import("monaco-editor").IDisposable[]>([]);
-  const monacoYamlRef = useRef<import("monaco-yaml").MonacoYaml | null>(null);
+  const instanceIdRef = useRef<symbol | null>(null);
+  if (!instanceIdRef.current) {
+    instanceIdRef.current = Symbol("RepoFileEditor");
+  }
 
   const [currentPath, setCurrentPath] = useState(path);
   const [content, setContent] = useState<string>("");
@@ -215,14 +245,15 @@ export default function RepoFileEditor({
   const applySchema = useCallback((monaco: Monaco) => {
     const model = editorRef.current?.getModel();
     const modelUri = model?.uri.toString() ?? null;
+    if (!model || !modelUri) return;
     let cfg: { uri: string; schema: unknown; kind: "pawtograder" | "workflow" } | undefined;
-    if (modelUri && isPawtograderYml(modelUri)) {
+    if (isPawtograderYml(modelUri)) {
       cfg = { uri: PAWTOGRADER_SCHEMA_URI, schema: pawtograderSchema, kind: "pawtograder" };
-    } else if (modelUri && isWorkflowFile(modelUri)) {
+    } else if (isWorkflowFile(modelUri)) {
       cfg = { uri: GITHUB_WORKFLOW_SCHEMA_URI, schema: githubWorkflowSchema, kind: "workflow" };
     }
-    const schemas: { uri: string; fileMatch: string[]; schema: Record<string, unknown> }[] = [];
-    if (cfg && modelUri) {
+    const schemas: YamlSchemaEntry[] = [];
+    if (cfg) {
       schemas.push({ uri: cfg.uri, fileMatch: [modelUri], schema: cfg.schema as Record<string, unknown> });
       // `enableSchemaRequest: false` keeps the editor working in restricted/offline networks: the
       // yaml worker gets no schemaRequestService and never fetches over the network. But the yaml
@@ -234,23 +265,25 @@ export default function RepoFileEditor({
       // bundled schema a second time under the modeline's own URL puts it in the worker's schema
       // cache, so the modeline resolves locally with no request at all — but only for URLs the
       // bundled copy actually matches (isKnownSchemaUrl).
-      const modelineUri = model && schemaModelineUri(model.getValue());
+      const modelineUri = schemaModelineUri(model.getValue());
       if (modelineUri && modelineUri !== cfg.uri && isKnownSchemaUrl(modelineUri, cfg.kind)) {
         schemas.push({ uri: modelineUri, fileMatch: [modelUri], schema: cfg.schema as Record<string, unknown> });
       }
     }
-    // monaco-yaml supports only one configured instance at a time, and configureMonacoYaml
-    // registers a full set of language providers on every call. Configure once, then update() —
-    // which swaps the worker's createData (dropping its schema cache) and revalidates.
-    const options = { enableSchemaRequest: false, schemas };
-    const existing = monacoYamlRef.current;
-    if (existing) {
-      existing.update(options).catch(() => {
-        // A reconfigure race (unmount mid-update) is not actionable; markers refresh on the
-        // next onDidChangeMarkers regardless.
-      });
+    activeInstanceSchemas.set(instanceIdRef.current!, schemas);
+    const { schemas: mergedSchemas, key } = buildMergedYamlSchemas();
+    const options = { enableSchemaRequest: false, schemas: mergedSchemas };
+    if (sharedMonacoYaml) {
+      if (key !== sharedMonacoYamlSchemaKey) {
+        sharedMonacoYamlSchemaKey = key;
+        sharedMonacoYaml.update(options).catch(() => {
+          // A reconfigure race (unmount mid-update) is not actionable; markers refresh on the
+          // next onDidChangeMarkers regardless.
+        });
+      }
     } else {
-      monacoYamlRef.current = configureMonacoYaml(monaco, options);
+      sharedMonacoYamlSchemaKey = key;
+      sharedMonacoYaml = configureMonacoYaml(monaco, options);
     }
   }, []);
 
@@ -308,15 +341,25 @@ export default function RepoFileEditor({
     [applySchema, refreshMarkers]
   );
 
-  // Dispose Monaco listeners and the monaco-yaml configuration on unmount. monaco-yaml registers
-  // its providers on the process-global monaco instance, so leaving it configured would leak a
-  // provider set (and this component's schemas) for the rest of the session.
+  // Dispose Monaco listeners and release this instance's entry from the shared monaco-yaml
+  // configuration on unmount. Dispose the shared provider set once the last editor unmounts.
   useEffect(() => {
+    const id = instanceIdRef.current!;
     return () => {
       disposablesRef.current.forEach((d) => d.dispose());
       disposablesRef.current = [];
-      monacoYamlRef.current?.dispose();
-      monacoYamlRef.current = null;
+      activeInstanceSchemas.delete(id);
+      if (activeInstanceSchemas.size === 0) {
+        sharedMonacoYaml?.dispose();
+        sharedMonacoYaml = null;
+        sharedMonacoYamlSchemaKey = null;
+      } else if (sharedMonacoYaml) {
+        const { schemas: mergedSchemas, key } = buildMergedYamlSchemas();
+        if (key !== sharedMonacoYamlSchemaKey) {
+          sharedMonacoYamlSchemaKey = key;
+          sharedMonacoYaml.update({ enableSchemaRequest: false, schemas: mergedSchemas }).catch(() => {});
+        }
+      }
     };
   }, []);
 

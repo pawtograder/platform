@@ -98,7 +98,7 @@ test.describe("Student dashboard survey countdown", () => {
   // does next races that fetch, so a survey it seeds may be in the list, and an outage it starts may fail
   // it. The wait matches on URL, so the login page goes first: its own list could answer it instead.
   async function openDashboard(page: Page, title: string) {
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     const dueAt = Date.now() + 30 * 60_000;
     await seedPublishedSurvey(title, dueAt);
     await page.clock.install();
@@ -138,7 +138,7 @@ test.describe("Student dashboard survey countdown", () => {
   test("a survey left open on the dashboard turns Overdue within 30 s of its deadline, without a reload", async ({
     page
   }) => {
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     const dueAt = Date.now() + 3 * 60_000;
     await seedPublishedSurvey("Deadline Survey", dueAt);
 
@@ -165,7 +165,7 @@ test.describe("Student dashboard survey countdown", () => {
   test("a hidden dashboard shows the current countdown as soon as it is shown again, and refreshes at most once a minute", async ({
     page
   }) => {
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     const dueAt = Date.now() + 30 * 60_000;
     await seedPublishedSurvey("Background Tab Survey", dueAt);
 
@@ -375,7 +375,7 @@ test.describe("Student dashboard survey countdown", () => {
     // A page that loads while the network is failing: the controller's first fetch fails, and it never
     // asks again. This is what CI found, when that fetch landed inside the outage of a test above.
     async function openWithSurveysListFailing(page: Page, title: string, alsoFails: (url: string) => boolean) {
-      await loginAsUser(page, student, course);
+      await loginAsUser(page, student, course, true, { navigateTo: false });
       await seedPublishedSurvey(title, Date.now() + 30 * 60_000);
       let listFailed = false;
       await page.route(/\/rest\/v1\/surveys\?/, async (route) => {
@@ -433,7 +433,7 @@ test.describe("Student dashboard survey countdown", () => {
       ["an ID that can't be a survey's", "not-a-uuid"]
     ]) {
       test(`says Not Found and leaves for the list on ${name}`, async ({ page }) => {
-        await loginAsUser(page, student, course);
+        await loginAsUser(page, student, course, true, { navigateTo: false });
         await page.goto(`/course/${course.id}/surveys/${surveyId}`);
 
         await page.waitForURL(new RegExp(`/course/${course.id}/surveys$`));
@@ -446,7 +446,7 @@ test.describe("Student dashboard survey countdown", () => {
       const otherCourse = await createClass({ name: "Survey Countdown Other Course" });
       await createUserInClass({ role: "student", class_id: otherCourse.id, email: student.email });
       const surveyId = await seedPublishedSurvey("Elsewhere", Date.now() + 30 * 60_000, undefined, otherCourse.id);
-      await loginAsUser(page, student, course);
+      await loginAsUser(page, student, course, true, { navigateTo: false });
 
       // The student can read it, so what follows isn't only RLS saying no.
       await page.goto(`/course/${otherCourse.id}/surveys/${surveyId}`);
@@ -488,7 +488,7 @@ test.describe("Student dashboard survey countdown", () => {
   });
 
   test("a dashboard opened with the browser clock past the deadline shows Overdue at once", async ({ page }) => {
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     const dueAt = Date.now() + 5 * 60_000;
     await seedPublishedSurvey("Clock Ahead Survey", dueAt);
 
