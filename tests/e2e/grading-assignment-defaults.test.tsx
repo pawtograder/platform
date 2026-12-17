@@ -1951,14 +1951,14 @@ test("creating an assignment persists the 'Permit empty submissions' checkbox", 
   const release = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 16);
   const due = new Date(Date.now() + 8 * 24 * 60 * 60 * 1000).toISOString().slice(0, 16);
 
-  await page.getByLabel("Title").fill(`E2E Permit Empty ${slug}`);
-  await page.getByLabel("Slug").fill(slug);
-  await page.getByLabel("Points possible").fill("10");
-  await page.getByLabel("Release date").fill(release);
-  await page.getByLabel("Due date").fill(due);
-  await page.getByLabel("Submission type").selectOption("individual");
+  await page.getByLabel("Title", { exact: true }).fill(`E2E Permit Empty ${slug}`);
+  await page.getByLabel("Slug", { exact: true }).fill(slug);
+  await page.getByLabel("Points possible", { exact: true }).fill("10");
+  await page.getByLabel("Release date", { exact: true }).fill(release);
+  await page.getByLabel("Due date", { exact: true }).fill(due);
+  await page.getByLabel("Submission type", { exact: true }).selectOption("individual");
   // No-repository mode so Save doesn't attempt to create GitHub repos.
-  await page.getByLabel("Repository configuration").selectOption("none");
+  await page.getByLabel("Repository configuration", { exact: true }).selectOption("none");
 
   const permitEmpty = page.getByRole("checkbox", { name: "Permit empty submissions (match handout exactly)" });
   if (!(await permitEmpty.isChecked())) {
@@ -1966,7 +1966,7 @@ test("creating an assignment persists the 'Permit empty submissions' checkbox", 
   }
   await expect(permitEmpty).toBeChecked();
 
-  await page.getByRole("button", { name: "Save" }).click();
+  await page.getByRole("button", { name: "Save", exact: true }).click();
 
   // On success the page navigates to the autograder route; assert the persisted column directly.
   await expect(async () => {
