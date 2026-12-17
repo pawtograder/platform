@@ -53,6 +53,7 @@
   "/course/[course_id]/manage/assignments/[assignment_id]/grading-progress",
   "/course/[course_id]/manage/assignments/[assignment_id]/groups",
   "/course/[course_id]/manage/assignments/[assignment_id]/quiz",
+  "/course/[course_id]/manage/assignments/[assignment_id]/regrade-late-commits",
   "/course/[course_id]/manage/assignments/[assignment_id]/regrade-requests",
   "/course/[course_id]/manage/assignments/[assignment_id]/repositories",
   "/course/[course_id]/manage/assignments/[assignment_id]/rerun-autograder",

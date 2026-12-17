@@ -11,7 +11,8 @@ export async function handleRequest(
   req: Request,
   scope: Sentry.Scope
 ): Promise<{ message: string; repository_check_run_id: number }> {
-  const { repository, sha, class_id } = (await req.json()) as AutograderTriggerGradingWorkflowRequest;
+  const { repository, sha, class_id, stage_only } = (await req.json()) as AutograderTriggerGradingWorkflowRequest;
+  const stageOnly = stage_only === true;
   if (!repository || typeof repository !== "string" || !repository.includes("/")) {
     throw new SecurityError("Invalid repository");
   }
@@ -30,6 +31,11 @@ export async function handleRequest(
     class_id,
     req.headers.get("Authorization") || ""
   );
+  // A deadline-regrade preview changes what an instructor-only review can
+  // promote, so graders may trigger ordinary grading but not previews.
+  if (stageOnly && enrollment.role !== "instructor") {
+    throw new SecurityError("Only instructors can grade deadline-regrade previews");
+  }
   const { data: repoData, error: repoError } = await supabase
     .from("repositories")
     .select("*")
@@ -56,6 +62,7 @@ export async function handleRequest(
     repository,
     sha,
     triggeredBy: enrollment.private_profile_id,
+    stageOnly,
     scope
   });
 }

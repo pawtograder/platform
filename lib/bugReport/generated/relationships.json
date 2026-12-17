@@ -491,6 +491,113 @@
       { "name": "coder_workspaces_user_id_fkey", "columns": ["user_id"], "ref": "users" }
     ]
   },
+  "deadline_regrade_batches": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "deadline_regrade_batches_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignment_overview"
+      },
+      { "name": "deadline_regrade_batches_assignment_id_fkey", "columns": ["assignment_id"], "ref": "assignments" },
+      {
+        "name": "deadline_regrade_batches_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignments_with_effective_due_dates"
+      },
+      {
+        "name": "deadline_regrade_batches_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "submissions_with_grades_for_assignment_and_regression_test"
+      },
+      { "name": "deadline_regrade_batches_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      { "name": "deadline_regrade_batches_created_by_fkey", "columns": ["created_by"], "ref": "profiles" },
+      {
+        "name": "deadline_regrade_batches_created_by_fkey",
+        "columns": ["created_by"],
+        "ref": "submissions_with_grades_for_assignment_nice"
+      }
+    ]
+  },
+  "deadline_regrade_candidates": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "deadline_regrade_candidates_assignment_group_id_fkey",
+        "columns": ["assignment_group_id"],
+        "ref": "assignment_groups"
+      },
+      {
+        "name": "deadline_regrade_candidates_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignment_overview"
+      },
+      { "name": "deadline_regrade_candidates_assignment_id_fkey", "columns": ["assignment_id"], "ref": "assignments" },
+      {
+        "name": "deadline_regrade_candidates_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignments_with_effective_due_dates"
+      },
+      {
+        "name": "deadline_regrade_candidates_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "submissions_with_grades_for_assignment_and_regression_test"
+      },
+      {
+        "name": "deadline_regrade_candidates_batch_id_fkey",
+        "columns": ["batch_id"],
+        "ref": "deadline_regrade_batches"
+      },
+      { "name": "deadline_regrade_candidates_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      {
+        "name": "deadline_regrade_candidates_current_submission_id_fkey",
+        "columns": ["current_submission_id"],
+        "ref": "submissions"
+      },
+      {
+        "name": "deadline_regrade_candidates_current_submission_id_fkey",
+        "columns": ["current_submission_id"],
+        "ref": "submissions_agg"
+      },
+      {
+        "name": "deadline_regrade_candidates_current_submission_id_fkey",
+        "columns": ["current_submission_id"],
+        "ref": "submissions_with_grades_for_assignment_and_regression_test"
+      },
+      {
+        "name": "deadline_regrade_candidates_current_submission_id_fkey",
+        "columns": ["current_submission_id"],
+        "ref": "submissions_with_grades_for_assignment_nice"
+      },
+      { "name": "deadline_regrade_candidates_profile_id_fkey", "columns": ["profile_id"], "ref": "profiles" },
+      {
+        "name": "deadline_regrade_candidates_profile_id_fkey",
+        "columns": ["profile_id"],
+        "ref": "submissions_with_grades_for_assignment_nice"
+      },
+      { "name": "deadline_regrade_candidates_repository_id_fkey", "columns": ["repository_id"], "ref": "repositories" },
+      {
+        "name": "deadline_regrade_candidates_staged_submission_id_fkey",
+        "columns": ["staged_submission_id"],
+        "ref": "submissions"
+      },
+      {
+        "name": "deadline_regrade_candidates_staged_submission_id_fkey",
+        "columns": ["staged_submission_id"],
+        "ref": "submissions_agg"
+      },
+      {
+        "name": "deadline_regrade_candidates_staged_submission_id_fkey",
+        "columns": ["staged_submission_id"],
+        "ref": "submissions_with_grades_for_assignment_and_regression_test"
+      },
+      {
+        "name": "deadline_regrade_candidates_staged_submission_id_fkey",
+        "columns": ["staged_submission_id"],
+        "ref": "submissions_with_grades_for_assignment_nice"
+      }
+    ]
+  },
   "discord_async_errors": { "kind": "table", "fks": [] },
   "discord_async_worker_dlq_messages": {
     "kind": "table",

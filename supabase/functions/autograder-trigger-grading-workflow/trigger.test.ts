@@ -16,12 +16,24 @@ const FORGEJO_CONFIG: ForgejoConfig = {
 
 const FULL_SHA = "d9eb975102fb245857b4b4f7165062854958d9bf";
 
-function fakeAdminSupabase(existingCheckRun: Record<string, unknown> | null = null) {
+function fakeAdminSupabase(
+  existingCheckRun: Record<string, unknown> | null = null,
+  rpcHandler?: (
+    fn: string,
+    args: Record<string, unknown>
+  ) => Promise<{ data: unknown; error: { message: string } | null }>
+) {
   let row: Record<string, unknown> | null = existingCheckRun ? { ...existingCheckRun } : null;
   const inserts: Record<string, unknown>[] = [];
   const updates: Record<string, unknown>[] = [];
+  const rpcs: Array<{ fn: string; args: Record<string, unknown> }> = [];
 
   const client = {
+    rpc(fn: string, args: Record<string, unknown>) {
+      rpcs.push({ fn, args });
+      if (rpcHandler) return rpcHandler(fn, args);
+      return Promise.resolve({ data: null, error: null });
+    },
     from(table: string) {
       if (table !== "repository_check_runs") {
         throw new Error(`Unexpected table ${table}`);
@@ -61,7 +73,7 @@ function fakeAdminSupabase(existingCheckRun: Record<string, unknown> | null = nu
     }
   } as unknown as Parameters<typeof triggerGradingWorkflowForRepository>[0]["adminSupabase"];
 
-  return { client, inserts, updates, getRow: () => row };
+  return { client, inserts, updates, rpcs, getRow: () => row };
 }
 
 Deno.test("extractHttpStatus reads numeric status properties and ForgejoWrapper error strings", () => {
@@ -202,3 +214,105 @@ Deno.test(
     assertEquals(typeof (updates[0].status as Record<string, unknown>).workflow_triggered_at, "string");
   }
 );
+
+Deno.test("stageOnly reserves preview candidate and dispatches on preview tagRef", async () => {
+  const { client, rpcs } = fakeAdminSupabase(null, (fn) => {
+    if (fn === "regrade_reserve_preview_run") {
+      return Promise.resolve({ data: { candidate_id: 99, generation: 3 }, error: null });
+    }
+    return Promise.resolve({ data: null, error: null });
+  });
+  const dispatched: Array<{ repo: string; sha: string; tagRef: unknown }> = [];
+  const res = await triggerGradingWorkflowForRepository({
+    adminSupabase: client,
+    repoData: repositoryRow({ id: 7, repository: "cs101/hw1-alex", git_provider: "forgejo" }),
+    repository: "cs101/hw1-alex",
+    sha: FULL_SHA,
+    triggeredBy: "staff-profile-1",
+    stageOnly: true,
+    scope: new Sentry.Scope(),
+    deps: {
+      getForgejoConfig: () => FORGEJO_CONFIG,
+      getForgejoCommit: () => Promise.resolve({ sha: FULL_SHA, commit: { message: "Late commit" } }),
+      readForgejoFile: () => Promise.resolve("name: Grade\non:\n  workflow_dispatch:\n"),
+      startForgejoGrading: (_cfg, repo, sha, tagRef) => {
+        dispatched.push({ repo, sha, tagRef });
+        return Promise.resolve();
+      }
+    }
+  });
+  assertEquals(res, { message: "Workflow triggered", repository_check_run_id: 42 });
+  assertEquals(rpcs, [{ fn: "regrade_reserve_preview_run", args: { p_repository_id: 7, p_sha: FULL_SHA } }]);
+  assertEquals(dispatched, [{ repo: "cs101/hw1-alex", sha: FULL_SHA, tagRef: { kind: "preview", generation: 3 } }]);
+});
+
+Deno.test(
+  "stageOnly releases preview reservation and returns HTTP 422 on definite 404/422 dispatch rejection",
+  async () => {
+    const { client, rpcs } = fakeAdminSupabase(null, (fn) => {
+      if (fn === "regrade_reserve_preview_run") {
+        return Promise.resolve({ data: { candidate_id: 99, generation: 4 }, error: null });
+      }
+      return Promise.resolve({ data: null, error: null });
+    });
+    const err = await assertRejects(
+      () =>
+        triggerGradingWorkflowForRepository({
+          adminSupabase: client,
+          repoData: repositoryRow({ id: 7, repository: "cs101/hw1-alex", git_provider: "forgejo" }),
+          repository: "cs101/hw1-alex",
+          sha: FULL_SHA,
+          triggeredBy: "staff-profile-1",
+          stageOnly: true,
+          scope: new Sentry.Scope(),
+          deps: {
+            getForgejoConfig: () => FORGEJO_CONFIG,
+            getForgejoCommit: () => Promise.resolve({ sha: FULL_SHA, commit: { message: "Late commit" } }),
+            readForgejoFile: () => Promise.resolve("name: Grade\non: push\n"),
+            startForgejoGrading: () =>
+              Promise.reject(
+                Object.assign(new Error("Forgejo workflow dispatch failed: 422 no workflow_dispatch"), { status: 422 })
+              )
+          }
+        }),
+      UserVisibleError
+    );
+    assertEquals(err.status, 422);
+    assertEquals(rpcs, [
+      { fn: "regrade_reserve_preview_run", args: { p_repository_id: 7, p_sha: FULL_SHA } },
+      { fn: "regrade_release_preview_run", args: { p_candidate_id: 99, p_generation: 4 } }
+    ]);
+  }
+);
+
+Deno.test("stageOnly keeps preview reservation on ambiguous 5xx dispatch failure", async () => {
+  const { client, rpcs } = fakeAdminSupabase(null, (fn) => {
+    if (fn === "regrade_reserve_preview_run") {
+      return Promise.resolve({ data: { candidate_id: 99, generation: 5 }, error: null });
+    }
+    return Promise.resolve({ data: null, error: null });
+  });
+  await assertRejects(
+    () =>
+      triggerGradingWorkflowForRepository({
+        adminSupabase: client,
+        repoData: repositoryRow({ id: 7, repository: "cs101/hw1-alex", git_provider: "forgejo" }),
+        repository: "cs101/hw1-alex",
+        sha: FULL_SHA,
+        triggeredBy: "staff-profile-1",
+        stageOnly: true,
+        scope: new Sentry.Scope(),
+        deps: {
+          getForgejoConfig: () => FORGEJO_CONFIG,
+          getForgejoCommit: () => Promise.resolve({ sha: FULL_SHA, commit: { message: "Late commit" } }),
+          readForgejoFile: () => Promise.resolve("name: Grade\non:\n  workflow_dispatch:\n"),
+          startForgejoGrading: () =>
+            Promise.reject(
+              Object.assign(new Error("Forgejo workflow dispatch failed: 502 bad gateway"), { status: 502 })
+            )
+        }
+      }),
+    Error
+  );
+  assertEquals(rpcs, [{ fn: "regrade_reserve_preview_run", args: { p_repository_id: 7, p_sha: FULL_SHA } }]);
+});

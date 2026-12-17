@@ -237,8 +237,9 @@ export async function acceptStudentRepoPush(
     return null;
   }
 
-  if (push.ref.includes("refs/tags/pawtograder-submit/")) {
-    // If we make a #submit commit or otherwise create a submission, it will trigger creating the tag, so don't do anything on the tag push.
+  if (push.ref.includes("refs/tags/pawtograder-submit/") || push.ref.includes("refs/tags/pawtograder-preview/")) {
+    // If we make a #submit commit, create a submission, or dispatch a deadline-regrade preview,
+    // creating the tag fires a push webhook — ignore it on both GitHub and Forgejo.
     return null;
   }
   if (!push.headCommit) {
