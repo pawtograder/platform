@@ -13781,13 +13781,14 @@ export type Database = {
         Args: {
           p_advance_sha?: boolean;
           p_assignment_id: number;
-          p_autograder_points: number;
+          p_autograder_points?: number | null;
           p_config: Json;
           p_expected_config_revision?: number;
           p_expected_latest_autograder_sha?: string;
           p_grader_repo: string;
           p_latest_autograder_sha?: string;
           p_require_expected_sha?: boolean;
+          p_require_grader_repo_match?: boolean;
         };
         Returns: Json;
       };
@@ -14070,6 +14071,7 @@ export type Database = {
           p_expected_generation?: number;
           p_holder: string;
           p_kind: Database["public"]["Enums"]["assignment_repo_kind"];
+          p_skip_if_completed?: boolean;
           p_ttl_seconds?: number;
         };
         Returns: string;
@@ -14216,9 +14218,11 @@ export type Database = {
       commit_assignment_handout_repo: {
         Args: {
           p_assignment_id: number;
+          p_claim_token?: string;
           p_class_id: number;
           p_expected_assignment_slug: string;
           p_expected_class_slug: string;
+          p_expected_generation?: number;
           p_expected_org: string;
           p_expected_repo_mode: string;
           p_expected_submission_mode?: string;
@@ -14233,10 +14237,12 @@ export type Database = {
           p_allow_replace_repo?: string;
           p_assignment_id: number;
           p_autograder_points: number | null;
+          p_claim_token?: string;
           p_class_id: number;
           p_config: Json | null;
           p_expected_assignment_slug?: string;
           p_expected_class_slug?: string;
+          p_expected_generation?: number;
           p_expected_org?: string;
           p_expected_repo_mode?: string;
           p_grader_repo: string;

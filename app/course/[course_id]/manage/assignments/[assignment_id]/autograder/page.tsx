@@ -80,6 +80,10 @@ export default function AutograderPage() {
   // this, opening assignment A and then B would leave B's rollback baseline holding A's
   // value.
   const savedForAssignmentId = useRef<string | undefined>(undefined);
+  // Last non-empty recordedGraderRepo already synchronized with this form, so a clean form refreshes
+  // when setup replaces an existing grader pointer (e.g. after a course org change) without reverting
+  // a freshly saved custom pointer before refreshChecks() lands.
+  const lastSyncedRecordedGraderRepo = useRef<string | null | undefined>(undefined);
   // Preserve user-edited dirty field values across query refetches. @refinedev/react-hook-form
   // 4.10.1 registers its own useEffect before ours that copies refreshed query data into every
   // registered field via `setValue`, overwriting dirty fields BEFORE our `reset(..., { keepDirtyValues: true })`
@@ -111,6 +115,7 @@ export default function AutograderPage() {
     if (reseed) {
       savedForAssignmentId.current = currentId;
       savedHasAutograder.current = data.assignments?.has_autograder;
+      lastSyncedRecordedGraderRepo.current = undefined;
       dirtyEditsRef.current = {};
       reset(data);
       return;
@@ -482,7 +487,15 @@ export default function AutograderPage() {
   const recordedGraderRepo = repoSetupChecks?.grader_repo;
   const graderRepoDirty = !!dirtyFields.grader_repo;
   useEffect(() => {
-    if (currentGraderRepo || graderRepoDirty || !recordedGraderRepo) return;
+    if (!recordedGraderRepo) return;
+    if (currentGraderRepo === recordedGraderRepo) {
+      lastSyncedRecordedGraderRepo.current = recordedGraderRepo;
+      return;
+    }
+    // Preserve instructor edits, and ignore an older recordedGraderRepo we already synced
+    // (e.g. immediately after saving a new grader_repo before refreshChecks() returns it).
+    if (graderRepoDirty || lastSyncedRecordedGraderRepo.current === recordedGraderRepo) return;
+    lastSyncedRecordedGraderRepo.current = recordedGraderRepo;
     // Snapshot any currently dirty fields before triggering query.refetch() so
     // @refinedev/react-hook-form's internal setValue effect cannot clobber them.
     const captureDirty = (fields: Record<string, unknown>, prefix = "") => {

@@ -44,6 +44,7 @@ import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions
 import { notReadyRequeuePatch, planRepoNotReadyWait } from "../_shared/repoNotReadyPlan.ts";
 import {
   type AssignmentRepoKind,
+  AssignmentRepoClaimLostError,
   AssignmentRepoOrgChangedError,
   claimAssignmentRepoSetup,
   recordAssignmentRepoSetupEvent,
@@ -1706,10 +1707,17 @@ export async function processEnvelope(
           kind: target.kind,
           holder,
           claimToken,
-          expectedGeneration: target.generation
+          expectedGeneration: target.generation,
+          skipIfCompleted: true
         });
         if (claimOutcome === "stale_generation") {
           scope.setTag("setup_stale_generation", "true");
+          return true;
+        }
+        if (claimOutcome === "already_completed") {
+          // Duplicate queue delivery after setup already finalized (e.g. archiveMessage failed):
+          // acknowledge/archive without flipping the row back to in_progress or rerunning setup.
+          scope.setTag("setup_already_completed", "true");
           return true;
         }
         if (claimOutcome === "held") {
@@ -1728,6 +1736,11 @@ export async function processEnvelope(
           // org before GitHub calls or before the pointer write, setup throws
           // AssignmentRepoOrgChangedError rather than spending another org's quota under this lease.
           expectedOrg: queuedOrg,
+          // Fence pointer writes (commit_assignment_handout_repo / commit_assignment_solution_repo)
+          // with this execution's claim token and setup generation so a replaced delivery cannot
+          // overwrite latest_template_sha or grader_repo after a newer execution committed.
+          claimToken: setupClaimToken,
+          expectedGeneration: target.generation,
           // The same per-org limiter as create_repo, around createRepo only. See the comment in
           // the create_repo case for why nothing else may go inside it.
           scheduleCreate: <T>(createOrg: string, fn: () => Promise<T>) =>
@@ -1738,6 +1751,13 @@ export async function processEnvelope(
           result =
             target.kind === "handout" ? await setupHandoutRepo(setupOptions) : await setupSolutionRepo(setupOptions);
         } catch (setupErr) {
+          if (setupErr instanceof AssignmentRepoClaimLostError) {
+            // Another execution or setup generation took over the claim before our pointer write;
+            // archive this superseded delivery without tripping circuits or overwriting the row.
+            setupClaimToken = null;
+            scope.setTag("setup_claim_lost", "true");
+            return true;
+          }
           if (setupErr instanceof AssignmentRepoOrgChangedError && setupErr.currentOrg) {
             scope.setContext("setup_org_changed", { queued_org: queuedOrg, current_org: setupErr.currentOrg });
             await releaseAssignmentRepoSetupClaim(

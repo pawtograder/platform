@@ -106,6 +106,14 @@ export type AssignmentRepoSetupOptions = {
    * under the new org's lease and circuit budget.
    */
   expectedOrg?: string;
+  /**
+   * Per-execution claim token held by the caller (worker or runAssignmentRepoSetup). Forwarded to
+   * commit_assignment_handout_repo / commit_assignment_solution_repo so a replaced execution cannot
+   * overwrite latest_template_sha or grader_repo after a newer execution took the claim.
+   */
+  claimToken?: string;
+  /** Setup generation carried by a worker job, validated atomically with the pointer commit. */
+  expectedGeneration?: number;
   /** The GitHub calls, replaceable in unit tests. Defaults to GitHubWrapper's. */
   github?: Partial<SetupGitHubCalls>;
 };
@@ -355,7 +363,62 @@ export function parseAndValidateGraderConfig(
   return { config: obj as Json, totalAutograderPoints };
 }
 
+/**
+ * Thrown when a pointer commit discovers that another execution or setup generation replaced this
+ * runner's claim before the pointer write ran. The worker treats this as superseded and archives
+ * the delivery without tripping circuits or overwriting the replacement's revision.
+ */
+export class AssignmentRepoClaimLostError extends Error {
+  constructor(kind: AssignmentRepoKind) {
+    super(`Setup claim for this assignment's ${kind} repository was superseded before the pointer was committed`);
+    this.name = "AssignmentRepoClaimLostError";
+  }
+}
+
+/**
+ * Detect GitHub primary/secondary rate-limit responses so they propagate for worker backoff/retry
+ * rather than being misclassified as a non-retryable 403 repository access denial.
+ */
+function isGitHubRateLimitError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as {
+    name?: string;
+    message?: string;
+    status?: unknown;
+    headers?: Record<string, unknown>;
+    response?: { status?: unknown; headers?: Record<string, unknown> };
+  };
+  const msg = (e.message ?? "").toLowerCase();
+  if (
+    e.name === "AggregateError" ||
+    msg.includes("api rate limit exceeded") ||
+    msg.includes("secondary rate limit") ||
+    msg.includes("rate limit") ||
+    msg.includes("abuse detection")
+  ) {
+    return true;
+  }
+  const status =
+    typeof e.status === "number" ? e.status : typeof e.response?.status === "number" ? e.response.status : undefined;
+  if (status === 429) return true;
+  const rawHeaders = e.response?.headers ?? e.headers;
+  if (rawHeaders && typeof rawHeaders === "object") {
+    const lowerHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawHeaders)) {
+      if (v !== undefined && v !== null) lowerHeaders[k.toLowerCase()] = String(v);
+    }
+    const remaining = parseInt(lowerHeaders["x-ratelimit-remaining"] ?? "", 10);
+    const retryAfter = parseInt(lowerHeaders["retry-after"] ?? "", 10);
+    if (status === 403 && ((!Number.isNaN(remaining) && remaining === 0) || !Number.isNaN(retryAfter))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isMissingOrInaccessibleRepoError(err: unknown): boolean {
+  // Never turn a transient GitHub rate-limit 403/429 into a permanent configuration error.
+  if (isGitHubRateLimitError(err)) return false;
   if (typeof err === "object" && err !== null && "status" in err) {
     const status = (err as { status?: unknown }).status;
     if (status === 404 || status === 401 || status === 403 || status === 422) return true;
@@ -507,16 +570,35 @@ export async function setupHandoutRepo(opts: AssignmentRepoSetupOptions): Promis
     if ((await recheckRepoConfig(opts, planned)) === "disabled") return { ...NO_LONGER_WANTED, repo_full_name: null };
     // For fork_from_prior_assignment we don't create a new handout repo; the student repos fork
     // from each student's prior-assignment repo. We still copy the source assignment's
-    // template_repo + latest_template_sha onto this assignment so the handout-history UI and
-    // template-SHA-driven sync continue to work.
-    const { error } = await adminSupabase
-      .from("assignments")
-      .update({
-        template_repo: sourceAssignment!.template_repo,
-        latest_template_sha: sourceAssignment!.latest_template_sha ?? null
-      })
-      .eq("id", assignmentId);
-    if (error) throw error;
+    // template_repo + latest_template_sha onto this assignment through commit_assignment_handout_repo
+    // so the write is fenced by claim_token, generation, org/slug, and assignment config.
+    const { data: inheritCommit, error } = await adminSupabase.rpc("commit_assignment_handout_repo", {
+      p_assignment_id: assignmentId,
+      p_class_id: assignment.class_id,
+      p_repository: sourceAssignment!.template_repo!,
+      p_expected_org: handoutRepoOrg!,
+      p_expected_class_slug: assignment.classes.slug,
+      p_expected_assignment_slug: assignment.slug ?? "",
+      p_expected_repo_mode: assignment.repo_mode,
+      p_expected_submission_mode: assignment.submission_mode ?? undefined,
+      p_latest_template_sha: sourceAssignment!.latest_template_sha ?? undefined,
+      p_claim_token: opts.claimToken,
+      p_expected_generation: opts.expectedGeneration
+    });
+    if (error) {
+      if (error.code === "23514") throw new AssignmentSetupConfigError(error.message);
+      throw error;
+    }
+    const inheritStatus = (inheritCommit as { status?: string; current_org?: string | null } | null)?.status;
+    if (inheritStatus === "not_found") return notFound(assignmentId);
+    if (inheritStatus === "disabled") return { ...NO_LONGER_WANTED, repo_full_name: null };
+    if (inheritStatus === "stale_claim") throw new AssignmentRepoClaimLostError("handout");
+    if (inheritStatus === "org_changed") {
+      throw new AssignmentRepoOrgChangedError(
+        (inheritCommit as { current_org?: string | null } | null)?.current_org ?? null
+      );
+    }
+    if (inheritStatus === "config_changed") throw new AssignmentRepoConfigChangedError();
     // Populate this assignment's autograder.workflow_sha from the inherited handout's grade.yml.
     // Without this the auto-created autograder row keeps workflow_sha = NULL and every student
     // submission is rejected with a "workflow sha mismatch" error. updateAutograderWorkflowHash
@@ -700,7 +782,9 @@ export async function setupHandoutRepo(opts: AssignmentRepoSetupOptions): Promis
     p_expected_repo_mode: assignment.repo_mode,
     p_expected_submission_mode: assignment.submission_mode ?? undefined,
     p_latest_template_sha: handoutHeadSha || undefined,
-    p_upstream_repo: assignment.submission_mode === "pr" ? handoutFullName : undefined
+    p_upstream_repo: assignment.submission_mode === "pr" ? handoutFullName : undefined,
+    p_claim_token: opts.claimToken,
+    p_expected_generation: opts.expectedGeneration
   });
   if (pointerError) {
     Sentry.captureException(pointerError, scope);
@@ -710,6 +794,7 @@ export async function setupHandoutRepo(opts: AssignmentRepoSetupOptions): Promis
   const commitStatus = (commitData as { status?: string; current_org?: string | null } | null)?.status;
   if (commitStatus === "not_found") return notFound(assignmentId);
   if (commitStatus === "disabled") return { ...NO_LONGER_WANTED, repo_full_name: null };
+  if (commitStatus === "stale_claim") throw new AssignmentRepoClaimLostError("handout");
   if (commitStatus === "org_changed") {
     throw new AssignmentRepoOrgChangedError(
       (commitData as { current_org?: string | null } | null)?.current_org ?? null
@@ -739,10 +824,11 @@ export async function setupHandoutRepo(opts: AssignmentRepoSetupOptions): Promis
 /**
  * Verify an alternate (non-canonical, non-setup-owned) grader repository before reporting it ready.
  *
- * A working manual repo is preserved (and its pawtograder.yml config / points hydrated if missing),
- * whereas a missing repo, inaccessible repo, or invalid pawtograder.yml throws
- * AssignmentSetupConfigError with an actionable recovery message instead of falsely marking the
- * assignment ready or silently overwriting a manual pointer.
+ * A working manual repo is preserved (and its pawtograder.yml config / points hydrated if missing,
+ * pinned to the resolved default-branch SHA and fenced by config_revision), whereas a missing repo,
+ * inaccessible repo, or invalid pawtograder.yml throws AssignmentSetupConfigError with an actionable
+ * recovery message instead of falsely marking the assignment ready or silently overwriting a manual
+ * pointer.
  */
 async function verifyAndAdoptAlternateGraderRepo(params: {
   opts: AssignmentRepoSetupOptions;
@@ -751,7 +837,7 @@ async function verifyAndAdoptAlternateGraderRepo(params: {
   existingGraderRepo: string;
   canonicalSolutionFullName: string;
   existingConfigPresent: boolean;
-  existingConfigRevision?: number;
+  existingConfigRevision: number;
 }): Promise<AssignmentRepoSetupResult> {
   const { opts, github, assignment, existingGraderRepo, canonicalSolutionFullName } = params;
   const { adminSupabase, assignmentId, scope } = opts;
@@ -787,18 +873,36 @@ async function verifyAndAdoptAlternateGraderRepo(params: {
     };
   }
 
+  const inaccessibleError = (err: unknown) =>
+    new AssignmentSetupConfigError(
+      `The configured solution repository "${existingGraderRepo}" could not be read from GitHub ` +
+        `(${err instanceof Error ? err.message : String(err)}). Ensure "${existingGraderRepo}" exists with a valid ` +
+        `pawtograder.yml and is accessible to Pawtograder, or clear/update Grader repository on the Autograder page ` +
+        `and use Retry to create the canonical repository "${canonicalSolutionFullName}".`
+    );
+
+  // When hydrating a missing config, resolve the default-branch SHA FIRST and pass it as `ref`
+  // when reading pawtograder.yml so the config, points, and stored latest_autograder_sha always
+  // describe the exact same commit. If no SHA is available, do not advance latest_autograder_sha.
+  let altHeadSha: string | undefined;
+  if (!params.existingConfigPresent) {
+    try {
+      altHeadSha = await github.getDefaultBranchHeadSha(existingGraderRepo, scope);
+    } catch (headErr) {
+      if (isMissingOrInaccessibleRepoError(headErr)) {
+        throw inaccessibleError(headErr);
+      }
+      throw headErr;
+    }
+  }
+
   let fileContent: string;
   try {
-    const file = await github.getFileFromRepo(existingGraderRepo, "pawtograder.yml", scope);
+    const file = await github.getFileFromRepo(existingGraderRepo, "pawtograder.yml", scope, altHeadSha || undefined);
     fileContent = file.content;
   } catch (err) {
     if (isMissingOrInaccessibleRepoError(err)) {
-      throw new AssignmentSetupConfigError(
-        `The configured solution repository "${existingGraderRepo}" could not be read from GitHub ` +
-          `(${err instanceof Error ? err.message : String(err)}). Ensure "${existingGraderRepo}" exists with a valid ` +
-          `pawtograder.yml and is accessible to Pawtograder, or clear/update Grader repository on the Autograder page ` +
-          `and use Retry to create the canonical repository "${canonicalSolutionFullName}".`
-      );
+      throw inaccessibleError(err);
     }
     throw err;
   }
@@ -806,10 +910,6 @@ async function verifyAndAdoptAlternateGraderRepo(params: {
   const { config, totalAutograderPoints } = parseAndValidateGraderConfig(fileContent, existingGraderRepo);
 
   if (!params.existingConfigPresent) {
-    const altHeadSha = await github.getDefaultBranchHeadSha(existingGraderRepo, scope).catch((headErr) => {
-      Sentry.captureException(headErr, scope);
-      return undefined;
-    });
     const { data: hydrateData, error: hydrateError } = await adminSupabase.rpc("apply_autograder_solution_config", {
       p_assignment_id: assignmentId,
       p_grader_repo: existingGraderRepo,
@@ -817,7 +917,7 @@ async function verifyAndAdoptAlternateGraderRepo(params: {
       p_autograder_points: totalAutograderPoints,
       p_latest_autograder_sha: altHeadSha || undefined,
       p_expected_config_revision: params.existingConfigRevision,
-      p_advance_sha: true
+      p_advance_sha: Boolean(altHeadSha)
     });
     if (hydrateError) {
       Sentry.captureException(hydrateError, scope);
@@ -826,6 +926,20 @@ async function verifyAndAdoptAlternateGraderRepo(params: {
     const hydrateStatus = (hydrateData as { status?: string } | null)?.status;
     if (hydrateStatus === "not_found") return notFound(assignmentId);
     if (hydrateStatus === "repo_mismatch") throw new AssignmentRepoConfigChangedError();
+    if (hydrateStatus === "stale_revision") {
+      // Another writer (e.g. a push webhook or manual save) updated this autograder row while we
+      // read GitHub. Re-read the winning state before reporting ready.
+      const { data: winning, error: winningError } = await adminSupabase
+        .from("autograder")
+        .select("grader_repo, config")
+        .eq("id", assignmentId)
+        .maybeSingle();
+      if (winningError) throw winningError;
+      if (!winning) return notFound(assignmentId);
+      if (winning.grader_repo !== existingGraderRepo || winning.config === null || winning.config === undefined) {
+        throw new AssignmentRepoConfigChangedError();
+      }
+    }
     if (assignment.git_provider !== "forgejo") {
       const { data: handoutTarget, error: handoutTargetError } = await adminSupabase
         .from("assignments")
@@ -842,6 +956,37 @@ async function verifyAndAdoptAlternateGraderRepo(params: {
     repo_full_name: existingGraderRepo,
     response: { repo_name: existingRepo, org_name: existingOrg, already_configured: true }
   };
+}
+
+/**
+ * Re-read the current autograder pointer, config presence, and config_revision together before
+ * hydrating an alternate repository discovered on a fallback path.
+ */
+async function adoptCurrentAlternateGraderRepo(params: {
+  opts: AssignmentRepoSetupOptions;
+  github: SetupGitHubCalls;
+  assignment: { id: number; git_provider: string | null; classes: { slug: string | null } };
+  canonicalSolutionFullName: string;
+}): Promise<AssignmentRepoSetupResult> {
+  const { data: current, error: currentError } = await params.opts.adminSupabase
+    .from("autograder")
+    .select("grader_repo, config, config_revision")
+    .eq("id", params.opts.assignmentId)
+    .maybeSingle();
+  if (currentError) throw currentError;
+  if (!current) return notFound(params.opts.assignmentId);
+  if (!current.grader_repo || current.grader_repo === params.canonicalSolutionFullName) {
+    throw new AssignmentRepoConfigChangedError();
+  }
+  return await verifyAndAdoptAlternateGraderRepo({
+    opts: params.opts,
+    github: params.github,
+    assignment: params.assignment,
+    existingGraderRepo: current.grader_repo,
+    canonicalSolutionFullName: params.canonicalSolutionFullName,
+    existingConfigPresent: current.config !== null && current.config !== undefined,
+    existingConfigRevision: current.config_revision ?? 0
+  });
 }
 
 /**
@@ -923,7 +1068,7 @@ export async function setupSolutionRepo(opts: AssignmentRepoSetupOptions): Promi
       existingGraderRepo: existingAutograder.grader_repo,
       canonicalSolutionFullName: solutionFullName,
       existingConfigPresent: existingAutograder.config !== null && existingAutograder.config !== undefined,
-      existingConfigRevision: existingAutograder.config_revision
+      existingConfigRevision: existingAutograder.config_revision ?? 0
     });
   }
 
@@ -947,7 +1092,9 @@ export async function setupSolutionRepo(opts: AssignmentRepoSetupOptions): Promi
       p_expected_class_slug: assignment.classes.slug,
       p_expected_assignment_slug: assignment.slug ?? "",
       p_expected_repo_mode: assignment.repo_mode,
-      p_allow_replace_repo: staleSetupOwnedRepo ?? undefined
+      p_allow_replace_repo: staleSetupOwnedRepo ?? undefined,
+      p_claim_token: opts.claimToken,
+      p_expected_generation: opts.expectedGeneration
     });
     if (error) throw error;
     const e2eRes = (e2eCommit ?? {}) as {
@@ -958,16 +1105,15 @@ export async function setupSolutionRepo(opts: AssignmentRepoSetupOptions): Promi
     };
     if (e2eRes.status === "not_found") return notFound(assignmentId);
     if (e2eRes.status === "disabled") return { ...NO_LONGER_WANTED, repo_full_name: null };
+    if (e2eRes.status === "stale_claim") throw new AssignmentRepoClaimLostError("solution");
     if (e2eRes.status === "org_changed") throw new AssignmentRepoOrgChangedError(e2eRes.current_org ?? null);
     if (e2eRes.status === "config_changed") throw new AssignmentRepoConfigChangedError();
     if (e2eRes.status === "alternate_repo" && e2eRes.grader_repo) {
-      return await verifyAndAdoptAlternateGraderRepo({
+      return await adoptCurrentAlternateGraderRepo({
         opts,
         github,
         assignment,
-        existingGraderRepo: e2eRes.grader_repo,
-        canonicalSolutionFullName: solutionFullName,
-        existingConfigPresent: Boolean(e2eRes.has_config)
+        canonicalSolutionFullName: solutionFullName
       });
     }
     return {
@@ -1004,9 +1150,9 @@ export async function setupSolutionRepo(opts: AssignmentRepoSetupOptions): Promi
 
   if ((await recheckRepoConfig(opts, planned)) === "disabled") return { ...NO_LONGER_WANTED, repo_full_name: null };
 
-  // Atomically verify course org/slug and assignment config, enforce alternate-pointer preservation
-  // and revision guard, and commit grader_repo + config + latest_autograder_sha + autograder_points
-  // in a single database transaction.
+  // Atomically verify claim_token, generation, course org/slug and assignment config, enforce
+  // alternate-pointer preservation and revision guard, and commit grader_repo + config +
+  // latest_autograder_sha + autograder_points in a single database transaction.
   const { data: commitData, error: pointerError } = await adminSupabase.rpc("commit_assignment_solution_repo", {
     p_assignment_id: assignmentId,
     p_class_id: assignment.class_id,
@@ -1018,7 +1164,9 @@ export async function setupSolutionRepo(opts: AssignmentRepoSetupOptions): Promi
     p_expected_class_slug: assignment.classes.slug,
     p_expected_assignment_slug: assignment.slug ?? "",
     p_expected_repo_mode: assignment.repo_mode,
-    p_allow_replace_repo: staleSetupOwnedRepo ?? undefined
+    p_allow_replace_repo: staleSetupOwnedRepo ?? undefined,
+    p_claim_token: opts.claimToken,
+    p_expected_generation: opts.expectedGeneration
   });
   if (pointerError) {
     Sentry.captureException(pointerError, scope);
@@ -1030,31 +1178,40 @@ export async function setupSolutionRepo(opts: AssignmentRepoSetupOptions): Promi
     grader_repo?: string | null;
     has_config?: boolean;
     config_revision?: number;
+    latest_autograder_sha?: string | null;
   };
   if (commitRes.status === "not_found") return notFound(assignmentId);
   if (commitRes.status === "disabled") return { ...NO_LONGER_WANTED, repo_full_name: null };
+  if (commitRes.status === "stale_claim") throw new AssignmentRepoClaimLostError("solution");
   if (commitRes.status === "org_changed") throw new AssignmentRepoOrgChangedError(commitRes.current_org ?? null);
   if (commitRes.status === "config_changed") throw new AssignmentRepoConfigChangedError();
   if (commitRes.status === "alternate_repo" && commitRes.grader_repo) {
-    return await verifyAndAdoptAlternateGraderRepo({
+    return await adoptCurrentAlternateGraderRepo({
       opts,
       github,
       assignment,
-      existingGraderRepo: commitRes.grader_repo,
-      canonicalSolutionFullName: solutionFullName,
-      existingConfigPresent: Boolean(commitRes.has_config)
+      canonicalSolutionFullName: solutionFullName
     });
   }
 
-  // Now that grader_repo is persisted and visible to github-repo-webhook, check whether a push
-  // landed on the default branch between createRepo and the pointer write above (a delivery that
-  // would have found no assignment row to attribute to). Reconcile through the shared
-  // revision-guarded RPC so a webhook that already processed an even newer commit is preserved.
-  if (commitRes.status === "applied") {
+  // Reconcile the current GitHub default-branch head after BOTH `applied` and `superseded`:
+  //  - `applied`: catches a push that landed between createRepo and the pointer write above.
+  //  - `superseded`: distinguishes "a webhook already applied a newer commit" (stored SHA equals
+  //    GitHub's current head -> no-op) from "a previous attempt stored an older commit before its
+  //    follow-up lookup failed" (GitHub's current head differs from stored SHA -> CAS-upgrade using
+  //    the RPC's returned config_revision and stored SHA so any concurrent update is preserved).
+  if (commitRes.status === "applied" || commitRes.status === "superseded") {
+    const storedSha =
+      commitRes.status === "superseded" ? (commitRes.latest_autograder_sha ?? undefined) : headSha || undefined;
     const latestHeadSha = await github.getDefaultBranchHeadSha(solutionFullName, scope);
-    if (latestHeadSha && latestHeadSha !== headSha) {
-      const latestFile = await github.getFileFromRepo(solutionFullName, "pawtograder.yml", scope, latestHeadSha);
-      const latestParsed = parseAndValidateGraderConfig(latestFile.content, solutionFullName);
+    if (latestHeadSha && latestHeadSha !== storedSha) {
+      const latestParsed =
+        latestHeadSha === headSha
+          ? { config, totalAutograderPoints }
+          : parseAndValidateGraderConfig(
+              (await github.getFileFromRepo(solutionFullName, "pawtograder.yml", scope, latestHeadSha)).content,
+              solutionFullName
+            );
       scope.setTag("reconciled_post_create_solution_sha", latestHeadSha);
       scope.setTag("total_autograder_points", latestParsed.totalAutograderPoints.toString());
       const { data: reconcileData, error: reconcileError } = await adminSupabase.rpc(
@@ -1066,7 +1223,7 @@ export async function setupSolutionRepo(opts: AssignmentRepoSetupOptions): Promi
           p_autograder_points: latestParsed.totalAutograderPoints,
           p_latest_autograder_sha: latestHeadSha,
           p_expected_config_revision: commitRes.config_revision,
-          p_expected_latest_autograder_sha: headSha || undefined,
+          p_expected_latest_autograder_sha: storedSha,
           p_require_expected_sha: true,
           p_advance_sha: true
         }
@@ -1078,13 +1235,11 @@ export async function setupSolutionRepo(opts: AssignmentRepoSetupOptions): Promi
       const reconcileRes = (reconcileData ?? {}) as { status?: string; grader_repo?: string | null };
       if (reconcileRes.status === "not_found") return notFound(assignmentId);
       if (reconcileRes.status === "repo_mismatch" && reconcileRes.grader_repo) {
-        return await verifyAndAdoptAlternateGraderRepo({
+        return await adoptCurrentAlternateGraderRepo({
           opts,
           github,
           assignment,
-          existingGraderRepo: reconcileRes.grader_repo,
-          canonicalSolutionFullName: solutionFullName,
-          existingConfigPresent: false
+          canonicalSolutionFullName: solutionFullName
         });
       }
     }
@@ -1150,7 +1305,7 @@ async function seedHashes(
 
 export type AssignmentRepoSetupEvent = "started" | "succeeded" | "skipped" | "attempt_failed" | "gave_up";
 export type AssignmentRepoSetupEventOutcome = "recorded" | "stale" | "error";
-export type AssignmentRepoSetupClaimOutcome = "claimed" | "held" | "stale_generation";
+export type AssignmentRepoSetupClaimOutcome = "claimed" | "held" | "stale_generation" | "already_completed";
 
 /**
  * Record a transition on public.assignment_repo_setup, fenced by per-execution claimToken and
@@ -1264,6 +1419,7 @@ export async function claimAssignmentRepoSetup(
     holder: string;
     claimToken?: string;
     expectedGeneration?: number;
+    skipIfCompleted?: boolean;
   }
 ): Promise<AssignmentRepoSetupClaimOutcome> {
   const { data, error } = await adminSupabase.rpc("claim_assignment_repo_setup", {
@@ -1271,11 +1427,13 @@ export async function claimAssignmentRepoSetup(
     p_kind: params.kind,
     p_holder: params.holder,
     p_claim_token: params.claimToken ?? params.holder,
-    p_expected_generation: params.expectedGeneration
+    p_expected_generation: params.expectedGeneration,
+    p_skip_if_completed: params.skipIfCompleted ?? false
   });
   if (error) throw error;
   if (data === "claimed" || (data as unknown) === true) return "claimed";
   if (data === "stale_generation") return "stale_generation";
+  if (data === "already_completed") return "already_completed";
   return "held";
 }
 
@@ -1334,7 +1492,8 @@ export async function runAssignmentRepoSetup(
     if (finished) return finished;
   }
   try {
-    const result = kind === "handout" ? await setupHandoutRepo(opts) : await setupSolutionRepo(opts);
+    const fencedOpts: AssignmentRepoSetupOptions = { ...opts, claimToken };
+    const result = kind === "handout" ? await setupHandoutRepo(fencedOpts) : await setupSolutionRepo(fencedOpts);
     // Deleted between the ownership check and the job: there is no row left to report on.
     if (result.skip_reason === "assignment_not_found") return result;
     const outcome = await recordAssignmentRepoSetupEvent(
@@ -1352,6 +1511,11 @@ export async function runAssignmentRepoSetup(
       await releaseAssignmentRepoSetupClaim(adminSupabase, { assignmentId, kind, claimToken }, scope);
     return result;
   } catch (e) {
+    if (e instanceof AssignmentRepoClaimLostError) {
+      const finished = await resultFromFinishedRow(adminSupabase, assignmentId, kind);
+      if (finished) return finished;
+      throw new AssignmentSetupBusyError(kind);
+    }
     // Nothing retries a direct call, so record the failure count, error, terminal `failed` state,
     // and claim release in ONE holder-checked update (eliminating the claim-release gap between
     // attempt_failed and gave_up).

@@ -24,9 +24,11 @@ const {
   setupHandoutRepo,
   setupSolutionRepo,
   runAssignmentRepoSetup,
+  claimAssignmentRepoSetup,
   AssignmentSetupConfigError,
   AssignmentRepoConfigChangedError,
-  AssignmentRepoOrgChangedError
+  AssignmentRepoOrgChangedError,
+  AssignmentRepoClaimLostError
 } = await import("./assignmentRepoSetup.ts");
 const { NonRetryableGitHubError } = await import("./GitHubWrapper.ts");
 
@@ -151,7 +153,19 @@ function fakeSupabase(opts: {
     log.push(`rpc:${name}`);
     rpcCalls.push({ name, args });
     if (name === "claim_assignment_repo_setup") {
+      const a = (args ?? {}) as Record<string, unknown>;
+      if (
+        a.p_skip_if_completed &&
+        opts.setupRow &&
+        (opts.setupRow.state === "ready" || opts.setupRow.state === "skipped")
+      ) {
+        return Promise.resolve({ data: "already_completed", error: null });
+      }
       const next = opts.claims?.length ? opts.claims.shift() : true;
+      if (next && opts.setupRow) {
+        opts.setupRow.claim_token = a.p_claim_token ?? a.p_holder;
+        opts.setupRow.state = "in_progress";
+      }
       return Promise.resolve({ data: next ? "claimed" : "held", error: null });
     }
     if (name === "record_assignment_repo_setup_event") {
@@ -167,6 +181,18 @@ function fakeSupabase(opts: {
       const a = (args ?? {}) as Record<string, unknown>;
       const row = opts.assignment;
       if (!row) return Promise.resolve({ data: { status: "not_found" }, error: null });
+      if ((a.p_claim_token || a.p_expected_generation) && opts.setupRow) {
+        if (
+          (a.p_expected_generation !== undefined &&
+            opts.setupRow.generation !== undefined &&
+            opts.setupRow.generation !== a.p_expected_generation) ||
+          (a.p_claim_token !== undefined &&
+            opts.setupRow.claim_token !== undefined &&
+            opts.setupRow.claim_token !== a.p_claim_token)
+        ) {
+          return Promise.resolve({ data: { status: "stale_claim" }, error: null });
+        }
+      }
       if (row.repo_mode === "none" || row.repo_mode === "no_submission") {
         return Promise.resolve({ data: { status: "disabled" }, error: null });
       }
@@ -180,7 +206,10 @@ function fakeSupabase(opts: {
       if (
         (cls.slug ?? "") !== String(a.p_expected_class_slug ?? "") ||
         (row.slug ?? "") !== String(a.p_expected_assignment_slug ?? "") ||
-        row.repo_mode !== a.p_expected_repo_mode
+        row.repo_mode !== a.p_expected_repo_mode ||
+        (a.p_expected_submission_mode !== undefined &&
+          a.p_expected_submission_mode !== null &&
+          (row.submission_mode ?? null) !== a.p_expected_submission_mode)
       ) {
         return Promise.resolve({ data: { status: "config_changed" }, error: null });
       }
@@ -202,6 +231,18 @@ function fakeSupabase(opts: {
       const a = (args ?? {}) as Record<string, unknown>;
       const row = opts.assignment;
       if (!row) return Promise.resolve({ data: { status: "not_found" }, error: null });
+      if ((a.p_claim_token || a.p_expected_generation) && opts.setupRow) {
+        if (
+          (a.p_expected_generation !== undefined &&
+            opts.setupRow.generation !== undefined &&
+            opts.setupRow.generation !== a.p_expected_generation) ||
+          (a.p_claim_token !== undefined &&
+            opts.setupRow.claim_token !== undefined &&
+            opts.setupRow.claim_token !== a.p_claim_token)
+        ) {
+          return Promise.resolve({ data: { status: "stale_claim" }, error: null });
+        }
+      }
       if (row.repo_mode === "none" || row.repo_mode === "no_submission") {
         return Promise.resolve({ data: { status: "disabled" }, error: null });
       }
@@ -226,7 +267,12 @@ function fakeSupabase(opts: {
         (!a.p_allow_replace_repo || currentGrader !== a.p_allow_replace_repo)
       ) {
         return Promise.resolve({
-          data: { status: "alternate_repo", grader_repo: currentGrader, has_config: autograderRow.config !== null },
+          data: {
+            status: "alternate_repo",
+            grader_repo: currentGrader,
+            has_config: autograderRow.config !== null,
+            config_revision: autograderRow.config_revision
+          },
           error: null
         });
       }
@@ -1131,3 +1177,234 @@ Deno.test(
     assert(typeof args.p_claim_token === "string" && args.p_claim_token.startsWith("edge:"));
   }
 );
+
+Deno.test("solution: preserves rate-limit 403 errors when verifying an alternate repo", async () => {
+  const rateLimitCases: Array<Error & { status?: number; response?: { headers?: Record<string, string> } }> = [
+    Object.assign(new Error("API rate limit exceeded"), {
+      status: 403,
+      response: { headers: { "x-ratelimit-remaining": "0" } }
+    }),
+    Object.assign(new Error("You have exceeded a secondary rate limit"), {
+      status: 403,
+      response: { headers: { "retry-after": "60" } }
+    })
+  ];
+  for (const rlErr of rateLimitCases) {
+    const db = fakeSupabase({
+      assignment: assignmentRow(),
+      autograder: { id: 7, grader_repo: "neu-org/custom-grader", config: { grader: "overlay" }, config_revision: 1 }
+    });
+    const gh = fakeGithub(db.log, {
+      getFileFromRepo: () => {
+        throw rlErr;
+      }
+    });
+    const caught = await assertRejects(() =>
+      setupSolutionRepo({ adminSupabase: db.client, assignmentId: 7, scope: scope(), github: gh.github })
+    );
+    assert(
+      !(caught instanceof AssignmentSetupConfigError),
+      "rate-limited 403 must remain retryable instead of becoming AssignmentSetupConfigError"
+    );
+  }
+
+  // Genuine 403 access denial still fails with actionable AssignmentSetupConfigError.
+  const dbDenied = fakeSupabase({
+    assignment: assignmentRow(),
+    autograder: { id: 7, grader_repo: "neu-org/custom-grader", config: { grader: "overlay" }, config_revision: 1 }
+  });
+  const ghDenied = fakeGithub(dbDenied.log, {
+    getFileFromRepo: () => {
+      const err = new Error("Resource not accessible by integration") as Error & {
+        status?: number;
+        response?: { headers?: Record<string, string> };
+      };
+      err.status = 403;
+      err.response = { headers: { "x-ratelimit-remaining": "4999" } };
+      throw err;
+    }
+  });
+  await assertRejects(
+    () =>
+      setupSolutionRepo({ adminSupabase: dbDenied.client, assignmentId: 7, scope: scope(), github: ghDenied.github }),
+    AssignmentSetupConfigError
+  );
+});
+
+Deno.test("solution: alternate-repo hydration reads pawtograder.yml at the resolved head SHA", async () => {
+  const db = fakeSupabase({
+    assignment: assignmentRow(),
+    autograder: { id: 7, grader_repo: "neu-org/custom-grader", config: null, config_revision: 2 }
+  });
+  const gh = fakeGithub(db.log, {
+    getDefaultBranchHeadSha: () => "alt-sha-99"
+  });
+  const res = await setupSolutionRepo({ adminSupabase: db.client, assignmentId: 7, scope: scope(), github: gh.github });
+  assertEquals(res.state, "ready");
+  assertEquals(
+    gh.calls.map((c) => c.name),
+    ["getDefaultBranchHeadSha", "getFileFromRepo"]
+  );
+  assertEquals(gh.calls[1].args[3], "alt-sha-99", "getFileFromRepo must be pinned to the resolved head SHA");
+  const applyCall = db.rpcCalls.find((c) => c.name === "apply_autograder_solution_config")!;
+  assertEquals((applyCall.args as Record<string, unknown>).p_latest_autograder_sha, "alt-sha-99");
+  assertEquals((applyCall.args as Record<string, unknown>).p_advance_sha, true);
+  assertEquals((applyCall.args as Record<string, unknown>).p_expected_config_revision, 2);
+
+  // When no head SHA is available, do not advance latest_autograder_sha from an unpinned read.
+  const dbNoSha = fakeSupabase({
+    assignment: assignmentRow(),
+    autograder: { id: 7, grader_repo: "neu-org/custom-grader", config: null, config_revision: 3 }
+  });
+  const ghNoSha = fakeGithub(dbNoSha.log, {
+    getDefaultBranchHeadSha: () => undefined
+  });
+  await setupSolutionRepo({ adminSupabase: dbNoSha.client, assignmentId: 7, scope: scope(), github: ghNoSha.github });
+  const applyNoSha = dbNoSha.rpcCalls.find((c) => c.name === "apply_autograder_solution_config")!;
+  assertEquals((applyNoSha.args as Record<string, unknown>).p_latest_autograder_sha, undefined);
+  assertEquals((applyNoSha.args as Record<string, unknown>).p_advance_sha, false);
+});
+
+Deno.test(
+  "solution: alternate-repo fallback fences hydration on config_revision and re-reads on stale_revision",
+  async () => {
+    const autograderRow: Row = {
+      id: 7,
+      grader_repo: null,
+      config: null,
+      latest_autograder_sha: null,
+      config_revision: 5
+    };
+    const db = fakeSupabase({
+      assignment: assignmentRow({ git_provider: "forgejo" }),
+      autograder: autograderRow
+    });
+    const gh = fakeGithub(db.log, {
+      createRepo: () => {
+        // Instructor points at a manual repo with no config yet while createRepo runs.
+        autograderRow.grader_repo = "neu-org/manual-grader";
+        autograderRow.config_revision = 6;
+        return "head-sha-1";
+      },
+      getFileFromRepo: (repo: unknown) => {
+        // While the fallback reads GitHub for the manual repo, a webhook hydrates it first!
+        if (repo === "neu-org/manual-grader") {
+          autograderRow.config = { grader: "overlay", from: "webhook" };
+          autograderRow.config_revision = 7;
+        }
+        return {
+          content: "grader: overlay\ngradedParts: []\nsubmissionFiles:\n  files: ['src/**']\n  testFiles: []\n"
+        };
+      }
+    });
+    const res = await setupSolutionRepo({
+      adminSupabase: db.client,
+      assignmentId: 7,
+      scope: scope(),
+      github: gh.github
+    });
+    assertEquals(res.state, "ready");
+    assertEquals(res.repo_full_name, "neu-org/manual-grader");
+    const applyCall = db.rpcCalls.find((c) => c.name === "apply_autograder_solution_config")!;
+    assertEquals((applyCall.args as Record<string, unknown>).p_expected_config_revision, 6);
+    // The webhook's config (revision 7) must be preserved instead of overwritten.
+    assertEquals((autograderRow.config as { from?: string }).from, "webhook");
+  }
+);
+
+Deno.test("solution: reconciles current GitHub head after a superseded commit when stored SHA is older", async () => {
+  const autograderRow: Row = {
+    id: 7,
+    grader_repo: "neu-org/fa26-solution-hw1",
+    config: { grader: "overlay", gradedParts: [], submissionFiles: { files: [], testFiles: [] } },
+    latest_autograder_sha: "sha-A",
+    config_revision: 2
+  };
+  const db = fakeSupabase({ assignment: assignmentRow(), autograder: autograderRow });
+  const gh = fakeGithub(db.log, {
+    createRepo: () => "sha-B",
+    getDefaultBranchHeadSha: () => "sha-B",
+    getFileFromRepo: () => ({
+      content: [
+        "grader: overlay",
+        "gradedParts:",
+        "  - name: P1",
+        "    gradedUnits:",
+        "      - name: T1",
+        "        tests: ['T1']",
+        "        testCount: 1",
+        "        points: 45",
+        "submissionFiles:",
+        "  files: ['src/**']",
+        "  testFiles: []"
+      ].join("\n")
+    })
+  });
+  const res = await setupSolutionRepo({ adminSupabase: db.client, assignmentId: 7, scope: scope(), github: gh.github });
+  assertEquals(res.state, "ready");
+  assertEquals(autograderRow.latest_autograder_sha, "sha-B");
+  const applyCall = db.rpcCalls.find((c) => c.name === "apply_autograder_solution_config")!;
+  assertEquals((applyCall.args as Record<string, unknown>).p_expected_config_revision, 2);
+  assertEquals((applyCall.args as Record<string, unknown>).p_expected_latest_autograder_sha, "sha-A");
+  assertEquals((applyCall.args as Record<string, unknown>).p_require_expected_sha, true);
+  const pointsWrite = db.writes.find((w) => w.table === "assignments" && "autograder_points" in w.values);
+  assertEquals(pointsWrite?.values.autograder_points, 45);
+});
+
+Deno.test(
+  "handout & solution: stale claim_token rejects pointer commit with AssignmentRepoClaimLostError",
+  async () => {
+    for (const job of [setupHandoutRepo, setupSolutionRepo]) {
+      const setupRow: Row = { state: "in_progress", generation: 2, claim_token: "tok-1" };
+      const db = fakeSupabase({ assignment: assignmentRow(), setupRow });
+      const gh = fakeGithub(db.log, {
+        createRepo: () => {
+          // Another execution reclaimed the row while createRepo was running.
+          setupRow.claim_token = "tok-2";
+          return "head-sha-1";
+        }
+      });
+      await assertRejects(
+        () =>
+          job({
+            adminSupabase: db.client,
+            assignmentId: 7,
+            scope: scope(),
+            claimToken: "tok-1",
+            expectedGeneration: 2,
+            github: gh.github
+          }),
+        AssignmentRepoClaimLostError
+      );
+      assertEquals(db.writes, [], "stale execution must not commit template_repo/latest_template_sha or grader_repo");
+    }
+  }
+);
+
+Deno.test("claim: duplicate worker delivery for an already-ready row returns already_completed", async () => {
+  const setupRow: Row = { state: "ready", generation: 1, claim_token: null };
+  const db = fakeSupabase({ assignment: assignmentRow(), setupRow });
+  const outcome = await claimAssignmentRepoSetup(db.client, {
+    assignmentId: 7,
+    kind: "handout",
+    holder: "worker:123",
+    claimToken: "tok-dup",
+    expectedGeneration: 1,
+    skipIfCompleted: true
+  });
+  assertEquals(outcome, "already_completed");
+  assertEquals(setupRow.state, "ready", "finalized row must not revert to in_progress");
+
+  // Explicit Retry sets the row back to queued, making it claimable again.
+  setupRow.state = "queued";
+  const retryOutcome = await claimAssignmentRepoSetup(db.client, {
+    assignmentId: 7,
+    kind: "handout",
+    holder: "worker:124",
+    claimToken: "tok-retry",
+    expectedGeneration: 1,
+    skipIfCompleted: true
+  });
+  assertEquals(retryOutcome, "claimed");
+  assertEquals(setupRow.state, "in_progress");
+});

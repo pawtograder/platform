@@ -54,7 +54,31 @@ alter table public.autograder
   add column if not exists config_revision bigint not null default 0;
 
 comment on column public.autograder.config_revision is
-  'Monotonic revision incremented whenever autograder.config and assignments.autograder_points are committed atomically by commit_assignment_solution_repo or apply_autograder_solution_config.';
+  'Monotonic revision incremented whenever autograder.config and assignments.autograder_points are committed atomically by commit_assignment_solution_repo or apply_autograder_solution_config, or whenever autograder.config / grader_repo is updated directly.';
+
+-- Ensure every direct UPDATE to autograder.config or autograder.grader_repo (e.g. from the
+-- Autograder page or rollbacks) also advances config_revision without double-incrementing when an
+-- RPC already bumped it.
+create or replace function public.bump_autograder_config_revision()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+  if (new.config is distinct from old.config or new.grader_repo is distinct from old.grader_repo)
+     and new.config_revision is not distinct from old.config_revision then
+    new.config_revision := old.config_revision + 1;
+  end if;
+  return new;
+end;
+$$;
+
+revoke all on function public.bump_autograder_config_revision() from public, anon, authenticated;
+
+create trigger bump_autograder_config_revision
+  before update of config, grader_repo on public.autograder
+  for each row
+  execute function public.bump_autograder_config_revision();
 
 -- ---------------------------------------------------------------------------------------------
 -- 1. Status table
@@ -417,7 +441,8 @@ create or replace function public.claim_assignment_repo_setup(
   p_holder text,
   p_ttl_seconds integer default 1800,
   p_claim_token text default null,
-  p_expected_generation bigint default null
+  p_expected_generation bigint default null,
+  p_skip_if_completed boolean default false
 )
 returns text
 language plpgsql
@@ -426,7 +451,7 @@ set search_path = public
 as $$
 declare
   v_class_id bigint;
-  v_generation bigint;
+  v_row record;
   v_claimed boolean;
 begin
   select class_id into v_class_id from public.assignments where id = p_assignment_id;
@@ -439,13 +464,20 @@ begin
   values (p_assignment_id, v_class_id, p_kind)
   on conflict (assignment_id, kind) do nothing;
 
-  select generation into v_generation
+  select state, generation into v_row
     from public.assignment_repo_setup
    where assignment_id = p_assignment_id and kind = p_kind
    for update;
 
-  if p_expected_generation is not null and v_generation <> p_expected_generation then
+  if p_expected_generation is not null and v_row.generation <> p_expected_generation then
     return 'stale_generation';
+  end if;
+
+  -- Duplicate queue delivery after setup already succeeded/skipped (e.g. archiveMessage failed):
+  -- do not flip a finalized row back to in_progress or rerun setup. Explicit Retry first sets the
+  -- row back to queued, so Retry deliveries remain claimable.
+  if p_skip_if_completed and v_row.state in ('ready', 'skipped') then
+    return 'already_completed';
   end if;
 
   update public.assignment_repo_setup
@@ -457,6 +489,7 @@ begin
    where assignment_id = p_assignment_id
      and kind = p_kind
      and (p_expected_generation is null or generation = p_expected_generation)
+     and (not p_skip_if_completed or state not in ('ready', 'skipped'))
      and (claimed_until is null or claimed_until < now() or claimed_by = p_holder)
   returning true into v_claimed;
 
@@ -467,12 +500,12 @@ begin
 end;
 $$;
 
-comment on function public.claim_assignment_repo_setup(bigint, public.assignment_repo_kind, text, integer, text, bigint) is
-  'Claim the right to run staff-repository setup for one (assignment, kind), storing a per-execution claim_token and checking setup generation. Returns claimed, held, or stale_generation. Service role only.';
+comment on function public.claim_assignment_repo_setup(bigint, public.assignment_repo_kind, text, integer, text, bigint, boolean) is
+  'Claim the right to run staff-repository setup for one (assignment, kind), storing a per-execution claim_token and checking setup generation and optional completion guard. Returns claimed, held, stale_generation, or already_completed. Service role only.';
 
-revoke all on function public.claim_assignment_repo_setup(bigint, public.assignment_repo_kind, text, integer, text, bigint)
+revoke all on function public.claim_assignment_repo_setup(bigint, public.assignment_repo_kind, text, integer, text, bigint, boolean)
   from public, anon, authenticated;
-grant execute on function public.claim_assignment_repo_setup(bigint, public.assignment_repo_kind, text, integer, text, bigint)
+grant execute on function public.claim_assignment_repo_setup(bigint, public.assignment_repo_kind, text, integer, text, bigint, boolean)
   to service_role;
 
 -- ---------------------------------------------------------------------------------------------
@@ -628,7 +661,9 @@ create or replace function public.commit_assignment_handout_repo(
   p_expected_repo_mode text,
   p_expected_submission_mode text default null,
   p_latest_template_sha text default null,
-  p_upstream_repo text default null
+  p_upstream_repo text default null,
+  p_claim_token text default null,
+  p_expected_generation bigint default null
 )
 returns jsonb
 language plpgsql
@@ -638,8 +673,9 @@ as $$
 declare
   v_class record;
   v_assignment record;
+  v_setup record;
 begin
-  -- Lock in consistent order (classes -> assignments) to prevent deadlocks with other writers.
+  -- Lock in consistent order (classes -> assignments -> assignment_repo_setup) to prevent deadlocks.
   select id, github_org, slug
     into v_class
     from public.classes
@@ -649,13 +685,36 @@ begin
     return jsonb_build_object('status', 'not_found');
   end if;
 
-  select id, class_id, slug, repo_mode::text as repo_mode, git_provider, submission_mode
+  select id, class_id, slug, repo_mode::text as repo_mode, git_provider, submission_mode::text as submission_mode
     into v_assignment
     from public.assignments
    where id = p_assignment_id and class_id = p_class_id
    for update;
   if not found then
     return jsonb_build_object('status', 'not_found');
+  end if;
+
+  -- Fence the handout pointer write with the caller's active claim_token and setup generation so
+  -- a replaced execution cannot overwrite latest_template_sha after a newer execution committed.
+  if p_claim_token is not null or p_expected_generation is not null then
+    select generation, claimed_until, claim_token
+      into v_setup
+      from public.assignment_repo_setup
+     where assignment_id = p_assignment_id and kind = 'handout'
+     for update;
+    if not found then
+      return jsonb_build_object('status', 'stale_claim');
+    end if;
+    if p_expected_generation is not null and v_setup.generation <> p_expected_generation then
+      return jsonb_build_object('status', 'stale_claim');
+    end if;
+    if p_claim_token is not null and (
+      v_setup.claim_token is distinct from p_claim_token
+      or v_setup.claimed_until is null
+      or v_setup.claimed_until < now()
+    ) then
+      return jsonb_build_object('status', 'stale_claim');
+    end if;
   end if;
 
   if v_assignment.repo_mode in ('none', 'no_submission') then
@@ -670,7 +729,7 @@ begin
   if coalesce(v_class.slug, '') <> coalesce(p_expected_class_slug, '')
      or coalesce(v_assignment.slug, '') <> coalesce(p_expected_assignment_slug, '')
      or v_assignment.repo_mode <> p_expected_repo_mode
-     or (p_expected_submission_mode is not null and coalesce(v_assignment.submission_mode, '') <> p_expected_submission_mode) then
+     or (p_expected_submission_mode is not null and v_assignment.submission_mode is distinct from p_expected_submission_mode) then
     return jsonb_build_object('status', 'config_changed');
   end if;
 
@@ -691,17 +750,17 @@ begin
 end;
 $$;
 
-comment on function public.commit_assignment_handout_repo(bigint, bigint, text, text, text, text, text, text, text, text) is
-  'Atomically verify course org/slug and assignment config before reserving and writing the handout repository pointer. Service role only.';
+comment on function public.commit_assignment_handout_repo(bigint, bigint, text, text, text, text, text, text, text, text, text, bigint) is
+  'Atomically verify claim_token, setup generation, course org/slug and assignment config before reserving and writing the handout repository pointer. Service role only.';
 
-revoke all on function public.commit_assignment_handout_repo(bigint, bigint, text, text, text, text, text, text, text, text)
+revoke all on function public.commit_assignment_handout_repo(bigint, bigint, text, text, text, text, text, text, text, text, text, bigint)
   from public, anon, authenticated;
-grant execute on function public.commit_assignment_handout_repo(bigint, bigint, text, text, text, text, text, text, text, text)
+grant execute on function public.commit_assignment_handout_repo(bigint, bigint, text, text, text, text, text, text, text, text, text, bigint)
   to service_role;
 
--- Atomically verify course org/slug, assignment config, alternate-pointer preservation, and
--- revision guard, then commit autograder.grader_repo, config, latest_autograder_sha,
--- config_revision, and assignments.autograder_points in one transaction.
+-- Atomically verify claim_token, setup generation, course org/slug, assignment config,
+-- alternate-pointer preservation, and revision guard, then commit autograder.grader_repo, config,
+-- latest_autograder_sha, config_revision, and assignments.autograder_points in one transaction.
 create or replace function public.commit_assignment_solution_repo(
   p_assignment_id bigint,
   p_class_id bigint,
@@ -713,7 +772,9 @@ create or replace function public.commit_assignment_solution_repo(
   p_expected_class_slug text default null,
   p_expected_assignment_slug text default null,
   p_expected_repo_mode text default null,
-  p_allow_replace_repo text default null
+  p_allow_replace_repo text default null,
+  p_claim_token text default null,
+  p_expected_generation bigint default null
 )
 returns jsonb
 language plpgsql
@@ -724,6 +785,7 @@ declare
   v_class record;
   v_assignment record;
   v_ag record;
+  v_setup record;
   v_new_rev bigint;
 begin
   select id, github_org, slug
@@ -753,6 +815,27 @@ begin
     return jsonb_build_object('status', 'not_found');
   end if;
 
+  if p_claim_token is not null or p_expected_generation is not null then
+    select generation, claimed_until, claim_token
+      into v_setup
+      from public.assignment_repo_setup
+     where assignment_id = p_assignment_id and kind = 'solution'
+     for update;
+    if not found then
+      return jsonb_build_object('status', 'stale_claim');
+    end if;
+    if p_expected_generation is not null and v_setup.generation <> p_expected_generation then
+      return jsonb_build_object('status', 'stale_claim');
+    end if;
+    if p_claim_token is not null and (
+      v_setup.claim_token is distinct from p_claim_token
+      or v_setup.claimed_until is null
+      or v_setup.claimed_until < now()
+    ) then
+      return jsonb_build_object('status', 'stale_claim');
+    end if;
+  end if;
+
   if v_assignment.repo_mode in ('none', 'no_submission') then
     return jsonb_build_object('status', 'disabled');
   end if;
@@ -771,13 +854,15 @@ begin
     return jsonb_build_object(
       'status', 'alternate_repo',
       'grader_repo', v_ag.grader_repo,
-      'has_config', v_ag.config is not null
+      'has_config', v_ag.config is not null,
+      'config_revision', v_ag.config_revision
     );
   end if;
 
   -- Revision guard: if this same grader repo already received metadata for a different commit
-  -- (e.g. a push webhook landed while a retry was reading an older commit), preserve the newer
-  -- revision rather than overwriting config and points with stale data.
+  -- (e.g. a push webhook landed while a retry was reading an older commit, or a prior attempt
+  -- stored an older commit before failing its follow-up head lookup), return the stored SHA and
+  -- config_revision so the caller can reconcile against GitHub's current head via CAS.
   if v_ag.grader_repo = p_grader_repo
      and v_ag.config is not null
      and v_ag.latest_autograder_sha is not null
@@ -820,28 +905,30 @@ begin
 end;
 $$;
 
-comment on function public.commit_assignment_solution_repo(bigint, bigint, text, jsonb, integer, text, text, text, text, text, text) is
-  'Atomically verify course org/slug, assignment config, alternate-pointer preservation and revision guard, then commit grader_repo, config, latest_autograder_sha, config_revision and autograder_points together. Service role only.';
+comment on function public.commit_assignment_solution_repo(bigint, bigint, text, jsonb, integer, text, text, text, text, text, text, text, bigint) is
+  'Atomically verify claim_token, setup generation, course org/slug, assignment config, alternate-pointer preservation and revision guard, then commit grader_repo, config, latest_autograder_sha, config_revision and autograder_points together. Service role only.';
 
-revoke all on function public.commit_assignment_solution_repo(bigint, bigint, text, jsonb, integer, text, text, text, text, text, text)
+revoke all on function public.commit_assignment_solution_repo(bigint, bigint, text, jsonb, integer, text, text, text, text, text, text, text, bigint)
   from public, anon, authenticated;
-grant execute on function public.commit_assignment_solution_repo(bigint, bigint, text, jsonb, integer, text, text, text, text, text, text)
+grant execute on function public.commit_assignment_solution_repo(bigint, bigint, text, jsonb, integer, text, text, text, text, text, text, text, bigint)
   to service_role;
 
--- Shared atomic metadata commit used by BOTH setupSolutionRepo (post-pointer default-branch
--- reconciliation and alternate-repo config hydration) and github-repo-webhook
--- (handlePushToGraderSolution). Commits autograder.config and assignments.autograder_points
+-- Shared atomic metadata commit used by setupSolutionRepo (post-pointer default-branch
+-- reconciliation and alternate-repo config hydration), github-repo-webhook
+-- (handlePushToGraderSolution), and github-repo-configure-webhook (manual config writes).
+-- Commits autograder.config (and optionally assignments.autograder_points and latest_autograder_sha)
 -- together in one locked transaction under the shared config_revision / latest_autograder_sha guard.
 create or replace function public.apply_autograder_solution_config(
   p_assignment_id bigint,
   p_grader_repo text,
   p_config jsonb,
-  p_autograder_points integer,
+  p_autograder_points integer default null,
   p_latest_autograder_sha text default null,
   p_expected_config_revision bigint default null,
   p_expected_latest_autograder_sha text default null,
   p_require_expected_sha boolean default false,
-  p_advance_sha boolean default true
+  p_advance_sha boolean default true,
+  p_require_grader_repo_match boolean default true
 )
 returns jsonb
 language plpgsql
@@ -857,7 +944,7 @@ begin
     return jsonb_build_object('status', 'not_found');
   end if;
 
-  select id, grader_repo, latest_autograder_sha, config_revision
+  select id, grader_repo, config, latest_autograder_sha, config_revision
     into v_ag
     from public.autograder
    where id = p_assignment_id
@@ -866,8 +953,13 @@ begin
     return jsonb_build_object('status', 'not_found');
   end if;
 
-  if v_ag.grader_repo is distinct from p_grader_repo then
-    return jsonb_build_object('status', 'repo_mismatch', 'grader_repo', v_ag.grader_repo);
+  if p_require_grader_repo_match and v_ag.grader_repo is distinct from p_grader_repo then
+    return jsonb_build_object(
+      'status', 'repo_mismatch',
+      'grader_repo', v_ag.grader_repo,
+      'has_config', v_ag.config is not null,
+      'config_revision', v_ag.config_revision
+    );
   end if;
   if p_expected_config_revision is not null and v_ag.config_revision <> p_expected_config_revision then
     return jsonb_build_object(
@@ -894,20 +986,22 @@ begin
    where id = p_assignment_id
   returning config_revision into v_new_rev;
 
-  update public.assignments
-     set autograder_points = p_autograder_points
-   where id = p_assignment_id;
+  if p_autograder_points is not null then
+    update public.assignments
+       set autograder_points = p_autograder_points
+     where id = p_assignment_id;
+  end if;
 
   return jsonb_build_object('status', 'applied', 'config_revision', v_new_rev);
 end;
 $$;
 
-comment on function public.apply_autograder_solution_config(bigint, text, jsonb, integer, text, bigint, text, boolean, boolean) is
-  'Atomically commit autograder.config and assignments.autograder_points (and optionally latest_autograder_sha) under a shared revision guard for both setup reconciliation and push webhooks. Service role only.';
+comment on function public.apply_autograder_solution_config(bigint, text, jsonb, integer, text, bigint, text, boolean, boolean, boolean) is
+  'Atomically commit autograder.config and optional assignments.autograder_points / latest_autograder_sha under a shared config_revision guard for setup reconciliation, push webhooks, and manual webhook configuration. Service role only.';
 
-revoke all on function public.apply_autograder_solution_config(bigint, text, jsonb, integer, text, bigint, text, boolean, boolean)
+revoke all on function public.apply_autograder_solution_config(bigint, text, jsonb, integer, text, bigint, text, boolean, boolean, boolean)
   from public, anon, authenticated;
-grant execute on function public.apply_autograder_solution_config(bigint, text, jsonb, integer, text, bigint, text, boolean, boolean)
+grant execute on function public.apply_autograder_solution_config(bigint, text, jsonb, integer, text, bigint, text, boolean, boolean, boolean)
   to service_role;
 
 -- ---------------------------------------------------------------------------------------------

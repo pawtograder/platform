@@ -1006,7 +1006,9 @@ async function handlePushToGraderSolution(
             latest_autograder_sha: newAutograderSha
           })
           .eq("id", autograder.id)
+          .eq("grader_repo", repoName)
           .eq("config_revision", appliedRev)
+          .select("id")
           .maybeSingle();
         if (error) {
           Sentry.captureException(error, scope);
