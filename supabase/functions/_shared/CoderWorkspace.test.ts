@@ -1030,12 +1030,21 @@ Deno.test("a failed clone returns the failing step, the clone script's reason an
   assert(!res.failure!.log_lines.includes("startup ok"));
   assertEquals(res.build, { status: "running", transition: "start", error: null });
   assertEquals(res.agent, { lifecycle_state: "start_error", status: "connected" });
+  assertEquals(res.redirect_url, `${CODER_URL}/@alex-kim-1a2b3c4d5e6f/repo-501`);
 
   // workspace-status reports the same without building anything.
   const posts = coder.calls.filter((c) => c.method === "POST").length;
   const status = await workspaceStatus(deps, ALEX, { assignment_id: 41 });
   assertEquals(status.failure, res.failure);
+  assertEquals(status.redirect_url, `${CODER_URL}/@alex-kim-1a2b3c4d5e6f/repo-501`);
   assertEquals(coder.calls.filter((c) => c.method === "POST").length, posts);
+
+  // If the agent is no longer connected, a clone failure omits redirect_url so no dead link is offered.
+  coder.workspaces[0].latest_build.resources[0].agents![0].status = "disconnected";
+  const disconnectedStatus = await workspaceStatus(deps, ALEX, { assignment_id: 41 });
+  assertEquals(disconnectedStatus.status, "failed");
+  assertEquals(disconnectedStatus.step, "clone");
+  assertEquals(disconnectedStatus.redirect_url, undefined);
 });
 
 Deno.test("a failed build reports the build step and Coder's job error", async () => {
@@ -2546,13 +2555,35 @@ Deno.test("github: an unaccepted organization invitation is refused before Coder
   const { coder, db, deps } = setup();
   githubProvider(coder);
   db.enrollments[0].github_org_confirmed = false;
-  const res = await openWorkspace(deps, ALEX, { assignment_id: 42 });
+  const linked: Caller = { ...ALEX, githubUsername: "alexkim" };
+  const res = await openWorkspace(deps, linked, { assignment_id: 42 });
   assertEquals(res.status, "needs_org_invite");
   assert(res.message!.includes("GitHub organization invitation"), res.message);
   assertEquals(coder.calls.length, 0);
   assertEquals(db.rows.length, 0);
   // A status read is refused the same way.
-  assertEquals((await workspaceStatus(deps, ALEX, { assignment_id: 42 })).status, "needs_org_invite");
+  assertEquals((await workspaceStatus(deps, linked, { assignment_id: 42 })).status, "needs_org_invite");
+});
+
+Deno.test("github: an unlinked student gets needs_github_link instead of needs_org_invite", async () => {
+  const { coder, db, deps } = setup();
+  githubProvider(coder);
+  db.enrollments[0].github_org_confirmed = false;
+  const unlinked: Caller = { ...ALEX, githubUsername: null };
+  const openRes = await openWorkspace(deps, unlinked, { assignment_id: 42 });
+  assertEquals(openRes.status, "needs_github_link");
+  assert(openRes.message!.includes("Link your GitHub account"), openRes.message);
+  assertEquals(coder.calls.length, 0);
+  assertEquals(db.rows.length, 0);
+
+  const statusRes = await workspaceStatus(deps, unlinked, { assignment_id: 42 });
+  assertEquals(statusRes.status, "needs_github_link");
+
+  // Even if github_org_confirmed is stale-true, an explicitly null githubUsername still needs linking.
+  db.enrollments[0].github_org_confirmed = true;
+  assertEquals((await workspaceStatus(deps, unlinked, { assignment_id: 42 })).status, "needs_github_link");
+  assertEquals((await openWorkspace(deps, unlinked, { assignment_id: 42 })).status, "needs_github_link");
+  assertEquals(coder.calls.length, 0);
 });
 
 Deno.test("credentials: the create stores a repository-scoped student token as the student's secret", async () => {

@@ -881,6 +881,12 @@ jobs:
           # NEXT_PUBLIC_SUPABASE_ANON_KEY is inlined into the client bundle
           # by Next.js. We read the same value the cluster uses (created in
           # the secrets job) so build/runtime match.
+          # Previews report to the dev Sentry (org pawtograder-dev) when
+          # PREVIEW_SENTRY_DSN_WEB is set. A DSN is a public ingest key that
+          # ships in the client bundle anyway, so a variable, not a secret.
+          # Empty = Sentry stays off, as before. Source maps are not uploaded
+          # for previews: that needs an auth token inside a build of
+          # PR-controlled code.
           build-args: |
             NEXT_PUBLIC_PAWTOGRADER_WEB_URL=https://${{ needs.meta.outputs.hostname }}
             NEXT_PUBLIC_SUPABASE_URL=https://${{ needs.meta.outputs.api_hostname }}
@@ -888,6 +894,8 @@ jobs:
             NEXT_PUBLIC_GIT_COMMIT_SHA=${{ github.event.pull_request.head.sha || github.sha }}
             NEXT_PUBLIC_ENABLE_SIGNUPS=true
             SENTRY_RELEASE=${{ needs.meta.outputs.tag }}
+            NEXT_PUBLIC_SENTRY_DSN=${{ vars.PREVIEW_SENTRY_DSN_WEB }}
+            NEXT_PUBLIC_SENTRY_ENVIRONMENT=${{ vars.PREVIEW_SENTRY_DSN_WEB != '' && 'preview' || '' }}
             SUPABASE_URL=https://${{ needs.meta.outputs.api_hostname }}
           # Cache image lives in the in-cluster registry (auth seeded into
           # the runner's ~/.docker/config.json by the gha-runner-scale-set
@@ -1224,12 +1232,30 @@ jobs:
           # the wrong revision. `github.head_ref` above is already the PR's
           # branch, so only the commit was wrong.
           DEPLOY_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Dev Sentry DSNs (see the web build-args above). Empty = off.
+          PREVIEW_SENTRY_DSN_EDGE: ${{ vars.PREVIEW_SENTRY_DSN_EDGE }}
+          PREVIEW_SENTRY_DSN_WEB: ${{ vars.PREVIEW_SENTRY_DSN_WEB }}
         run: |
           set -euo pipefail
           # helm --set splits on commas and interprets dots as key nesting, so a branch name reaches it
           # only after being reduced to a charset that cannot restructure the flag. Informational tag —
           # dropping an odd character is preferable to a failed deploy.
           SAFE_BRANCH=$(printf '%s' "$DEPLOY_BRANCH" | tr -cd 'A-Za-z0-9._/-' | cut -c1-100)
+          # Sentry wiring for previews, only when the dev-Sentry variables are set.
+          # Uses dedicated chart values rather than positional extraEnv[i] flags so PR-defined
+          # extraEnv entries in values-preview.yaml are never clobbered. Edge functions already
+          # receive ENVIRONMENT=preview from global.environment in values-preview.yaml.
+          SENTRY_ARGS=()
+          if [ -n "$PREVIEW_SENTRY_DSN_EDGE" ]; then
+            SENTRY_ARGS+=(
+              --set-string "edgeFunctions.sentry.dsn=$PREVIEW_SENTRY_DSN_EDGE"
+            )
+          fi
+          if [ -n "$PREVIEW_SENTRY_DSN_WEB" ]; then
+            SENTRY_ARGS+=(
+              --set-string 'web.sentry.environment=preview'
+            )
+          fi
           # secrets.create=false: chart consumes the pawtograder-{jwt,
           # postgres,e2e,s3} Secrets created by the `secrets` job.
           # secrets.autogenerate=false: skip the in-cluster bootstrap Job
@@ -1284,6 +1310,7 @@ jobs:
                 --set-string global.deploy.runId="$GITHUB_RUN_ID" \
                 --set-string global.deploy.runAttempt="$GITHUB_RUN_ATTEMPT" \
                 --set-string global.deploy.commit="$DEPLOY_SHA" \
+                ${SENTRY_ARGS[@]+"${SENTRY_ARGS[@]}"} \
                 --wait --wait-for-jobs --timeout 20m \
               2>&1 | tee "$RUNNER_TEMP/helm-attempt.log"
             rc=${PIPESTATUS[0]}

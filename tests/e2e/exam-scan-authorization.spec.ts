@@ -170,6 +170,19 @@ async function batch(batchId: number) {
 }
 
 /** Process as the grader and wait until the worker has either reached review or errored. */
+/**
+ * Transition a batch to 'error' via service role so a test can exercise the legitimate Retry
+ * processing path after the batch already reached 'review' (enqueue_exam_process_batch refuses
+ * reprocessing directly from 'review').
+ */
+async function markBatchErroredForRetry(batchId: number) {
+  const { error } = await supabase
+    .from("exam_scan_batches")
+    .update({ status: "error", error: "retry test fixture" })
+    .eq("id", batchId);
+  expect(error).toBeNull();
+}
+
 async function graderProcesses(a: CourseA, batchId: number) {
   const { error } = await a.grader.rpc("enqueue_exam_process_batch", { p_batch_id: batchId });
   expect(error).toBeNull();
@@ -179,7 +192,7 @@ async function graderProcesses(a: CourseA, batchId: number) {
         await runExamWorker();
         return (await batch(batchId)).status;
       },
-      { timeout: 60_000, intervals: [1000, 2000, 3000] }
+      { timeout: 60_000, intervals: [200, 500, 1000] }
     )
     .toMatch(/^(review|error)$/);
   return batch(batchId);
@@ -385,7 +398,8 @@ test.describe("Exam scan ownership (#1078)", () => {
       .select("detected_name, detected_sis_id")
       .eq("batch_id", batchId)
       .single();
-    // Re-processing skips OCR (already stored) and re-runs match, which reads identity from the image.
+    // Retrying from an errored batch skips OCR (already stored) and re-runs match, which reads identity from the image.
+    await markBatchErroredForRetry(batchId);
     const state = await graderProcesses(a, batchId);
     expect(state.status).toBe("error");
     expect(state.error ?? "").toMatch(/refusing to read it/);
@@ -425,7 +439,7 @@ test.describe("Exam scan ownership (#1078)", () => {
             .eq("class_id", a.classId);
           return (await batch(batchId)).status === "error" || (count ?? 0) > 0;
         },
-        { timeout: 60_000, intervals: [1000, 2000, 3000] }
+        { timeout: 60_000, intervals: [200, 500, 1000] }
       )
       .toBe(true);
     const hashes = await courseASubmissionFileHashes(a);
@@ -571,7 +585,7 @@ test.describe("Exam scan ownership (#1078)", () => {
             .eq("class_id", a.classId);
           return (await batch(batchId)).status === "error" || (count ?? 0) > 0;
         },
-        { timeout: 60_000, intervals: [1000, 2000, 3000] }
+        { timeout: 60_000, intervals: [200, 500, 1000] }
       )
       .toBe(true);
     const hashes = await courseASubmissionFileHashes(a);
@@ -704,7 +718,7 @@ test.describe("Exam scan ownership: legitimate finalization (#1078, needs #1075)
           await runExamWorker();
           return (await batch(batchId)).status;
         },
-        { timeout: 60_000, intervals: [1000, 2000, 3000] }
+        { timeout: 60_000, intervals: [200, 500, 1000] }
       )
       .toBe("completed");
     const hashes = await courseASubmissionFileHashes(a);
@@ -759,7 +773,7 @@ test.describe("Exam scan ownership: legitimate finalization (#1078, needs #1075)
           await runExamWorker();
           return (await batch(batchId)).status;
         },
-        { timeout: 60_000, intervals: [1000, 2000, 3000] }
+        { timeout: 60_000, intervals: [200, 500, 1000] }
       )
       .toBe("completed");
     const { data: subs } = await supabase
@@ -846,7 +860,7 @@ test.describe("Exam scan ownership: legitimate finalization (#1078, needs #1075)
           await runExamWorker();
           return (await batch(batchId)).status;
         },
-        { timeout: 60_000, intervals: [1000, 2000, 3000] }
+        { timeout: 60_000, intervals: [200, 500, 1000] }
       )
       .toBe("error");
     expect((await batch(batchId)).error ?? "").toMatch(/refusing to read it/);
@@ -868,7 +882,7 @@ test.describe("Exam scan ownership: legitimate finalization (#1078, needs #1075)
           await runExamWorker();
           return (await batch(batchId)).status;
         },
-        { timeout: 60_000, intervals: [1000, 2000, 3000] }
+        { timeout: 60_000, intervals: [200, 500, 1000] }
       )
       .toBe("completed");
     const after = await courseRowIds(a.classId);
@@ -914,7 +928,7 @@ async function drainThrough(sentinelPageId: number): Promise<void> {
         const { data } = await supabase.from("exam_scan_pages").select("ocr_data").eq("id", sentinelPageId).single();
         return data?.ocr_data != null;
       },
-      { timeout: 60_000, intervals: [1000, 2000, 3000] }
+      { timeout: 60_000, intervals: [200, 500, 1000] }
     )
     .toBe(true);
   for (let i = 0; i < 2; i++) {
@@ -1168,7 +1182,7 @@ test.describe("Exam worker: queued work that no longer matches its batch (#1078)
           await runExamWorker();
           return (await batch(b!.id)).status;
         },
-        { timeout: 60_000, intervals: [1000, 2000, 3000] }
+        { timeout: 60_000, intervals: [200, 500, 1000] }
       )
       .toMatch(/^(error|review)$/);
     const state = await batch(b!.id);
@@ -1273,7 +1287,7 @@ test.describe("Exam worker: queued work that no longer matches its batch (#1078)
               await runExamWorker();
               return (await batch(x.batchId)).status;
             },
-            { timeout: 60_000, intervals: [1000, 2000, 3000] }
+            { timeout: 60_000, intervals: [200, 500, 1000] }
           )
           .toBe("review");
         const { data: scanned } = await supabase
@@ -1370,7 +1384,7 @@ test.describe("Exam scan pages: only matching changes which exam a page belongs 
           await runExamWorker();
           return (await batch(batchId)).status;
         },
-        { timeout: 60_000, intervals: [1000, 2000, 3000] }
+        { timeout: 60_000, intervals: [200, 500, 1000] }
       )
       .toBe("completed");
   }
@@ -1554,7 +1568,8 @@ test.describe("Exam scan pages: only matching changes which exam a page belongs 
     expect(row?.match_status).toBe("suggested");
     // Clear one link (only the service role can), so the relink below is a real change.
     await forgePage(pages[1].id, { scanned_submission_id: null });
-    // Process again: matching relinks every group no human has decided yet.
+    // Retry from error: matching relinks every group no human has decided yet.
+    await markBatchErroredForRetry(batchId);
     expect((await graderProcesses(a, batchId)).status).toBe("review");
     for (const p of pages) {
       expect((await pageState(p.id))?.scanned_submission_id).toBe(row!.id);
@@ -1617,6 +1632,8 @@ test.describe("Exam scan pages: only matching changes which exam a page belongs 
     before: Awaited<ReturnType<typeof membership>>,
     added: number[]
   ) {
+    // Reprocessing is only allowed from 'error' (Retry processing), so transition to 'error' first.
+    await markBatchErroredForRetry(batchId);
     const processed = await graderProcesses(a, batchId);
     const after = await membership(batchId);
     // The pages matched before keep exactly their links, the added ones stay unlinked, and no exam
@@ -1698,6 +1715,7 @@ test.describe("Exam scan pages: only matching changes which exam a page belongs 
     const { batchId, pages } = await graderUploads(examId, 2, [alice, alice, bob, bob]);
     await processAndConfirm(batchId, 2);
     const before = await membership(batchId);
+    await markBatchErroredForRetry(batchId);
     expect((await graderProcesses(a, batchId)).status).toBe("review");
     expect(await membership(batchId)).toEqual(before);
     await graderFinalizes(batchId);
