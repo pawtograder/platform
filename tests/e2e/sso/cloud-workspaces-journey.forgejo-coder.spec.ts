@@ -392,7 +392,9 @@ for (const provider of ["forgejo", "github"] as const) {
       // First open: no Coder sign-in yet (and, for GitHub, no linked account), so workspace-open creates the
       // student's Coder user and sends them to link.
       await page.getByRole("button", { name: "Open in Coder" }).click();
-      const link = page.getByRole("link", { name: new RegExp(`Link ${hostLabel} account`) });
+      const link = page.getByRole("link", {
+        name: provider === "github" ? new RegExp(`Link ${hostLabel} account`) : /Sign in to Coder/
+      });
       await expect(link, await workspaceCardText(page)).toBeVisible({ timeout: 60_000 });
       const linkUrl = await link.getAttribute("href");
       expect(linkUrl).toMatch(new RegExp(`^${cfg.coderBaseUrl}/api/v2/users/oidc/callback\\?`));
@@ -471,14 +473,16 @@ for (const provider of ["forgejo", "github"] as const) {
         workspace.owner,
         workspace.name,
         `cd ${workspace.dir} && date >> journey.txt && git add journey.txt && git commit -q -m '${message}' && ` +
-          `git push -q origin HEAD:main && git rev-parse HEAD && git log -1 --format=%ae`
+          `git push -q origin HEAD:main && git rev-parse HEAD && git log -1 --format=%ae && git log -1 --format=%an`
       );
-      const [sha, authorEmail] = out.trim().split("\n").slice(-2);
+      const [sha, authorEmail, authorName] = out.trim().split("\n").slice(-3);
       pushedSha = sha;
       expect(pushedSha).toMatch(/^[0-9a-f]{40}$/);
       expect(await forgejoHead(repository.repository), "the push should have landed").toBe(pushedSha);
-      // workspace-open delivers the student's real email; Coder's own is a placeholder (#1222).
+      // workspace-open delivers the student's real email and name; Coder's own email is a placeholder (#1222)
+      // and Coder's OIDC sign-in sets full_name to the email.
       expect(authorEmail).toBe(student.email);
+      expect(authorName).toBe(student.private_profile_name);
 
       if (provider === "forgejo") {
         // Forgejo's push hook, delivered to forgejo-repo-webhook, records the commit in the student's history.

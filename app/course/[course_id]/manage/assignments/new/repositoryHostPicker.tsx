@@ -188,10 +188,7 @@ export default function RepositoryHostPicker({ form }: { form: AssignmentHostFor
       />
       {provider === "forgejo" && (
         <Alert status="info" title="Forgejo assignments" mt={2}>
-          <Text>
-            Options Forgejo doesn&apos;t support yet are disabled below, with the reason. Forgejo assignments can&apos;t
-            be deleted yet; while no repositories exist, switch the host back to GitHub first.
-          </Text>
+          <Text>Options Forgejo doesn&apos;t support yet are disabled below, with the reason.</Text>
         </Alert>
       )}
       {conflicts.length > 0 && (

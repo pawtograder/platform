@@ -412,10 +412,15 @@ export type WorkspaceOpenResponse = {
   /** ready: VS Code. starting and failed: the workspace's Coder page. needs_linking: authenticate_url. */
   redirect_url?: string;
   /**
-   * needs_linking: Coder's OIDC sign-in, which goes on to link the student's Forgejo account, so a
-   * student with no Coder session ends up linked too.
+   * needs_linking: Coder's OIDC sign-in, which goes on to link the student's Git host account when
+   * external auth is required, so a student with no Coder session ends up linked too.
    */
   authenticate_url?: string;
+  /**
+   * needs_linking: whether the step is signing in to Coder itself (`"coder"`) or linking a Git
+   * provider in Coder (`"git_provider"`).
+   */
+  link_target?: "coder" | "git_provider";
   coder_user_id?: string;
   workspace_id?: string;
   workspace_name?: string;

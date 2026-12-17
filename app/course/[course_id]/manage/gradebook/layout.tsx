@@ -1,28 +1,18 @@
-import { userHasClassCapability } from "@/lib/ssrUtils";
+import { RequireClassCapability } from "@/components/course/require-class-capability";
 import { createClient } from "@/utils/supabase/server";
 import type { GradebookRecordsForStudent } from "@/hooks/useGradebook";
-import { redirect } from "next/navigation";
 import GradebookLayoutClient from "./GradebookLayoutClient";
 
-export default async function ManageGradebookLayout({
-  children,
-  params
+async function GradebookLayoutWithData({
+  classId,
+  hasValidCourseIdSegment,
+  children
 }: {
+  classId: number;
+  hasValidCourseIdSegment: boolean;
   children: React.ReactNode;
-  params: Promise<{ course_id: string }>;
 }) {
-  const { course_id } = await params;
   let initialGradebookRecords: GradebookRecordsForStudent[] | null = null;
-
-  // Reject partially numeric segments (parseInt("123foo", 10) === 123).
-  const hasValidCourseIdSegment = course_id != null && /^\d+$/.test(course_id);
-  const classId = hasValidCourseIdSegment ? Number.parseInt(course_id, 10) : Number.NaN;
-
-  // The staff gradebook needs manage_gradebook (#1010); without it, back to the course page,
-  // before any scores are fetched. manage/layout.tsx has already turned away non-staff and view-as.
-  if (!(await userHasClassCapability(classId, "manage_gradebook"))) {
-    redirect(`/course/${course_id}`);
-  }
 
   if (hasValidCourseIdSegment && !Number.isNaN(classId)) {
     try {
@@ -39,4 +29,34 @@ export default async function ManageGradebookLayout({
   }
 
   return <GradebookLayoutClient initialGradebookRecords={initialGradebookRecords}>{children}</GradebookLayoutClient>;
+}
+
+export default async function ManageGradebookLayout({
+  children,
+  params
+}: {
+  children: React.ReactNode;
+  params: Promise<{ course_id: string }>;
+}) {
+  const { course_id } = await params;
+
+  // Reject partially numeric segments (parseInt("123foo", 10) === 123).
+  const hasValidCourseIdSegment = course_id != null && /^\d+$/.test(course_id);
+  const classId = hasValidCourseIdSegment ? Number.parseInt(course_id, 10) : Number.NaN;
+
+  // The staff gradebook needs manage_gradebook (#1010). Without it, show NoAccessPage instead of
+  // silently redirecting, before any scores are fetched. manage/layout.tsx has already turned away
+  // non-staff and view-as.
+  return (
+    <RequireClassCapability
+      courseId={classId}
+      capability="manage_gradebook"
+      fallbackHref={`/course/${course_id}`}
+      fallbackLabel="Go to Course Home"
+    >
+      <GradebookLayoutWithData classId={classId} hasValidCourseIdSegment={hasValidCourseIdSegment}>
+        {children}
+      </GradebookLayoutWithData>
+    </RequireClassCapability>
+  );
 }

@@ -3,6 +3,11 @@
 import { Box, Text } from "@chakra-ui/react";
 import { useEffect, useRef, useState } from "react";
 import { getNotificationManager } from "@/lib/notifications/NotificationManager";
+import {
+  claimCrossTabAlert,
+  isHelpRequestFocusedInOtherTab,
+  runWithCrossTabAlertClaim
+} from "@/lib/notifications/officeHoursAlertSync";
 import { isCheckInPending } from "@/lib/helpRequestEscalation";
 
 /** One request as far as the staff alert is concerned. */
@@ -107,14 +112,25 @@ export function useCheckInAlert({ subject, status, checkInExpiresAt, enabled }: 
     if (before.pending || !pending) return;
 
     const message = "Your ticket was resolved. Did your problem get fixed?";
+    const requestKey = subject.split(":").pop() ?? subject;
+    const requestId = Number(requestKey);
+    const eventKey = `check-in:${requestKey}:${checkInExpiresAt ?? ""}`;
     if (document.hidden || !document.hasFocus()) {
-      getNotificationManager().notify({
-        title: "Office hours",
-        body: message,
-        tag: "office-hours-check-in",
-        persistent: true
+      if (Number.isSafeInteger(requestId) && isHelpRequestFocusedInOtherTab(requestId)) return;
+      runWithCrossTabAlertClaim(eventKey, () => {
+        if (!document.hidden && document.hasFocus()) {
+          setInPageMessage(message);
+          return;
+        }
+        getNotificationManager().notify({
+          title: "Office hours",
+          body: message,
+          tag: "office-hours-check-in",
+          persistent: true
+        });
       });
     } else {
+      claimCrossTabAlert(eventKey);
       setInPageMessage(message);
     }
   }, [enabled, subject, status, checkInExpiresAt]);
@@ -123,6 +139,93 @@ export function useCheckInAlert({ subject, status, checkInExpiresAt, enabled }: 
   useEffect(() => setInPageMessage(null), [subject]);
 
   return inPageMessage;
+}
+
+/** One student request as far as the course-wide check-in alert is concerned. */
+export type CheckInWatchItem = {
+  id: number;
+  status: string;
+  check_in_expires_at: string | null;
+  /** Whether the viewer is confirmed as a member of this request (defaults to true). */
+  isMember?: boolean;
+};
+
+type CourseCheckInAlertsInput = {
+  /** Requests visible to the student; non-member rows seed baseline without alerting. */
+  requests: readonly CheckInWatchItem[];
+  /** Whether the course has turned the escalation alert on. */
+  enabled: boolean;
+  /** True while the initial membership table fetch is still in flight. */
+  membershipPending?: boolean;
+  /** Request id currently open on the request detail page (which mounts its own check-in alert). */
+  suppressedRequestId?: number | null;
+};
+
+/**
+ * Course-wide version of `useCheckInAlert`: watches visible requests from the course layout so
+ * background browser notifications still fire when the student is on another course page.
+ * Holds the initial baseline while the feature flag or membership lookup for a request is still
+ * loading so transitions during that window still alert once confirmed, while advancing the
+ * baseline for confirmed non-members so joining an existing request later never replays historical
+ * events. Skips notifications for `suppressedRequestId` (while still updating its baseline) to
+ * avoid duplicate alerts when the student is viewing that request's dedicated page.
+ */
+export function useCourseCheckInAlerts({
+  requests,
+  enabled,
+  membershipPending = false,
+  suppressedRequestId = null
+}: CourseCheckInAlertsInput): void {
+  // Maps request.id -> pending check_in_expires_at string (or null when no check-in is pending),
+  // so a successive check-in window with a new expiration timestamp across a reconnect still alerts.
+  const seen = useRef<Map<number, string | null>>(new Map());
+
+  useEffect(() => {
+    const previous = seen.current;
+    const triggered: { id: number; expiresAt: string | null }[] = [];
+    for (const request of requests) {
+      const pending = isCheckInPending(request);
+      const currentWindow = pending ? request.check_in_expires_at : null;
+      const isSuppressed = request.id === suppressedRequestId;
+      const isMember = request.isMember ?? true;
+      const active = enabled && isMember;
+      const holdBaseline = !enabled || (membershipPending && !isMember);
+      const before = previous.get(request.id);
+      if (!holdBaseline || isSuppressed || before === undefined) {
+        previous.set(request.id, currentWindow);
+      }
+      if (!active || isSuppressed || before === undefined) continue;
+      if (currentWindow !== null && before !== currentWindow) {
+        triggered.push({ id: request.id, expiresAt: currentWindow });
+      }
+    }
+    if (previous.size > requests.length) {
+      const live = new Set(requests.map((r) => r.id));
+      for (const id of previous.keys()) if (!live.has(id)) previous.delete(id);
+    }
+    if (!enabled || triggered.length === 0) return;
+
+    if (document.hidden || !document.hasFocus()) {
+      const eligible = triggered.filter((item) => !isHelpRequestFocusedInOtherTab(item.id));
+      for (const item of eligible) {
+        runWithCrossTabAlertClaim(`check-in:${item.id}:${item.expiresAt ?? ""}`, () => {
+          if (!document.hidden && document.hasFocus()) return;
+          getNotificationManager().notify({
+            title: "Office hours",
+            body: "Your ticket was resolved. Did your problem get fixed?",
+            tag: `office-hours-check-in-${item.id}`,
+            persistent: true
+          });
+        });
+      }
+    } else {
+      // EscalationCheckInDialog is mounted on this focused course page, so claim the check-in
+      // events to prevent background course tabs from playing duplicate audio/notifications.
+      for (const item of triggered) {
+        claimCrossTabAlert(`check-in:${item.id}:${item.expiresAt ?? ""}`);
+      }
+    }
+  }, [requests, enabled, membershipPending, suppressedRequestId]);
 }
 
 /** Shows the check-in alert on the page itself, for a student who is already looking at it. */
