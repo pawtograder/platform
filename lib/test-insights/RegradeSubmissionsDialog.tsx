@@ -2,6 +2,7 @@
 
 import { toaster } from "@/components/ui/toaster";
 import { rerunGrader } from "@/lib/edgeFunctions";
+import { buildRerunAutograderToast } from "@/lib/rerunAutograderToast";
 import { createClient } from "@/utils/supabase/client";
 import {
   Badge,
@@ -238,7 +239,7 @@ export function RegradeSubmissionsDialog({
     try {
       const graderSha = manualSha.trim() || selectedCommit?.value || undefined;
 
-      await rerunGrader(
+      const result = await rerunGrader(
         {
           submission_ids: errorGroup.affected_submission_ids,
           class_id: courseId,
@@ -248,10 +249,7 @@ export function RegradeSubmissionsDialog({
         supabase
       );
 
-      toaster.success({
-        title: "Regrading started",
-        description: `Queued ${errorGroup.affected_submission_ids.length} submissions for regrading. Check the Workflow Runs page for status.`
-      });
+      toaster.create(buildRerunAutograderToast(result));
 
       onClose();
     } catch (error) {

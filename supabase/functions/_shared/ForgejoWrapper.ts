@@ -990,6 +990,34 @@ export async function listRecentCommits(
   }));
 }
 
+/**
+ * Whether any commit on the default branch has ever touched `path` (e.g., to distinguish a repo
+ * provisioned without `.github/workflows/grade.yml` from one where it was later deleted).
+ */
+export async function hasFileHistory(
+  config: ForgejoConfig,
+  repository: string,
+  path: string,
+  ref?: string
+): Promise<boolean> {
+  const query = new URLSearchParams({
+    path,
+    limit: "1",
+    stat: "false",
+    verification: "false",
+    files: "false"
+  });
+  if (ref) query.set("sha", ref);
+  const res = await forgejo(config, "GET", `/repos/${repoPath(repository)}/commits?${query}`);
+  if (res.status === 404 || res.status === 409) {
+    await res.body?.cancel();
+    return false;
+  }
+  if (!res.ok) throw await failure(res, "file history read");
+  const commits = (await res.json()) as unknown[];
+  return Array.isArray(commits) && commits.length > 0;
+}
+
 type GitTreePage = {
   tree: { path: string; mode: string; type: string; sha: string }[] | null;
   truncated: boolean;

@@ -13,6 +13,7 @@ import {
   acceptStudentRepoPush,
   findStudentRepository,
   fromGitHubPush,
+  hasActiveRepositoryEnrollment,
   ilikeLiteral,
   isDefaultBranchPush,
   recordCommitCheckRun,
@@ -236,4 +237,67 @@ Deno.test("recordCommitCheckRun leaves an existing row alone and treats a lost i
 
   const failing = fakeSupabase(tables(), { insertError: { code: "42501", message: "permission denied" } });
   await assertRejects(() => recordCommitCheckRun(failing.client, repositoryRow(), push, commit, new Sentry.Scope()));
+});
+
+Deno.test("hasActiveRepositoryEnrollment checks active individual, staff, and group memberships", async () => {
+  const activeIndividual = fakeSupabase({
+    user_roles: [{ id: 1, class_id: 10, private_profile_id: "student-profile", role: "student", disabled: false }]
+  });
+  assertEquals(await hasActiveRepositoryEnrollment(activeIndividual.client, repositoryRow(), new Sentry.Scope()), {
+    active: true
+  });
+
+  const droppedIndividual = fakeSupabase({
+    user_roles: [{ id: 1, class_id: 10, private_profile_id: "student-profile", role: "student", disabled: true }]
+  });
+  assertEquals(await hasActiveRepositoryEnrollment(droppedIndividual.client, repositoryRow(), new Sentry.Scope()), {
+    active: false,
+    reason: "owner_inactive"
+  });
+
+  const activeStaff = fakeSupabase({
+    user_roles: [{ id: 2, class_id: 10, private_profile_id: "staff-profile", role: "instructor", disabled: false }]
+  });
+  assertEquals(
+    await hasActiveRepositoryEnrollment(
+      activeStaff.client,
+      repositoryRow({ profile_id: "staff-profile" }),
+      new Sentry.Scope()
+    ),
+    { active: true }
+  );
+
+  const groupRepo = repositoryRow({ profile_id: null, assignment_group_id: 42 });
+  const mixedGroup = fakeSupabase({
+    assignment_groups_members: [
+      { assignment_group_id: 42, profile_id: "p1" },
+      { assignment_group_id: 42, profile_id: "p2" }
+    ],
+    user_roles: [
+      { id: 1, class_id: 10, private_profile_id: "p1", role: "student", disabled: true },
+      { id: 2, class_id: 10, private_profile_id: "p2", role: "student", disabled: false }
+    ]
+  });
+  assertEquals(await hasActiveRepositoryEnrollment(mixedGroup.client, groupRepo, new Sentry.Scope()), { active: true });
+
+  const droppedGroup = fakeSupabase({
+    assignment_groups_members: [{ assignment_group_id: 42, profile_id: "p1" }],
+    user_roles: [{ id: 1, class_id: 10, private_profile_id: "p1", role: "student", disabled: true }]
+  });
+  assertEquals(await hasActiveRepositoryEnrollment(droppedGroup.client, groupRepo, new Sentry.Scope()), {
+    active: false,
+    reason: "no_active_group_members"
+  });
+
+  const emptyGroup = fakeSupabase({ assignment_groups_members: [], user_roles: [] });
+  assertEquals(await hasActiveRepositoryEnrollment(emptyGroup.client, groupRepo, new Sentry.Scope()), {
+    active: false,
+    reason: "group_has_no_members"
+  });
+
+  const orphanRepo = repositoryRow({ profile_id: null, assignment_group_id: null });
+  assertEquals(await hasActiveRepositoryEnrollment(emptyGroup.client, orphanRepo, new Sentry.Scope()), {
+    active: false,
+    reason: "no_repo_owner"
+  });
 });

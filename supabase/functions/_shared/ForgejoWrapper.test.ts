@@ -23,6 +23,7 @@ import {
   getCommit,
   grantTeamRepos,
   grantWrite,
+  hasFileHistory,
   IDLE_TOKEN_MS,
   mintRepoToken,
   readFile,
@@ -1777,4 +1778,29 @@ Deno.test("archiveRepo: a repo read that fails is an error, and nothing is chang
     );
     assertEquals(calls.length, 1);
   });
+});
+
+Deno.test("hasFileHistory: checks commit history for a path across the full branch history", async () => {
+  await withForgejo(
+    [
+      ok([{ sha: "abc123" }]),
+      ok([]),
+      new Response(JSON.stringify({ message: "empty" }), { status: 409 }),
+      new Response("boom", { status: 502 })
+    ],
+    async (calls) => {
+      assertEquals(await hasFileHistory(config, "cs4535/hw1-a", ".github/workflows/grade.yml", "deadbeef"), true);
+      assertEquals(
+        calls[0].url,
+        "https://git.example.edu/api/v1/repos/cs4535/hw1-a/commits?path=.github%2Fworkflows%2Fgrade.yml&limit=1&stat=false&verification=false&files=false&sha=deadbeef"
+      );
+      assertEquals(await hasFileHistory(config, "cs4535/hw1-a", ".github/workflows/grade.yml"), false);
+      assertEquals(await hasFileHistory(config, "cs4535/hw1-a", ".github/workflows/grade.yml"), false);
+      await assertRejects(
+        () => hasFileHistory(config, "cs4535/hw1-a", ".github/workflows/grade.yml"),
+        Error,
+        "file history read failed: 502"
+      );
+    }
+  );
 });

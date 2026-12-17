@@ -171,7 +171,7 @@ test.describe("Discussion moderation controls follow moderate_discussion", () =>
   // only a response that arrives after the browser has switched to the thread page counts. The
   // course page's unfinished requests are cancelled at that switch.
   async function openThread(page: Page, user: TestingUser, id = rootId, title = subject) {
-    await loginAsUser(page, user, course);
+    await loginAsUser(page, user, course, true, { navigateTo: false });
     const threadPath = `/course/${course.id}/discussion/${id}`;
     let onThreadPage = false;
     const onNavigated = (frame: ReturnType<Page["mainFrame"]>) => {

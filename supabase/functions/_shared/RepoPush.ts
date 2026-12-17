@@ -270,6 +270,71 @@ export async function acceptStudentRepoPush(
   return { assignment: pushAssignment };
 }
 
+export type RepositoryEnrollmentCheck =
+  | { active: true }
+  | {
+      active: false;
+      reason: "owner_inactive" | "group_has_no_members" | "no_active_group_members" | "no_repo_owner";
+    };
+
+/**
+ * Verifies the repository still has an active (`disabled = false`) course membership in
+ * `user_roles`: the individual owner (student or staff test repo) or at least one active member
+ * of the assignment group. Used to reject pushes/submissions from dropped students whose Git
+ * credentials have not yet been revoked.
+ */
+export async function hasActiveRepositoryEnrollment(
+  adminSupabase: SupabaseClient<Database>,
+  studentRepo: Pick<RepositoryRow, "id" | "class_id" | "profile_id" | "assignment_group_id">,
+  scope: Sentry.Scope
+): Promise<RepositoryEnrollmentCheck> {
+  if (studentRepo.profile_id) {
+    const { data: activeRole, error } = await adminSupabase
+      .from("user_roles")
+      .select("id")
+      .eq("class_id", studentRepo.class_id)
+      .eq("private_profile_id", studentRepo.profile_id)
+      .eq("disabled", false)
+      .limit(1)
+      .maybeSingle();
+    if (error) {
+      scope.setTag("error_source", "active_enrollment_lookup_failed");
+      Sentry.captureException(error, scope);
+      throw error;
+    }
+    return activeRole ? { active: true } : { active: false, reason: "owner_inactive" };
+  }
+  if (studentRepo.assignment_group_id) {
+    const { data: members, error: membersError } = await adminSupabase
+      .from("assignment_groups_members")
+      .select("profile_id")
+      .eq("assignment_group_id", studentRepo.assignment_group_id);
+    if (membersError) {
+      scope.setTag("error_source", "group_members_lookup_failed");
+      Sentry.captureException(membersError, scope);
+      throw membersError;
+    }
+    const profileIds = (members ?? []).map((m) => m.profile_id).filter((id): id is string => Boolean(id));
+    if (profileIds.length === 0) {
+      return { active: false, reason: "group_has_no_members" };
+    }
+    const { data: activeRoles, error: rolesError } = await adminSupabase
+      .from("user_roles")
+      .select("id")
+      .eq("class_id", studentRepo.class_id)
+      .eq("disabled", false)
+      .in("private_profile_id", profileIds)
+      .limit(1);
+    if (rolesError) {
+      scope.setTag("error_source", "active_enrollment_lookup_failed");
+      Sentry.captureException(rolesError, scope);
+      throw rolesError;
+    }
+    return (activeRoles ?? []).length > 0 ? { active: true } : { active: false, reason: "no_active_group_members" };
+  }
+  return { active: false, reason: "no_repo_owner" };
+}
+
 /**
  * Record one pushed commit in `repository_check_runs`.
  *

@@ -418,6 +418,15 @@ export function secretKeyName(purpose: number | "email"): string {
   return `${SECRET_KEY_PREFIX}${purpose}-${crypto.randomUUID().slice(0, 8)}`;
 }
 
+/** A student must link a GitHub account in Pawtograder before they can join the org or open a GitHub workspace. */
+function needsGithubLink(): WorkspaceOpenResponse {
+  return {
+    status: "needs_github_link",
+    message:
+      "Link your GitHub account in Pawtograder, then accept the course's GitHub organization invitation to open your workspace."
+  };
+}
+
 /** GitHub refuses a student their own private repository until they are in the course's organization. */
 function needsOrgInvite(): WorkspaceOpenResponse {
   return {
@@ -425,6 +434,28 @@ function needsOrgInvite(): WorkspaceOpenResponse {
     message:
       "Accept the course's GitHub organization invitation, then open the workspace again. Until you do, GitHub won't let you read your own repository."
   };
+}
+
+function hasLinkedGithubAccount(caller: Caller): boolean {
+  return typeof caller.githubUsername === "string" && caller.githubUsername.trim().length > 0;
+}
+
+/**
+ * Checks GitHub prerequisites before touching Coder. Distinguishes an unlinked student
+ * (`needs_github_link`) from a student who linked GitHub but hasn't accepted the course's GitHub
+ * organization invitation yet (`needs_org_invite`).
+ */
+function githubPrerequisite(caller: Caller, githubOrgConfirmed: boolean): WorkspaceOpenResponse | null {
+  if (
+    caller.githubUsername === null ||
+    (typeof caller.githubUsername === "string" && caller.githubUsername.trim() === "")
+  ) {
+    return needsGithubLink();
+  }
+  if (!githubOrgConfirmed) {
+    return hasLinkedGithubAccount(caller) ? needsOrgInvite() : needsGithubLink();
+  }
+  return null;
 }
 
 function credentialsUnavailable(message: string): WorkspaceOpenResponse {
@@ -828,6 +859,11 @@ export async function describeWorkspace(
       status: "failed",
       step,
       message,
+      // On a clone failure, expose the Coder workspace URL only while the agent is connected so
+      // students can open the terminal/workspace to move a conflicting directory aside and retry.
+      ...(step === "clone"
+        ? { redirect_url: agent.status === "connected" ? workspacePage(coder, ws) : undefined }
+        : {}),
       failure: { step, script: failing?.display_name ?? null, exit_code: failing?.exit_code ?? null, log_lines }
     };
   }
@@ -1073,9 +1109,12 @@ export async function openWorkspace(
   const { db, coder } = deps;
   const deadline = deps.budget?.deadline ?? clock(deps)() + OPEN_BUDGET_MS;
   const { repo, profileId, classId, githubOrgConfirmed } = await resolveRepository(db, caller, request);
-  // Before the invitation check: a deployment without the provider can't open the repository at all.
+  // Before the prerequisite check: a deployment without the provider can't open the repository at all.
   const repoUrl = cloneUrl(providerUrl(deps, repo.git_provider), repo.repository, repo.git_provider);
-  if (repo.git_provider === "github" && !githubOrgConfirmed) return needsOrgInvite();
+  if (repo.git_provider === "github") {
+    const prereq = githubPrerequisite(caller, githubOrgConfirmed);
+    if (prereq) return prereq;
+  }
   let user: CoderUser;
   try {
     user = await ensureCoderUser(deps, caller);
@@ -1231,7 +1270,11 @@ export async function workspaceStatus(
   let row = await db.getWorkspaceRow(caller.userId, repo.id, coder.url);
   // A workspace that already exists isn't held back by this: only an open would create one.
   if (!row?.coder_workspace_id) {
-    return repo.git_provider === "github" && !githubOrgConfirmed ? needsOrgInvite() : { status: "not_started" };
+    if (repo.git_provider === "github") {
+      const prereq = githubPrerequisite(caller, githubOrgConfirmed);
+      if (prereq) return prereq;
+    }
+    return { status: "not_started" };
   }
   let ws = await getWorkspace(coder, row.coder_workspace_id);
   if (!ws) return await withDeletionDate(deps, row.id, { status: "not_started" });

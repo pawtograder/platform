@@ -144,7 +144,7 @@ export async function syncForgejoAssignmentWorkflow(
   const sameRepo = assignment.template_repo.toLowerCase();
   const { data: sharerRows, error: sharersError } = await supabase
     .from("assignments")
-    .select("id, has_autograder, submission_mode, repo_mode, template_repo")
+    .select("id, class_id, has_autograder, submission_mode, repo_mode, template_repo")
     .eq("git_provider", "forgejo")
     .ilike("template_repo", assignment.template_repo)
     .neq("id", assignment.id);
@@ -166,13 +166,45 @@ export async function syncForgejoAssignmentWorkflow(
   }
 
   const ids = [assignment.id, ...sharers.map((a) => a.id)];
+  const classIds = [
+    ...new Set([assignment.class_id, ...sharers.map((a) => a.class_id).filter((c): c is number => c != null)])
+  ];
   // Counted before any write: counted after, a retry saw the handout already changed and reported nothing.
-  const { count: existingRepos, error: repoCountError } = await supabase
+  const { count: totalRepos, error: repoCountError } = await supabase
     .from("repositories")
     .select("id", { count: "exact", head: true })
     .in("assignment_id", ids)
     .eq("git_provider", "forgejo");
   if (repoCountError) throw repoCountError;
+  let existingRepos = totalRepos ?? 0;
+  if (existingRepos > 0) {
+    // Exclude staff test repositories ("Test Assignment") so staff toggling the autograder
+    // before students have repositories aren't warned about their own test repo as a student repo.
+    const { data: staffRoles, error: staffRolesError } = await supabase
+      .from("user_roles")
+      .select("private_profile_id")
+      .in("class_id", classIds)
+      .in("role", ["admin", "instructor", "grader"]);
+    if (staffRolesError) throw staffRolesError;
+    const staffProfileIds = [
+      ...new Set((staffRoles ?? []).map((r) => r.private_profile_id).filter((id): id is string => Boolean(id)))
+    ];
+    if (staffProfileIds.length > 0) {
+      let staffRepoCount = 0;
+      const STAFF_CHUNK_SIZE = 100;
+      for (let i = 0; i < staffProfileIds.length; i += STAFF_CHUNK_SIZE) {
+        const { count, error: staffRepoCountError } = await supabase
+          .from("repositories")
+          .select("id", { count: "exact", head: true })
+          .in("assignment_id", ids)
+          .eq("git_provider", "forgejo")
+          .in("profile_id", staffProfileIds.slice(i, i + STAFF_CHUNK_SIZE));
+        if (staffRepoCountError) throw staffRepoCountError;
+        staffRepoCount += count ?? 0;
+      }
+      existingRepos = Math.max(0, existingRepos - staffRepoCount);
+    }
+  }
 
   let commitSent = false;
   const tracked: ForgejoWorkflowOps = {
