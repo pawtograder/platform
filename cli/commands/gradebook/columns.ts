@@ -207,6 +207,9 @@ export function buildColumnsCommands(yargs: Argv): Argv {
         ),
       async (args) => {
         try {
+          if (args.released && args.instructorOnly) {
+            throw new CLIError("Cannot combine --released with --instructor-only.");
+          }
           const scoreExpr = readInlineOrFile(
             args.scoreExpression as string | undefined,
             args.scoreExpressionFile as string | undefined,

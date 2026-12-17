@@ -354,6 +354,11 @@ BEGIN
         RAISE EXCEPTION 'Column "%" already exists in this gradebook', v_item->>'slug'
           USING ERRCODE = 'unique_violation';
       END IF;
+      IF COALESCE((v_item->>'released')::boolean, false)
+         AND COALESCE((v_item->>'instructor_only')::boolean, false) THEN
+        RAISE EXCEPTION 'Column "%" cannot be both released and instructor_only', v_item->>'slug'
+          USING ERRCODE = 'invalid_parameter_value';
+      END IF;
       INSERT INTO public.gradebook_columns (
         class_id, gradebook_id, slug, name, description, max_score, score_expression, render_expression,
         released, instructor_only, show_max_score, show_calculated_ranges, dependencies, sort_order
@@ -430,6 +435,10 @@ BEGIN
       IF v_vis IS NOT NULL AND jsonb_typeof(v_vis) = 'object' THEN
         v_target_released := COALESCE((v_vis->>'released')::boolean, v_col.released);
         v_target_io := COALESCE((v_vis->>'instructor_only')::boolean, v_col.instructor_only);
+        IF v_target_released AND v_target_io THEN
+          RAISE EXCEPTION 'Column "%" cannot be both released and instructor_only', v_col.slug
+            USING ERRCODE = 'invalid_parameter_value';
+        END IF;
         IF v_col.instructor_only AND NOT v_target_io AND v_target_released AND NOT v_col.released THEN
           -- A genuine release of an instructor-only column (mirroring
           -- release_instructor_only_gradebook_column):

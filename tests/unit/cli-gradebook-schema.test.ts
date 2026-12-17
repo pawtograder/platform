@@ -1000,4 +1000,103 @@ describe("gradebookSchema", () => {
       expect(diff.has_destructive_changes).toBe(false);
     });
   });
+
+  describe("released + instructor_only exclusivity", () => {
+    it("plans setting released: true on an existing instructor_only column as a destructive real release", () => {
+      const current = makeCurrentState();
+      // topic-coupling is currently { released: false, instructor_only: true } (calculated).
+      const desired: GradebookSchemaDocument = {
+        schema_version: 1,
+        columns: current.columns.map((c) =>
+          c.slug === "topic-coupling" ? { slug: c.slug, name: c.name, released: true } : { slug: c.slug, name: c.name }
+        )
+      };
+
+      const validated = validateGradebookSchema(desired);
+      expect(validated.valid).toBe(true);
+
+      const diff = computeGradebookSchemaDiff(current, validated.schema!);
+      expect(diff.columns_to_update).toHaveLength(1);
+      expect(diff.columns_to_update[0]).toMatchObject({
+        id: 3,
+        slug: "topic-coupling",
+        patch: { released: true, instructor_only: false }
+      });
+      expect(diff.columns_to_update[0]!.changed_fields).toEqual(["released", "instructor_only"]);
+      expect(diff.has_destructive_changes).toBe(true);
+      expect(diff.destructive_reasons.join("\n")).toMatch(
+        /expose instructor-only column\(s\) to students: topic-coupling/
+      );
+
+      const preflight = preflightGradebookSchemaPlan(current, validated.schema!, diff, tools);
+      expect(preflight.errors).toEqual([]);
+
+      const rpc = buildGradebookSchemaRpcPlan(current, validated.schema!, diff, preflight, 77);
+      expect(rpc.columns_update).toEqual([
+        { id: 3, slug: "topic-coupling", set: {}, visibility: { released: true, instructor_only: false } }
+      ]);
+    });
+
+    it("rejects a new schema column with both released: true and instructor_only: true", () => {
+      const current = makeCurrentState();
+      const raw: GradebookSchemaDocument = {
+        schema_version: 1,
+        columns: [
+          ...current.columns.map((c) => ({ slug: c.slug, name: c.name })),
+          { slug: "bad-col", name: "Bad Col", max_score: 10, released: true, instructor_only: true }
+        ]
+      };
+
+      const validated = validateGradebookSchema(raw);
+      expect(validated.valid).toBe(false);
+      expect(validated.errors.join("\n")).toMatch(/bad-col.*cannot be both released and instructor_only/);
+
+      // Even if a caller bypasses validateGradebookSchema, preflight and RPC plan building reject it.
+      const diff = computeGradebookSchemaDiff(current, raw);
+      const preflight = preflightGradebookSchemaPlan(current, raw, diff, tools);
+      expect(preflight.errors.join("\n")).toMatch(/bad-col.*cannot be both released and instructor_only/);
+      expect(() => buildGradebookSchemaRpcPlan(current, raw, diff, preflight, 77)).toThrow(
+        /cannot be both released and instructor_only/
+      );
+    });
+
+    it("rejects marking an already-released column instructor_only without unreleasing it, and allows explicit unrelease", () => {
+      const current = makeCurrentState();
+      // assignment-hw1 is currently { released: true, instructor_only: false }.
+      const invalidDesired: GradebookSchemaDocument = {
+        schema_version: 1,
+        columns: current.columns.map((c) =>
+          c.slug === "assignment-hw1"
+            ? { slug: c.slug, name: c.name, instructor_only: true }
+            : { slug: c.slug, name: c.name }
+        )
+      };
+
+      const invalidDiff = computeGradebookSchemaDiff(current, invalidDesired);
+      const invalidPreflight = preflightGradebookSchemaPlan(current, invalidDesired, invalidDiff, tools);
+      expect(invalidPreflight.errors.join("\n")).toMatch(/assignment-hw1.*released.*instructor_only/);
+      expect(() => buildGradebookSchemaRpcPlan(current, invalidDesired, invalidDiff, invalidPreflight, 77)).toThrow(
+        /cannot be both released and instructor_only/
+      );
+
+      // Explicitly unreleasing alongside instructor_only: true is valid and flagged destructive.
+      const validDesired: GradebookSchemaDocument = {
+        schema_version: 1,
+        columns: current.columns.map((c) =>
+          c.slug === "assignment-hw1"
+            ? { slug: c.slug, name: c.name, released: false, instructor_only: true }
+            : { slug: c.slug, name: c.name }
+        )
+      };
+      const validDiff = computeGradebookSchemaDiff(current, validDesired);
+      const validPreflight = preflightGradebookSchemaPlan(current, validDesired, validDiff, tools);
+      expect(validPreflight.errors).toEqual([]);
+      expect(validDiff.has_destructive_changes).toBe(true);
+      expect(validDiff.destructive_reasons.join("\n")).toMatch(/unrelease column\(s\).*assignment-hw1/);
+      const rpc = buildGradebookSchemaRpcPlan(current, validDesired, validDiff, validPreflight, 77);
+      expect(rpc.columns_update).toEqual([
+        { id: 1, slug: "assignment-hw1", set: {}, visibility: { released: false, instructor_only: true } }
+      ]);
+    });
+  });
 });

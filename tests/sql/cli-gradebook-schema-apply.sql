@@ -757,5 +757,61 @@ BEGIN
   END IF;
 END $$;
 
+-- cli_gradebook_schema_apply refuses any create or update that would leave released=true AND
+-- instructor_only=true (in either direction).
+DO $$
+DECLARE
+  v_io_id bigint;
+  v_rel_id bigint;
+  v_failed boolean;
+BEGIN
+  -- 1) columns_create with both released=true and instructor_only=true is refused.
+  v_failed := false;
+  BEGIN
+    PERFORM pg_temp.apply(jsonb_build_object('columns_create', jsonb_build_array(jsonb_build_object(
+      'slug', 'bad-both', 'name', 'Bad Both', 'max_score', 10,
+      'released', true, 'instructor_only', true))));
+  EXCEPTION WHEN invalid_parameter_value THEN
+    v_failed := true;
+  END;
+  IF NOT v_failed OR (pg_temp.col('bad-both')).id IS NOT NULL THEN
+    RAISE EXCEPTION 'columns_create accepted released=true AND instructor_only=true';
+  END IF;
+
+  -- Setup an instructor-only column and a released column to test both update directions.
+  PERFORM pg_temp.apply(jsonb_build_object('columns_create', jsonb_build_array(
+    jsonb_build_object('slug', 'io-only', 'name', 'IO Only', 'max_score', 10, 'instructor_only', true, 'released', false),
+    jsonb_build_object('slug', 'rel-only', 'name', 'Rel Only', 'max_score', 10, 'instructor_only', false, 'released', true)
+  )));
+  v_io_id := (pg_temp.col('io-only')).id;
+  v_rel_id := (pg_temp.col('rel-only')).id;
+
+  -- 2) Setting released=true on an instructor_only column without clearing instructor_only is refused.
+  v_failed := false;
+  BEGIN
+    PERFORM pg_temp.apply(jsonb_build_object('columns_update', jsonb_build_array(jsonb_build_object(
+      'id', v_io_id, 'slug', 'io-only', 'set', '{}'::jsonb,
+      'visibility', jsonb_build_object('released', true)))));
+  EXCEPTION WHEN invalid_parameter_value THEN
+    v_failed := true;
+  END;
+  IF NOT v_failed OR (pg_temp.col('io-only')).released OR NOT (pg_temp.col('io-only')).instructor_only THEN
+    RAISE EXCEPTION 'columns_update allowed released=true while instructor_only=true';
+  END IF;
+
+  -- 3) Setting instructor_only=true on an already-released column without clearing released is refused.
+  v_failed := false;
+  BEGIN
+    PERFORM pg_temp.apply(jsonb_build_object('columns_update', jsonb_build_array(jsonb_build_object(
+      'id', v_rel_id, 'slug', 'rel-only', 'set', '{}'::jsonb,
+      'visibility', jsonb_build_object('instructor_only', true)))));
+  EXCEPTION WHEN invalid_parameter_value THEN
+    v_failed := true;
+  END;
+  IF NOT v_failed OR NOT (pg_temp.col('rel-only')).released OR (pg_temp.col('rel-only')).instructor_only THEN
+    RAISE EXCEPTION 'columns_update allowed instructor_only=true while released=true';
+  END IF;
+END $$;
+
 ROLLBACK;
 \echo 'cli-gradebook-schema-apply.sql: all checks passed'

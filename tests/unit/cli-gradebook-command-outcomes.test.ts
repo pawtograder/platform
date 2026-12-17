@@ -573,4 +573,40 @@ describe("gradebook command outcomes", () => {
       expect(process.exitCode).toBe(1);
     });
   });
+
+  it("columns create rejects combining --released with --instructor-only", async () => {
+    await runGradebook([
+      "columns",
+      "create",
+      "-c",
+      "1",
+      "--name",
+      "Bad Col",
+      "--slug",
+      "bad-col",
+      "--released",
+      "--instructor-only"
+    ]);
+
+    expect(exitCode).toBe(1);
+    expect(apiCallMock).not.toHaveBeenCalled();
+    expect(stderr.join("\n")).toMatch(/--released.*--instructor-only/);
+  });
+
+  it("server-side handleColumnsCreate rejects released + instructor_only together", () => {
+    const serverSrc = fs.readFileSync(
+      path.join(__dirname, "../../supabase/functions/cli/commands/gradebook.ts"),
+      "utf-8"
+    );
+    const fnStart = serverSrc.indexOf("async function handleColumnsCreate(");
+    const fnEnd = serverSrc.indexOf("async function handleColumnsUpdate(", fnStart);
+    expect(fnStart).toBeGreaterThan(-1);
+    expect(fnEnd).toBeGreaterThan(fnStart);
+    const body = serverSrc.slice(fnStart, fnEnd);
+    const guardIdx = body.indexOf("if (released && instructorOnly)");
+    const dryRunIdx = body.indexOf("if (dryRun)");
+    expect(guardIdx).toBeGreaterThan(-1);
+    expect(dryRunIdx).toBeGreaterThan(guardIdx);
+    expect(body.slice(guardIdx, dryRunIdx)).toMatch(/CLICommandError\([^)]*400\)/);
+  });
 });

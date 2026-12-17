@@ -1603,6 +1603,12 @@ async function handleColumnsCreate(ctx: MCPAuthContext, params: Record<string, u
       ? params.sort_order
       : columns.reduce((max, c) => Math.max(max, c.sort_order ?? -1), -1) + 1;
 
+  const released = Boolean(params.released ?? false);
+  const instructorOnly = Boolean(params.instructor_only ?? false);
+  if (released && instructorOnly) {
+    throw new CLICommandError("A gradebook column cannot be both released and instructor_only", 400);
+  }
+
   const insertPayload = {
     class_id: classData.id,
     gradebook_id: gradebook.id,
@@ -1613,8 +1619,8 @@ async function handleColumnsCreate(ctx: MCPAuthContext, params: Record<string, u
     score_expression: scoreExpression,
     render_expression: renderExpression,
     dependencies: depCheck.dependencies as Json,
-    released: Boolean(params.released ?? false),
-    instructor_only: Boolean(params.instructor_only ?? false),
+    released,
+    instructor_only: instructorOnly,
     show_max_score: params.show_max_score !== undefined ? Boolean(params.show_max_score) : true,
     show_calculated_ranges: Boolean(params.show_calculated_ranges ?? false),
     sort_order: sortOrder
@@ -1830,6 +1836,12 @@ async function handleColumnsUpdate(ctx: MCPAuthContext, params: Record<string, u
     if (col.instructor_only && params.instructor_only === false) {
       throw new CLICommandError(
         `Column "${col.slug}" is instructor-only. Use "gradebook columns release --release-instructor-only" to make it visible to students.`,
+        400
+      );
+    }
+    if (params.instructor_only === true && col.released) {
+      throw new CLICommandError(
+        `Column "${col.slug}" is currently released and cannot be marked instructor-only. Unrelease it first.`,
         400
       );
     }

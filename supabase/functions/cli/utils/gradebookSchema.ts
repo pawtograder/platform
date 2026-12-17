@@ -280,6 +280,9 @@ export function validateGradebookSchema(raw: unknown): {
       const v = optBool(field);
       if (v !== undefined) column[field] = v;
     }
+    if (column.released === true && column.instructor_only === true) {
+      errors.push(`${label}: a column cannot be both released and instructor_only`);
+    }
     columns.push(column);
   }
 
@@ -770,6 +773,12 @@ export function computeGradebookSchemaDiff(
     if (target.instructor_only !== undefined && target.instructor_only !== existing.instructor_only) {
       patch.instructor_only = target.instructor_only;
       changedFields.push("instructor_only");
+    } else if (existing.instructor_only && target.released === true && target.instructor_only === undefined) {
+      // Setting released: true on an existing instructor-only column is a real release:
+      // clear instructor_only so the apply RPC runs the #1500 scrub-then-flip path and
+      // step 7 marks the plan destructive.
+      patch.instructor_only = false;
+      changedFields.push("instructor_only");
     }
     if (target.show_max_score !== undefined && target.show_max_score !== existing.show_max_score) {
       patch.show_max_score = target.show_max_score;
@@ -1057,6 +1066,30 @@ export function preflightGradebookSchemaPlan(
   const errors: string[] = [];
   const warnings: string[] = [];
   const assignments = current.assignments ?? [];
+
+  // Block mutually exclusive visibility states (released=true AND instructor_only=true)
+  // even when a caller constructs a schema document without going through validateGradebookSchema.
+  for (const col of plan.columns_to_create) {
+    if (col.released === true && col.instructor_only === true) {
+      errors.push(`Column "${col.slug}" cannot be both released and instructor_only`);
+    }
+  }
+  const currentBySlugForVis = new Map(current.columns.map((c) => [c.slug, c]));
+  for (const upd of plan.columns_to_update) {
+    const existing = currentBySlugForVis.get(upd.slug);
+    if (!existing) continue;
+    const nextReleased = upd.patch.released ?? existing.released;
+    const nextInstructorOnly = upd.patch.instructor_only ?? existing.instructor_only;
+    if (nextReleased && nextInstructorOnly) {
+      if (existing.released && upd.patch.instructor_only === true && upd.patch.released === undefined) {
+        errors.push(
+          `Column "${upd.slug}" is already released and cannot be marked instructor_only without also setting released: false`
+        );
+      } else {
+        errors.push(`Column "${upd.slug}" cannot be both released and instructor_only`);
+      }
+    }
+  }
 
   // Prefix in effect before and after.
   const currentPrefix = normalizeOptString(current.gradebook.expression_prefix);
@@ -1481,6 +1514,11 @@ export function buildGradebookSchemaRpcPlan(
 
   const columnsCreate = preflight.create_order.map((slug) => {
     const c = createdBySlug.get(slug)!;
+    const released = c.released ?? false;
+    const instructorOnly = c.instructor_only ?? false;
+    if (released && instructorOnly) {
+      throw new Error(`Column "${c.slug}" cannot be both released and instructor_only`);
+    }
     return {
       slug: c.slug,
       name: c.name,
@@ -1488,8 +1526,8 @@ export function buildGradebookSchemaRpcPlan(
       max_score: c.max_score ?? null,
       score_expression: normalizeOptString(c.score_expression),
       render_expression: normalizeOptString(c.render_expression),
-      released: c.released ?? false,
-      instructor_only: c.instructor_only ?? false,
+      released,
+      instructor_only: instructorOnly,
       show_max_score: c.show_max_score ?? true,
       show_calculated_ranges: c.show_calculated_ranges ?? false,
       dependencies: preflight.dependencies[c.slug] ?? null
@@ -1517,9 +1555,14 @@ export function buildGradebookSchemaRpcPlan(
     }
     if (upd.patch.released !== undefined || upd.patch.instructor_only !== undefined) {
       // The effective target; the RPC applies both flags together.
+      const released = upd.patch.released ?? existing.released;
+      const instructorOnly = upd.patch.instructor_only ?? existing.instructor_only;
+      if (released && instructorOnly) {
+        throw new Error(`Column "${upd.slug}" cannot be both released and instructor_only`);
+      }
       entry.visibility = {
-        released: upd.patch.released ?? existing.released,
-        instructor_only: upd.patch.instructor_only ?? existing.instructor_only
+        released,
+        instructor_only: instructorOnly
       };
     }
     columnsUpdate.push(entry);
