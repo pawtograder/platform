@@ -90,8 +90,8 @@ export function OverrideScoreForm({
 
     const forceMissingOff =
       (hasActualScore || hasActualOverride) &&
-      !studentGradebookColumn.score &&
-      !studentGradebookColumn.score_override &&
+      studentGradebookColumn.score == null &&
+      studentGradebookColumn.score_override == null &&
       studentGradebookColumn.is_missing;
 
     // Build clean update payload that omits undefined keys

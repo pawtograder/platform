@@ -12,6 +12,8 @@ export type FakeQuery = { table: string; filters: [string, unknown][] };
 
 /** An `ilike` filter, as recorded in `FakeQuery.filters`. */
 export type IlikeFilter = { ilike: string };
+/** An `in` filter, as recorded in `FakeQuery.filters`. */
+export type InFilter = { in: unknown[] };
 
 /** Postgres ILIKE with its default escape character, `\`. */
 function ilikeMatches(pattern: string, value: string): boolean {
@@ -41,6 +43,8 @@ function canonicalJson(value: unknown): string {
 function matches(row: Row, [column, value]: [string, unknown]): boolean {
   const ilike = (value as IlikeFilter | null)?.ilike;
   if (typeof ilike === "string") return ilikeMatches(ilike, String(row[column]));
+  const inList = (value as InFilter | null)?.in;
+  if (Array.isArray(inList)) return inList.includes(row[column]);
   const path = column.split("->>");
   if (path.length === 2) {
     const field = (row[path[0]] as Row | null | undefined)?.[path[1]];
@@ -83,6 +87,10 @@ export function fakeSupabase(
         },
         ilike(column: string, pattern: string) {
           query.filters.push([column, { ilike: pattern } satisfies IlikeFilter]);
+          return chain;
+        },
+        in(column: string, values: unknown[]) {
+          query.filters.push([column, { in: values } satisfies InFilter]);
           return chain;
         },
         maybeSingle() {

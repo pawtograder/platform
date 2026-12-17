@@ -1,4 +1,6 @@
 import { createAdminClient } from "@/utils/supabase/client";
+import { sessionCookieOptions } from "@/utils/channels";
+import { createServerClient } from "@supabase/ssr";
 import {
   fetchDefaultGradeTargetStudentProfileId,
   fetchRubricCheckIdsRequiringTargetStudentProfileId,
@@ -9,7 +11,7 @@ import { Database } from "@/utils/supabase/SupabaseTypes";
 import { COLUMNS } from "@/lib/bugReport/privacy";
 import { ALL_WHATS_NEW_IDS, type WhatsNewId } from "@/lib/whatsNew/ids";
 import { TZDate } from "@date-fns/tz";
-import { expect, Page } from "@playwright/test";
+import { expect, Page, test } from "@playwright/test";
 import { createClient } from "@supabase/supabase-js";
 import { addDays, format } from "date-fns";
 import { formatInTimeZone } from "date-fns-tz";
@@ -231,13 +233,50 @@ export async function setCourseFeature(classId: number, name: string, enabled: b
 }
 
 /**
+ * Resolves the Pawtograder application origin for the active Playwright run.
+ *
+ * Different E2E configs point at different origins (`playwright.config.ts` uses `BASE_URL`,
+ * `playwright.forgejo-coder.config.ts` uses `PAW_BASE_URL` defaulting to `http://127.0.0.1:3300`,
+ * `playwright.canvas.config.ts` uses `TOOL_BASE_URL`). Reading `test.info().project.use.baseURL`
+ * first ensures cookies and cache-revalidation calls always target the configured Pawtograder
+ * origin even when the browser is currently visiting an external IdP/Forgejo/Coder page.
+ */
+function resolvePlaywrightBaseUrl(page?: Page): string {
+  try {
+    const projectBaseUrl = test.info().project.use.baseURL;
+    if (typeof projectBaseUrl === "string" && /^https?:\/\//i.test(projectBaseUrl)) {
+      return new URL(projectBaseUrl).origin;
+    }
+  } catch {
+    // Called outside a Playwright test context (e.g., standalone helper or unit test).
+  }
+  if (page) {
+    try {
+      const current = new URL(page.url());
+      if (current.protocol === "http:" || current.protocol === "https:") {
+        return current.origin;
+      }
+    } catch {
+      // about:blank or unparseable URL
+    }
+  }
+  const envBase =
+    process.env.BASE_URL || process.env.PAW_BASE_URL || process.env.TOOL_BASE_URL || "http://localhost:3000";
+  try {
+    return new URL(envBase).origin;
+  } catch {
+    return envBase.replace(/\/$/, "");
+  }
+}
+
+/**
  * Evicts the server's cached `getCourse()` row for a class, as the production `classes` trigger
  * does through `/api/cache/invalidate`. Local and CI stacks have no `vercel_host` in the vault,
  * so that webhook never fires there; without this, a page rendered before a feature change keeps
  * the old features for the cache's 1-hour TTL. Needs a server started with `E2E_ENABLE=true`.
  */
 export async function revalidateCourseCache(classId: number): Promise<void> {
-  const baseUrl = process.env.BASE_URL || "http://localhost:3000";
+  const baseUrl = resolvePlaywrightBaseUrl();
   const res = await fetch(`${baseUrl}/api/e2e/revalidate-course`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -662,6 +701,10 @@ export async function ensureTimeZonePreferenceInitialized(
   );
 }
 
+// Per-worker cache of user_ids for which every ALL_WHATS_NEW_IDS entry has already been upserted,
+// avoiding ~1,000 redundant PostgREST upserts across repeated loginAsUser calls for the same user.
+const whatsNewAllSeenUsers = new Set<string>();
+
 /**
  * A "What's new" walkthrough opens once per person on its page, and its dialog blocks every click
  * behind it. Record every registered walkthrough (lib/whatsNew/ids.ts) as seen for this user in
@@ -672,6 +715,9 @@ export async function markWhatsNewSeen(
   testingUser: Pick<TestingUser, "user_id">,
   { except = [] }: { except?: readonly WhatsNewId[] } = {}
 ) {
+  if (except.length === 0 && whatsNewAllSeenUsers.has(testingUser.user_id)) {
+    return;
+  }
   const rows = ALL_WHATS_NEW_IDS.filter((item) => !except.includes(item)).map((item) => ({
     user_id: testingUser.user_id,
     item
@@ -681,10 +727,14 @@ export async function markWhatsNewSeen(
     .from("user_whats_new_seen")
     .upsert(rows, { onConflict: "user_id,item", ignoreDuplicates: true });
   if (error) throw new Error(`markWhatsNewSeen: ${error.message}`);
+  if (except.length === 0) {
+    whatsNewAllSeenUsers.add(testingUser.user_id);
+  }
 }
 
 /** Removes the records of these walkthroughs so they open on the user's next visit, as on a first visit. */
 export async function clearWhatsNewSeen(testingUser: Pick<TestingUser, "user_id">, items: readonly WhatsNewId[]) {
+  whatsNewAllSeenUsers.delete(testingUser.user_id);
   const { error } = await supabase
     .from("user_whats_new_seen")
     .delete()
@@ -853,44 +903,174 @@ export async function logMagicLink(users: (TestingUser | undefined)[]) {
   }
 }
 
+function normalizeSameSite(sameSite: unknown): "Strict" | "Lax" | "None" | undefined {
+  if (typeof sameSite !== "string") return undefined;
+  const lower = sameSite.toLowerCase();
+  if (lower === "strict") return "Strict";
+  if (lower === "lax") return "Lax";
+  if (lower === "none") return "None";
+  return undefined;
+}
+
+/**
+ * Mints a real Supabase SSR session for `testingUser` via `generateLink` + `@supabase/ssr`'s
+ * `createServerClient.auth.verifyOtp` (the exact code path `signInWithMagicLinkAction` runs) and
+ * injects the resulting cookies directly into the browser context. This skips four full SSR page
+ * navigations (`/`, `/auth/magic-link`, `/course`, and two `networkidle` waits) per login while
+ * producing byte-identical Supabase SSR cookies.
+ */
+async function injectSupabaseSessionCookies(page: Page, testingUser: TestingUser): Promise<void> {
+  const supabaseUrl = process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const supabaseAnonKey = process.env.SUPABASE_ANON_KEY ?? process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  if (!supabaseUrl || !supabaseAnonKey) {
+    throw new Error("injectSupabaseSessionCookies: SUPABASE_URL and SUPABASE_ANON_KEY are required");
+  }
+
+  const capturedCookies = await verifyOtpWithRetry(testingUser.email, async () => {
+    const cookiesJar: Array<{ name: string; value: string; options?: Record<string, unknown> }> = [];
+    const ssrClient = createServerClient<Database>(supabaseUrl, supabaseAnonKey, {
+      ...sessionCookieOptions(),
+      cookies: {
+        getAll() {
+          return [];
+        },
+        setAll(cookiesToSet) {
+          for (const c of cookiesToSet) {
+            cookiesJar.push(c as { name: string; value: string; options?: Record<string, unknown> });
+          }
+        }
+      }
+    });
+    const { data: magicLinkData, error: magicLinkError } = await generateMagicLinkWithRetry(testingUser.email);
+    if (magicLinkError || !magicLinkData.properties?.hashed_token) {
+      return { data: null as never, error: magicLinkError ?? new Error("missing hashed_token") };
+    }
+    const { data, error } = await ssrClient.auth.verifyOtp({
+      token_hash: magicLinkData.properties.hashed_token,
+      type: "magiclink"
+    });
+    if (error || !data.session) {
+      return { data: null as never, error: error ?? new Error("no session returned from verifyOtp") };
+    }
+    if (cookiesJar.length === 0) {
+      // setSession triggers SIGNED_IN -> applyServerStorage if verifyOtp didn't flush yet.
+      await ssrClient.auth.setSession(data.session);
+    }
+    if (cookiesJar.length === 0) {
+      return { data: null as never, error: new Error("no SSR auth cookies emitted by createServerClient") };
+    }
+    return { data: cookiesJar, error: null };
+  });
+
+  const baseUrl = resolvePlaywrightBaseUrl(page);
+  // Clear only prior Supabase auth cookies so switching users in the same context starts clean
+  // without wiping any non-auth cookies a test may have set beforehand.
+  await page.context().clearCookies({ name: /^sb-/ });
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const playwrightCookies = capturedCookies
+    .filter((c) => c.value !== "")
+    .map((c) => {
+      const opts = c.options ?? {};
+      const sameSite = normalizeSameSite(opts.sameSite) ?? "Lax";
+      const httpOnly = typeof opts.httpOnly === "boolean" ? opts.httpOnly : false;
+      const secure = typeof opts.secure === "boolean" ? opts.secure : baseUrl.startsWith("https://");
+      const maxAge = typeof opts.maxAge === "number" ? opts.maxAge : undefined;
+      const expires =
+        opts.expires instanceof Date
+          ? Math.floor(opts.expires.getTime() / 1000)
+          : maxAge !== undefined
+            ? nowSec + maxAge
+            : undefined;
+      if (typeof opts.domain === "string" && opts.domain.length > 0) {
+        return {
+          name: c.name,
+          value: c.value,
+          domain: opts.domain,
+          path: typeof opts.path === "string" ? opts.path : "/",
+          httpOnly,
+          secure,
+          sameSite,
+          ...(expires !== undefined ? { expires } : {})
+        };
+      }
+      return {
+        name: c.name,
+        value: c.value,
+        url: baseUrl,
+        httpOnly,
+        secure,
+        sameSite,
+        ...(expires !== undefined ? { expires } : {})
+      };
+    });
+
+  await page.context().addCookies(playwrightCookies);
+}
+
+/**
+ * Full UI magic-link sign-in flow (`/auth/magic-link` -> `signInWithMagicLinkAction` -> `/course`).
+ * Retained for explicit auth-UI coverage (`tests/e2e/auth-magic-link.spec.ts`); general E2E specs
+ * use `loginAsUser`, which injects the identical `@supabase/ssr` cookies directly.
+ */
+export async function loginAsUserViaMagicLink(
+  page: Page,
+  testingUser: TestingUser,
+  course?: Course,
+  dismissTimezoneDialog = true
+) {
+  if (dismissTimezoneDialog) {
+    await ensureTimeZonePreferenceInitialized(page);
+  }
+  await markWhatsNewSeen(testingUser);
+  await page.goto("/");
+  await signInWithMagicLinkAndRetry(page, testingUser);
+  if (course) {
+    await page.goto(`/course/${course.id}`, { waitUntil: "domcontentloaded" });
+  }
+}
+
 export async function loginAsUser(
   page: Page,
   testingUser: TestingUser,
   course?: Course,
   dismissTimezoneDialog = true,
   {
-    showWhatsNew = false
+    showWhatsNew = false,
+    navigateTo
   }: {
     /**
      * Which "What's new" walkthroughs stay unseen: true for all of them, or a list of ids from
      * WHATS_NEW_IDS. By default every one is marked seen, so none blocks the test.
      */
     showWhatsNew?: boolean | readonly WhatsNewId[];
+    /**
+     * Optional navigation target after injecting session cookies:
+     * - `undefined` (default): navigate to `/course/${course.id}` if `course` is provided, else `/course`.
+     * - `string`: navigate directly to that path/URL (skipping the intermediate `/course/${course.id}` load).
+     * - `false`: only inject auth cookies and return immediately (for tests that call `page.goto(...)` next).
+     */
+    navigateTo?: string | false;
   } = {}
 ) {
   if (dismissTimezoneDialog) {
     await ensureTimeZonePreferenceInitialized(page);
   }
   const unseen = showWhatsNew === true ? ALL_WHATS_NEW_IDS : showWhatsNew === false ? [] : showWhatsNew;
-  await markWhatsNewSeen(testingUser, { except: unseen });
-  if (unseen.length > 0) await clearWhatsNewSeen(testingUser, unseen);
+  await Promise.all([
+    (async () => {
+      await markWhatsNewSeen(testingUser, { except: unseen });
+      if (unseen.length > 0) await clearWhatsNewSeen(testingUser, unseen);
+    })(),
+    injectSupabaseSessionCookies(page, testingUser)
+  ]);
 
-  await page.goto("/");
-  await signInWithMagicLinkAndRetry(page, testingUser);
-
-  if (dismissTimezoneDialog) {
-    await dismissTimeZonePreferenceModal(page, 15000);
+  if (navigateTo === false) {
+    return;
   }
 
-  if (course) {
-    await page.waitForLoadState("networkidle");
-    await page.goto(`/course/${course.id}`);
-    await page.waitForLoadState("networkidle");
-  }
-
-  if (dismissTimezoneDialog) {
-    await dismissTimeZonePreferenceModal(page, 10000);
-  }
+  const targetUrl = typeof navigateTo === "string" ? navigateTo : course ? `/course/${course.id}` : "/course";
+  await page.goto(targetUrl, { waitUntil: "load" });
 }
 
 const userIdx = {
@@ -1216,41 +1396,32 @@ export async function createUserInClass({
     // read-back below failed with "Failed to get profile". The existingRole
     // check above already handles the genuine demo-class case, so gating on
     // class_id is both wrong and unnecessary.
-    const { data: newPublicProfileDataList, error: publicProfileError } = await (
+    const { data: insertedProfiles, error: profilesError } = await (
       rateLimitManager ?? DEFAULT_RATE_LIMIT_MANAGER
     ).trackAndLimit("profiles", () =>
       supabase
         .from("profiles")
-        .insert({
-          name: public_profile_name,
-          avatar_url: `https://api.dicebear.com/9.x/identicon/svg?seed=${"test-user"}`,
-          class_id: class_id,
-          is_private_profile: false
-        })
-        .select("id")
+        .insert([
+          {
+            name: public_profile_name,
+            avatar_url: `https://api.dicebear.com/9.x/identicon/svg?seed=${"test-user"}`,
+            class_id: class_id,
+            is_private_profile: false
+          },
+          {
+            name: private_profile_name,
+            avatar_url: `https://api.dicebear.com/9.x/identicon/svg?seed=${"test-private-user"}`,
+            class_id: class_id,
+            is_private_profile: true
+          }
+        ])
+        .select("id, is_private_profile")
     );
-    if (publicProfileError) {
-      throw new Error(`Failed to create public profile: ${publicProfileError.message}`);
+    if (profilesError) {
+      throw new Error(`Failed to create profiles: ${profilesError.message}`);
     }
-    const newPublicProfileData = newPublicProfileDataList[0];
-
-    const { data: newPrivateProfileDataList, error: privateProfileError } = await (
-      rateLimitManager ?? DEFAULT_RATE_LIMIT_MANAGER
-    ).trackAndLimit("profiles", () =>
-      supabase
-        .from("profiles")
-        .insert({
-          name: private_profile_name,
-          avatar_url: `https://api.dicebear.com/9.x/identicon/svg?seed=${"test-private-user"}`,
-          class_id: class_id,
-          is_private_profile: true
-        })
-        .select("id")
-    );
-    if (privateProfileError) {
-      throw new Error(`Failed to create private profile: ${privateProfileError.message}`);
-    }
-    const newPrivateProfileData = newPrivateProfileDataList[0];
+    const newPublicProfileData = insertedProfiles.find((p) => !p.is_private_profile);
+    const newPrivateProfileData = insertedProfiles.find((p) => p.is_private_profile);
 
     if (!newPublicProfileData || !newPrivateProfileData) {
       throw new Error("Failed to create public or private profile");
@@ -1276,15 +1447,6 @@ export async function createUserInClass({
       throw new Error(`Failed to create ${role} user_role in class ${class_id}: ${roleInsertError.message}`);
     }
   }
-  const { data: profileData, error: profileError } = await supabase
-    .from("user_roles")
-    .select("private_profile_id, public_profile_id")
-    .eq("user_id", userId)
-    .eq("class_id", class_id)
-    .single();
-  if (!profileData || profileError) {
-    throw new Error(`Failed to get profile: ${profileError?.message}`);
-  }
 
   // Always return password, magic links will be generated by loginAsUser when needed
   const password = process.env.TEST_PASSWORD || "change-it";
@@ -1294,8 +1456,8 @@ export async function createUserInClass({
     public_profile_name: public_profile_name,
     email: resolvedEmail,
     user_id: userId,
-    private_profile_id: profileData.private_profile_id,
-    public_profile_id: profileData.public_profile_id,
+    private_profile_id: privateProfileData.id,
+    public_profile_id: publicProfileData.id,
     password: password,
     class_id: class_id
   };
@@ -1359,10 +1521,8 @@ export async function createUsersInClass(
   // Create a map of existing users by email
   const existingUsersMap = new Map(existingUsers.map((user) => [user.email, user.user_id]));
 
-  // Process each request
-  const results: TestingUser[] = [];
-
-  for (const request of resolvedRequests) {
+  // Process requests in bounded parallel batches (preserving output order).
+  const createOne = async (request: (typeof resolvedRequests)[number]): Promise<TestingUser> => {
     const { role, class_id, section_id, lab_section_id, resolvedEmail, resolvedName, useMagicLink = false } = request;
 
     const public_profile_name =
@@ -1433,49 +1593,54 @@ export async function createUsersInClass(
         .eq("class_id", class_id)
     );
 
-    let publicProfileData: { id: string }, privateProfileData: { id: string };
+    let publicProfileData: { id: string } | undefined;
+    let privateProfileData: { id: string } | undefined;
 
     if (existingRole.length > 0 && !roleCheckError) {
       // User already enrolled in class, get existing profile data
       publicProfileData = { id: existingRole[0].public_profile_id };
       privateProfileData = { id: existingRole[0].private_profile_id };
+      if (section_id || lab_section_id) {
+        await (rateLimitManager ?? DEFAULT_RATE_LIMIT_MANAGER).trackAndLimit("user_roles", () =>
+          supabase
+            .from("user_roles")
+            .update({
+              class_section_id: section_id,
+              lab_section_id: lab_section_id
+            })
+            .eq("user_id", userId)
+            .eq("class_id", class_id)
+            .select("id")
+        );
+      }
     } else if (class_id !== 1) {
-      // User not enrolled or new class, create profiles and enrollment
-      const { data: newPublicProfileDataList, error: publicProfileError } = await (
+      // User not enrolled or new class, create both profiles in one insert and enroll
+      const { data: insertedProfiles, error: profilesError } = await (
         rateLimitManager ?? DEFAULT_RATE_LIMIT_MANAGER
       ).trackAndLimit("profiles", () =>
         supabase
           .from("profiles")
-          .insert({
-            name: public_profile_name,
-            avatar_url: `https://api.dicebear.com/9.x/identicon/svg?seed=${"test-user"}`,
-            class_id: class_id,
-            is_private_profile: false
-          })
-          .select("id")
+          .insert([
+            {
+              name: public_profile_name,
+              avatar_url: `https://api.dicebear.com/9.x/identicon/svg?seed=${"test-user"}`,
+              class_id: class_id,
+              is_private_profile: false
+            },
+            {
+              name: private_profile_name,
+              avatar_url: `https://api.dicebear.com/9.x/identicon/svg?seed=${"test-private-user"}`,
+              class_id: class_id,
+              is_private_profile: true
+            }
+          ])
+          .select("id, is_private_profile")
       );
-      if (publicProfileError) {
-        throw new Error(`Failed to create public profile: ${publicProfileError.message}`);
+      if (profilesError) {
+        throw new Error(`Failed to create profiles: ${profilesError.message}`);
       }
-      const newPublicProfileData = newPublicProfileDataList[0];
-
-      const { data: newPrivateProfileDataList, error: privateProfileError } = await (
-        rateLimitManager ?? DEFAULT_RATE_LIMIT_MANAGER
-      ).trackAndLimit("profiles", () =>
-        supabase
-          .from("profiles")
-          .insert({
-            name: private_profile_name,
-            avatar_url: `https://api.dicebear.com/9.x/identicon/svg?seed=${"test-private-user"}`,
-            class_id: class_id,
-            is_private_profile: true
-          })
-          .select("id")
-      );
-      if (privateProfileError) {
-        throw new Error(`Failed to create private profile: ${privateProfileError.message}`);
-      }
-      const newPrivateProfileData = newPrivateProfileDataList[0];
+      const newPublicProfileData = insertedProfiles.find((p) => !p.is_private_profile);
+      const newPrivateProfileData = insertedProfiles.find((p) => p.is_private_profile);
 
       if (!newPublicProfileData || !newPrivateProfileData) {
         throw new Error("Failed to create public or private profile");
@@ -1484,7 +1649,7 @@ export async function createUsersInClass(
       publicProfileData = newPublicProfileData;
       privateProfileData = newPrivateProfileData;
 
-      await supabase.from("user_roles").insert({
+      const { error: roleInsertError } = await supabase.from("user_roles").insert({
         user_id: userId,
         class_id: class_id,
         private_profile_id: privateProfileData.id,
@@ -1493,28 +1658,34 @@ export async function createUsersInClass(
         class_section_id: section_id,
         lab_section_id: lab_section_id
       });
-    } else if (section_id || lab_section_id) {
-      await (rateLimitManager ?? DEFAULT_RATE_LIMIT_MANAGER).trackAndLimit("user_roles", () =>
-        supabase
-          .from("user_roles")
-          .update({
-            class_section_id: section_id,
-            lab_section_id: lab_section_id
-          })
-          .eq("user_id", userId)
-          .eq("class_id", class_id)
-          .select("id")
-      );
-    }
-
-    const { data: profileData, error: profileError } = await supabase
-      .from("user_roles")
-      .select("private_profile_id, public_profile_id")
-      .eq("user_id", userId)
-      .eq("class_id", class_id)
-      .single();
-    if (!profileData || profileError) {
-      throw new Error(`Failed to get profile: ${profileError?.message}`);
+      if (roleInsertError) {
+        throw new Error(`Failed to create ${role} user_role in class ${class_id}: ${roleInsertError.message}`);
+      }
+    } else {
+      if (section_id || lab_section_id) {
+        await (rateLimitManager ?? DEFAULT_RATE_LIMIT_MANAGER).trackAndLimit("user_roles", () =>
+          supabase
+            .from("user_roles")
+            .update({
+              class_section_id: section_id,
+              lab_section_id: lab_section_id
+            })
+            .eq("user_id", userId)
+            .eq("class_id", class_id)
+            .select("id")
+        );
+      }
+      const { data: profileData, error: profileError } = await supabase
+        .from("user_roles")
+        .select("private_profile_id, public_profile_id")
+        .eq("user_id", userId)
+        .eq("class_id", class_id)
+        .single();
+      if (!profileData || profileError) {
+        throw new Error(`Failed to get profile: ${profileError?.message}`);
+      }
+      privateProfileData = { id: profileData.private_profile_id };
+      publicProfileData = { id: profileData.public_profile_id };
     }
 
     // Always return password, magic links will be generated by loginAsUser when needed
@@ -1525,13 +1696,20 @@ export async function createUsersInClass(
       public_profile_name: public_profile_name,
       email: resolvedEmail,
       user_id: userId,
-      private_profile_id: profileData.private_profile_id,
-      public_profile_id: profileData.public_profile_id,
+      private_profile_id: privateProfileData.id,
+      public_profile_id: publicProfileData.id,
       password: password,
       class_id: class_id
     };
     if (request.canaryPlan) await applyUserCanary(request.canaryPlan, created);
-    results.push(created);
+    return created;
+  };
+
+  const results: TestingUser[] = [];
+  const batchSize = 4;
+  for (let i = 0; i < resolvedRequests.length; i += batchSize) {
+    const batch = resolvedRequests.slice(i, i + batchSize);
+    results.push(...(await Promise.all(batch.map(createOne))));
   }
 
   return results;

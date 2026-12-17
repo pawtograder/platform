@@ -90,14 +90,26 @@ export interface PerformanceMetrics {
 
 type DatabaseTableTypes = Database["public"]["Tables"];
 
+function isLocalSupabaseUrl(): boolean {
+  const raw = process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL ?? "";
+  try {
+    const { hostname } = new URL(raw);
+    return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1";
+  } catch {
+    return false;
+  }
+}
+
 export class RateLimitManager {
   private rateLimiters: Record<string, Bottleneck> = {};
   private globalLimiter!: Bottleneck;
   private performanceTracker: Record<string, PerformanceMetrics> = {};
   private progressTracker: Record<string, { totalProcessed: number; lastUpdate: number; progressBar: string }> = {};
   readonly batchSizes: Record<string, number> = {};
+  private readonly localMode: boolean;
 
   constructor(rateLimits: Record<string, RateLimitConfig>, maxDbOpsPerSecond: number = MAX_DB_OPS_PER_SECOND) {
+    this.localMode = isLocalSupabaseUrl();
     this.initializeGlobalLimiter(maxDbOpsPerSecond);
     this.initializeRateLimiters(rateLimits);
     this.initializePerformanceTracking(rateLimits);
@@ -106,6 +118,15 @@ export class RateLimitManager {
   }
 
   private initializeGlobalLimiter(maxDbOpsPerSecond: number) {
+    if (this.localMode) {
+      // Against local Docker Supabase, avoid artificial per-op sleep delays while keeping
+      // bounded concurrency so local Kong/PostgREST/GoTrue aren't flooded.
+      this.globalLimiter = new Bottleneck({
+        maxConcurrent: 20,
+        minTime: 0
+      });
+      return;
+    }
     this.globalLimiter = new Bottleneck({
       maxConcurrent: Math.max(1, Math.floor(maxDbOpsPerSecond / 2)), // Conservative concurrency
       minTime: Math.ceil(1000 / maxDbOpsPerSecond) // Minimum time between any database operations
@@ -121,7 +142,7 @@ export class RateLimitManager {
   private async executeWithRetry<T>(
     operation: () => Promise<T>,
     maxRetries: number = 5,
-    baseDelayMs: number = 5000
+    baseDelayMs: number = this.localMode ? 250 : 5000
   ): Promise<T> {
     let lastError: Error;
 
@@ -162,6 +183,15 @@ export class RateLimitManager {
 
   private initializeRateLimiters(rateLimits: Record<string, RateLimitConfig>) {
     Object.entries(rateLimits).forEach(([dataType, config]) => {
+      if (this.localMode) {
+        // Local Supabase does not need 1-5 ops/sec hosted rate caps; keep bounded concurrency
+        // (lower for auth/users so GoTrue isn't overwhelmed under parallel Playwright workers).
+        this.rateLimiters[dataType] = new Bottleneck({
+          maxConcurrent: dataType === "users" ? 6 : 16,
+          minTime: 0
+        });
+        return;
+      }
       // Use the configured rate directly, regardless of batch size
       // Batch size only affects how many items are processed together, not the rate limit
       const effectiveRatePerSecond = config.maxInsertsPerSecond;
@@ -299,6 +329,8 @@ export class RateLimitManager {
   }
 
   private updateProgressBar(dataType: string, count: number): void {
+    // Playwright test workers don't need interactive stdout progress bars.
+    if (process.env.TEST_WORKER_INDEX !== undefined) return;
     const progress = this.progressTracker[dataType];
     const metrics = this.performanceTracker[dataType];
 

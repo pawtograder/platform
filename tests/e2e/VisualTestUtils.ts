@@ -68,12 +68,27 @@ export async function waitForVisualIdle(page: Page) {
   });
   await waitForFonts(page);
 
-  // Wait for images to finish loading. Avatars (PersonName -> dicebear <img>) in comment
-  // threads load asynchronously; when an avatar's intrinsic size lands it nudges the
-  // surrounding layout by ~1px, shifting e.g. the regrade comment box between runs. Bounded
-  // (5s) and non-fatal so a slow/broken image source can't hang the scan.
+  // Wait for visible, eagerly-loaded images with a non-empty src to finish loading. Avatars
+  // (PersonName -> dicebear <img>) in comment threads load asynchronously; when an avatar's
+  // intrinsic size lands it nudges the surrounding layout by ~1px, shifting e.g. the regrade
+  // comment box between runs. Skip hidden/display:none nodes (e.g. Chakra Avatar.Image fallback
+  // elements) and offscreen loading="lazy" images, which stay `complete === false` and used to
+  // burn the full 5s timeout on every capture. Bounded (5s) and non-fatal.
   await page
-    .waitForFunction(() => Array.from(document.images).every((img) => img.complete), undefined, { timeout: 5_000 })
+    .waitForFunction(
+      () =>
+        Array.from(document.images)
+          .filter((img) => {
+            const src = img.getAttribute("src");
+            if (!src) return false;
+            if (img.loading === "lazy") return false;
+            const style = window.getComputedStyle(img);
+            return style.display !== "none" && style.visibility !== "hidden";
+          })
+          .every((img) => img.complete),
+      undefined,
+      { timeout: 5_000 }
+    )
     .catch(() => {
       /* a slow/broken image — proceed rather than block the capture */
     });
