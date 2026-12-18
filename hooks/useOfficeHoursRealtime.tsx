@@ -157,10 +157,14 @@ export class OfficeHoursController {
         client: this._client,
         table: "help_request_students",
         query: this._client.from("help_request_students").select("*").eq("class_id", this.classId),
+        classRealTimeController: this._classRealTimeController,
         additionalRealTimeControllers: [this.officeHoursRealTimeController],
         realtimeFilter: {
           class_id: this.classId
-        }
+        },
+        // Membership rows are hard-deleted on removal; full refetch on reconnect reconciles
+        // deletions that happened while the client was disconnected.
+        fullRefetchOnReconnect: true
       });
     }
     return this._helpRequestStudents;

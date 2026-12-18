@@ -1,7 +1,7 @@
 import { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { recordForgejoHandoutPush } from "../_shared/forgejoHandoutCommits.ts";
-import { type ForgejoConfig, getCommit } from "../_shared/ForgejoWrapper.ts";
+import { type ForgejoConfig, getCommit, hasFileHistory, readFile } from "../_shared/ForgejoWrapper.ts";
 import { isHandoutSyncPush } from "../_shared/handoutSyncPush.ts";
 import {
   createPushDirectSubmission,
@@ -12,6 +12,8 @@ import {
   acceptStudentRepoPush,
   assignmentHasRepository,
   findStudentRepository,
+  hasActiveRepositoryEnrollment,
+  ilikeLiteral,
   isDefaultBranchPush,
   type PushAssignment,
   recordCommitCheckRun,
@@ -167,9 +169,61 @@ export type ForgejoPushDeps = {
   adminLogin: string | undefined;
   /** The repository's current head on `branch`. */
   getHeadSha?: (config: ForgejoConfig, repository: string, branch: string) => Promise<string>;
+  /**
+   * Whether `.github/workflows/grade.yml` exists in `repository` at `sha`. Used when an assignment
+   * has `has_autograder = true` to detect pre-toggle Forgejo repositories that never received the
+   * workflow file (because Forgejo cannot yet sync handout changes into existing student repos).
+   */
+  hasGradeWorkflow?: (config: ForgejoConfig, repository: string, sha: string) => Promise<boolean>;
+  /**
+   * Whether `repository` has ever had `.github/workflows/grade.yml` in its history up to `headSha`.
+   * Distinguishes pre-toggle repos (which never had `grade.yml` and should fall back to push-direct)
+   * from autograded repos where `grade.yml` was deleted.
+   */
+  wasProvisionedWithGradeWorkflow?: (config: ForgejoConfig, repository: string, headSha: string) => Promise<boolean>;
   createSubmission?: typeof createPushDirectSubmission;
   resolvePusherStanding?: typeof resolvePusherStanding;
 };
+
+const GRADE_WORKFLOW_PATH = ".github/workflows/grade.yml";
+
+async function repoHasGradeWorkflow(config: ForgejoConfig, repository: string, sha: string): Promise<boolean> {
+  return (await readFile(config, repository, GRADE_WORKFLOW_PATH, sha)) !== null;
+}
+
+async function defaultWasProvisionedWithGradeWorkflow(
+  config: ForgejoConfig,
+  repository: string,
+  headSha: string
+): Promise<boolean> {
+  return await hasFileHistory(config, repository, GRADE_WORKFLOW_PATH, headSha);
+}
+
+async function recordMissingWorkflowError(
+  adminSupabase: SupabaseClient<Database>,
+  studentRepo: RepositoryRow,
+  sha: string,
+  scope: Sentry.Scope
+): Promise<void> {
+  const { error } = await adminSupabase.from("workflow_run_error").upsert(
+    {
+      repository_id: studentRepo.id,
+      class_id: studentRepo.class_id,
+      run_number: 0,
+      run_attempt: 0,
+      name:
+        `Commit ${sha.slice(0, 7)} could not be autograded because ${GRADE_WORKFLOW_PATH} was removed ` +
+        `from this repository. Restore ${GRADE_WORKFLOW_PATH} and push again.`,
+      data: { type: "grade_workflow_removed", sha },
+      is_private: false
+    },
+    { onConflict: "repository_id,run_number,run_attempt,name" }
+  );
+  if (error) {
+    scope.setTag("missing_workflow_error_insert_failed", "true");
+    Sentry.captureException(error, scope);
+  }
+}
 
 /** Every commit the push lists, or its head commit when the payload lists none. */
 function commitsToRecord(push: RepoPush): RepoPushCommit[] {
@@ -207,6 +261,70 @@ function isAdminPush(push: RepoPush, adminLogin: string | undefined): boolean {
 }
 
 /**
+ * Checks whether a known Forgejo pusher has lost active enrollment in the repository's class, or
+ * is a student who no longer belongs to the repository's group/owner profile (for example, a
+ * former group member pushing before collaborator removal or token revocation completes). Staff
+ * roles are allowed through so existing foreign-staff and staff-test-repo handling still applies.
+ * Returns null when the pusher is allowed or cannot be resolved to a unique `git_accounts` row.
+ */
+async function checkForgejoPusherAccess(
+  adminSupabase: SupabaseClient<Database>,
+  studentRepo: RepositoryRow,
+  pusherName: string,
+  forgejoUrl: string | undefined,
+  scope: Sentry.Scope
+): Promise<"pusher_inactive" | "pusher_not_in_group" | "pusher_not_repo_owner" | null> {
+  if (!pusherName || !forgejoUrl) return null;
+  const { data: accounts, error: accountError } = await adminSupabase
+    .from("git_accounts")
+    .select("user_id")
+    .eq("provider", "forgejo")
+    .eq("instance_url", forgejoUrl)
+    .ilike("login", ilikeLiteral(pusherName))
+    .limit(2);
+  if (accountError) {
+    scope.setTag("error_source", "pusher_account_lookup_failed");
+    Sentry.captureException(accountError, scope);
+    throw accountError;
+  }
+  if (!accounts || accounts.length !== 1) return null;
+  const { data: activeRole, error: roleError } = await adminSupabase
+    .from("user_roles")
+    .select("id, role, private_profile_id")
+    .eq("user_id", accounts[0].user_id)
+    .eq("class_id", studentRepo.class_id)
+    .eq("disabled", false)
+    .limit(1)
+    .maybeSingle();
+  if (roleError) {
+    scope.setTag("error_source", "pusher_enrollment_lookup_failed");
+    Sentry.captureException(roleError, scope);
+    throw roleError;
+  }
+  if (!activeRole) return "pusher_inactive";
+  if (activeRole.role === "student") {
+    if (studentRepo.assignment_group_id) {
+      const { data: membership, error: membershipError } = await adminSupabase
+        .from("assignment_groups_members")
+        .select("id")
+        .eq("assignment_group_id", studentRepo.assignment_group_id)
+        .eq("profile_id", activeRole.private_profile_id)
+        .limit(1)
+        .maybeSingle();
+      if (membershipError) {
+        scope.setTag("error_source", "pusher_group_membership_lookup_failed");
+        Sentry.captureException(membershipError, scope);
+        throw membershipError;
+      }
+      if (!membership) return "pusher_not_in_group";
+    } else if (studentRepo.profile_id && activeRole.private_profile_id !== studentRepo.profile_id) {
+      return "pusher_not_repo_owner";
+    }
+  }
+  return null;
+}
+
+/**
  * Records a student's push in their commit history, or a push to a handout in the handout's. For a push-mode assignment with the autograder
  * off, a push to the default branch is also the student's submission, created here as
  * github-repo-webhook creates it for GitHub (#1110). With the autograder on, Forgejo Actions runs
@@ -233,15 +351,107 @@ export async function handleForgejoPush(
   if (!accepted) {
     return;
   }
+  if (!isAdminPush(push, deps.adminLogin)) {
+    const enrollment = await hasActiveRepositoryEnrollment(adminSupabase, studentRepo, scope);
+    if (!enrollment.active) {
+      scope.setTag("skipped_reason", "dropped_student_push");
+      scope.setTag("enrollment_check_reason", enrollment.reason);
+      console.log(
+        `[forgejo-repo-webhook] Skipping push for ${push.repository}@${push.after}: no active course enrollment ` +
+          `for repository ${studentRepo.id} (${enrollment.reason})`
+      );
+      return;
+    }
+    const pusherAccessDenial = await checkForgejoPusherAccess(
+      adminSupabase,
+      studentRepo,
+      push.pusherName,
+      deps.forgejo?.url,
+      scope
+    );
+    if (pusherAccessDenial) {
+      scope.setTag("skipped_reason", "dropped_student_push");
+      scope.setTag("enrollment_check_reason", pusherAccessDenial);
+      console.log(
+        `[forgejo-repo-webhook] Skipping push for ${push.repository}@${push.after}: pusher ${push.pusherName} ` +
+          `is not authorized for repository ${studentRepo.id} in class ${studentRepo.class_id} (${pusherAccessDenial})`
+      );
+      return;
+    }
+  }
   const assignment = accepted.assignment;
-  if (
-    assignment?.submission_mode === "push" &&
-    assignment.has_autograder === false &&
-    assignmentHasRepository(assignment) &&
-    push.headCommit
-  ) {
-    await handlePushDirect(adminSupabase, push, studentRepo, assignment, deps, scope);
-    return;
+  if (assignment?.submission_mode === "push" && assignmentHasRepository(assignment) && push.headCommit) {
+    if (assignment.has_autograder === false) {
+      await handlePushDirect(adminSupabase, push, studentRepo, assignment, deps, scope);
+      return;
+    }
+    // Autograder is on, so Forgejo Actions normally runs grade.yml and creates the submission.
+    // However, Forgejo cannot yet sync handout changes into repositories created before the
+    // autograder was turned on: those repositories have no grade.yml, so Actions never runs and
+    // pushes would otherwise silently drop student work. Check the pushed head first (so a
+    // multi-commit push that removes and restores grade.yml still lets Actions run); if absent
+    // at head, fall back to push-direct ONLY when the repository never had grade.yml in its
+    // history (not when grade.yml was removed from an autograded repo). Without admin API settings
+    // (`deps.forgejo === null`), Forgejo cannot be probed and we still record commit history.
+    if (deps.forgejo && !isAdminPush(push, deps.adminLogin)) {
+      const checkGradeWorkflow = deps.hasGradeWorkflow ?? repoHasGradeWorkflow;
+      let workflowPresent: boolean;
+      try {
+        workflowPresent = await checkGradeWorkflow(deps.forgejo, push.repository, push.headCommit.id);
+      } catch (err) {
+        // Preserve commit history when the repo is ready, then throw so Forgejo records a failed
+        // delivery that can be redelivered instead of silently dropping work on a pre-toggle repo.
+        if (studentRepo.is_github_ready) {
+          await recordCommits(adminSupabase, studentRepo, push, scope);
+        }
+        scope.setTag("grade_workflow_check_failed", "true");
+        Sentry.captureException(err, scope);
+        throw new Error(
+          `Could not check ${GRADE_WORKFLOW_PATH} for ${push.repository}@${push.headCommit.id} ` +
+            `(${err instanceof Error ? err.message : String(err)}); rejecting delivery so it can be redelivered`
+        );
+      }
+
+      if (!workflowPresent) {
+        const removedInPush = push.commits.some((c) => c.removed.includes(GRADE_WORKFLOW_PATH));
+        let provisionedWithWorkflow = removedInPush;
+        if (!provisionedWithWorkflow) {
+          const checkInitialWorkflow = deps.wasProvisionedWithGradeWorkflow ?? defaultWasProvisionedWithGradeWorkflow;
+          try {
+            provisionedWithWorkflow = await checkInitialWorkflow(deps.forgejo, push.repository, push.headCommit.id);
+          } catch (err) {
+            if (studentRepo.is_github_ready) {
+              await recordCommits(adminSupabase, studentRepo, push, scope);
+            }
+            scope.setTag("grade_workflow_origin_check_failed", "true");
+            Sentry.captureException(err, scope);
+            throw new Error(
+              `Could not determine whether ${push.repository} originally contained ${GRADE_WORKFLOW_PATH} ` +
+                `(${err instanceof Error ? err.message : String(err)}); rejecting delivery so it can be redelivered`
+            );
+          }
+        }
+
+        if (provisionedWithWorkflow) {
+          scope.setTag("skipped_reason", "grade_workflow_removed");
+          console.warn(
+            `[forgejo-repo-webhook] ${push.repository}@${push.headCommit.id} is missing ${GRADE_WORKFLOW_PATH}, ` +
+              `which existed earlier in this repository's history; recording workflow error`
+          );
+          await recordCommits(adminSupabase, studentRepo, push, scope);
+          await recordMissingWorkflowError(adminSupabase, studentRepo, push.headCommit.id, scope);
+          return;
+        }
+
+        scope.setTag("push_direct_fallback", "missing_grade_workflow");
+        console.log(
+          `[forgejo-repo-webhook] ${push.repository}@${push.headCommit.id} has no ${GRADE_WORKFLOW_PATH} ` +
+            `even though the assignment has has_autograder=true; falling back to push-direct submission`
+        );
+        await handlePushDirect(adminSupabase, push, studentRepo, assignment, deps, scope);
+        return;
+      }
+    }
   }
   await recordCommits(adminSupabase, studentRepo, push, scope);
 }

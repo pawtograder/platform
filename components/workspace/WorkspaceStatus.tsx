@@ -3,15 +3,17 @@
 import { useWorkspaceStatus } from "@/hooks/useWorkspaceStatus";
 import {
   gitProviderLabel,
+  inferWorkspaceLinkTarget,
   WORKSPACE_STEPS,
   WorkspaceClient,
   WorkspaceGitProvider,
+  WorkspaceLinkTarget,
   WorkspaceState,
   workspaceStepLabel
 } from "@/lib/workspaceStatus";
 import { Alert, Box, Button, Heading, HStack, Icon, Skeleton, Spinner, Text, VStack } from "@chakra-ui/react";
-import { useCallback, useEffect, useRef } from "react";
-import { LuCheck, LuCircle, LuCodeXml, LuLink, LuRotateCcw, LuX } from "react-icons/lu";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { LuCheck, LuCircle, LuCodeXml, LuExternalLink, LuLink, LuRotateCcw, LuX } from "react-icons/lu";
 
 type StepMark = "done" | "running" | "failed" | "pending";
 
@@ -66,6 +68,10 @@ function StepList({ state }: { state: StepState }) {
   );
 }
 
+function linkTargetFor(state: Extract<WorkspaceState, { status: "needs_linking" }>): WorkspaceLinkTarget {
+  return inferWorkspaceLinkTarget(state.url, state.linkTarget);
+}
+
 function statusText(state: WorkspaceState, providerLabel: string): string {
   switch (state.status) {
     case "not_started":
@@ -79,7 +85,13 @@ function statusText(state: WorkspaceState, providerLabel: string): string {
     case "failed":
       return `Workspace not ready: ${workspaceStepLabel(state.step)} failed.`;
     case "needs_linking":
-      return `Link your ${providerLabel} account to open your workspace.`;
+      return linkTargetFor(state) === "coder"
+        ? "Sign in to Coder with Pawtograder to open your workspace."
+        : `Link your ${providerLabel} account to open your workspace.`;
+    case "needs_github_link":
+      return "Link your GitHub account to open your workspace.";
+    case "needs_org_invite":
+      return "Accept the course's GitHub organization invitation to open your workspace.";
     case "unavailable":
       return state.message;
     case "account_conflict":
@@ -103,6 +115,7 @@ export function WorkspaceStatus({
 }) {
   const providerLabel = gitProviderLabel(gitProvider);
   const { state, error, pending, open, reload } = useWorkspaceStatus(client, assignmentId);
+  const [linkRecheckNotice, setLinkRecheckNotice] = useState<string | null>(null);
   const cardRef = useRef<HTMLDivElement>(null);
   const statusRef = useRef<HTMLParagraphElement>(null);
   const errorRef = useRef<HTMLParagraphElement>(null);
@@ -113,7 +126,7 @@ export function WorkspaceStatus({
   // was lost (it's on <body>), so a student who tabbed elsewhere while waiting stays there. The
   // ready link is never focused on its own, because that change comes from a poll, not the student.
   const restoreFocus = useRef(false);
-  const runAndKeepFocus = useCallback((action: () => Promise<void>) => {
+  const runAndKeepFocus = useCallback((action: () => Promise<unknown>) => {
     const card = cardRef.current;
     if (card && card.contains(document.activeElement)) {
       // Before the first status loads there is no status line, only the error.
@@ -129,6 +142,31 @@ export function WorkspaceStatus({
       (statusRef.current ?? errorRef.current)?.focus();
     }
   }, [pending, state, error]);
+
+  useEffect(() => {
+    if (state?.status !== "needs_linking") {
+      setLinkRecheckNotice(null);
+    }
+  }, [state?.status]);
+
+  const recheckLink = useCallback(async () => {
+    if (state?.status !== "needs_linking") return;
+    const prevTarget = linkTargetFor(state);
+    setLinkRecheckNotice(null);
+    const next = await open();
+    if (next?.status === "needs_linking") {
+      const nextTarget = linkTargetFor(next);
+      if (nextTarget === prevTarget) {
+        setLinkRecheckNotice(
+          nextTarget === "coder"
+            ? 'You haven\'t finished signing in to Coder yet. Click "Sign in to Coder" above, complete sign-in in the new tab, then try again.'
+            : `Your ${providerLabel} account still isn't linked in Coder. Click "Link ${providerLabel} account" above, complete linking in the new tab, then try again.`
+        );
+      }
+    }
+  }, [open, providerLabel, state]);
+
+  const linkTarget = state?.status === "needs_linking" ? linkTargetFor(state) : null;
 
   // A ready workspace whose last check failed (say, on coming back to the tab after an idle stop)
   // may be gone, so its editor link is hidden until a fresh answer comes back.
@@ -174,6 +212,12 @@ export function WorkspaceStatus({
                   {state.message}
                 </Text>
               )}
+              {linkRecheckNotice && (
+                <Text as="span" srOnly>
+                  {" "}
+                  {linkRecheckNotice}
+                </Text>
+              )}
             </Text>
             {showsSteps(state) && <StepList state={state} />}
             {state.status === "failed" && (
@@ -193,8 +237,39 @@ export function WorkspaceStatus({
                 <Alert.Content>
                   <Alert.Title>One-time step</Alert.Title>
                   <Alert.Description>
-                    {state.message} Coder needs it to clone your repository and push your work.
+                    {linkTarget === "coder"
+                      ? state.message
+                      : `${state.message} Coder needs it to clone your repository and push your work.`}
                   </Alert.Description>
+                </Alert.Content>
+              </Alert.Root>
+            )}
+            {state.status === "needs_linking" && linkRecheckNotice && (
+              <Alert.Root status="warning" data-testid="workspace-link-recheck-notice">
+                <Alert.Indicator />
+                <Alert.Content>
+                  <Alert.Title>
+                    {linkTarget === "coder" ? "Sign-in not completed yet" : "Account not linked yet"}
+                  </Alert.Title>
+                  <Alert.Description>{linkRecheckNotice}</Alert.Description>
+                </Alert.Content>
+              </Alert.Root>
+            )}
+            {state.status === "needs_github_link" && (
+              <Alert.Root status="info">
+                <Alert.Indicator />
+                <Alert.Content>
+                  <Alert.Title>GitHub account required</Alert.Title>
+                  <Alert.Description>{state.message}</Alert.Description>
+                </Alert.Content>
+              </Alert.Root>
+            )}
+            {state.status === "needs_org_invite" && (
+              <Alert.Root status="info">
+                <Alert.Indicator />
+                <Alert.Content>
+                  <Alert.Title>GitHub organization invitation pending</Alert.Title>
+                  <Alert.Description>{state.message}</Alert.Description>
                 </Alert.Content>
               </Alert.Root>
             )}
@@ -207,7 +282,7 @@ export function WorkspaceStatus({
                 </Alert.Content>
               </Alert.Root>
             )}
-            <HStack>
+            <HStack flexWrap="wrap">
               {state.status === "not_started" && (
                 <Button size="sm" colorPalette="blue" loading={pending} onClick={() => runAndKeepFocus(open)}>
                   <LuCodeXml />
@@ -251,7 +326,7 @@ export function WorkspaceStatus({
                 <Button size="sm" colorPalette="blue" asChild>
                   <a href={state.url} target="_blank" rel="noopener noreferrer">
                     <LuLink />
-                    Link {providerLabel} account
+                    {linkTarget === "coder" ? "Sign in to Coder" : `Link ${providerLabel} account`}
                     <Text as="span" srOnly>
                       {" "}
                       (opens in a new tab)
@@ -260,8 +335,20 @@ export function WorkspaceStatus({
                 </Button>
               )}
               {state.status === "needs_linking" && (
-                <Button size="sm" variant="outline" loading={pending} onClick={() => runAndKeepFocus(open)}>
-                  I&apos;ve linked my account
+                <Button size="sm" variant="outline" loading={pending} onClick={() => runAndKeepFocus(recheckLink)}>
+                  {linkTarget === "coder" ? "I've signed in" : "I've linked my account"}
+                </Button>
+              )}
+              {(state.status === "needs_github_link" || state.status === "needs_org_invite") && (
+                <Button
+                  size="sm"
+                  colorPalette="blue"
+                  variant="outline"
+                  loading={pending}
+                  onClick={() => runAndKeepFocus(reload)}
+                >
+                  <LuRotateCcw />
+                  Check again
                 </Button>
               )}
               {state.status === "failed" && (
@@ -274,6 +361,18 @@ export function WorkspaceStatus({
                 >
                   <LuRotateCcw />
                   Retry
+                </Button>
+              )}
+              {state.status === "failed" && state.step === "clone" && state.url && !error && (
+                <Button size="sm" variant="outline" asChild>
+                  <a href={state.url} target="_blank" rel="noopener noreferrer">
+                    <LuExternalLink />
+                    Open workspace
+                    <Text as="span" srOnly>
+                      {" "}
+                      (opens in a new tab)
+                    </Text>
+                  </a>
                 </Button>
               )}
             </HStack>

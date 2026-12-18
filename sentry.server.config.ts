@@ -11,7 +11,11 @@ if (!process.env.NEXT_PUBLIC_SENTRY_DSN && process.env.NEXT_PUBLIC_BUGSINK_DSN) 
 Sentry.init({
   dsn: sentryDsn,
   release: process.env.SENTRY_RELEASE ?? process.env.VERCEL_GIT_COMMIT_SHA ?? process.env.npm_package_version,
-  environment: process.env.SENTRY_ENVIRONMENT ?? process.env.VERCEL_ENV ?? process.env.NODE_ENV,
+  environment:
+    process.env.SENTRY_ENVIRONMENT ||
+    process.env.NEXT_PUBLIC_SENTRY_ENVIRONMENT ||
+    process.env.VERCEL_ENV ||
+    process.env.NODE_ENV,
   // An array ADDS to the SDK's default integrations; it doesn't replace them. The defaults include
   // RequestData, which copies the session cookie, every header, and the query string onto error
   // events unless told otherwise. An integration passed here replaces the default of the same name.

@@ -195,8 +195,20 @@ test.describe("Exam grading OCR pipeline", () => {
       .eq("batch_id", batchId)
       .not("matched_profile_id", "is", null);
 
-    // re-processing the batch must NOT clobber a human's confirmed decision
-    await supabase.rpc("enqueue_exam_process_batch", { p_batch_id: batchId });
+    // Re-processing directly from 'review' is refused so a stale tab cannot re-spend OCR or
+    // overwrite unconfirmed matches.
+    const { error: reviewProcErr } = await supabase.rpc("enqueue_exam_process_batch", { p_batch_id: batchId });
+    expect(reviewProcErr?.code).toBe("P0001");
+    expect(reviewProcErr?.message).toMatch(/already been processed and is ready for review/);
+
+    // Retrying an errored batch must NOT clobber a human's confirmed decision.
+    const { error: errSetErr } = await supabase
+      .from("exam_scan_batches")
+      .update({ status: "error", error: "transient worker failure" })
+      .eq("id", batchId);
+    expect(errSetErr).toBeNull();
+    const { error: retryErr } = await supabase.rpc("enqueue_exam_process_batch", { p_batch_id: batchId });
+    expect(retryErr).toBeNull();
     await expect
       .poll(
         async () => {

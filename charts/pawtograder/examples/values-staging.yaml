@@ -345,6 +345,11 @@ web:
     - pawtograder-canvas
     - pawtograder-llm
     - pawtograder-sentry
+  # Tag server-side Sentry events as staging so they stay separate from production
+  # and match SENTRY_PURGE_ENVIRONMENT. Browser events read the build-time
+  # NEXT_PUBLIC_SENTRY_ENVIRONMENT arg wired in release-images.yml.
+  sentry:
+    environment: staging
   # ----- Skinning demo: staging runs as "PawtograderNext" --------------------
   # Demonstrates the chart's deployment-skinning support. These plain env vars
   # are read server-side by the web app at request time (lib/branding.ts), so

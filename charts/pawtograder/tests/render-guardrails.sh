@@ -3997,6 +3997,112 @@ else echo "ok   [$label]"; fi
 
 echo
 
+echo "== Sentry overrides (edgeFunctions.sentry / web.sentry) =="
+assert_rendered_lacks "sentry: edgeFunctions omits SENTRY_DSN by default" \
+  templates/edge-functions.yaml "name: SENTRY_DSN"
+assert_rendered_lacks "sentry: web omits SENTRY_ENVIRONMENT by default" \
+  templates/web.yaml "name: SENTRY_ENVIRONMENT"
+assert_rendered_contains "sentry: edgeFunctions.sentry.dsn renders SENTRY_DSN" \
+  templates/edge-functions.yaml 'value: "https://key@sentry.example.com/1"' \
+  --set-string 'edgeFunctions.sentry.dsn=https://key@sentry.example.com/1'
+assert_rendered_contains "sentry: edgeFunctions.sentry preserves extraEnv entries" \
+  templates/edge-functions.yaml "name: CUSTOM_EDGE_VAR" \
+  --set-string 'edgeFunctions.sentry.dsn=https://key@sentry.example.com/1' \
+  --set-string 'edgeFunctions.extraEnv[0].name=CUSTOM_EDGE_VAR' \
+  --set-string 'edgeFunctions.extraEnv[0].value=kept'
+label="sentry: edgeFunctions.extraEnv SENTRY_DSN wins without duplicate key"
+if ! helm template t "$CHART" "${BASE[@]}" \
+  --set-string 'edgeFunctions.sentry.dsn=https://key@sentry.example.com/1' \
+  --set-string 'edgeFunctions.extraEnv[0].name=SENTRY_DSN' \
+  --set-string 'edgeFunctions.extraEnv[0].value=https://override@sentry.example.com/2' \
+  --show-only templates/edge-functions.yaml >"$OUTFILE" 2>"$ERRFILE"; then
+  echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+elif [ "$(grep -cF "name: SENTRY_DSN" "$OUTFILE")" -ne 1 ] \
+  || ! grep -qF "https://override@sentry.example.com/2" "$OUTFILE"; then
+  echo "FAIL [$label]: expected a single SENTRY_DSN entry from extraEnv"; FAILED=1
+else echo "ok   [$label]"; fi
+assert_rendered_contains "sentry: web.sentry.environment renders SENTRY_ENVIRONMENT" \
+  templates/web.yaml 'value: "preview"' \
+  --set-string 'web.sentry.environment=preview'
+assert_rendered_contains "sentry: web.sentry preserves extraEnv entries" \
+  templates/web.yaml "name: CUSTOM_WEB_VAR" \
+  --set-string 'web.sentry.environment=preview' \
+  --set-string 'web.extraEnv[0].name=CUSTOM_WEB_VAR' \
+  --set-string 'web.extraEnv[0].value=kept'
+label="sentry: web.extraEnv SENTRY_ENVIRONMENT wins without duplicate key"
+if ! helm template t "$CHART" "${BASE[@]}" \
+  --set-string 'web.sentry.environment=preview' \
+  --set-string 'web.extraEnv[0].name=SENTRY_ENVIRONMENT' \
+  --set-string 'web.extraEnv[0].value=custom-env' \
+  --show-only templates/web.yaml >"$OUTFILE" 2>"$ERRFILE"; then
+  echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+elif [ "$(grep -cF "name: SENTRY_ENVIRONMENT" "$OUTFILE")" -ne 1 ] \
+  || ! grep -qF "custom-env" "$OUTFILE"; then
+  echo "FAIL [$label]: expected a single SENTRY_ENVIRONMENT entry from extraEnv"; FAILED=1
+else echo "ok   [$label]"; fi
+label="sentry: values-staging sets web SENTRY_ENVIRONMENT=staging"
+if ! helm template pawtograder "$CHART" -n pawtograder-staging -f "$CHART/examples/values-staging.yaml" \
+  --show-only templates/web.yaml >"$OUTFILE" 2>"$ERRFILE"; then
+  echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+elif ! grep -qF "name: SENTRY_ENVIRONMENT" "$OUTFILE" \
+  || ! grep -qF 'value: "staging"' "$OUTFILE"; then
+  echo "FAIL [$label]: expected SENTRY_ENVIRONMENT=staging in staging web Deployment"; FAILED=1
+else echo "ok   [$label]"; fi
+
+echo
+
+echo "== Coordinated SSO sign-out (Forgejo + Coder) =="
+assert_rendered_lacks "sso sign-out: non-SSO prod baseline emits no SSO_ env vars on web" \
+  templates/web.yaml "name: SSO_"
+label="sso sign-out: non-SSO prod baseline renders no coder-signout Ingress"
+if ! helm template t "$CHART" "${BASE[@]}" >"$OUTFILE" 2>"$ERRFILE"; then
+  echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+elif grep -qF "coder-signout" "$OUTFILE"; then
+  echo "FAIL [$label]: rendered, but contains coder-signout"; FAILED=1
+else echo "ok   [$label]"; fi
+apps_has "sso sign-out: web gets SSO_FORGEJO_URL" yes 'value: "https://git.example.com"' \
+  --show-only templates/web.yaml
+apps_has "sso sign-out: web gets SSO_CODER_URL" yes 'value: "https://coder.example.com"' \
+  --set coder.oidc.enabled=true --show-only templates/web.yaml
+apps_has "sso sign-out: web gets SSO_CODER_SIGNOUT_URL" yes 'value: "https://coder.example.com/pawtograder-signout"' \
+  --set coder.oidc.enabled=true --show-only templates/web.yaml
+apps_has "sso sign-out: web gets SSO_CODER_INTERNAL_URL" yes 'name: SSO_CODER_INTERNAL_URL' \
+  --set coder.oidc.enabled=true --show-only templates/web.yaml
+apps_has "sso sign-out: coder-signout Ingress routes exact /pawtograder-signout to web" yes 'path: /pawtograder-signout' \
+  --set coder.oidc.enabled=true --show-only templates/coder-signout-ingress.yaml
+apps_has "sso sign-out: coder-signout Ingress strips cert-manager issuer annotations" no 'cert-manager.io/' \
+  --set coder.oidc.enabled=true \
+  --set 'coder.coder.ingress.annotations.cert-manager\.io/cluster-issuer=letsencrypt-prod' \
+  --show-only templates/coder-signout-ingress.yaml
+label="sso sign-out: coder-signout Ingress merges proxy-buffer overrides without duplicate YAML keys"
+if ! apps --set coder.oidc.enabled=true \
+  --set 'coder.coder.ingress.annotations.nginx\.ingress\.kubernetes\.io/proxy-buffer-size=32k' \
+  --show-only templates/coder-signout-ingress.yaml >"$OUTFILE"; then
+  echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+elif [ "$(grep -cF 'nginx.ingress.kubernetes.io/proxy-buffer-size:' "$OUTFILE")" -ne 1 ] \
+  || ! grep -qF 'nginx.ingress.kubernetes.io/proxy-buffer-size: 32k' "$OUTFILE" \
+  || ! grep -qF 'nginx.ingress.kubernetes.io/proxy-buffers-number: "8"' "$OUTFILE"; then
+  echo "FAIL [$label]: expected single merged proxy-buffer-size=32k and default proxy-buffers-number=8"; FAILED=1
+else echo "ok   [$label]"; fi
+apps_has "sso sign-out: no coder-signout Ingress when coder.oidc.enabled=false" no 'name: pawtograder-coder-signout' \
+  --set coder.oidc.enabled=false
+apps_has "sso sign-out: Forgejo header.tmpl carries sign-out handler even when signInRedirect=false" yes 'window.__pawtograderSignInRedirect = false;' \
+  --set forgejo.signInRedirect=false --show-only templates/forgejo-templates.yaml
+apps_has "sso sign-out: Forgejo pod template carries header-template-revision annotation to roll on upgrade" yes 'pawtograder.net/forgejo-header-template-revision: "2"' \
+  --show-only charts/forgejo/templates/gitea/deployment.yaml
+label="sso sign-out: staging wires Coder Ingress, Forgejo template origins (incl. canary), and web SSO envs"
+if ! helm template pawtograder "$CHART" -n pawtograder-staging -f "$CHART/examples/values-staging.yaml" \
+  >"$OUTFILE" 2>"$ERRFILE"; then
+  echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+elif ! grep -qF 'name: pawtograder-coder-signout' "$OUTFILE" \
+  || ! grep -qF 'value: "https://coder.staging.pawtograder.net/pawtograder-signout"' "$OUTFILE" \
+  || ! grep -qF 'value: "https://staging.pawtograder.net,https://canary.staging.pawtograder.net"' "$OUTFILE" \
+  || ! grep -qF 'window.__pawtograderSignOutOrigins = ["https://staging.pawtograder.net","https://canary.staging.pawtograder.net"];' "$OUTFILE"; then
+  echo "FAIL [$label]: missing Coder signout Ingress, web SSO envs, or Forgejo allowed return origins"; FAILED=1
+else echo "ok   [$label]"; fi
+
+echo
+
 if [ "$FAILED" -ne 0 ]; then
   echo "GUARD-RAIL TESTS FAILED"
   exit 1
