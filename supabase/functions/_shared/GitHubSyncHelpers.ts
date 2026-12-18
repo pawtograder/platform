@@ -191,6 +191,15 @@ export interface SyncResult {
    * a stable code, not a message -- so the caller can branch per case.
    */
   terminal_reason?: string;
+  /**
+   * Set by the git path only, when the failure is about this job and says nothing about
+   * GitHub's health: a deadline, a full disk, a lost lease, a git child that failed locally
+   * (`REDELIVERY_KINDS` in gitSync/syncEntry.ts). The value is the engine's error kind. The
+   * handler records it on the row and leaves the message for pgmq to redeliver after its
+   * visibility timeout, instead of the generic path's requeue, which opens the org's
+   * `sync_repo_to_handout` circuit and so pauses every handout sync in the org over one repo.
+   */
+  redeliver_kind?: string;
 }
 
 // Redis client for caching. createRedis picks ioredis (REDIS_URL) or
@@ -208,7 +217,7 @@ function getRedisClient(): RedisClient | null {
 
 const syncLimiters = new Map<string, Bottleneck>();
 // Bottleneck limiter for sync operations - limit to 20 concurrent to avoid thrashing between multiple requests
-function getSyncLimiter(org: string): Bottleneck {
+export function getSyncLimiter(org: string): Bottleneck {
   const key = org || "unknown";
   const existing = syncLimiters.get(key);
   if (existing) return existing;
@@ -731,7 +740,7 @@ export async function findStudentModifiedFiles(
   fromSha: string | null,
   paths: readonly string[],
   scope?: Sentry.Scope,
-  removedPaths: ReadonlySet<string> = new Set()
+  removedPaths?: ReadonlySet<string>
 ): Promise<Map<string, UnresolvedReason>> {
   const modified = new Map<string, UnresolvedReason>();
   if (paths.length === 0) return modified;
@@ -804,13 +813,14 @@ export async function findStudentModifiedFiles(
 
   for (const path of paths) {
     const verdict = classifyStudentFile(studentEntries.get(path), handoutEntries.get(path));
-    if (verdict !== "unmodified") {
-      modified.set(path, verdict);
-      continue;
-    }
-    // The path itself is clear. It can still be unreachable, when a file of the student's
-    // stands where one of its parent directories has to go -- unless the handout is what put
-    // that file there, which the handout tree is passed in to answer.
+    // A path can be unreachable, when a file of the student's stands where one of its parent
+    // directories has to go -- unless the handout is what put that file there, which the
+    // handout tree is passed in to answer.
+    //
+    // Asked BEFORE the path's own verdict is accepted. A path under a student's file is absent
+    // on their side, so it reads as "unmodified" or "deleted_in_your_repo", and the second is
+    // writable for a handout-owned path: writing `.github/workflows/grade.yml` where the student
+    // has a `.github/workflows` FILE replaces that file.
     //
     // A DELETION is never unreachable. The handout removing `foo/bar.ts` from a repository
     // where the student replaced `foo` with a file of their own asks for nothing: the path is
@@ -818,10 +828,11 @@ export async function findStudentModifiedFiles(
     // was already satisfied -- and the target-state recheck, which is handed the same paths,
     // reported it again, so a whole update could read as blocked over files nobody had to do
     // anything about.
-    if (removedPaths.has(path)) continue;
-    if (findBlockingAncestor(path, studentEntries, handoutEntries)) {
+    if (!removedPaths?.has(path) && findBlockingAncestor(path, studentEntries, handoutEntries, removedPaths)) {
       modified.set(path, "path_blocked_in_your_repo");
+      continue;
     }
+    if (verdict !== "unmodified") modified.set(path, verdict);
   }
   return modified;
 }
@@ -2701,6 +2712,77 @@ export async function attemptAutoMerge(
   }
 }
 
+/** The sync pull request's title. Shared with the git path so the two cannot drift. */
+export function syncPullRequestTitle(toSha: string): string {
+  return `[Instructor Update] Sync handout to ${toSha.substring(0, 7)}`;
+}
+
+/** What `renderSyncPullRequestBody` needs to describe one sync. */
+export interface SyncPullRequestBodyInput {
+  toSha: string;
+  fromSha: string | null;
+  /** The commit the sync branch was built on. */
+  baselineSha: string;
+  /** False when the row recorded no `synced_repo_sha` and the current head stood in for it. */
+  baselineWasRecorded: boolean;
+  /** Every path the handout changed, in the order the PR lists them. */
+  changedFiles: ReadonlyArray<Pick<FileChange, "path" | "isBinary" | "status">>;
+  /** The files left to the student. */
+  unresolved: readonly UnresolvedFile[];
+  effectiveAutoMerge: boolean;
+}
+
+/**
+ * The sync pull request's body, as students read it.
+ *
+ * A pure function of its input, shared by `syncRepositoryToHandout` and the git path
+ * (`gitSync/syncEntry.ts`), so a student sees the same description whichever engine built the
+ * branch. Anything left to the student is reported in its own section, so the file lists
+ * describe what this PR actually carries rather than everything the instructor changed.
+ */
+export function renderSyncPullRequestBody(input: SyncPullRequestBodyInput): string {
+  const { toSha, fromSha, baselineSha, baselineWasRecorded, changedFiles, unresolved, effectiveAutoMerge } = input;
+  const unresolvedPaths = new Set(unresolved.map((f) => f.path));
+  const syncedFiles = changedFiles.filter((f) => !unresolvedPaths.has(f.path));
+  const textFiles = syncedFiles.filter((f) => !f.isBinary && f.status !== "removed");
+  const binaryFiles = syncedFiles.filter((f) => f.isBinary && f.status !== "removed");
+  const removedFiles = syncedFiles.filter((f) => f.status === "removed");
+
+  return `## Handout Update
+
+This pull request syncs the latest changes from the assignment template repository.
+
+**Triggered by:** Instructor
+**Template commit:** ${toSha}
+**Previous sync:** ${fromSha || "Initial sync"}
+**Base commit:** ${baselineSha.substring(0, 7)}
+
+### How This Works
+
+This PR uses a **3-way merge strategy** to preserve your work:
+- **Base**: ${
+    baselineWasRecorded
+      ? `The state of your repo at the last sync (${baselineSha.substring(0, 7)})`
+      : `Your repo as it stands now (${baselineSha.substring(0, 7)}), because no earlier sync was recorded for it`
+  }
+- **Changes**: Updates from the handout template
+- **Your Work**: Any commits you've made since the last sync
+
+GitHub will automatically merge these together. If you modified the same parts of files that the instructor updated, you'll see merge conflicts that need to be resolved.
+
+${renderUnresolvedSection(unresolved)}### Changed Files
+
+${textFiles.length > 0 ? `**Text files** (will be merged with your changes):\n${textFiles.map((f) => `- \`${f.path}\``).join("\n")}\n\n` : ""}${binaryFiles.length > 0 ? `**Binary files** (replaced with the handout's version):\n${binaryFiles.map((f) => `- \`${f.path}\``).join("\n")}\n\n` : ""}${removedFiles.length > 0 ? `**Removed files**:\n${removedFiles.map((f) => `- \`${f.path}\``).join("\n")}\n\n` : ""}
+---
+*This PR was automatically generated. ${
+    effectiveAutoMerge
+      ? "It will be auto-merged if there are no conflicts."
+      : unresolved.length > 0
+        ? "It will NOT be merged automatically, because some of the files the instructor changed are files you have edited. Review the list above, then merge when you are ready."
+        : "It will NOT be merged automatically. Review it, then merge when you are ready."
+  } If there are merge conflicts, they will be shown in the GitHub UI - you can resolve them directly on GitHub or locally. If you need help, ask your course staff.*`;
+}
+
 /**
  * Complete sync operation: compare files, create branch, commit, PR, and optionally auto-merge
  *
@@ -3155,50 +3237,16 @@ ${syncableFiles.map((f) => `- ${f.path}`).join("\n")}`;
         }
 
         // Create PR
-        const prTitle = `[Instructor Update] Sync handout to ${toSha.substring(0, 7)}`;
-
-        // Categorize files for better PR description. Anything left to the student is
-        // reported in its own section instead, so these lists describe what this PR
-        // actually carries rather than everything the instructor changed.
-        const unresolvedPaths = new Set(unresolved.map((f) => f.path));
-        const syncedFiles = changedFiles.filter((f) => !unresolvedPaths.has(f.path));
-        const textFiles = syncedFiles.filter((f) => !f.isBinary && f.status !== "removed");
-        const binaryFiles = syncedFiles.filter((f) => f.isBinary && f.status !== "removed");
-        const removedFiles = syncedFiles.filter((f) => f.status === "removed");
-
-        const prBody = `## Handout Update
-
-This pull request syncs the latest changes from the assignment template repository.
-
-**Triggered by:** Instructor
-**Template commit:** ${toSha}
-**Previous sync:** ${fromSha || "Initial sync"}
-**Base commit:** ${baselineSha.substring(0, 7)}
-
-### How This Works
-
-This PR uses a **3-way merge strategy** to preserve your work:
-- **Base**: ${
-          syncedRepoSha
-            ? `The state of your repo at the last sync (${baselineSha.substring(0, 7)})`
-            : `Your repo as it stands now (${baselineSha.substring(0, 7)}), because no earlier sync was recorded for it`
-        }
-- **Changes**: Updates from the handout template
-- **Your Work**: Any commits you've made since the last sync
-
-GitHub will automatically merge these together. If you modified the same parts of files that the instructor updated, you'll see merge conflicts that need to be resolved.
-
-${renderUnresolvedSection(unresolved)}### Changed Files
-
-${textFiles.length > 0 ? `**Text files** (will be merged with your changes):\n${textFiles.map((f) => `- \`${f.path}\``).join("\n")}\n\n` : ""}${binaryFiles.length > 0 ? `**Binary files** (replaced with the handout's version):\n${binaryFiles.map((f) => `- \`${f.path}\``).join("\n")}\n\n` : ""}${removedFiles.length > 0 ? `**Removed files**:\n${removedFiles.map((f) => `- \`${f.path}\``).join("\n")}\n\n` : ""}
----
-*This PR was automatically generated. ${
+        const prTitle = syncPullRequestTitle(toSha);
+        const prBody = renderSyncPullRequestBody({
+          toSha,
+          fromSha,
+          baselineSha,
+          baselineWasRecorded: !!syncedRepoSha,
+          changedFiles,
+          unresolved,
           effectiveAutoMerge
-            ? "It will be auto-merged if there are no conflicts."
-            : unresolved.length > 0
-              ? "It will NOT be merged automatically, because some of the files the instructor changed are files you have edited. Review the list above, then merge when you are ready."
-              : "It will NOT be merged automatically. Review it, then merge when you are ready."
-        } If there are merge conflicts, they will be shown in the GitHub UI - you can resolve them directly on GitHub or locally. If you need help, ask your course staff.*`;
+        });
 
         let prNumber: number;
         let prUrl: string;

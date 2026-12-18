@@ -58,6 +58,23 @@ export type Database = {
         };
         Returns: string;
       };
+      handout_worker_ack: {
+        Args: { p_msg_id: number; p_read_ct: number };
+        Returns: string;
+      };
+      handout_worker_dead_letter: {
+        Args: { p_message: Json; p_msg_id: number; p_read_ct: number };
+        Returns: string;
+      };
+      handout_worker_requeue: {
+        Args: {
+          p_delay: number;
+          p_message: Json;
+          p_msg_id: number;
+          p_read_ct: number;
+        };
+        Returns: string;
+      };
       pop: {
         Args: { queue_name: string };
         Returns: unknown[];
@@ -5747,6 +5764,48 @@ export type Database = {
             referencedColumns: ["student_private_profile_id"];
           }
         ];
+      };
+      handout_sync_shadow_results: {
+        Row: {
+          created_at: string;
+          error: Pii<"free_text", string> | null;
+          from_sha: string | null;
+          id: number;
+          msg_id: number;
+          predicted_commit_parent: string | null;
+          predicted_tree: string | null;
+          repository_id: number;
+          synced_repo_sha: string | null;
+          to_sha: string;
+          unresolved: Pii<"free_text", Json> | null;
+        };
+        Insert: {
+          created_at?: string;
+          error?: string | null;
+          from_sha?: string | null;
+          id?: never;
+          msg_id: number;
+          predicted_commit_parent?: string | null;
+          predicted_tree?: string | null;
+          repository_id: number;
+          synced_repo_sha?: string | null;
+          to_sha: string;
+          unresolved?: Json | null;
+        };
+        Update: {
+          created_at?: string;
+          error?: string | null;
+          from_sha?: string | null;
+          id?: never;
+          msg_id?: number;
+          predicted_commit_parent?: string | null;
+          predicted_tree?: string | null;
+          repository_id?: number;
+          synced_repo_sha?: string | null;
+          to_sha?: string;
+          unresolved?: Json | null;
+        };
+        Relationships: [];
       };
       help_queue_assignments: {
         Row: {
@@ -14902,6 +14961,10 @@ export type Database = {
           gradebook_row_recalculate_dlq_queue_size: number;
           gradebook_row_recalculate_oldest_seconds: number;
           gradebook_row_recalculate_queue_size: number;
+          handout_sync_dlq_oldest_seconds: number;
+          handout_sync_dlq_queue_size: number;
+          handout_sync_oldest_seconds: number;
+          handout_sync_queue_size: number;
           notification_emails_oldest_seconds: number;
           notification_emails_queue_size: number;
         }[];
