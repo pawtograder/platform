@@ -280,7 +280,7 @@ begin
         raise exception 'manage_assignments is required to queue repository syncs for class %', v_class_id;
     end if;
 
-    -- The routing switch (section 3 of 20261214010000). Strict comparisons on purpose: a missing
+    -- The routing switch (section 3 of 20261218010000). Strict comparisons on purpose: a missing
     -- row, a non-object value or a mistyped field all leave both flags false, which is the REST
     -- path this function took before the switch existed. `->` on a jsonb scalar or array yields
     -- NULL rather than raising, so no shape of the value can make this statement fail.
@@ -647,7 +647,7 @@ BEGIN
 
     -- Handout syncs already queued for those repositories, on every queue a sync can be on:
     -- async_calls and async_calls_low_priority (the edge worker) and handout_sync (the git
-    -- worker, 20261214010000, whose running test is different and is described at git_q).
+    -- worker, 20261218010000, whose running test is different and is described at git_q).
     -- An unclaimed one would write a sync branch into a repository that is about to be
     -- archived, so it is cancelled. A RUNNING one (defined below) cannot be
     -- stopped from here: deleting its queue row does not stop the worker holding the envelope,
@@ -735,7 +735,7 @@ BEGIN
                AND q.message->'args'->>'repository_id' = ANY (v_repository_ids::text[])
                FOR UPDATE OF q
         ), git_q AS (
-            -- The git worker's queue (20261214010000). Its heartbeat keeps vt in the future for
+            -- The git worker's queue (20261218010000). Its heartbeat keeps vt in the future for
             -- as long as a job runs, so a claimed message is a running one and there is no org
             -- slot to consult; the marker arm still covers a heartbeat that failed mid-job. A
             -- shadow copy pushes nothing and writes nothing to the repository, so it is never
