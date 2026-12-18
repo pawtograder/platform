@@ -846,6 +846,15 @@ async function handlePushToGraderSolution(
     // commit of a multi-commit push, or the >20-commit truncation hid it), an
     // instructor can force a re-sync by pushing any commit (e.g. touching README).
     let configReconcileOk = true;
+    // Track the config_revision each autograder row moved to when config + autograder_points were
+    // committed atomically, so latest_autograder_sha only advances when no newer revision landed
+    // in between.
+    const appliedRevisions = new Map<number, number>();
+    // `payload.commits` is ordered oldest -> newest, so commits[0] is the FIRST
+    // (oldest) commit in the push, not the head. Use payload.after / head_commit
+    // so multi-commit pushes don't leave latest_autograder_sha stuck on an old SHA.
+    const newAutograderSha =
+      payload.after || payload.head_commit?.id || payload.commits.at(-1)?.id || payload.commits[0]?.id;
     try {
       console.log("Reconciling pawtograder.yml on push to main", { ymlTouched });
       const file = await getFileFromRepo(repoName, PAWTOGRADER_YML_PATH);
@@ -869,37 +878,33 @@ async function handlePushToGraderSolution(
         0
       );
       scope?.setTag("total_autograder_points", totalAutograderPoints.toString());
-      for (const autograder of autograders) {
-        const { error: updateError } = await adminSupabase
-          .from("assignments")
-          .update({
-            autograder_points: totalAutograderPoints
-          })
-          .eq("id", autograder.id);
-        if (updateError) {
-          // Clears the flag too. The pointer guard below is only as good as the set of failures
-          // that reach it, and a write that returns a PostgREST error (statement timeout, pool
-          // exhaustion, an RLS hiccup) leaves the config exactly as un-applied as a parse failure
-          // does. Logging it and letting the SHA advance is the precise thing the guard exists to
-          // prevent -- "this config is live" over a config that never landed.
-          configReconcileOk = false;
-          Sentry.captureException(updateError, scope);
-          console.error(updateError);
-        }
-      }
+      // Commit autograder.config and assignments.autograder_points TOGETHER in one atomic RPC that
+      // increments autograder.config_revision, shared with setupSolutionRepo's revision guard so a
+      // late setup write can never overwrite points or config from a newer push.
       await Promise.all(
         autograders.map(async (autograder) => {
-          const { error } = await adminSupabase
-            .from("autograder")
-            .update({
-              config: parsedYml as unknown as Json
-            })
-            .eq("id", autograder.id)
-            .single();
+          const { data: applyData, error } = await adminSupabase.rpc("apply_autograder_solution_config", {
+            p_assignment_id: autograder.id,
+            p_grader_repo: repoName,
+            p_config: parsedYml as unknown as Json,
+            p_autograder_points: totalAutograderPoints,
+            p_latest_autograder_sha: newAutograderSha || undefined,
+            p_advance_sha: false
+          });
           if (error) {
+            // Clears the flag too. The pointer guard below is only as good as the set of failures
+            // that reach it, and a write that returns a PostgREST error (statement timeout, pool
+            // exhaustion, an RLS hiccup) leaves the config exactly as un-applied as a parse failure
+            // does. Logging it and letting the SHA advance is the precise thing the guard exists to
+            // prevent -- "this config is live" over a config that never landed.
             configReconcileOk = false;
             Sentry.captureException(error, scope);
             console.error(error);
+            return;
+          }
+          const applyRes = (applyData ?? {}) as { status?: string; config_revision?: number };
+          if (applyRes.status === "applied" && typeof applyRes.config_revision === "number") {
+            appliedRevisions.set(autograder.id, applyRes.config_revision);
           }
         })
       );
@@ -992,19 +997,19 @@ async function handlePushToGraderSolution(
         Sentry.captureMessage(`Held latest_autograder_sha for ${repoName}: pawtograder.yml reconcile failed`, s);
       });
     } else {
-      // `payload.commits` is ordered oldest -> newest, so commits[0] is the FIRST
-      // (oldest) commit in the push, not the head. Use payload.after / head_commit
-      // so multi-commit pushes don't leave latest_autograder_sha stuck on an old SHA.
-      const newAutograderSha =
-        payload.after || payload.head_commit?.id || payload.commits.at(-1)?.id || payload.commits[0]?.id;
       for (const autograder of autograders) {
+        const appliedRev = appliedRevisions.get(autograder.id);
+        if (appliedRev === undefined) continue;
         const { error } = await adminSupabase
           .from("autograder")
           .update({
             latest_autograder_sha: newAutograderSha
           })
           .eq("id", autograder.id)
-          .single();
+          .eq("grader_repo", repoName)
+          .eq("config_revision", appliedRev)
+          .select("id")
+          .maybeSingle();
         if (error) {
           Sentry.captureException(error, scope);
           console.error(error);

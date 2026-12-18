@@ -9,6 +9,7 @@ import type {
   GitHubAsyncEnvelope,
   GitHubAsyncMethod,
   RerunAutograderArgs,
+  SetupAssignmentRepoArgs,
   SyncRepoPermissionsArgs,
   SyncRepoToHandoutArgs,
   SyncTeamArgs
@@ -41,6 +42,16 @@ import { shouldSendOrgInvitation, siblingInviteTeamSlugs } from "../_shared/orgI
 import { serveWithSentryFlush, waitUntilWithSentryFlush } from "../_shared/SentryInit.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
 import { notReadyRequeuePatch, planRepoNotReadyWait } from "../_shared/repoNotReadyPlan.ts";
+import {
+  type AssignmentRepoKind,
+  AssignmentRepoClaimLostError,
+  AssignmentRepoOrgChangedError,
+  claimAssignmentRepoSetup,
+  recordAssignmentRepoSetupEvent,
+  releaseAssignmentRepoSetupClaim,
+  setupHandoutRepo,
+  setupSolutionRepo
+} from "../_shared/assignmentRepoSetup.ts";
 // Declare EdgeRuntime for type safety
 declare const EdgeRuntime: {
   waitUntil(promise: Promise<unknown>): void;
@@ -65,6 +76,23 @@ function toMsLatency(enqueuedAt: string): number {
   } catch {
     return 0;
   }
+}
+
+/**
+ * The staff-repository setup jobs, and which public.assignment_repo_setup row each one reports to.
+ * Null for every other method.
+ */
+function assignmentRepoSetupTarget(
+  envelope: GitHubAsyncEnvelope
+): { assignmentId: number; kind: AssignmentRepoKind; generation?: number } | null {
+  if (envelope.method !== "setup_handout_repo" && envelope.method !== "setup_solution_repo") return null;
+  const args = envelope.args as SetupAssignmentRepoArgs;
+  if (typeof args.assignment_id !== "number") return null;
+  return {
+    assignmentId: args.assignment_id,
+    kind: envelope.method === "setup_handout_repo" ? "handout" : "solution",
+    generation: typeof args.generation === "number" ? args.generation : undefined
+  };
 }
 
 /**
@@ -496,7 +524,8 @@ async function sendToDeadLetterQueue(
   envelope: GitHubAsyncEnvelope,
   meta: { msg_id: number; enqueued_at: string },
   error: unknown,
-  scope: Sentry.Scope
+  scope: Sentry.Scope,
+  setupFence?: { claimToken?: string | null; expectedGeneration?: number | null; incrementFailures?: boolean }
 ): Promise<boolean> {
   const errorMessage = error instanceof Error ? error.message : String(error);
   const errorType = error instanceof Error ? error.constructor.name : "Unknown";
@@ -687,6 +716,39 @@ async function sendToDeadLetterQueue(
       retry_count: String(retryCount)
     }
   });
+
+  // A dead-lettered setup job is the end of its automatic retries: put the row in front of the
+  // instructor as failed, with the reason, so the Retry button appears. Fenced by per-execution
+  // claimToken (when acquired) and setup generation so a pre-claim failure or stale execution
+  // never clears another live runner's claim.
+  const setupTarget = assignmentRepoSetupTarget(envelope);
+  if (setupTarget) {
+    const claimToken = setupFence?.claimToken ?? null;
+    const outcome = await recordAssignmentRepoSetupEvent(
+      adminSupabase,
+      {
+        assignmentId: setupTarget.assignmentId,
+        kind: setupTarget.kind,
+        event: "gave_up",
+        error: errorMessage,
+        claimToken,
+        expectedGeneration: setupFence?.expectedGeneration ?? setupTarget.generation ?? null,
+        incrementFailures: setupFence?.incrementFailures ?? false
+      },
+      scope
+    );
+    if (outcome === "error" && claimToken) {
+      // The job is already in the DLQ, so holding the message back would only rerun a job that
+      // has finished failing. Release only this execution's claim (by claimToken): with no live
+      // claim and the job in the DLQ, reconcile_assignment_repo_setup marks the row failed on its
+      // next tick.
+      await releaseAssignmentRepoSetupClaim(
+        adminSupabase,
+        { assignmentId: setupTarget.assignmentId, kind: setupTarget.kind, claimToken },
+        scope
+      );
+    }
+  }
 
   return true;
 }
@@ -943,10 +1005,47 @@ export async function processEnvelope(
     }
     return false;
   }
+  // Resolve course organization changes BEFORE checking circuit breakers for staff-repository
+  // setup jobs: if a course moved from org A to org B while this message waited, an open circuit
+  // for A would otherwise requeue against A five times and dead-letter the job even when B is
+  // healthy. Requeueing immediately under B hands the replacement job B's lease and circuit checks.
+  const preSetupTarget = assignmentRepoSetupTarget(envelope);
+  if (preSetupTarget) {
+    try {
+      const queuedOrg = (envelope.args as SetupAssignmentRepoArgs).org;
+      const { data: orgRow, error: orgError } = await adminSupabase
+        .from("assignments")
+        .select("classes(github_org)")
+        .eq("id", preSetupTarget.assignmentId)
+        .maybeSingle();
+      if (orgError) throw orgError;
+      const currentOrg = orgRow?.classes?.github_org;
+      if (currentOrg && currentOrg.toLowerCase() !== queuedOrg?.toLowerCase()) {
+        scope.setTag("assignment_id", String(preSetupTarget.assignmentId));
+        scope.setTag("setup_kind", preSetupTarget.kind);
+        scope.setContext("setup_org_changed", { queued_org: queuedOrg, current_org: currentOrg });
+        if (
+          await requeueWithDelay(adminSupabase, envelope, 0, scope, queueName, {
+            incrementRetryCount: false,
+            patch: { args: { ...(envelope.args as SetupAssignmentRepoArgs), org: currentOrg } }
+          })
+        ) {
+          await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
+        }
+        return false;
+      }
+    } catch (e) {
+      // Report transient lookup errors and continue into the main handler, which still binds
+      // setup to queuedOrg via expectedOrg before making any GitHub calls.
+      Sentry.captureException(e, scope);
+    }
+  }
+
   // Circuit breaker: check both org-level and method-specific circuits
   try {
     // THE ALLOCATOR MIRRORS THIS RESOLVER, so the two lists have to stay in step. `v_org_expr` in
-    // supabase/migrations/20260914120000_async_lease_pin_org.sql resolves the same eight methods to
+    // pgmq_public.claim_org_slot_and_read (latest definition:
+    // supabase/migrations/20261218010100_assignment_repo_setup.sql) resolves the same ten methods to
     // the same org, because the per-org slot budget has to be charged to the org the handler below
     // is going to call. Adding a method here, or changing where one of them reads its org from,
     // means editing that expression in a migration too; drift shows up as an '(unknown-method)'
@@ -966,6 +1065,8 @@ export async function processEnvelope(
         return repo.split("/")[0];
       }
       if (envelope.method === "fetch_repo_analytics") return (envelope.args as FetchRepoAnalyticsArgs).org;
+      if (envelope.method === "setup_handout_repo" || envelope.method === "setup_solution_repo")
+        return (envelope.args as SetupAssignmentRepoArgs).org;
       throw new Error(`Unknown method, ignoring circuit breaker, seems dangerous. ${envelope.method}`);
     })();
     if (org) {
@@ -1075,6 +1176,10 @@ export async function processEnvelope(
     }
   }
 
+  // Track whether THIS execution acquired a setup claim, so pre-claim failures (e.g. lookup error
+  // before claimAssignmentRepoSetup) never release another live runner's claim, and so terminal
+  // failures record failures + error + failed state + claim release in one fenced update.
+  let setupClaimToken: string | null = null;
   try {
     switch (envelope.method) {
       case "sync_student_team": {
@@ -1542,6 +1647,162 @@ export async function processEnvelope(
           if (resyncError) throw resyncError;
         }
 
+        recordMetric(
+          adminSupabase,
+          {
+            method: envelope.method,
+            status_code: 200,
+            class_id: envelope.class_id,
+            debug_id: envelope.debug_id,
+            enqueued_at: meta.enqueued_at,
+            log_id: envelope.log_id
+          },
+          scope
+        );
+        return true;
+      }
+      case "setup_handout_repo":
+      case "setup_solution_repo": {
+        // An assignment's STAFF repositories, queued by public.enqueue_assignment_repo_setup when
+        // the assignment is inserted. The work is shared with the assignment-create-*-repo edge
+        // functions (_shared/assignmentRepoSetup.ts); this case adds the retry semantics and the
+        // state reports. Failures throw to the handler below like every other method: non-terminal
+        // attempts record attempt_failed there, and terminal failures record failures + error +
+        // failed state + claim release atomically in sendToDeadLetterQueue.
+        const target = assignmentRepoSetupTarget(envelope)!;
+        scope.setTag("assignment_id", String(target.assignmentId));
+        scope.setTag("setup_kind", target.kind);
+        // args.org is the organization that owns this worker's per-org lease slot. If the course's
+        // org changed between the pre-circuit check and here (or if that lookup hit a transient
+        // error), re-route before taking the claim or making GitHub calls.
+        const queuedOrg = (envelope.args as SetupAssignmentRepoArgs).org;
+        const { data: orgRow, error: orgError } = await adminSupabase
+          .from("assignments")
+          .select("classes(github_org)")
+          .eq("id", target.assignmentId)
+          .maybeSingle();
+        if (orgError) throw orgError;
+        const currentOrg = orgRow?.classes?.github_org;
+        if (currentOrg && currentOrg.toLowerCase() !== queuedOrg?.toLowerCase()) {
+          scope.setContext("setup_org_changed", { queued_org: queuedOrg, current_org: currentOrg });
+          if (
+            await requeueWithDelay(adminSupabase, envelope, 0, scope, queueName, {
+              incrementRetryCount: false,
+              patch: { args: { ...(envelope.args as SetupAssignmentRepoArgs), org: currentOrg } }
+            })
+          ) {
+            await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
+          }
+          return false;
+        }
+        // Serialize with synchronous edge-function wrappers and overlapping redeliveries. `holder`
+        // stays worker:<log_id> so a crash-redelivered message can reclaim its own row without
+        // waiting out the TTL, while `claimToken` is unique per execution (including read_ct and a
+        // UUID) so an overlapping slow delivery that ran past the visibility timeout cannot
+        // overwrite or release a newer execution's claim.
+        const holder = `worker:${envelope.log_id ?? `${queueName}:${meta.msg_id}`}`;
+        const claimToken = `worker:${envelope.log_id ?? queueName}:${meta.msg_id}:${meta.read_ct}:${crypto.randomUUID()}`;
+        const claimOutcome = await claimAssignmentRepoSetup(adminSupabase, {
+          assignmentId: target.assignmentId,
+          kind: target.kind,
+          holder,
+          claimToken,
+          expectedGeneration: target.generation,
+          skipIfCompleted: true
+        });
+        if (claimOutcome === "stale_generation") {
+          scope.setTag("setup_stale_generation", "true");
+          return true;
+        }
+        if (claimOutcome === "already_completed") {
+          // Duplicate queue delivery after setup already finalized (e.g. archiveMessage failed):
+          // acknowledge/archive without flipping the row back to in_progress or rerunning setup.
+          scope.setTag("setup_already_completed", "true");
+          return true;
+        }
+        if (claimOutcome === "held") {
+          scope.setTag("setup_claim_held", "true");
+          if (await requeueWithDelay(adminSupabase, envelope, 60, scope, queueName, { incrementRetryCount: false })) {
+            await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
+          }
+          return false;
+        }
+        setupClaimToken = claimToken;
+        const setupOptions = {
+          adminSupabase,
+          assignmentId: target.assignmentId,
+          scope,
+          // Keep the setup target bound to the leased organization: if the course moves to another
+          // org before GitHub calls or before the pointer write, setup throws
+          // AssignmentRepoOrgChangedError rather than spending another org's quota under this lease.
+          expectedOrg: queuedOrg,
+          // Fence pointer writes (commit_assignment_handout_repo / commit_assignment_solution_repo)
+          // with this execution's claim token and setup generation so a replaced delivery cannot
+          // overwrite latest_template_sha or grader_repo after a newer execution committed.
+          claimToken: setupClaimToken,
+          expectedGeneration: target.generation,
+          // The same per-org limiter as create_repo, around createRepo only. See the comment in
+          // the create_repo case for why nothing else may go inside it.
+          scheduleCreate: <T>(createOrg: string, fn: () => Promise<T>) =>
+            getCreateContentLimiter(createOrg).schedule(fn)
+        };
+        let result;
+        try {
+          result =
+            target.kind === "handout" ? await setupHandoutRepo(setupOptions) : await setupSolutionRepo(setupOptions);
+        } catch (setupErr) {
+          if (setupErr instanceof AssignmentRepoClaimLostError) {
+            // Another execution or setup generation took over the claim before our pointer write;
+            // archive this superseded delivery without tripping circuits or overwriting the row.
+            setupClaimToken = null;
+            scope.setTag("setup_claim_lost", "true");
+            return true;
+          }
+          if (setupErr instanceof AssignmentRepoOrgChangedError && setupErr.currentOrg) {
+            scope.setContext("setup_org_changed", { queued_org: queuedOrg, current_org: setupErr.currentOrg });
+            await releaseAssignmentRepoSetupClaim(
+              adminSupabase,
+              { assignmentId: target.assignmentId, kind: target.kind, claimToken: setupClaimToken },
+              scope
+            );
+            setupClaimToken = null;
+            if (
+              await requeueWithDelay(adminSupabase, envelope, 0, scope, queueName, {
+                incrementRetryCount: false,
+                patch: { args: { ...(envelope.args as SetupAssignmentRepoArgs), org: setupErr.currentOrg } }
+              })
+            ) {
+              await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
+            }
+            return false;
+          }
+          throw setupErr;
+        }
+        const reportOutcome = await recordAssignmentRepoSetupEvent(
+          adminSupabase,
+          {
+            assignmentId: target.assignmentId,
+            kind: target.kind,
+            event: result.state === "ready" ? "succeeded" : "skipped",
+            repoFullName: result.repo_full_name,
+            claimToken: setupClaimToken,
+            expectedGeneration: target.generation
+          },
+          scope
+        );
+        if (reportOutcome === "error") {
+          // The work is done, but the row still says in_progress and still holds the claim: the
+          // instructor would see a stuck setup and an alert for 30 minutes. Fail the job instead,
+          // so the handler retries it. The retry reclaims under the same holder (log_id), finds
+          // the repository already there, and reports again.
+          throw new Error("Repository setup succeeded but its result could not be recorded; retrying to record it");
+        }
+        setupClaimToken = null;
+        if (reportOutcome === "stale") {
+          // A newer execution or setup generation superseded this delivery; archive without error.
+          scope.setTag("setup_report_stale", "true");
+          return true;
+        }
         recordMetric(
           adminSupabase,
           {
@@ -3362,6 +3623,49 @@ export async function processEnvelope(
     const errorId = Sentry.captureException(error, scope);
     console.log(`Recorded error with ID: ${errorId}`);
 
+    // Record failed setup attempts without a claim-release gap:
+    //  - If this error is terminal (going straight to DLQ below), do NOT call attempt_failed first;
+    //    pass setupDlqFence into sendToDeadLetterQueue so failures, error, terminal `failed` state,
+    //    and claim release happen in ONE fenced update.
+    //  - Otherwise record attempt_failed fenced by this execution's claimToken (when acquired) and
+    //    generation; if this failed before acquiring the claim, claimToken is null so the SQL guard
+    //    leaves any other live runner's claim intact.
+    const setupTarget = assignmentRepoSetupTarget(envelope);
+    const willDeadLetterSetup =
+      !!setupTarget &&
+      (error instanceof TerminalSyncError ||
+        error instanceof NonRetryableGitHubError ||
+        (envelope.retry_count ?? 0) >= 5);
+    const setupDlqFence = setupTarget
+      ? {
+          claimToken: setupClaimToken,
+          expectedGeneration: setupTarget.generation ?? null,
+          incrementFailures: willDeadLetterSetup
+        }
+      : undefined;
+    if (setupTarget && !willDeadLetterSetup) {
+      const failOutcome = await recordAssignmentRepoSetupEvent(
+        adminSupabase,
+        {
+          assignmentId: setupTarget.assignmentId,
+          kind: setupTarget.kind,
+          event: "attempt_failed",
+          error,
+          claimToken: setupClaimToken,
+          expectedGeneration: setupTarget.generation
+        },
+        scope
+      );
+      if (failOutcome === "error" && setupClaimToken) {
+        await releaseAssignmentRepoSetupClaim(
+          adminSupabase,
+          { assignmentId: setupTarget.assignmentId, kind: setupTarget.kind, claimToken: setupClaimToken },
+          scope
+        );
+      }
+      setupClaimToken = null;
+    }
+
     // Extract org for error tracking and circuit breaker logic
     const org = ((): string | undefined => {
       if (envelope.method === "create_repo") return (envelope.args as CreateRepoArgs).org;
@@ -3378,6 +3682,8 @@ export async function processEnvelope(
         return repo.split("/")[0];
       }
       if (envelope.method === "fetch_repo_analytics") return (envelope.args as FetchRepoAnalyticsArgs).org;
+      if (envelope.method === "setup_handout_repo" || envelope.method === "setup_solution_repo")
+        return (envelope.args as SetupAssignmentRepoArgs).org;
       return undefined;
     })();
 
@@ -3425,7 +3731,7 @@ export async function processEnvelope(
           },
           scope
         );
-        const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
+        const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope, setupDlqFence);
         if (dlqSuccess) {
           await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
         } else {
@@ -3479,7 +3785,13 @@ export async function processEnvelope(
         // redelivery is the only thing that gets us another attempt.
         let parked = true;
         try {
-          if (error instanceof RepositoryUnreadableError) {
+          if (setupTarget) {
+            // A staff repository has no public.repositories row: its state lives on
+            // public.assignment_repo_setup, which sendToDeadLetterQueue marks failed below. Falling
+            // through would try to park a student repository row by the staff repo's name, match
+            // nothing, and (for RepositoryMissingError) hold the message unarchived forever.
+            scope.setTag("assignment_repo_setup", setupTarget.kind);
+          } else if (error instanceof RepositoryUnreadableError) {
             // Terminal for this job, but it says nothing about the row: the repo may be alive and
             // simply not granted to this installation. Recording a creation_error here would put a
             // failure in front of an instructor for a repo that is fine, and the cause is on our
@@ -3555,7 +3867,7 @@ export async function processEnvelope(
           },
           scope
         );
-        const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
+        const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope, setupDlqFence);
         if (dlqSuccess) {
           await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
         } else {
@@ -3632,7 +3944,7 @@ export async function processEnvelope(
         // Check retry count - if >= 5, send to DLQ instead of requeuing
         const currentRetryCount = envelope.retry_count ?? 0;
         if (currentRetryCount >= 5) {
-          const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
+          const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope, setupDlqFence);
           if (dlqSuccess) {
             await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
           } else {
@@ -3707,7 +4019,7 @@ export async function processEnvelope(
         // Check retry count - if >= 5, send to DLQ instead of requeuing
         const currentRetryCount = envelope.retry_count ?? 0;
         if (currentRetryCount >= 5) {
-          const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
+          const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope, setupDlqFence);
           if (dlqSuccess) {
             await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
           } else {
@@ -3771,7 +4083,7 @@ export async function processEnvelope(
       // Check retry count - if >= 5, send to DLQ instead of requeuing
       const currentRetryCount = envelope.retry_count ?? 0;
       if (currentRetryCount >= 5) {
-        const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
+        const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope, setupDlqFence);
         if (dlqSuccess) {
           await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
         } else {

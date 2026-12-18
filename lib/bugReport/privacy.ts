@@ -132,6 +132,28 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "assignment_overview.release_date": "none",
   "assignment_overview.suggested_due_date": "none",
   "assignment_overview.title": "none",
+  "assignment_repo_setup.assignment_id": "none",
+  "assignment_repo_setup.attempts": "none",
+  "assignment_repo_setup.claim_token": "none",
+  "assignment_repo_setup.claimed_by": "none",
+  "assignment_repo_setup.claimed_until": "none",
+  "assignment_repo_setup.class_id": "none",
+  "assignment_repo_setup.completed_at": "none",
+  "assignment_repo_setup.created_at": "none",
+  "assignment_repo_setup.failures": "none",
+  "assignment_repo_setup.generation": "none",
+  "assignment_repo_setup.id": "none",
+  "assignment_repo_setup.kind": "none",
+  "assignment_repo_setup.last_attempt_at": "none",
+  // Upstream GitHub/Forgejo errors can echo usernames or emails, matching repositories.creation_error.
+  "assignment_repo_setup.last_error": "free_text",
+  "assignment_repo_setup.last_error_at": "none",
+  "assignment_repo_setup.log_id": "none",
+  "assignment_repo_setup.managed_repo_full_name": "none",
+  "assignment_repo_setup.repo_full_name": "none",
+  "assignment_repo_setup.started_at": "none",
+  "assignment_repo_setup.state": "none",
+  "assignment_repo_setup.updated_at": "none",
   "assignment_self_review_settings.allow_early": "none",
   "assignment_self_review_settings.class_id": "none",
   "assignment_self_review_settings.deadline_offset": "none",
@@ -180,6 +202,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "assignments.self_review_rubric_id": "none",
   "assignments.self_review_setting_id": "none",
   "assignments.show_leaderboard": "none",
+  "assignments.skip_repo_setup": "none",
   "assignments.slug": "none",
   "assignments.source_assignment_id": "none",
   "assignments.student_repo_prefix": "none",
@@ -264,6 +287,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "audit_legacy.user_id": "none",
   "autograder.class_id": "none",
   "autograder.config": "none",
+  "autograder.config_revision": "none",
   "autograder.created_at": "none",
   "autograder.grader_commit_sha": "none",
   "autograder.grader_repo": "none",
@@ -2417,8 +2441,20 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   admin_upsert_github_org: "none",
   admin_upsert_lti_platform: { $table: "lti_platforms" },
   answer_help_request_check_in: "none",
+  // Service-role atomic commit for autograder config/points; returns status and revision integer.
+  apply_autograder_solution_config: "none",
   apply_late_token_extension: { $: "none", "$.tokens_needed": "grade", "$.tokens_remaining": "grade" },
   assignment_due_date_exception_lock_key: "none",
+  assignment_repo_setup_jobs_dead_lettered: {
+    "$[*].assignment_id": "none",
+    "$[*].dead_lettered_at": "none",
+    "$[*].kind": "none"
+  },
+  assignment_repo_setup_jobs_in_flight: {
+    "$[*].assignment_id": "none",
+    "$[*].generation": "none",
+    "$[*].kind": "none"
+  },
   attach_no_repo_submission_files: "none",
   audit_maintain_partitions: "none",
   authorize_for_admin: "none",
@@ -2481,6 +2517,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   check_no_submission_release_dates: "none",
   check_required_check_satisfied_for_uncovered: "none",
   check_unified_realtime_authorization: "none",
+  claim_assignment_repo_setup: "none",
   claim_discord_guild: {
     "$[*].claimed_at": "none",
     "$[*].claimed_by": "none",
@@ -2526,6 +2563,9 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   cli_import_submission_comments_batch_unreleased: "none",
   cloud_workspaces_enabled: "none",
   coder_workspace_deletion_date: "none",
+  // Service-role atomic staff-repo pointer commits; returns status/org/revision metadata only.
+  commit_assignment_handout_repo: "none",
+  commit_assignment_solution_repo: "none",
   complete_eligible_grading_reviews: "none",
   convert_gradebook_column_missing_to_zero: "none",
   copy_groups_from_assignment: "none",
@@ -2576,6 +2616,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   discussion_reply_can_answer: "none",
   discussion_threads_readable_by: "none",
   dual_active_invariants_version: "none",
+  enqueue_assignment_repo_setup: "none",
   enqueue_autograder_reruns: {
     $: "none",
     "$.skipped_submissions[*].repository": "handle",
@@ -2765,6 +2806,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].title": "none",
     "$[*].total_points": "none"
   },
+  // Staff-only readiness metadata (staff repo names, SHAs, booleans, graded-parts count); no personal data.
+  get_assignment_repo_setup_checks: "none",
   get_async_github_metrics: {
     "$[*].avg_latency_ms": "none",
     "$[*].calls_total": "none",
@@ -3097,6 +3140,15 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   merge_class_feature: "none",
   merge_class_feature_as_service_role: "none",
   merge_duplicate_class_enrollments: "none",
+  // Per-class setup counts and wait times; no rows identify a person.
+  metrics_assignment_repo_setup: {
+    "$[*].at_risk": "none",
+    "$[*].class_id": "none",
+    "$[*].count": "none",
+    "$[*].kind": "none",
+    "$[*].oldest_seconds": "none",
+    "$[*].state": "none"
+  },
   // Per-class counts and a wait in minutes; no rows identify a person.
   metrics_office_hours_queue_health: {
     "$[*].class_id": "none",
@@ -3175,9 +3227,11 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // DRAFT: new entry, review and remove this comment
   quiz_submit: "none",
   recalculate_gradebook_columns_in_range: "none",
+  reconcile_assignment_repo_setup: "none",
   reconcile_stale_org_invitations: "none",
   reconcile_stuck_discord_memberships: "none",
   reconcile_stuck_repo_creations: "none",
+  record_assignment_repo_setup_event: "none",
   record_bug_report_retention_purge: "none",
   record_discord_async_error: "none",
   record_discord_membership_status: "none",
@@ -3207,6 +3261,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   resolve_class_template_repos: { "$[*].handout_template_repo": "none", "$[*].solution_template_repo": "none" },
   // UNCERTAIN: returns a template repo 'owner/repo' (course/org template, normally not student-specific); classified handle because it is a GitHub repo full name
   resolve_effective_template_repo: "handle",
+  retry_assignment_repo_setup: "none",
   retry_repository_creation: "none",
   rubric_check_options_non_negative: "none",
   safe_broadcast: "none",
