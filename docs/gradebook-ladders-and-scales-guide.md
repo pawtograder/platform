@@ -389,11 +389,21 @@ Click any student's name (or any standing summary cell) in the instructor table 
 
 Every `INSERT`, `UPDATE`, and `DELETE` on `gradebooks` (including `grading_policy` edits), `gradebook_columns` (scales, locking, pinning, expressions, group/topic membership), `gradebook_column_groups`, and `gradebook_topics` is automatically logged to `public.audit`.
 
-Click **Config History** in the gradebook toolbar (available to anyone with `manage_gradebook`) to:
+Click **Config History** in the gradebook toolbar (available to anyone with `manage_gradebook`) — or run `pawtograder gradebook history -c <class> --scope policy` from the CLI — to:
 
 - Filter changes by scope (**All**, **Grading Policy**, **Columns**, **Groups**, **Topics**) or search by column name, slug, field name, or staff actor.
 - Inspect who changed what and when with scalar `before → after` diffs (`is_locked: false → true`, `pin_order: none → 1`, etc.).
 - Expand **View JSON snapshot** on any row to compare full before/after JSON payloads (ideal for reviewing or recovering previous `grading_policy` versions).
+
+### 6b. Configuring via the Operator CLI (`@pawtograder/cli`)
+
+Every ladders-and-scales field is also exposed in `pawtograder gradebook` (both declaratively in `schema export|apply` and imperatively):
+
+- **Grading policy:** `pawtograder gradebook policy get|validate|set|clear -c <class>` (supports JSON or YAML files, `--dry-run`, and live unknown-slug checks).
+- **Columns:** `columns create|update` accepts `--scale` / `--scale-file` / `--clear-scale`, `--optional-for-completeness`, `--pin-order` / `--unpin`, and `--locked`; bulk close/reopen items with `columns lock|unlock -c <class> hw-*`; filter `columns list` with `--locked`, `--pinned`, `--scaled`, `--optional`.
+- **Groups:** `groups create|update` accepts `--summary-column` / `--clear-summary-column` and `--collapsed-mode auto|summary_column|counts|latest`.
+- **Declarative sync:** `gradebook schema export` and `gradebook schema apply` round-trip `gradebook.grading_policy`, per-column `scale` / `optional_for_completeness` / `pin_order` / `is_locked`, and per-group `summary_column` / `collapsed_mode` in one atomic transaction.
+- **Export:** `gradebook export --render-expressions` resolves categorical `scale` labels server-side even when a column has no custom `render_expression`.
 
 ---
 

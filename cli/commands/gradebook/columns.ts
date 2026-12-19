@@ -4,6 +4,7 @@
  */
 
 import * as fs from "fs";
+import * as YAML from "yaml";
 import type { Argv } from "yargs";
 import { apiCall } from "@/cli/utils/api";
 import { CLIError, handleError, logger } from "@/cli/utils/logger";
@@ -17,6 +18,26 @@ import {
   requireConfirmation,
   waitForRecalc
 } from "./helpers";
+
+function parseScaleInput(
+  inline: string | undefined,
+  filePath: string | undefined,
+  clear: boolean | undefined
+): unknown {
+  if (clear) {
+    if (inline !== undefined || filePath !== undefined) {
+      throw new CLIError("Cannot combine --clear-scale with --scale or --scale-file.");
+    }
+    return null;
+  }
+  const raw = readInlineOrFile(inline, filePath, "scale");
+  if (raw === undefined) return undefined;
+  try {
+    return filePath && !filePath.toLowerCase().endsWith(".json") ? YAML.parse(raw) : JSON.parse(raw);
+  } catch (e) {
+    throw new CLIError(`Invalid scale JSON/YAML: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
 
 export function buildColumnsCommands(yargs: Argv): Argv {
   return yargs
@@ -35,6 +56,10 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             .option("released", { describe: "Filter by released state (true|false)", type: "boolean" })
             .option("calculated", { describe: "Filter by calculated vs manual (true|false)", type: "boolean" })
             .option("instructor-only", { describe: "Filter by instructor-only state (true|false)", type: "boolean" })
+            .option("locked", { describe: "Filter by locked/closed state (true|false)", type: "boolean" })
+            .option("pinned", { describe: "Filter by pinned state (true|false)", type: "boolean" })
+            .option("scaled", { describe: "Filter by categorical scale presence (true|false)", type: "boolean" })
+            .option("optional", { describe: "Filter by optional_for_completeness (true|false)", type: "boolean" })
             .option("stats", {
               describe: "Include aggregate cell statistics per column",
               type: "boolean",
@@ -52,6 +77,10 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             released: args.released,
             calculated: args.calculated,
             instructor_only: args.instructorOnly,
+            locked: args.locked,
+            pinned: args.pinned,
+            scaled: args.scaled,
+            optional: args.optional,
             include_stats: Boolean(args.stats)
           });
           if (emitJson(args, data)) return;
@@ -140,7 +169,22 @@ export function buildColumnsCommands(yargs: Argv): Argv {
           logger.info(
             `Max score: ${col.max_score ?? "-"}  |  Released: ${col.released ? "Yes" : "No"}  |  Instructor-only: ${col.instructor_only ? "Yes" : "No"}`
           );
+          logger.info(
+            `Locked: ${col.is_locked ? "Yes" : "No"}  |  Pinned: ${col.pin_order != null ? `#${col.pin_order}` : "No"}  |  Optional for completeness: ${col.optional_for_completeness ? "Yes" : "No"}`
+          );
           if (data.is_final_grade_column) logger.info("Final grade column: Yes");
+          if (
+            col.scale &&
+            typeof col.scale === "object" &&
+            Array.isArray((col.scale as { entries?: unknown[] }).entries)
+          ) {
+            const entries = (
+              col.scale as { entries: Array<{ value: number; label: string; short_label?: string; tone: string }> }
+            ).entries;
+            logger.info(
+              `Scale: ${entries.map((e) => `${e.value}=${e.label}${e.short_label ? ` (${e.short_label})` : ""} [${e.tone}]`).join(", ")}`
+            );
+          }
           if (col.group_name) logger.info(`Group: ${col.group_name} (id=${col.group_id})`);
           if (col.topic_name) logger.info(`Topic attempt: ${col.topic_name} #${col.attempt_number}`);
           if (col.standing_for_topic_name) {
@@ -198,6 +242,22 @@ export function buildColumnsCommands(yargs: Argv): Argv {
                 type: "boolean",
                 default: false
               })
+              .option("scale", { describe: "Categorical scale JSON (GradebookColumnScaleV1)", type: "string" })
+              .option("scale-file", { describe: "Read categorical scale JSON or YAML from file", type: "string" })
+              .option("optional-for-completeness", {
+                describe: "Blank/missing cells never mark dependent columns incomplete",
+                type: "boolean",
+                default: false
+              })
+              .option("pin-order", {
+                describe: "Pin column in summary views (non-negative integer; lower appears first)",
+                type: "number"
+              })
+              .option("locked", {
+                describe: "Mark column closed/locked for grading policy math",
+                type: "boolean",
+                default: false
+              })
               .option("group", { describe: "Assign to existing (or create new) column group name", type: "string" })
               .option("topic", { describe: "Assign as an attempt for topic ID or name", type: "string" })
               .option("attempt", { describe: "Topic attempt number (defaults to next available)", type: "number" })
@@ -220,6 +280,7 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             args.renderExpressionFile as string | undefined,
             "render-expression"
           );
+          const scale = parseScaleInput(args.scale as string | undefined, args.scaleFile as string | undefined, false);
 
           const data = await apiCall("gradebook.columns.create", {
             class: args.class as string,
@@ -233,6 +294,10 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             instructor_only: args.instructorOnly,
             show_max_score: args.showMaxScore,
             show_calculated_ranges: args.showCalculatedRanges,
+            ...(scale !== undefined ? { scale } : {}),
+            optional_for_completeness: args.optionalForCompleteness,
+            ...(args.pinOrder !== undefined ? { pin_order: args.pinOrder } : {}),
+            is_locked: args.locked,
             group: args.group,
             topic: args.topic,
             attempt_number: args.attempt,
@@ -289,11 +354,35 @@ export function buildColumnsCommands(yargs: Argv): Argv {
               .option("instructor-only", { describe: "Set instructor-only flag", type: "boolean" })
               .option("show-max-score", { describe: "Show max score", type: "boolean" })
               .option("show-calculated-ranges", { describe: "Show calculated ranges", type: "boolean" })
+              .option("scale", { describe: "Categorical scale JSON (GradebookColumnScaleV1)", type: "string" })
+              .option("scale-file", { describe: "Read categorical scale JSON or YAML from file", type: "string" })
+              .option("clear-scale", {
+                describe: "Clear categorical scale (revert to numeric)",
+                type: "boolean",
+                default: false
+              })
+              .option("optional-for-completeness", {
+                describe: "Set optional_for_completeness flag (true|false)",
+                type: "boolean"
+              })
+              .option("pin-order", {
+                describe: "Pin column in summary views (non-negative integer)",
+                type: "number"
+              })
+              .option("unpin", {
+                describe: "Clear pin_order (unpin column)",
+                type: "boolean",
+                default: false
+              })
+              .option("locked", { describe: "Set closed/locked state (true|false)", type: "boolean" })
               .option("dry-run", { describe: "Validate and show diff without saving", type: "boolean", default: false })
           )
         ),
       async (args) => {
         try {
+          if (args.unpin && args.pinOrder !== undefined) {
+            throw new CLIError("Cannot combine --unpin with --pin-order.");
+          }
           const scoreExpr = args.clearScoreExpression
             ? null
             : readInlineOrFile(
@@ -308,6 +397,11 @@ export function buildColumnsCommands(yargs: Argv): Argv {
                 args.renderExpressionFile as string | undefined,
                 "render-expression"
               );
+          const scale = parseScaleInput(
+            args.scale as string | undefined,
+            args.scaleFile as string | undefined,
+            Boolean(args.clearScale)
+          );
 
           const payload: Record<string, unknown> = {
             class: args.class as string,
@@ -322,6 +416,13 @@ export function buildColumnsCommands(yargs: Argv): Argv {
           if (args.instructorOnly !== undefined) payload.instructor_only = args.instructorOnly;
           if (args.showMaxScore !== undefined) payload.show_max_score = args.showMaxScore;
           if (args.showCalculatedRanges !== undefined) payload.show_calculated_ranges = args.showCalculatedRanges;
+          if (scale !== undefined) payload.scale = scale;
+          if (args.optionalForCompleteness !== undefined) {
+            payload.optional_for_completeness = args.optionalForCompleteness;
+          }
+          if (args.unpin) payload.pin_order = null;
+          else if (args.pinOrder !== undefined) payload.pin_order = args.pinOrder;
+          if (args.locked !== undefined) payload.is_locked = args.locked;
 
           const data = await apiCall("gradebook.columns.update", payload);
 
@@ -502,6 +603,82 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             logger.success(
               `Unreleased ${changed.length} column(s) (${(data.unchanged as unknown[]).length} already unreleased)`
             );
+          }
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .command(
+      "lock <columns..>",
+      "Mark gradebook column(s) closed/locked (blank scores count as missing, not upcoming)",
+      (y) =>
+        addJsonOption(
+          addClassOption(y)
+            .positional("columns", {
+              describe: "Column ID(s), slug(s), or glob(s)",
+              type: "string",
+              array: true,
+              demandOption: true
+            })
+            .option("dry-run", { describe: "Preview lock changes without saving", type: "boolean", default: false })
+        ),
+      async (args) => {
+        try {
+          const cols = parseListArg(args.columns);
+          const data = await apiCall("gradebook.columns.set_locked", {
+            class: args.class as string,
+            columns: cols,
+            locked: true,
+            dry_run: Boolean(args.dryRun)
+          });
+          if (emitJson(args, data)) return;
+          const already = (data.already_in_state as unknown[])?.length ?? 0;
+          if (args.dryRun) {
+            const list = (data.would_update ?? []) as Array<{ slug: string }>;
+            logger.step(`Dry run: would lock ${list.length} column(s) (${already} already locked)`);
+            for (const c of list) logger.info(`- ${c.slug}`);
+          } else {
+            const list = (data.updated ?? []) as Array<{ slug: string }>;
+            logger.success(`Locked ${list.length} column(s) (${already} already locked)`);
+          }
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .command(
+      "unlock <columns..>",
+      "Reopen locked gradebook column(s) (blank scores count as upcoming)",
+      (y) =>
+        addJsonOption(
+          addClassOption(y)
+            .positional("columns", {
+              describe: "Column ID(s), slug(s), or glob(s)",
+              type: "string",
+              array: true,
+              demandOption: true
+            })
+            .option("dry-run", { describe: "Preview unlock changes without saving", type: "boolean", default: false })
+        ),
+      async (args) => {
+        try {
+          const cols = parseListArg(args.columns);
+          const data = await apiCall("gradebook.columns.set_locked", {
+            class: args.class as string,
+            columns: cols,
+            locked: false,
+            dry_run: Boolean(args.dryRun)
+          });
+          if (emitJson(args, data)) return;
+          const already = (data.already_in_state as unknown[])?.length ?? 0;
+          if (args.dryRun) {
+            const list = (data.would_update ?? []) as Array<{ slug: string }>;
+            logger.step(`Dry run: would unlock ${list.length} column(s) (${already} already open)`);
+            for (const c of list) logger.info(`- ${c.slug}`);
+          } else {
+            const list = (data.updated ?? []) as Array<{ slug: string }>;
+            logger.success(`Unlocked ${list.length} column(s) (${already} already open)`);
           }
         } catch (error) {
           handleError(error);

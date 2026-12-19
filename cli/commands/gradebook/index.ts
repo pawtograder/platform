@@ -8,11 +8,13 @@
  *   pawtograder gradebook features -c <class> [--enable <feature> | --disable <feature>] [--dry-run]
  *   pawtograder gradebook export -c <class> [--format csv|json|ndjson] [--columns ...] [--render-expressions] [-o file]
  *   pawtograder gradebook import -c <class> --file <grades.csv|json|ndjson> [--dry-run] [--wait]
- *   pawtograder gradebook columns <list|get|create|update|delete|release|unrelease|reorder|move|auto-layout|convert-missing|validate-expression>
- *   pawtograder gradebook groups <list|create|rename|delete|add-columns|remove-columns|auto-group>
+ *   pawtograder gradebook columns <list|get|create|update|delete|release|unrelease|lock|unlock|reorder|move|auto-layout|convert-missing|validate-expression>
+ *   pawtograder gradebook groups <list|create|update|rename|delete|add-columns|remove-columns|auto-group>
  *   pawtograder gradebook topics <list|create|rename|delete|set-attempt|remove-attempt|set-standing|suggest>
  *   pawtograder gradebook cells <list|set>
+ *   pawtograder gradebook policy <get|validate|set|clear>
  *   pawtograder gradebook schema <export|apply>
+ *   pawtograder gradebook history -c <class> [--scope all|policy|columns|groups|topics] [--search ...] [--limit 50]
  *   pawtograder gradebook recalc <status|trigger|wait>
  */
 
@@ -22,11 +24,12 @@ import type { Argv } from "yargs";
 import { apiCall } from "@/cli/utils/api";
 import { streamApiCall } from "@/cli/utils/streamApi";
 import { CLIError, handleError, logger } from "@/cli/utils/logger";
-import { addJsonOption, emitJson } from "@/cli/utils/output";
+import { addJsonOption, emitJson, printTable, truncate } from "@/cli/utils/output";
 import { buildColumnsCommands } from "./columns";
 import { buildGroupsCommands } from "./groups";
 import { buildTopicsCommands } from "./topics";
 import { buildCellsCommands } from "./cells";
+import { buildPolicyCommands } from "./policy";
 import { buildSchemaCommands } from "./schema";
 import { buildRecalcCommands } from "./recalc";
 import {
@@ -107,6 +110,9 @@ export const builder = (yargs: Argv) => {
     .command("groups", "Manage gradebook column groups", (y) => buildGroupsCommands(y))
     .command("topics", "Manage gradebook topics, attempts, and standing rules", (y) => buildTopicsCommands(y))
     .command("cells", "Inspect and update individual or filtered gradebook cells", (y) => buildCellsCommands(y))
+    .command("policy", "Inspect, validate, set, or clear the gradebook grading policy (ladders & triage)", (y) =>
+      buildPolicyCommands(y)
+    )
     .command("schema", "Declarative YAML/JSON export and diff/apply for gradebook structure", (y) =>
       buildSchemaCommands(y)
     )
@@ -136,12 +142,20 @@ export const builder = (yargs: Argv) => {
           logger.info(
             `Expression prefix: ${gb.expression_prefix ? `${String(gb.expression_prefix).length} chars` : "(none)"}`
           );
+          const policySummary = gb.grading_policy_summary as Record<string, unknown> | null | undefined;
+          logger.info(
+            `Grading policy: ${
+              policySummary
+                ? `${policySummary.tier_count ?? 0} tiers, ${policySummary.modifier_count ?? 0} modifiers (${policySummary.bonus_projection_mode ?? "assume_available"})`
+                : "(none)"
+            }`
+          );
           logger.blank();
           logger.info(
             `Features: column-groups=${features["gradebook-column-groups"] ? "on" : "off"}, topics=${features["gradebook-topics"] ? "on" : "off"}, what-if=${features["gradebook-what-if"] ? "on" : "off"}`
           );
           logger.info(
-            `Columns: ${counts.columns} total (${counts.manual_columns} manual, ${counts.calculated_columns} calculated, ${counts.released_columns} released, ${counts.instructor_only_columns} instructor-only)`
+            `Columns: ${counts.columns} total (${counts.manual_columns} manual, ${counts.calculated_columns} calculated, ${counts.released_columns} released, ${counts.instructor_only_columns} instructor-only, ${counts.scaled_columns ?? 0} scaled, ${counts.locked_columns ?? 0} locked, ${counts.pinned_columns ?? 0} pinned)`
           );
           logger.info(
             `Groups: ${counts.groups}  |  Topics: ${counts.topics}  |  Active students: ${counts.active_students}`
@@ -295,7 +309,7 @@ export const builder = (yargs: Argv) => {
             default: false
           })
           .option("render-expressions", {
-            describe: "Evaluate column render expressions server-side",
+            describe: "Evaluate column render expressions and categorical scale labels server-side",
             type: "boolean",
             default: false
           }),
@@ -708,6 +722,57 @@ export const builder = (yargs: Argv) => {
               `Skipped ${plan.unmappedColumns.length} unmapped column(s): ${plan.unmappedColumns.join(", ")}`
             );
           }
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .command(
+      "history",
+      "Inspect audited gradebook configuration changes (policy, columns, groups, topics)",
+      (y) =>
+        addJsonOption(
+          addClassOption(y)
+            .option("scope", {
+              describe: "Filter history scope",
+              choices: ["all", "policy", "columns", "groups", "topics"] as const,
+              default: "all"
+            })
+            .option("search", { describe: "Filter by slug, name, field, or staff actor", type: "string" })
+            .option("limit", { describe: "Maximum rows to return (up to 200)", type: "number", default: 50 })
+            .option("offset", { describe: "Pagination offset", type: "number", default: 0 })
+        ),
+      async (args) => {
+        try {
+          const data = await apiCall("gradebook.history", {
+            class: args.class as string,
+            scope: args.scope,
+            search: args.search,
+            limit: args.limit,
+            offset: args.offset
+          });
+          if (emitJson(args, data)) return;
+
+          const entries = (data.entries ?? []) as Array<Record<string, unknown>>;
+          logger.step(
+            `Gradebook config history for ${data.class.name} (${entries.length} entries, scope=${data.scope})`
+          );
+          if (entries.length === 0) {
+            logger.info("No matching audit entries.");
+            return;
+          }
+          printTable(
+            ["When", "Actor", "Table", "Action", "Summary"],
+            entries.map((e) => [
+              String(e.created_at ?? "")
+                .slice(0, 19)
+                .replace("T", " "),
+              truncate((e.actor_name as string | null) ?? (e.performing_user as string | null) ?? "-", 20),
+              String(e.table_name ?? ""),
+              String(e.action ?? ""),
+              truncate(String(e.target_label ?? e.row_id ?? ""), 48)
+            ])
+          );
         } catch (error) {
           handleError(error);
         }

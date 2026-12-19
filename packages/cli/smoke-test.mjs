@@ -126,6 +126,13 @@ const listHelp = await runBin(["submissions", "list", "--help"]);
 check("submissions list --help exits 0", listHelp.code === 0, listHelp.stderr.trim());
 check("submissions list offers --json", listHelp.stdout.includes("--json"));
 
+const policyHelp = await runBin(["gradebook", "policy", "--help"]);
+check("gradebook policy --help exits 0", policyHelp.code === 0, policyHelp.stderr.trim());
+check("gradebook policy lists validate", policyHelp.stdout.includes("validate"));
+
+const colLockHelp = await runBin(["gradebook", "columns", "lock", "--help"]);
+check("gradebook columns lock --help exits 0", colLockHelp.code === 0, colLockHelp.stderr.trim());
+
 const noArgs = await runBin([]);
 check("bare invocation exits non-zero", noArgs.code !== 0);
 check(
