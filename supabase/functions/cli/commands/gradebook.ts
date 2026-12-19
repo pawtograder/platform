@@ -2852,17 +2852,23 @@ async function handleColumnsValidateExpression(
     });
   }
 
-  if (rawCases.length > 0 && !scoreExpr) {
-    throw new CLICommandError(
-      "Cannot run --cases without a score expression (pass --score-expression or --column referencing a calculated column).",
-      400
-    );
+  const normalizedScoreExpr = normalizeExpression(scoreExpr);
+  if (params.cases !== undefined) {
+    if (!Array.isArray(params.cases) || rawCases.length === 0) {
+      throw new CLICommandError("cases must be a non-empty array of test cases", 400);
+    }
+    if (!normalizedScoreExpr) {
+      throw new CLICommandError(
+        "Cannot run --cases without a non-empty score expression (pass --score-expression or --column referencing a calculated column).",
+        400
+      );
+    }
   }
   let caseResults: ReturnType<typeof evaluateExpressionTestCases> = [];
-  if (depResult.valid && scoreExpr && rawCases.length > 0) {
+  if (depResult.valid && normalizedScoreExpr && rawCases.length > 0) {
     try {
       caseResults = evaluateExpressionTestCases(
-        scoreExpr,
+        normalizedScoreExpr,
         rawCases,
         columns.map((c) => ({
           id: c.id,

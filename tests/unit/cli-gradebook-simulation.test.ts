@@ -172,7 +172,7 @@ describe("gradebook expression line-by-line tracing and completeness", () => {
       { line: 3, source: "x + 4", kind: "value", display: "7" }
     ]);
 
-    const transposeExpr = "a = [1, 2]'\n10\n20";
+    const transposeExpr = "a = [1, 2] '\n10\n20";
     const transposeRes = evaluateScoreExpressionForStudent(transposeExpr, baseCells, null, { include_trace: true });
     expect(transposeRes.error).toBeNull();
     expect(transposeRes.score).toBe(20);

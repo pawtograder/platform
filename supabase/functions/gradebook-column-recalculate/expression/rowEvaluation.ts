@@ -335,16 +335,23 @@ export function formatValueForTrace(value: unknown): string {
 }
 
 const TRAILING_CONTINUATION_OP_RE =
-  /(?:==|!=|<=|>=|>>>|<<|>>|\.\*|\.\/|\.\^|\.\+|\.-|[+\-*/%^=,?:<>|&]|\b(?:and|or|xor|not|in|to|mod))$/;
+  /(?:==|!=|<=|>=|>>>|<<|>>|\.\*|\.\/|\.\^|[+\-*/%^=,?:<>|&]|\b(?:and|or|xor|not|in|to|mod))$/;
 
 /**
- * In mathjs, `'` is the matrix transpose operator when immediately preceded by a value-ending
- * token (identifier, number, closing delimiter, or another `'`), and a string delimiter otherwise.
+ * In mathjs, `'` is the matrix transpose operator when preceded (optionally across spaces/tabs)
+ * by a value-ending token (identifier, number, closing delimiter, or another `'`), and a string
+ * delimiter otherwise.
  */
 function isTransposeQuote(line: string, index: number): boolean {
-  if (index <= 0) return false;
-  const prev = line[index - 1]!;
-  return /[A-Za-z0-9_)\]}']/.test(prev);
+  let k = index - 1;
+  while (k >= 0 && (line[k] === " " || line[k] === "\t")) {
+    k--;
+  }
+  if (k < 0) return false;
+  if (!/[A-Za-z0-9_)\]}']/.test(line[k]!)) return false;
+  const wordMatch = line.slice(0, k + 1).match(/([A-Za-z_][A-Za-z0-9_]*)$/);
+  if (wordMatch && /^(?:and|or|xor|not|in|to|mod)$/.test(wordMatch[1]!)) return false;
+  return true;
 }
 
 /**
