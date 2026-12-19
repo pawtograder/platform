@@ -45,14 +45,25 @@ import {
   preflightGradebookSchemaPlan,
   rpcPlanHasWork,
   validateGradebookSchema,
+  type ColumnScaleV1,
   type CurrentGradebookState,
   type FeatureChangePlan,
   type GradebookSchemaDiffPlan,
   type GradebookSchemaDocument,
   type GradebookSchemaPreflight,
   type GradebookSchemaRpcPlan,
+  type GroupCollapsedMode,
   type StandingRule
 } from "../utils/gradebookSchema.ts";
+import {
+  canonicalJsonEqual,
+  COLLAPSED_MODES,
+  findUnknownPolicySlugs,
+  lookupScaleLabel,
+  summarizeGradingPolicy,
+  validateColumnScale,
+  validateGradingPolicy
+} from "../utils/gradebookPolicyValidation.ts";
 
 type AdminClient = SupabaseClient<Database>;
 type GradebookRow = Database["public"]["Tables"]["gradebooks"]["Row"];
@@ -492,6 +503,10 @@ function formatColumnSummary(
     instructor_only: col.instructor_only,
     show_max_score: col.show_max_score,
     show_calculated_ranges: col.show_calculated_ranges,
+    scale: col.scale,
+    optional_for_completeness: col.optional_for_completeness,
+    pin_order: col.pin_order,
+    is_locked: col.is_locked,
     group_id: col.group_id,
     group_name: group?.name ?? null,
     topic_id: col.topic_id,
@@ -534,7 +549,8 @@ async function buildCurrentGradebookState(
       name: gradebook.name,
       description: gradebook.description,
       expression_prefix: gradebook.expression_prefix,
-      final_grade_column_slug: finalColSlug
+      final_grade_column_slug: finalColSlug,
+      grading_policy: (gradebook.grading_policy as Record<string, unknown> | null) ?? null
     },
     features: {
       "gradebook-column-groups": features["gradebook-column-groups"],
@@ -552,6 +568,10 @@ async function buildCurrentGradebookState(
       instructor_only: c.instructor_only,
       show_max_score: c.show_max_score,
       show_calculated_ranges: c.show_calculated_ranges,
+      scale: (c.scale as ColumnScaleV1 | null) ?? null,
+      optional_for_completeness: c.optional_for_completeness,
+      pin_order: c.pin_order,
+      is_locked: c.is_locked,
       sort_order: c.sort_order,
       group_id: c.group_id,
       topic_id: c.topic_id,
@@ -562,7 +582,9 @@ async function buildCurrentGradebookState(
     groups: groups.map((g) => ({
       id: g.id,
       name: g.name,
-      column_slugs: columns.filter((c) => c.group_id === g.id).map((c) => c.slug)
+      column_slugs: columns.filter((c) => c.group_id === g.id).map((c) => c.slug),
+      summary_column_slug: g.summary_column_id != null ? (colById.get(g.summary_column_id)?.slug ?? null) : null,
+      collapsed_mode: (g.collapsed_mode as GroupCollapsedMode) ?? "auto"
     })),
     topics: topics.map((t) => ({
       id: t.id,
@@ -624,7 +646,9 @@ async function handleGradebookInfo(ctx: MCPAuthContext, params: Record<string, u
         expression_prefix: gradebook.expression_prefix,
         final_grade_column_id: gradebook.final_grade_column,
         final_grade_column_slug: finalCol?.slug ?? null,
-        final_grade_column_name: finalCol?.name ?? null
+        final_grade_column_name: finalCol?.name ?? null,
+        has_grading_policy: gradebook.grading_policy != null,
+        grading_policy_summary: summarizeGradingPolicy(gradebook.grading_policy)
       },
       features: getGradebookFeatureFlags(classData),
       counts: {
@@ -633,6 +657,10 @@ async function handleGradebookInfo(ctx: MCPAuthContext, params: Record<string, u
         manual_columns: columns.filter((c) => c.score_expression === null).length,
         released_columns: columns.filter((c) => c.released).length,
         instructor_only_columns: columns.filter((c) => c.instructor_only).length,
+        scaled_columns: columns.filter((c) => c.scale !== null).length,
+        locked_columns: columns.filter((c) => c.is_locked).length,
+        pinned_columns: columns.filter((c) => c.pin_order !== null).length,
+        optional_columns: columns.filter((c) => c.optional_for_completeness).length,
         groups: groups.length,
         topics: topics.length,
         active_students: studentCountRes.count ?? 0
@@ -999,7 +1027,11 @@ async function handleGradebookExportStream(
         sort_order: c.sort_order,
         released: c.released,
         instructor_only: c.instructor_only,
-        has_render_expression: Boolean(c.render_expression)
+        has_render_expression: Boolean(c.render_expression),
+        has_scale: c.scale != null,
+        is_locked: c.is_locked,
+        pin_order: c.pin_order,
+        optional_for_completeness: c.optional_for_completeness
       })),
       total_students: roster.length
     });
@@ -1050,15 +1082,20 @@ async function handleGradebookExportStream(
 
             const effectiveScore = row.score_override ?? row.score;
             const renderer = renderers.get(col.id);
-            const rendered =
-              renderExpressions && renderer
-                ? renderer({
-                    score: row.score,
-                    score_override: row.score_override,
-                    is_missing: row.is_missing,
-                    max_score: col.max_score
-                  })
-                : undefined;
+            let rendered: string | undefined;
+            if (renderExpressions) {
+              if (renderer) {
+                rendered = renderer({
+                  score: row.score,
+                  score_override: row.score_override,
+                  is_missing: row.is_missing,
+                  max_score: col.max_score
+                });
+              } else if (col.scale != null) {
+                const label = lookupScaleLabel(col.scale, effectiveScore);
+                if (label !== null) rendered = label;
+              }
+            }
 
             if (includeMetadata) {
               studentMap.set(col.slug, {
@@ -1208,7 +1245,8 @@ function schemaDocumentFromState(state: CurrentGradebookState): GradebookSchemaD
       name: state.gradebook.name,
       description: state.gradebook.description,
       expression_prefix: state.gradebook.expression_prefix,
-      final_grade_column: state.gradebook.final_grade_column_slug
+      final_grade_column: state.gradebook.final_grade_column_slug,
+      grading_policy: state.gradebook.grading_policy ?? null
     },
     features: {
       "gradebook-column-groups": state.features["gradebook-column-groups"],
@@ -1225,9 +1263,18 @@ function schemaDocumentFromState(state: CurrentGradebookState): GradebookSchemaD
       instructor_only: c.instructor_only,
       show_max_score: c.show_max_score,
       show_calculated_ranges: c.show_calculated_ranges,
+      scale: c.scale ?? null,
+      optional_for_completeness: c.optional_for_completeness ?? false,
+      pin_order: c.pin_order ?? null,
+      is_locked: c.is_locked ?? false,
       ...(c.assignment_backed ? { assignment_backed: true } : {})
     })),
-    groups: state.groups.map((g) => ({ name: g.name, columns: g.column_slugs })),
+    groups: state.groups.map((g) => ({
+      name: g.name,
+      columns: g.column_slugs,
+      summary_column: g.summary_column_slug ?? null,
+      collapsed_mode: g.collapsed_mode ?? "auto"
+    })),
     topics: state.topics.map((t) => ({
       name: t.name,
       standing_column: t.standing_column_slug,
@@ -1439,6 +1486,18 @@ async function handleColumnsList(ctx: MCPAuthContext, params: Record<string, unk
   if (typeof params.instructor_only === "boolean") {
     filtered = filtered.filter((c) => c.instructor_only === params.instructor_only);
   }
+  if (typeof params.locked === "boolean") {
+    filtered = filtered.filter((c) => c.is_locked === params.locked);
+  }
+  if (typeof params.pinned === "boolean") {
+    filtered = filtered.filter((c) => (c.pin_order !== null) === params.pinned);
+  }
+  if (typeof params.scaled === "boolean") {
+    filtered = filtered.filter((c) => (c.scale !== null) === params.scaled);
+  }
+  if (typeof params.optional === "boolean") {
+    filtered = filtered.filter((c) => c.optional_for_completeness === params.optional);
+  }
   if (Array.isArray(params.columns) && params.columns.length > 0) {
     filtered = resolveColumnSelectorsOrThrow(filtered, params.columns as Array<string | number>);
   }
@@ -1609,6 +1668,24 @@ async function handleColumnsCreate(ctx: MCPAuthContext, params: Record<string, u
     throw new CLICommandError("A gradebook column cannot be both released and instructor_only", 400);
   }
 
+  let scale: ColumnScaleV1 | null = null;
+  if (params.scale !== undefined && params.scale !== null) {
+    const scaleCheck = validateColumnScale(params.scale);
+    if (!scaleCheck.valid || !scaleCheck.value) {
+      throw new CLICommandError(`Invalid scale: ${scaleCheck.errors.join("; ")}`, 400);
+    }
+    scale = scaleCheck.value;
+  }
+
+  let pinOrder: number | null = null;
+  if (params.pin_order !== undefined && params.pin_order !== null) {
+    const po = Number(params.pin_order);
+    if (!Number.isInteger(po) || po < 0 || po > 32767) {
+      throw new CLICommandError("pin_order must be a non-negative integer (at most 32767) or null", 400);
+    }
+    pinOrder = po;
+  }
+
   const insertPayload = {
     class_id: classData.id,
     gradebook_id: gradebook.id,
@@ -1623,6 +1700,10 @@ async function handleColumnsCreate(ctx: MCPAuthContext, params: Record<string, u
     instructor_only: instructorOnly,
     show_max_score: params.show_max_score !== undefined ? Boolean(params.show_max_score) : true,
     show_calculated_ranges: Boolean(params.show_calculated_ranges ?? false),
+    scale: scale as unknown as Json,
+    optional_for_completeness: Boolean(params.optional_for_completeness ?? false),
+    pin_order: pinOrder,
+    is_locked: Boolean(params.is_locked ?? false),
     sort_order: sortOrder
   };
 
@@ -1832,6 +1913,52 @@ async function handleColumnsUpdate(ctx: MCPAuthContext, params: Record<string, u
     changes.show_calculated_ranges = { from: col.show_calculated_ranges, to: params.show_calculated_ranges };
   }
 
+  if ("scale" in params) {
+    let nextScale: ColumnScaleV1 | null = null;
+    if (params.scale !== null) {
+      const scaleCheck = validateColumnScale(params.scale);
+      if (!scaleCheck.valid || !scaleCheck.value) {
+        throw new CLICommandError(`Invalid scale: ${scaleCheck.errors.join("; ")}`, 400);
+      }
+      nextScale = scaleCheck.value;
+    }
+    if (!canonicalJsonEqual(nextScale, col.scale ?? null)) {
+      updates.scale = nextScale as unknown as Json;
+      changes.scale = { from: col.scale, to: nextScale };
+    }
+  }
+
+  if (
+    typeof params.optional_for_completeness === "boolean" &&
+    params.optional_for_completeness !== col.optional_for_completeness
+  ) {
+    updates.optional_for_completeness = params.optional_for_completeness;
+    changes.optional_for_completeness = {
+      from: col.optional_for_completeness,
+      to: params.optional_for_completeness
+    };
+  }
+
+  if ("pin_order" in params) {
+    let nextPin: number | null = null;
+    if (params.pin_order !== null) {
+      const po = Number(params.pin_order);
+      if (!Number.isInteger(po) || po < 0 || po > 32767) {
+        throw new CLICommandError("pin_order must be a non-negative integer (at most 32767) or null", 400);
+      }
+      nextPin = po;
+    }
+    if (nextPin !== col.pin_order) {
+      updates.pin_order = nextPin;
+      changes.pin_order = { from: col.pin_order, to: nextPin };
+    }
+  }
+
+  if (typeof params.is_locked === "boolean" && params.is_locked !== col.is_locked) {
+    updates.is_locked = params.is_locked;
+    changes.is_locked = { from: col.is_locked, to: params.is_locked };
+  }
+
   if (typeof params.instructor_only === "boolean" && params.instructor_only !== col.instructor_only) {
     if (col.instructor_only && params.instructor_only === false) {
       throw new CLICommandError(
@@ -1875,6 +2002,54 @@ async function handleColumnsUpdate(ctx: MCPAuthContext, params: Record<string, u
   return {
     success: true,
     data: { dry_run: false, updated: true, changes, column: updated }
+  };
+}
+
+async function handleColumnsSetLocked(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
+  const { supabase, gradebook } = await loadGradebookContext(ctx, params);
+  const selectors = Array.isArray(params.columns) ? (params.columns as Array<string | number>) : [];
+  if (selectors.length === 0) throw new CLICommandError("columns is required", 400);
+  if (typeof params.locked !== "boolean") throw new CLICommandError("locked (boolean) is required", 400);
+  const locked = params.locked;
+  const dryRun = Boolean(params.dry_run);
+
+  const columns = await fetchGradebookColumns(supabase, gradebook.id);
+  const targets = resolveColumnSelectorsOrThrow(columns, selectors);
+  const toChange = targets.filter((c) => c.is_locked !== locked);
+  const already = targets.filter((c) => c.is_locked === locked);
+
+  if (dryRun || toChange.length === 0) {
+    return {
+      success: true,
+      data: {
+        dry_run: dryRun,
+        locked,
+        updated_count: 0,
+        would_update: toChange.map((c) => ({ id: c.id, slug: c.slug, name: c.name })),
+        already_in_state: already.map((c) => ({ id: c.id, slug: c.slug, name: c.name }))
+      }
+    };
+  }
+
+  const { error } = await supabase
+    .from("gradebook_columns")
+    .update({ is_locked: locked })
+    .eq("gradebook_id", gradebook.id)
+    .in(
+      "id",
+      toChange.map((c) => c.id)
+    );
+  if (error) throw new CLICommandError(`Failed to update locked state: ${error.message}`, 500);
+
+  return {
+    success: true,
+    data: {
+      dry_run: false,
+      locked,
+      updated_count: toChange.length,
+      updated: toChange.map((c) => ({ id: c.id, slug: c.slug, name: c.name })),
+      already_in_state: already.map((c) => ({ id: c.id, slug: c.slug, name: c.name }))
+    }
   };
 }
 
@@ -2462,6 +2637,7 @@ async function handleGroupsList(ctx: MCPAuthContext, params: Record<string, unkn
     fetchGradebookColumns(supabase, gradebook.id)
   ]);
 
+  const colById = new Map(columns.map((c) => [c.id, c]));
   const membersByGroup = new Map<number, GradebookColumnRow[]>();
   for (const c of columns) {
     if (c.group_id != null) {
@@ -2478,9 +2654,13 @@ async function handleGroupsList(ctx: MCPAuthContext, params: Record<string, unkn
       feature_enabled: getGradebookFeatureFlags(classData)["gradebook-column-groups"],
       groups: groups.map((g) => {
         const members = membersByGroup.get(g.id) ?? [];
+        const summaryCol = g.summary_column_id != null ? (colById.get(g.summary_column_id) ?? null) : null;
         return {
           id: g.id,
           name: g.name,
+          summary_column_id: g.summary_column_id,
+          summary_column_slug: summaryCol?.slug ?? null,
+          collapsed_mode: g.collapsed_mode,
           column_count: members.length,
           columns: members.map((m) => ({ id: m.id, slug: m.slug, name: m.name, sort_order: m.sort_order }))
         };
@@ -2501,12 +2681,30 @@ async function handleGroupsCreate(ctx: MCPAuthContext, params: Record<string, un
   const columns = await fetchGradebookColumns(supabase, gradebook.id);
   const targets = resolveColumnSelectorsOrThrow(columns, selectors);
 
+  let summaryCol: GradebookColumnRow | null = null;
+  if (params.summary_column !== undefined && params.summary_column !== null && String(params.summary_column).trim()) {
+    summaryCol = resolveSingleColumn(columns, params.summary_column as string | number);
+  }
+  let collapsedMode: GroupCollapsedMode = "auto";
+  if (params.collapsed_mode !== undefined && params.collapsed_mode !== null) {
+    if (
+      typeof params.collapsed_mode !== "string" ||
+      !(COLLAPSED_MODES as readonly string[]).includes(params.collapsed_mode)
+    ) {
+      throw new CLICommandError(`collapsed_mode must be one of ${COLLAPSED_MODES.join(", ")}`, 400);
+    }
+    collapsedMode = params.collapsed_mode as GroupCollapsedMode;
+  }
+
   if (dryRun) {
     return {
       success: true,
       data: {
         dry_run: true,
         name,
+        summary_column_id: summaryCol?.id ?? null,
+        summary_column_slug: summaryCol?.slug ?? null,
+        collapsed_mode: collapsedMode,
         columns: targets.map((c) => ({ id: c.id, slug: c.slug, name: c.name }))
       }
     };
@@ -2519,18 +2717,121 @@ async function handleGroupsCreate(ctx: MCPAuthContext, params: Record<string, un
     p_column_ids: targets.map((c) => c.id)
   });
   if (error) throw new CLICommandError(`Failed to create column group: ${error.message}`, 400);
+  const groupId = Number(data);
+
+  if (summaryCol !== null || collapsedMode !== "auto") {
+    const { error: metaErr } = await supabase
+      .from("gradebook_column_groups")
+      .update({
+        summary_column_id: summaryCol?.id ?? null,
+        collapsed_mode: collapsedMode
+      })
+      .eq("id", groupId)
+      .eq("gradebook_id", gradebook.id);
+    if (metaErr) {
+      throw new CLICommandError(
+        `Group created (id=${groupId}), but failed to set summary_column/collapsed_mode: ${metaErr.message}`,
+        500
+      );
+    }
+  }
 
   return {
     success: true,
     data: {
       dry_run: false,
       group: {
-        id: Number(data),
+        id: groupId,
         name,
+        summary_column_id: summaryCol?.id ?? null,
+        summary_column_slug: summaryCol?.slug ?? null,
+        collapsed_mode: collapsedMode,
         columns: targets.map((c) => ({ id: c.id, slug: c.slug, name: c.name }))
       }
     }
   };
+}
+
+async function handleGroupsUpdate(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
+  const { supabase, gradebook } = await loadGradebookContext(ctx, params);
+  if (params.group === undefined || params.group === null) throw new CLICommandError("group is required", 400);
+  const dryRun = Boolean(params.dry_run);
+
+  const [groups, columns] = await Promise.all([
+    fetchGradebookGroups(supabase, gradebook.id),
+    fetchGradebookColumns(supabase, gradebook.id)
+  ]);
+  const group = resolveSingleGroup(groups, params.group as string | number);
+  const colById = new Map(columns.map((c) => [c.id, c]));
+
+  const updates: Partial<Database["public"]["Tables"]["gradebook_column_groups"]["Update"]> = {};
+  const changes: Record<string, { from: unknown; to: unknown }> = {};
+
+  if (typeof params.name === "string") {
+    const trimmed = params.name.trim();
+    if (!trimmed) throw new CLICommandError("Group name cannot be blank", 400);
+    if (trimmed !== group.name) {
+      updates.name = trimmed;
+      changes.name = { from: group.name, to: trimmed };
+    }
+  }
+
+  if (params.clear_summary_column === true) {
+    if (group.summary_column_id !== null) {
+      updates.summary_column_id = null;
+      changes.summary_column = { from: colById.get(group.summary_column_id)?.slug ?? null, to: null };
+    }
+  } else if ("summary_column" in params) {
+    if (params.summary_column === null) {
+      if (group.summary_column_id !== null) {
+        updates.summary_column_id = null;
+        changes.summary_column = { from: colById.get(group.summary_column_id)?.slug ?? null, to: null };
+      }
+    } else if (String(params.summary_column).trim()) {
+      const col = resolveSingleColumn(columns, params.summary_column as string | number);
+      if (col.id !== group.summary_column_id) {
+        updates.summary_column_id = col.id;
+        changes.summary_column = {
+          from: group.summary_column_id != null ? (colById.get(group.summary_column_id)?.slug ?? null) : null,
+          to: col.slug
+        };
+      }
+    }
+  }
+
+  if (params.collapsed_mode !== undefined && params.collapsed_mode !== null) {
+    if (
+      typeof params.collapsed_mode !== "string" ||
+      !(COLLAPSED_MODES as readonly string[]).includes(params.collapsed_mode)
+    ) {
+      throw new CLICommandError(`collapsed_mode must be one of ${COLLAPSED_MODES.join(", ")}`, 400);
+    }
+    if (params.collapsed_mode !== group.collapsed_mode) {
+      updates.collapsed_mode = params.collapsed_mode;
+      changes.collapsed_mode = { from: group.collapsed_mode, to: params.collapsed_mode };
+    }
+  }
+
+  if (Object.keys(updates).length === 0) {
+    return { success: true, data: { dry_run: dryRun, updated: false, changes: {}, group } };
+  }
+  if (dryRun) {
+    return {
+      success: true,
+      data: { dry_run: true, updated: false, group: { id: group.id, name: group.name }, changes }
+    };
+  }
+
+  const { data, error } = await supabase
+    .from("gradebook_column_groups")
+    .update(updates)
+    .eq("id", group.id)
+    .eq("gradebook_id", gradebook.id)
+    .select("*")
+    .single();
+  if (error) throw new CLICommandError(`Failed to update group: ${error.message}`, 400);
+
+  return { success: true, data: { dry_run: false, updated: true, changes, group: data } };
 }
 
 async function handleGroupsRename(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
@@ -3613,6 +3914,196 @@ async function handleRecalcTrigger(ctx: MCPAuthContext, params: Record<string, u
 }
 
 // ---------------------------------------------------------------------------
+// 9. Grading Policy (ladders, modifiers, triage filters) & Config Audit History
+// ---------------------------------------------------------------------------
+
+async function handlePolicyGet(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
+  const { supabase, classData, gradebook } = await loadGradebookContext(ctx, params);
+  const columns = await fetchGradebookColumns(supabase, gradebook.id);
+  const raw = gradebook.grading_policy;
+
+  if (raw == null) {
+    return {
+      success: true,
+      data: {
+        class: { id: classData.id, slug: classData.slug, name: classData.name },
+        gradebook_id: gradebook.id,
+        grading_policy: null,
+        valid: true,
+        validation_errors: [],
+        summary: null,
+        unknown_slugs: []
+      }
+    };
+  }
+
+  const check = validateGradingPolicy(raw);
+  const unknownSlugs =
+    check.valid && check.value
+      ? findUnknownPolicySlugs(
+          check.value,
+          columns.map((c) => c.slug)
+        )
+      : [];
+
+  return {
+    success: true,
+    data: {
+      class: { id: classData.id, slug: classData.slug, name: classData.name },
+      gradebook_id: gradebook.id,
+      grading_policy: raw,
+      valid: check.valid,
+      validation_errors: check.errors,
+      summary: summarizeGradingPolicy(raw),
+      unknown_slugs: unknownSlugs
+    }
+  };
+}
+
+async function handlePolicyValidate(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
+  const { supabase, classData, gradebook } = await loadGradebookContext(ctx, params);
+  if (!("policy" in params)) {
+    throw new CLICommandError("policy is required", 400);
+  }
+  const raw = params.policy;
+  if (raw === null) {
+    return {
+      success: true,
+      data: {
+        class: { id: classData.id, slug: classData.slug, name: classData.name },
+        gradebook_id: gradebook.id,
+        valid: true,
+        errors: [],
+        summary: null,
+        unknown_slugs: []
+      }
+    };
+  }
+
+  const check = validateGradingPolicy(raw);
+  const columns = await fetchGradebookColumns(supabase, gradebook.id);
+  const unknownSlugs =
+    check.valid && check.value
+      ? findUnknownPolicySlugs(
+          check.value,
+          columns.map((c) => c.slug)
+        )
+      : [];
+
+  return {
+    success: true,
+    data: {
+      class: { id: classData.id, slug: classData.slug, name: classData.name },
+      gradebook_id: gradebook.id,
+      valid: check.valid,
+      errors: check.errors,
+      summary: check.valid ? summarizeGradingPolicy(check.value) : null,
+      unknown_slugs: unknownSlugs
+    }
+  };
+}
+
+async function handlePolicySet(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
+  const { supabase, classData, gradebook } = await loadGradebookContext(ctx, params);
+  if (!("policy" in params)) {
+    throw new CLICommandError("policy is required (object or null to clear)", 400);
+  }
+  const dryRun = Boolean(params.dry_run);
+  const raw = params.policy;
+
+  let nextPolicy: Record<string, unknown> | null = null;
+  let unknownSlugs: string[] = [];
+  if (raw !== null) {
+    const check = validateGradingPolicy(raw);
+    if (!check.valid || !check.value) {
+      throw new CLICommandError(`Invalid grading_policy:\n  - ${check.errors.join("\n  - ")}`, 400);
+    }
+    nextPolicy = check.value;
+    const columns = await fetchGradebookColumns(supabase, gradebook.id);
+    unknownSlugs = findUnknownPolicySlugs(
+      nextPolicy,
+      columns.map((c) => c.slug)
+    );
+  }
+
+  const changed = !canonicalJsonEqual(nextPolicy, gradebook.grading_policy ?? null);
+  const summary = nextPolicy ? summarizeGradingPolicy(nextPolicy) : null;
+
+  if (!changed || dryRun) {
+    return {
+      success: true,
+      data: {
+        dry_run: dryRun,
+        updated: false,
+        changed,
+        cleared: nextPolicy === null && gradebook.grading_policy != null,
+        summary,
+        unknown_slugs: unknownSlugs
+      }
+    };
+  }
+
+  const { error } = await supabase
+    .from("gradebooks")
+    .update({ grading_policy: nextPolicy as unknown as Json })
+    .eq("id", gradebook.id)
+    .eq("class_id", classData.id);
+  if (error) {
+    throw new CLICommandError(`Failed to update grading policy: ${error.message}`, 500);
+  }
+
+  return {
+    success: true,
+    data: {
+      dry_run: false,
+      updated: true,
+      changed: true,
+      cleared: nextPolicy === null,
+      summary,
+      unknown_slugs: unknownSlugs
+    }
+  };
+}
+
+async function handleGradebookHistory(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
+  const { classData, gradebook } = await loadGradebookContext(ctx, params);
+  const scope = typeof params.scope === "string" ? params.scope.trim() : "all";
+  const validScopes = ["all", "policy", "columns", "groups", "topics"];
+  if (!validScopes.includes(scope)) {
+    throw new CLICommandError(`scope must be one of ${validScopes.join(", ")}`, 400);
+  }
+  const search = typeof params.search === "string" && params.search.trim() ? params.search.trim() : null;
+  const limit =
+    typeof params.limit === "number" && Number.isInteger(params.limit) && params.limit > 0
+      ? Math.min(params.limit, 200)
+      : 50;
+  const offset =
+    typeof params.offset === "number" && Number.isInteger(params.offset) && params.offset >= 0 ? params.offset : 0;
+
+  const userClient = await createAuthenticatedSupabaseClient(ctx.userId);
+  const { data, error } = await userClient.rpc("gradebook_config_audit_history", {
+    p_class_id: classData.id,
+    p_scope: scope,
+    p_search: search ?? undefined,
+    p_limit: limit,
+    p_offset: offset
+  });
+  if (error) {
+    throw new CLICommandError(`Failed to load gradebook config history: ${error.message}`, 500);
+  }
+
+  return {
+    success: true,
+    data: {
+      class: { id: classData.id, slug: classData.slug, name: classData.name },
+      gradebook_id: gradebook.id,
+      scope,
+      entries: data ?? []
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Register all gradebook commands
 // ---------------------------------------------------------------------------
 
@@ -3620,6 +4111,7 @@ registerCommand({ name: "gradebook.info", requiredScope: "cli:read", handler: ha
 registerCommand({ name: "gradebook.update", requiredScope: "cli:write", handler: handleGradebookUpdate });
 registerCommand({ name: "gradebook.features.set", requiredScope: "cli:write", handler: handleGradebookFeaturesSet });
 registerCommand({ name: "gradebook.roster", requiredScope: "cli:read", handler: handleGradebookRoster });
+registerCommand({ name: "gradebook.history", requiredScope: "cli:read", handler: handleGradebookHistory });
 registerCommand({
   name: "gradebook.export",
   requiredScope: "cli:read",
@@ -3629,12 +4121,17 @@ registerCommand({
 registerCommand({ name: "gradebook.schema.export", requiredScope: "cli:read", handler: handleGradebookSchemaExport });
 registerCommand({ name: "gradebook.schema.apply", requiredScope: "cli:write", handler: handleGradebookSchemaApply });
 
+registerCommand({ name: "gradebook.policy.get", requiredScope: "cli:read", handler: handlePolicyGet });
+registerCommand({ name: "gradebook.policy.validate", requiredScope: "cli:read", handler: handlePolicyValidate });
+registerCommand({ name: "gradebook.policy.set", requiredScope: "cli:write", handler: handlePolicySet });
+
 registerCommand({ name: "gradebook.columns.list", requiredScope: "cli:read", handler: handleColumnsList });
 registerCommand({ name: "gradebook.columns.get", requiredScope: "cli:read", handler: handleColumnsGet });
 registerCommand({ name: "gradebook.columns.create", requiredScope: "cli:write", handler: handleColumnsCreate });
 registerCommand({ name: "gradebook.columns.update", requiredScope: "cli:write", handler: handleColumnsUpdate });
 registerCommand({ name: "gradebook.columns.delete", requiredScope: "cli:write", handler: handleColumnsDelete });
 registerCommand({ name: "gradebook.columns.release", requiredScope: "cli:write", handler: handleColumnsRelease });
+registerCommand({ name: "gradebook.columns.set_locked", requiredScope: "cli:write", handler: handleColumnsSetLocked });
 registerCommand({ name: "gradebook.columns.reorder", requiredScope: "cli:write", handler: handleColumnsReorder });
 registerCommand({ name: "gradebook.columns.move", requiredScope: "cli:write", handler: handleColumnsMove });
 registerCommand({
@@ -3655,6 +4152,7 @@ registerCommand({
 
 registerCommand({ name: "gradebook.groups.list", requiredScope: "cli:read", handler: handleGroupsList });
 registerCommand({ name: "gradebook.groups.create", requiredScope: "cli:write", handler: handleGroupsCreate });
+registerCommand({ name: "gradebook.groups.update", requiredScope: "cli:write", handler: handleGroupsUpdate });
 registerCommand({ name: "gradebook.groups.rename", requiredScope: "cli:write", handler: handleGroupsRename });
 registerCommand({ name: "gradebook.groups.delete", requiredScope: "cli:write", handler: handleGroupsDelete });
 registerCommand({ name: "gradebook.groups.set_columns", requiredScope: "cli:write", handler: handleGroupsSetColumns });

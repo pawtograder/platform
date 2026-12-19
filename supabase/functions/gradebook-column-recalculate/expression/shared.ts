@@ -15,9 +15,21 @@ export type GradebookColumnDependencyValue = {
   score: number | null;
   score_override: number | null;
   is_missing?: boolean | null;
+  is_excused?: boolean | null;
   column_slug: string;
   incomplete_values?: unknown | null;
+  /**
+   * gradebook_columns.optional_for_completeness. When true, a blank, missing or unreleased score
+   * in this column never makes the dependent column incomplete, and neither does anything this
+   * column was itself waiting on.
+   */
+  optional_for_completeness?: boolean | null;
 };
+
+/** True when a dependency's own completeness must not propagate to the column that reads it. */
+export function isOptionalForCompleteness(value: { optional_for_completeness?: boolean | null } | null | undefined) {
+  return value?.optional_for_completeness === true;
+}
 
 function ensureMissingColumns(context: ExpressionContextWithIncompleteValues): string[] {
   if (!context.incomplete_values) {
@@ -56,7 +68,7 @@ export function pushMissingDependenciesToContext(
 ): void {
   const values = Array.isArray(valueOrValues) ? valueOrValues : [valueOrValues];
   for (const value of values) {
-    if (!value) continue;
+    if (!value || value.is_excused || isOptionalForCompleteness(value)) continue;
 
     if (value.is_missing || (value.score === null && value.score_override === null)) {
       ensureMissingColumns(context).push(value.column_slug);

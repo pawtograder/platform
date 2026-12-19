@@ -1,0 +1,16 @@
+-- Down path for 20261214130000_gradebook_config_audit.sql (manual reference only; not applied by CLI).
+
+DROP FUNCTION IF EXISTS public.gradebook_config_audit_history(bigint, integer, timestamptz, bigint);
+DROP INDEX IF EXISTS public.idx_audit_class_table_created;
+
+DROP TRIGGER IF EXISTS audit_gradebook_topics_delete ON public.gradebook_topics;
+DROP TRIGGER IF EXISTS audit_gradebook_topics_update ON public.gradebook_topics;
+DROP TRIGGER IF EXISTS audit_gradebook_topics_insert ON public.gradebook_topics;
+
+DROP TRIGGER IF EXISTS audit_gradebook_column_groups_delete ON public.gradebook_column_groups;
+DROP TRIGGER IF EXISTS audit_gradebook_column_groups_update ON public.gradebook_column_groups;
+DROP TRIGGER IF EXISTS audit_gradebook_column_groups_insert ON public.gradebook_column_groups;
+
+DROP TRIGGER IF EXISTS audit_gradebooks_delete ON public.gradebooks;
+DROP TRIGGER IF EXISTS audit_gradebooks_update ON public.gradebooks;
+DROP TRIGGER IF EXISTS audit_gradebooks_insert ON public.gradebooks;

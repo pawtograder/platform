@@ -23,7 +23,25 @@ export type LayoutColumn = {
   attempt_number?: number | null;
 };
 
-export type LayoutGroup = { id: number; name: string };
+/** What a collapsed group shows. Mirrors the CHECK on `gradebook_column_groups.collapsed_mode`. */
+export const COLLAPSED_MODES = ["auto", "summary_column", "counts", "latest"] as const;
+export type CollapsedMode = (typeof COLLAPSED_MODES)[number];
+
+/**
+ * A stored group. The optional fields are the `gradebook_column_groups` columns of the same name,
+ * so a row from the table can be passed as is.
+ */
+export type LayoutGroup = {
+  id: number;
+  name: string;
+  summary_column_id?: number | null;
+  collapsed_mode?: string | null;
+};
+
+/** A stored `collapsed_mode`, with anything unknown or missing read as `auto`. */
+export function normalizeCollapsedMode(mode: string | null | undefined): CollapsedMode {
+  return (COLLAPSED_MODES as readonly string[]).includes(mode ?? "") ? (mode as CollapsedMode) : "auto";
+}
 
 export type LayoutTopic = {
   id: number;
@@ -42,6 +60,10 @@ export type GroupedColumnsEntry<C> = {
   /** The topic's standing column, shown when the unit is collapsed. */
   standingColumnId?: number | null;
   standingRule?: string | null;
+  /** Stored group: the column a collapsed group shows (`gradebook_column_groups.summary_column_id`). */
+  summaryColumnId?: number | null;
+  /** Stored group: what a collapsed group shows (`gradebook_column_groups.collapsed_mode`). */
+  collapsedMode?: CollapsedMode;
   columns: C[];
 };
 
@@ -109,7 +131,22 @@ export function topicLayout<C extends LayoutColumn>(
   return result;
 }
 
-/** The column a collapsed unit shows: a topic's standing when it has one, else `fallback`. */
+/**
+ * The unit's summary column when a collapsed unit should show it: `collapsedMode` is `auto` or
+ * `summary_column`, and the summary column is one of the unit's (visible) columns. Otherwise
+ * undefined, and the caller falls back to what `auto` does without a summary.
+ */
+export function summaryColumnOf<C extends LayoutColumn>(entry: GroupedColumnsEntry<C>): C | undefined {
+  const mode = entry.collapsedMode ?? "auto";
+  if (entry.summaryColumnId == null || (mode !== "auto" && mode !== "summary_column")) return undefined;
+  return entry.columns.find((c) => c.id === entry.summaryColumnId);
+}
+
+/**
+ * The column a collapsed unit shows: a topic's standing when it has one, then a group's summary
+ * column (see `summaryColumnOf`), else `fallback`. A summary column that is hidden from the
+ * viewer, or that was moved out of the group, is skipped, so the unit falls back to `auto`.
+ */
 export function collapsedColumnFor<C extends LayoutColumn>(
   entry: GroupedColumnsEntry<C>,
   fallback: (columns: C[]) => C
@@ -118,7 +155,35 @@ export function collapsedColumnFor<C extends LayoutColumn>(
     const standing = entry.columns.find((c) => c.id === entry.standingColumnId);
     if (standing) return standing;
   }
-  return fallback(entry.columns);
+  return summaryColumnOf(entry) ?? fallback(entry.columns);
+}
+
+/**
+ * The same layout without some columns (the instructor table draws pinned columns on their own,
+ * left of the scrolling area). A unit left with no columns is dropped; a unit's summary or
+ * standing column that was removed is cleared so nothing points at a column the unit lacks.
+ */
+export function withoutColumns<C extends LayoutColumn>(
+  grouped: GroupedColumns<C>,
+  ids: ReadonlySet<number>
+): GroupedColumns<C> {
+  if (ids.size === 0) return grouped;
+  const result: GroupedColumns<C> = {};
+  for (const [key, entry] of Object.entries(grouped)) {
+    const rest = entry.columns.filter((c) => !ids.has(c.id));
+    if (rest.length === 0) continue;
+    if (rest.length === entry.columns.length) {
+      result[key] = entry;
+      continue;
+    }
+    result[key] = {
+      ...entry,
+      columns: rest,
+      ...(entry.standingColumnId != null && ids.has(entry.standingColumnId) ? { standingColumnId: null } : {}),
+      ...(entry.summaryColumnId != null && ids.has(entry.summaryColumnId) ? { summaryColumnId: null } : {})
+    };
+  }
+  return result;
 }
 
 /**
@@ -139,7 +204,13 @@ export function databaseLayout<C extends LayoutColumn>(
     if (group) {
       const key = `group:${group.id}`;
       if (!result[key]) {
-        result[key] = { groupName: group.name, groupId: group.id, columns: [] };
+        result[key] = {
+          groupName: group.name,
+          groupId: group.id,
+          summaryColumnId: group.summary_column_id ?? null,
+          collapsedMode: normalizeCollapsedMode(group.collapsed_mode),
+          columns: []
+        };
       }
       result[key].columns.push(col);
     } else {

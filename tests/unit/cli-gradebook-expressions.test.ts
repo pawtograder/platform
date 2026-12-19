@@ -190,8 +190,8 @@ describe("gradebookExpressions", () => {
       const res = evaluateScoreExpressionForStudent('mean(gradebook_columns("hw-*"))', studentCells);
       expect(res.error).toBeNull();
       expect(res.score).toBeCloseTo((100 * (80 + 90 + 0)) / 300, 5);
-      // Production reports every missing dependency, excused or not, in incomplete_values.
-      expect(res.missing_columns).toEqual(["hw-3", "hw-4"]);
+      // Excused cells (hw-4) are excluded from incomplete_values; only unexcused missing hw-3 is reported.
+      expect(res.missing_columns).toEqual(["hw-3"]);
     });
 
     it("supports drop_lowest and max across attempts with production eligibility", () => {

@@ -19,12 +19,25 @@
  * (see PreflightTools) so this module stays free of mathjs.
  */
 
+import {
+  canonicalJsonEqual,
+  COLLAPSED_MODES,
+  findUnknownPolicySlugs,
+  validateColumnScale,
+  validateGradingPolicy,
+  type ColumnScaleV1,
+  type GroupCollapsedMode
+} from "./gradebookPolicyValidation.ts";
+
 export const GRADEBOOK_SCHEMA_VERSION = 1;
 
 /** Largest value of a Postgres `integer` column (gradebook_columns.attempt_number). */
 const PG_INT4_MAX = 2147483647;
+/** Largest value of a Postgres `smallint` column (gradebook_columns.pin_order). */
+const PG_INT2_MAX = 32767;
 
 export type StandingRule = "best" | "latest" | null;
+export type { ColumnScaleV1, GroupCollapsedMode };
 
 export const GRADEBOOK_SCHEMA_FEATURES = ["gradebook-column-groups", "gradebook-topics"] as const;
 export type GradebookSchemaFeature = (typeof GRADEBOOK_SCHEMA_FEATURES)[number];
@@ -44,6 +57,10 @@ export interface GradebookSchemaColumn {
   instructor_only?: boolean;
   show_max_score?: boolean;
   show_calculated_ranges?: boolean;
+  scale?: ColumnScaleV1 | null;
+  optional_for_completeness?: boolean;
+  pin_order?: number | null;
+  is_locked?: boolean;
   /** Informational on export. On apply, assignment-backed columns never have score_expression overwritten or get deleted. */
   assignment_backed?: boolean;
 }
@@ -51,6 +68,8 @@ export interface GradebookSchemaColumn {
 export interface GradebookSchemaGroup {
   name: string;
   columns: string[];
+  summary_column?: string | null;
+  collapsed_mode?: GroupCollapsedMode;
 }
 
 export interface GradebookSchemaTopicAttempt {
@@ -73,6 +92,8 @@ export interface GradebookSchemaDocument {
     expression_prefix?: string | null;
     /** A column slug, or null to clear. Omit to keep the stored value. */
     final_grade_column?: string | null;
+    /** Grading policy JSON (GradebookGradingPolicyV1), or null to clear. Omit to keep the stored value. */
+    grading_policy?: Record<string, unknown> | null;
   };
   features?: Partial<Record<GradebookSchemaFeature, boolean>>;
   columns: GradebookSchemaColumn[];
@@ -91,6 +112,7 @@ export interface CurrentGradebookState {
     description: string | null;
     expression_prefix: string | null;
     final_grade_column_slug: string | null;
+    grading_policy?: Record<string, unknown> | null;
   };
   features: Record<GradebookSchemaFeature, boolean>;
   columns: Array<{
@@ -105,6 +127,10 @@ export interface CurrentGradebookState {
     instructor_only: boolean;
     show_max_score: boolean;
     show_calculated_ranges: boolean;
+    scale?: ColumnScaleV1 | null;
+    optional_for_completeness?: boolean;
+    pin_order?: number | null;
+    is_locked?: boolean;
     sort_order: number | null;
     group_id: number | null;
     topic_id: number | null;
@@ -116,6 +142,8 @@ export interface CurrentGradebookState {
     id: number;
     name: string;
     column_slugs: string[];
+    summary_column_slug?: string | null;
+    collapsed_mode?: GroupCollapsedMode;
   }>;
   topics: Array<{
     id: number;
@@ -141,6 +169,8 @@ export interface GroupChangePlan {
   id?: number;
   name: string;
   columns: string[];
+  summary_column?: string | null;
+  collapsed_mode?: GroupCollapsedMode;
 }
 
 export interface TopicChangePlan {
@@ -275,10 +305,36 @@ export function validateGradebookSchema(raw: unknown): {
       "instructor_only",
       "show_max_score",
       "show_calculated_ranges",
+      "optional_for_completeness",
+      "is_locked",
       "assignment_backed"
     ] as const) {
       const v = optBool(field);
       if (v !== undefined) column[field] = v;
+    }
+    if (c.pin_order === null) {
+      column.pin_order = null;
+    } else if (c.pin_order !== undefined) {
+      if (
+        typeof c.pin_order !== "number" ||
+        !Number.isInteger(c.pin_order) ||
+        c.pin_order < 0 ||
+        c.pin_order > PG_INT2_MAX
+      ) {
+        errors.push(`${label}: pin_order must be a non-negative integer (at most ${PG_INT2_MAX}) or null`);
+      } else {
+        column.pin_order = c.pin_order;
+      }
+    }
+    if (c.scale === null) {
+      column.scale = null;
+    } else if (c.scale !== undefined) {
+      const scaleCheck = validateColumnScale(c.scale);
+      if (!scaleCheck.valid || !scaleCheck.value) {
+        errors.push(`${label}: invalid scale (${scaleCheck.errors.join("; ")})`);
+      } else {
+        column.scale = scaleCheck.value;
+      }
     }
     if (column.released === true && column.instructor_only === true) {
       errors.push(`${label}: a column cannot be both released and instructor_only`);
@@ -330,7 +386,31 @@ export function validateGradebookSchema(raw: unknown): {
           }
           colSlugs.push(s);
         }
-        groups.push({ name, columns: colSlugs });
+        const groupOut: GradebookSchemaGroup = { name, columns: colSlugs };
+        if (g.summary_column === null) {
+          groupOut.summary_column = null;
+        } else if (g.summary_column !== undefined) {
+          if (typeof g.summary_column !== "string" || !g.summary_column.trim()) {
+            errors.push(`groups[${i}] ("${name}"): summary_column must be a column slug or null`);
+          } else {
+            const summarySlug = g.summary_column.trim();
+            if (!seenSlugs.has(summarySlug)) {
+              errors.push(`groups[${i}] ("${name}"): summary_column "${summarySlug}" is not in schema columns`);
+            }
+            groupOut.summary_column = summarySlug;
+          }
+        }
+        if (g.collapsed_mode !== undefined) {
+          if (
+            typeof g.collapsed_mode !== "string" ||
+            !(COLLAPSED_MODES as readonly string[]).includes(g.collapsed_mode)
+          ) {
+            errors.push(`groups[${i}] ("${name}"): collapsed_mode must be one of ${COLLAPSED_MODES.join(", ")}`);
+          } else {
+            groupOut.collapsed_mode = g.collapsed_mode as GroupCollapsedMode;
+          }
+        }
+        groups.push(groupOut);
       }
     }
   }
@@ -489,6 +569,18 @@ export function validateGradebookSchema(raw: unknown): {
           gradebookMeta.final_grade_column = finalCol;
         } else {
           errors.push("gradebook.final_grade_column must be a column slug or null");
+        }
+      }
+      if (gb.grading_policy !== undefined) {
+        if (gb.grading_policy === null) {
+          gradebookMeta.grading_policy = null;
+        } else {
+          const policyCheck = validateGradingPolicy(gb.grading_policy);
+          if (!policyCheck.valid || !policyCheck.value) {
+            errors.push(`gradebook.grading_policy is invalid: ${policyCheck.errors.join("; ")}`);
+          } else {
+            gradebookMeta.grading_policy = policyCheck.value;
+          }
         }
       }
     }
@@ -684,6 +776,15 @@ export function computeGradebookSchemaDiff(
         to: desired.gradebook.final_grade_column
       };
     }
+    if (
+      desired.gradebook.grading_policy !== undefined &&
+      !canonicalJsonEqual(desired.gradebook.grading_policy, current.gradebook.grading_policy ?? null)
+    ) {
+      gradebookChanges.grading_policy = {
+        from: current.gradebook.grading_policy ?? null,
+        to: desired.gradebook.grading_policy
+      };
+    }
   }
 
   // 2. Feature flags
@@ -791,6 +892,25 @@ export function computeGradebookSchemaDiff(
       patch.show_calculated_ranges = target.show_calculated_ranges;
       changedFields.push("show_calculated_ranges");
     }
+    if (target.scale !== undefined && !canonicalJsonEqual(target.scale, existing.scale ?? null)) {
+      patch.scale = target.scale;
+      changedFields.push("scale");
+    }
+    if (
+      target.optional_for_completeness !== undefined &&
+      target.optional_for_completeness !== (existing.optional_for_completeness ?? false)
+    ) {
+      patch.optional_for_completeness = target.optional_for_completeness;
+      changedFields.push("optional_for_completeness");
+    }
+    if (target.pin_order !== undefined && target.pin_order !== (existing.pin_order ?? null)) {
+      patch.pin_order = target.pin_order;
+      changedFields.push("pin_order");
+    }
+    if (target.is_locked !== undefined && target.is_locked !== (existing.is_locked ?? false)) {
+      patch.is_locked = target.is_locked;
+      changedFields.push("is_locked");
+    }
 
     if (changedFields.length > 0) {
       columnsToUpdate.push({
@@ -835,9 +955,35 @@ export function computeGradebookSchemaDiff(
     for (const target of desired.groups) {
       const existing = currentGroupsByLower.get(target.name.toLowerCase());
       if (!existing) {
-        groupsChanges.push({ action: "create", name: target.name, columns: target.columns });
-      } else if (existing.name !== target.name || !sameSet(existing.column_slugs, target.columns)) {
-        groupsChanges.push({ action: "update", id: existing.id, name: target.name, columns: target.columns });
+        groupsChanges.push({
+          action: "create",
+          name: target.name,
+          columns: target.columns,
+          summary_column: target.summary_column ?? null,
+          collapsed_mode: target.collapsed_mode ?? "auto"
+        });
+      } else {
+        const nextSummary =
+          target.summary_column !== undefined ? target.summary_column : (existing.summary_column_slug ?? null);
+        const nextMode =
+          target.collapsed_mode !== undefined ? target.collapsed_mode : (existing.collapsed_mode ?? "auto");
+        const summaryChanged = nextSummary !== (existing.summary_column_slug ?? null);
+        const modeChanged = nextMode !== (existing.collapsed_mode ?? "auto");
+        if (
+          existing.name !== target.name ||
+          !sameSet(existing.column_slugs, target.columns) ||
+          summaryChanged ||
+          modeChanged
+        ) {
+          groupsChanges.push({
+            action: "update",
+            id: existing.id,
+            name: target.name,
+            columns: target.columns,
+            summary_column: nextSummary,
+            collapsed_mode: nextMode
+          });
+        }
       }
     }
 
@@ -1405,6 +1551,23 @@ export function preflightGradebookSchemaPlan(
   };
   for (const col of plan.columns_to_create) place(col.slug, new Set());
 
+  // Check grading_policy slug references against the desired column set and warn on unknown globs.
+  const effectivePolicy =
+    desired.gradebook?.grading_policy !== undefined
+      ? desired.gradebook.grading_policy
+      : (current.gradebook.grading_policy ?? null);
+  if (effectivePolicy) {
+    const unknownPolicySlugs = findUnknownPolicySlugs(
+      effectivePolicy,
+      desiredUniverse.map((c) => c.slug)
+    );
+    if (unknownPolicySlugs.length > 0) {
+      warnings.push(
+        `grading_policy references column slug(s)/glob(s) matching no columns in this gradebook: ${unknownPolicySlugs.join(", ")}`
+      );
+    }
+  }
+
   return {
     errors,
     warnings,
@@ -1425,6 +1588,7 @@ export interface GradebookSchemaRpcPlan {
     description?: string | null;
     expression_prefix?: string | null;
     final_grade_column?: string | null;
+    grading_policy?: Record<string, unknown> | null;
   } | null;
   columns_delete: number[];
   columns_create: Array<{
@@ -1438,6 +1602,10 @@ export interface GradebookSchemaRpcPlan {
     instructor_only: boolean;
     show_max_score: boolean;
     show_calculated_ranges: boolean;
+    scale: ColumnScaleV1 | null;
+    optional_for_completeness: boolean;
+    pin_order: number | null;
+    is_locked: boolean;
     dependencies: SlugDependencies | null;
   }>;
   columns_update: Array<{
@@ -1453,13 +1621,23 @@ export interface GradebookSchemaRpcPlan {
         | "render_expression"
         | "show_max_score"
         | "show_calculated_ranges"
+        | "scale"
+        | "optional_for_completeness"
+        | "pin_order"
+        | "is_locked"
       >
     >;
     dependencies?: SlugDependencies | null;
     visibility?: { released: boolean; instructor_only: boolean };
   }>;
   groups: {
-    desired: Array<{ id?: number; name: string; columns: string[] }>;
+    desired: Array<{
+      id?: number;
+      name: string;
+      columns: string[];
+      summary_column?: string | null;
+      collapsed_mode?: GroupCollapsedMode;
+    }>;
     delete: number[];
   } | null;
   topics: {
@@ -1530,6 +1708,10 @@ export function buildGradebookSchemaRpcPlan(
       instructor_only: instructorOnly,
       show_max_score: c.show_max_score ?? true,
       show_calculated_ranges: c.show_calculated_ranges ?? false,
+      scale: c.scale ?? null,
+      optional_for_completeness: c.optional_for_completeness ?? false,
+      pin_order: c.pin_order ?? null,
+      is_locked: c.is_locked ?? false,
       dependencies: preflight.dependencies[c.slug] ?? null
     };
   });
@@ -1544,7 +1726,11 @@ export function buildGradebookSchemaRpcPlan(
       "max_score",
       "render_expression",
       "show_max_score",
-      "show_calculated_ranges"
+      "show_calculated_ranges",
+      "scale",
+      "optional_for_completeness",
+      "pin_order",
+      "is_locked"
     ] as const) {
       if (upd.patch[field] !== undefined) (set as Record<string, unknown>)[field] = upd.patch[field];
     }
@@ -1577,7 +1763,7 @@ export function buildGradebookSchemaRpcPlan(
     }
   }
 
-  const groupIdByLower = new Map(current.groups.map((g) => [g.name.toLowerCase(), g.id]));
+  const currentGroupByLower = new Map(current.groups.map((g) => [g.name.toLowerCase(), g]));
   const topicIdByLower = new Map(current.topics.map((t) => [t.name.toLowerCase(), t.id]));
 
   return {
@@ -1591,8 +1777,26 @@ export function buildGradebookSchemaRpcPlan(
         ? null
         : {
             desired: desired.groups.map((g) => {
-              const id = groupIdByLower.get(g.name.toLowerCase());
-              return id === undefined ? { name: g.name, columns: g.columns } : { id, name: g.name, columns: g.columns };
+              const existingGroup = currentGroupByLower.get(g.name.toLowerCase());
+              const id = existingGroup?.id;
+              const summaryColumn =
+                g.summary_column !== undefined ? g.summary_column : (existingGroup?.summary_column_slug ?? null);
+              const collapsedMode =
+                g.collapsed_mode !== undefined ? g.collapsed_mode : (existingGroup?.collapsed_mode ?? "auto");
+              const entry: {
+                id?: number;
+                name: string;
+                columns: string[];
+                summary_column?: string | null;
+                collapsed_mode?: GroupCollapsedMode;
+              } = {
+                ...(id === undefined ? {} : { id }),
+                name: g.name,
+                columns: g.columns,
+                ...(summaryColumn !== null || g.summary_column !== undefined ? { summary_column: summaryColumn } : {}),
+                ...(collapsedMode !== "auto" || g.collapsed_mode !== undefined ? { collapsed_mode: collapsedMode } : {})
+              };
+              return entry;
             }),
             delete: plan.groups_changes.filter((g) => g.action === "delete").map((g) => g.id!)
           },

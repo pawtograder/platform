@@ -464,6 +464,7 @@ export async function processGradebookRowCalculation(
       student_id: string;
       column_slug: string;
       max_score: number;
+      optional_for_completeness: boolean;
     }
   >();
   setRowOverrideValues(
@@ -635,7 +636,10 @@ export async function processGradebookRowCalculation(
       score_override_note: (current?.score_override_note as string | null) ?? null,
       student_id,
       column_slug: slug,
-      max_score: maxScore
+      max_score: maxScore,
+      optional_for_completeness: Boolean(
+        (column as unknown as { optional_for_completeness?: boolean | null }).optional_for_completeness
+      )
     };
     rowOverrideMap.set(slug, valueForSlug);
   }
@@ -743,6 +747,7 @@ export async function processGradebookRowsCalculation(
         student_id: string;
         column_slug: string;
         max_score: number;
+        optional_for_completeness: boolean;
       }
     >();
     setRowOverrideValues(
@@ -931,7 +936,10 @@ export async function processGradebookRowsCalculation(
         score_override_note: (current?.score_override_note as string | null) ?? null,
         student_id,
         column_slug: slug,
-        max_score: maxScore
+        max_score: maxScore,
+        optional_for_completeness: Boolean(
+          (column as { optional_for_completeness?: boolean | null }).optional_for_completeness
+        )
       };
       studentOverrideMap.set(slug, valueForSlug);
     }

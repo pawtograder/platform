@@ -4733,26 +4733,32 @@ export type Database = {
       gradebook_column_groups: {
         Row: {
           class_id: number;
+          collapsed_mode: string;
           created_at: string;
           gradebook_id: number;
           id: number;
           name: string;
+          summary_column_id: number | null;
           updated_at: string;
         };
         Insert: {
           class_id: number;
+          collapsed_mode?: string;
           created_at?: string;
           gradebook_id: number;
           id?: number;
           name: string;
+          summary_column_id?: number | null;
           updated_at?: string;
         };
         Update: {
           class_id?: number;
+          collapsed_mode?: string;
           created_at?: string;
           gradebook_id?: number;
           id?: number;
           name?: string;
+          summary_column_id?: number | null;
           updated_at?: string;
         };
         Relationships: [
@@ -4762,6 +4768,13 @@ export type Database = {
             isOneToOne: false;
             referencedRelation: "gradebooks";
             referencedColumns: ["id", "class_id"];
+          },
+          {
+            foreignKeyName: "gradebook_column_groups_summary_column_fkey";
+            columns: ["summary_column_id", "gradebook_id"];
+            isOneToOne: false;
+            referencedRelation: "gradebook_columns";
+            referencedColumns: ["id", "gradebook_id"];
           }
         ];
       };
@@ -4887,10 +4900,14 @@ export type Database = {
           group_id: number | null;
           id: number;
           instructor_only: boolean;
+          is_locked: boolean;
           max_score: number | null;
           name: string;
+          optional_for_completeness: boolean;
+          pin_order: number | null;
           released: boolean;
           render_expression: string | null;
+          scale: Json | null;
           score_expression: string | null;
           show_calculated_ranges: boolean;
           show_max_score: boolean;
@@ -4910,10 +4927,14 @@ export type Database = {
           group_id?: number | null;
           id?: number;
           instructor_only?: boolean;
+          is_locked?: boolean;
           max_score?: number | null;
           name: string;
+          optional_for_completeness?: boolean;
+          pin_order?: number | null;
           released?: boolean;
           render_expression?: string | null;
+          scale?: Json | null;
           score_expression?: string | null;
           show_calculated_ranges?: boolean;
           show_max_score?: boolean;
@@ -4933,10 +4954,14 @@ export type Database = {
           group_id?: number | null;
           id?: number;
           instructor_only?: boolean;
+          is_locked?: boolean;
           max_score?: number | null;
           name?: string;
+          optional_for_completeness?: boolean;
+          pin_order?: number | null;
           released?: boolean;
           render_expression?: string | null;
+          scale?: Json | null;
           score_expression?: string | null;
           show_calculated_ranges?: boolean;
           show_max_score?: boolean;
@@ -5064,6 +5089,7 @@ export type Database = {
           description: string | null;
           expression_prefix: string | null;
           final_grade_column: number | null;
+          grading_policy: Json | null;
           id: number;
           name: string;
         };
@@ -5073,6 +5099,7 @@ export type Database = {
           description?: string | null;
           expression_prefix?: string | null;
           final_grade_column?: number | null;
+          grading_policy?: Json | null;
           id?: number;
           name: string;
         };
@@ -5082,6 +5109,7 @@ export type Database = {
           description?: string | null;
           expression_prefix?: string | null;
           final_grade_column?: number | null;
+          grading_policy?: Json | null;
           id?: number;
           name?: string;
         };
@@ -15417,10 +15445,14 @@ export type Database = {
           group_id: number | null;
           id: number;
           instructor_only: boolean;
+          is_locked: boolean;
           max_score: number | null;
           name: string;
+          optional_for_completeness: boolean;
+          pin_order: number | null;
           released: boolean;
           render_expression: string | null;
+          scale: Json | null;
           score_expression: string | null;
           show_calculated_ranges: boolean;
           show_max_score: boolean;
@@ -15449,10 +15481,14 @@ export type Database = {
           group_id: number | null;
           id: number;
           instructor_only: boolean;
+          is_locked: boolean;
           max_score: number | null;
           name: string;
+          optional_for_completeness: boolean;
+          pin_order: number | null;
           released: boolean;
           render_expression: string | null;
+          scale: Json | null;
           score_expression: string | null;
           show_calculated_ranges: boolean;
           show_max_score: boolean;
@@ -15515,6 +15551,23 @@ export type Database = {
       gradebook_common_prefix_length: {
         Args: { p_a: string; p_b: string };
         Returns: number;
+      };
+      gradebook_config_audit_history: {
+        Args: {
+          p_before?: string;
+          p_before_id?: number;
+          p_gradebook_id: number;
+          p_limit?: number;
+        };
+        Returns: {
+          actor_name: string | null;
+          created_at: string;
+          id: number;
+          new: Json | null;
+          old: Json | null;
+          table_name: string;
+          user_id: string | null;
+        }[];
       };
       gradebook_enable_column_groups: {
         Args: { p_class_id: number };

@@ -190,8 +190,13 @@ export function buildSchemaCommands(yargs: Argv): Argv {
           if ((diff.groups_changes?.length ?? 0) > 0) {
             logger.info(`Groups (${diff.groups_changes!.length}):`);
             for (const g of diff.groups_changes!) {
+              const extra: string[] = [];
+              const gMeta = g as { summary_column?: string | null; collapsed_mode?: string };
+              if (gMeta.summary_column) extra.push(`summary=${gMeta.summary_column}`);
+              if (gMeta.collapsed_mode && gMeta.collapsed_mode !== "auto") extra.push(`mode=${gMeta.collapsed_mode}`);
+              const suffix = extra.length > 0 ? ` [${extra.join(", ")}]` : "";
               logger.info(
-                `  ${g.action === "create" ? "+" : g.action === "delete" ? "-" : "~"} ${g.name} (${g.columns.length} cols)`
+                `  ${g.action === "create" ? "+" : g.action === "delete" ? "-" : "~"} ${g.name} (${g.columns.length} cols)${suffix}`
               );
             }
           }

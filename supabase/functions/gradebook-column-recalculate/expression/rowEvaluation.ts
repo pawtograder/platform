@@ -125,13 +125,19 @@ export function selectDependencyValue(
 /** The value a `gradebook_columns(...)` call yields for one stored cell. */
 export function gradebookColumnDependencyValue<T extends { score: number | null; score_override: number | null }>(
   studentRecord: T,
-  column: { slug: string; max_score: number | null } | undefined
-): Omit<T, "score"> & { score: number | null; max_score: number; column_slug: string } {
+  column: { slug: string; max_score: number | null; optional_for_completeness?: boolean | null } | undefined
+): Omit<T, "score"> & {
+  score: number | null;
+  max_score: number;
+  column_slug: string;
+  optional_for_completeness: boolean;
+} {
   return {
     ...studentRecord,
     score: studentRecord.score_override ?? studentRecord.score ?? null,
     max_score: column?.max_score ?? 0,
-    column_slug: column?.slug ?? "unknown"
+    column_slug: column?.slug ?? "unknown",
+    optional_for_completeness: column?.optional_for_completeness ?? false
   };
 }
 

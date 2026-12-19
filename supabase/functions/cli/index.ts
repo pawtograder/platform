@@ -24,8 +24,10 @@
  *     - flashcards.list
  *     - gradebook.info
  *     - gradebook.roster
+ *     - gradebook.history
  *     - gradebook.export (streaming)
  *     - gradebook.schema.export
+ *     - gradebook.policy.get / validate
  *     - gradebook.columns.list / get / validate_expression
  *     - gradebook.groups.list / auto_group_preview
  *     - gradebook.topics.list / suggest
@@ -50,8 +52,9 @@
  *     - assignments.delete
  *     - flashcards.copy
  *     - gradebook.update / features.set / schema.apply
- *     - gradebook.columns.create / update / delete / release / reorder / move / auto_layout / convert_missing
- *     - gradebook.groups.create / rename / delete / set_columns / auto_group
+ *     - gradebook.policy.set
+ *     - gradebook.columns.create / update / delete / release / set_locked / reorder / move / auto_layout / convert_missing
+ *     - gradebook.groups.create / update / rename / delete / set_columns / auto_group
  *     - gradebook.topics.create / rename / delete / set_attempt / set_standing / apply_suggestion
  *     - gradebook.cells.bulk_update
  *     - gradebook.recalc.trigger

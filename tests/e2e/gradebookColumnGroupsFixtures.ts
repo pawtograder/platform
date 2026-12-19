@@ -14,9 +14,10 @@
  * Scores are deterministic per (student index, column) so screenshots are stable run to run.
  */
 import type { Course } from "@/utils/supabase/DatabaseTypes";
+import type { TablesInsert } from "@/utils/supabase/SupabaseTypes";
 import { createClass, createUsersInClass, setCourseFeature, supabase, type TestingUser } from "./TestingUtils";
 
-type ColumnSpec = {
+export type ColumnSpec = {
   slug: string;
   name: string;
   max_score: number;
@@ -25,8 +26,13 @@ type ColumnSpec = {
   /** Slugs this computed column reads (stored in `dependencies.gradebook_columns`). */
   depends_on?: string[];
   instructor_only?: boolean;
-  /** Deterministic score for manual columns, or null for "no score". */
-  score?: (studentIndex: number) => number | null;
+  /**
+   * Deterministic score for manual columns: null records the item as missing, undefined leaves it
+   * blank (not graded yet).
+   */
+  score?: (studentIndex: number) => number | null | undefined;
+  /** Any other column fields (scale, render_expression, is_locked, pin_order, ...). */
+  fields?: Partial<TablesInsert<"gradebook_columns">>;
 };
 
 export const STUDENT_NAMES = [
@@ -38,7 +44,7 @@ export const STUDENT_NAMES = [
   "Farah Haddad"
 ];
 
-async function gradebookIdFor(class_id: number): Promise<number> {
+export async function gradebookIdFor(class_id: number): Promise<number> {
   const { data, error } = await supabase.from("classes").select("gradebook_id").eq("id", class_id).single();
   if (error || !data?.gradebook_id) throw new Error(`No gradebook for class ${class_id}: ${error?.message}`);
   return data.gradebook_id;
@@ -49,7 +55,7 @@ async function gradebookIdFor(class_id: number): Promise<number> {
  * manual scores on the private rows, then release the manual columns: releasing is what copies
  * the private scores to the rows students read. Instructor-only columns stay hidden.
  */
-async function insertColumns(
+export async function insertColumns(
   class_id: number,
   specs: ColumnSpec[],
   students: TestingUser[],
@@ -76,7 +82,8 @@ async function insertColumns(
         dependencies: deps ? { gradebook_columns: deps } : null,
         instructor_only: spec.score_expression ? (spec.instructor_only ?? false) : false,
         released: false,
-        sort_order: sortOrders?.[i] ?? i
+        sort_order: sortOrders?.[i] ?? i,
+        ...spec.fields
       })
       .select("id, created_at")
       .single();
@@ -105,6 +112,7 @@ async function insertColumns(
       const cell = cells?.find((c) => c.student_id === student.private_profile_id);
       if (!cell) throw new Error(`No private cell for ${spec.slug} / ${student.private_profile_id}`);
       const score = spec.score(index);
+      if (score === undefined) continue;
       updates.push({ id: cell.id, updates: { score, is_missing: score === null } });
     }
   }
@@ -196,10 +204,10 @@ export async function expectCalculatedCellsComplete(class_id: number, timeoutMs 
   }
 }
 
-async function createStaffAndStudents(course: Course, prefix: string) {
+export async function createStaffAndStudents(course: Course, prefix: string, names: readonly string[] = STUDENT_NAMES) {
   const users = await createUsersInClass([
     { name: `${prefix} Instructor`, role: "instructor", class_id: course.id, useMagicLink: true },
-    ...STUDENT_NAMES.map((name) => ({ name, role: "student" as const, class_id: course.id, useMagicLink: true }))
+    ...names.map((name) => ({ name, role: "student" as const, class_id: course.id, useMagicLink: true }))
   ]);
   return { instructor: users[0], students: users.slice(1) };
 }

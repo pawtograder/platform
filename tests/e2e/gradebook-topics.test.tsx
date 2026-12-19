@@ -14,6 +14,7 @@ import {
   GRADEBOOK_VIEWPORT,
   gradebookScreenshot,
   headerUnits,
+  headerUnitTitles,
   openColumnMenu,
   openInstructorGradebook,
   tableRegion,
@@ -44,7 +45,7 @@ test.describe("Gradebook topics (CS 2100-style course)", () => {
     await loginAsUser(page, fixture.instructor, fixture.course);
     await openInstructorGradebook(page, fixture.course.id);
     // Quiz sessions are the groups before any topic exists.
-    expect(await headerUnits(page)).toEqual(["4 Quiz 9/22...", "6 Quiz 10/15..."]);
+    expect(await headerUnitTitles(page)).toEqual(["Quiz 9/22 · 4 columns", "Quiz 10/15 · 6 columns"]);
     await gradebookScreenshot(page, "gradebook-topics-sessions-before");
 
     await page.getByRole("button", { name: "Suggest Topics" }).click();
@@ -92,7 +93,7 @@ test.describe("Gradebook topics (CS 2100-style course)", () => {
     await openInstructorGradebook(page, fixture.course.id);
     // Each topic sits where its standing column is; the session group keeps only the stray 2svm.
     expect(await headerUnits(page)).toEqual([
-      "1 Quiz 10/15...",
+      "Quiz 10/15",
       "Git",
       "Functions and Documentation",
       "Coupling, Cohesion, and Encapsulation",
@@ -132,7 +133,7 @@ test.describe("Gradebook topics (CS 2100-style course)", () => {
     await tableRegion(page).getByRole("button", { name: "Show groups" }).click();
     await waitForVirtualizerIdle(page);
     // Topics never change group membership.
-    expect(await headerUnits(page)).toEqual(["4 Quiz 9/22...", "6 Quiz 10/15..."]);
+    expect(await headerUnitTitles(page)).toEqual(["Quiz 9/22 · 4 columns", "Quiz 10/15 · 6 columns"]);
   });
 
   test("every instructor surface for topics", async ({ page }) => {
@@ -187,7 +188,7 @@ test.describe("Gradebook topics (CS 2100-style course)", () => {
     await page.goto(`/course/${fixture.course.id}/gradebook`);
     const region = page.getByRole("region", { name: "Student Gradebook" });
     await expect(region).toBeVisible({ timeout: 60_000 });
-    const cce = region.getByRole("button", { name: /Coupling, Cohesion, and Encapsulation\.\.\./ });
+    const cce = region.getByRole("button", { name: /^Coupling, Cohesion, and Encapsulation\s*\d+ attempts$/ });
     await expect(cce).toBeVisible();
     await expect(
       region.getByRole("article", { name: "Grade for Coupling, Cohesion, and Encapsulation Topic Max Score" })
