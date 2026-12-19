@@ -16,6 +16,7 @@ import {
 import {
   gradeTone,
   modifierBadge,
+  modifierSectionHeading,
   prescriptionKind,
   tierBadge,
   type StudentTriage
@@ -70,13 +71,13 @@ function Prescriptions({ tier }: { tier: TierEvaluation }) {
 }
 
 const FLAG_LABELS: [keyof GradingPolicyEvaluation["triageFlags"], string][] = [
-  ["baseTopUnreachable", "Base top unreachable"],
-  ["hasIndeterminate", "Indeterminate tier"],
-  ["modifierDependent", "Modifier-dependent"],
+  ["topUnreachable", "Cannot reach top grade"],
+  ["hasIndeterminate", "Unclear tier"],
+  ["bonusDependent", "Relies on bonus / rescue"],
   ["capped", "Capped"],
-  ["modifierForfeited", "Bonus forfeited"],
-  ["rescueAvailable", "Rescue eligible"],
-  ["hasMissingClosed", "Missing / closed blank"]
+  ["bonusMissed", "Bonus missed"],
+  ["rescueEligible", "Eligible for rescue"],
+  ["hasMissingClosed", "Missing work"]
 ];
 
 function PolicyBreakdown({
@@ -91,20 +92,24 @@ function PolicyBreakdown({
   const fallback = target
     ? evaluation.tiers.find((t) => t.index > target.index && t.status !== "unreachable" && t.status !== "indeterminate")
     : undefined;
-  const flags = FLAG_LABELS.filter(([key]) => evaluation.triageFlags[key]);
+  const topGrade = policy.tiers[0]?.grade;
+  const flags = FLAG_LABELS.filter(([key]) => evaluation.triageFlags[key]).map(
+    ([key, label]): [keyof GradingPolicyEvaluation["triageFlags"], string] => [
+      key,
+      key === "topUnreachable" && topGrade ? `Cannot reach ${topGrade}` : label
+    ]
+  );
   return (
     <VStack align="stretch" gap={2}>
       <SimpleGrid columns={{ base: 1, md: 3 }} gap={2}>
-        <MiniBox title={evaluation.headlineIndeterminate ? "Headline (confirmed)" : "Headline"}>
+        <MiniBox title={evaluation.headlineIndeterminate ? "Confirmed reachable" : "Highest reachable"}>
           <HStack gap={2} flexWrap="wrap">
             <TonePill tone={gradeTone(policy, evaluation.headlineGrade)} size="md">
               {evaluation.headlineGrade}
             </TonePill>
             <Text fontSize="xs" color="fg.muted">
-              {evaluation.headlineIndeterminate
-                ? `${evaluation.indeterminateAboveHeadline.join(", ")} indeterminate · `
-                : ""}
-              base {evaluation.baseHeadlineGrade} · earned so far {evaluation.earnedGrade}
+              {evaluation.headlineIndeterminate ? `${evaluation.indeterminateAboveHeadline.join(", ")} unclear · ` : ""}
+              without bonuses {evaluation.baseHeadlineGrade} · earned so far {evaluation.earnedGrade}
             </Text>
           </HStack>
           {flags.length > 0 && (
@@ -112,7 +117,7 @@ function PolicyBreakdown({
               {flags.map(([key, label]) => (
                 <TonePill
                   key={key}
-                  tone={key === "rescueAvailable" ? "bonus" : key === "hasIndeterminate" ? "neutral" : "warning"}
+                  tone={key === "rescueEligible" ? "bonus" : key === "hasIndeterminate" ? "neutral" : "warning"}
                   fontSize="2xs"
                 >
                   {label}
@@ -121,7 +126,7 @@ function PolicyBreakdown({
             </HStack>
           )}
         </MiniBox>
-        <MiniBox title="Modifiers">
+        <MiniBox title={modifierSectionHeading(policy.modifiers)}>
           {evaluation.modifiers.length === 0 ? (
             <Text color="fg.muted">None</Text>
           ) : (
@@ -154,7 +159,7 @@ function PolicyBreakdown({
         </MiniBox>
       </SimpleGrid>
       {fallback && (
-        <MiniBox title={`Next fallback: ${fallback.grade}`}>
+        <MiniBox title={`Next tier down: ${fallback.grade}`}>
           <Prescriptions tier={fallback} />
         </MiniBox>
       )}
@@ -198,9 +203,9 @@ function AttentionItems({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [controller, columns, studentId, scales, epoch]);
   const lists: [string, string[], "danger" | "warning"][] = [
-    ["Unmet / danger", danger, "danger"],
-    ["Follow-up / warning", warning, "warning"],
-    ["Missing or closed blank", missing, "danger"]
+    ["Unmet / needs work", danger, "danger"],
+    ["Needs follow-up", warning, "warning"],
+    ["Missing", missing, "danger"]
   ];
   return (
     <SimpleGrid columns={{ base: 1, md: 3 }} gap={2}>

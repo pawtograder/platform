@@ -326,9 +326,17 @@ const RetakeBudgetSchema = z.object({
   binding_from: z.string().datetime({ offset: true }).or(z.string().date()).optional()
 });
 
-export const INSTRUCTOR_POLICY_COLUMN_IDS = ["headline", "base", "earned", "target"] as const;
+export const INSTRUCTOR_POLICY_COLUMN_IDS = [
+  "highest_reachable",
+  "without_bonuses",
+  "earned_so_far",
+  "next_step"
+] as const;
 export type InstructorPolicyColumnId = (typeof INSTRUCTOR_POLICY_COLUMN_IDS)[number];
-export const DEFAULT_INSTRUCTOR_SUMMARY_COLUMNS: readonly InstructorPolicyColumnId[] = ["headline", "target"];
+export const DEFAULT_INSTRUCTOR_SUMMARY_COLUMNS: readonly InstructorPolicyColumnId[] = [
+  "highest_reachable",
+  "next_step"
+];
 
 export const GradebookInstructorDisplayV1Schema = z.object({
   /** How categorical scale cells render in the instructor table. Default `"pill"`. */
@@ -341,7 +349,7 @@ export const GradebookInstructorDisplayV1Schema = z.object({
   show_header_distributions: z.boolean().optional(),
   /**
    * Policy standing summary columns shown frozen next to Student Name in the instructor table.
-   * Default `["headline", "target"]`; pass `[]` to hide all synthetic policy columns.
+   * Default `["highest_reachable", "next_step"]`; pass `[]` to hide all synthetic policy columns.
    */
   summary_columns: z.array(z.enum(INSTRUCTOR_POLICY_COLUMN_IDS)).optional()
 });
@@ -384,14 +392,14 @@ export function resolveStudentDisplay(policy: GradebookGradingPolicyV1 | null | 
 }
 
 export const BUILTIN_TRIAGE_FILTER_IDS = [
-  "base_top_unreachable",
-  "modifier_dependent",
+  "cannot_reach_top",
+  "relies_on_bonus",
   "capped",
-  "bonus_forfeited",
+  "bonus_missed",
   "rescue_eligible",
-  "danger",
-  "warning",
-  "missing_closed"
+  "has_unmet",
+  "needs_followup",
+  "missing_work"
 ] as const;
 export type BuiltinTriageFilterId = (typeof BUILTIN_TRIAGE_FILTER_IDS)[number];
 
@@ -401,6 +409,20 @@ const TriageBuiltinFilterSchema = z.object({
   label: nonBlank.optional(),
   enabled: z.boolean().optional()
 });
+
+const TriageCannotReachFilterSchema = z
+  .object({
+    kind: z.literal("cannot_reach"),
+    id: nonBlank,
+    label: nonBlank.optional(),
+    grade: nonBlank,
+    enabled: z.boolean().optional()
+  })
+  .superRefine((filter, ctx) => {
+    if (filter.id === "all") {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["id"], message: '"all" is reserved' });
+    }
+  });
 
 const TriageColumnConditionSchema = z.union([
   z.object({ op: z.enum([">=", "<=", "==", ">", "<"]), value: finiteNumber }).strict(),
@@ -444,8 +466,8 @@ const TriageGradeThresholdFilterSchema = z
     kind: z.enum(["grade_at_most", "grade_at_least"]),
     id: nonBlank,
     label: nonBlank,
-    /** Which evaluated grade to compare. Default `"headline"`. */
-    metric: z.enum(["headline", "base", "earned"]).optional(),
+    /** Which evaluated grade to compare. Default `"highest_reachable"`. */
+    metric: z.enum(["highest_reachable", "without_bonuses", "earned_so_far"]).optional(),
     grade: nonBlank,
     enabled: z.boolean().optional()
   })
@@ -472,6 +494,7 @@ const TriageModifierStateFilterSchema = z
 
 export const GradebookTriageFilterV1Schema = z.union([
   TriageBuiltinFilterSchema,
+  TriageCannotReachFilterSchema,
   TriageColumnCountFilterSchema,
   TriageGradeThresholdFilterSchema,
   TriageModifierStateFilterSchema
@@ -563,6 +586,13 @@ export const GradebookGradingPolicyV1Schema = z
         ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["triage_filters", i, "id"], message: "duplicate id" });
       }
       triageIds.add(filter.id);
+      if (filter.kind === "cannot_reach" && !grades.has(filter.grade)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["triage_filters", i, "grade"],
+          message: `"${filter.grade}" is not a tier grade`
+        });
+      }
       if (
         (filter.kind === "grade_at_most" || filter.kind === "grade_at_least") &&
         !grades.has(filter.grade) &&
@@ -704,20 +734,20 @@ export type ResolvedModifier = {
 };
 
 export type GradingPolicyTriageFlags = {
-  /** The top tier is out of reach without any lifting modifier. */
-  baseTopUnreachable: boolean;
-  /** The headline grade differs from the grade without lifting modifiers. */
-  modifierDependent: boolean;
-  /** A cap lowers the headline grade. */
+  /** The top tier cannot be reached, even with bonuses or rescues. */
+  topUnreachable: boolean;
+  /** The highest reachable grade relies on a bonus or rescue. */
+  bonusDependent: boolean;
+  /** A cap lowers the highest reachable grade. */
   capped: boolean;
-  /** A lifting modifier is forfeited. */
-  modifierForfeited: boolean;
-  hasDanger: boolean;
-  hasWarning: boolean;
+  /** A bonus or rescue was missed/forfeited. */
+  bonusMissed: boolean;
+  hasUnmet: boolean;
+  needsFollowup: boolean;
   /** A column the ladder reads is closed with no score, or marked missing. */
   hasMissingClosed: boolean;
   /** A rescue the student is eligible for is still open and would lift a failed item. */
-  rescueAvailable: boolean;
+  rescueEligible: boolean;
   /** At least one uncapped tier could not be proven reachable or unreachable. */
   hasIndeterminate: boolean;
 };
@@ -3176,7 +3206,6 @@ function evaluateStudentPolicy(
     .filter((t) => t.status === "indeterminate" && (headlineIndex === -1 || t.index < headlineIndex))
     .map((t) => t.grade);
   const headlineIndeterminate = indeterminateAboveHeadline.length > 0;
-  const baseTopIndeterminate = !capped(0) && !base.tiers[0].direct && tierIsIndeterminate(base.tiers[0]);
   const baseIndeterminateAboveOrAtHeadline =
     headlineIndex !== -1 &&
     base.tiers.some((t, idx) => !capped(idx) && idx <= headlineIndex && !t.direct && tierIsIndeterminate(t));
@@ -3186,24 +3215,24 @@ function evaluateStudentPolicy(
   const allSlugsRead = new Set(projection.tiers.flatMap((t) => t.requirements.flatMap((r) => r.missingClosed)));
   const liftingKinds = new Set(["bonus_step", "bonus_dimension", "rescue"]);
   const triageFlags: GradingPolicyTriageFlags = {
-    baseTopUnreachable: capped(0) || (!base.tiers[0].direct && !baseTopIndeterminate),
-    modifierDependent: headlineIndex !== baseIndex && !baseIndeterminateAboveOrAtHeadline,
+    topUnreachable: tiers[0]?.status === "unreachable",
+    bonusDependent: headlineIndex !== baseIndex && !baseIndeterminateAboveOrAtHeadline,
     capped: projection.steppedIndex !== -1 && capIndex > projection.steppedIndex,
-    modifierForfeited: resolved.some((r) => liftingKinds.has(r.kind) && r.state === "forfeited" && r.applicable),
-    hasDanger: false,
-    hasWarning: false,
+    bonusMissed: resolved.some((r) => liftingKinds.has(r.kind) && r.state === "forfeited" && r.applicable),
+    hasUnmet: false,
+    needsFollowup: false,
     hasMissingClosed: allSlugsRead.size > 0,
-    rescueAvailable: resolved.some((r) => r.kind === "rescue" && r.state === "available" && r.applicable && r.eligible),
+    rescueEligible: resolved.some((r) => r.kind === "rescue" && r.state === "available" && r.applicable && r.eligible),
     hasIndeterminate: tiers.some((t) => t.status === "indeterminate") || baseHasIndeterminate
   };
-  triageFlags.hasDanger =
+  triageFlags.hasUnmet =
     (headlineIndex === -1 && !headlineIndeterminate) ||
     triageFlags.capped ||
     triageFlags.hasMissingClosed ||
     (headlineTier?.prescriptions.some((p) => p.tone === "danger") ?? false);
-  triageFlags.hasWarning =
+  triageFlags.needsFollowup =
     (headlineTier?.prescriptions.some((p) => p.tone === "warning") ?? false) ||
-    (triageFlags.modifierDependent &&
+    (triageFlags.bonusDependent &&
       resolved.some((r) => r.applied && r.state === "available" && liftingKinds.has(r.kind)));
 
   return {

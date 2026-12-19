@@ -2,24 +2,31 @@
 
 import { TonePill } from "@/components/gradebook/TonePill";
 import type { ProjectionMode } from "@/lib/gradebookGradingPolicy";
-import { modifierBadge, nextModifierState, TONE_PALETTE } from "@/lib/gradebookPolicyDisplay";
+import {
+  modifierBadge,
+  modifierSectionHeading,
+  nextModifierState,
+  projectionAssumeLabel,
+  TONE_PALETTE
+} from "@/lib/gradebookPolicyDisplay";
 import { Box, Button, chakra, Flex, Heading, HStack, Text, VStack } from "@chakra-ui/react";
 import { LuRotateCcw } from "react-icons/lu";
 import { useStudentGradebook } from "./studentGradebookContext";
 
-const MODES: { id: ProjectionMode; label: string; hint: string }[] = [
-  { id: "assume_available", label: "Assume available", hint: "Count bonuses and rescues you can still earn" },
-  { id: "base_only", label: "Earned only", hint: "Count bonuses and rescues you have already earned" }
-];
-
 /** Two-option segmented control, as pressed toggle buttons. */
 export function ProjectionToggle({
   value,
-  onChange
+  onChange,
+  assumeLabel = "Include open"
 }: {
   value: ProjectionMode;
   onChange: (mode: ProjectionMode) => void;
+  assumeLabel?: string;
 }) {
+  const modes: { id: ProjectionMode; label: string; hint: string }[] = [
+    { id: "assume_available", label: assumeLabel, hint: "Count bonuses and rescues you can still earn" },
+    { id: "base_only", label: "Earned only", hint: "Count bonuses and rescues you have already earned" }
+  ];
   return (
     <HStack
       role="group"
@@ -31,7 +38,7 @@ export function ProjectionToggle({
       borderColor="border.muted"
       borderRadius="md"
     >
-      {MODES.map((m) => {
+      {modes.map((m) => {
         const active = value === m.id;
         return (
           <Button
@@ -91,10 +98,14 @@ export function StudentModifiersBar() {
           <chakra.span aria-hidden="true" color={`${TONE_PALETTE.bonus}.fg`} mr={1}>
             ✦
           </chakra.span>
-          Bonuses, rescues &amp; caps
+          {modifierSectionHeading(policy.modifiers)}
         </Heading>
         <HStack gap={2}>
-          <ProjectionToggle value={projectionMode} onChange={setProjectionMode} />
+          <ProjectionToggle
+            value={projectionMode}
+            onChange={setProjectionMode}
+            assumeLabel={projectionAssumeLabel(policy.modifiers)}
+          />
           <ResetSimulationButton />
         </HStack>
       </Flex>
@@ -151,7 +162,7 @@ export function StudentModifiersBar() {
                     h="auto"
                     minW={0}
                     onClick={() => cycleModifier(m.id)}
-                    aria-label={`${m.label}: ${badge.label}${simulated ? " (simulated)" : ""}. Simulate ${nextModifierState(m.state)}`}
+                    aria-label={`${m.label}: ${badge.label}${simulated ? " (simulated)" : ""}. Simulate ${nextModifierState(m.state) === "forfeited" ? "missed" : nextModifierState(m.state)}`}
                     title="Click to simulate the next state"
                   >
                     {pill}

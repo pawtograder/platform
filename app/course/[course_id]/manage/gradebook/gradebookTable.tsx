@@ -38,6 +38,7 @@ import {
   type InstructorPolicyColumnId
 } from "@/lib/gradebookGradingPolicy";
 import {
+  cannotReachFiltersFor,
   cleanGroupName,
   collapsedRollupFor,
   distributionText,
@@ -3393,7 +3394,7 @@ export default function GradebookTable() {
       return gradebookScoreFilterMatches(filterValue, gradebookScoreToFilterRawString(fv));
     };
 
-    // Configurable policy standing columns (Headline, Base, Earned so far, Target), frozen right of Student Name.
+    // Configurable policy standing columns (Highest reachable, Without bonuses, Earned so far, Next step), frozen right of Student Name.
     if (gradingPolicy) {
       policySummaryColIds.forEach((kind) => {
         cols.push({
@@ -3404,14 +3405,14 @@ export default function GradebookTable() {
             if (obf && onlyFor !== row.id) return null;
             const ev = triageRef.current.get(row.id)?.evaluation;
             if (!ev) return null;
-            if (kind === "headline") return ev.headlineGrade;
-            if (kind === "base") return ev.baseHeadlineGrade;
-            if (kind === "earned") return ev.earnedGrade;
+            if (kind === "highest_reachable") return ev.headlineGrade;
+            if (kind === "without_bonuses") return ev.baseHeadlineGrade;
+            if (kind === "earned_so_far") return ev.earnedGrade;
             return policyTargetSummary(gradingPolicy, ev).filterText;
           },
           sortingFn: (rowA, rowB, columnId) => {
             const { isObfuscated: obf, onlyShowGradesFor: onlyFor } = gradeVisibilityRef.current;
-            if (kind === "target") {
+            if (kind === "next_step") {
               const evA =
                 obf && onlyFor !== rowA.original.id ? undefined : triageRef.current.get(rowA.original.id)?.evaluation;
               const evB =
@@ -3756,7 +3757,7 @@ export default function GradebookTable() {
   const [policyDialogOpen, setPolicyDialogOpen] = useState(false);
   const [policyDialogTab, setPolicyDialogTab] = useState<GradingPolicyDialogTab>("policy");
   const activeTriageFilters = useMemo(
-    () => triageFiltersFor(gradingPolicy, gradebookColumns),
+    () => [...triageFiltersFor(gradingPolicy, gradebookColumns), ...cannotReachFiltersFor(gradingPolicy)],
     [gradingPolicy, gradebookColumns]
   );
   const triageFilter: TriageFilterId =
@@ -3864,10 +3865,10 @@ export default function GradebookTable() {
     (colId: string): number => {
       const committed = columnWidths[colId];
       if (committed !== undefined) return committed;
-      if (colId === `${POLICY_COL_PREFIX}target`) return 220;
-      if (colId === `${POLICY_COL_PREFIX}headline`) return 120;
-      if (colId === `${POLICY_COL_PREFIX}base`) return 100;
-      if (colId === `${POLICY_COL_PREFIX}earned`) return 130;
+      if (colId === `${POLICY_COL_PREFIX}next_step`) return 220;
+      if (colId === `${POLICY_COL_PREFIX}highest_reachable`) return 130;
+      if (colId === `${POLICY_COL_PREFIX}without_bonuses`) return 125;
+      if (colId === `${POLICY_COL_PREFIX}earned_so_far`) return 130;
       const meta = collapsedMetaByColId.get(colId);
       if (meta?.rollupKind) return ROLLUP_COL_WIDTH;
       if (meta?.displayColumnId != null) {

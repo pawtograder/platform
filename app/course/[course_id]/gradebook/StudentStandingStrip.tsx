@@ -116,15 +116,15 @@ export function StudentStandingStrip() {
         <KpiCard
           key="headline"
           block
-          label={uncertain ? "Best confirmed" : finished ? "Current standing" : "Highest reachable"}
+          label={uncertain ? "Confirmed reachable" : finished ? "Current standing" : "Highest reachable"}
           tag={
             uncertain ? (
               <TonePill tone="neutral" fontSize="2xs" px={1.5}>
-                {higherGrades.length === 1 ? `${higherGrades[0]} indeterminate` : "Higher tier indeterminate"}
+                {higherGrades.length === 1 ? `${higherGrades[0]} unclear` : "Higher tier unclear"}
               </TonePill>
             ) : withBonus ? (
               <TonePill tone="bonus" fontSize="2xs" px={1.5}>
-                ✦ w/ bonus
+                ✦ with bonus
               </TonePill>
             ) : undefined
           }
@@ -134,8 +134,8 @@ export function StudentStandingStrip() {
               : finished
                 ? "Based on graded work so far; subject to course policies"
                 : projectionMode === "assume_available"
-                  ? "Assumes available bonuses and rescues are done"
-                  : "Without bonuses or rescues still open"
+                  ? "Includes open bonuses and rescues you can still earn"
+                  : "Without open bonuses or rescues"
           }
         >
           <TonePill tone={gradeTone(policy, headline)} size="lg" data-testid="standing-headline">
@@ -143,12 +143,12 @@ export function StudentStandingStrip() {
           </TonePill>
           {uncappedGrade && uncappedGrade !== headline && (
             <Text as="span" fontSize="xs" fontWeight="semibold" color={GRADEBOOK_WARNING_COLOR}>
-              cap from {uncappedGrade}
+              capped from {uncappedGrade}
             </Text>
           )}
           {withBonus && (
             <Text as="span" fontSize="xs" fontWeight="semibold" color={`${TONE_PALETTE.bonus}.fg`}>
-              base {evaluation.baseHeadlineGrade}
+              {evaluation.baseHeadlineGrade} without bonus
             </Text>
           )}
         </KpiCard>
@@ -175,7 +175,7 @@ export function StudentStandingStrip() {
         <KpiCard
           key="floor"
           block
-          label={bands ? "Band" : "Earned so far"}
+          label={bands ? "Current band" : "Earned so far"}
           sub={bands ? bandDetail : "Based on graded work so far"}
         >
           <VStack align="stretch" gap={1.5} w="100%">

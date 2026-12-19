@@ -6,6 +6,7 @@ import { resolveStudentDisplay, type Prescription } from "@/lib/gradebookGrading
 import {
   gradeTone,
   prescriptionKind,
+  projectionAssumeLabel,
   tierBadge,
   TONE_PALETTE,
   type PrescriptionKind
@@ -123,7 +124,9 @@ export function StudentGradeLadder() {
             fontWeight="normal"
             color="fg.muted"
           >
-            <Text as="span">{projectionMode === "assume_available" ? "Assume available" : "Earned only"}</Text>
+            <Text as="span">
+              {projectionMode === "assume_available" ? projectionAssumeLabel(policy.modifiers) : "Earned only"}
+            </Text>
             <Text as="span" aria-hidden="true">
               ·
             </Text>

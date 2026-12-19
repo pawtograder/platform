@@ -9,6 +9,7 @@ import {
   type GradebookGradingPolicyV1
 } from "@/lib/gradebookGradingPolicy";
 import {
+  cannotReachFiltersFor,
   policyValuesFrom,
   scaleForColumn,
   triageFiltersFor,
@@ -17,7 +18,7 @@ import {
   type TriageFilterId
 } from "@/lib/gradebookPolicyDisplay";
 import type { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
-import { Button, chakra, HStack, Icon, Text } from "@chakra-ui/react";
+import { Button, chakra, HStack, Icon, NativeSelect, Text } from "@chakra-ui/react";
 import { useMemo } from "react";
 import { LuSlidersHorizontal } from "react-icons/lu";
 
@@ -161,6 +162,8 @@ export function InstructorTriageBar({
   onConfigure?: () => void;
 }) {
   const filters = triageFiltersFor(policy !== undefined ? policy : hasPolicy, columns);
+  const cannotReachFilters = policy ? cannotReachFiltersFor(policy) : [];
+  const activeCannotReach = cannotReachFilters.some((f) => f.id === active) ? active : "";
   const all = [...triage.values()];
   return (
     <HStack role="group" aria-label="Triage filters" gap={1.5} flexWrap="wrap" py={2} px={2}>
@@ -188,6 +191,31 @@ export function InstructorTriageBar({
           </Button>
         );
       })}
+      {cannotReachFilters.length > 0 && (
+        <NativeSelect.Root size="xs" w="auto" maxW="240px">
+          <NativeSelect.Field
+            aria-label="Filter by unreachable grade tier"
+            data-triage-cannot-reach=""
+            value={activeCannotReach}
+            borderRadius="full"
+            borderColor={activeCannotReach ? "blue.solid" : undefined}
+            bg={activeCannotReach ? "blue.subtle" : undefined}
+            fontWeight={activeCannotReach ? "semibold" : undefined}
+            onChange={(e) => onChange(e.target.value ? (e.target.value as TriageFilterId) : "all")}
+          >
+            <option value="">Cannot reach tier…</option>
+            {cannotReachFilters.map((f) => {
+              const count = all.filter(f.test).length;
+              return (
+                <option key={f.id} value={f.id}>
+                  {f.label} ({count})
+                </option>
+              );
+            })}
+          </NativeSelect.Field>
+          <NativeSelect.Indicator />
+        </NativeSelect.Root>
+      )}
       {onConfigure && (
         <Button
           size="2xs"

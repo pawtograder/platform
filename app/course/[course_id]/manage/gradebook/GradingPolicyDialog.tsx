@@ -21,7 +21,7 @@ import {
   type GradebookTriageFilterV1,
   type InstructorPolicyColumnId
 } from "@/lib/gradebookGradingPolicy";
-import { defaultTriageFilterSpecs, policyColumnsFrom, TRIAGE_FILTERS } from "@/lib/gradebookPolicyDisplay";
+import { builtinTriageLabel, defaultTriageFilterSpecs, policyColumnsFrom } from "@/lib/gradebookPolicyDisplay";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import {
   Box,
@@ -47,24 +47,23 @@ const TEMPLATES: { id: string; label: string; build: () => GradebookGradingPolic
   { id: "cs2100", label: "CS 2100 Thresholds + Lecture Bump Template", build: createCS2100PolicyTemplate }
 ];
 
-const BUILTIN_LABELS = new Map<string, string>(TRIAGE_FILTERS.map((f) => [f.id, f.label]));
 const TriageFilterArraySchema = z.array(GradebookTriageFilterV1Schema);
 
 const SUMMARY_COLUMN_META: Record<InstructorPolicyColumnId, { label: string; description: string }> = {
-  headline: {
-    label: "Headline grade",
+  highest_reachable: {
+    label: "Highest reachable",
     description: "Highest reachable letter (or current standing once closed), with bonus/cap indicators."
   },
-  base: {
-    label: "Base grade",
+  without_bonuses: {
+    label: "Without bonuses",
     description: "Highest reachable letter without open bonuses or rescues."
   },
-  earned: {
-    label: "Earned so far / band",
+  earned_so_far: {
+    label: "Earned so far",
     description: "Standing from graded work alone (includes band name when configured)."
   },
-  target: {
-    label: "Target / next step",
+  next_step: {
+    label: "Next step",
     description: "Target tier status and next actionable requirement (click any cell to open the student inspector)."
   }
 };
@@ -225,7 +224,7 @@ export function GradingPolicyDialog({
     });
   };
 
-  const appendCustomFilter = (kind: "column_count" | "grade_at_most" | "modifier_state") => {
+  const appendCustomFilter = (kind: "column_count" | "grade_at_most" | "cannot_reach" | "modifier_state") => {
     applyPolicyUpdate((p) => {
       const current = [...(p.triage_filters ?? defaultTriageFilterSpecs(p))];
       const existingIds = new Set(current.map((f) => f.id));
@@ -245,13 +244,21 @@ export function GradingPolicyDialog({
           when: { status: "missing" },
           min_count: 2
         });
+      } else if (kind === "cannot_reach") {
+        const targetTier = p.tiers[Math.min(p.tiers.length - 1, Math.floor(p.tiers.length / 2))]?.grade ?? "C";
+        current.push({
+          kind: "cannot_reach",
+          id: uniqueId(`cannot-reach-${targetTier.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`),
+          label: `Cannot reach ${targetTier}`,
+          grade: targetTier
+        });
       } else if (kind === "grade_at_most") {
         const midTier = p.tiers[Math.min(p.tiers.length - 1, Math.floor(p.tiers.length / 2))]?.grade ?? "C";
         current.push({
           kind: "grade_at_most",
-          id: uniqueId("projected-at-risk"),
-          label: `Projected ${midTier} or below`,
-          metric: "headline",
+          id: uniqueId("highest-at-risk"),
+          label: `Highest reachable ${midTier} or below`,
+          metric: "highest_reachable",
           grade: midTier
         });
       } else if (p.modifiers.length > 0) {
@@ -354,8 +361,8 @@ export function GradingPolicyDialog({
                                   }))
                                 }
                               >
-                                <option value="assume_available">Assume available bonuses/rescues</option>
-                                <option value="base_only">Earned only (base + upside)</option>
+                                <option value="assume_available">Include open bonuses &amp; rescues</option>
+                                <option value="base_only">Earned only (without open bonuses)</option>
                               </NativeSelect.Field>
                               <NativeSelect.Indicator />
                             </NativeSelect.Root>
@@ -643,9 +650,10 @@ export function GradingPolicyDialog({
                 <Tabs.Content value="triage">
                   <VStack align="stretch" gap={3}>
                     <Text fontSize="sm" color="fg.muted">
-                      Leave empty to derive triage chips automatically from your policy modifiers and column scales, or
-                      customize built-in chips and add custom JSON predicates (<code>column_count</code>,{" "}
-                      <code>grade_at_most</code>, <code>grade_at_least</code>, <code>modifier_state</code>). Stored in{" "}
+                      Leave empty to derive triage chips automatically from your policy bonuses, rescues, caps, and
+                      column scales, or customize built-in chips and add custom JSON predicates (
+                      <code>column_count</code>, <code>cannot_reach</code>, <code>grade_at_most</code>,{" "}
+                      <code>grade_at_least</code>, <code>modifier_state</code>). Stored in{" "}
                       <code>grading_policy.triage_filters</code>.
                     </Text>
                     {!validPolicy ? (
@@ -685,7 +693,7 @@ export function GradingPolicyDialog({
                               >
                                 <Checkbox.HiddenInput />
                                 <Checkbox.Control />
-                                <Checkbox.Label fontSize="xs">{BUILTIN_LABELS.get(id) ?? id}</Checkbox.Label>
+                                <Checkbox.Label fontSize="xs">{builtinTriageLabel(id, validPolicy)}</Checkbox.Label>
                               </Checkbox.Root>
                             ))}
                           </HStack>
@@ -698,12 +706,15 @@ export function GradingPolicyDialog({
                           <Button size="xs" variant="outline" onClick={() => appendCustomFilter("column_count")}>
                             + Column count
                           </Button>
+                          <Button size="xs" variant="outline" onClick={() => appendCustomFilter("cannot_reach")}>
+                            + Cannot reach tier
+                          </Button>
                           <Button size="xs" variant="outline" onClick={() => appendCustomFilter("grade_at_most")}>
                             + Grade threshold
                           </Button>
                           {validPolicy.modifiers.length > 0 && (
                             <Button size="xs" variant="outline" onClick={() => appendCustomFilter("modifier_state")}>
-                              + Modifier state
+                              + Bonus / cap state
                             </Button>
                           )}
                         </HStack>

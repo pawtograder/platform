@@ -236,7 +236,7 @@ export function tierBadge(tier: TierEvaluation, evaluation: GradingPolicyEvaluat
   if (tier.status === "locked_in") return { label: "✓ Criteria met", tone: "success" };
   if (tier.status === "indeterminate") {
     const hasUnknown = tier.requirements.some((r) => r.unknownSlugs?.length);
-    return { label: hasUnknown ? "Evidence unavailable" : "Indeterminate", tone: "neutral" };
+    return { label: hasUnknown ? "Missing data" : "Unclear", tone: "neutral" };
   }
   if (tier.status === "unreachable") {
     return tier.blockedBy === "cap" ? { label: "Capped", tone: "warning" } : { label: "Unreachable", tone: "danger" };
@@ -244,7 +244,7 @@ export function tierBadge(tier: TierEvaluation, evaluation: GradingPolicyEvaluat
   if (tier.status === "reachable_via_modifier") {
     const kinds = tier.via.map((id) => evaluation.modifiers.find((m) => m.id === id)?.kind);
     const allRescues = kinds.length > 0 && kinds.every((k) => k === "rescue");
-    return { label: allRescues ? "✦ Via rescue" : "✦ Via bonus", tone: "bonus" };
+    return { label: allRescues ? "✦ With rescue" : "✦ With bonus", tone: "bonus" };
   }
   if (tier.isHeadline) {
     return {
@@ -252,7 +252,7 @@ export function tierBadge(tier: TierEvaluation, evaluation: GradingPolicyEvaluat
       tone: "info"
     };
   }
-  return { label: "Achievable", tone: "neutral" };
+  return { label: "Reachable", tone: "neutral" };
 }
 
 /** Prescription tones as the ladder's chip kinds. */
@@ -283,11 +283,36 @@ export function gradeTone(policy: GradebookGradingPolicyV1, grade: string): Scal
 }
 
 export const INSTRUCTOR_POLICY_COLUMN_LABELS: Record<InstructorPolicyColumnId, string> = {
-  headline: "Headline",
-  base: "Base",
-  earned: "Earned so far",
-  target: "Target"
+  highest_reachable: "Highest reachable",
+  without_bonuses: "Without bonuses",
+  earned_so_far: "Earned so far",
+  next_step: "Next step"
 };
+
+/** Natural heading for the modifiers section based on the modifier kinds a policy defines. */
+export function modifierSectionHeading(modifiers: readonly { kind: string }[]): string {
+  const parts: string[] = [];
+  if (modifiers.some((m) => m.kind === "bonus_step" || m.kind === "bonus_dimension")) parts.push("bonuses");
+  if (modifiers.some((m) => m.kind === "rescue")) parts.push("rescues");
+  if (modifiers.some((m) => m.kind === "cap")) parts.push("caps");
+  if (parts.length === 0) return "Bonuses & adjustments";
+  const joined =
+    parts.length === 1
+      ? parts[0]
+      : parts.length === 2
+        ? `${parts[0]} & ${parts[1]}`
+        : `${parts.slice(0, -1).join(", ")} & ${parts[parts.length - 1]}`;
+  return joined.charAt(0).toUpperCase() + joined.slice(1);
+}
+
+/** Concise label for the "assume available" projection toggle tailored to the policy's lifting modifiers. */
+export function projectionAssumeLabel(modifiers: readonly { kind: string }[]): string {
+  const hasBonus = modifiers.some((m) => m.kind === "bonus_step" || m.kind === "bonus_dimension");
+  const hasRescue = modifiers.some((m) => m.kind === "rescue");
+  if (hasBonus && !hasRescue) return "Include open bonuses";
+  if (hasRescue && !hasBonus) return "Include open rescues";
+  return "Include open";
+}
 
 /**
  * Numeric rank for sorting policy letter grades in ladder order (best tier highest, fallback 0,
@@ -379,11 +404,11 @@ export function modifierBadge(
   definition?: GradebookModifierV1
 ): Badge {
   if (modifier.kind === "cap") {
-    if (modifier.triggered) return { label: "Active cap", tone: "warning" };
+    if (modifier.triggered) return { label: "Cap active", tone: "warning" };
     const left = modifier.stepsUntilTriggered;
     const warnWithin = definition?.kind === "cap" ? (definition.warn_within ?? 1) : 1;
     if (modifier.state === "available" && left !== undefined && left <= warnWithin) {
-      return { label: left === 0 ? "At the limit" : `${left} left before cap`, tone: "warning" };
+      return { label: left === 0 ? "At limit" : `${left} left before cap`, tone: "warning" };
     }
     return { label: "Clear", tone: "success" };
   }
@@ -392,9 +417,9 @@ export function modifierBadge(
     if (!modifier.eligible) return { label: "Not eligible", tone: "neutral" };
   }
   if (modifier.state === "earned") return { label: "✓ Earned", tone: "success" };
-  if (modifier.state === "forfeited") return { label: "✗ Forfeited", tone: "danger" };
+  if (modifier.state === "forfeited") return { label: "✗ Missed", tone: "danger" };
   return projectionMode === "assume_available"
-    ? { label: "✦ Assumed if done", tone: "bonus" }
+    ? { label: "✦ Assumed", tone: "bonus" }
     : { label: "Available", tone: "bonus" };
 }
 
@@ -531,51 +556,84 @@ export type TriageFilter = {
 export const TRIAGE_FILTERS: TriageFilter[] = [
   { id: "all", label: "All", needsPolicy: false, test: () => true },
   {
-    id: "base_top_unreachable",
-    label: "Base top unreachable",
+    id: "cannot_reach_top",
+    label: "Cannot reach top grade",
     needsPolicy: true,
-    test: (t) => !!t.evaluation?.triageFlags.baseTopUnreachable
+    test: (t) => !!t.evaluation?.triageFlags.topUnreachable
   },
   {
-    id: "modifier_dependent",
-    label: "Modifier-dependent",
+    id: "relies_on_bonus",
+    label: "Relies on bonus / rescue",
     needsPolicy: true,
-    test: (t) => !!t.evaluation?.triageFlags.modifierDependent
+    test: (t) => !!t.evaluation?.triageFlags.bonusDependent
   },
   { id: "capped", label: "Capped", needsPolicy: true, test: (t) => !!t.evaluation?.triageFlags.capped },
   {
-    id: "bonus_forfeited",
-    label: "Bonus forfeited",
+    id: "bonus_missed",
+    label: "Bonus missed",
     needsPolicy: true,
-    test: (t) => !!t.evaluation?.triageFlags.modifierForfeited
+    test: (t) => !!t.evaluation?.triageFlags.bonusMissed
   },
   {
     id: "rescue_eligible",
-    label: "Rescue eligible",
+    label: "Eligible for rescue",
     needsPolicy: true,
-    test: (t) => !!t.evaluation?.triageFlags.rescueAvailable
+    test: (t) => !!t.evaluation?.triageFlags.rescueEligible
   },
   {
-    id: "danger",
-    label: "Has unmet / danger",
+    id: "has_unmet",
+    label: "Has unmet item",
     needsPolicy: false,
-    test: (t) => t.scaledDanger || !!t.evaluation?.triageFlags.hasDanger
+    test: (t) => t.scaledDanger || !!t.evaluation?.triageFlags.hasUnmet
   },
   {
-    id: "warning",
-    label: "Needs follow-up / warning",
+    id: "needs_followup",
+    label: "Needs follow-up",
     needsPolicy: false,
-    test: (t) => t.scaledWarning || !!t.evaluation?.triageFlags.hasWarning
+    test: (t) => t.scaledWarning || !!t.evaluation?.triageFlags.needsFollowup
   },
   {
-    id: "missing_closed",
-    label: "Missing / closed blank",
+    id: "missing_work",
+    label: "Missing work",
     needsPolicy: false,
     test: (t) => t.missing || !!t.evaluation?.triageFlags.hasMissingClosed
   }
 ];
 
 const BUILTIN_FILTER_BY_ID = new Map<string, TriageFilter>(TRIAGE_FILTERS.map((f) => [f.id, f]));
+
+/** Filter ID for the per-tier "Cannot reach <grade>" selector in the triage bar. */
+export function cannotReachFilterId(grade: string): TriageFilterId {
+  return `cannot_reach:${grade}`;
+}
+
+/** One "Cannot reach <grade>" filter for every tier/band defined in the policy. */
+export function cannotReachFiltersFor(policy: GradebookGradingPolicyV1 | null | undefined): TriageFilter[] {
+  if (!policy) return [];
+  return policy.tiers.map((tier) => ({
+    id: cannotReachFilterId(tier.grade),
+    label: tier.band ? `Cannot reach ${tier.grade} (${tier.band})` : `Cannot reach ${tier.grade}`,
+    needsPolicy: true,
+    test: (t) => t.evaluation?.tiers.find((x) => x.grade === tier.grade)?.status === "unreachable"
+  }));
+}
+
+/** Resolve a policy-tailored label for a built-in triage filter (e.g. "Cannot reach A"). */
+export function builtinTriageLabel(id: BuiltinTriageFilterId, policy?: GradebookGradingPolicyV1 | null): string {
+  if (policy) {
+    if (id === "cannot_reach_top") {
+      const top = policy.tiers[0];
+      if (top) return `Cannot reach ${top.grade}`;
+    }
+    if (id === "relies_on_bonus") {
+      const hasBonus = policy.modifiers.some((m) => m.kind === "bonus_step" || m.kind === "bonus_dimension");
+      const hasRescue = policy.modifiers.some((m) => m.kind === "rescue");
+      if (hasBonus && !hasRescue) return "Relies on bonus";
+      if (hasRescue && !hasBonus) return "Relies on rescue";
+    }
+  }
+  return BUILTIN_FILTER_BY_ID.get(id)?.label ?? id;
+}
 
 /** The built-in triage filter specs that apply automatically to a policy (excluding `"all"`). */
 export function defaultTriageFilterSpecs(policy: GradebookGradingPolicyV1): GradebookTriageFilterV1[] {
@@ -589,8 +647,8 @@ export function defaultTriageFilterSpecs(policy: GradebookGradingPolicyV1): Grad
     if (!f.needsPolicy) return true;
     if (f.id === "capped") return hasCap;
     if (f.id === "rescue_eligible") return hasRescue;
-    if (f.id === "bonus_forfeited") return hasBonus;
-    if (f.id === "modifier_dependent") return hasLifting;
+    if (f.id === "bonus_missed") return hasBonus;
+    if (f.id === "relies_on_bonus") return hasLifting;
     return true;
   }).map((f) => ({ kind: "builtin" as const, id: f.id as BuiltinTriageFilterId }));
 }
@@ -619,7 +677,17 @@ function compileConfiguredTriageFilter(
   if (spec.kind === "builtin") {
     const base = BUILTIN_FILTER_BY_ID.get(spec.id);
     if (!base) return null;
-    return spec.label ? { ...base, label: spec.label } : base;
+    return { ...base, label: spec.label ?? builtinTriageLabel(spec.id, policy) };
+  }
+  if (spec.kind === "cannot_reach") {
+    const tier = policy.tiers.find((t) => t.grade === spec.grade);
+    const defaultLabel = tier?.band ? `Cannot reach ${spec.grade} (${tier.band})` : `Cannot reach ${spec.grade}`;
+    return {
+      id: spec.id,
+      label: spec.label ?? defaultLabel,
+      needsPolicy: true,
+      test: (t) => t.evaluation?.tiers.find((x) => x.grade === spec.grade)?.status === "unreachable"
+    };
   }
   if (spec.kind === "modifier_state") {
     return {
@@ -632,7 +700,7 @@ function compileConfiguredTriageFilter(
   if (spec.kind === "grade_at_most" || spec.kind === "grade_at_least") {
     const ladder = [...policy.tiers.map((tier) => tier.grade), policy.fallback_grade ?? "F"];
     const targetRank = ladder.indexOf(spec.grade);
-    const metric = spec.metric ?? "headline";
+    const metric = spec.metric ?? "highest_reachable";
     return {
       id: spec.id,
       label: spec.label,
@@ -640,9 +708,9 @@ function compileConfiguredTriageFilter(
       test: (t) => {
         if (!t.evaluation || targetRank === -1) return false;
         const actual =
-          metric === "base"
+          metric === "without_bonuses"
             ? t.evaluation.baseHeadlineGrade
-            : metric === "earned"
+            : metric === "earned_so_far"
               ? t.evaluation.earnedGrade
               : t.evaluation.headlineGrade;
         const actualRank = ladder.indexOf(actual);
@@ -775,8 +843,10 @@ export function triageFiltersFor(
     if (!f.needsPolicy) return true;
     if (f.id === "capped") return hasCap;
     if (f.id === "rescue_eligible") return hasRescue;
-    if (f.id === "bonus_forfeited") return hasBonus;
-    if (f.id === "modifier_dependent") return hasLifting;
+    if (f.id === "bonus_missed") return hasBonus;
+    if (f.id === "relies_on_bonus") return hasLifting;
     return true;
-  });
+  }).map((f) =>
+    f.id === "all" ? f : { ...f, label: builtinTriageLabel(f.id as BuiltinTriageFilterId, policyOrHasPolicy) }
+  );
 }

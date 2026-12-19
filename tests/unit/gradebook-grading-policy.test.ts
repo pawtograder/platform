@@ -463,7 +463,7 @@ describe("parseGradingPolicy", () => {
       label_style: "short",
       row_style: "borders",
       show_header_distributions: true,
-      summary_columns: ["headline", "target"]
+      summary_columns: ["highest_reachable", "next_step"]
     });
     const base = createCS2100PolicyTemplate();
     const parsed = parseGradingPolicy({
@@ -473,7 +473,7 @@ describe("parseGradingPolicy", () => {
         label_style: "full",
         row_style: "clean",
         show_header_distributions: false,
-        summary_columns: ["headline", "earned", "headline"]
+        summary_columns: ["highest_reachable", "earned_so_far", "highest_reachable"]
       }
     });
     expect(parsed.ok).toBe(true);
@@ -483,7 +483,7 @@ describe("parseGradingPolicy", () => {
         label_style: "full",
         row_style: "clean",
         show_header_distributions: false,
-        summary_columns: ["headline", "earned"]
+        summary_columns: ["highest_reachable", "earned_so_far"]
       });
     }
     const none = parseGradingPolicy({ ...base, instructor_display: { summary_columns: [] } });
@@ -647,7 +647,7 @@ describe("CS 4130 personas", () => {
     const ev = eval4130("ava", "prefinal");
     expect(ev.tiers.every((t) => t.status === "locked_in")).toBe(true);
     expect(tier(ev, "A").isHeadline).toBe(true);
-    expect(ev.triageFlags).toMatchObject({ hasDanger: false, hasWarning: false, modifierDependent: false });
+    expect(ev.triageFlags).toMatchObject({ hasUnmet: false, needsFollowup: false, bonusDependent: false });
   });
 
   test("Ben: a Distinction exam counts as one Credit item and two Distinction units", () => {
@@ -706,13 +706,14 @@ describe("CS 4130 personas", () => {
     expect(cPlus.prescriptions[0].text).toMatch(
       /^Pass requirements unmet: clear all \d+ remaining \(2 already, 0 margin\)$/
     );
-    expect(ev.triageFlags.hasWarning).toBe(true);
+    expect(ev.triageFlags.needsFollowup).toBe(true);
   });
 
   test("Ivan: nine Pass requirements unmet is below every tier", () => {
     const ev = eval4130("ivan", "prefinal");
     expect(ev.tiers.every((t) => t.status === "unreachable")).toBe(true);
-    expect(ev.triageFlags.hasDanger).toBe(true);
+    expect(ev.triageFlags.hasUnmet).toBe(true);
+    expect(ev.triageFlags.topUnreachable).toBe(true);
   });
 
   test("Jules: the oral check earned lifts the exam to Pass, so B+ depends on it", () => {
@@ -720,9 +721,9 @@ describe("CS 4130 personas", () => {
     const oral = ev.modifiers.find((m) => m.id === "oral-check")!;
     expect(oral).toMatchObject({ state: "earned", applied: true, applicable: true, eligible: true });
     expect(ev.baseHeadlineGrade).toBe("C+");
-    expect(ev.triageFlags.modifierDependent).toBe(true);
+    expect(ev.triageFlags.bonusDependent).toBe(true);
     expect(tier(ev, "B+")).toMatchObject({ status: "locked_in" });
-    expect(ev.triageFlags.rescueAvailable).toBe(false);
+    expect(ev.triageFlags.rescueEligible).toBe(false);
   });
 
   test("Kai pre-final: six sessions missed caps a Distinction project at B", () => {
@@ -731,7 +732,8 @@ describe("CS 4130 personas", () => {
     expect(ev.baseHeadlineGrade).toBe("B");
     expect(ev.earnedPreCapGrade).toBe("A");
     expect(ev.triageFlags.capped).toBe(true);
-    expect(ev.triageFlags.hasDanger).toBe(true);
+    expect(ev.triageFlags.hasUnmet).toBe(true);
+    expect(ev.triageFlags.topUnreachable).toBe(true);
     const a = tier(ev, "A");
     expect(a).toMatchObject({ status: "unreachable", blockedBy: "cap" });
     expect(texts(a)).toEqual(["✗ Attendance: capped at B (Sessions missed = 6)"]);
@@ -743,7 +745,7 @@ describe("CS 4130 personas", () => {
     expect(ev.headlineGrade).toBe("A");
     expect(texts(tier(ev, "A"))).toContain("⚠ Attendance: 1 more before the B cap");
     expect(texts(tier(ev, "B")).some((t) => t.includes("cap"))).toBe(false);
-    expect(ev.triageFlags.hasWarning).toBe(true);
+    expect(ev.triageFlags.needsFollowup).toBe(true);
   });
 
   test("Lena pre-final: Below Pass exam, oral check available because no code walk is unmet", () => {
@@ -752,10 +754,10 @@ describe("CS 4130 personas", () => {
     expect(ev.baseHeadlineGrade).toBe("C+");
     expect(ev.earnedGrade).toBe("C+");
     expect(ev.triageFlags).toMatchObject({
-      rescueAvailable: true,
-      modifierDependent: true,
-      baseTopUnreachable: true,
-      hasWarning: true
+      rescueEligible: true,
+      bonusDependent: true,
+      topUnreachable: false,
+      needsFollowup: true
     });
     const a = tier(ev, "A");
     expect(a).toMatchObject({ status: "reachable_via_modifier", via: ["oral-check"], isHeadline: true });
@@ -774,14 +776,16 @@ describe("CS 4130 personas", () => {
     const ev = eval4130("lena", "prefinal", { modifierOverrides: { "oral-check": "forfeited" } });
     expect(ev.headlineGrade).toBe("C+");
     expect(tier(ev, "A").status).toBe("unreachable");
-    expect(ev.triageFlags.modifierForfeited).toBe(true);
+    expect(ev.triageFlags.bonusMissed).toBe(true);
+    expect(ev.triageFlags.topUnreachable).toBe(true);
   });
 
   test("an unmet code walk makes the oral check ineligible", () => {
     const { columns, values } = cs4130Inputs("lena", "prefinal");
     const ev = evaluateGradingPolicy(createCS4130PolicyTemplate(), columns, { ...values, "walk-d3": 0 });
     expect(ev.modifiers.find((m) => m.id === "oral-check")).toMatchObject({ state: "available", eligible: false });
-    expect(ev.triageFlags.rescueAvailable).toBe(false);
+    expect(ev.triageFlags.rescueEligible).toBe(false);
+    expect(ev.triageFlags.topUnreachable).toBe(true);
     expect(ev.headlineGrade).toBe("C+");
   });
 
@@ -798,7 +802,7 @@ describe("CS 4130 personas", () => {
     const ev = eval4130("omar", "prefinal");
     expect(ev.headlineGrade).toBe("C+");
     expect(ev.triageFlags.hasMissingClosed).toBe(true);
-    expect(ev.triageFlags.hasDanger).toBe(true);
+    expect(ev.triageFlags.hasUnmet).toBe(true);
     expect(tier(ev, "B").requirements[0].missingClosed).toEqual(["exam-paper"]);
   });
 
@@ -839,9 +843,10 @@ describe("CS 2000 personas", () => {
     }
   });
 
-  test("Devon in Week 9: the 35% pairing no-show caps pairing at 70.7%, so A is out on base", () => {
+  test("Devon in Week 9: the 35% pairing no-show caps pairing at 70.7%, so A relies on the bonus", () => {
     const ev = eval2000("devon", "mid");
-    expect(ev.triageFlags.baseTopUnreachable).toBe(true);
+    expect(ev.triageFlags.topUnreachable).toBe(false);
+    expect(ev.triageFlags.bonusDependent).toBe(true);
     const a = tier(ev, "A");
     expect(a.status).toBe("reachable_via_modifier");
     expect(a.via).toEqual(["reflections"]);
@@ -860,6 +865,7 @@ describe("CS 2000 personas", () => {
       }
     );
     expect(tier(pairingForA, "A").status).toBe("unreachable");
+    expect(pairingForA.triageFlags.topUnreachable).toBe(true);
     expect(texts(tier(pairingForA, "A"))).toContain("✗ Pairing: max 70.7% (need 80%)");
     // A- needs 99% on the last pairing.
     expect(texts(tier(ev, "A-"))).toContain("Pairing: need 99% on the 1 remaining item (for 70%)");
@@ -869,7 +875,8 @@ describe("CS 2000 personas", () => {
     const ev = eval2000("devon", "prefinal");
     expect(ev.headlineGrade).toBe("A");
     expect(ev.earnedGrade).toBe("A");
-    expect(ev.triageFlags.modifierDependent).toBe(true);
+    expect(ev.triageFlags.bonusDependent).toBe(true);
+    expect(ev.triageFlags.topUnreachable).toBe(false);
     expect(tier(ev, "A").status).toBe("locked_in");
     expect(texts(tier(ev, "A"))[0]).toBe("✦ Via Reflections bonus: A- lifted to A");
 
@@ -877,7 +884,8 @@ describe("CS 2000 personas", () => {
     expect(forfeited.headlineGrade).toBe("A-");
     expect(tier(forfeited, "A")).toMatchObject({ status: "unreachable", blockedBy: "requirements" });
     expect(texts(tier(forfeited, "A"))).toContain("✗ Pairing: max 70.3% (need 80%)");
-    expect(forfeited.triageFlags.modifierForfeited).toBe(true);
+    expect(forfeited.triageFlags.bonusMissed).toBe(true);
+    expect(forfeited.triageFlags.topUnreachable).toBe(true);
     expect(forfeited.modifiers.find((m) => m.id === "reflections")).toMatchObject({ overridden: true, applied: false });
   });
 
@@ -901,7 +909,7 @@ describe("CS 2000 personas", () => {
     expect(tier(ev, "A-")).toMatchObject({ status: "unreachable", blockedBy: "retake_budget" });
     expect(texts(tier(ev, "A-"))).toContain("✗ Final-day retakes: needs 6, only 3");
     expect(ev.modifiers.find((m) => m.id === "reflections")?.state).toBe("forfeited");
-    expect(ev.triageFlags.modifierForfeited).toBe(true);
+    expect(ev.triageFlags.bonusMissed).toBe(true);
   });
 
   test("Chloe pre-final: chats are the bottleneck; the lab partner bonus clears 70", () => {
@@ -1037,7 +1045,7 @@ describe("CS 2100 threshold grading", () => {
     expect(ev.baseHeadlineGrade).toBe("B");
     expect(ev.headlineGrade).toBe("B+");
     expect(ev.earnedGrade).toBe("B+");
-    expect(ev.triageFlags.modifierDependent).toBe(true);
+    expect(ev.triageFlags.bonusDependent).toBe(true);
     expect(ev.modifiers[0]).toMatchObject({ id: "lecture-activity-bump", state: "earned", applied: true });
     expect(texts(tier(ev, "B+"))[0]).toBe("✦ Via Lecture activity bump: B lifted to B+");
   });
@@ -1093,7 +1101,7 @@ describe("CS 2100 threshold grading", () => {
     expect(ev.baseHeadlineGrade).toBe("F");
     expect(ev.headlineGrade).toBe("F");
     expect(ev.earnedGrade).toBe("F");
-    expect(ev.triageFlags.modifierDependent).toBe(false);
+    expect(ev.triageFlags.bonusDependent).toBe(false);
     expect(ev.modifiers[0]).toMatchObject({ state: "earned", applied: true });
   });
 
@@ -1615,7 +1623,7 @@ describe("reachability and guaranteed grades", () => {
     expect(splitEv.headlineGrade).toBe("B");
     expect(splitEv.headlineIndeterminate).toBe(true);
     expect(splitEv.indeterminateAboveHeadline).toEqual(["A"]);
-    expect(splitEv.triageFlags.baseTopUnreachable).toBe(false);
+    expect(splitEv.triageFlags.topUnreachable).toBe(false);
     expect(splitEv.triageFlags.hasIndeterminate).toBe(true);
 
     // Unscaled numeric item [0, 1] with count_at_most prohibiting == 0 and == 1: 0.5 satisfies both.
@@ -1805,7 +1813,7 @@ describe("reachability and guaranteed grades", () => {
     const ev = evaluateGradingPolicy(policy(21), cols, values);
     expect(tier(ev, "A").status).toBe("indeterminate");
     expect(ev.headlineIndeterminate).toBe(true);
-    expect(ev.triageFlags.baseTopUnreachable).toBe(false);
+    expect(ev.triageFlags.topUnreachable).toBe(false);
     expect(ev.triageFlags.hasIndeterminate).toBe(true);
     // Capacity 22 is satisfied immediately by the greedy cover (2 per triple).
     expect(evaluateGradingPolicy(policy(22), cols, values).headlineGrade).toBe("A");
@@ -1975,15 +1983,15 @@ describe("reachability and guaranteed grades", () => {
       ]
     };
     const cols: GradingPolicyColumn[] = [{ slug: "locked-a", name: "Locked A", max_score: 1, is_locked: true }];
-    // Locked item fails definitively -> A is unreachable (not indeterminate), baseTopUnreachable is true.
+    // Locked item fails definitively -> A is unreachable (not indeterminate), topUnreachable is true.
     const failed = evaluateGradingPolicy(policy, cols, { "locked-a": 0 });
     expect(tier(failed, "A").status).toBe("unreachable");
-    expect(failed.triageFlags.baseTopUnreachable).toBe(true);
+    expect(failed.triageFlags.topUnreachable).toBe(true);
     expect(failed.headlineIndeterminate).toBe(false);
     // Locked item passes -> only unknown evidence prevents decision, so A is indeterminate.
     const uncertain = evaluateGradingPolicy(policy, cols, { "locked-a": 1 });
     expect(tier(uncertain, "A").status).toBe("indeterminate");
-    expect(uncertain.triageFlags.baseTopUnreachable).toBe(false);
+    expect(uncertain.triageFlags.topUnreachable).toBe(false);
     expect(uncertain.headlineIndeterminate).toBe(true);
   });
 

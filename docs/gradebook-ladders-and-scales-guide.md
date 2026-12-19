@@ -101,7 +101,7 @@ Enter a positive integer (`1`, `2`, `3`, …; lower appears first) to freeze key
 
 Click **Configure** on the triage bar (or **Grading Policy** in the instructor gradebook toolbar) to open the three-tab dialog (**Display & Visibility**, **Triage Filters**, and **Policy & Ladder JSON**).
 
-- **Display & Visibility:** Toggle which student standing summary cards appear (`student_display.show_highest_reachable`, `show_completed_standing`, `show_earned_so_far`), choose the default student projection mode, configure which frozen standing summary columns appear next to Student Name in the instructor table (`instructor_display.summary_columns`: `headline`, `base`, `earned`, `target`), and configure instructor cell style (`pill` / `tint` / `text`), scale pill label length (`short` uses `short_label` / `full`), row style, and header distributions.
+- **Display & Visibility:** Toggle which student standing summary cards appear (`student_display.show_highest_reachable`, `show_completed_standing`, `show_earned_so_far`), choose the default student projection mode, configure which frozen standing summary columns appear next to Student Name in the instructor table (`instructor_display.summary_columns`: `highest_reachable`, `without_bonuses`, `earned_so_far`, `next_step`), and configure instructor cell style (`pill` / `tint` / `text`), scale pill label length (`short` uses `short_label` / `full`), row style, and header distributions.
 - **Starter templates:** Load the built-in CS 4130, CS 2000, or CS 2100 template and customize the JSON.
 - **Live validation:** Validates against the exact Zod schema used by the solver and warns immediately if any referenced slug or glob matches zero columns in the gradebook.
 - **Live broadcast:** Saving broadcasts immediately to all open instructor and student gradebooks via Realtime and writes an audited snapshot to **Config History**.
@@ -119,7 +119,7 @@ Click **Configure** on the triage bar (or **Grading Policy** in the instructor g
     "label_style": "short", // "short" (uses short_label when set) | "full" (default "short")
     "row_style": "borders", // "borders" | "clean" | "zebra" (default "borders")
     "show_header_distributions": true, // compact scale distribution in column headers (default true)
-    "summary_columns": ["headline", "target"] // frozen standing columns: "headline" | "base" | "earned" | "target" ([] hides all)
+    "summary_columns": ["highest_reachable", "next_step"] // frozen standing columns: "highest_reachable" | "without_bonuses" | "earned_so_far" | "next_step" ([] hides all)
   },
   "student_display": {
     // optional
@@ -319,20 +319,20 @@ Every modifier has `id` (unique), `label`, optional `description`, and `source_c
 
 When a gradebook has a grading policy or categorical scales (and **Mask grades** is off), a **Triage** bar appears above the instructor table with live counts.
 
-#### Default Automatic Built-In Chips
+#### Default Automatic Built-In Chips & Per-Tier `Cannot reach tier…` Selector
 
-When `grading_policy.triage_filters` is omitted, chips are derived automatically and modifier-specific chips hide whenever the policy does not define that modifier kind:
+When `grading_policy.triage_filters` is omitted, chips are derived automatically and modifier-specific chips hide whenever the policy does not define that kind. In addition, whenever a grading policy is active, an inline **Cannot reach tier…** selector appears in the Triage bar so instructors can immediately filter students who cannot reach **any** tier or band on the ladder (e.g., _Cannot reach B (Pass)_ or _Cannot reach C_) with live counts.
 
-| ID                     | Default Label                 | Shown automatically when         | Matches students who…                                                    |
-| ---------------------- | ----------------------------- | -------------------------------- | ------------------------------------------------------------------------ |
-| `base_top_unreachable` | **Base top unreachable**      | Policy exists                    | Cannot reach `tiers[0]` without a lifting modifier.                      |
-| `modifier_dependent`   | **Modifier-dependent**        | Policy has `bonus_*` or `rescue` | Rely on an earned or available bonus/rescue for their headline grade.    |
-| `capped`               | **Capped**                    | Policy has `cap`                 | Currently trigger a cap modifier.                                        |
-| `bonus_forfeited`      | **Bonus forfeited**           | Policy has `bonus_*`             | Have forfeited a bonus modifier.                                         |
-| `rescue_eligible`      | **Rescue eligible**           | Policy has `rescue`              | Have an open rescue that applies to a failed/at-risk target.             |
-| `danger`               | **Has unmet / danger**        | Always                           | Have any scaled item in `tone: "danger"` or a failed policy requirement. |
-| `warning`              | **Needs follow-up / warning** | Always                           | Have any scaled item in `tone: "warning"` or an active cap warning.      |
-| `missing_closed`       | **Missing / closed blank**    | Always                           | Have any column marked missing or left blank after `is_locked = true`.   |
+| ID                 | Default Label            | Shown automatically when         | Matches students who…                                                          |
+| ------------------ | ------------------------ | -------------------------------- | ------------------------------------------------------------------------------ |
+| `cannot_reach_top` | **Cannot reach `<top>`** | Policy exists                    | Cannot reach `tiers[0]` (even with available bonuses/rescues).                 |
+| `relies_on_bonus`  | **Relies on bonus**      | Policy has `bonus_*` or `rescue` | Rely on an earned or available bonus/rescue for their highest reachable grade. |
+| `capped`           | **Capped**               | Policy has `cap`                 | Currently trigger a grade cap.                                                 |
+| `bonus_missed`     | **Bonus missed**         | Policy has `bonus_*`             | Have missed a bonus requirement.                                               |
+| `rescue_eligible`  | **Eligible for rescue**  | Policy has `rescue`              | Have an open rescue that applies to a failed/at-risk target.                   |
+| `has_unmet`        | **Has unmet item**       | Always                           | Have any scaled item in `tone: "danger"` or a failed policy requirement.       |
+| `needs_followup`   | **Needs follow-up**      | Always                           | Have any scaled item in `tone: "warning"` or an active cap warning.            |
+| `missing_work`     | **Missing work**         | Always                           | Have any column marked missing or left blank after `is_locked = true`.         |
 
 #### Customizing Triage Chips (`grading_policy.triage_filters`)
 
@@ -341,7 +341,10 @@ Click **Configure** on the Triage bar (or open **Grading Policy → Triage Filte
 ```jsonc
 "triage_filters": [
   // Built-in chip (with optional custom label or enabled: false)
-  { "kind": "builtin", "id": "base_top_unreachable", "label": "Off track for A" },
+  { "kind": "builtin", "id": "cannot_reach_top", "label": "Off track for A" },
+
+  // Custom cannot-reach-tier chip for any grade on the ladder
+  { "kind": "cannot_reach", "id": "cannot-reach-b", "grade": "B", "label": "Cannot reach B" },
 
   // Custom column count predicate (score comparison, status, or scale tone)
   {
@@ -353,16 +356,16 @@ Click **Configure** on the Triage bar (or open **Grading Policy → Triage Filte
     "min_count": 2                      // provide min_count, max_count, or both
   },
 
-  // Custom grade threshold predicate (metric: "headline" | "base" | "earned", default "headline")
+  // Custom grade threshold predicate (metric: "highest_reachable" | "without_bonuses" | "earned_so_far", default "highest_reachable")
   {
     "kind": "grade_at_most",            // or "grade_at_least"
-    "id": "projected-c-or-below",
-    "label": "Projected C or below",
-    "metric": "headline",
+    "id": "highest-c-or-below",
+    "label": "Highest reachable C or below",
+    "metric": "highest_reachable",
     "grade": "C"
   },
 
-  // Custom modifier state predicate
+  // Custom bonus / rescue / cap state predicate
   {
     "kind": "modifier_state",
     "id": "oral-available",
@@ -375,9 +378,9 @@ Click **Configure** on the Triage bar (or open **Grading Policy → Triage Filte
 
 #### Student Progress Inspector
 
-Click any student's name in the instructor table to open the side drawer:
+Click any student's name (or any standing summary cell) in the instructor table to open the side drawer:
 
-- **Progress tab:** Headline grade, earned-so-far floor, next fallback tier, active modifiers, items needing attention, and full tier-by-tier prescriptions.
+- **Progress tab:** Highest reachable grade (with without-bonuses and earned-so-far subtext), next tier down, bonuses/rescues/caps, items needing attention, and full tier-by-tier prescriptions.
 - **Preview Student View tab:** Renders that student's exact student gradebook view (including their Topic matrix and What-If simulator) so staff can answer office-hours questions without guessing what the student sees.
 
 ---
@@ -420,15 +423,15 @@ Click **Config History** in the gradebook toolbar (available to anyone with `man
 ### Reading Your Gradebook
 
 1. **Standing Summary (top strip):**
-   - **Highest reachable** (or **Current standing** once all tracked items are closed, if enabled by your instructor): The highest letter grade you can still earn based on closed work and remaining upcoming items. If your top grade relies on a bonus or rescue, it notes your base grade too (e.g., `A · base A- · w/ bonus`).
-   - **Earned so far / Band** (optional, if enabled by your instructor): Your current standing based on graded work alone.
+   - **Highest reachable** (or **Current standing** once all tracked items are closed, if enabled by your instructor): The highest letter grade you can still earn based on closed work and remaining upcoming items. If your top grade relies on a bonus or rescue, it notes your grade without bonuses too (e.g., `A · A- without bonus · ✦ with bonus`).
+   - **Current band / Earned so far** (optional, if enabled by your instructor): Your current standing based on graded work alone.
    - **Pinned columns:** Key course metrics your instructor pinned (such as `Course letter`, `Skills at Meets Expectations`, or `Lecture Activities`).
-2. **Modifiers Bar (bonuses, rescues, caps):**
-   - Shows each modifier's live state (`✓ Earned`, `✦ Assumed if done`, `Available`, `✗ Forfeited`, `Active cap`, or `1 left before cap`).
-   - Use **Assume available** vs. **Earned only** to toggle whether open bonuses/rescues count toward your headline grade.
-   - Click any open modifier chip to simulate earning or forfeiting it—your ladder updates immediately.
+2. **Bonuses / Rescues & Caps Bar:**
+   - Shows each item's live state (`✓ Earned`, `✦ Assumed`, `Available`, `✗ Missed`, `Cap active`, or `1 left before cap`).
+   - Use **Include open bonuses** / **Include open rescues** vs. **Earned only** to toggle whether open bonuses/rescues count toward your highest reachable grade.
+   - Click any open bonus or rescue pill to simulate earning or missing it—your ladder updates immediately.
 3. **Grade Ladder (prescriptive breakdown):**
-   - Lists every letter tier from best to worst with its status (**✓ Criteria met**, **Highest reachable / Achievable**, **✦ Via bonus / rescue**, or **Unreachable**).
+   - Lists every letter tier from best to worst with its status (**✓ Criteria met**, **Highest reachable / Reachable**, **✦ With bonus / With rescue**, or **Unreachable**).
    - For reachable tiers, Pawtograder calculates exactly what you still need on remaining open items (for example, _"Pair Programming Sessions: need 99% on the 1 remaining item (for 70%)"_ or _"Needs 1 of 3 final-day retakes"_).
    - For unreachable tiers, it explains which requirement blocked it (for example, _"✗ Exam topics: max 91% (need 93%)"_ or _"✗ Attendance: capped at B (Sessions missed = 6)"_).
 4. **Arranging Your Items & Interactive What-If:**

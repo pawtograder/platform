@@ -9,10 +9,15 @@ import {
 } from "@/lib/gradebookGradingPolicy";
 import {
   buildTopicMatrix,
+  builtinTriageLabel,
+  cannotReachFilterId,
+  cannotReachFiltersFor,
   collapsedRollupFor,
   distributionText,
+  modifierSectionHeading,
   policyGradeSortRank,
   policyTargetSummary,
+  projectionAssumeLabel,
   summarizeStatusCounts,
   triageFiltersFor,
   type PolicyColumnLike,
@@ -136,32 +141,79 @@ describe("collapsedRollupFor", () => {
 });
 
 describe("triageFiltersFor", () => {
-  test("hides modifier chips that do not exist in the active policy", () => {
-    const cs4130 = triageFiltersFor(createCS4130PolicyTemplate()).map((f) => f.id);
+  test("hides modifier chips that do not exist in the active policy and names top tier dynamically", () => {
+    const cs4130Policy = createCS4130PolicyTemplate();
+    const cs4130Filters = triageFiltersFor(cs4130Policy);
+    const cs4130 = cs4130Filters.map((f) => f.id);
+    expect(cs4130).toContain("cannot_reach_top");
+    expect(cs4130Filters.find((f) => f.id === "cannot_reach_top")?.label).toBe("Cannot reach A");
     expect(cs4130).toContain("capped");
     expect(cs4130).toContain("rescue_eligible");
-    expect(cs4130).not.toContain("bonus_forfeited");
+    expect(cs4130).not.toContain("bonus_missed");
 
     const cs2000 = triageFiltersFor(createCS2000PolicyTemplate()).map((f) => f.id);
-    expect(cs2000).toContain("modifier_dependent");
-    expect(cs2000).toContain("bonus_forfeited");
+    expect(cs2000).toContain("relies_on_bonus");
+    expect(cs2000).toContain("bonus_missed");
     expect(cs2000).not.toContain("capped");
     expect(cs2000).not.toContain("rescue_eligible");
 
     const cs2100 = triageFiltersFor(createCS2100PolicyTemplate()).map((f) => f.id);
-    expect(cs2100).toContain("modifier_dependent");
-    expect(cs2100).toContain("bonus_forfeited");
+    expect(cs2100).toContain("relies_on_bonus");
+    expect(cs2100).toContain("bonus_missed");
     expect(cs2100).not.toContain("capped");
     expect(cs2100).not.toContain("rescue_eligible");
+
+    // Dynamic headings and button labels adapt to modifier kinds.
+    expect(modifierSectionHeading(cs4130Policy.modifiers)).toBe("Rescues & caps");
+    expect(projectionAssumeLabel(cs4130Policy.modifiers)).toBe("Include open rescues");
+    expect(modifierSectionHeading(createCS2000PolicyTemplate().modifiers)).toBe("Bonuses");
+    expect(projectionAssumeLabel(createCS2000PolicyTemplate().modifiers)).toBe("Include open bonuses");
+    expect(builtinTriageLabel("cannot_reach_top", cs4130Policy)).toBe("Cannot reach A");
   });
 
-  test("evaluates custom JSON triage_filters (builtin override, column_count, grade_at_most, modifier_state)", () => {
+  test("cannotReachFiltersFor generates per-tier filters for every tier and band", () => {
+    const policy = createCS4130PolicyTemplate();
+    const perTier = cannotReachFiltersFor(policy);
+    expect(perTier.map((f) => f.id)).toEqual(policy.tiers.map((t) => cannotReachFilterId(t.grade)));
+    expect(perTier[0].label).toBe("Cannot reach A (Distinction)");
+    expect(perTier[3].label).toBe("Cannot reach B (Pass)");
+    const cols = [
+      { slug: "pass-m1-accepted", name: "M1", max_score: 1, is_locked: true },
+      { slug: "walk-m1", name: "Walk M1", max_score: 2, is_locked: true },
+      { slug: "manifest-m1", name: "Manifest M1", max_score: 1, is_locked: true },
+      { slug: "memo-1", name: "Memo 1", max_score: 1, is_locked: true },
+      { slug: "exam-paper", name: "Exam", max_score: 3, is_locked: true },
+      { slug: "exam-oral", name: "Oral", max_score: 1, is_locked: true },
+      { slug: "credit-1", name: "Credit 1", max_score: 1, is_locked: true },
+      { slug: "dist-1", name: "Dist 1", max_score: 1, is_locked: true },
+      { slug: "sessions-missed", name: "Sessions missed", max_score: 20, is_locked: true }
+    ];
+    // Fails pass-m1-accepted -> cannot reach A..B, can still reach C+.
+    const ev = evaluateGradingPolicy(policy, cols, {
+      "pass-m1-accepted": 0,
+      "walk-m1": 2,
+      "manifest-m1": 1,
+      "memo-1": 1,
+      "exam-paper": 1,
+      "exam-oral": null,
+      "credit-1": 1,
+      "dist-1": 1,
+      "sessions-missed": 0
+    });
+    const st: StudentTriage = { evaluation: ev, scaledDanger: false, scaledWarning: false, missing: false };
+    expect(perTier.find((f) => f.id === cannotReachFilterId("A"))!.test(st)).toBe(true);
+    expect(perTier.find((f) => f.id === cannotReachFilterId("B"))!.test(st)).toBe(true);
+    expect(perTier.find((f) => f.id === cannotReachFilterId("C+"))!.test(st)).toBe(false);
+  });
+
+  test("evaluates custom JSON triage_filters (builtin override, cannot_reach, column_count, grade_at_most, modifier_state)", () => {
     const base = createCS2100PolicyTemplate();
     const policy: GradebookGradingPolicyV1 = {
       ...base,
       triage_filters: [
-        { kind: "builtin", id: "base_top_unreachable", label: "Off track for A" },
-        { kind: "builtin", id: "danger", enabled: false },
+        { kind: "builtin", id: "cannot_reach_top", label: "Off track for A" },
+        { kind: "builtin", id: "has_unmet", enabled: false },
+        { kind: "cannot_reach", id: "cannot-reach-b", grade: "B" },
         {
           kind: "column_count",
           id: "two-low-topics",
@@ -173,8 +225,8 @@ describe("triageFiltersFor", () => {
         {
           kind: "grade_at_most",
           id: "c-or-below",
-          label: "Projected C or below",
-          metric: "headline",
+          label: "Highest reachable C or below",
+          metric: "highest_reachable",
           grade: "C"
         },
         {
@@ -232,12 +284,14 @@ describe("triageFiltersFor", () => {
     const filters = triageFiltersFor(policy, cols);
     expect(filters.map((f) => f.id)).toEqual([
       "all",
-      "base_top_unreachable",
+      "cannot_reach_top",
+      "cannot-reach-b",
       "two-low-topics",
       "c-or-below",
       "bump-earned"
     ]);
     expect(filters[1].label).toBe("Off track for A");
+    expect(filters[2].label).toBe("Cannot reach B");
 
     const evalA = evaluateGradingPolicy(
       policy,
@@ -254,6 +308,7 @@ describe("triageFiltersFor", () => {
         ["topic-2", { score: 68 }]
       ])
     };
+    expect(filters.find((f) => f.id === "cannot-reach-b")!.test(student)).toBe(true);
     expect(filters.find((f) => f.id === "two-low-topics")!.test(student)).toBe(true);
     expect(filters.find((f) => f.id === "c-or-below")!.test(student)).toBe(true);
     expect(filters.find((f) => f.id === "bump-earned")!.test(student)).toBe(true);
@@ -261,6 +316,12 @@ describe("triageFiltersFor", () => {
 
   test("rejects invalid custom triage_filters in parseGradingPolicy and reports unknown target globs", () => {
     const base = createCS2100PolicyTemplate();
+    expect(
+      parseGradingPolicy({
+        ...base,
+        triage_filters: [{ kind: "cannot_reach", id: "bad-tier", grade: "Z" }]
+      }).ok
+    ).toBe(false);
     expect(
       parseGradingPolicy({
         ...base,
@@ -354,7 +415,7 @@ describe("instructor policy standing columns", () => {
     });
     const bonusSummary = policyTargetSummary(policy, bonusEv);
     expect(bonusSummary.grade).toBe("A");
-    expect(bonusSummary.filterText).toContain("✦ Via bonus");
+    expect(bonusSummary.filterText).toContain("✦ With bonus");
     expect(metSummary.sortKey).toBeGreaterThan(bonusSummary.sortKey);
 
     const failEv = evaluateGradingPolicy(policy, cols, {

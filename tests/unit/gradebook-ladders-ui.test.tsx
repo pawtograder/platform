@@ -22,7 +22,13 @@ import {
   inferScaleFromRenderExpression,
   type GradebookGradingPolicyV1
 } from "@/lib/gradebookGradingPolicy";
-import { isDiscreteScale, triageFiltersFor, type TriageFilterId } from "@/lib/gradebookPolicyDisplay";
+import {
+  cannotReachFilterId,
+  cannotReachFiltersFor,
+  isDiscreteScale,
+  triageFiltersFor,
+  type TriageFilterId
+} from "@/lib/gradebookPolicyDisplay";
 import type { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import { act, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
@@ -462,11 +468,11 @@ describe("Lena (CS 4130, grading week)", () => {
     expect(rung("C+")).toHaveTextContent("1 ≤ 2");
     expect(rung("C")).toHaveTextContent("1 ≤ 4");
     expect(rung("D")).toHaveTextContent("1 ≤ 6");
-    const band = screen.getByRole("group", { name: "Band" });
+    const band = screen.getByRole("group", { name: "Current band" });
     expect(band).toHaveTextContent("1–2 unmet");
     expect(band).toHaveTextContent("Distinction via oral check");
     expect(band.querySelectorAll("[data-earned]")).toHaveLength(3);
-    expect(screen.getByRole("button", { name: "Assume available" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "Include open rescues" })).toHaveAttribute("aria-pressed", "true");
   });
 
   test("Base + upside shows C+; a What-If Pass on the oral check lifts it to A", () => {
@@ -493,7 +499,7 @@ describe("Lena (CS 4130, grading week)", () => {
 
   test("the modifiers bar simulates forfeiting the oral check live", () => {
     renderStudent();
-    const bar = screen.getByRole("region", { name: /Bonuses, rescues & caps/ });
+    const bar = screen.getByRole("region", { name: /Rescues & caps/ });
     const oral = within(bar)
       .getAllByRole("button")
       .find((b) => /Simulate/.test(b.getAttribute("aria-label") ?? ""))!;
@@ -818,22 +824,29 @@ describe("instructor triage", () => {
     setGrades("ava", fx.columns, { ...lenaScores(), "dist-red-team": 0, "exam-paper": 1 });
   }
 
-  function Harness() {
+  function Harness({ studentIds = STUDENTS }: { studentIds?: string[] }) {
     const [active, setActive] = useState<TriageFilterId>("all");
     const triage = useStudentTriage({
       controller: controller as unknown as GradebookController,
-      studentIds: STUDENTS,
+      studentIds,
       columns: fx.columns,
       policy: fx.policy.policy,
       epoch: 0,
       scales: useGradebookScales(fx.columns),
       enabled: true
     });
-    const filter = triageFiltersFor(true).find((f) => f.id === active)!;
-    const shown = STUDENTS.filter((s) => filter.test(triage.get(s)!));
+    const allFilters = [...triageFiltersFor(fx.policy.policy ?? true), ...cannotReachFiltersFor(fx.policy.policy)];
+    const filter = allFilters.find((f) => f.id === active)!;
+    const shown = studentIds.filter((s) => filter.test(triage.get(s)!));
     return (
       <>
-        <InstructorTriageBar triage={triage} hasPolicy={true} active={active} onChange={setActive} />
+        <InstructorTriageBar
+          triage={triage}
+          hasPolicy={true}
+          policy={fx.policy.policy}
+          active={active}
+          onChange={setActive}
+        />
         <ul aria-label="Rows">
           {shown.map((s) => (
             <li key={s}>{s}</li>
@@ -864,11 +877,33 @@ describe("instructor triage", () => {
     expect(chip("rescue_eligible")).toHaveAttribute("aria-pressed", "true");
     expect(rows()).toEqual(["lena"]);
 
-    fireEvent.click(chip("modifier_dependent"));
+    fireEvent.click(chip("relies_on_bonus"));
     expect(rows()).toEqual(["lena"]);
 
     fireEvent.click(chip("all"));
     expect(rows()).toEqual(["lena", "ava"]);
+  });
+
+  test("inline Cannot reach tier selector filters students for any ladder tier", () => {
+    useCohort();
+    // Gabe failed a Pass requirement -> cannot reach B or above (can still reach C+).
+    setGrades("gabe", fx.columns, { ...lenaScores(), "exam-paper": 1, "pass-m1-accepted": 0 });
+    render(
+      <ChakraProvider value={defaultSystem}>
+        <Harness studentIds={["lena", "ava", "gabe"]} />
+      </ChakraProvider>
+    );
+    const rows = () =>
+      within(screen.getByRole("list", { name: "Rows" }))
+        .queryAllByRole("listitem")
+        .map((li) => li.textContent);
+    const select = screen.getByRole("combobox", { name: "Filter by unreachable grade tier" });
+    expect(select).toHaveValue("");
+    fireEvent.change(select, { target: { value: cannotReachFilterId("B") } });
+    expect(select).toHaveValue(cannotReachFilterId("B"));
+    expect(rows()).toEqual(["gabe"]);
+    fireEvent.change(select, { target: { value: "" } });
+    expect(rows()).toEqual(["lena", "ava", "gabe"]);
   });
 
   test("disabled triage skips roster reads and live updates reuse unchanged evaluations", () => {
@@ -937,8 +972,8 @@ describe("instructor triage", () => {
     expect(screen.getByText(/Final exam \(paper\): Below Pass/)).toBeInTheDocument();
     // Headline A through the oral check; C+ without it.
     expect(screen.getByText("Target: A")).toBeInTheDocument();
-    expect(screen.getByText(/base C\+ · earned so far C\+/)).toBeInTheDocument();
-    expect(screen.getByText("Rescue eligible")).toBeInTheDocument();
+    expect(screen.getByText(/without bonuses C\+ · earned so far C\+/)).toBeInTheDocument();
+    expect(screen.getByText("Eligible for rescue")).toBeInTheDocument();
 
     const exam = fx.columns.find((column) => column.slug === "exam-paper")!;
     act(() => {
@@ -967,7 +1002,7 @@ test("a masked inspector exposes neither grades nor a student preview", () => {
     expect(screen.getByText("Grades are masked for this student.")).toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "Preview Student View" })).toBeNull();
     expect(screen.queryByText("Items needing attention")).toBeNull();
-    expect(screen.queryByText("Modifiers")).toBeNull();
+    expect(screen.queryByText("Rescues & caps")).toBeNull();
   } finally {
     canShowGrades = true;
   }
@@ -1078,11 +1113,11 @@ test("cycling a modifier with ID '__proto__' saves and clears its simulated over
   renderStudent(true);
   expect(screen.getByTestId("standing-headline")).toHaveTextContent("A");
   const chip = () => screen.getByRole("button", { name: /^Proto bonus:/ });
-  // available -> earned (simulated) -> forfeited (simulated, drops headline to B)
+  // available -> earned (simulated) -> missed (simulated, drops headline to B)
   fireEvent.click(chip());
   expect(chip()).toHaveAccessibleName(/Earned \(simulated\)/);
   fireEvent.click(chip());
-  expect(chip()).toHaveAccessibleName(/Forfeited \(simulated\)/);
+  expect(chip()).toHaveAccessibleName(/Missed \(simulated\)/);
   expect(screen.getByTestId("standing-headline")).toHaveTextContent("B");
 });
 
@@ -1145,9 +1180,9 @@ test("standing strip preserves uncertainty when a higher tier is indeterminate",
     features: true
   };
   renderStudent();
-  expect(screen.getByText("Best confirmed")).toBeInTheDocument();
+  expect(screen.getByText("Confirmed reachable")).toBeInTheDocument();
   expect(screen.queryByText("Highest reachable")).toBeNull();
-  expect(screen.getByText("A indeterminate")).toBeInTheDocument();
+  expect(screen.getByText("A unclear")).toBeInTheDocument();
   expect(screen.getByTestId("standing-headline")).toHaveTextContent("B");
 });
 
@@ -1190,7 +1225,7 @@ describe("student standing visibility and lighter wording", () => {
     renderStudent();
     expect(screen.queryByTestId("standing-headline")).toBeNull();
     expect(screen.queryByRole("group", { name: "Highest reachable" })).toBeNull();
-    expect(screen.queryByRole("group", { name: "Band" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Current band" })).toBeNull();
   });
 });
 
@@ -1275,10 +1310,10 @@ describe("PolicySummaryCell", () => {
 
     const { rerender } = render(
       <ChakraProvider value={defaultSystem}>
-        <PolicySummaryCell kind="headline" studentId={STUDENT} policy={policy} evaluation={evaluation} />
-        <PolicySummaryCell kind="base" studentId={STUDENT} policy={policy} evaluation={evaluation} />
-        <PolicySummaryCell kind="earned" studentId={STUDENT} policy={policy} evaluation={evaluation} />
-        <PolicySummaryCell kind="target" studentId={STUDENT} policy={policy} evaluation={evaluation} />
+        <PolicySummaryCell kind="highest_reachable" studentId={STUDENT} policy={policy} evaluation={evaluation} />
+        <PolicySummaryCell kind="without_bonuses" studentId={STUDENT} policy={policy} evaluation={evaluation} />
+        <PolicySummaryCell kind="earned_so_far" studentId={STUDENT} policy={policy} evaluation={evaluation} />
+        <PolicySummaryCell kind="next_step" studentId={STUDENT} policy={policy} evaluation={evaluation} />
       </ChakraProvider>
     );
     const cells = screen.getAllByRole("gridcell");
@@ -1290,7 +1325,7 @@ describe("PolicySummaryCell", () => {
     expect(cells[2]).toHaveTextContent("1–2 unmet");
     expect(cells[2]).toHaveTextContent("C+");
     expect(cells[3]).toHaveTextContent("A");
-    expect(cells[3]).toHaveTextContent("✦ Via rescue");
+    expect(cells[3]).toHaveTextContent("✦ With rescue");
 
     fireEvent.click(cells[0]);
     expect(mockSetStudentDetailView).toHaveBeenCalledWith(STUDENT);
@@ -1300,8 +1335,8 @@ describe("PolicySummaryCell", () => {
     try {
       rerender(
         <ChakraProvider value={defaultSystem}>
-          <PolicySummaryCell kind="headline" studentId={STUDENT} policy={policy} evaluation={evaluation} />
-          <PolicySummaryCell kind="target" studentId={STUDENT} policy={policy} evaluation={evaluation} />
+          <PolicySummaryCell kind="highest_reachable" studentId={STUDENT} policy={policy} evaluation={evaluation} />
+          <PolicySummaryCell kind="next_step" studentId={STUDENT} policy={policy} evaluation={evaluation} />
         </ChakraProvider>
       );
       for (const hiddenCell of screen.getAllByRole("gridcell")) {

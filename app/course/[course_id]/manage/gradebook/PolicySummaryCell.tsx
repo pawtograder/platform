@@ -47,7 +47,7 @@ export function PolicySummaryCell({
         py={1}
         display="flex"
         alignItems="center"
-        justifyContent={kind === "target" ? "flex-start" : "flex-end"}
+        justifyContent={kind === "next_step" ? "flex-start" : "flex-end"}
         role="gridcell"
         aria-label={`${columnLabel}: Grade not available`}
       >
@@ -67,7 +67,7 @@ export function PolicySummaryCell({
         py={1}
         display="flex"
         alignItems="center"
-        justifyContent={kind === "target" ? "flex-start" : "flex-end"}
+        justifyContent={kind === "next_step" ? "flex-start" : "flex-end"}
         role="gridcell"
         aria-label={`${columnLabel}: Not available`}
       >
@@ -82,16 +82,16 @@ export function PolicySummaryCell({
   let ariaValue = "";
   let content: React.ReactNode = null;
 
-  if (kind === "headline") {
+  if (kind === "highest_reachable") {
     const grade = evaluation.headlineGrade;
     const isCapped = Boolean(evaluation.projectedPreCapGrade && evaluation.projectedPreCapGrade !== grade);
     const withBonus = grade !== evaluation.baseHeadlineGrade;
     const isUncertain = evaluation.headlineIndeterminate;
-    const notes: string[] = [`Headline: ${grade}`];
+    const notes: string[] = [`Highest reachable: ${grade}`];
     if (isCapped) notes.push(`Capped from ${evaluation.projectedPreCapGrade}`);
-    if (withBonus) notes.push(`Base without open bonuses: ${evaluation.baseHeadlineGrade}`);
+    if (withBonus) notes.push(`Without bonuses: ${evaluation.baseHeadlineGrade}`);
     if (isUncertain && evaluation.indeterminateAboveHeadline.length > 0) {
-      notes.push(`Indeterminate above: ${evaluation.indeterminateAboveHeadline.join(", ")}`);
+      notes.push(`Higher tier unclear: ${evaluation.indeterminateAboveHeadline.join(", ")}`);
     }
     notes.push(`Earned so far: ${evaluation.earnedGrade}`);
     tooltipText = notes.join("\n");
@@ -118,23 +118,23 @@ export function PolicySummaryCell({
         </TonePill>
       </HStack>
     );
-  } else if (kind === "base") {
+  } else if (kind === "without_bonuses") {
     const grade = evaluation.baseHeadlineGrade;
-    tooltipText = `Base grade (without open bonuses/rescues): ${grade}\nHeadline: ${evaluation.headlineGrade}`;
+    tooltipText = `Without open bonuses/rescues: ${grade}\nHighest reachable: ${evaluation.headlineGrade}`;
     ariaValue = grade;
     content = (
       <TonePill tone={gradeTone(policy, grade)} px={1.5} py={0} fontSize="xs">
         {grade}
       </TonePill>
     );
-  } else if (kind === "earned") {
+  } else if (kind === "earned_so_far") {
     const grade = evaluation.earnedGrade;
     const hasBands = policy.tiers.some((t) => t.band);
     const earnedTier = evaluation.tiers.find((t) => t.grade === (hasBands ? evaluation.earnedPreCapGrade : grade));
     const band = hasBands ? earnedTier?.band : undefined;
     tooltipText = band
-      ? `Band: ${band}\nEarned so far: ${grade}\nHeadline: ${evaluation.headlineGrade}`
-      : `Earned so far: ${grade}\nHeadline: ${evaluation.headlineGrade}`;
+      ? `Current band: ${band}\nEarned so far: ${grade}\nHighest reachable: ${evaluation.headlineGrade}`
+      : `Earned so far: ${grade}\nHighest reachable: ${evaluation.headlineGrade}`;
     ariaValue = band ? `${grade} (${band})` : grade;
     content = (
       <HStack gap={1.5} justify="flex-end" w="100%" minW={0}>
@@ -186,7 +186,7 @@ export function PolicySummaryCell({
           py={1}
           display="flex"
           alignItems="center"
-          justifyContent={kind === "target" ? "flex-start" : "flex-end"}
+          justifyContent={kind === "next_step" ? "flex-start" : "flex-end"}
           borderRadius="sm"
           cursor="pointer"
           bg="transparent"
