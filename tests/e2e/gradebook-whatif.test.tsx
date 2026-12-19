@@ -9,6 +9,7 @@ import {
   createUsersInClass,
   loginAsUser,
   setCourseFeature,
+  supabase,
   TestingUser
 } from "./TestingUtils";
 import { assertStudentPageAccessible } from "./axeStudentA11y";
@@ -67,7 +68,7 @@ test.describe("Gradebook What-If", () => {
     student = users[0];
 
     // The helper sets up assignment, manual, and calculated gradebook columns used by the what-if UI.
-    await createAssignmentsAndGradebookColumns({
+    const { gradebookColumns } = await createAssignmentsAndGradebookColumns({
       class_id: course.id,
       numAssignments: 2,
       numManualGradedColumns: 0,
@@ -76,6 +77,38 @@ test.describe("Gradebook What-If", () => {
     });
 
     await setCourseFeature(course.id, COURSE_FEATURES.GRADEBOOK_WHAT_IF, true);
+
+    // Creating calculated columns enqueues async pgmq recalculation for public student rows.
+    // Kick and wait for Final Grade to settle before opening the UI so background recalculation
+    // cannot land mid-test and flip the baseline card from "In Progress" to "0/100".
+    const finalGradeColumn = gradebookColumns.find((c) => c.slug === "final-grade");
+    if (finalGradeColumn) {
+      await expect
+        .poll(
+          async () => {
+            await supabase.rpc("invoke_gradebook_recalculation_background_task").then(
+              () => {},
+              () => {}
+            );
+            const edgeSecret = process.env.EDGE_FUNCTION_SECRET || process.env.EDGE_FUNCTION_SECRET_OVERRIDE;
+            if (edgeSecret) {
+              await supabase.functions
+                .invoke("gradebook-column-recalculate", { headers: { "x-edge-function-secret": edgeSecret } })
+                .catch(() => {});
+            }
+            const { data } = await supabase
+              .from("gradebook_column_students")
+              .select("score, is_recalculating")
+              .eq("gradebook_column_id", finalGradeColumn.id)
+              .eq("student_id", student.private_profile_id)
+              .eq("is_private", false)
+              .maybeSingle();
+            return data?.score !== null && data?.score !== undefined && !data.is_recalculating;
+          },
+          { timeout: 60_000, intervals: [500, 1000, 2000] }
+        )
+        .toBe(true);
+    }
   });
 
   test("enables editing for manual what-if cards", async ({ page }) => {
@@ -103,6 +136,9 @@ test.describe("Gradebook What-If", () => {
     const finalCard = getGradeCard(page, "Final Grade");
     await expect(participationCard).toBeVisible();
     await expect(finalCard).toBeVisible();
+    // Wait for GradebookController to hydrate the calculated student score rather than capturing
+    // the pre-hydration "In Progress" fallback as the baseline.
+    await expect(finalCard).not.toContainText("In Progress");
 
     const finalBefore = normalizeText(await finalCard.innerText());
     const participationBefore = normalizeText(await participationCard.innerText());

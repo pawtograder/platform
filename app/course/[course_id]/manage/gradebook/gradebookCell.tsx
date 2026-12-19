@@ -121,32 +121,33 @@ export default function GradebookCell({
     : null;
 
   let scoreAdvice: string | undefined = undefined;
+  const hasScoreOverride = studentGradebookColumn.score_override != null;
   if (canShowGradeFor) {
     if (column.score_expression) {
       scoreAdvice = `This column is automatically calculated.`;
-    } else if (studentGradebookColumn?.score_override) {
-      if (studentGradebookColumn.score) {
-        scoreAdvice = `This column has been overridden from ${studentGradebookColumn.score} to ${studentGradebookColumn.score_override}`;
-      } else {
-        scoreAdvice = `This column has been overridden from undefined to ${studentGradebookColumn.score_override}`;
-      }
+    }
+    if (hasScoreOverride) {
+      let overrideAdvice =
+        studentGradebookColumn.score != null
+          ? `This column has been overridden from ${studentGradebookColumn.score} to ${studentGradebookColumn.score_override}`
+          : `This column has been overridden from undefined to ${studentGradebookColumn.score_override}`;
       if (studentGradebookColumn.score_override_note) {
-        scoreAdvice += ` with note: ${studentGradebookColumn.score_override_note}`;
+        overrideAdvice += ` with note: ${studentGradebookColumn.score_override_note}`;
       }
+      scoreAdvice = scoreAdvice ? `${scoreAdvice}\n${overrideAdvice}` : overrideAdvice;
     }
     if ((column.render_expression || scale) && !scoreAdvice) {
-      const rawScore = studentGradebookColumn?.score_override ?? studentGradebookColumn?.score ?? "Missing";
+      const rawScore = studentGradebookColumn.score_override ?? studentGradebookColumn.score ?? "Missing";
       scoreAdvice =
         scaleEntry && scaleDisplayText && scaleDisplayText !== scaleEntry.label
           ? `${scaleEntry.label} (Raw score: ${rawScore})`
           : `Raw score: ${rawScore}`;
     }
-    if (studentGradebookColumn?.incomplete_values) {
+    if (studentGradebookColumn.incomplete_values) {
       scoreAdvice = `${scoreAdvice ? scoreAdvice + "\n" : ""}This calculated column is missing these values: ${IncompleteValuesList(studentGradebookColumn.incomplete_values as IncompleteValuesAdvice)}`;
     }
   }
-  const isSpecial =
-    studentGradebookColumn?.score_override || studentGradebookColumn?.is_excused || !studentGradebookColumn;
+  const isSpecial = hasScoreOverride || Boolean(studentGradebookColumn.is_excused);
 
   const palette = scaleEntry ? TONE_PALETTE[scaleEntry.tone] : null;
   const semanticColor = scaleEntry
@@ -219,24 +220,26 @@ export default function GradebookCell({
       onMouseLeave={() => setHovered(false)}
       onKeyDown={onKeyDown}
     >
-      {canShowGradeFor && isSpecial && (
+      {canShowGradeFor && (isSpecial || studentGradebookColumn?.incomplete_values) && (
         <Float placement="top-end" offset={3}>
-          <Box color="red.500" fontWeight="bold" fontSize="lg" pointerEvents="none">
-            *
-          </Box>
+          <HStack gap={0.5} pointerEvents="none">
+            {isSpecial && (
+              <Box color="red.500" fontWeight="bold" fontSize="lg" data-testid="override-indicator">
+                *
+              </Box>
+            )}
+            {studentGradebookColumn?.incomplete_values && (
+              <Box color="blue.500" fontWeight="bold" fontSize="lg" data-testid="incomplete-indicator">
+                *
+              </Box>
+            )}
+          </HStack>
         </Float>
       )}
       {canShowGradeFor && studentGradebookColumn?.is_recalculating && (
         <Float placement="bottom-end" offset={2}>
           <Box color="fg.info" pointerEvents="none" className="gradebook-cell-pulse">
             <Icon as={LuCalculator} size="sm" />
-          </Box>
-        </Float>
-      )}
-      {canShowGradeFor && studentGradebookColumn?.incomplete_values && (
-        <Float placement="top-end" offset={3}>
-          <Box color="blue.500" fontWeight="bold" fontSize="lg" pointerEvents="none">
-            *
           </Box>
         </Float>
       )}

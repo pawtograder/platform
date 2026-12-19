@@ -126,7 +126,12 @@ Sentry.init({
   // variables this used to list are not NEXT_PUBLIC_, so they were always undefined in the browser.)
   release:
     (globalThis as { SENTRY_RELEASE?: { id?: string } }).SENTRY_RELEASE?.id ?? process.env.NEXT_PUBLIC_GIT_COMMIT_SHA,
-  environment: process.env.SENTRY_ENVIRONMENT ?? process.env.VERCEL_ENV ?? process.env.NODE_ENV,
+  // Only NEXT_PUBLIC_* reaches the browser bundle; SENTRY_ENVIRONMENT is kept for local builds that set it.
+  environment:
+    process.env.NEXT_PUBLIC_SENTRY_ENVIRONMENT ||
+    process.env.SENTRY_ENVIRONMENT ||
+    process.env.VERCEL_ENV ||
+    process.env.NODE_ENV,
   // An array adds to the SDK's default integrations rather than replacing them, and none of the
   // defaults records a replay. Nothing replay-related may be added: the bug reporter records with
   // its own rrweb buffer and uploads only when the user submits a report, while Sentry's

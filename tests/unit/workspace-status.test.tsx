@@ -38,8 +38,88 @@ describe("toWorkspaceState", () => {
       { status: "failed", step: "clone", message: "Git Clone failed: repository not found" }
     ],
     [
+      {
+        status: "failed",
+        step: "clone",
+        message: "Git Clone failed: /home/coder/hw1 exists; move it aside and restart.",
+        redirect_url: "https://coder.example/@alex/repo-7",
+        agent: { lifecycle_state: "start_error", status: "connected" }
+      },
+      {
+        status: "failed",
+        step: "clone",
+        message: "Git Clone failed: /home/coder/hw1 exists; move it aside and restart.",
+        url: "https://coder.example/@alex/repo-7"
+      }
+    ],
+    [
+      {
+        status: "failed",
+        step: "clone",
+        message: "Git Clone failed: agent lost",
+        redirect_url: "https://coder.example/@alex/repo-7",
+        agent: { lifecycle_state: "start_error", status: "disconnected" }
+      },
+      { status: "failed", step: "clone", message: "Git Clone failed: agent lost" }
+    ],
+    [
+      {
+        status: "failed",
+        step: "build",
+        message: "Build failed",
+        redirect_url: "https://coder.example/@alex/repo-7"
+      },
+      { status: "failed", step: "build", message: "Build failed" }
+    ],
+    [
       { status: "needs_linking", authenticate_url: "https://coder.example/external-auth/forgejo", message: "Link it." },
-      { status: "needs_linking", url: "https://coder.example/external-auth/forgejo", message: "Link it." }
+      {
+        status: "needs_linking",
+        url: "https://coder.example/external-auth/forgejo",
+        message: "Link it.",
+        linkTarget: "git_provider"
+      }
+    ],
+    [
+      {
+        status: "needs_linking",
+        link_target: "coder",
+        authenticate_url: "https://coder.example/api/v2/users/oidc/callback?redirect=%2F",
+        message: "Sign in to Coder, then open the workspace again."
+      },
+      {
+        status: "needs_linking",
+        url: "https://coder.example/api/v2/users/oidc/callback?redirect=%2F",
+        message: "Sign in to Coder, then open the workspace again.",
+        linkTarget: "coder"
+      }
+    ],
+    [
+      {
+        status: "needs_linking",
+        authenticate_url: "https://coder.example/api/v2/users/oidc/callback?redirect=%2F",
+        message: "Sign in to Coder, then open the workspace again."
+      },
+      {
+        status: "needs_linking",
+        url: "https://coder.example/api/v2/users/oidc/callback?redirect=%2F",
+        message: "Sign in to Coder, then open the workspace again.",
+        linkTarget: "coder"
+      }
+    ],
+    [
+      {
+        status: "needs_linking",
+        authenticate_url:
+          "https://coder.example/api/v2/users/oidc/callback?redirect=%2Fexternal-auth%2Fgithub%2Fcallback",
+        message: "Link your GitHub account in Coder, then open the workspace again."
+      },
+      {
+        status: "needs_linking",
+        url: "https://coder.example/api/v2/users/oidc/callback?redirect=%2Fexternal-auth%2Fgithub%2Fcallback",
+        message: "Link your GitHub account in Coder, then open the workspace again.",
+        linkTarget: "git_provider"
+      }
     ],
     [
       { status: "account_conflict", message: "Ask staff." },
@@ -50,8 +130,12 @@ describe("toWorkspaceState", () => {
       { status: "failed", step: "build", message: "Try again in a few minutes." }
     ],
     [
+      { status: "needs_github_link", message: "Link GitHub first." },
+      { status: "needs_github_link", message: "Link GitHub first." }
+    ],
+    [
       { status: "needs_org_invite", message: "Accept the invitation." },
-      { status: "failed", step: "build", message: "Accept the invitation." }
+      { status: "needs_org_invite", message: "Accept the invitation." }
     ]
   ] as [WorkspaceOpenResponse, WorkspaceState][])("maps %j", (res, expected) => {
     expect(toWorkspaceState(res)).toEqual(expected);
@@ -585,6 +669,68 @@ describe("WorkspaceStatus", () => {
     expect(screen.queryByText(/Forgejo/)).not.toBeInTheDocument();
   });
 
+  it("names Coder sign-in (not Forgejo) when the missing step is signing in to Coder", async () => {
+    const client = stubClient({
+      initial: {
+        status: "needs_linking",
+        url: "https://coder.example/api/v2/users/oidc/callback?redirect=%2F",
+        message: "Sign in to Coder, then open the workspace again.",
+        linkTarget: "coder"
+      },
+      opened: { status: "starting", step: "build" }
+    });
+    renderCard(client, "forgejo");
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Sign in to Coder with Pawtograder to open your workspace. Sign in to Coder, then open the workspace again."
+    );
+    const link = screen.getByRole("link", { name: "Sign in to Coder (opens in a new tab)" });
+    expect(link).toHaveAttribute("href", "https://coder.example/api/v2/users/oidc/callback?redirect=%2F");
+    expect(screen.queryByText(/Forgejo/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "I've signed in" }));
+    expect(client.open).toHaveBeenCalledWith(7);
+    expect(await screen.findByRole("button", { name: "Starting…" })).toBeDisabled();
+  });
+
+  it("gives clear feedback when clicking I've signed in without having signed in to Coder", async () => {
+    const stillNeedsSignIn: WorkspaceState = {
+      status: "needs_linking",
+      url: "https://coder.example/api/v2/users/oidc/callback?redirect=%2F",
+      message: "Sign in to Coder, then open the workspace again.",
+      linkTarget: "coder"
+    };
+    const open = jest
+      .fn()
+      .mockResolvedValueOnce(stillNeedsSignIn)
+      .mockResolvedValueOnce({ status: "starting", step: "build" } as WorkspaceState);
+    renderCard({ getStatus: jest.fn(async () => stillNeedsSignIn), open }, "forgejo");
+
+    fireEvent.click(await screen.findByRole("button", { name: "I've signed in" }));
+    const notice = await screen.findByTestId("workspace-link-recheck-notice");
+    expect(notice).toHaveTextContent("Sign-in not completed yet");
+    expect(notice).toHaveTextContent(/haven't finished signing in to Coder yet/);
+    expect(screen.getByRole("status")).toHaveTextContent(/haven't finished signing in to Coder yet/);
+
+    fireEvent.click(screen.getByRole("button", { name: "I've signed in" }));
+    expect(await screen.findByRole("button", { name: "Starting…" })).toBeDisabled();
+    expect(screen.queryByTestId("workspace-link-recheck-notice")).not.toBeInTheDocument();
+  });
+
+  it("gives clear feedback when clicking I've linked my account while external auth is still missing", async () => {
+    const stillNeedsLink: WorkspaceState = {
+      status: "needs_linking",
+      url: "https://coder.example/external-auth/github/callback",
+      message: "Link your GitHub account in Coder, then open the workspace again.",
+      linkTarget: "git_provider"
+    };
+    const open = jest.fn().mockResolvedValueOnce(stillNeedsLink);
+    renderCard({ getStatus: jest.fn(async () => stillNeedsLink), open }, "github");
+
+    fireEvent.click(await screen.findByRole("button", { name: "I've linked my account" }));
+    const notice = await screen.findByTestId("workspace-link-recheck-notice");
+    expect(notice).toHaveTextContent("Account not linked yet");
+    expect(notice).toHaveTextContent(/GitHub account still isn't linked in Coder/);
+  });
+
   it("checks again when the student comes back from linking Forgejo", async () => {
     const getStatus = jest
       .fn()
@@ -606,5 +752,94 @@ describe("WorkspaceStatus", () => {
     expect(screen.getByText("Ask your course staff")).toBeInTheDocument();
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
+  });
+
+  it("shows an informational prerequisite callout (not a build failure) when GitHub isn't linked", async () => {
+    const getStatus = jest
+      .fn()
+      .mockResolvedValueOnce({
+        status: "needs_github_link",
+        message: "Link your GitHub account in Pawtograder first."
+      } as WorkspaceState)
+      .mockResolvedValue({ status: "not_started" } as WorkspaceState);
+    renderCard({ getStatus, open: jest.fn() }, "github");
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Link your GitHub account to open your workspace. Link your GitHub account in Pawtograder first."
+    );
+    expect(screen.getByText("GitHub account required")).toBeInTheDocument();
+    expect(screen.queryByText(/Prepare the workspace failed/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("list")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    expect(await screen.findByRole("button", { name: "Open in Coder" })).toBeEnabled();
+  });
+
+  it("shows an informational prerequisite callout (not a build failure) when the GitHub org invite is pending", async () => {
+    const getStatus = jest
+      .fn()
+      .mockResolvedValueOnce({
+        status: "needs_org_invite",
+        message: "Accept the course's GitHub organization invitation, then open the workspace again."
+      } as WorkspaceState)
+      .mockResolvedValue({ status: "not_started" } as WorkspaceState);
+    renderCard({ getStatus, open: jest.fn() }, "github");
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Accept the course's GitHub organization invitation to open your workspace."
+    );
+    expect(screen.getByText("GitHub organization invitation pending")).toBeInTheDocument();
+    expect(screen.queryByText(/Prepare the workspace failed/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("list")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    expect(await screen.findByRole("button", { name: "Open in Coder" })).toBeEnabled();
+  });
+
+  it("offers an Open workspace link alongside Retry when a failed clone has a reachable workspace URL", async () => {
+    renderCard(
+      stubClient({
+        initial: {
+          status: "failed",
+          step: "clone",
+          message: "Git Clone failed: /home/coder/hw1 exists; move it aside and restart the workspace.",
+          url: "https://coder.example/@alex/repo-7"
+        }
+      })
+    );
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeEnabled();
+    const link = screen.getByRole("link", { name: "Open workspace (opens in a new tab)" });
+    expect(link).toHaveAttribute("href", "https://coder.example/@alex/repo-7");
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", expect.stringContaining("noopener"));
+  });
+
+  it("omits the Open workspace link on a failed clone when no reachable URL is provided", async () => {
+    renderCard(
+      stubClient({
+        initial: {
+          status: "failed",
+          step: "clone",
+          message: "Git Clone failed: repository not found"
+        }
+      })
+    );
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeEnabled();
+    expect(screen.queryByRole("link", { name: /Open workspace/ })).not.toBeInTheDocument();
+  });
+
+  it("hides the failed-clone Open workspace link when a visibility refresh fails", async () => {
+    const getStatus = jest
+      .fn()
+      .mockResolvedValueOnce({
+        status: "failed",
+        step: "clone",
+        message: "Git Clone failed: /home/coder/hw1 exists; move it aside and restart the workspace.",
+        url: "https://coder.example/@alex/repo-7"
+      } as WorkspaceState)
+      .mockRejectedValueOnce(new Error("timed out"));
+    renderCard({ getStatus, open: jest.fn() });
+    expect(await screen.findByRole("link", { name: /Open workspace/ })).toBeInTheDocument();
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(screen.queryByRole("link", { name: /Open workspace/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("timed out");
   });
 });

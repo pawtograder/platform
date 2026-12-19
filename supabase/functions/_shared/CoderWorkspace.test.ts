@@ -27,6 +27,7 @@ import {
   coderEmail,
   coderUsername,
   type Deps,
+  gitCommitName,
   gitCredentialsFile,
   linkUrl,
   OPEN_BUDGET_MS,
@@ -477,6 +478,7 @@ class FakeDb implements WorkspaceDb {
     private_profile_id: string;
     disabled: boolean;
     github_org_confirmed: boolean | null;
+    profile_name?: string | null;
   }[] = [
     { user_id: ALEX.userId, class_id: 7, private_profile_id: "prof-alex", disabled: false, github_org_confirmed: true },
     {
@@ -1030,12 +1032,21 @@ Deno.test("a failed clone returns the failing step, the clone script's reason an
   assert(!res.failure!.log_lines.includes("startup ok"));
   assertEquals(res.build, { status: "running", transition: "start", error: null });
   assertEquals(res.agent, { lifecycle_state: "start_error", status: "connected" });
+  assertEquals(res.redirect_url, `${CODER_URL}/@alex-kim-1a2b3c4d5e6f/repo-501`);
 
   // workspace-status reports the same without building anything.
   const posts = coder.calls.filter((c) => c.method === "POST").length;
   const status = await workspaceStatus(deps, ALEX, { assignment_id: 41 });
   assertEquals(status.failure, res.failure);
+  assertEquals(status.redirect_url, `${CODER_URL}/@alex-kim-1a2b3c4d5e6f/repo-501`);
   assertEquals(coder.calls.filter((c) => c.method === "POST").length, posts);
+
+  // If the agent is no longer connected, a clone failure omits redirect_url so no dead link is offered.
+  coder.workspaces[0].latest_build.resources[0].agents![0].status = "disconnected";
+  const disconnectedStatus = await workspaceStatus(deps, ALEX, { assignment_id: 41 });
+  assertEquals(disconnectedStatus.status, "failed");
+  assertEquals(disconnectedStatus.step, "clone");
+  assertEquals(disconnectedStatus.redirect_url, undefined);
 });
 
 Deno.test("a failed build reports the build step and Coder's job error", async () => {
@@ -2355,10 +2366,11 @@ Deno.test("github: a repository on GitHub clones from github.com and mints no Fo
   // No token to mint, and no ledger row to revoke later.
   assertEquals(forgejo.tokens["alex.kim"] ?? [], []);
   assertEquals(db.recordedTokens, []);
-  // Only the commit email, since the owner's Coder email is a placeholder (#1222).
+  // Commit email and name, since Coder's email is a placeholder (#1222) and OIDC sign-in sets full_name to email.
   const secrets = coder.secrets[res.coder_user_id!];
-  assertEquals(Object.keys(secrets), ["git_email"]);
+  assertEquals(Object.keys(secrets).sort(), ["git_email", "git_name"]);
   assertEquals(secrets.git_email, { value: `${ALEX.email}\n`, file_path: "/home/coder/.git-email" });
+  assertEquals(secrets.git_name, { value: `${ALEX.name}\n`, file_path: "/home/coder/.git-name" });
   assertEquals(
     coder.keys.every((k) => k.deleted),
     true
@@ -2529,7 +2541,7 @@ Deno.test("no Forgejo: a GitHub repository opens, and a Forgejo one is refused w
   const res = await openWorkspace(deps, ALEX, { assignment_id: 42 });
   assertEquals(res.status, "starting");
   assertEquals(coder.workspaces.length, 1);
-  assertEquals(Object.keys(coder.secrets[res.coder_user_id!]), ["git_email"]);
+  assertEquals(Object.keys(coder.secrets[res.coder_user_id!]).sort(), ["git_email", "git_name"]);
 
   const posts = coder.calls.filter((c) => c.method === "POST").length;
   const rows = db.rows.length;
@@ -2546,13 +2558,35 @@ Deno.test("github: an unaccepted organization invitation is refused before Coder
   const { coder, db, deps } = setup();
   githubProvider(coder);
   db.enrollments[0].github_org_confirmed = false;
-  const res = await openWorkspace(deps, ALEX, { assignment_id: 42 });
+  const linked: Caller = { ...ALEX, githubUsername: "alexkim" };
+  const res = await openWorkspace(deps, linked, { assignment_id: 42 });
   assertEquals(res.status, "needs_org_invite");
   assert(res.message!.includes("GitHub organization invitation"), res.message);
   assertEquals(coder.calls.length, 0);
   assertEquals(db.rows.length, 0);
   // A status read is refused the same way.
-  assertEquals((await workspaceStatus(deps, ALEX, { assignment_id: 42 })).status, "needs_org_invite");
+  assertEquals((await workspaceStatus(deps, linked, { assignment_id: 42 })).status, "needs_org_invite");
+});
+
+Deno.test("github: an unlinked student gets needs_github_link instead of needs_org_invite", async () => {
+  const { coder, db, deps } = setup();
+  githubProvider(coder);
+  db.enrollments[0].github_org_confirmed = false;
+  const unlinked: Caller = { ...ALEX, githubUsername: null };
+  const openRes = await openWorkspace(deps, unlinked, { assignment_id: 42 });
+  assertEquals(openRes.status, "needs_github_link");
+  assert(openRes.message!.includes("Link your GitHub account"), openRes.message);
+  assertEquals(coder.calls.length, 0);
+  assertEquals(db.rows.length, 0);
+
+  const statusRes = await workspaceStatus(deps, unlinked, { assignment_id: 42 });
+  assertEquals(statusRes.status, "needs_github_link");
+
+  // Even if github_org_confirmed is stale-true, an explicitly null githubUsername still needs linking.
+  db.enrollments[0].github_org_confirmed = true;
+  assertEquals((await workspaceStatus(deps, unlinked, { assignment_id: 42 })).status, "needs_github_link");
+  assertEquals((await openWorkspace(deps, unlinked, { assignment_id: 42 })).status, "needs_github_link");
+  assertEquals(coder.calls.length, 0);
 });
 
 Deno.test("credentials: the create stores a repository-scoped student token as the student's secret", async () => {
@@ -2561,6 +2595,7 @@ Deno.test("credentials: the create stores a repository-scoped student token as t
   const secret = coder.secrets[coderUserId][SECRET];
   assertEquals(secret.file_path, ALEX_FILE);
   assertEquals(coder.secrets[coderUserId].git_email, { value: `${ALEX.email}\n`, file_path: "/home/coder/.git-email" });
+  assertEquals(coder.secrets[coderUserId].git_name, { value: `${ALEX.name}\n`, file_path: "/home/coder/.git-name" });
   const token = storedToken(coder, coderUserId);
   const live = forgejo.live("alex.kim", token)!;
   assertEquals(live.repo, "cs3500/hw1-alex");
@@ -2926,4 +2961,54 @@ Deno.test("scheduling failures explain capacity while retaining raw logs", async
   const res = await openWorkspace(deps, ALEX, { assignment_id: 41 });
   assert(res.message!.includes("capacity is full"));
   assertEquals(res.failure!.log_lines, [coder.nextJobError]);
+});
+
+Deno.test("gitCommitName prefers profile_name over users.name and rejects emails/default/blank", () => {
+  assertEquals(gitCommitName("QA D Student 1", "Other Name"), "QA D Student 1");
+  assertEquals(gitCommitName("  QA\nD\tStudent 1  ", null), "QA D Student 1");
+  assertEquals(gitCommitName("student@example.edu", "Real Name"), "Real Name");
+  assertEquals(gitCommitName("default", "Real Name"), "Real Name");
+  assertEquals(gitCommitName(null, "student@example.edu"), null);
+  assertEquals(gitCommitName("", "   "), null);
+});
+
+Deno.test("Forgejo and GitHub opens deliver the student's course profile name in /home/coder/.git-name", async () => {
+  const { coder, db, deps } = setup();
+  coder.noProviders = true;
+  // Enrollment has the student's real course profile name even when users.name is null (e.g. manual enrollment).
+  db.enrollments[1].profile_name = "QA D Student 1";
+  const first = await openWorkspace(deps, JORDAN, { assignment_id: 41 });
+  assertEquals(first.status, "needs_linking");
+  assertEquals(first.link_target, "coder");
+
+  signInAndLink(coder, JORDAN);
+  const res = await openWorkspace(deps, JORDAN, { assignment_id: 41 });
+  assertEquals(res.status, "starting");
+  assertEquals(coder.secrets[res.coder_user_id!].git_name, {
+    value: "QA D Student 1\n",
+    file_path: "/home/coder/.git-name"
+  });
+
+  // If the student later opens a workspace with no usable profile or user name, stale git_name is cleared.
+  stop(coder.workspaces[0]);
+  db.enrollments[1].profile_name = null;
+  const cleared = await openWorkspace(deps, JORDAN, { assignment_id: 41 });
+  assertEquals(cleared.status, "starting");
+  assertEquals(coder.secrets[cleared.coder_user_id!].git_name, undefined);
+});
+
+Deno.test("needs_linking distinguishes Coder sign-in from external Git provider linking", async () => {
+  const { coder, deps } = setup();
+  // Forgejo with no external auth provider: only Coder sign-in is required.
+  coder.noProviders = true;
+  const coderOnly = await openWorkspace(deps, ALEX, { assignment_id: 41 });
+  assertEquals(coderOnly.status, "needs_linking");
+  assertEquals(coderOnly.link_target, "coder");
+
+  // GitHub with unlinked external auth provider: linking GitHub in Coder is required.
+  coder.noProviders = false;
+  githubProvider(coder);
+  const githubLink = await openWorkspace(deps, ALEX, { assignment_id: 42 });
+  assertEquals(githubLink.status, "needs_linking");
+  assertEquals(githubLink.link_target, "git_provider");
 });

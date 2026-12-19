@@ -242,4 +242,21 @@ describe("CLI command authorization audit", () => {
       "exams.scans.upload_page"
     ]);
   });
+
+  it("gates every gradebook command on manage_gradebook (and features.set on instructor)", () => {
+    const gbMod = modules.find((m) => m.file === "gradebook.ts")!;
+    expect(gbMod).toBeDefined();
+    const loader = gbMod.functions.get("loadGradebookContext")!;
+    expect(loader).toContain('assertUserHasClassCapability(ctx.userId, classData.id, "manage_gradebook")');
+
+    const gbCommands = allCommands.filter(({ mod }) => mod === gbMod);
+    expect(gbCommands.length).toBeGreaterThanOrEqual(30);
+    for (const { name, handler } of gbCommands) {
+      const body = gbMod.functions.get(handler)!;
+      expect(body).toContain("loadGradebookContext(");
+      if (name === "gradebook.features.set") {
+        expect(body).toContain("assertUserIsClassInstructor(");
+      }
+    }
+  });
 });

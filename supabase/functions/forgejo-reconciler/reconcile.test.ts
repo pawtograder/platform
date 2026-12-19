@@ -171,47 +171,32 @@ const claimGeneration = (id: number) => 9000 + id;
 
 function fakeTokenSupabase(
   due: Due[],
-  opts: { claimable?: Set<number>; dueError?: unknown; claimErrorFor?: number } = {}
+  opts: { claimable?: Set<number>; dueError?: unknown; claimErrorFor?: number; finishErrorFor?: number } = {}
 ) {
   const rpcCalls: { name: string; args: Record<string, unknown> }[] = [];
-  const deleted: [string, ...unknown[]][][] = [];
   const client = {
     rpc(name: string, args: Record<string, unknown>) {
       rpcCalls.push({ name, args });
       if (name === "forgejo_repo_tokens_to_revoke") {
         return Promise.resolve(opts.dueError ? { data: null, error: opts.dueError } : { data: due, error: null });
       }
-      assertEquals(name, "claim_forgejo_repo_token_revocation");
-      if (args.p_id === opts.claimErrorFor) {
-        return Promise.resolve({ data: null, error: new Error("PostgREST 503") });
-      }
-      const claimable = opts.claimable ?? new Set(due.map((d) => d.id));
-      const id = args.p_id as number;
-      return Promise.resolve({ data: claimable.has(id) ? claimGeneration(id) : null, error: null });
-    },
-    from(table: string) {
-      assertEquals(table, "forgejo_repo_tokens");
-      return {
-        delete() {
-          const filters: [string, ...unknown[]][] = [];
-          deleted.push(filters);
-          const chain = {
-            eq(column: string, value: unknown) {
-              filters.push(["eq", column, value]);
-              return chain;
-            },
-            not(column: string, op: string, value: unknown) {
-              filters.push(["not", column, op, value]);
-              return chain;
-            },
-            then: (done: (r: { error: null }) => void) => done({ error: null })
-          };
-          return chain;
+      if (name === "claim_forgejo_repo_token_revocation") {
+        if (args.p_id === opts.claimErrorFor) {
+          return Promise.resolve({ data: null, error: new Error("PostgREST 503") });
         }
-      };
+        const claimable = opts.claimable ?? new Set(due.map((d) => d.id));
+        const id = args.p_id as number;
+        return Promise.resolve({ data: claimable.has(id) ? claimGeneration(id) : null, error: null });
+      }
+      assertEquals(name, "finish_forgejo_repo_token_revocation");
+      if (args.p_id === opts.finishErrorFor) {
+        return Promise.resolve({ data: null, error: new Error("PostgREST 504") });
+      }
+      return Promise.resolve({ data: null, error: null });
     }
   };
-  return { client: client as unknown as Parameters<typeof revokeDroppedTokens>[0], rpcCalls, deleted };
+  const finishes = () => rpcCalls.filter((c) => c.name === "finish_forgejo_repo_token_revocation").map((c) => c.args);
+  return { client: client as unknown as Parameters<typeof revokeDroppedTokens>[0], rpcCalls, finishes };
 }
 
 Deno.test("revoke: asks for this instance's dropped tokens with the stale window and pass size", async () => {
@@ -223,45 +208,38 @@ Deno.test("revoke: asks for this instance's dropped tokens with the stale window
   });
 });
 
-Deno.test(
-  "revoke: claims each token, revokes it in Forgejo, then deletes the row its own claim still holds",
-  async () => {
-    const { client, rpcCalls, deleted } = fakeTokenSupabase([
-      { id: 1, user_id: "u1", repository_id: 42, login: "alex.kim" },
-      { id: 2, user_id: "u2", repository_id: 43, login: "sam.lee" }
-    ]);
-    const revoked: [string, number][] = [];
-    const cutoffs: number[] = [];
-    const start = Date.now();
-    const result = await revokeDroppedTokens(client, config, (_cfg, login, repositoryId, mintedBefore) => {
-      revoked.push([login, repositoryId]);
-      cutoffs.push(mintedBefore!);
-      return Promise.resolve(1);
-    });
-    assertEquals(result, { revoked: 2, failures: [] });
-    assertEquals(revoked, [
-      ["alex.kim", 42],
-      ["sam.lee", 43]
-    ]);
-    // Each revoke is bounded by the time its claim was taken, so a token re-minted after the claim survives.
-    for (const cutoff of cutoffs) assert(cutoff >= start && cutoff <= Date.now());
-    assertEquals(rpcCalls[1], {
-      name: "claim_forgejo_repo_token_revocation",
-      args: { p_id: 1, p_stale_minutes: STALE_CLAIM_MINUTES }
-    });
-    assertEquals(deleted[0], [
-      ["eq", "id", 1],
-      ["eq", "revoke_claim_id", claimGeneration(1)]
-    ]);
-    assertEquals(deleted[1], [
-      ["eq", "id", 2],
-      ["eq", "revoke_claim_id", claimGeneration(2)]
-    ]);
-  }
-);
+Deno.test("revoke: claims each token, revokes it in Forgejo, then finishes under its own claim", async () => {
+  const { client, rpcCalls, finishes } = fakeTokenSupabase([
+    { id: 1, user_id: "u1", repository_id: 42, login: "alex.kim" },
+    { id: 2, user_id: "u2", repository_id: 43, login: "sam.lee" }
+  ]);
+  const revoked: [string, number][] = [];
+  const cutoffs: number[] = [];
+  const start = Date.now();
+  const result = await revokeDroppedTokens(client, config, (_cfg, login, repositoryId, mintedBefore) => {
+    revoked.push([login, repositoryId]);
+    cutoffs.push(mintedBefore!);
+    return Promise.resolve(1);
+  });
+  assertEquals(result, { revoked: 2, failures: [] });
+  assertEquals(revoked, [
+    ["alex.kim", 42],
+    ["sam.lee", 43]
+  ]);
+  // Each revoke is bounded by the time its claim was taken, so a token re-minted after the claim survives.
+  for (const cutoff of cutoffs) assert(cutoff >= start && cutoff <= Date.now());
+  assertEquals(rpcCalls[1], {
+    name: "claim_forgejo_repo_token_revocation",
+    args: { p_id: 1, p_stale_minutes: STALE_CLAIM_MINUTES }
+  });
+  assertEquals(finishes(), [
+    { p_id: 1, p_claim_id: claimGeneration(1) },
+    { p_id: 2, p_claim_id: claimGeneration(2) }
+  ]);
+});
 
 Deno.test("revoke: a token another pass claimed, or a student who came back, is left alone", async () => {
-  const { client, deleted } = fakeTokenSupabase([{ id: 1, user_id: "u1", repository_id: 42, login: "a" }], {
+  const { client, finishes } = fakeTokenSupabase([{ id: 1, user_id: "u1", repository_id: 42, login: "a" }], {
     claimable: new Set()
   });
   let calls = 0;
@@ -271,11 +249,11 @@ Deno.test("revoke: a token another pass claimed, or a student who came back, is 
   });
   assertEquals(result, { revoked: 0, failures: [] });
   assertEquals(calls, 0);
-  assertEquals(deleted.length, 0);
+  assertEquals(finishes(), []);
 });
 
 Deno.test("revoke: a missing Forgejo login is reported and the cleanup record is kept", async () => {
-  const { client, deleted } = fakeTokenSupabase([{ id: 5, user_id: "u5", repository_id: 42, login: null }]);
+  const { client, finishes } = fakeTokenSupabase([{ id: 5, user_id: "u5", repository_id: 42, login: null }]);
   let calls = 0;
   const result = await revokeDroppedTokens(client, config, () => {
     calls++;
@@ -287,11 +265,11 @@ Deno.test("revoke: a missing Forgejo login is reported and the cleanup record is
     ["u5"]
   );
   assertEquals(calls, 0);
-  assertEquals(deleted.length, 0);
+  assertEquals(finishes(), []);
 });
 
 Deno.test("revoke: a failed revoke keeps the row and the pass carries on", async () => {
-  const { client, deleted } = fakeTokenSupabase(
+  const { client, finishes } = fakeTokenSupabase(
     [
       { id: 1, user_id: "u1", repository_id: 42, login: "a" },
       { id: 2, user_id: "u2", repository_id: 43, login: "b" },
@@ -307,8 +285,7 @@ Deno.test("revoke: a failed revoke keeps the row and the pass carries on", async
     result.failures.map((f) => f.userId),
     ["u1", "u3"]
   );
-  assertEquals(deleted.length, 1);
-  assertEquals(deleted[0][0], ["eq", "id", 2]);
+  assertEquals(finishes(), [{ p_id: 2, p_claim_id: claimGeneration(2) }]);
 });
 
 Deno.test("revoke: a failed list fails the pass", async () => {
