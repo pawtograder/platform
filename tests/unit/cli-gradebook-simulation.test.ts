@@ -161,6 +161,23 @@ describe("gradebook expression line-by-line tracing and completeness", () => {
       { line: 2, source: "2", kind: "value", display: "3" },
       { line: 3, source: "x + 4", kind: "value", display: "7" }
     ]);
+
+    const bitwiseExpr = "x = 1 |\n2\nx + 4";
+    const bitwiseRes = evaluateScoreExpressionForStudent(bitwiseExpr, baseCells, null, { include_trace: true });
+    expect(bitwiseRes.error).toBeNull();
+    expect(bitwiseRes.score).toBe(7);
+    expect(bitwiseRes.line_results).toEqual([
+      { line: 1, source: "x = 1 |", kind: "continuation" },
+      { line: 2, source: "2", kind: "value", display: "3" },
+      { line: 3, source: "x + 4", kind: "value", display: "7" }
+    ]);
+
+    const transposeExpr = "a = [1, 2]'\n10\n20";
+    const transposeRes = evaluateScoreExpressionForStudent(transposeExpr, baseCells, null, { include_trace: true });
+    expect(transposeRes.error).toBeNull();
+    expect(transposeRes.score).toBe(20);
+    expect(transposeRes.line_results?.[1]).toEqual({ line: 2, source: "10", kind: "value", display: "10" });
+    expect(transposeRes.line_results?.[2]).toEqual({ line: 3, source: "20", kind: "value", display: "20" });
   });
 });
 
@@ -551,20 +568,27 @@ describe("simulateGradebookSchema (whole-config cascade + policy + expectations)
     const schema = {
       schema_version: 1,
       columns: [
-        { slug: "secret-factor", name: "Secret Factor", max_score: 100, instructor_only: true },
+        { slug: "raw-manual", name: "Raw Manual", max_score: 100, released: true },
+        {
+          slug: "secret-calc",
+          name: "Secret Calc",
+          max_score: 100,
+          instructor_only: true,
+          score_expression: 'gradebook_columns("raw-manual").score'
+        },
         {
           slug: "public-derived",
           name: "Public Derived",
           max_score: 100,
           released: true,
-          score_expression: 'gradebook_columns("secret-factor").score * 0.5'
+          score_expression: 'gradebook_columns("secret-calc").score'
         },
         {
           slug: "unreleased-calc",
           name: "Unreleased Calc",
           max_score: 100,
           released: false,
-          score_expression: 'gradebook_columns("secret-factor").score'
+          score_expression: 'gradebook_columns("raw-manual").score'
         },
         {
           slug: "downstream",
@@ -578,16 +602,17 @@ describe("simulateGradebookSchema (whole-config cascade + policy + expectations)
 
     const res = simulateGradebookSchema(schema, [
       {
-        name: "Public student",
+        name: "Public student with chained private calc & draft unrelease",
         view: "public",
         cells: {
-          "secret-factor": 80,
-          "unreleased-calc": "override:99"
+          "raw-manual": 77,
+          // Even if a prior roster cell had released: true, draft released: false hides it in public view
+          "unreleased-calc": { score: null, score_override: 99, released: true }
         },
         expect: {
           columns: {
-            "secret-factor": { score: null },
-            "public-derived": { score: 40 },
+            "secret-calc": { score: null },
+            "public-derived": { score: 77 },
             "unreleased-calc": { score: null },
             downstream: { score: null }
           }
@@ -661,11 +686,20 @@ describe("simulateGradebookSchema (whole-config cascade + policy + expectations)
               "hw-1": { score: "oops" as unknown as number }
             }
           }
+        },
+        {
+          name: "Bad tolerance without score",
+          cells: { "hw-1": 42 },
+          expect: {
+            columns: {
+              "hw-1": { tolerance: -1 }
+            }
+          }
         }
       ]
     );
     expect(badExpectRes.summary.all_passed).toBe(false);
-    expect(badExpectRes.summary.assertion_failed).toBe(1);
+    expect(badExpectRes.summary.assertion_failed).toBe(2);
   });
 });
 

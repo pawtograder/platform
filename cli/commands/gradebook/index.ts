@@ -762,11 +762,19 @@ export const builder = (yargs: Argv) => {
           if (emitJson(args, data)) return;
 
           const entries = (data.entries ?? []) as Array<Record<string, unknown>>;
+          const nextCursor = data.next_cursor as { before?: string; before_id?: number } | null | undefined;
           logger.step(
             `Gradebook config history for ${data.class.name} (${entries.length} entries, scope=${data.scope})`
           );
           if (entries.length === 0) {
-            logger.info("No matching audit entries.");
+            logger.info("No matching audit entries in this window.");
+            if (data.has_more && nextCursor?.before) {
+              logger.info(
+                `Older audit entries exist. Continue scanning: --before "${nextCursor.before}"${
+                  nextCursor.before_id ? ` --before-id ${nextCursor.before_id}` : ""
+                }`
+              );
+            }
             return;
           }
           printTable(
@@ -783,7 +791,6 @@ export const builder = (yargs: Argv) => {
               truncate(((e.changed_fields as string[] | undefined) ?? []).join(", "), 36)
             ])
           );
-          const nextCursor = data.next_cursor as { before?: string; before_id?: number } | null | undefined;
           if (data.has_more && nextCursor?.before) {
             logger.info(
               `More entries available. Next page: --before "${nextCursor.before}"${

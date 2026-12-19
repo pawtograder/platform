@@ -334,7 +334,18 @@ export function formatValueForTrace(value: unknown): string {
   return String(unwrapped);
 }
 
-const TRAILING_CONTINUATION_OP_RE = /(?:==|!=|<=|>=|[+\-*/%^=,?:<>]|\b(?:and|or|xor|not|in|to|mod))$/;
+const TRAILING_CONTINUATION_OP_RE =
+  /(?:==|!=|<=|>=|>>>|<<|>>|\.\*|\.\/|\.\^|\.\+|\.-|[+\-*/%^=,?:<>|&]|\b(?:and|or|xor|not|in|to|mod))$/;
+
+/**
+ * In mathjs, `'` is the matrix transpose operator when immediately preceded by a value-ending
+ * token (identifier, number, closing delimiter, or another `'`), and a string delimiter otherwise.
+ */
+function isTransposeQuote(line: string, index: number): boolean {
+  if (index <= 0) return false;
+  const prev = line[index - 1]!;
+  return /[A-Za-z0-9_)\]}']/.test(prev);
+}
 
 /**
  * Strip inline `#` comments outside string literals to check whether a line ends
@@ -355,7 +366,7 @@ function stripTrailingComment(line: string, startInString: boolean, startStringC
       if (ch === strChar) inStr = false;
       continue;
     }
-    if (ch === '"' || ch === "'") {
+    if (ch === '"' || (ch === "'" && !isTransposeQuote(line, i))) {
       inStr = true;
       strChar = ch;
       out += ch;
@@ -405,7 +416,7 @@ export function mapExpressionLinesToBlocks(
         if (ch === stringChar) inString = false;
         continue;
       }
-      if (ch === '"' || ch === "'") {
+      if (ch === '"' || (ch === "'" && !isTransposeQuote(line, j))) {
         inString = true;
         stringChar = ch;
         hasContentOnLine = true;

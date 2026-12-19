@@ -2852,7 +2852,12 @@ async function handleColumnsValidateExpression(
     });
   }
 
-  // Optional multi-case synthetic test suite (`--cases`)
+  if (rawCases.length > 0 && !scoreExpr) {
+    throw new CLICommandError(
+      "Cannot run --cases without a score expression (pass --score-expression or --column referencing a calculated column).",
+      400
+    );
+  }
   let caseResults: ReturnType<typeof evaluateExpressionTestCases> = [];
   if (depResult.valid && scoreExpr && rawCases.length > 0) {
     try {
@@ -4481,14 +4486,38 @@ async function handleGradebookSchemaSimulate(
     );
   }
   if (trace === true || (Array.isArray(trace) && trace.length > 0)) {
-    const tracedCols =
-      Array.isArray(trace) && trace.length > 0
-        ? trace.length
-        : Array.isArray(schemaColsArr)
-          ? schemaColsArr.filter(
-              (c) => c && typeof c === "object" && typeof (c as Record<string, unknown>).score_expression === "string"
-            ).length
-          : 1;
+    const schemaTopicsArr =
+      schemaInput && typeof schemaInput === "object" && !Array.isArray(schemaInput)
+        ? ((schemaInput as Record<string, unknown>).topics as unknown)
+        : null;
+    const ruleStandingSlugs = new Set<string>();
+    if (Array.isArray(schemaTopicsArr)) {
+      for (const t of schemaTopicsArr) {
+        if (
+          t &&
+          typeof t === "object" &&
+          typeof (t as Record<string, unknown>).standing_column === "string" &&
+          typeof (t as Record<string, unknown>).standing_rule === "string"
+        ) {
+          ruleStandingSlugs.add(((t as Record<string, unknown>).standing_column as string).trim());
+        }
+      }
+    }
+    const calcSlugs = new Set<string>(ruleStandingSlugs);
+    if (Array.isArray(schemaColsArr)) {
+      for (const c of schemaColsArr) {
+        if (
+          c &&
+          typeof c === "object" &&
+          typeof (c as Record<string, unknown>).slug === "string" &&
+          typeof (c as Record<string, unknown>).score_expression === "string" &&
+          ((c as Record<string, unknown>).score_expression as string).trim().length > 0
+        ) {
+          calcSlugs.add(((c as Record<string, unknown>).slug as string).trim());
+        }
+      }
+    }
+    const tracedCols = Array.isArray(trace) && trace.length > 0 ? trace.length : calcSlugs.size;
     const tracedEvals = scenarios.length * Math.max(1, tracedCols);
     if (tracedEvals > MAX_TRACE_EVALUATIONS) {
       throw new CLICommandError(
@@ -4824,7 +4853,7 @@ async function handlePolicySet(ctx: MCPAuthContext, params: Record<string, unkno
     };
   }
 
-  if (nextPolicy === null && gradebook.grading_policy != null && !Boolean(params.confirm)) {
+  if (nextPolicy === null && gradebook.grading_policy != null && params.confirm !== true) {
     throw new CLICommandError(
       "Clearing an existing grading policy requires explicit confirmation (pass confirm: true or use `gradebook policy clear --yes`).",
       400
@@ -4959,6 +4988,7 @@ async function handleGradebookHistory(ctx: MCPAuthContext, params: Record<string
       break;
     }
 
+    let overflowed = false;
     for (const row of rows) {
       lastScanned = { created_at: row.created_at, id: row.id };
       const entry = summarizeAuditEntry(row);
@@ -4978,17 +5008,21 @@ async function handleGradebookHistory(ctx: MCPAuthContext, params: Record<string
       if (matched.length < limit) {
         matched.push(entry);
       } else {
-        hasMore = true;
+        overflowed = true;
         break;
       }
     }
 
-    if (hasMore || matched.length >= limit) {
-      if (!hasMore && rows.length === pageSize) hasMore = true;
+    if (overflowed) {
+      hasMore = true;
       break;
     }
     if (rows.length < pageSize) {
       hasMore = false;
+      break;
+    }
+    if (matched.length >= limit) {
+      hasMore = true;
       break;
     }
     const tail = rows[rows.length - 1]!;

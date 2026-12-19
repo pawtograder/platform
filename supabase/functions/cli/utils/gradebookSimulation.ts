@@ -586,19 +586,10 @@ function checkNumericScoreExpectation(
   rawTolerance: unknown,
   failures: AssertionFailure[]
 ): void {
-  if (
-    rawTolerance !== undefined &&
-    (typeof rawTolerance !== "number" || !Number.isFinite(rawTolerance) || rawTolerance < 0)
-  ) {
-    failures.push({
-      target: `${target}.tolerance`,
-      expected: "non-negative finite number",
-      actual: rawTolerance,
-      message: `${target}.tolerance: expected a non-negative finite number, got ${JSON.stringify(rawTolerance)}`
-    });
-    return;
-  }
-  const tol = typeof rawTolerance === "number" ? rawTolerance : DEFAULT_SCORE_TOLERANCE;
+  const tol =
+    typeof rawTolerance === "number" && Number.isFinite(rawTolerance) && rawTolerance >= 0
+      ? rawTolerance
+      : DEFAULT_SCORE_TOLERANCE;
   if (expectedScore === null) {
     if (actualScore !== null) {
       failures.push({
@@ -670,6 +661,19 @@ function checkColumnExpectation(
         }
       ]
     };
+  }
+
+  if (
+    spec.tolerance !== undefined &&
+    (typeof spec.tolerance !== "number" || !Number.isFinite(spec.tolerance) || spec.tolerance < 0)
+  ) {
+    checked++;
+    failures.push({
+      target: `columns.${slug}.tolerance`,
+      expected: "non-negative finite number",
+      actual: spec.tolerance,
+      message: `columns.${slug}.tolerance: expected a non-negative finite number, got ${JSON.stringify(spec.tolerance)}`
+    });
   }
 
   if (spec.score !== undefined) {
@@ -1036,8 +1040,10 @@ export function simulateGradebookSchema(
     const view: "private" | "public" = scenario.view ?? options.view ?? "private";
     const isPrivate = view === "private";
 
-    // Seed cells for every column in the schema
-    const cellsBySlug = new Map<string, StudentCellForEval>();
+    // Seed private AND public cells for every column in the schema so chained
+    // public -> instructor_only -> ordinary dependencies match production's two-row model.
+    const privateCellsBySlug = new Map<string, StudentCellForEval>();
+    const publicCellsBySlug = new Map<string, StudentCellForEval>();
     const rawOverridesBySlug = new Map<string, NormalizedCellOverride>();
     const isUnreleasedInPublicBySlug = new Map<string, boolean>();
 
@@ -1052,13 +1058,14 @@ export function simulateGradebookSchema(
     for (const m of colMeta) {
       const isInstructorOnly = Boolean(m.col.instructor_only);
       const override = rawOverridesBySlug.get(m.col.slug);
-      // Production resolves instructor_only dependencies via their private row even during
-      // public calculations; non-instructor_only unreleased columns hide both score & override in public view.
-      const cellReleased = override?.released !== undefined ? override.released : m.col.released !== false;
+      // Draft schema `released: false` always keeps a column unreleased in public view
+      // (even if a live roster row was previously released); otherwise honor per-cell released flag.
+      const cellReleased =
+        m.col.released === false ? false : override?.released !== undefined ? override.released : true;
       const isUnreleasedInPublic = !isPrivate && !isInstructorOnly && !cellReleased;
       isUnreleasedInPublicBySlug.set(m.col.slug, isUnreleasedInPublic);
 
-      const baseCell: StudentCellForEval = {
+      const basePrivate: StudentCellForEval = {
         column_id: m.id,
         column_slug: m.col.slug,
         max_score: m.col.max_score ?? 0,
@@ -1067,19 +1074,30 @@ export function simulateGradebookSchema(
         is_missing: false,
         is_excused: false,
         is_droppable: true,
-        is_private: isInstructorOnly ? true : isPrivate,
+        is_private: true,
         instructor_only: isInstructorOnly,
         optional_for_completeness: Boolean(m.col.optional_for_completeness),
         incomplete_values: null
       };
+      const seededPrivate = override ? applyOverrideToCell(basePrivate, override) : basePrivate;
+      privateCellsBySlug.set(m.col.slug, seededPrivate);
 
-      let seeded = override ? applyOverrideToCell(baseCell, override) : baseCell;
-
-      if (isUnreleasedInPublic) {
-        seeded = { ...seeded, score: null, score_override: null, is_missing: false, is_excused: false };
+      if (!isPrivate) {
+        const seededPublic: StudentCellForEval = isUnreleasedInPublic
+          ? {
+              ...seededPrivate,
+              is_private: false,
+              score: null,
+              score_override: null,
+              is_missing: false,
+              is_excused: false
+            }
+          : {
+              ...seededPrivate,
+              is_private: isInstructorOnly ? true : false
+            };
+        publicCellsBySlug.set(m.col.slug, seededPublic);
       }
-
-      cellsBySlug.set(m.col.slug, seeded);
     }
 
     const assignmentRows = [
@@ -1096,57 +1114,98 @@ export function simulateGradebookSchema(
     for (const calcId of orderedCalcIds) {
       const m = colMetaById.get(calcId)!;
       const shouldTrace = traceAll || (traceSet !== null && traceSet.has(m.col.slug));
-      const cellsArray = Array.from(cellsBySlug.values());
       const evaluator = scoreEvaluators.get(calcId)!;
       const isInstructorOnly = Boolean(m.col.instructor_only);
       const isUnreleasedInPublic = isUnreleasedInPublicBySlug.get(m.col.slug) ?? false;
+      const hasDeps = hasDepsByColId.get(calcId) ?? false;
 
-      // Instructor-only columns always evaluate privately (matching production GradebookProcessor).
-      const evalRes = evaluator.evaluate(cellsArray, {
+      // Always evaluate the private row (needed directly in private view, and needed in public
+      // view whenever an instructor_only column or chain of private columns feeds a public column).
+      const privRes = evaluator.evaluate(Array.from(privateCellsBySlug.values()), {
         student_id: studentId,
-        is_private: isInstructorOnly ? true : isPrivate,
-        include_trace: shouldTrace,
+        is_private: true,
+        include_trace: isPrivate ? shouldTrace : isInstructorOnly ? shouldTrace : false,
         assignmentRows,
         assignments: allAssignments
       });
-
-      if (evalRes.error) {
-        evalErrors.push({ column: m.col.slug, error: evalRes.error });
-        totalEvalErrors++;
-      }
-
-      evalMetaBySlug.set(m.col.slug, {
-        missing_columns: evalRes.missing_columns,
-        error: evalRes.error,
-        ...(evalRes.line_results ? { line_results: evalRes.line_results } : {})
+      const prevPriv = privateCellsBySlug.get(m.col.slug)!;
+      const privScore = privRes.error !== null ? null : privRes.score;
+      const privMissing =
+        prevPriv.score_override !== null ? false : privRes.error !== null ? true : !hasDeps && privScore === null;
+      privateCellsBySlug.set(m.col.slug, {
+        ...prevPriv,
+        score: privScore,
+        is_missing: privMissing,
+        incomplete_values: privRes.error !== null ? null : (privRes.incomplete_values ?? null)
       });
 
-      const prevCell = cellsBySlug.get(m.col.slug)!;
-      const hasDeps = hasDepsByColId.get(calcId) ?? false;
-      const hasOverride = prevCell.score_override !== null;
-      // Mirror GradebookProcessor.ts:547-585: recompute is_missing from the recalculation result
-      // rather than retaining a stale missing flag from a prior cell state.
-      const nextScore = evalRes.error !== null ? null : evalRes.score;
-      const nextIsMissing = hasOverride ? false : evalRes.error !== null ? true : !hasDeps && nextScore === null;
-
-      if (isUnreleasedInPublic) {
-        cellsBySlug.set(m.col.slug, {
-          ...prevCell,
-          score: null,
-          score_override: null,
-          is_missing: false,
-          is_excused: false,
-          incomplete_values: null
+      if (isPrivate) {
+        if (privRes.error) {
+          evalErrors.push({ column: m.col.slug, error: privRes.error });
+          totalEvalErrors++;
+        }
+        evalMetaBySlug.set(m.col.slug, {
+          missing_columns: privRes.missing_columns,
+          error: privRes.error,
+          ...(privRes.line_results ? { line_results: privRes.line_results } : {})
+        });
+      } else if (isInstructorOnly) {
+        // Sync updated private result into publicCellsBySlug (with is_private: true) so public
+        // dependents can read this instructor_only column just like production selectDependencyValue.
+        publicCellsBySlug.set(m.col.slug, privateCellsBySlug.get(m.col.slug)!);
+        if (privRes.error) {
+          evalErrors.push({ column: m.col.slug, error: privRes.error });
+          totalEvalErrors++;
+        }
+        evalMetaBySlug.set(m.col.slug, {
+          missing_columns: privRes.missing_columns,
+          error: privRes.error,
+          ...(privRes.line_results ? { line_results: privRes.line_results } : {})
         });
       } else {
-        cellsBySlug.set(m.col.slug, {
-          ...prevCell,
-          score: nextScore,
-          is_missing: nextIsMissing,
-          incomplete_values: evalRes.error !== null ? null : (evalRes.incomplete_values ?? null)
+        const pubRes = evaluator.evaluate(Array.from(publicCellsBySlug.values()), {
+          student_id: studentId,
+          is_private: false,
+          include_trace: shouldTrace,
+          assignmentRows,
+          assignments: allAssignments
         });
+        if (pubRes.error) {
+          evalErrors.push({ column: m.col.slug, error: pubRes.error });
+          totalEvalErrors++;
+        }
+        evalMetaBySlug.set(m.col.slug, {
+          missing_columns: pubRes.missing_columns,
+          error: pubRes.error,
+          ...(pubRes.line_results ? { line_results: pubRes.line_results } : {})
+        });
+
+        const prevPub = publicCellsBySlug.get(m.col.slug)!;
+        const pubScore = pubRes.error !== null ? null : pubRes.score;
+        const pubMissing =
+          prevPub.score_override !== null ? false : pubRes.error !== null ? true : !hasDeps && pubScore === null;
+
+        if (isUnreleasedInPublic) {
+          publicCellsBySlug.set(m.col.slug, {
+            ...prevPub,
+            score: null,
+            score_override: null,
+            is_missing: false,
+            is_excused: false,
+            incomplete_values: null
+          });
+        } else {
+          publicCellsBySlug.set(m.col.slug, {
+            ...prevPub,
+            score: pubScore,
+            is_missing: pubMissing,
+            incomplete_values: pubRes.error !== null ? null : (pubRes.incomplete_values ?? null)
+          });
+        }
       }
     }
+
+    const cellsBySlug = isPrivate ? privateCellsBySlug : publicCellsBySlug;
 
     // Build final column outputs + render labels + policy input map
     const columnsOut: Record<string, SimulatedColumnCell> = {};
@@ -1520,6 +1579,17 @@ export function evaluateExpressionTestCases(
     }
 
     const failures: AssertionFailure[] = [];
+    if (
+      tc.tolerance !== undefined &&
+      (typeof tc.tolerance !== "number" || !Number.isFinite(tc.tolerance) || tc.tolerance < 0)
+    ) {
+      failures.push({
+        target: "tolerance",
+        expected: "non-negative finite number",
+        actual: tc.tolerance,
+        message: `tolerance: expected a non-negative finite number, got ${JSON.stringify(tc.tolerance)}`
+      });
+    }
     if (tc.expect_score !== undefined) {
       checkNumericScoreExpectation("score", tc.expect_score, evalRes.score, tc.tolerance, failures);
     }
