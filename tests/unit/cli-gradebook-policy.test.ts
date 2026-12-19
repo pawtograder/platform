@@ -288,6 +288,51 @@ describe("gradebookPolicyValidation parity with lib/gradebookGradingPolicy", () 
       bonus_projection_mode: "assume_available"
     });
   });
+
+  test("normalizes trimmed policy identifiers identically to Zod parseGradingPolicy", () => {
+    const padded = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      fallback_grade: " F ",
+      shared_retake_budgets: [{ id: " b1 ", label: " Retakes ", target_slugs: [" hw-* "], max_upgrades: 2 }],
+      modifiers: [
+        {
+          id: " m1 ",
+          kind: "bonus_step",
+          label: " Bonus ",
+          description: "  keep leading/trailing description spaces  ",
+          source_column_slug: " bonus ",
+          steps: 1,
+          max_grade: " A ",
+          earned_value: 1
+        }
+      ],
+      tiers: [
+        {
+          grade: " A ",
+          band: " Top ",
+          requirements: [
+            {
+              kind: "count_at_least",
+              label: " Homework ",
+              targets: [" hw "],
+              threshold: { op: ">=", value: 90 },
+              min_count: 1,
+              retake_budget_id: " b1 "
+            }
+          ]
+        }
+      ]
+    };
+
+    const zodRes = parseGradingPolicy(padded);
+    const cliRes = validateGradingPolicy(padded);
+    expect(zodRes.ok).toBe(true);
+    expect(cliRes.valid).toBe(true);
+    if (zodRes.ok) {
+      expect(cliRes.value).toEqual(zodRes.value);
+    }
+  });
 });
 
 describe("gradebookSchema ladders, scales, and group rollups", () => {
@@ -571,5 +616,56 @@ describe("gradebookSchema ladders, scales, and group rollups", () => {
     expect(res.errors.join("\n")).toContain("summary_column");
     expect(res.errors.join("\n")).toContain("collapsed_mode");
     expect(res.errors.join("\n")).toContain("grading_policy");
+  });
+
+  test("classifies clearing grading_policy as destructive and clears pruned group summary_column references", () => {
+    const state = makeLaddersState();
+    state.gradebook.grading_policy = createCS2100PolicyTemplate() as unknown as Record<string, unknown>;
+
+    // Schema clears grading_policy and prunes `skills-meets` (currently group 10's summary_column)
+    const desired = validateGradebookSchema({
+      schema_version: 1,
+      gradebook: { grading_policy: null },
+      columns: [
+        {
+          slug: "skill-1",
+          name: "Skill 1",
+          max_score: 2,
+          released: true,
+          show_max_score: false,
+          scale: SKILL_SCALE
+        }
+      ],
+      groups: [
+        {
+          name: "Skills",
+          columns: ["skill-1"]
+          // summary_column intentionally omitted while `skills-meets` is being pruned
+        }
+      ]
+    });
+    expect(desired.valid).toBe(true);
+
+    const diff = computeGradebookSchemaDiff(state, desired.schema!, { prune: true });
+    expect(diff.has_destructive_changes).toBe(true);
+    expect(diff.destructive_reasons).toContain("clear grading_policy");
+    expect(diff.columns_to_delete.map((c) => c.slug)).toEqual(["skills-meets"]);
+
+    const preflight = preflightGradebookSchemaPlan(state, desired.schema!, diff, {
+      extractDependencies: extractAndValidateDependencies,
+      validateRenderExpression
+    });
+    expect(preflight.errors).toEqual([]);
+
+    const rpcPlan = buildGradebookSchemaRpcPlan(state, desired.schema!, diff, preflight, 99);
+    expect(rpcPlan.groups?.desired).toEqual([
+      {
+        id: 10,
+        name: "Skills",
+        columns: ["skill-1"],
+        summary_column: null,
+        collapsed_mode: "summary_column"
+      }
+    ]);
   });
 });

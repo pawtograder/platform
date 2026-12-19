@@ -31,6 +31,8 @@ import { resolveSelectors } from "../utils/selectors.ts";
 import { streamNdjson } from "../utils/ndjson.ts";
 import {
   compileRenderExpression,
+  compileRenderExpressionWithResult,
+  createStudentExpressionEvaluator,
   evaluateScoreExpressionForStudent,
   extractAndValidateDependencies,
   normalizeExpression,
@@ -109,6 +111,10 @@ interface RosterStudent {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const STUDENT_EXPORT_BATCH_SIZE = 25;
+const MAX_SIMULATION_SAMPLES = 50;
+const MAX_SIMULATION_COLUMNS = 250;
+const MAX_EXPRESSION_CASES = 50;
+const MAX_TRACE_EVALUATIONS = 100;
 const MAX_BULK_CELL_UPDATES_PER_CALL = 2500;
 const RECALC_ENQUEUE_CHUNK_SIZE = 500;
 
@@ -2503,8 +2509,11 @@ async function handleColumnsValidateExpression(
     }
   }
 
-  // Parse optional test cases
+  // Parse optional test cases (bounded to prevent excessive CPU usage)
   const rawCases = Array.isArray(params.cases) ? (params.cases as ExpressionTestCaseInput[]) : [];
+  if (rawCases.length > MAX_EXPRESSION_CASES) {
+    throw new CLICommandError(`Too many test cases (${rawCases.length}); maximum is ${MAX_EXPRESSION_CASES}`, 400);
+  }
 
   // Merge synthetic assignment slugs from cases so `assignments("...")` globs resolve cleanly
   const allAssignments = [...assignments.map((a) => ({ id: a.id, slug: a.slug }))];
@@ -2541,25 +2550,38 @@ async function handleColumnsValidateExpression(
   const colById = new Map(columns.map((c) => [c.id, c]));
   const maxScoreForRender =
     typeof params.max_score === "number" ? params.max_score : currentCol ? (currentCol.max_score ?? 100) : 100;
-  const renderer = renderExpr && renderResult.valid ? compileRenderExpression(renderExpr, effectivePrefix) : null;
+  const renderer =
+    renderExpr && renderResult.valid ? compileRenderExpressionWithResult(renderExpr, effectivePrefix) : null;
 
   // Optional standalone render / scale preview for a literal score (`--score <n>`)
-  let renderPreview: { score: number; rendered: string | null; scale_label: string | null } | null = null;
+  let renderPreview: {
+    score: number;
+    rendered: string | null;
+    scale_label: string | null;
+    error?: string | null;
+  } | null = null;
   if (typeof params.score === "number" && Number.isFinite(params.score)) {
     const scaleLabel = effectiveScale ? lookupScaleLabel(effectiveScale, params.score) : null;
-    const rendered = renderer
-      ? renderer({
-          score: params.score,
-          score_override: null,
-          is_missing: false,
-          max_score: maxScoreForRender
-        })
-      : scaleLabel;
-    renderPreview = {
-      score: params.score,
-      rendered,
-      scale_label: scaleLabel
-    };
+    if (renderer) {
+      const renderOut = renderer({
+        score: params.score,
+        score_override: null,
+        is_missing: false,
+        max_score: maxScoreForRender
+      });
+      renderPreview = {
+        score: params.score,
+        rendered: renderOut.rendered,
+        scale_label: scaleLabel,
+        ...(renderOut.error ? { error: renderOut.error } : {})
+      };
+    } else {
+      renderPreview = {
+        score: params.score,
+        rendered: scaleLabel,
+        scale_label: scaleLabel
+      };
+    }
   }
 
   // Optional dry-run evaluation against specific students, a bounded sample, or synthetic overrides
@@ -2601,32 +2623,55 @@ async function handleColumnsValidateExpression(
 
     if (evalStudents.length > 0) {
       const studentIds = evalStudents.map((s) => s.student_id);
-      const cellRows =
-        depColIds.length > 0
-          ? await pageAll<{
-              student_id: string;
-              gradebook_column_id: number;
-              score: number | null;
-              score_override: number | null;
-              is_missing: boolean;
-              is_excused: boolean;
-              is_droppable: boolean;
-              is_private: boolean;
-            }>(
+      // Production resolves instructor_only dependency columns from their private rows even
+      // during public calculations; fetch the matching privacy row for each dependency column.
+      const normalDepIds = isPrivate ? depColIds : depColIds.filter((id) => !Boolean(colById.get(id)?.instructor_only));
+      const instructorOnlyDepIds = isPrivate ? [] : depColIds.filter((id) => Boolean(colById.get(id)?.instructor_only));
+
+      const selectCellCols =
+        "student_id, gradebook_column_id, score, score_override, is_missing, is_excused, is_droppable, is_private";
+      type PreviewCellRow = {
+        student_id: string;
+        gradebook_column_id: number;
+        score: number | null;
+        score_override: number | null;
+        is_missing: boolean;
+        is_excused: boolean;
+        is_droppable: boolean;
+        is_private: boolean;
+      };
+
+      const [normalCellRows, instructorOnlyCellRows] = await Promise.all([
+        normalDepIds.length > 0
+          ? pageAll<PreviewCellRow>(
               () =>
                 supabase
                   .from("gradebook_column_students")
-                  .select(
-                    "student_id, gradebook_column_id, score, score_override, is_missing, is_excused, is_droppable, is_private"
-                  )
+                  .select(selectCellCols)
                   .eq("class_id", classData.id)
                   .eq("is_private", isPrivate)
                   .in("student_id", studentIds)
-                  .in("gradebook_column_id", depColIds)
+                  .in("gradebook_column_id", normalDepIds)
                   .order("id", { ascending: true }),
               "Failed to load cells for expression preview"
             )
-          : [];
+          : Promise.resolve([]),
+        instructorOnlyDepIds.length > 0
+          ? pageAll<PreviewCellRow>(
+              () =>
+                supabase
+                  .from("gradebook_column_students")
+                  .select(selectCellCols)
+                  .eq("class_id", classData.id)
+                  .eq("is_private", true)
+                  .in("student_id", studentIds)
+                  .in("gradebook_column_id", instructorOnlyDepIds)
+                  .order("id", { ascending: true }),
+              "Failed to load instructor-only dependency cells for expression preview"
+            )
+          : Promise.resolve([])
+      ]);
+      const cellRows = [...normalCellRows, ...instructorOnlyCellRows];
 
       // assignments(...) dependencies read the same view the recalculation's assignment
       // dependency source reads, through the same row conversion (rowEvaluation.ts).
@@ -2673,6 +2718,14 @@ async function handleColumnsValidateExpression(
         byStudent.set(r.student_id, map);
       }
 
+      const compiledEval = createStudentExpressionEvaluator(
+        scoreExpr,
+        columns.map((c) => c.slug),
+        depAssignments,
+        effectivePrefix,
+        classData.id
+      );
+
       for (const student of evalStudents) {
         const cellMap = new Map(byStudent.get(student.student_id) ?? []);
         // Layer any --override values on top of the student's real cells
@@ -2697,7 +2750,7 @@ async function handleColumnsValidateExpression(
                     is_missing: false,
                     is_excused: false,
                     is_droppable: true,
-                    is_private: isPrivate
+                    is_private: Boolean(col.instructor_only) ? true : isPrivate
                   },
                   ov
                 )
@@ -2706,7 +2759,7 @@ async function handleColumnsValidateExpression(
           }
         }
 
-        const res = evaluateScoreExpressionForStudent(scoreExpr, Array.from(cellMap.values()), effectivePrefix, {
+        const res = compiledEval.evaluate(Array.from(cellMap.values()), {
           class_id: classData.id,
           student_id: student.student_id,
           is_private: isPrivate,
@@ -2715,15 +2768,20 @@ async function handleColumnsValidateExpression(
           assignmentRows: assignmentRows.filter((r) => r.student_private_profile_id === student.student_id)
         });
         const scaleLabel = effectiveScale ? lookupScaleLabel(effectiveScale, res.score) : null;
-        const rendered =
-          renderer && res.error === null
-            ? renderer({
-                score: res.score,
-                score_override: null,
-                is_missing: res.score === null,
-                max_score: maxScoreForRender
-              })
-            : scaleLabel;
+        let rendered: string | null = scaleLabel;
+        let combinedError = res.error;
+        if (renderer && res.error === null) {
+          const renderOut = renderer({
+            score: res.score,
+            score_override: null,
+            is_missing: res.score === null,
+            max_score: maxScoreForRender
+          });
+          rendered = renderOut.rendered;
+          if (renderOut.error) {
+            combinedError = renderOut.error;
+          }
+        }
 
         evaluations.push({
           student_id: student.student_id,
@@ -2734,7 +2792,7 @@ async function handleColumnsValidateExpression(
           ...(rendered !== null ? { rendered } : {}),
           ...(scaleLabel !== null ? { scale_label: scaleLabel } : {}),
           missing_columns: res.missing_columns,
-          error: res.error,
+          error: combinedError,
           ...(res.line_results ? { line_results: res.line_results } : {})
         });
       }
@@ -2753,7 +2811,7 @@ async function handleColumnsValidateExpression(
         is_missing: false,
         is_excused: false,
         is_droppable: true,
-        is_private: isPrivate
+        is_private: Boolean(col.instructor_only) ? true : isPrivate
       };
       const ov = parsedOverrides.get(col.slug);
       return ov ? applyOverrideToCell(base, ov) : base;
@@ -2766,15 +2824,20 @@ async function handleColumnsValidateExpression(
       assignments: allAssignments
     });
     const scaleLabel = effectiveScale ? lookupScaleLabel(effectiveScale, res.score) : null;
-    const rendered =
-      renderer && res.error === null
-        ? renderer({
-            score: res.score,
-            score_override: null,
-            is_missing: res.score === null,
-            max_score: maxScoreForRender
-          })
-        : scaleLabel;
+    let rendered: string | null = scaleLabel;
+    let combinedError = res.error;
+    if (renderer && res.error === null) {
+      const renderOut = renderer({
+        score: res.score,
+        score_override: null,
+        is_missing: res.score === null,
+        max_score: maxScoreForRender
+      });
+      rendered = renderOut.rendered;
+      if (renderOut.error) {
+        combinedError = renderOut.error;
+      }
+    }
     evaluations.push({
       student_id: "synthetic",
       name: "Synthetic inputs",
@@ -2784,7 +2847,7 @@ async function handleColumnsValidateExpression(
       ...(rendered !== null ? { rendered } : {}),
       ...(scaleLabel !== null ? { scale_label: scaleLabel } : {}),
       missing_columns: res.missing_columns,
-      error: res.error,
+      error: combinedError,
       ...(res.line_results ? { line_results: res.line_results } : {})
     });
   }
@@ -4212,6 +4275,12 @@ async function handleGradebookSchemaSimulate(
   // Synthetic scenarios provided in request
   const scenarios: SimulationScenarioInput[] = [];
   if (Array.isArray(params.samples)) {
+    if (params.samples.length > MAX_SIMULATION_SAMPLES) {
+      throw new CLICommandError(
+        `Too many synthetic samples (${params.samples.length}); maximum is ${MAX_SIMULATION_SAMPLES}`,
+        400
+      );
+    }
     for (let i = 0; i < params.samples.length; i++) {
       const raw: unknown = params.samples[i];
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -4281,7 +4350,7 @@ async function handleGradebookSchemaSimulate(
       const studentIds = evalStudents.map((s) => s.student_id);
       const colById = new Map(liveColumns.map((c) => [c.id, c]));
 
-      const [cellRows, assignRows] = await Promise.all([
+      const [normalCellRows, instructorOnlyCellRows, assignRows] = await Promise.all([
         liveColumns.length > 0
           ? pageAll<{
               student_id: string;
@@ -4291,18 +4360,47 @@ async function handleGradebookSchemaSimulate(
               is_missing: boolean;
               is_excused: boolean;
               is_droppable: boolean;
+              released: boolean;
             }>(
               () =>
                 supabase
                   .from("gradebook_column_students")
                   .select(
-                    "student_id, gradebook_column_id, score, score_override, is_missing, is_excused, is_droppable"
+                    "student_id, gradebook_column_id, score, score_override, is_missing, is_excused, is_droppable, released"
                   )
                   .eq("class_id", classData.id)
                   .eq("is_private", isPrivate)
                   .in("student_id", studentIds)
                   .order("id", { ascending: true }),
               "Failed to load student cells for schema simulation"
+            )
+          : Promise.resolve([]),
+        !isPrivate && liveColumns.some((c) => c.instructor_only)
+          ? pageAll<{
+              student_id: string;
+              gradebook_column_id: number;
+              score: number | null;
+              score_override: number | null;
+              is_missing: boolean;
+              is_excused: boolean;
+              is_droppable: boolean;
+              released: boolean;
+            }>(
+              () =>
+                supabase
+                  .from("gradebook_column_students")
+                  .select(
+                    "student_id, gradebook_column_id, score, score_override, is_missing, is_excused, is_droppable, released"
+                  )
+                  .eq("class_id", classData.id)
+                  .eq("is_private", true)
+                  .in("student_id", studentIds)
+                  .in(
+                    "gradebook_column_id",
+                    liveColumns.filter((c) => c.instructor_only).map((c) => c.id)
+                  )
+                  .order("id", { ascending: true }),
+              "Failed to load instructor-only cells for public schema simulation"
             )
           : Promise.resolve([]),
         assignments.length > 0
@@ -4321,6 +4419,7 @@ async function handleGradebookSchemaSimulate(
             ) as unknown as Promise<AssignmentReviewsByRoundRow[]>)
           : Promise.resolve([])
       ]);
+      const cellRows = [...normalCellRows, ...instructorOnlyCellRows];
 
       // Determine slugs present in the draft schema so we don't emit unknown-column warnings for dropped columns
       const draftSlugs = new Set<string>();
@@ -4346,7 +4445,8 @@ async function handleGradebookSchemaSimulate(
           score_override: r.score_override,
           is_missing: r.is_missing,
           is_excused: r.is_excused,
-          is_droppable: r.is_droppable
+          is_droppable: r.is_droppable,
+          released: r.released
         };
         cellsByStudent.set(r.student_id, rec);
       }
@@ -4360,6 +4460,41 @@ async function handleGradebookSchemaSimulate(
           assignment_rows: assignRows.filter((r) => r.student_private_profile_id === student.student_id)
         });
       }
+    }
+  }
+
+  // Enforce combined workload & trace bounds
+  if (scenarios.length > MAX_SIMULATION_SAMPLES) {
+    throw new CLICommandError(
+      `Combined synthetic and roster scenarios (${scenarios.length}) exceed maximum of ${MAX_SIMULATION_SAMPLES}`,
+      400
+    );
+  }
+  const schemaColsArr =
+    schemaInput && typeof schemaInput === "object" && !Array.isArray(schemaInput)
+      ? ((schemaInput as Record<string, unknown>).columns as unknown)
+      : null;
+  if (Array.isArray(schemaColsArr) && schemaColsArr.length > MAX_SIMULATION_COLUMNS) {
+    throw new CLICommandError(
+      `Draft schema has too many columns (${schemaColsArr.length}); maximum for simulation is ${MAX_SIMULATION_COLUMNS}`,
+      400
+    );
+  }
+  if (trace === true || (Array.isArray(trace) && trace.length > 0)) {
+    const tracedCols =
+      Array.isArray(trace) && trace.length > 0
+        ? trace.length
+        : Array.isArray(schemaColsArr)
+          ? schemaColsArr.filter(
+              (c) => c && typeof c === "object" && typeof (c as Record<string, unknown>).score_expression === "string"
+            ).length
+          : 1;
+    const tracedEvals = scenarios.length * Math.max(1, tracedCols);
+    if (tracedEvals > MAX_TRACE_EVALUATIONS) {
+      throw new CLICommandError(
+        `Tracing ${scenarios.length} scenario(s) × ${tracedCols} column(s) (${tracedEvals} traces) exceeds limit of ${MAX_TRACE_EVALUATIONS}. Narrow with --trace-columns <slug> or fewer samples.`,
+        400
+      );
     }
   }
 
@@ -4418,6 +4553,12 @@ async function handlePolicyTest(ctx: MCPAuthContext, params: Record<string, unkn
 
   // Merge any synthetic/draft column definitions supplied in params.columns
   if (Array.isArray(params.columns)) {
+    if (params.columns.length > MAX_SIMULATION_COLUMNS) {
+      throw new CLICommandError(
+        `Too many synthetic columns (${params.columns.length}); maximum is ${MAX_SIMULATION_COLUMNS}`,
+        400
+      );
+    }
     for (const rawCol of params.columns) {
       if (!rawCol || typeof rawCol !== "object" || Array.isArray(rawCol)) continue;
       const c = rawCol as Record<string, unknown>;
@@ -4452,6 +4593,12 @@ async function handlePolicyTest(ctx: MCPAuthContext, params: Record<string, unkn
   }> = [];
 
   if (Array.isArray(params.samples)) {
+    if (params.samples.length > MAX_SIMULATION_SAMPLES) {
+      throw new CLICommandError(
+        `Too many synthetic samples (${params.samples.length}); maximum is ${MAX_SIMULATION_SAMPLES}`,
+        400
+      );
+    }
     for (let i = 0; i < params.samples.length; i++) {
       const raw: unknown = params.samples[i];
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -4567,6 +4714,13 @@ async function handlePolicyTest(ctx: MCPAuthContext, params: Record<string, unkn
     }
   }
 
+  if (scenarios.length > MAX_SIMULATION_SAMPLES) {
+    throw new CLICommandError(
+      `Combined synthetic and roster scenarios (${scenarios.length}) exceed maximum of ${MAX_SIMULATION_SAMPLES}`,
+      400
+    );
+  }
+
   let testResult;
   try {
     testResult = simulateGradingPolicy(rawPolicy, Array.from(policyColMap.values()), scenarios, {
@@ -4670,6 +4824,13 @@ async function handlePolicySet(ctx: MCPAuthContext, params: Record<string, unkno
     };
   }
 
+  if (nextPolicy === null && gradebook.grading_policy != null && !Boolean(params.confirm)) {
+    throw new CLICommandError(
+      "Clearing an existing grading policy requires explicit confirmation (pass confirm: true or use `gradebook policy clear --yes`).",
+      400
+    );
+  }
+
   const { error } = await supabase
     .from("gradebooks")
     .update({ grading_policy: nextPolicy as unknown as Json })
@@ -4692,6 +4853,67 @@ async function handlePolicySet(ctx: MCPAuthContext, params: Record<string, unkno
   };
 }
 
+interface AuditHistoryRpcRow {
+  id: number;
+  created_at: string;
+  table_name: string;
+  user_id: string | null;
+  actor_name: string | null;
+  old: Record<string, unknown> | null;
+  new: Record<string, unknown> | null;
+}
+
+function summarizeAuditEntry(row: AuditHistoryRpcRow) {
+  const oldObj = row.old && typeof row.old === "object" && !Array.isArray(row.old) ? row.old : null;
+  const newObj = row.new && typeof row.new === "object" && !Array.isArray(row.new) ? row.new : null;
+  const action: "insert" | "update" | "delete" =
+    oldObj === null && newObj !== null ? "insert" : oldObj !== null && newObj === null ? "delete" : "update";
+
+  const changedFields: string[] = [];
+  if (action === "update" && oldObj && newObj) {
+    const keys = new Set([...Object.keys(oldObj), ...Object.keys(newObj)]);
+    for (const key of keys) {
+      if (key === "updated_at") continue;
+      if (!canonicalJsonEqual(oldObj[key] ?? null, newObj[key] ?? null)) {
+        changedFields.push(key);
+      }
+    }
+    changedFields.sort();
+  }
+
+  const refObj = newObj ?? oldObj;
+  const slug = typeof refObj?.slug === "string" ? refObj.slug : null;
+  const name = typeof refObj?.name === "string" ? refObj.name : null;
+  const rowId = refObj?.id !== undefined && refObj?.id !== null ? String(refObj.id) : null;
+  const targetLabel = slug ? (name ? `${slug} (${name})` : slug) : (name ?? (rowId ? `#${rowId}` : row.table_name));
+
+  return {
+    id: row.id,
+    created_at: row.created_at,
+    table_name: row.table_name,
+    user_id: row.user_id,
+    actor_name: row.actor_name,
+    action,
+    target_label: targetLabel,
+    changed_fields: changedFields,
+    old: row.old,
+    new: row.new
+  };
+}
+
+function matchesAuditScope(entry: ReturnType<typeof summarizeAuditEntry>, scope: string): boolean {
+  if (scope === "all") return true;
+  if (scope === "columns") return entry.table_name === "gradebook_columns";
+  if (scope === "groups") return entry.table_name === "gradebook_column_groups";
+  if (scope === "topics") return entry.table_name === "gradebook_topics";
+  if (scope === "policy") {
+    if (entry.table_name !== "gradebooks") return false;
+    if (entry.action !== "update") return true;
+    return entry.changed_fields.includes("grading_policy");
+  }
+  return true;
+}
+
 async function handleGradebookHistory(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
   const { classData, gradebook } = await loadGradebookContext(ctx, params);
   const scope = typeof params.scope === "string" ? params.scope.trim() : "all";
@@ -4699,25 +4921,88 @@ async function handleGradebookHistory(ctx: MCPAuthContext, params: Record<string
   if (!validScopes.includes(scope)) {
     throw new CLICommandError(`scope must be one of ${validScopes.join(", ")}`, 400);
   }
-  const search = typeof params.search === "string" && params.search.trim() ? params.search.trim() : null;
+  const search = typeof params.search === "string" && params.search.trim() ? params.search.trim().toLowerCase() : null;
   const limit =
     typeof params.limit === "number" && Number.isInteger(params.limit) && params.limit > 0
       ? Math.min(params.limit, 200)
       : 50;
-  const offset =
-    typeof params.offset === "number" && Number.isInteger(params.offset) && params.offset >= 0 ? params.offset : 0;
+  let before = typeof params.before === "string" && params.before.trim() ? params.before.trim() : undefined;
+  let beforeId =
+    typeof params.before_id === "number" && Number.isInteger(params.before_id) && params.before_id > 0
+      ? params.before_id
+      : undefined;
+  if (before !== undefined && Number.isNaN(Date.parse(before))) {
+    throw new CLICommandError(`Invalid ISO timestamp for before: "${before}"`, 400);
+  }
 
   const userClient = await createAuthenticatedSupabaseClient(ctx.userId);
-  const { data, error } = await userClient.rpc("gradebook_config_audit_history", {
-    p_class_id: classData.id,
-    p_scope: scope,
-    p_search: search ?? undefined,
-    p_limit: limit,
-    p_offset: offset
-  });
-  if (error) {
-    throw new CLICommandError(`Failed to load gradebook config history: ${error.message}`, 500);
+  const matched: Array<ReturnType<typeof summarizeAuditEntry>> = [];
+  const needsFilter = scope !== "all" || search !== null;
+  const maxPages = needsFilter ? 5 : 1;
+  const pageSize = needsFilter ? 250 : Math.min(limit + 1, 250);
+  let hasMore = false;
+  let lastScanned: { created_at: string; id: number } | null = null;
+
+  for (let page = 0; page < maxPages; page++) {
+    const { data, error } = await userClient.rpc("gradebook_config_audit_history", {
+      p_gradebook_id: gradebook.id,
+      p_limit: pageSize,
+      ...(before !== undefined ? { p_before: before } : {}),
+      ...(beforeId !== undefined ? { p_before_id: beforeId } : {})
+    });
+    if (error) {
+      throw new CLICommandError(`Failed to load gradebook config history: ${error.message}`, 500);
+    }
+    const rows = (data ?? []) as unknown as AuditHistoryRpcRow[];
+    if (rows.length === 0) {
+      hasMore = false;
+      break;
+    }
+
+    for (const row of rows) {
+      lastScanned = { created_at: row.created_at, id: row.id };
+      const entry = summarizeAuditEntry(row);
+      if (!matchesAuditScope(entry, scope)) continue;
+      if (search !== null) {
+        const hay = [
+          entry.actor_name ?? "",
+          entry.table_name,
+          entry.action,
+          entry.target_label,
+          entry.changed_fields.join(" ")
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(search)) continue;
+      }
+      if (matched.length < limit) {
+        matched.push(entry);
+      } else {
+        hasMore = true;
+        break;
+      }
+    }
+
+    if (hasMore || matched.length >= limit) {
+      if (!hasMore && rows.length === pageSize) hasMore = true;
+      break;
+    }
+    if (rows.length < pageSize) {
+      hasMore = false;
+      break;
+    }
+    const tail = rows[rows.length - 1]!;
+    before = tail.created_at;
+    beforeId = tail.id;
+    hasMore = true;
   }
+
+  const nextCursor =
+    hasMore && matched.length > 0
+      ? { before: matched[matched.length - 1]!.created_at, before_id: matched[matched.length - 1]!.id }
+      : hasMore && lastScanned
+        ? { before: lastScanned.created_at, before_id: lastScanned.id }
+        : null;
 
   return {
     success: true,
@@ -4725,7 +5010,9 @@ async function handleGradebookHistory(ctx: MCPAuthContext, params: Record<string
       class: { id: classData.id, slug: classData.slug, name: classData.name },
       gradebook_id: gradebook.id,
       scope,
-      entries: data ?? []
+      entries: matched,
+      has_more: hasMore,
+      next_cursor: nextCursor
     }
   };
 }

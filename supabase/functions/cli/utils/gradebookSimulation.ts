@@ -19,12 +19,14 @@ import type {
   LineTraceEntry
 } from "../../gradebook-column-recalculate/expression/rowEvaluation.ts";
 import {
-  compileRenderExpression,
-  evaluateScoreExpressionForStudent,
+  compileRenderExpressionWithResult,
+  createStudentExpressionEvaluator,
   extractAndValidateDependencies,
   normalizeExpression,
   validateRenderExpression,
   type AssignmentDependencyCandidate,
+  type CompiledStudentExpressionEvaluator,
+  type RenderEvalResult,
   type StudentCellForEval
 } from "./gradebookExpressions.ts";
 import {
@@ -548,23 +550,83 @@ function checkPolicyExpectation(
   checkEq("bonus_dependent", expect.bonus_dependent, actual.bonus_dependent);
   checkEq("top_unreachable", expect.top_unreachable, actual.triage_flags.topUnreachable);
 
-  if (expect.modifier_states) {
-    const stateById = new Map(actual.modifiers.map((m) => [m.id, m.state]));
-    for (const [modId, expectedState] of Object.entries(expect.modifier_states)) {
+  if (expect.modifier_states !== undefined) {
+    if (!isPlainObject(expect.modifier_states)) {
       checked++;
-      const got = stateById.get(modId) ?? null;
-      if (got !== expectedState) {
-        failures.push({
-          target: `policy.modifier_states.${modId}`,
-          expected: expectedState,
-          actual: got,
-          message: `policy.modifier_states.${modId}: expected "${expectedState}", got ${JSON.stringify(got)}`
-        });
+      failures.push({
+        target: "policy.modifier_states",
+        expected: expect.modifier_states,
+        actual: typeof expect.modifier_states,
+        message: "policy.modifier_states: expected an object mapping modifier IDs to states"
+      });
+    } else {
+      const stateById = new Map(actual.modifiers.map((m) => [m.id, m.state]));
+      for (const [modId, expectedState] of Object.entries(expect.modifier_states)) {
+        checked++;
+        const got = stateById.get(modId) ?? null;
+        if (got !== expectedState) {
+          failures.push({
+            target: `policy.modifier_states.${modId}`,
+            expected: expectedState,
+            actual: got,
+            message: `policy.modifier_states.${modId}: expected "${expectedState}", got ${JSON.stringify(got)}`
+          });
+        }
       }
     }
   }
 
   return { checked, failures };
+}
+
+function checkNumericScoreExpectation(
+  target: string,
+  expectedScore: unknown,
+  actualScore: number | null,
+  rawTolerance: unknown,
+  failures: AssertionFailure[]
+): void {
+  if (
+    rawTolerance !== undefined &&
+    (typeof rawTolerance !== "number" || !Number.isFinite(rawTolerance) || rawTolerance < 0)
+  ) {
+    failures.push({
+      target: `${target}.tolerance`,
+      expected: "non-negative finite number",
+      actual: rawTolerance,
+      message: `${target}.tolerance: expected a non-negative finite number, got ${JSON.stringify(rawTolerance)}`
+    });
+    return;
+  }
+  const tol = typeof rawTolerance === "number" ? rawTolerance : DEFAULT_SCORE_TOLERANCE;
+  if (expectedScore === null) {
+    if (actualScore !== null) {
+      failures.push({
+        target,
+        expected: null,
+        actual: actualScore,
+        message: `${target}: expected null, got ${actualScore}`
+      });
+    }
+    return;
+  }
+  if (typeof expectedScore !== "number" || !Number.isFinite(expectedScore)) {
+    failures.push({
+      target,
+      expected: expectedScore,
+      actual: actualScore,
+      message: `${target}: invalid expected score ${JSON.stringify(expectedScore)} (must be a finite number or null)`
+    });
+    return;
+  }
+  if (actualScore === null || Math.abs(actualScore - expectedScore) > tol) {
+    failures.push({
+      target,
+      expected: expectedScore,
+      actual: actualScore,
+      message: `${target}: expected ${expectedScore} (±${tol}), got ${actualScore}`
+    });
+  }
 }
 
 function checkColumnExpectation(
@@ -589,40 +651,42 @@ function checkColumnExpectation(
     };
   }
 
-  const spec: ColumnExpectation =
-    typeof rawExpect === "number" || rawExpect === null
-      ? { score: rawExpect }
-      : typeof rawExpect === "string"
-        ? { rendered: rawExpect }
-        : rawExpect;
-
-  const tol = spec.tolerance ?? DEFAULT_SCORE_TOLERANCE;
+  let spec: ColumnExpectation;
+  if (typeof rawExpect === "number" || rawExpect === null) {
+    spec = { score: rawExpect };
+  } else if (typeof rawExpect === "string") {
+    spec = { rendered: rawExpect };
+  } else if (isPlainObject(rawExpect)) {
+    spec = rawExpect as ColumnExpectation;
+  } else {
+    return {
+      checked: 1,
+      failures: [
+        {
+          target: `columns.${slug}`,
+          expected: rawExpect,
+          actual: cell.effective_score,
+          message: `columns.${slug}: invalid expectation shape (expected number, string, null, or expectation object)`
+        }
+      ]
+    };
+  }
 
   if (spec.score !== undefined) {
     checked++;
-    const actualScore = cell.effective_score;
-    if (spec.score === null) {
-      if (actualScore !== null) {
-        failures.push({
-          target: `columns.${slug}.score`,
-          expected: null,
-          actual: actualScore,
-          message: `columns.${slug}.score: expected null, got ${actualScore}`
-        });
-      }
-    } else if (actualScore === null || Math.abs(actualScore - spec.score) > tol) {
-      failures.push({
-        target: `columns.${slug}.score`,
-        expected: spec.score,
-        actual: actualScore,
-        message: `columns.${slug}.score: expected ${spec.score} (±${tol}), got ${actualScore}`
-      });
-    }
+    checkNumericScoreExpectation(`columns.${slug}.score`, spec.score, cell.effective_score, spec.tolerance, failures);
   }
 
   if (spec.rendered !== undefined) {
     checked++;
-    if (cell.rendered !== spec.rendered) {
+    if (spec.rendered !== null && typeof spec.rendered !== "string") {
+      failures.push({
+        target: `columns.${slug}.rendered`,
+        expected: spec.rendered,
+        actual: cell.rendered,
+        message: `columns.${slug}.rendered: invalid expected value ${JSON.stringify(spec.rendered)} (must be string or null)`
+      });
+    } else if (cell.rendered !== spec.rendered) {
       failures.push({
         target: `columns.${slug}.rendered`,
         expected: spec.rendered,
@@ -634,28 +698,46 @@ function checkColumnExpectation(
 
   if (spec.missing_columns !== undefined) {
     checked++;
-    const expectedSorted = [...spec.missing_columns].sort();
-    const actualSorted = [...cell.missing_columns].sort();
-    if (JSON.stringify(expectedSorted) !== JSON.stringify(actualSorted)) {
+    if (!Array.isArray(spec.missing_columns) || spec.missing_columns.some((x) => typeof x !== "string")) {
       failures.push({
         target: `columns.${slug}.missing_columns`,
-        expected: expectedSorted,
-        actual: actualSorted,
-        message: `columns.${slug}.missing_columns: expected ${JSON.stringify(expectedSorted)}, got ${JSON.stringify(actualSorted)}`
+        expected: spec.missing_columns,
+        actual: cell.missing_columns,
+        message: `columns.${slug}.missing_columns: expected an array of column slug strings`
       });
+    } else {
+      const expectedSorted = [...spec.missing_columns].sort();
+      const actualSorted = [...cell.missing_columns].sort();
+      if (JSON.stringify(expectedSorted) !== JSON.stringify(actualSorted)) {
+        failures.push({
+          target: `columns.${slug}.missing_columns`,
+          expected: expectedSorted,
+          actual: actualSorted,
+          message: `columns.${slug}.missing_columns: expected ${JSON.stringify(expectedSorted)}, got ${JSON.stringify(actualSorted)}`
+        });
+      }
     }
   }
 
   if (spec.error !== undefined) {
     checked++;
-    const hasError = cell.error !== null;
-    if (hasError !== spec.error) {
+    if (typeof spec.error !== "boolean") {
       failures.push({
         target: `columns.${slug}.error`,
         expected: spec.error,
         actual: cell.error,
-        message: `columns.${slug}.error: expected ${spec.error ? "an error" : "no error"}, got ${JSON.stringify(cell.error)}`
+        message: `columns.${slug}.error: expected a boolean`
       });
+    } else {
+      const hasError = cell.error !== null;
+      if (hasError !== spec.error) {
+        failures.push({
+          target: `columns.${slug}.error`,
+          expected: spec.error,
+          actual: cell.error,
+          message: `columns.${slug}.error: expected ${spec.error ? "an error" : "no error"}, got ${JSON.stringify(cell.error)}`
+        });
+      }
     }
   }
 
@@ -769,6 +851,7 @@ export function simulateGradebookSchema(
   const dependencyErrors: Array<{ column: string; errors: string[] }> = [];
   const renderErrors: Array<{ column: string; error: string }> = [];
   const depsByColId = new Map<number, number[]>();
+  const hasDepsByColId = new Map<number, boolean>();
 
   const candidates = colMeta.map((m) => ({
     id: m.id,
@@ -791,7 +874,10 @@ export function simulateGradebookSchema(
         errs.push(...depRes.dependencyErrors);
         dependencyErrors.push({ column: m.col.slug, errors: errs });
       } else {
-        depsByColId.set(m.id, depRes.dependencies?.gradebook_columns ?? []);
+        const colDeps = depRes.dependencies?.gradebook_columns ?? [];
+        const assignDeps = depRes.dependencies?.assignments ?? [];
+        depsByColId.set(m.id, colDeps);
+        hasDepsByColId.set(m.id, colDeps.length > 0 || assignDeps.length > 0);
       }
     }
 
@@ -900,7 +986,17 @@ export function simulateGradebookSchema(
     };
   }
 
-  // Compile render expressions once
+  // Compile score evaluators and render expressions ONCE across all student scenarios
+  const allColSlugs = colMeta.map((m) => m.col.slug);
+  const scoreEvaluators = new Map<number, CompiledStudentExpressionEvaluator>();
+  for (const calcId of orderedCalcIds) {
+    const m = colMetaById.get(calcId)!;
+    scoreEvaluators.set(
+      calcId,
+      createStudentExpressionEvaluator(m.score_expression!, allColSlugs, allAssignments, expressionPrefix, 0)
+    );
+  }
+
   const renderers = new Map<
     string,
     (cell: {
@@ -908,11 +1004,11 @@ export function simulateGradebookSchema(
       score_override: number | null;
       is_missing: boolean;
       max_score: number | null;
-    }) => string
+    }) => RenderEvalResult
   >();
   for (const m of colMeta) {
     if (m.render_expression) {
-      renderers.set(m.col.slug, compileRenderExpression(m.render_expression, expressionPrefix));
+      renderers.set(m.col.slug, compileRenderExpressionWithResult(m.render_expression, expressionPrefix));
     }
   }
 
@@ -943,6 +1039,7 @@ export function simulateGradebookSchema(
     // Seed cells for every column in the schema
     const cellsBySlug = new Map<string, StudentCellForEval>();
     const rawOverridesBySlug = new Map<string, NormalizedCellOverride>();
+    const isUnreleasedInPublicBySlug = new Map<string, boolean>();
 
     for (const [slug, rawInput] of Object.entries(scenario.cells ?? {})) {
       if (!colMetaBySlug.has(slug)) {
@@ -953,6 +1050,14 @@ export function simulateGradebookSchema(
     }
 
     for (const m of colMeta) {
+      const isInstructorOnly = Boolean(m.col.instructor_only);
+      const override = rawOverridesBySlug.get(m.col.slug);
+      // Production resolves instructor_only dependencies via their private row even during
+      // public calculations; non-instructor_only unreleased columns hide both score & override in public view.
+      const cellReleased = override?.released !== undefined ? override.released : m.col.released !== false;
+      const isUnreleasedInPublic = !isPrivate && !isInstructorOnly && !cellReleased;
+      isUnreleasedInPublicBySlug.set(m.col.slug, isUnreleasedInPublic);
+
       const baseCell: StudentCellForEval = {
         column_id: m.id,
         column_slug: m.col.slug,
@@ -962,18 +1067,15 @@ export function simulateGradebookSchema(
         is_missing: false,
         is_excused: false,
         is_droppable: true,
-        is_private: isPrivate,
-        instructor_only: Boolean(m.col.instructor_only),
+        is_private: isInstructorOnly ? true : isPrivate,
+        instructor_only: isInstructorOnly,
         optional_for_completeness: Boolean(m.col.optional_for_completeness),
         incomplete_values: null
       };
 
-      const override = rawOverridesBySlug.get(m.col.slug);
       let seeded = override ? applyOverrideToCell(baseCell, override) : baseCell;
 
-      // In public view, unreleased or instructor_only manual columns do not reveal scores
-      const isHiddenInPublic = !isPrivate && (Boolean(m.col.instructor_only) || m.col.released === false);
-      if (isHiddenInPublic && m.kind === "manual") {
+      if (isUnreleasedInPublic) {
         seeded = { ...seeded, score: null, score_override: null, is_missing: false, is_excused: false };
       }
 
@@ -995,10 +1097,14 @@ export function simulateGradebookSchema(
       const m = colMetaById.get(calcId)!;
       const shouldTrace = traceAll || (traceSet !== null && traceSet.has(m.col.slug));
       const cellsArray = Array.from(cellsBySlug.values());
+      const evaluator = scoreEvaluators.get(calcId)!;
+      const isInstructorOnly = Boolean(m.col.instructor_only);
+      const isUnreleasedInPublic = isUnreleasedInPublicBySlug.get(m.col.slug) ?? false;
 
-      const evalRes = evaluateScoreExpressionForStudent(m.score_expression!, cellsArray, expressionPrefix, {
+      // Instructor-only columns always evaluate privately (matching production GradebookProcessor).
+      const evalRes = evaluator.evaluate(cellsArray, {
         student_id: studentId,
-        is_private: isPrivate,
+        is_private: isInstructorOnly ? true : isPrivate,
         include_trace: shouldTrace,
         assignmentRows,
         assignments: allAssignments
@@ -1016,13 +1122,30 @@ export function simulateGradebookSchema(
       });
 
       const prevCell = cellsBySlug.get(m.col.slug)!;
-      const isHiddenInPublic = !isPrivate && (Boolean(m.col.instructor_only) || m.col.released === false);
+      const hasDeps = hasDepsByColId.get(calcId) ?? false;
+      const hasOverride = prevCell.score_override !== null;
+      // Mirror GradebookProcessor.ts:547-585: recompute is_missing from the recalculation result
+      // rather than retaining a stale missing flag from a prior cell state.
+      const nextScore = evalRes.error !== null ? null : evalRes.score;
+      const nextIsMissing = hasOverride ? false : evalRes.error !== null ? true : !hasDeps && nextScore === null;
 
-      cellsBySlug.set(m.col.slug, {
-        ...prevCell,
-        score: isHiddenInPublic ? null : evalRes.score,
-        incomplete_values: evalRes.incomplete_values ?? null
-      });
+      if (isUnreleasedInPublic) {
+        cellsBySlug.set(m.col.slug, {
+          ...prevCell,
+          score: null,
+          score_override: null,
+          is_missing: false,
+          is_excused: false,
+          incomplete_values: null
+        });
+      } else {
+        cellsBySlug.set(m.col.slug, {
+          ...prevCell,
+          score: nextScore,
+          is_missing: nextIsMissing,
+          incomplete_values: evalRes.error !== null ? null : (evalRes.incomplete_values ?? null)
+        });
+      }
     }
 
     // Build final column outputs + render labels + policy input map
@@ -1032,18 +1155,32 @@ export function simulateGradebookSchema(
     for (const m of colMeta) {
       const cell = cellsBySlug.get(m.col.slug)!;
       const meta = evalMetaBySlug.get(m.col.slug);
-      const effectiveScore = cell.score_override ?? cell.score;
+      const isHiddenFromPublicOutput =
+        !isPrivate && (Boolean(m.col.instructor_only) || (isUnreleasedInPublicBySlug.get(m.col.slug) ?? false));
+
+      const outScore = isHiddenFromPublicOutput ? null : cell.score;
+      const outOverride = isHiddenFromPublicOutput ? null : cell.score_override;
+      const outMissing = isHiddenFromPublicOutput ? false : cell.is_missing;
+      const outExcused = isHiddenFromPublicOutput ? false : cell.is_excused;
+      const effectiveScore = outOverride ?? outScore;
 
       const scaleEntry = m.scale ? resolveScaleEntry(m.scale, effectiveScore) : null;
       const renderer = renderers.get(m.col.slug);
       let rendered: string | null = null;
-      if (renderer) {
-        rendered = renderer({
-          score: cell.score,
-          score_override: cell.score_override,
-          is_missing: cell.is_missing,
+      let cellError = meta?.error ?? null;
+      if (renderer && !isHiddenFromPublicOutput) {
+        const renderOut = renderer({
+          score: outScore,
+          score_override: outOverride,
+          is_missing: outMissing,
           max_score: m.col.max_score ?? null
         });
+        rendered = renderOut.rendered;
+        if (renderOut.error) {
+          evalErrors.push({ column: m.col.slug, error: renderOut.error });
+          totalEvalErrors++;
+          cellError = cellError ? `${cellError}; ${renderOut.error}` : renderOut.error;
+        }
       } else if (scaleEntry) {
         rendered = scaleEntry.label;
       }
@@ -1052,27 +1189,27 @@ export function simulateGradebookSchema(
         slug: m.col.slug,
         name: m.col.name,
         kind: m.kind,
-        score: cell.score,
-        score_override: cell.score_override,
+        score: outScore,
+        score_override: outOverride,
         effective_score: effectiveScore,
         max_score: m.col.max_score ?? null,
-        is_missing: cell.is_missing,
-        is_excused: cell.is_excused,
+        is_missing: outMissing,
+        is_excused: outExcused,
         is_droppable: cell.is_droppable,
         is_locked: Boolean(m.col.is_locked),
         rendered,
         scale_label: scaleEntry?.label ?? null,
         scale_short_label: scaleEntry?.short_label ?? null,
         scale_tone: scaleEntry?.tone ?? null,
-        missing_columns: meta?.missing_columns ?? [],
-        error: meta?.error ?? null,
-        ...(meta?.line_results ? { line_results: meta.line_results } : {})
+        missing_columns: isHiddenFromPublicOutput ? [] : (meta?.missing_columns ?? []),
+        error: cellError,
+        ...(meta?.line_results && !isHiddenFromPublicOutput ? { line_results: meta.line_results } : {})
       };
 
       policyValues[m.col.slug] = {
         score: effectiveScore,
-        is_missing: cell.is_missing,
-        is_excused: cell.is_excused
+        is_missing: outMissing,
+        is_excused: outExcused
       };
     }
 
@@ -1219,7 +1356,7 @@ export function simulateGradingPolicy(
     const studentValues: Record<string, GradingPolicyStudentValue> = {};
     for (const [slug, rawVal] of Object.entries(sc.cells)) {
       const norm = parseRawCellInput(rawVal, `${sc.name}.${slug}`);
-      const effectiveScore = norm.score_override !== undefined ? norm.score_override : (norm.score ?? null);
+      const effectiveScore = norm.score_override ?? norm.score ?? null;
       studentValues[slug] = {
         score: effectiveScore,
         is_missing: Boolean(norm.is_missing),
@@ -1297,7 +1434,7 @@ export function evaluateExpressionTestCases(
   } = {}
 ): ExpressionTestCaseResult[] {
   const renderer = options.renderExpression
-    ? compileRenderExpression(options.renderExpression, options.expressionPrefix)
+    ? compileRenderExpressionWithResult(options.renderExpression, options.expressionPrefix)
     : null;
 
   const assignmentIdBySlug = new Map<string, number>();
@@ -1319,6 +1456,14 @@ export function evaluateExpressionTestCases(
     }
   }
 
+  const evaluator = createStudentExpressionEvaluator(
+    scoreExpression,
+    columns.map((c) => c.slug),
+    allAssignments,
+    options.expressionPrefix,
+    0
+  );
+
   const results: ExpressionTestCaseResult[] = [];
   for (let i = 0; i < cases.length; i++) {
     const tc = cases[i];
@@ -1329,6 +1474,7 @@ export function evaluateExpressionTestCases(
     }
 
     const cells: StudentCellForEval[] = columns.map((col) => {
+      const isInstructorOnly = Boolean(col.instructor_only);
       const base: StudentCellForEval = {
         column_id: col.id,
         column_slug: col.slug,
@@ -1338,8 +1484,8 @@ export function evaluateExpressionTestCases(
         is_missing: false,
         is_excused: false,
         is_droppable: true,
-        is_private: isPrivate,
-        instructor_only: Boolean(col.instructor_only),
+        is_private: isInstructorOnly ? true : isPrivate,
+        instructor_only: isInstructorOnly,
         optional_for_completeness: Boolean(col.optional_for_completeness)
       };
       const ov = overrides.get(col.slug);
@@ -1347,7 +1493,7 @@ export function evaluateExpressionTestCases(
     });
 
     const assignmentRows = buildSyntheticAssignmentRows(tc.assignments, assignmentIdBySlug, `case-${i + 1}`);
-    const evalRes = evaluateScoreExpressionForStudent(scoreExpression, cells, options.expressionPrefix, {
+    const evalRes = evaluator.evaluate(cells, {
       student_id: `case-${i + 1}`,
       is_private: isPrivate,
       include_trace: Boolean(options.includeTrace),
@@ -1357,65 +1503,80 @@ export function evaluateExpressionTestCases(
 
     const scaleEntry = options.scale ? resolveScaleEntry(options.scale, evalRes.score) : null;
     let rendered: string | null = null;
+    let combinedError = evalRes.error;
     if (renderer) {
-      rendered = renderer({
+      const renderOut = renderer({
         score: evalRes.score,
         score_override: null,
         is_missing: false,
         max_score: options.maxScoreForRender ?? 100
       });
+      rendered = renderOut.rendered;
+      if (renderOut.error) {
+        combinedError = combinedError ? `${combinedError}; ${renderOut.error}` : renderOut.error;
+      }
     } else if (scaleEntry) {
       rendered = scaleEntry.label;
     }
 
     const failures: AssertionFailure[] = [];
-    const tol = tc.tolerance ?? DEFAULT_SCORE_TOLERANCE;
     if (tc.expect_score !== undefined) {
-      if (tc.expect_score === null) {
-        if (evalRes.score !== null) {
-          failures.push({
-            target: "score",
-            expected: null,
-            actual: evalRes.score,
-            message: `score: expected null, got ${evalRes.score}`
-          });
-        }
-      } else if (evalRes.score === null || Math.abs(evalRes.score - tc.expect_score) > tol) {
+      checkNumericScoreExpectation("score", tc.expect_score, evalRes.score, tc.tolerance, failures);
+    }
+    if (tc.expect_rendered !== undefined) {
+      if (tc.expect_rendered !== null && typeof tc.expect_rendered !== "string") {
         failures.push({
-          target: "score",
-          expected: tc.expect_score,
-          actual: evalRes.score,
-          message: `score: expected ${tc.expect_score} (±${tol}), got ${evalRes.score}`
+          target: "rendered",
+          expected: tc.expect_rendered,
+          actual: rendered,
+          message: `rendered: invalid expected value ${JSON.stringify(tc.expect_rendered)} (must be string or null)`
+        });
+      } else if (rendered !== tc.expect_rendered) {
+        failures.push({
+          target: "rendered",
+          expected: tc.expect_rendered,
+          actual: rendered,
+          message: `rendered: expected ${JSON.stringify(tc.expect_rendered)}, got ${JSON.stringify(rendered)}`
         });
       }
-    }
-    if (tc.expect_rendered !== undefined && rendered !== tc.expect_rendered) {
-      failures.push({
-        target: "rendered",
-        expected: tc.expect_rendered,
-        actual: rendered,
-        message: `rendered: expected ${JSON.stringify(tc.expect_rendered)}, got ${JSON.stringify(rendered)}`
-      });
     }
     if (tc.expect_missing_columns !== undefined) {
-      const expSorted = [...tc.expect_missing_columns].sort();
-      const actSorted = [...evalRes.missing_columns].sort();
-      if (JSON.stringify(expSorted) !== JSON.stringify(actSorted)) {
+      if (!Array.isArray(tc.expect_missing_columns) || tc.expect_missing_columns.some((x) => typeof x !== "string")) {
         failures.push({
           target: "missing_columns",
-          expected: expSorted,
-          actual: actSorted,
-          message: `missing_columns: expected ${JSON.stringify(expSorted)}, got ${JSON.stringify(actSorted)}`
+          expected: tc.expect_missing_columns,
+          actual: evalRes.missing_columns,
+          message: "missing_columns: expected an array of column slug strings"
         });
+      } else {
+        const expSorted = [...tc.expect_missing_columns].sort();
+        const actSorted = [...evalRes.missing_columns].sort();
+        if (JSON.stringify(expSorted) !== JSON.stringify(actSorted)) {
+          failures.push({
+            target: "missing_columns",
+            expected: expSorted,
+            actual: actSorted,
+            message: `missing_columns: expected ${JSON.stringify(expSorted)}, got ${JSON.stringify(actSorted)}`
+          });
+        }
       }
     }
-    if (tc.expect_error !== undefined && (evalRes.error !== null) !== tc.expect_error) {
-      failures.push({
-        target: "error",
-        expected: tc.expect_error,
-        actual: evalRes.error,
-        message: `error: expected ${tc.expect_error ? "an error" : "no error"}, got ${JSON.stringify(evalRes.error)}`
-      });
+    if (tc.expect_error !== undefined) {
+      if (typeof tc.expect_error !== "boolean") {
+        failures.push({
+          target: "error",
+          expected: tc.expect_error,
+          actual: combinedError,
+          message: "error: expected a boolean"
+        });
+      } else if ((combinedError !== null) !== tc.expect_error) {
+        failures.push({
+          target: "error",
+          expected: tc.expect_error,
+          actual: combinedError,
+          message: `error: expected ${tc.expect_error ? "an error" : "no error"}, got ${JSON.stringify(combinedError)}`
+        });
+      }
     }
 
     results.push({
@@ -1424,9 +1585,9 @@ export function evaluateExpressionTestCases(
       rendered,
       scale_label: scaleEntry?.label ?? null,
       missing_columns: evalRes.missing_columns,
-      error: evalRes.error,
+      error: combinedError,
       ...(evalRes.line_results ? { line_results: evalRes.line_results } : {}),
-      passed: failures.length === 0 && (tc.expect_error ? true : evalRes.error === null),
+      passed: failures.length === 0 && (tc.expect_error === true ? true : combinedError === null),
       failures
     });
   }

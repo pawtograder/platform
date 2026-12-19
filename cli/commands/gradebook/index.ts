@@ -740,16 +740,24 @@ export const builder = (yargs: Argv) => {
             })
             .option("search", { describe: "Filter by slug, name, field, or staff actor", type: "string" })
             .option("limit", { describe: "Maximum rows to return (up to 200)", type: "number", default: 50 })
-            .option("offset", { describe: "Pagination offset", type: "number", default: 0 })
+            .option("before", { describe: "Cursor ISO timestamp for pagination (from previous page)", type: "string" })
+            .option("before-id", { describe: "Cursor audit row ID for tie-breaking pagination", type: "number" })
         ),
       async (args) => {
         try {
+          if (args.limit !== undefined && (!Number.isInteger(args.limit) || (args.limit as number) <= 0)) {
+            throw new CLIError("--limit must be a positive integer");
+          }
+          if (args.beforeId !== undefined && (!Number.isInteger(args.beforeId) || (args.beforeId as number) <= 0)) {
+            throw new CLIError("--before-id must be a positive integer");
+          }
           const data = await apiCall("gradebook.history", {
             class: args.class as string,
             scope: args.scope,
             search: args.search,
             limit: args.limit,
-            offset: args.offset
+            ...(args.before ? { before: args.before } : {}),
+            ...(args.beforeId !== undefined ? { before_id: args.beforeId } : {})
           });
           if (emitJson(args, data)) return;
 
@@ -762,17 +770,27 @@ export const builder = (yargs: Argv) => {
             return;
           }
           printTable(
-            ["When", "Actor", "Table", "Action", "Summary"],
+            ["ID", "When", "Actor", "Table", "Action", "Target", "Changed"],
             entries.map((e) => [
+              String(e.id ?? ""),
               String(e.created_at ?? "")
                 .slice(0, 19)
                 .replace("T", " "),
-              truncate((e.actor_name as string | null) ?? (e.performing_user as string | null) ?? "-", 20),
+              truncate((e.actor_name as string | null) ?? "-", 20),
               String(e.table_name ?? ""),
               String(e.action ?? ""),
-              truncate(String(e.target_label ?? e.row_id ?? ""), 48)
+              truncate(String(e.target_label ?? ""), 32),
+              truncate(((e.changed_fields as string[] | undefined) ?? []).join(", "), 36)
             ])
           );
+          const nextCursor = data.next_cursor as { before?: string; before_id?: number } | null | undefined;
+          if (data.has_more && nextCursor?.before) {
+            logger.info(
+              `More entries available. Next page: --before "${nextCursor.before}"${
+                nextCursor.before_id ? ` --before-id ${nextCursor.before_id}` : ""
+              }`
+            );
+          }
         } catch (error) {
           handleError(error);
         }

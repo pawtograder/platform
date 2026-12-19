@@ -963,8 +963,11 @@ export function computeGradebookSchemaDiff(
           collapsed_mode: target.collapsed_mode ?? "auto"
         });
       } else {
-        const nextSummary =
-          target.summary_column !== undefined ? target.summary_column : (existing.summary_column_slug ?? null);
+        const inheritedSummary =
+          existing.summary_column_slug && !deletedSlugs.has(existing.summary_column_slug)
+            ? existing.summary_column_slug
+            : null;
+        const nextSummary = target.summary_column !== undefined ? target.summary_column : inheritedSummary;
         const nextMode =
           target.collapsed_mode !== undefined ? target.collapsed_mode : (existing.collapsed_mode ?? "auto");
         const summaryChanged = nextSummary !== (existing.summary_column_slug ?? null);
@@ -1110,6 +1113,13 @@ export function computeGradebookSchemaDiff(
   const unreleased = columnsToUpdate.filter((u) => u.patch.released === false);
   if (unreleased.length > 0) {
     destructiveReasons.push(`unrelease column(s) (hide from students): ${unreleased.map((u) => u.slug).join(", ")}`);
+  }
+  if (
+    gradebookChanges.grading_policy &&
+    gradebookChanges.grading_policy.from != null &&
+    gradebookChanges.grading_policy.to == null
+  ) {
+    destructiveReasons.push("clear grading_policy");
   }
 
   const totalOperations =
@@ -1765,6 +1775,7 @@ export function buildGradebookSchemaRpcPlan(
 
   const currentGroupByLower = new Map(current.groups.map((g) => [g.name.toLowerCase(), g]));
   const topicIdByLower = new Map(current.topics.map((t) => [t.name.toLowerCase(), t.id]));
+  const deletedSlugs = new Set(plan.columns_to_delete.map((c) => c.slug));
 
   return {
     gradebook_id: gradebookId,
@@ -1779,8 +1790,15 @@ export function buildGradebookSchemaRpcPlan(
             desired: desired.groups.map((g) => {
               const existingGroup = currentGroupByLower.get(g.name.toLowerCase());
               const id = existingGroup?.id;
-              const summaryColumn =
-                g.summary_column !== undefined ? g.summary_column : (existingGroup?.summary_column_slug ?? null);
+              const inheritedSummary =
+                existingGroup?.summary_column_slug && !deletedSlugs.has(existingGroup.summary_column_slug)
+                  ? existingGroup.summary_column_slug
+                  : null;
+              const summaryColumn = g.summary_column !== undefined ? g.summary_column : inheritedSummary;
+              const summaryClearedByPrune =
+                g.summary_column === undefined &&
+                existingGroup?.summary_column_slug != null &&
+                deletedSlugs.has(existingGroup.summary_column_slug);
               const collapsedMode =
                 g.collapsed_mode !== undefined ? g.collapsed_mode : (existingGroup?.collapsed_mode ?? "auto");
               const entry: {
@@ -1793,7 +1811,9 @@ export function buildGradebookSchemaRpcPlan(
                 ...(id === undefined ? {} : { id }),
                 name: g.name,
                 columns: g.columns,
-                ...(summaryColumn !== null || g.summary_column !== undefined ? { summary_column: summaryColumn } : {}),
+                ...(summaryColumn !== null || g.summary_column !== undefined || summaryClearedByPrune
+                  ? { summary_column: summaryColumn }
+                  : {}),
                 ...(collapsedMode !== "auto" || g.collapsed_mode !== undefined ? { collapsed_mode: collapsedMode } : {})
               };
               return entry;

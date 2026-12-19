@@ -172,6 +172,11 @@ export function buildPolicyCommands(yargs: Argv): Argv {
       async (args) => {
         try {
           const policy = parsePolicyFile(args.file as string);
+          if (policy === null || policy === undefined || typeof policy !== "object" || Array.isArray(policy)) {
+            throw new CLIError(
+              "Policy file must contain a grading policy object (empty or comment-only files are rejected). To remove an existing policy, run `pawtograder gradebook policy clear --yes`."
+            );
+          }
           const data = await apiCall("gradebook.policy.set", {
             class: args.class as string,
             policy,
@@ -217,7 +222,8 @@ export function buildPolicyCommands(yargs: Argv): Argv {
           const data = await apiCall("gradebook.policy.set", {
             class: args.class as string,
             policy: null,
-            dry_run: Boolean(args.dryRun)
+            dry_run: Boolean(args.dryRun),
+            confirm: Boolean(args.yes)
           });
           if (emitJson(args, data)) return;
           if (!data.changed) {

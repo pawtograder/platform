@@ -694,7 +694,205 @@ export function validateGradingPolicy(raw: unknown): ValidationResult<Record<str
   if (errors.length > 0) {
     return { valid: false, value: null, errors };
   }
-  return { valid: true, value: raw, errors: [] };
+  return { valid: true, value: normalizeValidatedPolicy(raw), errors: [] };
+}
+
+function trimStringArray(arr: unknown[]): string[] {
+  return arr.map((item) => (item as string).trim());
+}
+
+/**
+ * Normalize a validated grading policy to match `GradebookGradingPolicyV1Schema.safeParse(raw).data`
+ * identically: strips unknown properties and trims all `nonBlank` identifiers, labels, slugs, and
+ * grade names (while leaving free-text `description` untouched, matching Zod's `z.string()`).
+ */
+function normalizeValidatedPolicy(raw: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    version: 1,
+    bonus_projection_mode: raw.bonus_projection_mode
+  };
+  if (typeof raw.fallback_grade === "string") {
+    out.fallback_grade = raw.fallback_grade.trim();
+  }
+  if (isPlainObject(raw.instructor_display)) {
+    const idisp: Record<string, unknown> = {};
+    if (raw.instructor_display.cell_style !== undefined) idisp.cell_style = raw.instructor_display.cell_style;
+    if (raw.instructor_display.label_style !== undefined) idisp.label_style = raw.instructor_display.label_style;
+    if (raw.instructor_display.row_style !== undefined) idisp.row_style = raw.instructor_display.row_style;
+    if (raw.instructor_display.show_header_distributions !== undefined) {
+      idisp.show_header_distributions = raw.instructor_display.show_header_distributions;
+    }
+    if (Array.isArray(raw.instructor_display.summary_columns)) {
+      idisp.summary_columns = [...raw.instructor_display.summary_columns];
+    }
+    out.instructor_display = idisp;
+  }
+  if (isPlainObject(raw.student_display)) {
+    const sdisp: Record<string, unknown> = {};
+    if (raw.student_display.show_highest_reachable !== undefined) {
+      sdisp.show_highest_reachable = raw.student_display.show_highest_reachable;
+    }
+    if (raw.student_display.show_completed_standing !== undefined) {
+      sdisp.show_completed_standing = raw.student_display.show_completed_standing;
+    }
+    if (raw.student_display.show_earned_so_far !== undefined) {
+      sdisp.show_earned_so_far = raw.student_display.show_earned_so_far;
+    }
+    out.student_display = sdisp;
+  }
+  if (Array.isArray(raw.triage_filters)) {
+    out.triage_filters = raw.triage_filters.map((rawFilter: unknown) => {
+      const f = rawFilter as Record<string, unknown>;
+      const base: Record<string, unknown> = {
+        kind: f.kind,
+        id: (f.id as string).trim()
+      };
+      if (typeof f.label === "string") base.label = f.label.trim();
+      if (f.enabled !== undefined) base.enabled = f.enabled;
+      if (f.kind === "cannot_reach") {
+        base.grade = (f.grade as string).trim();
+      } else if (f.kind === "column_count") {
+        base.targets = trimStringArray(f.targets as unknown[]);
+        const when = f.when as Record<string, unknown>;
+        base.when = { ...when };
+        if (f.min_count !== undefined) base.min_count = f.min_count;
+        if (f.max_count !== undefined) base.max_count = f.max_count;
+      } else if (f.kind === "grade_at_most" || f.kind === "grade_at_least") {
+        if (f.metric !== undefined) base.metric = f.metric;
+        base.grade = (f.grade as string).trim();
+      } else if (f.kind === "modifier_state") {
+        base.modifier_id = (f.modifier_id as string).trim();
+        base.state = f.state;
+      }
+      return base;
+    });
+  }
+  if (Array.isArray(raw.shared_retake_budgets)) {
+    out.shared_retake_budgets = raw.shared_retake_budgets.map((rawBudget: unknown) => {
+      const b = rawBudget as Record<string, unknown>;
+      const nb: Record<string, unknown> = {
+        id: (b.id as string).trim(),
+        label: (b.label as string).trim(),
+        target_slugs: trimStringArray(b.target_slugs as unknown[]),
+        max_upgrades: b.max_upgrades
+      };
+      if (b.binding_from !== undefined) nb.binding_from = b.binding_from;
+      return nb;
+    });
+  }
+  out.modifiers = (raw.modifiers as unknown[]).map((rawMod: unknown) => {
+    const m = rawMod as Record<string, unknown>;
+    const nm: Record<string, unknown> = {
+      id: (m.id as string).trim(),
+      label: (m.label as string).trim(),
+      ...(m.description !== undefined ? { description: m.description } : {}),
+      source_column_slug: (m.source_column_slug as string).trim(),
+      kind: m.kind
+    };
+    if (m.kind === "bonus_step") {
+      nm.steps = m.steps;
+      if (typeof m.max_grade === "string") nm.max_grade = m.max_grade.trim();
+      if (m.earned_op !== undefined) nm.earned_op = m.earned_op;
+      nm.earned_value = m.earned_value;
+      if (m.rounding !== undefined) nm.rounding = m.rounding;
+      if (m.available_value !== undefined) nm.available_value = m.available_value;
+      if (m.forfeited_value !== undefined) nm.forfeited_value = m.forfeited_value;
+    } else if (m.kind === "bonus_dimension") {
+      nm.target_dimension_id = (m.target_dimension_id as string).trim();
+      nm.delta = m.delta;
+      if (m.earned_op !== undefined) nm.earned_op = m.earned_op;
+      nm.earned_value = m.earned_value;
+      if (m.rounding !== undefined) nm.rounding = m.rounding;
+      if (m.available_value !== undefined) nm.available_value = m.available_value;
+      if (m.forfeited_value !== undefined) nm.forfeited_value = m.forfeited_value;
+    } else if (m.kind === "rescue") {
+      nm.target_slug = (m.target_slug as string).trim();
+      nm.lifts_from_op = m.lifts_from_op;
+      nm.lifts_from_value = m.lifts_from_value;
+      nm.lifts_to_value = m.lifts_to_value;
+      nm.earned_value = m.earned_value;
+      if (m.forfeited_value !== undefined) nm.forfeited_value = m.forfeited_value;
+      if (isPlainObject(m.eligible_when)) {
+        const ew: Record<string, unknown> = {};
+        if (Array.isArray(m.eligible_when.no_unmet_slugs)) {
+          ew.no_unmet_slugs = trimStringArray(m.eligible_when.no_unmet_slugs);
+        }
+        if (m.eligible_when.fail_value !== undefined) ew.fail_value = m.eligible_when.fail_value;
+        nm.eligible_when = ew;
+      }
+    } else if (m.kind === "cap") {
+      nm.max_grade = (m.max_grade as string).trim();
+      nm.threshold_op = m.threshold_op;
+      nm.threshold_value = m.threshold_value;
+      if (m.warn_within !== undefined) nm.warn_within = m.warn_within;
+    }
+    return nm;
+  });
+  out.tiers = (raw.tiers as unknown[]).map((rawTier: unknown) => {
+    const t = rawTier as Record<string, unknown>;
+    const nt: Record<string, unknown> = {
+      grade: (t.grade as string).trim(),
+      ...(typeof t.band === "string" ? { band: t.band.trim() } : {}),
+      ...(t.description !== undefined ? { description: t.description } : {}),
+      requirements: (t.requirements as unknown[]).map((rawReq: unknown) => {
+        const r = rawReq as Record<string, unknown>;
+        const nr: Record<string, unknown> = {
+          kind: r.kind,
+          ...(typeof r.label === "string" ? { label: r.label.trim() } : {})
+        };
+        if (r.kind === "count_at_least") {
+          nr.targets = trimStringArray(r.targets as unknown[]);
+          const thr = r.threshold as Record<string, unknown>;
+          nr.threshold = { op: thr.op, value: thr.value };
+          nr.min_count = r.min_count;
+          if (typeof r.retake_budget_id === "string") nr.retake_budget_id = r.retake_budget_id.trim();
+        } else if (r.kind === "count_at_most") {
+          nr.targets = trimStringArray(r.targets as unknown[]);
+          if (Array.isArray(r.shared_groups)) {
+            nr.shared_groups = r.shared_groups.map((rawSg: unknown) => {
+              const sg = rawSg as Record<string, unknown>;
+              return {
+                label: (sg.label as string).trim(),
+                slugs: trimStringArray(sg.slugs as unknown[]),
+                fail_op: sg.fail_op,
+                fail_value: sg.fail_value
+              };
+            });
+          }
+          const thr = r.threshold as Record<string, unknown>;
+          nr.threshold = { op: thr.op, value: thr.value };
+          nr.max_count = r.max_count;
+          if (typeof r.retake_budget_id === "string") nr.retake_budget_id = r.retake_budget_id.trim();
+        } else if (r.kind === "weighted_avg_at_least") {
+          nr.items = (r.items as unknown[]).map((rawIt: unknown) => {
+            const it = rawIt as Record<string, unknown>;
+            return { slug: (it.slug as string).trim(), weight: it.weight };
+          });
+          if (r.drop_lowest !== undefined) nr.drop_lowest = r.drop_lowest;
+          nr.min_pct = r.min_pct;
+          if (r.rounding !== undefined) nr.rounding = r.rounding;
+          if (typeof r.dimension_id === "string") nr.dimension_id = r.dimension_id.trim();
+        } else if (r.kind === "weighted_sum_at_least") {
+          nr.terms = (r.terms as unknown[]).map((rawTerm: unknown) => {
+            const term = rawTerm as Record<string, unknown>;
+            const nterm: Record<string, unknown> = {
+              slug: (term.slug as string).trim(),
+              points: term.points
+            };
+            if (isPlainObject(term.when)) {
+              nterm.when = { op: term.when.op, value: term.when.value };
+            }
+            return nterm;
+          });
+          nr.min_total = r.min_total;
+          if (typeof r.dimension_id === "string") nr.dimension_id = r.dimension_id.trim();
+        }
+        return nr;
+      })
+    };
+    return nt;
+  });
+  return out;
 }
 
 function slugMatchesPattern(slug: string, pattern: string): boolean {

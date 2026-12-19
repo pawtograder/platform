@@ -123,6 +123,45 @@ describe("gradebook expression line-by-line tracing and completeness", () => {
     expect(res.missing_columns).toContain("exam-1");
     expect(res.missing_columns).not.toContain("oral-check");
   });
+
+  test("preserves mathjs block visibility semantics when tracing (suppressed semicolon statements)", () => {
+    const expr1 = "10\n20;";
+    const plain1 = evaluateScoreExpressionForStudent(expr1, baseCells, null, { include_trace: false });
+    const traced1 = evaluateScoreExpressionForStudent(expr1, baseCells, null, { include_trace: true });
+    expect(plain1.score).toBe(10);
+    expect(traced1.score).toBe(10);
+    expect(traced1.line_results).toEqual([
+      { line: 1, source: "10", kind: "value", display: "10" },
+      { line: 2, source: "20;", kind: "value", display: "20" }
+    ]);
+
+    const expr2 = "10;\n20;";
+    const plain2 = evaluateScoreExpressionForStudent(expr2, baseCells, null, { include_trace: false });
+    const traced2 = evaluateScoreExpressionForStudent(expr2, baseCells, null, { include_trace: true });
+    expect(plain2.score).toBeNull();
+    expect(traced2.score).toBeNull();
+  });
+
+  test("attributes multi-statement semicolon lines and operator continuations accurately", () => {
+    const semiExpr = "a = 3; b = 5\na + b";
+    const semiRes = evaluateScoreExpressionForStudent(semiExpr, baseCells, null, { include_trace: true });
+    expect(semiRes.error).toBeNull();
+    expect(semiRes.score).toBe(8);
+    expect(semiRes.line_results).toEqual([
+      { line: 1, source: "a = 3; b = 5", kind: "value", display: "3; 5" },
+      { line: 2, source: "a + b", kind: "value", display: "8" }
+    ]);
+
+    const contExpr = "x = 1 +\n2\nx + 4";
+    const contRes = evaluateScoreExpressionForStudent(contExpr, baseCells, null, { include_trace: true });
+    expect(contRes.error).toBeNull();
+    expect(contRes.score).toBe(7);
+    expect(contRes.line_results).toEqual([
+      { line: 1, source: "x = 1 +", kind: "continuation" },
+      { line: 2, source: "2", kind: "value", display: "3" },
+      { line: 3, source: "x + 4", kind: "value", display: "7" }
+    ]);
+  });
 });
 
 describe("parseRawCellInput and parseOverrideSpec", () => {
@@ -507,6 +546,127 @@ describe("simulateGradebookSchema (whole-config cascade + policy + expectations)
     expect(res.summary.assertion_failed).toBe(1);
     expect(res.students[0].assertions.failures[0].target).toBe("columns.total.score");
   });
+
+  test("public simulation resolves instructor_only deps privately while hiding unreleased overrides and outputs", () => {
+    const schema = {
+      schema_version: 1,
+      columns: [
+        { slug: "secret-factor", name: "Secret Factor", max_score: 100, instructor_only: true },
+        {
+          slug: "public-derived",
+          name: "Public Derived",
+          max_score: 100,
+          released: true,
+          score_expression: 'gradebook_columns("secret-factor").score * 0.5'
+        },
+        {
+          slug: "unreleased-calc",
+          name: "Unreleased Calc",
+          max_score: 100,
+          released: false,
+          score_expression: 'gradebook_columns("secret-factor").score'
+        },
+        {
+          slug: "downstream",
+          name: "Downstream",
+          max_score: 100,
+          released: true,
+          score_expression: 'gradebook_columns("unreleased-calc").score'
+        }
+      ]
+    };
+
+    const res = simulateGradebookSchema(schema, [
+      {
+        name: "Public student",
+        view: "public",
+        cells: {
+          "secret-factor": 80,
+          "unreleased-calc": "override:99"
+        },
+        expect: {
+          columns: {
+            "secret-factor": { score: null },
+            "public-derived": { score: 40 },
+            "unreleased-calc": { score: null },
+            downstream: { score: null }
+          }
+        }
+      }
+    ]);
+
+    expect(res.valid).toBe(true);
+    expect(res.students[0].eval_errors).toEqual([]);
+    expect(res.students[0].assertions.failures).toEqual([]);
+    expect(res.summary.all_passed).toBe(true);
+  });
+
+  test("recomputes calculated is_missing flag instead of retaining stale missing state", () => {
+    const schema = {
+      schema_version: 1,
+      columns: [
+        { slug: "base", name: "Base", max_score: 100 },
+        { slug: "calc-1", name: "Calc 1", max_score: 100, score_expression: 'gradebook_columns("base").score' },
+        {
+          slug: "calc-2",
+          name: "Calc 2",
+          max_score: 100,
+          score_expression: 'gradebook_columns("calc-1").is_missing ? 0 : gradebook_columns("calc-1").score'
+        }
+      ]
+    };
+
+    const res = simulateGradebookSchema(schema, [
+      {
+        name: "Previously missing roster row",
+        source: "roster",
+        cells: {
+          base: { score: 42, score_override: null, is_missing: false, is_excused: false },
+          "calc-1": { score: null, score_override: null, is_missing: true, is_excused: false }
+        },
+        expect: {
+          columns: {
+            "calc-1": 42,
+            "calc-2": 42
+          }
+        }
+      }
+    ]);
+
+    expect(res.valid).toBe(true);
+    expect(res.summary.all_passed).toBe(true);
+    expect(res.students[0].columns["calc-1"].is_missing).toBe(false);
+  });
+
+  test("fails simulation on render runtime errors and invalid expectation shapes", () => {
+    const schema = {
+      schema_version: 1,
+      columns: [{ slug: "hw-1", name: "HW 1", max_score: 100, render_expression: "unknownRenderHelper(score)" }]
+    };
+
+    const renderErrRes = simulateGradebookSchema(schema, [{ name: "Bad Render", cells: { "hw-1": 90 } }]);
+    expect(renderErrRes.valid).toBe(true);
+    expect(renderErrRes.summary.eval_error_count).toBe(1);
+    expect(renderErrRes.summary.all_passed).toBe(false);
+    expect(renderErrRes.students[0].columns["hw-1"].error).toMatch(/Render evaluation error/i);
+
+    const badExpectRes = simulateGradebookSchema(
+      { schema_version: 1, columns: [{ slug: "hw-1", name: "HW 1", max_score: 100 }] },
+      [
+        {
+          name: "Bad expectation",
+          cells: { "hw-1": 42 },
+          expect: {
+            columns: {
+              "hw-1": { score: "oops" as unknown as number }
+            }
+          }
+        }
+      ]
+    );
+    expect(badExpectRes.summary.all_passed).toBe(false);
+    expect(badExpectRes.summary.assertion_failed).toBe(1);
+  });
 });
 
 describe("simulateGradingPolicy (standalone policy testing)", () => {
@@ -600,6 +760,49 @@ describe("simulateGradingPolicy (standalone policy testing)", () => {
     expect(res.valid).toBe(false);
     expect(res.errors.length).toBeGreaterThan(0);
   });
+
+  test("preserves ordinary roster scores when score_override is null and normalizes trimmed policy slugs", () => {
+    const policyWithWhitespace = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      fallback_grade: "F",
+      modifiers: [],
+      tiers: [
+        {
+          grade: " A ",
+          requirements: [
+            {
+              kind: "weighted_avg_at_least",
+              label: "Homework",
+              items: [{ slug: " hw ", weight: 1 }],
+              min_pct: 90
+            }
+          ]
+        }
+      ]
+    };
+    const cols = [{ slug: "hw", name: "HW", max_score: 100, is_locked: true }];
+
+    const res = simulateGradingPolicy(policyWithWhitespace, cols, [
+      {
+        name: "Bare numeric",
+        cells: { hw: 95 },
+        expect: { highest_reachable: "A" }
+      },
+      {
+        name: "Roster-shaped unoverridden cell",
+        source: "roster",
+        cells: {
+          hw: { score: 95, score_override: null, is_missing: false, is_excused: false }
+        },
+        expect: { highest_reachable: "A" }
+      }
+    ]);
+    expect(res.valid).toBe(true);
+    expect(res.unknown_slugs).toEqual([]);
+    expect(res.students.flatMap((s) => s.assertions.failures)).toEqual([]);
+    expect(res.summary.all_passed).toBe(true);
+  });
 });
 
 describe("evaluateExpressionTestCases (columns test-expression --cases)", () => {
@@ -649,5 +852,22 @@ describe("evaluateExpressionTestCases (columns test-expression --cases)", () => 
     expect(results[0].line_results).toHaveLength(3);
     expect(results[1].passed).toBe(false);
     expect(results[1].failures[0].target).toBe("score");
+
+    // Non-numeric expect_score and render runtime errors must fail cleanly
+    const edgeResults = evaluateExpressionTestCases(
+      expr,
+      [
+        {
+          name: "Invalid expect_score string",
+          inputs: { "att-1": 2, "att-2": 2 },
+          expect_score: "oops" as unknown as number
+        }
+      ],
+      cols,
+      { renderExpression: "missingHelper(score)" }
+    );
+    expect(edgeResults[0].passed).toBe(false);
+    expect(edgeResults[0].error).toMatch(/Render evaluation error/i);
+    expect(edgeResults[0].failures[0].message).toMatch(/invalid expected score/i);
   });
 });

@@ -334,29 +334,70 @@ export function formatValueForTrace(value: unknown): string {
   return String(unwrapped);
 }
 
+const TRAILING_CONTINUATION_OP_RE = /(?:==|!=|<=|>=|[+\-*/%^=,?:<>]|\b(?:and|or|xor|not|in|to|mod))$/;
+
 /**
- * Map each `\n`-separated line of a mathjs expression to its top-level statement (block) index,
- * matching `lib/gradebookExpressionTester.ts#mapLinesToBlocks`.
+ * Strip inline `#` comments outside string literals to check whether a line ends
+ * with a binary/ternary continuation operator.
+ */
+function stripTrailingComment(line: string, startInString: boolean, startStringChar: string): string {
+  let inStr = startInString;
+  let strChar = startStringChar;
+  let out = "";
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (inStr) {
+      out += ch;
+      if (ch === "\\" && i + 1 < line.length) {
+        out += line[++i]!;
+        continue;
+      }
+      if (ch === strChar) inStr = false;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = true;
+      strChar = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === "#") break;
+    out += ch;
+  }
+  return out;
+}
+
+/**
+ * Map each 1-indexed line of a multi-statement mathjs expression to the top-level
+ * BlockNode statement index(es) that end on that line, handling semicolon-separated
+ * statements (`a = 3; b = 5`), parenthesized multiline calls, and trailing binary/
+ * ternary operator continuations (`x = 1 +\n2`).
  */
 export function mapExpressionLinesToBlocks(
   expression: string
-): Array<{ kind: "end"; blockIndex: number } | { kind: "mid"; blockIndex: number } | { kind: "blank" }> {
+): Array<{ kind: "end"; blockIndices: number[] } | { kind: "mid"; blockIndex: number } | { kind: "blank" }> {
   const lines = expression.split("\n");
-  const result: Array<{ kind: "end"; blockIndex: number } | { kind: "mid"; blockIndex: number } | { kind: "blank" }> =
-    [];
+  const result: Array<
+    { kind: "end"; blockIndices: number[] } | { kind: "mid"; blockIndex: number } | { kind: "blank" }
+  > = [];
   let depth = 0;
   let blockIndex = 0;
   let inString = false;
   let stringChar = "";
+  let hasPendingToken = false;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    let hasContent = false;
-    let endedStatement = false;
-    let assignedBlock = blockIndex;
+    const lineStartInString = inString;
+    const lineStartStringChar = stringChar;
+    let hasContentOnLine = false;
+    const endedBlocks: number[] = [];
+
     for (let j = 0; j < line.length; j++) {
       const ch = line[j]!;
       if (inString) {
+        hasContentOnLine = true;
+        hasPendingToken = true;
         if (ch === "\\") {
           j++;
           continue;
@@ -367,74 +408,130 @@ export function mapExpressionLinesToBlocks(
       if (ch === '"' || ch === "'") {
         inString = true;
         stringChar = ch;
-        hasContent = true;
+        hasContentOnLine = true;
+        hasPendingToken = true;
         continue;
       }
       if (ch === "#") break;
       if (ch === "(" || ch === "[" || ch === "{") {
         depth++;
-        hasContent = true;
+        hasContentOnLine = true;
+        hasPendingToken = true;
         continue;
       }
       if (ch === ")" || ch === "]" || ch === "}") {
-        depth--;
-        hasContent = true;
+        depth = Math.max(0, depth - 1);
+        hasContentOnLine = true;
+        hasPendingToken = true;
         continue;
       }
       if (/\s/.test(ch)) continue;
       if (ch === ";" && depth === 0) {
-        assignedBlock = blockIndex;
-        blockIndex++;
-        endedStatement = true;
-        hasContent = true;
+        if (hasPendingToken) {
+          endedBlocks.push(blockIndex);
+          blockIndex++;
+          hasPendingToken = false;
+        }
+        hasContentOnLine = true;
         continue;
       }
-      hasContent = true;
+      hasContentOnLine = true;
+      hasPendingToken = true;
     }
-    if (!hasContent) {
+
+    if (!hasContentOnLine) {
       result.push({ kind: "blank" });
       continue;
     }
-    if (depth === 0 && !inString && !endedStatement) {
-      assignedBlock = blockIndex;
+
+    const codeOnly = stripTrailingComment(line, lineStartInString, lineStartStringChar).trimEnd();
+    const endsWithContinuation = !inString && TRAILING_CONTINUATION_OP_RE.test(codeOnly);
+
+    if (depth === 0 && !inString && hasPendingToken && !endsWithContinuation) {
+      endedBlocks.push(blockIndex);
       blockIndex++;
-      endedStatement = true;
+      hasPendingToken = false;
     }
-    result.push(
-      endedStatement ? { kind: "end", blockIndex: assignedBlock } : { kind: "mid", blockIndex: assignedBlock }
-    );
+
+    if (endedBlocks.length > 0) {
+      result.push({ kind: "end", blockIndices: endedBlocks });
+    } else {
+      result.push({ kind: "mid", blockIndex });
+    }
   }
   return result;
 }
 
+export type CompiledScoreExpressionConfig = {
+  /** The column's score expression (without the gradebook prefix). */
+  expression: string;
+  /** The gradebook's expression_prefix, if any. */
+  expressionPrefix?: string | null;
+  class_id: number;
+  /** Gradebook columns a `*` glob may expand to. */
+  columnsForExpansion: { slug: string; class_id: number }[];
+  /** Assignments a `*` glob may expand to. */
+  assignmentsForExpansion: { slug: string | null; class_id: number }[];
+  /** Extra function names to block, on top of the production security guards. */
+  blockedFunctions?: readonly string[];
+};
+
+export type CompiledScoreExpressionRowInput = {
+  student_id: string;
+  is_private_calculation: boolean;
+  columnValues: ResolvedDependencyValue[];
+  assignmentValues: ResolvedDependencyValue[];
+  includeTrace?: boolean;
+};
+
+export interface CompiledScoreExpressionEvaluator {
+  evaluate: (row: CompiledScoreExpressionRowInput) => ScoreExpressionRowResult;
+}
+
+type BlockEntry = { node: MathNode; visible: boolean };
+
+function extractBlocks(ast: MathNode): BlockEntry[] {
+  if (ast.type === "BlockNode" && Array.isArray((ast as unknown as { blocks?: BlockEntry[] }).blocks)) {
+    return (ast as unknown as { blocks: BlockEntry[] }).blocks.map((b) => ({
+      node: b.node,
+      visible: b.visible !== false
+    }));
+  }
+  return [{ node: ast, visible: true }];
+}
+
 /**
- * Evaluate one score expression for one student row exactly as the recalculation does, against
- * the stored values of its dependencies (no other column in the row is recomputed first).
+ * Compile a score expression once (initializing mathjs and instrumenting ASTs once) so
+ * simulations and batch previews can evaluate many students with isolated per-student scopes.
  */
-export function evaluateScoreExpressionForRow(input: ScoreExpressionRowInput): ScoreExpressionRowResult {
+export function createScoreExpressionEvaluator(
+  config: CompiledScoreExpressionConfig
+): CompiledScoreExpressionEvaluator {
   const math = create(all, {});
   // Bound before the imports so a blocked in-expression `parse` cannot shadow it.
   const parse = math.parse.bind(math);
-  const { class_id } = input;
+  const { class_id } = config;
 
   (math as unknown as Record<string, unknown>)._batchDependencySourceMap = {
     gradebook_columns: {
       expandKey: ({ key, class_id: cid }: { key: string; class_id: number }) =>
-        input.columnsForExpansion.filter((c) => c.class_id === cid && minimatch(c.slug, key)).map((c) => c.slug)
+        config.columnsForExpansion.filter((c) => c.class_id === cid && minimatch(c.slug, key)).map((c) => c.slug)
     },
     assignments: {
       expandKey: ({ key, class_id: cid }: { key: string; class_id: number }) =>
-        input.assignmentsForExpansion
+        config.assignmentsForExpansion
           .filter((a) => a.class_id === cid && a.slug !== null && minimatch(a.slug, key))
           .map((a) => a.slug ?? "ERROR")
     }
   } satisfies Record<string, KeyExpander>;
 
+  let activeRow: CompiledScoreExpressionRowInput | null = null;
+
   type ImportFunction = (...args: never[]) => unknown;
   const imports: Record<string, ImportFunction> = {};
   imports["gradebook_columns"] = ((context: RowEvaluationContext, ...args: unknown[]) => {
     const ret = selectDependencyValue(
-      input.columnValues,
+      activeRow?.columnValues,
       args[0] as string | string[],
       context.class_id,
       context.is_private_calculation
@@ -444,7 +541,7 @@ export function evaluateScoreExpressionForRow(input: ScoreExpressionRowInput): S
   }) as ImportFunction;
   imports["assignments"] = ((context: RowEvaluationContext, ...args: unknown[]) => {
     const raw = selectDependencyValue(
-      input.assignmentValues,
+      activeRow?.assignmentValues,
       args[0] as string | string[],
       context.class_id,
       context.is_private_calculation
@@ -454,107 +551,186 @@ export function evaluateScoreExpressionForRow(input: ScoreExpressionRowInput): S
     return assignmentRoundValue(raw, rest);
   }) as ImportFunction;
   addCommonExpressionFunctions(imports, { enforcePrivateCalculationMatch: true, includeSecurityGuards: true });
-  for (const fnName of input.blockedFunctions ?? []) {
+  for (const fnName of config.blockedFunctions ?? []) {
     imports[fnName] = (() => {
       throw new Error(`${fnName} is not allowed`);
     }) as ImportFunction;
   }
   math.import(imports, { override: true });
 
-  const context: RowEvaluationContext = {
-    student_id: input.student_id,
-    incomplete_values: {},
-    is_private_calculation: input.is_private_calculation,
-    incomplete_values_policy: "report_only",
-    class_id
+  // Lazily compile the fast path and traced path at most once each
+  let compiledFull: { evaluate: (scope: Record<string, unknown>) => unknown } | null = null;
+  let compiledPrefixBlocks: Array<{
+    compiled: { evaluate: (scope: Record<string, unknown>) => unknown };
+    visible: boolean;
+  }> | null = null;
+  let compiledBodyBlocks: Array<{
+    compiled: { evaluate: (scope: Record<string, unknown>) => unknown };
+    visible: boolean;
+  }> | null = null;
+  let cachedLineMap: ReturnType<typeof mapExpressionLinesToBlocks> | null = null;
+  let cachedRawLines: string[] | null = null;
+
+  const ensureCompiledFull = () => {
+    if (!compiledFull) {
+      const expr = parse((config.expressionPrefix ?? "") + "\n" + config.expression);
+      compiledFull = instrumentScoreExpression(math, expr, class_id).compile();
+    }
+    return compiledFull;
   };
 
-  const incomplete = () =>
-    context.incomplete_values && Object.keys(context.incomplete_values).length === 0 ? null : context.incomplete_values;
-
-  try {
-    if (input.includeTrace) {
-      const scope: Record<string, unknown> = { context };
-      if (input.expressionPrefix && input.expressionPrefix.trim()) {
-        const prefixAst = parse(input.expressionPrefix);
-        instrumentScoreExpression(math, prefixAst, class_id).compile().evaluate(scope);
-      }
-
-      const bodyAst = parse(input.expression);
-      const blockNodes: MathNode[] =
-        bodyAst.type === "BlockNode" &&
-        Array.isArray((bodyAst as unknown as { blocks?: Array<{ node: MathNode }> }).blocks)
-          ? (bodyAst as unknown as { blocks: Array<{ node: MathNode }> }).blocks.map((b) => b.node)
-          : [bodyAst];
-
-      const blockOutcomes: Array<{ ok: true; value: unknown; display: string } | { ok: false; error: string }> = [];
-      let evalError: string | null = null;
-      let last: unknown = undefined;
-
-      for (const node of blockNodes) {
-        if (evalError !== null) break;
-        try {
-          const val = instrumentScoreExpression(math, node.clone(), class_id).compile().evaluate(scope);
-          last = val;
-          blockOutcomes.push({ ok: true, value: val, display: formatValueForTrace(val) });
-        } catch (err) {
-          evalError = err instanceof Error ? err.message : String(err);
-          blockOutcomes.push({ ok: false, error: evalError });
-        }
-      }
-
-      const rawLines = input.expression.split("\n");
-      const lineMap = mapExpressionLinesToBlocks(input.expression);
-      const lineResults: LineTraceEntry[] = lineMap.map((entry, idx) => {
-        const source = rawLines[idx] ?? "";
-        const line = idx + 1;
-        if (entry.kind === "blank") return { line, source, kind: "blank" };
-        if (entry.kind === "mid") return { line, source, kind: "continuation" };
-        const outcome = blockOutcomes[entry.blockIndex];
-        if (!outcome) return { line, source, kind: "continuation" };
-        if (!outcome.ok) return { line, source, kind: "error", error: outcome.error };
-        return { line, source, kind: "value", display: outcome.display };
-      });
-
-      if (evalError !== null) {
-        return { score: null, incomplete_values: incomplete(), error: evalError, line_results: lineResults };
-      }
-      if (last === undefined || last === null) {
-        return { score: null, incomplete_values: incomplete(), error: null, line_results: lineResults };
-      }
-      const score = Number(last);
-      if (!Number.isFinite(score)) {
-        return {
-          score: null,
-          incomplete_values: incomplete(),
-          error: `Expression evaluated to a non-numeric value: ${typeof last === "object" ? JSON.stringify(last) : String(last)}`,
-          line_results: lineResults
-        };
-      }
-      return { score, incomplete_values: incomplete(), error: null, line_results: lineResults };
+  const ensureCompiledTraced = () => {
+    if (!compiledBodyBlocks) {
+      compiledPrefixBlocks =
+        config.expressionPrefix && config.expressionPrefix.trim()
+          ? extractBlocks(parse(config.expressionPrefix)).map((b) => ({
+              compiled: instrumentScoreExpression(math, b.node.clone(), class_id).compile(),
+              visible: b.visible
+            }))
+          : [];
+      compiledBodyBlocks = extractBlocks(parse(config.expression)).map((b) => ({
+        compiled: instrumentScoreExpression(math, b.node.clone(), class_id).compile(),
+        visible: b.visible
+      }));
+      cachedRawLines = config.expression.split("\n");
+      cachedLineMap = mapExpressionLinesToBlocks(config.expression);
     }
+    return {
+      prefixBlocks: compiledPrefixBlocks!,
+      bodyBlocks: compiledBodyBlocks!,
+      rawLines: cachedRawLines!,
+      lineMap: cachedLineMap!
+    };
+  };
 
-    const expr = parse((input.expressionPrefix ?? "") + "\n" + input.expression);
-    const compiled = instrumentScoreExpression(math, expr, class_id).compile();
-    const resultVal = compiled.evaluate({ context });
-    let last: unknown = resultVal;
-    if (typeof resultVal === "object" && resultVal !== null && "entries" in (resultVal as Record<string, unknown>)) {
-      const entries = (resultVal as { entries: unknown[] }).entries;
-      last = entries[entries.length - 1];
-    }
-    if (last === undefined || last === null) {
-      return { score: null, incomplete_values: incomplete(), error: null };
-    }
-    const score = Number(last);
-    if (!Number.isFinite(score)) {
-      return {
-        score: null,
-        incomplete_values: incomplete(),
-        error: `Expression evaluated to a non-numeric value: ${typeof last === "object" ? JSON.stringify(last) : String(last)}`
+  return {
+    evaluate(row: CompiledScoreExpressionRowInput): ScoreExpressionRowResult {
+      const context: RowEvaluationContext = {
+        student_id: row.student_id,
+        incomplete_values: {},
+        is_private_calculation: row.is_private_calculation,
+        incomplete_values_policy: "report_only",
+        class_id
       };
+      const incomplete = () =>
+        context.incomplete_values && Object.keys(context.incomplete_values).length === 0
+          ? null
+          : context.incomplete_values;
+
+      activeRow = row;
+      try {
+        if (row.includeTrace) {
+          const { prefixBlocks, bodyBlocks, rawLines, lineMap } = ensureCompiledTraced();
+          const scope: Record<string, unknown> = { context };
+          let lastVisible: unknown = undefined;
+
+          for (const pb of prefixBlocks) {
+            const val = pb.compiled.evaluate(scope);
+            if (pb.visible) lastVisible = val;
+          }
+
+          const blockOutcomes: Array<
+            { ok: true; value: unknown; display: string; visible: boolean } | { ok: false; error: string }
+          > = [];
+          let evalError: string | null = null;
+
+          for (const bb of bodyBlocks) {
+            if (evalError !== null) break;
+            try {
+              const val = bb.compiled.evaluate(scope);
+              if (bb.visible) lastVisible = val;
+              blockOutcomes.push({ ok: true, value: val, display: formatValueForTrace(val), visible: bb.visible });
+            } catch (err) {
+              evalError = err instanceof Error ? err.message : String(err);
+              blockOutcomes.push({ ok: false, error: evalError });
+            }
+          }
+
+          const lineResults: LineTraceEntry[] = lineMap.map((entry, idx) => {
+            const source = rawLines[idx] ?? "";
+            const line = idx + 1;
+            if (entry.kind === "blank") return { line, source, kind: "blank" };
+            if (entry.kind === "mid") return { line, source, kind: "continuation" };
+            const outcomes = entry.blockIndices
+              .map((bi) => blockOutcomes[bi])
+              .filter((o): o is NonNullable<typeof o> => o !== undefined);
+            if (outcomes.length === 0) return { line, source, kind: "continuation" };
+            const errOutcome = outcomes.find((o): o is { ok: false; error: string } => !o.ok);
+            if (errOutcome) return { line, source, kind: "error", error: errOutcome.error };
+            const displays = outcomes
+              .filter((o): o is { ok: true; value: unknown; display: string; visible: boolean } => o.ok)
+              .map((o) => o.display);
+            return { line, source, kind: "value", display: displays.join("; ") };
+          });
+
+          if (evalError !== null) {
+            return { score: null, incomplete_values: incomplete(), error: evalError, line_results: lineResults };
+          }
+          if (lastVisible === undefined || lastVisible === null) {
+            return { score: null, incomplete_values: incomplete(), error: null, line_results: lineResults };
+          }
+          const score = Number(lastVisible);
+          if (!Number.isFinite(score)) {
+            return {
+              score: null,
+              incomplete_values: incomplete(),
+              error: `Expression evaluated to a non-numeric value: ${typeof lastVisible === "object" ? JSON.stringify(lastVisible) : String(lastVisible)}`,
+              line_results: lineResults
+            };
+          }
+          return { score, incomplete_values: incomplete(), error: null, line_results: lineResults };
+        }
+
+        const compiled = ensureCompiledFull();
+        const resultVal = compiled.evaluate({ context });
+        let last: unknown = resultVal;
+        if (
+          typeof resultVal === "object" &&
+          resultVal !== null &&
+          "entries" in (resultVal as Record<string, unknown>)
+        ) {
+          const entries = (resultVal as { entries: unknown[] }).entries;
+          last = entries[entries.length - 1];
+        }
+        if (last === undefined || last === null) {
+          return { score: null, incomplete_values: incomplete(), error: null };
+        }
+        const score = Number(last);
+        if (!Number.isFinite(score)) {
+          return {
+            score: null,
+            incomplete_values: incomplete(),
+            error: `Expression evaluated to a non-numeric value: ${typeof last === "object" ? JSON.stringify(last) : String(last)}`
+          };
+        }
+        return { score, incomplete_values: incomplete(), error: null };
+      } catch (err) {
+        return { score: null, incomplete_values: null, error: err instanceof Error ? err.message : String(err) };
+      } finally {
+        activeRow = null;
+      }
     }
-    return { score, incomplete_values: incomplete(), error: null };
-  } catch (err) {
-    return { score: null, incomplete_values: null, error: err instanceof Error ? err.message : String(err) };
-  }
+  };
+}
+
+/**
+ * Evaluate one score expression for one student row exactly as the recalculation does, against
+ * the stored values of its dependencies (no other column in the row is recomputed first).
+ */
+export function evaluateScoreExpressionForRow(input: ScoreExpressionRowInput): ScoreExpressionRowResult {
+  const evaluator = createScoreExpressionEvaluator({
+    expression: input.expression,
+    expressionPrefix: input.expressionPrefix,
+    class_id: input.class_id,
+    columnsForExpansion: input.columnsForExpansion,
+    assignmentsForExpansion: input.assignmentsForExpansion,
+    blockedFunctions: input.blockedFunctions
+  });
+  return evaluator.evaluate({
+    student_id: input.student_id,
+    is_private_calculation: input.is_private_calculation,
+    columnValues: input.columnValues,
+    assignmentValues: input.assignmentValues,
+    includeTrace: input.includeTrace
+  });
 }

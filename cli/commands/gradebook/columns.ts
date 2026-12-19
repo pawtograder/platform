@@ -24,6 +24,22 @@ import {
   waitForRecalc
 } from "./helpers";
 
+function assertOptionalFiniteNumber(value: unknown, flagName: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new CLIError(`${flagName} must be a valid number`);
+  }
+  return value;
+}
+
+function assertOptionalNonNegativeInt(value: unknown, flagName: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new CLIError(`${flagName} must be a non-negative integer`);
+  }
+  return value;
+}
+
 function parseScaleInput(
   inline: string | undefined,
   filePath: string | undefined,
@@ -275,6 +291,10 @@ export function buildColumnsCommands(yargs: Argv): Argv {
           if (args.released && args.instructorOnly) {
             throw new CLIError("Cannot combine --released with --instructor-only.");
           }
+          const maxScore = assertOptionalFiniteNumber(args.maxScore, "--max-score");
+          const pinOrder = assertOptionalNonNegativeInt(args.pinOrder, "--pin-order");
+          const sortOrder = assertOptionalNonNegativeInt(args.sortOrder, "--sort-order");
+          const attemptNumber = assertOptionalNonNegativeInt(args.attempt, "--attempt");
           const scoreExpr = readInlineOrFile(
             args.scoreExpression as string | undefined,
             args.scoreExpressionFile as string | undefined,
@@ -291,7 +311,7 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             class: args.class as string,
             name: args.name,
             slug: args.slug,
-            max_score: args.maxScore,
+            max_score: maxScore,
             description: args.description,
             score_expression: scoreExpr,
             render_expression: renderExpr,
@@ -301,12 +321,12 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             show_calculated_ranges: args.showCalculatedRanges,
             ...(scale !== undefined ? { scale } : {}),
             optional_for_completeness: args.optionalForCompleteness,
-            ...(args.pinOrder !== undefined ? { pin_order: args.pinOrder } : {}),
+            ...(pinOrder !== undefined ? { pin_order: pinOrder } : {}),
             is_locked: args.locked,
             group: args.group,
             topic: args.topic,
-            attempt_number: args.attempt,
-            sort_order: args.sortOrder,
+            attempt_number: attemptNumber,
+            sort_order: sortOrder,
             dry_run: args.dryRun
           });
 
@@ -408,6 +428,9 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             Boolean(args.clearScale)
           );
 
+          const maxScore = assertOptionalFiniteNumber(args.maxScore, "--max-score");
+          const pinOrder = assertOptionalNonNegativeInt(args.pinOrder, "--pin-order");
+
           const payload: Record<string, unknown> = {
             class: args.class as string,
             column: args.column as string,
@@ -415,7 +438,7 @@ export function buildColumnsCommands(yargs: Argv): Argv {
           };
           if (args.name !== undefined) payload.name = args.name;
           if (args.description !== undefined) payload.description = args.description;
-          if (args.maxScore !== undefined) payload.max_score = args.maxScore;
+          if (maxScore !== undefined) payload.max_score = maxScore;
           if (scoreExpr !== undefined) payload.score_expression = scoreExpr;
           if (renderExpr !== undefined) payload.render_expression = renderExpr;
           if (args.instructorOnly !== undefined) payload.instructor_only = args.instructorOnly;
@@ -426,12 +449,18 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             payload.optional_for_completeness = args.optionalForCompleteness;
           }
           if (args.unpin) payload.pin_order = null;
-          else if (args.pinOrder !== undefined) payload.pin_order = args.pinOrder;
+          else if (pinOrder !== undefined) payload.pin_order = pinOrder;
           if (args.locked !== undefined) payload.is_locked = args.locked;
 
           const data = await apiCall("gradebook.columns.update", payload);
 
-          if (!args.dryRun && args.wait && data.updated && scoreExpr !== undefined) {
+          const changedRecord = (data.changes ?? {}) as Record<string, unknown>;
+          const triggersRecalc =
+            "score_expression" in changedRecord ||
+            "max_score" in changedRecord ||
+            "optional_for_completeness" in changedRecord ||
+            "instructor_only" in changedRecord;
+          if (!args.dryRun && args.wait && data.updated && triggersRecalc) {
             data.wait = await waitForRecalc(args.class as string, {
               timeoutSeconds: args.waitTimeout as number,
               quiet: Boolean(args.json)
@@ -957,6 +986,10 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             : undefined;
           const students = parseListArg(args.student);
 
+          const literalScore = assertOptionalFiniteNumber(args.score, "--score");
+          const maxScore = assertOptionalFiniteNumber(args.maxScore, "--max-score");
+          const sampleNum = assertOptionalNonNegativeInt(args.sample, "--sample");
+
           const payload: Record<string, unknown> = {
             class: args.class as string,
             column: args.column,
@@ -964,24 +997,31 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             render_expression: renderExpr,
             ...(expressionPrefix !== undefined ? { expression_prefix: expressionPrefix } : {}),
             ...(scale !== undefined ? { scale } : {}),
-            ...(args.score !== undefined ? { score: args.score } : {}),
-            ...(args.maxScore !== undefined ? { max_score: args.maxScore } : {}),
+            ...(literalScore !== undefined ? { score: literalScore } : {}),
+            ...(maxScore !== undefined ? { max_score: maxScore } : {}),
             view: args.view,
             trace: Boolean(args.trace),
             ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
             ...(cases ? { cases } : {}),
             students: students.length > 0 ? students : undefined,
-            sample: args.sample
+            sample: sampleNum
           };
 
           const data = await apiCall("gradebook.columns.validate_expression", payload);
           const casesSummary = data.cases_summary as
             | { total: number; passed: number; failed: number; all_passed: boolean }
             | undefined;
-          const failedCases = casesSummary && !casesSummary.all_passed;
+          const failedCases = Boolean(casesSummary && !casesSummary.all_passed);
+          const evals = (data.evaluations ?? []) as Array<Record<string, unknown>>;
+          const hasEvalError = evals.some((e) => e.error !== null && e.error !== undefined);
+          const renderPreview = data.render_preview as
+            | { score: number; rendered: string | null; scale_label: string | null; error?: string | null }
+            | undefined;
+          const hasRenderPreviewError = Boolean(renderPreview?.error);
+          const failed = !data.valid || failedCases || hasEvalError || hasRenderPreviewError;
 
           if (emitJson(args, data)) {
-            if (!data.valid || failedCases) process.exitCode = 1;
+            if (failed) process.exitCode = 1;
             return;
           }
 
@@ -1006,18 +1046,18 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             logger.info(`Matched assignment dependencies (${matchedAssigns.length}): ${matchedAssigns.join(", ")}`);
           }
 
-          const renderPreview = data.render_preview as
-            | { score: number; rendered: string | null; scale_label: string | null }
-            | undefined;
           if (renderPreview) {
-            logger.info(
-              `Render preview for score=${renderPreview.score}: rendered=${JSON.stringify(renderPreview.rendered)}${
-                renderPreview.scale_label ? ` (scale: ${renderPreview.scale_label})` : ""
-              }`
-            );
+            if (renderPreview.error) {
+              logger.error(`Render preview error for score=${renderPreview.score}: ${renderPreview.error}`);
+            } else {
+              logger.info(
+                `Render preview for score=${renderPreview.score}: rendered=${JSON.stringify(renderPreview.rendered)}${
+                  renderPreview.scale_label ? ` (scale: ${renderPreview.scale_label})` : ""
+                }`
+              );
+            }
           }
 
-          const evals = (data.evaluations ?? []) as Array<Record<string, unknown>>;
           if (evals.length > 0) {
             printTable(
               ["Student", "Source", "Score", "Rendered", "Missing Deps", "Error"],
@@ -1074,7 +1114,7 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             }
           }
 
-          if (!data.valid || failedCases) process.exitCode = 1;
+          if (failed) process.exitCode = 1;
         } catch (error) {
           handleError(error);
         }

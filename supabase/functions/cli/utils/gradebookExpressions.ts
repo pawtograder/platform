@@ -22,6 +22,7 @@ import { all, create, isDenseMatrix, type ConstantNode, type FunctionNode, type 
 import { minimatch } from "minimatch";
 import {
   assignmentDependencyValues,
+  createScoreExpressionEvaluator,
   evaluateScoreExpressionForRow,
   gradebookColumnDependencyValue,
   type AssignmentReviewsByRoundRow,
@@ -404,6 +405,160 @@ export function compileRenderExpression(
   };
 }
 
+export interface RenderEvalResult {
+  rendered: string;
+  error: string | null;
+}
+
+/**
+ * Compile a render expression once, returning both the rendered string and any
+ * runtime evaluation error (for simulation & testing workflows that must fail on
+ * render errors instead of silently printing an error placeholder).
+ */
+export function compileRenderExpressionWithResult(
+  renderExpr: string,
+  expressionPrefix?: string | null
+): (cell: RenderCellInput) => RenderEvalResult {
+  const normalized = normalizeExpression(renderExpr);
+  if (normalized === null) {
+    return (cell) => ({
+      rendered:
+        cell.score_override !== null ? String(cell.score_override) : cell.score !== null ? String(cell.score) : "",
+      error: null
+    });
+  }
+
+  const { parse } = createRenderMath();
+  const fullExpr = expressionPrefix?.trim() ? `${expressionPrefix}\n${normalized}` : normalized;
+  let compiled: { evaluate: (scope: Record<string, unknown>) => unknown };
+  try {
+    compiled = parse(fullExpr).compile();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return () => ({ rendered: "Expression parse error", error: `Render parse error: ${msg}` });
+  }
+
+  const cache = new Map<string, RenderEvalResult>();
+  return (cell: RenderCellInput): RenderEvalResult => {
+    if (cell.is_missing) return { rendered: "Missing", error: null };
+    const effective = cell.score_override ?? cell.score;
+    if (effective === null || effective === undefined) return { rendered: "-", error: null };
+
+    const key = `${effective}|${cell.max_score ?? ""}`;
+    const cached = cache.get(key);
+    if (cached !== undefined) return cached;
+
+    try {
+      const ret = compiled.evaluate({
+        score: effective,
+        max_score: cell.max_score
+      });
+      let rendered: unknown = ret;
+      if (
+        ret &&
+        typeof ret === "object" &&
+        "entries" in ret &&
+        Array.isArray((ret as { entries: unknown[] }).entries)
+      ) {
+        const entries = (ret as { entries: unknown[] }).entries;
+        rendered = entries[entries.length - 1];
+      }
+      const str = rendered === null || rendered === undefined ? "" : String(rendered);
+      const out: RenderEvalResult = { rendered: str, error: null };
+      if (cache.size >= MAX_RENDER_CACHE_ENTRIES) {
+        cache.clear();
+      }
+      cache.set(key, out);
+      return out;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { rendered: "Expression evaluation error", error: `Render evaluation error: ${msg}` };
+    }
+  };
+}
+
+export interface CompiledStudentExpressionEvaluator {
+  evaluate: (cells: StudentCellForEval[], options?: StudentEvalOptions) => ExpressionEvalResult;
+}
+
+/**
+ * Compile a score expression once for reuse across many students or synthetic test cases.
+ */
+export function createStudentExpressionEvaluator(
+  expr: string,
+  columnSlugs: string[],
+  assignments: AssignmentDependencyCandidate[],
+  expressionPrefix?: string | null,
+  classId = 0
+): CompiledStudentExpressionEvaluator {
+  const normalized = normalizeExpression(expr);
+  if (normalized === null) {
+    return {
+      evaluate: () => ({ score: null, missing_columns: [], error: null })
+    };
+  }
+  const assignmentSlugById = new Map(assignments.map((a) => [a.id, a.slug]));
+  const compiled = createScoreExpressionEvaluator({
+    expression: normalized,
+    expressionPrefix,
+    class_id: classId,
+    columnsForExpansion: columnSlugs.map((slug) => ({ slug, class_id: classId })),
+    assignmentsForExpansion: assignments.map((a) => ({ slug: a.slug, class_id: classId })),
+    blockedFunctions: PREVIEW_BLOCKED_FUNCTIONS
+  });
+
+  return {
+    evaluate(cells: StudentCellForEval[], options: StudentEvalOptions = {}): ExpressionEvalResult {
+      const cid = options.class_id ?? classId;
+      const student_id = options.student_id ?? "preview-student";
+      const isPrivateCalc = options.is_private ?? true;
+
+      const columnValues: ResolvedDependencyValue[] = cells.map((c) => ({
+        class_id: cid,
+        student_id,
+        key: c.column_slug,
+        is_private: c.is_private,
+        instructor_only: c.instructor_only ?? false,
+        value: gradebookColumnDependencyValue(
+          {
+            score: c.score,
+            score_override: c.score_override,
+            is_missing: c.is_missing,
+            is_excused: c.is_excused,
+            is_droppable: c.is_droppable,
+            is_private: c.is_private,
+            incomplete_values: c.incomplete_values ?? null
+          },
+          {
+            slug: c.column_slug,
+            max_score: c.max_score,
+            optional_for_completeness: c.optional_for_completeness ?? false
+          }
+        )
+      }));
+      const assignmentValues = (options.assignmentRows ?? [])
+        .filter((r) => r.student_private_profile_id === student_id)
+        .flatMap((r) => assignmentDependencyValues({ ...r, class_id: cid }, assignmentSlugById.get(r.assignment_id)));
+
+      const res = compiled.evaluate({
+        student_id,
+        is_private_calculation: isPrivateCalc,
+        columnValues,
+        assignmentValues,
+        includeTrace: options.include_trace
+      });
+      const missing = res.incomplete_values?.missing?.gradebook_columns ?? [];
+      return {
+        score: res.score,
+        missing_columns: Array.from(new Set(missing)).sort(),
+        ...(res.incomplete_values ? { incomplete_values: res.incomplete_values } : {}),
+        error: res.error,
+        ...(res.line_results ? { line_results: res.line_results } : {})
+      };
+    }
+  };
+}
+
 /**
  * Evaluate a score expression against one student's current cells for
  * `gradebook columns validate-expression` dry-run testing, using the
@@ -417,7 +572,7 @@ export function evaluateScoreExpressionForStudent(
 ): ExpressionEvalResult {
   const normalized = normalizeExpression(expr);
   if (normalized === null) {
-    return { score: null, missing_columns: [], incomplete_values: null, error: null };
+    return { score: null, missing_columns: [], error: null };
   }
   const class_id = options.class_id ?? 0;
   const student_id = options.student_id ?? "preview-student";
