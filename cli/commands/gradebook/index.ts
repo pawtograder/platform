@@ -8,12 +8,12 @@
  *   pawtograder gradebook features -c <class> [--enable <feature> | --disable <feature>] [--dry-run]
  *   pawtograder gradebook export -c <class> [--format csv|json|ndjson] [--columns ...] [--render-expressions] [-o file]
  *   pawtograder gradebook import -c <class> --file <grades.csv|json|ndjson> [--dry-run] [--wait]
- *   pawtograder gradebook columns <list|get|create|update|delete|release|unrelease|lock|unlock|reorder|move|auto-layout|convert-missing|validate-expression>
+ *   pawtograder gradebook columns <list|get|create|update|delete|release|unrelease|lock|unlock|reorder|move|auto-layout|convert-missing|validate-expression|test-expression>
  *   pawtograder gradebook groups <list|create|update|rename|delete|add-columns|remove-columns|auto-group>
  *   pawtograder gradebook topics <list|create|rename|delete|set-attempt|remove-attempt|set-standing|suggest>
  *   pawtograder gradebook cells <list|set>
- *   pawtograder gradebook policy <get|validate|set|clear>
- *   pawtograder gradebook schema <export|apply>
+ *   pawtograder gradebook policy <get|validate|test|set|clear>
+ *   pawtograder gradebook schema <export|simulate|apply>
  *   pawtograder gradebook history -c <class> [--scope all|policy|columns|groups|topics] [--search ...] [--limit 50]
  *   pawtograder gradebook recalc <status|trigger|wait>
  */
@@ -110,10 +110,10 @@ export const builder = (yargs: Argv) => {
     .command("groups", "Manage gradebook column groups", (y) => buildGroupsCommands(y))
     .command("topics", "Manage gradebook topics, attempts, and standing rules", (y) => buildTopicsCommands(y))
     .command("cells", "Inspect and update individual or filtered gradebook cells", (y) => buildCellsCommands(y))
-    .command("policy", "Inspect, validate, set, or clear the gradebook grading policy (ladders & triage)", (y) =>
+    .command("policy", "Inspect, validate, test, set, or clear the gradebook grading policy (ladders & triage)", (y) =>
       buildPolicyCommands(y)
     )
-    .command("schema", "Declarative YAML/JSON export and diff/apply for gradebook structure", (y) =>
+    .command("schema", "Declarative YAML/JSON export, simulate, and diff/apply for gradebook structure", (y) =>
       buildSchemaCommands(y)
     )
     .command("recalc", "Inspect, trigger, and wait on background gradebook recalculations", (y) =>

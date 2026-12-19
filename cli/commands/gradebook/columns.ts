@@ -13,7 +13,12 @@ import {
   addClassOption,
   addConfirmOption,
   addWaitOptions,
+  extractScenarioList,
+  parseCliOverrides,
   parseListArg,
+  parseYamlOrJsonFile,
+  printLineTrace,
+  type CliLineTraceEntry,
   readInlineOrFile,
   requireConfirmation,
   waitForRecalc
@@ -866,8 +871,8 @@ export function buildColumnsCommands(yargs: Argv): Argv {
       }
     )
     .command(
-      "validate-expression",
-      "Parse, validate dependencies/cycles, and optionally test an expression against students",
+      ["validate-expression", "test-expression"],
+      "Parse, validate dependencies/cycles, and test expressions with real students, synthetic overrides, cases, or traces (read-only)",
       (y) =>
         addJsonOption(
           addClassOption(y)
@@ -879,6 +884,45 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             .option("score-expression-file", { describe: "Read score expression from file", type: "string" })
             .option("render-expression", { describe: "Render expression to validate", type: "string" })
             .option("render-expression-file", { describe: "Read render expression from file", type: "string" })
+            .option("expression-prefix", {
+              describe: "Draft gradebook expression_prefix to test helper functions",
+              type: "string"
+            })
+            .option("expression-prefix-file", {
+              describe: "Read draft gradebook expression_prefix from file",
+              type: "string"
+            })
+            .option("scale", { describe: "Inline JSON GradebookColumnScaleV1 to validate and preview", type: "string" })
+            .option("scale-file", { describe: "Path to JSON/YAML scale file to validate and preview", type: "string" })
+            .option("score", {
+              describe: "Literal numeric score to test --render-expression or --scale directly",
+              type: "number"
+            })
+            .option("max-score", { describe: "Override max_score used by render expression preview", type: "number" })
+            .option("view", {
+              describe: "Evaluate using instructor (private) or student (public) cell view",
+              choices: ["private", "public"] as const,
+              default: "private"
+            })
+            .option("trace", {
+              describe: "Show line-by-line intermediate statement values during evaluation",
+              type: "boolean",
+              default: false
+            })
+            .option("override", {
+              describe:
+                "Synthetic/override cell value as <slug>=<val> (repeatable; supports numbers, missing, excused, null, override:<n>, not_droppable:<n>)",
+              type: "array"
+            })
+            .option("inputs-file", {
+              describe: "YAML/JSON file mapping column slugs to synthetic input values",
+              type: "string"
+            })
+            .option("cases", {
+              describe:
+                "YAML/JSON file of synthetic test cases ([{ name, inputs, assignments?, expect_score?, expect_rendered?, tolerance? }])",
+              type: "string"
+            })
             .option("student", {
               describe: "Evaluate against specific student(s) (email, SID, or UUID)",
               type: "array"
@@ -897,19 +941,47 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             args.renderExpressionFile as string | undefined,
             "render-expression"
           );
+          const expressionPrefix = readInlineOrFile(
+            args.expressionPrefix as string | undefined,
+            args.expressionPrefixFile as string | undefined,
+            "expression-prefix"
+          );
+          const scale = parseScaleInput(args.scale as string | undefined, args.scaleFile as string | undefined, false);
+          const overrides = parseCliOverrides(args.override, args.inputsFile as string | undefined);
+          const cases = args.cases
+            ? extractScenarioList(parseYamlOrJsonFile(args.cases as string, "Cases"), args.cases as string, [
+                "cases",
+                "samples",
+                "tests"
+              ])
+            : undefined;
           const students = parseListArg(args.student);
 
-          const data = await apiCall("gradebook.columns.validate_expression", {
+          const payload: Record<string, unknown> = {
             class: args.class as string,
             column: args.column,
             score_expression: scoreExpr,
             render_expression: renderExpr,
+            ...(expressionPrefix !== undefined ? { expression_prefix: expressionPrefix } : {}),
+            ...(scale !== undefined ? { scale } : {}),
+            ...(args.score !== undefined ? { score: args.score } : {}),
+            ...(args.maxScore !== undefined ? { max_score: args.maxScore } : {}),
+            view: args.view,
+            trace: Boolean(args.trace),
+            ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
+            ...(cases ? { cases } : {}),
             students: students.length > 0 ? students : undefined,
             sample: args.sample
-          });
+          };
+
+          const data = await apiCall("gradebook.columns.validate_expression", payload);
+          const casesSummary = data.cases_summary as
+            | { total: number; passed: number; failed: number; all_passed: boolean }
+            | undefined;
+          const failedCases = casesSummary && !casesSummary.all_passed;
+
           if (emitJson(args, data)) {
-            // Scripts check the exit status, so an invalid expression must fail in --json mode too.
-            if (!data.valid) process.exitCode = 1;
+            if (!data.valid || failedCases) process.exitCode = 1;
             return;
           }
 
@@ -924,6 +996,7 @@ export function buildColumnsCommands(yargs: Argv): Argv {
           if (scoreRes.parseError) logger.error(`Score parse error: ${scoreRes.parseError}`);
           for (const err of (scoreRes.dependencyErrors ?? []) as string[]) logger.error(`Dependency error: ${err}`);
           if (renderRes.error) logger.error(`Render parse error: ${renderRes.error}`);
+          for (const err of (data.scale_errors ?? []) as string[]) logger.error(`Scale error: ${err}`);
 
           const matchedCols = (scoreRes.matchedColumnSlugs ?? []) as string[];
           if (matchedCols.length > 0)
@@ -933,22 +1006,75 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             logger.info(`Matched assignment dependencies (${matchedAssigns.length}): ${matchedAssigns.join(", ")}`);
           }
 
+          const renderPreview = data.render_preview as
+            | { score: number; rendered: string | null; scale_label: string | null }
+            | undefined;
+          if (renderPreview) {
+            logger.info(
+              `Render preview for score=${renderPreview.score}: rendered=${JSON.stringify(renderPreview.rendered)}${
+                renderPreview.scale_label ? ` (scale: ${renderPreview.scale_label})` : ""
+              }`
+            );
+          }
+
           const evals = (data.evaluations ?? []) as Array<Record<string, unknown>>;
           if (evals.length > 0) {
             printTable(
-              ["Student", "Email", "Score", "Rendered", "Missing Deps", "Error"],
+              ["Student", "Source", "Score", "Rendered", "Missing Deps", "Error"],
               evals.map((e) => [
-                truncate(e.name as string | null, 24),
-                e.email as string | null,
+                truncate((e.name as string | null) ?? (e.email as string | null) ?? String(e.student_id), 24),
+                (e.source as string | undefined) ?? "roster",
                 e.score as number | null,
                 (e.rendered as string | undefined) ?? null,
                 ((e.missing_columns as string[]) ?? []).join(", ") || null,
                 e.error as string | null
               ])
             );
+            for (const e of evals) {
+              const lines = e.line_results as CliLineTraceEntry[] | undefined;
+              if (lines && lines.length > 0) {
+                printLineTrace(`Trace for ${String(e.name ?? e.student_id)}:`, lines);
+              }
+            }
           }
 
-          if (!data.valid) process.exitCode = 1;
+          const caseResults = (data.cases ?? []) as Array<Record<string, unknown>>;
+          if (caseResults.length > 0) {
+            printTable(
+              ["Case", "Status", "Score", "Rendered", "Missing Deps", "Details"],
+              caseResults.map((c) => {
+                const failures = (c.failures ?? []) as Array<{ message: string }>;
+                const detail = c.error
+                  ? String(c.error)
+                  : failures.length > 0
+                    ? failures.map((f) => f.message).join("; ")
+                    : null;
+                return [
+                  truncate(String(c.name ?? ""), 28),
+                  c.passed ? "PASS" : "FAIL",
+                  c.score as number | null,
+                  (c.rendered as string | null) ?? null,
+                  ((c.missing_columns as string[]) ?? []).join(", ") || null,
+                  detail
+                ];
+              })
+            );
+            for (const c of caseResults) {
+              const lines = c.line_results as CliLineTraceEntry[] | undefined;
+              if (lines && lines.length > 0) {
+                printLineTrace(`Trace for case "${String(c.name)}":`, lines);
+              }
+            }
+            if (casesSummary) {
+              if (casesSummary.all_passed) {
+                logger.success(`All ${casesSummary.total} test case(s) passed.`);
+              } else {
+                logger.error(`${casesSummary.failed} of ${casesSummary.total} test case(s) failed.`);
+              }
+            }
+          }
+
+          if (!data.valid || failedCases) process.exitCode = 1;
         } catch (error) {
           handleError(error);
         }

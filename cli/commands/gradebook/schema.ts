@@ -8,8 +8,19 @@ import * as YAML from "yaml";
 import type { Argv } from "yargs";
 import { apiCall } from "@/cli/utils/api";
 import { CLIError, handleError, logger } from "@/cli/utils/logger";
-import { addJsonOption, emitJson } from "@/cli/utils/output";
-import { addClassOption, addConfirmOption, addWaitOptions, waitForRecalc } from "./helpers";
+import { addJsonOption, emitJson, printTable, truncate } from "@/cli/utils/output";
+import {
+  addClassOption,
+  addConfirmOption,
+  addWaitOptions,
+  extractScenarioList,
+  formatPolicyFlags,
+  parseListArg,
+  parseYamlOrJsonFile,
+  printLineTrace,
+  type CliLineTraceEntry,
+  waitForRecalc
+} from "./helpers";
 
 function parseSchemaFile(filePath: string): unknown {
   if (!fs.existsSync(filePath)) {
@@ -220,5 +231,218 @@ export function buildSchemaCommands(yargs: Argv): Argv {
         }
       }
     )
-    .demandCommand(1, "Specify a schema action (export or apply)");
+    .command(
+      "simulate",
+      "Simulate a draft (or live) gradebook schema across synthetic and/or real student scenarios without saving (read-only)",
+      (y) =>
+        addJsonOption(
+          addClassOption(y)
+            .option("file", {
+              alias: "f",
+              describe: "Path to draft YAML/JSON schema file (omit to simulate the live gradebook schema)",
+              type: "string"
+            })
+            .option("samples", {
+              describe:
+                "Path to YAML/JSON file of synthetic student scenarios ([{ name, cells, assignments?, expect? }])",
+              type: "string"
+            })
+            .option("student", {
+              describe: "Also simulate specific real roster student(s) against the draft schema",
+              type: "array"
+            })
+            .option("sample", {
+              describe: "Also simulate N sample active students from the roster (max 25)",
+              type: "number"
+            })
+            .option("view", {
+              describe: "Simulate instructor (private) or student (public) visibility",
+              choices: ["private", "public"] as const,
+              default: "private"
+            })
+            .option("trace", {
+              describe: "Print line-by-line statement traces for all calculated columns",
+              type: "boolean",
+              default: false
+            })
+            .option("trace-columns", {
+              describe: "Print line-by-line traces only for specific calculated column slug(s)",
+              type: "array"
+            })
+            .option("columns", {
+              describe: "Limit table output to specific column slug(s)",
+              type: "array"
+            })
+            .option("projection-mode", {
+              describe: "Override grading_policy bonus projection mode",
+              choices: ["assume_available", "base_only"] as const
+            })
+            .option("now", {
+              describe: "ISO timestamp for grading_policy retake budgets with binding_from",
+              type: "string"
+            })
+        ),
+      async (args) => {
+        try {
+          const schema = args.file ? parseSchemaFile(args.file as string) : undefined;
+          const samples = args.samples
+            ? extractScenarioList(parseYamlOrJsonFile(args.samples as string, "Samples"), args.samples as string, [
+                "samples",
+                "students",
+                "scenarios"
+              ])
+            : [];
+          const students = parseListArg(args.student);
+          const traceColumns = parseListArg(args.traceColumns);
+          const traceOpt: boolean | string[] = traceColumns.length > 0 ? traceColumns : Boolean(args.trace);
+          const displayCols = parseListArg(args.columns);
+
+          const data = await apiCall("gradebook.schema.simulate", {
+            class: args.class as string,
+            ...(schema !== undefined ? { schema } : {}),
+            ...(samples.length > 0 ? { samples } : {}),
+            ...(students.length > 0 ? { students } : {}),
+            ...(args.sample !== undefined ? { sample: args.sample } : {}),
+            view: args.view,
+            trace: traceOpt,
+            ...(args.projectionMode ? { projection_mode: args.projectionMode } : {}),
+            ...(args.now ? { now: args.now } : {})
+          });
+
+          const summary = (data.summary ?? {}) as {
+            student_count?: number;
+            eval_error_count?: number;
+            assertion_checked?: number;
+            assertion_failed?: number;
+            all_passed?: boolean;
+          };
+
+          if (emitJson(args, data)) {
+            if (!data.valid || !summary.all_passed) process.exitCode = 1;
+            return;
+          }
+
+          if (!data.valid) {
+            logger.error("Draft gradebook schema validation failed:");
+            for (const err of (data.schema_errors ?? []) as string[]) logger.error(`  - Schema: ${err}`);
+            for (const dep of (data.dependency_errors ?? []) as Array<{ column: string; errors: string[] }>) {
+              for (const err of dep.errors) logger.error(`  - Column "${dep.column}": ${err}`);
+            }
+            for (const ren of (data.render_errors ?? []) as Array<{ column: string; error: string }>) {
+              logger.error(`  - Render "${ren.column}": ${ren.error}`);
+            }
+            for (const pe of (data.policy_errors ?? []) as string[]) logger.error(`  - Policy: ${pe}`);
+            process.exitCode = 1;
+            return;
+          }
+
+          const evalOrder = (data.evaluation_order ?? []) as string[];
+          logger.success(
+            `Simulated schema for ${data.class.name} (${viewLabel(data.view)} view, ${evalOrder.length} calculated column(s), ${summary.student_count ?? 0} student scenario(s))`
+          );
+          if (evalOrder.length > 0) {
+            logger.info(`Evaluation order: ${evalOrder.join(" -> ")}`);
+          }
+          for (const w of (data.warnings ?? []) as string[]) logger.warning(w);
+
+          const allCols = (data.columns ?? []) as Array<{ slug: string; name: string; kind: string }>;
+          const shownCols = displayCols.length > 0 ? allCols.filter((c) => displayCols.includes(c.slug)) : allCols;
+          const simStudents = (data.students ?? []) as Array<Record<string, unknown>>;
+
+          if (simStudents.length > 0 && shownCols.length > 0) {
+            const headers = ["Student", ...shownCols.map((c) => c.slug)];
+            const rows = simStudents.map((st) => {
+              const colMap = (st.columns ?? {}) as Record<string, Record<string, unknown>>;
+              return [
+                truncate(String(st.name ?? st.id), 24),
+                ...shownCols.map((c) => {
+                  const cell = colMap[c.slug];
+                  if (!cell) return null;
+                  if (cell.error) return `ERR: ${truncate(String(cell.error), 20)}`;
+                  if (cell.is_excused) return "excused";
+                  if (cell.is_missing && cell.effective_score === null) return "missing";
+                  const scoreStr =
+                    cell.effective_score === null || cell.effective_score === undefined
+                      ? "—"
+                      : typeof cell.effective_score === "number"
+                        ? Number(cell.effective_score.toFixed(2)).toString()
+                        : String(cell.effective_score);
+                  if (cell.rendered && String(cell.rendered) !== scoreStr) {
+                    return `${scoreStr} (${cell.rendered})`;
+                  }
+                  return scoreStr;
+                })
+              ];
+            });
+            printTable(headers, rows);
+          }
+
+          const policyStudents = simStudents.filter((st) => st.policy != null);
+          if (policyStudents.length > 0) {
+            logger.step("Grading policy standing:");
+            printTable(
+              ["Student", "Highest Reachable", "Without Bonuses", "Earned So Far", "Locked In", "Flags", "Next Step"],
+              policyStudents.map((st) => {
+                const p = st.policy as Record<string, unknown>;
+                const nextSteps = (p.next_steps ?? []) as string[];
+                return [
+                  truncate(String(st.name ?? st.id), 24),
+                  String(p.highest_reachable ?? ""),
+                  String(p.without_bonuses ?? ""),
+                  String(p.earned_so_far ?? ""),
+                  String(p.locked_in ?? ""),
+                  formatPolicyFlags(p.triage_flags as Record<string, unknown>),
+                  truncate(nextSteps[0] ?? "", 48)
+                ];
+              })
+            );
+          }
+
+          // Print line traces if requested
+          for (const st of simStudents) {
+            const colMap = (st.columns ?? {}) as Record<string, Record<string, unknown>>;
+            for (const c of allCols) {
+              const cell = colMap[c.slug];
+              const lines = cell?.line_results as CliLineTraceEntry[] | undefined;
+              if (lines && lines.length > 0) {
+                printLineTrace(`Trace [${String(st.name ?? st.id)}] -> ${c.slug}:`, lines);
+              }
+            }
+          }
+
+          // Print eval errors & assertion results
+          for (const st of simStudents) {
+            const evalErrs = (st.eval_errors ?? []) as Array<{ column: string; error: string }>;
+            for (const err of evalErrs) {
+              logger.error(`[${String(st.name ?? st.id)}] ${err.column}: ${err.error}`);
+            }
+            const assertions = st.assertions as
+              | { checked: number; passed: boolean; failures: Array<{ message: string }> }
+              | undefined;
+            if (assertions && assertions.failures.length > 0) {
+              for (const f of assertions.failures) {
+                logger.error(`FAIL [${String(st.name ?? st.id)}] ${f.message}`);
+              }
+            }
+          }
+
+          if ((summary.assertion_checked ?? 0) > 0) {
+            if ((summary.assertion_failed ?? 0) === 0) {
+              logger.success(`All ${summary.assertion_checked} expectation(s) passed.`);
+            } else {
+              logger.error(`${summary.assertion_failed} of ${summary.assertion_checked} expectation(s) failed.`);
+            }
+          }
+
+          if (!summary.all_passed) process.exitCode = 1;
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .demandCommand(1, "Specify a schema action (export, simulate, or apply)");
+}
+
+function viewLabel(v: unknown): string {
+  return v === "public" ? "public" : "private";
 }

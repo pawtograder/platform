@@ -426,6 +426,31 @@ Every ladders-and-scales field is also exposed in `pawtograder gradebook` (both 
 | Student has `F` and earned a `bonus_step`, yet headline grade stays `F`                           | By design, `bonus_step` only lifts a passing tier and never lifts `fallback_grade`.                               | Expected behavior.                                                                                            |
 | Triage bar is not visible in the instructor table                                                 | **Mask grades** is turned on, or the gradebook has neither a grading policy nor scaled columns.                   | Turn off **Mask grades** (or add a grading policy / column scale).                                            |
 
+### Simulating & Verifying Draft Configurations via CLI (Read-Only)
+
+Before applying a synthesized or edited gradebook schema or grading policy to a live class, instructors (and coding agents working on their behalf) can confirm every expression, rule-managed topic standing, categorical scale, and letter ladder tier against synthetic student personas or live roster samples without writing anything to the database:
+
+```bash
+# 1. Simulate a complete draft schema (cascades calculated columns in topological order + evaluates grading_policy)
+pawtograder gradebook schema simulate -c <class> -f draft-gradebook.yml --samples personas.yml
+
+#    Add --trace (or --trace-columns <slug>) for line-by-line expression traces, or --sample 5 to include real students
+pawtograder gradebook schema simulate -c <class> -f draft-gradebook.yml --samples personas.yml --trace-columns final-grade --sample 5
+
+# 2. Test a standalone draft grading_policy against synthetic scenarios or real students (with optional --override what-ifs)
+pawtograder gradebook policy test -c <class> -f draft-policy.json --samples personas.yml --tiers
+pawtograder gradebook policy test -c <class> -f draft-policy.json --sample 10 --override exam-final=2
+
+# 3. Debug a single score or render expression with synthetic inputs, test cases, and line traces
+pawtograder gradebook columns test-expression -c <class> \
+  --score-expression-file final.expr \
+  --override hw-1=90 --override hw-2=missing --trace
+pawtograder gradebook columns test-expression -c <class> \
+  --score-expression-file final.expr --cases cases.yml
+```
+
+Each scenario in `personas.yml` can include an optional `expect:` block (`columns:` and/or `policy:`). `schema simulate`, `policy test`, and `columns test-expression --cases` exit with code `1` on any syntax/dependency error, runtime evaluation error, or failed expectation—making it straightforward to iterate on a gradebook configuration until every sample student matches the syllabus before running `gradebook schema apply`.
+
 ---
 
 ## Part 2: Student Guide

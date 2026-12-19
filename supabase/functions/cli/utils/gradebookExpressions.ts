@@ -25,8 +25,12 @@ import {
   evaluateScoreExpressionForRow,
   gradebookColumnDependencyValue,
   type AssignmentReviewsByRoundRow,
+  type LineTraceEntry,
   type ResolvedDependencyValue
 } from "../../gradebook-column-recalculate/expression/rowEvaluation.ts";
+import type { IncompleteValuesAdvice } from "../../gradebook-column-recalculate/expression/shared.ts";
+
+export type { LineTraceEntry };
 
 const SECURITY_FUNCTIONS = ["import", "createUnit", "evaluate", "parse", "simplify", "derivative", "resolve"] as const;
 
@@ -96,17 +100,23 @@ export interface StudentCellForEval {
   is_droppable: boolean;
   is_private: boolean;
   instructor_only?: boolean;
+  optional_for_completeness?: boolean;
+  incomplete_values?: IncompleteValuesAdvice | null;
 }
 
 export interface ExpressionEvalResult {
   score: number | null;
   missing_columns: string[];
+  incomplete_values?: IncompleteValuesAdvice | null;
   error: string | null;
+  line_results?: LineTraceEntry[];
 }
 
 export interface StudentEvalOptions {
   class_id?: number;
   student_id?: string;
+  is_private?: boolean;
+  include_trace?: boolean;
   /** Rows of `submissions_with_reviews_by_round_for_assignment` for this student. */
   assignmentRows?: AssignmentReviewsByRoundRow[];
   /** Assignments an `assignments("...*")` glob may expand to. */
@@ -407,10 +417,11 @@ export function evaluateScoreExpressionForStudent(
 ): ExpressionEvalResult {
   const normalized = normalizeExpression(expr);
   if (normalized === null) {
-    return { score: null, missing_columns: [], error: null };
+    return { score: null, missing_columns: [], incomplete_values: null, error: null };
   }
   const class_id = options.class_id ?? 0;
   const student_id = options.student_id ?? "preview-student";
+  const isPrivateCalc = options.is_private ?? true;
 
   const columnValues: ResolvedDependencyValue[] = cells.map((c) => ({
     class_id,
@@ -425,9 +436,14 @@ export function evaluateScoreExpressionForStudent(
         is_missing: c.is_missing,
         is_excused: c.is_excused,
         is_droppable: c.is_droppable,
-        is_private: c.is_private
+        is_private: c.is_private,
+        incomplete_values: c.incomplete_values ?? null
       },
-      { slug: c.column_slug, max_score: c.max_score }
+      {
+        slug: c.column_slug,
+        max_score: c.max_score,
+        optional_for_completeness: c.optional_for_completeness ?? false
+      }
     )
   }));
   const assignmentSlugById = new Map((options.assignments ?? []).map((a) => [a.id, a.slug]));
@@ -440,17 +456,20 @@ export function evaluateScoreExpressionForStudent(
     expressionPrefix,
     class_id,
     student_id,
-    is_private_calculation: true,
+    is_private_calculation: isPrivateCalc,
     columnValues,
     assignmentValues,
     columnsForExpansion: cells.map((c) => ({ slug: c.column_slug, class_id })),
     assignmentsForExpansion: (options.assignments ?? []).map((a) => ({ slug: a.slug, class_id })),
-    blockedFunctions: PREVIEW_BLOCKED_FUNCTIONS
+    blockedFunctions: PREVIEW_BLOCKED_FUNCTIONS,
+    includeTrace: options.include_trace
   });
   const missing = res.incomplete_values?.missing?.gradebook_columns ?? [];
   return {
     score: res.score,
     missing_columns: Array.from(new Set(missing)).sort(),
-    error: res.error
+    ...(res.incomplete_values ? { incomplete_values: res.incomplete_values } : {}),
+    error: res.error,
+    ...(res.line_results ? { line_results: res.line_results } : {})
   };
 }

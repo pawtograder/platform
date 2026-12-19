@@ -26,8 +26,8 @@
  *     - gradebook.roster
  *     - gradebook.history
  *     - gradebook.export (streaming)
- *     - gradebook.schema.export
- *     - gradebook.policy.get / validate
+ *     - gradebook.schema.export / simulate
+ *     - gradebook.policy.get / validate / test
  *     - gradebook.columns.list / get / validate_expression
  *     - gradebook.groups.list / auto_group_preview
  *     - gradebook.topics.list / suggest

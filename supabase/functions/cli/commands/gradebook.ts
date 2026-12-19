@@ -37,7 +37,10 @@ import {
   validateRenderExpression,
   type StudentCellForEval
 } from "../utils/gradebookExpressions.ts";
-import type { AssignmentReviewsByRoundRow } from "../../gradebook-column-recalculate/expression/rowEvaluation.ts";
+import type {
+  AssignmentReviewsByRoundRow,
+  LineTraceEntry
+} from "../../gradebook-column-recalculate/expression/rowEvaluation.ts";
 import {
   buildGradebookSchemaRpcPlan,
   computeGradebookSchemaDiff,
@@ -64,6 +67,19 @@ import {
   validateColumnScale,
   validateGradingPolicy
 } from "../utils/gradebookPolicyValidation.ts";
+import {
+  applyOverrideToCell,
+  evaluateExpressionTestCases,
+  parseRawCellInput,
+  simulateGradebookSchema,
+  simulateGradingPolicy,
+  type ExpressionTestCaseInput,
+  type NormalizedCellOverride,
+  type PolicyExpectation,
+  type RawCellInput,
+  type SimulationScenarioInput
+} from "../utils/gradebookSimulation.ts";
+import type { GradingPolicyColumn, ModifierState, ProjectionMode } from "../utils/gradebookPolicySolver.ts";
 
 type AdminClient = SupabaseClient<Database>;
 type GradebookRow = Database["public"]["Tables"]["gradebooks"]["Row"];
@@ -2441,14 +2457,68 @@ async function handleColumnsValidateExpression(
   ]);
 
   let currentColId = -1;
+  let currentCol: GradebookColumnRow | null = null;
   let scoreExpr = typeof params.score_expression === "string" ? params.score_expression : null;
   let renderExpr = typeof params.render_expression === "string" ? params.render_expression : null;
 
   if (params.column !== undefined && params.column !== null) {
-    const col = resolveSingleColumn(columns, params.column as string | number);
-    currentColId = col.id;
-    if (scoreExpr === null) scoreExpr = col.score_expression;
-    if (renderExpr === null) renderExpr = col.render_expression;
+    currentCol = resolveSingleColumn(columns, params.column as string | number);
+    currentColId = currentCol.id;
+    if (scoreExpr === null) scoreExpr = currentCol.score_expression;
+    if (renderExpr === null) renderExpr = currentCol.render_expression;
+  }
+
+  const effectivePrefix =
+    typeof params.expression_prefix === "string"
+      ? params.expression_prefix
+      : params.expression_prefix === null
+        ? null
+        : gradebook.expression_prefix;
+
+  // Optional scale validation (falls back to the selected column's scale when omitted)
+  let effectiveScale: ColumnScaleV1 | null = null;
+  let scaleValid = true;
+  let scaleErrors: string[] = [];
+  if ("scale" in params) {
+    if (params.scale !== null && params.scale !== undefined) {
+      const check = validateColumnScale(params.scale);
+      scaleValid = check.valid;
+      scaleErrors = check.errors;
+      effectiveScale = check.value;
+    }
+  } else if (currentCol?.scale) {
+    const check = validateColumnScale(currentCol.scale);
+    if (check.valid) effectiveScale = check.value;
+  }
+
+  // Parse optional cell overrides (`Record<slug, RawCellInput>`)
+  const parsedOverrides = new Map<string, NormalizedCellOverride>();
+  if (params.overrides && typeof params.overrides === "object" && !Array.isArray(params.overrides)) {
+    for (const [slug, rawVal] of Object.entries(params.overrides as Record<string, RawCellInput>)) {
+      try {
+        parsedOverrides.set(slug, parseRawCellInput(rawVal, `overrides.${slug}`));
+      } catch (err) {
+        throw new CLICommandError(err instanceof Error ? err.message : String(err), 400);
+      }
+    }
+  }
+
+  // Parse optional test cases
+  const rawCases = Array.isArray(params.cases) ? (params.cases as ExpressionTestCaseInput[]) : [];
+
+  // Merge synthetic assignment slugs from cases so `assignments("...")` globs resolve cleanly
+  const allAssignments = [...assignments.map((a) => ({ id: a.id, slug: a.slug }))];
+  const seenAssignSlugs = new Set(allAssignments.map((a) => a.slug).filter((s): s is string => Boolean(s)));
+  let nextSyntheticAssignId = 100000;
+  for (const tc of rawCases) {
+    if (tc?.assignments && typeof tc.assignments === "object") {
+      for (const slug of Object.keys(tc.assignments)) {
+        if (!seenAssignSlugs.has(slug)) {
+          seenAssignSlugs.add(slug);
+          allAssignments.push({ id: nextSyntheticAssignId++, slug });
+        }
+      }
+    }
   }
 
   const depResult = extractAndValidateDependencies(
@@ -2459,21 +2529,51 @@ async function handleColumnsValidateExpression(
       slug: c.slug,
       dependencies: c.dependencies as { gradebook_columns?: number[]; assignments?: number[] } | null
     })),
-    assignments.map((a) => ({ id: a.id, slug: a.slug })),
-    gradebook.expression_prefix
+    allAssignments,
+    effectivePrefix
   );
 
-  const renderResult = validateRenderExpression(renderExpr, gradebook.expression_prefix);
+  const renderResult = validateRenderExpression(renderExpr, effectivePrefix);
 
-  // Optional dry-run evaluation against specific students or a bounded sample
+  const view: "private" | "public" = params.view === "public" ? "public" : "private";
+  const isPrivate = view === "private";
+  const includeTrace = Boolean(params.trace);
+  const colById = new Map(columns.map((c) => [c.id, c]));
+  const maxScoreForRender =
+    typeof params.max_score === "number" ? params.max_score : currentCol ? (currentCol.max_score ?? 100) : 100;
+  const renderer = renderExpr && renderResult.valid ? compileRenderExpression(renderExpr, effectivePrefix) : null;
+
+  // Optional standalone render / scale preview for a literal score (`--score <n>`)
+  let renderPreview: { score: number; rendered: string | null; scale_label: string | null } | null = null;
+  if (typeof params.score === "number" && Number.isFinite(params.score)) {
+    const scaleLabel = effectiveScale ? lookupScaleLabel(effectiveScale, params.score) : null;
+    const rendered = renderer
+      ? renderer({
+          score: params.score,
+          score_override: null,
+          is_missing: false,
+          max_score: maxScoreForRender
+        })
+      : scaleLabel;
+    renderPreview = {
+      score: params.score,
+      rendered,
+      scale_label: scaleLabel
+    };
+  }
+
+  // Optional dry-run evaluation against specific students, a bounded sample, or synthetic overrides
   const evaluations: Array<{
     student_id: string;
     name: string | null;
     email: string | null;
+    source: "roster" | "synthetic";
     score: number | null;
-    rendered?: string;
+    rendered?: string | null;
+    scale_label?: string | null;
     missing_columns: string[];
     error: string | null;
+    line_results?: LineTraceEntry[];
   }> = [];
 
   const studentFilters = Array.isArray(params.students)
@@ -2497,16 +2597,7 @@ async function handleColumnsValidateExpression(
       evalStudents = roster.slice(0, sampleCount);
     }
 
-    const colById = new Map(columns.map((c) => [c.id, c]));
     const depColIds = depResult.dependencies?.gradebook_columns ?? [];
-    const renderer =
-      renderExpr && renderResult.valid ? compileRenderExpression(renderExpr, gradebook.expression_prefix) : null;
-    const maxScoreForRender =
-      typeof params.max_score === "number"
-        ? params.max_score
-        : currentColId >= 0
-          ? (colById.get(currentColId)?.max_score ?? 100)
-          : 100;
 
     if (evalStudents.length > 0) {
       const studentIds = evalStudents.map((s) => s.student_id);
@@ -2529,7 +2620,7 @@ async function handleColumnsValidateExpression(
                     "student_id, gradebook_column_id, score, score_override, is_missing, is_excused, is_droppable, is_private"
                   )
                   .eq("class_id", classData.id)
-                  .eq("is_private", true)
+                  .eq("is_private", isPrivate)
                   .in("student_id", studentIds)
                   .in("gradebook_column_id", depColIds)
                   .order("id", { ascending: true }),
@@ -2560,17 +2651,18 @@ async function handleColumnsValidateExpression(
         .filter((a) => depAssignmentIds.includes(a.id))
         .map((a) => ({ id: a.id, slug: a.slug }));
 
-      const byStudent = new Map<string, StudentCellForEval[]>();
+      const byStudent = new Map<string, Map<string, StudentCellForEval>>();
       for (const r of cellRows) {
         const col = colById.get(r.gradebook_column_id);
         if (!col) continue;
-        const list = byStudent.get(r.student_id) ?? [];
-        list.push({
+        const map = byStudent.get(r.student_id) ?? new Map<string, StudentCellForEval>();
+        map.set(col.slug, {
           column_id: col.id,
           column_slug: col.slug,
           // Production reads a null max_score as 0 (mean/drop_lowest then skip the cell).
           max_score: col.max_score ?? 0,
           instructor_only: Boolean(col.instructor_only),
+          optional_for_completeness: Boolean(col.optional_for_completeness),
           score: r.score,
           score_override: r.score_override,
           is_missing: r.is_missing,
@@ -2578,50 +2670,177 @@ async function handleColumnsValidateExpression(
           is_droppable: r.is_droppable,
           is_private: r.is_private
         });
-        byStudent.set(r.student_id, list);
+        byStudent.set(r.student_id, map);
       }
 
       for (const student of evalStudents) {
-        const res = evaluateScoreExpressionForStudent(
-          scoreExpr,
-          byStudent.get(student.student_id) ?? [],
-          gradebook.expression_prefix,
-          {
-            class_id: classData.id,
-            student_id: student.student_id,
-            assignments: depAssignments,
-            assignmentRows: assignmentRows.filter((r) => r.student_private_profile_id === student.student_id)
+        const cellMap = new Map(byStudent.get(student.student_id) ?? []);
+        // Layer any --override values on top of the student's real cells
+        for (const [slug, ov] of parsedOverrides.entries()) {
+          const existing = cellMap.get(slug);
+          if (existing) {
+            cellMap.set(slug, applyOverrideToCell(existing, ov));
+          } else {
+            const col = columns.find((c) => c.slug === slug);
+            if (col) {
+              cellMap.set(
+                slug,
+                applyOverrideToCell(
+                  {
+                    column_id: col.id,
+                    column_slug: col.slug,
+                    max_score: col.max_score ?? 0,
+                    instructor_only: Boolean(col.instructor_only),
+                    optional_for_completeness: Boolean(col.optional_for_completeness),
+                    score: null,
+                    score_override: null,
+                    is_missing: false,
+                    is_excused: false,
+                    is_droppable: true,
+                    is_private: isPrivate
+                  },
+                  ov
+                )
+              );
+            }
           }
-        );
+        }
+
+        const res = evaluateScoreExpressionForStudent(scoreExpr, Array.from(cellMap.values()), effectivePrefix, {
+          class_id: classData.id,
+          student_id: student.student_id,
+          is_private: isPrivate,
+          include_trace: includeTrace,
+          assignments: depAssignments,
+          assignmentRows: assignmentRows.filter((r) => r.student_private_profile_id === student.student_id)
+        });
+        const scaleLabel = effectiveScale ? lookupScaleLabel(effectiveScale, res.score) : null;
+        const rendered =
+          renderer && res.error === null
+            ? renderer({
+                score: res.score,
+                score_override: null,
+                is_missing: res.score === null,
+                max_score: maxScoreForRender
+              })
+            : scaleLabel;
+
         evaluations.push({
           student_id: student.student_id,
           name: student.name,
           email: student.email,
+          source: "roster",
           score: res.score,
-          ...(renderer && res.error === null
-            ? {
-                rendered: renderer({
-                  score: res.score,
-                  score_override: null,
-                  is_missing: res.score === null,
-                  max_score: maxScoreForRender
-                })
-              }
-            : {}),
+          ...(rendered !== null ? { rendered } : {}),
+          ...(scaleLabel !== null ? { scale_label: scaleLabel } : {}),
           missing_columns: res.missing_columns,
-          error: res.error
+          error: res.error,
+          ...(res.line_results ? { line_results: res.line_results } : {})
         });
       }
     }
+  } else if (depResult.valid && scoreExpr && parsedOverrides.size > 0 && rawCases.length === 0) {
+    // Pure synthetic single-student evaluation from --override / --inputs-file
+    const syntheticCells: StudentCellForEval[] = columns.map((col) => {
+      const base: StudentCellForEval = {
+        column_id: col.id,
+        column_slug: col.slug,
+        max_score: col.max_score ?? 0,
+        instructor_only: Boolean(col.instructor_only),
+        optional_for_completeness: Boolean(col.optional_for_completeness),
+        score: null,
+        score_override: null,
+        is_missing: false,
+        is_excused: false,
+        is_droppable: true,
+        is_private: isPrivate
+      };
+      const ov = parsedOverrides.get(col.slug);
+      return ov ? applyOverrideToCell(base, ov) : base;
+    });
+    const res = evaluateScoreExpressionForStudent(scoreExpr, syntheticCells, effectivePrefix, {
+      class_id: classData.id,
+      student_id: "synthetic",
+      is_private: isPrivate,
+      include_trace: includeTrace,
+      assignments: allAssignments
+    });
+    const scaleLabel = effectiveScale ? lookupScaleLabel(effectiveScale, res.score) : null;
+    const rendered =
+      renderer && res.error === null
+        ? renderer({
+            score: res.score,
+            score_override: null,
+            is_missing: res.score === null,
+            max_score: maxScoreForRender
+          })
+        : scaleLabel;
+    evaluations.push({
+      student_id: "synthetic",
+      name: "Synthetic inputs",
+      email: null,
+      source: "synthetic",
+      score: res.score,
+      ...(rendered !== null ? { rendered } : {}),
+      ...(scaleLabel !== null ? { scale_label: scaleLabel } : {}),
+      missing_columns: res.missing_columns,
+      error: res.error,
+      ...(res.line_results ? { line_results: res.line_results } : {})
+    });
   }
+
+  // Optional multi-case synthetic test suite (`--cases`)
+  let caseResults: ReturnType<typeof evaluateExpressionTestCases> = [];
+  if (depResult.valid && scoreExpr && rawCases.length > 0) {
+    try {
+      caseResults = evaluateExpressionTestCases(
+        scoreExpr,
+        rawCases,
+        columns.map((c) => ({
+          id: c.id,
+          slug: c.slug,
+          max_score: c.max_score,
+          instructor_only: c.instructor_only,
+          optional_for_completeness: c.optional_for_completeness
+        })),
+        {
+          expressionPrefix: effectivePrefix,
+          renderExpression: renderExpr && renderResult.valid ? renderExpr : null,
+          scale: effectiveScale,
+          maxScoreForRender,
+          includeTrace,
+          defaultView: view,
+          existingAssignments: allAssignments
+        }
+      );
+    } catch (err) {
+      throw new CLICommandError(err instanceof Error ? err.message : String(err), 400);
+    }
+  }
+
+  const casesFailed = caseResults.filter((c) => !c.passed).length;
 
   return {
     success: true,
     data: {
-      valid: depResult.valid && renderResult.valid,
+      valid: depResult.valid && renderResult.valid && scaleValid,
+      view,
       score_expression: depResult,
       render_expression: renderResult,
-      evaluations
+      ...(scaleErrors.length > 0 ? { scale_errors: scaleErrors } : {}),
+      ...(renderPreview ? { render_preview: renderPreview } : {}),
+      evaluations,
+      ...(caseResults.length > 0
+        ? {
+            cases: caseResults,
+            cases_summary: {
+              total: caseResults.length,
+              passed: caseResults.length - casesFailed,
+              failed: casesFailed,
+              all_passed: casesFailed === 0
+            }
+          }
+        : {})
     }
   };
 }
@@ -3960,6 +4179,414 @@ async function handlePolicyGet(ctx: MCPAuthContext, params: Record<string, unkno
   };
 }
 
+async function handleGradebookSchemaSimulate(
+  ctx: MCPAuthContext,
+  params: Record<string, unknown>
+): Promise<CLIResponse> {
+  const { supabase, classData, gradebook } = await loadGradebookContext(ctx, params);
+
+  const view: "private" | "public" = params.view === "public" ? "public" : "private";
+  const isPrivate = view === "private";
+  const trace: boolean | string[] =
+    typeof params.trace === "boolean"
+      ? params.trace
+      : Array.isArray(params.trace)
+        ? (params.trace as string[]).filter((s) => typeof s === "string" && s.trim().length > 0)
+        : false;
+  const nowStr = typeof params.now === "string" && params.now.trim() ? params.now.trim() : undefined;
+  const projectionMode: ProjectionMode | undefined =
+    params.projection_mode === "assume_available" || params.projection_mode === "base_only"
+      ? params.projection_mode
+      : undefined;
+
+  const assignments = await fetchClassAssignments(supabase, classData.id);
+  const existingAssignments = assignments.map((a) => ({ id: a.id, slug: a.slug }));
+
+  // Use the draft schema if provided, otherwise simulate the live gradebook schema
+  let schemaInput: unknown = params.schema;
+  if (schemaInput === undefined || schemaInput === null) {
+    const { state } = await buildCurrentGradebookState(supabase, classData, gradebook);
+    schemaInput = schemaDocumentFromState(state);
+  }
+
+  // Synthetic scenarios provided in request
+  const scenarios: SimulationScenarioInput[] = [];
+  if (Array.isArray(params.samples)) {
+    for (let i = 0; i < params.samples.length; i++) {
+      const raw: unknown = params.samples[i];
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new CLICommandError(`samples[${i}] must be an object`, 400);
+      }
+      const item = raw as Record<string, unknown>;
+      const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : `Sample ${i + 1}`;
+      scenarios.push({
+        ...(typeof item.id === "string" && item.id.trim() ? { id: item.id.trim() } : {}),
+        name,
+        source: "synthetic",
+        cells:
+          item.cells && typeof item.cells === "object" && !Array.isArray(item.cells)
+            ? (item.cells as Record<string, RawCellInput>)
+            : {},
+        assignments:
+          item.assignments && typeof item.assignments === "object" && !Array.isArray(item.assignments)
+            ? (item.assignments as SimulationScenarioInput["assignments"])
+            : undefined,
+        view: item.view === "public" || item.view === "private" ? item.view : undefined,
+        now: typeof item.now === "string" ? item.now : undefined,
+        projection_mode:
+          item.projection_mode === "assume_available" || item.projection_mode === "base_only"
+            ? item.projection_mode
+            : undefined,
+        modifier_overrides:
+          item.modifier_overrides &&
+          typeof item.modifier_overrides === "object" &&
+          !Array.isArray(item.modifier_overrides)
+            ? (item.modifier_overrides as Record<string, ModifierState>)
+            : undefined,
+        expect:
+          item.expect && typeof item.expect === "object" && !Array.isArray(item.expect)
+            ? (item.expect as SimulationScenarioInput["expect"])
+            : undefined
+      });
+    }
+  }
+
+  // Optional real roster students simulated against the draft schema
+  const studentFilters = Array.isArray(params.students)
+    ? (params.students as string[])
+    : typeof params.student === "string" && params.student.trim()
+      ? [params.student.trim()]
+      : [];
+  const sampleCount =
+    typeof params.sample === "number" && params.sample > 0 ? Math.min(Math.floor(params.sample), 25) : 0;
+
+  if (studentFilters.length > 0 || sampleCount > 0) {
+    const [roster, liveColumns] = await Promise.all([
+      fetchClassRoster(supabase, classData.id, { includeDropped: false }),
+      fetchGradebookColumns(supabase, gradebook.id)
+    ]);
+
+    let evalStudents: RosterStudent[];
+    if (studentFilters.length > 0) {
+      const { matched, unmatched } = matchStudentIdentifiers(roster, studentFilters);
+      if (unmatched.length > 0) {
+        throw new CLICommandError(`Unknown student(s): ${unmatched.join(", ")}`, 404);
+      }
+      evalStudents = matched.slice(0, 25);
+    } else {
+      evalStudents = roster.slice(0, sampleCount);
+    }
+
+    if (evalStudents.length > 0) {
+      const studentIds = evalStudents.map((s) => s.student_id);
+      const colById = new Map(liveColumns.map((c) => [c.id, c]));
+
+      const [cellRows, assignRows] = await Promise.all([
+        liveColumns.length > 0
+          ? pageAll<{
+              student_id: string;
+              gradebook_column_id: number;
+              score: number | null;
+              score_override: number | null;
+              is_missing: boolean;
+              is_excused: boolean;
+              is_droppable: boolean;
+            }>(
+              () =>
+                supabase
+                  .from("gradebook_column_students")
+                  .select(
+                    "student_id, gradebook_column_id, score, score_override, is_missing, is_excused, is_droppable"
+                  )
+                  .eq("class_id", classData.id)
+                  .eq("is_private", isPrivate)
+                  .in("student_id", studentIds)
+                  .order("id", { ascending: true }),
+              "Failed to load student cells for schema simulation"
+            )
+          : Promise.resolve([]),
+        assignments.length > 0
+          ? (pageAll(
+              () =>
+                supabase
+                  .from("submissions_with_reviews_by_round_for_assignment")
+                  .select(
+                    "assignment_id, class_id, student_private_profile_id, assignment_slug, scores_by_round_private, scores_by_round_public, individual_scores, per_student_grading_totals"
+                  )
+                  .eq("class_id", classData.id)
+                  .in("student_private_profile_id", studentIds)
+                  .order("assignment_id", { ascending: true })
+                  .order("student_private_profile_id", { ascending: true }),
+              "Failed to load assignment scores for schema simulation"
+            ) as unknown as Promise<AssignmentReviewsByRoundRow[]>)
+          : Promise.resolve([])
+      ]);
+
+      // Determine slugs present in the draft schema so we don't emit unknown-column warnings for dropped columns
+      const draftSlugs = new Set<string>();
+      if (schemaInput && typeof schemaInput === "object" && !Array.isArray(schemaInput)) {
+        const cols = (schemaInput as Record<string, unknown>).columns;
+        if (Array.isArray(cols)) {
+          for (const c of cols) {
+            if (c && typeof c === "object" && typeof (c as Record<string, unknown>).slug === "string") {
+              draftSlugs.add(((c as Record<string, unknown>).slug as string).trim());
+            }
+          }
+        }
+      }
+
+      const cellsByStudent = new Map<string, Record<string, RawCellInput>>();
+      for (const r of cellRows) {
+        const col = colById.get(r.gradebook_column_id);
+        if (!col) continue;
+        if (draftSlugs.size > 0 && !draftSlugs.has(col.slug)) continue;
+        const rec = cellsByStudent.get(r.student_id) ?? {};
+        rec[col.slug] = {
+          score: r.score,
+          score_override: r.score_override,
+          is_missing: r.is_missing,
+          is_excused: r.is_excused,
+          is_droppable: r.is_droppable
+        };
+        cellsByStudent.set(r.student_id, rec);
+      }
+
+      for (const student of evalStudents) {
+        scenarios.push({
+          id: student.student_id,
+          name: student.name ?? student.email ?? student.student_id,
+          source: "roster",
+          cells: cellsByStudent.get(student.student_id) ?? {},
+          assignment_rows: assignRows.filter((r) => r.student_private_profile_id === student.student_id)
+        });
+      }
+    }
+  }
+
+  let simResult;
+  try {
+    simResult = simulateGradebookSchema(schemaInput, scenarios, {
+      view,
+      trace,
+      now: nowStr,
+      projection_mode: projectionMode,
+      existing_assignments: existingAssignments
+    });
+  } catch (err) {
+    throw new CLICommandError(err instanceof Error ? err.message : String(err), 400);
+  }
+
+  return {
+    success: true,
+    data: {
+      class: { id: classData.id, slug: classData.slug, name: classData.name },
+      gradebook_id: gradebook.id,
+      view,
+      ...simResult
+    }
+  };
+}
+
+async function handlePolicyTest(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
+  const { supabase, classData, gradebook } = await loadGradebookContext(ctx, params);
+
+  const rawPolicy = "policy" in params && params.policy !== undefined ? params.policy : gradebook.grading_policy;
+  if (rawPolicy === null || rawPolicy === undefined) {
+    throw new CLICommandError(
+      "No grading_policy provided and this gradebook has no stored grading_policy. Pass --file <policy.json|yml>.",
+      400
+    );
+  }
+
+  const nowStr = typeof params.now === "string" && params.now.trim() ? params.now.trim() : undefined;
+  const projectionMode: ProjectionMode | undefined =
+    params.projection_mode === "assume_available" || params.projection_mode === "base_only"
+      ? params.projection_mode
+      : undefined;
+
+  const liveColumns = await fetchGradebookColumns(supabase, gradebook.id);
+  const policyColMap = new Map<string, GradingPolicyColumn>();
+  for (const c of liveColumns) {
+    policyColMap.set(c.slug, {
+      slug: c.slug,
+      name: c.name,
+      max_score: c.max_score,
+      is_locked: c.is_locked,
+      scale: c.scale
+    });
+  }
+
+  // Merge any synthetic/draft column definitions supplied in params.columns
+  if (Array.isArray(params.columns)) {
+    for (const rawCol of params.columns) {
+      if (!rawCol || typeof rawCol !== "object" || Array.isArray(rawCol)) continue;
+      const c = rawCol as Record<string, unknown>;
+      if (typeof c.slug !== "string" || !c.slug.trim()) continue;
+      const slug = c.slug.trim();
+      const prev = policyColMap.get(slug);
+      policyColMap.set(slug, {
+        slug,
+        name: typeof c.name === "string" ? c.name : (prev?.name ?? slug),
+        max_score: typeof c.max_score === "number" || c.max_score === null ? c.max_score : (prev?.max_score ?? null),
+        is_locked: typeof c.is_locked === "boolean" ? c.is_locked : (prev?.is_locked ?? false),
+        scale: "scale" in c ? c.scale : (prev?.scale ?? null)
+      });
+    }
+  }
+
+  // Global cell overrides layered on top of every scenario (`--override slug=val`)
+  const globalOverrides: Record<string, RawCellInput> =
+    params.overrides && typeof params.overrides === "object" && !Array.isArray(params.overrides)
+      ? (params.overrides as Record<string, RawCellInput>)
+      : {};
+
+  const scenarios: Array<{
+    id?: string;
+    name: string;
+    source?: "synthetic" | "roster";
+    cells: Record<string, RawCellInput>;
+    now?: string;
+    projection_mode?: ProjectionMode;
+    modifier_overrides?: Record<string, ModifierState>;
+    expect?: PolicyExpectation;
+  }> = [];
+
+  if (Array.isArray(params.samples)) {
+    for (let i = 0; i < params.samples.length; i++) {
+      const raw: unknown = params.samples[i];
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new CLICommandError(`samples[${i}] must be an object`, 400);
+      }
+      const item = raw as Record<string, unknown>;
+      const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : `Sample ${i + 1}`;
+      const baseCells =
+        item.cells && typeof item.cells === "object" && !Array.isArray(item.cells)
+          ? (item.cells as Record<string, RawCellInput>)
+          : {};
+      // Support both `expect: { highest_reachable: "A" }` and `expect: { policy: { highest_reachable: "A" } }`
+      let expectPolicy: PolicyExpectation | undefined = undefined;
+      if (item.expect && typeof item.expect === "object" && !Array.isArray(item.expect)) {
+        const expObj = item.expect as Record<string, unknown>;
+        expectPolicy =
+          expObj.policy && typeof expObj.policy === "object" && !Array.isArray(expObj.policy)
+            ? (expObj.policy as PolicyExpectation)
+            : (expObj as PolicyExpectation);
+      }
+      scenarios.push({
+        ...(typeof item.id === "string" && item.id.trim() ? { id: item.id.trim() } : {}),
+        name,
+        source: "synthetic",
+        cells: { ...baseCells, ...globalOverrides },
+        now: typeof item.now === "string" ? item.now : undefined,
+        projection_mode:
+          item.projection_mode === "assume_available" || item.projection_mode === "base_only"
+            ? item.projection_mode
+            : undefined,
+        modifier_overrides:
+          item.modifier_overrides &&
+          typeof item.modifier_overrides === "object" &&
+          !Array.isArray(item.modifier_overrides)
+            ? (item.modifier_overrides as Record<string, ModifierState>)
+            : undefined,
+        expect: expectPolicy
+      });
+    }
+  }
+
+  const studentFilters = Array.isArray(params.students)
+    ? (params.students as string[])
+    : typeof params.student === "string" && params.student.trim()
+      ? [params.student.trim()]
+      : [];
+  const requestedSampleCount =
+    typeof params.sample === "number" && params.sample > 0 ? Math.min(Math.floor(params.sample), 50) : 0;
+  // If neither synthetic samples nor explicit students were supplied, default to sampling 10 live students
+  const effectiveSampleCount =
+    scenarios.length === 0 && studentFilters.length === 0 && requestedSampleCount === 0 ? 10 : requestedSampleCount;
+
+  if (studentFilters.length > 0 || effectiveSampleCount > 0) {
+    const roster = await fetchClassRoster(supabase, classData.id, { includeDropped: false });
+    let evalStudents: RosterStudent[];
+    if (studentFilters.length > 0) {
+      const { matched, unmatched } = matchStudentIdentifiers(roster, studentFilters);
+      if (unmatched.length > 0) {
+        throw new CLICommandError(`Unknown student(s): ${unmatched.join(", ")}`, 404);
+      }
+      evalStudents = matched.slice(0, 50);
+    } else {
+      evalStudents = roster.slice(0, effectiveSampleCount);
+    }
+
+    if (evalStudents.length > 0) {
+      const studentIds = evalStudents.map((s) => s.student_id);
+      const colById = new Map(liveColumns.map((c) => [c.id, c]));
+      const cellRows =
+        liveColumns.length > 0
+          ? await pageAll<{
+              student_id: string;
+              gradebook_column_id: number;
+              score: number | null;
+              score_override: number | null;
+              is_missing: boolean;
+              is_excused: boolean;
+            }>(
+              () =>
+                supabase
+                  .from("gradebook_column_students")
+                  .select("student_id, gradebook_column_id, score, score_override, is_missing, is_excused")
+                  .eq("class_id", classData.id)
+                  .eq("is_private", true)
+                  .in("student_id", studentIds)
+                  .order("id", { ascending: true }),
+              "Failed to load student cells for policy test"
+            )
+          : [];
+
+      const cellsByStudent = new Map<string, Record<string, RawCellInput>>();
+      for (const r of cellRows) {
+        const col = colById.get(r.gradebook_column_id);
+        if (!col) continue;
+        const rec = cellsByStudent.get(r.student_id) ?? {};
+        rec[col.slug] = {
+          score: r.score,
+          score_override: r.score_override,
+          is_missing: r.is_missing,
+          is_excused: r.is_excused
+        };
+        cellsByStudent.set(r.student_id, rec);
+      }
+
+      for (const student of evalStudents) {
+        scenarios.push({
+          id: student.student_id,
+          name: student.name ?? student.email ?? student.student_id,
+          source: "roster",
+          cells: { ...(cellsByStudent.get(student.student_id) ?? {}), ...globalOverrides }
+        });
+      }
+    }
+  }
+
+  let testResult;
+  try {
+    testResult = simulateGradingPolicy(rawPolicy, Array.from(policyColMap.values()), scenarios, {
+      now: nowStr,
+      projection_mode: projectionMode
+    });
+  } catch (err) {
+    throw new CLICommandError(err instanceof Error ? err.message : String(err), 400);
+  }
+
+  return {
+    success: true,
+    data: {
+      class: { id: classData.id, slug: classData.slug, name: classData.name },
+      gradebook_id: gradebook.id,
+      ...testResult
+    }
+  };
+}
+
 async function handlePolicyValidate(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
   const { supabase, classData, gradebook } = await loadGradebookContext(ctx, params);
   if (!("policy" in params)) {
@@ -4119,10 +4746,16 @@ registerCommand({
   handler: handleGradebookExportStream
 });
 registerCommand({ name: "gradebook.schema.export", requiredScope: "cli:read", handler: handleGradebookSchemaExport });
+registerCommand({
+  name: "gradebook.schema.simulate",
+  requiredScope: "cli:read",
+  handler: handleGradebookSchemaSimulate
+});
 registerCommand({ name: "gradebook.schema.apply", requiredScope: "cli:write", handler: handleGradebookSchemaApply });
 
 registerCommand({ name: "gradebook.policy.get", requiredScope: "cli:read", handler: handlePolicyGet });
 registerCommand({ name: "gradebook.policy.validate", requiredScope: "cli:read", handler: handlePolicyValidate });
+registerCommand({ name: "gradebook.policy.test", requiredScope: "cli:read", handler: handlePolicyTest });
 registerCommand({ name: "gradebook.policy.set", requiredScope: "cli:write", handler: handlePolicySet });
 
 registerCommand({ name: "gradebook.columns.list", requiredScope: "cli:read", handler: handleColumnsList });

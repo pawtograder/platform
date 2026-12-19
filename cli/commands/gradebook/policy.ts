@@ -8,8 +8,17 @@ import * as YAML from "yaml";
 import type { Argv } from "yargs";
 import { apiCall } from "@/cli/utils/api";
 import { CLIError, handleError, logger } from "@/cli/utils/logger";
-import { addJsonOption, emitJson } from "@/cli/utils/output";
-import { addClassOption, addConfirmOption, requireConfirmation } from "./helpers";
+import { addJsonOption, emitJson, printTable, truncate } from "@/cli/utils/output";
+import {
+  addClassOption,
+  addConfirmOption,
+  extractScenarioList,
+  formatPolicyFlags,
+  parseCliOverrides,
+  parseListArg,
+  parseYamlOrJsonFile,
+  requireConfirmation
+} from "./helpers";
 
 function parsePolicyFile(filePath: string): unknown {
   if (!fs.existsSync(filePath)) {
@@ -223,5 +232,179 @@ export function buildPolicyCommands(yargs: Argv): Argv {
         }
       }
     )
-    .demandCommand(1, "Specify a policy action (get, validate, set, or clear)");
+    .command(
+      "test",
+      "Test a draft (or stored) grading policy against real students and/or synthetic sample scenarios without saving (read-only)",
+      (y) =>
+        addJsonOption(
+          addClassOption(y)
+            .option("file", {
+              alias: "f",
+              describe: "Path to draft grading policy JSON/YAML file (omit to test the stored policy)",
+              type: "string"
+            })
+            .option("samples", {
+              describe: "Path to YAML/JSON file of synthetic student scenarios ([{ name, cells, expect? }])",
+              type: "string"
+            })
+            .option("columns-file", {
+              describe: "Optional YAML/JSON file with draft column definitions (or full schema YAML) for new columns",
+              type: "string"
+            })
+            .option("student", {
+              describe: "Test against specific active student(s) (email, SID, or UUID)",
+              type: "array"
+            })
+            .option("sample", {
+              describe: "Test against N sample active students from the roster (max 50)",
+              type: "number"
+            })
+            .option("override", {
+              describe:
+                "What-if cell override <slug>=<val> applied to all tested students (repeatable; e.g. exam-final=2)",
+              type: "array"
+            })
+            .option("projection-mode", {
+              describe: "Override bonus_projection_mode for this test run",
+              choices: ["assume_available", "base_only"] as const
+            })
+            .option("now", {
+              describe: "ISO timestamp for retake budgets with binding_from",
+              type: "string"
+            })
+            .option("tiers", {
+              describe: "Show per-tier status and prescriptions for each tested student",
+              type: "boolean",
+              default: false
+            })
+        ),
+      async (args) => {
+        try {
+          const policy = args.file ? parsePolicyFile(args.file as string) : undefined;
+          const samples = args.samples
+            ? extractScenarioList(parseYamlOrJsonFile(args.samples as string, "Samples"), args.samples as string, [
+                "samples",
+                "students",
+                "scenarios"
+              ])
+            : [];
+          let columns: unknown[] | undefined = undefined;
+          if (args.columnsFile) {
+            const rawCols = parseYamlOrJsonFile(args.columnsFile as string, "Columns");
+            columns = extractScenarioList(rawCols, args.columnsFile as string, ["columns"]);
+          }
+          const students = parseListArg(args.student);
+          const overrides = parseCliOverrides(args.override);
+
+          const data = await apiCall("gradebook.policy.test", {
+            class: args.class as string,
+            ...(policy !== undefined ? { policy } : {}),
+            ...(samples.length > 0 ? { samples } : {}),
+            ...(columns ? { columns } : {}),
+            ...(students.length > 0 ? { students } : {}),
+            ...(args.sample !== undefined ? { sample: args.sample } : {}),
+            ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
+            ...(args.projectionMode ? { projection_mode: args.projectionMode } : {}),
+            ...(args.now ? { now: args.now } : {})
+          });
+
+          const summary = (data.summary ?? {}) as {
+            student_count?: number;
+            assertion_checked?: number;
+            assertion_failed?: number;
+            all_passed?: boolean;
+          };
+
+          if (emitJson(args, data)) {
+            if (!data.valid || !summary.all_passed) process.exitCode = 1;
+            return;
+          }
+
+          if (!data.valid) {
+            logger.error("Grading policy is invalid:");
+            for (const err of (data.errors ?? []) as string[]) logger.error(`  - ${err}`);
+            process.exitCode = 1;
+            return;
+          }
+
+          const unknownSlugs = (data.unknown_slugs ?? []) as string[];
+          if (unknownSlugs.length > 0) {
+            logger.warning(`Policy references slug(s)/glob(s) matching no columns: ${unknownSlugs.join(", ")}`);
+          }
+
+          const tested = (data.students ?? []) as Array<Record<string, unknown>>;
+          if (tested.length === 0) {
+            logger.info("No students or synthetic samples to evaluate.");
+            return;
+          }
+
+          printTable(
+            [
+              "Student",
+              "Source",
+              "Highest Reachable",
+              "Without Bonuses",
+              "Earned So Far",
+              "Locked In",
+              "Flags",
+              "Next Step"
+            ],
+            tested.map((st) => {
+              const p = st.policy as Record<string, unknown>;
+              const nextSteps = (p.next_steps ?? []) as string[];
+              return [
+                truncate(String(st.name ?? st.id), 24),
+                String(st.source ?? "synthetic"),
+                String(p.highest_reachable ?? ""),
+                String(p.without_bonuses ?? ""),
+                String(p.earned_so_far ?? ""),
+                String(p.locked_in ?? ""),
+                formatPolicyFlags(p.triage_flags as Record<string, unknown>),
+                truncate(nextSteps[0] ?? "", 44)
+              ];
+            })
+          );
+
+          if (args.tiers) {
+            for (const st of tested) {
+              const p = st.policy as Record<string, unknown>;
+              const tiers = (p.tiers ?? []) as Array<{
+                grade: string;
+                status: string;
+                prescriptions: Array<{ text: string }>;
+              }>;
+              logger.step(`Tier breakdown for ${String(st.name ?? st.id)}:`);
+              printTable(
+                ["Tier", "Status", "Prescriptions"],
+                tiers.map((t) => [t.grade, t.status, truncate(t.prescriptions.map((pr) => pr.text).join(" | "), 80)])
+              );
+            }
+          }
+
+          for (const st of tested) {
+            const assertions = st.assertions as
+              | { checked: number; passed: boolean; failures: Array<{ message: string }> }
+              | undefined;
+            if (assertions && assertions.failures.length > 0) {
+              for (const f of assertions.failures) {
+                logger.error(`FAIL [${String(st.name ?? st.id)}] ${f.message}`);
+              }
+            }
+          }
+
+          if ((summary.assertion_checked ?? 0) > 0) {
+            if ((summary.assertion_failed ?? 0) === 0) {
+              logger.success(`All ${summary.assertion_checked} expectation(s) passed.`);
+            } else {
+              logger.error(`${summary.assertion_failed} of ${summary.assertion_checked} expectation(s) failed.`);
+            }
+          }
+
+          if (!summary.all_passed) process.exitCode = 1;
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .demandCommand(1, "Specify a policy action (get, validate, test, set, or clear)");
 }

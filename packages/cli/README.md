@@ -47,23 +47,24 @@ The web host serves the application; the CLI talks to the `cli` Edge Function be
 
 ### Reading data
 
-| Command                                                                                           | Purpose                                                                               |
-| ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `classes list` / `classes show <id>`                                                              | Classes your token can see                                                            |
-| `assignments list` / `assignments show <id>`                                                      | Assignments in a class                                                                |
-| `submissions list -c <class> -a <assignment>`                                                     | Roster with active submission and scores                                              |
-| `reviews list -c <class> -a <assignment>`                                                         | Review assignments and completion state                                               |
-| `discussions list -c <class>`                                                                     | Discussion topics with thread and question counts                                     |
-| `help-requests list -c <class>`                                                                   | Office-hours help queue                                                               |
-| `rubrics list` / `rubrics export`                                                                 | Rubrics, and YAML export                                                              |
-| `flashcards list`                                                                                 | Flashcard decks                                                                       |
-| `repos list -c <class> -a <assignment>`                                                           | Student repositories for an assignment                                                |
-| `exams list -c <class>`                                                                           | Paper exams in a class                                                                |
-| `exams questions -c <class> -a <assignment>`                                                      | Exam questions with their rubric check IDs                                            |
-| `exams scans status -c <class> --batch <id>`                                                      | A scan batch's state and match counts                                                 |
-| `gradebook info` / `columns` / `groups` / `topics` / `cells` / `policy get\|validate` / `history` | Inspect gradebook structure, scales, grading policy, config history, stats, and cells |
-| `gradebook export` / `schema export`                                                              | Stream-export grades (CSV/JSON/NDJSON) or declarative YAML schema                     |
-| `gradebook recalc status`                                                                         | Check pending background recalculation counts                                         |
+| Command                                                                                                 | Purpose                                                                                                     |
+| ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `classes list` / `classes show <id>`                                                                    | Classes your token can see                                                                                  |
+| `assignments list` / `assignments show <id>`                                                            | Assignments in a class                                                                                      |
+| `submissions list -c <class> -a <assignment>`                                                           | Roster with active submission and scores                                                                    |
+| `reviews list -c <class> -a <assignment>`                                                               | Review assignments and completion state                                                                     |
+| `discussions list -c <class>`                                                                           | Discussion topics with thread and question counts                                                           |
+| `help-requests list -c <class>`                                                                         | Office-hours help queue                                                                                     |
+| `rubrics list` / `rubrics export`                                                                       | Rubrics, and YAML export                                                                                    |
+| `flashcards list`                                                                                       | Flashcard decks                                                                                             |
+| `repos list -c <class> -a <assignment>`                                                                 | Student repositories for an assignment                                                                      |
+| `exams list -c <class>`                                                                                 | Paper exams in a class                                                                                      |
+| `exams questions -c <class> -a <assignment>`                                                            | Exam questions with their rubric check IDs                                                                  |
+| `exams scans status -c <class> --batch <id>`                                                            | A scan batch's state and match counts                                                                       |
+| `gradebook info` / `columns` / `groups` / `topics` / `cells` / `policy get\|validate\|test` / `history` | Inspect gradebook structure, scales, grading policy, config history, stats, cells, and test policies        |
+| `gradebook export` / `schema export\|simulate`                                                          | Stream-export grades (CSV/JSON/NDJSON), export schema YAML, or simulate draft schemas with sample data      |
+| `gradebook columns test-expression` / `validate-expression`                                             | Validate dependencies/cycles and test expressions with `--override`, `--cases`, `--trace`, or live students |
+| `gradebook recalc status`                                                                               | Check pending background recalculation counts                                                               |
 
 Every `list` command accepts `--json`, so output can be piped into `jq`:
 
@@ -159,6 +160,15 @@ pawtograder gradebook policy set -c cs2100-fall-2026 -f policy.json --dry-run
 pawtograder gradebook columns lock -c cs2100-fall-2026 hw-1 hw-2
 pawtograder gradebook columns update -c cs2100-fall-2026 skill-1 --scale-file skill-scale.json --no-show-max-score
 pawtograder gradebook groups update -c cs2100-fall-2026 "Skills" --summary-column skills-meets --collapsed-mode summary_column
+
+# Simulate a draft schema (cascading calculated columns, topic standings, renderers, scales, and grading_policy) before applying
+pawtograder gradebook schema simulate -c cs2100-fall-2026 -f draft-gradebook.yml --samples sample-students.yml
+pawtograder gradebook schema simulate -c cs2100-fall-2026 -f draft-gradebook.yml --samples sample-students.yml --trace-columns final-grade
+
+# Test a draft grading policy or debug a single expression with synthetic inputs & line traces (read-only)
+pawtograder gradebook policy test -c cs2100-fall-2026 -f draft-policy.json --samples sample-students.yml --tiers
+pawtograder gradebook columns test-expression -c cs2100-fall-2026 --score-expression-file expr.txt --override hw-1=90 --override hw-2=missing --trace
+pawtograder gradebook columns test-expression -c cs2100-fall-2026 --score-expression-file expr.txt --cases expr-cases.yml
 
 # Declarative schema sync (YAML/JSON, including scales, locked/pinned flags, group rollups, and grading_policy)
 pawtograder gradebook schema export -c cs2100-fall-2026 -o gradebook.yml
