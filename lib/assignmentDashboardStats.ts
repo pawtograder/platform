@@ -93,10 +93,15 @@ export function effectiveAutograderScore(
   }
   if (row.is_placeholder) return null;
   if (noAutograder) {
-    const hasHistoricalAutograderRun =
-      Boolean(row.grader_sha && row.grader_sha.trim().length > 0) ||
-      Boolean(row.grader_action_sha && row.grader_action_sha.trim().length > 0);
-    if (!hasHistoricalAutograderRun) return null;
+    // Prefer explicit grader_results presence from the dashboard lookup when provided;
+    // autograder-submit-feedback allows null grader_sha / grader_action_sha, so Git SHA
+    // metadata is only a fallback when no lookup map was supplied.
+    const hasRecordedGraderResult =
+      graderMaxScoreBySubmissionId !== undefined
+        ? graderMaxScoreBySubmissionId.has(row.activesubmissionid)
+        : Boolean(row.grader_sha && row.grader_sha.trim().length > 0) ||
+          Boolean(row.grader_action_sha && row.grader_action_sha.trim().length > 0);
+    if (!hasRecordedGraderResult) return null;
   }
   return typeof row.autograder_score === "number" && Number.isFinite(row.autograder_score)
     ? row.autograder_score

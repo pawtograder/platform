@@ -229,33 +229,39 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
   const submittedRows = useMemo(() => rows.filter((r) => r.activesubmissionid != null), [rows]);
   const notSubmittedCount = rows.length - submittedRows.length;
 
-  // For in-app quizzes, fetch grader_results.max_score per submitted quiz attempt so
-  // objective quizzes (max_score > 0, including genuine 0/N) are counted while
-  // free-response-only quizzes (0/0 shells created by quiz_autograde) are excluded.
-  const quizSubmissionIds = useMemo(() => {
-    if (assignmentType !== "quiz") return [] as number[];
+  // For no-autograder assignments (including in-app quizzes and assignments whose autograder
+  // was disabled mid-assignment), look up grader_results.max_score per non-placeholder
+  // submission so:
+  // - objective quiz attempts (max_score > 0, including 0/N) are counted while free-response-only
+  //   quizzes (0/0 shells) are excluded, and
+  // - historical autograder results are preserved even when grader_sha/grader_action_sha are null.
+  const graderLookupSubmissionIds = useMemo(() => {
+    if (!noAutograder) return [] as number[];
     const ids = new Set<number>();
     for (const r of rows) {
-      if (r.sha === "quiz" && r.activesubmissionid != null) {
-        ids.add(r.activesubmissionid);
-      }
+      if (r.activesubmissionid == null) continue;
+      const isSubmittedQuizAttempt = assignmentType === "quiz" && r.sha === "quiz";
+      if (r.is_placeholder && !isSubmittedQuizAttempt) continue;
+      ids.add(r.activesubmissionid);
     }
     return Array.from(ids).sort((a, b) => a - b);
-  }, [assignmentType, rows]);
-  const quizSubmissionIdsKey = quizSubmissionIds.join(",");
-  const [quizGraderMaxScores, setQuizGraderMaxScores] = useState<Map<number, number | null>>(() => new Map());
+  }, [noAutograder, assignmentType, rows]);
+  const graderLookupIdsKey = graderLookupSubmissionIds.join(",");
+  const [graderMaxScoreBySubmissionId, setGraderMaxScoreBySubmissionId] = useState<Map<number, number | null>>(
+    () => new Map()
+  );
 
   useEffect(() => {
-    if (assignmentType !== "quiz" || quizSubmissionIds.length === 0) {
-      setQuizGraderMaxScores((prev) => (prev.size === 0 ? prev : new Map()));
+    if (!noAutograder || graderLookupSubmissionIds.length === 0) {
+      setGraderMaxScoreBySubmissionId((prev) => (prev.size === 0 ? prev : new Map()));
       return;
     }
     let cancelled = false;
     (async () => {
       const next = new Map<number, number | null>();
       const CHUNK_SIZE = 200;
-      for (let i = 0; i < quizSubmissionIds.length; i += CHUNK_SIZE) {
-        const chunk = quizSubmissionIds.slice(i, i + CHUNK_SIZE);
+      for (let i = 0; i < graderLookupSubmissionIds.length; i += CHUNK_SIZE) {
+        const chunk = graderLookupSubmissionIds.slice(i, i + CHUNK_SIZE);
         const { data, error } = await supabase
           .from("grader_results")
           .select("submission_id, max_score")
@@ -263,8 +269,8 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
         if (cancelled) return;
         if (error) {
           // eslint-disable-next-line no-console
-          console.error("Failed to load quiz grader_results max scores:", error);
-          setQuizGraderMaxScores(new Map());
+          console.error("Failed to load grader_results max scores:", error);
+          setGraderMaxScoreBySubmissionId(new Map());
           return;
         }
         for (const row of data ?? []) {
@@ -274,15 +280,15 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
         }
       }
       if (!cancelled) {
-        setQuizGraderMaxScores(next);
+        setGraderMaxScoreBySubmissionId(next);
       }
     })();
     return () => {
       cancelled = true;
     };
-    // quizSubmissionIdsKey tracks exact membership so refetch runs only when quiz submissions change.
+    // graderLookupIdsKey tracks exact membership so refetch runs only when looked-up submissions change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [assignmentType, quizSubmissionIdsKey, supabase]);
+  }, [noAutograder, graderLookupIdsKey, supabase]);
 
   // Distinct section / lab names for the filter control.
   const { classSections, labSections } = useMemo(() => collectSectionOptions(rows), [rows]);
@@ -297,10 +303,10 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
         effectiveAutograderScore(r, {
           noAutograder,
           assignmentType,
-          graderMaxScoreBySubmissionId: quizGraderMaxScores
+          graderMaxScoreBySubmissionId
         })
       ),
-    [filteredRows, noAutograder, assignmentType, quizGraderMaxScores]
+    [filteredRows, noAutograder, assignmentType, graderMaxScoreBySubmissionId]
   );
   const autograderStats = useMemo(() => computeScoreStats(autograderScores), [autograderScores]);
   const submissionStats = useMemo(() => computeScoreStats(filteredRows.map((r) => r.ordinal)), [filteredRows]);
@@ -467,7 +473,7 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
         <AssignmentsTable
           tableController={tableController}
           restrictRowIds={tableCohort?.ids ?? null}
-          graderMaxScoreBySubmissionId={quizGraderMaxScores}
+          graderMaxScoreBySubmissionId={graderMaxScoreBySubmissionId}
         />
       </Box>
     </VStack>

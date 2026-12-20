@@ -982,6 +982,7 @@ export default function AssignmentsTable({
     enableRowSelection: (row) => row.original.activesubmissionid != null,
     rowSelection,
     onRowSelectionChange: setRowSelection,
+    dataRevision: graderMaxScoreBySubmissionId,
     initialState: {
       columnFilters: [{ id: "assignment_id", value: assignment_id as string }],
       pagination: {

@@ -312,4 +312,47 @@ describe("AssignmentDashboard Autograder score tile (#1057)", () => {
       consoleErrorSpy.mockRestore();
     }
   });
+
+  it("preserves historical autograder scores without SHA metadata when has_autograder was disabled mid-assignment", async () => {
+    mockAssignment = {
+      id: 13,
+      assignment_type: "code",
+      has_autograder: false,
+      repo_mode: "template_only_staff",
+      submission_mode: "push",
+      autograder_points: 100
+    };
+    mockRows = [
+      {
+        activesubmissionid: 951,
+        ordinal: 1,
+        autograder_score: 80,
+        total_score: 80,
+        completed_at: null,
+        is_placeholder: false,
+        grader_sha: null,
+        grader_action_sha: null
+      },
+      {
+        activesubmissionid: 952,
+        ordinal: 1,
+        autograder_score: 0,
+        total_score: 0,
+        completed_at: null,
+        is_placeholder: false,
+        grader_sha: null,
+        grader_action_sha: null
+      }
+    ];
+    // Only submission 951 has a recorded grader_results row; 952 was pushed after disabling autograder.
+    mockGraderResults = [{ submission_id: 951, max_score: 100 }];
+
+    renderDashboard();
+
+    await waitFor(() => {
+      const tile = getAutograderTile();
+      expect(within(tile).getByText("80")).toBeInTheDocument();
+      expect(within(tile).getByText("avg · 80–80 · n=1")).toBeInTheDocument();
+    });
+  });
 });

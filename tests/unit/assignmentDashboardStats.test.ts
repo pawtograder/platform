@@ -167,6 +167,37 @@ describe("effectiveAutograderScore (#1057)", () => {
     expect(effectiveAutograderScore(historicalZeroRow, true)).toBe(0);
   });
 
+  it("preserves historical autograder scores even when both SHA fields are null if grader_results exists", () => {
+    const historicalNoShaRow = {
+      activesubmissionid: 105,
+      autograder_score: 72,
+      is_placeholder: false,
+      grader_sha: null,
+      grader_action_sha: null
+    };
+    const postTogglePushDirectRow = {
+      activesubmissionid: 106,
+      autograder_score: 0,
+      is_placeholder: false,
+      grader_sha: null,
+      grader_action_sha: null
+    };
+    const recordedGraderResults = new Map<number, number | null>([[105, 100]]);
+
+    expect(
+      effectiveAutograderScore(historicalNoShaRow, {
+        noAutograder: true,
+        graderMaxScoreBySubmissionId: recordedGraderResults
+      })
+    ).toBe(72);
+    expect(
+      effectiveAutograderScore(postTogglePushDirectRow, {
+        noAutograder: true,
+        graderMaxScoreBySubmissionId: recordedGraderResults
+      })
+    ).toBeNull();
+  });
+
   it("keeps genuine zero scores while excluding Grade anyway placeholders on autograded assignments", () => {
     const cohort = [
       {
