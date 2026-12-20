@@ -209,7 +209,9 @@ export class OfficeHoursController {
         const serverRows = data ?? [];
         const serverIdSet = new Set(serverRows.map((row) => row.id));
         const cachedById = new Map(
-          roster.rows.filter((row) => row.help_request_id === helpRequestId).map((row) => [row.id, row])
+          roster.rows
+            .filter((row) => row.help_request_id === helpRequestId && !(row as { __db_pending?: boolean }).__db_pending)
+            .map((row) => [row.id, row])
         );
 
         const changedOrMissingIds = serverRows
@@ -371,7 +373,9 @@ export class OfficeHoursController {
         const serverRows = data ?? [];
         const serverIdSet = new Set(serverRows.map((row) => row.id));
         const cachedById = new Map(
-          fileRefs.rows.filter((row) => row.help_request_id === helpRequestId).map((row) => [row.id, row])
+          fileRefs.rows
+            .filter((row) => row.help_request_id === helpRequestId && !(row as { __db_pending?: boolean }).__db_pending)
+            .map((row) => [row.id, row])
         );
 
         const changedOrMissingIds = serverRows

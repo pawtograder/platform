@@ -607,6 +607,24 @@ BEGIN
     v_row := NEW;
   END IF;
 
+  IF TG_OP = 'UPDATE' AND OLD.class_id IS DISTINCT FROM NEW.class_id AND OLD.class_id IS NOT NULL THEN
+    -- Evict the reference from the previous class's staff cache when moved across classes.
+    PERFORM public.safe_broadcast(
+      jsonb_build_object(
+        'type', 'request_change',
+        'operation', 'DELETE',
+        'table', TG_TABLE_NAME,
+        'row_id', OLD.id,
+        'help_request_id', OLD.help_request_id,
+        'class_id', OLD.class_id,
+        'timestamp', now()
+      ),
+      'broadcast',
+      'help_queues:' || OLD.class_id || ':staff',
+      true
+    );
+  END IF;
+
   IF v_row.class_id IS NOT NULL THEN
     -- Same payload as the help_request:<id> broadcast, so the client handles both the same way.
     PERFORM public.safe_broadcast(
