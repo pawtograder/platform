@@ -21,7 +21,7 @@ import {
   type Matrix
 } from "mathjs";
 import { minimatch } from "minimatch";
-import { addCommonExpressionFunctions, COMMON_CONTEXT_FUNCTIONS } from "./commonMathFunctions.ts";
+import { addCommonExpressionFunctions, COMMON_CONTEXT_FUNCTIONS, extractFinalScore } from "./commonMathFunctions.ts";
 import { pushMissingDependenciesToContext, type IncompleteValuesAdvice } from "./shared.ts";
 
 /** Functions that resolve a key (slug or glob) to dependency values. */
@@ -332,23 +332,15 @@ export function evaluateScoreExpressionForRow(input: ScoreExpressionRowInput): S
     const expr = parse((input.expressionPrefix ?? "") + "\n" + input.expression);
     const compiled = instrumentScoreExpression(math, expr, class_id).compile();
     const resultVal = compiled.evaluate({ context });
-    let last: unknown = resultVal;
-    if (typeof resultVal === "object" && resultVal !== null && "entries" in (resultVal as Record<string, unknown>)) {
-      const entries = (resultVal as { entries: unknown[] }).entries;
-      last = entries[entries.length - 1];
-    }
-    if (last === undefined || last === null) {
-      return { score: null, incomplete_values: incomplete(), error: null };
-    }
-    const score = Number(last);
-    if (!Number.isFinite(score)) {
+    const extracted = extractFinalScore(resultVal);
+    if (extracted.error) {
       return {
         score: null,
-        incomplete_values: incomplete(),
-        error: `Expression evaluated to a non-numeric value: ${typeof last === "object" ? JSON.stringify(last) : String(last)}`
+        incomplete_values: null,
+        error: extracted.error
       };
     }
-    return { score, incomplete_values: incomplete(), error: null };
+    return { score: extracted.score, incomplete_values: incomplete(), error: null };
   } catch (err) {
     return { score: null, incomplete_values: null, error: err instanceof Error ? err.message : String(err) };
   }

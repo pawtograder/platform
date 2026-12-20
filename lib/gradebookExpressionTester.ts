@@ -383,7 +383,7 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
   ) => {
     const findOne = (slug: string) => {
       const matchingColumns = allColumns.filter((c) => c.slug && minimatch(c.slug, slug));
-      if (!matchingColumns.length) return null;
+      if (!matchingColumns.length) return slug.includes("*") ? [] : null;
 
       const scoreForColumn = (colId: number) => {
         const thisColumn = allColumns.find((c) => c.id === colId);
@@ -437,7 +437,7 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
       return slugInput.map(findOne);
     }
     const ret = findOne(slugInput);
-    if (ret && !slugInput.includes("*")) return ret;
+    if (!slugInput.includes("*")) return ret;
     if (Array.isArray(ret)) return ret;
     return [ret];
   }) as ImportFunction;
@@ -737,23 +737,10 @@ export function evaluateForStudent(params: {
   if (trimmedPrefix) {
     try {
       const parsedPrefix = localMath.parse(trimmedPrefix);
-      let prefixUsesDependencyLookup = false;
-      parsedPrefix.traverse((node) => {
-        if (node.type === "FunctionNode") {
-          const fnName = (node as FunctionNode).fn.name;
-          if (fnName === "gradebook_columns" || fnName === "assignments") {
-            prefixUsesDependencyLookup = true;
-          }
-        }
-      });
-      if (prefixUsesDependencyLookup) {
-        evalError =
-          "Gradebook expression prefix error: dependency lookups (gradebook_columns/assignments) are not supported in expression_prefix.";
-      } else {
-        const prefixResult = unwrapResultSet(parsedPrefix.evaluate(baseScope));
-        if (prefixResult !== undefined) {
-          prefixLastVisibleValue = prefixResult;
-        }
+      const transformedPrefix = injectContextArg(parsedPrefix);
+      const prefixResult = unwrapResultSet(transformedPrefix.evaluate(baseScope));
+      if (prefixResult !== undefined) {
+        prefixLastVisibleValue = prefixResult;
       }
     } catch (prefixErr) {
       evalError = `Gradebook expression prefix error: ${getUserFacingErrorMessage(prefixErr)}`;

@@ -92,10 +92,12 @@ const mockController = {
   }
 };
 
+let mockExpressionPrefix = "";
+
 jest.mock("@/hooks/useGradebook", () => ({
   useGradebookController: () => mockController,
   useGradebookColumns: () => COLUMNS,
-  useGradebookExpressionPrefix: () => ""
+  useGradebookExpressionPrefix: () => mockExpressionPrefix
 }));
 
 jest.mock("@/hooks/useCourseController", () => ({
@@ -127,6 +129,10 @@ function renderBuilder(props: {
 }
 
 describe("ExpressionBuilder UI validation (H-5 & GH #841)", () => {
+  beforeEach(() => {
+    mockExpressionPrefix = "";
+  });
+
   it("flags sum(5) and blocks Save even in the collapsed modal (#841)", async () => {
     let latestValidation: ValidationResult | null = null;
     renderBuilder({
@@ -212,5 +218,24 @@ describe("ExpressionBuilder UI validation (H-5 & GH #841)", () => {
     expect(screen.getByTestId("expression-builder-result-badges")).toHaveTextContent(/Score\s*17\.75/);
     // 17.75 / 20 = 88.75% -> B+
     expect(screen.getByTestId("expression-builder-rendered-badge")).toHaveTextContent(/Rendered\s*B\+/);
+  });
+
+  it("does not block Save in collapsed mode when expression_prefix defines helpers using drop_lowest/mean", async () => {
+    mockExpressionPrefix = "hw_avg(c) = mean(drop_lowest(c, 1))";
+    let latestValidation: ValidationResult | null = null;
+    renderBuilder({
+      expression: 'hw_avg(gradebook_columns("qa-quiz-*"))',
+      isExpanded: false,
+      onValidationChange: (v) => {
+        latestValidation = v;
+      }
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("expression-ok-syntax")).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("expression-eval-error")).not.toBeInTheDocument();
+    expect(shouldBlockSave(latestValidation, 'hw_avg(gradebook_columns("qa-quiz-*"))')).toBe(false);
+    expect(latestValidation?.evaluation?.rawResult).toBeCloseTo(88.75, 5);
   });
 });

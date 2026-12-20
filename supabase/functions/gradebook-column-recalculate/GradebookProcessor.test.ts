@@ -33,7 +33,7 @@ type MockGcs = {
   is_excused: boolean;
   is_droppable: boolean;
   released: boolean;
-  incomplete_values: unknown | null;
+  incomplete_values: Database["public"]["Tables"]["gradebook_column_students"]["Row"]["incomplete_values"];
 };
 
 function createMockSupabase(columns: MockColumn[], gcsRows: MockGcs[]): SupabaseClient<Database> {

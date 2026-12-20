@@ -289,4 +289,83 @@ describe("OverrideScoreForm — clearing stale score_override_note (H-4)", () =>
       );
     });
   });
+
+  it("allows saving a new staff note on an auto-calculated column without setting a score override", async () => {
+    renderForm({
+      cell: makeCell({
+        id: 715,
+        score: 15,
+        score_override: null,
+        score_override_note: null,
+        is_excused: false
+      }),
+      isAutoCalculated: true,
+      showWarning: true
+    });
+
+    fireEvent.change(screen.getByLabelText("Note"), { target: { value: "Medical excuse" } });
+    fireEvent.click(screen.getByRole("button", { name: "Override" }));
+
+    await waitFor(() => {
+      expect(mockUpdateGradebookColumnStudent).toHaveBeenCalledWith(
+        715,
+        expect.objectContaining({
+          score_override: null,
+          score_override_note: "Medical excuse"
+        })
+      );
+    });
+  });
+
+  it("preserves an existing standalone staff note when saving without an override on an auto-calculated column", async () => {
+    renderForm({
+      cell: makeCell({
+        id: 716,
+        score: 15,
+        score_override: null,
+        score_override_note: "Medical excuse",
+        is_excused: true,
+        is_droppable: true
+      }),
+      isAutoCalculated: true,
+      showWarning: true
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Override" }));
+
+    await waitFor(() => {
+      expect(mockUpdateGradebookColumnStudent).toHaveBeenCalledWith(
+        716,
+        expect.objectContaining({
+          score_override: null,
+          score_override_note: "Medical excuse"
+        })
+      );
+    });
+  });
+
+  it("clears a stale converted-to-0 note on an auto-calculated column when saving with no override", async () => {
+    renderForm({
+      cell: makeCell({
+        id: 717,
+        score: 15,
+        score_override: null,
+        score_override_note: "Missing value converted to 0"
+      }),
+      isAutoCalculated: true,
+      showWarning: true
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Override" }));
+
+    await waitFor(() => {
+      expect(mockUpdateGradebookColumnStudent).toHaveBeenCalledWith(
+        717,
+        expect.objectContaining({
+          score_override: null,
+          score_override_note: null
+        })
+      );
+    });
+  });
 });

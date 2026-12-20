@@ -108,23 +108,29 @@ export function OverrideScoreForm({
       values.score !== undefined ? (values.is_missing && !forceMissingOff ? null : normalizedScore) : undefined;
 
     if (isAutoCalculated) {
-      if (!hasActualOverride) {
-        // Clearing score_override leaves no override, so clear any override note too.
-        updatePayload.score_override_note = null;
-      } else {
-        const trimmedNote = typeof values.score_override_note === "string" ? values.score_override_note.trim() : "";
-        if (dirtyFields.score_override_note) {
-          updatePayload.score_override_note = trimmedNote.length > 0 ? trimmedNote : null;
-        } else if (
-          trimmedNote === CONVERT_MISSING_TO_ZERO_NOTE &&
-          (dirtyFields.score_override || normalizedOverride !== 0)
-        ) {
-          // Drop the auto-generated Convert Missing to 0 note when replacing the 0 override
-          // unless the staff member explicitly edited the note.
+      const trimmedNote = typeof values.score_override_note === "string" ? values.score_override_note.trim() : "";
+      const hadExistingOverride =
+        studentGradebookColumn.score_override !== null && studentGradebookColumn.score_override !== undefined;
+      if (dirtyFields.score_override_note) {
+        updatePayload.score_override_note = trimmedNote.length > 0 ? trimmedNote : null;
+      } else if (!hasActualOverride) {
+        if (hadExistingOverride || trimmedNote === CONVERT_MISSING_TO_ZERO_NOTE) {
+          // Clearing an existing override (or saving with a stale Convert Missing to 0 note
+          // and no override) clears the note unless staff explicitly edited it.
           updatePayload.score_override_note = null;
         } else {
+          // Preserve a standalone staff note (e.g. on an excused cell with no score override).
           updatePayload.score_override_note = trimmedNote.length > 0 ? trimmedNote : null;
         }
+      } else if (
+        trimmedNote === CONVERT_MISSING_TO_ZERO_NOTE &&
+        (dirtyFields.score_override || normalizedOverride !== 0)
+      ) {
+        // Drop the auto-generated Convert Missing to 0 note when replacing the 0 override
+        // unless the staff member explicitly edited the note.
+        updatePayload.score_override_note = null;
+      } else {
+        updatePayload.score_override_note = trimmedNote.length > 0 ? trimmedNote : null;
       }
     } else {
       // Manual columns have no override note input; clear any stale note (including a concurrent
