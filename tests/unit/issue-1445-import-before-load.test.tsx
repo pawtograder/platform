@@ -38,12 +38,25 @@ const QUESTION_WITH_ANSWER_KEY = {
   grading_tolerance: null
 };
 
+const TEMPLATE_PAGE = {
+  id: 101,
+  page_number: 1,
+  image_path: "classes/1/exams/3/template/page-1.png",
+  width: 850,
+  height: 1100
+};
+
 jest.mock("@/utils/supabase/client", () => ({
   createClient: () => ({
     storage: { from: () => ({ createSignedUrl: async () => ({ data: null, error: null }) }) },
     rpc: async () => ({ data: null, error: null }),
     from: (table: string) => {
-      const rows = table === "exam_questions" ? [QUESTION_WITH_ANSWER_KEY] : [];
+      const rows =
+        table === "exam_questions"
+          ? [QUESTION_WITH_ANSWER_KEY]
+          : table === "exam_template_pages"
+            ? [TEMPLATE_PAGE]
+            : [];
       // Every builder method returns the thenable itself, so any chain of .select/.eq/.order
       // the editor uses resolves to the same payload.
       const result: Record<string, unknown> = { data: rows, error: null, count: 0 };
@@ -84,7 +97,8 @@ jest.mock("@/lib/exam/examExtraction", () => {
       error: null,
       created_at: new Date().toISOString(),
       started_at: new Date().toISOString(),
-      finished_at: new Date().toISOString()
+      finished_at: new Date().toISOString(),
+      template_page_ids: [101]
     })
   };
 });

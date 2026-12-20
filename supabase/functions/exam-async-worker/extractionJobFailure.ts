@@ -4,7 +4,48 @@ import type { ExamAsyncEnvelope } from "../_shared/ExamAsyncTypes.ts";
 
 export const EXTRACTION_JOBS = "exam_template_extraction_jobs";
 
+export const TEMPLATE_REPLACED_ERROR =
+  "The exam template was replaced while Auto-extract was running. Run Auto-extract again.";
+
 type Admin = SupabaseClient<Database>;
+
+/**
+ * Exact match between the template page ids recorded when an extraction job was queued and the
+ * exam's current `exam_template_pages` ids (ordered by `page_number, id`). Empty or null expected
+ * arrays never match, so a legacy or unpinned job cannot write results onto a replaced template
+ * (#1474).
+ */
+export function sameTemplatePageIds(
+  expected: readonly number[] | null | undefined,
+  actual: readonly number[]
+): boolean {
+  if (!expected || expected.length === 0 || expected.length !== actual.length) return false;
+  return expected.every((id, i) => Number(id) === Number(actual[i]));
+}
+
+/**
+ * Re-reads `exam_template_pages` for `examId` and checks whether its ordered id list still matches
+ * `expectedPageIds`. Throws on query error so the caller can release and retry rather than
+ * misclassifying a transient DB error as a template replacement.
+ */
+export async function currentTemplateMatchesJob(
+  admin: Admin,
+  examId: number,
+  expectedPageIds: readonly number[] | null | undefined
+): Promise<boolean> {
+  if (!expectedPageIds || expectedPageIds.length === 0) return false;
+  const { data, error } = await admin
+    .from("exam_template_pages")
+    .select("id")
+    .eq("exam_id", examId)
+    .order("page_number", { ascending: true })
+    .order("id", { ascending: true });
+  if (error) throw new Error(`verify template pages for exam ${examId} failed: ${error.message}`);
+  return sameTemplatePageIds(
+    expectedPageIds,
+    (data ?? []).map((row) => row.id)
+  );
+}
 
 /**
  * Record a give-up on the extraction job row (#1445).

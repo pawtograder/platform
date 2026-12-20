@@ -30,6 +30,7 @@ function job(over: Partial<ExtractionJob>): ExtractionJob {
     error: null,
     created_at: "2026-12-01T00:00:00Z",
     started_at: null,
+    template_page_ids: [10, 11],
     ...over
   };
 }

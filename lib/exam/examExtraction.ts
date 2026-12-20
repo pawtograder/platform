@@ -20,9 +20,48 @@ export type ExtractionJob = {
   error: string | null;
   created_at: string;
   started_at: string | null;
+  template_page_ids: number[] | null;
 };
 
-const JOB_COLUMNS = "id, exam_id, status, groups_total, groups_done, result, error, created_at, started_at";
+const JOB_COLUMNS =
+  "id, exam_id, status, groups_total, groups_done, result, error, created_at, started_at, template_page_ids";
+
+/**
+ * Canonical template identity matching `enqueue_exam_template_extraction` (`order by page_number, id`).
+ * Replacing a template deletes and reinserts `exam_template_pages` rows with new identity ids, so
+ * two templates never share the same ordered id list (#1474).
+ */
+export function templatePageIdsOf(pages: ReadonlyArray<{ id: number; page_number: number }>): number[] {
+  return [...pages]
+    .sort((a, b) => a.page_number - b.page_number || Number(a.id) - Number(b.id))
+    .map((p) => Number(p.id));
+}
+
+/**
+ * Whether an extraction job was drawn from `templatePageIds`. Returns false for empty templates
+ * and for legacy/unpinned jobs (`template_page_ids == null`) so an old result can never be offered
+ * or imported onto a replaced template (#1474).
+ */
+export function jobMatchesTemplate(
+  job: Pick<ExtractionJob, "template_page_ids">,
+  templatePageIds: readonly number[]
+): boolean {
+  if (templatePageIds.length === 0) return false;
+  if (!Array.isArray(job.template_page_ids) || job.template_page_ids.length !== templatePageIds.length) return false;
+  return job.template_page_ids.every((id, i) => Number(id) === Number(templatePageIds[i]));
+}
+
+/**
+ * Guard a job state update against out-of-order regressions (#1475). Terminal states (`succeeded`
+ * and `failed`) are immutable in the database, so a stale live response for the same job must
+ * never overwrite a terminal state.
+ */
+export function mergeExtractionJobUpdate(prev: ExtractionJob | null, next: ExtractionJob): ExtractionJob {
+  if (prev && prev.id === next.id && !isLive(prev) && isLive(next)) {
+    return prev;
+  }
+  return next;
+}
 
 /** A job that has not finished. `succeeded` and `failed` are the only terminal states. */
 export function isLive(job: Pick<ExtractionJob, "status">): boolean {
@@ -119,21 +158,37 @@ export async function fetchExtractionJob(
 }
 
 /**
- * The newest job for this exam, whatever its state. Used when the editor opens: a run started in
- * another tab, or before a reload, should still be visible, and a run that finished while the tab
- * was closed should still be importable.
+ * The newest job for this exam's current template, whatever its state (#1445, #1474). Used when
+ * the editor opens: a run started in another tab, or before a reload, should still be visible, and
+ * a run that finished while the tab was closed should still be importable -- unless the template
+ * has been replaced since that job was queued, in which case its coordinates belong to old pages
+ * and it is ignored.
  */
 export async function latestExtractionJob(
   supabase: SupabaseClient<Database>,
   examId: number
 ): Promise<ExtractionJob | null> {
-  const { data, error } = await supabase
-    .from("exam_template_extraction_jobs")
-    .select(JOB_COLUMNS)
-    .eq("exam_id", examId)
-    .order("created_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  if (error) throw new Error(error.message);
-  return (data as ExtractionJob | null) ?? null;
+  const [pagesRes, jobRes] = await Promise.all([
+    supabase
+      .from("exam_template_pages")
+      .select("id, page_number")
+      .eq("exam_id", examId)
+      .order("page_number", { ascending: true })
+      .order("id", { ascending: true }),
+    supabase
+      .from("exam_template_extraction_jobs")
+      .select(JOB_COLUMNS)
+      .eq("exam_id", examId)
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .limit(1)
+      .maybeSingle()
+  ]);
+  if (pagesRes.error) throw new Error(pagesRes.error.message);
+  if (jobRes.error) throw new Error(jobRes.error.message);
+  const job = (jobRes.data as ExtractionJob | null) ?? null;
+  if (!job) return null;
+  const currentTemplatePageIds = templatePageIdsOf((pagesRes.data ?? []) as Array<{ id: number; page_number: number }>);
+  if (!jobMatchesTemplate(job, currentTemplatePageIds)) return null;
+  return job;
 }

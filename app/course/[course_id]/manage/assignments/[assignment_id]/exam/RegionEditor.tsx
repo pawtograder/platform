@@ -6,9 +6,12 @@ import {
   fetchExtractionJob,
   isLive,
   isStale,
+  jobMatchesTemplate,
   latestExtractionJob,
+  mergeExtractionJobUpdate,
   progressLabel,
   startTemplateExtraction,
+  templatePageIdsOf,
   type ExtractionJob
 } from "@/lib/exam/examExtraction";
 import { rubricBuildErrorMessage, saveExamStructure } from "@/lib/exam/examClient";
@@ -25,7 +28,7 @@ import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 type NormRect = { x: number; y: number; width: number; height: number };
-type TemplatePage = { page_number: number; image_path: string; width: number; height: number };
+type TemplatePage = { id: number; page_number: number; image_path: string; width: number; height: number };
 
 type EditorQuestion = {
   // Persisted exam_questions.id (null = new). Sent back on save so exam_upsert_questions_and_regions
@@ -151,18 +154,25 @@ export default function RegionEditor({
   // separate from "loading" because a load that threw never lands, so waiting would hang the
   // editor: the controls stay shut and the alert below says why.
   const [structureLoad, setStructureLoad] = useState<"loading" | "ready" | "failed">("loading");
+  // Ordered exam_template_pages.id values for the template currently loaded in this editor (#1474).
+  // Null while the initial load for this exam has not landed yet.
+  const [loadedTemplatePageIds, setLoadedTemplatePageIds] = useState<number[] | null>(null);
+  const loadedTemplateRef = useRef<{ examId: number; pageIds: number[] } | null>(null);
 
   // load template pages + existing questions/regions
   useEffect(() => {
     const supabase = createClient();
+    let cancelled = false;
     setStructureLoad("loading");
     async function load() {
       const { data: pageRows, error: pageErr } = await supabase
         .from("exam_template_pages")
-        .select("page_number, image_path, width, height")
+        .select("id, page_number, image_path, width, height")
         .eq("exam_id", examId)
-        .order("page_number");
+        .order("page_number")
+        .order("id");
       if (pageErr) throw pageErr;
+      if (cancelled) return;
       const ps = (pageRows ?? []) as TemplatePage[];
       const next: Record<number, string> = {};
       for (const p of ps) {
@@ -170,6 +180,7 @@ export default function RegionEditor({
           .from("exam-templates")
           .createSignedUrl(p.image_path, 60 * 60 * 12);
         if (signErr) throw signErr;
+        if (cancelled) return;
         if (signed?.signedUrl) next[p.page_number] = signed.signedUrl;
       }
 
@@ -182,6 +193,7 @@ export default function RegionEditor({
         .order("level")
         .order("ordinal");
       if (qErr) throw qErr;
+      if (cancelled) return;
       const idToClient = new Map<number, string>();
       const qs: EditorQuestion[] = (qRows ?? []).map((q) => {
         const cid = uid();
@@ -212,6 +224,7 @@ export default function RegionEditor({
         .select("exam_question_id, kind, page_number, x, y, width, height")
         .eq("exam_id", examId);
       if (rErr) throw rErr;
+      if (cancelled) return;
       const rs: EditorRegion[] = (rRows ?? []).map((r) => ({
         client_id: uid(),
         question_client_id: r.exam_question_id != null ? (idToClient.get(r.exam_question_id) ?? null) : null,
@@ -223,7 +236,10 @@ export default function RegionEditor({
         height: Number(r.height)
       }));
 
-      // only hydrate state once every query succeeded
+      // only hydrate state once every query succeeded and this load is still current (#1475)
+      const nextTemplatePageIds = templatePageIdsOf(ps);
+      loadedTemplateRef.current = { examId, pageIds: nextTemplatePageIds };
+      setLoadedTemplatePageIds(nextTemplatePageIds);
       setPages(ps);
       setUrls(next);
       setQuestions(qs);
@@ -232,12 +248,16 @@ export default function RegionEditor({
       setStructureLoad("ready");
     }
     load().catch((e) => {
+      if (cancelled) return;
       setStructureLoad("failed");
       toaster.error({
         title: "Failed to load exam structure",
         description: getUserFacingErrorMessage(e, { role: errorRole })
       });
     });
+    return () => {
+      cancelled = true;
+    };
   }, [examId, reloadKey, errorRole]);
 
   // Whether the rubric still matches the SAVED questions (#1190). Only while there are no submissions:
@@ -565,6 +585,10 @@ export default function RegionEditor({
   }, []);
 
   const [extractJob, setExtractJob] = useState<ExtractionJob | null>(null);
+  // Job id returned by startTemplateExtraction while waiting for the first status read (or
+  // retrying after a transient read failure). Stored before reading so a failed read keeps polling
+  // the running job instead of reporting "Auto-extract failed" (#1475).
+  const [pendingJobId, setPendingJobId] = useState<number | null>(null);
   const [extractStarting, setExtractStarting] = useState(false);
   // Jobs whose result this editor has already put on screen. A succeeded job stays succeeded, and
   // the poll below keeps reading it, so without this the instructor's edits would be wiped by a
@@ -576,15 +600,65 @@ export default function RegionEditor({
   // A run that this editor found already succeeded, or watched succeed. Offered, never applied.
   const [recoveredJob, setRecoveredJob] = useState<ExtractionJob | null>(null);
 
+  // The job id currently tracked by this editor (including while pending its first status read),
+  // so a slow mount lookup or an earlier job's poll cannot overwrite it (#1475).
+  const activeJobIdRef = useRef<number | null>(null);
+  // Monotonic sequence tagging every fetchExtractionJob read. Older responses arriving out of
+  // order are dropped, while subsequent ticks still fire so a hung read never stalls polling (#1475).
+  const pollSeqRef = useRef(0);
+  const latestAppliedPollSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const matchesLoadedTemplate = useCallback(
+    (job: Pick<ExtractionJob, "template_page_ids">): boolean =>
+      loadedTemplatePageIds !== null && jobMatchesTemplate(job, loadedTemplatePageIds),
+    [loadedTemplatePageIds]
+  );
+
+  // Drop any extraction state that no longer belongs to the loaded template pages (for example,
+  // when another tab replaced the template and this editor reloaded) (#1474).
+  useEffect(() => {
+    if (loadedTemplatePageIds === null) return;
+    if (extractJob && !jobMatchesTemplate(extractJob, loadedTemplatePageIds)) {
+      if (activeJobIdRef.current === extractJob.id) activeJobIdRef.current = null;
+      setPendingJobId((cur) => (cur === extractJob.id ? null : cur));
+      setExtractJob(null);
+    }
+    if (recoveredJob && !jobMatchesTemplate(recoveredJob, loadedTemplatePageIds)) {
+      setRecoveredJob(null);
+    }
+  }, [loadedTemplatePageIds, extractJob, recoveredJob]);
+
   // Pick up a run that is already going, or one that finished while this tab was closed (#1445).
   // Reopening the editor mid-run has to show the run, not an idle button that would start a
   // second one.
   useEffect(() => {
     let cancelled = false;
+    activeJobIdRef.current = null;
+    setExtractJob(null);
+    setPendingJobId(null);
+    setRecoveredJob(null);
+    if (loadedTemplateRef.current?.examId !== examId) {
+      loadedTemplateRef.current = null;
+      setLoadedTemplatePageIds(null);
+    }
     void (async () => {
       try {
         const job = await latestExtractionJob(createClient(), examId);
         if (cancelled || !job) return;
+        const loaded = loadedTemplateRef.current;
+        if (loaded && loaded.examId === examId && !jobMatchesTemplate(job, loaded.pageIds)) return;
+        // A lookup that started before the instructor pressed Auto-extract can land after it. The
+        // job they just started (even if its first status read is still pending or failed) is the
+        // one to follow, and must not be overwritten or marked discovered (#1475).
+        if (activeJobIdRef.current !== null) return;
+        activeJobIdRef.current = job.id;
         // A run this editor did not start is NOT imported on its own, whether it had already
         // finished or is still going and will finish under the poll below. importProposal replaces
         // the whole tree with proposed questions carrying correct_answer: null, and the save path
@@ -598,9 +672,7 @@ export default function RegionEditor({
         discoveredJobs.current.add(job.id);
         if (plan.suppressAutoImport) importedJobs.current.add(job.id);
         if (plan.offerNow) setRecoveredJob(job);
-        // A lookup that started before the instructor pressed Auto-extract can land after it. The
-        // job they just started is the one to follow.
-        setExtractJob((prev) => prev ?? job);
+        setExtractJob(job);
       } catch {
         // An editor that cannot read the job list still works by hand; don't block it on this.
       }
@@ -610,17 +682,39 @@ export default function RegionEditor({
     };
   }, [examId]);
 
-  // Poll while a job is live. Polling rather than realtime: this table is staff-only and a run is
-  // minutes long, so a 2s poll costs little and has none of the reconnect edge cases.
+  const pollingJobId = pendingJobId ?? (extractJob && isLive(extractJob) ? extractJob.id : null);
+
+  // Poll while a job is live or waiting for its first status read (#1445, #1475). Polling rather
+  // than realtime: this table is staff-only and a run is minutes long, so a 2s poll costs little
+  // and has none of the reconnect edge cases. Keyed on pollingJobId (not extractJob) so progress
+  // updates keep the cadence steady, and each tick carries a sequence number so a slow read never
+  // overwrites a newer response while still letting later ticks run if one hangs.
   useEffect(() => {
-    if (!extractJob || !isLive(extractJob)) return;
-    const jobId = extractJob.id;
+    if (pollingJobId === null) return;
+    const jobId = pollingJobId;
     let stopped = false;
     const timer = setInterval(() => {
+      const seq = ++pollSeqRef.current;
       void (async () => {
         try {
           const fresh = await fetchExtractionJob(createClient(), jobId);
-          if (!stopped && fresh) setExtractJob(fresh);
+          if (stopped || !fresh) return;
+          if (activeJobIdRef.current !== jobId) return;
+          if (seq < latestAppliedPollSeqRef.current) return;
+          const loaded = loadedTemplateRef.current;
+          if (loaded && loaded.examId === examId && !jobMatchesTemplate(fresh, loaded.pageIds)) {
+            latestAppliedPollSeqRef.current = seq;
+            setPendingJobId((cur) => (cur === jobId ? null : cur));
+            setExtractJob((prev) => (prev?.id === jobId ? null : prev));
+            if (activeJobIdRef.current === jobId) activeJobIdRef.current = null;
+            return;
+          }
+          latestAppliedPollSeqRef.current = seq;
+          setPendingJobId((cur) => (cur === jobId ? null : cur));
+          setExtractJob((prev) => {
+            if (prev && prev.id !== fresh.id && activeJobIdRef.current !== fresh.id) return prev;
+            return mergeExtractionJobUpdate(prev, fresh);
+          });
         } catch {
           // A failed poll is not a failed job. Keep the interval and try again.
         }
@@ -630,7 +724,7 @@ export default function RegionEditor({
       stopped = true;
       clearInterval(timer);
     };
-  }, [extractJob]);
+  }, [pollingJobId, examId]);
 
   // Import once, when a job turns succeeded.
   //
@@ -652,10 +746,11 @@ export default function RegionEditor({
     if (!extractJob || extractJob.status !== "succeeded" || !extractJob.result) return;
     if (saving) return;
     if (!structureReady) return;
+    if (!matchesLoadedTemplate(extractJob)) return;
     if (importedJobs.current.has(extractJob.id)) return;
     importedJobs.current.add(extractJob.id);
     importProposal(extractJob.result);
-  }, [extractJob, saving, structureReady, importProposal]);
+  }, [extractJob, saving, structureReady, matchesLoadedTemplate, importProposal]);
 
   // A discovered run that finishes while the editor is open is offered, not applied. The effect
   // above already skips it, because the mount lookup recorded it in importedJobs; this is what
@@ -664,8 +759,9 @@ export default function RegionEditor({
   useEffect(() => {
     if (!extractJob || extractJob.status !== "succeeded" || !extractJob.result) return;
     if (!discoveredJobs.current.has(extractJob.id)) return;
+    if (loadedTemplatePageIds !== null && !jobMatchesTemplate(extractJob, loadedTemplatePageIds)) return;
     setRecoveredJob((prev) => prev ?? extractJob);
-  }, [extractJob]);
+  }, [extractJob, loadedTemplatePageIds]);
 
   // Import a run the editor found rather than started. Separate from the import effect above so it
   // goes through confirmReplacesAnswerKey, exactly as pressing Auto-extract does.
@@ -681,40 +777,90 @@ export default function RegionEditor({
     // imported over a tree that is the saved one. The automatic import effect above already waits
     // on `saving`; this is the same window reached by clicking rather than by a run finishing.
     if (saving) return;
+    if (!matchesLoadedTemplate(recoveredJob)) {
+      setRecoveredJob(null);
+      return;
+    }
     if (!confirmReplacesAnswerKey()) return;
     importProposal(recoveredJob.result);
     setRecoveredJob(null);
-  }, [recoveredJob, structureReady, saving, confirmReplacesAnswerKey, importProposal]);
+  }, [recoveredJob, structureReady, saving, matchesLoadedTemplate, confirmReplacesAnswerKey, importProposal]);
 
   const autoExtract = useCallback(async () => {
     if (!structureReady) return;
     if (!confirmReplacesAnswerKey()) return;
     setRecoveredJob(null);
     setExtractStarting(true);
+    const supabase = createClient();
+    let jobId: number;
     try {
-      const supabase = createClient();
-      const jobId = await startTemplateExtraction(supabase, examId);
-      // The instructor has just confirmed, so this run may apply itself even if the mount lookup
-      // had already found it. The RPC hands back a live run rather than starting a second one, so
-      // pressing the button on a stale-looking run returns the id this editor is already watching.
-      discoveredJobs.current.delete(jobId);
-      importedJobs.current.delete(jobId);
+      jobId = await startTemplateExtraction(supabase, examId);
+    } catch (e) {
+      if (mountedRef.current) {
+        toaster.error({ title: "Auto-extract failed", description: getUserFacingErrorMessage(e, { role: errorRole }) });
+        setExtractStarting(false);
+      }
+      return;
+    }
+
+    if (!mountedRef.current) return;
+
+    // The instructor has just confirmed, so this run may apply itself even if the mount lookup
+    // had already found it. The RPC hands back a live run rather than starting a second one, so
+    // pressing the button on a stale-looking run returns the id this editor is already watching.
+    // Store the returned id before reading its status so a transient read failure does not report
+    // "Auto-extract failed" or abandon the running job (#1475).
+    discoveredJobs.current.delete(jobId);
+    importedJobs.current.delete(jobId);
+    activeJobIdRef.current = jobId;
+    const seq = ++pollSeqRef.current;
+    setPendingJobId(jobId);
+    setExtractJob((prev) => (prev?.id === jobId ? prev : null));
+
+    try {
       const job = await fetchExtractionJob(supabase, jobId);
-      if (job) {
+      if (!mountedRef.current || activeJobIdRef.current !== jobId) return;
+      if (job && seq >= latestAppliedPollSeqRef.current) {
+        const loaded = loadedTemplateRef.current;
+        if (loaded && loaded.examId === examId && !jobMatchesTemplate(job, loaded.pageIds)) {
+          setPendingJobId((cur) => (cur === jobId ? null : cur));
+          setExtractJob((prev) => (prev?.id === jobId ? null : prev));
+          activeJobIdRef.current = null;
+          toaster.error({
+            title: "Template changed",
+            description: "The exam template was replaced. Reload the page to run Auto-extract on the current template."
+          });
+          return;
+        }
+        latestAppliedPollSeqRef.current = seq;
+        setPendingJobId((cur) => (cur === jobId ? null : cur));
         // A job that already succeeded (the RPC handed back a finished run from another tab) is
         // imported by the effect above, which is why this only sets state.
-        setExtractJob(job);
+        setExtractJob((prev) => mergeExtractionJobUpdate(prev, job));
         if (isLive(job)) {
           toaster.info({
             title: "Auto-extract started",
             description: "Reading the template. You can leave this page; the result is kept."
           });
         }
+      } else if (!job) {
+        toaster.info({
+          title: "Auto-extract started",
+          description: "Reading the template. You can leave this page; the result is kept."
+        });
       }
-    } catch (e) {
-      toaster.error({ title: "Auto-extract failed", description: getUserFacingErrorMessage(e, { role: errorRole }) });
+    } catch {
+      // startTemplateExtraction already succeeded, so the job is queued/running on the server.
+      // Keep pendingJobId set so the poll effect retries the status read for this id instead of
+      // misreporting a failed extraction (#1475).
+      if (mountedRef.current && activeJobIdRef.current === jobId) {
+        toaster.info({
+          title: "Auto-extract started",
+          description: "Reading the template. Checking status again shortly; you can leave this page."
+        });
+      }
     } finally {
-      setExtractStarting(false);
+      if (mountedRef.current) setExtractStarting(false);
     }
   }, [examId, structureReady, confirmReplacesAnswerKey, errorRole]);
 
@@ -745,6 +891,15 @@ export default function RegionEditor({
     }
   }, [examId, gradingRubricId, dirty]);
 
+  const visibleExtractJob =
+    extractJob && (loadedTemplatePageIds === null || jobMatchesTemplate(extractJob, loadedTemplatePageIds))
+      ? extractJob
+      : null;
+  const visibleRecoveredJob =
+    recoveredJob && (loadedTemplatePageIds === null || jobMatchesTemplate(recoveredJob, loadedTemplatePageIds))
+      ? recoveredJob
+      : null;
+
   return (
     <VStack align="stretch" gap={4}>
       <HStack>
@@ -756,7 +911,11 @@ export default function RegionEditor({
           variant="outline"
           onClick={autoExtract}
           loading={extractStarting}
-          disabled={!structureReady || (!!extractJob && isLive(extractJob) && !isStale(extractJob))}
+          disabled={
+            !structureReady ||
+            (pendingJobId !== null && !visibleExtractJob) ||
+            (!!visibleExtractJob && isLive(visibleExtractJob) && !isStale(visibleExtractJob))
+          }
         >
           Auto-extract (Gemini)
         </Button>
@@ -770,19 +929,24 @@ export default function RegionEditor({
           answer keys they would replace. Reload the page to try again.
         </Alert>
       )}
-      {extractJob && isLive(extractJob) && !isStale(extractJob) && (
+      {!visibleExtractJob && pendingJobId !== null && (
         <Alert status="info" role="status" title="Auto-extract is running">
-          {progressLabel(extractJob)} This keeps going if you close the page. Unless you started this run here, the
-          finished result is offered rather than imported, so it cannot overwrite anything you have saved since.
+          Checking extraction status… This keeps going if you close the page.
         </Alert>
       )}
-      {extractJob && isStale(extractJob) && (
+      {visibleExtractJob && isLive(visibleExtractJob) && !isStale(visibleExtractJob) && (
+        <Alert status="info" role="status" title="Auto-extract is running">
+          {progressLabel(visibleExtractJob)} This keeps going if you close the page. Unless you started this run here,
+          the finished result is offered rather than imported, so it cannot overwrite anything you have saved since.
+        </Alert>
+      )}
+      {visibleExtractJob && isStale(visibleExtractJob) && (
         <Alert status="warning" role="status" title="Auto-extract stopped responding">
           The run has shown no progress for ten minutes, so nothing is working on it any more. Press Auto-extract to
           close it out and start again.
         </Alert>
       )}
-      {recoveredJob && (
+      {visibleRecoveredJob && (
         <Alert status="info" role="status" title="An Auto-extract run finished">
           <VStack align="start" gap={2}>
             <Text>
@@ -795,9 +959,9 @@ export default function RegionEditor({
           </VStack>
         </Alert>
       )}
-      {extractJob?.status === "failed" && (
+      {visibleExtractJob?.status === "failed" && (
         <Alert status="error" role="alert" title="Auto-extract failed">
-          {extractJob.error ?? "Nothing was imported. Try again, or draw the regions by hand."}
+          {visibleExtractJob.error ?? "Nothing was imported. Try again, or draw the regions by hand."}
         </Alert>
       )}
       {rubricOutOfDate && (

@@ -27,7 +27,14 @@ import { mapRectToScan, wordsToTemplate } from "../_shared/examRegistration.ts";
 import { alignBatch, loadTemplates, ocrWords, requireAligned, toOcrData } from "./pageAlignment.ts";
 import { downloadImage, downloadImageCached } from "./storage.ts";
 import { holdLease, type Lease } from "../_shared/examWorkerLease.ts";
-import { EXTRACTION_JOBS, failExtractionJobOnGiveUp, releaseExtractionJob } from "./extractionJobFailure.ts";
+import {
+  currentTemplateMatchesJob,
+  EXTRACTION_JOBS,
+  failExtractionJobOnGiveUp,
+  releaseExtractionJob,
+  sameTemplatePageIds,
+  TEMPLATE_REPLACED_ERROR
+} from "./extractionJobFailure.ts";
 
 declare const EdgeRuntime: { waitUntil(promise: Promise<unknown>): void };
 
@@ -969,10 +976,10 @@ async function finalize(admin: Admin, classId: number, batchId: number, args: Fi
 // ---------------------------------------------------------------------------
 
 /**
- * Auto-extract, moved off the HTTP request (#1445). exam-extract-template ran Gemini inside the
- * request and Kong cut it off at 60s, so the instructor saw a bare 504 instead of the function's
- * own message. The work now lands here, where the dispatcher's retry budget and the dead-letter
- * path already exist, and the result is stored so a closed tab does not lose it.
+ * Auto-extract, moved off the HTTP request (#1445). The old synchronous endpoint ran Gemini inside
+ * the request and Kong cut it off at 60s, so the instructor saw a bare 504 instead of the
+ * function's own message. The work now lands here, where the dispatcher's retry budget and the
+ * dead-letter path already exist, and the result is stored so a closed tab does not lose it.
  */
 async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise<void> {
   const jobId = args.job_id;
@@ -988,7 +995,7 @@ async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise
     .update({ status: "running", started_at: new Date().toISOString() })
     .eq("id", jobId)
     .eq("status", "queued")
-    .select("id, exam_id, class_id")
+    .select("id, exam_id, class_id, template_page_ids")
     .maybeSingle();
   if (claimErr) throw new Error(`claim extraction job ${jobId} failed: ${claimErr.message}`);
   if (!claimed) {
@@ -1023,11 +1030,23 @@ async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise
     if (err) log(`extract_template job=${jobId} could not be released: ${err.message}`);
   };
 
+  const failTerminal = async (errorMessage: string) => {
+    try {
+      await finish({ status: "failed", error: errorMessage });
+    } catch (err) {
+      // The terminal write is the only thing left to do, so a claim held past it helps nobody.
+      // Hand the job back and let the redelivery write the same message.
+      await release();
+      throw err;
+    }
+  };
+
   const { data: pages, error: pagesErr } = await admin
     .from("exam_template_pages")
-    .select("page_number, image_path, width, height")
+    .select("id, page_number, image_path, width, height")
     .eq("exam_id", claimed.exam_id)
-    .order("page_number", { ascending: true });
+    .order("page_number", { ascending: true })
+    .order("id", { ascending: true });
   if (pagesErr) {
     await release();
     throw new Error(`load template pages for exam ${claimed.exam_id} failed: ${pagesErr.message}`);
@@ -1035,14 +1054,18 @@ async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise
   if (!pages || pages.length === 0) {
     // enqueue_exam_template_extraction refuses this, so it means the pages were deleted after the
     // job was queued. Terminal: a retry would read the same empty list.
-    try {
-      await finish({ status: "failed", error: "This exam has no template pages. Upload a template, then try again." });
-    } catch (err) {
-      // The terminal write is the only thing left to do, so a claim held past it helps nobody.
-      // Hand the job back and let the redelivery write the same message.
-      await release();
-      throw err;
-    }
+    await failTerminal("This exam has no template pages. Upload a template, then try again.");
+    return;
+  }
+  if (
+    !sameTemplatePageIds(
+      claimed.template_page_ids,
+      pages.map((p) => p.id)
+    )
+  ) {
+    // Template was replaced before this job started reading it (#1474); fail before calling Gemini.
+    await failTerminal(TEMPLATE_REPLACED_ERROR);
+    log(`extract_template job=${jobId} aborted before download: template pages changed`);
     return;
   }
 
@@ -1062,6 +1085,7 @@ async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise
   // every job until someone fixes the environment.
   const images: PageImage[] = [];
   let provider: ExamVisionProvider;
+  let templateStillMatches = false;
   try {
     for (const p of pages) {
       const { data, error: dlErr } = await admin.storage.from("exam-templates").download(p.image_path);
@@ -1077,14 +1101,24 @@ async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise
         height: p.height ?? 0
       });
     }
+    // uploadTemplatePages deletes exam_template_pages before overwriting storage paths, so if the
+    // page ids still match after every download, none of the bytes above came from a replacement.
+    templateStillMatches = await currentTemplateMatchesJob(admin, claimed.exam_id, claimed.template_page_ids);
     provider = getExamVisionProvider();
   } catch (err) {
     await release();
     throw err;
   }
 
+  if (!templateStillMatches) {
+    await failTerminal(TEMPLATE_REPLACED_ERROR);
+    log(`extract_template job=${jobId} aborted after download: template pages changed`);
+    return;
+  }
+
+  let tree: Awaited<ReturnType<ExamVisionProvider["extractTemplate"]>>;
   try {
-    const tree = await provider.extractTemplate(images, async (progress) => {
+    tree = await provider.extractTemplate(images, async (progress) => {
       await admin
         .from(EXTRACTION_JOBS)
         .update({ groups_done: progress.groupsDone, groups_total: progress.groupsTotal })
@@ -1096,8 +1130,6 @@ async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise
         // backwards. Only a write that raises the count lands.
         .lt("groups_done", progress.groupsDone);
     });
-    await finish({ status: "succeeded", result: tree as unknown as Json, error: null });
-    log(`extract_template job=${jobId} succeeded (${pages.length} page(s))`);
   } catch (err) {
     if (err instanceof TemplateExtractError) {
       // extractTemplate wraps whatever failed a group, so the provider's own error is the cause
@@ -1109,19 +1141,33 @@ async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise
         await release();
         throw cause;
       }
-      try {
-        await finish({ status: "failed", error: err.message });
-      } catch (finishErr) {
-        // Same rule as the no-pages branch above: the terminal write is the only thing left, so a
-        // claim held past a failed one helps nobody. Without this the requeued delivery re-claims
-        // on `status = 'queued'`, finds 'running', archives the retry, and the editor waits out
-        // the ten minute reclaim for a failure we already know the reason for.
-        await release();
-        throw finishErr;
-      }
+      await failTerminal(err.message);
       log(`extract_template job=${jobId} failed: ${err.message}`);
       return;
     }
+    await release();
+    throw err;
+  }
+
+  // Re-check before publishing the result: if the instructor replaced the template while Gemini
+  // was running, fail instead of storing a 'succeeded' result for the old pages (#1474).
+  let stillMatchesAfterExtract: boolean;
+  try {
+    stillMatchesAfterExtract = await currentTemplateMatchesJob(admin, claimed.exam_id, claimed.template_page_ids);
+  } catch (err) {
+    await release();
+    throw err;
+  }
+  if (!stillMatchesAfterExtract) {
+    await failTerminal(TEMPLATE_REPLACED_ERROR);
+    log(`extract_template job=${jobId} aborted after extraction: template pages changed`);
+    return;
+  }
+
+  try {
+    await finish({ status: "succeeded", result: tree as unknown as Json, error: null });
+    log(`extract_template job=${jobId} succeeded (${pages.length} page(s))`);
+  } catch (err) {
     await release();
     throw err;
   }
