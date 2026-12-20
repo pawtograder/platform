@@ -287,7 +287,14 @@ export class OfficeHoursController {
     const run = (async () => {
       try {
         const fileRefs = this.helpRequestFileReferences;
-        await fileRefs.readyPromise.catch(() => {});
+        // Join help_request:<id> before querying so updates emitted while the
+        // channel is connecting cannot slip between the snapshot and subscription.
+        await Promise.all([
+          fileRefs.readyPromise.catch(() => {}),
+          typeof this._officeHoursRealTimeController?.ensureHelpRequestChannelReady === "function"
+            ? this._officeHoursRealTimeController.ensureHelpRequestChannelReady(helpRequestId).catch(() => {})
+            : Promise.resolve()
+        ]);
         if (this._closed) {
           return;
         }

@@ -23,10 +23,13 @@ function makeFakeRealtimeHub() {
   const tableListeners = new Map<string, Set<BroadcastCallback>>();
   const genericListeners = new Set<BroadcastCallback>();
 
+  const ensureChannelReadyMock = jest.fn(async () => {});
+
   return {
     isClosed: false,
     isStaff: false,
     profileId: "student-bob",
+    ensureHelpRequestChannelReady: ensureChannelReadyMock,
     subscribe(_filter: unknown, callback: BroadcastCallback) {
       genericListeners.add(callback);
       return () => {
@@ -369,11 +372,25 @@ describe("OfficeHoursController realtime roster & file-reference sync (#1490, #1
       });
 
       requestedUrls.length = 0;
-      // Two concurrent calls for the same request should deduplicate to a single metadata query + single refetchByIds.
-      await Promise.all([
+      // Two concurrent calls for the same request should await channel readiness first and
+      // deduplicate to a single metadata query + single refetchByIds.
+      let resolveChannel!: () => void;
+      ohRt.ensureHelpRequestChannelReady.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveChannel = resolve;
+          })
+      );
+      const refreshPromise = Promise.all([
         controller.refreshFileReferencesForHelpRequest(200),
         controller.refreshFileReferencesForHelpRequest(200)
       ]);
+      // Metadata query must not fire before help_request:200 channel joins.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(requestedUrls.filter((u) => u.includes("help_request_id=eq.200"))).toHaveLength(0);
+      resolveChannel();
+      await refreshPromise;
+      expect(ohRt.ensureHelpRequestChannelReady).toHaveBeenCalledWith(200);
       expect(fileRefs.rows.filter((r) => r.help_request_id === 200).map((r) => r.id)).toEqual([20]);
       expect(requestedUrls.filter((u) => u.includes("help_request_id=eq.200"))).toHaveLength(1);
       expect(requestedUrls.filter((u) => u.includes("id=in."))).toHaveLength(1);
