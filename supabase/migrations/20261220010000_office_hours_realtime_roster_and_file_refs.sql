@@ -54,6 +54,12 @@ DECLARE
   v_member record;
 BEGIN
   IF NEW.class_id IS NOT NULL AND NEW.profile_id IS NOT NULL THEN
+    -- Serialize concurrent roster additions on the same request so two parallel
+    -- transactions never miss each other when querying existing co-members.
+    PERFORM pg_advisory_xact_lock(
+      hashtextextended('help_request_students:' || NEW.help_request_id::text, 0)
+    );
+
     PERFORM public.safe_broadcast(
       jsonb_build_object(
         'type', 'table_change',
@@ -256,9 +262,23 @@ BEGIN
           AND hrs.id <> v_pair.new_id
           AND hrs.profile_id IS NOT NULL
           AND hrs.profile_id <> v_pair.old_profile_id
+          -- Only consider recipients who were already on old_help_request_id before
+          -- this statement, never a student newly moved into it in the same UPDATE.
+          AND NOT EXISTS (
+            SELECT 1
+            FROM old_rows o_in
+            JOIN new_rows n_in ON n_in.id = o_in.id
+            WHERE n_in.id = hrs.id
+              AND (
+                o_in.help_request_id IS DISTINCT FROM v_pair.old_help_request_id
+                OR o_in.class_id IS DISTINCT FROM v_pair.old_class_id
+                OR o_in.profile_id IS DISTINCT FROM n_in.profile_id
+              )
+          )
       LOOP
         IF v_pair.old_help_request_id IS DISTINCT FROM v_pair.new_help_request_id
            OR v_pair.old_class_id IS DISTINCT FROM v_pair.new_class_id THEN
+          -- Send ID-only DELETE so former private participant metadata is never exposed.
           PERFORM public.safe_broadcast(
             jsonb_build_object(
               'type', 'table_change',
@@ -267,7 +287,6 @@ BEGIN
               'row_id', v_pair.old_id,
               'help_request_id', v_pair.old_help_request_id,
               'class_id', v_pair.old_class_id,
-              'data', v_pair.old_json,
               'timestamp', now()
             ),
             'broadcast',

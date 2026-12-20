@@ -148,6 +148,17 @@ describe("RealtimeChannelManager lease refresh after reconnect", () => {
     await expect(manager.waitForChannelLease(topic, 1_000)).resolves.toBe(true);
     expect(manager.isChannelLeased(topic)).toBe(true);
 
+    // Case 3: An expired lease reports false and waitForChannelLease proactively renews it.
+    const managed = (manager as unknown as { _channels: Map<string, { leaseExpiresAt: number }> })._channels.get(
+      topic
+    )!;
+    managed.leaseExpiresAt = Date.now() - 1_000;
+    expect(manager.isChannelLeased(topic)).toBe(false);
+    const rpcCallsBefore = (okClient.rpc as jest.Mock).mock.calls.length;
+    await expect(manager.waitForChannelLease(topic, 1_000)).resolves.toBe(true);
+    expect((okClient.rpc as jest.Mock).mock.calls.length).toBeGreaterThan(rpcCallsBefore);
+    expect(manager.isChannelLeased(topic)).toBe(true);
+
     (manager as unknown as { _handleReconnectionStateEvent(t: string, s: string): void })._handleReconnectionStateEvent(
       topic,
       "CLOSED"
