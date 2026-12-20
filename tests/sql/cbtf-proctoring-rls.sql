@@ -509,6 +509,7 @@ DO $$ BEGIN
                                '42501', 'proc_a cannot insert events');
   PERFORM pg_temp.expect_state($q$UPDATE public.proctor_check_in_events SET outcome = 'error' WHERE id = 990701$q$, '42501', 'proc_a cannot update events');
   PERFORM pg_temp.expect_state($q$DELETE FROM public.proctor_check_in_events WHERE id = 990701$q$, '42501', 'proc_a cannot delete events');
+  PERFORM pg_temp.expect_state($q$SELECT actor_email_snapshot FROM public.proctor_check_in_events$q$, '42501', 'proc_a cannot select actor_email_snapshot');
 
   PERFORM pg_temp.ok(pg_temp.can_join('cbtf-center:990601'), 'proc_a can join the Center A channel');
   PERFORM pg_temp.ok(NOT pg_temp.can_join('cbtf-center:990602'), 'proc_a cannot join the Center B channel');

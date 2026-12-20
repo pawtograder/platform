@@ -86,7 +86,13 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<Proctor
     throw new UserVisibleError("More than one Pawtograder account matches. Contact a platform admin.", 409);
   }
   const found = candidates[0];
-  await audit(found ? "found" : "not_found", found?.user_id ?? null);
+  const auditEventId = await audit(found ? "found" : "not_found", found?.user_id ?? null);
+  if (auditEventId === null) {
+    throw new UserVisibleError(
+      "Audit storage is temporarily unavailable; staff lookup cannot complete without an audit record.",
+      503
+    );
+  }
   if (!found) return { user: null, assignment: null };
 
   const { data: staff, error: staffError } = await adminSupabase

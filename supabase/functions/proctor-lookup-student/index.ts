@@ -214,14 +214,18 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<Proctor
     throw new UserVisibleError(RATE_LIMITED_MESSAGE, 429);
   }
 
+  let auditWriteFailed = false;
   try {
     return await lookup();
   } catch (e) {
-    // An unexpected failure (a deployment problem, a bug) is still recorded as a lookup attempt.
-    await audit(
-      { action: "lookup_rejected", outcome: "error", outcome_code: "lookup_failed" },
-      auditStudent(null, null, typedIdentity)
-    );
+    // An unexpected failure (a deployment problem, a bug) is still recorded as a lookup attempt,
+    // unless the audit write itself is what failed.
+    if (!auditWriteFailed) {
+      await audit(
+        { action: "lookup_rejected", outcome: "error", outcome_code: "lookup_failed" },
+        auditStudent(null, null, typedIdentity)
+      );
+    }
     throw e;
   }
 
@@ -357,7 +361,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<Proctor
       prairietestStatus === "ok" && candidates.length === 0 && proctorStudent?.photo_data_url != null;
     if (proctorStudent && !photoAllowed) proctorStudent.photo_data_url = null;
 
-    await audit(
+    const auditEventId = await audit(
       lookupAudit({
         khouryStatus,
         student,
@@ -368,6 +372,13 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<Proctor
       }),
       auditStudent(student, candidates[0]?.reservation ?? null, identity)
     );
+    if (auditEventId === null) {
+      auditWriteFailed = true;
+      throw new UserVisibleError(
+        "Audit storage is temporarily unavailable; student details cannot be released without an audit record.",
+        503
+      );
+    }
 
     return {
       testing_center_id: center.id,

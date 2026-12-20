@@ -561,7 +561,34 @@ REVOKE ALL ON public.proctor_staff_lookup_events FROM anon, authenticated;
 REVOKE ALL ON public.proctor_rate_limits FROM PUBLIC, anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.testing_centers TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.testing_center_staff TO authenticated;
-GRANT SELECT ON public.proctor_check_in_events TO authenticated;
+-- Column-level SELECT excludes actor_email_snapshot from authenticated clients (including plain
+-- proctors) so direct PostgREST queries cannot read colleagues' or platform admins' emails. The
+-- snapshot stays intact for service_role forensic/admin audits.
+GRANT SELECT (
+  id,
+  testing_center_id,
+  actor_user_id,
+  actor_name_snapshot,
+  action,
+  method,
+  card_fingerprint,
+  prairietest_session_id,
+  prairietest_reservation_id,
+  prairietest_exam_uuid,
+  course_short_name,
+  exam_name,
+  location_name,
+  student_sis_user_id,
+  student_uid,
+  student_display_name,
+  manual_verification_reason,
+  proctor_note,
+  assigned_seat,
+  is_paper_exam,
+  outcome,
+  outcome_code,
+  created_at
+) ON public.proctor_check_in_events TO authenticated;
 GRANT SELECT ON public.proctor_staff_lookup_events TO authenticated;
 GRANT ALL ON public.testing_centers TO service_role;
 GRANT ALL ON public.testing_center_staff TO service_role;
