@@ -527,4 +527,60 @@ describe("RegionEditor extraction panel async races (#1475)", () => {
     await waitFor(() => expect(screen.getByText(/Auto-extract is running/i)).toBeInTheDocument());
     expect(screen.queryByRole("button", { name: /Import proposed structure/i })).not.toBeInTheDocument();
   });
+
+  it("Race 3e: hanging status reads still expire pending jobs after STALE_JOB_MS", async () => {
+    jest.useFakeTimers();
+
+    mockStartTemplateExtraction.mockResolvedValueOnce(42);
+    mockFetchExtractionJob.mockImplementation(() => new Promise(() => {})); // every status read hangs forever
+
+    render(
+      <ChakraProvider value={defaultSystem}>
+        <RegionEditor examId={3} assignmentId={9} gradingRubricId={null} />
+      </ChakraProvider>
+    );
+
+    await waitFor(() => expect(screen.getByRole("button", { name: /Auto-extract/i })).toBeEnabled());
+
+    await act(async () => {
+      screen.getByRole("button", { name: /Auto-extract/i }).click();
+    });
+    expect(screen.getByRole("button", { name: /Auto-extract/i })).toBeDisabled();
+
+    await act(async () => {
+      jest.advanceTimersByTime(STALE_JOB_MS + 2000);
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(screen.getByText(/Auto-extract stopped responding/i)).toBeInTheDocument());
+    expect(screen.getByRole("button", { name: /Auto-extract/i })).toBeEnabled();
+  });
+
+  it("Race 3f: a failed enqueue preserves an existing recovered proposal so the instructor does not lose access to it", async () => {
+    mockLatestExtractionJob.mockResolvedValueOnce(
+      makeJob({
+        id: 7,
+        status: "succeeded",
+        result: { questions: [{ client_id: "old", level: 1, ordinal: 0, label: "EXISTING PROPOSAL" }], regions: [] }
+      })
+    );
+    mockStartTemplateExtraction.mockRejectedValueOnce(new Error("enqueue failed"));
+
+    render(
+      <ChakraProvider value={defaultSystem}>
+        <RegionEditor examId={3} assignmentId={9} gradingRubricId={null} />
+      </ChakraProvider>
+    );
+
+    await waitFor(() => expect(screen.getByRole("button", { name: /Import proposed structure/i })).toBeEnabled());
+
+    await act(async () => {
+      screen.getByRole("button", { name: /Auto-extract/i }).click();
+    });
+
+    await waitFor(() =>
+      expect(toaster.error).toHaveBeenCalledWith(expect.objectContaining({ title: "Auto-extract failed" }))
+    );
+    expect(screen.getByRole("button", { name: /Import proposed structure/i })).toBeEnabled();
+  });
 });

@@ -304,4 +304,44 @@ describe("RegionEditor rejects extraction results from a previous template (#147
       })
     );
   });
+
+  it("revalidates template pages before automatic import so a cross-tab replacement after success cannot import stale coordinates", async () => {
+    jest.useFakeTimers();
+    currentTemplatePages = OLD_TEMPLATE_PAGES;
+    mockedLatestJob = null;
+    const examExtraction = jest.requireMock("@/lib/exam/examExtraction") as {
+      fetchExtractionJob: jest.Mock;
+    };
+    examExtraction.fetchExtractionJob
+      .mockResolvedValueOnce(makeJob({ id: 42, status: "running", result: null, template_page_ids: [101, 102] }))
+      .mockResolvedValueOnce(makeJob({ id: 42, status: "succeeded", template_page_ids: [101, 102] }));
+
+    render(
+      <ChakraProvider value={defaultSystem}>
+        <RegionEditor examId={3} assignmentId={9} gradingRubricId={null} />
+      </ChakraProvider>
+    );
+
+    await waitFor(() => expect(screen.getByRole("button", { name: /Auto-extract/i })).toBeEnabled());
+    await act(async () => {
+      screen.getByRole("button", { name: /Auto-extract/i }).click();
+    });
+
+    // Job succeeds on the old template, and another tab replaces the template before this tab polls.
+    currentTemplatePages = NEW_TEMPLATE_PAGES;
+    await act(async () => {
+      jest.advanceTimersByTime(2000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() =>
+      expect(toaster.error).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Template changed"
+        })
+      )
+    );
+    expect(screen.queryByDisplayValue("STALE PROPOSED QUESTION")).not.toBeInTheDocument();
+  });
 });

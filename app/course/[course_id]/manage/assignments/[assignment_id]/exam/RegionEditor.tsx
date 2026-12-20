@@ -610,9 +610,16 @@ export default function RegionEditor({
   // The job id currently tracked by this editor (including while pending its first status read),
   // so a slow mount lookup or an earlier job's poll cannot overwrite it (#1475).
   const activeJobIdRef = useRef<number | null>(null);
-  // Set once the instructor initiates Auto-extract in this editor so a delayed mount lookup cannot
-  // restore an older recovered job while startTemplateExtraction is still in flight (#1475).
+  // Set once a locally started run succeeds at enqueueing, so a delayed mount lookup cannot
+  // overwrite it. While startTemplateExtraction is still in flight, any delayed mount discovery is
+  // buffered in bufferedDiscoveredJobRef so it is dropped if enqueue succeeds or restored if
+  // enqueue fails (#1475).
   const discoverySuppressedRef = useRef(false);
+  const enqueueInFlightRef = useRef(false);
+  const bufferedDiscoveredJobRef = useRef<ExtractionJob | null>(null);
+  // Generation counter invalidated whenever a new extraction or recovered import begins so a
+  // delayed async template revalidation cannot apply an obsolete proposal (#1474, #1475).
+  const importGenRef = useRef(0);
   const savingRef = useRef(saving);
   savingRef.current = saving;
   const structureReadyRef = useRef(structureReady);
@@ -649,6 +656,25 @@ export default function RegionEditor({
     }
   }, [loadedTemplatePageIds, extractJob, recoveredJob]);
 
+  const applyDiscoveredJob = useCallback((job: ExtractionJob) => {
+    if (discoverySuppressedRef.current || activeJobIdRef.current !== null) return;
+    activeJobIdRef.current = job.id;
+    // A run this editor did not start is NOT imported on its own, whether it had already
+    // finished or is still going and will finish under the poll below. importProposal replaces
+    // the whole tree with proposed questions carrying correct_answer: null, and the save path
+    // writes every column, so an automatic import here would quietly discard answer keys the
+    // instructor saved after the run started. importedJobs is a ref, so it is empty on every
+    // mount and cannot stop that; the guard has to be here.
+    // Worse, the saved structure loads in its own effect, so whichever read lands last wins:
+    // the instructor could be looking at an import that the save path will not write, or at
+    // saved questions after being told a proposal was imported.
+    const plan = discoveredJobPlan(job);
+    discoveredJobs.current.add(job.id);
+    if (plan.suppressAutoImport) importedJobs.current.add(job.id);
+    if (plan.offerNow) setRecoveredJob(job);
+    setExtractJob(job);
+  }, []);
+
   // Pick up a run that is already going, or one that finished while this tab was closed (#1445).
   // Reopening the editor mid-run has to show the run, not an idle button that would start a
   // second one.
@@ -656,6 +682,9 @@ export default function RegionEditor({
     let cancelled = false;
     activeJobIdRef.current = null;
     discoverySuppressedRef.current = false;
+    enqueueInFlightRef.current = false;
+    bufferedDiscoveredJobRef.current = null;
+    importGenRef.current += 1;
     setExtractJob(null);
     setPendingJob(null);
     setRecoveredJob(null);
@@ -669,26 +698,12 @@ export default function RegionEditor({
         if (cancelled || !job) return;
         const loaded = loadedTemplateRef.current;
         if (loaded && loaded.examId === examId && !jobMatchesTemplate(job, loaded.pageIds)) return;
-        // A lookup that started before the instructor pressed Auto-extract can land after it
-        // (including while startTemplateExtraction is still in flight). The run they started is
-        // the one to follow, and must not be overwritten or have an older recovered banner
-        // restored alongside it (#1475).
-        if (discoverySuppressedRef.current || activeJobIdRef.current !== null) return;
-        activeJobIdRef.current = job.id;
-        // A run this editor did not start is NOT imported on its own, whether it had already
-        // finished or is still going and will finish under the poll below. importProposal replaces
-        // the whole tree with proposed questions carrying correct_answer: null, and the save path
-        // writes every column, so an automatic import here would quietly discard answer keys the
-        // instructor saved after the run started. importedJobs is a ref, so it is empty on every
-        // mount and cannot stop that; the guard has to be here.
-        // Worse, the saved structure loads in its own effect, so whichever read lands last wins:
-        // the instructor could be looking at an import that the save path will not write, or at
-        // saved questions after being told a proposal was imported.
-        const plan = discoveredJobPlan(job);
-        discoveredJobs.current.add(job.id);
-        if (plan.suppressAutoImport) importedJobs.current.add(job.id);
-        if (plan.offerNow) setRecoveredJob(job);
-        setExtractJob(job);
+        if (enqueueInFlightRef.current) {
+          // Hold until startTemplateExtraction settles: drop if enqueue succeeds, restore if it fails.
+          bufferedDiscoveredJobRef.current = job;
+          return;
+        }
+        applyDiscoveredJob(job);
       } catch {
         // An editor that cannot read the job list still works by hand; don't block it on this.
       }
@@ -696,7 +711,7 @@ export default function RegionEditor({
     return () => {
       cancelled = true;
     };
-  }, [examId]);
+  }, [examId, applyDiscoveredJob]);
 
   const pollingJobId = pendingJob?.id ?? (extractJob && isLive(extractJob) ? extractJob.id : null);
 
@@ -718,6 +733,9 @@ export default function RegionEditor({
       });
     };
     const timer = setInterval(() => {
+      // Check pending expiration on every tick before awaiting the status read so even if every
+      // fetchExtractionJob request hangs, Auto-extract still recovers after STALE_JOB_MS (#1475).
+      if (!stopped && activeJobIdRef.current === jobId) markPendingStaleIfExpired();
       const seq = ++pollSeqRef.current;
       void (async () => {
         try {
@@ -778,15 +796,57 @@ export default function RegionEditor({
   // the reload that follows would discard it. Waiting on `saving` covers it, and a save that
   // fails releases the gate with the editor still ready rather than waiting for a reload that
   // the failure means will never start.
+  //
+  // Also revalidates the exam's current template_page_ids against the database right before
+  // importing so a template replacement in another tab after this job succeeded cannot land old
+  // coordinates onto the new template (#1474).
   useEffect(() => {
     if (!extractJob || extractJob.status !== "succeeded" || !extractJob.result) return;
     if (saving) return;
     if (!structureReady) return;
     if (!matchesLoadedTemplate(extractJob)) return;
     if (importedJobs.current.has(extractJob.id)) return;
-    importedJobs.current.add(extractJob.id);
-    importProposal(extractJob.result);
-  }, [extractJob, saving, structureReady, matchesLoadedTemplate, importProposal]);
+
+    const jobToImport = extractJob;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const currentTemplatePageIds = await fetchTemplatePageIds(createClient(), examId);
+        if (
+          cancelled ||
+          !mountedRef.current ||
+          savingRef.current ||
+          !structureReadyRef.current ||
+          activeJobIdRef.current !== jobToImport.id ||
+          importedJobs.current.has(jobToImport.id)
+        ) {
+          return;
+        }
+        if (!jobMatchesTemplate(jobToImport, currentTemplatePageIds)) {
+          importedJobs.current.add(jobToImport.id);
+          if (activeJobIdRef.current === jobToImport.id) activeJobIdRef.current = null;
+          setExtractJob((prev) => (prev?.id === jobToImport.id ? null : prev));
+          toaster.error({
+            title: "Template changed",
+            description: "The exam template was replaced. Reload the page to see the current template."
+          });
+          return;
+        }
+        importedJobs.current.add(jobToImport.id);
+        importProposal(jobToImport.result!);
+      } catch (e) {
+        if (!cancelled && mountedRef.current) {
+          toaster.error({
+            title: "Could not verify exam template",
+            description: getUserFacingErrorMessage(e, { role: errorRole })
+          });
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [examId, extractJob, saving, structureReady, matchesLoadedTemplate, importProposal, errorRole]);
 
   // A discovered run that finishes while the editor is open is offered, not applied. The effect
   // above already skips it, because the mount lookup recorded it in importedJobs; this is what
@@ -821,10 +881,13 @@ export default function RegionEditor({
     }
     if (!confirmReplacesAnswerKey()) return;
     const jobToImport = recoveredJob;
+    const myGen = ++importGenRef.current;
     setImportingRecovered(true);
     try {
       const currentTemplatePageIds = await fetchTemplatePageIds(createClient(), examId);
-      if (!mountedRef.current || savingRef.current || !structureReadyRef.current) return;
+      if (!mountedRef.current || importGenRef.current !== myGen || savingRef.current || !structureReadyRef.current) {
+        return;
+      }
       if (!jobMatchesTemplate(jobToImport, currentTemplatePageIds)) {
         discoveredJobs.current.delete(jobToImport.id);
         setRecoveredJob(null);
@@ -839,7 +902,7 @@ export default function RegionEditor({
       importProposal(jobToImport.result!);
       setRecoveredJob(null);
     } catch (e) {
-      if (mountedRef.current) {
+      if (mountedRef.current && importGenRef.current === myGen) {
         toaster.error({
           title: "Could not verify exam template",
           description: getUserFacingErrorMessage(e, { role: errorRole })
@@ -861,25 +924,32 @@ export default function RegionEditor({
   ]);
 
   const autoExtract = useCallback(async () => {
-    if (!structureReady) return;
+    if (!structureReady || importingRecovered) return;
     if (!confirmReplacesAnswerKey()) return;
-    // Suppress any in-flight mount discovery before awaiting the RPC so a delayed lookup cannot
-    // restore an obsolete recovered-job banner alongside the new run (#1475).
-    discoverySuppressedRef.current = true;
-    setRecoveredJob(null);
+    // Buffer any in-flight mount discovery while enqueue is pending so a delayed lookup cannot pop
+    // up alongside a newly started run, while still preserving/restoring any recovered proposal if
+    // the enqueue RPC fails (#1475).
+    enqueueInFlightRef.current = true;
+    importGenRef.current += 1;
     setExtractStarting(true);
     const supabase = createClient();
     let jobId: number;
     try {
       jobId = await startTemplateExtraction(supabase, examId);
     } catch (e) {
+      enqueueInFlightRef.current = false;
       if (mountedRef.current) {
+        const buffered = bufferedDiscoveredJobRef.current;
+        bufferedDiscoveredJobRef.current = null;
+        if (buffered) applyDiscoveredJob(buffered);
         toaster.error({ title: "Auto-extract failed", description: getUserFacingErrorMessage(e, { role: errorRole }) });
         setExtractStarting(false);
       }
       return;
     }
 
+    enqueueInFlightRef.current = false;
+    bufferedDiscoveredJobRef.current = null;
     if (!mountedRef.current) return;
 
     // The instructor has just confirmed, so this run may apply itself even if the mount lookup
@@ -888,6 +958,7 @@ export default function RegionEditor({
     // Store the returned id and release extractStarting before reading its status so a hung or
     // failing status read keeps polling this job without trapping the button in a loading spinner
     // or reporting "Auto-extract failed" (#1475).
+    discoverySuppressedRef.current = true;
     discoveredJobs.current.delete(jobId);
     importedJobs.current.delete(jobId);
     activeJobIdRef.current = jobId;
@@ -940,7 +1011,7 @@ export default function RegionEditor({
         });
       }
     }
-  }, [examId, structureReady, confirmReplacesAnswerKey, errorRole]);
+  }, [examId, structureReady, importingRecovered, confirmReplacesAnswerKey, applyDiscoveredJob, errorRole]);
 
   const buildRubric = useCallback(async () => {
     if (!gradingRubricId) {
@@ -991,6 +1062,7 @@ export default function RegionEditor({
           loading={extractStarting}
           disabled={
             !structureReady ||
+            importingRecovered ||
             (pendingJob !== null && !pendingJob.stale && !visibleExtractJob) ||
             (!!visibleExtractJob && isLive(visibleExtractJob) && !isStale(visibleExtractJob))
           }
