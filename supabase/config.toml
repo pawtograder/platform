@@ -760,12 +760,6 @@ verify_jwt = false
 import_map = "./functions/exam-async-worker/deno.json"
 entrypoint = "./functions/exam-async-worker/index.ts"
 
-[functions.exam-extract-template]
-enabled = true
-verify_jwt = false
-import_map = "./functions/exam-extract-template/deno.json"
-entrypoint = "./functions/exam-extract-template/index.ts"
-
 [functions.github-repo-reconciler]
 enabled = true
 verify_jwt = false

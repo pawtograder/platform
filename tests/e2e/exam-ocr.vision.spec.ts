@@ -1,5 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { addDays } from "date-fns";
+import type { Database } from "@/utils/supabase/SupabaseTypes";
 import {
   createClass,
   createUserInClass,
@@ -21,6 +23,7 @@ import {
 // short answers), not about exact OCR strings, which the providers are free to vary.
 
 const FUNCTIONS_URL = process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL ?? "http://127.0.0.1:54321";
+const ANON_KEY = process.env.SUPABASE_ANON_KEY ?? process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? "";
 const EDGE_SECRET = process.env.EDGE_FUNCTION_SECRET ?? "some-secret-value";
 
 // US letter at 100 dpi. Region coordinates below are fractions of this page.
@@ -112,6 +115,43 @@ async function waitForBatch(classId: number, batchId: number, status: string, ti
     await new Promise((r) => setTimeout(r, 3000));
   }
   throw new Error(`batch ${batchId} did not reach '${status}' within ${timeoutMs}ms (last status: ${last})`);
+}
+
+/**
+ * Drive the worker until an Auto-extract job finishes, checking the DLQ and reading the job row
+ * through the staff client so RLS and the production queue path are both exercised (#1453).
+ */
+async function waitForExtractionJob(
+  classId: number,
+  jobId: number,
+  staffClient: SupabaseClient<Database>,
+  timeoutMs = 240_000
+): Promise<unknown> {
+  const deadline = Date.now() + timeoutMs;
+  let last: string | undefined;
+  while (Date.now() < deadline) {
+    await runExamWorker();
+    const { data: dlq } = await supabase
+      .from("exam_async_worker_dlq_messages")
+      .select("method, error_type, error_message")
+      .eq("class_id", classId);
+    if (dlq && dlq.length > 0) {
+      throw new Error(`exam worker dead-lettered ${dlq.length} message(s): ${JSON.stringify(dlq, null, 2)}`);
+    }
+    const { data, error } = await staffClient
+      .from("exam_template_extraction_jobs")
+      .select("status, result, error")
+      .eq("id", jobId)
+      .single();
+    if (error) throw new Error(`read extraction job ${jobId} failed: ${error.message}`);
+    last = data?.status;
+    if (last === "succeeded") return data.result;
+    if (last === "failed") {
+      throw new Error(`extraction job ${jobId} failed: ${data.error ?? "unknown error"}`);
+    }
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+  throw new Error(`extraction job ${jobId} did not succeed within ${timeoutMs}ms (last status: ${last})`);
 }
 
 test.describe("Exam OCR with Google Vision + Gemini", () => {
@@ -376,14 +416,20 @@ test.describe("Exam OCR with Google Vision + Gemini", () => {
     expect(tplErr).toBeNull();
 
     const token = await getAuthTokenForUser(instructor);
-    const res = await fetch(`${FUNCTIONS_URL}/functions/v1/exam-extract-template`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ exam_id: examId })
+    expect(ANON_KEY, "SUPABASE_ANON_KEY must be set for staff RPC calls").toBeTruthy();
+    const instructorClient = createClient<Database>(FUNCTIONS_URL, ANON_KEY, {
+      global: { headers: { Authorization: `Bearer ${token}` } },
+      auth: { persistSession: false, autoRefreshToken: false }
     });
-    const body = await res.text();
-    expect(res.status, body).toBe(200);
-    const tree = JSON.parse(body) as {
+    const { data: jobId, error: enqueueErr } = await instructorClient.rpc("enqueue_exam_template_extraction", {
+      p_exam_id: examId as number
+    });
+    expect(enqueueErr).toBeNull();
+    expect(typeof jobId).toBe("number");
+
+    const result = await waitForExtractionJob(course.id, jobId as number, instructorClient);
+    const body = JSON.stringify(result);
+    const tree = (result ?? {}) as {
       questions?: { level: number; label?: string }[];
       regions?: { kind: string; x: number; y: number; width: number; height: number }[];
     };

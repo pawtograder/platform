@@ -294,3 +294,139 @@ test("an exam with no template pages is refused before anything is queued (#1445
     await expect(enqueue(db)).rejects.toThrow(/no template pages/i);
   });
 });
+
+test.describe("Extraction jobs are bound to the template pages they were drawn from (#1474)", () => {
+  test("enqueue records the ordered template_page_ids on the job", async () => {
+    await inRolledBackTx(async (db) => {
+      await seedExam(db, { pages: 2 });
+      const { rows: pageRows } = await db.query<{ id: string }>(
+        `select id from public.exam_template_pages where exam_id = $1 order by page_number, id`,
+        [EXAM_ID]
+      );
+      const expectedIds = pageRows.map((r) => r.id);
+
+      const jobId = await enqueue(db);
+      const { rows: jobRows } = await db.query<{ template_page_ids: string[] | null }>(
+        `select template_page_ids from public.exam_template_extraction_jobs where id = $1`,
+        [jobId]
+      );
+      expect(jobRows[0].template_page_ids).toEqual(expectedIds);
+    });
+  });
+
+  test("replacing template pages immediately fails live jobs and lets the new template enqueue a fresh run", async () => {
+    await inRolledBackTx(async (db) => {
+      await seedExam(db, { pages: 2 });
+      const oldJobId = await enqueue(db);
+      await db.query(`update public.exam_template_extraction_jobs set status='running', started_at=now() where id=$1`, [
+        oldJobId
+      ]);
+
+      // Replacing the template deletes the old exam_template_pages rows and inserts fresh ones.
+      await db.query(`delete from public.exam_template_pages where exam_id = $1`, [EXAM_ID]);
+
+      const { rows: oldJobRows } = await db.query<{ status: string; error: string | null; finished_at: string | null }>(
+        `select status, error, finished_at from public.exam_template_extraction_jobs where id = $1`,
+        [oldJobId]
+      );
+      expect(oldJobRows[0].status).toBe("failed");
+      expect(oldJobRows[0].error).toMatch(/template was replaced/i);
+      expect(oldJobRows[0].finished_at).toBeTruthy();
+
+      for (let p = 1; p <= 2; p++) {
+        await db.query(
+          `insert into public.exam_template_pages (exam_id, class_id, page_number, image_path, width, height)
+           values ($1, $2, $3, $4, 1224, 1584)`,
+          [EXAM_ID, CLASS_ID, p, `classes/${CLASS_ID}/exams/${EXAM_ID}/template/page-${p}.png`]
+        );
+      }
+      const { rows: newPageRows } = await db.query<{ id: string }>(
+        `select id from public.exam_template_pages where exam_id = $1 order by page_number, id`,
+        [EXAM_ID]
+      );
+      const newPageIds = newPageRows.map((r) => r.id);
+
+      const newJobId = await enqueue(db);
+      expect(newJobId).not.toBe(oldJobId);
+      const { rows: newJobRows } = await db.query<{ template_page_ids: string[] | null }>(
+        `select template_page_ids from public.exam_template_extraction_jobs where id = $1`,
+        [newJobId]
+      );
+      expect(newJobRows[0].template_page_ids).toEqual(newPageIds);
+    });
+  });
+
+  test("adding a template page without deleting fails a mismatched live job and queues a fresh run", async () => {
+    await inRolledBackTx(async (db) => {
+      await seedExam(db, { pages: 2 });
+      const oldJobId = await enqueue(db);
+
+      await db.query(
+        `insert into public.exam_template_pages (exam_id, class_id, page_number, image_path, width, height)
+         values ($1, $2, 3, $3, 1224, 1584)`,
+        [EXAM_ID, CLASS_ID, `classes/${CLASS_ID}/exams/${EXAM_ID}/template/p3.png`]
+      );
+
+      const newJobId = await enqueue(db);
+      expect(newJobId).not.toBe(oldJobId);
+
+      const { rows: oldJobRows } = await db.query<{ status: string }>(
+        `select status from public.exam_template_extraction_jobs where id = $1`,
+        [oldJobId]
+      );
+      expect(oldJobRows[0].status).toBe("failed");
+      expect(await liveJobCount(db)).toBe(1);
+    });
+  });
+
+  test("enqueue rejects a stale expected_template_page_ids without creating a job", async () => {
+    await inRolledBackTx(async (db) => {
+      await seedExam(db, { pages: 2 });
+      const { rows: oldPageRows } = await db.query<{ id: string }>(
+        `select id from public.exam_template_pages where exam_id = $1 order by page_number, id`,
+        [EXAM_ID]
+      );
+      const staleIds = oldPageRows.map((r) => Number(r.id));
+
+      // Replace the template in another tab.
+      await db.query(`delete from public.exam_template_pages where exam_id = $1`, [EXAM_ID]);
+      for (let p = 1; p <= 2; p++) {
+        await db.query(
+          `insert into public.exam_template_pages (exam_id, class_id, page_number, image_path, width, height)
+           values ($1, $2, $3, $4, 1224, 1584)`,
+          [EXAM_ID, CLASS_ID, p, `classes/${CLASS_ID}/exams/${EXAM_ID}/template/page-${p}.png`]
+        );
+      }
+
+      await db.query("savepoint before_stale_enqueue");
+      await expect(
+        db.query(`select public.enqueue_exam_template_extraction($1, $2::bigint[])`, [EXAM_ID, staleIds])
+      ).rejects.toThrow(/template was replaced/i);
+      await db.query("rollback to savepoint before_stale_enqueue");
+      expect(await liveJobCount(db)).toBe(0);
+    });
+  });
+
+  test("a pre-deploy live job with null template_page_ids fails with a deploy-transition message rather than template-changed", async () => {
+    await inRolledBackTx(async (db) => {
+      await seedExam(db, { pages: 2 });
+      const { rows } = await db.query<{ id: string }>(
+        `insert into public.exam_template_extraction_jobs (exam_id, class_id, status, template_page_ids)
+         values ($1, $2, 'running', null)
+         returning id`,
+        [EXAM_ID, CLASS_ID]
+      );
+      const legacyJobId = Number(rows[0].id);
+
+      const newJobId = await enqueue(db);
+      expect(newJobId).not.toBe(legacyJobId);
+
+      const { rows: legacyRows } = await db.query<{ status: string; error: string | null }>(
+        `select status, error from public.exam_template_extraction_jobs where id = $1`,
+        [legacyJobId]
+      );
+      expect(legacyRows[0].status).toBe("failed");
+      expect(legacyRows[0].error).toMatch(/template-version tracking/i);
+    });
+  });
+});

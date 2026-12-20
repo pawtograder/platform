@@ -4014,6 +4014,7 @@ export type Database = {
           result: Pii<"free_text", Json> | null;
           started_at: string | null;
           status: string;
+          template_page_ids: number[] | null;
         };
         Insert: {
           class_id: number;
@@ -4028,6 +4029,7 @@ export type Database = {
           result?: Json | null;
           started_at?: string | null;
           status?: string;
+          template_page_ids?: number[] | null;
         };
         Update: {
           class_id?: number;
@@ -4042,6 +4044,7 @@ export type Database = {
           result?: Json | null;
           started_at?: string | null;
           status?: string;
+          template_page_ids?: number[] | null;
         };
         Relationships: [
           {
@@ -14475,7 +14478,7 @@ export type Database = {
         Returns: number;
       };
       enqueue_exam_template_extraction: {
-        Args: { p_exam_id: number };
+        Args: { p_exam_id: number; p_expected_template_page_ids?: number[] };
         Returns: number;
       };
       enqueue_github_archive_repo: {

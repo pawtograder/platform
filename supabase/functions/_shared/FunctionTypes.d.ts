@@ -751,8 +751,7 @@ export type IndexedCheck = {
 
 export type ResolveOutcome = { ok: true; target: IndexedCheck } | { ok: false; reason: string };
 
-// Exam template extraction (exam-extract-template edge function)
-export type ExamExtractTemplateRequest = { exam_id: number };
+// Exam template extraction (proposed tree stored on exam_template_extraction_jobs.result)
 export type ExamProposedQuestion = {
   client_id: string;
   parent_client_id?: string | null;
