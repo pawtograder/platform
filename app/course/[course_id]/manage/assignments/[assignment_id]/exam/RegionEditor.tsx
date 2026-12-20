@@ -609,6 +609,8 @@ export default function RegionEditor({
   const pendingJobRef = useRef(pendingJob);
   pendingJobRef.current = pendingJob;
   const [pendingTimedOutJobId, setPendingTimedOutJobId] = useState<number | null>(null);
+  const pendingTimedOutJobIdRef = useRef(pendingTimedOutJobId);
+  pendingTimedOutJobIdRef.current = pendingTimedOutJobId;
   const [retryingPendingStatus, setRetryingPendingStatus] = useState(false);
   const [extractStarting, setExtractStarting] = useState(false);
   const [importingRecovered, setImportingRecovered] = useState(false);
@@ -1029,7 +1031,7 @@ export default function RegionEditor({
   ]);
 
   const autoExtract = useCallback(async () => {
-    if (!structureReady || importingRecovered || verifyingAutoImport) return;
+    if (!structureReady || importingRecovered || verifyingAutoImport || retryingPendingStatus) return;
     if (!confirmReplacesAnswerKey()) return;
     // Buffer any in-flight mount discovery while enqueue is pending so a delayed lookup cannot pop
     // up alongside a newly started run, while still preserving/restoring any recovered proposal if
@@ -1136,18 +1138,26 @@ export default function RegionEditor({
     structureReady,
     importingRecovered,
     verifyingAutoImport,
+    retryingPendingStatus,
     confirmReplacesAnswerKey,
     applyDiscoveredJob,
     errorRole
   ]);
 
   const retryPendingStatusCheck = useCallback(async () => {
-    if (pendingTimedOutJobId === null || retryingPendingStatus) return;
+    if (pendingTimedOutJobId === null || retryingPendingStatus || enqueueInFlightRef.current) return;
     const jobId = pendingTimedOutJobId;
     setRetryingPendingStatus(true);
     try {
       const fresh = await fetchExtractionJob(createClient(), jobId);
-      if (!mountedRef.current || pendingTimedOutJobId !== jobId) return;
+      if (
+        !mountedRef.current ||
+        pendingTimedOutJobIdRef.current !== jobId ||
+        enqueueInFlightRef.current ||
+        activeJobIdRef.current !== null
+      ) {
+        return;
+      }
       if (!fresh) {
         toaster.info({
           title: "Extraction status unavailable",
@@ -1253,6 +1263,7 @@ export default function RegionEditor({
             !structureReady ||
             importingRecovered ||
             verifyingAutoImport ||
+            retryingPendingStatus ||
             (pendingJob !== null && !visibleExtractJob) ||
             (!!visibleExtractJob && isLive(visibleExtractJob) && !isStale(visibleExtractJob))
           }
