@@ -318,6 +318,8 @@ export default function RegionEditor({
   }, [examId, assignmentId, gradingRubricId, reloadKey, rubricBuilds]);
 
   const currentSnapshot = useMemo(() => snapshotOf(questions, regions), [questions, regions]);
+  const currentSnapshotRef = useRef(currentSnapshot);
+  currentSnapshotRef.current = currentSnapshot;
   // Render order only: each question under its parent (#1264). `questions` keeps the load order.
   const orderedQuestions = useMemo(() => preorder(questions), [questions]);
   const pointsMismatches = useMemo(() => parentPointsMismatches(questions), [questions]);
@@ -598,6 +600,7 @@ export default function RegionEditor({
   const [pendingJob, setPendingJob] = useState<{ id: number; createdAt: string; stale?: boolean } | null>(null);
   const [extractStarting, setExtractStarting] = useState(false);
   const [importingRecovered, setImportingRecovered] = useState(false);
+  const [verifyingAutoImport, setVerifyingAutoImport] = useState(false);
   // Jobs whose result this editor has already put on screen. A succeeded job stays succeeded, and
   // the poll below keeps reading it, so without this the instructor's edits would be wiped by a
   // re-import on every tick.
@@ -811,6 +814,7 @@ export default function RegionEditor({
     const jobToImport = extractJob;
     const myGen = ++importGenRef.current;
     let cancelled = false;
+    setVerifyingAutoImport(true);
     void (async () => {
       try {
         const currentTemplatePageIds = await fetchTemplatePageIds(createClient(), examId);
@@ -851,10 +855,13 @@ export default function RegionEditor({
             description: getUserFacingErrorMessage(e, { role: errorRole })
           });
         }
+      } finally {
+        if (mountedRef.current) setVerifyingAutoImport(false);
       }
     })();
     return () => {
       cancelled = true;
+      setVerifyingAutoImport(false);
     };
   }, [examId, extractJob, saving, structureReady, matchesLoadedTemplate, importProposal, errorRole]);
 
@@ -892,6 +899,7 @@ export default function RegionEditor({
     if (!confirmReplacesAnswerKey()) return;
     const jobToImport = recoveredJob;
     const myGen = ++importGenRef.current;
+    const snapshotBeforeVerify = currentSnapshotRef.current;
     setImportingRecovered(true);
     try {
       const currentTemplatePageIds = await fetchTemplatePageIds(createClient(), examId);
@@ -911,6 +919,13 @@ export default function RegionEditor({
         toaster.error({
           title: "Template changed",
           description: "The exam template was replaced. Reload the page to see the current template."
+        });
+        return;
+      }
+      if (currentSnapshotRef.current !== snapshotBeforeVerify) {
+        toaster.info({
+          title: "Structure changed",
+          description: "Press Import proposed structure again to apply it over your edits."
         });
         return;
       }
@@ -941,7 +956,7 @@ export default function RegionEditor({
   ]);
 
   const autoExtract = useCallback(async () => {
-    if (!structureReady || importingRecovered) return;
+    if (!structureReady || importingRecovered || verifyingAutoImport) return;
     if (!confirmReplacesAnswerKey()) return;
     // Buffer any in-flight mount discovery while enqueue is pending so a delayed lookup cannot pop
     // up alongside a newly started run, while still preserving/restoring any recovered proposal if
@@ -1029,7 +1044,15 @@ export default function RegionEditor({
         });
       }
     }
-  }, [examId, structureReady, importingRecovered, confirmReplacesAnswerKey, applyDiscoveredJob, errorRole]);
+  }, [
+    examId,
+    structureReady,
+    importingRecovered,
+    verifyingAutoImport,
+    confirmReplacesAnswerKey,
+    applyDiscoveredJob,
+    errorRole
+  ]);
 
   const buildRubric = useCallback(async () => {
     if (!gradingRubricId) {
@@ -1087,6 +1110,7 @@ export default function RegionEditor({
           disabled={
             !structureReady ||
             importingRecovered ||
+            verifyingAutoImport ||
             (pendingJob !== null && !pendingJob.stale && !visibleExtractJob) ||
             (!!visibleExtractJob && isLive(visibleExtractJob) && !isStale(visibleExtractJob))
           }
