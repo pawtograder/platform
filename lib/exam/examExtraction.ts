@@ -38,6 +38,16 @@ export function templatePageIdsOf(pages: ReadonlyArray<{ id: number; page_number
 }
 
 /**
+ * Whether an extraction job has no recorded `template_page_ids` (e.g. a job queued or running
+ * before template-version tracking was deployed). Distinguishing this from a non-empty mismatch
+ * lets the UI and worker explain why the run must be re-run instead of claiming the template was
+ * replaced (#1474).
+ */
+export function isLegacyUnpinnedJob(job: Pick<ExtractionJob, "template_page_ids">): boolean {
+  return !Array.isArray(job.template_page_ids) || job.template_page_ids.length === 0;
+}
+
+/**
  * Whether an extraction job was drawn from `templatePageIds`. Returns false for empty templates
  * and for legacy/unpinned jobs (`template_page_ids == null`) so an old result can never be offered
  * or imported onto a replaced template (#1474).
@@ -47,8 +57,8 @@ export function jobMatchesTemplate(
   templatePageIds: readonly number[]
 ): boolean {
   if (templatePageIds.length === 0) return false;
-  if (!Array.isArray(job.template_page_ids) || job.template_page_ids.length !== templatePageIds.length) return false;
-  return job.template_page_ids.every((id, i) => Number(id) === Number(templatePageIds[i]));
+  if (isLegacyUnpinnedJob(job) || job.template_page_ids!.length !== templatePageIds.length) return false;
+  return job.template_page_ids!.every((id, i) => Number(id) === Number(templatePageIds[i]));
 }
 
 /**

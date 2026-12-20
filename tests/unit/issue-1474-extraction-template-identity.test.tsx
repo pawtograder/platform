@@ -12,7 +12,12 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@/utils/supabase/SupabaseTypes";
 import RegionEditor from "@/app/course/[course_id]/manage/assignments/[assignment_id]/exam/RegionEditor";
 import { toaster } from "@/components/ui/toaster";
-import { jobMatchesTemplate, templatePageIdsOf, type ExtractionJob } from "@/lib/exam/examExtraction";
+import {
+  isLegacyUnpinnedJob,
+  jobMatchesTemplate,
+  templatePageIdsOf,
+  type ExtractionJob
+} from "@/lib/exam/examExtraction";
 
 const OLD_TEMPLATE_PAGES = [
   { id: 101, page_number: 1, image_path: "classes/1/exams/3/template/page-1.png", width: 850, height: 1100 },
@@ -124,6 +129,9 @@ describe("template identity helpers (#1474)", () => {
     // Legacy/unpinned jobs or empty templates never match.
     expect(jobMatchesTemplate({ template_page_ids: null }, [101, 102])).toBe(false);
     expect(jobMatchesTemplate({ template_page_ids: [] }, [])).toBe(false);
+    expect(isLegacyUnpinnedJob({ template_page_ids: null })).toBe(true);
+    expect(isLegacyUnpinnedJob({ template_page_ids: [] })).toBe(true);
+    expect(isLegacyUnpinnedJob({ template_page_ids: [101] })).toBe(false);
   });
 
   it("real latestExtractionJob ignores succeeded jobs from a previous template or legacy null rows", async () => {
@@ -343,5 +351,36 @@ describe("RegionEditor rejects extraction results from a previous template (#147
       )
     );
     expect(screen.queryByDisplayValue("STALE PROPOSED QUESTION")).not.toBeInTheDocument();
+  });
+
+  it("reports a pre-deploy unpinned job (template_page_ids: null) accurately instead of claiming the template was replaced", async () => {
+    currentTemplatePages = NEW_TEMPLATE_PAGES;
+    mockedLatestJob = null;
+    const examExtraction = jest.requireMock("@/lib/exam/examExtraction") as {
+      fetchExtractionJob: jest.Mock;
+    };
+    examExtraction.fetchExtractionJob.mockResolvedValueOnce(
+      makeJob({ id: 42, status: "running", result: null, template_page_ids: null })
+    );
+
+    render(
+      <ChakraProvider value={defaultSystem}>
+        <RegionEditor examId={3} assignmentId={9} gradingRubricId={null} />
+      </ChakraProvider>
+    );
+
+    await waitFor(() => expect(screen.getByRole("button", { name: /Auto-extract/i })).toBeEnabled());
+    await act(async () => {
+      screen.getByRole("button", { name: /Auto-extract/i }).click();
+    });
+
+    await waitFor(() =>
+      expect(toaster.error).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Auto-extract needs to be re-run",
+          description: expect.stringMatching(/template-version tracking/i)
+        })
+      )
+    );
   });
 });

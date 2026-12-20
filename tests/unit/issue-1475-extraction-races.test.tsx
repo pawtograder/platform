@@ -481,6 +481,14 @@ describe("RegionEditor extraction panel async races (#1475)", () => {
 
     await waitFor(() => expect(screen.getByText(/Auto-extract stopped responding/i)).toBeInTheDocument());
     expect(screen.getByRole("button", { name: /Auto-extract/i })).toBeEnabled();
+
+    // Once expired, polling must stop instead of continuing every 2s until unmount.
+    const callsAtExpiry = mockFetchExtractionJob.mock.calls.length;
+    await act(async () => {
+      jest.advanceTimersByTime(10_000);
+      await Promise.resolve();
+    });
+    expect(mockFetchExtractionJob).toHaveBeenCalledTimes(callsAtExpiry);
   });
 
   it("Race 3d: a delayed mount lookup resolving while startTemplateExtraction is pending does not restore an obsolete recovered banner", async () => {
@@ -554,6 +562,14 @@ describe("RegionEditor extraction panel async races (#1475)", () => {
 
     await waitFor(() => expect(screen.getByText(/Auto-extract stopped responding/i)).toBeInTheDocument());
     expect(screen.getByRole("button", { name: /Auto-extract/i })).toBeEnabled();
+
+    // Verify hanging reads stop firing new polls once the pending job has expired.
+    const callsAtExpiry = mockFetchExtractionJob.mock.calls.length;
+    await act(async () => {
+      jest.advanceTimersByTime(10_000);
+      await Promise.resolve();
+    });
+    expect(mockFetchExtractionJob).toHaveBeenCalledTimes(callsAtExpiry);
   });
 
   it("Race 3f: a failed enqueue preserves an existing recovered proposal so the instructor does not lose access to it", async () => {

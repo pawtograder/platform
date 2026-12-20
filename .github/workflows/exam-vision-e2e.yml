@@ -25,6 +25,7 @@ on:
       - supabase/functions/_shared/examRegionText.ts
       - supabase/functions/_shared/ExamAsyncTypes.ts
       - supabase/functions/exam-async-worker/**
+      - supabase/functions/exam-extract-template/**
       - tests/e2e/*.vision.spec.ts
       - playwright.vision.config.ts
       - .github/workflows/exam-vision-e2e.yml

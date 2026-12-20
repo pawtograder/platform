@@ -33,7 +33,7 @@ import {
   failExtractionJobOnGiveUp,
   releaseExtractionJob,
   sameTemplatePageIds,
-  TEMPLATE_REPLACED_ERROR
+  templateMismatchError
 } from "./extractionJobFailure.ts";
 
 declare const EdgeRuntime: { waitUntil(promise: Promise<unknown>): void };
@@ -1063,9 +1063,11 @@ async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise
       pages.map((p) => p.id)
     )
   ) {
-    // Template was replaced before this job started reading it (#1474); fail before calling Gemini.
-    await failTerminal(TEMPLATE_REPLACED_ERROR);
-    log(`extract_template job=${jobId} aborted before download: template pages changed`);
+    // Either the job was queued before template-version tracking deployed (null/empty page ids)
+    // or the template was replaced before this job started reading it (#1474); fail before Gemini.
+    const mismatchMsg = templateMismatchError(claimed.template_page_ids);
+    await failTerminal(mismatchMsg);
+    log(`extract_template job=${jobId} aborted before download: ${mismatchMsg}`);
     return;
   }
 
@@ -1111,8 +1113,9 @@ async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise
   }
 
   if (!templateStillMatches) {
-    await failTerminal(TEMPLATE_REPLACED_ERROR);
-    log(`extract_template job=${jobId} aborted after download: template pages changed`);
+    const mismatchMsg = templateMismatchError(claimed.template_page_ids);
+    await failTerminal(mismatchMsg);
+    log(`extract_template job=${jobId} aborted after download: ${mismatchMsg}`);
     return;
   }
 
@@ -1172,8 +1175,9 @@ async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise
     throw err;
   }
   if (!stillMatchesAfterExtract) {
-    await failTerminal(TEMPLATE_REPLACED_ERROR);
-    log(`extract_template job=${jobId} aborted after extraction: template pages changed`);
+    const mismatchMsg = templateMismatchError(claimed.template_page_ids);
+    await failTerminal(mismatchMsg);
+    log(`extract_template job=${jobId} aborted after extraction: ${mismatchMsg}`);
     return;
   }
 

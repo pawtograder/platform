@@ -8,7 +8,13 @@
  * Run from supabase/functions:  deno test _shared/examExtractionTemplateIdentity.test.ts
  */
 import { assertEquals, assertRejects } from "jsr:@std/assert@^1";
-import { currentTemplateMatchesJob, sameTemplatePageIds } from "../exam-async-worker/extractionJobFailure.ts";
+import {
+  currentTemplateMatchesJob,
+  LEGACY_UNPINNED_JOB_ERROR,
+  sameTemplatePageIds,
+  TEMPLATE_REPLACED_ERROR,
+  templateMismatchError
+} from "../exam-async-worker/extractionJobFailure.ts";
 
 function fakeAdmin(rows: Array<{ id: number }> | null, error: { message: string } | null = null) {
   let orderCalls = 0;
@@ -65,4 +71,11 @@ Deno.test("currentTemplateMatchesJob throws on DB error so the worker releases a
     Error,
     "verify template pages for exam 5 failed: connection reset"
   );
+});
+
+Deno.test("templateMismatchError distinguishes pre-deploy unpinned jobs from replaced templates", () => {
+  assertEquals(templateMismatchError(null), LEGACY_UNPINNED_JOB_ERROR);
+  assertEquals(templateMismatchError(undefined), LEGACY_UNPINNED_JOB_ERROR);
+  assertEquals(templateMismatchError([]), LEGACY_UNPINNED_JOB_ERROR);
+  assertEquals(templateMismatchError([10, 11]), TEMPLATE_REPLACED_ERROR);
 });

@@ -406,4 +406,27 @@ test.describe("Extraction jobs are bound to the template pages they were drawn f
       expect(await liveJobCount(db)).toBe(0);
     });
   });
+
+  test("a pre-deploy live job with null template_page_ids fails with a deploy-transition message rather than template-changed", async () => {
+    await inRolledBackTx(async (db) => {
+      await seedExam(db, { pages: 2 });
+      const { rows } = await db.query<{ id: string }>(
+        `insert into public.exam_template_extraction_jobs (exam_id, class_id, status, template_page_ids)
+         values ($1, $2, 'running', null)
+         returning id`,
+        [EXAM_ID, CLASS_ID]
+      );
+      const legacyJobId = Number(rows[0].id);
+
+      const newJobId = await enqueue(db);
+      expect(newJobId).not.toBe(legacyJobId);
+
+      const { rows: legacyRows } = await db.query<{ status: string; error: string | null }>(
+        `select status, error from public.exam_template_extraction_jobs where id = $1`,
+        [legacyJobId]
+      );
+      expect(legacyRows[0].status).toBe("failed");
+      expect(legacyRows[0].error).toMatch(/template-version tracking/i);
+    });
+  });
 });

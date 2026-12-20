@@ -5,6 +5,7 @@ import {
   discoveredJobPlan,
   fetchExtractionJob,
   fetchTemplatePageIds,
+  isLegacyUnpinnedJob,
   isLive,
   isStale,
   jobMatchesTemplate,
@@ -601,11 +602,13 @@ export default function RegionEditor({
   const staleRenderedJobIdRef = useRef<number | null>(null);
   // Job returned by startTemplateExtraction while waiting for the first status read (or retrying
   // after a transient read failure). Stored before reading so a failed read keeps polling the
-  // running job instead of reporting "Auto-extract failed", while `createdAt` / `stale` bound the
-  // wait to STALE_JOB_MS so an permanently unreadable job cannot lock Auto-extract forever (#1475).
-  const [pendingJob, setPendingJob] = useState<{ id: number; createdAt: string; stale?: boolean } | null>(null);
+  // running job instead of reporting "Auto-extract failed". Once STALE_JOB_MS elapses without a
+  // successful read, pendingJob is cleared (stopping the 2s poll) and pendingTimedOut surfaces the
+  // non-polling recovery state (#1475).
+  const [pendingJob, setPendingJob] = useState<{ id: number; createdAt: string } | null>(null);
   const pendingJobRef = useRef(pendingJob);
   pendingJobRef.current = pendingJob;
+  const [pendingTimedOut, setPendingTimedOut] = useState(false);
   const [extractStarting, setExtractStarting] = useState(false);
   const [importingRecovered, setImportingRecovered] = useState(false);
   const [verifyingAutoImport, setVerifyingAutoImport] = useState(false);
@@ -687,6 +690,7 @@ export default function RegionEditor({
     discoveredJobs.current.add(job.id);
     if (plan.suppressAutoImport) importedJobs.current.add(job.id);
     if (plan.offerNow) setRecoveredJob(job);
+    setPendingTimedOut(false);
     setExtractJob(job);
   }, []);
 
@@ -702,6 +706,7 @@ export default function RegionEditor({
     importGenRef.current += 1;
     setExtractJob(null);
     setPendingJob(null);
+    setPendingTimedOut(false);
     setRecoveredJob(null);
     if (loadedTemplateRef.current?.examId !== examId) {
       loadedTemplateRef.current = null;
@@ -745,11 +750,14 @@ export default function RegionEditor({
       if (
         currentPending &&
         currentPending.id === jobId &&
-        !currentPending.stale &&
         isStale({ status: "queued", created_at: currentPending.createdAt, started_at: null })
       ) {
+        // Clear pendingJob so pollingJobId drops to null and the 2s interval stops instead of
+        // polling an unreadable row until unmount; pendingTimedOut keeps the recovery notice up.
         expired = true;
-        setPendingJob((cur) => (cur && cur.id === jobId ? { ...cur, stale: true } : cur));
+        if (activeJobIdRef.current === jobId) activeJobIdRef.current = null;
+        setPendingJob((cur) => (cur?.id === jobId ? null : cur));
+        setPendingTimedOut(true);
       }
       const currentJob = extractJobRef.current;
       if (
@@ -774,6 +782,7 @@ export default function RegionEditor({
       // fetchExtractionJob request hangs or fails, Auto-extract still recovers after STALE_JOB_MS
       // (#1475).
       if (!stopped && activeJobIdRef.current === jobId) markStaleIfExpired();
+      if (stopped || activeJobIdRef.current !== jobId) return;
       const seq = ++pollSeqRef.current;
       void (async () => {
         try {
@@ -791,11 +800,19 @@ export default function RegionEditor({
             setExtractJob((prev) => (prev?.id === jobId ? null : prev));
             if (activeJobIdRef.current === jobId) activeJobIdRef.current = null;
             if (!discoveredJobs.current.has(jobId)) {
-              toaster.error({
-                title: "Template changed",
-                description:
-                  "The exam template was replaced. Reload the page to run Auto-extract on the current template."
-              });
+              toaster.error(
+                isLegacyUnpinnedJob(fresh)
+                  ? {
+                      title: "Auto-extract needs to be re-run",
+                      description:
+                        "Extraction was started before template-version tracking was deployed; please re-run Auto-extract."
+                    }
+                  : {
+                      title: "Template changed",
+                      description:
+                        "The exam template was replaced. Reload the page to run Auto-extract on the current template."
+                    }
+              );
             }
             return;
           }
@@ -804,6 +821,7 @@ export default function RegionEditor({
             staleRenderedJobIdRef.current = null;
           }
           setPendingJob((cur) => (cur?.id === jobId ? null : cur));
+          setPendingTimedOut(false);
           setExtractJob((prev) => {
             if (prev && prev.id !== fresh.id && activeJobIdRef.current !== fresh.id) return prev;
             return mergeExtractionJobUpdate(prev, fresh);
@@ -1053,6 +1071,7 @@ export default function RegionEditor({
     activeJobIdRef.current = jobId;
     const seq = ++pollSeqRef.current;
     setRecoveredJob(null);
+    setPendingTimedOut(false);
     setPendingJob({ id: jobId, createdAt: new Date().toISOString() });
     setExtractJob((prev) => (prev?.id === jobId ? prev : null));
     setExtractStarting(false);
@@ -1066,14 +1085,24 @@ export default function RegionEditor({
           setPendingJob((cur) => (cur?.id === jobId ? null : cur));
           setExtractJob((prev) => (prev?.id === jobId ? null : prev));
           activeJobIdRef.current = null;
-          toaster.error({
-            title: "Template changed",
-            description: "The exam template was replaced. Reload the page to run Auto-extract on the current template."
-          });
+          toaster.error(
+            isLegacyUnpinnedJob(job)
+              ? {
+                  title: "Auto-extract needs to be re-run",
+                  description:
+                    "Extraction was started before template-version tracking was deployed; please re-run Auto-extract."
+                }
+              : {
+                  title: "Template changed",
+                  description:
+                    "The exam template was replaced. Reload the page to run Auto-extract on the current template."
+                }
+          );
           return;
         }
         latestAppliedPollSeqRef.current = seq;
         setPendingJob((cur) => (cur?.id === jobId ? null : cur));
+        setPendingTimedOut(false);
         // A job that already succeeded (the RPC handed back a finished run from another tab) is
         // imported by the effect above, which is why this only sets state.
         setExtractJob((prev) => mergeExtractionJobUpdate(prev, job));
@@ -1167,7 +1196,7 @@ export default function RegionEditor({
             !structureReady ||
             importingRecovered ||
             verifyingAutoImport ||
-            (pendingJob !== null && !pendingJob.stale && !visibleExtractJob) ||
+            (pendingJob !== null && !visibleExtractJob) ||
             (!!visibleExtractJob && isLive(visibleExtractJob) && !isStale(visibleExtractJob))
           }
         >
@@ -1183,7 +1212,7 @@ export default function RegionEditor({
           answer keys they would replace. Reload the page to try again.
         </Alert>
       )}
-      {!visibleExtractJob && pendingJob !== null && !pendingJob.stale && (
+      {!visibleExtractJob && pendingJob !== null && (
         <Alert status="info" role="status" title="Auto-extract is running">
           Checking extraction status… This keeps going if you close the page.
         </Alert>
@@ -1194,7 +1223,7 @@ export default function RegionEditor({
           the finished result is offered rather than imported, so it cannot overwrite anything you have saved since.
         </Alert>
       )}
-      {((visibleExtractJob && isStale(visibleExtractJob)) || (!visibleExtractJob && !!pendingJob?.stale)) && (
+      {((visibleExtractJob && isStale(visibleExtractJob)) || (!visibleExtractJob && pendingTimedOut)) && (
         <Alert status="warning" role="status" title="Auto-extract stopped responding">
           The run has shown no progress for ten minutes, so nothing is working on it any more. Press Auto-extract to
           close it out and start again.

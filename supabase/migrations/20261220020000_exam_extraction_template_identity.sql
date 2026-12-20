@@ -101,7 +101,11 @@ begin
   -- block a fresh run via the one-live-per-exam partial unique index.
   update public.exam_template_extraction_jobs
      set status = 'failed',
-         error = 'The exam template changed while Auto-extract was running. Run Auto-extract again.',
+         error = case
+           when template_page_ids is null or cardinality(template_page_ids) = 0
+             then 'Extraction was started before template-version tracking was deployed; please re-run Auto-extract.'
+           else 'The exam template changed while Auto-extract was running. Run Auto-extract again.'
+         end,
          finished_at = now()
    where exam_id = p_exam_id
      and status in ('queued', 'running')
