@@ -51,6 +51,7 @@ export class OfficeHoursController {
   private _broadcastUnsubscribe: (() => void) | null = null;
   private _client: SupabaseClient<Database>;
   private _inFlightFileRefRefreshes: Map<number, Promise<void>> = new Map();
+  private _pendingFileRefFollowUps: Set<number> = new Set();
   private _inFlightStudentRefreshes: Map<number, Promise<void>> = new Map();
 
   // Track read receipts that have been marked to prevent duplicates across component mounts
@@ -337,12 +338,20 @@ export class OfficeHoursController {
    * Deduplicates concurrent refreshes for the same request and skips `refetchByIds` when the
    * cached row IDs already match.
    */
-  async refreshFileReferencesForHelpRequest(helpRequestId: number): Promise<void> {
+  async refreshFileReferencesForHelpRequest(
+    helpRequestId: number,
+    options?: { forceFollowUp?: boolean }
+  ): Promise<void> {
     if (this._closed) {
       return;
     }
     const existing = this._inFlightFileRefRefreshes.get(helpRequestId);
     if (existing) {
+      // If lease recovery fired while a refresh was already in flight, queue a trailing pass
+      // so edits made between the in-flight query's snapshot and lease activation aren't missed.
+      if (options?.forceFollowUp) {
+        this._pendingFileRefFollowUps.add(helpRequestId);
+      }
       return existing;
     }
 
@@ -413,8 +422,14 @@ export class OfficeHoursController {
         if (!leasedBeforeFirstPass && !this._closed) {
           const leaseReady = await leasePromise;
           if (leaseReady && !this._closed) {
+            // Drain any follow-up queued for this same lease activation before reconciling.
+            this._pendingFileRefFollowUps.delete(helpRequestId);
             await reconcileOnce();
           }
+        }
+
+        while (this._pendingFileRefFollowUps.delete(helpRequestId) && !this._closed) {
+          await reconcileOnce();
         }
       } catch {
         // Best-effort sync; realtime and initial fetch still apply.
@@ -617,6 +632,7 @@ export class OfficeHoursController {
   close(): void {
     this._closed = true;
     this._inFlightFileRefRefreshes.clear();
+    this._pendingFileRefFollowUps.clear();
     this._inFlightStudentRefreshes.clear();
 
     if (this._broadcastUnsubscribe) {

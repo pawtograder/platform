@@ -583,6 +583,9 @@ export class RealtimeChannelManager {
           // Subscribe to the channel (this should only happen once per topic)
           channel.subscribe(async (status, err) => {
             this._handleSubscriptionStateEvent(topic, status, err, channel);
+            if (this._channels.get(topic) !== newManaged || newManaged.channel !== channel) {
+              return;
+            }
             if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
               // Register and start refreshing lease
               await this._registerLease(newManaged, channel);

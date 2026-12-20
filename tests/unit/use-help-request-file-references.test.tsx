@@ -80,7 +80,7 @@ describe("useHelpRequestFileReferences (#1491)", () => {
       }
     });
     expect(mockRefreshFileReferences).toHaveBeenCalledTimes(2);
-    expect(mockRefreshFileReferences).toHaveBeenLastCalledWith(200);
+    expect(mockRefreshFileReferences).toHaveBeenLastCalledWith(200, { forceFollowUp: true });
 
     const newRef = {
       ...existingRef,

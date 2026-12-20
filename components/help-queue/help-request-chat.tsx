@@ -326,6 +326,7 @@ const HelpRequestAssignment = ({ request, compact = false }: { request: HelpRequ
 const HelpRequestFileReferences = ({ request, canEdit }: { request: HelpRequest; canEdit: boolean }) => {
   const [isEditing, setIsEditing] = useState(false);
   const [editingReferences, setEditingReferences] = useState<EditingFileReference[]>([]);
+  const [editingBaselineIds, setEditingBaselineIds] = useState<number[]>([]);
   const [editingSubmissionId, setEditingSubmissionId] = useState<number | null>(null);
   const { private_profile_id } = useClassProfiles();
 
@@ -412,6 +413,7 @@ const HelpRequestFileReferences = ({ request, canEdit }: { request: HelpRequest;
     }));
 
     setEditingReferences(formReferences);
+    setEditingBaselineIds(currentFileReferences.map((ref) => ref.id));
     setEditingSubmissionId(request.referenced_submission_id);
     setIsEditing(true);
   }, [currentFileReferences, request.referenced_submission_id]);
@@ -422,6 +424,7 @@ const HelpRequestFileReferences = ({ request, canEdit }: { request: HelpRequest;
   const handleCancelEdit = useCallback(() => {
     setIsEditing(false);
     setEditingReferences([]);
+    setEditingBaselineIds([]);
     setEditingSubmissionId(null);
   }, []);
 
@@ -472,10 +475,18 @@ const HelpRequestFileReferences = ({ request, canEdit }: { request: HelpRequest;
       const currentRefs = currentFileReferences || [];
       const newRefs = editingReferences;
 
-      // Determine which references to create, update, and delete
+      // Determine which references to create, update, and delete.
+      // When keeping the same submission, compute deletions against the snapshot captured when
+      // editing began so references discovered asynchronously by realtime/reconciliation while
+      // editing are never accidentally deleted.
       const refsToCreate = newRefs.filter((ref) => !ref.id);
       const refsToUpdate = newRefs.filter((ref) => ref.id);
-      const refsToDelete = currentRefs.filter((current) => !newRefs.some((newRef) => newRef.id === current.id));
+      const submissionChanged = editingSubmissionId !== request.referenced_submission_id;
+      const baselineIdSet = new Set(editingBaselineIds);
+      const refsToDelete = currentRefs.filter(
+        (current) =>
+          (submissionChanged || baselineIdSet.has(current.id)) && !newRefs.some((newRef) => newRef.id === current.id)
+      );
 
       // Delete removed references
       for (const ref of refsToDelete) {
@@ -552,6 +563,7 @@ const HelpRequestFileReferences = ({ request, canEdit }: { request: HelpRequest;
 
       setIsEditing(false);
       setEditingReferences([]);
+      setEditingBaselineIds([]);
       setEditingSubmissionId(null);
 
       toaster.success({
@@ -568,6 +580,7 @@ const HelpRequestFileReferences = ({ request, canEdit }: { request: HelpRequest;
     request,
     currentFileReferences,
     editingReferences,
+    editingBaselineIds,
     editingSubmissionId,
     userSubmissions,
     helpRequestFileReferences,

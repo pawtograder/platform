@@ -46,7 +46,7 @@ export function useHelpRequestFileReferences(helpRequestId?: number): UseHelpReq
       if (typeof rt?.subscribeToHelpRequestChannelLease === "function") {
         unsubscribeLease = rt.subscribeToHelpRequestChannelLease(helpRequestId, () => {
           if (typeof controller.refreshFileReferencesForHelpRequest === "function") {
-            void controller.refreshFileReferencesForHelpRequest(helpRequestId);
+            void controller.refreshFileReferencesForHelpRequest(helpRequestId, { forceFollowUp: true });
           }
         });
       }
