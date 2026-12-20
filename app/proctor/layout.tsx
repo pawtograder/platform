@@ -1,5 +1,6 @@
 import SessionUserRecovery from "@/components/SessionUserRecovery";
 import { ProctorNav } from "@/components/proctor/ProctorNav";
+import { ProctorPostHogGuard } from "@/components/proctor/ProctorPostHogGuard";
 import { getBranding } from "@/lib/branding";
 import { canManageCenter, requireProctorUser } from "@/lib/cbtf/proctorAccess";
 import { TimeZoneProvider } from "@/lib/TimeZoneProvider";
@@ -24,6 +25,9 @@ export async function generateMetadata() {
  *
  * No BugReportIdentity here, and `/proctor` is not in ROUTE_POLICY (lib/bugReport/routePolicy.ts):
  * the bug-report recorder stays off on these pages, which show student photos and NUIDs.
+ *
+ * PostHog is kept out too: `ProctorPostHogGuard` stops session recording, and the `ph-no-capture`
+ * wrapper blocks recording and autocapture of everything on the page.
  */
 export default async function ProctorLayout({ children }: { children: ReactNode }) {
   const { user, access } = await requireProctorUser("/proctor");
@@ -40,7 +44,14 @@ export default async function ProctorLayout({ children }: { children: ReactNode 
   return (
     <TimeZoneProvider courseTimeZone={timeZone}>
       <SessionUserRecovery userId={user.id} />
-      <Box minH="100vh" bg="bg.canvas">
+      <ProctorPostHogGuard />
+      <Box
+        minH="100vh"
+        bg="bg.canvas"
+        className="ph-no-capture"
+        data-ph-capture-attribute-ignore="true"
+        data-testid="proctor-layout-root"
+      >
         <ProctorNav centers={centers} isPlatformAdmin={access.isPlatformAdmin} />
         <Box
           as="main"

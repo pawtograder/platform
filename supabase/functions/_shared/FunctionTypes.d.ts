@@ -870,6 +870,12 @@ export type ProctorReservationCandidate = {
   /** Negative once the session has started. */
   minutes_until_start: number;
   can_check_in: boolean;
+  /**
+   * Signed by proctor-lookup-student for an `eligible_now` candidate (null for any other), and
+   * required by proctor-check-in. Binds the reservation, student, room filter, method and proctor;
+   * expires after 5 minutes. Opaque to the browser.
+   */
+  verification_token: string | null;
 };
 
 export type ProctorLookupWarningCode =
@@ -886,7 +892,7 @@ export type ProctorLookupStudentResponse = {
   method: ProctorCheckInMethod;
   looked_up_at: string;
   location_id: string | null;
-  /** For card_tap: pass back to proctor-check-in. Never the serial. */
+  /** For card_tap: a keyed hash of the serial, bound into each verification_token. Never the serial. */
   card_fingerprint: string | null;
   khoury_status: "found" | "card_not_found" | "student_not_found" | "invalid_serial" | "unavailable";
   khoury_unavailable: boolean;
@@ -909,18 +915,11 @@ export type ProctorCheckInRequest = {
   /** Required for manual_nuid / manual_email. */
   manual_verification_reason?: string;
   proctor_note?: string;
-  /** From the lookup response (card_tap only). */
-  card_fingerprint?: string;
-  /** What the lookup showed, recorded in the audit log where PrairieTest's reply omits it. */
-  student?: { nuid?: string; email?: string; display_name?: string };
-  reservation?: {
-    session_id?: string;
-    exam_uuid?: string;
-    course_short_name?: string;
-    exam_name?: string;
-    location_name?: string;
-    is_paper_exam?: boolean;
-  };
+  /**
+   * The candidate's `verification_token` from proctor-lookup-student. The audit row's student and
+   * exam summary come from it, not from the browser.
+   */
+  verification_token: string;
 };
 
 export type ProctorCheckInReservation = {

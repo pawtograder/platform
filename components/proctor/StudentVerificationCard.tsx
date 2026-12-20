@@ -13,6 +13,12 @@
  * Confirm is never auto-focused. A plain Enter within 500 ms of a card scan is ignored, and the
  * keyboard shortcuts are deliberate chords (Ctrl+Enter, Alt+C). Each confirm attempt gets a UUID
  * `client_request_id`, reused when retrying after an outage so PrairieTest never assigns two seats.
+ *
+ * Confirm sends the candidate's signed `verification_token` from the lookup; the server writes the
+ * audit row from it. A check-in that completes after this card was replaced (the next tap, a room
+ * change) is reported to the desk with its own `sessionKey` and never touches the new card's state.
+ *
+ * The photo and the whole card are marked `ph-no-capture` so session replay never records them.
  */
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
@@ -233,6 +239,7 @@ const HANDLED_WARNINGS = new Set([
 ]);
 
 export function StudentVerificationCard({
+  sessionKey,
   center,
   lookup,
   locationId,
@@ -241,12 +248,15 @@ export function StudentVerificationCard({
   onCheckedIn,
   onUnsavedNoteChange
 }: {
+  /** The desk's key for the lookup this card shows; passed back with `onCheckedIn`. */
+  sessionKey: string;
   center: DeskCenter;
   lookup: ProctorLookupStudentResponse;
   locationId: string | null;
   isWithinScanGuard: (withinMs?: number) => boolean;
   onClear: (reason: ClearReason) => void;
-  onCheckedIn: (confirmation: CheckInConfirmation) => void;
+  /** Called with the `sessionKey` of the card the check-in started on, which may no longer be shown. */
+  onCheckedIn: (sessionKey: string, confirmation: CheckInConfirmation) => void;
   /** Whether a typed desk note would be lost if this card were replaced (by the next tap). */
   onUnsavedNoteChange?: (hasUnsavedNote: boolean) => void;
 }) {
@@ -260,6 +270,17 @@ export function StudentVerificationCard({
   const [result, setResult] = useState<{ tone: Tone; title: string; message: string | null } | null>(null);
   const attemptRef = useRef<{ reservationId: string; clientRequestId: string } | null>(null);
   const submittingRef = useRef(false);
+  // Which session this card shows now, and whether it is still mounted. A check-in started for one
+  // session must not write its result into another's card.
+  const activeSessionRef = useRef(sessionKey);
+  activeSessionRef.current = sessionKey;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const hasUnsavedNote = note.trim().length > 0;
   useEffect(() => {
@@ -278,6 +299,7 @@ export function StudentVerificationCard({
     if (!candidate) return "No reservation selected";
     if (blockedByIdentity) return "Identity mismatch";
     if (!candidate.can_check_in) return "This reservation cannot be checked in now";
+    if (!candidate.verification_token) return "Look the student up again to check in";
     if (isManual && !reason) return "Choose how you verified identity";
     if (needsPhysicalId && !physicalIdChecked) return "Confirm you checked a physical photo ID";
     return null;
@@ -318,8 +340,10 @@ export function StudentVerificationCard({
 
   // --- confirm ----------------------------------------------------------------------------------
   const confirm = useCallback(async () => {
-    if (!candidate || disabledReason !== null || submittingRef.current) return;
+    if (!candidate || !candidate.verification_token || disabledReason !== null || submittingRef.current) return;
     const r = candidate.reservation;
+    const originSession = sessionKey;
+    const isCurrent = () => mountedRef.current && activeSessionRef.current === originSession;
     if (!attemptRef.current || attemptRef.current.reservationId !== r.id) {
       attemptRef.current = { reservationId: r.id, clientRequestId: crypto.randomUUID() };
     }
@@ -328,20 +352,12 @@ export function StudentVerificationCard({
       reservation_id: r.id,
       method: lookup.method,
       client_request_id: attemptRef.current.clientRequestId,
+      verification_token: candidate.verification_token,
       ...(locationId ? { location_id: locationId } : {}),
       ...(isManual && reason ? { manual_verification_reason: reason } : {}),
-      ...(note.trim() ? { proctor_note: note.trim().slice(0, 500) } : {}),
-      ...(lookup.method === "card_tap" && lookup.card_fingerprint ? { card_fingerprint: lookup.card_fingerprint } : {}),
-      ...(student ? { student: { nuid: student.nuid, email: student.email, display_name: student.display_name } } : {}),
-      reservation: {
-        ...(r.session_id ? { session_id: r.session_id } : {}),
-        ...(r.exam_uuid ? { exam_uuid: r.exam_uuid } : {}),
-        ...(r.course_short_name ? { course_short_name: r.course_short_name } : {}),
-        ...(r.exam_name ? { exam_name: r.exam_name } : {}),
-        ...(r.location_name ? { location_name: r.location_name } : {}),
-        ...(r.is_paper_exam !== null ? { is_paper_exam: r.is_paper_exam } : {})
-      }
+      ...(note.trim() ? { proctor_note: note.trim().slice(0, 500) } : {})
     };
+    const studentName = student?.display_name ?? r.user_name;
 
     submittingRef.current = true;
     setSubmitting(true);
@@ -349,10 +365,10 @@ export function StudentVerificationCard({
     try {
       const res = await proctorCheckIn(request, createClient());
       if (res.outcome === "success") {
-        attemptRef.current = null;
-        onCheckedIn({
+        if (isCurrent()) attemptRef.current = null;
+        onCheckedIn(originSession, {
           reservationId: res.reservation?.id ?? r.id,
-          studentName: student?.display_name ?? r.user_name,
+          studentName,
           nuid: student?.nuid ?? r.user_uin,
           examLabel: examLabel(candidate),
           isPaperExam: (res.reservation?.is_paper_exam ?? r.is_paper_exam) === true,
@@ -362,6 +378,15 @@ export function StudentVerificationCard({
           alreadyCheckedIn: res.already_checked_in,
           auditLogged: res.audit_logged,
           checkedInAt: res.reservation?.checked_in_at ?? null
+        });
+        return;
+      }
+      if (!isCurrent()) {
+        // The card now shows someone else; report the outcome without touching its state.
+        toaster.create({
+          title: `Check-in for ${studentName ?? "the previous student"} did not complete`,
+          description: res.message ?? res.error_code ?? "Check the PrairieTest window.",
+          type: "warning"
         });
         return;
       }
@@ -384,13 +409,27 @@ export function StudentVerificationCard({
       }
     } catch (e) {
       const message = getUserFacingErrorMessage(e);
-      setResult({ tone: "red", title: "Check-in failed", message });
+      if (isCurrent()) setResult({ tone: "red", title: "Check-in failed", message });
       toaster.create({ title: "Check-in failed", description: message, type: "error" });
     } finally {
-      submittingRef.current = false;
-      setSubmitting(false);
+      if (isCurrent()) {
+        submittingRef.current = false;
+        setSubmitting(false);
+      }
     }
-  }, [candidate, disabledReason, center.id, lookup, locationId, isManual, reason, note, student, onCheckedIn]);
+  }, [
+    candidate,
+    disabledReason,
+    sessionKey,
+    center.id,
+    lookup.method,
+    locationId,
+    isManual,
+    reason,
+    note,
+    student,
+    onCheckedIn
+  ]);
 
   // --- keyboard ---------------------------------------------------------------------------------
   useEffect(() => {
@@ -416,7 +455,13 @@ export function StudentVerificationCard({
   const otherWarnings = lookup.warnings.filter((w) => !HANDLED_WARNINGS.has(w.code));
 
   return (
-    <VStack align="stretch" gap={3} data-testid="cbtf-verification-card">
+    <VStack
+      align="stretch"
+      gap={3}
+      data-testid="cbtf-verification-card"
+      className="ph-no-capture"
+      data-ph-capture-attribute-ignore="true"
+    >
       {lookup.prairietest_unavailable && (
         <Callout tone="orange" title="PrairieTest unreachable" testId="cbtf-prairietest-unavailable">
           Verify the photo here and check the student in directly in Window 1.
@@ -456,6 +501,8 @@ export function StudentVerificationCard({
                 borderWidth="1px"
                 borderColor="border.emphasized"
                 data-testid="cbtf-student-photo"
+                className="ph-no-capture"
+                data-ph-capture-attribute-ignore="true"
                 draggable={false}
               />
             ) : (

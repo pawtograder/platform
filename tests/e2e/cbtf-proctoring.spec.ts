@@ -10,6 +10,9 @@
  *
  * A card tap is simulated as a USB HID keyboard-wedge burst: the serial typed with no delay between
  * keys, then Enter.
+ *
+ * The direct edge-function checks at the end cover the request front door (JWT before body, a
+ * 64 KB body cap) and the signed `verification_token` that proctor-check-in requires.
  */
 import { expect, test } from "../global-setup";
 import type { Locator, Page } from "@playwright/test";
@@ -295,7 +298,6 @@ test("RBAC and admin/settings CRUD", async ({ page, browser }) => {
 
   // --- edge functions refuse a student JWT ----------------------------------------------------
   const token = await getAuthTokenForUser(student);
-  const fnUrl = (name: string) => `${process.env.SUPABASE_URL}/functions/v1/${name}`;
   const calls: Array<[string, Record<string, unknown>]> = [
     ["proctor-lookup-student", { testing_center_id: deskCenterId, method: "card_tap", card_serial: "CARD-ACTIVE-001" }],
     [
@@ -587,4 +589,201 @@ test("multi-proctor realtime sync and audit page", async ({ page, browser }) => 
   } finally {
     await contextB.close();
   }
+});
+
+// --- direct edge-function calls ----------------------------------------------------------------
+
+const fnUrl = (name: string) => `${process.env.SUPABASE_URL}/functions/v1/${name}`;
+const anonKey = () => (process.env.SUPABASE_ANON_KEY ?? process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY)!;
+
+async function callFn(name: string, body: BodyInit, authorization?: string) {
+  const res = await fetch(fnUrl(name), {
+    method: "POST",
+    headers: {
+      ...(authorization ? { Authorization: authorization } : {}),
+      apikey: anonKey(),
+      "Content-Type": "application/json"
+    },
+    body
+  });
+  const text = await res.text();
+  let json: unknown = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    /* not JSON */
+  }
+  return { status: res.status, json: json as Record<string, unknown> & { error?: { message?: string } } };
+}
+
+test("edge functions authenticate before reading the body, and check-in requires the lookup's signed token", async () => {
+  const centerId = await createCenter("api");
+  await addStaff(centerId, proctorA, "proctor");
+  await addStaff(centerId, proctorB, "proctor");
+  const tokenA = await getAuthTokenForUser(proctorA);
+  const tokenB = await getAuthTokenForUser(proctorB);
+  const functions = ["proctor-lookup-student", "proctor-check-in", "proctor-undo-check-in", "proctor-staff-lookup"];
+  const oversized = JSON.stringify({ testing_center_id: centerId, padding: "x".repeat(80 * 1024) });
+
+  // --- no or bad JWT: 401, whatever the body ---------------------------------------------------
+  for (const fn of functions) {
+    for (const [label, auth] of [
+      ["missing", undefined],
+      ["not a JWT", "Bearer not-a-jwt"],
+      ["no Bearer", tokenA]
+    ] as const) {
+      expect((await callFn(fn, "{not json", auth)).status, `${fn}: ${label} JWT + malformed JSON`).toBe(401);
+      expect((await callFn(fn, oversized, auth)).status, `${fn}: ${label} JWT + oversized body`).toBe(401);
+    }
+  }
+  // --- a valid JWT: then the body is read, capped and parsed ----------------------------------
+  for (const fn of functions) {
+    expect((await callFn(fn, "{not json", `Bearer ${tokenA}`)).status, `${fn}: malformed JSON`).toBe(400);
+    expect((await callFn(fn, oversized, `Bearer ${tokenA}`)).status, `${fn}: oversized body`).toBe(413);
+  }
+
+  // --- check-in without a valid verification token never reaches PrairieTest ------------------
+  const lookup = await callFn(
+    "proctor-lookup-student",
+    JSON.stringify({ testing_center_id: centerId, method: "card_tap", card_serial: "CARD-ACTIVE-001" }),
+    `Bearer ${tokenA}`
+  );
+  expect(lookup.status).toBe(200);
+  const candidates = lookup.json.candidates as Array<{
+    reservation: { id: string };
+    classification: string;
+    verification_token: string | null;
+  }>;
+  const eligible = candidates.find((c) => c.reservation.id === "fake_res_active_001")!;
+  expect(eligible.classification).toBe("eligible_now");
+  expect(eligible.verification_token).toEqual(expect.any(String));
+  // Too-early, wrong-room or mismatched candidates get no token at all.
+  const wrongRoom = await callFn(
+    "proctor-lookup-student",
+    JSON.stringify({
+      testing_center_id: centerId,
+      method: "card_tap",
+      card_serial: "CARD-WRONGROOM-003",
+      location_id: "loc_wvh_102"
+    }),
+    `Bearer ${tokenA}`
+  );
+  const wrongRoomCandidates = wrongRoom.json.candidates as Array<{
+    classification: string;
+    verification_token: unknown;
+  }>;
+  expect(wrongRoomCandidates.length).toBeGreaterThan(0);
+  for (const c of wrongRoomCandidates) {
+    expect(c.classification).not.toBe("eligible_now");
+    expect(c.verification_token).toBeNull();
+  }
+
+  const token = eligible.verification_token!;
+  const [payload, sig] = token.split(".");
+  const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+  expect(claims).toMatchObject({ testing_center_id: centerId, actor_user_id: proctorA.user_id, location_id: null });
+  const forgedPayload = Buffer.from(
+    JSON.stringify({ ...claims, student_display_name: "Someone Else", student_sis_user_id: 9999999 })
+  ).toString("base64url");
+
+  const checkIn = (overrides: Record<string, unknown>, bearer = tokenA) =>
+    callFn(
+      "proctor-check-in",
+      JSON.stringify({
+        testing_center_id: centerId,
+        reservation_id: "fake_res_active_001",
+        method: "card_tap",
+        client_request_id: crypto.randomUUID(),
+        verification_token: token,
+        ...overrides
+      }),
+      `Bearer ${bearer}`
+    );
+
+  const refusals: Array<[string, Record<string, unknown>, string | undefined, number]> = [
+    ["missing token", { verification_token: undefined }, undefined, 400],
+    ["garbage token", { verification_token: "not-a-token" }, undefined, 400],
+    ["tampered student summary", { verification_token: `${forgedPayload}.${sig}` }, undefined, 403],
+    ["another reservation", { reservation_id: "fake_res_paper_002" }, undefined, 403],
+    ["another room than the lookup", { location_id: "loc_wvh_102" }, undefined, 403],
+    ["another method", { method: "manual_nuid", manual_verification_reason: "gov_photo_id" }, undefined, 403],
+    ["another proctor's token", {}, tokenB, 403],
+    // The client cannot supply its own audit summary at all.
+    ["client-supplied student", { student: { display_name: "Someone Else" } }, undefined, 400]
+  ];
+  for (const [label, overrides, bearer, status] of refusals) {
+    const res = await checkIn(overrides, bearer);
+    expect(res.status, label).toBe(status);
+  }
+  // Nothing was checked in or logged by any of the refused calls.
+  expect(await checkInEvents(centerId)).toHaveLength(0);
+
+  // The genuine token works, and the audit row is the lookup's, not the browser's.
+  const ok = await checkIn({});
+  expect(ok.status).toBe(200);
+  expect(ok.json.outcome).toBe("success");
+  const [row] = await checkInEvents(centerId);
+  expect(row).toMatchObject({
+    actor_user_id: proctorA.user_id,
+    prairietest_reservation_id: "fake_res_active_001",
+    student_sis_user_id: 1234567,
+    student_uid: "husky.j@northeastern.edu",
+    student_display_name: "Janie Husky",
+    course_short_name: "CS 2510",
+    exam_name: "Midterm 2",
+    card_fingerprint: lookup.json.card_fingerprint
+  });
+});
+
+test("Khoury outage: a manual NUID check-in still records who the student is", async ({ page }) => {
+  const centerId = await createCenter("kdown");
+  await addStaff(centerId, proctorA, "proctor");
+  await loginAsUser(page, proctorA, undefined, true, { navigateTo: false });
+  await openDesk(page, centerId);
+
+  await page.getByTestId("cbtf-manual-toggle").click();
+  await fillControlled(page.getByTestId("cbtf-manual-input"), "001234576");
+  await page.getByRole("button", { name: "Look up" }).click();
+  await expect(page.getByTestId("cbtf-khoury-status")).toContainText("Khoury Admin unreachable");
+  await expect(page.getByTestId("cbtf-student-photo")).toHaveCount(0);
+  const confirm = page.getByTestId("cbtf-confirm-check-in");
+  await page.getByLabel("Manual verification reason").selectOption("gov_photo_id");
+  await page.getByTestId("cbtf-physical-id-checkbox").click();
+  await expect(confirm).toBeEnabled();
+  await confirm.click();
+  const confirmation = page.getByTestId("cbtf-check-in-confirmation");
+  await expect(confirmation).toContainText("Kai Outage");
+  await expect(page.getByTestId("cbtf-assigned-seat")).toContainText("A-11");
+
+  const identity = {
+    prairietest_reservation_id: "fake_res_khourydown_010",
+    student_sis_user_id: 1234576,
+    student_uid: "outage.k@northeastern.edu",
+    student_display_name: "Kai Outage",
+    method: "manual_nuid"
+  };
+  const checkIn = (await checkInEvents(centerId)).find((e) => e.action === "check_in");
+  expect(checkIn).toMatchObject({ ...identity, outcome: "success", manual_verification_reason: "gov_photo_id" });
+  await expect(page.getByTestId("cbtf-recent-check-in").filter({ hasText: "Kai Outage" })).toHaveCount(1);
+
+  // Undo copies the same identity onto its row.
+  await confirmation.getByRole("button", { name: "Undo Check-In" }).click();
+  await page.getByRole("button", { name: "Undo check-in", exact: true }).click();
+  await expect(toast(page, "Check-in undone").first()).toBeAttached();
+  await expect
+    .poll(async () => (await checkInEvents(centerId)).find((e) => e.action === "undo_check_in") ?? null)
+    .toMatchObject({ ...identity, outcome: "success" });
+});
+
+test("changing the room clears an open verification card", async ({ page }) => {
+  await loginAsUser(page, proctorA, undefined, true, { navigateTo: false });
+  await openDesk(page, deskCenterId);
+  await tapCard(page, "CARD-NOPHOTO-008");
+  await expect(page.getByTestId("cbtf-student-name")).toHaveText("Nora NoPhoto");
+  await page.getByLabel("Room", { exact: true }).selectOption("loc_wvh_108");
+  await expect(verificationCard(page)).toHaveCount(0);
+  await expect(
+    toast(page, "Room changed — please re-tap card or re-run lookup for the selected room.").first()
+  ).toBeAttached();
+  await expect(page.getByTestId("cbtf-idle")).toBeVisible();
 });

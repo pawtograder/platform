@@ -128,6 +128,44 @@ INSERT INTO realtime.messages (topic, extension, payload, event, private) VALUES
 DO $$ BEGIN
   PERFORM pg_temp.expect_state($q$UPDATE public.testing_centers SET hid_config = '{"version":1}' WHERE id = 990601$q$,
                                '23514', 'hid_config CHECK rejects an incomplete config');
+END $$;
+
+-- Omitting any one hid_config key must be strictly false (a NULL would pass a CHECK).
+DO $$
+DECLARE
+  full_cfg constant jsonb := '{"version":1,"min_length":6,"max_length":64,"max_inter_key_ms":50,"terminator":"Enter","strip_prefix":"","strip_suffix":"","debounce_ms":3000}';
+  k text;
+BEGIN
+  PERFORM pg_temp.ok(public.cbtf_hid_config_is_valid(full_cfg) IS TRUE, 'the default hid_config is valid');
+  FOREACH k IN ARRAY ARRAY['version', 'min_length', 'max_length', 'max_inter_key_ms', 'terminator',
+                           'strip_prefix', 'strip_suffix', 'debounce_ms'] LOOP
+    PERFORM pg_temp.ok(public.cbtf_hid_config_is_valid(full_cfg - k) IS FALSE,
+                       format('hid_config without %s is false, not NULL', k));
+    PERFORM pg_temp.ok(public.cbtf_hid_config_is_valid(jsonb_set(full_cfg, ARRAY[k], 'null')) IS FALSE,
+                       format('hid_config with %s = null is false, not NULL', k));
+    PERFORM pg_temp.expect_state(
+      format($q$UPDATE public.testing_centers SET hid_config = %L::jsonb WHERE id = 990601$q$, full_cfg - k),
+      '23514', format('hid_config CHECK rejects a config without %s', k));
+  END LOOP;
+  PERFORM pg_temp.ok(public.cbtf_hid_config_is_valid(jsonb_set(full_cfg, '{min_length}', '"6"')) IS FALSE,
+                     'hid_config: a string min_length is false, not an error');
+  PERFORM pg_temp.ok(public.cbtf_hid_config_is_valid(NULL) IS FALSE, 'hid_config NULL is false');
+  PERFORM pg_temp.ok(public.cbtf_hid_config_is_valid('[]') IS FALSE, 'hid_config array is false');
+  PERFORM pg_temp.ok(public.cbtf_json_is_int_between(NULL, 0, 1) IS FALSE, 'int_between NULL is false');
+  PERFORM pg_temp.ok(public.cbtf_json_is_int_between('"5"', 0, 10) IS FALSE, 'int_between string is false');
+  PERFORM pg_temp.ok(public.cbtf_json_is_int_between('5.5', 0, 10) IS FALSE, 'int_between fraction is false');
+  PERFORM pg_temp.ok(public.cbtf_json_is_int_between('5', 0, 10) IS TRUE, 'int_between in range is true');
+  PERFORM pg_temp.ok(public.cbtf_locations_config_is_valid('[]') IS TRUE, 'empty locations_config is valid');
+  PERFORM pg_temp.ok(public.cbtf_locations_config_is_valid(NULL) IS FALSE, 'locations_config NULL is false');
+  PERFORM pg_temp.ok(public.cbtf_locations_config_is_valid('[{"id":"a"}]') IS FALSE, 'location without name is false');
+  PERFORM pg_temp.ok(public.cbtf_locations_config_is_valid('[{"name":"A"}]') IS FALSE, 'location without id is false');
+  PERFORM pg_temp.ok(public.cbtf_locations_config_is_valid('[{"id":null,"name":"A"}]') IS FALSE, 'location with null id is false');
+  PERFORM pg_temp.ok(public.cbtf_locations_config_is_valid('{}') IS FALSE, 'locations_config object is false');
+  PERFORM pg_temp.expect_state($q$UPDATE public.testing_centers SET locations_config = '[{"id":"a"}]' WHERE id = 990601$q$,
+                               '23514', 'locations_config CHECK rejects a location without a name');
+END $$;
+
+DO $$ BEGIN
   PERFORM pg_temp.expect_state($q$UPDATE public.testing_centers SET locations_config = '[{"id":"a","name":"A"},{"id":"a","name":"B"}]' WHERE id = 990601$q$,
                                '23514', 'locations_config CHECK rejects duplicate ids');
   PERFORM pg_temp.expect_state($q$UPDATE public.testing_centers SET time_zone = 'Mars/Olympus' WHERE id = 990601$q$,
@@ -188,7 +226,9 @@ END $$;
 -- ---------------------------------------------------------------------------------------------
 DO $$ BEGIN PERFORM pg_temp.as_user(pg_temp.u('ca_a')); END $$;
 DO $$
-DECLARE r public.testing_centers;
+DECLARE
+  r public.testing_centers;
+  k text;
 BEGIN
   PERFORM pg_temp.ok(ARRAY(SELECT public.user_testing_center_ids('center_admin')) = ARRAY[990601::bigint], 'ca_a is center_admin of A only');
   PERFORM pg_temp.ok(ARRAY(SELECT id FROM public.testing_centers ORDER BY id) = ARRAY[990601::bigint], 'ca_a sees only Center A');
@@ -263,6 +303,16 @@ BEGIN
                                '22023', 'hid_config validated');
   PERFORM pg_temp.expect_state($q$SELECT public.update_testing_center_desk_settings(990601, p_locations_config => '{"id":"x"}')$q$,
                                '22023', 'locations_config validated');
+  PERFORM pg_temp.expect_state($q$SELECT public.update_testing_center_desk_settings(990601, p_locations_config => '[{"id":"x"}]')$q$,
+                               '22023', 'RPC rejects a location without a name');
+  -- The RPC rejects a hid_config missing any one key.
+  FOREACH k IN ARRAY ARRAY['version', 'min_length', 'max_length', 'max_inter_key_ms', 'terminator',
+                           'strip_prefix', 'strip_suffix', 'debounce_ms'] LOOP
+    PERFORM pg_temp.expect_state(
+      format($q$SELECT public.update_testing_center_desk_settings(990601, p_hid_config => %L::jsonb)$q$,
+             '{"version":1,"min_length":6,"max_length":64,"max_inter_key_ms":50,"terminator":"Enter","strip_prefix":"","strip_suffix":"","debounce_ms":3000}'::jsonb - k),
+      '22023', format('RPC rejects a hid_config without %s', k));
+  END LOOP;
   PERFORM pg_temp.expect_state($q$SELECT public.update_testing_center_desk_settings(990602, 10)$q$, '42501', 'ca_a cannot change Center B settings');
   PERFORM pg_temp.expect_state($q$SELECT public.update_testing_center_desk_settings(NULL, 10)$q$, '42501', 'NULL center id refused');
 

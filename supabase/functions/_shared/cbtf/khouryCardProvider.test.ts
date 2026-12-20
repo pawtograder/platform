@@ -15,6 +15,7 @@ import {
   HttpKhouryCardProvider
 } from "./khouryCardProvider.ts";
 import { decodedBase64Length } from "./parse.ts";
+import { resolveCbtfProviderKind } from "./providerKind.ts";
 import type { KhouryLookupResult } from "./types.ts";
 
 const SERIAL = "0014829301-SECRET-SERIAL";
@@ -282,9 +283,15 @@ Deno.test("fake provider: Khoury outage fixture throws", async () => {
 
 Deno.test("factory fails closed", () => {
   const saved = Object.fromEntries(
-    ["KHOURY_CARD_PROVIDER", "KHOURY_CARD_API_URL", "SIS_API_URL", "KHOURY_CARD_AUTH_TOKEN", "SIS_AUTH_TOKEN"].map(
-      (k) => [k, Deno.env.get(k)]
-    )
+    [
+      "KHOURY_CARD_PROVIDER",
+      "KHOURY_CARD_API_URL",
+      "SIS_API_URL",
+      "KHOURY_CARD_AUTH_TOKEN",
+      "SIS_AUTH_TOKEN",
+      "E2E_ENABLE",
+      "END_TO_END_SECRET"
+    ].map((k) => [k, Deno.env.get(k)])
   );
   try {
     for (const k of Object.keys(saved)) Deno.env.delete(k);
@@ -352,4 +359,138 @@ Deno.test("card fingerprint is short, stable, keyed, and never contains the seri
     if (saved === undefined) Deno.env.delete("EDGE_FUNCTION_SECRET");
     else Deno.env.set("EDGE_FUNCTION_SECRET", saved);
   }
+});
+
+// --- redirects and base URLs ---------------------------------------------------------------------
+
+for (const status of [301, 302, 303, 307, 308]) {
+  Deno.test(`a ${status} redirect is refused at once: no second request, no retry`, async () => {
+    const { provider: p, calls } = provider([
+      new Response(null, { status, headers: { Location: "https://attacker.example/steal" } }),
+      json(200, STUDENT_BODY)
+    ]);
+    const e = await assertRejects(() => p.lookupByCardSerial(SERIAL), UpstreamError);
+    assertEquals(e.kind, "bad_response");
+    assertEquals(e.httpStatus, status);
+    assertEquals(calls.length, 1);
+    assertEquals(calls[0].init.redirect, "manual");
+    assert(!e.message.includes(SERIAL) && !e.message.includes("attacker"));
+  });
+}
+
+Deno.test("student lookup also refuses a redirect without following it", async () => {
+  const { provider: p, calls } = provider([new Response(null, { status: 307, headers: { Location: "/elsewhere" } })]);
+  await assertRejects(() => p.lookupByStudent({ nuid: "1234567" }), UpstreamError);
+  assertEquals(calls.length, 1);
+});
+
+Deno.test("invalid Khoury base URLs fail closed before any request", () => {
+  const calls: string[] = [];
+  const fetchFn = (input: string | URL | Request) => {
+    calls.push(String(input));
+    return Promise.resolve(json(200, STUDENT_BODY));
+  };
+  for (const baseUrl of [
+    "http://sis.example.edu/api",
+    "ftp://sis.example.edu",
+    "https://user:pass@sis.example.edu/api",
+    "https://user@sis.example.edu/api",
+    "https://sis.example.edu/api?x=1",
+    "https://sis.example.edu/api#frag",
+    "not a url",
+    "",
+    "http://localhost:9999"
+  ]) {
+    let thrown: unknown;
+    try {
+      new HttpKhouryCardProvider({ baseUrl, token: TOKEN, fetchFn, allowLoopbackHttp: false });
+    } catch (e) {
+      thrown = e;
+    }
+    assertInstanceOf(thrown, UpstreamError, baseUrl);
+    assertEquals((thrown as UpstreamError).kind, "config");
+    assert(!(thrown as UpstreamError).message.includes("pass"));
+  }
+  assertEquals(calls.length, 0);
+});
+
+Deno.test("loopback http is allowed only when E2E allows it", () => {
+  new HttpKhouryCardProvider({ baseUrl: "http://127.0.0.1:9999/", token: TOKEN, allowLoopbackHttp: true });
+  new HttpKhouryCardProvider({ baseUrl: "http://localhost:9999", token: TOKEN, allowLoopbackHttp: true });
+  let threw = false;
+  try {
+    new HttpKhouryCardProvider({ baseUrl: "http://sis.example.edu", token: TOKEN, allowLoopbackHttp: true });
+  } catch {
+    threw = true;
+  }
+  assert(threw, "a non-loopback http host is refused even in E2E");
+});
+
+// --- provider selection --------------------------------------------------------------------------
+
+const SELECTION_VARS = ["KHOURY_CARD_PROVIDER", "PRAIRIETEST_PROVIDER", "E2E_ENABLE", "END_TO_END_SECRET"];
+
+function withEnv(values: Record<string, string | undefined>, f: () => void) {
+  const saved = Object.fromEntries(SELECTION_VARS.map((k) => [k, Deno.env.get(k)]));
+  try {
+    for (const k of SELECTION_VARS) Deno.env.delete(k);
+    for (const [k, v] of Object.entries(values)) if (v !== undefined) Deno.env.set(k, v);
+    f();
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) Deno.env.delete(k);
+      else Deno.env.set(k, v);
+    }
+  }
+}
+
+function throws(f: () => unknown): boolean {
+  try {
+    f();
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+Deno.test("unset provider fails closed outside E2E", () => {
+  for (const env of [
+    {},
+    { E2E_ENABLE: "false", END_TO_END_SECRET: "s" },
+    { E2E_ENABLE: "TRUE", END_TO_END_SECRET: "s" },
+    { E2E_ENABLE: "true" },
+    { E2E_ENABLE: "true", END_TO_END_SECRET: "" },
+    { END_TO_END_SECRET: "s" }
+  ]) {
+    withEnv(env, () => {
+      assert(
+        throws(() => resolveCbtfProviderKind("KHOURY_CARD_PROVIDER")),
+        JSON.stringify(env)
+      );
+      assert(
+        throws(() => getKhouryCardProvider()),
+        JSON.stringify(env)
+      );
+    });
+  }
+});
+
+Deno.test("unset provider resolves to fake in an E2E deployment", () => {
+  withEnv({ E2E_ENABLE: "true", END_TO_END_SECRET: "not-a-secret" }, () => {
+    assertEquals(resolveCbtfProviderKind("KHOURY_CARD_PROVIDER"), "fake");
+    assertInstanceOf(getKhouryCardProvider(), FakeKhouryCardProvider);
+  });
+});
+
+Deno.test("an explicit provider is honored strictly, and an unknown one throws, even in E2E", () => {
+  withEnv({ E2E_ENABLE: "true", END_TO_END_SECRET: "s", KHOURY_CARD_PROVIDER: "bogus" }, () => {
+    assert(throws(() => getKhouryCardProvider()));
+  });
+  withEnv({ KHOURY_CARD_PROVIDER: "fake" }, () => {
+    assertInstanceOf(getKhouryCardProvider(), FakeKhouryCardProvider);
+  });
+  withEnv({ E2E_ENABLE: "true", END_TO_END_SECRET: "s", KHOURY_CARD_PROVIDER: "http" }, () => {
+    // "http" is never downgraded to the fake: without a URL and token it throws.
+    assertEquals(resolveCbtfProviderKind("KHOURY_CARD_PROVIDER"), "http");
+  });
 });

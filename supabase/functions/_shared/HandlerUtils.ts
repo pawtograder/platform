@@ -7,6 +7,7 @@ import { Database } from "./SupabaseTypes.d.ts";
 // exactly the behavior they had when the init lived here.
 import "./SentryInit.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "./requestScopedAuthOptions.ts";
+import { BoundedJsonError, DEFAULT_MAX_JSON_BODY_BYTES, readBoundedJsonBody } from "./boundedJson.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -301,33 +302,18 @@ export async function assertUserIsAdmin(authHeader: string | null) {
 }
 export type TestingCenterStaffRole = "proctor" | "center_admin";
 export type TestingCenterRow = Database["public"]["Tables"]["testing_centers"]["Row"];
+export type AuthenticatedUser = { id: string; email?: string | null };
 
 /**
- * Assert that the caller may act on a CBTF testing center with at least `minRole`: a platform admin
- * (an enabled `user_roles` row with role `admin`, as in `authorize_for_admin()`), or an enabled
- * `testing_center_staff` row for the center. `center_admin` satisfies `proctor`. Mirrors
- * `public.user_testing_center_ids()` in the CBTF migration.
- *
- * The check runs before the center is read, so a caller with no access learns nothing about which
- * centers exist. A disabled center is refused unless `allowDisabledCenter` is set (staff management
- * still works on a disabled center; check-in does not).
- *
- * Tags the Sentry scope with `user_id` and `testing_center_id` only. Returns the service-role client
- * the `proctor-*` functions write the audit log with, and the actor's email and name for PrairieTest
- * attribution.
+ * Resolve the caller's Bearer JWT to a user, or throw `SecurityError` (401). Does not read the
+ * request body, so a function can authenticate before it parses anything the caller sent.
  */
-export async function assertUserIsTestingCenterStaff(
-  testingCenterId: number,
-  minRole: TestingCenterStaffRole,
+export async function authenticateBearerUser(
   authHeader: string | null,
-  scope?: Sentry.Scope,
-  { allowDisabledCenter = false }: { allowDisabledCenter?: boolean } = {}
-) {
+  scope?: Sentry.Scope
+): Promise<AuthenticatedUser> {
   if (!authHeader || !/^Bearer\s+\S+/i.test(authHeader)) {
     throw new SecurityError("Authorization header required");
-  }
-  if (!Number.isSafeInteger(testingCenterId) || testingCenterId <= 0) {
-    throw new IllegalArgumentError("testing_center_id must be a positive integer");
   }
   const token = authHeader.replace(/^Bearer\s+/i, "");
   const supabase = createClient<Database>(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_ANON_KEY")!, {
@@ -339,6 +325,53 @@ export async function assertUserIsTestingCenterStaff(
   const user = userData?.user;
   if (!user) {
     throw new SecurityError("User not found");
+  }
+  scope?.setTag("user_id", user.id);
+  return { id: user.id, email: user.email ?? null };
+}
+
+export { DEFAULT_MAX_JSON_BODY_BYTES } from "./boundedJson.ts";
+
+/**
+ * `readBoundedJsonBody` (boundedJson.ts) with its failures as `UserVisibleError`: 413 for a body
+ * over `maxBytes`, 400 for anything but a JSON object. Call it only after the caller is
+ * authenticated.
+ */
+export async function readBoundedJson(
+  req: Request,
+  maxBytes: number = DEFAULT_MAX_JSON_BODY_BYTES
+): Promise<Record<string, unknown>> {
+  try {
+    return await readBoundedJsonBody(req, maxBytes);
+  } catch (e) {
+    if (e instanceof BoundedJsonError) throw new UserVisibleError(e.message, e.status);
+    throw e;
+  }
+}
+
+/**
+ * Assert that an authenticated caller (`authenticateBearerUser`) may act on a CBTF testing center
+ * with at least `minRole`: a platform admin (an enabled `user_roles` row with role `admin`, as in
+ * `authorize_for_admin()`), or an enabled `testing_center_staff` row for the center. `center_admin`
+ * satisfies `proctor`. Mirrors `public.user_testing_center_ids()` in the CBTF migration.
+ *
+ * The check runs before the center is read, so a caller with no access learns nothing about which
+ * centers exist. A disabled center is refused unless `allowDisabledCenter` is set (staff management
+ * still works on a disabled center; check-in does not).
+ *
+ * Tags the Sentry scope with `user_id` and `testing_center_id` only. Returns the service-role client
+ * the `proctor-*` functions write the audit log with, and the actor's email and name for PrairieTest
+ * attribution.
+ */
+export async function assertUserIsTestingCenterStaff(
+  user: AuthenticatedUser,
+  testingCenterId: number,
+  minRole: TestingCenterStaffRole,
+  scope?: Sentry.Scope,
+  { allowDisabledCenter = false }: { allowDisabledCenter?: boolean } = {}
+) {
+  if (!Number.isSafeInteger(testingCenterId) || testingCenterId <= 0) {
+    throw new IllegalArgumentError("testing_center_id must be a positive integer");
   }
   scope?.setTag("user_id", user.id);
   scope?.setTag("testing_center_id", String(testingCenterId));

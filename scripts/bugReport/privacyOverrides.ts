@@ -202,6 +202,8 @@ const PROCTOR_LOOKUP_STUDENT: JsonPathMap = {
     allowed_duration_minutes: "grade",
     ...PROCTOR_RESERVATION_ACCOMMODATIONS
   }),
+  // A signed, opaque check-in token (like mcpTokensCreate.token): a secret, kept out of the replay.
+  "$.candidates[*].verification_token": "free_text",
   "$.warnings": "free_text"
 };
 

@@ -1,7 +1,8 @@
 /**
  * Khoury Admin card and student lookup (api-contracts.md Part 1).
  *
- * Selected by `KHOURY_CARD_PROVIDER`, which fails closed when unset:
+ * Selected by `KHOURY_CARD_PROVIDER`, which fails closed when unset (outside an E2E deployment; see
+ * `resolveCbtfProviderKind`):
  *   "http" -> HttpKhouryCardProvider: `KHOURY_CARD_API_URL` (else `SIS_API_URL`) with
  *             `KHOURY_CARD_AUTH_TOKEN` (else `SIS_AUTH_TOKEN`), as `Authorization: Token <token>`.
  *   "fake" -> FakeKhouryCardProvider: deterministic fixture students for tests and local dev.
@@ -9,8 +10,9 @@
  * A card serial is sent only in a POST body. It never appears in a URL, a log line, a Sentry
  * breadcrumb, or an error message, and neither do photo bytes.
  */
-import { type FetchFn, trimBaseUrl, UpstreamError, upstreamFetch } from "./http.ts";
+import { type FetchFn, UpstreamError, upstreamFetch, validateUpstreamBaseUrl } from "./http.ts";
 import { normalizeUid, normalizeUin } from "./matchReservation.ts";
+import { resolveCbtfProviderKind } from "./providerKind.ts";
 import { parseKhouryStudent } from "./parse.ts";
 import type { KhouryCardStudent, KhouryLookupMissCode, KhouryLookupResult } from "./types.ts";
 
@@ -28,6 +30,8 @@ export type HttpKhouryCardProviderOptions = {
   retries?: number;
   retryDelayMs?: number;
   fetchFn?: FetchFn;
+  /** Allow `http://localhost` / `http://127.0.0.1`. Defaults to `E2E_ENABLE === "true"`. */
+  allowLoopbackHttp?: boolean;
 };
 
 export class HttpKhouryCardProvider implements KhouryCardProvider {
@@ -38,8 +42,13 @@ export class HttpKhouryCardProvider implements KhouryCardProvider {
   private readonly retryDelayMs: number;
   private readonly fetchFn: FetchFn;
 
+  /** Throws a `config` `UpstreamError` for a base URL that is not https, has credentials, or has a query. */
   constructor(opts: HttpKhouryCardProviderOptions) {
-    this.baseUrl = trimBaseUrl(opts.baseUrl);
+    this.baseUrl = validateUpstreamBaseUrl(
+      "khoury_admin",
+      opts.baseUrl,
+      opts.allowLoopbackHttp === undefined ? undefined : { allowLoopbackHttp: opts.allowLoopbackHttp }
+    );
     this.token = opts.token;
     this.timeoutMs = opts.timeoutMs ?? 4000;
     this.retries = opts.retries ?? 1;
@@ -193,25 +202,19 @@ export class FakeKhouryCardProvider implements KhouryCardProvider {
 // --- factory -------------------------------------------------------------------------------------
 
 /**
- * The configured provider. Fails closed: an unset or unknown `KHOURY_CARD_PROVIDER`, or "http"
- * without a URL and token, throws instead of silently serving fixtures.
+ * The configured provider (see `resolveCbtfProviderKind`). Fails closed: an unknown
+ * `KHOURY_CARD_PROVIDER`, an unset one outside E2E, or "http" without a valid URL and a token
+ * throws instead of silently serving fixtures.
  */
 export function getKhouryCardProvider(): KhouryCardProvider {
-  const which = Deno.env.get("KHOURY_CARD_PROVIDER")?.trim().toLowerCase();
+  const which = resolveCbtfProviderKind("KHOURY_CARD_PROVIDER");
   if (which === "fake") return new FakeKhouryCardProvider();
-  if (which === "http") {
-    const baseUrl = Deno.env.get("KHOURY_CARD_API_URL") || Deno.env.get("SIS_API_URL");
-    const token = Deno.env.get("KHOURY_CARD_AUTH_TOKEN") || Deno.env.get("SIS_AUTH_TOKEN");
-    if (!baseUrl || !token) {
-      throw new Error(
-        "KHOURY_CARD_PROVIDER='http' requires KHOURY_CARD_API_URL or SIS_API_URL, and KHOURY_CARD_AUTH_TOKEN or SIS_AUTH_TOKEN."
-      );
-    }
-    return new HttpKhouryCardProvider({ baseUrl, token });
+  const baseUrl = Deno.env.get("KHOURY_CARD_API_URL") || Deno.env.get("SIS_API_URL");
+  const token = Deno.env.get("KHOURY_CARD_AUTH_TOKEN") || Deno.env.get("SIS_AUTH_TOKEN");
+  if (!baseUrl || !token) {
+    throw new Error(
+      "KHOURY_CARD_PROVIDER='http' requires KHOURY_CARD_API_URL or SIS_API_URL, and KHOURY_CARD_AUTH_TOKEN or SIS_AUTH_TOKEN."
+    );
   }
-  throw new Error(
-    which
-      ? `KHOURY_CARD_PROVIDER='${which}' is not supported. Use 'http' or 'fake'.`
-      : "KHOURY_CARD_PROVIDER is not set. Set it to 'http' (with SIS_API_URL and SIS_AUTH_TOKEN) or explicitly to 'fake' for tests and local development."
-  );
+  return new HttpKhouryCardProvider({ baseUrl, token });
 }

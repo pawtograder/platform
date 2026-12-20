@@ -8,15 +8,10 @@
  */
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
-import { readValidated, serveNoStore } from "../_shared/cbtf/edge.ts";
+import { authorizeAndReadValidated, serveNoStore } from "../_shared/cbtf/edge.ts";
 import { validateStaffLookupRequest } from "../_shared/cbtf/requests.ts";
 import type { ProctorStaffLookupResponse } from "../_shared/FunctionTypes.d.ts";
-import {
-  assertRoleLookupSucceeded,
-  assertUserIsTestingCenterStaff,
-  IllegalArgumentError,
-  UserVisibleError
-} from "../_shared/HandlerUtils.ts";
+import { assertRoleLookupSucceeded, IllegalArgumentError, UserVisibleError } from "../_shared/HandlerUtils.ts";
 
 /** Escape LIKE metacharacters so the pattern matches only the literal email. */
 function escapeLike(s: string): string {
@@ -24,14 +19,13 @@ function escapeLike(s: string): string {
 }
 
 async function handleRequest(req: Request, scope: Sentry.Scope): Promise<ProctorStaffLookupResponse> {
-  const { testing_center_id, query } = await readValidated(req, validateStaffLookupRequest);
-  const { center, adminSupabase } = await assertUserIsTestingCenterStaff(
-    testing_center_id,
-    "center_admin",
-    req.headers.get("Authorization"),
-    scope,
-    { allowDisabledCenter: true }
-  );
+  const {
+    center,
+    adminSupabase,
+    body: { query }
+  } = await authorizeAndReadValidated(req, validateStaffLookupRequest, "center_admin", scope, {
+    allowDisabledCenter: true
+  });
   scope.setTag("staff_lookup_kind", query.kind);
 
   let candidates: Array<{ user_id: string; name: string | null; email: string | null; sis_user_id: number | null }>;

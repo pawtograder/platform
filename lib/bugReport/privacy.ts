@@ -3464,6 +3464,7 @@ export const EDGE_FUNCTIONS: Readonly<Record<string, JsonPathMap>> = {
     "$.candidates[*].reservation.accommodations": "grade",
     "$.candidates[*].reservation.time_extension_perc": "grade",
     "$.candidates[*].reservation.proctor_instructions": "free_text",
+    "$.candidates[*].verification_token": "free_text",
     "$.warnings": "free_text",
     "$.error": "free_text"
   },

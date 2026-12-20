@@ -10,6 +10,9 @@
  *
  * Card serials go from the scanner hook straight into the lookup request and are not stored. The
  * lookup response (photo included) is held in `session` state only.
+ *
+ * `activeSessionKeyRef` names the lookup on screen. A lookup or check-in that completes after a
+ * newer tap, a cancel, or a room change only refreshes the feed; it never replaces what is shown.
  */
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
@@ -127,7 +130,9 @@ export function ProctorCheckInDesk({
   actorNamesRef.current = actorNames;
   const [feedLoading, setFeedLoading] = useState(false);
   const [realtimeStatus, setRealtimeStatus] = useState<"connecting" | "live" | "offline">("connecting");
-  const sessionKeyRef = useRef<string | null>(null);
+  const activeSessionKeyRef = useRef<string | null>(null);
+  // Bumped per Recent Check-Ins request, so a slow, superseded response is dropped.
+  const feedReqGenRef = useRef(0);
   // True while the open verification card has a typed, unsubmitted desk note.
   const unsavedNoteRef = useRef(false);
   const onUnsavedNoteChange = useCallback((hasUnsavedNote: boolean) => {
@@ -137,7 +142,7 @@ export function ProctorCheckInDesk({
 
   // --- lookups ----------------------------------------------------------------------------------
   const clearSession = useCallback((reason?: ClearReason) => {
-    sessionKeyRef.current = null;
+    activeSessionKeyRef.current = null;
     unsavedNoteRef.current = false;
     setSession(null);
     if (reason === "idle") toaster.create({ title: "Student photo cleared after inactivity", type: "info" });
@@ -153,15 +158,15 @@ export function ProctorCheckInDesk({
       });
     }
     const key = newKey();
-    sessionKeyRef.current = key;
+    activeSessionKeyRef.current = key;
     setConfirmation(null);
     setSession({ key, status: "loading" });
     try {
       const lookup = await proctorLookupStudent(request, createClient());
-      if (sessionKeyRef.current !== key) return; // a newer tap or a cancel won
+      if (activeSessionKeyRef.current !== key) return; // a newer tap or a cancel won
       setSession({ key, status: "ready", lookup });
     } catch (e) {
-      if (sessionKeyRef.current !== key) return;
+      if (activeSessionKeyRef.current !== key) return;
       setSession({ key, status: "error", message: getUserFacingErrorMessage(e) });
     }
   }, []);
@@ -236,6 +241,7 @@ export function ProctorCheckInDesk({
 
   // --- recent check-ins + realtime ---------------------------------------------------------------
   const refetchEvents = useCallback(async () => {
+    const gen = ++feedReqGenRef.current;
     setFeedLoading(true);
     try {
       const { data, error } = await createClient()
@@ -246,6 +252,7 @@ export function ProctorCheckInDesk({
         .gte("created_at", startOfTodayInZone(center.time_zone))
         .order("created_at", { ascending: false })
         .limit(50);
+      if (gen !== feedReqGenRef.current) return; // a newer refresh was started
       if (error) throw error;
       const rows = (data ?? []) as CheckInEventListRow[];
       setEvents(rows);
@@ -258,13 +265,14 @@ export function ProctorCheckInDesk({
         router.refresh();
       }
     } catch (e) {
+      if (gen !== feedReqGenRef.current) return;
       toaster.create({
         title: "Could not refresh recent check-ins",
         description: getUserFacingErrorMessage(e),
         type: "error"
       });
     } finally {
-      setFeedLoading(false);
+      if (gen === feedReqGenRef.current) setFeedLoading(false);
     }
   }, [center.id, center.time_zone, currentUserId, router]);
 
@@ -355,12 +363,42 @@ export function ProctorCheckInDesk({
   );
 
   const onCheckedIn = useCallback(
-    (c: CheckInConfirmation) => {
+    (originSessionKey: string, c: CheckInConfirmation) => {
+      // Always: the feed shows every check-in, including one whose card has since been replaced.
+      scheduleRefetch();
+      if (activeSessionKeyRef.current !== originSessionKey) {
+        // Another student's card is open now; leave it alone.
+        toaster.create({
+          title: `${c.alreadyCheckedIn ? "Already checked in" : "Checked in"}: ${c.studentName ?? "previous student"}`,
+          description: c.seat ? `Seat ${c.seat}` : undefined,
+          type: "success"
+        });
+        return;
+      }
       clearSession("checked_in");
       setConfirmation(c);
-      scheduleRefetch();
     },
     [clearSession, scheduleRefetch]
+  );
+
+  /**
+   * Changing the room invalidates whatever is on screen: the lookup (and its verification tokens)
+   * was made for the previous room filter, so it must not stay confirmable under the new one.
+   */
+  const changeLocation = useCallback(
+    (next: string) => {
+      if (next === locationId) return;
+      const hadSession = activeSessionKeyRef.current !== null;
+      clearSession(); // also cancels an in-flight lookup: its key no longer matches
+      setLocationId(next);
+      if (hadSession) {
+        toaster.create({
+          title: "Room changed — please re-tap card or re-run lookup for the selected room.",
+          type: "info"
+        });
+      }
+    },
+    [clearSession, locationId]
   );
 
   // --- render -----------------------------------------------------------------------------------
@@ -401,7 +439,7 @@ export function ProctorCheckInDesk({
             aria-label="Room"
             value={locationId}
             onChange={(e) => {
-              setLocationId(e.target.value);
+              changeLocation(e.target.value);
               // A focused select pauses the reader; hand focus back so the next tap is captured.
               e.currentTarget.blur();
             }}
@@ -522,6 +560,7 @@ export function ProctorCheckInDesk({
             {session?.status === "ready" && (
               <StudentVerificationCard
                 key={session.key}
+                sessionKey={session.key}
                 center={deskCenter}
                 lookup={session.lookup}
                 locationId={locationId || null}

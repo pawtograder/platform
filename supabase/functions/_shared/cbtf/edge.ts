@@ -8,7 +8,15 @@
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import type { ProctorCheckInBroadcast } from "../FunctionTypes.d.ts";
-import { IllegalArgumentError, readJsonObjectBody, wrapRequestHandler } from "../HandlerUtils.ts";
+import {
+  assertUserIsTestingCenterStaff,
+  authenticateBearerUser,
+  DEFAULT_MAX_JSON_BODY_BYTES,
+  IllegalArgumentError,
+  readBoundedJson,
+  type TestingCenterStaffRole,
+  wrapRequestHandler
+} from "../HandlerUtils.ts";
 import type { Database } from "../SupabaseTypes.d.ts";
 import { UpstreamError } from "./http.ts";
 import type { Validated } from "./requests.ts";
@@ -28,14 +36,27 @@ export async function serveNoStore(
   return res;
 }
 
-/** Read and validate the body, or fail with a 400 naming the field. */
-export async function readValidated<T>(
+/**
+ * The front door of every `proctor-*` function, in this order:
+ *  1. Authenticate the Bearer JWT. No valid JWT is a 401 before a byte of the body is read, so an
+ *     anonymous caller cannot make us parse anything.
+ *  2. Read the body, capped at 64 KB (413 above that; 400 unless it is a JSON object).
+ *  3. Check the caller's role at the body's `testing_center_id` (403 if they have none).
+ *  4. Validate the rest of the body (400 naming the field).
+ */
+export async function authorizeAndReadValidated<T extends { testing_center_id: number }>(
   req: Request,
-  validate: (body: Record<string, unknown>) => Validated<T>
-): Promise<T> {
-  const result = validate(await readJsonObjectBody(req));
+  validate: (body: Record<string, unknown>) => Validated<T>,
+  minRole: TestingCenterStaffRole,
+  scope: Sentry.Scope,
+  opts: { allowDisabledCenter?: boolean } = {}
+) {
+  const user = await authenticateBearerUser(req.headers.get("Authorization"), scope);
+  const raw = await readBoundedJson(req, DEFAULT_MAX_JSON_BODY_BYTES);
+  const staff = await assertUserIsTestingCenterStaff(user, raw.testing_center_id as number, minRole, scope, opts);
+  const result = validate(raw);
   if (!result.ok) throw new IllegalArgumentError(result.error);
-  return result.value;
+  return { ...staff, body: result.value };
 }
 
 /** Record an upstream failure in Sentry by kind and status only. */

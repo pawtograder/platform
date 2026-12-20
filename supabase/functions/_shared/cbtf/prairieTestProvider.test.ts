@@ -516,10 +516,11 @@ Deno.test("fake: every reservation fixture belongs to a fake student or the Khou
 });
 
 Deno.test("factory fails closed", () => {
-  const saved = Deno.env.get("PRAIRIETEST_PROVIDER");
+  const vars = ["PRAIRIETEST_PROVIDER", "E2E_ENABLE", "END_TO_END_SECRET"];
+  const savedAll = Object.fromEntries(vars.map((k) => [k, Deno.env.get(k)]));
   const client = {} as SupabaseClient<never>;
   try {
-    Deno.env.delete("PRAIRIETEST_PROVIDER");
+    for (const k of vars) Deno.env.delete(k);
     let threw = false;
     try {
       getPrairieTestProvider(client as never);
@@ -539,8 +540,108 @@ Deno.test("factory fails closed", () => {
     assertInstanceOf(getPrairieTestProvider(client as never), HttpPrairieTestProvider);
     Deno.env.set("PRAIRIETEST_PROVIDER", "fake");
     assertInstanceOf(getPrairieTestProvider(client as never), FakePrairieTestProvider);
+
+    // Unset: fake only in an E2E deployment (E2E_ENABLE=true and END_TO_END_SECRET set).
+    Deno.env.delete("PRAIRIETEST_PROVIDER");
+    Deno.env.set("E2E_ENABLE", "false");
+    Deno.env.set("END_TO_END_SECRET", "s");
+    threw = false;
+    try {
+      getPrairieTestProvider(client as never);
+    } catch {
+      threw = true;
+    }
+    assert(threw, "E2E_ENABLE=false fails closed");
+    Deno.env.set("E2E_ENABLE", "true");
+    assertInstanceOf(getPrairieTestProvider(client as never), FakePrairieTestProvider);
+    Deno.env.delete("END_TO_END_SECRET");
+    threw = false;
+    try {
+      getPrairieTestProvider(client as never);
+    } catch {
+      threw = true;
+    }
+    assert(threw, "E2E_ENABLE without END_TO_END_SECRET fails closed");
+    Deno.env.set("END_TO_END_SECRET", "s");
+    Deno.env.set("PRAIRIETEST_PROVIDER", "bogus");
+    threw = false;
+    try {
+      getPrairieTestProvider(client as never);
+    } catch {
+      threw = true;
+    }
+    assert(threw, "an unknown value throws even in E2E");
   } finally {
-    if (saved === undefined) Deno.env.delete("PRAIRIETEST_PROVIDER");
-    else Deno.env.set("PRAIRIETEST_PROVIDER", saved);
+    for (const [k, v] of Object.entries(savedAll)) {
+      if (v === undefined) Deno.env.delete(k);
+      else Deno.env.set(k, v);
+    }
+  }
+});
+
+// --- redirects and base URLs ---------------------------------------------------------------------
+
+for (const status of [302, 307]) {
+  Deno.test(`lookup: a ${status} redirect is refused without a second request`, async () => {
+    const { provider, calls } = http([
+      new Response(null, { status, headers: { Location: "https://attacker.example/" } }),
+      json(200, { reservations: [] })
+    ]);
+    const e = await assertRejects(() => provider.lookupReservations(CENTER, { uin: "1", ...WINDOW }), UpstreamError);
+    assertEquals(e.kind, "bad_response");
+    assertEquals(e.httpStatus, status);
+    assertEquals(calls.length, 1);
+    assertEquals(calls[0].init.redirect, "manual");
+  });
+
+  Deno.test(`check-in: a ${status} redirect is refused without a second request`, async () => {
+    const { provider, calls } = http([
+      new Response(null, { status, headers: { Location: "https://attacker.example/" } }),
+      json(200, { reservation: { id: "res_991823", status: "checked_in" } })
+    ]);
+    const e = await assertRejects(() => provider.checkIn(CENTER, CHECK_IN), UpstreamError);
+    assertEquals(e.kind, "bad_response");
+    assertEquals(calls.length, 1);
+  });
+}
+
+const BAD_BASE_URLS = [
+  "http://us.prairietest.com",
+  "https://user:pass@us.prairietest.com",
+  "https://us.prairietest.com?x=1",
+  "https://us.prairietest.com#x",
+  "javascript:alert(1)",
+  "http://localhost:4010"
+];
+
+Deno.test("an invalid base URL override fails closed at construction", () => {
+  for (const baseUrlOverride of BAD_BASE_URLS) {
+    let thrown: unknown;
+    try {
+      new HttpPrairieTestProvider({ baseUrlOverride, allowLoopbackHttp: false });
+    } catch (e) {
+      thrown = e;
+    }
+    assertInstanceOf(thrown, UpstreamError, baseUrlOverride);
+    assertEquals((thrown as UpstreamError).kind, "config");
+  }
+});
+
+Deno.test("an invalid center base URL fails closed before any request", async () => {
+  for (const prairietest_base_url of BAD_BASE_URLS) {
+    const calls: Call[] = [];
+    const provider = new HttpPrairieTestProvider({
+      getSecret: () => "pt-token",
+      allowLoopbackHttp: false,
+      fetchFn: (input, init) => {
+        calls.push({ url: String(input), init: init ?? {} });
+        return Promise.resolve(json(200, { reservations: [] }));
+      }
+    });
+    const center = { ...CENTER, prairietest_base_url };
+    const e = await assertRejects(() => provider.lookupReservations(center, { uin: "1", ...WINDOW }), UpstreamError);
+    assertEquals(e.kind, "config");
+    await assertRejects(() => provider.checkIn(center, CHECK_IN), UpstreamError);
+    assertEquals(calls.length, 0, prairietest_base_url);
   }
 });

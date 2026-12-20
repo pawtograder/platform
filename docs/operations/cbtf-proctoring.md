@@ -11,7 +11,10 @@ Two bundles carry the desk's credentials. `scripts/setup-openbao-edge-functions.
 | `sis`         | `apps/pawtograder/sis-<env>`         | `SIS_API_URL`, `SIS_AUTH_TOKEN`, `KHOURY_CARD_PROVIDER`, `KHOURY_CARD_API_URL`, `KHOURY_CARD_AUTH_TOKEN` |
 | `prairietest` | `apps/pawtograder/prairietest-<env>` | `PRAIRIETEST_PROVIDER`, `PRAIRIETEST_API_BASE_URL`, `PRAIRIETEST_API_TOKEN`                              |
 
-- `KHOURY_CARD_PROVIDER` and `PRAIRIETEST_PROVIDER` take `http` or `fake`. Both fail closed. If either is unset, every `proctor-lookup-student` / `proctor-check-in` call returns 503 "The check-in desk is not configured on this server".
+- `KHOURY_CARD_PROVIDER` and `PRAIRIETEST_PROVIDER` take `http` or `fake`. An explicit value is used as given, and any other value is an error. Both fail closed: if either is unset, every `proctor-lookup-student` / `proctor-check-in` call returns 503 "The check-in desk is not configured on this server".
+- The one exception is an E2E deployment. When a provider variable is unset and both `E2E_ENABLE=true` and `END_TO_END_SECRET` are set, that provider is `fake`. CI needs this because `deploy.yml` runs under `pull_request_target`, which uses the default branch's copy of the workflow: a PR that adds `KHOURY_CARD_PROVIDER=fake` / `PRAIRIETEST_PROVIDER=fake` to the `e2e-local` env does not get them until it merges. `E2E_ENABLE` also opens the edge functions' E2E auth bypass, so it is never set in staging or production, and there an unset provider still fails closed.
+- `EDGE_FUNCTION_SECRET` must be set. It keys the card fingerprint and signs the 5-minute `verification_token` that `proctor-lookup-student` issues and `proctor-check-in` requires. Without it both functions return 503.
+- Base URLs (`SIS_API_URL`, `KHOURY_CARD_API_URL`, `PRAIRIETEST_API_BASE_URL`, each center's `prairietest_base_url`) must be `https:` with no `user:password@`, query or fragment. Plain `http://localhost` or `http://127.0.0.1` is accepted only with `E2E_ENABLE=true`. A redirect from either upstream is treated as an error, never followed.
 - With `KHOURY_CARD_PROVIDER=http`, the card lookup uses `SIS_API_URL` and `SIS_AUTH_TOKEN`. Set `KHOURY_CARD_API_URL` and `KHOURY_CARD_AUTH_TOKEN` only if the card endpoints live elsewhere or need a different token.
 - `PRAIRIETEST_API_BASE_URL` overrides every center's `prairietest_base_url`. Leave it unset in production.
 - A center whose `prairietest_token_key` is `FOO` reads `PRAIRIETEST_API_TOKEN_FOO` and does **not** fall back to the default token. That key is not in the `prairietest` bundle list, so add it to `BUNDLE_KEYS` in the script before provisioning it.
@@ -41,9 +44,9 @@ Staff reach the desk from the **CBTF Proctoring** card on `/course`, or at `/pro
   - **Green, CARD READER ARMED:** a tap will be captured.
   - **Blue, Scanner paused while typing:** focus is in a note or search field. Press Esc.
   - **Amber with a red frame, WINDOW UNFOCUSED:** the last click was in another window, so a tap would type into it. Click anywhere in Window 2 first.
-- Use the room selector if the desk serves one room. Reservations for other rooms then show a wrong-room warning.
+- Use the room selector if the desk serves one room. Reservations for other rooms then show a wrong-room warning. Changing the room clears the open card; tap again for the new room.
 
-The bug-report recorder is off on `/proctor/*`. Do not add these routes to `ROUTE_POLICY`.
+The bug-report recorder is off on `/proctor/*`. Do not add these routes to `ROUTE_POLICY`. PostHog session recording and autocapture are off there too (`instrumentation-client.ts`, `ProctorPostHogGuard`, and a `ph-no-capture` wrapper in `app/proctor/layout.tsx`).
 
 ## Checking the card reader
 
@@ -59,7 +62,8 @@ The bug-report recorder is off on `/proctor/*`. Do not add these routes to `ROUT
 | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Amber "PrairieTest unreachable" on lookup, or a red "check the student in directly in Window 1" after Confirm | Verify the photo in Window 2, then check the student in from PrairieTest (Window 1). Retrying Confirm reuses the same idempotency key, so PrairieTest cannot assign a second seat. |
 | "Khoury Admin unreachable" or "Card not recognized"                                                           | Use **Manual Lookup** by NUID or email, inspect a physical photo ID, pick the verification reason, and tick the physical-ID box.                                                   |
-| "The check-in desk is not configured on this server"                                                          | A provider variable is missing. Check the `sis` and `prairietest` bundles and restart the edge functions.                                                                          |
+| "The check-in desk is not configured on this server"                                                          | A provider variable or `EDGE_FUNCTION_SECRET` is missing. Check the `sis` and `prairietest` bundles and restart the edge functions.                                                |
+| "The verification has expired" or "The room changed since the lookup" after Confirm                           | Tap the card again (or re-run Manual Lookup) for the selected room. A lookup is valid for 5 minutes, for the proctor who ran it and the room selected at the time.                 |
 | Recent Check-Ins not updating on sibling desks ("Sync offline" badge)                                         | Check-ins still work. Use the refresh button on the list. Realtime reconnects on its own.                                                                                          |
 
 Photos and raw card serials are never stored. To find out what happened at the desk, use the audit log at `/proctor/<id>/audit`, which lists every check-in, undo and rejected attempt with its outcome code.

@@ -14,7 +14,7 @@ import {
   broadcastCheckInEvent,
   type CheckInEventInsert,
   insertCheckInEvent,
-  readValidated,
+  authorizeAndReadValidated,
   reportUpstreamFailure,
   serveNoStore,
   upstreamOutcomeCode
@@ -24,18 +24,13 @@ import { getPrairieTestProvider } from "../_shared/cbtf/prairieTestProvider.ts";
 import { validateUndoCheckInRequest } from "../_shared/cbtf/requests.ts";
 import type { PrairieTestUndoCheckInResult } from "../_shared/cbtf/types.ts";
 import type { ProctorUndoCheckInResponse } from "../_shared/FunctionTypes.d.ts";
-import {
-  assertRoleLookupSucceeded,
-  assertUserIsTestingCenterStaff,
-  UserVisibleError
-} from "../_shared/HandlerUtils.ts";
+import { assertRoleLookupSucceeded, UserVisibleError } from "../_shared/HandlerUtils.ts";
 
 async function handleRequest(req: Request, scope: Sentry.Scope): Promise<ProctorUndoCheckInResponse> {
-  const body = await readValidated(req, validateUndoCheckInRequest);
-  const { center, adminSupabase, actor } = await assertUserIsTestingCenterStaff(
-    body.testing_center_id,
+  const { center, adminSupabase, actor, body } = await authorizeAndReadValidated(
+    req,
+    validateUndoCheckInRequest,
     "proctor",
-    req.headers.get("Authorization"),
     scope
   );
 

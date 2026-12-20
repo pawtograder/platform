@@ -27,16 +27,23 @@ CREATE TYPE public.proctor_check_in_action AS ENUM ('check_in', 'undo_check_in',
 -- together. They are plain IMMUTABLE functions (not SECURITY DEFINER): they read nothing but their
 -- argument. authenticated needs EXECUTE because CHECK constraints run as the writing user.
 
+-- The validators return strictly true or false, never NULL: a CHECK constraint accepts NULL, so a
+-- NULL from a missing key (cfg -> 'version' = '1' is NULL when 'version' is absent) would let an
+-- incomplete config through. Each is wrapped in coalesce(..., false), every required key is
+-- checked with `?`, and numeric casts sit behind CASE so they only run on a JSON number.
 CREATE FUNCTION public.cbtf_json_is_int_between(v jsonb, lo numeric, hi numeric)
 RETURNS boolean
 LANGUAGE sql
 IMMUTABLE
 SET search_path = ''
 AS $$
-  SELECT v IS NOT NULL
-     AND jsonb_typeof(v) = 'number'
-     AND (v #>> '{}')::numeric = trunc((v #>> '{}')::numeric)
-     AND (v #>> '{}')::numeric BETWEEN lo AND hi;
+  SELECT coalesce((
+    CASE
+      WHEN v IS NULL OR jsonb_typeof(v) IS DISTINCT FROM 'number' THEN false
+      ELSE (v #>> '{}')::numeric = trunc((v #>> '{}')::numeric)
+       AND (v #>> '{}')::numeric BETWEEN lo AND hi
+    END
+  ), false);
 $$;
 
 CREATE FUNCTION public.cbtf_hid_config_is_valid(cfg jsonb)
@@ -45,26 +52,43 @@ LANGUAGE sql
 IMMUTABLE
 SET search_path = ''
 AS $$
-  SELECT cfg IS NOT NULL
-     AND jsonb_typeof(cfg) = 'object'
-     -- Only known keys, so a typo cannot silently fall back to a default in the browser.
-     AND NOT EXISTS (
-       SELECT 1 FROM jsonb_object_keys(cfg) k
-       WHERE k NOT IN ('version', 'min_length', 'max_length', 'max_inter_key_ms', 'terminator',
-                       'strip_prefix', 'strip_suffix', 'debounce_ms')
-     )
-     AND cfg -> 'version' = '1'::jsonb
-     AND public.cbtf_json_is_int_between(cfg -> 'min_length', 1, 256)
-     AND public.cbtf_json_is_int_between(cfg -> 'max_length', 1, 256)
-     AND (cfg ->> 'max_length')::numeric >= (cfg ->> 'min_length')::numeric
-     AND public.cbtf_json_is_int_between(cfg -> 'max_inter_key_ms', 5, 1000)
-     AND cfg ->> 'terminator' IN ('Enter', 'Tab')
-     AND jsonb_typeof(cfg -> 'terminator') = 'string'
-     AND jsonb_typeof(cfg -> 'strip_prefix') = 'string'
-     AND char_length(cfg ->> 'strip_prefix') <= 32
-     AND jsonb_typeof(cfg -> 'strip_suffix') = 'string'
-     AND char_length(cfg ->> 'strip_suffix') <= 32
-     AND public.cbtf_json_is_int_between(cfg -> 'debounce_ms', 0, 60000);
+  SELECT coalesce((
+    CASE
+      WHEN cfg IS NULL OR jsonb_typeof(cfg) IS DISTINCT FROM 'object' THEN false
+      ELSE
+        -- Every key is required.
+        cfg ? 'version'
+        AND cfg ? 'min_length'
+        AND cfg ? 'max_length'
+        AND cfg ? 'max_inter_key_ms'
+        AND cfg ? 'terminator'
+        AND cfg ? 'strip_prefix'
+        AND cfg ? 'strip_suffix'
+        AND cfg ? 'debounce_ms'
+        -- Only known keys, so a typo cannot silently fall back to a default in the browser.
+        AND NOT EXISTS (
+          SELECT 1 FROM jsonb_object_keys(cfg) k
+          WHERE k NOT IN ('version', 'min_length', 'max_length', 'max_inter_key_ms', 'terminator',
+                          'strip_prefix', 'strip_suffix', 'debounce_ms')
+        )
+        AND (cfg -> 'version') IS NOT DISTINCT FROM '1'::jsonb
+        AND public.cbtf_json_is_int_between(cfg -> 'min_length', 1, 256)
+        AND public.cbtf_json_is_int_between(cfg -> 'max_length', 1, 256)
+        AND public.cbtf_json_is_int_between(cfg -> 'max_inter_key_ms', 5, 1000)
+        AND public.cbtf_json_is_int_between(cfg -> 'debounce_ms', 0, 60000)
+        AND jsonb_typeof(cfg -> 'terminator') IS NOT DISTINCT FROM 'string'
+        AND (cfg ->> 'terminator') IN ('Enter', 'Tab')
+        AND jsonb_typeof(cfg -> 'strip_prefix') IS NOT DISTINCT FROM 'string'
+        AND char_length(cfg ->> 'strip_prefix') <= 32
+        AND jsonb_typeof(cfg -> 'strip_suffix') IS NOT DISTINCT FROM 'string'
+        AND char_length(cfg ->> 'strip_suffix') <= 32
+        AND CASE
+              WHEN jsonb_typeof(cfg -> 'min_length') = 'number' AND jsonb_typeof(cfg -> 'max_length') = 'number'
+                THEN (cfg ->> 'max_length')::numeric >= (cfg ->> 'min_length')::numeric
+              ELSE false
+            END
+    END
+  ), false);
 $$;
 
 CREATE FUNCTION public.cbtf_locations_config_is_valid(cfg jsonb)
@@ -73,20 +97,25 @@ LANGUAGE sql
 IMMUTABLE
 SET search_path = ''
 AS $$
-  SELECT cfg IS NOT NULL
-     AND jsonb_typeof(cfg) = 'array'
-     AND jsonb_array_length(cfg) <= 100
-     AND NOT EXISTS (
-       SELECT 1 FROM jsonb_array_elements(cfg) e
-       WHERE jsonb_typeof(e) <> 'object'
-          OR EXISTS (SELECT 1 FROM jsonb_object_keys(e) k WHERE k NOT IN ('id', 'name'))
-          OR jsonb_typeof(e -> 'id') IS DISTINCT FROM 'string'
-          OR jsonb_typeof(e -> 'name') IS DISTINCT FROM 'string'
-          OR char_length(btrim(e ->> 'id')) NOT BETWEEN 1 AND 128
-          OR char_length(btrim(e ->> 'name')) NOT BETWEEN 1 AND 200
-     )
-     -- Location ids (PrairieTest location_id) are unique within a center.
-     AND (SELECT count(DISTINCT e ->> 'id') FROM jsonb_array_elements(cfg) e) = jsonb_array_length(cfg);
+  SELECT coalesce((
+    CASE
+      WHEN cfg IS NULL OR jsonb_typeof(cfg) IS DISTINCT FROM 'array' THEN false
+      ELSE
+        jsonb_array_length(cfg) <= 100
+        AND NOT EXISTS (
+          SELECT 1 FROM jsonb_array_elements(cfg) e
+          WHERE jsonb_typeof(e) IS DISTINCT FROM 'object'
+             OR NOT (e ? 'id' AND e ? 'name')
+             OR EXISTS (SELECT 1 FROM jsonb_object_keys(e) k WHERE k NOT IN ('id', 'name'))
+             OR jsonb_typeof(e -> 'id') IS DISTINCT FROM 'string'
+             OR jsonb_typeof(e -> 'name') IS DISTINCT FROM 'string'
+             OR coalesce(char_length(btrim(e ->> 'id')), 0) NOT BETWEEN 1 AND 128
+             OR coalesce(char_length(btrim(e ->> 'name')), 0) NOT BETWEEN 1 AND 200
+        )
+        -- Location ids (PrairieTest location_id) are unique within a center.
+        AND (SELECT count(DISTINCT e ->> 'id') FROM jsonb_array_elements(cfg) e) = jsonb_array_length(cfg)
+    END
+  ), false);
 $$;
 
 REVOKE ALL ON FUNCTION public.cbtf_json_is_int_between(jsonb, numeric, numeric) FROM PUBLIC, anon;
@@ -378,11 +407,11 @@ BEGIN
   IF p_photo_idle_clear_seconds IS NOT NULL AND p_photo_idle_clear_seconds NOT BETWEEN 10 AND 600 THEN
     RAISE EXCEPTION 'photo_idle_clear_seconds must be between 10 and 600' USING ERRCODE = '22023';
   END IF;
-  IF p_locations_config IS NOT NULL AND NOT public.cbtf_locations_config_is_valid(p_locations_config) THEN
+  IF p_locations_config IS NOT NULL AND NOT (public.cbtf_locations_config_is_valid(p_locations_config) IS TRUE) THEN
     RAISE EXCEPTION 'locations_config must be an array of at most 100 { id, name } objects with unique ids'
       USING ERRCODE = '22023';
   END IF;
-  IF p_hid_config IS NOT NULL AND NOT public.cbtf_hid_config_is_valid(p_hid_config) THEN
+  IF p_hid_config IS NOT NULL AND NOT (public.cbtf_hid_config_is_valid(p_hid_config) IS TRUE) THEN
     RAISE EXCEPTION 'hid_config is not a valid version 1 card reader configuration' USING ERRCODE = '22023';
   END IF;
 

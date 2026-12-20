@@ -3,6 +3,10 @@
  * most `retries` more attempts after a network failure, a timeout, or a 5xx. A 4xx is an answer and
  * is never retried.
  *
+ * Redirects are never followed (`redirect: "manual"`): a 3xx is a non-retryable `bad_response`, so
+ * the `Private-Token` / `Authorization` header and a card serial body cannot be replayed to another
+ * origin. Base URLs are checked by `validateUpstreamBaseUrl` before any request is made.
+ *
  * Errors raised here carry only the service name, the HTTP status, and a fixed reason. They never
  * include the URL (a PrairieTest lookup URL carries the student's NUID and email), the request body
  * (a card serial), or the response body (a photo).
@@ -77,10 +81,19 @@ export async function upstreamFetch(req: UpstreamRequest): Promise<UpstreamRespo
     if (attempt > 0 && req.retryDelayMs > 0) await new Promise((r) => setTimeout(r, req.retryDelayMs));
     let response: Response;
     try {
-      response = await req.fetchFn(req.url, { ...req.init, signal: AbortSignal.timeout(req.timeoutMs) });
+      response = await req.fetchFn(req.url, {
+        ...req.init,
+        redirect: "manual",
+        signal: AbortSignal.timeout(req.timeoutMs)
+      });
     } catch (e) {
       last = new UpstreamError(req.service, isTimeout(e) ? "timeout" : "network");
       continue;
+    }
+    // A redirect is not an answer, and following it could send our credentials elsewhere.
+    if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+      await response.body?.cancel();
+      throw new UpstreamError(req.service, "bad_response", response.status || null);
     }
     if (response.status >= 500) {
       await response.body?.cancel();
@@ -111,4 +124,40 @@ export async function upstreamFetch(req: UpstreamRequest): Promise<UpstreamRespo
 /** `base` without trailing slashes. */
 export function trimBaseUrl(base: string): string {
   return base.replace(/\/+$/, "");
+}
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/** Plain-HTTP loopback upstreams are allowed only in an E2E build (`E2E_ENABLE=true`), never in production. */
+export function loopbackHttpAllowed(): boolean {
+  return Deno.env.get("E2E_ENABLE") === "true";
+}
+
+/**
+ * A configured upstream base URL, checked and without trailing slashes. Fails closed with a
+ * `config` error for anything but `https:` (or `http:` to a loopback host when
+ * `allowLoopbackHttp`), for embedded credentials, and for a query or fragment (which would end up
+ * in front of the path we append). The error never echoes the URL.
+ */
+export function validateUpstreamBaseUrl(
+  service: UpstreamService,
+  raw: string | null | undefined,
+  { allowLoopbackHttp = loopbackHttpAllowed() }: { allowLoopbackHttp?: boolean } = {}
+): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) throw new UpstreamError(service, "config");
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    throw new UpstreamError(service, "config");
+  }
+  const secure = url.protocol === "https:";
+  const loopback = url.protocol === "http:" && allowLoopbackHttp && LOOPBACK_HOSTS.has(url.hostname);
+  if (!secure && !loopback) throw new UpstreamError(service, "config");
+  if (url.username || url.password) throw new UpstreamError(service, "config");
+  if (url.search || url.hash || trimmed.includes("?") || trimmed.includes("#")) {
+    throw new UpstreamError(service, "config");
+  }
+  return trimBaseUrl(`${url.origin}${url.pathname}`);
 }

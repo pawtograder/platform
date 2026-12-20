@@ -10,25 +10,50 @@
  * `prairietest_unavailable`, and a manual lookup with Khoury down still searches PrairieTest with
  * the identifier the proctor typed (`khoury_unavailable`).
  *
+ * Each `eligible_now` candidate carries a signed `verification_token` (verificationToken.ts) that
+ * proctor-check-in requires. It binds the reservation, the room filter, the method, the card
+ * fingerprint, this proctor, and the student and exam summary written to the audit row. When
+ * Khoury is down on a manual lookup, the student summary comes from the matched PrairieTest
+ * reservation and the identifier the proctor typed.
+ *
  * The card serial is used for the Khoury call and the fingerprint, then dropped. It is never logged
  * or stored, and nor is the photo. Every response is sent with no-store headers.
  */
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { cardFingerprint } from "../_shared/cbtf/cardFingerprint.ts";
-import { readValidated, reportUpstreamFailure, serveNoStore } from "../_shared/cbtf/edge.ts";
+import {
+  authorizeAndReadValidated,
+  clip,
+  nuidToSisUserId,
+  reportUpstreamFailure,
+  serveNoStore
+} from "../_shared/cbtf/edge.ts";
 import { UpstreamError } from "../_shared/cbtf/http.ts";
 import { getKhouryCardProvider } from "../_shared/cbtf/khouryCardProvider.ts";
-import { centerDayWindow, matchReservations, type StudentIdentity } from "../_shared/cbtf/matchReservation.ts";
+import {
+  centerDayWindow,
+  matchReservations,
+  normalizeUid,
+  normalizeUin,
+  type StudentIdentity
+} from "../_shared/cbtf/matchReservation.ts";
 import { getPrairieTestProvider } from "../_shared/cbtf/prairieTestProvider.ts";
 import { validateLookupRequest } from "../_shared/cbtf/requests.ts";
-import type { KhouryCardStudent, KhouryLookupResult, PrairieTestReservation } from "../_shared/cbtf/types.ts";
+import type {
+  KhouryCardStudent,
+  KhouryLookupResult,
+  PrairieTestReservation,
+  ReservationCandidate
+} from "../_shared/cbtf/types.ts";
+import { mintVerificationToken, VerificationTokenConfigError } from "../_shared/cbtf/verificationToken.ts";
 import type {
   ProctorLookupStudentResponse,
-  ProctorStudent,
-  ProctorLookupWarningCode
+  ProctorLookupWarningCode,
+  ProctorReservationCandidate,
+  ProctorStudent
 } from "../_shared/FunctionTypes.d.ts";
-import { assertUserIsTestingCenterStaff, UserVisibleError } from "../_shared/HandlerUtils.ts";
+import { UserVisibleError } from "../_shared/HandlerUtils.ts";
 
 function toProctorStudent(s: KhouryCardStudent): ProctorStudent {
   return {
@@ -44,6 +69,29 @@ function toProctorStudent(s: KhouryCardStudent): ProctorStudent {
   };
 }
 
+/**
+ * Who the audit row names. Khoury Admin when it answered; otherwise (Khoury down on a manual lookup)
+ * the matched PrairieTest reservation, then the NUID or email the proctor typed.
+ */
+function auditStudent(
+  student: KhouryCardStudent | null,
+  reservation: PrairieTestReservation,
+  typed: StudentIdentity | null
+): { sis_user_id: number | null; uid: string | null; display_name: string | null } {
+  if (student) {
+    return {
+      sis_user_id: nuidToSisUserId(student.nuid),
+      uid: clip(normalizeUid(student.email), 320),
+      display_name: clip(toProctorStudent(student).display_name, 300)
+    };
+  }
+  return {
+    sis_user_id: nuidToSisUserId(normalizeUin(reservation.user_uin) ?? normalizeUin(typed?.nuid)),
+    uid: clip(normalizeUid(reservation.user_uid) ?? normalizeUid(typed?.email), 320),
+    display_name: clip(reservation.user_name, 300)
+  };
+}
+
 function providers(adminSupabase: Parameters<typeof getPrairieTestProvider>[0]) {
   try {
     return { khoury: getKhouryCardProvider(), prairieTest: getPrairieTestProvider(adminSupabase) };
@@ -55,11 +103,10 @@ function providers(adminSupabase: Parameters<typeof getPrairieTestProvider>[0]) 
 }
 
 async function handleRequest(req: Request, scope: Sentry.Scope): Promise<ProctorLookupStudentResponse> {
-  const body = await readValidated(req, validateLookupRequest);
-  const { center, adminSupabase } = await assertUserIsTestingCenterStaff(
-    body.testing_center_id,
+  const { center, adminSupabase, actor, body } = await authorizeAndReadValidated(
+    req,
+    validateLookupRequest,
     "proctor",
-    req.headers.get("Authorization"),
     scope
   );
   scope.setTag("lookup_method", body.method);
@@ -153,6 +200,44 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<Proctor
     );
   }
 
+  // 4. A signed verification token for each candidate the desk may check in now.
+  const locationId = body.location_id ?? null;
+  let candidates: ProctorReservationCandidate[];
+  try {
+    candidates = await Promise.all(
+      match.candidates.map(async (c: ReservationCandidate): Promise<ProctorReservationCandidate> => {
+        if (c.classification !== "eligible_now") return { ...c, verification_token: null };
+        const r = c.reservation;
+        const s = auditStudent(student, r, identity);
+        const verification_token = await mintVerificationToken(
+          {
+            testing_center_id: center.id,
+            actor_user_id: actor.user_id,
+            prairietest_reservation_id: r.id,
+            prairietest_session_id: clip(r.session_id, 128),
+            prairietest_exam_uuid: clip(r.exam_uuid, 128),
+            location_id: locationId,
+            method: body.method,
+            card_fingerprint,
+            student_sis_user_id: s.sis_user_id,
+            student_uid: s.uid,
+            student_display_name: s.display_name,
+            course_short_name: clip(r.course_short_name, 200),
+            exam_name: clip(r.exam_name, 300),
+            location_name: clip(r.location_name, 200),
+            is_paper_exam: r.is_paper_exam
+          },
+          { now }
+        );
+        return { ...c, verification_token };
+      })
+    );
+  } catch (e) {
+    if (!(e instanceof VerificationTokenConfigError)) throw e;
+    Sentry.captureException(e, scope);
+    throw new UserVisibleError("The check-in desk is not configured on this server. Contact a platform admin.", 503);
+  }
+
   return {
     testing_center_id: center.id,
     method: body.method,
@@ -164,7 +249,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<Proctor
     student: student ? toProctorStudent(student) : null,
     prairietest_status: prairietestStatus,
     prairietest_unavailable: prairietestStatus === "unavailable",
-    candidates: match.candidates,
+    candidates,
     recommended_reservation_id: match.recommended_reservation_id,
     identity_mismatch: match.identity_mismatch,
     warnings

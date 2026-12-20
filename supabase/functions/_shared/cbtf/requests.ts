@@ -6,10 +6,10 @@
  * Unknown keys are rejected, so a card serial cannot ride along on a request that would log or
  * store it. Error messages name the field, never its value.
  */
-import { CARD_FINGERPRINT_PATTERN } from "./cardFingerprint.ts";
 import { normalizeUin } from "./matchReservation.ts";
-import { isObject, optEmail } from "./parse.ts";
+import { optEmail } from "./parse.ts";
 import type { CheckInVerificationMethod } from "./types.ts";
+import { VERIFICATION_TOKEN_MAX_LENGTH } from "./verificationToken.ts";
 
 export type Validated<T> = { ok: true; value: T } | { ok: false; error: string };
 
@@ -101,65 +101,22 @@ export function validateLookupRequest(body: Record<string, unknown>): Validated<
 
 // --- proctor-check-in ----------------------------------------------------------------------------
 
-/** What the desk saw in the lookup, recorded in the audit row when PrairieTest's reply omits it. */
-export type CheckInStudentMetadata = { nuid?: string; email?: string; display_name?: string };
-export type CheckInReservationMetadata = {
-  session_id?: string;
-  exam_uuid?: string;
-  course_short_name?: string;
-  exam_name?: string;
-  location_name?: string;
-  is_paper_exam?: boolean;
-};
-
+/**
+ * The audit row's student and exam summary is not taken from this request: it comes from the
+ * signed `verification_token` that `proctor-lookup-student` minted for this reservation (see
+ * `verificationToken.ts`), so a caller can neither skip the lookup's eligibility checks nor
+ * misattribute an audit row.
+ */
 export type CheckInRequest = {
   testing_center_id: number;
   reservation_id: string;
   method: CheckInVerificationMethod;
   client_request_id: string;
+  verification_token: string;
   location_id?: string;
   manual_verification_reason?: string;
   proctor_note?: string;
-  card_fingerprint?: string;
-  student?: CheckInStudentMetadata;
-  reservation?: CheckInReservationMetadata;
 };
-
-function studentMetadata(v: unknown): CheckInStudentMetadata | undefined {
-  if (v === undefined || v === null) return undefined;
-  if (!isObject(v)) fail("student must be an object");
-  onlyKeys(v, ["nuid", "email", "display_name"]);
-  return {
-    ...(v.nuid !== undefined && v.nuid !== null ? { nuid: nuid(v.nuid, "student.nuid") } : {}),
-    ...(v.email !== undefined && v.email !== null ? { email: email(v.email, "student.email") } : {}),
-    ...(text(v.display_name, "student.display_name", 300)
-      ? { display_name: text(v.display_name, "student.display_name", 300) }
-      : {})
-  };
-}
-
-function reservationMetadata(v: unknown): CheckInReservationMetadata | undefined {
-  if (v === undefined || v === null) return undefined;
-  if (!isObject(v)) fail("reservation must be an object");
-  onlyKeys(v, ["session_id", "exam_uuid", "course_short_name", "exam_name", "location_name", "is_paper_exam"]);
-  const out: CheckInReservationMetadata = {};
-  const fields = [
-    ["session_id", 128],
-    ["exam_uuid", 128],
-    ["course_short_name", 200],
-    ["exam_name", 300],
-    ["location_name", 200]
-  ] as const;
-  for (const [field, max] of fields) {
-    const value = text(v[field], `reservation.${field}`, max);
-    if (value) out[field] = value;
-  }
-  if (v.is_paper_exam !== undefined && v.is_paper_exam !== null) {
-    if (typeof v.is_paper_exam !== "boolean") fail("reservation.is_paper_exam must be a boolean");
-    out.is_paper_exam = v.is_paper_exam;
-  }
-  return out;
-}
 
 export function validateCheckInRequest(body: Record<string, unknown>): Validated<CheckInRequest> {
   return run(() => {
@@ -168,40 +125,32 @@ export function validateCheckInRequest(body: Record<string, unknown>): Validated
       "reservation_id",
       "method",
       "client_request_id",
+      "verification_token",
       "location_id",
       "manual_verification_reason",
-      "proctor_note",
-      "card_fingerprint",
-      "student",
-      "reservation"
+      "proctor_note"
     ]);
     const m = method(body.method);
     const client_request_id = text(body.client_request_id, "client_request_id", 36, { required: true })!;
     if (!UUID.test(client_request_id)) fail("client_request_id must be a UUID");
+    const verification_token = text(body.verification_token, "verification_token", VERIFICATION_TOKEN_MAX_LENGTH, {
+      required: true
+    })!;
     const manual_verification_reason = text(body.manual_verification_reason, "manual_verification_reason", 200);
     if (m !== "card_tap" && !manual_verification_reason) {
       fail("manual check-in requires manual_verification_reason");
     }
-    const card_fingerprint = text(body.card_fingerprint, "card_fingerprint", 64);
-    if (card_fingerprint && !CARD_FINGERPRINT_PATTERN.test(card_fingerprint)) {
-      fail("card_fingerprint must be the fingerprint returned by proctor-lookup-student");
-    }
-    if (card_fingerprint && m !== "card_tap") fail("card_fingerprint is only valid for card_tap");
     const location_id = text(body.location_id, "location_id", 128);
     const proctor_note = text(body.proctor_note, "proctor_note", 500);
-    const student = studentMetadata(body.student);
-    const reservation = reservationMetadata(body.reservation);
     return {
       testing_center_id: positiveId(body.testing_center_id, "testing_center_id"),
       reservation_id: text(body.reservation_id, "reservation_id", 128, { required: true })!,
       method: m,
       client_request_id: client_request_id.toLowerCase(),
+      verification_token,
       ...(location_id ? { location_id } : {}),
       ...(manual_verification_reason ? { manual_verification_reason } : {}),
-      ...(proctor_note ? { proctor_note } : {}),
-      ...(card_fingerprint ? { card_fingerprint } : {}),
-      ...(student ? { student } : {}),
-      ...(reservation ? { reservation } : {})
+      ...(proctor_note ? { proctor_note } : {})
     };
   });
 }

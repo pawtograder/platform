@@ -1,7 +1,8 @@
 /**
  * PrairieTest reservation lookup, check-in, and undo check-in (api-contracts.md Part 2).
  *
- * Selected by `PRAIRIETEST_PROVIDER`, which fails closed when unset:
+ * Selected by `PRAIRIETEST_PROVIDER`, which fails closed when unset (outside an E2E deployment; see
+ * `resolveCbtfProviderKind`):
  *   "http" -> HttpPrairieTestProvider: base URL `PRAIRIETEST_API_BASE_URL` (else the center's
  *             `prairietest_base_url`), token `PRAIRIETEST_API_TOKEN_<prairietest_token_key>` when the
  *             center names a key (else `PRAIRIETEST_API_TOKEN`), sent as `Private-Token`.
@@ -13,8 +14,9 @@
  */
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import type { Database } from "../SupabaseTypes.d.ts";
-import { type FetchFn, trimBaseUrl, UpstreamError, type UpstreamResponse, upstreamFetch } from "./http.ts";
+import { type FetchFn, UpstreamError, type UpstreamResponse, upstreamFetch, validateUpstreamBaseUrl } from "./http.ts";
 import { normalizeUid, normalizeUin } from "./matchReservation.ts";
+import { resolveCbtfProviderKind } from "./providerKind.ts";
 import {
   isObject,
   optString,
@@ -128,6 +130,8 @@ export type HttpPrairieTestProviderOptions = {
   retries?: number;
   retryDelayMs?: number;
   fetchFn?: FetchFn;
+  /** Allow `http://localhost` / `http://127.0.0.1`. Defaults to `E2E_ENABLE === "true"`. */
+  allowLoopbackHttp?: boolean;
 };
 
 export class HttpPrairieTestProvider implements PrairieTestProvider {
@@ -138,9 +142,14 @@ export class HttpPrairieTestProvider implements PrairieTestProvider {
   private readonly retries: number;
   private readonly retryDelayMs: number;
   private readonly fetchFn: FetchFn;
+  private readonly allowLoopbackHttp: boolean | undefined;
 
+  /** Throws a `config` `UpstreamError` for an invalid `baseUrlOverride`. */
   constructor(opts: HttpPrairieTestProviderOptions = {}) {
-    this.baseUrlOverride = opts.baseUrlOverride || null;
+    this.allowLoopbackHttp = opts.allowLoopbackHttp;
+    this.baseUrlOverride = opts.baseUrlOverride
+      ? validateUpstreamBaseUrl("prairietest", opts.baseUrlOverride, this.loopbackOption())
+      : null;
     this.getSecret = opts.getSecret ?? ((name) => Deno.env.get(name));
     this.lookupTimeoutMs = opts.lookupTimeoutMs ?? 5000;
     this.writeTimeoutMs = opts.writeTimeoutMs ?? 6000;
@@ -162,8 +171,15 @@ export class HttpPrairieTestProvider implements PrairieTestProvider {
     return token;
   }
 
+  private loopbackOption() {
+    return this.allowLoopbackHttp === undefined ? undefined : { allowLoopbackHttp: this.allowLoopbackHttp };
+  }
+
+  /** Validated on every request: a center's base URL is data, and a bad one must fail closed. */
   private centerUrl(center: PrairieTestCenter): string {
-    const base = trimBaseUrl(this.baseUrlOverride || center.prairietest_base_url);
+    const base =
+      this.baseUrlOverride ??
+      validateUpstreamBaseUrl("prairietest", center.prairietest_base_url, this.loopbackOption());
     return `${base}/pt/api/v1/centers/${encodeURIComponent(center.prairietest_center_id)}`;
   }
 
@@ -594,17 +610,13 @@ export function checkInStateFromEvents(adminSupabase: SupabaseClient<Database>):
 // --- factory -------------------------------------------------------------------------------------
 
 /**
- * The configured provider. Fails closed: an unset or unknown `PRAIRIETEST_PROVIDER` throws instead of
- * silently serving fixtures. Tokens are checked per center when a request is made.
+ * The configured provider (see `resolveCbtfProviderKind`). Fails closed: an unknown
+ * `PRAIRIETEST_PROVIDER`, or an unset one outside E2E, throws instead of silently serving
+ * fixtures. Tokens and base URLs are checked per center when a request is made.
  */
 export function getPrairieTestProvider(adminSupabase: SupabaseClient<Database>): PrairieTestProvider {
-  const which = Deno.env.get("PRAIRIETEST_PROVIDER")?.trim().toLowerCase();
-  if (which === "fake") return new FakePrairieTestProvider({ stateSource: checkInStateFromEvents(adminSupabase) });
-  if (which === "http")
-    return new HttpPrairieTestProvider({ baseUrlOverride: Deno.env.get("PRAIRIETEST_API_BASE_URL") });
-  throw new Error(
-    which
-      ? `PRAIRIETEST_PROVIDER='${which}' is not supported. Use 'http' or 'fake'.`
-      : "PRAIRIETEST_PROVIDER is not set. Set it to 'http' (with PRAIRIETEST_API_TOKEN) or explicitly to 'fake' for tests and local development."
-  );
+  if (resolveCbtfProviderKind("PRAIRIETEST_PROVIDER") === "fake") {
+    return new FakePrairieTestProvider({ stateSource: checkInStateFromEvents(adminSupabase) });
+  }
+  return new HttpPrairieTestProvider({ baseUrlOverride: Deno.env.get("PRAIRIETEST_API_BASE_URL") });
 }

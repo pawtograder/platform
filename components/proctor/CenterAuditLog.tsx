@@ -3,6 +3,9 @@
 /**
  * Check-in audit log for one center (proctor and above, through RLS on proctor_check_in_events).
  * Filters by action, outcome, method and a date range in the center's time zone.
+ *
+ * Every load (a filter change, Refresh, or Load more) takes the next `auditReqGenRef` number, and
+ * only the latest one may write rows, so a slow response for old filters cannot land on new ones.
  */
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
@@ -25,7 +28,7 @@ import type { Database } from "@/utils/supabase/SupabaseTypes";
 import { Badge, Box, Card, Flex, Heading, Input, NativeSelect, Table, Text, VStack } from "@chakra-ui/react";
 import { addDays, format, parseISO } from "date-fns";
 import { RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 type Action = Database["public"]["Enums"]["proctor_check_in_action"];
 type Method = Database["public"]["Enums"]["proctor_check_in_method"];
@@ -83,9 +86,11 @@ export function CenterAuditLog({
   const [rows, setRows] = useState<CheckInEventListRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [hasMore, setHasMore] = useState(false);
+  const auditReqGenRef = useRef(0);
 
   const load = useCallback(
     async (offset: number) => {
+      const gen = ++auditReqGenRef.current;
       setLoading(true);
       try {
         let q = createClient()
@@ -101,18 +106,20 @@ export function CenterAuditLog({
         if (toDay)
           q = q.lt("created_at", startOfDayInZone(format(addDays(parseISO(toDay), 1), "yyyy-MM-dd"), timeZone));
         const { data, error } = await q;
+        if (gen !== auditReqGenRef.current) return; // superseded by a newer load
         if (error) throw error;
         const page = (data ?? []) as CheckInEventListRow[];
         setRows((prev) => (offset === 0 ? page : [...prev, ...page]));
         setHasMore(page.length === PAGE_SIZE);
       } catch (e) {
+        if (gen !== auditReqGenRef.current) return;
         toaster.create({
           title: "Could not load the audit log",
           description: getUserFacingErrorMessage(e),
           type: "error"
         });
       } finally {
-        setLoading(false);
+        if (gen === auditReqGenRef.current) setLoading(false);
       }
     },
     [centerId, action, outcome, method, fromDay, toDay, timeZone]
