@@ -274,4 +274,34 @@ describe("RegionEditor rejects extraction results from a previous template (#147
       })
     );
   });
+
+  it("revalidates template pages on click so a cross-tab replacement blocks importing a stale recovered proposal", async () => {
+    currentTemplatePages = OLD_TEMPLATE_PAGES;
+    mockedLatestJob = makeJob({ template_page_ids: [101, 102] });
+
+    render(
+      <ChakraProvider value={defaultSystem}>
+        <RegionEditor examId={3} assignmentId={9} gradingRubricId={null} />
+      </ChakraProvider>
+    );
+
+    await waitFor(() => expect(screen.getByRole("button", { name: /Import proposed structure/i })).toBeEnabled());
+
+    // Another tab replaces the template without reloading this editor.
+    currentTemplatePages = NEW_TEMPLATE_PAGES;
+
+    await act(async () => {
+      screen.getByRole("button", { name: /Import proposed structure/i }).click();
+    });
+
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: /Import proposed structure/i })).not.toBeInTheDocument()
+    );
+    expect(screen.queryByDisplayValue("STALE PROPOSED QUESTION")).not.toBeInTheDocument();
+    expect(toaster.error).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Template changed"
+      })
+    );
+  });
 });

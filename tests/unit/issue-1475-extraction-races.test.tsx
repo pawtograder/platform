@@ -12,7 +12,7 @@
 import { render, screen, waitFor, act } from "@testing-library/react";
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import RegionEditor from "@/app/course/[course_id]/manage/assignments/[assignment_id]/exam/RegionEditor";
-import { mergeExtractionJobUpdate, type ExtractionJob } from "@/lib/exam/examExtraction";
+import { mergeExtractionJobUpdate, STALE_JOB_MS, type ExtractionJob } from "@/lib/exam/examExtraction";
 import { toaster } from "@/components/ui/toaster";
 
 type Deferred<T> = {
@@ -452,5 +452,79 @@ describe("RegionEditor extraction panel async races (#1475)", () => {
     await waitFor(() => expect(screen.getByDisplayValue("POLLED PAST HUNG START")).toBeInTheDocument());
     expect(screen.getByRole("button", { name: /Auto-extract/i })).toBeEnabled();
     expect(screen.getByRole("button", { name: /Auto-extract/i })).not.toHaveAttribute("data-loading");
+  });
+
+  it("Race 3c: an unreadable pending job expires into the stale recovery state after STALE_JOB_MS", async () => {
+    jest.useFakeTimers();
+
+    mockStartTemplateExtraction.mockResolvedValueOnce(42);
+    mockFetchExtractionJob.mockResolvedValue(null);
+
+    render(
+      <ChakraProvider value={defaultSystem}>
+        <RegionEditor examId={3} assignmentId={9} gradingRubricId={null} />
+      </ChakraProvider>
+    );
+
+    await waitFor(() => expect(screen.getByRole("button", { name: /Auto-extract/i })).toBeEnabled());
+
+    await act(async () => {
+      screen.getByRole("button", { name: /Auto-extract/i }).click();
+    });
+    expect(screen.getByRole("button", { name: /Auto-extract/i })).toBeDisabled();
+
+    // Advance past the ten-minute stale window so the next poll marks the pending job stale.
+    await act(async () => {
+      jest.advanceTimersByTime(STALE_JOB_MS + 2000);
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(screen.getByText(/Auto-extract stopped responding/i)).toBeInTheDocument());
+    expect(screen.getByRole("button", { name: /Auto-extract/i })).toBeEnabled();
+  });
+
+  it("Race 3d: a delayed mount lookup resolving while startTemplateExtraction is pending does not restore an obsolete recovered banner", async () => {
+    const delayedMountLookup = deferred<ExtractionJob | null>();
+    const pendingEnqueue = deferred<number>();
+    mockLatestExtractionJob.mockImplementationOnce(() => delayedMountLookup.promise);
+    mockStartTemplateExtraction.mockImplementationOnce(() => pendingEnqueue.promise);
+    mockFetchExtractionJob.mockResolvedValueOnce(makeJob({ id: 42, status: "running" }));
+
+    render(
+      <ChakraProvider value={defaultSystem}>
+        <RegionEditor examId={3} assignmentId={9} gradingRubricId={null} />
+      </ChakraProvider>
+    );
+
+    await waitFor(() => expect(screen.getByRole("button", { name: /Auto-extract/i })).toBeEnabled());
+
+    // Start Auto-extract; the enqueue RPC is still pending.
+    await act(async () => {
+      screen.getByRole("button", { name: /Auto-extract/i }).click();
+    });
+
+    // Now the delayed mount lookup resolves with an older succeeded run.
+    await act(async () => {
+      delayedMountLookup.resolve(
+        makeJob({
+          id: 7,
+          status: "succeeded",
+          result: { questions: [{ client_id: "old", level: 1, ordinal: 0, label: "OLD RUN" }], regions: [] }
+        })
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole("button", { name: /Import proposed structure/i })).not.toBeInTheDocument();
+
+    // Now startTemplateExtraction resolves with the new run 42.
+    await act(async () => {
+      pendingEnqueue.resolve(42);
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(screen.getByText(/Auto-extract is running/i)).toBeInTheDocument());
+    expect(screen.queryByRole("button", { name: /Import proposed structure/i })).not.toBeInTheDocument();
   });
 });

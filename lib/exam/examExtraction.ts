@@ -158,6 +158,20 @@ export async function fetchExtractionJob(
 }
 
 /**
+ * Read the exam's current `exam_template_pages` ids in canonical order (`page_number, id`).
+ */
+export async function fetchTemplatePageIds(supabase: SupabaseClient<Database>, examId: number): Promise<number[]> {
+  const { data, error } = await supabase
+    .from("exam_template_pages")
+    .select("id, page_number")
+    .eq("exam_id", examId)
+    .order("page_number", { ascending: true })
+    .order("id", { ascending: true });
+  if (error) throw new Error(error.message);
+  return templatePageIdsOf((data ?? []) as Array<{ id: number; page_number: number }>);
+}
+
+/**
  * The newest job for this exam's current template, whatever its state (#1445, #1474). Used when
  * the editor opens: a run started in another tab, or before a reload, should still be visible, and
  * a run that finished while the tab was closed should still be importable -- unless the template
@@ -168,13 +182,8 @@ export async function latestExtractionJob(
   supabase: SupabaseClient<Database>,
   examId: number
 ): Promise<ExtractionJob | null> {
-  const [pagesRes, jobRes] = await Promise.all([
-    supabase
-      .from("exam_template_pages")
-      .select("id, page_number")
-      .eq("exam_id", examId)
-      .order("page_number", { ascending: true })
-      .order("id", { ascending: true }),
+  const [currentTemplatePageIds, jobRes] = await Promise.all([
+    fetchTemplatePageIds(supabase, examId),
     supabase
       .from("exam_template_extraction_jobs")
       .select(JOB_COLUMNS)
@@ -184,11 +193,9 @@ export async function latestExtractionJob(
       .limit(1)
       .maybeSingle()
   ]);
-  if (pagesRes.error) throw new Error(pagesRes.error.message);
   if (jobRes.error) throw new Error(jobRes.error.message);
   const job = (jobRes.data as ExtractionJob | null) ?? null;
   if (!job) return null;
-  const currentTemplatePageIds = templatePageIdsOf((pagesRes.data ?? []) as Array<{ id: number; page_number: number }>);
   if (!jobMatchesTemplate(job, currentTemplatePageIds)) return null;
   return job;
 }
