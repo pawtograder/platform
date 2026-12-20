@@ -17,7 +17,6 @@ import type { Database } from "@/utils/supabase/SupabaseTypes";
 const MAX_ACTOR_IDS = 100;
 /** Event rows read per round when checking which ids acted at this center. */
 const EVENT_PAGE = 1000;
-const MAX_EVENT_ROUNDS = 5;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function resolveCenterActorNames(
@@ -53,9 +52,10 @@ export async function resolveCenterActorNames(
   for (const s of staff ?? []) allowed.add(s.user_id);
 
   // PostgREST has no DISTINCT, so one busy actor can fill a page. Drop the ids already found and
-  // ask again until every id is accounted for or a round finds nothing new.
+  // ask again until every id is accounted for or a round finds nothing new. Each round that does
+  // not break removes at least one id from `remaining`, so the loop is bounded by MAX_ACTOR_IDS.
   let remaining = ids.filter((id) => !allowed.has(id));
-  for (let round = 0; remaining.length > 0 && round < MAX_EVENT_ROUNDS; round++) {
+  while (remaining.length > 0) {
     const { data: events, error: eventsError } = await admin
       .from("proctor_check_in_events")
       .select("actor_user_id")
