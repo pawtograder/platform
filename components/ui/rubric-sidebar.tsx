@@ -54,11 +54,12 @@ import {
   useRubricById,
   useRubricCheck,
   useRubricChecksByCriteria,
+  useRubricChecksByRubric,
   useRubricCriteriaByPart,
   useRubricParts,
   useRubrics
 } from "@/hooks/useAssignment";
-import { useClassProfiles, useIsGraderOrInstructor, useIsStudent } from "@/hooks/useClassProfiles";
+import { useClassProfiles, useIsGraderOrInstructor, useIsReadOnly, useIsStudent } from "@/hooks/useClassProfiles";
 import { useAssignmentGroupWithMembers, useCourseController } from "@/hooks/useCourseController";
 import { useGradingPermissions } from "@/hooks/useGradingPermissions";
 import { useShouldShowRubricCheck } from "@/hooks/useRubricVisibility";
@@ -70,7 +71,8 @@ import {
   useSubmissionController,
   useSubmissionMaybe,
   useSubmissionReviewForRubric,
-  useSubmissionReviewOrGradingReview
+  useSubmissionReviewOrGradingReview,
+  useWritableSubmissionReviews
 } from "@/hooks/useSubmission";
 import {
   useActiveReviewAssignment,
@@ -2283,8 +2285,8 @@ function StaffSelfReviewLockBanner({
         <Alert status="warning" variant="subtle" borderRadius="md" title="Student self-review (read-only)">
           <VStack align="start" gap={2} w="100%">
             <Text fontSize="xs">
-              This rubric is intended to be completed by the student. Editing is disabled by default to prevent
-              accidental changes while grading.
+              This self-review is for the student to fill out. Editing is disabled by default to prevent accidental
+              changes while grading.
             </Text>
             {canUnlock && (
               <Dialog.Root
@@ -2309,7 +2311,7 @@ function StaffSelfReviewLockBanner({
                       <Dialog.Body>
                         <Text fontSize="sm">
                           This is the student&apos;s self-review rubric, not the grading rubric. Self-reviews are
-                          normally completed by students. Continue only if you intend to enter or modify responses on
+                          normally filled out by students. Continue only if you intend to enter or modify responses on
                           the student&apos;s behalf.
                         </Text>
                       </Dialog.Body>
@@ -2372,21 +2374,37 @@ export function RubricSidebar({ rubricId }: { rubricId: number }) {
   const reviewAssignmentRubricParts = useReviewAssignmentRubricParts(activeReviewAssignmentId);
   const rubric = useRubricById(rubricId);
   const isGrader = useIsGraderOrInstructor();
+  const isReadOnly = useIsReadOnly();
   const { canGradeSubmissions, canReleaseGrades, isLockedByRelease } = useGradingPermissions();
   const reviewForThisRubric = useSubmissionReviewForRubric(rubricId);
+  const writableReviewsForRubric = useWritableSubmissionReviews(rubricId);
+  const allChecksForRubric = useRubricChecksByRubric(rubricId);
   const {
     isStaffOnSelfReview,
     isLocked: isSelfReviewLocked,
     unlock: unlockSelfReview,
     lock: lockSelfReview
   } = useStaffSelfReviewEditLock(rubricId);
-  const canStaffUnlockSelfReview = Boolean(
-    reviewForThisRubric && (canGradeSubmissions || canReleaseGrades) && !isLockedByRelease(reviewForThisRubric.released)
-  );
   const viewOnly = !isGrader && !reviewForThisRubric;
   const rubricParts = useRubricParts(rubricId);
   const submission = useSubmissionMaybe();
   const isGroupSubmission = Boolean(submission?.assignment_group_id);
+  const isReviewWritableInToolbar = Boolean(
+    reviewForThisRubric && writableReviewsForRubric?.some((r) => r.id === reviewForThisRubric.id)
+  );
+  const hasGlobalChecks = allChecksForRubric.some((c) => !c.is_annotation);
+  const hasAssignToStudentPart = isGroupSubmission && Boolean(rubricParts?.some((p) => p.is_assign_to_student));
+  // Only offer "Unlock for editing" when the staff member actually has a write path to this
+  // self-review: release_grades holders always have full write access, while grade_submissions-only
+  // graders need an unreleased review with at least one writable surface (toolbar-writable review,
+  // global check, or assign-to-student part).
+  const canStaffUnlockSelfReview = Boolean(
+    !isReadOnly &&
+      reviewForThisRubric &&
+      !isLockedByRelease(reviewForThisRubric.released) &&
+      (canReleaseGrades ||
+        (canGradeSubmissions && (isReviewWritableInToolbar || hasGlobalChecks || hasAssignToStudentPart)))
+  );
   const { assignmentGroupsWithMembers } = useCourseController();
   const assignmentGroupsTableReady = useIsTableControllerReady(assignmentGroupsWithMembers);
   const assignmentGroupWithMembers = useAssignmentGroupWithMembers({

@@ -33,8 +33,11 @@ import type {
 
 const mockState = {
   role: "student" as "student" | "grader" | "instructor",
+  isReadOnly: false,
   canGradeSubmissions: false,
   canReleaseGrades: false,
+  isLockedByRelease: false,
+  writableReviewIds: [101, 201] as number[],
   rubrics: [] as { id: number; name: string; review_round: string; description?: string | null }[],
   partsByRubric: {} as Record<
     number,
@@ -133,13 +136,14 @@ jest.mock("@/hooks/useClassProfiles", () => ({
   }),
   useIsGraderOrInstructor: () => mockState.role === "grader" || mockState.role === "instructor",
   useIsStudent: () => mockState.role === "student",
-  useIsReadOnly: () => false
+  useIsReadOnly: () => mockState.isReadOnly
 }));
 jest.mock("@/hooks/useGradingPermissions", () => ({
   useGradingPermissions: () => ({
     canGradeSubmissions: mockState.canGradeSubmissions,
     canReleaseGrades: mockState.canReleaseGrades,
-    isLockedByRelease: () => false
+    isLockedByRelease: (released?: boolean | null) =>
+      mockState.isLockedByRelease || (mockState.role === "grader" && !mockState.canReleaseGrades && Boolean(released))
   })
 }));
 jest.mock("@/hooks/useRubricVisibility", () => ({
@@ -219,7 +223,11 @@ jest.mock("@/hooks/useSubmission", () => ({
   useRubricCriteriaInstances: () => [],
   useReferencedRubricCheckInstances: () => [],
   useSubmissionCommentByType: (commentId: number) => mockState.commentById[commentId],
-  useSubmissionFileComments: () => []
+  useSubmissionFileComments: () => [],
+  useWritableSubmissionReviews: (rubricId?: number) =>
+    Object.values(mockState.reviewsByRubric).filter(
+      (r) => mockState.writableReviewIds.includes(r.id) && (rubricId === undefined || r.rubric_id === rubricId)
+    )
 }));
 jest.mock("@/hooks/useSubmissionReview", () => {
   const listeners = new Set<() => void>();
@@ -242,8 +250,33 @@ jest.mock("@/hooks/useSubmissionReview", () => {
       scrollToExamQuestionId: undefined,
       setScrollToExamQuestionId: jest.fn()
     }),
-    useDefaultWritableSubmissionReview: () =>
-      Object.values(mockState.reviewsByRubric).find((r) => r.id === mockState.activeSubmissionReviewId),
+    useDefaultWritableSubmissionReview: () => {
+      const locked =
+        (mockState.role === "grader" || mockState.role === "instructor") && !mockState.staffSelfReviewUnlocked
+          ? new Set([201])
+          : new Set<number>();
+      const unlockedWritable = Object.values(mockState.reviewsByRubric).filter(
+        (r) => mockState.writableReviewIds.includes(r.id) && !locked.has(r.id)
+      );
+      const active = unlockedWritable.find((r) => r.id === mockState.activeSubmissionReviewId);
+      return active ?? unlockedWritable[0];
+    },
+    useLockedStaffSelfReviewIds: () =>
+      (mockState.role === "grader" || mockState.role === "instructor") && !mockState.staffSelfReviewUnlocked
+        ? new Set([201])
+        : new Set<number>(),
+    isLineThreadLockedForSelfReview: (
+      comments: readonly { submission_review_id?: number | null }[],
+      submissionReviewId: number | undefined,
+      lockedIds: ReadonlySet<number>
+    ) => {
+      if (lockedIds.size === 0) return false;
+      if (submissionReviewId != null && lockedIds.has(submissionReviewId)) return true;
+      return (
+        comments.length > 0 &&
+        comments.every((c) => c.submission_review_id != null && lockedIds.has(c.submission_review_id))
+      );
+    },
     useStaffSelfReviewEditLock: (rubricId?: number | null) => {
       const [, forceUpdate] = React.useState(0);
       React.useEffect(() => {
@@ -357,8 +390,11 @@ function setupTwoRubrics() {
 
 beforeEach(() => {
   mockState.role = "student";
+  mockState.isReadOnly = false;
   mockState.canGradeSubmissions = false;
   mockState.canReleaseGrades = false;
+  mockState.isLockedByRelease = false;
+  mockState.writableReviewIds = [101, 201];
   mockState.activeReviewAssignment = undefined;
   mockState.activeSubmissionReviewId = 101;
   mockState.ignoreAssignedReview = false;
@@ -506,16 +542,19 @@ describe("Staff self-review click-through edit guard (#1029)", () => {
       </ChakraProvider>
     );
 
-    // Warning banner is shown for the self-review rubric.
+    // Warning banner is shown for the self-review rubric and must not contain "completed by"
+    // (regression for tests/e2e/grading.test.tsx strict-mode `getByText("Completed by")`).
     expect(screen.getByText("Student self-review (read-only)")).toBeInTheDocument();
+    expect(screen.queryByText(/completed by/i)).not.toBeInTheDocument();
 
     // Grading check is immediately editable; self-review check is disabled while locked.
     expect(getCheckboxInput("Grading Check A (+10)")).not.toBeDisabled();
     expect(getCheckboxInput("Self Check A (+5)")).toBeDisabled();
 
-    // Open the click-through confirmation dialog.
+    // Open the click-through confirmation dialog; dialog copy must also avoid "completed by".
     fireEvent.click(screen.getByRole("button", { name: "Unlock for editing" }));
     expect(await screen.findByText("Edit student's self-review?")).toBeInTheDocument();
+    expect(screen.queryByText(/completed by/i)).not.toBeInTheDocument();
 
     // Cancelling keeps it locked.
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -635,11 +674,78 @@ describe("Staff self-review click-through edit guard (#1029)", () => {
     expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
   });
 
-  it("suppresses file annotation actions on a locked self-review for staff until unlocked", () => {
+  it("hides Unlock for editing when a grader has no write path (no capabilities, read-only, released, or annotation-only/empty self-review)", () => {
+    mockState.role = "grader";
+    mockState.canGradeSubmissions = false;
+    mockState.canReleaseGrades = false;
+    mockState.writableReviewIds = [];
+
+    const { rerender } = render(
+      <ChakraProvider value={defaultSystem}>
+        <SidebarHarness />
+      </ChakraProvider>
+    );
+    expect(screen.getByText("Student self-review (read-only)")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Unlock for editing" })).not.toBeInTheDocument();
+
+    // Grader with grade_submissions (not release_grades) on an annotation-only self-review (not in writableReviews)
+    // has no write path either.
+    mockState.canGradeSubmissions = true;
+    mockState.writableReviewIds = [101];
+    mockState.checksByCriteria[2000] = [{ ...mockState.checksByCriteria[2000][0], is_annotation: true }];
+    rerender(
+      <ChakraProvider value={defaultSystem}>
+        <SidebarHarness />
+      </ChakraProvider>
+    );
+    expect(screen.queryByRole("button", { name: "Unlock for editing" })).not.toBeInTheDocument();
+
+    // Grader on a released self-review without release_grades has no write path.
+    mockState.checksByCriteria[2000] = [{ ...mockState.checksByCriteria[2000][0], is_annotation: false }];
+    mockState.reviewsByRubric[20] = { id: 201, rubric_id: 20, released: true, completed_at: null };
+    rerender(
+      <ChakraProvider value={defaultSystem}>
+        <SidebarHarness />
+      </ChakraProvider>
+    );
+    expect(screen.queryByRole("button", { name: "Unlock for editing" })).not.toBeInTheDocument();
+
+    // Instructor with release_grades DOES have a write path even on an empty self-review rubric.
+    mockState.role = "instructor";
+    mockState.canReleaseGrades = true;
+    mockState.partsByRubric[20] = [];
+    mockState.writableReviewIds = [101, 201];
+    rerender(
+      <ChakraProvider value={defaultSystem}>
+        <SidebarHarness />
+      </ChakraProvider>
+    );
+    expect(screen.getByRole("button", { name: "Unlock for editing" })).toBeInTheDocument();
+  });
+
+  it("suppresses file annotation actions when only a locked self-review is writable, and falls back to grading review when one is writable", () => {
     mockState.role = "instructor";
     mockState.canGradeSubmissions = true;
     mockState.canReleaseGrades = true;
     mockState.activeSubmissionReviewId = 201;
+    mockState.checksByCriteria[1000] = [
+      {
+        id: 10001,
+        name: "Grading Annotation Check",
+        description: "Annotate grading issue",
+        points: 10,
+        ordinal: 0,
+        is_annotation: true,
+        is_required: false,
+        is_comment_required: false,
+        student_visibility: "always",
+        data: null
+      }
+    ];
+    Object.assign(mockState.checksByCriteria[1000][0], {
+      rubric_criteria_id: 1000,
+      annotation_target: "file"
+    });
     mockState.checksByCriteria[2000] = [
       {
         id: 20001,
@@ -654,7 +760,6 @@ describe("Staff self-review click-through edit guard (#1029)", () => {
         data: null
       }
     ];
-    // Attach rubric_criteria_id and annotation_target expected by useRubricAnnotationActions.
     Object.assign(mockState.checksByCriteria[2000][0], {
       rubric_criteria_id: 2000,
       annotation_target: "file"
@@ -662,15 +767,25 @@ describe("Staff self-review click-through edit guard (#1029)", () => {
 
     function AnnotationProbe() {
       const { menuActions } = useRubricAnnotationActions({ id: 1, name: "Main.java" } as SubmissionFile);
-      return <div data-testid="action-count">{menuActions.length}</div>;
+      return <div data-testid="action-labels">{menuActions.map((a) => a.label).join(",")}</div>;
     }
 
+    // With BOTH grading (101) and locked self-review (201) writable, active self-review falls back
+    // to grading review annotations instead of offering self-review checks or returning empty.
+    mockState.writableReviewIds = [101, 201];
     const { rerender } = render(<AnnotationProbe />);
-    expect(screen.getByTestId("action-count").textContent).toBe("0");
+    expect(screen.getByTestId("action-labels").textContent).toContain("Grading Annotation Check");
+    expect(screen.getByTestId("action-labels").textContent).not.toContain("Self Annotation Check");
 
+    // When ONLY the locked self-review is writable, no annotation actions are offered while locked.
+    mockState.writableReviewIds = [201];
+    rerender(<AnnotationProbe />);
+    expect(screen.getByTestId("action-labels").textContent).toBe("");
+
+    // Once unlocked, self-review annotation actions become available.
     mockState.staffSelfReviewUnlocked = true;
     rerender(<AnnotationProbe />);
-    expect(screen.getByTestId("action-count").textContent).toBe("1");
+    expect(screen.getByTestId("action-labels").textContent).toContain("Self Annotation Check");
   });
 
   it("does not lock the self-review rubric for a student taking their own self-review", () => {

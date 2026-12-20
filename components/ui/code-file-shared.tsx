@@ -14,7 +14,11 @@ import {
   useSubmissionFileComment,
   useSubmissionReviewOrGradingReview
 } from "@/hooks/useSubmission";
-import { useActiveSubmissionReviewIdMaybe, useStaffSelfReviewEditLock } from "@/hooks/useSubmissionReview";
+import {
+  isLineThreadLockedForSelfReview,
+  useLockedStaffSelfReviewIds,
+  useStaffSelfReviewEditLock
+} from "@/hooks/useSubmissionReview";
 import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useUserProfile } from "@/hooks/useUserProfiles";
@@ -134,18 +138,7 @@ export function CodeLineCommentsPortal({
   // once the grader clicks "Add comment" so the overlay stays small while skimming.
   const [showReply, setShowReply] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
-  const activeReviewId = useActiveSubmissionReviewIdMaybe();
-  const activeReview = useSubmissionReviewOrGradingReview(activeReviewId);
-  const targetReview = useSubmissionReviewOrGradingReview(submissionReviewId);
-  const { isLocked: isActiveSelfReviewLocked } = useStaffSelfReviewEditLock(activeReview?.rubric_id);
-  const { isLocked: isTargetSelfReviewLocked } = useStaffSelfReviewEditLock(targetReview?.rubric_id);
-  const isReplyLockedByStaffSelfReviewGuard = isActiveSelfReviewLocked || isTargetSelfReviewLocked;
-
-  useEffect(() => {
-    if (isReplyLockedByStaffSelfReviewGuard) {
-      setShowReply(false);
-    }
-  }, [isReplyLockedByStaffSelfReviewGuard]);
+  const lockedStaffSelfReviewIds = useLockedStaffSelfReviewIds();
 
   const commentsToDisplay = useMemo(() => {
     const ret = comments.filter((comment) => {
@@ -161,6 +154,18 @@ export function CodeLineCommentsPortal({
     });
     return ret;
   }, [comments, isGraderOrInstructor, submission.released]);
+
+  const isReplyLockedByStaffSelfReviewGuard = isLineThreadLockedForSelfReview(
+    commentsToDisplay,
+    submissionReviewId,
+    lockedStaffSelfReviewIds
+  );
+
+  useEffect(() => {
+    if (isReplyLockedByStaffSelfReviewGuard) {
+      setShowReply(false);
+    }
+  }, [isReplyLockedByStaffSelfReviewGuard]);
 
   // Update ViewZone height when content changes (debounced)
   useEffect(() => {

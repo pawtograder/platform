@@ -7,12 +7,14 @@ import {
   useRubricChecksByRubric,
   useRubricCriteriaByRubric,
   useRubricById,
-  useRubricParts
+  useRubricParts,
+  useRubrics
 } from "./useAssignment";
 import {
   useAllCommentsForReview,
   useSubmission,
   useSubmissionReviewOrGradingReview,
+  useSubmissionReviews,
   useWritableSubmissionReviews
 } from "./useSubmission";
 import { useNavigationProgress } from "@/components/ui/navigation-progress";
@@ -47,7 +49,11 @@ export type SubmissionReviewContextType = {
   selfReviewRubricId: number | null;
   /** Rubric IDs of the current viewer's review assignments on this submission. */
   myAssignedRubricIds: ReadonlySet<number>;
+  /** Submission review IDs currently locked by the staff self-review edit guard (#1029). */
+  lockedStaffSelfReviewIds: ReadonlySet<number>;
 };
+
+const EMPTY_LOCKED_REVIEW_IDS: ReadonlySet<number> = new Set();
 
 const SubmissionReviewContext = createContext<SubmissionReviewContextType | undefined>(undefined);
 
@@ -339,6 +345,33 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
   };
 
   const myAssignedRubricIds = useMemo(() => new Set(myAssignedReviews.map((ra) => ra.rubric_id)), [myAssignedReviews]);
+  const isGraderOrInstructor = useIsGraderOrInstructor();
+  const submissionReviews = useSubmissionReviews();
+  const rubrics = useRubrics();
+  const selfReviewRubricId = assignmentController.assignment.self_review_rubric_id ?? null;
+
+  const lockedStaffSelfReviewIds = useMemo<ReadonlySet<number>>(() => {
+    if (!isGraderOrInstructor || staffSelfReviewEditUnlocked) {
+      return EMPTY_LOCKED_REVIEW_IDS;
+    }
+    const rubricsById = new Map(rubrics.map((r) => [r.id, r]));
+    const locked = new Set<number>();
+    for (const sr of submissionReviews ?? []) {
+      const rubric = rubricsById.get(sr.rubric_id);
+      const isSelfReviewRubric = sr.rubric_id === selfReviewRubricId || rubric?.review_round === "self-review";
+      if (isSelfReviewRubric && !myAssignedRubricIds.has(sr.rubric_id)) {
+        locked.add(sr.id);
+      }
+    }
+    return locked.size === 0 ? EMPTY_LOCKED_REVIEW_IDS : locked;
+  }, [
+    isGraderOrInstructor,
+    staffSelfReviewEditUnlocked,
+    rubrics,
+    submissionReviews,
+    selfReviewRubricId,
+    myAssignedRubricIds
+  ]);
 
   const value = {
     activeReviewAssignmentId,
@@ -355,8 +388,9 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
     setIgnoreAssignedReview,
     staffSelfReviewEditUnlocked,
     setStaffSelfReviewEditUnlocked,
-    selfReviewRubricId: assignmentController.assignment.self_review_rubric_id ?? null,
-    myAssignedRubricIds
+    selfReviewRubricId,
+    myAssignedRubricIds,
+    lockedStaffSelfReviewIds
   };
 
   return <SubmissionReviewContext.Provider value={value}>{children}</SubmissionReviewContext.Provider>;
@@ -538,20 +572,56 @@ export function useActiveSubmissionReview() {
 }
 
 /**
- * The review a grader should apply rubric checks to: the active review when it is itself writable,
- * otherwise the first writable review (the workspace default). Single source of truth so the rubric
- * menu's check list and the review a comment is saved to never diverge — applying a check from a
- * rubric the active (read-only) review doesn't belong to would otherwise mis-attribute the comment.
+ * The review a grader should apply rubric checks to: the active review when it is itself writable
+ * and not locked by the staff self-review guard, otherwise the first unlocked writable review (e.g.
+ * the grading review). Returns `undefined` only when no unlocked writable review exists. Single
+ * source of truth so the rubric menu's check list and the review a comment is saved to never
+ * diverge — applying a check from a rubric the active (read-only) review doesn't belong to would
+ * otherwise mis-attribute the comment.
  */
 export function useDefaultWritableSubmissionReview() {
   const activeReview = useActiveSubmissionReview();
   const writableReviews = useWritableSubmissionReviews();
-  const candidate = useMemo(() => {
-    if (activeReview && writableReviews?.some((r) => r.id === activeReview.id)) return activeReview;
-    return writableReviews?.[0];
-  }, [activeReview, writableReviews]);
-  const { isLocked: isCandidateLocked } = useStaffSelfReviewEditLock(candidate?.rubric_id);
-  return isCandidateLocked ? undefined : candidate;
+  const lockedStaffSelfReviewIds = useLockedStaffSelfReviewIds();
+  return useMemo(() => {
+    const unlockedWritable = (writableReviews ?? []).filter((r) => !lockedStaffSelfReviewIds.has(r.id));
+    if (activeReview && unlockedWritable.some((r) => r.id === activeReview.id)) {
+      return activeReview;
+    }
+    return unlockedWritable[0];
+  }, [activeReview, writableReviews, lockedStaffSelfReviewIds]);
+}
+
+/**
+ * Submission review IDs currently locked by the staff self-review edit guard (#1029).
+ * Safe outside `SubmissionReviewProvider` (returns an empty set).
+ */
+export function useLockedStaffSelfReviewIds(): ReadonlySet<number> {
+  const ctx = useContext(SubmissionReviewContext);
+  return ctx?.lockedStaffSelfReviewIds ?? EMPTY_LOCKED_REVIEW_IDS;
+}
+
+/**
+ * Whether replying on an inline comment thread should be locked by the staff self-review guard.
+ *
+ * Scoped to the thread itself and the reply's target review so selecting a locked self-review in
+ * the toolbar does NOT hide replies on grading-review threads.
+ */
+export function isLineThreadLockedForSelfReview(
+  comments: readonly { submission_review_id?: number | null }[],
+  submissionReviewId: number | undefined,
+  lockedStaffSelfReviewIds: ReadonlySet<number>
+): boolean {
+  if (lockedStaffSelfReviewIds.size === 0) {
+    return false;
+  }
+  if (submissionReviewId != null && lockedStaffSelfReviewIds.has(submissionReviewId)) {
+    return true;
+  }
+  return (
+    comments.length > 0 &&
+    comments.every((c) => c.submission_review_id != null && lockedStaffSelfReviewIds.has(c.submission_review_id))
+  );
 }
 
 export function useActiveReviewAssignmentId() {
@@ -575,12 +645,6 @@ export function useActiveSubmissionReviewId() {
   const ctx = useContext(SubmissionReviewContext);
   if (!ctx) throw new Error("useActiveSubmissionReviewId must be used within a SubmissionReviewProvider");
   return ctx.activeSubmissionReviewId;
-}
-
-/** Safe variant of `useActiveSubmissionReviewId` that returns `undefined` outside a provider. */
-export function useActiveSubmissionReviewIdMaybe() {
-  const ctx = useContext(SubmissionReviewContext);
-  return ctx?.activeSubmissionReviewId;
 }
 
 export function useSetActiveSubmissionReviewId() {

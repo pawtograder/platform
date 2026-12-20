@@ -27,8 +27,11 @@ import {
   useSubmissionReviewOrGradingReview
 } from "@/hooks/useSubmission";
 import {
+  isLineThreadLockedForSelfReview,
   useActiveReviewAssignmentId,
   useActiveSubmissionReview,
+  useDefaultWritableSubmissionReview,
+  useLockedStaffSelfReviewIds,
   useStaffSelfReviewEditLock
 } from "@/hooks/useSubmissionReview";
 import { useUserProfile } from "@/hooks/useUserProfiles";
@@ -118,7 +121,7 @@ type CodeLineCommentContextType = {
   open: (line: number) => void;
   showCommentsFeature: boolean;
   submissionReviewId?: number;
-  isReplyLockedByStaffSelfReviewGuard: boolean;
+  lockedStaffSelfReviewIds: ReadonlySet<number>;
 };
 
 const CodeLineCommentContext = createContext<CodeLineCommentContextType | undefined>(undefined);
@@ -158,8 +161,8 @@ export default function CodeFileStarryNight({
   language = "source.java"
 }: CodeFileStarryNightProps) {
   const submission = useSubmission();
-  const submissionReview = useActiveSubmissionReview();
-  const { isLocked: isReplyLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(submissionReview?.rubric_id);
+  const submissionReview = useDefaultWritableSubmissionReview();
+  const lockedStaffSelfReviewIds = useLockedStaffSelfReviewIds();
   const showCommentsFeature = true; //submission.released !== null || submissionReview !== undefined;
 
   const [starryNight, setStarryNight] = useState<StarryNightHighlighter | undefined>(undefined);
@@ -344,7 +347,7 @@ export default function CodeFileStarryNight({
           },
           showCommentsFeature,
           submissionReviewId: submissionReview?.id,
-          isReplyLockedByStaffSelfReviewGuard
+          lockedStaffSelfReviewIds
         }}
       >
         <VStack
@@ -1206,18 +1209,12 @@ function CodeLineComments({ lineNumber }: { lineNumber: number }) {
     file,
     expanded,
     submissionReviewId,
-    isReplyLockedByStaffSelfReviewGuard
+    lockedStaffSelfReviewIds
   } = useCodeLineCommentContext();
   const isGraderOrInstructor = useIsGraderOrInstructor();
   const isReplyEnabled = isGraderOrInstructor || submission.released !== null;
   const hasARegradeRequest = allCommentsForFile.some((comment) => comment.regrade_request_id !== null);
   const [showReply, setShowReply] = useState(isReplyEnabled);
-
-  useEffect(() => {
-    if (isReplyLockedByStaffSelfReviewGuard) {
-      setShowReply(false);
-    }
-  }, [isReplyLockedByStaffSelfReviewGuard]);
 
   const commentsToDisplay = useMemo(() => {
     const ret = allCommentsForFile.filter((comment) => {
@@ -1234,6 +1231,18 @@ function CodeLineComments({ lineNumber }: { lineNumber: number }) {
     });
     return ret;
   }, [allCommentsForFile, lineNumber, isGraderOrInstructor, submission.released]);
+
+  const isReplyLockedByStaffSelfReviewGuard = isLineThreadLockedForSelfReview(
+    commentsToDisplay,
+    submissionReviewId,
+    lockedStaffSelfReviewIds
+  );
+
+  useEffect(() => {
+    if (isReplyLockedByStaffSelfReviewGuard) {
+      setShowReply(false);
+    }
+  }, [isReplyLockedByStaffSelfReviewGuard]);
 
   if (!submission || !file || !showCommentsFeature || commentsToDisplay.length === 0) {
     return null;

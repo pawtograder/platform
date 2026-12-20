@@ -18,16 +18,13 @@ import {
   effectiveAnnotationTargetStudentProfileId,
   useRubricAnnotationTargetMeta
 } from "@/hooks/useRubricAnnotationTargetMeta";
+import { useSubmission, useSubmissionController, useSubmissionFileComments } from "@/hooks/useSubmission";
 import {
-  useSubmission,
-  useSubmissionController,
-  useSubmissionFileComments,
-  useSubmissionReviewOrGradingReview
-} from "@/hooks/useSubmission";
-import {
+  isLineThreadLockedForSelfReview,
   useActiveReviewAssignmentId,
   useActiveSubmissionReview,
-  useActiveSubmissionReviewIdMaybe,
+  useDefaultWritableSubmissionReview,
+  useLockedStaffSelfReviewIds,
   useStaffSelfReviewEditLock
 } from "@/hooks/useSubmissionReview";
 import { RubricCheck, RubricCriteria, SubmissionFile, SubmissionFileComment } from "@/utils/supabase/DatabaseTypes";
@@ -739,18 +736,7 @@ function MarkdownLineComments({ lineNumber }: { lineNumber: number }) {
   const isReplyEnabled = isGraderOrInstructor || submission.released !== null;
   const hasARegradeRequest = allCommentsForFile.some((comment) => comment.regrade_request_id !== null);
   const [showReply, setShowReply] = useState(isReplyEnabled);
-  const activeReviewId = useActiveSubmissionReviewIdMaybe();
-  const activeReview = useSubmissionReviewOrGradingReview(activeReviewId);
-  const targetReview = useSubmissionReviewOrGradingReview(submissionReviewId);
-  const { isLocked: isActiveSelfReviewLocked } = useStaffSelfReviewEditLock(activeReview?.rubric_id);
-  const { isLocked: isTargetSelfReviewLocked } = useStaffSelfReviewEditLock(targetReview?.rubric_id);
-  const isReplyLockedByStaffSelfReviewGuard = isActiveSelfReviewLocked || isTargetSelfReviewLocked;
-
-  useEffect(() => {
-    if (isReplyLockedByStaffSelfReviewGuard) {
-      setShowReply(false);
-    }
-  }, [isReplyLockedByStaffSelfReviewGuard]);
+  const lockedStaffSelfReviewIds = useLockedStaffSelfReviewIds();
 
   const commentsToDisplay = useMemo(() => {
     const ret = allCommentsForFile.filter((comment) => {
@@ -767,6 +753,18 @@ function MarkdownLineComments({ lineNumber }: { lineNumber: number }) {
     });
     return ret;
   }, [allCommentsForFile, lineNumber, isGraderOrInstructor, submission.released]);
+
+  const isReplyLockedByStaffSelfReviewGuard = isLineThreadLockedForSelfReview(
+    commentsToDisplay,
+    submissionReviewId,
+    lockedStaffSelfReviewIds
+  );
+
+  useEffect(() => {
+    if (isReplyLockedByStaffSelfReviewGuard) {
+      setShowReply(false);
+    }
+  }, [isReplyLockedByStaffSelfReviewGuard]);
 
   if (!submission || !file || !showCommentsFeature || commentsToDisplay.length === 0) return null;
   if (!expanded.includes(lineNumber)) return null;
@@ -923,7 +921,7 @@ export default function MarkdownFilePreview({ file, allFiles, onNavigateToFile }
   const [loading, setLoading] = useState(true);
   const content = file.contents || "";
   const submission = useSubmission();
-  const submissionReview = useActiveSubmissionReview();
+  const submissionReview = useDefaultWritableSubmissionReview();
   const isGraderOrInstructor = useIsGraderOrInstructor();
   const showCommentsFeature = true;
 
