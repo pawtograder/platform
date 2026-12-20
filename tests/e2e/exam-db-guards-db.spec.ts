@@ -433,6 +433,25 @@ test.describe("#1074: exam_question_regions write lock, submission immutability,
       .eq("id", fx.examId);
     expect(instReassignErr?.code).toBe("23514");
     expect(instReassignErr?.message).toMatch(/cannot be reassigned to a different assignment/);
+
+    // Real assignment teardown (delete_assignment_with_all_data) deletes submissions before
+    // assignments, so it still cascades cleanly through exams -> exam_question_regions.
+    await withPrivileged(async (db) => {
+      await db.query("BEGIN");
+      try {
+        await db.query("SELECT public.delete_assignment_with_all_data($1, $2, false)", [
+          fx.assignment.id,
+          fx.course.id
+        ]);
+        const { rows } = await db.query<{ n: number }>(
+          "SELECT count(*)::int AS n FROM public.exam_question_regions WHERE exam_id = $1",
+          [fx.examId]
+        );
+        expect(rows[0].n).toBe(0);
+      } finally {
+        await db.query("ROLLBACK");
+      }
+    });
   });
 
   test("rejects out-of-bounds coordinates and invalid page numbers, accepts valid bounds, and allows draft cascade delete", async () => {
@@ -535,11 +554,15 @@ test.describe("#1074: exam_question_regions write lock, submission immutability,
       }
     });
 
-    // Deleting a draft assignment (0 submissions) cascades cleanly through exams -> exam_question_regions
+    // Deleting a draft assignment (0 submissions) via the real assignment-delete path cascades
+    // cleanly through exams -> exam_question_regions.
     await withPrivileged(async (db) => {
       await db.query("BEGIN");
       try {
-        await db.query("DELETE FROM public.assignments WHERE id = $1", [fx.assignment.id]);
+        await db.query("SELECT public.delete_assignment_with_all_data($1, $2, false)", [
+          fx.assignment.id,
+          fx.course.id
+        ]);
         const { rows } = await db.query<{ n: number }>(
           "SELECT count(*)::int AS n FROM public.exam_question_regions WHERE exam_id = $1",
           [fx.examId]
