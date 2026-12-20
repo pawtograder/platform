@@ -1150,10 +1150,23 @@ async function extractTemplate(admin: Admin, args: ExtractTemplateArgs): Promise
   }
 
   // Re-check before publishing the result: if the instructor replaced the template while Gemini
-  // was running, fail instead of storing a 'succeeded' result for the old pages (#1474).
-  let stillMatchesAfterExtract: boolean;
+  // was running, fail instead of storing a 'succeeded' result for the old pages (#1474). Retry
+  // transient verification reads locally so a brief DB blip does not discard the completed Gemini
+  // proposal and re-pay for extraction.
+  let stillMatchesAfterExtract = false;
   try {
-    stillMatchesAfterExtract = await currentTemplateMatchesJob(admin, claimed.exam_id, claimed.template_page_ids);
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        stillMatchesAfterExtract = await currentTemplateMatchesJob(admin, claimed.exam_id, claimed.template_page_ids);
+        lastErr = undefined;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+      }
+    }
+    if (lastErr !== undefined) throw lastErr;
   } catch (err) {
     await release();
     throw err;

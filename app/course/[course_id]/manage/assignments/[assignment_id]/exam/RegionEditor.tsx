@@ -453,6 +453,7 @@ export default function RegionEditor({
   }, [questions]);
 
   const save = useCallback(async () => {
+    importGenRef.current += 1;
     setSaving(true);
     try {
       const supabase = createClient();
@@ -808,6 +809,7 @@ export default function RegionEditor({
     if (importedJobs.current.has(extractJob.id)) return;
 
     const jobToImport = extractJob;
+    const myGen = ++importGenRef.current;
     let cancelled = false;
     void (async () => {
       try {
@@ -815,6 +817,8 @@ export default function RegionEditor({
         if (
           cancelled ||
           !mountedRef.current ||
+          importGenRef.current !== myGen ||
+          enqueueInFlightRef.current ||
           savingRef.current ||
           !structureReadyRef.current ||
           activeJobIdRef.current !== jobToImport.id ||
@@ -835,7 +839,7 @@ export default function RegionEditor({
         importedJobs.current.add(jobToImport.id);
         importProposal(jobToImport.result!);
       } catch (e) {
-        if (!cancelled && mountedRef.current) {
+        if (!cancelled && mountedRef.current && importGenRef.current === myGen) {
           // Do not leave this job eligible for an unasked automatic import on a later unrelated
           // save: mark auto-import consumed and move it to the explicit recovered-proposal offer
           // so the instructor can still retry with confirmation (#1474, #1475).
@@ -1066,7 +1070,13 @@ export default function RegionEditor({
   return (
     <VStack align="stretch" gap={4}>
       <HStack>
-        <Button size="sm" colorPalette="green" onClick={save} loading={saving} disabled={!structureReady}>
+        <Button
+          size="sm"
+          colorPalette="green"
+          onClick={save}
+          loading={saving}
+          disabled={!structureReady || importingRecovered}
+        >
           Save structure
         </Button>
         <Button
