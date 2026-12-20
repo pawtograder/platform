@@ -387,8 +387,9 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
     slugInput: string | string[]
   ) => {
     const findOne = (slug: string) => {
-      const matchingColumns = allColumns.filter((c) => c.slug && minimatch(c.slug, slug));
-      if (!matchingColumns.length) return slug.includes("*") ? [] : null;
+      const isGlob = slug.includes("*");
+      const matchingColumns = allColumns.filter((c) => c.slug && (isGlob ? minimatch(c.slug, slug) : c.slug === slug));
+      if (!matchingColumns.length) return isGlob ? [] : null;
 
       const scoreForColumn = (colId: number) => {
         const thisColumn = allColumns.find((c) => c.id === colId);
@@ -485,8 +486,9 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
       // preview grading-review scores or max points when no matching column exists.
       requestedRound === "grading-review" ? (assignment.total_points ?? null) : null;
     const findOne = (slug: string) => {
-      const match = assignments.filter((a) => a.slug && minimatch(a.slug, slug));
-      if (slug.includes("*")) {
+      const isGlob = slug.includes("*");
+      const match = assignments.filter((a) => a.slug && (isGlob ? minimatch(a.slug, slug) : a.slug === slug));
+      if (isGlob) {
         const resolved = match.map((a) => ({ assignment: a, ...resolveAssignmentEntry(a) }));
         // Never mix real student earned scores with total_points for assignments that lack a
         // direct column or entry: if any matched assignment has a student entry, leave the

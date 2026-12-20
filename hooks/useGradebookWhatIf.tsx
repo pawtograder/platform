@@ -498,7 +498,9 @@ class GradebookWhatIfController {
 
       math.import(imports, { override: true });
       if (column.score_expression) {
-        const expr = math.parse(column.score_expression);
+        const prefix = this.gradebookController.expressionPrefix?.trim();
+        const fullExpression = prefix ? `${prefix}\n${column.score_expression}` : column.score_expression;
+        const expr = math.parse(fullExpression);
         //instrument the functions that are called with a context object as the first argument
         const instrumented = expr.transform((node: MathNode) => {
           if (node.type === "FunctionNode") {

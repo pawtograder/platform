@@ -122,8 +122,9 @@ export function extractAndValidateExpressionDependencies(params: {
           );
           return;
         }
+        const isGlob = literal.includes("*");
         const matching = availableDependencies[functionName as keyof typeof availableDependencies].filter(
-          (d) => d.slug !== null && minimatch(d.slug, literal)
+          (d) => d.slug !== null && (isGlob ? minimatch(d.slug, literal) : d.slug === literal)
         );
         if (matching.length > 0) {
           if (!(functionName in dependencies)) {
@@ -132,6 +133,11 @@ export function extractAndValidateExpressionDependencies(params: {
           matching.forEach((d) => dependencies[functionName].add(d.id));
         } else {
           errors.push(`Invalid dependency: ${literal} for function ${functionName}`);
+        }
+        // Walk any remaining arguments (e.g. an optional review-round expression) so nested
+        // dependencies or helper references inside them are not missed.
+        for (const extraArg of fnNode.args.slice(1)) {
+          walkNode(extraArg, shadowed);
         }
         return;
       }

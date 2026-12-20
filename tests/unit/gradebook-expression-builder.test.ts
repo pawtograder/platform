@@ -1504,6 +1504,31 @@ GOOD = T * 2`;
             expressionPrefix: shadowedPrefix
           })
         ).toBeNull();
+
+        // Keys without `*` match exact slugs only (consistent with instrumentScoreExpression).
+        expect(() =>
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: 'gradebook_columns("hw-?")',
+            columnId: -1,
+            columns: cols,
+            assignments: assigns
+          })
+        ).toThrow(/Invalid dependency: hw-\?/);
+
+        // Additional arguments of dependency functions are traversed for nested dependencies.
+        expect(
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: 'assignments("lab-1", gradebook_columns("bonus").score > 0 ? "self-review" : "grading-review")',
+            columnId: -1,
+            columns: cols,
+            assignments: assigns
+          })
+        ).toEqual({
+          assignments: [10],
+          gradebook_columns: [3]
+        });
       });
     });
   });
