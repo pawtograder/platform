@@ -285,20 +285,8 @@ export class OfficeHoursController {
     }
 
     const run = (async () => {
-      try {
+      const reconcileOnce = async (): Promise<void> => {
         const fileRefs = this.helpRequestFileReferences;
-        // Join help_request:<id> before querying so updates emitted while the
-        // channel is connecting cannot slip between the snapshot and subscription.
-        await Promise.all([
-          fileRefs.readyPromise.catch(() => {}),
-          typeof this._officeHoursRealTimeController?.ensureHelpRequestChannelReady === "function"
-            ? this._officeHoursRealTimeController.ensureHelpRequestChannelReady(helpRequestId).catch(() => {})
-            : Promise.resolve()
-        ]);
-        if (this._closed) {
-          return;
-        }
-
         const { data, error } = await this._client
           .from("help_request_file_references")
           .select("id, assignment_id, submission_id, submission_file_id, line_number, updated_at")
@@ -335,6 +323,36 @@ export class OfficeHoursController {
 
         if (idsToSync.length > 0 && !this._closed) {
           await fileRefs.refetchByIds(idsToSync);
+        }
+      };
+
+      try {
+        const fileRefs = this.helpRequestFileReferences;
+        // Start joining help_request:<id> (and wait for its server lease) in parallel with the
+        // cache's initial load. Reconcile once the initial load finishes so existing references
+        // appear immediately, then reconcile once more after the lease is registered if it wasn't
+        // already active—closing the window where an edit could slip between the first query and
+        // safe_broadcast's lease check.
+        const rt = this._officeHoursRealTimeController;
+        const leasePromise =
+          typeof rt?.waitForHelpRequestChannelLease === "function"
+            ? rt.waitForHelpRequestChannelLease(helpRequestId).catch(() => false)
+            : Promise.resolve(false);
+
+        await fileRefs.readyPromise.catch(() => {});
+        if (this._closed) {
+          return;
+        }
+
+        const leasedBeforeFirstPass =
+          typeof rt?.isHelpRequestChannelLeased === "function" ? rt.isHelpRequestChannelLeased(helpRequestId) : false;
+        await reconcileOnce();
+
+        if (!leasedBeforeFirstPass && !this._closed) {
+          const leaseReady = await leasePromise;
+          if (leaseReady && !this._closed) {
+            await reconcileOnce();
+          }
         }
       } catch {
         // Best-effort sync; realtime and initial fetch still apply.

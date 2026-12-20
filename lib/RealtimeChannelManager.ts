@@ -54,6 +54,8 @@ export class RealtimeChannelManager {
   private _client: SupabaseClient<Database> | null = null;
   // Prevent duplicate channel creation for the same topic when multiple callers subscribe concurrently
   private _pendingChannelCreates: Map<string, Promise<void>> = new Map();
+  // Waiters resolving when a topic's realtime lease becomes active (or fails/tears down)
+  private _leaseReadyListeners: Map<string, Set<(ready: boolean) => void>> = new Map();
   // Unique id for this browser/client instance to distinguish multiple tabs
   private _clientInstanceId: string =
     typeof crypto !== "undefined" && (crypto as Crypto).randomUUID
@@ -114,10 +116,60 @@ export class RealtimeChannelManager {
         p_client_id: this._clientInstanceId
       });
       managed.leaseRegistered = true;
+      this._notifyLeaseWaiters(managed.topic, true);
       this._breadcrumb("lease", "registered", { topic: managed.topic });
     } catch (err) {
       this._breadcrumb("lease", "register_error", { topic: managed.topic, message: String(err) }, "warning");
     }
+  }
+
+  private _notifyLeaseWaiters(topic: string, ready: boolean) {
+    const waiters = this._leaseReadyListeners.get(topic);
+    if (!waiters) return;
+    this._leaseReadyListeners.delete(topic);
+    for (const resolve of waiters) {
+      resolve(ready);
+    }
+  }
+
+  isChannelLeased(topic: string): boolean {
+    const managed = this._channels.get(topic);
+    return Boolean(managed?.leaseRegistered && managed.state === "joined");
+  }
+
+  /**
+   * Resolves `true` once the channel for `topic` is subscribed and its server lease is registered,
+   * or `false` if the channel closes/errors or the timeout elapses first.
+   */
+  waitForChannelLease(topic: string, timeoutMs = 10_000): Promise<boolean> {
+    if (this.isChannelLeased(topic)) {
+      return Promise.resolve(true);
+    }
+    const managed = this._channels.get(topic);
+    if (!managed) {
+      return Promise.resolve(false);
+    }
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (ready: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const set = this._leaseReadyListeners.get(topic);
+        set?.delete(done);
+        if (set && set.size === 0) {
+          this._leaseReadyListeners.delete(topic);
+        }
+        resolve(ready);
+      };
+      const timer = setTimeout(() => done(false), timeoutMs);
+      let set = this._leaseReadyListeners.get(topic);
+      if (!set) {
+        set = new Set();
+        this._leaseReadyListeners.set(topic, set);
+      }
+      set.add(done);
+    });
   }
 
   /** Refresh the lease periodically while subscribed */
@@ -458,6 +510,7 @@ export class RealtimeChannelManager {
                 clearInterval(newManaged.leaseTimer);
                 newManaged.leaseTimer = null;
               }
+              this._notifyLeaseWaiters(topic, false);
             }
           });
 
@@ -509,6 +562,7 @@ export class RealtimeChannelManager {
       if (managedChannel.subscriptions.length === 0) {
         this._breadcrumb("channel", "teardown", { topic });
         // Stop and unregister lease before tearing down
+        this._notifyLeaseWaiters(topic, false);
         this._stopAndUnregisterLease(managedChannel);
         managedChannel.channel.unsubscribe();
         managedChannel.client.removeChannel(managedChannel.channel);

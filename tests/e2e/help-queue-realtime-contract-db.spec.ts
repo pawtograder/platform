@@ -373,7 +373,8 @@ test.describe("help queue realtime routing contract", () => {
                 rowId: coMemberRowId,
                 operation: "INSERT"
               }).length,
-              // Newly added co-member receives BOTH their own row AND the existing member's row (#1490).
+              // Newly added co-member receives BOTH their own row (INSERT) AND the existing member's
+              // row (UPDATE upsert so stale cached rows on public requests update in place) (#1490).
               receivedMatching(coMemberUserChannel, {
                 type: "table_change",
                 table: "help_request_students",
@@ -384,7 +385,7 @@ test.describe("help queue realtime routing contract", () => {
                 type: "table_change",
                 table: "help_request_students",
                 rowId: studentRosterRowId,
-                operation: "INSERT"
+                operation: "UPDATE"
               }).length
             ),
           { timeout: 5_000 }

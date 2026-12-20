@@ -35,6 +35,7 @@ export class OfficeHoursRealTimeController implements PawtograderRealTimeControl
   private _isStaff: boolean;
   private _channelManager: RealtimeChannelManager;
   private _channelUnsubscribers: Map<string, () => void> = new Map();
+  private _pendingHelpRequestChannels: Map<string, Promise<void>> = new Map();
 
   // Subscription management
   private _subscriptions: Map<string, MessageSubscription> = new Map();
@@ -140,9 +141,21 @@ export class OfficeHoursRealTimeController implements PawtograderRealTimeControl
       return;
     }
 
-    // Create main help request channel if it doesn't exist
+    // Create main help request channel if it doesn't exist, sharing any in-flight
+    // initialization promise so concurrent callers (e.g. chat + file references mounting
+    // together) don't register duplicate callbacks or overwrite the unsubscriber.
     const mainChannelName = `help_request:${helpRequestId}`;
-    if (!this._channelUnsubscribers.has(mainChannelName)) {
+    if (this._channelUnsubscribers.has(mainChannelName)) {
+      return;
+    }
+
+    const pending = this._pendingHelpRequestChannels.get(mainChannelName);
+    if (pending) {
+      await pending;
+      return;
+    }
+
+    const initPromise = (async () => {
       const mainUnsubscriber = await this._channelManager.subscribe(
         mainChannelName,
         this._client,
@@ -154,8 +167,18 @@ export class OfficeHoursRealTimeController implements PawtograderRealTimeControl
         }
       );
 
+      if (this._closed) {
+        mainUnsubscriber();
+        return;
+      }
+
       this._channelUnsubscribers.set(mainChannelName, mainUnsubscriber);
-    }
+    })().finally(() => {
+      this._pendingHelpRequestChannels.delete(mainChannelName);
+    });
+
+    this._pendingHelpRequestChannels.set(mainChannelName, initPromise);
+    await initPromise;
 
     // Staff data for help requests is delivered via class:<class_id>:staff channel, which is initialized above
   }
@@ -270,6 +293,28 @@ export class OfficeHoursRealTimeController implements PawtograderRealTimeControl
       return;
     }
     await this._ensureHelpRequestChannels(helpRequestId);
+  }
+
+  isHelpRequestChannelLeased(helpRequestId: number): boolean {
+    if (this._closed) {
+      return false;
+    }
+    return this._channelManager.isChannelLeased(`help_request:${helpRequestId}`);
+  }
+
+  /**
+   * Ensure `help_request:<id>` is subscribed AND wait until its server lease is registered so
+   * `safe_broadcast` is guaranteed to deliver subsequent changes.
+   */
+  async waitForHelpRequestChannelLease(helpRequestId: number, timeoutMs = 10_000): Promise<boolean> {
+    if (this._closed) {
+      return false;
+    }
+    await this._ensureHelpRequestChannels(helpRequestId);
+    if (this._closed) {
+      return false;
+    }
+    return this._channelManager.waitForChannelLease(`help_request:${helpRequestId}`, timeoutMs);
   }
 
   /**
@@ -443,6 +488,7 @@ export class OfficeHoursRealTimeController implements PawtograderRealTimeControl
     this._closed = true;
     this._subscriptions.clear();
     this._statusChangeListeners = [];
+    this._pendingHelpRequestChannels.clear();
 
     // Unsubscribe from all channels using the stored unsubscribe functions
     for (const unsubscriber of this._channelUnsubscribers.values()) {

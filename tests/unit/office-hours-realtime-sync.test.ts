@@ -23,13 +23,15 @@ function makeFakeRealtimeHub() {
   const tableListeners = new Map<string, Set<BroadcastCallback>>();
   const genericListeners = new Set<BroadcastCallback>();
 
-  const ensureChannelReadyMock = jest.fn(async () => {});
+  const waitForLeaseMock = jest.fn(async () => true);
+  const isLeasedMock = jest.fn(() => true);
 
   return {
     isClosed: false,
     isStaff: false,
     profileId: "student-bob",
-    ensureHelpRequestChannelReady: ensureChannelReadyMock,
+    isHelpRequestChannelLeased: isLeasedMock,
+    waitForHelpRequestChannelLease: waitForLeaseMock,
     subscribe(_filter: unknown, callback: BroadcastCallback) {
       genericListeners.add(callback);
       return () => {
@@ -111,8 +113,8 @@ describe("OfficeHoursController realtime roster & file-reference sync (#1490, #1
       await roster.readyPromise;
       expect(roster.rows).toHaveLength(0);
 
-      // Simulate broadcast_help_request_students_to_member delivering BOTH Bob's own row
-      // and Alice's existing co-member row onto class:42:user:student-bob.
+      // Simulate broadcast_help_request_students_to_member delivering Bob's own row (INSERT)
+      // and Alice's existing co-member row (UPDATE upsert) onto class:42:user:student-bob.
       const bobRow = {
         id: 202,
         class_id: 42,
@@ -142,7 +144,7 @@ describe("OfficeHoursController realtime roster & file-reference sync (#1490, #1
       });
       classRt.emit("help_request_students", {
         type: "table_change",
-        operation: "INSERT",
+        operation: "UPDATE",
         table: "help_request_students",
         row_id: aliceRow.id,
         help_request_id: 900,
@@ -372,30 +374,38 @@ describe("OfficeHoursController realtime roster & file-reference sync (#1490, #1
       });
 
       requestedUrls.length = 0;
-      // Two concurrent calls for the same request should await channel readiness first and
-      // deduplicate to a single metadata query + single refetchByIds.
-      let resolveChannel!: () => void;
-      ohRt.ensureHelpRequestChannelReady.mockImplementationOnce(
+      // Two concurrent calls for the same request should deduplicate, reconcile immediately,
+      // and run a post-lease reconciliation once the help_request:200 lease becomes active to
+      // catch edits that landed while the channel was still subscribing.
+      let resolveLease!: (ready: boolean) => void;
+      ohRt.isHelpRequestChannelLeased.mockReturnValueOnce(false);
+      ohRt.waitForHelpRequestChannelLease.mockImplementationOnce(
         () =>
-          new Promise<void>((resolve) => {
-            resolveChannel = resolve;
+          new Promise<boolean>((resolve) => {
+            resolveLease = resolve;
           })
       );
       const refreshPromise = Promise.all([
         controller.refreshFileReferencesForHelpRequest(200),
         controller.refreshFileReferencesForHelpRequest(200)
       ]);
-      // Metadata query must not fire before help_request:200 channel joins.
-      await new Promise((resolve) => setTimeout(resolve, 25));
-      expect(requestedUrls.filter((u) => u.includes("help_request_id=eq.200"))).toHaveLength(0);
-      resolveChannel();
-      await refreshPromise;
-      expect(ohRt.ensureHelpRequestChannelReady).toHaveBeenCalledWith(200);
-      expect(fileRefs.rows.filter((r) => r.help_request_id === 200).map((r) => r.id)).toEqual([20]);
+      // First pass loads ref #20 immediately without blocking on lease registration.
+      await waitForCondition(() => fileRefs.rows.some((r) => r.id === 20));
       expect(requestedUrls.filter((u) => u.includes("help_request_id=eq.200"))).toHaveLength(1);
       expect(requestedUrls.filter((u) => u.includes("id=in."))).toHaveLength(1);
 
-      // Calling again when cached rows already match must not issue a refetchByIds query.
+      // An edit lands before the lease is active (so safe_broadcast skipped it).
+      dbRows[1] = { ...dbRows[1], line_number: 95, updated_at: "2026-12-20T00:02:30Z" };
+      resolveLease(true);
+      await refreshPromise;
+
+      expect(ohRt.waitForHelpRequestChannelLease).toHaveBeenCalledWith(200);
+      expect(fileRefs.rows.find((r) => r.id === 20)?.line_number).toBe(95);
+      expect(requestedUrls.filter((u) => u.includes("help_request_id=eq.200"))).toHaveLength(2);
+      expect(requestedUrls.filter((u) => u.includes("id=in."))).toHaveLength(2);
+
+      // Calling again when lease is already active and cached rows match runs one metadata check
+      // and zero refetchByIds queries.
       requestedUrls.length = 0;
       await controller.refreshFileReferencesForHelpRequest(200);
       expect(requestedUrls.filter((u) => u.includes("help_request_id=eq.200"))).toHaveLength(1);

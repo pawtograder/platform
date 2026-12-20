@@ -97,10 +97,13 @@ BEGIN
       );
 
       -- Catch up the newly added student with the existing co-member's row.
+      -- Send UPDATE (upsert in TableController) so if the newly added student already
+      -- cached this row ID under a stale profile on a public request, it is updated
+      -- in place instead of ignored by TableController._handleInsert.
       PERFORM public.safe_broadcast(
         jsonb_build_object(
           'type', 'table_change',
-          'operation', 'INSERT',
+          'operation', 'UPDATE',
           'table', TG_TABLE_NAME,
           'row_id', v_member.id,
           'help_request_id', v_member.help_request_id,
@@ -143,6 +146,9 @@ DECLARE
   v_is_private boolean;
   v_old_still_has_access boolean;
 BEGIN
+  -- Phase 1: emit all evictions/DELETEs before any upserts so multi-row swaps
+  -- (e.g. swapping two profiles on the same request in one UPDATE) never delete
+  -- a row after its new owner already received its UPDATE.
   FOR v_pair IN
     SELECT
       o.id AS old_id,
@@ -153,144 +159,185 @@ BEGIN
       n.id AS new_id,
       n.help_request_id AS new_help_request_id,
       n.class_id AS new_class_id,
-      n.profile_id AS new_profile_id,
-      to_jsonb(n) AS new_json
+      n.profile_id AS new_profile_id
     FROM old_rows o
     JOIN new_rows n ON n.id = o.id
+    WHERE o.profile_id IS DISTINCT FROM n.profile_id
+       OR o.help_request_id IS DISTINCT FROM n.help_request_id
+       OR o.class_id IS DISTINCT FROM n.class_id
   LOOP
-    IF v_pair.old_profile_id IS DISTINCT FROM v_pair.new_profile_id
-       OR v_pair.old_help_request_id IS DISTINCT FROM v_pair.new_help_request_id
-       OR v_pair.old_class_id IS DISTINCT FROM v_pair.new_class_id THEN
-      IF v_pair.old_class_id IS NOT NULL AND v_pair.old_profile_id IS NOT NULL THEN
+    IF v_pair.old_class_id IS NOT NULL AND v_pair.old_profile_id IS NOT NULL THEN
+      PERFORM public.safe_broadcast(
+        jsonb_build_object(
+          'type', 'table_change',
+          'operation', 'DELETE',
+          'table', TG_TABLE_NAME,
+          'row_id', v_pair.old_id,
+          'help_request_id', v_pair.old_help_request_id,
+          'class_id', v_pair.old_class_id,
+          'data', v_pair.old_json,
+          'timestamp', now()
+        ),
+        'broadcast',
+        'class:' || v_pair.old_class_id || ':user:' || v_pair.old_profile_id,
+        true
+      );
+
+      SELECT hr.is_private
+      INTO v_is_private
+      FROM public.help_requests hr
+      WHERE hr.id = v_pair.old_help_request_id;
+
+      IF v_is_private IS TRUE THEN
+        SELECT EXISTS (
+          SELECT 1
+          FROM public.help_requests hr
+          WHERE hr.id = v_pair.old_help_request_id
+            AND hr.created_by = v_pair.old_profile_id
+        ) OR EXISTS (
+          SELECT 1
+          FROM public.help_request_students hrs
+          WHERE hrs.help_request_id = v_pair.old_help_request_id
+            AND hrs.class_id = v_pair.old_class_id
+            AND hrs.profile_id = v_pair.old_profile_id
+        )
+        INTO v_old_still_has_access;
+      ELSE
+        v_old_still_has_access := true;
+      END IF;
+
+      -- Evict peer rows that also left (old_help_request_id, old_class_id) in
+      -- this statement, unless the recipient (old_profile_id) still owns or
+      -- shares the peer's final (new_help_request_id, new_class_id) after the statement.
+      FOR v_peer IN
+        SELECT o2.id, o2.help_request_id, o2.class_id
+        FROM old_rows o2
+        JOIN new_rows n2 ON n2.id = o2.id
+        WHERE o2.help_request_id = v_pair.old_help_request_id
+          AND o2.class_id = v_pair.old_class_id
+          AND o2.id <> v_pair.old_id
+          AND o2.profile_id IS NOT NULL
+          AND o2.profile_id <> v_pair.old_profile_id
+          AND (
+            o2.help_request_id IS DISTINCT FROM n2.help_request_id
+            OR o2.class_id IS DISTINCT FROM n2.class_id
+            OR o2.profile_id IS DISTINCT FROM n2.profile_id
+          )
+          AND n2.profile_id IS DISTINCT FROM v_pair.old_profile_id
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.help_request_students hrs_final
+            WHERE hrs_final.help_request_id = n2.help_request_id
+              AND hrs_final.class_id = n2.class_id
+              AND hrs_final.profile_id = v_pair.old_profile_id
+          )
+      LOOP
         PERFORM public.safe_broadcast(
           jsonb_build_object(
             'type', 'table_change',
             'operation', 'DELETE',
             'table', TG_TABLE_NAME,
-            'row_id', v_pair.old_id,
-            'help_request_id', v_pair.old_help_request_id,
-            'class_id', v_pair.old_class_id,
-            'data', v_pair.old_json,
+            'row_id', v_peer.id,
+            'help_request_id', v_peer.help_request_id,
+            'class_id', v_peer.class_id,
             'timestamp', now()
           ),
           'broadcast',
           'class:' || v_pair.old_class_id || ':user:' || v_pair.old_profile_id,
           true
         );
+      END LOOP;
 
-        SELECT hr.is_private
-        INTO v_is_private
-        FROM public.help_requests hr
-        WHERE hr.id = v_pair.old_help_request_id;
-
-        IF v_is_private IS TRUE THEN
-          SELECT EXISTS (
-            SELECT 1
-            FROM public.help_requests hr
-            WHERE hr.id = v_pair.old_help_request_id
-              AND hr.created_by = v_pair.old_profile_id
-          ) OR EXISTS (
-            SELECT 1
-            FROM public.help_request_students hrs
-            WHERE hrs.help_request_id = v_pair.old_help_request_id
-              AND hrs.class_id = v_pair.old_class_id
-              AND hrs.profile_id = v_pair.old_profile_id
-          )
-          INTO v_old_still_has_access;
-        ELSE
-          v_old_still_has_access := true;
-        END IF;
-
-        -- Evict peer rows that also left the same old request in this statement
-        -- (unless the peer moved onto the same new request as this row, where the
-        -- NEW loop below delivers the updated row).
-        FOR v_peer IN
-          SELECT o2.id, o2.help_request_id, o2.class_id
-          FROM old_rows o2
-          JOIN new_rows n2 ON n2.id = o2.id
-          WHERE o2.help_request_id = v_pair.old_help_request_id
-            AND o2.class_id = v_pair.old_class_id
-            AND o2.id <> v_pair.old_id
-            AND o2.profile_id IS NOT NULL
-            AND o2.profile_id <> v_pair.old_profile_id
-            AND (
-              o2.help_request_id IS DISTINCT FROM n2.help_request_id
-              OR o2.class_id IS DISTINCT FROM n2.class_id
-              OR o2.profile_id IS DISTINCT FROM n2.profile_id
-            )
-            AND NOT (
-              v_pair.old_profile_id = v_pair.new_profile_id
-              AND n2.help_request_id = v_pair.new_help_request_id
-              AND n2.class_id = v_pair.new_class_id
-            )
-        LOOP
+      FOR v_member IN
+        SELECT hrs.*
+        FROM public.help_request_students hrs
+        WHERE hrs.help_request_id = v_pair.old_help_request_id
+          AND hrs.class_id = v_pair.old_class_id
+          AND hrs.id <> v_pair.new_id
+          AND hrs.profile_id IS NOT NULL
+          AND hrs.profile_id <> v_pair.old_profile_id
+      LOOP
+        IF v_pair.old_help_request_id IS DISTINCT FROM v_pair.new_help_request_id
+           OR v_pair.old_class_id IS DISTINCT FROM v_pair.new_class_id THEN
           PERFORM public.safe_broadcast(
             jsonb_build_object(
               'type', 'table_change',
               'operation', 'DELETE',
               'table', TG_TABLE_NAME,
-              'row_id', v_peer.id,
-              'help_request_id', v_peer.help_request_id,
-              'class_id', v_peer.class_id,
+              'row_id', v_pair.old_id,
+              'help_request_id', v_pair.old_help_request_id,
+              'class_id', v_pair.old_class_id,
+              'data', v_pair.old_json,
+              'timestamp', now()
+            ),
+            'broadcast',
+            'class:' || v_member.class_id || ':user:' || v_member.profile_id,
+            true
+          );
+        END IF;
+
+        IF v_is_private IS TRUE AND NOT v_old_still_has_access THEN
+          PERFORM public.safe_broadcast(
+            jsonb_build_object(
+              'type', 'table_change',
+              'operation', 'DELETE',
+              'table', TG_TABLE_NAME,
+              'row_id', v_member.id,
+              'help_request_id', v_member.help_request_id,
+              'class_id', v_member.class_id,
               'timestamp', now()
             ),
             'broadcast',
             'class:' || v_pair.old_class_id || ':user:' || v_pair.old_profile_id,
             true
           );
-        END LOOP;
+        END IF;
+      END LOOP;
+    END IF;
+  END LOOP;
 
-        FOR v_member IN
-          SELECT hrs.*
-          FROM public.help_request_students hrs
-          WHERE hrs.help_request_id = v_pair.old_help_request_id
-            AND hrs.class_id = v_pair.old_class_id
-            AND hrs.id <> v_pair.new_id
-            AND hrs.profile_id IS NOT NULL
-            AND hrs.profile_id <> v_pair.old_profile_id
-        LOOP
-          IF v_pair.old_help_request_id IS DISTINCT FROM v_pair.new_help_request_id
-             OR v_pair.old_class_id IS DISTINCT FROM v_pair.new_class_id THEN
-            PERFORM public.safe_broadcast(
-              jsonb_build_object(
-                'type', 'table_change',
-                'operation', 'DELETE',
-                'table', TG_TABLE_NAME,
-                'row_id', v_pair.old_id,
-                'help_request_id', v_pair.old_help_request_id,
-                'class_id', v_pair.old_class_id,
-                'data', v_pair.old_json,
-                'timestamp', now()
-              ),
-              'broadcast',
-              'class:' || v_member.class_id || ':user:' || v_member.profile_id,
-              true
-            );
-          END IF;
+  -- Phase 2: emit all upserts/UPDATEs for the final state of every updated row.
+  -- Using operation UPDATE upserts in TableController whether the row is absent
+  -- or already cached under a previous profile/request.
+  FOR v_pair IN
+    SELECT
+      o.profile_id AS old_profile_id,
+      o.help_request_id AS old_help_request_id,
+      o.class_id AS old_class_id,
+      n.id AS new_id,
+      n.help_request_id AS new_help_request_id,
+      n.class_id AS new_class_id,
+      n.profile_id AS new_profile_id,
+      to_jsonb(n) AS new_json
+    FROM old_rows o
+    JOIN new_rows n ON n.id = o.id
+  LOOP
+    IF v_pair.new_class_id IS NOT NULL AND v_pair.new_profile_id IS NOT NULL THEN
+      PERFORM public.safe_broadcast(
+        jsonb_build_object(
+          'type', 'table_change',
+          'operation', 'UPDATE',
+          'table', TG_TABLE_NAME,
+          'row_id', v_pair.new_id,
+          'help_request_id', v_pair.new_help_request_id,
+          'class_id', v_pair.new_class_id,
+          'data', v_pair.new_json,
+          'timestamp', now()
+        ),
+        'broadcast',
+        'class:' || v_pair.new_class_id || ':user:' || v_pair.new_profile_id,
+        true
+      );
 
-          IF v_is_private IS TRUE AND NOT v_old_still_has_access THEN
-            PERFORM public.safe_broadcast(
-              jsonb_build_object(
-                'type', 'table_change',
-                'operation', 'DELETE',
-                'table', TG_TABLE_NAME,
-                'row_id', v_member.id,
-                'help_request_id', v_member.help_request_id,
-                'class_id', v_member.class_id,
-                'timestamp', now()
-              ),
-              'broadcast',
-              'class:' || v_pair.old_class_id || ':user:' || v_pair.old_profile_id,
-              true
-            );
-          END IF;
-        END LOOP;
-      END IF;
-
-      -- Send UPDATE (upsert in TableController) so if the new member or a co-member
-      -- already cached this row ID under its previous profile/request, it is updated
-      -- in place instead of skipped by TableController._handleInsert.
-      IF v_pair.new_class_id IS NOT NULL AND v_pair.new_profile_id IS NOT NULL THEN
+      FOR v_member IN
+        SELECT hrs.*
+        FROM public.help_request_students hrs
+        WHERE hrs.help_request_id = v_pair.new_help_request_id
+          AND hrs.class_id = v_pair.new_class_id
+          AND hrs.id <> v_pair.new_id
+          AND hrs.profile_id IS NOT NULL
+          AND hrs.profile_id <> v_pair.new_profile_id
+      LOOP
         PERFORM public.safe_broadcast(
           jsonb_build_object(
             'type', 'table_change',
@@ -303,35 +350,13 @@ BEGIN
             'timestamp', now()
           ),
           'broadcast',
-          'class:' || v_pair.new_class_id || ':user:' || v_pair.new_profile_id,
+          'class:' || v_member.class_id || ':user:' || v_member.profile_id,
           true
         );
 
-        FOR v_member IN
-          SELECT hrs.*
-          FROM public.help_request_students hrs
-          WHERE hrs.help_request_id = v_pair.new_help_request_id
-            AND hrs.class_id = v_pair.new_class_id
-            AND hrs.id <> v_pair.new_id
-            AND hrs.profile_id IS NOT NULL
-            AND hrs.profile_id <> v_pair.new_profile_id
-        LOOP
-          PERFORM public.safe_broadcast(
-            jsonb_build_object(
-              'type', 'table_change',
-              'operation', 'UPDATE',
-              'table', TG_TABLE_NAME,
-              'row_id', v_pair.new_id,
-              'help_request_id', v_pair.new_help_request_id,
-              'class_id', v_pair.new_class_id,
-              'data', v_pair.new_json,
-              'timestamp', now()
-            ),
-            'broadcast',
-            'class:' || v_member.class_id || ':user:' || v_member.profile_id,
-            true
-          );
-
+        IF v_pair.old_profile_id IS DISTINCT FROM v_pair.new_profile_id
+           OR v_pair.old_help_request_id IS DISTINCT FROM v_pair.new_help_request_id
+           OR v_pair.old_class_id IS DISTINCT FROM v_pair.new_class_id THEN
           PERFORM public.safe_broadcast(
             jsonb_build_object(
               'type', 'table_change',
@@ -347,52 +372,8 @@ BEGIN
             'class:' || v_pair.new_class_id || ':user:' || v_pair.new_profile_id,
             true
           );
-        END LOOP;
-      END IF;
-    ELSE
-      IF v_pair.new_class_id IS NOT NULL AND v_pair.new_profile_id IS NOT NULL THEN
-        PERFORM public.safe_broadcast(
-          jsonb_build_object(
-            'type', 'table_change',
-            'operation', 'UPDATE',
-            'table', TG_TABLE_NAME,
-            'row_id', v_pair.new_id,
-            'help_request_id', v_pair.new_help_request_id,
-            'class_id', v_pair.new_class_id,
-            'data', v_pair.new_json,
-            'timestamp', now()
-          ),
-          'broadcast',
-          'class:' || v_pair.new_class_id || ':user:' || v_pair.new_profile_id,
-          true
-        );
-
-        FOR v_member IN
-          SELECT hrs.*
-          FROM public.help_request_students hrs
-          WHERE hrs.help_request_id = v_pair.new_help_request_id
-            AND hrs.class_id = v_pair.new_class_id
-            AND hrs.id <> v_pair.new_id
-            AND hrs.profile_id IS NOT NULL
-            AND hrs.profile_id <> v_pair.new_profile_id
-        LOOP
-          PERFORM public.safe_broadcast(
-            jsonb_build_object(
-              'type', 'table_change',
-              'operation', 'UPDATE',
-              'table', TG_TABLE_NAME,
-              'row_id', v_pair.new_id,
-              'help_request_id', v_pair.new_help_request_id,
-              'class_id', v_pair.new_class_id,
-              'data', v_pair.new_json,
-              'timestamp', now()
-            ),
-            'broadcast',
-            'class:' || v_member.class_id || ':user:' || v_member.profile_id,
-            true
-          );
-        END LOOP;
-      END IF;
+        END IF;
+      END LOOP;
     END IF;
   END LOOP;
 
