@@ -55,10 +55,11 @@ set search_path = ''
 as $$
 declare
   v_class_id bigint;
+  v_num_pages integer;
   v_template_page_ids bigint[];
   v_job_id bigint;
 begin
-  select class_id into v_class_id from public.exams where id = p_exam_id;
+  select class_id, num_pages into v_class_id, v_num_pages from public.exams where id = p_exam_id;
   if v_class_id is null then
     raise exception 'Exam % not found', p_exam_id;
   end if;
@@ -77,7 +78,7 @@ begin
 
   -- Lock the exam row so two concurrent calls serialize here. The second then sees the first's
   -- committed job below instead of racing it to the insert.
-  perform 1 from public.exams where id = p_exam_id for update;
+  select num_pages into v_num_pages from public.exams where id = p_exam_id for update;
 
   -- Snapshot the current template page ids in deterministic order (#1474). exam_template_pages
   -- rows are deleted and recreated with fresh identity ids on every template replacement, so this
@@ -88,6 +89,10 @@ begin
    where exam_id = p_exam_id;
   if coalesce(array_length(v_template_page_ids, 1), 0) = 0 then
     raise exception 'Exam % has no template pages to extract; upload a template first', p_exam_id;
+  end if;
+  if v_num_pages > 0 and array_length(v_template_page_ids, 1) < v_num_pages then
+    raise exception 'Exam % template upload is incomplete (% of % pages uploaded); wait for the upload to finish or re-upload the template',
+      p_exam_id, array_length(v_template_page_ids, 1), v_num_pages;
   end if;
 
   -- Reject stale editors before creating a job or dispatching a paid Gemini run (#1474).

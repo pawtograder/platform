@@ -479,7 +479,7 @@ describe("RegionEditor extraction panel async races (#1475)", () => {
       await Promise.resolve();
     });
 
-    await waitFor(() => expect(screen.getByText(/Auto-extract stopped responding/i)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(/Could not check Auto-extract status/i)).toBeInTheDocument());
     expect(screen.getByRole("button", { name: /Auto-extract/i })).toBeEnabled();
 
     // Once expired, polling must stop instead of continuing every 2s until unmount.
@@ -489,6 +489,23 @@ describe("RegionEditor extraction panel async races (#1475)", () => {
       await Promise.resolve();
     });
     expect(mockFetchExtractionJob).toHaveBeenCalledTimes(callsAtExpiry);
+
+    // One-shot "Check status again" recovers a finished run as an explicit offer without paying for a new run.
+    mockFetchExtractionJob.mockResolvedValueOnce(
+      makeJob({
+        id: 42,
+        status: "succeeded",
+        groups_done: 2,
+        groups_total: 2,
+        result: { questions: [{ client_id: "p1", level: 1, ordinal: 0, label: "RECOVERED AFTER OUTAGE" }], regions: [] }
+      })
+    );
+    await act(async () => {
+      screen.getByRole("button", { name: /Check status again/i }).click();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: /Import proposed structure/i })).toBeEnabled());
+    expect(mockStartTemplateExtraction).toHaveBeenCalledTimes(1);
   });
 
   it("Race 3d: a delayed mount lookup resolving while startTemplateExtraction is pending does not restore an obsolete recovered banner", async () => {
@@ -560,7 +577,7 @@ describe("RegionEditor extraction panel async races (#1475)", () => {
       await Promise.resolve();
     });
 
-    await waitFor(() => expect(screen.getByText(/Auto-extract stopped responding/i)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText(/Could not check Auto-extract status/i)).toBeInTheDocument());
     expect(screen.getByRole("button", { name: /Auto-extract/i })).toBeEnabled();
 
     // Verify hanging reads stop firing new polls once the pending job has expired.
