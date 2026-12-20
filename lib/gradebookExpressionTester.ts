@@ -327,7 +327,8 @@ export function validateExpressionString(
   math: MathJSNS,
   gradebookController: GradebookController,
   expression: string,
-  editingColumnId: number | null
+  editingColumnId: number | null,
+  expressionPrefix?: string
 ): { parseError: string | null; dependencyError: string | null; deps: DepsMap | null } {
   const trimmed = expression.trim();
   if (!trimmed) {
@@ -348,7 +349,11 @@ export function validateExpressionString(
   }
 
   try {
-    const deps = gradebookController.extractAndValidateDependencies(trimmed, editingColumnId ?? -1) as DepsMap | null;
+    const deps = gradebookController.extractAndValidateDependencies(
+      trimmed,
+      editingColumnId ?? -1,
+      expressionPrefix
+    ) as DepsMap | null;
     return { parseError: null, dependencyError: null, deps };
   } catch (e) {
     return {
@@ -442,7 +447,7 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
     return [ret];
   }) as ImportFunction;
 
-  imports["assignments"] = ((_context: unknown, slugInput: string | string[]) => {
+  imports["assignments"] = ((_context: unknown, slugInput: string | string[], reviewRound?: unknown) => {
     const assignments = (() => {
       try {
         return gradebookController.assignments ?? [];
@@ -450,13 +455,21 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
         return [];
       }
     })();
+    const requestedRound =
+      typeof reviewRound === "string" && reviewRound.trim().length > 0 ? reviewRound.trim() : "grading-review";
+    const matchesDirectAssignmentExpr = (expr: string | null | undefined, slug: string, round: string): boolean => {
+      const trimmedExpr = expr?.trim();
+      if (!trimmedExpr) return false;
+      const m = /^assignments\(\s*(['"])([^'"]+)\1(?:\s*,\s*(['"])([^'"]+)\3)?\s*\)$/.exec(trimmedExpr);
+      if (!m) return false;
+      const exprSlug = m[2];
+      const exprRound = m[4] ?? "grading-review";
+      return exprSlug === slug && exprRound === round;
+    };
     const scoreForAssignment = (assignment: { id: number; slug?: string | null; total_points?: number | null }) => {
       const slug = assignment.slug;
       const directCol = slug
-        ? allColumns.find((c) => {
-            const expr = c.score_expression?.trim();
-            return expr === `assignments('${slug}')` || expr === `assignments("${slug}")`;
-          })
+        ? allColumns.find((c) => matchesDirectAssignmentExpr(c.score_expression, slug, requestedRound))
         : undefined;
       if (directCol) {
         const entry = gradebookController.getGradebookColumnStudent(directCol.id, studentId);
@@ -464,7 +477,13 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
           return entry.score ?? null;
         }
       }
-      return assignment.total_points ?? null;
+      // Only fall back to total_points for the default grading-review round; other
+      // review rounds (e.g. "self-review") have their own rubric totals and must not
+      // preview grading-review scores or max points when no matching column exists.
+      if (requestedRound === "grading-review") {
+        return assignment.total_points ?? null;
+      }
+      return null;
     };
     const findOne = (slug: string) => {
       const match = assignments.filter((a) => a.slug && minimatch(a.slug, slug));
@@ -634,7 +653,13 @@ export function evaluateForStudent(params: {
     };
   }
 
-  const { parseError, dependencyError } = validateExpressionString(math, gradebookController, trimmed, editingColumnId);
+  const { parseError, dependencyError } = validateExpressionString(
+    math,
+    gradebookController,
+    trimmed,
+    editingColumnId,
+    expressionPrefix
+  );
   if (parseError) {
     return { isValid: false, isEmpty: false, parseError, dependencyError: null, evaluation: null };
   }

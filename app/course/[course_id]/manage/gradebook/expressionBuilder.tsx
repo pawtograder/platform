@@ -204,7 +204,7 @@ export function ExpressionBuilder(props: Props) {
     }
     const trimmed = expression.trim();
     if (trimmed) {
-      const quick = validateExpressionString(math, gradebookController, trimmed, editingColumnId);
+      const quick = validateExpressionString(math, gradebookController, trimmed, editingColumnId, expressionPrefix);
       if (quick.parseError) {
         return {
           isValid: false,

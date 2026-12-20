@@ -133,14 +133,18 @@ export function OverrideScoreForm({
         updatePayload.score_override_note = trimmedNote.length > 0 ? trimmedNote : null;
       }
     } else {
-      // Manual columns have no override note input; clear any stale note (including a concurrent
-      // "Missing value converted to 0" write) whenever the score changes, is cleared/missing, or is
-      // non-zero with the auto-generated note still attached.
+      // Manual columns have no override note input. Never wipe an existing custom staff note
+      // (e.g. written via CLI `gradebook cells set`). Only clear the auto-generated
+      // "Missing value converted to 0" note, or explicitly send `null` when no note was
+      // present so a concurrent "Convert Missing to 0" write cannot leave a stale note behind.
+      const existingNote = studentGradebookColumn.score_override_note?.trim() ?? "";
+      const hasCustomNote = existingNote.length > 0 && existingNote !== CONVERT_MISSING_TO_ZERO_NOTE;
       if (
-        dirtyFields.score ||
-        effectiveMissing === true ||
-        !hasActualScore ||
-        (studentGradebookColumn.score_override_note === CONVERT_MISSING_TO_ZERO_NOTE && effectiveScore !== 0)
+        !hasCustomNote &&
+        (dirtyFields.score ||
+          effectiveMissing === true ||
+          !hasActualScore ||
+          (existingNote === CONVERT_MISSING_TO_ZERO_NOTE && effectiveScore !== 0))
       ) {
         updatePayload.score_override_note = null;
       }

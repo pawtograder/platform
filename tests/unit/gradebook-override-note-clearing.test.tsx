@@ -368,4 +368,33 @@ describe("OverrideScoreForm — clearing stale score_override_note (H-4)", () =>
       );
     });
   });
+
+  it("preserves a custom staff note on a manual column (e.g. set via CLI) when saving without touching notes", async () => {
+    renderForm({
+      cell: makeCell({
+        id: 718,
+        score: null,
+        is_missing: true,
+        score_override: null,
+        score_override_note: "Approved extension"
+      }),
+      isAutoCalculated: false,
+      showWarning: false
+    });
+
+    fireEvent.change(screen.getByLabelText("Score"), { target: { value: "18" } });
+    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+
+    await waitFor(() => {
+      expect(mockUpdateGradebookColumnStudent).toHaveBeenCalledWith(
+        718,
+        expect.objectContaining({
+          score: 18,
+          is_missing: false
+        })
+      );
+    });
+    const payload = mockUpdateGradebookColumnStudent.mock.calls[0][1] as Record<string, unknown>;
+    expect(payload).not.toHaveProperty("score_override_note");
+  });
 });

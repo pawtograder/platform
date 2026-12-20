@@ -21,6 +21,7 @@ import * as mathjs from "mathjs";
 import { minimatch } from "minimatch";
 
 import { evaluateForStudent, formatValueForOverlay, type IntermediateValue } from "@/lib/gradebookExpressionTester";
+import { extractAndValidateExpressionDependencies } from "@/lib/gradebookExpressionDependencies";
 import type { GradebookColumnStudent } from "@/utils/supabase/DatabaseTypes";
 
 type ColumnSpec = {
@@ -1275,6 +1276,145 @@ GOOD = T * 2`;
         expect(commentRes.isValid).toBe(true);
         expect(commentRes.evaluation?.error).toBeNull();
         expect(commentRes.evaluation?.rawResult).toBe(100);
+      });
+
+      test("assignments() respects review round argument and does not substitute grading-review scores for self-review", () => {
+        const roundController = createFakeController({
+          columns: [
+            {
+              id: 201,
+              slug: "assignment-lab-1",
+              name: "Lab 1",
+              max_score: 50,
+              score_expression: 'assignments("lab-1")',
+              dependencies: { assignments: [10] }
+            },
+            {
+              id: 202,
+              slug: "assignment-lab-1-self",
+              name: "Lab 1 Self Review",
+              max_score: 5,
+              score_expression: 'assignments("lab-1", "self-review")',
+              dependencies: { assignments: [10] }
+            },
+            {
+              id: 203,
+              slug: "assignment-lab-2",
+              name: "Lab 2",
+              max_score: 50,
+              score_expression: 'assignments("lab-2")',
+              dependencies: { assignments: [11] }
+            }
+          ],
+          assignments: [
+            { id: 10, slug: "lab-1", total_points: 50 },
+            { id: 11, slug: "lab-2", total_points: 50 }
+          ],
+          entries: {
+            alice: {
+              "assignment-lab-1": { score: 40 },
+              "assignment-lab-1-self": { score: 4 },
+              "assignment-lab-2": { score: 35 }
+            }
+          }
+        });
+
+        // Default round reads grading-review columns (40 + 35 = 75).
+        const defaultRound = runExpression(roundController, 'sum(assignments("lab-*"))', "alice");
+        expect(defaultRound.isValid).toBe(true);
+        expect(defaultRound.evaluation?.rawResult).toBe(75);
+
+        // Explicit self-review reads the self-review column (4) and does NOT fall back to
+        // lab-2's grading-review score (35) or total_points (50).
+        const selfReview = runExpression(roundController, 'sum(assignments("lab-*", "self-review"))', "alice");
+        expect(selfReview.isValid).toBe(true);
+        expect(selfReview.evaluation?.error).toBeNull();
+        expect(selfReview.evaluation?.rawResult).toBe(4);
+
+        // A round with no matching column evaluates cleanly to null instead of total_points.
+        const peerReview = runExpression(roundController, 'assignments("lab-1", "peer-review")', "alice");
+        expect(peerReview.isValid).toBe(true);
+        expect(peerReview.evaluation?.error).toBeNull();
+        expect(peerReview.evaluation?.rawResult).toBeNull();
+      });
+
+      test("extractAndValidateExpressionDependencies resolves invoked prefix helpers, detects cycles, and ignores uninvoked helpers", () => {
+        const cols = [
+          { id: 1, slug: "hw-1", dependencies: null },
+          { id: 2, slug: "hw-2", dependencies: null },
+          { id: 3, slug: "bonus", dependencies: null },
+          { id: 4, slug: "hw-summary", dependencies: { gradebook_columns: [1, 2] } }
+        ];
+        const assigns = [
+          { id: 10, slug: "lab-1" },
+          { id: 11, slug: "lab-2" }
+        ];
+        const prefix = [
+          'hw_total() = sum(gradebook_columns("hw-*"))',
+          "nested_hw() = hw_total() * 0.5",
+          'lab_total() = sum(assignments("lab-*"))'
+        ].join("\n");
+
+        // Invoking nested_hw() resolves transitive gradebook_columns dependencies.
+        const deps = extractAndValidateExpressionDependencies({
+          parse: (s) => mathjs.parse(s),
+          expr: "nested_hw() + lab_total()",
+          columnId: -1,
+          columns: cols,
+          assignments: assigns,
+          expressionPrefix: prefix
+        });
+        expect(deps).toEqual({
+          gradebook_columns: [1, 2, 4],
+          assignments: [10, 11]
+        });
+
+        // Editing hw-1 (id=1) with an expression that does NOT invoke hw_total() must NOT
+        // pick up hw-* or falsely report a self-cycle.
+        const unrelated = extractAndValidateExpressionDependencies({
+          parse: (s) => mathjs.parse(s),
+          expr: 'assignments("lab-1")',
+          columnId: 1,
+          columns: cols,
+          assignments: assigns,
+          expressionPrefix: prefix
+        });
+        expect(unrelated).toEqual({ assignments: [10] });
+
+        // Editing hw-1 (id=1) to call hw_total() detects the cycle through the prefix helper.
+        expect(() =>
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: "hw_total()",
+            columnId: 1,
+            columns: cols,
+            assignments: assigns,
+            expressionPrefix: prefix
+          })
+        ).toThrow(/Cycle detected/);
+
+        // Eager top-level prefix statements contribute to calculated columns, not manual columns.
+        const eagerPrefix = 'B = gradebook_columns("bonus").score';
+        expect(
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: "B + 5",
+            columnId: -1,
+            columns: cols,
+            assignments: assigns,
+            expressionPrefix: eagerPrefix
+          })
+        ).toEqual({ gradebook_columns: [3] });
+        expect(
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: "   ",
+            columnId: -1,
+            columns: cols,
+            assignments: assigns,
+            expressionPrefix: eagerPrefix
+          })
+        ).toBeNull();
       });
     });
   });
