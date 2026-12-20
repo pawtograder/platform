@@ -378,4 +378,30 @@ test.describe("Extraction jobs are bound to the template pages they were drawn f
       expect(await liveJobCount(db)).toBe(1);
     });
   });
+
+  test("enqueue rejects a stale expected_template_page_ids without creating a job", async () => {
+    await inRolledBackTx(async (db) => {
+      await seedExam(db, { pages: 2 });
+      const { rows: oldPageRows } = await db.query<{ id: string }>(
+        `select id from public.exam_template_pages where exam_id = $1 order by page_number, id`,
+        [EXAM_ID]
+      );
+      const staleIds = oldPageRows.map((r) => Number(r.id));
+
+      // Replace the template in another tab.
+      await db.query(`delete from public.exam_template_pages where exam_id = $1`, [EXAM_ID]);
+      for (let p = 1; p <= 2; p++) {
+        await db.query(
+          `insert into public.exam_template_pages (exam_id, class_id, page_number, image_path, width, height)
+           values ($1, $2, $3, $4, 1224, 1584)`,
+          [EXAM_ID, CLASS_ID, p, `classes/${CLASS_ID}/exams/${EXAM_ID}/template/page-${p}.png`]
+        );
+      }
+
+      await expect(
+        db.query(`select public.enqueue_exam_template_extraction($1, $2::bigint[])`, [EXAM_ID, staleIds])
+      ).rejects.toThrow(/template was replaced/i);
+      expect(await liveJobCount(db)).toBe(0);
+    });
+  });
 });

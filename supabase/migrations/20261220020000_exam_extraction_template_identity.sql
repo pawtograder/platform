@@ -42,7 +42,12 @@ create trigger exam_template_pages_fail_live_extraction_jobs_on_delete
   for each statement
   execute function public.exam_fail_live_extraction_jobs_on_template_delete();
 
-create or replace function public.enqueue_exam_template_extraction(p_exam_id bigint)
+drop function if exists public.enqueue_exam_template_extraction(bigint);
+
+create or replace function public.enqueue_exam_template_extraction(
+  p_exam_id bigint,
+  p_expected_template_page_ids bigint[] default null
+)
 returns bigint
 language plpgsql
 security definer
@@ -85,6 +90,12 @@ begin
     raise exception 'Exam % has no template pages to extract; upload a template first', p_exam_id;
   end if;
 
+  -- Reject stale editors before creating a job or dispatching a paid Gemini run (#1474).
+  if p_expected_template_page_ids is not null
+     and v_template_page_ids is distinct from p_expected_template_page_ids then
+    raise exception 'The exam template was replaced. Reload the page to run Auto-extract on the current template.';
+  end if;
+
   -- Any live job drawn from a different template (for example, pages added without a delete, or a
   -- pre-migration row with null template_page_ids) cannot satisfy the current template and must not
   -- block a fresh run via the one-live-per-exam partial unique index.
@@ -125,5 +136,5 @@ begin
   return v_job_id;
 end;
 $$;
-revoke all on function public.enqueue_exam_template_extraction(bigint) from public;
-grant execute on function public.enqueue_exam_template_extraction(bigint) to authenticated, service_role;
+revoke all on function public.enqueue_exam_template_extraction(bigint, bigint[]) from public;
+grant execute on function public.enqueue_exam_template_extraction(bigint, bigint[]) to authenticated, service_role;

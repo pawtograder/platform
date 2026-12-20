@@ -14478,7 +14478,7 @@ export type Database = {
         Returns: number;
       };
       enqueue_exam_template_extraction: {
-        Args: { p_exam_id: number };
+        Args: { p_exam_id: number; p_expected_template_page_ids?: number[] };
         Returns: number;
       };
       enqueue_github_archive_repo: {

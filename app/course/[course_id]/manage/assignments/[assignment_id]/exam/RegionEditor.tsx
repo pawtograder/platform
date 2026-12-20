@@ -813,6 +813,7 @@ export default function RegionEditor({
 
     const jobToImport = extractJob;
     const myGen = ++importGenRef.current;
+    const snapshotBeforeVerify = currentSnapshotRef.current;
     let cancelled = false;
     setVerifyingAutoImport(true);
     void (async () => {
@@ -837,6 +838,18 @@ export default function RegionEditor({
           toaster.error({
             title: "Template changed",
             description: "The exam template was replaced. Reload the page to see the current template."
+          });
+          return;
+        }
+        if (currentSnapshotRef.current !== snapshotBeforeVerify) {
+          // Do not overwrite edits made while template verification was in flight: offer the
+          // finished proposal for explicit import instead.
+          importedJobs.current.add(jobToImport.id);
+          discoveredJobs.current.add(jobToImport.id);
+          setRecoveredJob((prev) => prev ?? jobToImport);
+          toaster.info({
+            title: "Auto-extract finished",
+            description: "Your edits were kept. Press Import proposed structure to apply the proposal."
           });
           return;
         }
@@ -965,9 +978,11 @@ export default function RegionEditor({
     importGenRef.current += 1;
     setExtractStarting(true);
     const supabase = createClient();
+    const expectedTemplatePageIds =
+      loadedTemplateRef.current?.examId === examId ? loadedTemplateRef.current.pageIds : null;
     let jobId: number;
     try {
-      jobId = await startTemplateExtraction(supabase, examId);
+      jobId = await startTemplateExtraction(supabase, examId, expectedTemplatePageIds);
     } catch (e) {
       enqueueInFlightRef.current = false;
       if (mountedRef.current) {

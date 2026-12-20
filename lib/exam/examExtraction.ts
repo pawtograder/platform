@@ -135,10 +135,19 @@ export function progressLabel(job: Pick<ExtractionJob, "status" | "groups_total"
 /**
  * Start a run, or join the one already going for this exam. The RPC returns the live job's id
  * rather than raising, so a double-click or a second tab follows the first run instead of paying
- * for another.
+ * for another. Passing `expectedTemplatePageIds` lets the RPC reject stale editors before creating
+ * a job or dispatching Gemini (#1474).
  */
-export async function startTemplateExtraction(supabase: SupabaseClient<Database>, examId: number): Promise<number> {
-  const { data, error } = await supabase.rpc("enqueue_exam_template_extraction", { p_exam_id: examId });
+export async function startTemplateExtraction(
+  supabase: SupabaseClient<Database>,
+  examId: number,
+  expectedTemplatePageIds?: readonly number[] | null
+): Promise<number> {
+  const args: Database["public"]["Functions"]["enqueue_exam_template_extraction"]["Args"] = { p_exam_id: examId };
+  if (expectedTemplatePageIds && expectedTemplatePageIds.length > 0) {
+    args.p_expected_template_page_ids = [...expectedTemplatePageIds];
+  }
+  const { data, error } = await supabase.rpc("enqueue_exam_template_extraction", args);
   if (error) throw new Error(error.message);
   if (typeof data !== "number") throw new Error("Auto-extract did not return a job id");
   return data;
@@ -157,18 +166,39 @@ export async function fetchExtractionJob(
   return (data as ExtractionJob | null) ?? null;
 }
 
+export const TEMPLATE_VERIFY_TIMEOUT_MS = 15_000;
+
 /**
  * Read the exam's current `exam_template_pages` ids in canonical order (`page_number, id`).
+ * Bounded by `timeoutMs` so a hung verification request cannot lock editor controls indefinitely.
  */
-export async function fetchTemplatePageIds(supabase: SupabaseClient<Database>, examId: number): Promise<number[]> {
-  const { data, error } = await supabase
-    .from("exam_template_pages")
-    .select("id, page_number")
-    .eq("exam_id", examId)
-    .order("page_number", { ascending: true })
-    .order("id", { ascending: true });
-  if (error) throw new Error(error.message);
-  return templatePageIdsOf((data ?? []) as Array<{ id: number; page_number: number }>);
+export async function fetchTemplatePageIds(
+  supabase: SupabaseClient<Database>,
+  examId: number,
+  timeoutMs = TEMPLATE_VERIFY_TIMEOUT_MS
+): Promise<number[]> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const queryPromise = (async () => {
+    const { data, error } = await supabase
+      .from("exam_template_pages")
+      .select("id, page_number")
+      .eq("exam_id", examId)
+      .order("page_number", { ascending: true })
+      .order("id", { ascending: true });
+    if (error) throw new Error(error.message);
+    return templatePageIdsOf((data ?? []) as Array<{ id: number; page_number: number }>);
+  })();
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new Error("Timed out verifying the current exam template. Please try again.")),
+      timeoutMs
+    );
+  });
+  try {
+    return await Promise.race([queryPromise, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 /**
