@@ -604,6 +604,8 @@ export default function RegionEditor({
   // running job instead of reporting "Auto-extract failed", while `createdAt` / `stale` bound the
   // wait to STALE_JOB_MS so an permanently unreadable job cannot lock Auto-extract forever (#1475).
   const [pendingJob, setPendingJob] = useState<{ id: number; createdAt: string; stale?: boolean } | null>(null);
+  const pendingJobRef = useRef(pendingJob);
+  pendingJobRef.current = pendingJob;
   const [extractStarting, setExtractStarting] = useState(false);
   const [importingRecovered, setImportingRecovered] = useState(false);
   const [verifyingAutoImport, setVerifyingAutoImport] = useState(false);
@@ -630,6 +632,9 @@ export default function RegionEditor({
   // Generation counter invalidated whenever a new extraction or recovered import begins so a
   // delayed async template revalidation cannot apply an obsolete proposal (#1474, #1475).
   const importGenRef = useRef(0);
+  // First snapshot observed when automatic import verification begins for a job, preserved across
+  // effect re-runs (e.g. an interrupting save) so edits made during verification are not lost.
+  const autoImportSnapshotRef = useRef<{ jobId: number; snapshot: string } | null>(null);
   const savingRef = useRef(saving);
   savingRef.current = saving;
   const structureReadyRef = useRef(structureReady);
@@ -735,12 +740,17 @@ export default function RegionEditor({
     const jobId = pollingJobId;
     let stopped = false;
     const markStaleIfExpired = () => {
-      setPendingJob((cur) => {
-        if (!cur || cur.id !== jobId || cur.stale) return cur;
-        return isStale({ status: "queued", created_at: cur.createdAt, started_at: null })
-          ? { ...cur, stale: true }
-          : cur;
-      });
+      let expired = false;
+      const currentPending = pendingJobRef.current;
+      if (
+        currentPending &&
+        currentPending.id === jobId &&
+        !currentPending.stale &&
+        isStale({ status: "queued", created_at: currentPending.createdAt, started_at: null })
+      ) {
+        expired = true;
+        setPendingJob((cur) => (cur && cur.id === jobId ? { ...cur, stale: true } : cur));
+      }
       const currentJob = extractJobRef.current;
       if (
         currentJob &&
@@ -749,7 +759,14 @@ export default function RegionEditor({
         staleRenderedJobIdRef.current !== currentJob.id
       ) {
         staleRenderedJobIdRef.current = currentJob.id;
+        expired = true;
         setStaleRenderTick((n) => n + 1);
+      }
+      if (expired) {
+        // Once the editor tells the instructor nothing is working on this run anymore, require
+        // explicit confirmation if a late success eventually arrives so intervening work is safe.
+        importedJobs.current.add(jobId);
+        discoveredJobs.current.add(jobId);
       }
     };
     const timer = setInterval(() => {
@@ -833,7 +850,10 @@ export default function RegionEditor({
 
     const jobToImport = extractJob;
     const myGen = ++importGenRef.current;
-    const snapshotBeforeVerify = currentSnapshotRef.current;
+    if (autoImportSnapshotRef.current?.jobId !== jobToImport.id) {
+      autoImportSnapshotRef.current = { jobId: jobToImport.id, snapshot: currentSnapshotRef.current };
+    }
+    const snapshotBeforeVerify = autoImportSnapshotRef.current.snapshot;
     let cancelled = false;
     setVerifyingAutoImport(true);
     void (async () => {
@@ -1027,6 +1047,7 @@ export default function RegionEditor({
     // or reporting "Auto-extract failed" (#1475).
     discoverySuppressedRef.current = true;
     importGenRef.current += 1;
+    autoImportSnapshotRef.current = null;
     discoveredJobs.current.delete(jobId);
     importedJobs.current.delete(jobId);
     activeJobIdRef.current = jobId;
