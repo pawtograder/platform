@@ -67,8 +67,11 @@ import {
   useReferencedRubricCheckInstances,
   useRubricCheckInstances,
   useRubricCriteriaInstances,
+  useSubmissionArtifactComments,
   useSubmissionCommentByType,
+  useSubmissionComments,
   useSubmissionController,
+  useSubmissionFileComments,
   useSubmissionMaybe,
   useSubmissionReviewForRubric,
   useSubmissionReviewOrGradingReview,
@@ -2375,10 +2378,14 @@ export function RubricSidebar({ rubricId }: { rubricId: number }) {
   const rubric = useRubricById(rubricId);
   const isGrader = useIsGraderOrInstructor();
   const isReadOnly = useIsReadOnly();
+  const { private_profile_id, public_profile_id } = useClassProfiles();
   const { canGradeSubmissions, canReleaseGrades, isLockedByRelease } = useGradingPermissions();
   const reviewForThisRubric = useSubmissionReviewForRubric(rubricId);
   const writableReviewsForRubric = useWritableSubmissionReviews(rubricId);
   const allChecksForRubric = useRubricChecksByRubric(rubricId);
+  const submissionComments = useSubmissionComments({});
+  const submissionFileComments = useSubmissionFileComments({});
+  const submissionArtifactComments = useSubmissionArtifactComments({});
   const {
     isStaffOnSelfReview,
     isLocked: isSelfReviewLocked,
@@ -2394,16 +2401,36 @@ export function RubricSidebar({ rubricId }: { rubricId: number }) {
   );
   const hasGlobalChecks = allChecksForRubric.some((c) => !c.is_annotation);
   const hasAssignToStudentPart = isGroupSubmission && Boolean(rubricParts?.some((p) => p.is_assign_to_student));
+  const hasAuthoredCommentsOnReview = useMemo(() => {
+    if (!reviewForThisRubric) return false;
+    const isAuthorOnReview = (comment: { submission_review_id?: number | null; author?: string | null }) =>
+      comment.submission_review_id === reviewForThisRubric.id &&
+      Boolean(comment.author) &&
+      (comment.author === private_profile_id || comment.author === public_profile_id);
+    return (
+      submissionComments.some(isAuthorOnReview) ||
+      submissionFileComments.some(isAuthorOnReview) ||
+      submissionArtifactComments.some(isAuthorOnReview)
+    );
+  }, [
+    reviewForThisRubric,
+    private_profile_id,
+    public_profile_id,
+    submissionComments,
+    submissionFileComments,
+    submissionArtifactComments
+  ]);
   // Only offer "Unlock for editing" when the staff member actually has a write path to this
   // self-review: release_grades holders always have full write access, while grade_submissions-only
   // graders need an unreleased review with at least one writable surface (toolbar-writable review,
-  // global check, or assign-to-student part).
+  // global check, assign-to-student part, or an existing comment they authored on this review).
   const canStaffUnlockSelfReview = Boolean(
     !isReadOnly &&
       reviewForThisRubric &&
       !isLockedByRelease(reviewForThisRubric.released) &&
       (canReleaseGrades ||
-        (canGradeSubmissions && (isReviewWritableInToolbar || hasGlobalChecks || hasAssignToStudentPart)))
+        (canGradeSubmissions &&
+          (isReviewWritableInToolbar || hasGlobalChecks || hasAssignToStudentPart || hasAuthoredCommentsOnReview)))
   );
   const { assignmentGroupsWithMembers } = useCourseController();
   const assignmentGroupsTableReady = useIsTableControllerReady(assignmentGroupsWithMembers);

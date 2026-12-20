@@ -30,8 +30,8 @@ import {
   isLineThreadLockedForSelfReview,
   useActiveReviewAssignmentId,
   useActiveSubmissionReview,
-  useDefaultWritableSubmissionReview,
   useLockedStaffSelfReviewIds,
+  useReplySubmissionReview,
   useStaffSelfReviewEditLock
 } from "@/hooks/useSubmissionReview";
 import { useUserProfile } from "@/hooks/useUserProfiles";
@@ -161,7 +161,7 @@ export default function CodeFileStarryNight({
   language = "source.java"
 }: CodeFileStarryNightProps) {
   const submission = useSubmission();
-  const submissionReview = useDefaultWritableSubmissionReview();
+  const submissionReview = useReplySubmissionReview();
   const lockedStaffSelfReviewIds = useLockedStaffSelfReviewIds();
   const showCommentsFeature = true; //submission.released !== null || submissionReview !== undefined;
 

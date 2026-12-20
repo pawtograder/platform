@@ -84,7 +84,10 @@ const mockState = {
   activeSubmissionReviewId: 101 as number | undefined,
   ignoreAssignedReview: false,
   staffSelfReviewUnlocked: false,
-  commentById: {} as Record<number, Partial<SubmissionComments>>
+  commentById: {} as Record<number, Partial<SubmissionComments>>,
+  submissionComments: [] as { id: number; submission_review_id?: number | null; author?: string | null }[],
+  submissionFileComments: [] as { id: number; submission_review_id?: number | null; author?: string | null }[],
+  submissionArtifactComments: [] as { id: number; submission_review_id?: number | null; author?: string | null }[]
 };
 
 jest.mock("next/navigation", () => ({
@@ -223,7 +226,9 @@ jest.mock("@/hooks/useSubmission", () => ({
   useRubricCriteriaInstances: () => [],
   useReferencedRubricCheckInstances: () => [],
   useSubmissionCommentByType: (commentId: number) => mockState.commentById[commentId],
-  useSubmissionFileComments: () => [],
+  useSubmissionComments: () => mockState.submissionComments,
+  useSubmissionFileComments: () => mockState.submissionFileComments,
+  useSubmissionArtifactComments: () => mockState.submissionArtifactComments,
   useWritableSubmissionReviews: (rubricId?: number) =>
     Object.values(mockState.reviewsByRubric).filter(
       (r) => mockState.writableReviewIds.includes(r.id) && (rubricId === undefined || r.rubric_id === rubricId)
@@ -398,6 +403,9 @@ beforeEach(() => {
   mockState.activeReviewAssignment = undefined;
   mockState.activeSubmissionReviewId = 101;
   mockState.ignoreAssignedReview = false;
+  mockState.submissionComments = [];
+  mockState.submissionFileComments = [];
+  mockState.submissionArtifactComments = [];
   mockState.staffSelfReviewUnlocked = false;
   mockState.commentById = {};
   setupTwoRubrics();
@@ -689,7 +697,7 @@ describe("Staff self-review click-through edit guard (#1029)", () => {
     expect(screen.queryByRole("button", { name: "Unlock for editing" })).not.toBeInTheDocument();
 
     // Grader with grade_submissions (not release_grades) on an annotation-only self-review (not in writableReviews)
-    // has no write path either.
+    // has no write path when they have not authored any comments on that review.
     mockState.canGradeSubmissions = true;
     mockState.writableReviewIds = [101];
     mockState.checksByCriteria[2000] = [{ ...mockState.checksByCriteria[2000][0], is_annotation: true }];
@@ -700,7 +708,27 @@ describe("Staff self-review click-through edit guard (#1029)", () => {
     );
     expect(screen.queryByRole("button", { name: "Unlock for editing" })).not.toBeInTheDocument();
 
-    // Grader on a released self-review without release_grades has no write path.
+    // If that same grader previously authored an unreleased comment on the self-review, they CAN unlock
+    // to edit or delete their own comment.
+    mockState.submissionFileComments = [{ id: 9001, submission_review_id: 201, author: "viewer-1" }];
+    rerender(
+      <ChakraProvider value={defaultSystem}>
+        <SidebarHarness />
+      </ChakraProvider>
+    );
+    expect(screen.getByRole("button", { name: "Unlock for editing" })).toBeInTheDocument();
+
+    // Once that self-review is released, a grader without release_grades can no longer edit even their own comment.
+    mockState.reviewsByRubric[20] = { id: 201, rubric_id: 20, released: true, completed_at: null };
+    rerender(
+      <ChakraProvider value={defaultSystem}>
+        <SidebarHarness />
+      </ChakraProvider>
+    );
+    expect(screen.queryByRole("button", { name: "Unlock for editing" })).not.toBeInTheDocument();
+    mockState.submissionFileComments = [];
+
+    // Grader on a released self-review without release_grades has no write path even with global checks.
     mockState.checksByCriteria[2000] = [{ ...mockState.checksByCriteria[2000][0], is_annotation: false }];
     mockState.reviewsByRubric[20] = { id: 201, rubric_id: 20, released: true, completed_at: null };
     rerender(

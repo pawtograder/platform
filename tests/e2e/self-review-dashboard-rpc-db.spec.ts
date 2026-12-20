@@ -91,16 +91,17 @@ test.describe("get_assignments_for_student_dashboard self-review columns (#1051,
       throw new Error("insertAssignment did not initialize rubrics/self-review settings");
     }
 
-    // Configure an explicit release_at (4 days after the code due date) + 24h offset.
-    const { error: settingsErr } = await supabase
+    // Keep automatic self-review creation disabled while constructing manual fixtures so the
+    // pg_cron `check_assignment_deadlines_passed()` job cannot race and create duplicate rows.
+    const { error: disableSettingsErr } = await supabase
       .from("assignment_self_review_settings")
       .update({
-        enabled: true,
+        enabled: false,
         deadline_offset: 24,
         release_at: selfReviewReleaseAt.toISOString()
       })
       .eq("id", assignment.self_review_setting_id);
-    expect(settingsErr).toBeNull();
+    expect(disableSettingsErr).toBeNull();
 
     const sub = await insertPreBakedSubmission({
       assignment_id: assignment.id,
@@ -139,6 +140,13 @@ test.describe("get_assignments_for_student_dashboard self-review columns (#1051,
       .select("id, due_date")
       .single();
     expect(raErr).toBeNull();
+
+    // Re-enable self-review settings now that the student's review_assignment exists.
+    const { error: enableSettingsErr } = await supabase
+      .from("assignment_self_review_settings")
+      .update({ enabled: true })
+      .eq("id", assignment.self_review_setting_id);
+    expect(enableSettingsErr).toBeNull();
 
     // Insert a LATER non-self-review review_assignment for the same student on the same assignment.
     // Previously `review_info` lacked `ra.rubric_id = a.self_review_rubric_id` and would pick this row instead.
@@ -186,11 +194,12 @@ test.describe("get_assignments_for_student_dashboard self-review columns (#1051,
       throw new Error("insertAssignment did not initialize self-review columns");
     }
 
-    const { error: settingsErr } = await supabase
+    // Keep automatic self-review creation disabled until manual fixtures exist.
+    const { error: disableSettingsErr } = await supabase
       .from("assignment_self_review_settings")
-      .update({ enabled: true, deadline_offset: 24, release_at: null })
+      .update({ enabled: false, deadline_offset: 24, release_at: null })
       .eq("id", assignment.self_review_setting_id);
-    expect(settingsErr).toBeNull();
+    expect(disableSettingsErr).toBeNull();
 
     // Grant a 48-hour extension to soloStudent.
     const { error: extErr } = await supabase.from("assignment_due_date_exceptions").insert({
@@ -238,6 +247,12 @@ test.describe("get_assignments_for_student_dashboard self-review columns (#1051,
     });
     expect(raErr).toBeNull();
 
+    const { error: enableSettingsErr } = await supabase
+      .from("assignment_self_review_settings")
+      .update({ enabled: true })
+      .eq("id", assignment.self_review_setting_id);
+    expect(enableSettingsErr).toBeNull();
+
     const row = await fetchDashboardRow(soloStudent, assignment.id);
     expect(new Date(row.review_assignment_due_date).getTime()).toBe(extendedSelfReviewDue.getTime());
     expect(row.review_assignment_completed_at).toBeNull();
@@ -259,6 +274,13 @@ test.describe("get_assignments_for_student_dashboard self-review columns (#1051,
     if (!assignment.self_review_rubric_id || !assignment.self_review_setting_id) {
       throw new Error("insertAssignment did not initialize self-review columns");
     }
+
+    // Keep automatic self-review creation disabled until the group review_assignments exist.
+    const { error: disableSettingsErr } = await supabase
+      .from("assignment_self_review_settings")
+      .update({ enabled: false })
+      .eq("id", assignment.self_review_setting_id);
+    expect(disableSettingsErr).toBeNull();
 
     const { data: group, error: groupErr } = await supabase
       .from("assignment_groups")
@@ -331,6 +353,12 @@ test.describe("get_assignments_for_student_dashboard self-review columns (#1051,
       ])
       .select("id, assignee_profile_id");
     expect(raErr).toBeNull();
+
+    const { error: enableSettingsErr } = await supabase
+      .from("assignment_self_review_settings")
+      .update({ enabled: true })
+      .eq("id", assignment.self_review_setting_id);
+    expect(enableSettingsErr).toBeNull();
 
     const raA = raRows!.find((r) => r.assignee_profile_id === groupMemberA.private_profile_id)!;
 

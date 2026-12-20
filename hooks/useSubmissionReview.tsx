@@ -593,6 +593,27 @@ export function useDefaultWritableSubmissionReview() {
 }
 
 /**
+ * The submission review a line-thread reply form should target.
+ *
+ * Preserves `useActiveSubmissionReview()` for students (including students replying on a released
+ * grading review where `useWritableSubmissionReviews()` is empty or only contains an unrelated
+ * incomplete self-review) and for staff whose active review is unlocked. Only when staff have a
+ * locked self-review active does this fall back to an unlocked writable review (e.g. the grading
+ * review) so grading-review threads remain replyable while self-review threads stay locked.
+ */
+export function useReplySubmissionReview() {
+  const activeReview = useActiveSubmissionReview();
+  const defaultWritableReview = useDefaultWritableSubmissionReview();
+  const lockedStaffSelfReviewIds = useLockedStaffSelfReviewIds();
+  return useMemo(() => {
+    if (activeReview && lockedStaffSelfReviewIds.has(activeReview.id)) {
+      return defaultWritableReview ?? activeReview;
+    }
+    return activeReview;
+  }, [activeReview, defaultWritableReview, lockedStaffSelfReviewIds]);
+}
+
+/**
  * Submission review IDs currently locked by the staff self-review edit guard (#1029).
  * Safe outside `SubmissionReviewProvider` (returns an empty set).
  */

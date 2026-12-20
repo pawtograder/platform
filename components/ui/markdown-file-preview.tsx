@@ -23,8 +23,8 @@ import {
   isLineThreadLockedForSelfReview,
   useActiveReviewAssignmentId,
   useActiveSubmissionReview,
-  useDefaultWritableSubmissionReview,
   useLockedStaffSelfReviewIds,
+  useReplySubmissionReview,
   useStaffSelfReviewEditLock
 } from "@/hooks/useSubmissionReview";
 import { RubricCheck, RubricCriteria, SubmissionFile, SubmissionFileComment } from "@/utils/supabase/DatabaseTypes";
@@ -921,7 +921,7 @@ export default function MarkdownFilePreview({ file, allFiles, onNavigateToFile }
   const [loading, setLoading] = useState(true);
   const content = file.contents || "";
   const submission = useSubmission();
-  const submissionReview = useDefaultWritableSubmissionReview();
+  const submissionReview = useReplySubmissionReview();
   const isGraderOrInstructor = useIsGraderOrInstructor();
   const showCommentsFeature = true;
 

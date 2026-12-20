@@ -2,12 +2,14 @@
  * Direct unit tests for the real `isLineThreadLockedForSelfReview` helper and
  * `useDefaultWritableSubmissionReview` fallback behavior in `hooks/useSubmissionReview.tsx`.
  */
-import { renderHook } from "@testing-library/react";
+import { act, renderHook } from "@testing-library/react";
 import React from "react";
 import {
   isLineThreadLockedForSelfReview,
   SubmissionReviewProvider,
-  useDefaultWritableSubmissionReview
+  useDefaultWritableSubmissionReview,
+  useReplySubmissionReview,
+  useStaffSelfReviewEditLock
 } from "@/hooks/useSubmissionReview";
 
 const mockState = {
@@ -132,5 +134,59 @@ describe("useDefaultWritableSubmissionReview fallback", () => {
     mockState.writableReviews = [{ id: 201, rubric_id: 20, name: "Self Review" }];
     const { result } = renderHook(() => useDefaultWritableSubmissionReview(), { wrapper });
     expect(result.current?.id).toBe(201);
+  });
+});
+
+describe("useReplySubmissionReview", () => {
+  const wrapper = ({ children }: { children: React.ReactNode }) => (
+    <SubmissionReviewProvider>{children}</SubmissionReviewProvider>
+  );
+
+  it("preserves the active released grading review for students even when writableReviews is empty", () => {
+    mockState.role = "student";
+    mockState.selectedReviewId = "101";
+    mockState.writableReviews = [];
+    const { result } = renderHook(() => useReplySubmissionReview(), { wrapper });
+    expect(result.current?.id).toBe(101);
+  });
+
+  it("preserves the active grading review for students instead of redirecting replies to an unrelated incomplete self-review", () => {
+    mockState.role = "student";
+    mockState.selectedReviewId = "101";
+    mockState.writableReviews = [{ id: 201, rubric_id: 20, name: "Self Review" }];
+    const { result } = renderHook(() => useReplySubmissionReview(), { wrapper });
+    expect(result.current?.id).toBe(101);
+  });
+
+  it("falls back to an unlocked grading review for staff when a locked self-review is selected", () => {
+    mockState.role = "instructor";
+    mockState.selectedReviewId = "201";
+    const { result } = renderHook(() => useReplySubmissionReview(), { wrapper });
+    expect(result.current?.id).toBe(101);
+  });
+
+  it("keeps the active locked self-review for staff when no unlocked writable review exists (avoids undefined skeleton)", () => {
+    mockState.role = "instructor";
+    mockState.selectedReviewId = "201";
+    mockState.writableReviews = [{ id: 201, rubric_id: 20, name: "Self Review" }];
+    const { result } = renderHook(() => useReplySubmissionReview(), { wrapper });
+    expect(result.current?.id).toBe(201);
+  });
+
+  it("targets the active self-review once staff explicitly unlock it", () => {
+    mockState.role = "instructor";
+    mockState.selectedReviewId = "201";
+    const { result } = renderHook(
+      () => ({
+        replyReview: useReplySubmissionReview(),
+        lock: useStaffSelfReviewEditLock(20)
+      }),
+      { wrapper }
+    );
+    expect(result.current.replyReview?.id).toBe(101);
+    act(() => {
+      result.current.lock.unlock();
+    });
+    expect(result.current.replyReview?.id).toBe(201);
   });
 });
