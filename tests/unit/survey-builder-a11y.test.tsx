@@ -142,4 +142,79 @@ describe("SurveyBuilder accessibility (QA J-6)", () => {
     expect(screen.getByLabelText("Question 1 name")).toHaveValue("question_1");
     expect(screen.queryByLabelText("Question 2 name")).toBeNull();
   });
+
+  it("keeps focus on an enabled move control of the moved question when moving to the top or bottom boundary", () => {
+    renderBuilder();
+
+    fireEvent.click(screen.getByRole("button", { name: "+ Single Choice" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ Rating" }));
+    fireEvent.click(screen.getByRole("button", { name: "+ Yes / No" }));
+
+    // Move question 3 (index 2) up to index 1: Move Up stays enabled, so focus remains on Move Up.
+    const moveQ3Up = screen.getByRole("button", { name: /Move question 3 \(question_3\) up/i });
+    moveQ3Up.focus();
+    fireEvent.click(moveQ3Up);
+
+    const movedQ3UpAtMiddle = screen.getByRole("button", { name: /Move question 2 \(question_3\) up/i });
+    expect(movedQ3UpAtMiddle).not.toBeDisabled();
+    expect(document.activeElement).toBe(movedQ3UpAtMiddle);
+    expect(document.activeElement).not.toBe(document.body);
+
+    // Move question_3 up again from index 1 -> index 0: its Move Up becomes disabled,
+    // so focus transfers to its still-enabled Move Down button rather than dropping to <body>.
+    fireEvent.click(movedQ3UpAtMiddle);
+
+    const movedQ3UpAtTop = screen.getByRole("button", { name: /Move question 1 \(question_3\) up/i });
+    const movedQ3DownAtTop = screen.getByRole("button", { name: /Move question 1 \(question_3\) down/i });
+    expect(movedQ3UpAtTop).toBeDisabled();
+    expect(movedQ3DownAtTop).not.toBeDisabled();
+    expect(document.activeElement).toBe(movedQ3DownAtTop);
+    expect(document.activeElement).not.toBe(document.body);
+
+    // Move question_1 (currently at index 1, length - 2) down to index 2 (last): its Move Down becomes disabled,
+    // so focus transfers to its still-enabled Move Up button rather than dropping to <body>.
+    const moveQ1Down = screen.getByRole("button", { name: /Move question 2 \(question_1\) down/i });
+    moveQ1Down.focus();
+    fireEvent.click(moveQ1Down);
+
+    const movedQ1DownAtBottom = screen.getByRole("button", { name: /Move question 3 \(question_1\) down/i });
+    const movedQ1UpAtBottom = screen.getByRole("button", { name: /Move question 3 \(question_1\) up/i });
+    expect(movedQ1DownAtBottom).toBeDisabled();
+    expect(movedQ1UpAtBottom).not.toBeDisabled();
+    expect(document.activeElement).toBe(movedQ1UpAtBottom);
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it("keeps focus on an enabled move control when moving a page to the top or bottom boundary", () => {
+    renderBuilder(
+      JSON.stringify({
+        pages: [
+          { name: "page1", elements: [] },
+          { name: "page2", elements: [] }
+        ]
+      })
+    );
+
+    // Move page2 (index 1) up to index 0: Move Up becomes disabled, focus moves to Move Down.
+    const movePage2Up = screen.getByRole("button", { name: /Move page2 up/i });
+    movePage2Up.focus();
+    fireEvent.click(movePage2Up);
+
+    const movedPage2Up = screen.getByRole("button", { name: /Move page2 up/i });
+    const movedPage2Down = screen.getByRole("button", { name: /Move page2 down/i });
+    expect(movedPage2Up).toBeDisabled();
+    expect(movedPage2Down).not.toBeDisabled();
+    expect(document.activeElement).toBe(movedPage2Down);
+    expect(document.activeElement).not.toBe(document.body);
+
+    // Move page2 (index 0) back down to index 1 (last): Move Down becomes disabled, focus moves to Move Up.
+    fireEvent.click(movedPage2Down);
+
+    const movedPage2DownAtBottom = screen.getByRole("button", { name: /Move page2 down/i });
+    const movedPage2UpAtBottom = screen.getByRole("button", { name: /Move page2 up/i });
+    expect(movedPage2DownAtBottom).toBeDisabled();
+    expect(movedPage2UpAtBottom).not.toBeDisabled();
+    expect(document.activeElement).toBe(movedPage2UpAtBottom);
+    expect(document.activeElement).not.toBe(document.body);
+  });
 });

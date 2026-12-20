@@ -133,6 +133,20 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
 
   const lastEmittedJSONRef = useRef<string>(normalizeJSON(toJSON(survey)));
   const lastAcceptedPropJSONRef = useRef<string>(normalizeJSON(value ?? initialJson ?? ""));
+  const actionControlRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const pendingMoveFocusRef = useRef<{
+    kind: "element" | "page";
+    id: string;
+    direction: -1 | 1;
+  } | null>(null);
+
+  const setActionControlRef = (key: string) => (node: HTMLButtonElement | null) => {
+    if (node) {
+      actionControlRefs.current.set(key, node);
+    } else {
+      actionControlRefs.current.delete(key);
+    }
+  };
 
   // Sync page title draft when changing pages/survey
   useEffect(() => {
@@ -170,6 +184,32 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
     setOpenItems(allIdsOnPage);
   }, [allIdsOnPage, pageIdx]);
 
+  // Keep focus on an enabled control of the moved page/question after reordering,
+  // especially when the clicked Move button becomes disabled at the top/bottom boundary.
+  useEffect(() => {
+    const pending = pendingMoveFocusRef.current;
+    if (!pending) return;
+    pendingMoveFocusRef.current = null;
+
+    const primaryDir = pending.direction === -1 ? "up" : "down";
+    const oppositeDir = pending.direction === -1 ? "down" : "up";
+    const fallbackSuffix = pending.kind === "element" ? "trigger" : "select";
+
+    const candidateKeys = [
+      `${pending.kind}:${pending.id}:${primaryDir}`,
+      `${pending.kind}:${pending.id}:${oppositeDir}`,
+      `${pending.kind}:${pending.id}:${fallbackSuffix}`
+    ];
+
+    for (const key of candidateKeys) {
+      const target = actionControlRefs.current.get(key);
+      if (target && !target.disabled && target.isConnected) {
+        target.focus();
+        break;
+      }
+    }
+  }, [survey]);
+
   // Safely typed elements list for rendering
   const elements: BuilderElement[] = Array.isArray(currentPage?.elements)
     ? (currentPage!.elements as BuilderElement[])
@@ -198,24 +238,24 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
     }
   }
 
-  function movePageUpById(pageId: string) {
+  function movePageById(pageId: string, dir: -1 | 1) {
+    const from = survey.pages.findIndex((p) => p.id === pageId);
+    if (from < 0 || from + dir < 0 || from + dir >= survey.pages.length) return;
+    pendingMoveFocusRef.current = { kind: "page", id: pageId, direction: dir };
     setSurvey((prev) => {
-      const beforeId = pageId;
-      const next = movePageOp(prev, pageId, -1);
-      const newIdx = next.pages.findIndex((p) => p.id === beforeId);
+      const next = movePageOp(prev, pageId, dir);
+      const newIdx = next.pages.findIndex((p) => p.id === pageId);
       if (newIdx >= 0) setPageIdx(newIdx);
       return next;
     });
   }
 
+  function movePageUpById(pageId: string) {
+    movePageById(pageId, -1);
+  }
+
   function movePageDownById(pageId: string) {
-    setSurvey((prev) => {
-      const beforeId = pageId;
-      const next = movePageOp(prev, pageId, +1);
-      const newIdx = next.pages.findIndex((p) => p.id === beforeId);
-      if (newIdx >= 0) setPageIdx(newIdx);
-      return next;
-    });
+    movePageById(pageId, +1);
   }
 
   function deletePageById(pageId: string) {
@@ -266,6 +306,9 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
 
   function moveElementById(elId: string, dir: -1 | 1) {
     if (!currentPageId) return;
+    const from = elements.findIndex((el) => el.id === elId);
+    if (from < 0 || from + dir < 0 || from + dir >= elements.length) return;
+    pendingMoveFocusRef.current = { kind: "element", id: elId, direction: dir };
     setSurvey((prev) => moveElementOp(prev, currentPageId, elId, dir));
   }
 
@@ -333,6 +376,7 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                     {idx + 1}.
                   </Text>
                   <Button
+                    ref={setActionControlRef(`page:${p.id}:select`)}
                     type="button"
                     variant="ghost"
                     size="sm"
@@ -345,6 +389,7 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                   <HStack gap="1">
                     <Tooltip content="Move up">
                       <IconButton
+                        ref={setActionControlRef(`page:${p.id}:up`)}
                         type="button"
                         aria-label={`Move ${p.name || `Page ${idx + 1}`} up`}
                         size="xs"
@@ -357,6 +402,7 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                     </Tooltip>
                     <Tooltip content="Move down">
                       <IconButton
+                        ref={setActionControlRef(`page:${p.id}:down`)}
                         type="button"
                         aria-label={`Move ${p.name || `Page ${idx + 1}`} down`}
                         size="xs"
@@ -464,7 +510,11 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                     return (
                       <Accordion.Item key={el.id} value={el.id}>
                         <Flex align="center" gap="1">
-                          <Accordion.ItemTrigger flex="1" minW="0">
+                          <Accordion.ItemTrigger
+                            ref={setActionControlRef(`element:${el.id}:trigger`)}
+                            flex="1"
+                            minW="0"
+                          >
                             <Span flex="1" textAlign="left">
                               {questionHeading}
                             </Span>
@@ -482,6 +532,7 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                           <HStack gap="1" flexShrink={0}>
                             <Tooltip content="Move up">
                               <IconButton
+                                ref={setActionControlRef(`element:${el.id}:up`)}
                                 type="button"
                                 aria-label={`Move question ${questionNumber} (${questionHeading}) up`}
                                 size="xs"
@@ -495,6 +546,7 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
 
                             <Tooltip content="Move down">
                               <IconButton
+                                ref={setActionControlRef(`element:${el.id}:down`)}
                                 type="button"
                                 aria-label={`Move question ${questionNumber} (${questionHeading}) down`}
                                 size="xs"
