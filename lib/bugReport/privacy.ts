@@ -3438,6 +3438,43 @@ export const EDGE_FUNCTIONS: Readonly<Record<string, JsonPathMap>> = {
   },
   mcpTokensList: { $: "none", "$.tokens[*].name": "free_text", "$.error": "free_text" },
   mcpTokensRevoke: { $: "none", "$.message": "free_text", "$.error": "free_text" },
+  proctorCheckIn: {
+    $: "none",
+    "$.reservation.accommodations": "grade",
+    "$.reservation.time_extension_perc": "grade",
+    "$.reservation.proctor_instructions": "free_text",
+    "$.warnings": "free_text",
+    "$.message": "free_text",
+    "$.error": "free_text"
+  },
+  proctorLookupStudent: {
+    $: "none",
+    "$.card_fingerprint": "handle",
+    "$.student.nuid": "handle",
+    "$.student.email": "email",
+    "$.student.first_name": "name",
+    "$.student.last_name": "name",
+    "$.student.preferred_name": "name",
+    "$.student.display_name": "name",
+    "$.student.photo_data_url": "handle",
+    "$.candidates[*].reservation.user_uin": "handle",
+    "$.candidates[*].reservation.user_uid": "handle",
+    "$.candidates[*].reservation.user_name": "name",
+    "$.candidates[*].reservation.allowed_duration_minutes": "grade",
+    "$.candidates[*].reservation.accommodations": "grade",
+    "$.candidates[*].reservation.time_extension_perc": "grade",
+    "$.candidates[*].reservation.proctor_instructions": "free_text",
+    "$.warnings": "free_text",
+    "$.error": "free_text"
+  },
+  proctorStaffLookup: {
+    $: "none",
+    "$.user.name": "name",
+    "$.user.email": "email",
+    "$.user.sis_user_id": "handle",
+    "$.error": "free_text"
+  },
+  proctorUndoCheckIn: { $: "none", "$.warnings": "free_text", "$.message": "free_text", "$.error": "free_text" },
   // UNCERTAIN: Octokit repo objects; URL fields embed name/full_name and are caught by substring matching
   repositoriesForClass: {
     $: "none",

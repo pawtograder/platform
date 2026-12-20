@@ -812,6 +812,50 @@ export async function invitationCreate(
 export async function userFetchAzureProfile(params: { accessToken: string }, supabase: SupabaseClient<Database>) {
   await invokeEdgeFunction(supabase, "user-fetch-azure-profile", { body: params });
 }
+// ─── CBTF check-in desk (docs/cbtf-proctoring) ───────────────────────────────
+// Responses carry the student's photo, NUID, email and accommodations. Keep them in component
+// state only: never in React Query's persisted cache, storage, logs, or telemetry.
+
+/**
+ * Look up the student who tapped a card (or was typed in) and their PrairieTest reservations at the
+ * center. Send the card serial only here, and drop it once this resolves.
+ */
+export async function proctorLookupStudent(
+  params: FunctionTypes.ProctorLookupStudentRequest,
+  supabase: SupabaseClient<Database>
+) {
+  return await invokeEdgeFunction<FunctionTypes.ProctorLookupStudentResponse>(supabase, "proctor-lookup-student", {
+    body: params
+  });
+}
+
+/** Check a verified student in to PrairieTest. Reuse `client_request_id` when retrying the same confirm. */
+export async function proctorCheckIn(params: FunctionTypes.ProctorCheckInRequest, supabase: SupabaseClient<Database>) {
+  return await invokeEdgeFunction<FunctionTypes.ProctorCheckInResponse>(supabase, "proctor-check-in", {
+    body: params
+  });
+}
+
+/** Undo a check-in before the student starts the exam. */
+export async function proctorUndoCheckIn(
+  params: FunctionTypes.ProctorUndoCheckInRequest,
+  supabase: SupabaseClient<Database>
+) {
+  return await invokeEdgeFunction<FunctionTypes.ProctorUndoCheckInResponse>(supabase, "proctor-undo-check-in", {
+    body: params
+  });
+}
+
+/** Find a Pawtograder user by exact email or NUID to add as testing center staff (center admin+). */
+export async function proctorStaffLookup(
+  params: FunctionTypes.ProctorStaffLookupRequest,
+  supabase: SupabaseClient<Database>
+) {
+  return await invokeEdgeFunction<FunctionTypes.ProctorStaffLookupResponse>(supabase, "proctor-staff-lookup", {
+    body: params
+  });
+}
+
 /**
  * Reconcile the signed-in user's GitHub org/team membership and repositories.
  *

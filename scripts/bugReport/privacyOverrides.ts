@@ -172,6 +172,39 @@ const GITHUB_LINK_STATUS = {
 
 const MESSAGE = { "$.message": "free_text" } as const;
 
+// CBTF check-in desk (proctor-* edge functions, FunctionTypes.d.ts). The photo, NUID, PrairieTest
+// uin/uid and card fingerprint each identify the student; accommodations and time extensions are
+// grade-sensitive (PRIVACY_REVIEW.md); instructions and warnings are free text PrairieTest or the
+// desk wrote about the student.
+const PROCTOR_RESERVATION_ACCOMMODATIONS = {
+  accommodations: "grade",
+  time_extension_perc: "grade",
+  proctor_instructions: "free_text"
+} as const;
+
+function prefixed(prefix: string, map: Record<string, string>): JsonPathMap {
+  return Object.fromEntries(Object.entries(map).map(([k, v]) => [`${prefix}.${k}`, v])) as JsonPathMap;
+}
+
+const PROCTOR_LOOKUP_STUDENT: JsonPathMap = {
+  "$.card_fingerprint": "handle",
+  "$.student.nuid": "handle",
+  "$.student.email": "email",
+  "$.student.first_name": "name",
+  "$.student.last_name": "name",
+  "$.student.preferred_name": "name",
+  "$.student.display_name": "name",
+  "$.student.photo_data_url": "handle",
+  ...prefixed("$.candidates[*].reservation", {
+    user_uin: "handle",
+    user_uid: "handle",
+    user_name: "name",
+    allowed_duration_minutes: "grade",
+    ...PROCTOR_RESERVATION_ACCOMMODATIONS
+  }),
+  "$.warnings": "free_text"
+};
+
 export const EDGE_FUNCTION_OVERRIDES: Record<string, Override> = {
   assignmentCreateHandoutRepo: { kind: withErrors({}) },
   assignmentCreateSolutionRepo: { kind: withErrors({}) },
@@ -235,6 +268,18 @@ export const EDGE_FUNCTION_OVERRIDES: Record<string, Override> = {
   },
   mcpTokensList: { kind: withErrors({ "$.tokens[*].name": "free_text" }) },
   mcpTokensRevoke: { kind: withErrors(MESSAGE) },
+  proctorCheckIn: {
+    kind: withErrors({
+      ...prefixed("$.reservation", PROCTOR_RESERVATION_ACCOMMODATIONS),
+      "$.warnings": "free_text",
+      ...MESSAGE
+    })
+  },
+  proctorLookupStudent: { kind: withErrors(PROCTOR_LOOKUP_STUDENT) },
+  proctorStaffLookup: {
+    kind: withErrors({ "$.user.name": "name", "$.user.email": "email", "$.user.sis_user_id": "handle" })
+  },
+  proctorUndoCheckIn: { kind: withErrors({ "$.warnings": "free_text", ...MESSAGE }) },
   repositoriesForClass: {
     kind: withErrors({
       "$[*].name": "handle",

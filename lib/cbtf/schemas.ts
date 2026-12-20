@@ -352,10 +352,35 @@ export const proctorLookupRequestSchema = z.discriminatedUnion("method", [
 ]);
 export type ProctorLookupRequest = z.infer<typeof proctorLookupRequestSchema>;
 
+/** Same format as `cardFingerprint` in `supabase/functions/_shared/cbtf/cardFingerprint.ts`. */
+export const cardFingerprintSchema = z.string().regex(/^fp_[0-9a-f]{12}$/, "not a card fingerprint");
+
+/** What the desk showed from its lookup, recorded in the audit row where PrairieTest's reply omits it. */
+const checkInStudentMetadataSchema = z
+  .object({
+    nuid: nuidSchema.optional(),
+    email: institutionalEmailSchema.optional(),
+    display_name: z.string().trim().min(1).max(300).optional()
+  })
+  .strict();
+
+const checkInReservationMetadataSchema = z
+  .object({
+    session_id: z.string().trim().min(1).max(128).optional(),
+    exam_uuid: z.string().trim().min(1).max(128).optional(),
+    course_short_name: z.string().trim().min(1).max(200).optional(),
+    exam_name: z.string().trim().min(1).max(300).optional(),
+    location_name: z.string().trim().min(1).max(200).optional(),
+    is_paper_exam: z.boolean().optional()
+  })
+  .strict();
+
 /**
  * `proctor-check-in`. `client_request_id` makes the PrairieTest Idempotency-Key
  * (`<center>:<reservation>:<uuid>`), so a retried confirm reuses it. A manual check-in must say how
- * the proctor verified identity (same rule as the `proctor_check_in_events` CHECK).
+ * the proctor verified identity (same rule as the `proctor_check_in_events` CHECK). The optional
+ * `card_fingerprint`, `student` and `reservation` come from the `proctor-lookup-student` response;
+ * the raw card serial is never sent here.
  */
 export const proctorCheckInRequestSchema = z
   .object({
@@ -365,12 +390,19 @@ export const proctorCheckInRequestSchema = z
     client_request_id: z.string().uuid(),
     location_id: locationIdSchema.optional(),
     manual_verification_reason: manualReasonSchema.optional(),
-    proctor_note: z.string().trim().max(500).optional()
+    proctor_note: z.string().trim().max(500).optional(),
+    card_fingerprint: cardFingerprintSchema.optional(),
+    student: checkInStudentMetadataSchema.optional(),
+    reservation: checkInReservationMetadataSchema.optional()
   })
   .strict()
   .refine((r) => r.method === "card_tap" || r.manual_verification_reason !== undefined, {
     message: "manual check-in requires manual_verification_reason",
     path: ["manual_verification_reason"]
+  })
+  .refine((r) => r.method === "card_tap" || r.card_fingerprint === undefined, {
+    message: "card_fingerprint is only valid for card_tap",
+    path: ["card_fingerprint"]
   });
 export type ProctorCheckInRequest = z.infer<typeof proctorCheckInRequestSchema>;
 
@@ -384,3 +416,12 @@ export const proctorUndoCheckInRequestSchema = z
   })
   .strict();
 export type ProctorUndoCheckInRequest = z.infer<typeof proctorUndoCheckInRequestSchema>;
+
+/** `proctor-staff-lookup`: an exact email or an exact NUID. */
+export const proctorStaffLookupRequestSchema = z
+  .object({
+    testing_center_id: positiveId,
+    query: z.string().trim().min(1).max(320)
+  })
+  .strict();
+export type ProctorStaffLookupRequest = z.infer<typeof proctorStaffLookupRequestSchema>;

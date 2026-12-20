@@ -340,11 +340,43 @@ describe("proctor request schemas", () => {
     ).toBe(true);
   });
 
+  it("accepts the fingerprint and display metadata from the lookup", () => {
+    expect(
+      proctorCheckInRequestSchema.parse({
+        ...checkIn,
+        card_fingerprint: "fp_0123456789ab",
+        student: { nuid: "1234567", email: "Husky.J@northeastern.edu", display_name: "Janie Husky" },
+        reservation: {
+          session_id: "sess_50219",
+          course_short_name: "CS 2510",
+          exam_name: "Midterm 2",
+          is_paper_exam: false
+        }
+      })
+    ).toMatchObject({
+      card_fingerprint: "fp_0123456789ab",
+      student: { nuid: "001234567", email: "husky.j@northeastern.edu" },
+      reservation: { is_paper_exam: false }
+    });
+  });
+
   it.each([
     ["manual without reason", { ...checkIn, method: "manual_email" }],
     ["non-uuid request id", { ...checkIn, client_request_id: "abc" }],
     ["note too long", { ...checkIn, proctor_note: "x".repeat(501) }],
-    ["unknown field", { ...checkIn, card_serial: "0014829301" }]
+    ["unknown field", { ...checkIn, card_serial: "0014829301" }],
+    ["raw serial as fingerprint", { ...checkIn, card_fingerprint: "0014829301" }],
+    [
+      "fingerprint on a manual check-in",
+      {
+        ...checkIn,
+        method: "manual_nuid",
+        manual_verification_reason: "gov_photo_id",
+        card_fingerprint: "fp_0123456789ab"
+      }
+    ],
+    ["unknown student field", { ...checkIn, student: { photo_data_url: "data:image/png;base64,AAAA" } }],
+    ["unknown reservation field", { ...checkIn, reservation: { accommodations: [] } }]
   ])("rejects check-in: %s", (_label, value) => {
     expect(proctorCheckInRequestSchema.safeParse(value).success).toBe(false);
   });
