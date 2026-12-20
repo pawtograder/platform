@@ -3,7 +3,13 @@
  */
 import { assert, assertEquals, assertInstanceOf, assertRejects } from "jsr:@std/assert@^1";
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
-import { UpstreamError } from "./http.ts";
+import {
+  DEFAULT_PRAIRIETEST_ALLOWED_HOSTS,
+  MAX_ERROR_BODY_BYTES,
+  PRAIRIETEST_MAX_RESPONSE_BYTES,
+  prairieTestAllowedHosts,
+  UpstreamError
+} from "./http.ts";
 import { FAKE_KHOURY_CARDS } from "./khouryCardProvider.ts";
 import { matchReservations } from "./matchReservation.ts";
 import {
@@ -196,6 +202,7 @@ Deno.test("base URL override wins over the center's base URL", async () => {
   const calls: Call[] = [];
   const p = new HttpPrairieTestProvider({
     baseUrlOverride: "https://pt.test/",
+    allowedHosts: new Set(["pt.test"]),
     getSecret: () => "t",
     fetchFn: (input, init) => {
       calls.push({ url: String(input), init: init ?? {} });
@@ -516,7 +523,7 @@ Deno.test("fake: every reservation fixture belongs to a fake student or the Khou
 });
 
 Deno.test("factory fails closed", () => {
-  const vars = ["PRAIRIETEST_PROVIDER", "E2E_ENABLE", "END_TO_END_SECRET"];
+  const vars = ["PRAIRIETEST_PROVIDER", "E2E_ENABLE", "END_TO_END_SECRET", "SUPABASE_URL", "SUPABASE_PUBLIC_URL"];
   const savedAll = Object.fromEntries(vars.map((k) => [k, Deno.env.get(k)]));
   const client = {} as SupabaseClient<never>;
   try {
@@ -541,8 +548,10 @@ Deno.test("factory fails closed", () => {
     Deno.env.set("PRAIRIETEST_PROVIDER", "fake");
     assertInstanceOf(getPrairieTestProvider(client as never), FakePrairieTestProvider);
 
-    // Unset: fake only in an E2E deployment (E2E_ENABLE=true and END_TO_END_SECRET set).
+    // Unset: fake only on a local E2E stack (E2E_ENABLE=true, END_TO_END_SECRET set, a local
+    // SUPABASE_URL, no SUPABASE_PUBLIC_URL).
     Deno.env.delete("PRAIRIETEST_PROVIDER");
+    Deno.env.set("SUPABASE_URL", "http://127.0.0.1:54321");
     Deno.env.set("E2E_ENABLE", "false");
     Deno.env.set("END_TO_END_SECRET", "s");
     threw = false;
@@ -563,6 +572,25 @@ Deno.test("factory fails closed", () => {
     }
     assert(threw, "E2E_ENABLE without END_TO_END_SECRET fails closed");
     Deno.env.set("END_TO_END_SECRET", "s");
+    // A deployed staging or preview stack: in-cluster Kong, and a public API URL.
+    Deno.env.set("SUPABASE_URL", "http://pawtograder-kong:8000");
+    threw = false;
+    try {
+      getPrairieTestProvider(client as never);
+    } catch {
+      threw = true;
+    }
+    assert(threw, "staging/preview SUPABASE_URL fails closed");
+    Deno.env.set("SUPABASE_URL", "http://127.0.0.1:54321");
+    Deno.env.set("SUPABASE_PUBLIC_URL", "https://api.staging.pawtograder.net");
+    threw = false;
+    try {
+      getPrairieTestProvider(client as never);
+    } catch {
+      threw = true;
+    }
+    assert(threw, "SUPABASE_PUBLIC_URL set fails closed");
+    Deno.env.delete("SUPABASE_PUBLIC_URL");
     Deno.env.set("PRAIRIETEST_PROVIDER", "bogus");
     threw = false;
     try {
@@ -644,4 +672,176 @@ Deno.test("an invalid center base URL fails closed before any request", async ()
     await assertRejects(() => provider.checkIn(center, CHECK_IN), UpstreamError);
     assertEquals(calls.length, 0, prairietest_base_url);
   }
+});
+
+// --- host allowlist ------------------------------------------------------------------------------
+
+function countingProvider(opts: ConstructorParameters<typeof HttpPrairieTestProvider>[0] = {}) {
+  const calls: Call[] = [];
+  const provider = new HttpPrairieTestProvider({
+    getSecret: () => "pt-token",
+    allowLoopbackHttp: false,
+    retryDelayMs: 0,
+    fetchFn: (input, init) => {
+      calls.push({ url: String(input), init: init ?? {} });
+      return Promise.resolve(json(200, { reservations: [] }));
+    },
+    ...opts
+  });
+  return { provider, calls };
+}
+
+Deno.test("allowlist: the default PrairieTest hosts are accepted", async () => {
+  assertEquals([...DEFAULT_PRAIRIETEST_ALLOWED_HOSTS].sort(), ["ca.prairietest.com", "us.prairietest.com"]);
+  for (const host of DEFAULT_PRAIRIETEST_ALLOWED_HOSTS) {
+    const { provider, calls } = countingProvider({ allowedHosts: prairieTestAllowedHosts("") });
+    await provider.lookupReservations({ ...CENTER, prairietest_base_url: `https://${host}` }, { uin: "1", ...WINDOW });
+    assertEquals(calls.length, 1, host);
+    assert(calls[0].url.startsWith(`https://${host}/`));
+  }
+});
+
+Deno.test("allowlist: an unlisted https host is refused with zero fetch calls", async () => {
+  const { provider, calls } = countingProvider({ allowedHosts: prairieTestAllowedHosts("") });
+  for (const prairietest_base_url of [
+    "https://evil.example.com",
+    "https://us.prairietest.com.evil.example.com",
+    "https://prairietest.com",
+    "https://evil.example.com/us.prairietest.com"
+  ]) {
+    const center = { ...CENTER, prairietest_base_url };
+    const e = await assertRejects(() => provider.lookupReservations(center, { uin: "1", ...WINDOW }), UpstreamError);
+    assertEquals(e.kind, "config");
+    assert(!e.message.includes("evil"), "the error never echoes the URL");
+    await assertRejects(() => provider.checkIn(center, CHECK_IN), UpstreamError);
+    await assertRejects(() => provider.undoCheckIn(center, UNDO), UpstreamError);
+  }
+  assertEquals(calls.length, 0);
+});
+
+Deno.test("allowlist: an unlisted base URL override is refused at construction", () => {
+  let thrown: unknown;
+  try {
+    new HttpPrairieTestProvider({
+      baseUrlOverride: "https://evil.example.com",
+      allowedHosts: prairieTestAllowedHosts("")
+    });
+  } catch (e) {
+    thrown = e;
+  }
+  assertInstanceOf(thrown, UpstreamError);
+  assertEquals((thrown as UpstreamError).kind, "config");
+});
+
+Deno.test("allowlist: PRAIRIETEST_ALLOWED_HOSTS extends it (comma-separated, case-insensitive)", async () => {
+  const hosts = prairieTestAllowedHosts(" pt.example.edu, PT2.Example.edu ,,");
+  assert(hosts.has("pt.example.edu") && hosts.has("pt2.example.edu") && hosts.has("us.prairietest.com"));
+  const { provider, calls } = countingProvider({ allowedHosts: hosts });
+  await provider.lookupReservations(
+    { ...CENTER, prairietest_base_url: "https://PT2.example.edu/" },
+    { uin: "1", ...WINDOW }
+  );
+  assertEquals(calls.length, 1);
+
+  // Read from the environment when the provider is built without an explicit list.
+  const saved = Deno.env.get("PRAIRIETEST_ALLOWED_HOSTS");
+  try {
+    Deno.env.set("PRAIRIETEST_ALLOWED_HOSTS", "pt.example.edu");
+    const fromEnv = countingProvider();
+    await fromEnv.provider.lookupReservations(
+      { ...CENTER, prairietest_base_url: "https://pt.example.edu" },
+      { uin: "1", ...WINDOW }
+    );
+    assertEquals(fromEnv.calls.length, 1);
+    await assertRejects(
+      () =>
+        fromEnv.provider.lookupReservations(
+          { ...CENTER, prairietest_base_url: "https://evil.example.com" },
+          { uin: "1", ...WINDOW }
+        ),
+      UpstreamError
+    );
+    assertEquals(fromEnv.calls.length, 1);
+  } finally {
+    if (saved === undefined) Deno.env.delete("PRAIRIETEST_ALLOWED_HOSTS");
+    else Deno.env.set("PRAIRIETEST_ALLOWED_HOSTS", saved);
+  }
+});
+
+Deno.test("allowlist: loopback only when E2E allows it", async () => {
+  const center = { ...CENTER, prairietest_base_url: "http://127.0.0.1:4010" };
+  const off = countingProvider({ allowedHosts: prairieTestAllowedHosts(""), allowLoopbackHttp: false });
+  await assertRejects(() => off.provider.lookupReservations(center, { uin: "1", ...WINDOW }), UpstreamError);
+  assertEquals(off.calls.length, 0);
+  const on = countingProvider({ allowedHosts: prairieTestAllowedHosts(""), allowLoopbackHttp: true });
+  await on.provider.lookupReservations(center, { uin: "1", ...WINDOW });
+  await on.provider.lookupReservations(
+    { ...center, prairietest_base_url: "http://localhost:4010" },
+    {
+      uin: "1",
+      ...WINDOW
+    }
+  );
+  assertEquals(on.calls.length, 2);
+});
+
+// --- response size caps --------------------------------------------------------------------------
+
+function streamed(status: number, totalBytes: number, chunkBytes = 16 * 1024) {
+  let sent = 0;
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (sent >= totalBytes) return controller.close();
+      const n = Math.min(chunkBytes, totalBytes - sent);
+      controller.enqueue(new Uint8Array(n).fill(0x20));
+      sent += n;
+    },
+    cancel() {
+      cancelled = true;
+    }
+  });
+  return { response: new Response(body, { status }), stats: () => ({ sent, cancelled }) };
+}
+
+function oneShot(response: Response) {
+  const calls: Call[] = [];
+  const provider = new HttpPrairieTestProvider({
+    getSecret: () => "pt-token",
+    retryDelayMs: 0,
+    fetchFn: (input, init) => {
+      calls.push({ url: String(input), init: init ?? {} });
+      return Promise.resolve(response);
+    }
+  });
+  return { provider, calls };
+}
+
+Deno.test("size cap: a lookup body over 256 KiB with Content-Length is refused", async () => {
+  const { provider, calls } = oneShot(
+    new Response("{}", { status: 200, headers: { "Content-Length": String(PRAIRIETEST_MAX_RESPONSE_BYTES + 1) } })
+  );
+  const e = await assertRejects(() => provider.lookupReservations(CENTER, { uin: "1", ...WINDOW }), UpstreamError);
+  assertEquals(e.kind, "bad_response");
+  assertEquals(calls.length, 1, "not retried");
+});
+
+Deno.test("size cap: a chunked lookup body over 256 KiB is cancelled mid-stream", async () => {
+  const total = 4 * 1024 * 1024;
+  const { response, stats } = streamed(200, total, 16 * 1024);
+  const { provider, calls } = oneShot(response);
+  const e = await assertRejects(() => provider.lookupReservations(CENTER, { uin: "1", ...WINDOW }), UpstreamError);
+  assertEquals(e.kind, "bad_response");
+  assertEquals(calls.length, 1);
+  assert(stats().cancelled);
+  assert(stats().sent <= PRAIRIETEST_MAX_RESPONSE_BYTES + 2 * 16 * 1024, `sent ${stats().sent}`);
+});
+
+Deno.test("size cap: a chunked 409 body over 16 KiB is refused, not read as a rejection", async () => {
+  const { response, stats } = streamed(409, 1024 * 1024, 4 * 1024);
+  const { provider } = oneShot(response);
+  const e = await assertRejects(() => provider.checkIn(CENTER, CHECK_IN), UpstreamError);
+  assertEquals(e.kind, "bad_response");
+  assert(stats().cancelled);
+  assert(stats().sent <= MAX_ERROR_BODY_BYTES + 2 * 4 * 1024, "at most a chunk of read-ahead past the cap");
 });

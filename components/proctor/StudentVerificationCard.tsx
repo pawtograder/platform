@@ -14,6 +14,9 @@
  * keyboard shortcuts are deliberate chords (Ctrl+Enter, Alt+C). Each confirm attempt gets a UUID
  * `client_request_id`, reused when retrying after an outage so PrairieTest never assigns two seats.
  *
+ * A manual lookup's verification reason was chosen before the lookup and is bound into its tokens,
+ * so it is shown read-only here and sent unchanged with the check-in.
+ *
  * Confirm sends the candidate's signed `verification_token` from the lookup; the server writes the
  * audit row from it. A check-in that completes after this card was replaced (the next tap, a room
  * change) is reported to the desk with its own `sessionKey` and never touches the new card's state.
@@ -27,7 +30,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Radio, RadioGroup } from "@/components/ui/radio";
 import { toaster } from "@/components/ui/toaster";
 import { isTextEntryElement } from "@/hooks/useHidCardScanner";
-import { formatTimeInZone, MANUAL_VERIFICATION_REASONS, type ManualVerificationReason } from "@/lib/cbtf/display";
+import { formatTimeInZone, manualReasonLabel, type ManualVerificationReason } from "@/lib/cbtf/display";
 import { proctorCheckIn } from "@/lib/edgeFunctions";
 import type {
   ProctorCheckInRequest,
@@ -36,7 +39,7 @@ import type {
   ProctorReservationCandidate
 } from "@/supabase/functions/_shared/FunctionTypes";
 import { createClient } from "@/utils/supabase/client";
-import { Badge, Box, Flex, HStack, Image, NativeSelect, Stack, Text, Textarea, VStack } from "@chakra-ui/react";
+import { Badge, Box, Flex, HStack, Image, Stack, Text, Textarea, VStack } from "@chakra-ui/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { UndoCheckInButton, type UndoAttemptResult } from "./UndoCheckInButton";
 
@@ -242,6 +245,7 @@ export function StudentVerificationCard({
   sessionKey,
   center,
   lookup,
+  manualReason = null,
   locationId,
   isWithinScanGuard,
   onClear,
@@ -252,6 +256,8 @@ export function StudentVerificationCard({
   sessionKey: string;
   center: DeskCenter;
   lookup: ProctorLookupStudentResponse;
+  /** The reason the proctor chose before a manual lookup (bound into its tokens); null for a card tap. */
+  manualReason?: ManualVerificationReason | null;
   locationId: string | null;
   isWithinScanGuard: (withinMs?: number) => boolean;
   onClear: (reason: ClearReason) => void;
@@ -264,7 +270,7 @@ export function StudentVerificationCard({
   const isManual = lookup.method !== "card_tap";
   const [selectedId, setSelectedId] = useState<string | null>(() => defaultReservationId(lookup));
   const [note, setNote] = useState("");
-  const [reason, setReason] = useState<ManualVerificationReason | "">("");
+  const reason = isManual ? manualReason : null;
   const [physicalIdChecked, setPhysicalIdChecked] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<{ tone: Tone; title: string; message: string | null } | null>(null);
@@ -300,7 +306,7 @@ export function StudentVerificationCard({
     if (blockedByIdentity) return "Identity mismatch";
     if (!candidate.can_check_in) return "This reservation cannot be checked in now";
     if (!candidate.verification_token) return "Look the student up again to check in";
-    if (isManual && !reason) return "Choose how you verified identity";
+    if (isManual && !reason) return "Look the student up again and choose how you verified identity";
     if (needsPhysicalId && !physicalIdChecked) return "Confirm you checked a physical photo ID";
     return null;
   }, [
@@ -505,7 +511,7 @@ export function StudentVerificationCard({
                 data-ph-capture-attribute-ignore="true"
                 draggable={false}
               />
-            ) : (
+            ) : !lookup.photo_withheld_no_reservation ? (
               <Flex
                 data-testid="cbtf-no-photo"
                 w="full"
@@ -526,6 +532,26 @@ export function StudentVerificationCard({
                 {student?.photo_rejected
                   ? "Photo could not be displayed — inspect physical photo ID"
                   : "No photo on file — inspect physical photo ID"}
+              </Flex>
+            ) : null}
+            {!student?.photo_data_url && lookup.photo_withheld_no_reservation && (
+              <Flex
+                data-testid="cbtf-photo-withheld"
+                w="full"
+                aspectRatio={3 / 4}
+                align="center"
+                justify="center"
+                textAlign="center"
+                p={2}
+                rounded="md"
+                borderWidth="1px"
+                borderColor="border.emphasized"
+                bg="bg.muted"
+                color="fg.muted"
+                fontSize="sm"
+                fontWeight="semibold"
+              >
+                Photo withheld — no exam scheduled at this center today.
               </Flex>
             )}
           </Box>
@@ -620,27 +646,17 @@ export function StudentVerificationCard({
         </Box>
       ) : null}
 
-      {isManual && (
-        <Box>
-          <Text fontSize="sm" fontWeight="medium" mb={1}>
-            How did you verify identity? (required)
+      {isManual && reason && (
+        <HStack gap={2} data-testid="cbtf-manual-reason-badge">
+          <Text fontSize="sm" fontWeight="medium">
+            Identity verified by:
           </Text>
-          <NativeSelect.Root size="sm">
-            <NativeSelect.Field
-              aria-label="Manual verification reason"
-              value={reason}
-              onChange={(e) => setReason(e.target.value as ManualVerificationReason | "")}
-            >
-              <option value="">Choose…</option>
-              {MANUAL_VERIFICATION_REASONS.map((r) => (
-                <option key={r.value} value={r.value}>
-                  {r.label}
-                </option>
-              ))}
-            </NativeSelect.Field>
-            <NativeSelect.Indicator />
-          </NativeSelect.Root>
-        </Box>
+          <ReportBlock>
+            <Badge colorPalette="purple" variant="subtle">
+              {manualReasonLabel(reason)}
+            </Badge>
+          </ReportBlock>
+        </HStack>
       )}
       {needsPhysicalId && (
         <Checkbox

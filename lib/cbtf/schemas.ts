@@ -321,9 +321,18 @@ export type ProctorCheckInMethod = (typeof PROCTOR_CHECK_IN_METHODS)[number];
 
 const reservationIdSchema = z.string().trim().min(1).max(128);
 const locationIdSchema = z.string().trim().min(1).max(128);
-const manualReasonSchema = z.string().trim().min(1).max(200);
+/**
+ * How the proctor verified identity without a card tap. Same values as `MANUAL_VERIFICATION_REASONS`
+ * in `lib/cbtf/display.ts` and `ManualVerificationReason` in the edge functions' `cbtf/types.ts`.
+ */
+export const PROCTOR_MANUAL_VERIFICATION_REASONS = ["gov_photo_id", "digital_husky_card", "staff_override"] as const;
+export type ProctorManualVerificationReason = (typeof PROCTOR_MANUAL_VERIFICATION_REASONS)[number];
+const manualReasonSchema = z.enum(PROCTOR_MANUAL_VERIFICATION_REASONS);
 
-/** `proctor-lookup-student`. Each method carries exactly its own identifier. */
+/**
+ * `proctor-lookup-student`. Each method carries exactly its own identifier, and a manual lookup
+ * says how the proctor verified identity (it is bound into the lookup's verification tokens).
+ */
 export const proctorLookupRequestSchema = z.discriminatedUnion("method", [
   z
     .object({
@@ -338,6 +347,7 @@ export const proctorLookupRequestSchema = z.discriminatedUnion("method", [
       testing_center_id: positiveId,
       method: z.literal("manual_nuid"),
       nuid: nuidSchema,
+      manual_verification_reason: manualReasonSchema,
       location_id: locationIdSchema.optional()
     })
     .strict(),
@@ -346,6 +356,7 @@ export const proctorLookupRequestSchema = z.discriminatedUnion("method", [
       testing_center_id: positiveId,
       method: z.literal("manual_email"),
       email: institutionalEmailSchema,
+      manual_verification_reason: manualReasonSchema,
       location_id: locationIdSchema.optional()
     })
     .strict()
@@ -376,6 +387,10 @@ export const proctorCheckInRequestSchema = z
   .strict()
   .refine((r) => r.method === "card_tap" || r.manual_verification_reason !== undefined, {
     message: "manual check-in requires manual_verification_reason",
+    path: ["manual_verification_reason"]
+  })
+  .refine((r) => r.method !== "card_tap" || r.manual_verification_reason === undefined, {
+    message: "a card check-in takes no manual_verification_reason",
     path: ["manual_verification_reason"]
   });
 export type ProctorCheckInRequest = z.infer<typeof proctorCheckInRequestSchema>;

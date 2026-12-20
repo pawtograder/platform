@@ -63,7 +63,9 @@ export async function resolveCenterActorNames(
       .in("actor_user_id", remaining)
       .limit(EVENT_PAGE);
     if (eventsError) throw new Error(`Failed to load check-in events: ${eventsError.message}`);
-    const found = new Set((events ?? []).map((e) => e.actor_user_id));
+    const found = new Set(
+      (events ?? []).map((e) => e.actor_user_id).filter((id): id is string => typeof id === "string")
+    );
     if (found.size === 0) break;
     found.forEach((id) => allowed.add(id));
     remaining = remaining.filter((id) => !found.has(id));

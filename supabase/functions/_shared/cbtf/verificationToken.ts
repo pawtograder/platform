@@ -3,21 +3,23 @@
  *
  * `proctor-lookup-student` mints one for each candidate it classified `eligible_now`. It binds the
  * reservation, the student and exam summary the desk was shown, the room filter, the verification
- * method, the card fingerprint, and the proctor who ran the lookup. `proctor-check-in` accepts a
+ * method, the card fingerprint, the manual verification reason (for a manual lookup), and the proctor
+ * who ran the lookup. `proctor-check-in` accepts a
  * check-in only with a valid token, and writes the audit row from the token rather than from
  * anything else the browser sends. So a caller cannot check in a reservation the lookup did not
  * clear (wrong room, too early, identity mismatch, ...) and cannot put another student's name on an
  * audit row.
  *
  * Format: `base64url(JSON payload) + "." + base64url(HMAC-SHA256(key, DOMAIN + "." + payload))`.
- * The key is `EDGE_FUNCTION_SECRET`, shared by every isolate. Unlike `cardFingerprint` there is no
+ * The key is `CBTF_TOKEN_HMAC_SECRET`, or `EDGE_FUNCTION_SECRET` when that is unset; either is shared
+ * by every isolate. Unlike `cardFingerprint` there is no
  * per-isolate fallback key, since a token minted in one isolate must verify in another: without the
  * secret, minting and verifying both throw `VerificationTokenConfigError`.
  *
  * The payload is signed, not encrypted. It is returned only to the proctor who already sees the
  * same fields on screen, and it holds no card serial or photo.
  */
-import type { CheckInVerificationMethod } from "./types.ts";
+import type { CheckInVerificationMethod, ManualVerificationReason } from "./types.ts";
 
 const DOMAIN = "cbtf-verify-v1";
 export const VERIFICATION_TOKEN_TTL_SECONDS = 5 * 60;
@@ -35,6 +37,8 @@ export type VerificationClaims = {
   location_id: string | null;
   method: CheckInVerificationMethod;
   card_fingerprint: string | null;
+  /** How the proctor verified identity on a manual lookup; null for a card tap. */
+  manual_verification_reason: ManualVerificationReason | null;
   student_sis_user_id: number | null;
   student_uid: string | null;
   student_display_name: string | null;
@@ -52,6 +56,7 @@ export type VerificationExpectation = {
   prairietest_reservation_id: string;
   method: CheckInVerificationMethod;
   location_id: string | null;
+  manual_verification_reason: ManualVerificationReason | null;
 };
 
 export type VerificationFailure =
@@ -62,13 +67,16 @@ export type VerificationFailure =
   | "wrong_actor"
   | "wrong_reservation"
   | "wrong_method"
-  | "wrong_location";
+  | "wrong_location"
+  | "wrong_verification_reason";
 
 export type VerificationResult = { ok: true; claims: VerificationClaims } | { ok: false; reason: VerificationFailure };
 
 export class VerificationTokenConfigError extends Error {
   constructor() {
-    super("EDGE_FUNCTION_SECRET is not set; check-in verification tokens cannot be signed");
+    super(
+      "CBTF_TOKEN_HMAC_SECRET and EDGE_FUNCTION_SECRET are both unset; check-in verification tokens cannot be signed"
+    );
     this.name = "VerificationTokenConfigError";
   }
 }
@@ -77,7 +85,7 @@ const encoder = new TextEncoder();
 const keyCache = new Map<string, Promise<CryptoKey>>();
 
 function signingKey(secret?: string): Promise<CryptoKey> {
-  const s = secret ?? Deno.env.get("EDGE_FUNCTION_SECRET");
+  const s = secret || Deno.env.get("CBTF_TOKEN_HMAC_SECRET") || Deno.env.get("EDGE_FUNCTION_SECRET");
   if (!s) throw new VerificationTokenConfigError();
   let key = keyCache.get(s);
   if (!key) {
@@ -124,6 +132,12 @@ export async function mintVerificationToken(
   return `${payload}.${toBase64Url(mac)}`;
 }
 
+const MANUAL_VERIFICATION_REASONS: readonly ManualVerificationReason[] = [
+  "gov_photo_id",
+  "digital_husky_card",
+  "staff_override"
+];
+
 const str = (v: unknown) => typeof v === "string";
 const strOrNull = (v: unknown) => v === null || typeof v === "string";
 
@@ -140,6 +154,8 @@ function isClaims(v: unknown): v is VerificationClaims {
     strOrNull(c.location_id) &&
     (c.method === "card_tap" || c.method === "manual_nuid" || c.method === "manual_email") &&
     strOrNull(c.card_fingerprint) &&
+    (c.manual_verification_reason === null ||
+      (MANUAL_VERIFICATION_REASONS as readonly unknown[]).includes(c.manual_verification_reason)) &&
     (c.student_sis_user_id === null || Number.isSafeInteger(c.student_sis_user_id)) &&
     strOrNull(c.student_uid) &&
     strOrNull(c.student_display_name) &&
@@ -191,5 +207,8 @@ export async function verifyVerificationToken(
   }
   if (claims.method !== expected.method) return { ok: false, reason: "wrong_method" };
   if ((claims.location_id ?? null) !== (expected.location_id ?? null)) return { ok: false, reason: "wrong_location" };
+  if ((claims.manual_verification_reason ?? null) !== (expected.manual_verification_reason ?? null)) {
+    return { ok: false, reason: "wrong_verification_reason" };
+  }
   return { ok: true, claims };
 }

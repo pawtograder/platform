@@ -29,11 +29,31 @@ export type StaffWithUser = {
   sis_user_id: number | null;
 };
 
-/** The columns the desk feed and audit log read. Never includes card_fingerprint. */
+/**
+ * The columns the desk feed and audit log read. Never includes card_fingerprint or the actor's
+ * email snapshot (plain proctors must not see colleagues' emails).
+ */
 export const CHECK_IN_EVENT_COLUMNS =
-  "id, testing_center_id, actor_user_id, action, method, prairietest_reservation_id, prairietest_session_id, course_short_name, exam_name, location_name, student_sis_user_id, student_uid, student_display_name, manual_verification_reason, proctor_note, assigned_seat, is_paper_exam, outcome, outcome_code, created_at" as const;
+  "id, testing_center_id, actor_user_id, actor_name_snapshot, action, method, prairietest_reservation_id, prairietest_session_id, course_short_name, exam_name, location_name, student_sis_user_id, student_uid, student_display_name, manual_verification_reason, proctor_note, assigned_seat, is_paper_exam, outcome, outcome_code, created_at" as const;
 
-export type CheckInEventListRow = Omit<CheckInEventRow, "card_fingerprint" | "prairietest_exam_uuid">;
+export type CheckInEventListRow = Omit<
+  CheckInEventRow,
+  "card_fingerprint" | "prairietest_exam_uuid" | "actor_email_snapshot"
+>;
+
+/** Shown for an audit row whose actor account is gone and that predates name snapshots. */
+export const FORMER_PROCTOR_LABEL = "Former proctor";
+
+/**
+ * Who acted on an audit row: the name snapshot taken at write time, else the resolved current name,
+ * else "Former proctor" (the account was deleted, so `actor_user_id` is null).
+ */
+export function actorDisplayName(
+  row: Pick<CheckInEventListRow, "actor_user_id" | "actor_name_snapshot">,
+  actorNames: Record<string, string>
+): string {
+  return row.actor_name_snapshot ?? (row.actor_user_id ? actorNames[row.actor_user_id] : null) ?? FORMER_PROCTOR_LABEL;
+}
 
 /** Stored config is validated by a CHECK constraint; fall back to defaults if it ever is not. */
 export function parseHidConfig(value: unknown): HidConfig {
@@ -67,6 +87,7 @@ export const METHOD_LABELS: Record<Database["public"]["Enums"]["proctor_check_in
 export const ACTION_LABELS: Record<Database["public"]["Enums"]["proctor_check_in_action"], string> = {
   check_in: "Check-in",
   undo_check_in: "Undo check-in",
+  lookup_ok: "Lookup",
   lookup_rejected: "Lookup rejected"
 };
 

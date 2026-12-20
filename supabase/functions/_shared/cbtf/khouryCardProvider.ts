@@ -10,7 +10,13 @@
  * A card serial is sent only in a POST body. It never appears in a URL, a log line, a Sentry
  * breadcrumb, or an error message, and neither do photo bytes.
  */
-import { type FetchFn, UpstreamError, upstreamFetch, validateUpstreamBaseUrl } from "./http.ts";
+import {
+  type FetchFn,
+  KHOURY_MAX_RESPONSE_BYTES,
+  UpstreamError,
+  upstreamFetch,
+  validateUpstreamBaseUrl
+} from "./http.ts";
 import { normalizeUid, normalizeUin } from "./matchReservation.ts";
 import { resolveCbtfProviderKind } from "./providerKind.ts";
 import { parseKhouryStudent } from "./parse.ts";
@@ -32,6 +38,8 @@ export type HttpKhouryCardProviderOptions = {
   fetchFn?: FetchFn;
   /** Allow `http://localhost` / `http://127.0.0.1`. Defaults to `E2E_ENABLE === "true"`. */
   allowLoopbackHttp?: boolean;
+  /** Cap on a 2xx response body. Defaults to `KHOURY_MAX_RESPONSE_BYTES`. */
+  maxResponseBytes?: number;
 };
 
 export class HttpKhouryCardProvider implements KhouryCardProvider {
@@ -41,6 +49,7 @@ export class HttpKhouryCardProvider implements KhouryCardProvider {
   private readonly retries: number;
   private readonly retryDelayMs: number;
   private readonly fetchFn: FetchFn;
+  private readonly maxResponseBytes: number;
 
   /** Throws a `config` `UpstreamError` for a base URL that is not https, has credentials, or has a query. */
   constructor(opts: HttpKhouryCardProviderOptions) {
@@ -54,6 +63,7 @@ export class HttpKhouryCardProvider implements KhouryCardProvider {
     this.retries = opts.retries ?? 1;
     this.retryDelayMs = opts.retryDelayMs ?? 200;
     this.fetchFn = opts.fetchFn ?? fetch;
+    this.maxResponseBytes = opts.maxResponseBytes ?? KHOURY_MAX_RESPONSE_BYTES;
   }
 
   lookupByCardSerial(cardSerial: string, readerFormat?: string): Promise<KhouryLookupResult> {
@@ -93,7 +103,8 @@ export class HttpKhouryCardProvider implements KhouryCardProvider {
       timeoutMs: this.timeoutMs,
       retries: this.retries,
       retryDelayMs: this.retryDelayMs,
-      fetchFn: this.fetchFn
+      fetchFn: this.fetchFn,
+      maxResponseBytes: this.maxResponseBytes
     });
     if (res.status === 200) {
       const student = parseKhouryStudent(res.body);
@@ -165,7 +176,9 @@ export const FAKE_KHOURY_CARDS: Readonly<Record<string, KhouryCardStudent>> = {
   // No photo on file.
   "CARD-NOPHOTO-008": fakeStudent("001234574", "nophoto.n@northeastern.edu", "Nora", "NoPhoto", { photo: null }),
   // PrairieTest is down for this student's lookups and writes.
-  "CARD-PTDOWN-009": fakeStudent("001234575", "outage.p@northeastern.edu", "Pat", "Outage")
+  "CARD-PTDOWN-009": fakeStudent("001234575", "outage.p@northeastern.edu", "Pat", "Outage"),
+  // No reservation at any center today, so the desk withholds the photo.
+  "CARD-NORES-011": fakeStudent("001234577", "nores.n@northeastern.edu", "Nico", "Noreservation")
 };
 
 /** Serial of a card whose lookup fails as if Khoury Admin were down (and the matching NUID/email). */

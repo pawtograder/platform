@@ -111,6 +111,18 @@ export const COLUMN_OVERRIDES: Record<string, ColumnOverride> = {
   "proctor_check_in_events.location_name": n("none"),
   "proctor_check_in_events.assigned_seat": n("none"),
   "proctor_check_in_events.outcome_code": n("none"),
+  // Who acted, copied at write time so the row stays attributable after the account is deleted.
+  "proctor_check_in_events.actor_name_snapshot": n("name"),
+  "proctor_check_in_events.actor_email_snapshot": n("email"),
+  // proctor_staff_lookup_events: a center admin's user search. The query itself is never stored;
+  // matched_user_id is the private user id of who was found.
+  "proctor_staff_lookup_events.actor_name_snapshot": n("name"),
+  "proctor_staff_lookup_events.actor_email_snapshot": n("email"),
+  "proctor_staff_lookup_events.query_kind": n("none"),
+  "proctor_staff_lookup_events.outcome": n("none"),
+  // proctor_rate_limits: per-proctor request counters keyed by the private user id.
+  "proctor_rate_limits.endpoint": n("none"),
+  "proctor_rate_limits.request_count": n("none"),
   "testing_centers.name": n("none"),
   "testing_centers.prairietest_token_key": n("none"),
   "testing_centers.locations_config": n("none"),
@@ -149,7 +161,8 @@ export const RPC_OVERRIDES: Record<string, Override> = {
   cbtf_json_is_int_between: { kind: "none", note: "boolean" },
   cbtf_locations_config_is_valid: { kind: "none", note: "boolean" },
   user_testing_center_ids: { kind: "none", note: "SETOF bigint testing center ids" },
-  update_testing_center_desk_settings: { kind: { $table: "testing_centers" }, note: "the updated testing_centers row" }
+  update_testing_center_desk_settings: { kind: { $table: "testing_centers" }, note: "the updated testing_centers row" },
+  consume_proctor_rate_limit: { kind: "none", note: "boolean: whether the request is within the limit" }
 };
 
 /**
@@ -204,6 +217,7 @@ const PROCTOR_LOOKUP_STUDENT: JsonPathMap = {
   }),
   // A signed, opaque check-in token (like mcpTokensCreate.token): a secret, kept out of the replay.
   "$.candidates[*].verification_token": "free_text",
+  "$.photo_withheld_no_reservation": "none",
   "$.warnings": "free_text"
 };
 

@@ -5,7 +5,8 @@ import "server-only";
  * `public.user_testing_center_ids()`; these helpers read through the caller's RLS client, so they
  * can never grant more than the database does. Staff names come from `users`, which RLS hides from
  * center staff, so `loadStaffWithNames` uses the service role and must only run after an access
- * check.
+ * check. Plain proctor pages (desk, audit log) only get names (`loadStaffNames`, `loadUserNames`);
+ * colleagues' emails and NUIDs are for the center-admin staff manager only.
  */
 import { createAdminClient } from "@/utils/supabase/client";
 import { createClient } from "@/utils/supabase/server";
@@ -113,14 +114,40 @@ export async function loadStaffWithNames(centerIds: number[]): Promise<StaffWith
   });
 }
 
-/** Display names for audit actors (proctors), keyed by user id. Service role; check access first. */
-export async function loadUserNames(userIds: string[]): Promise<Record<string, string>> {
-  const unique = [...new Set(userIds)];
+/** Shown for a user with no name on file. Never falls back to the email. */
+export const UNNAMED_USER = "Unnamed user";
+
+/**
+ * Display names (no email, no NUID) of the staff of `centerIds`, keyed by user id. Service role:
+ * call only after `requireCenterAccess` has passed for these centers.
+ */
+export async function loadStaffNames(centerIds: number[]): Promise<Record<string, string>> {
+  if (centerIds.length === 0) return {};
+  const admin = createAdminClient<Database>();
+  const { data, error } = await admin
+    .from("testing_center_staff")
+    .select("user_id, users!testing_center_staff_user_id_fkey(name)")
+    .in("testing_center_id", centerIds);
+  if (error) throw new Error(`Failed to load testing center staff: ${error.message}`);
+  const out: Record<string, string> = {};
+  for (const row of data ?? []) {
+    const u = row.users as { name: string | null } | null;
+    out[row.user_id] = u?.name ?? UNNAMED_USER;
+  }
+  return out;
+}
+
+/**
+ * Display names (no email) for audit actors (proctors), keyed by user id. Null ids (the actor's
+ * account was deleted) are skipped. Service role; check access first.
+ */
+export async function loadUserNames(userIds: ReadonlyArray<string | null>): Promise<Record<string, string>> {
+  const unique = [...new Set(userIds.filter((id): id is string => typeof id === "string"))];
   if (unique.length === 0) return {};
   const admin = createAdminClient<Database>();
-  const { data, error } = await admin.from("users").select("user_id, name, email").in("user_id", unique);
+  const { data, error } = await admin.from("users").select("user_id, name").in("user_id", unique);
   if (error) throw new Error(`Failed to load user names: ${error.message}`);
   const out: Record<string, string> = {};
-  for (const u of data ?? []) out[u.user_id] = u.name ?? u.email ?? "Unknown";
+  for (const u of data ?? []) out[u.user_id] = u.name ?? UNNAMED_USER;
   return out;
 }

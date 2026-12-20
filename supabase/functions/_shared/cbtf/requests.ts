@@ -8,12 +8,13 @@
  */
 import { normalizeUin } from "./matchReservation.ts";
 import { optEmail } from "./parse.ts";
-import type { CheckInVerificationMethod } from "./types.ts";
+import type { CheckInVerificationMethod, ManualVerificationReason } from "./types.ts";
 import { VERIFICATION_TOKEN_MAX_LENGTH } from "./verificationToken.ts";
 
 export type Validated<T> = { ok: true; value: T } | { ok: false; error: string };
 
 const METHODS: readonly CheckInVerificationMethod[] = ["card_tap", "manual_nuid", "manual_email"];
+const MANUAL_REASONS: readonly ManualVerificationReason[] = ["gov_photo_id", "digital_husky_card", "staff_override"];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 class Invalid extends Error {}
@@ -63,6 +64,16 @@ function method(v: unknown): CheckInVerificationMethod {
   return v as CheckInVerificationMethod;
 }
 
+function manualReason(v: unknown): ManualVerificationReason {
+  if (v === undefined || v === null || (typeof v === "string" && v.trim() === "")) {
+    fail("a manual lookup or check-in requires manual_verification_reason");
+  }
+  if (typeof v !== "string" || !(MANUAL_REASONS as readonly string[]).includes(v.trim())) {
+    fail(`manual_verification_reason must be one of ${MANUAL_REASONS.join(", ")}`);
+  }
+  return v.trim() as ManualVerificationReason;
+}
+
 function run<T>(f: () => T): Validated<T> {
   try {
     return { ok: true, value: f() };
@@ -76,8 +87,20 @@ function run<T>(f: () => T): Validated<T> {
 
 export type LookupRequest =
   | { testing_center_id: number; method: "card_tap"; card_serial: string; location_id?: string }
-  | { testing_center_id: number; method: "manual_nuid"; nuid: string; location_id?: string }
-  | { testing_center_id: number; method: "manual_email"; email: string; location_id?: string };
+  | {
+      testing_center_id: number;
+      method: "manual_nuid";
+      nuid: string;
+      manual_verification_reason: ManualVerificationReason;
+      location_id?: string;
+    }
+  | {
+      testing_center_id: number;
+      method: "manual_email";
+      email: string;
+      manual_verification_reason: ManualVerificationReason;
+      location_id?: string;
+    };
 
 export function validateLookupRequest(body: Record<string, unknown>): Validated<LookupRequest> {
   return run(() => {
@@ -90,11 +113,21 @@ export function validateLookupRequest(body: Record<string, unknown>): Validated<
         onlyKeys(body, ["testing_center_id", "method", "card_serial", "location_id"]);
         return { ...base, method: m, card_serial: text(body.card_serial, "card_serial", 256, { required: true })! };
       case "manual_nuid":
-        onlyKeys(body, ["testing_center_id", "method", "nuid", "location_id"]);
-        return { ...base, method: m, nuid: nuid(body.nuid, "nuid") };
+        onlyKeys(body, ["testing_center_id", "method", "nuid", "manual_verification_reason", "location_id"]);
+        return {
+          ...base,
+          method: m,
+          nuid: nuid(body.nuid, "nuid"),
+          manual_verification_reason: manualReason(body.manual_verification_reason)
+        };
       case "manual_email":
-        onlyKeys(body, ["testing_center_id", "method", "email", "location_id"]);
-        return { ...base, method: m, email: email(body.email, "email") };
+        onlyKeys(body, ["testing_center_id", "method", "email", "manual_verification_reason", "location_id"]);
+        return {
+          ...base,
+          method: m,
+          email: email(body.email, "email"),
+          manual_verification_reason: manualReason(body.manual_verification_reason)
+        };
     }
   });
 }
@@ -114,7 +147,7 @@ export type CheckInRequest = {
   client_request_id: string;
   verification_token: string;
   location_id?: string;
-  manual_verification_reason?: string;
+  manual_verification_reason?: ManualVerificationReason;
   proctor_note?: string;
 };
 
@@ -136,9 +169,13 @@ export function validateCheckInRequest(body: Record<string, unknown>): Validated
     const verification_token = text(body.verification_token, "verification_token", VERIFICATION_TOKEN_MAX_LENGTH, {
       required: true
     })!;
-    const manual_verification_reason = text(body.manual_verification_reason, "manual_verification_reason", 200);
-    if (m !== "card_tap" && !manual_verification_reason) {
-      fail("manual check-in requires manual_verification_reason");
+    let manual_verification_reason: ManualVerificationReason | undefined;
+    if (m === "card_tap") {
+      if (body.manual_verification_reason !== undefined && body.manual_verification_reason !== null) {
+        fail("a card check-in takes no manual_verification_reason");
+      }
+    } else {
+      manual_verification_reason = manualReason(body.manual_verification_reason);
     }
     const location_id = text(body.location_id, "location_id", 128);
     const proctor_note = text(body.proctor_note, "proctor_note", 500);

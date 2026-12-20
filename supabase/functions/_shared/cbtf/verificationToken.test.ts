@@ -23,6 +23,7 @@ const CLAIMS: Omit<VerificationClaims, "v" | "exp"> = {
   location_id: "loc_wvh_102",
   method: "card_tap",
   card_fingerprint: "fp_0123456789ab",
+  manual_verification_reason: null,
   student_sis_user_id: 1234567,
   student_uid: "husky.j@northeastern.edu",
   student_display_name: "Janie Husky",
@@ -37,7 +38,8 @@ const EXPECT: VerificationExpectation = {
   actor_user_id: CLAIMS.actor_user_id,
   prairietest_reservation_id: "res_991823",
   method: "card_tap",
-  location_id: "loc_wvh_102"
+  location_id: "loc_wvh_102",
+  manual_verification_reason: null
 };
 
 const mint = (overrides: Partial<typeof CLAIMS> = {}, now = NOW) =>
@@ -137,8 +139,10 @@ Deno.test("a correctly signed payload with the wrong shape is malformed", async 
 
 Deno.test("without EDGE_FUNCTION_SECRET, minting and verifying fail closed", async () => {
   const saved = Deno.env.get("EDGE_FUNCTION_SECRET");
+  const savedCbtf = Deno.env.get("CBTF_TOKEN_HMAC_SECRET");
   try {
     Deno.env.delete("EDGE_FUNCTION_SECRET");
+    Deno.env.delete("CBTF_TOKEN_HMAC_SECRET");
     await assertRejects(() => mintVerificationToken(CLAIMS), VerificationTokenConfigError);
     await assertRejects(() => verifyVerificationToken("a.b", EXPECT), VerificationTokenConfigError);
     Deno.env.set("EDGE_FUNCTION_SECRET", SECRET);
@@ -147,5 +151,53 @@ Deno.test("without EDGE_FUNCTION_SECRET, minting and verifying fail closed", asy
   } finally {
     if (saved === undefined) Deno.env.delete("EDGE_FUNCTION_SECRET");
     else Deno.env.set("EDGE_FUNCTION_SECRET", saved);
+    if (savedCbtf !== undefined) Deno.env.set("CBTF_TOKEN_HMAC_SECRET", savedCbtf);
+  }
+});
+
+Deno.test("a manual token binds the verification reason", async () => {
+  const manual = { method: "manual_nuid" as const, card_fingerprint: null };
+  const token = await mint({ ...manual, manual_verification_reason: "gov_photo_id" });
+  const r = await verify(token, { method: "manual_nuid", manual_verification_reason: "gov_photo_id" });
+  assert(r.ok);
+  assertEquals(r.ok && r.claims.manual_verification_reason, "gov_photo_id");
+  assertEquals(await verify(token, { method: "manual_nuid", manual_verification_reason: "staff_override" }), {
+    ok: false,
+    reason: "wrong_verification_reason"
+  });
+  assertEquals(await verify(token, { method: "manual_nuid", manual_verification_reason: null }), {
+    ok: false,
+    reason: "wrong_verification_reason"
+  });
+  // A card-tap token has no reason, so a reason sent with its check-in is refused.
+  assertEquals(await verify(await mint(), { manual_verification_reason: "gov_photo_id" }), {
+    ok: false,
+    reason: "wrong_verification_reason"
+  });
+  // An unknown reason in a correctly signed payload is malformed.
+  const bad = await mint({ ...manual, manual_verification_reason: "trust_me" as never });
+  assertEquals(await verify(bad, { method: "manual_nuid" }), { ok: false, reason: "malformed" });
+});
+
+Deno.test("CBTF_TOKEN_HMAC_SECRET is preferred over EDGE_FUNCTION_SECRET", async () => {
+  const saved = Object.fromEntries(["CBTF_TOKEN_HMAC_SECRET", "EDGE_FUNCTION_SECRET"].map((k) => [k, Deno.env.get(k)]));
+  try {
+    Deno.env.set("EDGE_FUNCTION_SECRET", "edge-secret");
+    Deno.env.set("CBTF_TOKEN_HMAC_SECRET", "cbtf-secret");
+    const token = await mintVerificationToken(CLAIMS, { now: NOW });
+    assert((await verifyVerificationToken(token, EXPECT, { now: NOW, secret: "cbtf-secret" })).ok);
+    assertEquals(await verifyVerificationToken(token, EXPECT, { now: NOW, secret: "edge-secret" }), {
+      ok: false,
+      reason: "bad_signature"
+    });
+    // Unset: falls back to EDGE_FUNCTION_SECRET.
+    Deno.env.delete("CBTF_TOKEN_HMAC_SECRET");
+    const fallback = await mintVerificationToken(CLAIMS, { now: NOW });
+    assert((await verifyVerificationToken(fallback, EXPECT, { now: NOW, secret: "edge-secret" })).ok);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) Deno.env.delete(k);
+      else Deno.env.set(k, v);
+    }
   }
 });

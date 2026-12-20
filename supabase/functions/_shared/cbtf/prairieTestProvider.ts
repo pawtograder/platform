@@ -9,12 +9,24 @@
  *   "fake" -> FakePrairieTestProvider: fixture reservations for the FakeKhouryCardProvider students,
  *             with check-in state read back from `proctor_check_in_events`.
  *
+ * Every base URL (the override and each center's) must name a host on the PrairieTest allowlist
+ * (`us.prairietest.com`, `ca.prairietest.com`, plus `PRAIRIETEST_ALLOWED_HOSTS`; loopback only with
+ * `E2E_ENABLE=true`), checked before a request carries the token or a student identifier.
+ *
  * An outage, timeout, or credential failure is thrown as `UpstreamError`. A refusal PrairieTest
  * answers with (404/409/422) is returned as `{ ok: false }`.
  */
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import type { Database } from "../SupabaseTypes.d.ts";
-import { type FetchFn, UpstreamError, type UpstreamResponse, upstreamFetch, validateUpstreamBaseUrl } from "./http.ts";
+import {
+  type FetchFn,
+  PRAIRIETEST_MAX_RESPONSE_BYTES,
+  prairieTestAllowedHosts,
+  UpstreamError,
+  type UpstreamResponse,
+  upstreamFetch,
+  validateUpstreamBaseUrl
+} from "./http.ts";
 import { normalizeUid, normalizeUin } from "./matchReservation.ts";
 import { resolveCbtfProviderKind } from "./providerKind.ts";
 import {
@@ -132,6 +144,10 @@ export type HttpPrairieTestProviderOptions = {
   fetchFn?: FetchFn;
   /** Allow `http://localhost` / `http://127.0.0.1`. Defaults to `E2E_ENABLE === "true"`. */
   allowLoopbackHttp?: boolean;
+  /** Hosts a base URL may name. Defaults to `prairieTestAllowedHosts()` (read once, here). */
+  allowedHosts?: ReadonlySet<string>;
+  /** Cap on a 2xx response body. Defaults to `PRAIRIETEST_MAX_RESPONSE_BYTES`. */
+  maxResponseBytes?: number;
 };
 
 export class HttpPrairieTestProvider implements PrairieTestProvider {
@@ -143,12 +159,16 @@ export class HttpPrairieTestProvider implements PrairieTestProvider {
   private readonly retryDelayMs: number;
   private readonly fetchFn: FetchFn;
   private readonly allowLoopbackHttp: boolean | undefined;
+  private readonly allowedHosts: ReadonlySet<string>;
+  private readonly maxResponseBytes: number;
 
-  /** Throws a `config` `UpstreamError` for an invalid `baseUrlOverride`. */
+  /** Throws a `config` `UpstreamError` for an invalid or unlisted `baseUrlOverride`. */
   constructor(opts: HttpPrairieTestProviderOptions = {}) {
     this.allowLoopbackHttp = opts.allowLoopbackHttp;
+    this.allowedHosts = opts.allowedHosts ?? prairieTestAllowedHosts();
+    this.maxResponseBytes = opts.maxResponseBytes ?? PRAIRIETEST_MAX_RESPONSE_BYTES;
     this.baseUrlOverride = opts.baseUrlOverride
-      ? validateUpstreamBaseUrl("prairietest", opts.baseUrlOverride, this.loopbackOption())
+      ? validateUpstreamBaseUrl("prairietest", opts.baseUrlOverride, this.urlOptions())
       : null;
     this.getSecret = opts.getSecret ?? ((name) => Deno.env.get(name));
     this.lookupTimeoutMs = opts.lookupTimeoutMs ?? 5000;
@@ -171,15 +191,16 @@ export class HttpPrairieTestProvider implements PrairieTestProvider {
     return token;
   }
 
-  private loopbackOption() {
-    return this.allowLoopbackHttp === undefined ? undefined : { allowLoopbackHttp: this.allowLoopbackHttp };
+  private urlOptions() {
+    return this.allowLoopbackHttp === undefined
+      ? { allowedHosts: this.allowedHosts }
+      : { allowLoopbackHttp: this.allowLoopbackHttp, allowedHosts: this.allowedHosts };
   }
 
   /** Validated on every request: a center's base URL is data, and a bad one must fail closed. */
   private centerUrl(center: PrairieTestCenter): string {
     const base =
-      this.baseUrlOverride ??
-      validateUpstreamBaseUrl("prairietest", center.prairietest_base_url, this.loopbackOption());
+      this.baseUrlOverride ?? validateUpstreamBaseUrl("prairietest", center.prairietest_base_url, this.urlOptions());
     return `${base}/pt/api/v1/centers/${encodeURIComponent(center.prairietest_center_id)}`;
   }
 
@@ -202,7 +223,8 @@ export class HttpPrairieTestProvider implements PrairieTestProvider {
       timeoutMs: this.lookupTimeoutMs,
       retries: this.retries,
       retryDelayMs: this.retryDelayMs,
-      fetchFn: this.fetchFn
+      fetchFn: this.fetchFn,
+      maxResponseBytes: this.maxResponseBytes
     });
     if (res.status === 429) throw new UpstreamError("prairietest", "rate_limited", res.status);
     if (res.status !== 200) throw new UpstreamError("prairietest", "bad_response", res.status);
@@ -229,7 +251,8 @@ export class HttpPrairieTestProvider implements PrairieTestProvider {
       // Safe to retry: PrairieTest dedupes on the Idempotency-Key.
       retries: this.retries,
       retryDelayMs: this.retryDelayMs,
-      fetchFn: this.fetchFn
+      fetchFn: this.fetchFn,
+      maxResponseBytes: this.maxResponseBytes
     });
   }
 

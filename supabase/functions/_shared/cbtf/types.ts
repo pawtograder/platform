@@ -152,6 +152,12 @@ export type TestingCenterConfig = {
 
 export type CheckInVerificationMethod = "card_tap" | "manual_nuid" | "manual_email";
 
+/**
+ * How the proctor verified a student's identity without a card tap: a government photo ID, the
+ * student's digital Husky Card, or a staff override. Required on manual lookups and check-ins.
+ */
+export type ManualVerificationReason = "gov_photo_id" | "digital_husky_card" | "staff_override";
+
 // --- Reservation matching -----------------------------------------------------------------------
 
 export const RESERVATION_CLASSIFICATIONS = [

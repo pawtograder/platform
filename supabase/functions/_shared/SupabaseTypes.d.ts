@@ -7960,7 +7960,9 @@ export type Database = {
       proctor_check_in_events: {
         Row: {
           action: Database["public"]["Enums"]["proctor_check_in_action"];
-          actor_user_id: string;
+          actor_email_snapshot: Pii<"email", string> | null;
+          actor_name_snapshot: Pii<"name", string> | null;
+          actor_user_id: string | null;
           assigned_seat: string | null;
           card_fingerprint: Pii<"handle", string> | null;
           course_short_name: string | null;
@@ -7984,7 +7986,9 @@ export type Database = {
         };
         Insert: {
           action: Database["public"]["Enums"]["proctor_check_in_action"];
-          actor_user_id: string;
+          actor_email_snapshot?: string | null;
+          actor_name_snapshot?: string | null;
+          actor_user_id?: string | null;
           assigned_seat?: string | null;
           card_fingerprint?: string | null;
           course_short_name?: string | null;
@@ -8008,7 +8012,9 @@ export type Database = {
         };
         Update: {
           action?: Database["public"]["Enums"]["proctor_check_in_action"];
-          actor_user_id?: string;
+          actor_email_snapshot?: string | null;
+          actor_name_snapshot?: string | null;
+          actor_user_id?: string | null;
           assigned_seat?: string | null;
           card_fingerprint?: string | null;
           course_short_name?: string | null;
@@ -8040,6 +8046,85 @@ export type Database = {
           },
           {
             foreignKeyName: "proctor_check_in_events_testing_center_id_fkey";
+            columns: ["testing_center_id"];
+            isOneToOne: false;
+            referencedRelation: "testing_centers";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
+      proctor_rate_limits: {
+        Row: {
+          actor_user_id: string;
+          endpoint: string;
+          request_count: number;
+          window_start: string;
+        };
+        Insert: {
+          actor_user_id: string;
+          endpoint: string;
+          request_count?: number;
+          window_start: string;
+        };
+        Update: {
+          actor_user_id?: string;
+          endpoint?: string;
+          request_count?: number;
+          window_start?: string;
+        };
+        Relationships: [];
+      };
+      proctor_staff_lookup_events: {
+        Row: {
+          actor_email_snapshot: Pii<"email", string> | null;
+          actor_name_snapshot: Pii<"name", string> | null;
+          actor_user_id: string | null;
+          created_at: string;
+          id: number;
+          matched_user_id: string | null;
+          outcome: string;
+          query_kind: string;
+          testing_center_id: number;
+        };
+        Insert: {
+          actor_email_snapshot?: string | null;
+          actor_name_snapshot?: string | null;
+          actor_user_id?: string | null;
+          created_at?: string;
+          id?: number;
+          matched_user_id?: string | null;
+          outcome: string;
+          query_kind: string;
+          testing_center_id: number;
+        };
+        Update: {
+          actor_email_snapshot?: string | null;
+          actor_name_snapshot?: string | null;
+          actor_user_id?: string | null;
+          created_at?: string;
+          id?: number;
+          matched_user_id?: string | null;
+          outcome?: string;
+          query_kind?: string;
+          testing_center_id?: number;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "proctor_staff_lookup_events_actor_user_id_fkey";
+            columns: ["actor_user_id"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          },
+          {
+            foreignKeyName: "proctor_staff_lookup_events_matched_user_id_fkey";
+            columns: ["matched_user_id"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          },
+          {
+            foreignKeyName: "proctor_staff_lookup_events_testing_center_id_fkey";
             columns: ["testing_center_id"];
             isOneToOne: false;
             referencedRelation: "testing_centers";
@@ -14344,6 +14429,15 @@ export type Database = {
         Args: { p_assignment_id: number };
         Returns: number;
       };
+      consume_proctor_rate_limit: {
+        Args: {
+          p_actor_user_id: string;
+          p_endpoint: string;
+          p_limit: number;
+          p_window_seconds?: number;
+        };
+        Returns: boolean;
+      };
       convert_gradebook_column_missing_to_zero: {
         Args: { p_column_id: number };
         Returns: number;
@@ -16811,7 +16905,7 @@ export type Database = {
       location_type: "remote" | "in_person" | "hybrid";
       moderation_action_type: "warning" | "temporary_ban" | "permanent_ban";
       pr_identification_mode: "base_branch" | "branch_convention" | "manual";
-      proctor_check_in_action: "check_in" | "undo_check_in" | "lookup_rejected";
+      proctor_check_in_action: "check_in" | "undo_check_in" | "lookup_ok" | "lookup_rejected";
       proctor_check_in_method: "card_tap" | "manual_nuid" | "manual_email";
       regrade_status: "draft" | "opened" | "resolved" | "escalated" | "closed";
       repo_analytics_fetch_status: "idle" | "fetching" | "completed" | "error";
@@ -17028,7 +17122,7 @@ export const Constants = {
       location_type: ["remote", "in_person", "hybrid"],
       moderation_action_type: ["warning", "temporary_ban", "permanent_ban"],
       pr_identification_mode: ["base_branch", "branch_convention", "manual"],
-      proctor_check_in_action: ["check_in", "undo_check_in", "lookup_rejected"],
+      proctor_check_in_action: ["check_in", "undo_check_in", "lookup_ok", "lookup_rejected"],
       proctor_check_in_method: ["card_tap", "manual_nuid", "manual_email"],
       regrade_status: ["draft", "opened", "resolved", "escalated", "closed"],
       repo_analytics_fetch_status: ["idle", "fetching", "completed", "error"],

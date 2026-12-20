@@ -13,9 +13,13 @@
  *
  * The direct edge-function checks at the end cover the request front door (JWT before body, a
  * 64 KB body cap) and the signed `verification_token` that proctor-check-in requires.
+ *
+ * Every lookup writes a `lookup_ok` / `lookup_rejected` audit row, so assertions about check-ins
+ * filter on `action`.
  */
 import { expect, test } from "../global-setup";
 import type { Locator, Page } from "@playwright/test";
+import type { Database } from "@/utils/supabase/SupabaseTypes";
 import {
   createClass,
   createUsersInClass,
@@ -51,9 +55,14 @@ const PROCTOR_B_NAME = `Proctor Bravo ${RUN}`;
 /** Centers created in beforeAll (service role); the RBAC test creates its own through the UI. */
 let deskCenterId: number;
 let syncCenterId: number;
+/** Same serial within 60 s is a double tap, so a repeat tap here is stripped but not looked up. */
+let typingCenterId: number;
 const createdCenterIds: number[] = [];
 
-async function createCenter(label: string): Promise<number> {
+async function createCenter(
+  label: string,
+  extra: Partial<Database["public"]["Tables"]["testing_centers"]["Insert"]> = {}
+): Promise<number> {
   const { data, error } = await supabase
     .from("testing_centers")
     .insert({
@@ -63,7 +72,8 @@ async function createCenter(label: string): Promise<number> {
       time_zone: "America/New_York",
       locations_config: LOCATIONS,
       // Long enough that the photo never clears mid-test.
-      photo_idle_clear_seconds: 600
+      photo_idle_clear_seconds: 600,
+      ...extra
     })
     .select("id")
     .single();
@@ -99,13 +109,44 @@ function toast(page: Page, title: string) {
   return page.locator('[data-scope="toast"][data-part="root"]').filter({ hasText: title });
 }
 
-/** Fill a controlled input, retrying until React has hydrated and the value sticks. */
+/** True once React has hydrated `locator`'s element (it then carries React's props key). */
+async function waitForHydrated(locator: Locator) {
+  await expect
+    .poll(() => locator.evaluate((el) => Object.keys(el).some((k) => k.startsWith("__reactProps$"))), {
+      timeout: 20_000
+    })
+    .toBe(true);
+}
+
+/**
+ * Fill a controlled input so React's onChange always fires. A fill before hydration only sets the
+ * DOM value, and WebKit fires no input event when a later fill sets the same value again, which
+ * left React state empty. So wait for hydration, then clear and fill on every attempt.
+ */
 async function fillControlled(input: Locator, value: string, enabledAfter?: Locator) {
+  await waitForHydrated(input);
   await expect(async () => {
+    await input.fill("");
     await input.fill(value);
     await expect(input).toHaveValue(value, { timeout: 1_000 });
     if (enabledAfter) await expect(enabledAfter).toBeEnabled({ timeout: 1_000 });
   }).toPass({ timeout: 20_000 });
+}
+
+/** Click a button that opens `opened`, retrying until the click lands on a hydrated button. */
+async function clickUntil(button: Locator, opened: Locator) {
+  await waitForHydrated(button);
+  await expect(async () => {
+    if (!(await opened.isVisible())) await button.click({ timeout: 2_000 });
+    await expect(opened).toBeVisible({ timeout: 2_000 });
+  }).toPass({ timeout: 20_000 });
+}
+
+/** Manual Lookup: the verification reason comes first, then the NUID or email. */
+async function manualLookup(page: Page, query: string, reason = "gov_photo_id") {
+  await page.getByTestId("cbtf-manual-reason").selectOption(reason);
+  await fillControlled(page.getByTestId("cbtf-manual-input"), query, page.getByRole("button", { name: "Look up" }));
+  await page.getByRole("button", { name: "Look up" }).click();
 }
 
 function verificationCard(page: Page) {
@@ -115,6 +156,10 @@ function verificationCard(page: Page) {
 async function cancelCard(page: Page) {
   await page.getByTestId("cbtf-cancel").click();
   await expect(verificationCard(page)).toHaveCount(0);
+}
+
+async function lookupEvents(centerId: number) {
+  return (await checkInEvents(centerId)).filter((e) => e.action === "lookup_ok" || e.action === "lookup_rejected");
 }
 
 async function checkInEvents(centerId: number) {
@@ -159,7 +204,19 @@ test.beforeAll(async () => {
 
   deskCenterId = await createCenter("desk");
   syncCenterId = await createCenter("sync");
-  for (const id of [deskCenterId, syncCenterId]) {
+  typingCenterId = await createCenter("typing", {
+    hid_config: {
+      version: 1,
+      min_length: 6,
+      max_length: 64,
+      max_inter_key_ms: 50,
+      terminator: "Enter",
+      strip_prefix: "",
+      strip_suffix: "",
+      debounce_ms: 60_000
+    }
+  });
+  for (const id of [deskCenterId, syncCenterId, typingCenterId]) {
     await addStaff(id, proctorA, "proctor");
     await addStaff(id, proctorB, "proctor");
   }
@@ -193,7 +250,7 @@ test("RBAC and admin/settings CRUD", async ({ page, browser }) => {
   // --- platform admin creates the center and its first staff ---------------------------------
   await loginAsUser(page, platformAdmin, undefined, true, { navigateTo: "/admin/testing-centers" });
   await expect(page.getByRole("heading", { name: "Testing Centers" })).toBeVisible();
-  await page.getByRole("button", { name: "New testing center" }).click();
+  await clickUntil(page.getByRole("button", { name: "New testing center" }), page.getByLabel("Name", { exact: true }));
   await fillControlled(page.getByLabel("Name", { exact: true }), name);
   await fillControlled(page.getByLabel("Slug", { exact: true }), slug);
   await fillControlled(page.getByLabel("PrairieTest center ID", { exact: true }), `e2e-pt-ui-${RUN}`);
@@ -366,6 +423,18 @@ test("split-screen focus banner and card-tap check-in happy path (640x900)", asy
   const confirm = page.getByTestId("cbtf-confirm-check-in");
   await expect(confirm).toBeEnabled();
 
+  // The lookup itself is audited, with the proctor's name snapshotted at write time.
+  await expect
+    .poll(async () =>
+      (await lookupEvents(deskCenterId)).map(
+        (e) => `${e.action}:${e.outcome}:${e.method}:${e.student_sis_user_id}:${e.actor_name_snapshot}`
+      )
+    )
+    .toContain(`lookup_ok:success:card_tap:1234567:${PROCTOR_A_NAME}`);
+  const lookupRow = (await lookupEvents(deskCenterId)).find((e) => e.action === "lookup_ok")!;
+  expect(lookupRow.actor_user_id).toBe(proctorA.user_id);
+  expect(JSON.stringify(lookupRow)).not.toContain("CARD-ACTIVE-001");
+
   // The reader's trailing Enter, a stray Enter, and an immediate duplicate tap never check in.
   await page.keyboard.press("Enter");
   await tapCard(page, "CARD-ACTIVE-001");
@@ -393,6 +462,7 @@ test("split-screen focus banner and card-tap check-in happy path (640x900)", asy
   const checkIn = events.find((e) => e.action === "check_in" && e.outcome === "success");
   expect(checkIn).toBeDefined();
   expect(checkIn!.actor_user_id).toBe(proctorA.user_id);
+  expect(checkIn!.actor_name_snapshot).toBe(PROCTOR_A_NAME);
   expect(checkIn!.method).toBe("card_tap");
   expect(checkIn!.prairietest_reservation_id).toBe("fake_res_active_001");
   expect(checkIn!.assigned_seat).toBe("B-14");
@@ -485,12 +555,18 @@ test("edge cases: paper, minimal reply, wrong room, mismatch, physical ID, manua
   await tapCard(page, "CARD-UNKNOWN-999");
   await expect(page.getByTestId("cbtf-khoury-status")).toContainText("Card not recognized");
   await expect(page.getByTestId("cbtf-student-photo")).toHaveCount(0);
+  await expect
+    .poll(async () => (await lookupEvents(deskCenterId)).map((e) => `${e.action}:${e.outcome_code}`))
+    .toContain("lookup_rejected:card_not_found");
   await page.getByTestId("cbtf-manual-toggle").click();
+  // Look up stays disabled until the proctor says how they verified identity.
   await fillControlled(page.getByTestId("cbtf-manual-input"), "001234573");
-  await page.getByRole("button", { name: "Look up" }).click();
+  await expect(page.getByRole("button", { name: "Look up" })).toBeDisabled();
+  await manualLookup(page, "001234573");
   await expect(page.getByTestId("cbtf-student-name")).toHaveText("Ian Inactive");
-  await expect(confirm).toBeDisabled();
-  await page.getByLabel("Manual verification reason").selectOption("gov_photo_id");
+  // The reason chosen before the lookup is shown read-only, so Confirm needs nothing more (the
+  // photo is on file; a manual lookup carries no card status).
+  await expect(page.getByTestId("cbtf-manual-reason-badge")).toContainText("Government photo ID");
   await expect(confirm).toBeEnabled();
   await confirm.click();
   await expect(confirmation).toContainText("Ian Inactive");
@@ -571,7 +647,9 @@ test("multi-proctor realtime sync and audit page", async ({ page, browser }) => 
     const table = page.getByTestId("cbtf-audit-table");
     await expect(table).toBeVisible();
     const bodyRows = table.locator("tbody tr");
-    await expect(bodyRows).toHaveCount(2);
+    // A's lookup, A's check-in, B's undo.
+    await expect(bodyRows).toHaveCount(3);
+    await expect(bodyRows.filter({ hasText: "Lookup" })).toContainText(PROCTOR_A_NAME);
     await expect(bodyRows.filter({ hasText: "Undo check-in" })).toContainText(PROCTOR_B_NAME);
     await expect(bodyRows.filter({ hasText: "Check-in" }).filter({ hasText: "B-14" })).toContainText(PROCTOR_A_NAME);
     await expect(table).toContainText("Janie Husky");
@@ -579,11 +657,14 @@ test("multi-proctor realtime sync and audit page", async ({ page, browser }) => 
     await page.getByLabel("Action").selectOption("undo_check_in");
     await expect(bodyRows).toHaveCount(1);
     await expect(bodyRows.first()).toContainText("Undo check-in");
+    await page.getByLabel("Action").selectOption("lookup_ok");
+    await expect(bodyRows).toHaveCount(1);
+    await expect(bodyRows.first()).toContainText(PROCTOR_A_NAME);
     await page.getByLabel("Action").selectOption("");
     await page.getByLabel("Method").selectOption("manual_email");
     await expect(page.getByText("No events match these filters.")).toBeVisible();
     await page.getByLabel("Method").selectOption("card_tap");
-    await expect(bodyRows).toHaveCount(2);
+    await expect(bodyRows).toHaveCount(3);
     await page.getByLabel("Outcome").selectOption("rejected");
     await expect(page.getByText("No events match these filters.")).toBeVisible();
   } finally {
@@ -715,16 +796,19 @@ test("edge functions authenticate before reading the body, and check-in requires
     const res = await checkIn(overrides, bearer);
     expect(res.status, label).toBe(status);
   }
-  // Nothing was checked in or logged by any of the refused calls.
-  expect(await checkInEvents(centerId)).toHaveLength(0);
+  // Nothing was checked in or logged by any of the refused calls; only the two lookups are audited
+  // (the wrong-room one still found a reservation, so it is a lookup_ok).
+  expect((await checkInEvents(centerId)).filter((e) => e.action === "check_in")).toHaveLength(0);
+  expect((await lookupEvents(centerId)).map((e) => e.action)).toEqual(["lookup_ok", "lookup_ok"]);
 
   // The genuine token works, and the audit row is the lookup's, not the browser's.
   const ok = await checkIn({});
   expect(ok.status).toBe(200);
   expect(ok.json.outcome).toBe("success");
-  const [row] = await checkInEvents(centerId);
+  const row = (await checkInEvents(centerId)).find((e) => e.action === "check_in");
   expect(row).toMatchObject({
     actor_user_id: proctorA.user_id,
+    actor_name_snapshot: PROCTOR_A_NAME,
     prairietest_reservation_id: "fake_res_active_001",
     student_sis_user_id: 1234567,
     student_uid: "husky.j@northeastern.edu",
@@ -732,6 +816,24 @@ test("edge functions authenticate before reading the body, and check-in requires
     course_short_name: "CS 2510",
     exam_name: "Midterm 2",
     card_fingerprint: lookup.json.card_fingerprint
+  });
+
+  // A student with no reservation here today: the photo is withheld, and the lookup is audited.
+  const noRes = await callFn(
+    "proctor-lookup-student",
+    JSON.stringify({ testing_center_id: centerId, method: "card_tap", card_serial: "CARD-NORES-011" }),
+    `Bearer ${tokenA}`
+  );
+  expect(noRes.status).toBe(200);
+  expect(noRes.json).toMatchObject({ photo_withheld_no_reservation: true, candidates: [] });
+  expect((noRes.json.student as { photo_data_url: unknown }).photo_data_url).toBeNull();
+  expect(JSON.stringify(noRes.json)).not.toContain(FAKE_PHOTO_PNG_BASE64);
+  const noResRow = (await lookupEvents(centerId)).find((e) => e.outcome_code === "no_reservation");
+  expect(noResRow).toMatchObject({
+    action: "lookup_rejected",
+    actor_user_id: proctorA.user_id,
+    actor_name_snapshot: PROCTOR_A_NAME,
+    student_sis_user_id: 1234577
   });
 });
 
@@ -742,12 +844,10 @@ test("Khoury outage: a manual NUID check-in still records who the student is", a
   await openDesk(page, centerId);
 
   await page.getByTestId("cbtf-manual-toggle").click();
-  await fillControlled(page.getByTestId("cbtf-manual-input"), "001234576");
-  await page.getByRole("button", { name: "Look up" }).click();
+  await manualLookup(page, "001234576");
   await expect(page.getByTestId("cbtf-khoury-status")).toContainText("Khoury Admin unreachable");
   await expect(page.getByTestId("cbtf-student-photo")).toHaveCount(0);
   const confirm = page.getByTestId("cbtf-confirm-check-in");
-  await page.getByLabel("Manual verification reason").selectOption("gov_photo_id");
   await page.getByTestId("cbtf-physical-id-checkbox").click();
   await expect(confirm).toBeEnabled();
   await confirm.click();
@@ -786,4 +886,66 @@ test("changing the room clears an open verification card", async ({ page }) => {
     toast(page, "Room changed — please re-tap card or re-run lookup for the selected room.").first()
   ).toBeAttached();
   await expect(page.getByTestId("cbtf-idle")).toBeVisible();
+});
+
+test("photo is withheld for a student with no exam at this center today", async ({ page }) => {
+  await loginAsUser(page, proctorA, undefined, true, { navigateTo: false });
+  await openDesk(page, deskCenterId);
+  await tapCard(page, "CARD-NORES-011");
+  await expect(page.getByTestId("cbtf-student-name")).toHaveText("Nico Noreservation");
+  await expect(page.getByTestId("cbtf-photo-withheld")).toHaveText(
+    "Photo withheld — no exam scheduled at this center today."
+  );
+  await expect(page.getByTestId("cbtf-student-photo")).toHaveCount(0);
+  await expect(page.getByTestId("cbtf-no-photo")).toHaveCount(0);
+  await expect(page.getByTestId("cbtf-no-reservation")).toBeVisible();
+  await expect(page.getByTestId("cbtf-confirm-check-in")).toBeDisabled();
+  await expect
+    .poll(async () =>
+      (await lookupEvents(deskCenterId))
+        .filter((e) => e.student_sis_user_id === 1234577)
+        .map((e) => `${e.action}:${e.outcome_code}:${e.actor_name_snapshot}`)
+    )
+    .toContain(`lookup_rejected:no_reservation:${PROCTOR_A_NAME}`);
+  await cancelCard(page);
+});
+
+test("a card tap into a focused text field is stripped from it and routed as a card scan", async ({ page }) => {
+  await loginAsUser(page, proctorA, undefined, true, { navigateTo: false });
+  await openDesk(page, typingCenterId);
+  const routedToast = () => toast(page, "Card tap detected while typing — routed as card scan");
+
+  // --- Manual Lookup input: the form never submits the serial as an NUID ------------------------
+  await page.getByTestId("cbtf-manual-toggle").click();
+  await page.getByTestId("cbtf-manual-reason").selectOption("gov_photo_id");
+  const manualInput = page.getByTestId("cbtf-manual-input");
+  await fillControlled(manualInput, "00123");
+  await manualInput.focus();
+  await tapCard(page, "CARD-PAPER-002");
+  await expect(page.getByTestId("cbtf-student-name")).toHaveText("Sam Paper");
+  // The proctor's half-typed NUID stays; the serial is gone.
+  await expect(manualInput).toHaveValue("00123");
+  await expect(routedToast().first()).toBeAttached();
+  await expect.poll(async () => (await lookupEvents(typingCenterId)).map((e) => e.method)).toEqual(["card_tap"]);
+
+  // --- Note textarea: a repeat tap (debounced) leaves the note exactly as typed -----------------
+  const note = page.getByLabel("Proctor note");
+  await fillControlled(note, "Used passport");
+  await note.focus();
+  await tapCard(page, "CARD-PAPER-002");
+  await expect(note).toHaveValue("Used passport");
+  await expect(page.getByTestId("cbtf-student-name")).toHaveText("Sam Paper");
+
+  // ...and a new card tapped from the note opens that student instead of being typed into it.
+  await tapCard(page, "CARD-MINIMAL-005");
+  await expect(page.getByTestId("cbtf-student-name")).toHaveText("Mina Minimal");
+  await expect(toast(page, "Replaced unconfirmed verification — unsaved note discarded").first()).toBeAttached();
+  await expect(page.getByLabel("Proctor note")).toHaveValue("");
+  const lookups = await lookupEvents(typingCenterId);
+  expect(lookups.map((e) => e.method)).toEqual(["card_tap", "card_tap"]);
+  for (const e of lookups) {
+    expect(e.proctor_note).toBeNull();
+    expect(JSON.stringify(e)).not.toContain("CARD-");
+  }
+  await cancelCard(page);
 });

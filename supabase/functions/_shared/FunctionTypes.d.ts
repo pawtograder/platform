@@ -787,10 +787,28 @@ export type ExamExtractTemplateResponse = {
 
 export type ProctorCheckInMethod = "card_tap" | "manual_nuid" | "manual_email";
 
+/**
+ * How the proctor verified identity without a card tap. Required on a manual lookup and bound into
+ * its verification tokens, so the check-in must send the same value.
+ */
+export type ProctorManualVerificationReason = "gov_photo_id" | "digital_husky_card" | "staff_override";
+
 export type ProctorLookupStudentRequest =
   | { testing_center_id: number; method: "card_tap"; card_serial: string; location_id?: string }
-  | { testing_center_id: number; method: "manual_nuid"; nuid: string; location_id?: string }
-  | { testing_center_id: number; method: "manual_email"; email: string; location_id?: string };
+  | {
+      testing_center_id: number;
+      method: "manual_nuid";
+      nuid: string;
+      manual_verification_reason: ProctorManualVerificationReason;
+      location_id?: string;
+    }
+  | {
+      testing_center_id: number;
+      method: "manual_email";
+      email: string;
+      manual_verification_reason: ProctorManualVerificationReason;
+      location_id?: string;
+    };
 
 export type ProctorCardStatus = "active" | "inactive" | "lost" | "expired" | "unknown";
 
@@ -806,7 +824,11 @@ export type ProctorStudent = {
   display_name: string;
   /** null when Khoury omitted it (a manual lookup). */
   card_status: ProctorCardStatus | null;
-  /** `data:image/...;base64,...`, or null. Hold only in component state; never cache or log it. */
+  /**
+   * `data:image/...;base64,...`, or null. Hold only in component state; never cache or log it.
+   * Withheld (null, with `photo_withheld_no_reservation` on the response) when PrairieTest answered
+   * and the student has no reservation at this center today.
+   */
   photo_data_url: string | null;
   /** Khoury sent a photo that failed validation, so none is shown. */
   photo_rejected: boolean;
@@ -871,9 +893,10 @@ export type ProctorReservationCandidate = {
   minutes_until_start: number;
   can_check_in: boolean;
   /**
-   * Signed by proctor-lookup-student for an `eligible_now` candidate (null for any other), and
-   * required by proctor-check-in. Binds the reservation, student, room filter, method and proctor;
-   * expires after 5 minutes. Opaque to the browser.
+   * Signed by proctor-lookup-student for an `eligible_now` candidate PrairieTest has not marked
+   * `can_check_in: false` (null for any other), and required by proctor-check-in. Binds the
+   * reservation, student, room filter, method, manual verification reason and proctor; expires
+   * after 5 minutes. Opaque to the browser.
    */
   verification_token: string | null;
 };
@@ -900,6 +923,11 @@ export type ProctorLookupStudentResponse = {
   prairietest_status: "ok" | "unavailable" | "skipped";
   prairietest_unavailable: boolean;
   candidates: ProctorReservationCandidate[];
+  /**
+   * PrairieTest answered and the student has no reservation at this center today, so the photo was
+   * withheld (`student.photo_data_url` is null).
+   */
+  photo_withheld_no_reservation: boolean;
   recommended_reservation_id: string | null;
   identity_mismatch: boolean;
   warnings: Array<{ code: ProctorLookupWarningCode; message: string }>;
@@ -912,8 +940,8 @@ export type ProctorCheckInRequest = {
   /** A UUID per confirm click; a retry reuses it, so PrairieTest does not assign a second seat. */
   client_request_id: string;
   location_id?: string;
-  /** Required for manual_nuid / manual_email. */
-  manual_verification_reason?: string;
+  /** Required for manual_nuid / manual_email, and must match the lookup's; omitted for card_tap. */
+  manual_verification_reason?: ProctorManualVerificationReason;
   proctor_note?: string;
   /**
    * The candidate's `verification_token` from proctor-lookup-student. The audit row's student and

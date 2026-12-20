@@ -57,6 +57,7 @@ function row(actor: string, outcome = "success") {
     student_uid: null,
     student_display_name: "Student",
     manual_verification_reason: null,
+    actor_name_snapshot: null,
     proctor_note: null,
     assigned_seat: null,
     is_paper_exam: false,
@@ -90,7 +91,13 @@ it("resolves unknown actors for the first page, Load more, and a filter change",
 
   render(
     <ChakraProvider value={defaultSystem}>
-      <CenterAuditLog centerId={3} centerName="WVH" timeZone="America/New_York" actorNames={{ [KNOWN]: "Al Known" }} />
+      <CenterAuditLog
+        centerId={3}
+        centerName="WVH"
+        timeZone="America/New_York"
+        actorNames={{ [KNOWN]: "Al Known" }}
+        fullHistory
+      />
     </ChakraProvider>
   );
 
@@ -121,9 +128,54 @@ it("does not call the action when every actor is already known", async () => {
   mockPages = [[row(KNOWN)]];
   render(
     <ChakraProvider value={defaultSystem}>
-      <CenterAuditLog centerId={3} centerName="WVH" timeZone="America/New_York" actorNames={{ [KNOWN]: "Al Known" }} />
+      <CenterAuditLog
+        centerId={3}
+        centerName="WVH"
+        timeZone="America/New_York"
+        actorNames={{ [KNOWN]: "Al Known" }}
+        fullHistory
+      />
     </ChakraProvider>
   );
   expect(await screen.findByText("Al Known")).toBeInTheDocument();
   expect(mockResolve).not.toHaveBeenCalled();
+});
+
+it("prefers the name snapshot, shows 'Former proctor' for a deleted actor, and skips both in resolution", async () => {
+  mockPages = [
+    [
+      { ...row(NEW_ON_PAGE_1), actor_name_snapshot: "Snap Shot" },
+      { ...row(KNOWN), actor_user_id: null, actor_name_snapshot: null }
+    ]
+  ];
+  render(
+    <ChakraProvider value={defaultSystem}>
+      <CenterAuditLog centerId={3} centerName="WVH" timeZone="America/New_York" actorNames={{}} fullHistory />
+    </ChakraProvider>
+  );
+  expect(await screen.findByText("Snap Shot")).toBeInTheDocument();
+  expect(screen.getByText("Former proctor")).toBeInTheDocument();
+  expect(mockResolve).not.toHaveBeenCalled();
+});
+
+it("offers lookups in the Action filter, and tells a plain proctor about the 24-hour window", async () => {
+  mockPages = [[]];
+  const { rerender } = render(
+    <ChakraProvider value={defaultSystem}>
+      <CenterAuditLog centerId={3} centerName="WVH" timeZone="America/New_York" actorNames={{}} fullHistory={false} />
+    </ChakraProvider>
+  );
+  const actionFilter = screen.getByRole("combobox", { name: "Action" });
+  expect(Array.from((actionFilter as HTMLSelectElement).options).map((o) => o.value)).toEqual(
+    expect.arrayContaining(["lookup_ok", "lookup_rejected"])
+  );
+  expect(screen.getByTestId("cbtf-audit-24h-notice")).toHaveTextContent(
+    "Showing the last 24 hours of center activity (center admins can view full history)."
+  );
+  rerender(
+    <ChakraProvider value={defaultSystem}>
+      <CenterAuditLog centerId={3} centerName="WVH" timeZone="America/New_York" actorNames={{}} fullHistory />
+    </ChakraProvider>
+  );
+  expect(screen.queryByTestId("cbtf-audit-24h-notice")).not.toBeInTheDocument();
 });

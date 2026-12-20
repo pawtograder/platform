@@ -10,17 +10,28 @@
  *
  * - `window_unfocused`: the browser window lost focus, usually because the proctor clicked into
  *   PrairieTest (Window 1). Taps go to that window, so the desk must say so loudly.
- * - `paused_input`: focus is in a text field (note, search). Keystrokes belong to that field.
+ * - `paused_input`: focus is in a text field (note, search). Typed keystrokes belong to that field.
  *   Escape blurs the field and re-arms. The dedicated scan input (`data-cbtf-scan-input="true"`)
  *   does not pause capture.
  * - `armed`: taps are captured.
  *
  * A burst is a run of printable keys, each within `max_inter_key_ms` of the previous, ended by
- * `terminator`. The terminator of a burst is always swallowed (`preventDefault` +
- * `stopPropagation`), valid or not, so a reader's trailing Enter never activates a focused button.
- * Slow typing never forms a burst. A serial identical to the previous one within `debounce_ms` is
- * dropped (a double tap). `lastScanAt` is set on every burst, including dropped ones, so callers
- * can ignore a stray Enter right after a tap.
+ * `terminator`. Bare modifier keydowns (Shift, CapsLock, ...) neither add to nor break a burst: a
+ * reader sends Shift before an uppercase hex digit or a `%`/`;`/`?` sentinel. Outside text fields,
+ * the terminator of a burst is always swallowed (`preventDefault` + `stopPropagation`), valid or
+ * not, so a reader's trailing Enter never activates a focused button. Slow typing never forms a
+ * burst. A serial identical to the previous one within `debounce_ms` is dropped (a double tap).
+ * `lastScanAt` is set on every burst, including dropped ones, so callers can ignore a stray Enter
+ * right after a tap.
+ *
+ * A tap while an `<input>` or `<textarea>` has focus types the serial into that field. When such a
+ * burst normalizes to a valid serial, its terminator is swallowed (no form submit, no newline), the
+ * burst's characters are removed from the field (through the native value setter plus an `input`
+ * event, so React state follows), and the serial goes to `onScan` with `{ fromTextField: true }`.
+ * Text typed before the tap stays. Human-speed typing in a field is never touched.
+ *
+ * Bursts are read through `KeyboardEvent.key`, which assumes the reader and the OS agree on the
+ * keyboard layout (US QWERTY on desk machines).
  *
  * Serials are passed to `onScan` and kept nowhere else. Nothing here logs them.
  */
@@ -74,11 +85,66 @@ function isPrintableKey(e: KeyboardEvent): boolean {
   return e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey;
 }
 
+/** Keys a reader may press on their own inside a burst (Shift for `A`-`F`, `%`, `?`). */
+const BARE_MODIFIER_KEYS = new Set(["Shift", "CapsLock", "Alt", "Control", "Meta", "AltGraph", "NumLock"]);
+
+type TypedField = HTMLInputElement | HTMLTextAreaElement;
+
+/** A focused `<input>`/`<textarea>` a reader would type into; null for select, contenteditable, etc. */
+function typedFieldOf(el: EventTarget | null): TypedField | null {
+  if (!isTextEntryElement(el)) return null;
+  const h = el as HTMLElement;
+  if (h.tagName === "TEXTAREA") return h as HTMLTextAreaElement;
+  if (h.tagName === "INPUT") return h as HTMLInputElement;
+  return null;
+}
+
+/**
+ * Remove `raw` (the burst just typed) from the field: at the caret if it sits right before it, or
+ * else from the end. Sets the value with the prototype setter and fires `input`, so a React
+ * controlled field updates its state.
+ */
+function stripBurstFromField(el: TypedField, raw: string) {
+  const value = el.value;
+  let caret: number | null = null;
+  try {
+    caret = el.selectionEnd;
+  } catch {
+    caret = null; // input types without a selection API
+  }
+  let start = -1;
+  let end = -1;
+  if (caret !== null && caret >= raw.length && value.slice(caret - raw.length, caret) === raw) {
+    start = caret - raw.length;
+    end = caret;
+  } else if (value.endsWith(raw)) {
+    start = value.length - raw.length;
+    end = value.length;
+  }
+  if (start < 0) return;
+  const next = value.slice(0, start) + value.slice(end);
+  const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+  if (setter) setter.call(el, next);
+  else el.value = next;
+  try {
+    el.setSelectionRange(start, start);
+  } catch {
+    // no selection API on this input type
+  }
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+export type HidScanInfo = {
+  /** The tap was typed into a focused text field and has been removed from it. */
+  fromTextField: boolean;
+};
+
 export type UseHidCardScannerOptions = {
   hidConfig: HidConfig;
   /** When false, nothing is captured; status is still tracked. */
   enabled: boolean;
-  onScan: (normalizedSerial: string) => void;
+  onScan: (normalizedSerial: string, info?: HidScanInfo) => void;
 };
 
 export type UseHidCardScannerResult = {
@@ -146,7 +212,11 @@ export function useHidCardScanner({ hidConfig, enabled, onScan }: UseHidCardScan
         return;
       }
       if (!enabledRef.current) return;
-      if (isTextEntryElement(e.target)) return;
+      // A reader holds Shift for uppercase hex and sentinels; that is part of the burst.
+      if (BARE_MODIFIER_KEYS.has(e.key)) return;
+      const field = typedFieldOf(e.target);
+      // Select and contenteditable keep their keystrokes; inputs and textareas are watched below.
+      if (!field && isTextEntryElement(e.target)) return;
       if (!windowFocusedRef.current) return;
 
       const config = configRef.current;
@@ -159,17 +229,22 @@ export function useHidCardScanner({ hidConfig, enabled, onScan }: UseHidCardScan
         // One character then Enter is a person pressing a key and Enter, not a reader.
         if (!fastEnough || buffered.length < 2) return;
 
+        const serial = normalizeScannedSerial(buffered, config);
+        // In a text field only a valid serial is taken; anything else is the field's own Enter.
+        if (field && serial === null) return;
+
         e.preventDefault();
         e.stopPropagation();
         lastScanAtRef.current = now;
         setLastScanAt(now);
+        if (field) stripBurstFromField(field, buffered);
 
-        const serial = normalizeScannedSerial(buffered, config);
         if (serial === null) return;
         const last = lastEmittedRef.current;
         if (last && last.serial === serial && now - last.at < config.debounce_ms) return;
         lastEmittedRef.current = { serial, at: now };
-        onScanRef.current(serial);
+        if (field) onScanRef.current(serial, { fromTextField: true });
+        else onScanRef.current(serial);
         return;
       }
 

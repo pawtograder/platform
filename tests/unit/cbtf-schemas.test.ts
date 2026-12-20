@@ -299,13 +299,19 @@ describe("proctor request schemas", () => {
       proctorLookupRequestSchema.parse({ testing_center_id: 1, method: "card_tap", card_serial: " 0014829301 " })
     ).toEqual({ testing_center_id: 1, method: "card_tap", card_serial: "0014829301" });
     expect(
-      proctorLookupRequestSchema.parse({ testing_center_id: 1, method: "manual_nuid", nuid: "123-456-7" })
-    ).toMatchObject({ nuid: "001234567" });
+      proctorLookupRequestSchema.parse({
+        testing_center_id: 1,
+        method: "manual_nuid",
+        nuid: "123-456-7",
+        manual_verification_reason: "gov_photo_id"
+      })
+    ).toMatchObject({ nuid: "001234567", manual_verification_reason: "gov_photo_id" });
     expect(
       proctorLookupRequestSchema.parse({
         testing_center_id: 1,
         method: "manual_email",
         email: "Husky.J@northeastern.edu",
+        manual_verification_reason: "digital_husky_card",
         location_id: "loc_wvh_102"
       })
     ).toMatchObject({ email: "husky.j@northeastern.edu", location_id: "loc_wvh_102" });
@@ -316,7 +322,23 @@ describe("proctor request schemas", () => {
     ["card serial on a manual lookup", { testing_center_id: 1, method: "manual_nuid", nuid: "1", card_serial: "x" }],
     ["unknown method", { testing_center_id: 1, method: "face_scan" }],
     ["non-positive center", { testing_center_id: 0, method: "card_tap", card_serial: "1" }],
-    ["bad email", { testing_center_id: 1, method: "manual_email", email: "nope" }]
+    [
+      "bad email",
+      { testing_center_id: 1, method: "manual_email", email: "nope", manual_verification_reason: "gov_photo_id" }
+    ],
+    ["manual NUID without reason", { testing_center_id: 1, method: "manual_nuid", nuid: "001234567" }],
+    [
+      "manual email without reason",
+      { testing_center_id: 1, method: "manual_email", email: "husky.j@northeastern.edu" }
+    ],
+    [
+      "unknown reason",
+      { testing_center_id: 1, method: "manual_nuid", nuid: "001234567", manual_verification_reason: "looked_honest" }
+    ],
+    [
+      "reason on a card tap",
+      { testing_center_id: 1, method: "card_tap", card_serial: "1", manual_verification_reason: "gov_photo_id" }
+    ]
   ])("rejects lookup: %s", (_label, value) => {
     expect(proctorLookupRequestSchema.safeParse(value).success).toBe(false);
   });
@@ -343,6 +365,8 @@ describe("proctor request schemas", () => {
 
   it.each([
     ["manual without reason", { ...checkIn, method: "manual_email" }],
+    ["manual with a free-text reason", { ...checkIn, method: "manual_email", manual_verification_reason: "trust me" }],
+    ["reason on a card check-in", { ...checkIn, manual_verification_reason: "gov_photo_id" }],
     ["non-uuid request id", { ...checkIn, client_request_id: "abc" }],
     ["note too long", { ...checkIn, proctor_note: "x".repeat(501) }],
     ["unknown field", { ...checkIn, card_serial: "0014829301" }],

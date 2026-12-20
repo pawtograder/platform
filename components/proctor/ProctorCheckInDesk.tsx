@@ -12,18 +12,33 @@
  * lookup response (photo included) is held in `session` state only.
  *
  * `activeSessionKeyRef` names the lookup on screen. A lookup or check-in that completes after a
- * newer tap, a cancel, or a room change only refreshes the feed; it never replaces what is shown.
+ * newer tap, a cancel, or a room change never replaces what is shown: it refreshes the feed and, for
+ * a check-in, opens a dismissible strip with that student's seat so the proctor still seats them.
+ *
+ * A manual lookup needs the verification reason before it runs: the reason is bound into the
+ * lookup's verification tokens, and the check-in sends the same value.
+ *
+ * Student PII on screen is cleared or hidden when the desk sits idle: the confirmation banner and the
+ * superseded strip after `photo_idle_clear_seconds`, and the Recent Check-Ins names and NUIDs after
+ * five minutes (or at once with Lock Screen) until the proctor unlocks.
  */
 import { resolveCenterActorNames } from "@/app/proctor/[center_id]/actions";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { Button } from "@/components/ui/button";
 import { toaster } from "@/components/ui/toaster";
-import { CBTF_SCAN_INPUT_ATTRIBUTE, useHidCardScanner, type HidScannerStatus } from "@/hooks/useHidCardScanner";
 import {
+  CBTF_SCAN_INPUT_ATTRIBUTE,
+  useHidCardScanner,
+  type HidScanInfo,
+  type HidScannerStatus
+} from "@/hooks/useHidCardScanner";
+import {
+  actorDisplayName,
   CHECK_IN_EVENT_COLUMNS,
   formatNuid,
   formatTimeInZone,
+  MANUAL_VERIFICATION_REASONS,
   manualReasonLabel,
   METHOD_LABELS,
   OUTCOME_COLORS,
@@ -32,6 +47,7 @@ import {
   startOfTodayInZone,
   undoableReservationIds,
   type CheckInEventListRow,
+  type ManualVerificationReason,
   type TestingCenterRow
 } from "@/lib/cbtf/display";
 import { RealtimeChannelManager } from "@/lib/RealtimeChannelManager";
@@ -57,7 +73,7 @@ import {
   Text,
   VStack
 } from "@chakra-ui/react";
-import { ExternalLink, Keyboard, RefreshCw } from "lucide-react";
+import { ExternalLink, Keyboard, Lock, RefreshCw, Unlock, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckInConfirmationBanner,
@@ -70,7 +86,16 @@ import { UndoCheckInButton, type UndoAttemptResult } from "./UndoCheckInButton";
 type Session =
   | { key: string; status: "loading" }
   | { key: string; status: "error"; message: string }
-  | { key: string; status: "ready"; lookup: ProctorLookupStudentResponse };
+  | {
+      key: string;
+      status: "ready";
+      lookup: ProctorLookupStudentResponse;
+      /** The reason chosen before a manual lookup; null for a card tap. */
+      manualReason: ManualVerificationReason | null;
+    };
+
+/** Idle time after which the Recent Check-Ins names and NUIDs are masked. */
+export const FEED_IDLE_LOCK_MS = 5 * 60 * 1000;
 
 const BANNER: Record<HidScannerStatus, { bg: string; color: string; text: string }> = {
   armed: { bg: "green.solid", color: "green.contrast", text: "CARD READER ARMED — Tap student ID card" },
@@ -118,6 +143,10 @@ export function ProctorCheckInDesk({
   const [confirmation, setConfirmation] = useState<CheckInConfirmation | null>(null);
   const [manualOpen, setManualOpen] = useState(false);
   const [manualQuery, setManualQuery] = useState("");
+  const [manualReason, setManualReason] = useState<ManualVerificationReason | "">("");
+  // A check-in that finished after the proctor moved on to the next student.
+  const [supersededCheckIn, setSupersededCheckIn] = useState<CheckInConfirmation | null>(null);
+  const [feedLocked, setFeedLocked] = useState(false);
   const [events, setEvents] = useState<CheckInEventListRow[]>(initialEvents);
   // Starts from the server render (center staff + today's actors). When an event arrives from someone
   // the page did not know about, such as a proctor added after load, `resolveCenterActorNames` fills
@@ -156,6 +185,7 @@ export function ProctorCheckInDesk({
   }, []);
 
   const runLookup = useCallback(async (request: ProctorLookupStudentRequest) => {
+    const reasonForSession = request.method === "card_tap" ? null : request.manual_verification_reason;
     if (unsavedNoteRef.current) {
       // The next tap replaces the open card; say so rather than silently dropping the note.
       unsavedNoteRef.current = false;
@@ -171,7 +201,7 @@ export function ProctorCheckInDesk({
     try {
       const lookup = await proctorLookupStudent(request, createClient());
       if (activeSessionKeyRef.current !== key) return; // a newer tap or a cancel won
-      setSession({ key, status: "ready", lookup });
+      setSession({ key, status: "ready", lookup, manualReason: reasonForSession });
     } catch (e) {
       if (activeSessionKeyRef.current !== key) return;
       setSession({ key, status: "error", message: getUserFacingErrorMessage(e) });
@@ -179,8 +209,11 @@ export function ProctorCheckInDesk({
   }, []);
 
   const onScan = useCallback(
-    (serial: string) => {
+    (serial: string, info?: HidScanInfo) => {
       if (scanInputRef.current) scanInputRef.current.value = "";
+      if (info?.fromTextField) {
+        toaster.create({ title: "Card tap detected while typing — routed as card scan", type: "info" });
+      }
       void runLookup({
         testing_center_id: center.id,
         method: "card_tap",
@@ -196,7 +229,15 @@ export function ProctorCheckInDesk({
   const submitManual = () => {
     const q = manualQuery.trim();
     if (!q) return;
-    const base = { testing_center_id: center.id, ...(locationId ? { location_id: locationId } : {}) };
+    if (!manualReason) {
+      toaster.create({ title: "Choose how you verified identity before looking up", type: "warning" });
+      return;
+    }
+    const base = {
+      testing_center_id: center.id,
+      manual_verification_reason: manualReason,
+      ...(locationId ? { location_id: locationId } : {})
+    };
     if (q.includes("@")) {
       void runLookup({ ...base, method: "manual_email", email: q.toLowerCase() });
     } else if (/^[\d\s-]{1,11}$/.test(q)) {
@@ -206,6 +247,7 @@ export function ProctorCheckInDesk({
       return;
     }
     setManualQuery("");
+    setManualReason("");
     (document.activeElement as HTMLElement | null)?.blur();
   };
 
@@ -239,6 +281,11 @@ export function ProctorCheckInDesk({
       if (e.key !== "Escape" || e.defaultPrevented) return;
       const t = e.target as HTMLElement | null;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")) return;
+      // Esc on an open dropdown closes it; it must not also drop what is on screen.
+      if (t?.tagName === "SELECT" || document.activeElement?.tagName === "SELECT") {
+        (document.activeElement as HTMLElement | null)?.blur();
+        return;
+      }
       clearSession();
       setConfirmation(null);
     };
@@ -264,8 +311,12 @@ export function ProctorCheckInDesk({
       const rows = (data ?? []) as CheckInEventListRow[];
       setEvents(rows);
       const unknown = rows
+        .filter((r) => !r.actor_name_snapshot)
         .map((r) => r.actor_user_id)
-        .filter((id) => id !== currentUserId && !(id in actorNamesRef.current) && !requestedNamesFor.current.has(id));
+        .filter(
+          (id): id is string =>
+            id !== null && id !== currentUserId && !(id in actorNamesRef.current) && !requestedNamesFor.current.has(id)
+        );
       const missing = [...new Set(unknown)];
       if (missing.length > 0) {
         missing.forEach((id) => requestedNamesFor.current.add(id));
@@ -355,6 +406,7 @@ export function ProctorCheckInDesk({
         if (res.outcome === "success") {
           toaster.create({ title: "Check-in undone", type: "success" });
           setConfirmation((c) => (c?.reservationId === reservationId ? null : c));
+          setSupersededCheckIn((c) => (c?.reservationId === reservationId ? null : c));
           scheduleRefetch();
           return "done";
         }
@@ -382,7 +434,9 @@ export function ProctorCheckInDesk({
       // Always: the feed shows every check-in, including one whose card has since been replaced.
       scheduleRefetch();
       if (activeSessionKeyRef.current !== originSessionKey) {
-        // Another student's card is open now; leave it alone.
+        // Another student's card is open now; leave it alone, but keep this student's seat on screen
+        // until dismissed (a toast is too easy to miss).
+        setSupersededCheckIn(c);
         toaster.create({
           title: `${c.alreadyCheckedIn ? "Already checked in" : "Checked in"}: ${c.studentName ?? "previous student"}`,
           description: c.seat ? `Seat ${c.seat}` : undefined,
@@ -415,6 +469,45 @@ export function ProctorCheckInDesk({
     },
     [clearSession, locationId]
   );
+
+  // --- idle privacy -----------------------------------------------------------------------------
+  // The verification card clears its own photo. The banners outside it hold a name and NUID too, so
+  // they clear on the same idle cadence; the feed is masked after FEED_IDLE_LOCK_MS.
+  const lastActivityRef = useRef(Date.now());
+  const hasBanner = confirmation !== null || supersededCheckIn !== null;
+  useEffect(() => {
+    const bump = () => {
+      lastActivityRef.current = Date.now();
+    };
+    window.addEventListener("pointerdown", bump);
+    window.addEventListener("keydown", bump, { capture: true });
+    window.addEventListener("wheel", bump, { passive: true });
+    return () => {
+      window.removeEventListener("pointerdown", bump);
+      window.removeEventListener("keydown", bump, { capture: true });
+      window.removeEventListener("wheel", bump);
+    };
+  }, []);
+  useEffect(() => {
+    // A new banner starts its own idle window.
+    if (hasBanner) lastActivityRef.current = Date.now();
+  }, [confirmation, supersededCheckIn, hasBanner]);
+  useEffect(() => {
+    const idleMs = center.photo_idle_clear_seconds * 1000;
+    const timer = setInterval(() => {
+      const idleFor = Date.now() - lastActivityRef.current;
+      if (idleFor >= idleMs) {
+        setConfirmation((c) => (c ? null : c));
+        setSupersededCheckIn((c) => (c ? null : c));
+      }
+      if (idleFor >= FEED_IDLE_LOCK_MS) setFeedLocked(true);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [center.photo_idle_clear_seconds]);
+  const unlockFeed = useCallback(() => {
+    lastActivityRef.current = Date.now();
+    setFeedLocked(false);
+  }, []);
 
   // --- render -----------------------------------------------------------------------------------
   const banner = BANNER[scanner.status];
@@ -497,9 +590,27 @@ export function ProctorCheckInDesk({
                   submitManual();
                 }}
               >
-                <HStack gap={2}>
+                <Flex gap={2} wrap="wrap">
+                  <NativeSelect.Root size="sm" width="auto" minW="220px">
+                    <NativeSelect.Field
+                      aria-label="Manual verification reason"
+                      data-testid="cbtf-manual-reason"
+                      value={manualReason}
+                      onChange={(e) => setManualReason(e.target.value as ManualVerificationReason | "")}
+                    >
+                      <option value="">How did you verify identity?</option>
+                      {MANUAL_VERIFICATION_REASONS.map((r) => (
+                        <option key={r.value} value={r.value}>
+                          {r.label}
+                        </option>
+                      ))}
+                    </NativeSelect.Field>
+                    <NativeSelect.Indicator />
+                  </NativeSelect.Root>
                   <Input
                     size="sm"
+                    flex="1"
+                    minW="200px"
                     aria-label="NUID or email"
                     placeholder="NUID or institutional email"
                     value={manualQuery}
@@ -507,10 +618,15 @@ export function ProctorCheckInDesk({
                     autoComplete="off"
                     data-testid="cbtf-manual-input"
                   />
-                  <Button size="sm" type="submit" disabled={!manualQuery.trim()}>
+                  <Button
+                    size="sm"
+                    type="submit"
+                    disabled={!manualQuery.trim() || !manualReason}
+                    title={manualReason ? undefined : "Choose how you verified identity first"}
+                  >
                     Look up
                   </Button>
-                </HStack>
+                </Flex>
               </form>
               <form
                 onSubmit={(e) => {
@@ -545,6 +661,9 @@ export function ProctorCheckInDesk({
       >
         <Card.Root>
           <Card.Body p={{ base: 3, md: 4 }}>
+            {supersededCheckIn && (
+              <SupersededCheckInBanner checkIn={supersededCheckIn} onDismiss={() => setSupersededCheckIn(null)} />
+            )}
             {confirmation && (
               <Box mb={session ? 3 : 0}>
                 <CheckInConfirmationBanner
@@ -578,6 +697,7 @@ export function ProctorCheckInDesk({
                 sessionKey={session.key}
                 center={deskCenter}
                 lookup={session.lookup}
+                manualReason={session.manualReason}
                 locationId={locationId || null}
                 isWithinScanGuard={scanner.isWithinScanGuard}
                 onClear={clearSession}
@@ -585,7 +705,7 @@ export function ProctorCheckInDesk({
                 onUnsavedNoteChange={onUnsavedNoteChange}
               />
             )}
-            {!session && !confirmation && (
+            {!session && !confirmation && !supersededCheckIn && (
               <VStack py={10} gap={2} color="fg.muted" data-testid="cbtf-idle">
                 <Text fontSize="xl" fontWeight="semibold">
                   Ready for next card tap
@@ -600,19 +720,41 @@ export function ProctorCheckInDesk({
           <Card.Header pb={0}>
             <Flex justify="space-between" align="center">
               <Card.Title fontSize="md">Recent Check-Ins (today)</Card.Title>
-              <Button
-                size="xs"
-                variant="ghost"
-                aria-label="Refresh recent check-ins"
-                onClick={() => void refetchEvents()}
-                loading={feedLoading}
-              >
-                <RefreshCw size={14} />
-              </Button>
+              <HStack gap={1}>
+                <Button
+                  size="xs"
+                  variant={feedLocked ? "solid" : "ghost"}
+                  onClick={() => (feedLocked ? unlockFeed() : setFeedLocked(true))}
+                  data-testid="cbtf-feed-lock-toggle"
+                  aria-pressed={feedLocked}
+                >
+                  {feedLocked ? <Unlock size={14} /> : <Lock size={14} />}
+                  {feedLocked ? "Unlock" : "Lock Screen"}
+                </Button>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  aria-label="Refresh recent check-ins"
+                  onClick={() => void refetchEvents()}
+                  loading={feedLoading}
+                >
+                  <RefreshCw size={14} />
+                </Button>
+              </HStack>
             </Flex>
           </Card.Header>
           <Card.Body p={{ base: 2, md: 3 }}>
-            {events.length === 0 ? (
+            {feedLocked ? (
+              <VStack py={6} gap={2} color="fg.muted" data-testid="cbtf-feed-locked">
+                <Lock size={20} />
+                <Text fontSize="sm" textAlign="center">
+                  Student names and NUIDs are hidden while the desk is unattended.
+                </Text>
+                <Button size="sm" variant="outline" onClick={unlockFeed}>
+                  <Unlock size={14} /> Unlock
+                </Button>
+              </VStack>
+            ) : events.length === 0 ? (
               <Text fontSize="sm" color="fg.muted" py={4} textAlign="center">
                 No check-ins yet today.
               </Text>
@@ -649,9 +791,9 @@ export function ProctorCheckInDesk({
                           <Text fontSize="xs" color="fg.subtle">
                             {formatTimeInZone(e.created_at, center.time_zone)} · {METHOD_LABELS[e.method]} ·{" "}
                             <Text as="span" data-testid="cbtf-recent-actor">
-                              {e.actor_user_id === currentUserId
+                              {e.actor_user_id !== null && e.actor_user_id === currentUserId
                                 ? "you"
-                                : (actorNames[e.actor_user_id] ?? "another proctor")}
+                                : actorDisplayName(e, actorNames)}
                             </Text>
                           </Text>
                           {reasonLabel && (
@@ -700,6 +842,53 @@ export function ProctorCheckInDesk({
           </Card.Body>
         </Card.Root>
       </Grid>
+    </Box>
+  );
+}
+
+/**
+ * A check-in that finished after the proctor opened the next student. Stays until dismissed (or the
+ * desk goes idle) so the seat and paper-exam instruction for that student are not missed.
+ */
+function SupersededCheckInBanner({ checkIn, onDismiss }: { checkIn: CheckInConfirmation; onDismiss: () => void }) {
+  return (
+    <Box
+      data-testid="cbtf-superseded-check-in-banner"
+      role="alert"
+      mb={3}
+      bg="blue.solid"
+      color="blue.contrast"
+      borderWidth="2px"
+      borderColor="blue.emphasized"
+      rounded="md"
+      px={3}
+      py={2}
+      className="ph-no-capture"
+    >
+      <Flex align="center" gap={3} wrap="wrap">
+        <Text fontWeight="bold" flex="1" minW="200px">
+          {checkIn.alreadyCheckedIn ? "Already checked in" : "Checked in"}: {checkIn.studentName ?? "previous student"}
+        </Text>
+        {checkIn.seat && (
+          <Badge size="lg" bg="bg" color="fg" fontWeight="black" data-testid="cbtf-superseded-seat">
+            SEAT {checkIn.seat}
+          </Badge>
+        )}
+        {checkIn.isPaperExam && (
+          <Badge size="lg" colorPalette="orange" variant="solid" fontWeight="black">
+            PAPER EXAM
+          </Badge>
+        )}
+        <Button
+          size="xs"
+          variant="surface"
+          onClick={onDismiss}
+          aria-label="Dismiss earlier check-in"
+          data-testid="cbtf-superseded-dismiss"
+        >
+          <X size={14} /> Dismiss
+        </Button>
+      </Flex>
     </Box>
   );
 }

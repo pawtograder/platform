@@ -96,6 +96,7 @@ describe("StudentVerificationCard", () => {
       },
       prairietest_status: "ok",
       prairietest_unavailable: false,
+      photo_withheld_no_reservation: false,
       candidates: [],
       recommended_reservation_id: null,
       identity_mismatch: false,

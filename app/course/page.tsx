@@ -46,18 +46,25 @@ export default async function ProtectedPage() {
     return b.classes.term - a.classes.term;
   });
 
-  // Testing centers this user can open at /proctor. RLS on testing_centers returns only centers
-  // the caller staffs (every center for a platform admin); disabled ones are not offered here.
-  const { data: proctorCenters, error: proctorCentersError } = await supabase
-    .from("testing_centers")
-    .select("id, name")
-    .eq("enabled", true)
-    .order("name");
+  // Enabled testing centers this user is assigned to staff. This reads the caller's own
+  // testing_center_staff rows (indexed on user_id), not testing_centers: RLS there returns every
+  // center to a platform admin, who would then lose the single-course redirect below. Platform
+  // admins who are not staff reach /proctor from the admin dashboard.
+  const { data: staffRows, error: proctorCentersError } = await supabase
+    .from("testing_center_staff")
+    .select("testing_center_id, testing_centers!inner(id, name, enabled)")
+    .eq("user_id", effectiveUserId)
+    .eq("disabled", false)
+    .eq("testing_centers.enabled", true);
   if (proctorCentersError) {
     // eslint-disable-next-line no-console -- operational visibility; the course list still renders
-    console.error("course picker: testing_centers fetch", proctorCentersError.code);
+    console.error("course picker: testing_center_staff fetch", proctorCentersError.code);
   }
-  const hasProctorAccess = (proctorCenters?.length ?? 0) > 0;
+  const proctorCenters = (staffRows ?? [])
+    .map((r) => r.testing_centers)
+    .filter((c): c is { id: number; name: string; enabled: boolean } => c !== null)
+    .sort((x, y) => x.name.localeCompare(y.name));
+  const hasProctorAccess = proctorCenters.length > 0;
 
   // Skip the single-course shortcut for proctors, who would otherwise never see the /proctor entry.
   if (sortedRoles?.length === 1 && !hasProctorAccess) {
@@ -100,12 +107,12 @@ export default async function ProtectedPage() {
                         <Card.Title>CBTF Proctoring</Card.Title>
                         <Card.Description>
                           Open the testing center check-in desk
-                          {proctorCenters && proctorCenters.length === 1 ? ` for ${proctorCenters[0].name}` : ""}.
+                          {proctorCenters.length === 1 ? ` for ${proctorCenters[0].name}` : ""}.
                         </Card.Description>
                       </Box>
                       <Badge colorPalette="teal" variant="subtle">
                         <Text>
-                          {proctorCenters?.length} testing center{proctorCenters?.length === 1 ? "" : "s"}
+                          {proctorCenters.length} testing center{proctorCenters.length === 1 ? "" : "s"}
                         </Text>
                       </Badge>
                     </Flex>

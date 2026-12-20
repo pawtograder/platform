@@ -2,7 +2,8 @@
  * proctor-check-in: check a verified student in to their PrairieTest reservation. Proctor or above.
  *
  * 0. Verify the `verification_token` from proctor-lookup-student: signed by this server, unexpired,
- *    and minted for this center, this proctor, this reservation, this method and this room filter.
+ *    and minted for this center, this proctor, this reservation, this method, this room filter and
+ *    (for a manual check-in) this verification reason.
  *    Anything else is refused (400 malformed/missing, 403 otherwise) before PrairieTest is called,
  *    so the lookup's eligibility checks cannot be skipped.
  * 1. PrairieTest check-in, with `Idempotency-Key: <pt center>:<reservation>:<client_request_id>` so a
@@ -18,6 +19,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import {
+  actorSnapshot,
   broadcastCheckInEvent,
   authorizeAndReadValidated,
   type CheckInEventInsert,
@@ -46,7 +48,9 @@ const VERIFICATION_REFUSALS: Record<VerificationFailure, string> = {
   wrong_actor: "This verification was made by another proctor. Look the student up again.",
   wrong_reservation: "This verification is for another reservation. Look the student up again.",
   wrong_method: "This verification was made with another method. Look the student up again.",
-  wrong_location: "The room changed since the lookup. Look the student up again for the selected room."
+  wrong_location: "The room changed since the lookup. Look the student up again for the selected room.",
+  wrong_verification_reason:
+    "The identity check changed since the lookup. Look the student up again with the ID you checked."
 };
 
 async function handleRequest(req: Request, scope: Sentry.Scope): Promise<ProctorCheckInResponse> {
@@ -65,7 +69,8 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<Proctor
       actor_user_id: actor.user_id,
       prairietest_reservation_id: body.reservation_id,
       method: body.method,
-      location_id: body.location_id ?? null
+      location_id: body.location_id ?? null,
+      manual_verification_reason: body.manual_verification_reason ?? null
     });
   } catch (e) {
     if (!(e instanceof VerificationTokenConfigError)) throw e;
@@ -117,7 +122,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<Proctor
 
   const row: CheckInEventInsert = {
     testing_center_id: center.id,
-    actor_user_id: actor.user_id,
+    ...actorSnapshot(actor),
     action: "check_in",
     method: claims.method,
     card_fingerprint: claims.method === "card_tap" ? claims.card_fingerprint : null,
@@ -130,7 +135,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<Proctor
     student_sis_user_id: claims.student_sis_user_id,
     student_uid: claims.student_uid,
     student_display_name: claims.student_display_name,
-    manual_verification_reason: body.manual_verification_reason ?? null,
+    manual_verification_reason: claims.manual_verification_reason,
     proctor_note: body.proctor_note ?? null,
     assigned_seat: returned?.seat ?? null,
     is_paper_exam: returned?.is_paper_exam ?? claims.is_paper_exam,

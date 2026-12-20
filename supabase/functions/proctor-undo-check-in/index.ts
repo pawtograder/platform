@@ -11,6 +11,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import {
+  actorSnapshot,
   broadcastCheckInEvent,
   type CheckInEventInsert,
   insertCheckInEvent,
@@ -79,7 +80,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<Proctor
 
   const row: CheckInEventInsert = {
     testing_center_id: center.id,
-    actor_user_id: actor.user_id,
+    ...actorSnapshot(actor),
     action: "undo_check_in",
     // The column is NOT NULL. A check-in made in the PrairieTest window has no Pawtograder row to
     // copy from; card_tap is recorded for it, and the missing student summary shows it was external.

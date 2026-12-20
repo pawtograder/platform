@@ -1,6 +1,6 @@
 import { ProctorCheckInDesk } from "@/components/proctor/ProctorCheckInDesk";
 import { CHECK_IN_EVENT_COLUMNS, startOfTodayInZone, type CheckInEventListRow } from "@/lib/cbtf/display";
-import { loadStaffWithNames, loadUserNames, requireCenterAccess } from "@/lib/cbtf/proctorAccess";
+import { loadStaffNames, loadUserNames, requireCenterAccess } from "@/lib/cbtf/proctorAccess";
 import { Card, Heading, Text } from "@chakra-ui/react";
 
 export const dynamic = "force-dynamic";
@@ -37,15 +37,13 @@ export default async function ProctorDeskPage({ params }: { params: Promise<{ ce
   const initialEvents = (data ?? []) as CheckInEventListRow[];
   // Names for "checked in by": everyone on this center's staff (so a sibling desk's realtime
   // check-in shows the proctor's name), plus anyone else who acted today (e.g. a platform admin).
-  // Access was checked above, so the service-role name lookups are scoped to this center.
-  const [staff, todaysActors] = await Promise.all([
-    loadStaffWithNames([center.id]),
+  // Access was checked above, so the service-role name lookups are scoped to this center. Names
+  // only: a plain proctor never receives colleagues' emails or NUIDs.
+  const [staffNames, todaysActors] = await Promise.all([
+    loadStaffNames([center.id]),
     loadUserNames(initialEvents.map((e) => e.actor_user_id))
   ]);
-  const actorNames = {
-    ...todaysActors,
-    ...Object.fromEntries(staff.map((s) => [s.user_id, s.name ?? s.email ?? "Unknown"]))
-  };
+  const actorNames = { ...todaysActors, ...staffNames };
 
   return (
     <ProctorCheckInDesk

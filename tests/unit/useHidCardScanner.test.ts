@@ -6,7 +6,8 @@ import {
   type UseHidCardScannerOptions
 } from "@/hooks/useHidCardScanner";
 import { DEFAULT_HID_CONFIG, type HidConfig } from "@/lib/cbtf/schemas";
-import { act, renderHook } from "@testing-library/react";
+import { act, render, renderHook } from "@testing-library/react";
+import * as React from "react";
 
 const T0 = new Date("2026-12-20T15:00:00Z").getTime();
 
@@ -147,6 +148,32 @@ describe("burst capture", () => {
     expect(enter.defaultPrevented).toBe(false);
   });
 
+  it("bare Shift and CapsLock inside a burst neither break it nor add to it", () => {
+    const { onScan } = setup({ hidConfig: config({ strip_prefix: ";", strip_suffix: "?" }) });
+    for (const k of [";", "Shift", "A", "B", "CapsLock", "1", "2", "3", "4", "Shift", "?"]) {
+      key(k, document.body, k.length === 1 && /[A-Z?]/.test(k) ? { shiftKey: true } : {});
+      jest.advanceTimersByTime(5);
+    }
+    const enter = key("Enter");
+    expect(onScan).toHaveBeenCalledTimes(1);
+    expect(onScan).toHaveBeenCalledWith("AB1234");
+    expect(enter.defaultPrevented).toBe(true);
+  });
+
+  it("keeps uppercase mifare hex typed with Shift held per character", () => {
+    const { onScan } = setup();
+    for (const ch of "04A1B2C3") {
+      if (/[A-Z]/.test(ch)) {
+        key("Shift");
+        jest.advanceTimersByTime(2);
+      }
+      key(ch, document.body, /[A-Z]/.test(ch) ? { shiftKey: true } : {});
+      jest.advanceTimersByTime(5);
+    }
+    key("Enter");
+    expect(onScan).toHaveBeenCalledWith("04A1B2C3");
+  });
+
   it("modifier chords break a burst", () => {
     const { onScan } = setup();
     for (const ch of "1234") {
@@ -219,7 +246,8 @@ describe("text inputs pause the scanner", () => {
     act(() => input.focus());
     expect(result.current.status).toBe("paused_input");
 
-    const enter = burst("12345678", { target: input });
+    // Human-speed typing in the field is the field's own.
+    const enter = burst("12345678", { target: input, gapMs: 120 });
     expect(onScan).not.toHaveBeenCalled();
     expect(enter.defaultPrevented).toBe(false);
 
@@ -229,6 +257,26 @@ describe("text inputs pause the scanner", () => {
 
     burst("12345678");
     expect(onScan).toHaveBeenCalledWith("12345678");
+  });
+
+  it("leaves a fast but too-short run in a text field alone", () => {
+    const { onScan } = setup();
+    const input = document.createElement("input");
+    document.body.appendChild(input);
+    act(() => input.focus());
+    const enter = burst("ok", { target: input });
+    expect(onScan).not.toHaveBeenCalled();
+    expect(enter.defaultPrevented).toBe(false);
+  });
+
+  it("does not watch a focused select", () => {
+    const { onScan } = setup();
+    const select = document.createElement("select");
+    document.body.appendChild(select);
+    act(() => select.focus());
+    const enter = burst("12345678", { target: select });
+    expect(onScan).not.toHaveBeenCalled();
+    expect(enter.defaultPrevented).toBe(false);
   });
 
   it("pauses for textarea, select and contenteditable", () => {
@@ -351,5 +399,132 @@ describe("privacy", () => {
       expect(spy).not.toHaveBeenCalled();
       spy.mockRestore();
     }
+  });
+});
+
+describe("card taps into a focused text field", () => {
+  /**
+   * What a browser does with a keydown the page did not cancel: printable keys are inserted at the
+   * caret (firing `input`), Enter in an `<input>` submits its form, and Enter in a `<textarea>`
+   * inserts a newline. jsdom does none of that on a synthetic keydown.
+   */
+  function typeInto(el: HTMLInputElement | HTMLTextAreaElement, k: string, init: KeyboardEventInit = {}) {
+    const e = key(k, el, init);
+    if (e.defaultPrevented) return e;
+    const insert = k.length === 1 ? k : k === "Enter" && el instanceof HTMLTextAreaElement ? "\n" : null;
+    if (insert !== null) {
+      act(() => {
+        const at = el.selectionEnd ?? el.value.length;
+        const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(
+          el,
+          el.value.slice(0, at) + insert + el.value.slice(at)
+        );
+        el.setSelectionRange(at + 1, at + 1);
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    } else if (k === "Enter" && el instanceof HTMLInputElement && el.form) {
+      act(() => el.form!.requestSubmit());
+    }
+    return e;
+  }
+
+  function typeRun(el: HTMLInputElement | HTMLTextAreaElement, text: string, gapMs: number) {
+    for (const ch of text) {
+      typeInto(el, ch);
+      jest.advanceTimersByTime(gapMs);
+    }
+  }
+
+  /** A controlled field (like the Manual Lookup input and the note) beside the scanner hook. */
+  function Desk({
+    onScan,
+    onSubmit,
+    multiline,
+    values
+  }: {
+    onScan: UseHidCardScannerOptions["onScan"];
+    onSubmit: (value: string) => void;
+    multiline: boolean;
+    values: string[];
+  }) {
+    const [value, setValue] = React.useState("");
+    values.push(value);
+    useHidCardScanner({ hidConfig: config(), enabled: true, onScan });
+    return React.createElement(
+      "form",
+      {
+        onSubmit: (e: React.FormEvent) => {
+          e.preventDefault();
+          onSubmit(value);
+        }
+      },
+      React.createElement(multiline ? "textarea" : "input", {
+        "data-testid": "field",
+        value,
+        onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => setValue(e.target.value)
+      })
+    );
+  }
+
+  function renderDesk(multiline: boolean) {
+    const onScan = jest.fn();
+    const onSubmit = jest.fn();
+    const values: string[] = [];
+    const view = render(React.createElement(Desk, { onScan, onSubmit, multiline, values }));
+    const field = view.getByTestId("field") as HTMLInputElement | HTMLTextAreaElement;
+    act(() => field.focus());
+    return { onScan, onSubmit, field, values, ...view };
+  }
+
+  it("Manual Lookup input: strips the serial, keeps earlier text, blocks submit, and routes the tap", () => {
+    const { onScan, onSubmit, field, values } = renderDesk(false);
+    typeRun(field, "jo", 150); // the proctor starts typing
+    jest.advanceTimersByTime(300);
+    typeRun(field, "12345678", 5); // then a card is tapped
+    expect(field.value).toBe("jo12345678");
+    const enter = typeInto(field, "Enter");
+
+    expect(enter.defaultPrevented).toBe(true);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(field.value).toBe("jo");
+    expect(values[values.length - 1]).toBe("jo"); // React state followed
+    expect(onScan).toHaveBeenCalledTimes(1);
+    expect(onScan).toHaveBeenCalledWith("12345678", { fromTextField: true });
+  });
+
+  it("Note textarea: strips the serial without inserting a newline", () => {
+    const { onScan, field, values } = renderDesk(true);
+    typeRun(field, "passport", 150);
+    jest.advanceTimersByTime(300);
+    typeInto(field, "Shift");
+    typeRun(field, ";", 5);
+    typeRun(field, "001234567", 5);
+    typeInto(field, "Shift");
+    typeRun(field, "?", 5);
+    const enter = typeInto(field, "Enter");
+
+    expect(enter.defaultPrevented).toBe(true);
+    expect(field.value).toBe("passport");
+    expect(values[values.length - 1]).toBe("passport");
+    expect(onScan).toHaveBeenCalledWith(";001234567?", { fromTextField: true });
+  });
+
+  it("slow typing then Enter in the input submits normally and is not a scan", () => {
+    const { onScan, onSubmit, field } = renderDesk(false);
+    typeRun(field, "001234567", 120);
+    const enter = typeInto(field, "Enter");
+    expect(enter.defaultPrevented).toBe(false);
+    expect(onScan).not.toHaveBeenCalled();
+    expect(onSubmit).toHaveBeenCalledWith("001234567");
+    expect(field.value).toBe("001234567");
+  });
+
+  it("slow typing then Enter in the textarea inserts a newline", () => {
+    const { onScan, field } = renderDesk(true);
+    typeRun(field, "used passport", 120);
+    typeInto(field, "Enter");
+    expect(onScan).not.toHaveBeenCalled();
+    expect(field.value).toBe("used passport\n");
   });
 });

@@ -22,13 +22,13 @@ Proctors run **two windows side by side** (split-screen on one monitor or across
 
 ## Document index
 
-| Document                                       | Audience                                     | Purpose                                                                                                                                       |
-| ---------------------------------------------- | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`README.md`](./README.md) (this file)         | All stakeholders                             | Two-window operational model, PrairieTest baseline audit, and system architecture diagram.                                                    |
-| [`prd.md`](./prd.md)                           | Product, CBTF ops, proctors, reviewers       | Goals, non-goals, facility roles, split-screen check-in UX, window-focus & HID safeguards, edge cases, privacy/FERPA, acceptance criteria.    |
-| [`adr-architecture.md`](./adr-architecture.md) | Pawtograder engineers & reviewers            | Postgres schema, facility-scoped RBAC & RLS, `privacy.ts` classification, 4 Edge Functions, `http`/`fake` providers, HID wedge, Realtime.     |
-| [`api-contracts.md`](./api-contracts.md)       | **Khoury Admin team** & **PrairieTest team** | Hand-off-ready HTTP/JSON specifications for both external APIs (2 Khoury Admin endpoints, 3 PrairieTest endpoints) with defensive parsing.    |
-| [`pr-stack-plan.md`](./pr-stack-plan.md)       | Pawtograder engineers & reviewers            | Single-PR delivery plan & reviewer walkthrough (organized into logical implementation phases), test matrix, and OpenBao/deployment checklist. |
+| Document                                                               | Audience                                     | Purpose                                                                                                                                    |
+| ---------------------------------------------------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| [`README.md`](./README.md) (this file)                                 | All stakeholders                             | Two-window operational model, PrairieTest baseline audit, and system architecture diagram.                                                 |
+| [`prd.md`](./prd.md)                                                   | Product, CBTF ops, proctors, reviewers       | Goals, non-goals, facility roles, split-screen check-in UX, window-focus & HID safeguards, edge cases, privacy/FERPA, acceptance criteria. |
+| [`adr-architecture.md`](./adr-architecture.md)                         | Pawtograder engineers & reviewers            | Postgres schema, facility-scoped RBAC & RLS, `privacy.ts` classification, 4 Edge Functions, `http`/`fake` providers, HID wedge, Realtime.  |
+| [`api-contracts.md`](./api-contracts.md)                               | **Khoury Admin team** & **PrairieTest team** | Hand-off-ready HTTP/JSON specifications for both external APIs (2 Khoury Admin endpoints, 3 PrairieTest endpoints) with defensive parsing. |
+| [`../operations/cbtf-proctoring.md`](../operations/cbtf-proctoring.md) | Operators                                    | Provider modes, OpenBao secrets, Helm bundles, retention, and rollout checklist.                                                           |
 
 ---
 

@@ -3,7 +3,7 @@
  */
 import { assert, assertEquals, assertInstanceOf, assertRejects } from "jsr:@std/assert@^1";
 import { cardFingerprint, CARD_FINGERPRINT_PATTERN } from "./cardFingerprint.ts";
-import { UpstreamError } from "./http.ts";
+import { KHOURY_MAX_RESPONSE_BYTES, MAX_ERROR_BODY_BYTES, UpstreamError } from "./http.ts";
 import {
   FAKE_KHOURY_CARDS,
   FAKE_KHOURY_OUTAGE_CARD,
@@ -15,7 +15,7 @@ import {
   HttpKhouryCardProvider
 } from "./khouryCardProvider.ts";
 import { decodedBase64Length } from "./parse.ts";
-import { resolveCbtfProviderKind } from "./providerKind.ts";
+import { isLocalE2EStack, resolveCbtfProviderKind } from "./providerKind.ts";
 import type { KhouryLookupResult } from "./types.ts";
 
 const SERIAL = "0014829301-SECRET-SERIAL";
@@ -256,7 +256,7 @@ Deno.test("fake provider: every fixture card resolves, and by NUID and email", a
     assertEquals(student(await fake.lookupByStudent({ nuid: expected.nuid })).email, expected.email);
     assertEquals(student(await fake.lookupByStudent({ email: expected.email.toUpperCase() })).nuid, expected.nuid);
   }
-  assertEquals(Object.keys(FAKE_KHOURY_CARDS).length, 9);
+  assertEquals(Object.keys(FAKE_KHOURY_CARDS).length, 10);
 });
 
 Deno.test("fake provider: fixture details", async () => {
@@ -428,7 +428,17 @@ Deno.test("loopback http is allowed only when E2E allows it", () => {
 
 // --- provider selection --------------------------------------------------------------------------
 
-const SELECTION_VARS = ["KHOURY_CARD_PROVIDER", "PRAIRIETEST_PROVIDER", "E2E_ENABLE", "END_TO_END_SECRET"];
+const SELECTION_VARS = [
+  "KHOURY_CARD_PROVIDER",
+  "PRAIRIETEST_PROVIDER",
+  "E2E_ENABLE",
+  "END_TO_END_SECRET",
+  "SUPABASE_URL",
+  "SUPABASE_PUBLIC_URL"
+];
+
+/** A local / CI E2E stack: the only environment where an unset provider becomes the fake. */
+const LOCAL_E2E = { E2E_ENABLE: "true", END_TO_END_SECRET: "not-a-secret", SUPABASE_URL: "http://127.0.0.1:54321" };
 
 function withEnv(values: Record<string, string | undefined>, f: () => void) {
   const saved = Object.fromEntries(SELECTION_VARS.map((k) => [k, Deno.env.get(k)]));
@@ -460,7 +470,11 @@ Deno.test("unset provider fails closed outside E2E", () => {
     { E2E_ENABLE: "TRUE", END_TO_END_SECRET: "s" },
     { E2E_ENABLE: "true" },
     { E2E_ENABLE: "true", END_TO_END_SECRET: "" },
-    { END_TO_END_SECRET: "s" }
+    { END_TO_END_SECRET: "s" },
+    // E2E flags without a local SUPABASE_URL.
+    { E2E_ENABLE: "true", END_TO_END_SECRET: "s" },
+    { ...LOCAL_E2E, SUPABASE_URL: "https://api.pawtograder.net" },
+    { ...LOCAL_E2E, SUPABASE_URL: "https://127.0.0.1:54321" }
   ]) {
     withEnv(env, () => {
       assert(
@@ -475,22 +489,150 @@ Deno.test("unset provider fails closed outside E2E", () => {
   }
 });
 
-Deno.test("unset provider resolves to fake in an E2E deployment", () => {
-  withEnv({ E2E_ENABLE: "true", END_TO_END_SECRET: "not-a-secret" }, () => {
-    assertEquals(resolveCbtfProviderKind("KHOURY_CARD_PROVIDER"), "fake");
-    assertInstanceOf(getKhouryCardProvider(), FakeKhouryCardProvider);
-  });
+Deno.test("unset provider resolves to fake on a local E2E stack", () => {
+  for (const SUPABASE_URL of [
+    "http://127.0.0.1:54321",
+    "http://localhost:54321",
+    // The Supabase CLI's edge runtime (`supabase functions serve`).
+    "http://kong:8000"
+  ]) {
+    withEnv({ ...LOCAL_E2E, SUPABASE_URL }, () => {
+      assert(isLocalE2EStack(), SUPABASE_URL);
+      assertEquals(resolveCbtfProviderKind("KHOURY_CARD_PROVIDER"), "fake");
+      assertInstanceOf(getKhouryCardProvider(), FakeKhouryCardProvider);
+    });
+  }
+});
+
+Deno.test("staging and preview env shapes fail closed even with E2E_ENABLE=true", () => {
+  for (const env of [
+    // values-staging.yaml / values-preview.yaml: in-cluster Kong and a public API URL.
+    {
+      E2E_ENABLE: "true",
+      END_TO_END_SECRET: "s",
+      SUPABASE_URL: "http://pawtograder-kong:8000",
+      SUPABASE_PUBLIC_URL: "https://api.staging.pawtograder.net"
+    },
+    { E2E_ENABLE: "true", END_TO_END_SECRET: "s", SUPABASE_URL: "http://pawtograder-kong:8000" },
+    // Even a loopback SUPABASE_URL does not qualify once SUPABASE_PUBLIC_URL is set.
+    { ...LOCAL_E2E, SUPABASE_PUBLIC_URL: "https://api.staging.pawtograder.net" }
+  ]) {
+    withEnv(env, () => {
+      assert(!isLocalE2EStack(), JSON.stringify(env));
+      assert(
+        throws(() => resolveCbtfProviderKind("KHOURY_CARD_PROVIDER")),
+        JSON.stringify(env)
+      );
+      assert(
+        throws(() => resolveCbtfProviderKind("PRAIRIETEST_PROVIDER")),
+        JSON.stringify(env)
+      );
+      assert(
+        throws(() => getKhouryCardProvider()),
+        JSON.stringify(env)
+      );
+    });
+  }
 });
 
 Deno.test("an explicit provider is honored strictly, and an unknown one throws, even in E2E", () => {
-  withEnv({ E2E_ENABLE: "true", END_TO_END_SECRET: "s", KHOURY_CARD_PROVIDER: "bogus" }, () => {
+  withEnv({ ...LOCAL_E2E, KHOURY_CARD_PROVIDER: "bogus" }, () => {
     assert(throws(() => getKhouryCardProvider()));
   });
   withEnv({ KHOURY_CARD_PROVIDER: "fake" }, () => {
     assertInstanceOf(getKhouryCardProvider(), FakeKhouryCardProvider);
   });
-  withEnv({ E2E_ENABLE: "true", END_TO_END_SECRET: "s", KHOURY_CARD_PROVIDER: "http" }, () => {
+  withEnv({ ...LOCAL_E2E, KHOURY_CARD_PROVIDER: "http" }, () => {
     // "http" is never downgraded to the fake: without a URL and token it throws.
     assertEquals(resolveCbtfProviderKind("KHOURY_CARD_PROVIDER"), "http");
   });
+});
+
+// --- response size caps --------------------------------------------------------------------------
+
+/** A body streamed in chunks with no Content-Length; counts how many chunks were pulled. */
+function chunkedResponse(status: number, totalBytes: number, chunkBytes = 64 * 1024) {
+  let sent = 0;
+  let pulls = 0;
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      pulls++;
+      if (sent >= totalBytes) {
+        controller.close();
+        return;
+      }
+      const n = Math.min(chunkBytes, totalBytes - sent);
+      controller.enqueue(new Uint8Array(n).fill(0x20));
+      sent += n;
+    },
+    cancel() {
+      cancelled = true;
+    }
+  });
+  const response = new Response(body, { status, headers: { "Content-Type": "application/json" } });
+  return { response, stats: () => ({ sent, pulls, cancelled }) };
+}
+
+function oneShotProvider(response: Response) {
+  const calls: Call[] = [];
+  const p = new HttpKhouryCardProvider({
+    baseUrl: "https://sis.example.edu/api/",
+    token: TOKEN,
+    retryDelayMs: 0,
+    fetchFn: (input, init) => {
+      calls.push({ url: String(input), init: init ?? {} });
+      return Promise.resolve(response);
+    }
+  });
+  return { provider: p, calls };
+}
+
+Deno.test("a 2xx body over the 1 MiB cap with Content-Length is refused before reading", async () => {
+  const response = new Response("{}", {
+    status: 200,
+    headers: { "Content-Type": "application/json", "Content-Length": String(KHOURY_MAX_RESPONSE_BYTES + 1) }
+  });
+  const { provider: p, calls } = oneShotProvider(response);
+  const e = await assertRejects(() => p.lookupByCardSerial(SERIAL), UpstreamError);
+  assertEquals(e.kind, "bad_response");
+  assertEquals(calls.length, 1, "an oversized body is not retried");
+  assert(!e.message.includes(SERIAL));
+});
+
+Deno.test("a chunked 2xx body over the 1 MiB cap is cancelled as soon as it passes the cap", async () => {
+  const total = 8 * 1024 * 1024;
+  const { response, stats } = chunkedResponse(200, total);
+  const { provider: p, calls } = oneShotProvider(response);
+  const e = await assertRejects(() => p.lookupByCardSerial(SERIAL), UpstreamError);
+  assertEquals(e.kind, "bad_response");
+  assertEquals(calls.length, 1);
+  const s = stats();
+  assert(s.cancelled, "the stream is cancelled");
+  assert(s.sent < total / 2, `stopped early (sent ${s.sent} of ${total})`);
+});
+
+Deno.test("a 2xx body just under the cap is read", async () => {
+  const body = JSON.stringify(STUDENT_BODY);
+  const padded = body + " ".repeat(KHOURY_MAX_RESPONSE_BYTES - body.length);
+  const { provider: p } = oneShotProvider(new Response(padded, { status: 200 }));
+  const r = await p.lookupByCardSerial(SERIAL);
+  assert(r.ok);
+});
+
+Deno.test("an error body over 16 KiB is refused, with or without Content-Length", async () => {
+  const withLength = new Response("x", {
+    status: 404,
+    headers: { "Content-Length": String(MAX_ERROR_BODY_BYTES + 1) }
+  });
+  const a = oneShotProvider(withLength);
+  assertEquals((await assertRejects(() => a.provider.lookupByCardSerial(SERIAL), UpstreamError)).kind, "bad_response");
+  const { response, stats } = chunkedResponse(404, 1024 * 1024, 4 * 1024);
+  const b = oneShotProvider(response);
+  assertEquals((await assertRejects(() => b.provider.lookupByCardSerial(SERIAL), UpstreamError)).kind, "bad_response");
+  assert(stats().cancelled);
+  assert(stats().sent <= MAX_ERROR_BODY_BYTES + 2 * 4 * 1024, "at most a chunk of read-ahead past the cap");
+  // A small error body is still an answer.
+  const c = oneShotProvider(json(404, { detail: "not found" }));
+  assertEquals(await c.provider.lookupByCardSerial(SERIAL), { ok: false, code: "card_not_found" });
 });

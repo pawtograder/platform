@@ -2,7 +2,8 @@
 
 /**
  * Check-in audit log for one center (proctor and above, through RLS on proctor_check_in_events).
- * Filters by action, outcome, method and a date range in the center's time zone.
+ * Filters by action (check-ins, undos and lookups), outcome, method and a date range in the center's
+ * time zone. RLS limits a plain proctor to the last 24 hours; center admins see the full history.
  *
  * Every load (a filter change, Refresh, or Load more) takes the next `auditReqGenRef` number, and
  * only the latest one may write rows, so a slow response for old filters cannot land on new ones.
@@ -17,6 +18,7 @@ import { Button } from "@/components/ui/button";
 import { toaster } from "@/components/ui/toaster";
 import {
   ACTION_LABELS,
+  actorDisplayName,
   CHECK_IN_EVENT_COLUMNS,
   formatNuid,
   formatTimeInZone,
@@ -74,12 +76,15 @@ export function CenterAuditLog({
   centerId,
   centerName,
   timeZone,
-  actorNames: initialActorNames
+  actorNames: initialActorNames,
+  fullHistory
 }: {
   centerId: number;
   centerName: string;
   timeZone: string;
   actorNames: Record<string, string>;
+  /** False for a plain proctor, whose RLS only returns the last 24 hours. */
+  fullHistory: boolean;
 }) {
   const [actorNames, setActorNames] = useState(initialActorNames);
   // Read through a ref so `load` does not change identity (and re-run) when names arrive.
@@ -100,8 +105,11 @@ export function CenterAuditLog({
       const missing = [
         ...new Set(
           page
+            .filter((r) => !r.actor_name_snapshot)
             .map((r) => r.actor_user_id)
-            .filter((id) => id && !(id in actorNamesRef.current) && !requestedNamesRef.current.has(id))
+            .filter(
+              (id): id is string => id !== null && !(id in actorNamesRef.current) && !requestedNamesRef.current.has(id)
+            )
         )
       ];
       if (missing.length === 0) return;
@@ -185,6 +193,23 @@ export function CenterAuditLog({
           <RefreshCw size={14} /> Refresh
         </Button>
       </Flex>
+
+      {!fullHistory && (
+        <Box
+          data-testid="cbtf-audit-24h-notice"
+          role="note"
+          bg="blue.subtle"
+          color="blue.fg"
+          borderWidth="1px"
+          borderColor="blue.muted"
+          rounded="md"
+          px={3}
+          py={2}
+          fontSize="sm"
+        >
+          Showing the last 24 hours of center activity (center admins can view full history).
+        </Box>
+      )}
 
       <Card.Root size="sm">
         <Card.Body>
@@ -309,7 +334,7 @@ export function CenterAuditLog({
                         </Text>
                       )}
                     </Table.Cell>
-                    <Table.Cell>{actorNames[e.actor_user_id] ?? "—"}</Table.Cell>
+                    <Table.Cell data-testid="cbtf-audit-actor">{actorDisplayName(e, actorNames)}</Table.Cell>
                   </Table.Row>
                 ))}
               </Table.Body>

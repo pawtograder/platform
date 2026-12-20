@@ -1,6 +1,6 @@
 /**
- * Plumbing shared by the `proctor-*` edge functions: no-store responses, the audit insert, and the
- * Realtime delta to sibling desks.
+ * Plumbing shared by the `proctor-*` edge functions: no-store responses, per-proctor rate limits,
+ * the audit inserts, and the Realtime delta to sibling desks.
  *
  * Nothing here logs a card serial, a photo, or a student identifier. Sentry gets the error kind and
  * HTTP status only.
@@ -15,6 +15,7 @@ import {
   IllegalArgumentError,
   readBoundedJson,
   type TestingCenterStaffRole,
+  UserVisibleError,
   wrapRequestHandler
 } from "../HandlerUtils.ts";
 import type { Database } from "../SupabaseTypes.d.ts";
@@ -26,15 +27,78 @@ export const NO_STORE_HEADERS = {
   Pragma: "no-cache"
 } as const;
 
-/** `wrapRequestHandler`, with no-store headers on every response (success and error). */
+/** Seconds a rate-limited caller is told to wait: the length of a rate-limit window. */
+export const RATE_LIMIT_WINDOW_SECONDS = 60;
+
+/**
+ * `wrapRequestHandler`, with no-store headers on every response (success and error), and
+ * `Retry-After` on a 429.
+ */
 export async function serveNoStore(
   req: Request,
   handler: (req: Request, scope: Sentry.Scope) => Promise<unknown>
 ): Promise<Response> {
   const res = await wrapRequestHandler(req, handler);
   for (const [k, v] of Object.entries(NO_STORE_HEADERS)) res.headers.set(k, v);
+  if (res.status === 429) res.headers.set("Retry-After", String(RATE_LIMIT_WINDOW_SECONDS));
   return res;
 }
+
+/** The authenticated staff member a `proctor-*` call acts as (from `assertUserIsTestingCenterStaff`). */
+export type ProctorActor = { user_id: string; email: string; name: string };
+
+/**
+ * Who acted, as copied onto every audit row. `actor_user_id` is set to NULL if the account is later
+ * deleted; the snapshots keep the row attributable.
+ */
+export function actorSnapshot(actor: ProctorActor) {
+  return {
+    actor_user_id: actor.user_id,
+    actor_name_snapshot: clip(actor.name, 300),
+    actor_email_snapshot: clip(actor.email, 320)
+  };
+}
+
+/** Per-proctor limits, per `RATE_LIMIT_WINDOW_SECONDS`. */
+export type ProctorRateLimitEndpoint = "proctor_lookup_card" | "proctor_lookup_manual" | "proctor_staff_lookup";
+
+/** A positive integer from `envName`, else `fallback` (an unset, blank or invalid value is ignored). */
+export function rateLimitFromEnv(envName: string, fallback: number): number {
+  const raw = Deno.env.get(envName)?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return fallback;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n > 0 ? n : fallback;
+}
+
+/**
+ * Count one request by `actorUserId` against `endpoint` and return whether it is within `limit`
+ * for the current window (`consume_proctor_rate_limit`, atomic in Postgres). Fails closed: if the
+ * counter cannot be read the request is refused with a 503, since an unmetered lookup is what the
+ * limit exists to prevent.
+ */
+export async function consumeRateLimit(
+  adminSupabase: SupabaseClient<Database>,
+  actorUserId: string,
+  endpoint: ProctorRateLimitEndpoint,
+  limit: number,
+  scope: Sentry.Scope
+): Promise<boolean> {
+  const { data, error } = await adminSupabase.rpc("consume_proctor_rate_limit", {
+    p_actor_user_id: actorUserId,
+    p_endpoint: endpoint,
+    p_limit: limit,
+    p_window_seconds: RATE_LIMIT_WINDOW_SECONDS
+  });
+  if (error || typeof data !== "boolean") {
+    scope.setTag("rate_limit_check_failed", "true");
+    Sentry.captureException(new Error(`consume_proctor_rate_limit failed: ${error?.code ?? "no result"}`), scope);
+    throw new UserVisibleError("The check-in desk could not check its request limit. Try again shortly.", 503);
+  }
+  if (!data) scope.setTag("rate_limited", endpoint);
+  return data;
+}
+
+export const RATE_LIMITED_MESSAGE = "Too many lookups in the last minute. Wait a minute and try again.";
 
 /**
  * The front door of every `proctor-*` function, in this order:
@@ -90,6 +154,26 @@ export function upstreamOutcomeCode(e: UpstreamError): string {
 }
 
 export type CheckInEventInsert = Database["public"]["Tables"]["proctor_check_in_events"]["Insert"];
+export type StaffLookupEventInsert = Database["public"]["Tables"]["proctor_staff_lookup_events"]["Insert"];
+
+/**
+ * Insert one `proctor_staff_lookup_events` row. Returns false (after reporting to Sentry) if the
+ * insert failed; the row holds the query kind, never the query.
+ */
+export async function insertStaffLookupEvent(
+  adminSupabase: SupabaseClient<Database>,
+  row: StaffLookupEventInsert,
+  scope: Sentry.Scope
+): Promise<boolean> {
+  const { error } = await adminSupabase.from("proctor_staff_lookup_events").insert(row);
+  if (error) {
+    scope.setTag("audit_insert_failed", "true");
+    Sentry.captureException(new Error(`proctor_staff_lookup_events insert failed: ${error.code ?? "unknown"}`), scope);
+    console.error("proctor_staff_lookup_events insert failed", error.code, error.message);
+    return false;
+  }
+  return true;
+}
 
 /**
  * Insert one audit row; returns its id and time, or null (after reporting to Sentry) if the insert

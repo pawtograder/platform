@@ -4,11 +4,22 @@
  * Center admin or above; works on a disabled center (staff can be set up before it opens).
  *
  * Returns at most one user and their existing staff row at this center. There is no partial
- * matching, so the function cannot be used to browse the user list.
+ * matching, so the function cannot be used to browse the user list. Each caller is limited to
+ * `CBTF_RATE_LIMIT_STAFF_LOOKUP_PER_MIN` lookups a minute (default 20; 429 above that), and every
+ * call, refused or not, writes a `proctor_staff_lookup_events` row naming the query kind and the
+ * matched user, never the query itself.
  */
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
-import { authorizeAndReadValidated, serveNoStore } from "../_shared/cbtf/edge.ts";
+import {
+  actorSnapshot,
+  authorizeAndReadValidated,
+  consumeRateLimit,
+  insertStaffLookupEvent,
+  RATE_LIMITED_MESSAGE,
+  rateLimitFromEnv,
+  serveNoStore
+} from "../_shared/cbtf/edge.ts";
 import { validateStaffLookupRequest } from "../_shared/cbtf/requests.ts";
 import type { ProctorStaffLookupResponse } from "../_shared/FunctionTypes.d.ts";
 import { assertRoleLookupSucceeded, IllegalArgumentError, UserVisibleError } from "../_shared/HandlerUtils.ts";
@@ -22,11 +33,30 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<Proctor
   const {
     center,
     adminSupabase,
+    actor,
     body: { query }
   } = await authorizeAndReadValidated(req, validateStaffLookupRequest, "center_admin", scope, {
     allowDisabledCenter: true
   });
   scope.setTag("staff_lookup_kind", query.kind);
+  const audit = (outcome: "found" | "not_found" | "rate_limited", matchedUserId: string | null = null) =>
+    insertStaffLookupEvent(
+      adminSupabase,
+      {
+        testing_center_id: center.id,
+        ...actorSnapshot(actor),
+        query_kind: query.kind === "email" ? "email" : "nuid",
+        matched_user_id: matchedUserId,
+        outcome
+      },
+      scope
+    );
+
+  const limit = rateLimitFromEnv("CBTF_RATE_LIMIT_STAFF_LOOKUP_PER_MIN", 20);
+  if (!(await consumeRateLimit(adminSupabase, actor.user_id, "proctor_staff_lookup", limit, scope))) {
+    await audit("rate_limited");
+    throw new UserVisibleError(RATE_LIMITED_MESSAGE, 429);
+  }
 
   let candidates: Array<{ user_id: string; name: string | null; email: string | null; sis_user_id: number | null }>;
   if (query.kind === "email") {
@@ -51,9 +81,12 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<Proctor
   }
 
   if (candidates.length > 1) {
+    // Several accounts share the identifier: nothing is returned, so record it as no match.
+    await audit("not_found");
     throw new UserVisibleError("More than one Pawtograder account matches. Contact a platform admin.", 409);
   }
   const found = candidates[0];
+  await audit(found ? "found" : "not_found", found?.user_id ?? null);
   if (!found) return { user: null, assignment: null };
 
   const { data: staff, error: staffError } = await adminSupabase

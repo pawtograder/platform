@@ -6,6 +6,9 @@
  *     lookup made for one room is never confirmable under another;
  *   - a superseded Recent Check-Ins response never overwrites a newer one;
  *   - a feed row from a proctor the page did not know gets its name from resolveCenterActorNames.
+ * It also covers the desk UX around that: the persistent superseded check-in strip, the manual
+ * lookup's up-front verification reason, Esc on a focused select, the "photo withheld" notice, and
+ * the idle privacy clearing and feed lock.
  */
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -151,6 +154,7 @@ function lookupFor(first: string, nuid: string, reservationId: string): ProctorL
     },
     prairietest_status: "ok",
     prairietest_unavailable: false,
+    photo_withheld_no_reservation: false,
     candidates: [candidate(reservationId, `${first} Student`)],
     recommended_reservation_id: reservationId,
     identity_mismatch: false,
@@ -249,6 +253,30 @@ describe("check-in completion is scoped to its own student", () => {
     // A's success is still reported, and the feed still refreshes.
     expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Checked in: Alice Student" }));
     await waitFor(() => expect(mockFeed.mock.calls.length).toBeGreaterThan(feedCallsBefore));
+    // ...and A's seat stays on screen in a dismissible strip above B's card.
+    const strip = screen.getByTestId("cbtf-superseded-check-in-banner");
+    expect(strip).toHaveTextContent("Alice Student");
+    expect(strip).toHaveTextContent("SEAT B-14");
+    expect(strip).not.toHaveTextContent("PAPER EXAM");
+    fireEvent.click(screen.getByTestId("cbtf-superseded-dismiss"));
+    expect(screen.queryByTestId("cbtf-superseded-check-in-banner")).not.toBeInTheDocument();
+  });
+
+  it("the superseded strip flags a paper exam", async () => {
+    renderDesk();
+    mockLookup.mockResolvedValueOnce(lookupFor("Alice", "001234567", "res_a"));
+    await tap("CARD-A");
+    await screen.findByTestId("cbtf-student-name");
+    const pending = deferred<ProctorCheckInResponse>();
+    mockCheckIn.mockReturnValueOnce(pending.promise);
+    fireEvent.click(screen.getByTestId("cbtf-confirm-check-in"));
+    mockLookup.mockResolvedValueOnce(lookupFor("Bob", "001234568", "res_b"));
+    await tap("CARD-B");
+    await screen.findByText("Bob Student");
+    await act(async () => {
+      pending.resolve({ ...SUCCESS, reservation: { ...SUCCESS.reservation!, is_paper_exam: true } });
+    });
+    expect(screen.getByTestId("cbtf-superseded-check-in-banner")).toHaveTextContent("PAPER EXAM");
   });
 
   it("a check-in for the student on screen shows the confirmation and clears the card", async () => {
@@ -346,6 +374,7 @@ describe("Recent Check-Ins refreshes", () => {
     student_uid: null,
     student_display_name: name,
     manual_verification_reason: null,
+    actor_name_snapshot: null,
     proctor_note: null,
     assigned_seat: null,
     is_paper_exam: false,
@@ -389,5 +418,127 @@ describe("Recent Check-Ins refreshes", () => {
       fireEvent.click(refresh);
     });
     expect(mockResolveNames).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("manual lookup", () => {
+  function manualLookupFor(first: string, nuid: string, reservationId: string): ProctorLookupStudentResponse {
+    const base = lookupFor(first, nuid, reservationId);
+    return { ...base, method: "manual_nuid", card_fingerprint: null };
+  }
+
+  it("needs the verification reason before Look up, and carries it into the check-in", async () => {
+    renderDesk();
+    fireEvent.click(screen.getByTestId("cbtf-manual-toggle"));
+    fireEvent.change(screen.getByTestId("cbtf-manual-input"), { target: { value: "001234567" } });
+    const lookUp = screen.getByRole("button", { name: "Look up" });
+    expect(lookUp).toBeDisabled();
+
+    fireEvent.change(screen.getByTestId("cbtf-manual-reason"), { target: { value: "gov_photo_id" } });
+    expect(lookUp).not.toBeDisabled();
+    mockLookup.mockResolvedValueOnce(manualLookupFor("Alice", "001234567", "res_a"));
+    await act(async () => {
+      fireEvent.click(lookUp);
+    });
+    expect(mockLookup.mock.calls[0][0]).toMatchObject({
+      method: "manual_nuid",
+      nuid: "001234567",
+      manual_verification_reason: "gov_photo_id"
+    });
+
+    expect(await screen.findByTestId("cbtf-manual-reason-badge")).toHaveTextContent("Government photo ID");
+    mockCheckIn.mockResolvedValueOnce(SUCCESS);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("cbtf-confirm-check-in"));
+    });
+    expect(mockCheckIn.mock.calls[0][0]).toMatchObject({
+      method: "manual_nuid",
+      manual_verification_reason: "gov_photo_id"
+    });
+  });
+});
+
+describe("verification card notices", () => {
+  it("says the photo was withheld when the student has no exam here today", async () => {
+    renderDesk();
+    const base = lookupFor("Alice", "001234567", "res_a");
+    mockLookup.mockResolvedValueOnce({
+      ...base,
+      student: { ...base.student!, photo_data_url: null },
+      candidates: [],
+      recommended_reservation_id: null,
+      photo_withheld_no_reservation: true
+    });
+    await tap("CARD-A");
+    expect(await screen.findByTestId("cbtf-photo-withheld")).toHaveTextContent(
+      "Photo withheld — no exam scheduled at this center today."
+    );
+    expect(screen.queryByTestId("cbtf-no-photo")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("cbtf-student-photo")).not.toBeInTheDocument();
+  });
+});
+
+describe("Escape", () => {
+  it("on a focused select blurs it without clearing an error card", async () => {
+    renderDesk();
+    mockLookup.mockRejectedValueOnce(new Error("boom"));
+    await tap("CARD-A");
+    await screen.findByTestId("cbtf-lookup-error");
+    const room = screen.getByRole("combobox", { name: "Room" });
+    room.focus();
+    fireEvent.keyDown(room, { key: "Escape" });
+    expect(screen.getByTestId("cbtf-lookup-error")).toBeInTheDocument();
+    expect(document.activeElement).not.toBe(room);
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(screen.queryByTestId("cbtf-lookup-error")).not.toBeInTheDocument();
+  });
+});
+
+describe("idle privacy", () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it("clears the confirmation banner after photo_idle_clear_seconds", async () => {
+    jest.useFakeTimers();
+    renderDesk();
+    mockLookup.mockResolvedValueOnce(lookupFor("Alice", "001234567", "res_a"));
+    await tap("CARD-A");
+    await screen.findByTestId("cbtf-student-name");
+    mockCheckIn.mockResolvedValueOnce(SUCCESS);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("cbtf-confirm-check-in"));
+    });
+    await screen.findByTestId("cbtf-check-in-confirmation");
+    await act(async () => {
+      jest.advanceTimersByTime(119_000);
+    });
+    expect(screen.getByTestId("cbtf-check-in-confirmation")).toBeInTheDocument();
+    await act(async () => {
+      jest.advanceTimersByTime(3_000);
+    });
+    expect(screen.queryByTestId("cbtf-check-in-confirmation")).not.toBeInTheDocument();
+  });
+
+  it("masks Recent Check-Ins after five idle minutes, and Lock Screen / Unlock toggle it", async () => {
+    jest.useFakeTimers();
+    renderDesk();
+    expect(screen.queryByTestId("cbtf-feed-locked")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("cbtf-feed-lock-toggle"));
+    expect(screen.getByTestId("cbtf-feed-locked")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("cbtf-feed-lock-toggle"));
+    expect(screen.queryByTestId("cbtf-feed-locked")).not.toBeInTheDocument();
+
+    await act(async () => {
+      jest.advanceTimersByTime(4 * 60_000);
+    });
+    expect(screen.queryByTestId("cbtf-feed-locked")).not.toBeInTheDocument();
+    await act(async () => {
+      jest.advanceTimersByTime(61_000 + 1_000);
+    });
+    expect(screen.getByTestId("cbtf-feed-locked")).toBeInTheDocument();
+    // Activity alone does not reveal it; only Unlock does.
+    fireEvent.keyDown(document.body, { key: "a" });
+    expect(screen.getByTestId("cbtf-feed-locked")).toBeInTheDocument();
   });
 });
