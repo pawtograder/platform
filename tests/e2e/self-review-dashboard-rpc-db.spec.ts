@@ -94,6 +94,38 @@ test.describe("get_assignments_for_student_dashboard self-review columns (#1051,
     expect(criteriaErr).toBeNull();
   }
 
+  /**
+   * Reuse the trigger-created self-review `submission_reviews` row for `(submission_id, rubric_id)`,
+   * or insert one if none exists yet.
+   */
+  async function ensureSelfReviewSubmissionReview(submissionId: number, selfReviewRubricId: number): Promise<number> {
+    const { data: existing, error: selectErr } = await supabase
+      .from("submission_reviews")
+      .select("id")
+      .eq("submission_id", submissionId)
+      .eq("rubric_id", selfReviewRubricId)
+      .maybeSingle();
+    expect(selectErr).toBeNull();
+    if (existing) {
+      return existing.id;
+    }
+    const { data: created, error: insertErr } = await supabase
+      .from("submission_reviews")
+      .insert({
+        class_id: classId,
+        submission_id: submissionId,
+        rubric_id: selfReviewRubricId,
+        name: "Self Review",
+        total_score: 0,
+        released: false,
+        tweak: 0
+      })
+      .select("id")
+      .single();
+    expect(insertErr).toBeNull();
+    return created!.id;
+  }
+
   test("individual assignment: exposes release_at-based due date, ignores non-self-review assignments, and tracks completion", async () => {
     const codeDueDate = addDays(new Date(), -5);
     const selfReviewReleaseAt = addDays(new Date(), -1);
@@ -129,21 +161,8 @@ test.describe("get_assignments_for_student_dashboard self-review columns (#1051,
       repositorySuffix: `sr-dash-indiv-${suffix}`
     });
 
-    // Create the self-review submission_review and review_assignment directly with the release_at-based due date.
-    const { data: selfReviewSr, error: srErr } = await supabase
-      .from("submission_reviews")
-      .insert({
-        class_id: classId,
-        submission_id: sub.submission_id,
-        rubric_id: assignment.self_review_rubric_id,
-        name: "Self Review",
-        total_score: 0,
-        released: false,
-        tweak: 0
-      })
-      .select("id")
-      .single();
-    expect(srErr).toBeNull();
+    // Reuse (or create) the self-review submission_review and link a review_assignment with the release_at-based due date.
+    const selfReviewSrId = await ensureSelfReviewSubmissionReview(sub.submission_id, assignment.self_review_rubric_id);
 
     const { data: selfReviewRa, error: raErr } = await supabase
       .from("review_assignments")
@@ -151,7 +170,7 @@ test.describe("get_assignments_for_student_dashboard self-review columns (#1051,
         class_id: classId,
         assignment_id: assignment.id,
         submission_id: sub.submission_id,
-        submission_review_id: selfReviewSr!.id,
+        submission_review_id: selfReviewSrId,
         rubric_id: assignment.self_review_rubric_id,
         assignee_profile_id: soloStudent.private_profile_id,
         due_date: expectedSelfReviewDue.toISOString()
@@ -204,7 +223,7 @@ test.describe("get_assignments_for_student_dashboard self-review columns (#1051,
     const { error: clearSrCompletedErr } = await supabase
       .from("submission_reviews")
       .update({ completed_at: null })
-      .eq("id", selfReviewSr!.id);
+      .eq("id", selfReviewSrId);
     expect(clearSrCompletedErr).toBeNull();
 
     const afterNullSrRow = await fetchDashboardRow(soloStudent, assignment.id);
@@ -252,26 +271,13 @@ test.describe("get_assignments_for_student_dashboard self-review columns (#1051,
     });
 
     const extendedSelfReviewDue = addHours(baseDueDate, 48 + 24);
-    const { data: selfReviewSr, error: srErr } = await supabase
-      .from("submission_reviews")
-      .insert({
-        class_id: classId,
-        submission_id: sub.submission_id,
-        rubric_id: assignment.self_review_rubric_id,
-        name: "Self Review",
-        total_score: 0,
-        released: false,
-        tweak: 0
-      })
-      .select("id")
-      .single();
-    expect(srErr).toBeNull();
+    const selfReviewSrId = await ensureSelfReviewSubmissionReview(sub.submission_id, assignment.self_review_rubric_id);
 
     const { error: raErr } = await supabase.from("review_assignments").insert({
       class_id: classId,
       assignment_id: assignment.id,
       submission_id: sub.submission_id,
-      submission_review_id: selfReviewSr!.id,
+      submission_review_id: selfReviewSrId,
       rubric_id: assignment.self_review_rubric_id,
       assignee_profile_id: soloStudent.private_profile_id,
       due_date: extendedSelfReviewDue.toISOString()
@@ -346,20 +352,7 @@ test.describe("get_assignments_for_student_dashboard self-review columns (#1051,
       repositorySuffix: `sr-dash-grp-${suffix}`
     });
 
-    const { data: selfReviewSr, error: srErr } = await supabase
-      .from("submission_reviews")
-      .insert({
-        class_id: classId,
-        submission_id: sub.submission_id,
-        rubric_id: assignment.self_review_rubric_id,
-        name: "Self Review",
-        total_score: 0,
-        released: false,
-        tweak: 0
-      })
-      .select("id")
-      .single();
-    expect(srErr).toBeNull();
+    const selfReviewSrId = await ensureSelfReviewSubmissionReview(sub.submission_id, assignment.self_review_rubric_id);
 
     const { data: raRows, error: raErr } = await supabase
       .from("review_assignments")
@@ -368,7 +361,7 @@ test.describe("get_assignments_for_student_dashboard self-review columns (#1051,
           class_id: classId,
           assignment_id: assignment.id,
           submission_id: sub.submission_id,
-          submission_review_id: selfReviewSr!.id,
+          submission_review_id: selfReviewSrId,
           rubric_id: assignment.self_review_rubric_id,
           assignee_profile_id: groupMemberA.private_profile_id,
           due_date: selfReviewDueDate.toISOString()
@@ -377,7 +370,7 @@ test.describe("get_assignments_for_student_dashboard self-review columns (#1051,
           class_id: classId,
           assignment_id: assignment.id,
           submission_id: sub.submission_id,
-          submission_review_id: selfReviewSr!.id,
+          submission_review_id: selfReviewSrId,
           rubric_id: assignment.self_review_rubric_id,
           assignee_profile_id: groupMemberB.private_profile_id,
           due_date: selfReviewDueDate.toISOString()
