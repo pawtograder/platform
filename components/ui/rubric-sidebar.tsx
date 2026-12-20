@@ -1683,6 +1683,7 @@ export function ListOfRubricsInSidebar({ scrollRootRef }: { scrollRootRef: React
   const isGraderOrInstructorForDescriptions = useIsGraderOrInstructor();
   const [descriptionsOverride, setDescriptionsOverride] = useState<boolean | null>(null);
   const { activeRubricId, setActiveRubricId, scrollToRubricId, setScrollToRubricId } = useActiveRubricId();
+  const [explicitlySelectedRubricId, setExplicitlySelectedRubricId] = useState<number | undefined>(undefined);
   const { scrollToExamQuestionId, setScrollToExamQuestionId } = useScrollToExamQuestion();
   const rubrics = useMemo(() => {
     return [...unsortedRubrics].sort((a, b) => {
@@ -1701,7 +1702,7 @@ export function ListOfRubricsInSidebar({ scrollRootRef }: { scrollRootRef: React
     ignoreAssignedReview,
     selfReviewRubricId: assignmentController.assignment.self_review_rubric_id,
     activeSubmissionReviewRubricId: activeSubmissionReview?.rubric_id,
-    activeRubricId,
+    activeRubricId: explicitlySelectedRubricId,
     visibleRubricIds: rubrics.map((r) => r.id)
   });
   const showDescriptions = descriptionsOverride ?? defaultShowDescriptions;
@@ -1782,6 +1783,10 @@ export function ListOfRubricsInSidebar({ scrollRootRef }: { scrollRootRef: React
       const container = scrollRootRef.current;
       const target = rubricRefs.current[scrollToRubricId];
       if (!container || !target) return;
+
+      // Track explicit rubric selection (via RubricMenu) separately from scroll-spy activeRubricId
+      // so passive scrolling never toggles rubric descriptions mid-scroll (#929).
+      setExplicitlySelectedRubricId(scrollToRubricId);
 
       // Set flag to prevent scroll handler from interfering
       isManuallySelecting.current = true;
@@ -2430,6 +2435,14 @@ export function RubricSidebar({ rubricId }: { rubricId: number }) {
           <Text fontSize="lg" fontWeight="semibold">
             {rubric.name}
           </Text>
+          {isStaffOnSelfReview && (
+            <StaffSelfReviewLockBanner
+              canUnlock={canStaffUnlockSelfReview}
+              isLocked={isSelfReviewLocked}
+              onUnlock={unlockSelfReview}
+              onLock={lockSelfReview}
+            />
+          )}
           <RubricDescription text={rubric.description} />
           <Text mt={2}>This rubric is empty.</Text>
         </VStack>

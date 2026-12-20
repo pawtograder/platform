@@ -36,13 +36,14 @@ function SelfReviewNoticeInner({
     myReviewAssignments.find(
       (a) => a.rubric_id === selfReviewRubric?.id && activeSubmission && a.submission_id === activeSubmission.id
     ) ?? myReviewAssignments.find((a) => a.rubric_id === selfReviewRubric?.id);
-  const { data: linkedSubmissionReview } = useOne<SubmissionReview>({
+  const shouldFetchLinkedReview = Boolean(
+    selfReviewAssignment && !selfReviewAssignment.completed_at && selfReviewAssignment.submission_review_id
+  );
+  const { data: linkedSubmissionReview, isLoading: isLinkedReviewLoading } = useOne<SubmissionReview>({
     resource: "submission_reviews",
     id: selfReviewAssignment?.submission_review_id ?? "",
     queryOptions: {
-      enabled: Boolean(
-        selfReviewAssignment && !selfReviewAssignment.completed_at && selfReviewAssignment.submission_review_id
-      )
+      enabled: shouldFetchLinkedReview
     }
   });
   const [isLoading, setIsLoading] = useState(false);
@@ -52,6 +53,10 @@ function SelfReviewNoticeInner({
   }
 
   if (selfReviewAssignment) {
+    if (shouldFetchLinkedReview && isLinkedReviewLoading) {
+      return <Skeleton height="60px" width="100%" />;
+    }
+
     const reviewLink = `/course/${course_id}/assignments/${assignment_id}/submissions/${selfReviewAssignment.submission_id}/files?review_assignment_id=${selfReviewAssignment.id}`;
     const completedAt = selfReviewAssignment.completed_at ?? linkedSubmissionReview?.data?.completed_at ?? null;
 
