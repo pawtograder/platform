@@ -1516,6 +1516,28 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   // UNCERTAIN: upstream base files are the instructor's handout code
   "pr_base_tree_cache.files": "none",
   "pr_base_tree_cache.upstream_repo": "none",
+  "proctor_check_in_events.action": "none",
+  "proctor_check_in_events.actor_user_id": "none",
+  "proctor_check_in_events.assigned_seat": "none",
+  "proctor_check_in_events.card_fingerprint": "handle",
+  "proctor_check_in_events.course_short_name": "none",
+  "proctor_check_in_events.created_at": "none",
+  "proctor_check_in_events.exam_name": "none",
+  "proctor_check_in_events.id": "none",
+  "proctor_check_in_events.is_paper_exam": "none",
+  "proctor_check_in_events.location_name": "none",
+  "proctor_check_in_events.manual_verification_reason": "free_text",
+  "proctor_check_in_events.method": "none",
+  "proctor_check_in_events.outcome": "none",
+  "proctor_check_in_events.outcome_code": "none",
+  "proctor_check_in_events.prairietest_exam_uuid": "none",
+  "proctor_check_in_events.prairietest_reservation_id": "none",
+  "proctor_check_in_events.prairietest_session_id": "none",
+  "proctor_check_in_events.proctor_note": "free_text",
+  "proctor_check_in_events.student_display_name": "name",
+  "proctor_check_in_events.student_sis_user_id": "handle",
+  "proctor_check_in_events.student_uid": "handle",
+  "proctor_check_in_events.testing_center_id": "none",
   "profiles.avatar_url": "handle",
   "profiles.class_id": "none",
   "profiles.created_at": "none",
@@ -2135,6 +2157,29 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "tags.profile_id": "none",
   "tags.updated_at": "none",
   "tags.visible": "none",
+  "testing_center_staff.assigned_by": "none",
+  "testing_center_staff.created_at": "none",
+  "testing_center_staff.disabled": "none",
+  "testing_center_staff.id": "none",
+  "testing_center_staff.role": "none",
+  "testing_center_staff.testing_center_id": "none",
+  "testing_center_staff.updated_at": "none",
+  "testing_center_staff.user_id": "none",
+  "testing_centers.allow_late_check_in": "none",
+  "testing_centers.check_in_lead_minutes": "none",
+  "testing_centers.created_at": "none",
+  "testing_centers.enabled": "none",
+  "testing_centers.hid_config": "none",
+  "testing_centers.id": "none",
+  "testing_centers.locations_config": "none",
+  "testing_centers.name": "none",
+  "testing_centers.photo_idle_clear_seconds": "none",
+  "testing_centers.prairietest_base_url": "none",
+  "testing_centers.prairietest_center_id": "none",
+  "testing_centers.prairietest_token_key": "none",
+  "testing_centers.slug": "none",
+  "testing_centers.time_zone": "none",
+  "testing_centers.updated_at": "none",
   "user_privileges.class_id": "none",
   // DRAFT: new entry, review and remove this comment
   "user_privileges.class_role_id": "none",
@@ -2465,6 +2510,9 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   can_follow_up_help_request: "none",
   can_manage_survey_in_class: "none",
   can_respond_to_survey: "none",
+  cbtf_hid_config_is_valid: "none",
+  cbtf_json_is_int_between: "none",
+  cbtf_locations_config_is_valid: "none",
   channel_has_subscribers: "none",
   check_assignment_deadlines_passed: "none",
   check_assignment_release_dates: "none",
@@ -2521,6 +2569,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   cli_gradebook_recalc_status: "none",
   cli_gradebook_schema_apply: "none",
   cli_gradebook_schema_fingerprint: "none",
+  cli_gradebook_schema_fingerprint_internal: "none",
+  cli_gradebook_schema_resolve_dependencies: { $: "none" },
   cli_import_submission_comments_batch: "none",
   // The same result as cli_import_submission_comments_batch, which it calls. Service role only.
   cli_import_submission_comments_batch_unreleased: "none",
@@ -2662,18 +2712,12 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].class_id": "none",
     "$[*].logins": "handle",
     "$[*].owner": "none",
-    // The repo name ends in the group's name, which students choose.
     "$[*].name": "free_text",
     "$[*].template_repo": "none"
   },
   // void: clears is_github_ready on the groups' Forgejo repos so the reconciler re-grants them.
   forgejo_groups_need_grants: "none",
-  forgejo_repo_archives_due: {
-    "$[*].id": "none",
-    "$[*].class_id": "none",
-    // A student repo name ends in a Forgejo login; a group repo name in a name students choose.
-    "$[*].repository": "free_text"
-  },
+  forgejo_repo_archives_due: { "$[*].id": "none", "$[*].class_id": "none", "$[*].repository": "free_text" },
   forgejo_repo_token_revocable: "none",
   forgejo_repo_tokens_to_revoke: {
     "$[*].id": "none",
@@ -2687,7 +2731,6 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].profile_id": "none",
     "$[*].login": "handle",
     "$[*].owner": "none",
-    // The repo name ends in the student's Forgejo login.
     "$[*].name": "handle",
     "$[*].template_repo": "none"
   },
@@ -2696,7 +2739,6 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].org": "none",
     "$[*].team": "none",
     "$[*].logins": "handle",
-    // Student repo names end in a Forgejo login, and group repo names in a name students choose.
     "$[*].repositories": "free_text"
   },
   generate_anon_name: "name",
@@ -3292,6 +3334,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$.deleted_checks_report.checks[*].bare_regrade_requests[*].assignee_email": "email"
   },
   update_sis_sync_status: "none",
+  update_testing_center_desk_settings: { $table: "testing_centers" },
   upsert_assignment_leaderboard_entry: "none",
   upsert_github_deployment: "none",
   // DRAFT: new entry, review and remove this comment
@@ -3299,6 +3342,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // DRAFT: new entry, review and remove this comment
   user_class_ids_with_capability: "none",
   user_is_in_help_request: "none",
+  user_testing_center_ids: "none",
   // UNCERTAIN: detail: error or sync message; free_text assumes upstream errors can echo usernames or emails
   vacuum_health_check: {
     "$[*].check_name": "none",
