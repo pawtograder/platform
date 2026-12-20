@@ -146,12 +146,29 @@ SECURITY DEFINER
 SET search_path TO ''
 AS $$
 DECLARE
+  v_lock_request_id bigint;
   v_pair record;
   v_peer record;
   v_member record;
   v_is_private boolean;
   v_old_still_has_access boolean;
 BEGIN
+  -- Serialize roster mutations per request in deterministic ascending order so
+  -- concurrent INSERT/UPDATE/DELETE transactions never read stale co-members.
+  FOR v_lock_request_id IN
+    SELECT DISTINCT req_id
+    FROM (
+      SELECT help_request_id AS req_id FROM old_rows WHERE help_request_id IS NOT NULL
+      UNION
+      SELECT help_request_id AS req_id FROM new_rows WHERE help_request_id IS NOT NULL
+    ) reqs
+    ORDER BY req_id
+  LOOP
+    PERFORM pg_advisory_xact_lock(
+      hashtextextended('help_request_students:' || v_lock_request_id::text, 0)
+    );
+  END LOOP;
+
   -- Phase 1: emit all evictions/DELETEs before any upserts so multi-row swaps
   -- (e.g. swapping two profiles on the same request in one UPDATE) never delete
   -- a row after its new owner already received its UPDATE.
@@ -419,12 +436,26 @@ SECURITY DEFINER
 SET search_path TO ''
 AS $$
 DECLARE
+  v_lock_request_id bigint;
   v_old record;
   v_peer record;
   v_member record;
   v_is_private boolean;
   v_old_still_has_access boolean;
 BEGIN
+  -- Serialize roster mutations per request in deterministic ascending order so
+  -- concurrent INSERT/UPDATE/DELETE transactions never read stale co-members.
+  FOR v_lock_request_id IN
+    SELECT DISTINCT help_request_id
+    FROM old_rows
+    WHERE help_request_id IS NOT NULL
+    ORDER BY help_request_id
+  LOOP
+    PERFORM pg_advisory_xact_lock(
+      hashtextextended('help_request_students:' || v_lock_request_id::text, 0)
+    );
+  END LOOP;
+
   FOR v_old IN
     SELECT *
     FROM old_rows

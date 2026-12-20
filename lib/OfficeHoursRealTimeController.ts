@@ -318,6 +318,17 @@ export class OfficeHoursRealTimeController implements PawtograderRealTimeControl
   }
 
   /**
+   * Subscribe to lease activation events for `help_request:<id>` so open request views can
+   * reconcile if a lease registers or recovers after a delayed/failed initial attempt.
+   */
+  subscribeToHelpRequestChannelLease(helpRequestId: number, callback: () => void): () => void {
+    if (this._closed) {
+      return () => {};
+    }
+    return this._channelManager.subscribeToChannelLease(`help_request:${helpRequestId}`, callback);
+  }
+
+  /**
    * Subscribe to all messages for a specific help request
    */
   subscribeToHelpRequest(helpRequestId: number, callback: MessageCallback): () => void {

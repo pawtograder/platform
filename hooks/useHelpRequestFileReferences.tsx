@@ -31,7 +31,8 @@ export function useHelpRequestFileReferences(helpRequestId?: number): UseHelpReq
   }, [controller]);
 
   // Reconcile this request's file references when opening a request in a tab that already
-  // initialized `helpRequestFileReferences` earlier (#1491).
+  // initialized `helpRequestFileReferences` earlier (#1491), and re-reconcile if the
+  // `help_request:<id>` lease activates/recovers later while this request stays open.
   useEffect(() => {
     if (!helpRequestId) {
       return;
@@ -39,6 +40,22 @@ export function useHelpRequestFileReferences(helpRequestId?: number): UseHelpReq
     if (typeof controller.refreshFileReferencesForHelpRequest === "function") {
       void controller.refreshFileReferencesForHelpRequest(helpRequestId);
     }
+    let unsubscribeLease: (() => void) | undefined;
+    try {
+      const rt = controller.officeHoursRealTimeController;
+      if (typeof rt?.subscribeToHelpRequestChannelLease === "function") {
+        unsubscribeLease = rt.subscribeToHelpRequestChannelLease(helpRequestId, () => {
+          if (typeof controller.refreshFileReferencesForHelpRequest === "function") {
+            void controller.refreshFileReferencesForHelpRequest(helpRequestId);
+          }
+        });
+      }
+    } catch {
+      // Controller may not have an initialized realtime controller in unit test mocks.
+    }
+    return () => {
+      unsubscribeLease?.();
+    };
   }, [controller, helpRequestId]);
 
   // Filter by help request ID if provided

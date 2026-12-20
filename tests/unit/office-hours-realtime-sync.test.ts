@@ -431,4 +431,88 @@ describe("OfficeHoursController realtime roster & file-reference sync (#1490, #1
     await expect(controller.refreshFileReferencesForHelpRequest(200)).resolves.toBeUndefined();
     expect(fetchStub.mock.calls.length).toBe(callsBeforeClosedRefresh);
   });
+
+  it("refreshStudentsForHelpRequest evicts stale deleted roster rows when joining a public request (#1490)", async () => {
+    const classRt = makeFakeRealtimeHub();
+    const ohRt = makeFakeRealtimeHub();
+
+    const dbRoster = [
+      {
+        id: 301,
+        class_id: 42,
+        help_request_id: 500,
+        profile_id: "student-alice",
+        created_at: "2026-12-20T00:00:00Z",
+        updated_at: "2026-12-20T00:00:00Z"
+      },
+      {
+        id: 302,
+        class_id: 42,
+        help_request_id: 500,
+        profile_id: "student-dave",
+        created_at: "2026-12-20T00:00:00Z",
+        updated_at: "2026-12-20T00:00:00Z"
+      }
+    ];
+
+    const fetchStub = jest.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const parsed = new URL(url);
+      const idIn = parsed.searchParams.get("id");
+      const reqFilter = parsed.searchParams.get("help_request_id");
+
+      let rows = dbRoster;
+      if (idIn?.startsWith("in.(") && idIn.endsWith(")")) {
+        const ids = new Set(
+          idIn
+            .slice(4, -1)
+            .split(",")
+            .map((v) => Number(v))
+        );
+        rows = rows.filter((r) => ids.has(r.id));
+      } else if (reqFilter?.startsWith("eq.")) {
+        const reqId = Number(reqFilter.slice(3));
+        rows = rows.filter((r) => r.help_request_id === reqId);
+      }
+
+      if (parsed.searchParams.get("select") === "id,profile_id") {
+        return jsonResponse(rows.map((r) => ({ id: r.id, profile_id: r.profile_id })));
+      }
+      return jsonResponse(rows);
+    });
+
+    const client = createClient<Database>("http://localhost:54321", "test-anon-key", {
+      auth: { persistSession: false, autoRefreshToken: false },
+      global: { fetch: fetchStub as unknown as typeof fetch }
+    }) as SupabaseClient<Database>;
+
+    const controller = new OfficeHoursController(
+      42,
+      client,
+      classRt as unknown as ClassRealTimeController,
+      ohRt as unknown as OfficeHoursRealTimeController
+    );
+
+    try {
+      const roster = controller.helpRequestStudents;
+      await roster.readyPromise;
+      expect(roster.rows.map((r) => r.profile_id).sort()).toEqual(["student-alice", "student-dave"]);
+
+      // Dave is removed from public request 500 while Bob isn't subscribed, then Bob is added.
+      dbRoster.splice(1, 1);
+      dbRoster.push({
+        id: 303,
+        class_id: 42,
+        help_request_id: 500,
+        profile_id: "student-bob",
+        created_at: "2026-12-20T00:01:00Z",
+        updated_at: "2026-12-20T00:01:00Z"
+      });
+
+      await controller.refreshStudentsForHelpRequest(500);
+      expect(roster.rows.map((r) => r.profile_id).sort()).toEqual(["student-alice", "student-bob"]);
+    } finally {
+      controller.close();
+    }
+  });
 });

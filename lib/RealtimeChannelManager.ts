@@ -60,6 +60,8 @@ export class RealtimeChannelManager {
   private _pendingChannelCreates: Map<string, Promise<void>> = new Map();
   // Waiters resolving when a topic's realtime lease becomes active (or fails/tears down)
   private _leaseReadyListeners: Map<string, Set<(ready: boolean) => void>> = new Map();
+  // Persistent listeners notified whenever a topic's realtime lease is registered or refreshed
+  private _leaseActivatedSubscribers: Map<string, Set<() => void>> = new Map();
   // Unique id for this browser/client instance to distinguish multiple tabs
   private _clientInstanceId: string =
     typeof crypto !== "undefined" && (crypto as Crypto).randomUUID
@@ -148,11 +150,40 @@ export class RealtimeChannelManager {
 
   private _notifyLeaseWaiters(topic: string, ready: boolean) {
     const waiters = this._leaseReadyListeners.get(topic);
-    if (!waiters) return;
-    this._leaseReadyListeners.delete(topic);
-    for (const resolve of waiters) {
-      resolve(ready);
+    if (waiters) {
+      this._leaseReadyListeners.delete(topic);
+      for (const resolve of waiters) {
+        resolve(ready);
+      }
     }
+    if (ready) {
+      const subscribers = this._leaseActivatedSubscribers.get(topic);
+      if (subscribers) {
+        for (const callback of subscribers) {
+          callback();
+        }
+      }
+    }
+  }
+
+  /**
+   * Subscribe to lease activations (registration or successful renewal) for `topic`.
+   * Returns an unsubscribe function.
+   */
+  subscribeToChannelLease(topic: string, callback: () => void): () => void {
+    let set = this._leaseActivatedSubscribers.get(topic);
+    if (!set) {
+      set = new Set();
+      this._leaseActivatedSubscribers.set(topic, set);
+    }
+    set.add(callback);
+    return () => {
+      const current = this._leaseActivatedSubscribers.get(topic);
+      current?.delete(callback);
+      if (current && current.size === 0) {
+        this._leaseActivatedSubscribers.delete(topic);
+      }
+    };
   }
 
   isChannelLeased(topic: string): boolean {
@@ -1080,5 +1111,6 @@ export class RealtimeChannelManager {
     for (const topic of Array.from(this._leaseReadyListeners.keys())) {
       this._notifyLeaseWaiters(topic, false);
     }
+    this._leaseActivatedSubscribers.clear();
   }
 }

@@ -51,6 +51,7 @@ export class OfficeHoursController {
   private _broadcastUnsubscribe: (() => void) | null = null;
   private _client: SupabaseClient<Database>;
   private _inFlightFileRefRefreshes: Map<number, Promise<void>> = new Map();
+  private _inFlightStudentRefreshes: Map<number, Promise<void>> = new Map();
 
   // Track read receipts that have been marked to prevent duplicates across component mounts
   private _markedAsReadSet: Set<number> = new Set();
@@ -170,6 +171,67 @@ export class OfficeHoursController {
       });
     }
     return this._helpRequestStudents;
+  }
+
+  /**
+   * Reconcile cached roster rows for a specific help request against the database (under RLS).
+   * Evicts stale deleted rows (e.g. a member removed from a public request before this student
+   * joined it) and loads any missing or changed rows (#1490).
+   */
+  async refreshStudentsForHelpRequest(helpRequestId: number): Promise<void> {
+    if (this._closed) {
+      return;
+    }
+    const existing = this._inFlightStudentRefreshes.get(helpRequestId);
+    if (existing) {
+      return existing;
+    }
+
+    const run = (async () => {
+      try {
+        const roster = this.helpRequestStudents;
+        await roster.readyPromise.catch(() => {});
+        if (this._closed) {
+          return;
+        }
+
+        const { data, error } = await this._client
+          .from("help_request_students")
+          .select("id, profile_id")
+          .eq("class_id", this.classId)
+          .eq("help_request_id", helpRequestId);
+
+        if (error || this._closed) {
+          return;
+        }
+
+        const serverRows = data ?? [];
+        const serverIdSet = new Set(serverRows.map((row) => row.id));
+        const cachedById = new Map(
+          roster.rows.filter((row) => row.help_request_id === helpRequestId).map((row) => [row.id, row])
+        );
+
+        const changedOrMissingIds = serverRows
+          .filter((serverRow) => {
+            const cached = cachedById.get(serverRow.id);
+            return !cached || cached.profile_id !== serverRow.profile_id;
+          })
+          .map((row) => row.id);
+        const staleIds = Array.from(cachedById.keys()).filter((id) => !serverIdSet.has(id));
+        const idsToSync = [...changedOrMissingIds, ...staleIds];
+
+        if (idsToSync.length > 0 && !this._closed) {
+          await roster.refetchByIds(idsToSync);
+        }
+      } catch {
+        // Best-effort sync; realtime broadcasts still apply.
+      } finally {
+        this._inFlightStudentRefreshes.delete(helpRequestId);
+      }
+    })();
+
+    this._inFlightStudentRefreshes.set(helpRequestId, run);
+    return run;
   }
 
   get helpQueueAssignments(): TableController<"help_queue_assignments"> {
@@ -555,6 +617,7 @@ export class OfficeHoursController {
   close(): void {
     this._closed = true;
     this._inFlightFileRefRefreshes.clear();
+    this._inFlightStudentRefreshes.clear();
 
     if (this._broadcastUnsubscribe) {
       this._broadcastUnsubscribe();

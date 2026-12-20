@@ -7,6 +7,7 @@ import type { HelpRequestFileReference } from "@/utils/supabase/DatabaseTypes";
 const mockRefreshFileReferences = jest.fn().mockResolvedValue(undefined);
 let listListeners: Array<(data: HelpRequestFileReference[]) => void> = [];
 let currentFileRefs: HelpRequestFileReference[] = [];
+let leaseCallbacks: Map<number, Set<() => void>> = new Map();
 
 const mockController = {
   isReady: true,
@@ -18,6 +19,19 @@ const mockController = {
         unsubscribe: () => {
           listListeners = listListeners.filter((listener) => listener !== cb);
         }
+      };
+    }
+  },
+  officeHoursRealTimeController: {
+    subscribeToHelpRequestChannelLease: (helpRequestId: number, cb: () => void) => {
+      let set = leaseCallbacks.get(helpRequestId);
+      if (!set) {
+        set = new Set();
+        leaseCallbacks.set(helpRequestId, set);
+      }
+      set.add(cb);
+      return () => {
+        leaseCallbacks.get(helpRequestId)?.delete(cb);
       };
     }
   },
@@ -34,10 +48,11 @@ describe("useHelpRequestFileReferences (#1491)", () => {
   beforeEach(() => {
     listListeners = [];
     currentFileRefs = [];
+    leaseCallbacks = new Map();
     mockRefreshFileReferences.mockClear();
   });
 
-  it("refreshes file references for the requested helpRequestId and updates when rows arrive", () => {
+  it("refreshes file references for the requested helpRequestId, re-reconciles on delayed lease activation, and updates when rows arrive", () => {
     const existingRef = {
       id: 1,
       class_id: 10,
@@ -58,6 +73,15 @@ describe("useHelpRequestFileReferences (#1491)", () => {
     expect(mockRefreshFileReferences).toHaveBeenCalledWith(200);
     expect(result.current.fileReferences).toEqual([]);
 
+    // Delayed lease activation while request 200 is open triggers a follow-up reconciliation.
+    act(() => {
+      for (const cb of leaseCallbacks.get(200) ?? []) {
+        cb();
+      }
+    });
+    expect(mockRefreshFileReferences).toHaveBeenCalledTimes(2);
+    expect(mockRefreshFileReferences).toHaveBeenLastCalledWith(200);
+
     const newRef = {
       ...existingRef,
       id: 2,
@@ -76,7 +100,7 @@ describe("useHelpRequestFileReferences (#1491)", () => {
 
     // Switching to another request triggers a refresh for the new request ID.
     rerender({ id: 300 });
-    expect(mockRefreshFileReferences).toHaveBeenCalledTimes(2);
+    expect(mockRefreshFileReferences).toHaveBeenCalledTimes(3);
     expect(mockRefreshFileReferences).toHaveBeenLastCalledWith(300);
   });
 

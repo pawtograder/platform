@@ -164,12 +164,22 @@ function StudentOfficeHoursSyncAndAlerts({
           pendingRemovedIds.current.add(prevId);
         }
       }
+      // When the student newly joins a request (e.g. added to an existing public request whose
+      // earlier roster was already cached), reconcile that request's roster to evict any stale
+      // members removed before this student joined (#1490).
+      if (typeof controller?.refreshStudentsForHelpRequest === "function") {
+        for (const id of memberRequestIds) {
+          if (!prevMemberRequestIds.current.has(id)) {
+            void controller.refreshStudentsForHelpRequest(id);
+          }
+        }
+      }
     }
     for (const id of memberRequestIds) {
       pendingRemovedIds.current.delete(id);
     }
     prevMemberRequestIds.current = new Set(memberRequestIds);
-  }, [membershipReady, memberRequestIds]);
+  }, [membershipReady, memberRequestIds, controller]);
 
   useEffect(() => {
     if (!membershipReady || !requestsReady || typeof controller?.helpRequests?.refetchByIds !== "function") return;
