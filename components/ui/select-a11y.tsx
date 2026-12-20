@@ -20,11 +20,14 @@ import type { ComponentPropsWithoutRef } from "react";
  * `aria-label`, `aria-labelledby` or `title` has no name (#909).
  *
  * The fix puts both on the same element, and makes that element a real
- * `<button>` rather than a span wearing a role. `innerProps` carries the
- * aria-label and the pointer handlers, so moving it inward is what joins the
- * name to the role. As a side effect the control becomes focusable and
- * Enter/Space-operable, which the span never was — react-select's own Backspace
- * shortcut was previously the only keyboard route to removing a chip.
+ * `<button type="button" tabIndex={-1}>` rather than a span wearing a role.
+ * `innerProps` carries the aria-label and the pointer handlers, so moving it
+ * inward joins the name to the role. Keeping `tabIndex={-1}` avoids adding an
+ * extra Tab stop per selected chip in multi-selects (standard composite
+ * combobox pattern): keyboard users still navigate/remove chips from the
+ * combobox input via ArrowLeft/ArrowRight + Backspace/Delete, pointer users
+ * click normally, and screen-reader browse mode still discovers and activates
+ * the named `<button>`.
  *
  * The wrapper span stays: it holds the library's `endElementCss` positioning,
  * and dropping it would change chip layout.
@@ -40,11 +43,11 @@ export function AccessibleMultiValueRemove<
   // className — is valid on a button, so the cast is a typing detail rather
   // than a behavioral one.
   const buttonProps = innerProps as ComponentPropsWithoutRef<"button">;
-  // A real <button> is focusable and Enter-operable, which the stock span was
-  // not — so on a disabled select it would become a live control the keyboard
-  // can still reach. chakra-react-select only guards the Control with
-  // `pointerEvents: none` (mouse-only) and react-select builds `removeProps`
-  // unconditionally, so the disabled state has to be carried here.
+  // A real `<button tabIndex={-1}>` can still receive programmatic or SR
+  // browse-mode focus, whereas the stock span could not. chakra-react-select
+  // only guards the Control with `pointerEvents: none` (mouse-only) and
+  // react-select builds `removeProps` unconditionally, so the disabled state
+  // has to be carried here.
   const isDisabled = Boolean(selectProps?.isDisabled);
   const { onKeyDown: innerOnKeyDown, ...restButtonProps } = buttonProps ?? {};
   // Keyboard events on this native <button> bubble up to react-select's outer
@@ -82,6 +85,7 @@ export function AccessibleMultiValueRemove<
     <Span css={endElementCss}>
       <chakra.button
         type="button"
+        tabIndex={-1}
         css={css}
         disabled={isDisabled}
         data-focus-visible={isFocused ? true : undefined}

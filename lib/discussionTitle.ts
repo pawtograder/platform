@@ -7,11 +7,11 @@ import { useEffect } from "react";
  * `"undefined"` while the thread or course is still loading.
  */
 export function formatDiscussionThreadTitle(
-  subject: string | undefined,
-  courseName: string | undefined,
-  brandName: string | undefined
+  subject: string | null | undefined,
+  courseName: string | null | undefined,
+  brandName: string | null | undefined
 ): string {
-  const scope = [courseName, brandName].filter(Boolean).join(" · ");
+  const scope = [courseName, brandName].filter((part): part is string => Boolean(part)).join(" · ");
   const base = scope ? `Discussion · ${scope}` : "Discussion";
   return subject ? `${subject} · ${base}` : base;
 }
@@ -29,9 +29,9 @@ export function useDiscussionThreadDocumentTitle({
   courseName,
   brandName
 }: {
-  subject: string | undefined;
-  courseName: string | undefined;
-  brandName: string | undefined;
+  subject: string | null | undefined;
+  courseName: string | null | undefined;
+  brandName: string | null | undefined;
 }): void {
   useEffect(() => {
     document.title = formatDiscussionThreadTitle(subject, courseName, brandName);

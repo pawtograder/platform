@@ -3,11 +3,20 @@
  */
 import { ChakraProvider } from "@chakra-ui/react";
 import { fireEvent, render, screen } from "@testing-library/react";
-import { Select, type MultiValueRemoveProps } from "chakra-react-select";
+import type { MultiValueRemoveProps } from "chakra-react-select";
 import * as React from "react";
-import { Field } from "@/components/ui/field";
 import { AccessibleMultiValueRemove, accessibleSelectComponents } from "@/components/ui/select-a11y";
+import StudentGroupPicker from "@/components/ui/student-group-picker";
 import { system } from "@/components/ui/theme";
+
+const mockStudentProfiles = [
+  { id: "ada", name: "Ada Lovelace" },
+  { id: "grace", name: "Grace Hopper" }
+];
+
+jest.mock("@/hooks/useCourseController", () => ({
+  useAllStudentProfiles: () => mockStudentProfiles
+}));
 
 function makeProps(overrides: Partial<MultiValueRemoveProps> = {}): MultiValueRemoveProps {
   return {
@@ -23,7 +32,7 @@ function makeProps(overrides: Partial<MultiValueRemoveProps> = {}): MultiValueRe
 }
 
 describe("AccessibleMultiValueRemove (#909)", () => {
-  it("renders a native button with the remove label on the same element", () => {
+  it("renders a native button with the remove label on the same element and tabIndex=-1", () => {
     const { container } = render(
       <ChakraProvider value={system}>
         <AccessibleMultiValueRemove {...makeProps()} />
@@ -32,6 +41,7 @@ describe("AccessibleMultiValueRemove (#909)", () => {
     const btn = screen.getByRole("button", { name: "Remove Ada Lovelace" });
     expect(btn.tagName).toBe("BUTTON");
     expect(btn).toHaveAttribute("type", "button");
+    expect(btn).toHaveAttribute("tabindex", "-1");
     expect(btn).not.toBeDisabled();
     // No roleless outer span carries aria-label (aria-prohibited-attr).
     expect(container.querySelector("span[aria-label]")).toBeNull();
@@ -95,29 +105,23 @@ describe("AccessibleMultiValueRemove (#909)", () => {
     expect(accessibleSelectComponents({ MultiValueRemove: CustomRemove }).MultiValueRemove).toBe(CustomRemove);
   });
 
-  it("fixes multi-value chips inside a real chakra-react-select inside Field and preserves combobox naming", () => {
-    type Opt = { label: string; value: string };
-    const options: Opt[] = [
-      { label: "Ada Lovelace", value: "ada" },
-      { label: "Grace Hopper", value: "grace" }
-    ];
+  it("renders accessible chips without extra Tab stops in production StudentGroupPicker and preserves combobox naming", () => {
+    const onSelectionChange = jest.fn();
     const { container } = render(
       <ChakraProvider value={system}>
-        <Field label="Students" required>
-          <Select<Opt, true>
-            isMulti
-            components={accessibleSelectComponents<Opt, true>()}
-            options={options}
-            value={[options[0]]}
-            onChange={() => {}}
-          />
-        </Field>
+        <StudentGroupPicker
+          label="Students"
+          required
+          selectedStudents={["ada"]}
+          onSelectionChange={onSelectionChange}
+        />
       </ChakraProvider>
     );
 
-    // Chip remove button is a named native button; no roleless span[aria-label] or unnamed span[role="button"].
+    // Chip remove button is a named native button excluded from sequential Tab order.
     const removeBtn = screen.getByRole("button", { name: "Remove Ada Lovelace" });
     expect(removeBtn.tagName).toBe("BUTTON");
+    expect(removeBtn).toHaveAttribute("tabindex", "-1");
     expect(container.querySelector("span[aria-label]")).toBeNull();
     expect(container.querySelector('span[role="button"]')).toBeNull();
 
@@ -126,24 +130,16 @@ describe("AccessibleMultiValueRemove (#909)", () => {
     expect(combobox).toBeInTheDocument();
   });
 
-  it("does not open the menu or select an option when pressing ArrowDown then Tab on a focused chip remove button", () => {
-    type Opt = { label: string; value: string };
-    const options: Opt[] = [
-      { label: "Ada Lovelace", value: "ada" },
-      { label: "Grace Hopper", value: "grace" }
-    ];
-    const onChange = jest.fn();
+  it("does not open the menu or mutate selection when pressing ArrowDown then Tab on a focused chip remove button", () => {
+    const onSelectionChange = jest.fn();
     render(
       <ChakraProvider value={system}>
-        <Field label="Students" required>
-          <Select<Opt, true>
-            isMulti
-            components={accessibleSelectComponents<Opt, true>()}
-            options={options}
-            value={[options[0]]}
-            onChange={onChange}
-          />
-        </Field>
+        <StudentGroupPicker
+          label="Students"
+          required
+          selectedStudents={["ada"]}
+          onSelectionChange={onSelectionChange}
+        />
       </ChakraProvider>
     );
 
@@ -153,6 +149,6 @@ describe("AccessibleMultiValueRemove (#909)", () => {
     expect(screen.queryByRole("listbox")).toBeNull();
 
     fireEvent.keyDown(removeBtn, { key: "Tab" });
-    expect(onChange).not.toHaveBeenCalled();
+    expect(onSelectionChange).not.toHaveBeenCalled();
   });
 });

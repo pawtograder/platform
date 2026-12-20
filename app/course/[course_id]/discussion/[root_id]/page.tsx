@@ -574,7 +574,7 @@ function DiscussionPostWithChildren({ root_id }: { root_id: number }) {
   const courseName = (() => {
     try {
       const c = courseController.course; // may throw until loaded
-      return c.course_title || c.name;
+      return c.course_title || c.name || undefined;
     } catch {
       return undefined;
     }
