@@ -36,6 +36,108 @@ describe("formatLatestSubmissionLabel", () => {
     expect(formatLatestSubmissionLabel(row({ grader_result_score: 5, grader_result_max_score: 10 }))).toBe("#1 (5/10)");
   });
 
+  it("preserves a genuine autograder zero score (0/10)", () => {
+    expect(
+      formatLatestSubmissionLabel(
+        row({
+          grader_result_id: 42,
+          grader_result_score: 0,
+          grader_result_max_score: 10,
+          has_autograder: true
+        })
+      )
+    ).toBe("#1 (0/10)");
+  });
+
+  it("preserves a released manual zero score (0/3)", () => {
+    expect(
+      formatLatestSubmissionLabel(
+        row({
+          total_points: 3,
+          grading_total_score: 0,
+          grader_result_id: null,
+          grader_result_score: null,
+          grader_result_max_score: null,
+          has_autograder: false,
+          repo_mode: "none"
+        })
+      )
+    ).toBe("#1 (0/3)");
+  });
+
+  it("shows Pending instead of 0/0 for an ungraded manual submission (#994)", () => {
+    expect(
+      formatLatestSubmissionLabel(
+        row({
+          total_points: 3,
+          grading_total_score: null,
+          grader_result_id: null,
+          grader_result_score: null,
+          grader_result_max_score: null,
+          has_autograder: false,
+          repo_mode: "none"
+        })
+      )
+    ).toBe("#1 (Pending)");
+  });
+
+  it("shows Pending instead of 0/0 when an autograded submission has no grader result yet", () => {
+    expect(
+      formatLatestSubmissionLabel(
+        row({
+          grading_total_score: null,
+          grader_result_id: null,
+          grader_result_score: null,
+          grader_result_max_score: null,
+          has_autograder: true
+        })
+      )
+    ).toBe("#1 (Pending)");
+  });
+
+  it("shows Pending for a no-autograder assignment with a 0/0 grader_results shell (e.g. free-response quiz)", () => {
+    expect(
+      formatLatestSubmissionLabel(
+        row({
+          grading_total_score: null,
+          grader_result_id: 7,
+          grader_result_score: 0,
+          grader_result_max_score: 0,
+          has_autograder: false,
+          repo_mode: "none"
+        })
+      )
+    ).toBe("#1 (Pending)");
+  });
+
+  it("preserves a real objective score on a quiz even though repo_mode is none", () => {
+    expect(
+      formatLatestSubmissionLabel(
+        row({
+          grading_total_score: null,
+          grader_result_id: 7,
+          grader_result_score: 0,
+          grader_result_max_score: 10,
+          has_autograder: false,
+          repo_mode: "none"
+        })
+      )
+    ).toBe("#1 (0/10)");
+  });
+
+  it("shows Pending when grader_result_id is explicitly null even if score fields are populated", () => {
+    expect(
+      formatLatestSubmissionLabel(
+        row({
+          grading_total_score: null,
+          grader_result_id: null,
+          grader_result_score: 0,
+          grader_result_max_score: 0
+        })
+      )
+    ).toBe("#1 (Pending)");
+  });
+
   it("reports no submission", () => {
     expect(formatLatestSubmissionLabel(row({ submission_id: null }))).toBe("Have not submitted yet");
   });

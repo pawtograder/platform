@@ -1,0 +1,153 @@
+/**
+ * Component regression tests for #1057:
+ * "Grade anyway" empty manual submissions must not count absent autograder results
+ * as numeric 0 in the instructor AssignmentDashboard Autograder score statistics,
+ * while genuine zero scores on autograded submissions remain counted.
+ */
+import { render, screen, within } from "@testing-library/react";
+import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
+import AssignmentDashboard from "@/app/course/[course_id]/manage/assignments/[assignment_id]/assignmentDashboard";
+
+let mockAssignment: Record<string, unknown>;
+let mockRows: Record<string, unknown>[];
+
+jest.mock("next/navigation", () => ({
+  useParams: () => ({ course_id: "1", assignment_id: "10" })
+}));
+
+jest.mock("@/components/ui/color-mode", () => ({
+  useColorModeValue: (light: unknown) => light
+}));
+
+jest.mock("@/hooks/useAssignment", () => ({
+  useAssignmentController: () => ({ assignment: mockAssignment })
+}));
+
+jest.mock("@/hooks/useClassProfiles", () => ({
+  useHasCapability: () => () => true,
+  useIsInstructor: () => true
+}));
+
+jest.mock("@/lib/TableController", () => ({
+  __esModule: true,
+  default: class {},
+  useTableControllerTableValues: () => mockRows,
+  useIsTableControllerReady: () => true
+}));
+
+jest.mock("@/utils/supabase/client", () => ({
+  createClient: () => ({})
+}));
+
+jest.mock("@/components/ui/recharts-wrapper", () => ({
+  Bar: () => null,
+  BarChart: ({ children }: { children?: React.ReactNode }) => <div data-testid="bar-chart">{children}</div>,
+  CartesianGrid: () => null,
+  ResponsiveContainer: ({ children }: { children?: React.ReactNode }) => <div>{children}</div>,
+  Tooltip: () => null,
+  XAxis: () => null,
+  YAxis: () => null
+}));
+
+jest.mock("@/app/course/[course_id]/manage/assignments/[assignment_id]/assignmentsTable", () => ({
+  __esModule: true,
+  default: () => <div data-testid="assignments-table" />
+}));
+
+jest.mock("@/app/course/[course_id]/manage/assignments/[assignment_id]/GradingStatusPanel", () => ({
+  __esModule: true,
+  default: () => <div data-testid="grading-status-panel" />
+}));
+
+jest.mock("@/app/course/[course_id]/manage/assignments/[assignment_id]/RubricReport", () => ({
+  __esModule: true,
+  default: () => <div data-testid="rubric-report" />
+}));
+
+function renderDashboard() {
+  return render(
+    <ChakraProvider value={defaultSystem}>
+      <AssignmentDashboard tableController={null} />
+    </ChakraProvider>
+  );
+}
+
+function getAutograderTile(): HTMLElement {
+  // StatTile is the first "Autograder score" occurrence (the others are inside the collapsible detailed distributions).
+  const [label] = screen.getAllByText("Autograder score");
+  return label.parentElement as HTMLElement;
+}
+
+describe("AssignmentDashboard Autograder score tile (#1057)", () => {
+  it("shows no data (n=0) after Grade anyway on a manual-only assignment", () => {
+    mockAssignment = {
+      id: 10,
+      has_autograder: false,
+      repo_mode: "none",
+      submission_mode: "push",
+      autograder_points: 0
+    };
+    mockRows = [
+      {
+        activesubmissionid: 501,
+        ordinal: 1,
+        autograder_score: 0,
+        total_score: 0,
+        completed_at: null,
+        is_placeholder: true,
+        grader_sha: null,
+        grader_action_sha: null
+      }
+    ];
+
+    renderDashboard();
+
+    const tile = getAutograderTile();
+    expect(within(tile).getByText("—")).toBeInTheDocument();
+    expect(within(tile).getByText("avg · —–— · n=0")).toBeInTheDocument();
+    expect(within(tile).getByText("no data")).toBeInTheDocument();
+  });
+
+  it("counts genuine zeros on autograded assignments while excluding Grade anyway placeholders", () => {
+    mockAssignment = {
+      id: 10,
+      has_autograder: true,
+      repo_mode: "template_only_staff",
+      submission_mode: "push",
+      autograder_points: 100
+    };
+    mockRows = [
+      {
+        activesubmissionid: 601,
+        ordinal: 1,
+        autograder_score: 0,
+        total_score: 0,
+        completed_at: null,
+        is_placeholder: false
+      },
+      {
+        activesubmissionid: 602,
+        ordinal: 2,
+        autograder_score: 100,
+        total_score: 100,
+        completed_at: null,
+        is_placeholder: false
+      },
+      {
+        activesubmissionid: 603,
+        ordinal: 1,
+        autograder_score: 0,
+        total_score: 0,
+        completed_at: null,
+        is_placeholder: true
+      }
+    ];
+
+    renderDashboard();
+
+    const tile = getAutograderTile();
+    expect(within(tile).getByText("50")).toBeInTheDocument();
+    expect(within(tile).getByText("avg · 0–100 · n=2")).toBeInTheDocument();
+    expect(within(tile).queryByText("no data")).not.toBeInTheDocument();
+  });
+});

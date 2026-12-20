@@ -1,6 +1,7 @@
 "use client";
 
 import { useColorModeValue } from "@/components/ui/color-mode";
+import { useAssignmentController } from "@/hooks/useAssignment";
 import { useHasCapability, useIsInstructor } from "@/hooks/useClassProfiles";
 import {
   Bar,
@@ -11,10 +12,12 @@ import {
   XAxis,
   YAxis
 } from "@/components/ui/recharts-wrapper";
+import { assignmentHasNoAutograder } from "@/lib/assignmentAutograder";
 import {
   ALL_SECTIONS_FILTER,
   buildScoreHistogram,
   collectSectionOptions,
+  effectiveAutograderScore,
   filterRowsBySection,
   type HistogramBin
 } from "@/lib/assignmentDashboardStats";
@@ -60,6 +63,9 @@ type DashboardRow = {
   // Null for enrolled students with no active submission (they now appear in the
   // view so they can be graded anyway). Grading-progress counts exclude them.
   activesubmissionid?: number | null;
+  is_placeholder?: boolean | null;
+  grader_sha?: string | null;
+  grader_action_sha?: string | null;
 };
 
 function StatRow({ label, stats }: { label: string; stats: ScoreStats }) {
@@ -198,6 +204,8 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
   // Same rule as the Repository Status page and its side-menu item (#1010). isInstructor keeps the
   // link if the capability lookup fails.
   const canSeeRepositories = isInstructor || ["manage_student_repositories", "manage_assignments"].some(hasCapability);
+  const { assignment } = useAssignmentController();
+  const noAutograder = assignmentHasNoAutograder(assignment);
   const { course_id, assignment_id } = useParams();
   const supabase = useMemo(() => createClient(), []);
 
@@ -226,13 +234,14 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
   const filteredRows = useMemo(() => filterRowsBySection(rows, filter), [rows, filter]);
 
   const totalScoreStats = useMemo(() => computeScoreStats(filteredRows.map((r) => r.total_score)), [filteredRows]);
-  const autograderStats = useMemo(() => computeScoreStats(filteredRows.map((r) => r.autograder_score)), [filteredRows]);
+  const autograderScores = useMemo(
+    () => filteredRows.map((r) => effectiveAutograderScore(r, noAutograder)),
+    [filteredRows, noAutograder]
+  );
+  const autograderStats = useMemo(() => computeScoreStats(autograderScores), [autograderScores]);
   const submissionStats = useMemo(() => computeScoreStats(filteredRows.map((r) => r.ordinal)), [filteredRows]);
   const totalHistogram = useMemo(() => buildScoreHistogram(filteredRows.map((r) => r.total_score)), [filteredRows]);
-  const autograderHistogram = useMemo(
-    () => buildScoreHistogram(filteredRows.map((r) => r.autograder_score)),
-    [filteredRows]
-  );
+  const autograderHistogram = useMemo(() => buildScoreHistogram(autograderScores), [autograderScores]);
   const submissionHistogram = useMemo(() => buildScoreHistogram(filteredRows.map((r) => r.ordinal)), [filteredRows]);
 
   if (!isReady) {

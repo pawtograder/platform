@@ -31,6 +31,42 @@ export function computeGradingCounts(rows: readonly GradingStatusRow[]): Grading
 
 export type HistogramBin = { name: string; value: number };
 
+export type AutograderScoreRow = {
+  activesubmissionid?: number | null;
+  autograder_score?: number | null;
+  is_placeholder?: boolean | null;
+  grader_sha?: string | null;
+  grader_action_sha?: string | null;
+};
+
+/**
+ * Resolve a roster row's autograder score for statistics, histograms, and table display.
+ *
+ * Returns `null` (excluded from `computeScoreStats` / `buildScoreHistogram` and displayed as
+ * absent/N/A) when:
+ * - the student has no active submission (`activesubmissionid == null`),
+ * - the active submission is a "Grade anyway" manual placeholder (`is_placeholder === true`),
+ *   whose `submission_reviews.total_autograde_score` defaults to numeric `0` despite no
+ *   autograder ever running (#1057), or
+ * - the assignment has no autograder (`noAutograder === true`) and the row has no historical
+ *   Actions autograder metadata (`grader_sha` / `grader_action_sha`).
+ *
+ * Genuine numeric zero scores on autograded submissions are preserved as `0`.
+ */
+export function effectiveAutograderScore(row: AutograderScoreRow, noAutograder: boolean): number | null {
+  if (row.activesubmissionid == null) return null;
+  if (row.is_placeholder) return null;
+  if (noAutograder) {
+    const hasHistoricalAutograderRun =
+      Boolean(row.grader_sha && row.grader_sha.trim().length > 0) ||
+      Boolean(row.grader_action_sha && row.grader_action_sha.trim().length > 0);
+    if (!hasHistoricalAutograderRun) return null;
+  }
+  return typeof row.autograder_score === "number" && Number.isFinite(row.autograder_score)
+    ? row.autograder_score
+    : null;
+}
+
 /** Bucket scores into rounded-integer bins, sorted ascending. Ignores missing values. */
 export function buildScoreHistogram(values: readonly (number | null | undefined)[]): HistogramBin[] {
   const buckets = new Map<number, number>();

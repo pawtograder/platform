@@ -3,8 +3,10 @@ import {
   buildScoreHistogram,
   collectSectionOptions,
   computeGradingCounts,
+  effectiveAutograderScore,
   filterRowsBySection
 } from "@/lib/assignmentDashboardStats";
+import { computeScoreStats } from "@/lib/scoreStats";
 
 describe("computeGradingCounts", () => {
   it("returns all-zero counts for no rows", () => {
@@ -110,5 +112,124 @@ describe("filterRowsBySection", () => {
   it("returns all rows for an unrecognized filter kind", () => {
     expect(filterRowsBySection(rows, "bogus:value")).toEqual(rows);
     expect(filterRowsBySection(rows, "no-delimiter")).toEqual(rows);
+  });
+});
+
+describe("effectiveAutograderScore (#1057)", () => {
+  it("excludes Grade anyway manual placeholders on manual-only assignments", () => {
+    const beforeGradeAnyway = [{ activesubmissionid: null, autograder_score: null, is_placeholder: false }];
+    const afterGradeAnyway = [
+      { activesubmissionid: 101, autograder_score: 0, is_placeholder: true, grader_sha: null, grader_action_sha: null }
+    ];
+
+    expect(computeScoreStats(beforeGradeAnyway.map((r) => effectiveAutograderScore(r, true)))).toEqual({
+      count: 0,
+      min: null,
+      max: null,
+      mean: null
+    });
+    expect(computeScoreStats(afterGradeAnyway.map((r) => effectiveAutograderScore(r, true)))).toEqual({
+      count: 0,
+      min: null,
+      max: null,
+      mean: null
+    });
+    expect(buildScoreHistogram(afterGradeAnyway.map((r) => effectiveAutograderScore(r, true)))).toEqual([]);
+  });
+
+  it("excludes non-placeholder submissions on manual assignments with no historical Actions run", () => {
+    const uploadRow = {
+      activesubmissionid: 102,
+      autograder_score: 0,
+      is_placeholder: false,
+      grader_sha: null,
+      grader_action_sha: null
+    };
+    expect(effectiveAutograderScore(uploadRow, true)).toBeNull();
+  });
+
+  it("preserves historical Actions autograder scores if has_autograder was toggled off mid-assignment", () => {
+    const historicalRow = {
+      activesubmissionid: 103,
+      autograder_score: 85,
+      is_placeholder: false,
+      grader_sha: "abc1234",
+      grader_action_sha: null
+    };
+    const historicalZeroRow = {
+      activesubmissionid: 104,
+      autograder_score: 0,
+      is_placeholder: false,
+      grader_sha: null,
+      grader_action_sha: "def5678"
+    };
+    expect(effectiveAutograderScore(historicalRow, true)).toBe(85);
+    expect(effectiveAutograderScore(historicalZeroRow, true)).toBe(0);
+  });
+
+  it("keeps genuine zero scores while excluding Grade anyway placeholders on autograded assignments", () => {
+    const cohort = [
+      {
+        activesubmissionid: 1,
+        autograder_score: 0,
+        is_placeholder: false,
+        class_section_name: "Sec A"
+      },
+      {
+        activesubmissionid: 2,
+        autograder_score: 100,
+        is_placeholder: false,
+        class_section_name: "Sec A"
+      },
+      {
+        activesubmissionid: 3,
+        autograder_score: 0,
+        is_placeholder: true,
+        class_section_name: "Sec B"
+      },
+      {
+        activesubmissionid: null,
+        autograder_score: null,
+        is_placeholder: false,
+        class_section_name: "Sec B"
+      }
+    ];
+
+    const allScores = cohort.map((r) => effectiveAutograderScore(r, false));
+    expect(computeScoreStats(allScores)).toEqual({ count: 2, min: 0, max: 100, mean: 50 });
+    expect(buildScoreHistogram(allScores)).toEqual([
+      { name: "0", value: 1 },
+      { name: "100", value: 1 }
+    ]);
+
+    // Section B only has a Grade anyway placeholder and a non-submitter -> no data (n=0).
+    const secBRows = filterRowsBySection(cohort, "class:Sec B");
+    expect(computeScoreStats(secBRows.map((r) => effectiveAutograderScore(r, false)))).toEqual({
+      count: 0,
+      min: null,
+      max: null,
+      mean: null
+    });
+
+    // Section A has a real 0 and a real 100 -> n=2, mean=50.
+    const secARows = filterRowsBySection(cohort, "class:Sec A");
+    expect(computeScoreStats(secARows.map((r) => effectiveAutograderScore(r, false)))).toEqual({
+      count: 2,
+      min: 0,
+      max: 100,
+      mean: 50
+    });
+  });
+
+  it("ignores non-finite or missing autograder scores", () => {
+    expect(
+      effectiveAutograderScore({ activesubmissionid: 1, autograder_score: null, is_placeholder: false }, false)
+    ).toBeNull();
+    expect(
+      effectiveAutograderScore({ activesubmissionid: 1, autograder_score: NaN, is_placeholder: false }, false)
+    ).toBeNull();
+    expect(
+      effectiveAutograderScore({ activesubmissionid: 1, autograder_score: Infinity, is_placeholder: false }, false)
+    ).toBeNull();
   });
 });
