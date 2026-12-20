@@ -41,11 +41,13 @@ Deno.env.set("GITHUB_PRIVATE_KEY_STRING", await generateDummyPkcs8Pem());
 Deno.env.set("GITHUB_APP_ID", "1");
 
 const {
+  computeEmptyCheckHashFromZip,
   ingestSubmissionFilesFromZip,
   ingestSubmissionFilesFromRepo,
   collectTextFilesFromZipBuffer,
   ForgejoIngestionNotConfiguredError,
   MAX_SUBMISSION_ZIP_MB,
+  SubmissionFileTooLargeError,
   SubmissionTooLargeError
 } = await import("./SubmissionIngestion.ts");
 
@@ -66,6 +68,7 @@ function combinedHash(fileHashes: Record<string, string>): string {
 }
 
 type InsertedFileRow = {
+  id?: number;
   submission_id: number;
   name: string;
   profile_id: string | null;
@@ -78,17 +81,25 @@ type InsertedFileRow = {
   storage_key?: string;
 };
 
-type StorageUpload = { key: string; size: number; contentType?: string };
+type StorageUpload = { key: string; size: number; contentType?: string; upsert?: boolean };
 
 /**
  * Minimal fake of the admin Supabase client covering exactly the surface
- * SubmissionIngestion uses: submission_files insert, assignment_handout_file_hashes
+ * SubmissionIngestion uses: submission_files insert/delete, assignment_handout_file_hashes
  * select chain, and storage upload/remove.
  */
-function makeFakeSupabase(opts: { handoutHashesByAssignment?: Map<number, Set<string>> } = {}) {
+function makeFakeSupabase(
+  opts: {
+    handoutHashesByAssignment?: Map<number, Set<string>>;
+    onInsertFile?: (row: InsertedFileRow, insertIndex: number) => { error: { message: string } | null } | void;
+  } = {}
+) {
   const insertedFiles: InsertedFileRow[] = [];
   const storageUploads: StorageUpload[] = [];
+  const removedStorageKeys: string[] = [];
   const handoutHashesByAssignment = opts.handoutHashesByAssignment ?? new Map<number, Set<string>>();
+  let nextFileId = 1;
+  let insertCount = 0;
 
   const handoutQuery = {
     _assignmentId: undefined as number | undefined,
@@ -119,10 +130,48 @@ function makeFakeSupabase(opts: { handoutHashesByAssignment?: Map<number, Set<st
     from(table: string) {
       if (table === "submission_files") {
         return {
-          // deno-lint-ignore require-await
-          async insert(row: InsertedFileRow) {
-            insertedFiles.push(row);
-            return { error: null };
+          insert(row: InsertedFileRow) {
+            insertCount++;
+            const override = opts.onInsertFile?.(row, insertCount);
+            if (override?.error) {
+              return {
+                select: () => Promise.resolve({ data: null, error: override.error }),
+                then: (resolve: (v: { data: null; error: { message: string } }) => void) =>
+                  Promise.resolve({ data: null, error: override.error! }).then(resolve)
+              };
+            }
+            const id = nextFileId++;
+            insertedFiles.push({ ...row, id });
+            return {
+              select: () => Promise.resolve({ data: [{ id }], error: null }),
+              then: (resolve: (v: { data: { id: number }[]; error: null }) => void) =>
+                Promise.resolve({ data: [{ id }], error: null }).then(resolve)
+            };
+          },
+          delete() {
+            const filters: { submission_id?: number; ids?: number[]; names?: string[] } = {};
+            const dq = {
+              eq(col: string, val: unknown) {
+                if (col === "submission_id") filters.submission_id = val as number;
+                return dq;
+              },
+              in(col: string, vals: unknown[]) {
+                if (col === "id") filters.ids = vals as number[];
+                if (col === "name") filters.names = vals as string[];
+                return dq;
+              },
+              then(resolve: (v: { error: null }) => void) {
+                for (let i = insertedFiles.length - 1; i >= 0; i--) {
+                  const f = insertedFiles[i];
+                  if (filters.submission_id !== undefined && f.submission_id !== filters.submission_id) continue;
+                  if (filters.ids && (f.id === undefined || !filters.ids.includes(f.id))) continue;
+                  if (filters.names && !filters.names.includes(f.name)) continue;
+                  insertedFiles.splice(i, 1);
+                }
+                return Promise.resolve({ error: null }).then(resolve);
+              }
+            };
+            return dq;
           }
         };
       }
@@ -140,12 +189,18 @@ function makeFakeSupabase(opts: { handoutHashesByAssignment?: Map<number, Set<st
         assertEquals(bucket, "submission-files");
         return {
           // deno-lint-ignore require-await
-          async upload(key: string, contents: Buffer, options?: { contentType?: string }) {
-            storageUploads.push({ key, size: contents.length, contentType: options?.contentType });
+          async upload(key: string, contents: Buffer, options?: { contentType?: string; upsert?: boolean }) {
+            storageUploads.push({
+              key,
+              size: contents.length,
+              contentType: options?.contentType,
+              upsert: options?.upsert
+            });
             return { error: null };
           },
           // deno-lint-ignore require-await
-          async remove(_keys: string[]) {
+          async remove(keys: string[]) {
+            removedStorageKeys.push(...keys);
             return { error: null };
           }
         };
@@ -153,7 +208,7 @@ function makeFakeSupabase(opts: { handoutHashesByAssignment?: Map<number, Set<st
     }
   };
 
-  return { client, insertedFiles, storageUploads };
+  return { client, insertedFiles, storageUploads, removedStorageKeys };
 }
 
 async function buildZip(entries: Record<string, Uint8Array | string>, topDir = "repo-main"): Promise<Buffer> {
@@ -728,3 +783,125 @@ Deno.test("ingestSubmissionFilesFromRepo: an archive error status fails the inge
     }
   );
 });
+
+Deno.test("computeEmptyCheckHashFromZip: computes narrowed hash matching ingestSubmissionFilesFromZip", async () => {
+  const zip = new JSZip();
+  zip.file("repo-main/src/index.ts", "export const x = 1;\n");
+  zip.file("repo-main/README.md", "# starter\n");
+  const zipBuf = Buffer.from(await zip.generateAsync({ type: "uint8array" }));
+
+  const hash = await computeEmptyCheckHashFromZip(zipBuf, (p) => p.endsWith(".ts"));
+  assertEquals(
+    hash,
+    combinedHash({
+      "src/index.ts": sha256Hex(Buffer.from("export const x = 1;\n", "utf-8"))
+    })
+  );
+
+  const unmatched = await computeEmptyCheckHashFromZip(zipBuf, (p) => p.endsWith(".java"));
+  assertEquals(unmatched, null);
+});
+
+Deno.test("computeEmptyCheckHashFromZip: enforces zip, uncompressed, and per-file size limits", async () => {
+  const zip = new JSZip();
+  zip.file("repo-main/src/index.ts", "const a = 1;\n");
+  // Unmatched file that exceeds per-file limit (must still fail because full-tree ingest rejects it).
+  zip.file("repo-main/big.bin", new Uint8Array(200));
+  const zipBuf = Buffer.from(await zip.generateAsync({ type: "uint8array" }));
+
+  await assertRejects(
+    () => computeEmptyCheckHashFromZip(zipBuf, (p) => p.endsWith(".ts"), { maxZipBytes: zipBuf.length - 1 }),
+    SubmissionTooLargeError
+  );
+
+  await assertRejects(
+    () => computeEmptyCheckHashFromZip(zipBuf, (p) => p.endsWith(".ts"), { maxUnzippedBytes: 150 }),
+    SubmissionTooLargeError
+  );
+
+  await assertRejects(
+    () => computeEmptyCheckHashFromZip(zipBuf, (p) => p.endsWith(".ts"), { maxFileBytes: 100 }),
+    SubmissionFileTooLargeError
+  );
+});
+
+Deno.test(
+  "ingestSubmissionFilesFromZip: storageAttemptId isolates binary storage keys with upsert=false and scopes rollback by inserted row ID",
+  async () => {
+    const zipBuffer = await buildZip({
+      "assets/logo.png": PNG_BYTES,
+      "src/Main.java": TEXT_CONTENTS
+    });
+
+    // 1. Happy path: attempt-isolated storage path and upsert=false.
+    const happy = makeFakeSupabase();
+    const res = await ingestSubmissionFilesFromZip({
+      // deno-lint-ignore no-explicit-any
+      adminSupabase: happy.client as any,
+      zipBuffer,
+      submissionId: 42,
+      classId: 7,
+      profileId: "profile-abc",
+      groupId: null,
+      storageAttemptId: "run-uuid-123"
+    });
+    assertEquals(happy.storageUploads.length, 1);
+    assertEquals(
+      happy.storageUploads[0].key,
+      "classes/7/profiles/profile-abc/submissions/42/files/attempts/run-uuid-123/assets/logo.png"
+    );
+    assertEquals(happy.storageUploads[0].upsert, false);
+    assertEquals(res.createdStorageKeys, [
+      "classes/7/profiles/profile-abc/submissions/42/files/attempts/run-uuid-123/assets/logo.png"
+    ]);
+    assertEquals(res.createdFileIds.length, 2);
+
+    // 2. Rollback path: if a successor inserts rows with the SAME filename before rollback executes,
+    //    row-ID-scoped rollback removes ONLY this attempt's row ID and attempt storage key, leaving
+    //    the successor's row untouched.
+    const rollbackFake = makeFakeSupabase({
+      onInsertFile(_row, idx) {
+        if (idx === 2) {
+          // Simulate a successor inserting the same binary filename under a new row ID before error/rollback.
+          rollbackFake.insertedFiles.push({
+            id: 9999,
+            submission_id: 42,
+            name: "assets/logo.png",
+            profile_id: "profile-abc",
+            assignment_group_id: null,
+            contents: null,
+            class_id: 7,
+            is_binary: true,
+            file_size: PNG_BYTES.length,
+            mime_type: "image/png",
+            storage_key: "classes/7/profiles/profile-abc/submissions/42/files/attempts/successor-run/assets/logo.png"
+          });
+          return { error: { message: "transient text insert error" } };
+        }
+      }
+    });
+    await assertRejects(
+      () =>
+        ingestSubmissionFilesFromZip({
+          // deno-lint-ignore no-explicit-any
+          adminSupabase: rollbackFake.client as any,
+          zipBuffer,
+          submissionId: 42,
+          classId: 7,
+          profileId: "profile-abc",
+          groupId: null,
+          storageAttemptId: "stale-run"
+        }),
+      Error,
+      "transient text insert error"
+    );
+    // Stale attempt's row ID (1) and storage key were rolled back, while successor's row (9999) remains!
+    assertEquals(rollbackFake.removedStorageKeys, [
+      "classes/7/profiles/profile-abc/submissions/42/files/attempts/stale-run/assets/logo.png"
+    ]);
+    assertEquals(
+      rollbackFake.insertedFiles.map((f) => f.id),
+      [9999]
+    );
+  }
+);
