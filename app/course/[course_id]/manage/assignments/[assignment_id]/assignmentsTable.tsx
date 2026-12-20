@@ -25,6 +25,8 @@ import {
   useSetOnlyShowGradesFor
 } from "@/hooks/useCourseController";
 import { useTableControllerTable } from "@/hooks/useTableControllerTable";
+import { assignmentHasNoAutograder } from "@/lib/assignmentAutograder";
+import { effectiveAutograderScore } from "@/lib/assignmentDashboardStats";
 import { createManualSubmission } from "@/lib/edgeFunctions";
 import {
   codeWalkColumnPrefix,
@@ -398,11 +400,14 @@ function TotalScoreCell({
 }
 export default function AssignmentsTable({
   tableController: providedTableController,
-  restrictRowIds
+  restrictRowIds,
+  graderMaxScoreBySubmissionId
 }: {
   tableController?: TableController<"submissions"> | null;
   /** When set, restrict the table to these view row ids (used by the rubric-report cohort filter). */
   restrictRowIds?: number[] | null;
+  /** Optional per-submission `grader_results.max_score` lookup for in-app quizzes. */
+  graderMaxScoreBySubmissionId?: ReadonlyMap<number, number | null>;
 } = {}) {
   const errorRole = useStaffErrorRole();
   const { assignment_id, course_id } = useParams();
@@ -412,6 +417,8 @@ export default function AssignmentsTable({
   // #1010: releasing and unreleasing selected submissions follows release_grades.
   const canReleaseGrades = useCapability("release_grades");
   const { assignment } = useAssignmentController();
+  const noAutograder = assignmentHasNoAutograder(assignment);
+  const assignmentType = assignment?.assignment_type;
   const assignmentGroups = useAssignmentGroups();
 
   const { classRealTimeController } = useCourseController();
@@ -674,17 +681,42 @@ export default function AssignmentsTable({
 
       {
         id: "autograder_score",
-        accessorKey: "autograder_score",
+        accessorFn: (row) =>
+          effectiveAutograderScore(row, { noAutograder, assignmentType, graderMaxScoreBySubmissionId }),
         header: "Autograder Score",
         enableColumnFilter: true,
+        // Read directly from row.original rather than TanStack Table's cached getValue() so
+        // async quiz max_score updates immediately refresh display, sorting, and filtering.
+        sortingFn: (rowA, rowB) => {
+          const a = effectiveAutograderScore(rowA.original, {
+            noAutograder,
+            assignmentType,
+            graderMaxScoreBySubmissionId
+          });
+          const b = effectiveAutograderScore(rowB.original, {
+            noAutograder,
+            assignmentType,
+            graderMaxScoreBySubmissionId
+          });
+          if (a === b) return 0;
+          if (a === null) return 1;
+          if (b === null) return -1;
+          return a - b;
+        },
         cell: (props) => {
-          // No-repo / no-submission assignments have no autograder by convention.
-          if (assignment?.repo_mode === "none" || assignment?.repo_mode === "no_submission") {
+          const score = effectiveAutograderScore(props.row.original, {
+            noAutograder,
+            assignmentType,
+            graderMaxScoreBySubmissionId
+          });
+          // No-autograder assignments (without a historical Actions run or objective quiz autograde)
+          // and "Grade anyway" manual placeholders have no autograder result (#1057).
+          if (score === null && (noAutograder || props.row.original.is_placeholder)) {
             return <Text color="fg.muted">N/A</Text>;
           }
           return (
             <ScoreLink
-              score={props.getValue() as number | null | undefined}
+              score={score}
               private_profile_id={props.row.original.student_private_profile_id}
               submission_id={props.row.original.activesubmissionid}
               course_id={course_id as string}
@@ -695,7 +727,11 @@ export default function AssignmentsTable({
         filterFn: (row, id, filterValue) => {
           if (!filterValue || (Array.isArray(filterValue) && filterValue.length === 0)) return true;
           const values = Array.isArray(filterValue) ? filterValue : [filterValue];
-          const score = row.original.autograder_score;
+          const score = effectiveAutograderScore(row.original, {
+            noAutograder,
+            assignmentType,
+            graderMaxScoreBySubmissionId
+          });
           if (score === null || score === undefined) return values.includes("No score");
           return values.includes(score.toString());
         }
@@ -870,7 +906,17 @@ export default function AssignmentsTable({
         }
       }
     ],
-    [timeZone, course_id, assignment_id, assignment, showGroupMentorColumn, hasCodeWalk]
+    [
+      timeZone,
+      course_id,
+      assignment_id,
+      assignment,
+      noAutograder,
+      assignmentType,
+      graderMaxScoreBySubmissionId,
+      showGroupMentorColumn,
+      hasCodeWalk
+    ]
   );
 
   const [internalTableController, setInternalTableController] = useState<TableController<"submissions"> | null>(null);
@@ -936,6 +982,7 @@ export default function AssignmentsTable({
     enableRowSelection: (row) => row.original.activesubmissionid != null,
     rowSelection,
     onRowSelectionChange: setRowSelection,
+    dataRevision: graderMaxScoreBySubmissionId,
     initialState: {
       columnFilters: [{ id: "assignment_id", value: assignment_id as string }],
       pagination: {
@@ -1581,7 +1628,11 @@ export default function AssignmentsTable({
                                   ...Array.from(
                                     getRowModel()
                                       .rows.reduce((map, row) => {
-                                        const score = row.original.autograder_score;
+                                        const score = effectiveAutograderScore(row.original, {
+                                          noAutograder,
+                                          assignmentType,
+                                          graderMaxScoreBySubmissionId
+                                        });
                                         if (score !== null && score !== undefined) {
                                           const scoreStr = score.toString();
                                           if (!map.has(scoreStr)) {

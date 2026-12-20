@@ -136,10 +136,8 @@ export default function StudentAssignmentsList() {
     // Deliberately not async: `forEach` discards the promise, so an `await` added here later would
     // let the pushes below land after `result.sort(...)` and rows would silently vanish.
     assignments?.forEach((assignment) => {
-      const repoHost =
-        courseAssignments.find((a) => a.id === assignment.id)?.git_provider === "forgejo"
-          ? forgejoHost
-          : "https://github.com";
+      const courseAssignment = courseAssignments.find((a) => a.id === assignment.id);
+      const repoHost = courseAssignment?.git_provider === "forgejo" ? forgejoHost : "https://github.com";
       const group = groups?.find((group) => group.assignment_id === assignment.id);
       let repo = assignment.repository || "-";
       if (group && group.assignment_groups) {
@@ -191,7 +189,12 @@ export default function StudentAssignmentsList() {
         repo_url: repoWebUrl(repoHost, repo === "-" ? undefined : repo),
         is_repo_ready: assignment.is_github_ready ?? false,
         name_link: `/course/${course_id}/assignments/${assignment.id}`,
-        submission_text: formatLatestSubmissionLabel(assignment),
+        submission_text: formatLatestSubmissionLabel({
+          ...assignment,
+          repo_mode: courseAssignment?.repo_mode,
+          submission_mode: courseAssignment?.submission_mode,
+          assignment_type: courseAssignment?.assignment_type
+        }),
         submission_link: assignment.submission_id
           ? `/course/${course_id}/assignments/${assignment.id}/submissions/${assignment.submission_id}`
           : undefined,
