@@ -11,6 +11,7 @@ import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@/utils/supabase/SupabaseTypes";
 import RegionEditor from "@/app/course/[course_id]/manage/assignments/[assignment_id]/exam/RegionEditor";
+import { toaster } from "@/components/ui/toaster";
 import { jobMatchesTemplate, templatePageIdsOf, type ExtractionJob } from "@/lib/exam/examExtraction";
 
 const OLD_TEMPLATE_PAGES = [
@@ -144,10 +145,15 @@ describe("template identity helpers (#1474)", () => {
 
 describe("RegionEditor rejects extraction results from a previous template (#1474)", () => {
   beforeEach(() => {
+    jest.clearAllMocks();
     currentTemplatePages = NEW_TEMPLATE_PAGES;
     mockedLatestJob = null;
     mockedFetchedJob = null;
     jest.spyOn(window, "confirm").mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
   });
 
   it("does not offer a recovered job whose template_page_ids do not match the loaded template", async () => {
@@ -208,5 +214,64 @@ describe("RegionEditor rejects extraction results from a previous template (#147
 
     expect(screen.queryByDisplayValue("STALE PROPOSED QUESTION")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Import proposed structure/i })).not.toBeInTheDocument();
+  });
+
+  it("does not re-offer a recovered proposal after importing and saving", async () => {
+    currentTemplatePages = OLD_TEMPLATE_PAGES;
+    mockedLatestJob = makeJob({ template_page_ids: [101, 102] });
+
+    render(
+      <ChakraProvider value={defaultSystem}>
+        <RegionEditor examId={3} assignmentId={9} gradingRubricId={null} />
+      </ChakraProvider>
+    );
+
+    await waitFor(() => expect(screen.getByRole("button", { name: /Import proposed structure/i })).toBeEnabled());
+    await act(async () => {
+      screen.getByRole("button", { name: /Import proposed structure/i }).click();
+    });
+    expect(screen.queryByRole("button", { name: /Import proposed structure/i })).not.toBeInTheDocument();
+
+    await act(async () => {
+      screen.getByRole("button", { name: /Save structure/i }).click();
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: /Save structure/i })).toBeEnabled());
+    expect(screen.queryByRole("button", { name: /Import proposed structure/i })).not.toBeInTheDocument();
+  });
+
+  it("reports a template mismatch discovered during retry polling", async () => {
+    jest.useFakeTimers();
+    currentTemplatePages = NEW_TEMPLATE_PAGES;
+    mockedLatestJob = null;
+    const examExtraction = jest.requireMock("@/lib/exam/examExtraction") as {
+      fetchExtractionJob: jest.Mock;
+    };
+    examExtraction.fetchExtractionJob
+      .mockRejectedValueOnce(new Error("502 Bad Gateway"))
+      .mockResolvedValueOnce(makeJob({ id: 42, status: "running", template_page_ids: [101, 102] }));
+
+    render(
+      <ChakraProvider value={defaultSystem}>
+        <RegionEditor examId={3} assignmentId={9} gradingRubricId={null} />
+      </ChakraProvider>
+    );
+
+    await waitFor(() => expect(screen.getByRole("button", { name: /Auto-extract/i })).toBeEnabled());
+    await act(async () => {
+      screen.getByRole("button", { name: /Auto-extract/i }).click();
+    });
+    expect(screen.getByText(/Auto-extract is running/i)).toBeInTheDocument();
+
+    await act(async () => {
+      jest.advanceTimersByTime(2000);
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(screen.queryByText(/Auto-extract is running/i)).not.toBeInTheDocument());
+    expect(toaster.error).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Template changed"
+      })
+    );
   });
 });

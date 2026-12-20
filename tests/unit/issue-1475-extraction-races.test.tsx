@@ -411,4 +411,46 @@ describe("RegionEditor extraction panel async races (#1475)", () => {
     expect(mockStartTemplateExtraction).toHaveBeenCalledTimes(1);
     expect(mockFetchExtractionJob).toHaveBeenCalledWith(expect.anything(), 42);
   });
+
+  it("Race 3b: a hung initial status read does not leave Auto-extract stuck loading once polling completes", async () => {
+    jest.useFakeTimers();
+
+    const hungInitialRead = deferred<ExtractionJob | null>(); // never resolves
+    mockStartTemplateExtraction.mockResolvedValueOnce(42);
+    mockFetchExtractionJob
+      .mockImplementationOnce(() => hungInitialRead.promise)
+      .mockResolvedValueOnce(
+        makeJob({
+          id: 42,
+          status: "succeeded",
+          groups_done: 2,
+          groups_total: 2,
+          result: {
+            questions: [{ client_id: "p1", level: 1, ordinal: 0, label: "POLLED PAST HUNG START" }],
+            regions: []
+          }
+        })
+      );
+
+    render(
+      <ChakraProvider value={defaultSystem}>
+        <RegionEditor examId={3} assignmentId={9} gradingRubricId={null} />
+      </ChakraProvider>
+    );
+
+    await waitFor(() => expect(screen.getByRole("button", { name: /Auto-extract/i })).toBeEnabled());
+
+    await act(async () => {
+      screen.getByRole("button", { name: /Auto-extract/i }).click();
+    });
+
+    await act(async () => {
+      jest.advanceTimersByTime(2000);
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(screen.getByDisplayValue("POLLED PAST HUNG START")).toBeInTheDocument());
+    expect(screen.getByRole("button", { name: /Auto-extract/i })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /Auto-extract/i })).not.toHaveAttribute("data-loading");
+  });
 });

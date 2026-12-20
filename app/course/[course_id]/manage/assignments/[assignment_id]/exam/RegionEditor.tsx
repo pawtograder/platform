@@ -239,7 +239,11 @@ export default function RegionEditor({
       // only hydrate state once every query succeeded and this load is still current (#1475)
       const nextTemplatePageIds = templatePageIdsOf(ps);
       loadedTemplateRef.current = { examId, pageIds: nextTemplatePageIds };
-      setLoadedTemplatePageIds(nextTemplatePageIds);
+      setLoadedTemplatePageIds((prev) =>
+        prev && prev.length === nextTemplatePageIds.length && prev.every((id, i) => id === nextTemplatePageIds[i])
+          ? prev
+          : nextTemplatePageIds
+      );
       setPages(ps);
       setUrls(next);
       setQuestions(qs);
@@ -707,6 +711,13 @@ export default function RegionEditor({
             setPendingJobId((cur) => (cur === jobId ? null : cur));
             setExtractJob((prev) => (prev?.id === jobId ? null : prev));
             if (activeJobIdRef.current === jobId) activeJobIdRef.current = null;
+            if (!discoveredJobs.current.has(jobId)) {
+              toaster.error({
+                title: "Template changed",
+                description:
+                  "The exam template was replaced. Reload the page to run Auto-extract on the current template."
+              });
+            }
             return;
           }
           latestAppliedPollSeqRef.current = seq;
@@ -782,6 +793,7 @@ export default function RegionEditor({
       return;
     }
     if (!confirmReplacesAnswerKey()) return;
+    discoveredJobs.current.delete(recoveredJob.id);
     importProposal(recoveredJob.result);
     setRecoveredJob(null);
   }, [recoveredJob, structureReady, saving, matchesLoadedTemplate, confirmReplacesAnswerKey, importProposal]);
@@ -808,14 +820,16 @@ export default function RegionEditor({
     // The instructor has just confirmed, so this run may apply itself even if the mount lookup
     // had already found it. The RPC hands back a live run rather than starting a second one, so
     // pressing the button on a stale-looking run returns the id this editor is already watching.
-    // Store the returned id before reading its status so a transient read failure does not report
-    // "Auto-extract failed" or abandon the running job (#1475).
+    // Store the returned id and release extractStarting before reading its status so a hung or
+    // failing status read keeps polling this job without trapping the button in a loading spinner
+    // or reporting "Auto-extract failed" (#1475).
     discoveredJobs.current.delete(jobId);
     importedJobs.current.delete(jobId);
     activeJobIdRef.current = jobId;
     const seq = ++pollSeqRef.current;
     setPendingJobId(jobId);
     setExtractJob((prev) => (prev?.id === jobId ? prev : null));
+    setExtractStarting(false);
 
     try {
       const job = await fetchExtractionJob(supabase, jobId);
@@ -859,8 +873,6 @@ export default function RegionEditor({
           description: "Reading the template. Checking status again shortly; you can leave this page."
         });
       }
-    } finally {
-      if (mountedRef.current) setExtractStarting(false);
     }
   }, [examId, structureReady, confirmReplacesAnswerKey, errorRole]);
 
