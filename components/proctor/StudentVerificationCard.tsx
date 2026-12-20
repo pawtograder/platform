@@ -38,7 +38,7 @@ import type {
 import { createClient } from "@/utils/supabase/client";
 import { Badge, Box, Flex, HStack, Image, NativeSelect, Stack, Text, Textarea, VStack } from "@chakra-ui/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { UndoCheckInButton } from "./UndoCheckInButton";
+import { UndoCheckInButton, type UndoAttemptResult } from "./UndoCheckInButton";
 
 export type DeskCenter = {
   id: number;
@@ -716,7 +716,7 @@ export function CheckInConfirmationBanner({
 }: {
   confirmation: CheckInConfirmation;
   timeZone: string;
-  onUndo: (reason: string) => Promise<boolean>;
+  onUndo: (reservationId: string, reason: string, clientRequestId: string) => Promise<UndoAttemptResult>;
   onDismiss: () => void;
 }) {
   return (
@@ -770,7 +770,9 @@ export function CheckInConfirmationBanner({
         </Text>
       )}
       <HStack mt={3} gap={2} justify="flex-end">
-        {confirmation.canUndo && <UndoCheckInButton onUndo={onUndo} size="sm" />}
+        {confirmation.canUndo && (
+          <UndoCheckInButton reservationId={confirmation.reservationId} onUndo={onUndo} size="sm" />
+        )}
         <Button size="sm" variant="surface" onClick={onDismiss}>
           Dismiss
         </Button>

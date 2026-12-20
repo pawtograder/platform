@@ -14,6 +14,7 @@
  * `activeSessionKeyRef` names the lookup on screen. A lookup or check-in that completes after a
  * newer tap, a cancel, or a room change only refreshes the feed; it never replaces what is shown.
  */
+import { resolveCenterActorNames } from "@/app/proctor/[center_id]/actions";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { Button } from "@/components/ui/button";
@@ -57,7 +58,6 @@ import {
   VStack
 } from "@chakra-ui/react";
 import { ExternalLink, Keyboard, RefreshCw } from "lucide-react";
-import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckInConfirmationBanner,
@@ -65,7 +65,7 @@ import {
   type CheckInConfirmation,
   type ClearReason
 } from "./StudentVerificationCard";
-import { UndoCheckInButton } from "./UndoCheckInButton";
+import { UndoCheckInButton, type UndoAttemptResult } from "./UndoCheckInButton";
 
 type Session =
   | { key: string; status: "loading" }
@@ -119,11 +119,18 @@ export function ProctorCheckInDesk({
   const [manualOpen, setManualOpen] = useState(false);
   const [manualQuery, setManualQuery] = useState("");
   const [events, setEvents] = useState<CheckInEventListRow[]>(initialEvents);
-  // Server-provided (center staff + today's actors). Updated by router.refresh() below when an
-  // event arrives from someone the page did not know about, such as a proctor added after load.
-  const actorNames = initialActorNames;
-  const router = useRouter();
+  // Starts from the server render (center staff + today's actors). When an event arrives from someone
+  // the page did not know about, such as a proctor added after load, `resolveCenterActorNames` fills
+  // the name in.
+  const [actorNames, setActorNames] = useState(initialActorNames);
   const requestedNamesFor = useRef(new Set<string>());
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   // Read through a ref so a refreshed names prop does not re-create the feed callbacks (and with
   // them the Realtime subscription).
   const actorNamesRef = useRef(actorNames);
@@ -259,10 +266,18 @@ export function ProctorCheckInDesk({
       const unknown = rows
         .map((r) => r.actor_user_id)
         .filter((id) => id !== currentUserId && !(id in actorNamesRef.current) && !requestedNamesFor.current.has(id));
-      if (unknown.length > 0) {
-        // Re-render the server page for fresh names. Client state (the open card, events) is kept.
-        unknown.forEach((id) => requestedNamesFor.current.add(id));
-        router.refresh();
+      const missing = [...new Set(unknown)];
+      if (missing.length > 0) {
+        missing.forEach((id) => requestedNamesFor.current.add(id));
+        resolveCenterActorNames(center.id, missing).then(
+          (names) => {
+            if (mountedRef.current && Object.keys(names).length > 0) setActorNames((prev) => ({ ...prev, ...names }));
+          },
+          () => {
+            // Allow a later refresh to ask again; the feed shows "another proctor" meanwhile.
+            missing.forEach((id) => requestedNamesFor.current.delete(id));
+          }
+        );
       }
     } catch (e) {
       if (gen !== feedReqGenRef.current) return;
@@ -274,7 +289,7 @@ export function ProctorCheckInDesk({
     } finally {
       if (gen === feedReqGenRef.current) setFeedLoading(false);
     }
-  }, [center.id, center.time_zone, currentUserId, router]);
+  }, [center.id, center.time_zone, currentUserId]);
 
   const refetchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scheduleRefetch = useCallback(() => {
@@ -326,13 +341,13 @@ export function ProctorCheckInDesk({
   const undoable = useMemo(() => undoableReservationIds(events), [events]);
 
   const undo = useCallback(
-    async (reservationId: string, reason: string): Promise<boolean> => {
+    async (reservationId: string, reason: string, clientRequestId: string): Promise<UndoAttemptResult> => {
       try {
         const res = await proctorUndoCheckIn(
           {
             testing_center_id: center.id,
             reservation_id: reservationId,
-            client_request_id: crypto.randomUUID(),
+            client_request_id: clientRequestId,
             reason
           },
           createClient()
@@ -341,7 +356,7 @@ export function ProctorCheckInDesk({
           toaster.create({ title: "Check-in undone", type: "success" });
           setConfirmation((c) => (c?.reservationId === reservationId ? null : c));
           scheduleRefetch();
-          return true;
+          return "done";
         }
         toaster.create({
           title: res.outcome === "rejected" ? "PrairieTest refused the undo" : "PrairieTest unreachable",
@@ -349,14 +364,14 @@ export function ProctorCheckInDesk({
           type: "error"
         });
         scheduleRefetch();
-        return false;
+        return res.outcome === "rejected" ? "rejected" : "retry";
       } catch (e) {
         toaster.create({
           title: "Undo failed",
           description: getUserFacingErrorMessage(e),
           type: "error"
         });
-        return false;
+        return "retry";
       }
     },
     [center.id, scheduleRefetch]
@@ -535,7 +550,7 @@ export function ProctorCheckInDesk({
                 <CheckInConfirmationBanner
                   confirmation={confirmation}
                   timeZone={center.time_zone}
-                  onUndo={(reason) => undo(confirmation.reservationId, reason)}
+                  onUndo={undo}
                   onDismiss={() => setConfirmation(null)}
                 />
               </Box>
@@ -667,7 +682,8 @@ export function ProctorCheckInDesk({
                           )}
                           {canUndo && (
                             <UndoCheckInButton
-                              onUndo={(reason) => undo(e.prairietest_reservation_id as string, reason)}
+                              reservationId={e.prairietest_reservation_id as string}
+                              onUndo={undo}
                               label="Undo"
                             />
                           )}

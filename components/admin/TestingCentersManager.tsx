@@ -17,6 +17,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { toaster } from "@/components/ui/toaster";
+import { assertRowDeleted, assertRowsUpdated, RefusedWriteError } from "@/lib/cbtf/checkedWrites";
 import type { StaffWithUser, TestingCenterRow } from "@/lib/cbtf/display";
 import { DEFAULT_HID_CONFIG } from "@/lib/cbtf/schemas";
 import { createClient } from "@/utils/supabase/client";
@@ -109,6 +110,12 @@ export function TestingCentersManager({
 
   const draftError = draft ? (validateBinding(draft.binding) ?? validateDeskSettings(draft.desk)) : null;
 
+  /** A refused write gets its own message; anything else goes through the shared error mapper. */
+  const writeFailed = (title: string, e: unknown) => {
+    if (e instanceof RefusedWriteError) toaster.error({ title, description: e.message });
+    else toaster.create({ title, description: getUserFacingErrorMessage(e), type: "error" });
+  };
+
   const save = async () => {
     if (!draft || draftError) return;
     setSaving(true);
@@ -129,15 +136,19 @@ export function TestingCentersManager({
     };
     try {
       const supabase = createClient();
-      const { error } = b.id
-        ? await supabase.from("testing_centers").update(row).eq("id", b.id)
-        : await supabase.from("testing_centers").insert(row);
-      if (error) throw error;
+      if (b.id) {
+        const { data, error } = await supabase.from("testing_centers").update(row).eq("id", b.id).select("id");
+        if (error) throw error;
+        assertRowsUpdated(data);
+      } else {
+        const { error } = await supabase.from("testing_centers").insert(row);
+        if (error) throw error;
+      }
       toaster.create({ title: b.id ? "Testing center updated" : "Testing center created", type: "success" });
       setDraft(null);
       router.refresh();
     } catch (e) {
-      toaster.create({ title: "Save failed", description: getUserFacingErrorMessage(e), type: "error" });
+      writeFailed("Save failed", e);
     } finally {
       setSaving(false);
     }
@@ -145,19 +156,25 @@ export function TestingCentersManager({
 
   const setEnabled = async (c: TestingCenterRow, enabled: boolean) => {
     try {
-      const { error } = await createClient().from("testing_centers").update({ enabled }).eq("id", c.id);
+      const { data, error } = await createClient()
+        .from("testing_centers")
+        .update({ enabled })
+        .eq("id", c.id)
+        .select("id");
       if (error) throw error;
+      assertRowsUpdated(data);
       toaster.create({ title: enabled ? "Testing center enabled" : "Testing center disabled", type: "success" });
       router.refresh();
     } catch (e) {
-      toaster.create({ title: "Update failed", description: getUserFacingErrorMessage(e), type: "error" });
+      writeFailed("Update failed", e);
     }
   };
 
   const remove = async (c: TestingCenterRow) => {
     if (!confirm(`Delete ${c.name}? Its staff assignments are removed too.`)) return;
     try {
-      const { error } = await createClient().from("testing_centers").delete().eq("id", c.id);
+      const supabase = createClient();
+      const { data, error } = await supabase.from("testing_centers").delete().eq("id", c.id).select("id");
       if (error) {
         // proctor_check_in_events references the center ON DELETE RESTRICT: audit history is kept.
         if (error.code === "23503") {
@@ -170,10 +187,11 @@ export function TestingCentersManager({
         }
         throw error;
       }
+      await assertRowDeleted(supabase, "testing_centers", c.id, data);
       toaster.create({ title: "Testing center deleted", type: "success" });
       router.refresh();
     } catch (e) {
-      toaster.create({ title: "Delete failed", description: getUserFacingErrorMessage(e), type: "error" });
+      writeFailed("Delete failed", e);
     }
   };
 

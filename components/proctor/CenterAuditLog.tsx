@@ -6,7 +6,11 @@
  *
  * Every load (a filter change, Refresh, or Load more) takes the next `auditReqGenRef` number, and
  * only the latest one may write rows, so a slow response for old filters cannot land on new ones.
+ *
+ * `actorNames` starts from the server render. Rows from a later page or filter may name a proctor the
+ * page did not know about; those ids go to `resolveCenterActorNames` and the answers are merged in.
  */
+import { resolveCenterActorNames } from "@/app/proctor/[center_id]/actions";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { Button } from "@/components/ui/button";
@@ -70,13 +74,51 @@ export function CenterAuditLog({
   centerId,
   centerName,
   timeZone,
-  actorNames
+  actorNames: initialActorNames
 }: {
   centerId: number;
   centerName: string;
   timeZone: string;
   actorNames: Record<string, string>;
 }) {
+  const [actorNames, setActorNames] = useState(initialActorNames);
+  // Read through a ref so `load` does not change identity (and re-run) when names arrive.
+  const actorNamesRef = useRef(actorNames);
+  actorNamesRef.current = actorNames;
+  /** Ids already sent for resolution, so a name the server cannot resolve is not asked for again. */
+  const requestedNamesRef = useRef(new Set<string>());
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const resolveMissingNames = useCallback(
+    async (page: CheckInEventListRow[]) => {
+      const missing = [
+        ...new Set(
+          page
+            .map((r) => r.actor_user_id)
+            .filter((id) => id && !(id in actorNamesRef.current) && !requestedNamesRef.current.has(id))
+        )
+      ];
+      if (missing.length === 0) return;
+      missing.forEach((id) => requestedNamesRef.current.add(id));
+      try {
+        const names = await resolveCenterActorNames(centerId, missing);
+        if (!mountedRef.current) return;
+        // Names do not depend on the filters, so a result for a superseded page is still correct.
+        if (Object.keys(names).length > 0) setActorNames((prev) => ({ ...prev, ...names }));
+      } catch {
+        // Let a later page try these ids again; the column shows "—" meanwhile.
+        missing.forEach((id) => requestedNamesRef.current.delete(id));
+      }
+    },
+    [centerId]
+  );
+
   const today = todayInZone(timeZone);
   const [action, setAction] = useState<Action | "">("");
   const [outcome, setOutcome] = useState<"success" | "rejected" | "error" | "">("");
@@ -111,6 +153,7 @@ export function CenterAuditLog({
         const page = (data ?? []) as CheckInEventListRow[];
         setRows((prev) => (offset === 0 ? page : [...prev, ...page]));
         setHasMore(page.length === PAGE_SIZE);
+        void resolveMissingNames(page);
       } catch (e) {
         if (gen !== auditReqGenRef.current) return;
         toaster.create({
@@ -122,7 +165,7 @@ export function CenterAuditLog({
         if (gen === auditReqGenRef.current) setLoading(false);
       }
     },
-    [centerId, action, outcome, method, fromDay, toDay, timeZone]
+    [centerId, action, outcome, method, fromDay, toDay, timeZone, resolveMissingNames]
   );
 
   useEffect(() => {

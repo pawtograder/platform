@@ -4,7 +4,8 @@
  *     Check-Ins but leaves B's card alone (no banner, no cleared photo, no stale result);
  *   - changing the room clears the open card (and cancels an in-flight lookup), with a toast, so a
  *     lookup made for one room is never confirmable under another;
- *   - a superseded Recent Check-Ins response never overwrites a newer one.
+ *   - a superseded Recent Check-Ins response never overwrites a newer one;
+ *   - a feed row from a proctor the page did not know gets its name from resolveCenterActorNames.
  */
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -33,6 +34,10 @@ jest.mock("@/components/bugReport/ReportBlock", () => ({
   ReportBlock: ({ children }: { children: ReactNode }) => children
 }));
 jest.mock("next/navigation", () => ({ useRouter: () => ({ refresh: jest.fn() }) }));
+const mockResolveNames = jest.fn();
+jest.mock("@/app/proctor/[center_id]/actions", () => ({
+  resolveCenterActorNames: (...a: unknown[]) => mockResolveNames(...a)
+}));
 jest.mock("@/hooks/useHidCardScanner", () => ({
   CBTF_SCAN_INPUT_ATTRIBUTE: "data-cbtf-scan-input",
   isTextEntryElement: () => false,
@@ -204,6 +209,8 @@ beforeEach(() => {
   mockToast.mockReset();
   mockFeed.mockReset();
   mockFeed.mockImplementation(() => ({ data: [], error: null }));
+  mockResolveNames.mockReset();
+  mockResolveNames.mockResolvedValue({});
   mockOnScan = null;
 });
 
@@ -324,29 +331,30 @@ describe("changing the room", () => {
 });
 
 describe("Recent Check-Ins refreshes", () => {
+  const row = (id: number, name: string, actor = "me") => ({
+    id,
+    testing_center_id: 3,
+    actor_user_id: actor,
+    action: "check_in",
+    method: "card_tap",
+    prairietest_reservation_id: `res_${id}`,
+    prairietest_session_id: null,
+    course_short_name: "CS 3100",
+    exam_name: "Exam",
+    location_name: null,
+    student_sis_user_id: null,
+    student_uid: null,
+    student_display_name: name,
+    manual_verification_reason: null,
+    proctor_note: null,
+    assigned_seat: null,
+    is_paper_exam: false,
+    outcome: "success",
+    outcome_code: null,
+    created_at: new Date().toISOString()
+  });
+
   it("drop a superseded response that arrives last", async () => {
-    const row = (id: number, name: string) => ({
-      id,
-      testing_center_id: 3,
-      actor_user_id: "me",
-      action: "check_in",
-      method: "card_tap",
-      prairietest_reservation_id: `res_${id}`,
-      prairietest_session_id: null,
-      course_short_name: "CS 3100",
-      exam_name: "Exam",
-      location_name: null,
-      student_sis_user_id: null,
-      student_uid: null,
-      student_display_name: name,
-      manual_verification_reason: null,
-      proctor_note: null,
-      assigned_seat: null,
-      is_paper_exam: false,
-      outcome: "success",
-      outcome_code: null,
-      created_at: new Date().toISOString()
-    });
     renderDesk();
     const slow = deferred<unknown>();
     const fast = { data: [row(2, "Newer Result")], error: null };
@@ -363,5 +371,23 @@ describe("Recent Check-Ins refreshes", () => {
     });
     expect(screen.getByText("Newer Result")).toBeInTheDocument();
     expect(screen.queryByText("Stale Result")).not.toBeInTheDocument();
+  });
+
+  it("resolve a proctor the page did not know, without asking again", async () => {
+    const newcomer = "00000000-0000-0000-0000-0000000000ee";
+    mockResolveNames.mockResolvedValueOnce({ [newcomer]: "Nia Newcomer" });
+    renderDesk();
+    mockFeed.mockReset();
+    mockFeed.mockImplementation(() => ({ data: [row(5, "Some Student", newcomer)], error: null }));
+    const refresh = screen.getByRole("button", { name: "Refresh recent check-ins" });
+    await act(async () => {
+      fireEvent.click(refresh);
+    });
+    expect(await screen.findByText(/Nia Newcomer/)).toBeInTheDocument();
+    expect(mockResolveNames).toHaveBeenCalledWith(3, [newcomer]);
+    await act(async () => {
+      fireEvent.click(refresh);
+    });
+    expect(mockResolveNames).toHaveBeenCalledTimes(1);
   });
 });

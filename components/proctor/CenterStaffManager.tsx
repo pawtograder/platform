@@ -11,6 +11,7 @@
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { Button } from "@/components/ui/button";
 import { toaster } from "@/components/ui/toaster";
+import { assertRowDeleted, assertRowsUpdated, RefusedWriteError } from "@/lib/cbtf/checkedWrites";
 import { ROLE_LABELS, type StaffWithUser, type TestingCenterStaffRole } from "@/lib/cbtf/display";
 import { proctorStaffLookup } from "@/lib/edgeFunctions";
 import type { ProctorStaffLookupResponse } from "@/supabase/functions/_shared/FunctionTypes";
@@ -41,8 +42,10 @@ export function CenterStaffManager({
 
   const canEdit = (s: StaffWithUser) => isPlatformAdmin || (s.role === "proctor" && s.user_id !== currentUserId);
 
-  const fail = (title: string, e: unknown) =>
-    toaster.create({ title, description: getUserFacingErrorMessage(e), type: "error" });
+  const fail = (title: string, e: unknown) => {
+    if (e instanceof RefusedWriteError) toaster.error({ title, description: e.message });
+    else toaster.create({ title, description: getUserFacingErrorMessage(e), type: "error" });
+  };
 
   const search = async () => {
     const q = query.trim();
@@ -97,7 +100,7 @@ export function CenterStaffManager({
         .eq("id", s.id)
         .select("id");
       if (error) throw error;
-      if (!data || data.length === 0) throw new Error("Not permitted to change this staff member");
+      assertRowsUpdated(data);
       toaster.create({ title: "Staff member updated", type: "success" });
       onChanged();
     } catch (e) {
@@ -111,9 +114,10 @@ export function CenterStaffManager({
     if (!confirm(`Remove ${s.name ?? s.email ?? "this user"} from this testing center?`)) return;
     setBusyId(s.id);
     try {
-      const { data, error } = await createClient().from("testing_center_staff").delete().eq("id", s.id).select("id");
+      const supabase = createClient();
+      const { data, error } = await supabase.from("testing_center_staff").delete().eq("id", s.id).select("id");
       if (error) throw error;
-      if (!data || data.length === 0) throw new Error("Not permitted to remove this staff member");
+      await assertRowDeleted(supabase, "testing_center_staff", s.id, data);
       toaster.create({ title: "Staff member removed", type: "success" });
       onChanged();
     } catch (e) {
