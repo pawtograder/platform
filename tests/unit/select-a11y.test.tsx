@@ -50,7 +50,7 @@ describe("AccessibleMultiValueRemove (#909)", () => {
     expect(screen.getByRole("button", { name: "Remove Ada Lovelace" })).toBeDisabled();
   });
 
-  it("stops Space, Enter, Backspace, and Delete from bubbling to react-select's container", () => {
+  it("stops activation, deletion, navigation, and Tab keys from bubbling to react-select's container", () => {
     const parentKeyDown = jest.fn((e: React.KeyboardEvent) => {
       if (e.key === " ") e.preventDefault();
     });
@@ -63,7 +63,21 @@ describe("AccessibleMultiValueRemove (#909)", () => {
     );
     const btn = screen.getByRole("button", { name: "Remove Ada Lovelace" });
 
-    for (const key of [" ", "Enter", "Backspace", "Delete"]) {
+    for (const key of [
+      " ",
+      "Enter",
+      "Backspace",
+      "Delete",
+      "ArrowDown",
+      "ArrowUp",
+      "ArrowLeft",
+      "ArrowRight",
+      "Home",
+      "End",
+      "PageUp",
+      "PageDown",
+      "Tab"
+    ]) {
       const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
       btn.dispatchEvent(event);
       expect(event.defaultPrevented).toBe(false);
@@ -110,5 +124,35 @@ describe("AccessibleMultiValueRemove (#909)", () => {
     // Combobox inside Field receives the Field's label via htmlFor -> inputId.
     const combobox = screen.getByRole("combobox", { name: /Students/i });
     expect(combobox).toBeInTheDocument();
+  });
+
+  it("does not open the menu or select an option when pressing ArrowDown then Tab on a focused chip remove button", () => {
+    type Opt = { label: string; value: string };
+    const options: Opt[] = [
+      { label: "Ada Lovelace", value: "ada" },
+      { label: "Grace Hopper", value: "grace" }
+    ];
+    const onChange = jest.fn();
+    render(
+      <ChakraProvider value={system}>
+        <Field label="Students" required>
+          <Select<Opt, true>
+            isMulti
+            components={accessibleSelectComponents<Opt, true>()}
+            options={options}
+            value={[options[0]]}
+            onChange={onChange}
+          />
+        </Field>
+      </ChakraProvider>
+    );
+
+    const removeBtn = screen.getByRole("button", { name: "Remove Ada Lovelace" });
+    removeBtn.focus();
+    fireEvent.keyDown(removeBtn, { key: "ArrowDown" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+
+    fireEvent.keyDown(removeBtn, { key: "Tab" });
+    expect(onChange).not.toHaveBeenCalled();
   });
 });

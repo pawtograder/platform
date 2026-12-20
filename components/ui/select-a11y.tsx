@@ -48,15 +48,33 @@ export function AccessibleMultiValueRemove<
   const isDisabled = Boolean(selectProps?.isDisabled);
   const { onKeyDown: innerOnKeyDown, ...restButtonProps } = buttonProps ?? {};
   // Keyboard events on this native <button> bubble up to react-select's outer
-  // container, where Space (with menu closed and empty input) calls
-  // preventDefault() to open the menu — blocking Space from activating the
-  // focused chip-remove button — and Backspace removes the last chip instead
-  // of respecting the focused button. Stop propagation for chip-activation and
-  // deletion keys so native button activation works cleanly without letting
-  // react-select intercept them.
+  // container, where:
+  // - Space (with menu closed and empty input) calls preventDefault() to open
+  //   the menu, blocking native button activation;
+  // - Backspace/Delete remove the last chip rather than respecting focus;
+  // - Arrow/Home/End/Page keys open or navigate the menu while DOM focus stays
+  //   on this button, and a subsequent Tab can then select the highlighted
+  //   option via `tabSelectsValue`.
+  // Stop propagation for activation, deletion, navigation, and Tab keys so
+  // native button interaction and browser Tab traversal stay isolated from
+  // react-select (while Escape still bubbles to dismiss open menus/dialogs).
   const handleKeyDown: ComponentPropsWithoutRef<"button">["onKeyDown"] = (e) => {
     innerOnKeyDown?.(e);
-    if (e.key === " " || e.key === "Enter" || e.key === "Backspace" || e.key === "Delete") {
+    if (
+      e.key === " " ||
+      e.key === "Enter" ||
+      e.key === "Backspace" ||
+      e.key === "Delete" ||
+      e.key === "ArrowDown" ||
+      e.key === "ArrowUp" ||
+      e.key === "ArrowLeft" ||
+      e.key === "ArrowRight" ||
+      e.key === "Home" ||
+      e.key === "End" ||
+      e.key === "PageUp" ||
+      e.key === "PageDown" ||
+      e.key === "Tab"
+    ) {
       e.stopPropagation();
     }
   };

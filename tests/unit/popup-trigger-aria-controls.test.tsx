@@ -15,6 +15,7 @@ import { Button, ChakraProvider, RadioGroup } from "@chakra-ui/react";
 import { render, screen } from "@testing-library/react";
 import * as React from "react";
 import { DialogBody, DialogContent, DialogRoot, DialogTrigger } from "@/components/ui/dialog";
+import { Field } from "@/components/ui/field";
 import { MenuContent, MenuItem, MenuRoot, MenuTrigger } from "@/components/ui/menu";
 import { PopoverBody, PopoverContent, PopoverRoot, PopoverTrigger } from "@/components/ui/popover";
 import { Radio } from "@/components/ui/radio";
@@ -149,15 +150,58 @@ describe("Switch and radio groups resolve aria-labelledby without dangling ids (
     );
   });
 
-  it("Switch without visible children still honors aria-label", () => {
-    render(
+  it("Switch without visible children honors aria-label with no dangling aria-labelledby", () => {
+    const { container } = render(
       <ChakraProvider value={system}>
         <Switch aria-label="Roster sync for CS 3200" />
       </ChakraProvider>
     );
-    expect(screen.getByRole("checkbox", { name: "Roster sync for CS 3200" })).toHaveAccessibleName(
-      "Roster sync for CS 3200"
+    const input = screen.getByRole("checkbox", { name: "Roster sync for CS 3200" });
+    expect(input).toHaveAccessibleName("Roster sync for CS 3200");
+    expect(input).not.toHaveAttribute("aria-labelledby");
+    expect(container.querySelectorAll("[aria-labelledby]")).toHaveLength(0);
+  });
+
+  it("Switch preserves explicit inputProps['aria-label'] when visible children are also rendered", () => {
+    const { container } = render(
+      <ChakraProvider value={system}>
+        <Switch
+          inputProps={{
+            "aria-label": "Enable stored gradebook column groups for this course"
+          }}
+        >
+          Use stored gradebook column groups
+        </Switch>
+      </ChakraProvider>
     );
+    const input = screen.getByRole("checkbox", {
+      name: "Enable stored gradebook column groups for this course"
+    });
+    expect(input).toHaveAccessibleName("Enable stored gradebook column groups for this course");
+    expect(input).not.toHaveAttribute("aria-labelledby");
+    expect(screen.getByText("Use stored gradebook column groups")).toBeInTheDocument();
+    expect(container.querySelectorAll("[aria-labelledby]")).toHaveLength(0);
+  });
+
+  it("RadioCardRoot linked to surrounding Field label resolves aria-labelledby without duplicating Topic text", () => {
+    function TopicFieldHarness() {
+      const topicLabelId = React.useId();
+      return (
+        <ChakraProvider value={system}>
+          <Field label="Topic" ids={{ label: topicLabelId }}>
+            <RadioCardRoot name="topic_id" value="1" aria-labelledby={topicLabelId}>
+              <RadioCardItem value="1" label="General" />
+            </RadioCardRoot>
+          </Field>
+        </ChakraProvider>
+      );
+    }
+
+    const { container } = render(<TopicFieldHarness />);
+    expectNoDanglingAriaLabelledBy(container);
+    // Strict single "Topic" text node so exact text locators stay unambiguous.
+    expect(screen.getAllByText("Topic", { exact: true })).toHaveLength(1);
+    expect(screen.getByRole("radiogroup", { name: "Topic" })).toBeInTheDocument();
   });
 
   it("RadioCardRoot with sr-only RadioCardLabel resolves aria-labelledby", () => {

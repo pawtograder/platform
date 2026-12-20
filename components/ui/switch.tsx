@@ -1,4 +1,4 @@
-import { Switch as ChakraSwitch } from "@chakra-ui/react";
+import { mergeProps, Switch as ChakraSwitch, useFieldContext } from "@chakra-ui/react";
 import * as React from "react";
 
 export interface SwitchProps extends ChakraSwitch.RootProps {
@@ -10,6 +10,7 @@ export interface SwitchProps extends ChakraSwitch.RootProps {
 
 export const Switch = React.forwardRef<HTMLInputElement, SwitchProps>(function Switch(props, ref) {
   const { inputProps, children, rootRef, trackLabel, thumbLabel, ...rest } = props;
+  const field = useFieldContext();
 
   // Chakra's `ChakraSwitch.Root` renders as a `<label>` that already provides
   // the implicit label for the nested `HiddenInput`. Adding `ChakraSwitch.Label`
@@ -18,21 +19,31 @@ export const Switch = React.forwardRef<HTMLInputElement, SwitchProps>(function S
   // a duplicate accessible name. Render the visible text as a non-`<label>`
   // sibling so only Root labels the input.
   //
-  // The Root still advertises `aria-labelledby="switch:…:label"` unconditionally,
-  // so the span has to carry that id or the reference dangles and the control
-  // has no accessible name (4.1.2). `getLabelProps()` is what `Switch.Label`
-  // itself spreads — id and data-attrs, no element type — so taking it here
-  // resolves the reference without adding a second `<label>`.
-  //
-  // One consequence for callers: now that the reference resolves, `children`
-  // IS the accessible name, and an `aria-label` on this Root no longer
-  // contributes to it. Do not use `aria-label` to append an explanation to a
-  // Switch that has visible text — pass `inputProps={{ "aria-describedby": id }}`
-  // pointing at the explanation, the way `code-file.tsx` does. Switches with
-  // no children render no label span and still fall through to `aria-label`.
+  // Zag's `getHiddenInputProps()` emits `aria-labelledby="switch:…:label"`
+  // unconditionally. When visible `children` name the switch, spreading
+  // `getLabelProps()` onto the `<span>` resolves that reference cleanly (4.1.2).
+  // However, when a caller supplies an explicit `inputProps["aria-label"]` (e.g.
+  // feature-flag switches whose accessible name is more specific than the short
+  // visible label) or renders no `children` (icon/table switches named via
+  // `aria-label` on Root), keeping Zag's default `aria-labelledby` would either
+  // override `inputProps["aria-label"]` or dangle. Omit it in those two cases
+  // unless the caller explicitly provided `inputProps["aria-labelledby"]`.
+  const hasExplicitInputAriaLabel = Boolean(inputProps?.["aria-label"]);
+  const omitDefaultLabelledBy = !inputProps?.["aria-labelledby"] && (hasExplicitInputAriaLabel || children == null);
+
   return (
     <ChakraSwitch.Root ref={rootRef} {...rest}>
-      <ChakraSwitch.HiddenInput ref={ref} {...inputProps} />
+      {omitDefaultLabelledBy ? (
+        <ChakraSwitch.Context>
+          {(api) => {
+            const { "aria-labelledby": _omit, ...hiddenInputProps } = api.getHiddenInputProps();
+            const merged = mergeProps(hiddenInputProps, inputProps ?? {});
+            return <input ref={ref} aria-describedby={field?.ariaDescribedby} {...merged} />;
+          }}
+        </ChakraSwitch.Context>
+      ) : (
+        <ChakraSwitch.HiddenInput ref={ref} {...inputProps} />
+      )}
       {/* Keyboard focus lives on the visually-hidden input, so without a ring
           on the visible control there is no focus indicator at all (WCAG
           2.4.7). _focusVisible also matches Zag's [data-focus-visible], which
@@ -49,7 +60,7 @@ export const Switch = React.forwardRef<HTMLInputElement, SwitchProps>(function S
       {children != null && (
         <ChakraSwitch.Context>
           {(api) => (
-            <span {...api.getLabelProps()} data-part="label">
+            <span {...(omitDefaultLabelledBy ? {} : api.getLabelProps())} data-part="label">
               {children}
             </span>
           )}
