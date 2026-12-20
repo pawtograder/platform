@@ -287,6 +287,18 @@ describe("effectiveAutograderScore (#1057)", () => {
         })
       )
     ).toEqual([null]);
+
+    // When quiz max_score lookup is unavailable/failed, exclude all quiz rows rather than
+    // counting only positive scores and silently biasing the mean upward.
+    expect(
+      quizRows.map((r) =>
+        effectiveAutograderScore(r, {
+          noAutograder: true,
+          assignmentType: "quiz",
+          graderMaxScoreBySubmissionId: new Map()
+        })
+      )
+    ).toEqual([null, null, null]);
   });
 
   it("ignores non-finite or missing autograder scores", () => {

@@ -66,10 +66,10 @@ export type EffectiveAutograderScoreOptions = {
  *
  * Real autograded results are preserved, including:
  * - In-app objective quiz submissions (`assignmentType === "quiz"` and `sha === "quiz"` with
- *   positive `grader_results.max_score` or positive score): `quiz_submit` writes
- *   `submitted_via = 'manual'` (setting `is_placeholder = true` in the view) and runs
- *   `quiz_autograde` without Git SHAs, while free-response-only quizzes (`max_score === 0`)
- *   and "Grade anyway" placeholders (`sha = null`) remain excluded.
+ *   confirmed `grader_results.max_score > 0`): `quiz_submit` writes `submitted_via = 'manual'`
+ *   (setting `is_placeholder = true` in the view) and runs `quiz_autograde` without Git SHAs,
+ *   while free-response-only quizzes (`max_score === 0`), unavailable/failed lookups, and
+ *   "Grade anyway" placeholders (`sha = null`) remain excluded so stats are never biased.
  * - Genuine numeric zero scores on autograded submissions.
  */
 export function effectiveAutograderScore(
@@ -87,10 +87,9 @@ export function effectiveAutograderScore(
       typeof row.autograder_score === "number" && Number.isFinite(row.autograder_score) ? row.autograder_score : null;
     if (score === null) return null;
     const maxScore = graderMaxScoreBySubmissionId?.get(row.activesubmissionid);
-    if (maxScore != null) {
-      return maxScore > 0 ? score : null;
-    }
-    return score > 0 ? score : null;
+    // Require confirmed max_score > 0: if the lookup is pending or failed, returning
+    // `score > 0 ? score : null` would drop genuine zeros and silently bias the mean upward.
+    return maxScore != null && maxScore > 0 ? score : null;
   }
   if (row.is_placeholder) return null;
   if (noAutograder) {

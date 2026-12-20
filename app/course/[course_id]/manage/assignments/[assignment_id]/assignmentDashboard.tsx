@@ -264,6 +264,7 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
         if (error) {
           // eslint-disable-next-line no-console
           console.error("Failed to load quiz grader_results max scores:", error);
+          setQuizGraderMaxScores(new Map());
           return;
         }
         for (const row of data ?? []) {

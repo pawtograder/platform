@@ -685,8 +685,30 @@ export default function AssignmentsTable({
           effectiveAutograderScore(row, { noAutograder, assignmentType, graderMaxScoreBySubmissionId }),
         header: "Autograder Score",
         enableColumnFilter: true,
+        // Read directly from row.original rather than TanStack Table's cached getValue() so
+        // async quiz max_score updates immediately refresh display, sorting, and filtering.
+        sortingFn: (rowA, rowB) => {
+          const a = effectiveAutograderScore(rowA.original, {
+            noAutograder,
+            assignmentType,
+            graderMaxScoreBySubmissionId
+          });
+          const b = effectiveAutograderScore(rowB.original, {
+            noAutograder,
+            assignmentType,
+            graderMaxScoreBySubmissionId
+          });
+          if (a === b) return 0;
+          if (a === null) return 1;
+          if (b === null) return -1;
+          return a - b;
+        },
         cell: (props) => {
-          const score = props.getValue() as number | null;
+          const score = effectiveAutograderScore(props.row.original, {
+            noAutograder,
+            assignmentType,
+            graderMaxScoreBySubmissionId
+          });
           // No-autograder assignments (without a historical Actions run or objective quiz autograde)
           // and "Grade anyway" manual placeholders have no autograder result (#1057).
           if (score === null && (noAutograder || props.row.original.is_placeholder)) {

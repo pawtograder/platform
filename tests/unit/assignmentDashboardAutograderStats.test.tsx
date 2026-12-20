@@ -11,6 +11,7 @@ import AssignmentDashboard from "@/app/course/[course_id]/manage/assignments/[as
 let mockAssignment: Record<string, unknown>;
 let mockRows: Record<string, unknown>[];
 let mockGraderResults: { submission_id: number; max_score: number }[] = [];
+let mockGraderResultsError: { message: string } | null = null;
 
 jest.mock("next/navigation", () => ({
   useParams: () => ({ course_id: "1", assignment_id: "10" })
@@ -40,10 +41,13 @@ jest.mock("@/utils/supabase/client", () => ({
   createClient: () => ({
     from: () => ({
       select: () => ({
-        in: async (_col: string, ids: number[]) => ({
-          data: mockGraderResults.filter((r) => ids.includes(r.submission_id)),
-          error: null
-        })
+        in: async (_col: string, ids: number[]) =>
+          mockGraderResultsError
+            ? { data: null, error: mockGraderResultsError }
+            : {
+                data: mockGraderResults.filter((r) => ids.includes(r.submission_id)),
+                error: null
+              }
       })
     })
   })
@@ -89,6 +93,11 @@ function getAutograderTile(): HTMLElement {
 }
 
 describe("AssignmentDashboard Autograder score tile (#1057)", () => {
+  beforeEach(() => {
+    mockGraderResults = [];
+    mockGraderResultsError = null;
+  });
+
   it("shows no data (n=0) after Grade anyway on a manual-only assignment", () => {
     mockAssignment = {
       id: 10,
@@ -251,5 +260,56 @@ describe("AssignmentDashboard Autograder score tile (#1057)", () => {
       expect(within(tile).getByText("avg · —–— · n=0")).toBeInTheDocument();
       expect(within(tile).getByText("no data")).toBeInTheDocument();
     });
+  });
+
+  it("does not publish biased quiz statistics if the grader_results max_score lookup fails", async () => {
+    const consoleErrorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      mockAssignment = {
+        id: 12,
+        assignment_type: "quiz",
+        has_autograder: false,
+        repo_mode: "none",
+        submission_mode: "push",
+        autograder_points: 0
+      };
+      mockRows = [
+        {
+          activesubmissionid: 901,
+          ordinal: 1,
+          autograder_score: 10,
+          total_score: 10,
+          completed_at: null,
+          is_placeholder: true,
+          sha: "quiz",
+          grader_sha: null,
+          grader_action_sha: null
+        },
+        {
+          activesubmissionid: 902,
+          ordinal: 1,
+          autograder_score: 0,
+          total_score: 0,
+          completed_at: null,
+          is_placeholder: true,
+          sha: "quiz",
+          grader_sha: null,
+          grader_action_sha: null
+        }
+      ];
+      mockGraderResultsError = { message: "network error" };
+
+      renderDashboard();
+
+      await waitFor(() => {
+        expect(consoleErrorSpy).toHaveBeenCalled();
+      });
+      const tile = getAutograderTile();
+      expect(within(tile).getByText("—")).toBeInTheDocument();
+      expect(within(tile).getByText("avg · —–— · n=0")).toBeInTheDocument();
+      expect(within(tile).getByText("no data")).toBeInTheDocument();
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
   });
 });
