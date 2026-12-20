@@ -415,6 +415,7 @@ export default function AssignmentsTable({
   const canReleaseGrades = useCapability("release_grades");
   const { assignment } = useAssignmentController();
   const noAutograder = assignmentHasNoAutograder(assignment);
+  const assignmentType = assignment?.assignment_type;
   const assignmentGroups = useAssignmentGroups();
 
   const { classRealTimeController } = useCourseController();
@@ -677,13 +678,13 @@ export default function AssignmentsTable({
 
       {
         id: "autograder_score",
-        accessorFn: (row) => effectiveAutograderScore(row, noAutograder),
+        accessorFn: (row) => effectiveAutograderScore(row, { noAutograder, assignmentType }),
         header: "Autograder Score",
         enableColumnFilter: true,
         cell: (props) => {
           const score = props.getValue() as number | null;
-          // No-autograder assignments (without a historical Actions run) and "Grade anyway"
-          // manual placeholders have no autograder result (#1057).
+          // No-autograder assignments (without a historical Actions run or quiz autograde)
+          // and "Grade anyway" manual placeholders have no autograder result (#1057).
           if (score === null && (noAutograder || props.row.original.is_placeholder)) {
             return <Text color="fg.muted">N/A</Text>;
           }
@@ -700,7 +701,7 @@ export default function AssignmentsTable({
         filterFn: (row, id, filterValue) => {
           if (!filterValue || (Array.isArray(filterValue) && filterValue.length === 0)) return true;
           const values = Array.isArray(filterValue) ? filterValue : [filterValue];
-          const score = effectiveAutograderScore(row.original, noAutograder);
+          const score = effectiveAutograderScore(row.original, { noAutograder, assignmentType });
           if (score === null || score === undefined) return values.includes("No score");
           return values.includes(score.toString());
         }
@@ -875,7 +876,7 @@ export default function AssignmentsTable({
         }
       }
     ],
-    [timeZone, course_id, assignment_id, assignment, noAutograder, showGroupMentorColumn, hasCodeWalk]
+    [timeZone, course_id, assignment_id, assignment, noAutograder, assignmentType, showGroupMentorColumn, hasCodeWalk]
   );
 
   const [internalTableController, setInternalTableController] = useState<TableController<"submissions"> | null>(null);
@@ -1586,7 +1587,10 @@ export default function AssignmentsTable({
                                   ...Array.from(
                                     getRowModel()
                                       .rows.reduce((map, row) => {
-                                        const score = effectiveAutograderScore(row.original, noAutograder);
+                                        const score = effectiveAutograderScore(row.original, {
+                                          noAutograder,
+                                          assignmentType
+                                        });
                                         if (score !== null && score !== undefined) {
                                           const scoreStr = score.toString();
                                           if (!map.has(scoreStr)) {

@@ -150,4 +150,57 @@ describe("AssignmentDashboard Autograder score tile (#1057)", () => {
     expect(within(tile).getByText("avg · 0–100 · n=2")).toBeInTheDocument();
     expect(within(tile).queryByText("no data")).not.toBeInTheDocument();
   });
+
+  it("preserves auto-graded objective quiz scores while excluding Grade anyway quiz placeholders", () => {
+    mockAssignment = {
+      id: 10,
+      assignment_type: "quiz",
+      has_autograder: false,
+      repo_mode: "none",
+      submission_mode: "push",
+      autograder_points: 0
+    };
+    mockRows = [
+      {
+        activesubmissionid: 701,
+        ordinal: 1,
+        autograder_score: 8,
+        total_score: 8,
+        completed_at: null,
+        is_placeholder: true,
+        sha: "quiz",
+        grader_sha: null,
+        grader_action_sha: null
+      },
+      {
+        activesubmissionid: 702,
+        ordinal: 1,
+        autograder_score: 4,
+        total_score: 4,
+        completed_at: null,
+        is_placeholder: true,
+        sha: "quiz",
+        grader_sha: null,
+        grader_action_sha: null
+      },
+      {
+        activesubmissionid: 703,
+        ordinal: 1,
+        autograder_score: 0,
+        total_score: 0,
+        completed_at: null,
+        is_placeholder: true,
+        sha: null,
+        grader_sha: null,
+        grader_action_sha: null
+      }
+    ];
+
+    renderDashboard();
+
+    const tile = getAutograderTile();
+    expect(within(tile).getByText("6")).toBeInTheDocument();
+    expect(within(tile).getByText("avg · 4–8 · n=2")).toBeInTheDocument();
+    expect(within(tile).queryByText("no data")).not.toBeInTheDocument();
+  });
 });

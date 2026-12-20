@@ -37,6 +37,12 @@ export type AutograderScoreRow = {
   is_placeholder?: boolean | null;
   grader_sha?: string | null;
   grader_action_sha?: string | null;
+  sha?: string | null;
+};
+
+export type EffectiveAutograderScoreOptions = {
+  noAutograder: boolean;
+  assignmentType?: string | null;
 };
 
 /**
@@ -51,10 +57,25 @@ export type AutograderScoreRow = {
  * - the assignment has no autograder (`noAutograder === true`) and the row has no historical
  *   Actions autograder metadata (`grader_sha` / `grader_action_sha`).
  *
- * Genuine numeric zero scores on autograded submissions are preserved as `0`.
+ * Real autograded results are preserved, including:
+ * - In-app quiz submissions (`assignmentType === "quiz"` and `sha === "quiz"`): `quiz_submit`
+ *   writes `submitted_via = 'manual'` (setting `is_placeholder = true` in the view) and runs
+ *   `quiz_autograde` without Git SHAs, while "Grade anyway" placeholders leave `sha = null`.
+ * - Genuine numeric zero scores on autograded submissions.
  */
-export function effectiveAutograderScore(row: AutograderScoreRow, noAutograder: boolean): number | null {
+export function effectiveAutograderScore(
+  row: AutograderScoreRow,
+  options: boolean | EffectiveAutograderScoreOptions
+): number | null {
+  const { noAutograder, assignmentType } =
+    typeof options === "boolean" ? { noAutograder: options, assignmentType: undefined } : options;
   if (row.activesubmissionid == null) return null;
+  const isSubmittedQuizAttempt = assignmentType === "quiz" && row.sha === "quiz";
+  if (isSubmittedQuizAttempt) {
+    return typeof row.autograder_score === "number" && Number.isFinite(row.autograder_score)
+      ? row.autograder_score
+      : null;
+  }
   if (row.is_placeholder) return null;
   if (noAutograder) {
     const hasHistoricalAutograderRun =

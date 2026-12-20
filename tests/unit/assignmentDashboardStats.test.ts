@@ -221,6 +221,42 @@ describe("effectiveAutograderScore (#1057)", () => {
     });
   });
 
+  it("preserves objective quiz scores from quiz_submit while excluding Grade anyway quiz placeholders", () => {
+    const quizRows = [
+      {
+        // quiz_submit writes submitted_via='manual' (is_placeholder=true) and sha='quiz', with no Git SHA.
+        activesubmissionid: 201,
+        autograder_score: 8,
+        is_placeholder: true,
+        sha: "quiz",
+        grader_sha: null,
+        grader_action_sha: null
+      },
+      {
+        // Genuine zero on an objective quiz attempt.
+        activesubmissionid: 202,
+        autograder_score: 0,
+        is_placeholder: true,
+        sha: "quiz",
+        grader_sha: null,
+        grader_action_sha: null
+      },
+      {
+        // Empty "Grade anyway" placeholder for a student who never took the quiz (sha=null).
+        activesubmissionid: 203,
+        autograder_score: 0,
+        is_placeholder: true,
+        sha: null,
+        grader_sha: null,
+        grader_action_sha: null
+      }
+    ];
+
+    const scores = quizRows.map((r) => effectiveAutograderScore(r, { noAutograder: true, assignmentType: "quiz" }));
+    expect(scores).toEqual([8, 0, null]);
+    expect(computeScoreStats(scores)).toEqual({ count: 2, min: 0, max: 8, mean: 4 });
+  });
+
   it("ignores non-finite or missing autograder scores", () => {
     expect(
       effectiveAutograderScore({ activesubmissionid: 1, autograder_score: null, is_placeholder: false }, false)

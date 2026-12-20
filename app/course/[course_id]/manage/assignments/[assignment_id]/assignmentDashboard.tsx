@@ -66,6 +66,7 @@ type DashboardRow = {
   is_placeholder?: boolean | null;
   grader_sha?: string | null;
   grader_action_sha?: string | null;
+  sha?: string | null;
 };
 
 function StatRow({ label, stats }: { label: string; stats: ScoreStats }) {
@@ -206,6 +207,7 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
   const canSeeRepositories = isInstructor || ["manage_student_repositories", "manage_assignments"].some(hasCapability);
   const { assignment } = useAssignmentController();
   const noAutograder = assignmentHasNoAutograder(assignment);
+  const assignmentType = assignment?.assignment_type;
   const { course_id, assignment_id } = useParams();
   const supabase = useMemo(() => createClient(), []);
 
@@ -235,8 +237,8 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
 
   const totalScoreStats = useMemo(() => computeScoreStats(filteredRows.map((r) => r.total_score)), [filteredRows]);
   const autograderScores = useMemo(
-    () => filteredRows.map((r) => effectiveAutograderScore(r, noAutograder)),
-    [filteredRows, noAutograder]
+    () => filteredRows.map((r) => effectiveAutograderScore(r, { noAutograder, assignmentType })),
+    [filteredRows, noAutograder, assignmentType]
   );
   const autograderStats = useMemo(() => computeScoreStats(autograderScores), [autograderScores]);
   const submissionStats = useMemo(() => computeScoreStats(filteredRows.map((r) => r.ordinal)), [filteredRows]);
