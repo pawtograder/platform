@@ -400,11 +400,14 @@ function TotalScoreCell({
 }
 export default function AssignmentsTable({
   tableController: providedTableController,
-  restrictRowIds
+  restrictRowIds,
+  graderMaxScoreBySubmissionId
 }: {
   tableController?: TableController<"submissions"> | null;
   /** When set, restrict the table to these view row ids (used by the rubric-report cohort filter). */
   restrictRowIds?: number[] | null;
+  /** Optional per-submission `grader_results.max_score` lookup for in-app quizzes. */
+  graderMaxScoreBySubmissionId?: ReadonlyMap<number, number | null>;
 } = {}) {
   const errorRole = useStaffErrorRole();
   const { assignment_id, course_id } = useParams();
@@ -678,12 +681,13 @@ export default function AssignmentsTable({
 
       {
         id: "autograder_score",
-        accessorFn: (row) => effectiveAutograderScore(row, { noAutograder, assignmentType }),
+        accessorFn: (row) =>
+          effectiveAutograderScore(row, { noAutograder, assignmentType, graderMaxScoreBySubmissionId }),
         header: "Autograder Score",
         enableColumnFilter: true,
         cell: (props) => {
           const score = props.getValue() as number | null;
-          // No-autograder assignments (without a historical Actions run or quiz autograde)
+          // No-autograder assignments (without a historical Actions run or objective quiz autograde)
           // and "Grade anyway" manual placeholders have no autograder result (#1057).
           if (score === null && (noAutograder || props.row.original.is_placeholder)) {
             return <Text color="fg.muted">N/A</Text>;
@@ -701,7 +705,11 @@ export default function AssignmentsTable({
         filterFn: (row, id, filterValue) => {
           if (!filterValue || (Array.isArray(filterValue) && filterValue.length === 0)) return true;
           const values = Array.isArray(filterValue) ? filterValue : [filterValue];
-          const score = effectiveAutograderScore(row.original, { noAutograder, assignmentType });
+          const score = effectiveAutograderScore(row.original, {
+            noAutograder,
+            assignmentType,
+            graderMaxScoreBySubmissionId
+          });
           if (score === null || score === undefined) return values.includes("No score");
           return values.includes(score.toString());
         }
@@ -876,7 +884,17 @@ export default function AssignmentsTable({
         }
       }
     ],
-    [timeZone, course_id, assignment_id, assignment, noAutograder, assignmentType, showGroupMentorColumn, hasCodeWalk]
+    [
+      timeZone,
+      course_id,
+      assignment_id,
+      assignment,
+      noAutograder,
+      assignmentType,
+      graderMaxScoreBySubmissionId,
+      showGroupMentorColumn,
+      hasCodeWalk
+    ]
   );
 
   const [internalTableController, setInternalTableController] = useState<TableController<"submissions"> | null>(null);
@@ -1589,7 +1607,8 @@ export default function AssignmentsTable({
                                       .rows.reduce((map, row) => {
                                         const score = effectiveAutograderScore(row.original, {
                                           noAutograder,
-                                          assignmentType
+                                          assignmentType,
+                                          graderMaxScoreBySubmissionId
                                         });
                                         if (score !== null && score !== undefined) {
                                           const scoreStr = score.toString();

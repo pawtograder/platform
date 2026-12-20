@@ -4,12 +4,13 @@
  * as numeric 0 in the instructor AssignmentDashboard Autograder score statistics,
  * while genuine zero scores on autograded submissions remain counted.
  */
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import AssignmentDashboard from "@/app/course/[course_id]/manage/assignments/[assignment_id]/assignmentDashboard";
 
 let mockAssignment: Record<string, unknown>;
 let mockRows: Record<string, unknown>[];
+let mockGraderResults: { submission_id: number; max_score: number }[] = [];
 
 jest.mock("next/navigation", () => ({
   useParams: () => ({ course_id: "1", assignment_id: "10" })
@@ -36,7 +37,16 @@ jest.mock("@/lib/TableController", () => ({
 }));
 
 jest.mock("@/utils/supabase/client", () => ({
-  createClient: () => ({})
+  createClient: () => ({
+    from: () => ({
+      select: () => ({
+        in: async (_col: string, ids: number[]) => ({
+          data: mockGraderResults.filter((r) => ids.includes(r.submission_id)),
+          error: null
+        })
+      })
+    })
+  })
 }));
 
 jest.mock("@/components/ui/recharts-wrapper", () => ({
@@ -151,7 +161,7 @@ describe("AssignmentDashboard Autograder score tile (#1057)", () => {
     expect(within(tile).queryByText("no data")).not.toBeInTheDocument();
   });
 
-  it("preserves auto-graded objective quiz scores while excluding Grade anyway quiz placeholders", () => {
+  it("preserves auto-graded objective quiz scores (including 0/N) while excluding Grade anyway quiz placeholders", async () => {
     mockAssignment = {
       id: 10,
       assignment_type: "quiz",
@@ -175,8 +185,8 @@ describe("AssignmentDashboard Autograder score tile (#1057)", () => {
       {
         activesubmissionid: 702,
         ordinal: 1,
-        autograder_score: 4,
-        total_score: 4,
+        autograder_score: 0,
+        total_score: 0,
         completed_at: null,
         is_placeholder: true,
         sha: "quiz",
@@ -195,12 +205,51 @@ describe("AssignmentDashboard Autograder score tile (#1057)", () => {
         grader_action_sha: null
       }
     ];
+    mockGraderResults = [
+      { submission_id: 701, max_score: 10 },
+      { submission_id: 702, max_score: 10 }
+    ];
 
     renderDashboard();
 
-    const tile = getAutograderTile();
-    expect(within(tile).getByText("6")).toBeInTheDocument();
-    expect(within(tile).getByText("avg · 4–8 · n=2")).toBeInTheDocument();
-    expect(within(tile).queryByText("no data")).not.toBeInTheDocument();
+    await waitFor(() => {
+      const tile = getAutograderTile();
+      expect(within(tile).getByText("4")).toBeInTheDocument();
+      expect(within(tile).getByText("avg · 0–8 · n=2")).toBeInTheDocument();
+    });
+  });
+
+  it("shows no data (n=0) for free-response-only quizzes with 0/0 grader_results shells", async () => {
+    mockAssignment = {
+      id: 11,
+      assignment_type: "quiz",
+      has_autograder: false,
+      repo_mode: "none",
+      submission_mode: "push",
+      autograder_points: 0
+    };
+    mockRows = [
+      {
+        activesubmissionid: 801,
+        ordinal: 1,
+        autograder_score: 0,
+        total_score: 0,
+        completed_at: null,
+        is_placeholder: true,
+        sha: "quiz",
+        grader_sha: null,
+        grader_action_sha: null
+      }
+    ];
+    mockGraderResults = [{ submission_id: 801, max_score: 0 }];
+
+    renderDashboard();
+
+    await waitFor(() => {
+      const tile = getAutograderTile();
+      expect(within(tile).getByText("—")).toBeInTheDocument();
+      expect(within(tile).getByText("avg · —–— · n=0")).toBeInTheDocument();
+      expect(within(tile).getByText("no data")).toBeInTheDocument();
+    });
   });
 });

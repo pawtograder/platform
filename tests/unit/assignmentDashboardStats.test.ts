@@ -221,7 +221,7 @@ describe("effectiveAutograderScore (#1057)", () => {
     });
   });
 
-  it("preserves objective quiz scores from quiz_submit while excluding Grade anyway quiz placeholders", () => {
+  it("preserves objective quiz scores (including 0/N) while excluding free-response-only quizzes and Grade anyway placeholders", () => {
     const quizRows = [
       {
         // quiz_submit writes submitted_via='manual' (is_placeholder=true) and sha='quiz', with no Git SHA.
@@ -233,7 +233,7 @@ describe("effectiveAutograderScore (#1057)", () => {
         grader_action_sha: null
       },
       {
-        // Genuine zero on an objective quiz attempt.
+        // Genuine zero on an objective quiz attempt (max_score = 10).
         activesubmissionid: 202,
         autograder_score: 0,
         is_placeholder: true,
@@ -251,10 +251,42 @@ describe("effectiveAutograderScore (#1057)", () => {
         grader_action_sha: null
       }
     ];
+    const objectiveMaxScores = new Map<number, number | null>([
+      [201, 10],
+      [202, 10]
+    ]);
 
-    const scores = quizRows.map((r) => effectiveAutograderScore(r, { noAutograder: true, assignmentType: "quiz" }));
+    const scores = quizRows.map((r) =>
+      effectiveAutograderScore(r, {
+        noAutograder: true,
+        assignmentType: "quiz",
+        graderMaxScoreBySubmissionId: objectiveMaxScores
+      })
+    );
     expect(scores).toEqual([8, 0, null]);
     expect(computeScoreStats(scores)).toEqual({ count: 2, min: 0, max: 8, mean: 4 });
+
+    // Free-response-only quiz: quiz_autograde writes a 0/0 grader_results row (max_score = 0).
+    const freeResponseQuizRows = [
+      {
+        activesubmissionid: 301,
+        autograder_score: 0,
+        is_placeholder: true,
+        sha: "quiz",
+        grader_sha: null,
+        grader_action_sha: null
+      }
+    ];
+    const freeResponseMaxScores = new Map<number, number | null>([[301, 0]]);
+    expect(
+      freeResponseQuizRows.map((r) =>
+        effectiveAutograderScore(r, {
+          noAutograder: true,
+          assignmentType: "quiz",
+          graderMaxScoreBySubmissionId: freeResponseMaxScores
+        })
+      )
+    ).toEqual([null]);
   });
 
   it("ignores non-finite or missing autograder scores", () => {

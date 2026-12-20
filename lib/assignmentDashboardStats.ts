@@ -43,6 +43,13 @@ export type AutograderScoreRow = {
 export type EffectiveAutograderScoreOptions = {
   noAutograder: boolean;
   assignmentType?: string | null;
+  /**
+   * Optional per-submission `grader_results.max_score` lookup for in-app quizzes
+   * (`assignmentType === "quiz"`). `quiz_autograde` inserts a 0/0 `grader_results` row even
+   * on free-response-only quizzes; `max_score > 0` distinguishes objective quizzes (including
+   * genuine 0/N scores) from free-response-only ones without requiring a schema change.
+   */
+  graderMaxScoreBySubmissionId?: ReadonlyMap<number, number | null>;
 };
 
 /**
@@ -58,23 +65,32 @@ export type EffectiveAutograderScoreOptions = {
  *   Actions autograder metadata (`grader_sha` / `grader_action_sha`).
  *
  * Real autograded results are preserved, including:
- * - In-app quiz submissions (`assignmentType === "quiz"` and `sha === "quiz"`): `quiz_submit`
- *   writes `submitted_via = 'manual'` (setting `is_placeholder = true` in the view) and runs
- *   `quiz_autograde` without Git SHAs, while "Grade anyway" placeholders leave `sha = null`.
+ * - In-app objective quiz submissions (`assignmentType === "quiz"` and `sha === "quiz"` with
+ *   positive `grader_results.max_score` or positive score): `quiz_submit` writes
+ *   `submitted_via = 'manual'` (setting `is_placeholder = true` in the view) and runs
+ *   `quiz_autograde` without Git SHAs, while free-response-only quizzes (`max_score === 0`)
+ *   and "Grade anyway" placeholders (`sha = null`) remain excluded.
  * - Genuine numeric zero scores on autograded submissions.
  */
 export function effectiveAutograderScore(
   row: AutograderScoreRow,
   options: boolean | EffectiveAutograderScoreOptions
 ): number | null {
-  const { noAutograder, assignmentType } =
-    typeof options === "boolean" ? { noAutograder: options, assignmentType: undefined } : options;
+  const { noAutograder, assignmentType, graderMaxScoreBySubmissionId } =
+    typeof options === "boolean"
+      ? { noAutograder: options, assignmentType: undefined, graderMaxScoreBySubmissionId: undefined }
+      : options;
   if (row.activesubmissionid == null) return null;
   const isSubmittedQuizAttempt = assignmentType === "quiz" && row.sha === "quiz";
   if (isSubmittedQuizAttempt) {
-    return typeof row.autograder_score === "number" && Number.isFinite(row.autograder_score)
-      ? row.autograder_score
-      : null;
+    const score =
+      typeof row.autograder_score === "number" && Number.isFinite(row.autograder_score) ? row.autograder_score : null;
+    if (score === null) return null;
+    const maxScore = graderMaxScoreBySubmissionId?.get(row.activesubmissionid);
+    if (maxScore != null) {
+      return maxScore > 0 ? score : null;
+    }
+    return score > 0 ? score : null;
   }
   if (row.is_placeholder) return null;
   if (noAutograder) {
