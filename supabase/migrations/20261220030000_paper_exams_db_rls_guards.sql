@@ -79,6 +79,11 @@ begin
   ) then
     raise exception 'Access denied: staff only';
   end if;
+
+  -- Serialize with merge_class_feature (which locks classes FOR UPDATE) so an enqueue cannot
+  -- observe exams=true and still push jobs after a concurrent flag rollback has committed.
+  -- FOR SHARE allows concurrent enqueues in the same class to run in parallel.
+  perform 1 from public.classes where id = v_class_id for share;
   if not public.exams_feature_enabled(v_class_id) then
     raise exception 'Paper exams are not enabled for this course';
   end if;
@@ -182,6 +187,11 @@ begin
   ) then
     raise exception 'Access denied: staff only';
   end if;
+
+  -- Serialize with merge_class_feature (which locks classes FOR UPDATE) so an enqueue cannot
+  -- observe exams=true and still push jobs after a concurrent flag rollback has committed.
+  -- FOR SHARE allows concurrent enqueues in the same class to run in parallel.
+  perform 1 from public.classes where id = v_class_id for share;
   if not public.exams_feature_enabled(v_class_id) then
     raise exception 'Paper exams are not enabled for this course';
   end if;
@@ -299,6 +309,9 @@ begin
   ) then
     raise exception 'Access denied: staff only';
   end if;
+
+  -- Serialize with merge_class_feature (FOR UPDATE on classes) without blocking parallel enqueues.
+  perform 1 from public.classes where id = v_class_id for share;
   if not public.exams_feature_enabled(v_class_id) then
     raise exception 'Paper exams are not enabled for this course';
   end if;

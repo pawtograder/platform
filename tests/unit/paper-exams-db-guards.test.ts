@@ -36,10 +36,12 @@ describe("Paper Exams DB/RLS Guards migration (#1422, #1074, #1423)", () => {
       const body = MIGRATION.slice(fnStart, fnEnd);
 
       const staffIdx = body.indexOf("Access denied: staff only");
+      const lockIdx = body.indexOf("from public.classes where id = v_class_id for share");
       const flagIdx = body.indexOf("public.exams_feature_enabled(v_class_id)");
       const sendIdx = body.indexOf("pgmq_public.send(");
       expect(staffIdx).toBeGreaterThan(-1);
-      expect(flagIdx).toBeGreaterThan(staffIdx);
+      expect(lockIdx).toBeGreaterThan(staffIdx);
+      expect(flagIdx).toBeGreaterThan(lockIdx);
       expect(sendIdx).toBeGreaterThan(flagIdx);
       expect(body).toContain("Paper exams are not enabled for this course");
     }
