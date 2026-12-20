@@ -15,6 +15,7 @@ import { useAssignmentController } from "@/hooks/useAssignment";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { isOwnRepositoryForAssignment } from "@/lib/ownRepositoryForAssignment";
 import { useCourse, useCourseController } from "@/hooks/useCourseController";
+import { assignmentHasNoAutograder, submissionExpectsAutograder } from "@/lib/assignmentAutograder";
 import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
 import { formatPointsMaximum, shouldShowGradingTotal } from "@/lib/studentGradeLabels";
 import { useFindTableControllerValue, useListTableControllerValues } from "@/lib/TableController";
@@ -67,7 +68,7 @@ function autograderScoreLabel(
     run_number?: number | null;
     workflow_run_error?: unknown;
   },
-  assignmentHasNoAutograder: boolean
+  noAutograder: boolean
 ): string {
   const results = submission.grader_results;
   if (results) {
@@ -82,25 +83,8 @@ function autograderScoreLabel(
   if (Array.isArray(runErrors) ? runErrors.length > 0 : !!runErrors) {
     return "Error";
   }
-  // Channels that never produce grader results: an upload, a manual entry, a PR
-  // submission, or a push-direct submission (run_number 0 — no Actions run backs
-  // it). These are "N/A" no matter what the assignment flag currently says.
-  const via = submission.submitted_via;
-  if (via === "upload" || via === "manual" || via === "pr") {
-    return "N/A";
-  }
-  if (via === "git" && (submission.run_number ?? 0) === 0) {
-    return "N/A";
-  }
-  // An Actions-backed submission (run_number > 0) with no results yet is STILL RUNNING,
-  // whatever the assignment's current flag says. The backend deliberately lets a workflow
-  // dispatched before a disable finish, so this combination is legitimate — and labelling
-  // it N/A hid a live run and its results link until they arrived. The flag is only
-  // consulted for rows whose channel cannot be determined.
-  if ((submission.run_number ?? 0) > 0) {
-    return "In Progress";
-  }
-  return assignmentHasNoAutograder ? "N/A" : "In Progress";
+  // Channels that never run the autograder vs. in-flight Actions runs vs. assignment config.
+  return submissionExpectsAutograder(submission, { has_autograder: !noAutograder }) ? "In Progress" : "N/A";
 }
 
 export default function AssignmentPage() {
@@ -223,11 +207,7 @@ export default function AssignmentPage() {
   // an unrelated file upload, and an accidental upload would create an active grading submission
   // alongside the real quiz/exam/survey flow.
   const isCodeAssignment = (assignment.assignment_type ?? "code") === "code";
-  const noAutograder =
-    assignment.has_autograder === false ||
-    assignment.repo_mode === "none" ||
-    assignment.repo_mode === "no_submission" ||
-    isPrMode;
+  const noAutograder = assignmentHasNoAutograder(assignment);
   return (
     <Box p={4}>
       <LinkAccount assignmentGitProvider={assignment.git_provider} />

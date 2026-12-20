@@ -176,10 +176,10 @@ const TABLE_TO_CHANNEL_MAP: Partial<Record<TablesThatHaveAnIDField, ChannelType[
 
   // Help request related tables
   help_request_feedback: ["help_request"],
-  help_request_file_references: ["help_request"],
+  help_request_file_references: ["help_request", "class_staff"],
   help_request_message_read_receipts: ["help_request"],
   help_request_messages: ["help_request"],
-  help_request_students: ["help_request", "user"],
+  help_request_students: ["help_request", "class_staff", "user"],
   student_help_activity: ["help_request"],
 
   // Discord integration tables (staff-only, broadcast on staff channel)
