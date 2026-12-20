@@ -29,7 +29,6 @@ import {
 import {
   useActiveReviewAssignmentId,
   useActiveSubmissionReview,
-  useActiveSubmissionReviewIdMaybe,
   useStaffSelfReviewEditLock
 } from "@/hooks/useSubmissionReview";
 import { useUserProfile } from "@/hooks/useUserProfiles";
@@ -119,6 +118,7 @@ type CodeLineCommentContextType = {
   open: (line: number) => void;
   showCommentsFeature: boolean;
   submissionReviewId?: number;
+  isReplyLockedByStaffSelfReviewGuard: boolean;
 };
 
 const CodeLineCommentContext = createContext<CodeLineCommentContextType | undefined>(undefined);
@@ -159,6 +159,7 @@ export default function CodeFileStarryNight({
 }: CodeFileStarryNightProps) {
   const submission = useSubmission();
   const submissionReview = useActiveSubmissionReview();
+  const { isLocked: isReplyLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(submissionReview?.rubric_id);
   const showCommentsFeature = true; //submission.released !== null || submissionReview !== undefined;
 
   const [starryNight, setStarryNight] = useState<StarryNightHighlighter | undefined>(undefined);
@@ -342,7 +343,8 @@ export default function CodeFileStarryNight({
             setExpanded((prev) => prev.filter((l) => l !== line));
           },
           showCommentsFeature,
-          submissionReviewId: submissionReview?.id
+          submissionReviewId: submissionReview?.id,
+          isReplyLockedByStaffSelfReviewGuard
         }}
       >
         <VStack
@@ -508,6 +510,16 @@ export function CodeLineComment({ comment_id }: { comment_id: number }) {
   const { mutateAsync: updateComment } = useUpdate({
     resource: "submission_file_comments"
   });
+  const submissionReviewForComment = useSubmissionReviewOrGradingReview(comment?.submission_review_id ?? undefined);
+  const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(
+    submissionReviewForComment?.rubric_id
+  );
+
+  useEffect(() => {
+    if (isLockedByStaffSelfReviewGuard) {
+      setIsEditing(false);
+    }
+  }, [isLockedByStaffSelfReviewGuard]);
 
   if (!authorProfile || !comment) {
     return <Skeleton height="100px" width="100%" />;
@@ -563,7 +575,7 @@ export function CodeLineComment({ comment_id }: { comment_id: number }) {
             </HStack>
           </HStack>
           <Box pl={2} w="100%">
-            {isEditing ? (
+            {isEditing && !isLockedByStaffSelfReviewGuard ? (
               <MessageInput
                 textAreaRef={messageInputRef}
                 defaultSingleLine={true}
@@ -573,6 +585,10 @@ export function CodeLineComment({ comment_id }: { comment_id: number }) {
                   setIsEditing(false);
                 }}
                 sendMessage={async (message) => {
+                  if (isLockedByStaffSelfReviewGuard) {
+                    setIsEditing(false);
+                    return;
+                  }
                   await updateComment({ id: comment.id, values: { comment: message } });
                   setIsEditing(false);
                 }}
@@ -1189,18 +1205,13 @@ function CodeLineComments({ lineNumber }: { lineNumber: number }) {
     comments: allCommentsForFile,
     file,
     expanded,
-    submissionReviewId
+    submissionReviewId,
+    isReplyLockedByStaffSelfReviewGuard
   } = useCodeLineCommentContext();
   const isGraderOrInstructor = useIsGraderOrInstructor();
   const isReplyEnabled = isGraderOrInstructor || submission.released !== null;
   const hasARegradeRequest = allCommentsForFile.some((comment) => comment.regrade_request_id !== null);
   const [showReply, setShowReply] = useState(isReplyEnabled);
-  const activeReviewId = useActiveSubmissionReviewIdMaybe();
-  const activeReview = useSubmissionReviewOrGradingReview(activeReviewId);
-  const targetReview = useSubmissionReviewOrGradingReview(submissionReviewId);
-  const { isLocked: isActiveSelfReviewLocked } = useStaffSelfReviewEditLock(activeReview?.rubric_id);
-  const { isLocked: isTargetSelfReviewLocked } = useStaffSelfReviewEditLock(targetReview?.rubric_id);
-  const isReplyLockedByStaffSelfReviewGuard = isActiveSelfReviewLocked || isTargetSelfReviewLocked;
 
   useEffect(() => {
     if (isReplyLockedByStaffSelfReviewGuard) {
