@@ -397,4 +397,23 @@ describe("OverrideScoreForm — clearing stale score_override_note (H-4)", () =>
     const payload = mockUpdateGradebookColumnStudent.mock.calls[0][1] as Record<string, unknown>;
     expect(payload).not.toHaveProperty("score_override_note");
   });
+
+  it("disables Reset on an auto-calculated cell with only a standalone staff note and no override", () => {
+    renderForm({
+      cell: makeCell({
+        id: 719,
+        score: 15,
+        score_override: null,
+        score_override_note: "Medical excuse",
+        is_excused: true
+      }),
+      isAutoCalculated: true,
+      showWarning: true
+    });
+
+    const resetBtn = screen.getByRole("button", { name: "Reset" });
+    expect(resetBtn).toBeDisabled();
+    fireEvent.click(resetBtn);
+    expect(mockUpdateGradebookColumnStudent).not.toHaveBeenCalled();
+  });
 });

@@ -466,7 +466,7 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
       const exprRound = m[4] ?? "grading-review";
       return exprSlug === slug && exprRound === round;
     };
-    const scoreForAssignment = (assignment: { id: number; slug?: string | null; total_points?: number | null }) => {
+    const resolveAssignmentEntry = (assignment: { id: number; slug?: string | null; total_points?: number | null }) => {
       const slug = assignment.slug;
       const directCol = slug
         ? allColumns.find((c) => matchesDirectAssignmentExpr(c.score_expression, slug, requestedRound))
@@ -474,24 +474,29 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
       if (directCol) {
         const entry = gradebookController.getGradebookColumnStudent(directCol.id, studentId);
         if (entry) {
-          return entry.score ?? null;
+          return { hasEntry: true, score: entry.score ?? null };
         }
       }
+      return { hasEntry: false, score: null };
+    };
+    const fallbackTotalPoints = (assignment: { total_points?: number | null }) =>
       // Only fall back to total_points for the default grading-review round; other
       // review rounds (e.g. "self-review") have their own rubric totals and must not
       // preview grading-review scores or max points when no matching column exists.
-      if (requestedRound === "grading-review") {
-        return assignment.total_points ?? null;
-      }
-      return null;
-    };
+      requestedRound === "grading-review" ? (assignment.total_points ?? null) : null;
     const findOne = (slug: string) => {
       const match = assignments.filter((a) => a.slug && minimatch(a.slug, slug));
       if (slug.includes("*")) {
-        return match.map((a) => scoreForAssignment(a));
+        const resolved = match.map((a) => ({ assignment: a, ...resolveAssignmentEntry(a) }));
+        // Never mix real student earned scores with total_points for assignments that lack a
+        // direct column or entry: if any matched assignment has a student entry, leave the
+        // unavailable ones as null rather than fabricating a mixed earned + max-points total.
+        const hasAnyEntry = resolved.some((r) => r.hasEntry);
+        return resolved.map((r) => (r.hasEntry ? r.score : hasAnyEntry ? null : fallbackTotalPoints(r.assignment)));
       }
       if (!match.length) return null;
-      return scoreForAssignment(match[0]);
+      const single = resolveAssignmentEntry(match[0]);
+      return single.hasEntry ? single.score : fallbackTotalPoints(match[0]);
     };
     if (Array.isArray(slugInput)) return slugInput.map(findOne);
     return findOne(slugInput);

@@ -1,4 +1,4 @@
-import type { ConstantNode, FunctionAssignmentNode, FunctionNode, MathNode } from "mathjs";
+import type { ConstantNode, FunctionAssignmentNode, FunctionNode, MathNode, SymbolNode } from "mathjs";
 import { minimatch } from "minimatch";
 
 export type ExpressionDependencyCandidate = {
@@ -75,30 +75,45 @@ export function extractAndValidateExpressionDependencies(params: {
   while (queue.length > 0) {
     const root = queue.shift()!;
     root.traverse((node: MathNode) => {
-      if (node.type !== "FunctionNode") return;
-      const fnNode = node as FunctionNode;
-      const functionName = fnNode.fn.name;
-      if (functionName in availableDependencies) {
-        const firstArg = fnNode.args[0];
-        if (firstArg && firstArg.type === "ConstantNode") {
-          const argName = (firstArg as ConstantNode).value;
-          if (typeof argName === "string") {
-            const matching = availableDependencies[functionName as keyof typeof availableDependencies].filter(
-              (d) => d.slug !== null && minimatch(d.slug, argName)
+      if (node.type === "FunctionNode") {
+        const fnNode = node as FunctionNode;
+        const functionName = fnNode.fn.name;
+        if (functionName in availableDependencies) {
+          const firstArg = fnNode.args[0];
+          const literal: unknown = firstArg?.type === "ConstantNode" ? (firstArg as ConstantNode).value : undefined;
+          if (typeof literal !== "string") {
+            const shown = firstArg ? firstArg.toString() : "";
+            errors.push(
+              `${functionName}(${shown}) must name its dependency with a string literal slug or glob, e.g. ${functionName}("hw-*")`
             );
-            if (matching.length > 0) {
-              if (!(functionName in dependencies)) {
-                dependencies[functionName] = new Set();
-              }
-              matching.forEach((d) => dependencies[functionName].add(d.id));
-            } else {
-              errors.push(`Invalid dependency: ${argName} for function ${functionName}`);
-            }
+            return;
           }
+          const matching = availableDependencies[functionName as keyof typeof availableDependencies].filter(
+            (d) => d.slug !== null && minimatch(d.slug, literal)
+          );
+          if (matching.length > 0) {
+            if (!(functionName in dependencies)) {
+              dependencies[functionName] = new Set();
+            }
+            matching.forEach((d) => dependencies[functionName].add(d.id));
+          } else {
+            errors.push(`Invalid dependency: ${literal} for function ${functionName}`);
+          }
+          return;
         }
-      } else if (helperDefs.has(functionName) && !visitedHelpers.has(functionName)) {
-        visitedHelpers.add(functionName);
-        queue.push(...helperDefs.get(functionName)!);
+        if (helperDefs.has(functionName) && !visitedHelpers.has(functionName)) {
+          visitedHelpers.add(functionName);
+          queue.push(...helperDefs.get(functionName)!);
+        }
+        return;
+      }
+      // Also follow prefix helpers passed by value as callbacks (e.g. `countif(cols, passes)`).
+      if (node.type === "SymbolNode") {
+        const symName = (node as SymbolNode).name;
+        if (helperDefs.has(symName) && !visitedHelpers.has(symName)) {
+          visitedHelpers.add(symName);
+          queue.push(...helperDefs.get(symName)!);
+        }
       }
     });
   }

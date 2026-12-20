@@ -54,6 +54,10 @@ export function OverrideScoreForm({
   const watchedValues = watch();
   const column = gradebookController.getGradebookColumn(studentGradebookColumn.gradebook_column_id);
   const renderer = gradebookController.getRendererForColumn(studentGradebookColumn.gradebook_column_id);
+  const hadExistingOverride =
+    studentGradebookColumn.score_override !== null && studentGradebookColumn.score_override !== undefined;
+  const canResetOverride =
+    hadExistingOverride || studentGradebookColumn.score_override_note?.trim() === CONVERT_MISSING_TO_ZERO_NOTE;
 
   useEffect(() => {
     if (isAutoCalculated) {
@@ -109,8 +113,6 @@ export function OverrideScoreForm({
 
     if (isAutoCalculated) {
       const trimmedNote = typeof values.score_override_note === "string" ? values.score_override_note.trim() : "";
-      const hadExistingOverride =
-        studentGradebookColumn.score_override !== null && studentGradebookColumn.score_override !== undefined;
       if (dirtyFields.score_override_note) {
         updatePayload.score_override_note = trimmedNote.length > 0 ? trimmedNote : null;
       } else if (!hasActualOverride) {
@@ -272,8 +274,10 @@ export function OverrideScoreForm({
               size="xs"
               colorPalette="orange"
               variant="surface"
-              disabled={isSubmitting}
-              onClick={() => save({ score_override: null, score_override_note: null })}
+              disabled={isSubmitting || !canResetOverride}
+              onClick={() =>
+                save(canResetOverride ? { score_override: null, score_override_note: null } : { score_override: null })
+              }
             >
               Reset
             </Button>

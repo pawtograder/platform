@@ -1336,9 +1336,38 @@ GOOD = T * 2`;
         expect(peerReview.isValid).toBe(true);
         expect(peerReview.evaluation?.error).toBeNull();
         expect(peerReview.evaluation?.rawResult).toBeNull();
+
+        // When a glob matches both an assignment with a student column entry and one without a
+        // direct column, preview must NOT mix earned scores with total_points.
+        const mixedController = createFakeController({
+          columns: [
+            {
+              id: 301,
+              slug: "assignment-quiz-1",
+              name: "Quiz 1",
+              max_score: 10,
+              score_expression: 'assignments("quiz-1")',
+              dependencies: { assignments: [20] }
+            }
+          ],
+          assignments: [
+            { id: 20, slug: "quiz-1", total_points: 10 },
+            { id: 21, slug: "quiz-2", total_points: 10 }
+          ],
+          entries: {
+            alice: {
+              "assignment-quiz-1": { score: 8 }
+            }
+          }
+        });
+        const mixedGlob = runExpression(mixedController, 'sum(assignments("quiz-*"))', "alice");
+        expect(mixedGlob.isValid).toBe(true);
+        expect(mixedGlob.evaluation?.error).toBeNull();
+        // Should be 8 (earned quiz-1 only), NOT 18 (8 + quiz-2 total_points 10).
+        expect(mixedGlob.evaluation?.rawResult).toBe(8);
       });
 
-      test("extractAndValidateExpressionDependencies resolves invoked prefix helpers, detects cycles, and ignores uninvoked helpers", () => {
+      test("extractAndValidateExpressionDependencies resolves invoked prefix helpers, callback helpers, rejects non-literal deps, and detects cycles", () => {
         const cols = [
           { id: 1, slug: "hw-1", dependencies: null },
           { id: 2, slug: "hw-2", dependencies: null },
@@ -1352,7 +1381,9 @@ GOOD = T * 2`;
         const prefix = [
           'hw_total() = sum(gradebook_columns("hw-*"))',
           "nested_hw() = hw_total() * 0.5",
-          'lab_total() = sum(assignments("lab-*"))'
+          'lab_total() = sum(assignments("lab-*"))',
+          'passes(x) = x.score >= gradebook_columns("bonus").score',
+          "dynamic_lookup(s) = gradebook_columns(s)"
         ].join("\n");
 
         // Invoking nested_hw() resolves transitive gradebook_columns dependencies.
@@ -1368,6 +1399,41 @@ GOOD = T * 2`;
           gradebook_columns: [1, 2, 4],
           assignments: [10, 11]
         });
+
+        // Passing a prefix helper by reference as a callback (SymbolNode) resolves its dependencies.
+        const callbackDeps = extractAndValidateExpressionDependencies({
+          parse: (s) => mathjs.parse(s),
+          expr: 'countif(gradebook_columns("hw-1"), passes)',
+          columnId: -1,
+          columns: cols,
+          assignments: assigns,
+          expressionPrefix: prefix
+        });
+        expect(callbackDeps).toEqual({
+          gradebook_columns: [1, 3]
+        });
+
+        // Non-literal dependency argument in the expression or an invoked prefix helper is rejected.
+        expect(() =>
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: 'dynamic_lookup("hw-1")',
+            columnId: -1,
+            columns: cols,
+            assignments: assigns,
+            expressionPrefix: prefix
+          })
+        ).toThrow(/must name its dependency with a string literal/);
+        expect(() =>
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: "gradebook_columns(target)",
+            columnId: -1,
+            columns: cols,
+            assignments: assigns,
+            expressionPrefix: 'target = "hw-1"'
+          })
+        ).toThrow(/must name its dependency with a string literal/);
 
         // Editing hw-1 (id=1) with an expression that does NOT invoke hw_total() must NOT
         // pick up hw-* or falsely report a self-cycle.
