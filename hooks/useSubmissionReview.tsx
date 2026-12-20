@@ -573,13 +573,14 @@ export function useActiveSubmissionReview() {
 
 /**
  * The review a grader should apply rubric checks to: the active review when it is itself writable
- * and not locked by the staff self-review guard, otherwise the first unlocked writable review (e.g.
- * the grading review). Returns `undefined` only when no unlocked writable review exists. Single
- * source of truth so the rubric menu's check list and the review a comment is saved to never
- * diverge — applying a check from a rubric the active (read-only) review doesn't belong to would
- * otherwise mis-attribute the comment.
+ * and not locked by the staff self-review guard; otherwise the submission's grading review if it is
+ * writable and unlocked, or the first remaining unlocked writable review. Returns `undefined` only
+ * when no unlocked writable review exists. Single source of truth so the rubric menu's check list
+ * and the review a comment is saved to never diverge — applying a check from a rubric the active
+ * (read-only) review doesn't belong to would otherwise mis-attribute the comment.
  */
 export function useDefaultWritableSubmissionReview() {
+  const submission = useSubmission();
   const activeReview = useActiveSubmissionReview();
   const writableReviews = useWritableSubmissionReviews();
   const lockedStaffSelfReviewIds = useLockedStaffSelfReviewIds();
@@ -588,8 +589,14 @@ export function useDefaultWritableSubmissionReview() {
     if (activeReview && unlockedWritable.some((r) => r.id === activeReview.id)) {
       return activeReview;
     }
+    if (submission.grading_review_id != null) {
+      const gradingReview = unlockedWritable.find((r) => r.id === submission.grading_review_id);
+      if (gradingReview) {
+        return gradingReview;
+      }
+    }
     return unlockedWritable[0];
-  }, [activeReview, writableReviews, lockedStaffSelfReviewIds]);
+  }, [submission.grading_review_id, activeReview, writableReviews, lockedStaffSelfReviewIds]);
 }
 
 /**

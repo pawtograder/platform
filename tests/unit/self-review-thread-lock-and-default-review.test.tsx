@@ -25,7 +25,8 @@ const mockState = {
   ],
   rubrics: [
     { id: 10, review_round: "grading-review" },
-    { id: 20, review_round: "self-review" }
+    { id: 20, review_round: "self-review" },
+    { id: 30, review_round: "code-walk" }
   ]
 };
 
@@ -119,6 +120,25 @@ describe("useDefaultWritableSubmissionReview fallback", () => {
     ];
     const { result } = renderHook(() => useDefaultWritableSubmissionReview(), { wrapper });
     expect(result.current?.id).toBe(101);
+  });
+
+  it("prefers submission.grading_review_id over earlier-sorted reviews like Code Walk when bypassing a locked self-review", () => {
+    mockState.selectedReviewId = "201";
+    mockState.writableReviews = [
+      { id: 301, rubric_id: 30, name: "Code Walk" },
+      { id: 101, rubric_id: 10, name: "Grading Review" },
+      { id: 201, rubric_id: 20, name: "Self Review" }
+    ];
+    mockState.submissionReviews = [...mockState.writableReviews];
+    const { result } = renderHook(
+      () => ({
+        defaultWritable: useDefaultWritableSubmissionReview(),
+        replyReview: useReplySubmissionReview()
+      }),
+      { wrapper }
+    );
+    expect(result.current.defaultWritable?.id).toBe(101);
+    expect(result.current.replyReview?.id).toBe(101);
   });
 
   it("returns undefined when the only writable review is a locked self-review", () => {

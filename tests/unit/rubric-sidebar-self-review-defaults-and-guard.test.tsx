@@ -21,6 +21,7 @@ import {
   CommentActions,
   ListOfRubricsInSidebar,
   RubricCheckComment,
+  RubricSidebar,
   shouldDefaultShowRubricDescriptions
 } from "@/components/ui/rubric-sidebar";
 import LineCommentForm from "@/components/ui/line-comments-form";
@@ -33,6 +34,7 @@ import type {
 
 const mockState = {
   role: "student" as "student" | "grader" | "instructor",
+  hasSubmission: true,
   isReadOnly: false,
   canGradeSubmissions: false,
   canReleaseGrades: false,
@@ -206,20 +208,23 @@ jest.mock("@/hooks/useAssignment", () => ({
   }
 }));
 jest.mock("@/hooks/useSubmission", () => ({
-  useSubmissionMaybe: () => ({
-    id: 3,
-    class_id: 1,
-    assignment_group_id: null,
-    submission_files: [],
-    submission_artifacts: []
-  }),
+  useSubmissionMaybe: () =>
+    mockState.hasSubmission
+      ? {
+          id: 3,
+          class_id: 1,
+          assignment_group_id: null,
+          submission_files: [],
+          submission_artifacts: []
+        }
+      : undefined,
   useSubmissionController: () => ({
     submission_comments: { create: jest.fn(), update: jest.fn(), delete: jest.fn() },
     submission_file_comments: { update: jest.fn(), delete: jest.fn() },
     submission_artifact_comments: { update: jest.fn(), delete: jest.fn() }
   }),
   useSubmissionReviewForRubric: (rubricId?: number) =>
-    rubricId != null ? mockState.reviewsByRubric[rubricId] : undefined,
+    mockState.hasSubmission && rubricId != null ? mockState.reviewsByRubric[rubricId] : undefined,
   useSubmissionReviewOrGradingReview: (reviewId?: number) =>
     Object.values(mockState.reviewsByRubric).find((r) => r.id === reviewId),
   useRubricCheckInstances: () => [],
@@ -229,10 +234,14 @@ jest.mock("@/hooks/useSubmission", () => ({
   useSubmissionComments: () => mockState.submissionComments,
   useSubmissionFileComments: () => mockState.submissionFileComments,
   useSubmissionArtifactComments: () => mockState.submissionArtifactComments,
-  useWritableSubmissionReviews: (rubricId?: number) =>
-    Object.values(mockState.reviewsByRubric).filter(
+  useWritableSubmissionReviews: (rubricId?: number) => {
+    if (!mockState.hasSubmission) {
+      throw new Error("SubmissionContext not found");
+    }
+    return Object.values(mockState.reviewsByRubric).filter(
       (r) => mockState.writableReviewIds.includes(r.id) && (rubricId === undefined || r.rubric_id === rubricId)
-    )
+    );
+  }
 }));
 jest.mock("@/hooks/useSubmissionReview", () => {
   const listeners = new Set<() => void>();
@@ -395,6 +404,7 @@ function setupTwoRubrics() {
 
 beforeEach(() => {
   mockState.role = "student";
+  mockState.hasSubmission = true;
   mockState.isReadOnly = false;
   mockState.canGradeSubmissions = false;
   mockState.canReleaseGrades = false;
@@ -830,5 +840,21 @@ describe("Staff self-review click-through edit guard (#1029)", () => {
 
     expect(screen.queryByText("Student self-review (read-only)")).not.toBeInTheDocument();
     expect(getCheckboxInput("Self Check A (+5)")).not.toBeDisabled();
+  });
+
+  it("renders RubricSidebar in rubric-editor preview mode without SubmissionContext (does not call useWritableSubmissionReviews)", () => {
+    mockState.role = "instructor";
+    mockState.hasSubmission = false;
+    mockState.canGradeSubmissions = true;
+    mockState.canReleaseGrades = true;
+
+    render(
+      <ChakraProvider value={defaultSystem}>
+        <RubricSidebar rubricId={20} />
+      </ChakraProvider>
+    );
+
+    expect(screen.getByText("Self-Review Rubric")).toBeInTheDocument();
+    expect(screen.queryByText("Student self-review (read-only)")).not.toBeInTheDocument();
   });
 });

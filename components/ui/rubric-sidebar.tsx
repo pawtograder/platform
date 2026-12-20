@@ -2363,39 +2363,32 @@ function StaffSelfReviewLockBanner({
   );
 }
 
-export function RubricSidebar({ rubricId }: { rubricId: number }) {
-  /*
-  What this sidebar should show:
-    - If we are an instructor, show all rubrics, with a focus on the grading rubric
-    - If we are a grader, show the grading rubric, and if we have an assigned rubric, focus on that.
-    - If we are a student and have an active (unsubmitted) assigned review, show that. If we have a graded review, show that ALSO
-  */
-
-  const activeReviewAssignmentId = useActiveReviewAssignmentId();
-  const assignmentController = useAssignmentController();
-  const activeAssignmentReview = useReviewAssignment(activeReviewAssignmentId);
-  const reviewAssignmentRubricParts = useReviewAssignmentRubricParts(activeReviewAssignmentId);
-  const rubric = useRubricById(rubricId);
-  const isGrader = useIsGraderOrInstructor();
+function StaffSelfReviewLockBannerForRubric({
+  rubricId,
+  reviewForThisRubric,
+  isGroupSubmission,
+  rubricParts,
+  isLocked,
+  onUnlock,
+  onLock
+}: {
+  rubricId: number;
+  reviewForThisRubric: SubmissionReview | undefined;
+  isGroupSubmission: boolean;
+  rubricParts: RubricPartType[] | undefined;
+  isLocked: boolean;
+  onUnlock: () => void;
+  onLock: () => void;
+}) {
   const isReadOnly = useIsReadOnly();
   const { private_profile_id, public_profile_id } = useClassProfiles();
   const { canGradeSubmissions, canReleaseGrades, isLockedByRelease } = useGradingPermissions();
-  const reviewForThisRubric = useSubmissionReviewForRubric(rubricId);
   const writableReviewsForRubric = useWritableSubmissionReviews(rubricId);
   const allChecksForRubric = useRubricChecksByRubric(rubricId);
   const submissionComments = useSubmissionComments({});
   const submissionFileComments = useSubmissionFileComments({});
   const submissionArtifactComments = useSubmissionArtifactComments({});
-  const {
-    isStaffOnSelfReview,
-    isLocked: isSelfReviewLocked,
-    unlock: unlockSelfReview,
-    lock: lockSelfReview
-  } = useStaffSelfReviewEditLock(rubricId);
-  const viewOnly = !isGrader && !reviewForThisRubric;
-  const rubricParts = useRubricParts(rubricId);
-  const submission = useSubmissionMaybe();
-  const isGroupSubmission = Boolean(submission?.assignment_group_id);
+
   const isReviewWritableInToolbar = Boolean(
     reviewForThisRubric && writableReviewsForRubric?.some((r) => r.id === reviewForThisRubric.id)
   );
@@ -2432,6 +2425,42 @@ export function RubricSidebar({ rubricId }: { rubricId: number }) {
         (canGradeSubmissions &&
           (isReviewWritableInToolbar || hasGlobalChecks || hasAssignToStudentPart || hasAuthoredCommentsOnReview)))
   );
+
+  return (
+    <StaffSelfReviewLockBanner
+      canUnlock={canStaffUnlockSelfReview}
+      isLocked={isLocked}
+      onUnlock={onUnlock}
+      onLock={onLock}
+    />
+  );
+}
+
+export function RubricSidebar({ rubricId }: { rubricId: number }) {
+  /*
+  What this sidebar should show:
+    - If we are an instructor, show all rubrics, with a focus on the grading rubric
+    - If we are a grader, show the grading rubric, and if we have an assigned rubric, focus on that.
+    - If we are a student and have an active (unsubmitted) assigned review, show that. If we have a graded review, show that ALSO
+  */
+
+  const activeReviewAssignmentId = useActiveReviewAssignmentId();
+  const assignmentController = useAssignmentController();
+  const activeAssignmentReview = useReviewAssignment(activeReviewAssignmentId);
+  const reviewAssignmentRubricParts = useReviewAssignmentRubricParts(activeReviewAssignmentId);
+  const rubric = useRubricById(rubricId);
+  const isGrader = useIsGraderOrInstructor();
+  const reviewForThisRubric = useSubmissionReviewForRubric(rubricId);
+  const {
+    isStaffOnSelfReview,
+    isLocked: isSelfReviewLocked,
+    unlock: unlockSelfReview,
+    lock: lockSelfReview
+  } = useStaffSelfReviewEditLock(rubricId);
+  const viewOnly = !isGrader && !reviewForThisRubric;
+  const rubricParts = useRubricParts(rubricId);
+  const submission = useSubmissionMaybe();
+  const isGroupSubmission = Boolean(submission?.assignment_group_id);
   const { assignmentGroupsWithMembers } = useCourseController();
   const assignmentGroupsTableReady = useIsTableControllerReady(assignmentGroupsWithMembers);
   const assignmentGroupWithMembers = useAssignmentGroupWithMembers({
@@ -2480,9 +2509,12 @@ export function RubricSidebar({ rubricId }: { rubricId: number }) {
           <Text fontSize="lg" fontWeight="semibold">
             {rubric.name}
           </Text>
-          {isStaffOnSelfReview && (
-            <StaffSelfReviewLockBanner
-              canUnlock={canStaffUnlockSelfReview}
+          {isStaffOnSelfReview && submission && (
+            <StaffSelfReviewLockBannerForRubric
+              rubricId={rubricId}
+              reviewForThisRubric={reviewForThisRubric}
+              isGroupSubmission={isGroupSubmission}
+              rubricParts={rubricParts}
               isLocked={isSelfReviewLocked}
               onUnlock={unlockSelfReview}
               onLock={lockSelfReview}
@@ -2501,9 +2533,12 @@ export function RubricSidebar({ rubricId }: { rubricId: number }) {
         <Text fontSize="lg" fontWeight="semibold">
           {rubric.name}
         </Text>
-        {isStaffOnSelfReview && (
-          <StaffSelfReviewLockBanner
-            canUnlock={canStaffUnlockSelfReview}
+        {isStaffOnSelfReview && submission && (
+          <StaffSelfReviewLockBannerForRubric
+            rubricId={rubricId}
+            reviewForThisRubric={reviewForThisRubric}
+            isGroupSubmission={isGroupSubmission}
+            rubricParts={rubricParts}
             isLocked={isSelfReviewLocked}
             onUnlock={unlockSelfReview}
             onLock={lockSelfReview}
