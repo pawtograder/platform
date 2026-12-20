@@ -229,30 +229,40 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
   const submittedRows = useMemo(() => rows.filter((r) => r.activesubmissionid != null), [rows]);
   const notSubmittedCount = rows.length - submittedRows.length;
 
-  // For no-autograder assignments (including in-app quizzes and assignments whose autograder
-  // was disabled mid-assignment), look up grader_results.max_score per non-placeholder
-  // submission so:
-  // - objective quiz attempts (max_score > 0, including 0/N) are counted while free-response-only
-  //   quizzes (0/0 shells) are excluded, and
-  // - historical autograder results are preserved even when grader_sha/grader_action_sha are null.
-  const graderLookupSubmissionIds = useMemo(() => {
-    if (!noAutograder) return [] as number[];
-    const ids = new Set<number>();
+  // Look up grader_results.max_score for:
+  // - in-app quizzes (regardless of has_autograder/repo_mode defaults), so objective quizzes
+  //   (max_score > 0, including 0/N) are counted while free-response-only quizzes (0/0 shells)
+  //   are excluded, and
+  // - no-autograder assignments, so historical autograder results are preserved even when
+  //   grader_sha/grader_action_sha are null.
+  const shouldLookupGraderResults = noAutograder || assignmentType === "quiz";
+  const [graderLookupVersion, setGraderLookupVersion] = useState(0);
+  const { graderLookupSubmissionIds, graderLookupSignature } = useMemo(() => {
+    if (!shouldLookupGraderResults) {
+      return { graderLookupSubmissionIds: [] as number[], graderLookupSignature: "" };
+    }
+    const idSet = new Set<number>();
+    const entries: string[] = [];
     for (const r of rows) {
       if (r.activesubmissionid == null) continue;
       const isSubmittedQuizAttempt = assignmentType === "quiz" && r.sha === "quiz";
       if (r.is_placeholder && !isSubmittedQuizAttempt) continue;
-      ids.add(r.activesubmissionid);
+      idSet.add(r.activesubmissionid);
+      entries.push(
+        `${r.activesubmissionid}:${r.autograder_score ?? ""}:${r.grader_sha ?? ""}:${r.grader_action_sha ?? ""}`
+      );
     }
-    return Array.from(ids).sort((a, b) => a - b);
-  }, [noAutograder, assignmentType, rows]);
-  const graderLookupIdsKey = graderLookupSubmissionIds.join(",");
+    return {
+      graderLookupSubmissionIds: Array.from(idSet).sort((a, b) => a - b),
+      graderLookupSignature: entries.sort().join("|")
+    };
+  }, [shouldLookupGraderResults, assignmentType, rows]);
   const [graderMaxScoreBySubmissionId, setGraderMaxScoreBySubmissionId] = useState<Map<number, number | null>>(
     () => new Map()
   );
 
   useEffect(() => {
-    if (!noAutograder || graderLookupSubmissionIds.length === 0) {
+    if (!shouldLookupGraderResults || graderLookupSubmissionIds.length === 0) {
       setGraderMaxScoreBySubmissionId((prev) => (prev.size === 0 ? prev : new Map()));
       return;
     }
@@ -286,9 +296,10 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
     return () => {
       cancelled = true;
     };
-    // graderLookupIdsKey tracks exact membership so refetch runs only when looked-up submissions change.
+    // graderLookupSignature tracks submission IDs and result fields so late-arriving results
+    // and manual refetches (graderLookupVersion) refresh the lookup.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [noAutograder, graderLookupIdsKey, supabase]);
+  }, [shouldLookupGraderResults, graderLookupSignature, graderLookupVersion, supabase]);
 
   // Distinct section / lab names for the filter control.
   const { classSections, labSections } = useMemo(() => collectSectionOptions(rows), [rows]);
@@ -327,7 +338,10 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
         notSubmittedCount={notSubmittedCount}
         assignmentId={Number(assignment_id)}
         supabase={supabase}
-        onChanged={() => tableController?.refetchAll()}
+        onChanged={() => {
+          setGraderLookupVersion((v) => v + 1);
+          tableController?.refetchAll();
+        }}
       />
 
       <Box>

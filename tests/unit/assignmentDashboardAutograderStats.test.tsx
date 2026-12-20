@@ -355,4 +355,37 @@ describe("AssignmentDashboard Autograder score tile (#1057)", () => {
       expect(within(tile).getByText("avg · 80–80 · n=1")).toBeInTheDocument();
     });
   });
+
+  it("loads quiz grader_results even when the quiz assignment has default has_autograder=true and template_only_staff", async () => {
+    mockAssignment = {
+      id: 14,
+      assignment_type: "quiz",
+      has_autograder: true,
+      repo_mode: "template_only_staff",
+      submission_mode: "push",
+      autograder_points: 0
+    };
+    mockRows = [
+      {
+        activesubmissionid: 961,
+        ordinal: 1,
+        autograder_score: 6,
+        total_score: 6,
+        completed_at: null,
+        is_placeholder: true,
+        sha: "quiz",
+        grader_sha: null,
+        grader_action_sha: null
+      }
+    ];
+    mockGraderResults = [{ submission_id: 961, max_score: 10 }];
+
+    renderDashboard();
+
+    await waitFor(() => {
+      const tile = getAutograderTile();
+      expect(within(tile).getByText("6")).toBeInTheDocument();
+      expect(within(tile).getByText("avg · 6–6 · n=1")).toBeInTheDocument();
+    });
+  });
 });

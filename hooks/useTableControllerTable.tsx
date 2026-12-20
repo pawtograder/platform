@@ -221,13 +221,24 @@ export function useTableControllerTable<
 
   // When external derived-column metadata changes (such as async grader_results lookups),
   // a new dataRevision produces a fresh array reference so TanStack Table invalidates its
-  // memoized core, filtered, and sorted row models while keeping filters/sorting/selection.
+  // memoized core, filtered, and sorted row models while keeping filters, sorting, selection,
+  // and the current page index intact.
+  const prevDataRef = useRef(data);
+  const prevRevisionRef = useRef(dataRevision);
+  const isMetadataOnlyRefresh =
+    dataRevision !== undefined && prevDataRef.current === data && prevRevisionRef.current !== dataRevision;
+  useEffect(() => {
+    prevDataRef.current = data;
+    prevRevisionRef.current = dataRevision;
+  }, [data, dataRevision]);
+
   const tableData = useMemo(() => (dataRevision === undefined ? data : [...data]), [data, dataRevision]);
 
   const table = useReactTable({
     data: tableData,
     columns,
     ...(getRowId ? { getRowId } : {}),
+    autoResetPageIndex: !isMetadataOnlyRefresh,
     getCoreRowModel: getCoreRowModel(),
     getFilteredRowModel: getFilteredRowModel(),
     getSortedRowModel: getSortedRowModel(),
