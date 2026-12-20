@@ -836,6 +836,12 @@ export default function RegionEditor({
         importProposal(jobToImport.result!);
       } catch (e) {
         if (!cancelled && mountedRef.current) {
+          // Do not leave this job eligible for an unasked automatic import on a later unrelated
+          // save: mark auto-import consumed and move it to the explicit recovered-proposal offer
+          // so the instructor can still retry with confirmation (#1474, #1475).
+          importedJobs.current.add(jobToImport.id);
+          discoveredJobs.current.add(jobToImport.id);
+          setRecoveredJob((prev) => prev ?? jobToImport);
           toaster.error({
             title: "Could not verify exam template",
             description: getUserFacingErrorMessage(e, { role: errorRole })
@@ -864,7 +870,7 @@ export default function RegionEditor({
   // exam's current template_page_ids against the DB so a template replacement in another tab after
   // this editor mounted cannot accept stale coordinates (#1474).
   const importRecoveredJob = useCallback(async () => {
-    if (!recoveredJob?.result || importingRecovered) return;
+    if (!recoveredJob?.result || importingRecovered || extractStarting || enqueueInFlightRef.current) return;
     // The button is disabled until the load lands, but the guard is here too: this is the call
     // that discards answer keys, and confirmReplacesAnswerKey cannot see them before the load.
     if (!structureReady) return;
@@ -885,7 +891,13 @@ export default function RegionEditor({
     setImportingRecovered(true);
     try {
       const currentTemplatePageIds = await fetchTemplatePageIds(createClient(), examId);
-      if (!mountedRef.current || importGenRef.current !== myGen || savingRef.current || !structureReadyRef.current) {
+      if (
+        !mountedRef.current ||
+        importGenRef.current !== myGen ||
+        enqueueInFlightRef.current ||
+        savingRef.current ||
+        !structureReadyRef.current
+      ) {
         return;
       }
       if (!jobMatchesTemplate(jobToImport, currentTemplatePageIds)) {
@@ -915,6 +927,7 @@ export default function RegionEditor({
     examId,
     recoveredJob,
     importingRecovered,
+    extractStarting,
     structureReady,
     saving,
     matchesLoadedTemplate,
@@ -959,6 +972,7 @@ export default function RegionEditor({
     // failing status read keeps polling this job without trapping the button in a loading spinner
     // or reporting "Auto-extract failed" (#1475).
     discoverySuppressedRef.current = true;
+    importGenRef.current += 1;
     discoveredJobs.current.delete(jobId);
     importedJobs.current.delete(jobId);
     activeJobIdRef.current = jobId;
@@ -1108,7 +1122,7 @@ export default function RegionEditor({
               variant="outline"
               onClick={importRecoveredJob}
               loading={importingRecovered}
-              disabled={!structureReady || saving}
+              disabled={!structureReady || saving || extractStarting}
             >
               Import proposed structure
             </Button>
