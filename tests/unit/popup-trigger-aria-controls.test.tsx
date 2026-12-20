@@ -132,7 +132,32 @@ describe("Switch and radio groups resolve aria-labelledby without dangling ids (
     const labelSpan = container.querySelector('span[data-part="label"]');
     expect(labelSpan).not.toBeNull();
     expect(labelSpan?.getAttribute("id")).toBeTruthy();
-    expect(screen.getByRole("checkbox", { name: "Show descriptions" })).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Show descriptions" })).toHaveAccessibleName("Show descriptions");
+  });
+
+  it("Switch exposes screen-reader guidance via aria-describedby without replacing the short accessible name", () => {
+    render(
+      <ChakraProvider value={system}>
+        <Switch inputProps={{ "aria-describedby": "editor-hint" }}>New editor view</Switch>
+        <span id="editor-hint">Turn off for a plain text code view that is easier to read with a screen reader.</span>
+      </ChakraProvider>
+    );
+    const input = screen.getByRole("checkbox", { name: "New editor view" });
+    expect(input).toHaveAccessibleName("New editor view");
+    expect(input).toHaveAccessibleDescription(
+      "Turn off for a plain text code view that is easier to read with a screen reader."
+    );
+  });
+
+  it("Switch without visible children still honors aria-label", () => {
+    render(
+      <ChakraProvider value={system}>
+        <Switch aria-label="Roster sync for CS 3200" />
+      </ChakraProvider>
+    );
+    expect(screen.getByRole("checkbox", { name: "Roster sync for CS 3200" })).toHaveAccessibleName(
+      "Roster sync for CS 3200"
+    );
   });
 
   it("RadioCardRoot with sr-only RadioCardLabel resolves aria-labelledby", () => {

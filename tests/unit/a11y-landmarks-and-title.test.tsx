@@ -14,6 +14,7 @@ import * as React from "react";
 import CanvasClasses from "@/app/course/canvas-classes/page";
 import PollRespondPage from "@/app/poll/[course_id]/page";
 import { system } from "@/components/ui/theme";
+import { formatDiscussionThreadTitle, useDiscussionThreadDocumentTitle } from "@/lib/discussionTitle";
 
 const mockUseParams = jest.fn();
 const mockPush = jest.fn();
@@ -96,16 +97,18 @@ describe("student route <main> landmarks (#907)", () => {
   });
 });
 
-describe("discussion thread title format (#907)", () => {
-  /** Mirrors the title construction in `DiscussionPostWithChildren`. */
-  function formatDiscussionThreadTitle(
-    subject: string | undefined,
-    courseName: string | undefined,
-    brandName: string | undefined
-  ) {
-    const scope = [courseName, brandName].filter(Boolean).join(" · ");
-    const base = scope ? `Discussion · ${scope}` : "Discussion";
-    return subject ? `${subject} · ${base}` : base;
+describe("discussion thread title format and effect (#907)", () => {
+  function TitleHarness({
+    subject,
+    courseName,
+    brandName
+  }: {
+    subject: string | undefined;
+    courseName: string | undefined;
+    brandName: string | undefined;
+  }) {
+    useDiscussionThreadDocumentTitle({ subject, courseName, brandName });
+    return null;
   }
 
   it("includes the subject, Discussion, course name, and product brand name", () => {
@@ -124,5 +127,22 @@ describe("discussion thread title format (#907)", () => {
     expect(formatDiscussionThreadTitle("HW1 Question", undefined, "Pawtograder")).toBe(
       "HW1 Question · Discussion · Pawtograder"
     );
+  });
+
+  it("updates document.title across thread navigation and clears the previous subject while loading", () => {
+    document.title = "";
+    const { rerender } = render(
+      <TitleHarness subject="Thread A Subject" courseName="CS 3500" brandName="Pawtograder" />
+    );
+    expect(document.title).toBe("Thread A Subject · Discussion · CS 3500 · Pawtograder");
+
+    // Navigating to thread B before its subject loads must overwrite thread A's subject.
+    rerender(<TitleHarness subject={undefined} courseName="CS 3500" brandName="Pawtograder" />);
+    expect(document.title).toBe("Discussion · CS 3500 · Pawtograder");
+    expect(document.title).not.toContain("Thread A Subject");
+
+    // Once thread B's subject arrives, document.title reflects thread B with the brand.
+    rerender(<TitleHarness subject="Thread B Subject" courseName="CS 3500" brandName="Pawtograder" />);
+    expect(document.title).toBe("Thread B Subject · Discussion · CS 3500 · Pawtograder");
   });
 });

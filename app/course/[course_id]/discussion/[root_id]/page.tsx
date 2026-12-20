@@ -2,6 +2,7 @@
 
 import { AIHelpIconButton } from "@/components/ai-help/AIHelpButton";
 import { useBranding } from "@/components/branding/branding-provider";
+import { useDiscussionThreadDocumentTitle } from "@/lib/discussionTitle";
 import DiscordDiscussionMessageLink from "@/components/discord/discord-discussion-message-link";
 import { ErrorPinManageModal } from "@/components/discussion/ErrorPinManageModal";
 import { KarmaBadge } from "@/components/discussion/KarmaBadge";
@@ -578,17 +579,11 @@ function DiscussionPostWithChildren({ root_id }: { root_id: number }) {
       return undefined;
     }
   })();
-  useEffect(() => {
-    // Always write something. `app/course/[course_id]/discussion/layout.tsx`
-    // exports a static `metadata.title`, so navigating from thread A to thread B
-    // reconciles to the same <title> element and React never touches the DOM —
-    // an early return would leave thread A's subject in the tab (and in the AT
-    // page title) for the whole of thread B's load, or forever if the teaser
-    // never arrives.
-    const scope = [courseName, branding.name].filter(Boolean).join(" · ");
-    const base = scope ? `Discussion · ${scope}` : "Discussion";
-    document.title = thread?.subject ? `${thread.subject} · ${base}` : base;
-  }, [courseName, thread?.subject, branding.name]);
+  useDiscussionThreadDocumentTitle({
+    subject: thread?.subject,
+    courseName,
+    brandName: branding.name
+  });
 
   return (
     <>
