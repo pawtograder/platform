@@ -9,6 +9,7 @@
 CREATE OR REPLACE FUNCTION public.increment_published_survey_version()
 RETURNS trigger
 LANGUAGE plpgsql
+SECURITY DEFINER
 SET search_path = ''
 AS $$
 BEGIN
@@ -34,6 +35,10 @@ BEGIN
       FROM public.surveys s
      WHERE s.survey_id = OLD.survey_id
        AND s.class_id = OLD.class_id;
+  ELSE
+    -- Preserve OLD.version whenever no published edit increment applies so a stale
+    -- client payload on a no-op, draft, close, or soft-delete update cannot regress version.
+    NEW.version := OLD.version;
   END IF;
   RETURN NEW;
 END;

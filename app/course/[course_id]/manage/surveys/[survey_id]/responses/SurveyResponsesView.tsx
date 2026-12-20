@@ -82,16 +82,29 @@ function getOrderedQuestions(surveyJson: Survey["json"]): {
   return { names, titles, commentKeyByQuestion, commentTitles, calculatedNames };
 }
 
+/** Maximum number of non-schema additional response keys rendered as columns in the table. */
+export const MAX_RENDERED_ADDITIONAL_RESPONSE_COLUMNS = 50;
+
 /**
  * Gets question answer keys and titles from the current survey JSON in page order, plus any
  * auxiliary SurveyJS comment keys, calculated result keys, and additional response keys stored
  * in existing responses (e.g. from earlier revisions) so answers remain visible in the table and
  * CSV export without mislabeling current fields.
+ *
+ * Table rendering (`names`) caps unmatched additional keys at `maxAdditionalColumns` to prevent
+ * unbounded DOM rendering from responses with thousands of extra keys; `exportNames` keeps all
+ * keys so CSV export retains complete data.
  */
 export function getAllResponseQuestionColumns(
   surveyJson: Survey["json"],
-  responses: ReadonlyArray<{ response?: unknown }>
-): { names: string[]; titles: Record<string, string> } {
+  responses: ReadonlyArray<{ response?: unknown }>,
+  maxAdditionalColumns: number = MAX_RENDERED_ADDITIONAL_RESPONSE_COLUMNS
+): {
+  names: string[];
+  exportNames: string[];
+  titles: Record<string, string>;
+  omittedAdditionalCount: number;
+} {
   const { names, titles, commentKeyByQuestion, commentTitles, calculatedNames } = getOrderedQuestions(surveyJson);
   const seen = new Set([...names, ...calculatedNames]);
   const presentCommentKeys = new Set<string>();
@@ -129,7 +142,15 @@ export function getAllResponseQuestionColumns(
   for (const key of unmatchedNames) {
     titles[key] = `${key} (additional field)`;
   }
-  return { names: [...orderedNames, ...unmatchedNames], titles };
+  const boundedCap = Math.max(0, maxAdditionalColumns);
+  const renderedAdditional = unmatchedNames.slice(0, boundedCap);
+  const omittedAdditionalCount = Math.max(0, unmatchedNames.length - renderedAdditional.length);
+  return {
+    names: [...orderedNames, ...renderedAdditional],
+    exportNames: [...orderedNames, ...unmatchedNames],
+    titles,
+    omittedAdditionalCount
+  };
 }
 
 /**
@@ -297,8 +318,13 @@ export default function SurveyResponsesView({
 
   const totalResponses = responses.length;
 
-  // Get dynamic question columns from survey JSON in page order, plus any additional response keys
-  const { names: allQuestionNames, titles: questionTitles } = useMemo(() => {
+  // Get dynamic question columns from survey JSON in page order, plus bounded additional response keys
+  const {
+    names: allQuestionNames,
+    exportNames: allExportQuestionNames,
+    titles: questionTitles,
+    omittedAdditionalCount
+  } = useMemo(() => {
     return getAllResponseQuestionColumns(surveyJson, responses);
   }, [surveyJson, responses]);
 
@@ -391,7 +417,7 @@ export default function SurveyResponsesView({
     const headers = [
       "Student Name",
       "Submitted At",
-      ...allQuestionNames.map((questionName) => questionTitles[questionName] || questionName)
+      ...allExportQuestionNames.map((questionName) => questionTitles[questionName] || questionName)
     ];
 
     const csvRows = filteredResponses.map((response) => {
@@ -401,7 +427,7 @@ export default function SurveyResponsesView({
         response.submitted_at
           ? formatInTimeZone(new TZDate(response.submitted_at), timezone, "MMM d, yyyy, h:mm a")
           : "—",
-        ...allQuestionNames.map((questionName) => {
+        ...allExportQuestionNames.map((questionName) => {
           const value = answers[questionName];
           return formatResponseValue(value);
         })
@@ -423,7 +449,7 @@ export default function SurveyResponsesView({
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
-  }, [filteredResponses, allQuestionNames, questionTitles, surveyTitle, timezone]);
+  }, [filteredResponses, allExportQuestionNames, questionTitles, surveyTitle, timezone]);
 
   return (
     <Container py={8} maxW="1200px" my={2}>
@@ -650,6 +676,12 @@ export default function SurveyResponsesView({
       />
 
       {/* Responses Table */}
+      {omittedAdditionalCount > 0 && (
+        <Text fontSize="sm" color="fg.muted" mb={2}>
+          Showing the first {MAX_RENDERED_ADDITIONAL_RESPONSE_COLUMNS} additional response fields in the table (
+          {omittedAdditionalCount} more omitted). Export CSV to view all fields.
+        </Text>
+      )}
       <Box border="1px solid" borderColor="border" borderRadius="lg" overflow="hidden" overflowX="auto">
         <Table.Root variant="outline" size="md">
           <Table.Header>

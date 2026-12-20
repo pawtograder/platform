@@ -5,7 +5,8 @@ import type SurveyComponent from "@/components/Survey";
 import SurveyTakingPage from "@/app/course/[course_id]/surveys/[survey_id]/page";
 import {
   getAllResponseQuestionColumns,
-  getSurveyTimeRemaining
+  getSurveyTimeRemaining,
+  MAX_RENDERED_ADDITIONAL_RESPONSE_COLUMNS
 } from "@/app/course/[course_id]/manage/surveys/[survey_id]/responses/SurveyResponsesView";
 import { getStudentFacingErrorMessage, SURVEY_CLOSED_MESSAGE } from "@/lib/studentFacingErrorMessages";
 import { isSurveyResponseReadOnly, shouldAutosaveResponse } from "@/lib/surveyResponseState";
@@ -543,5 +544,27 @@ describe("QA J-4: getSurveyTimeRemaining on the responses view", () => {
       q_alpha_v1: "q_alpha_v1 (additional field)",
       q_removed_v1: "q_removed_v1 (additional field)"
     });
+    expect(columns.omittedAdditionalCount).toBe(0);
+    expect(columns.exportNames).toEqual(columns.names);
+  });
+
+  it("caps rendered additional response columns while preserving all keys for CSV export", () => {
+    const currentJson = {
+      pages: [{ name: "page1", elements: [{ type: "text", name: "q1", title: "Current Q1" }] }]
+    };
+    const extraCount = MAX_RENDERED_ADDITIONAL_RESPONSE_COLUMNS + 15;
+    const responseData: Record<string, string> = { q1: "Answer 1" };
+    for (let i = 0; i < extraCount; i++) {
+      responseData[`extra_${String(i).padStart(3, "0")}`] = `val-${i}`;
+    }
+
+    const columns = getAllResponseQuestionColumns(currentJson, [{ response: responseData }]);
+    expect(columns.names).toHaveLength(1 + MAX_RENDERED_ADDITIONAL_RESPONSE_COLUMNS);
+    expect(columns.names[0]).toBe("q1");
+    expect(columns.omittedAdditionalCount).toBe(15);
+    expect(columns.exportNames).toHaveLength(1 + extraCount);
+    expect(columns.titles[`extra_${String(extraCount - 1).padStart(3, "0")}`]).toBe(
+      `extra_${String(extraCount - 1).padStart(3, "0")} (additional field)`
+    );
   });
 });

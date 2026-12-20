@@ -196,19 +196,32 @@ BEGIN
     RAISE EXCEPTION 'no-op update while published incremented version: expected 5, got %', v_ver;
   END IF;
 
-  -- Untracked metadata column change only
+  -- Untracked metadata column change only (and stale client version must not regress version)
   UPDATE public.surveys
-     SET validation_errors = 'non-content metadata update'
+     SET validation_errors = 'non-content metadata update',
+         version = 1
    WHERE id = v_id;
 
   v_ver := pg_temp.survey_version(v_id);
   IF v_ver IS DISTINCT FROM 5 THEN
-    RAISE EXCEPTION 'untracked column update while published incremented version: expected 5, got %', v_ver;
+    RAISE EXCEPTION 'untracked column update with stale version changed version: expected 5, got %', v_ver;
+  END IF;
+
+  -- Exact no-op carrying a stale client version also preserves current version
+  UPDATE public.surveys
+     SET title = title,
+         version = 2
+   WHERE id = v_id;
+
+  v_ver := pg_temp.survey_version(v_id);
+  IF v_ver IS DISTINCT FROM 5 THEN
+    RAISE EXCEPTION 'no-op update with stale version regressed version: expected 5, got %', v_ver;
   END IF;
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
--- 5. Close: transitioning published -> closed (and editing while closed) does NOT increment version.
+-- 5. Close: transitioning published -> closed (and editing while closed) does NOT increment
+--    or regress version, even if a stale version is sent in the UPDATE payload.
 -- ---------------------------------------------------------------------------------------------
 DO $$
 DECLARE
@@ -216,12 +229,13 @@ DECLARE
   v_ver integer;
 BEGIN
   UPDATE public.surveys
-     SET status = 'closed'::public.survey_status
+     SET status = 'closed'::public.survey_status,
+         version = 1
    WHERE id = v_id;
 
   v_ver := pg_temp.survey_version(v_id);
   IF v_ver IS DISTINCT FROM 5 THEN
-    RAISE EXCEPTION 'close transition incremented version: expected 5, got %', v_ver;
+    RAISE EXCEPTION 'close transition with stale version changed version: expected 5, got %', v_ver;
   END IF;
 
   -- Edits while closed also do not increment version
@@ -237,17 +251,30 @@ END $$;
 
 -- ---------------------------------------------------------------------------------------------
 -- 6. Soft-delete on a published survey does NOT increment version, and MAX(version) + 1 respects
---    sibling rows sharing (survey_id, class_id).
+--    soft-deleted sibling rows even when executed under an authenticated instructor's RLS.
 -- ---------------------------------------------------------------------------------------------
 DO $$
 DECLARE
   v_class bigint := (SELECT v_bigint FROM fx WHERE k = 'class');
   v_profile uuid := (SELECT v_uuid FROM fx WHERE k = 'profile');
+  v_pub_profile uuid;
+  v_instructor_uid uuid := gen_random_uuid();
   v_logical uuid := gen_random_uuid();
   v_active_id uuid;
+  v_visible_count integer;
   v_ver integer;
 BEGIN
-  -- Historical sibling row at version 10 for the same logical survey_id
+  INSERT INTO auth.users (id, email)
+  VALUES (v_instructor_uid, 'survey-trigger-instructor-' || md5(random()::text) || '@example.test');
+
+  INSERT INTO public.profiles (class_id, is_private_profile, name)
+  VALUES (v_class, false, 'Fixture Instructor Public')
+  RETURNING id INTO v_pub_profile;
+
+  INSERT INTO public.user_roles (user_id, class_id, role, private_profile_id, public_profile_id)
+  VALUES (v_instructor_uid, v_class, 'instructor', v_profile, v_pub_profile);
+
+  -- Historical soft-deleted sibling row at version 10 for the same logical survey_id
   INSERT INTO public.surveys (
     survey_id, class_id, created_by, title, json, status, version, deleted_at
   ) VALUES (
@@ -274,25 +301,46 @@ BEGIN
   )
   RETURNING id INTO v_active_id;
 
-  -- Editing active published row bumps past sibling MAX(version) = 10 -> 11
-  UPDATE public.surveys
-     SET title = 'Active Published Edited'
-   WHERE id = v_active_id;
+  -- Switch to the authenticated instructor role so RLS applies on public.surveys.
+  PERFORM set_config(
+    'request.jwt.claims',
+    json_build_object('role', 'authenticated', 'sub', v_instructor_uid::text)::text,
+    true
+  );
+  SET LOCAL ROLE authenticated;
 
-  v_ver := pg_temp.survey_version(v_active_id);
-  IF v_ver IS DISTINCT FROM 11 THEN
-    RAISE EXCEPTION 'published edit with sibling history: expected version 11, got %', v_ver;
+  -- Confirm RLS hides the soft-deleted v10 sibling from the authenticated instructor.
+  SELECT count(*) INTO v_visible_count
+    FROM public.surveys
+   WHERE survey_id = v_logical
+     AND class_id = v_class;
+  IF v_visible_count <> 1 THEN
+    RAISE EXCEPTION 'expected authenticated instructor to see 1 non-deleted survey row, saw %', v_visible_count;
   END IF;
 
-  -- Soft-deleting the published row (even with a title edit) does NOT increment version
+  -- Editing active published row as authenticated instructor still bumps past deleted sibling v10 -> 11.
+  UPDATE public.surveys
+     SET title = 'Active Published Edited By Instructor'
+   WHERE id = v_active_id;
+
+  SELECT version INTO v_ver FROM public.surveys WHERE id = v_active_id;
+  IF v_ver IS DISTINCT FROM 11 THEN
+    RAISE EXCEPTION 'authenticated published edit with deleted sibling history: expected version 11, got %', v_ver;
+  END IF;
+
+  RESET ROLE;
+  PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true);
+
+  -- Soft-deleting the published row (even with a title edit and stale version) does NOT change version.
   UPDATE public.surveys
      SET deleted_at = now(),
-         title = 'Soft Deleted Title'
+         title = 'Soft Deleted Title',
+         version = 1
    WHERE id = v_active_id;
 
   v_ver := pg_temp.survey_version(v_active_id);
   IF v_ver IS DISTINCT FROM 11 THEN
-    RAISE EXCEPTION 'soft-delete incremented version: expected 11, got %', v_ver;
+    RAISE EXCEPTION 'soft-delete changed version: expected 11, got %', v_ver;
   END IF;
 END $$;
 
