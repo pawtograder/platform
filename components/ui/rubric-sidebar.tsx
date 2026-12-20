@@ -397,6 +397,15 @@ export function RubricCheckComment({
   const { isLockedByRelease } = useGradingPermissions();
   const pathname = usePathname();
   const submissionReviewForComment = useSubmissionReviewOrGradingReview(comment?.submission_review_id ?? undefined);
+  const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(
+    submissionReviewForComment?.rubric_id
+  );
+
+  useEffect(() => {
+    if (isLockedByStaffSelfReviewGuard) {
+      setIsEditing(false);
+    }
+  }, [isLockedByStaffSelfReviewGuard]);
 
   // Auto-scroll to this regrade request if the URL hash matches
   useEffect(() => {
@@ -421,6 +430,10 @@ export function RubricCheckComment({
 
   const handleEditComment = useCallback(
     async (message: string) => {
+      if (isLockedByStaffSelfReviewGuard) {
+        setIsEditing(false);
+        return;
+      }
       try {
         if (comment_type === "submission") {
           await submissionController.submission_comments.update(comment_id, { comment: message });
@@ -447,7 +460,8 @@ export function RubricCheckComment({
       isStudent,
       rubricForCriteria?.review_round,
       isLockedByRelease,
-      submissionReviewForComment?.released
+      submissionReviewForComment?.released,
+      isLockedByStaffSelfReviewGuard
     ]
   );
 
@@ -560,7 +574,7 @@ export function RubricCheckComment({
                   </Box>
                 )}
             </HStack>
-            {isEditing ? (
+            {isEditing && !isLockedByStaffSelfReviewGuard ? (
               <MessageInput
                 textAreaRef={messageInputRef}
                 defaultSingleLine={true}

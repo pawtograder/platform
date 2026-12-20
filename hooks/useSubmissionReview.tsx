@@ -2,7 +2,6 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import {
   useAssignmentController,
-  useAssignmentData,
   useMyReviewAssignments,
   useReviewAssignment,
   useRubricChecksByRubric,
@@ -13,7 +12,6 @@ import {
 import {
   useAllCommentsForReview,
   useSubmission,
-  useSubmissionMaybe,
   useSubmissionReviewOrGradingReview,
   useWritableSubmissionReviews
 } from "./useSubmission";
@@ -45,6 +43,10 @@ export type SubmissionReviewContextType = {
   /** Whether staff have clicked through the warning to edit a student's self-review on this submission (#1029). */
   staffSelfReviewEditUnlocked: boolean;
   setStaffSelfReviewEditUnlocked: (unlocked: boolean) => void;
+  /** The assignment's self-review rubric ID, exposed via context so guard consumers stay lightweight. */
+  selfReviewRubricId: number | null;
+  /** Rubric IDs of the current viewer's review assignments on this submission. */
+  myAssignedRubricIds: ReadonlySet<number>;
 };
 
 const SubmissionReviewContext = createContext<SubmissionReviewContextType | undefined>(undefined);
@@ -336,6 +338,8 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
     setClientActiveRubricId(id);
   };
 
+  const myAssignedRubricIds = useMemo(() => new Set(myAssignedReviews.map((ra) => ra.rubric_id)), [myAssignedReviews]);
+
   const value = {
     activeReviewAssignmentId,
     setActiveReviewAssignmentId,
@@ -350,7 +354,9 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
     ignoreAssignedReview: ignoreReviewParam,
     setIgnoreAssignedReview,
     staffSelfReviewEditUnlocked,
-    setStaffSelfReviewEditUnlocked
+    setStaffSelfReviewEditUnlocked,
+    selfReviewRubricId: assignmentController.assignment.self_review_rubric_id ?? null,
+    myAssignedRubricIds
   };
 
   return <SubmissionReviewContext.Provider value={value}>{children}</SubmissionReviewContext.Provider>;
@@ -540,10 +546,12 @@ export function useActiveSubmissionReview() {
 export function useDefaultWritableSubmissionReview() {
   const activeReview = useActiveSubmissionReview();
   const writableReviews = useWritableSubmissionReviews();
-  return useMemo(() => {
+  const candidate = useMemo(() => {
     if (activeReview && writableReviews?.some((r) => r.id === activeReview.id)) return activeReview;
     return writableReviews?.[0];
   }, [activeReview, writableReviews]);
+  const { isLocked: isCandidateLocked } = useStaffSelfReviewEditLock(candidate?.rubric_id);
+  return isCandidateLocked ? undefined : candidate;
 }
 
 export function useActiveReviewAssignmentId() {
@@ -567,6 +575,12 @@ export function useActiveSubmissionReviewId() {
   const ctx = useContext(SubmissionReviewContext);
   if (!ctx) throw new Error("useActiveSubmissionReviewId must be used within a SubmissionReviewProvider");
   return ctx.activeSubmissionReviewId;
+}
+
+/** Safe variant of `useActiveSubmissionReviewId` that returns `undefined` outside a provider. */
+export function useActiveSubmissionReviewIdMaybe() {
+  const ctx = useContext(SubmissionReviewContext);
+  return ctx?.activeSubmissionReviewId;
 }
 
 export function useSetActiveSubmissionReviewId() {
@@ -598,18 +612,13 @@ export function useSetIgnoreAssignedReview() {
 export function useStaffSelfReviewEditLock(rubricId?: number | null) {
   const ctx = useContext(SubmissionReviewContext);
   const isGraderOrInstructor = useIsGraderOrInstructor();
-  const submission = useSubmissionMaybe();
-  const assignment = useAssignmentData();
   const rubric = useRubricById(rubricId);
-  const myAssignedReviews = useMyReviewAssignments(submission?.id);
 
   const isSelfReviewRubric = Boolean(
-    rubricId != null && (rubricId === assignment.self_review_rubric_id || rubric?.review_round === "self-review")
+    ctx && rubricId != null && (rubricId === ctx.selfReviewRubricId || rubric?.review_round === "self-review")
   );
-  const isAssignedToThisRubric = Boolean(rubricId != null && myAssignedReviews.some((ra) => ra.rubric_id === rubricId));
-  const isStaffOnSelfReview = Boolean(
-    submission && isGraderOrInstructor && isSelfReviewRubric && !isAssignedToThisRubric
-  );
+  const isAssignedToThisRubric = Boolean(ctx && rubricId != null && ctx.myAssignedRubricIds.has(rubricId));
+  const isStaffOnSelfReview = Boolean(ctx && isGraderOrInstructor && isSelfReviewRubric && !isAssignedToThisRubric);
   const isUnlocked = isStaffOnSelfReview && Boolean(ctx?.staffSelfReviewEditUnlocked);
   const isLocked = isStaffOnSelfReview && !isUnlocked;
 

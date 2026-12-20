@@ -17,8 +17,15 @@ const mockState = {
   dueDate: new Date("2026-12-01T23:59:00Z") as Date | undefined,
   myReviewAssignments: [] as Partial<ReviewAssignments>[],
   selfReviewRubric: { id: 99, review_round: "self-review" } as { id: number; review_round: string } | undefined,
-  group: undefined as { id: number } | undefined
+  group: undefined as { id: number } | undefined,
+  linkedSubmissionReview: undefined as { id: number; completed_at: string | null } | undefined
 };
+
+jest.mock("@refinedev/core", () => ({
+  useOne: ({ queryOptions }: { queryOptions?: { enabled?: boolean } }) => ({
+    data: queryOptions?.enabled === false ? undefined : { data: mockState.linkedSubmissionReview }
+  })
+}));
 
 jest.mock("next/navigation", () => ({
   useParams: () => ({ course_id: "2", assignment_id: "3" })
@@ -71,6 +78,7 @@ beforeEach(() => {
   mockState.myReviewAssignments = [];
   mockState.selfReviewRubric = { id: 99, review_round: "self-review" };
   mockState.group = undefined;
+  mockState.linkedSubmissionReview = undefined;
 });
 
 describe("SelfReviewNotice (#1006)", () => {
@@ -99,6 +107,33 @@ describe("SelfReviewNotice (#1006)", () => {
     expect(screen.queryByText("Self Review Now Due")).not.toBeInTheDocument();
     expect(screen.queryByText(/press the button/i)).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Complete Self Review" })).not.toBeInTheDocument();
+  });
+
+  it("falls back to linked submission_reviews.completed_at when review_assignments.completed_at is null", () => {
+    mockState.myReviewAssignments = [
+      {
+        id: 702,
+        rubric_id: 99,
+        submission_id: 55,
+        submission_review_id: 888,
+        due_date: "2026-12-05T23:59:00Z",
+        completed_at: null
+      }
+    ];
+    mockState.linkedSubmissionReview = {
+      id: 888,
+      completed_at: "2026-12-04T20:15:00Z"
+    };
+
+    renderNotice();
+
+    expect(screen.getByRole("heading", { name: "Self Review Submitted" })).toBeInTheDocument();
+    expect(screen.getByTestId("tz-date").textContent).toBe("2026-12-04T20:15:00Z");
+    expect(screen.getByRole("link", { name: "View Self Review" })).toHaveAttribute(
+      "href",
+      "/course/2/assignments/3/submissions/55/files?review_assignment_id=702"
+    );
+    expect(screen.queryByText("Self Review Now Due")).not.toBeInTheDocument();
   });
 
   it("renders Self Review Now Due using review_assignments.due_date and shows the Complete button", () => {

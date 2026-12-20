@@ -4,8 +4,9 @@ import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { selfReviewDeadline } from "@/components/ui/self-review-due-date-information";
 import { useMyReviewAssignments, useRubric } from "@/hooks/useAssignment";
 import { useAssignmentDueDate, useAssignmentGroupForUser } from "@/hooks/useCourseController";
-import { Assignment, SelfReviewSettings, Submission, UserRole } from "@/utils/supabase/DatabaseTypes";
+import { Assignment, SelfReviewSettings, Submission, SubmissionReview, UserRole } from "@/utils/supabase/DatabaseTypes";
 import { Box, Button, Flex, Heading, Icon, Skeleton, Text, VStack } from "@chakra-ui/react";
+import { useOne } from "@refinedev/core";
 import { differenceInMinutes } from "date-fns";
 import Link from "next/link";
 import { useParams } from "next/navigation";
@@ -35,6 +36,15 @@ function SelfReviewNoticeInner({
     myReviewAssignments.find(
       (a) => a.rubric_id === selfReviewRubric?.id && activeSubmission && a.submission_id === activeSubmission.id
     ) ?? myReviewAssignments.find((a) => a.rubric_id === selfReviewRubric?.id);
+  const { data: linkedSubmissionReview } = useOne<SubmissionReview>({
+    resource: "submission_reviews",
+    id: selfReviewAssignment?.submission_review_id ?? "",
+    queryOptions: {
+      enabled: Boolean(
+        selfReviewAssignment && !selfReviewAssignment.completed_at && selfReviewAssignment.submission_review_id
+      )
+    }
+  });
   const [isLoading, setIsLoading] = useState(false);
 
   if (!review_settings) {
@@ -43,15 +53,16 @@ function SelfReviewNoticeInner({
 
   if (selfReviewAssignment) {
     const reviewLink = `/course/${course_id}/assignments/${assignment_id}/submissions/${selfReviewAssignment.submission_id}/files?review_assignment_id=${selfReviewAssignment.id}`;
+    const completedAt = selfReviewAssignment.completed_at ?? linkedSubmissionReview?.data?.completed_at ?? null;
 
-    if (selfReviewAssignment.completed_at) {
+    if (completedAt) {
       return (
         <VStack gap="1" alignItems="flex-start" w="100%">
           <Flex alignItems="center" gap="2" flexWrap="wrap">
             <Icon as={FaCheckCircle} color="fg.success" aria-hidden />
             <Heading size="md">Self Review Submitted</Heading>
             <Text fontSize="sm" color="fg.muted">
-              Submitted <TimeZoneAwareDate date={selfReviewAssignment.completed_at} format="MMM d, h:mm a" />
+              Submitted <TimeZoneAwareDate date={completedAt} format="MMM d, h:mm a" />
             </Text>
           </Flex>
           <Flex

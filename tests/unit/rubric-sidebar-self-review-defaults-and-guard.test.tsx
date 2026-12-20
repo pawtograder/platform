@@ -6,15 +6,30 @@
  *    click-through warning dialog before editing is enabled.
  */
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+
+if (typeof globalThis.ResizeObserver === "undefined") {
+  globalThis.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+}
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import React, { useRef } from "react";
 import {
   CommentActions,
   ListOfRubricsInSidebar,
+  RubricCheckComment,
   shouldDefaultShowRubricDescriptions
 } from "@/components/ui/rubric-sidebar";
+import LineCommentForm from "@/components/ui/line-comments-form";
 import { useRubricAnnotationActions } from "@/hooks/useRubricAnnotationActions";
-import type { SubmissionComments, SubmissionFile } from "@/utils/supabase/DatabaseTypes";
+import type {
+  SubmissionComments,
+  SubmissionFile,
+  SubmissionWithGraderResultsAndFiles
+} from "@/utils/supabase/DatabaseTypes";
 
 const mockState = {
   role: "student" as "student" | "grader" | "instructor",
@@ -65,7 +80,8 @@ const mockState = {
     | undefined,
   activeSubmissionReviewId: 101 as number | undefined,
   ignoreAssignedReview: false,
-  staffSelfReviewUnlocked: false
+  staffSelfReviewUnlocked: false,
+  commentById: {} as Record<number, Partial<SubmissionComments>>
 };
 
 jest.mock("next/navigation", () => ({
@@ -116,7 +132,8 @@ jest.mock("@/hooks/useClassProfiles", () => ({
     role: { role: mockState.role }
   }),
   useIsGraderOrInstructor: () => mockState.role === "grader" || mockState.role === "instructor",
-  useIsStudent: () => mockState.role === "student"
+  useIsStudent: () => mockState.role === "student",
+  useIsReadOnly: () => false
 }));
 jest.mock("@/hooks/useGradingPermissions", () => ({
   useGradingPermissions: () => ({
@@ -201,7 +218,7 @@ jest.mock("@/hooks/useSubmission", () => ({
   useRubricCheckInstances: () => [],
   useRubricCriteriaInstances: () => [],
   useReferencedRubricCheckInstances: () => [],
-  useSubmissionCommentByType: () => undefined,
+  useSubmissionCommentByType: (commentId: number) => mockState.commentById[commentId],
   useSubmissionFileComments: () => []
 }));
 jest.mock("@/hooks/useSubmissionReview", () => {
@@ -346,6 +363,7 @@ beforeEach(() => {
   mockState.activeSubmissionReviewId = 101;
   mockState.ignoreAssignedReview = false;
   mockState.staffSelfReviewUnlocked = false;
+  mockState.commentById = {};
   setupTwoRubrics();
 });
 
@@ -529,6 +547,78 @@ describe("Staff self-review click-through edit guard (#1029)", () => {
       </ChakraProvider>
     );
     expect(screen.getByRole("button", { name: "Comment options" })).toBeInTheDocument();
+  });
+
+  it("closes an open RubricCheckComment editor when the self-review is re-locked", async () => {
+    mockState.role = "instructor";
+    mockState.canGradeSubmissions = true;
+    mockState.canReleaseGrades = true;
+    mockState.staffSelfReviewUnlocked = true;
+    mockState.commentById[901] = {
+      id: 901,
+      submission_id: 3,
+      submission_review_id: 201,
+      author: "student-author",
+      comment: "Original student reflection",
+      points: 5,
+      created_at: "2026-01-01T00:00:00Z",
+      released: false,
+      regrade_request_id: null
+    };
+
+    const { rerender } = render(
+      <ChakraProvider value={defaultSystem}>
+        <RubricCheckComment comment_id={901} comment_type="submission" />
+      </ChakraProvider>
+    );
+
+    // Open CommentActions menu and select Edit while unlocked.
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Comment options" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Edit" }));
+    expect(await screen.findByRole("button", { name: "Save" })).toBeInTheDocument();
+
+    // Re-locking must immediately close the mounted MessageInput editor.
+    mockState.staffSelfReviewUnlocked = false;
+    rerender(
+      <ChakraProvider value={defaultSystem}>
+        <RubricCheckComment comment_id={901} comment_type="submission" />
+      </ChakraProvider>
+    );
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Save" })).not.toBeInTheDocument());
+    expect(screen.getByText("Original student reflection")).toBeInTheDocument();
+  });
+
+  it("blocks LineCommentForm when targeting a locked self-review and renders once unlocked", () => {
+    mockState.role = "instructor";
+    mockState.canGradeSubmissions = true;
+    mockState.canReleaseGrades = true;
+    mockState.staffSelfReviewUnlocked = false;
+
+    const { rerender } = render(
+      <ChakraProvider value={defaultSystem}>
+        <LineCommentForm
+          lineNumber={4}
+          submission={{ id: 3 } as SubmissionWithGraderResultsAndFiles}
+          file={{ id: 1, class_id: 1, name: "Main.java" } as SubmissionFile}
+          submissionReviewId={201}
+        />
+      </ChakraProvider>
+    );
+    expect(screen.queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
+
+    mockState.staffSelfReviewUnlocked = true;
+    rerender(
+      <ChakraProvider value={defaultSystem}>
+        <LineCommentForm
+          lineNumber={4}
+          submission={{ id: 3 } as SubmissionWithGraderResultsAndFiles}
+          file={{ id: 1, class_id: 1, name: "Main.java" } as SubmissionFile}
+          submissionReviewId={201}
+        />
+      </ChakraProvider>
+    );
+    expect(screen.getByRole("button", { name: "Save" })).toBeInTheDocument();
   });
 
   it("suppresses file annotation actions on a locked self-review for staff until unlocked", () => {
