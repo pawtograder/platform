@@ -6,6 +6,7 @@ import SurveyTakingPage from "@/app/course/[course_id]/surveys/[survey_id]/page"
 import {
   formatResponseValueForCSV,
   getAllResponseQuestionColumns,
+  getResponseAnswer,
   getSurveyTimeRemaining,
   MAX_RENDERED_ADDITIONAL_RESPONSE_COLUMNS
 } from "@/app/course/[course_id]/manage/surveys/[survey_id]/responses/SurveyResponsesView";
@@ -587,5 +588,13 @@ describe("QA J-4: getSurveyTimeRemaining on the responses view", () => {
       row2: { col1: "Agree", col2: "Another detailed explanation" }
     };
     expect(formatResponseValueForCSV(nestedMatrix)).toBe(JSON.stringify(nestedMatrix));
+  });
+
+  it("reads response fields as own properties only so prototype keys do not leak inherited methods", () => {
+    expect(getResponseAnswer({ q1: "Yes" }, "q1")).toBe("Yes");
+    expect(getResponseAnswer({ q1: "Yes" }, "constructor")).toBeUndefined();
+    expect(getResponseAnswer({ q1: "Yes" }, "toString")).toBeUndefined();
+    expect(getResponseAnswer({ constructor: "own value" }, "constructor")).toBe("own value");
+    expect(getResponseAnswer(null, "toString")).toBeUndefined();
   });
 });

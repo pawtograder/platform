@@ -85,18 +85,14 @@ function getOrderedQuestions(surveyJson: Survey["json"]): {
 /** Maximum number of non-schema additional response keys rendered as columns in the table. */
 export const MAX_RENDERED_ADDITIONAL_RESPONSE_COLUMNS = 50;
 
+type OrderedSurveyQuestions = ReturnType<typeof getOrderedQuestions>;
+
 /**
- * Gets question answer keys and titles from the current survey JSON in page order, plus any
- * auxiliary SurveyJS comment keys, calculated result keys, and additional response keys stored
- * in existing responses (e.g. from earlier revisions) so answers remain visible in the table and
- * CSV export without mislabeling current fields.
- *
- * Table rendering (`names`) caps unmatched additional keys at `maxAdditionalColumns` to prevent
- * unbounded DOM rendering from responses with thousands of extra keys; `exportNames` keeps all
- * keys so CSV export retains complete data.
+ * Merges precomputed survey-schema columns with any additional response keys stored in existing
+ * responses without reconstructing the SurveyJS `Model` on every response update.
  */
-export function getAllResponseQuestionColumns(
-  surveyJson: Survey["json"],
+function mergeResponseQuestionColumns(
+  ordered: OrderedSurveyQuestions,
   responses: ReadonlyArray<{ response?: unknown }>,
   maxAdditionalColumns: number = MAX_RENDERED_ADDITIONAL_RESPONSE_COLUMNS
 ): {
@@ -105,7 +101,8 @@ export function getAllResponseQuestionColumns(
   titles: Record<string, string>;
   omittedAdditionalCount: number;
 } {
-  const { names, titles, commentKeyByQuestion, commentTitles, calculatedNames } = getOrderedQuestions(surveyJson);
+  const { names, commentKeyByQuestion, commentTitles, calculatedNames } = ordered;
+  const titles: Record<string, string> = { ...ordered.titles };
   const seen = new Set([...names, ...calculatedNames]);
   const presentCommentKeys = new Set<string>();
   const unmatchedNames: string[] = [];
@@ -151,6 +148,44 @@ export function getAllResponseQuestionColumns(
     titles,
     omittedAdditionalCount
   };
+}
+
+/**
+ * Gets question answer keys and titles from the current survey JSON in page order, plus any
+ * auxiliary SurveyJS comment keys, calculated result keys, and additional response keys stored
+ * in existing responses (e.g. from earlier revisions) so answers remain visible in the table and
+ * CSV export without mislabeling current fields.
+ *
+ * Table rendering (`names`) caps unmatched additional keys at `maxAdditionalColumns` to prevent
+ * unbounded DOM rendering from responses with thousands of extra keys; `exportNames` keeps all
+ * keys so CSV export retains complete data.
+ */
+export function getAllResponseQuestionColumns(
+  surveyJson: Survey["json"],
+  responses: ReadonlyArray<{ response?: unknown }>,
+  maxAdditionalColumns: number = MAX_RENDERED_ADDITIONAL_RESPONSE_COLUMNS
+): {
+  names: string[];
+  exportNames: string[];
+  titles: Record<string, string>;
+  omittedAdditionalCount: number;
+} {
+  return mergeResponseQuestionColumns(getOrderedQuestions(surveyJson), responses, maxAdditionalColumns);
+}
+
+/**
+ * Reads an answer key as an own property of the response object so keys like `constructor` or
+ * `toString` never resolve to inherited `Object.prototype` methods on responses that omit them.
+ */
+export function getResponseAnswer(answers: Record<string, unknown> | null | undefined, key: string): unknown {
+  if (!answers || typeof answers !== "object" || Array.isArray(answers)) {
+    return undefined;
+  }
+  return Object.prototype.hasOwnProperty.call(answers, key) ? answers[key] : undefined;
+}
+
+function getColumnTitle(titles: Record<string, string>, key: string): string {
+  return Object.prototype.hasOwnProperty.call(titles, key) ? titles[key] : key;
 }
 
 /**
@@ -354,6 +389,9 @@ export default function SurveyResponsesView({
 
   const totalResponses = responses.length;
 
+  // Memoize schema-derived questions separately so realtime response updates do not rebuild SurveyJS Model.
+  const orderedSurveyQuestions = useMemo(() => getOrderedQuestions(surveyJson), [surveyJson]);
+
   // Get dynamic question columns from survey JSON in page order, plus bounded additional response keys
   const {
     names: allQuestionNames,
@@ -361,8 +399,8 @@ export default function SurveyResponsesView({
     titles: questionTitles,
     omittedAdditionalCount
   } = useMemo(() => {
-    return getAllResponseQuestionColumns(surveyJson, responses);
-  }, [surveyJson, responses]);
+    return mergeResponseQuestionColumns(orderedSurveyQuestions, responses);
+  }, [orderedSurveyQuestions, responses]);
 
   const visibleQuestions = useMemo(() => {
     if (selectedQuestions.length === 0) {
@@ -453,7 +491,7 @@ export default function SurveyResponsesView({
     const headers = [
       "Student Name",
       "Submitted At",
-      ...allExportQuestionNames.map((questionName) => questionTitles[questionName] || questionName)
+      ...allExportQuestionNames.map((questionName) => getColumnTitle(questionTitles, questionName))
     ];
 
     const csvRows = filteredResponses.map((response) => {
@@ -464,7 +502,7 @@ export default function SurveyResponsesView({
           ? formatInTimeZone(new TZDate(response.submitted_at), timezone, "MMM d, yyyy, h:mm a")
           : "—",
         ...allExportQuestionNames.map((questionName) => {
-          const value = answers[questionName];
+          const value = getResponseAnswer(answers, questionName);
           return formatResponseValueForCSV(value);
         })
       ];
@@ -613,7 +651,7 @@ export default function SurveyResponsesView({
                           style={{ cursor: "pointer" }}
                         />
                         <Text fontSize="sm" color="fg">
-                          {questionTitles[qName] || qName}
+                          {getColumnTitle(questionTitles, qName)}
                         </Text>
                       </HStack>
                     ))}
@@ -756,7 +794,7 @@ export default function SurveyResponsesView({
                   pl={anonymousMode && index === 0 ? 6 : undefined}
                   pr={questionName === visibleQuestions[visibleQuestions.length - 1] ? 6 : undefined}
                 >
-                  {questionTitles[questionName] || questionName}
+                  {getColumnTitle(questionTitles, questionName)}
                 </Table.ColumnHeader>
               ))}
             </Table.Row>
@@ -801,7 +839,7 @@ export default function SurveyResponsesView({
                         pr={questionName === visibleQuestions[visibleQuestions.length - 1] ? 6 : undefined}
                       >
                         <ReportBlock>
-                          <Text color="fg">{formatResponseValue(answers[questionName])}</Text>
+                          <Text color="fg">{formatResponseValue(getResponseAnswer(answers, questionName))}</Text>
                         </ReportBlock>
                       </Table.Cell>
                     ))}
