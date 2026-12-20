@@ -167,6 +167,12 @@ export function CodeLineCommentsPortal({
     }
   }, [isReplyLockedByStaffSelfReviewGuard]);
 
+  // Close an open reply draft if the target review changes (e.g. unlocking a self-review)
+  // so an already-open grading-thread reply cannot be silently saved to a different review.
+  useEffect(() => {
+    setShowReply(false);
+  }, [submissionReviewId]);
+
   // Update ViewZone height when content changes (debounced)
   useEffect(() => {
     if (!containerRef.current || !onHeightChange) return;

@@ -1244,6 +1244,10 @@ function CodeLineComments({ lineNumber }: { lineNumber: number }) {
     }
   }, [isReplyLockedByStaffSelfReviewGuard]);
 
+  useEffect(() => {
+    setShowReply(false);
+  }, [submissionReviewId]);
+
   if (!submission || !file || !showCommentsFeature || commentsToDisplay.length === 0) {
     return null;
   }

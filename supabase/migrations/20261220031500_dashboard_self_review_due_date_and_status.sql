@@ -290,7 +290,8 @@ BEGIN
           -- (the frontend renders a clickable "Self Review for X" row off review_assignment_id).
           AND (ra.release_date IS NULL OR ra.release_date <= now())
         ORDER BY (ra.submission_id = cs.submission_id) DESC NULLS LAST,
-                 ra.created_at DESC
+                 ra.created_at DESC,
+                 ra.id DESC
         LIMIT 1
     ) ri ON TRUE
   ), due_date_ex AS (

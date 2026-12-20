@@ -766,6 +766,10 @@ function MarkdownLineComments({ lineNumber }: { lineNumber: number }) {
     }
   }, [isReplyLockedByStaffSelfReviewGuard]);
 
+  useEffect(() => {
+    setShowReply(false);
+  }, [submissionReviewId]);
+
   if (!submission || !file || !showCommentsFeature || commentsToDisplay.length === 0) return null;
   if (!expanded.includes(lineNumber)) return null;
 

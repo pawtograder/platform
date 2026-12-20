@@ -966,11 +966,12 @@ export function RubricCheckGlobal({
   useEffect(() => {
     if (taMarksLockedByRelease || isLockedByStaffSelfReviewGuard) {
       setIsEditing(false);
+      setSelectedOptionIndex(_selectedOptionIndex);
       if (rubricCheckComments.length === 0) {
         setCheckboxIsChecked(false);
       }
     }
-  }, [taMarksLockedByRelease, isLockedByStaffSelfReviewGuard, rubricCheckComments.length]);
+  }, [taMarksLockedByRelease, isLockedByStaffSelfReviewGuard, rubricCheckComments.length, _selectedOptionIndex]);
 
   if (!shouldShowCheck) {
     return null;
