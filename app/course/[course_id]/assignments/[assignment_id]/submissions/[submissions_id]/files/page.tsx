@@ -64,7 +64,12 @@ import {
   useSubmissionReviewOrGradingReview,
   useWritableSubmissionReviews
 } from "@/hooks/useSubmission";
-import { useActiveReviewAssignmentId, useActiveRubricId, useScrollToExamQuestion } from "@/hooks/useSubmissionReview";
+import {
+  useActiveReviewAssignmentId,
+  useActiveRubricId,
+  useScrollToExamQuestion,
+  useStaffSelfReviewEditLock
+} from "@/hooks/useSubmissionReview";
 import { useStableDesktop } from "@/hooks/useStableDesktop";
 import { useUserProfile } from "@/hooks/useUserProfiles";
 import { getPrBaseFiles } from "@/lib/edgeFunctions";
@@ -1439,6 +1444,7 @@ export default function FilesView() {
 
   const { activeRubricId } = useActiveRubricId();
   const writableSubmissionReviews = useWritableSubmissionReviews(activeRubricId);
+  const { isLocked: isActiveRubricSelfReviewLocked } = useStaffSelfReviewEditLock(activeRubricId);
 
   const activeReviewAssignmentId = useActiveReviewAssignmentId();
   const reviewAssignment = useReviewAssignment(activeReviewAssignmentId);
@@ -1449,7 +1455,9 @@ export default function FilesView() {
 
   const activeSubmissionReviewIdToUse = activeReviewAssignmentId
     ? (reviewAssignment?.submission_review_id ?? currentSubmissionReviewRecordId)
-    : writableSubmissionReviews?.[0]?.id;
+    : isActiveRubricSelfReviewLocked
+      ? undefined
+      : writableSubmissionReviews?.[0]?.id;
 
   const [selectedFileId, setSelectedFileId] = useState<number | null>(null);
   const [selectedArtifactId, setSelectedArtifactId] = useState<number | null>(null);

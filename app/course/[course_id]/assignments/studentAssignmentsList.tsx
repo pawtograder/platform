@@ -4,7 +4,11 @@ import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import LinkAccount from "@/components/github/link-account";
 import ResendOrgInvitation from "@/components/github/resend-org-invitation";
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
-import { SelfReviewDueDate } from "@/components/ui/assignment-due-date";
+import {
+  isSelfReviewDashboardSubmitted,
+  resolveSelfReviewDashboardDueDate,
+  SelfReviewDueDate
+} from "@/components/ui/assignment-due-date";
 import { DueDateDisplay } from "@/components/ui/due-date-display";
 import Link from "@/components/ui/link";
 import { PageContainer } from "@/components/ui/page-container";
@@ -23,7 +27,7 @@ import { BsSearch } from "react-icons/bs";
 import { TZDate } from "@date-fns/tz";
 import { useList } from "@refinedev/core";
 import { UserIdentity } from "@supabase/supabase-js";
-import { addHours, differenceInHours } from "date-fns";
+import { differenceInHours } from "date-fns";
 import { useParams } from "next/navigation";
 import { useMemo } from "react";
 import { FaCheckCircle } from "react-icons/fa";
@@ -199,12 +203,12 @@ export default function StudentAssignmentsList() {
       });
 
       if (assignment.self_review_setting_id && assignment.review_assignment_id) {
-        const evalDueDate = assignment.due_date
-          ? addHours(new Date(assignment.due_date), assignment.self_review_deadline_offset ?? 0)
-          : undefined;
+        const evalDueDate = resolveSelfReviewDashboardDueDate(assignment);
         // One instance for both fields: a self review has no suggested date, so its displayed date
         // and its deadline are the same moment and must not be able to drift apart.
-        const evalDueTZDate = evalDueDate ? new TZDate(evalDueDate) : undefined;
+        const evalDueTZDate = evalDueDate
+          ? new TZDate(evalDueDate, course?.time_zone ?? "America/New_York")
+          : undefined;
         result.push({
           key: assignment.id.toString() + "selfReview",
           name: "Self Review for " + assignment.title,
@@ -216,7 +220,7 @@ export default function StudentAssignmentsList() {
           repo_url: repoWebUrl(repoHost, repo === "-" ? undefined : repo),
           is_repo_ready: assignment.is_github_ready ?? false,
           name_link: `/course/${course_id}/assignments/${assignment.id}/submissions/${assignment.review_submission_id}/files?review_assignment_id=${assignment.review_assignment_id}`,
-          submission_text: assignment.submission_review_completed_at ? "Submitted" : "Not Submitted",
+          submission_text: isSelfReviewDashboardSubmitted(assignment) ? "Submitted" : "Not Submitted",
           group: assignment.group_config === "individual" ? "Individual" : group?.assignment_groups?.name || "No Group"
         });
       }

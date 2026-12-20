@@ -1,7 +1,8 @@
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import React, { createContext, useContext, useEffect, useMemo, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import {
   useAssignmentController,
+  useAssignmentData,
   useMyReviewAssignments,
   useReviewAssignment,
   useRubricChecksByRubric,
@@ -12,11 +13,12 @@ import {
 import {
   useAllCommentsForReview,
   useSubmission,
+  useSubmissionMaybe,
   useSubmissionReviewOrGradingReview,
   useWritableSubmissionReviews
 } from "./useSubmission";
 import { useNavigationProgress } from "@/components/ui/navigation-progress";
-import { useCapabilityOnceLoaded } from "@/hooks/useClassProfiles";
+import { useCapabilityOnceLoaded, useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
 import { useAssignmentGroupWithMembersLoadState } from "@/hooks/useCourseController";
 import {
   computeRubricGradingCompletion,
@@ -40,6 +42,9 @@ export type SubmissionReviewContextType = {
   setScrollToExamQuestionId: (id: number | undefined) => void;
   ignoreAssignedReview: boolean;
   setIgnoreAssignedReview: (ignore: boolean) => void;
+  /** Whether staff have clicked through the warning to edit a student's self-review on this submission (#1029). */
+  staffSelfReviewEditUnlocked: boolean;
+  setStaffSelfReviewEditUnlocked: (unlocked: boolean) => void;
 };
 
 const SubmissionReviewContext = createContext<SubmissionReviewContextType | undefined>(undefined);
@@ -82,7 +87,14 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
   const [scrollToRubricId, setScrollToRubricId] = useState<number | undefined>(undefined);
   const [scrollToExamQuestionId, setScrollToExamQuestionId] = useState<number | undefined>(undefined);
   const [clientActiveRubricId, setClientActiveRubricId] = useState<number | undefined>(undefined);
+  const [staffSelfReviewEditUnlocked, setStaffSelfReviewEditUnlocked] = useState<boolean>(false);
   const { startNavigation } = useNavigationProgress();
+
+  // Reset the self-review edit unlock whenever navigating to a different submission so an override
+  // on one student's self-review never carries over to another student's submission (#1029).
+  useEffect(() => {
+    setStaffSelfReviewEditUnlocked(false);
+  }, [submission.id]);
 
   const reviewAssignmentIdParam = searchParams.get("review_assignment_id");
   const selectedReviewIdParam = searchParams.get("selected_review_id");
@@ -336,7 +348,9 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
     scrollToExamQuestionId,
     setScrollToExamQuestionId,
     ignoreAssignedReview: ignoreReviewParam,
-    setIgnoreAssignedReview
+    setIgnoreAssignedReview,
+    staffSelfReviewEditUnlocked,
+    setStaffSelfReviewEditUnlocked
   };
 
   return <SubmissionReviewContext.Provider value={value}>{children}</SubmissionReviewContext.Provider>;
@@ -571,4 +585,47 @@ export function useSetIgnoreAssignedReview() {
   const ctx = useContext(SubmissionReviewContext);
   if (!ctx) throw new Error("useSetIgnoreAssignedReview must be used within a SubmissionReviewProvider");
   return ctx.setIgnoreAssignedReview;
+}
+
+/**
+ * Click-through edit guard for staff viewing a student's self-review rubric (#1029).
+ *
+ * On assignments with both a grading rubric and a self-review rubric, staff see both rubrics in
+ * the sidebar. Self-reviews are normally filled out by students, so editing is locked by default
+ * for staff until they explicitly confirm a warning dialog — while still allowing instructors or
+ * TAs to input values on a student's behalf when needed.
+ */
+export function useStaffSelfReviewEditLock(rubricId?: number | null) {
+  const ctx = useContext(SubmissionReviewContext);
+  const isGraderOrInstructor = useIsGraderOrInstructor();
+  const submission = useSubmissionMaybe();
+  const assignment = useAssignmentData();
+  const rubric = useRubricById(rubricId);
+  const myAssignedReviews = useMyReviewAssignments(submission?.id);
+
+  const isSelfReviewRubric = Boolean(
+    rubricId != null && (rubricId === assignment.self_review_rubric_id || rubric?.review_round === "self-review")
+  );
+  const isAssignedToThisRubric = Boolean(rubricId != null && myAssignedReviews.some((ra) => ra.rubric_id === rubricId));
+  const isStaffOnSelfReview = Boolean(
+    submission && isGraderOrInstructor && isSelfReviewRubric && !isAssignedToThisRubric
+  );
+  const isUnlocked = isStaffOnSelfReview && Boolean(ctx?.staffSelfReviewEditUnlocked);
+  const isLocked = isStaffOnSelfReview && !isUnlocked;
+
+  const unlock = useCallback(() => {
+    ctx?.setStaffSelfReviewEditUnlocked(true);
+  }, [ctx]);
+
+  const lock = useCallback(() => {
+    ctx?.setStaffSelfReviewEditUnlocked(false);
+  }, [ctx]);
+
+  return {
+    isStaffOnSelfReview,
+    isLocked,
+    isUnlocked,
+    unlock,
+    lock
+  };
 }

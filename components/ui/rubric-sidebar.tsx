@@ -14,6 +14,7 @@ import {
 } from "@/utils/supabase/DatabaseTypes";
 import {
   Box,
+  Dialog,
   Field,
   Fieldset,
   Heading,
@@ -77,7 +78,8 @@ import {
   useActiveRubricId,
   useActiveSubmissionReviewId,
   useIgnoreAssignedReview,
-  useScrollToExamQuestion
+  useScrollToExamQuestion,
+  useStaffSelfReviewEditLock
 } from "@/hooks/useSubmissionReview";
 import { useUserProfile } from "@/hooks/useUserProfiles";
 import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
@@ -122,8 +124,51 @@ import { ReportBlock } from "@/components/bugReport/ReportBlock";
 const RUBRIC_DESCRIPTION_STYLE: CSSProperties = { fontSize: "0.8rem" };
 
 // Whether rubric part/criteria/check descriptions are shown in the sidebar. Defaults to true so
-// any non-sidebar use is unaffected; the sidebar provides `false` (collapsed) with a toggle.
+// any non-sidebar use is unaffected; the sidebar derives the default per role/review and offers a toggle.
 const RubricDescriptionsContext = createContext<boolean>(true);
+
+/**
+ * Default state of the "Show rubric descriptions" toggle in the submission sidebar (#929).
+ *
+ * Shown by default for:
+ * - Graders/instructors, who rely on check descriptions while grading.
+ * - Students completing or viewing an assigned review (e.g., self-review or peer review) or
+ *   viewing a self-review rubric, who expect to see the self-review prompt descriptions without
+ *   hunting for a toggle.
+ *
+ * Collapsed by default for students reading a released grading rubric, keeping the sidebar scannable.
+ */
+export function shouldDefaultShowRubricDescriptions({
+  isGraderOrInstructor,
+  hasActiveReviewAssignment,
+  ignoreAssignedReview,
+  selfReviewRubricId,
+  activeSubmissionReviewRubricId,
+  visibleRubricIds
+}: {
+  isGraderOrInstructor: boolean;
+  hasActiveReviewAssignment: boolean;
+  ignoreAssignedReview: boolean;
+  selfReviewRubricId: number | null | undefined;
+  activeSubmissionReviewRubricId: number | null | undefined;
+  visibleRubricIds: readonly number[];
+}): boolean {
+  if (isGraderOrInstructor) {
+    return true;
+  }
+  if (!ignoreAssignedReview && hasActiveReviewAssignment) {
+    return true;
+  }
+  if (selfReviewRubricId != null) {
+    if (activeSubmissionReviewRubricId === selfReviewRubricId) {
+      return true;
+    }
+    if (visibleRubricIds.length === 1 && visibleRubricIds[0] === selfReviewRubricId) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /** Scrolls the sidebar so `target` sits `offset` px below its top edge. */
 function scrollSidebarTo(container: HTMLElement, target: HTMLElement, offset = 30) {
@@ -168,6 +213,7 @@ export function CommentActions({
   const submissionReview = useSubmissionReviewOrGradingReview(comment.submission_review_id ?? undefined);
   const reviewRubric = useRubricById(submissionReview?.rubric_id);
   const errorRole = useViewerErrorRole();
+  const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(submissionReview?.rubric_id);
 
   // Who can edit/delete this comment, as the comment UPDATE policy decides (#1010):
   // 1. release_grades: every comment, released or not
@@ -181,10 +227,11 @@ export function CommentActions({
   const isAssignedToReview = myReviewAssignments.some((ra) => ra.submission_review_id === comment.submission_review_id);
 
   const canEditComment =
-    canReleaseGrades ||
-    (isCommentAuthor &&
-      !isReviewReleased &&
-      (canGradeSubmissions || (isStaff && comment.submission_review_id ? isAssignedToReview : !isReviewCompleted)));
+    !isLockedByStaffSelfReviewGuard &&
+    (canReleaseGrades ||
+      (isCommentAuthor &&
+        !isReviewReleased &&
+        (canGradeSubmissions || (isStaff && comment.submission_review_id ? isAssignedToReview : !isReviewCompleted))));
 
   // Don't show actions if user can't edit
   if (!canEditComment) {
@@ -691,7 +738,9 @@ export function RubricCheckAnnotation({
   const isGrader = useIsGraderOrInstructor();
   const assignment = useAssignmentData();
   const isSelfReviewRubric = criteria.rubric_id === assignment.self_review_rubric_id;
-  const gradingIsRequired = isGrader && check.is_required && rubricCheckComments.length == 0;
+  const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(criteria.rubric_id);
+  const gradingIsRequired =
+    isGrader && !isLockedByStaffSelfReviewGuard && check.is_required && rubricCheckComments.length == 0;
   const annotationTarget = check.annotation_target || "file";
   const submission = useSubmissionMaybe();
   const pathname = usePathname();
@@ -862,6 +911,8 @@ export function RubricCheckGlobal({
   const activeAssignmentReview = useActiveReviewAssignment();
   // Staff without release_grades can't add or change marks on a released review (#1010).
   const taMarksLockedByRelease = isLockedByRelease(reviewForThisRubric?.released);
+  // Staff must click through the warning before editing a student's self-review rubric (#1029).
+  const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(criteria.rubric_id);
 
   // Check if this check should be visible to the current user
   const shouldShowCheck = useShouldShowRubricCheck({
@@ -892,13 +943,13 @@ export function RubricCheckGlobal({
   ]);
 
   useEffect(() => {
-    if (taMarksLockedByRelease) {
+    if (taMarksLockedByRelease || isLockedByStaffSelfReviewGuard) {
       setIsEditing(false);
       if (rubricCheckComments.length === 0) {
         setCheckboxIsChecked(false);
       }
     }
-  }, [taMarksLockedByRelease, rubricCheckComments.length]);
+  }, [taMarksLockedByRelease, isLockedByStaffSelfReviewGuard, rubricCheckComments.length]);
 
   if (!shouldShowCheck) {
     return null;
@@ -906,7 +957,8 @@ export function RubricCheckGlobal({
 
   const points = check.points === 0 ? "" : criteria.is_additive ? `+${check.points}` : `-${check.points}`;
   const format = criteria.max_checks_per_submission != 1 ? "checkbox" : "radio";
-  const gradingIsRequired = reviewForThisRubric && check.is_required && rubricCheckComments.length == 0;
+  const gradingIsRequired =
+    !isLockedByStaffSelfReviewGuard && reviewForThisRubric && check.is_required && rubricCheckComments.length == 0;
   const gradingIsPermitted =
     (canGradeSubmissions ||
       canReleaseGrades ||
@@ -914,10 +966,11 @@ export function RubricCheckGlobal({
         reviewForThisRubric &&
         activeAssignmentReview.submission_review_id === reviewForThisRubric.id)) &&
     !taMarksLockedByRelease &&
+    !isLockedByStaffSelfReviewGuard &&
     reviewForThisRubric &&
     (criteria.max_checks_per_submission === null ||
       criteriaCheckComments.length < (criteria.max_checks_per_submission || 1000));
-  const showOptions = (gradingIsPermitted || isPreviewMode) && hasOptions;
+  const showOptions = (gradingIsPermitted || isPreviewMode || isLockedByStaffSelfReviewGuard) && hasOptions;
 
   const isApplied = rubricCheckComments.length > 0;
   const isReleased = reviewForThisRubric?.released || false;
@@ -1402,8 +1455,12 @@ export function RubricCriteria({
   }
   const isGrader = useIsGraderOrInstructor();
   const { isLockedByRelease } = useGradingPermissions();
+  const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(criteria.rubric_id);
   const gradingIsRequired =
-    isGrader && reviewForThisRubric && comments.length < (criteria.min_checks_per_submission || 0);
+    isGrader &&
+    !isLockedByStaffSelfReviewGuard &&
+    reviewForThisRubric &&
+    comments.length < (criteria.min_checks_per_submission || 0);
   let instructions = "";
   if (criteria.min_checks_per_submission) {
     if (criteria.max_checks_per_submission) {
@@ -1563,6 +1620,7 @@ function RubricSidebarConfirmButton() {
   const { canGradeSubmissions, canReleaseGrades } = useGradingPermissions();
   const activeSubmissionReviewId = useActiveSubmissionReviewId();
   const review = useSubmissionReviewOrGradingReview(activeSubmissionReviewId ?? -1);
+  const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(review?.rubric_id);
 
   if (activeReviewAssignment && !ignoreAssignedReview && !activeReviewAssignment.completed_at) {
     return (
@@ -1572,8 +1630,15 @@ function RubricSidebarConfirmButton() {
     );
   }
 
-  // Completing an incomplete review needs grade_submissions or release_grades (#1010).
-  if (!(canGradeSubmissions || canReleaseGrades) || assignedRubricParts.length > 0 || !review || review.completed_at) {
+  // Completing an incomplete review needs grade_submissions or release_grades (#1010), and staff
+  // must unlock a student's self-review before completing it (#1029).
+  if (
+    isLockedByStaffSelfReviewGuard ||
+    !(canGradeSubmissions || canReleaseGrades) ||
+    assignedRubricParts.length > 0 ||
+    !review ||
+    review.completed_at
+  ) {
     return null;
   }
   return (
@@ -1595,16 +1660,16 @@ export function ListOfRubricsInSidebar({ scrollRootRef }: { scrollRootRef: React
     !ignoreAssignedReview && activeReviewAssignment?.rubric_id
       ? activeReviewAssignment.rubric_id
       : (activeSubmissionReview?.rubric_id ?? assignmentController.assignment.grading_rubric_id ?? undefined);
-  // Descriptions are collapsed by default for students (keeps the sidebar scannable) but shown for
-  // graders/instructors, who rely on them while grading. Derive the default from the role each
-  // render (so it picks up role state that hydrates after mount) and let a manual toggle override.
+  // Descriptions are shown by default for graders/instructors and for students taking or viewing
+  // a self-review / assigned review (#929), while staying collapsed for students reading a
+  // released grading rubric. Derive the default each render (so it picks up role and review state
+  // that hydrate after mount) and let a manual toggle override.
   const isGraderOrInstructorForDescriptions = useIsGraderOrInstructor();
   const [descriptionsOverride, setDescriptionsOverride] = useState<boolean | null>(null);
-  const showDescriptions = descriptionsOverride ?? isGraderOrInstructorForDescriptions;
   const { activeRubricId, setActiveRubricId, scrollToRubricId, setScrollToRubricId } = useActiveRubricId();
   const { scrollToExamQuestionId, setScrollToExamQuestionId } = useScrollToExamQuestion();
   const rubrics = useMemo(() => {
-    return unsortedRubrics.sort((a, b) => {
+    return [...unsortedRubrics].sort((a, b) => {
       if (a.id === activeReviewAssignment?.rubric_id) {
         return -1;
       }
@@ -1614,6 +1679,15 @@ export function ListOfRubricsInSidebar({ scrollRootRef }: { scrollRootRef: React
       return a.id - b.id;
     });
   }, [unsortedRubrics, activeReviewAssignment]);
+  const defaultShowDescriptions = shouldDefaultShowRubricDescriptions({
+    isGraderOrInstructor: isGraderOrInstructorForDescriptions,
+    hasActiveReviewAssignment: Boolean(activeReviewAssignment),
+    ignoreAssignedReview,
+    selfReviewRubricId: assignmentController.assignment.self_review_rubric_id,
+    activeSubmissionReviewRubricId: activeSubmissionReview?.rubric_id,
+    visibleRubricIds: rubrics.map((r) => r.id)
+  });
+  const showDescriptions = descriptionsOverride ?? defaultShowDescriptions;
   // Refs for each rubric box
   const rubricRefs = useRef<{ [id: number]: HTMLDivElement | null }>({});
   // Flag to temporarily disable scroll handler during manual selection
@@ -1828,6 +1902,7 @@ function AssignToStudentPart({
 }) {
   const review = useSubmissionReviewForRubric(currentRubricId);
   const { canGradeSubmissions, canReleaseGrades } = useGradingPermissions();
+  const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(currentRubricId);
   const myReviewAssignments = useMyReviewAssignments(review?.submission_id);
   const assignedToReview =
     review !== undefined && myReviewAssignments.some((ra) => ra.submission_review_id === review.id);
@@ -1837,7 +1912,8 @@ function AssignToStudentPart({
   // review's mapping changes published per-student totals (submission_reviews_score_needs_capability):
   // grade_submissions, or an assignee while the review is also incomplete.
   const canAssign =
-    canReleaseGrades || (!review?.released && (canGradeSubmissions || (assignedToReview && !review?.completed_at)));
+    !isLockedByStaffSelfReviewGuard &&
+    (canReleaseGrades || (!review?.released && (canGradeSubmissions || (assignedToReview && !review?.completed_at))));
   const assignments: RubricPartStudentAssignments =
     (review?.rubric_part_student_assignments as RubricPartStudentAssignments) ?? {};
   // Three states, stored in one map key: missing (or '') = no decision yet, which blocks completing a
@@ -2161,6 +2237,105 @@ function IndividualGradingStudentBlock({
   );
 }
 
+/**
+ * Warning banner + click-through unlock dialog shown to staff viewing a student's self-review
+ * rubric (#1029). Keeps the self-review read-only by default so staff do not accidentally fill it
+ * out while grading, while still permitting deliberate edits on a student's behalf.
+ */
+function StaffSelfReviewLockBanner({
+  canUnlock,
+  isLocked,
+  onUnlock,
+  onLock
+}: {
+  canUnlock: boolean;
+  isLocked: boolean;
+  onUnlock: () => void;
+  onLock: () => void;
+}) {
+  const [confirmOpen, setConfirmOpen] = useState(false);
+
+  if (isLocked) {
+    return (
+      <Box w="100%" mb={2}>
+        <Alert status="warning" variant="subtle" borderRadius="md" title="Student self-review (read-only)">
+          <VStack align="start" gap={2} w="100%">
+            <Text fontSize="xs">
+              This rubric is intended to be completed by the student. Editing is disabled by default to prevent
+              accidental changes while grading.
+            </Text>
+            {canUnlock && (
+              <Dialog.Root
+                role="alertdialog"
+                lazyMount
+                unmountOnExit
+                open={confirmOpen}
+                onOpenChange={(details) => setConfirmOpen(details.open)}
+              >
+                <Dialog.Trigger asChild>
+                  <Button size="xs" variant="outline" colorPalette="orange">
+                    Unlock for editing
+                  </Button>
+                </Dialog.Trigger>
+                <Portal>
+                  <Dialog.Backdrop />
+                  <Dialog.Positioner>
+                    <Dialog.Content>
+                      <Dialog.Header>
+                        <Dialog.Title>Edit student&apos;s self-review?</Dialog.Title>
+                      </Dialog.Header>
+                      <Dialog.Body>
+                        <Text fontSize="sm">
+                          This is the student&apos;s self-review rubric, not the grading rubric. Self-reviews are
+                          normally completed by students. Continue only if you intend to enter or modify responses on
+                          the student&apos;s behalf.
+                        </Text>
+                      </Dialog.Body>
+                      <Dialog.Footer>
+                        <HStack gap={2}>
+                          <Button size="sm" variant="outline" onClick={() => setConfirmOpen(false)}>
+                            Cancel
+                          </Button>
+                          <Button
+                            size="sm"
+                            colorPalette="orange"
+                            onClick={() => {
+                              setConfirmOpen(false);
+                              onUnlock();
+                            }}
+                          >
+                            Unlock self-review
+                          </Button>
+                        </HStack>
+                      </Dialog.Footer>
+                    </Dialog.Content>
+                  </Dialog.Positioner>
+                </Portal>
+              </Dialog.Root>
+            )}
+          </VStack>
+        </Alert>
+      </Box>
+    );
+  }
+
+  return (
+    <Box w="100%" mb={2}>
+      <Alert status="info" variant="subtle" borderRadius="md" title="Editing student self-review">
+        <VStack align="start" gap={2} w="100%">
+          <Text fontSize="xs">
+            Editing is unlocked for this student&apos;s self-review. Changes will be saved directly to the
+            student&apos;s self-review.
+          </Text>
+          <Button size="xs" variant="outline" onClick={onLock}>
+            Lock self-review
+          </Button>
+        </VStack>
+      </Alert>
+    </Box>
+  );
+}
+
 export function RubricSidebar({ rubricId }: { rubricId: number }) {
   /*
   What this sidebar should show:
@@ -2175,7 +2350,17 @@ export function RubricSidebar({ rubricId }: { rubricId: number }) {
   const reviewAssignmentRubricParts = useReviewAssignmentRubricParts(activeReviewAssignmentId);
   const rubric = useRubricById(rubricId);
   const isGrader = useIsGraderOrInstructor();
+  const { canGradeSubmissions, canReleaseGrades, isLockedByRelease } = useGradingPermissions();
   const reviewForThisRubric = useSubmissionReviewForRubric(rubricId);
+  const {
+    isStaffOnSelfReview,
+    isLocked: isSelfReviewLocked,
+    unlock: unlockSelfReview,
+    lock: lockSelfReview
+  } = useStaffSelfReviewEditLock(rubricId);
+  const canStaffUnlockSelfReview = Boolean(
+    reviewForThisRubric && (canGradeSubmissions || canReleaseGrades) && !isLockedByRelease(reviewForThisRubric.released)
+  );
   const viewOnly = !isGrader && !reviewForThisRubric;
   const rubricParts = useRubricParts(rubricId);
   const submission = useSubmissionMaybe();
@@ -2241,6 +2426,14 @@ export function RubricSidebar({ rubricId }: { rubricId: number }) {
         <Text fontSize="lg" fontWeight="semibold">
           {rubric.name}
         </Text>
+        {isStaffOnSelfReview && (
+          <StaffSelfReviewLockBanner
+            canUnlock={canStaffUnlockSelfReview}
+            isLocked={isSelfReviewLocked}
+            onUnlock={unlockSelfReview}
+            onLock={lockSelfReview}
+          />
+        )}
         {viewOnly && (
           <Text fontSize="sm" color="text.muted" mb={2}>
             This rubric is informational only. Your submission has not been graded yet. Once it is graded, you will see
