@@ -54,6 +54,7 @@ import {
   VStack
 } from "@chakra-ui/react";
 import { ExternalLink, Keyboard, RefreshCw } from "lucide-react";
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckInConfirmationBanner,
@@ -115,20 +116,42 @@ export function ProctorCheckInDesk({
   const [manualOpen, setManualOpen] = useState(false);
   const [manualQuery, setManualQuery] = useState("");
   const [events, setEvents] = useState<CheckInEventListRow[]>(initialEvents);
-  const [actorNames] = useState(initialActorNames);
+  // Server-provided (center staff + today's actors). Updated by router.refresh() below when an
+  // event arrives from someone the page did not know about, such as a proctor added after load.
+  const actorNames = initialActorNames;
+  const router = useRouter();
+  const requestedNamesFor = useRef(new Set<string>());
+  // Read through a ref so a refreshed names prop does not re-create the feed callbacks (and with
+  // them the Realtime subscription).
+  const actorNamesRef = useRef(actorNames);
+  actorNamesRef.current = actorNames;
   const [feedLoading, setFeedLoading] = useState(false);
   const [realtimeStatus, setRealtimeStatus] = useState<"connecting" | "live" | "offline">("connecting");
   const sessionKeyRef = useRef<string | null>(null);
+  // True while the open verification card has a typed, unsubmitted desk note.
+  const unsavedNoteRef = useRef(false);
+  const onUnsavedNoteChange = useCallback((hasUnsavedNote: boolean) => {
+    unsavedNoteRef.current = hasUnsavedNote;
+  }, []);
   const scanInputRef = useRef<HTMLInputElement>(null);
 
   // --- lookups ----------------------------------------------------------------------------------
   const clearSession = useCallback((reason?: ClearReason) => {
     sessionKeyRef.current = null;
+    unsavedNoteRef.current = false;
     setSession(null);
     if (reason === "idle") toaster.create({ title: "Student photo cleared after inactivity", type: "info" });
   }, []);
 
   const runLookup = useCallback(async (request: ProctorLookupStudentRequest) => {
+    if (unsavedNoteRef.current) {
+      // The next tap replaces the open card; say so rather than silently dropping the note.
+      unsavedNoteRef.current = false;
+      toaster.create({
+        title: "Replaced unconfirmed verification — unsaved note discarded",
+        type: "warning"
+      });
+    }
     const key = newKey();
     sessionKeyRef.current = key;
     setConfirmation(null);
@@ -224,7 +247,16 @@ export function ProctorCheckInDesk({
         .order("created_at", { ascending: false })
         .limit(50);
       if (error) throw error;
-      setEvents((data ?? []) as CheckInEventListRow[]);
+      const rows = (data ?? []) as CheckInEventListRow[];
+      setEvents(rows);
+      const unknown = rows
+        .map((r) => r.actor_user_id)
+        .filter((id) => id !== currentUserId && !(id in actorNamesRef.current) && !requestedNamesFor.current.has(id));
+      if (unknown.length > 0) {
+        // Re-render the server page for fresh names. Client state (the open card, events) is kept.
+        unknown.forEach((id) => requestedNamesFor.current.add(id));
+        router.refresh();
+      }
     } catch (e) {
       toaster.create({
         title: "Could not refresh recent check-ins",
@@ -234,7 +266,7 @@ export function ProctorCheckInDesk({
     } finally {
       setFeedLoading(false);
     }
-  }, [center.id, center.time_zone]);
+  }, [center.id, center.time_zone, currentUserId, router]);
 
   const refetchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scheduleRefetch = useCallback(() => {
@@ -496,6 +528,7 @@ export function ProctorCheckInDesk({
                 isWithinScanGuard={scanner.isWithinScanGuard}
                 onClear={clearSession}
                 onCheckedIn={onCheckedIn}
+                onUnsavedNoteChange={onUnsavedNoteChange}
               />
             )}
             {!session && !confirmation && (
@@ -561,9 +594,11 @@ export function ProctorCheckInDesk({
                           </Text>
                           <Text fontSize="xs" color="fg.subtle">
                             {formatTimeInZone(e.created_at, center.time_zone)} · {METHOD_LABELS[e.method]} ·{" "}
-                            {e.actor_user_id === currentUserId
-                              ? "you"
-                              : (actorNames[e.actor_user_id] ?? "another proctor")}
+                            <Text as="span" data-testid="cbtf-recent-actor">
+                              {e.actor_user_id === currentUserId
+                                ? "you"
+                                : (actorNames[e.actor_user_id] ?? "another proctor")}
+                            </Text>
                           </Text>
                           {reasonLabel && (
                             <ReportBlock>

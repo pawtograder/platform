@@ -238,7 +238,8 @@ export function StudentVerificationCard({
   locationId,
   isWithinScanGuard,
   onClear,
-  onCheckedIn
+  onCheckedIn,
+  onUnsavedNoteChange
 }: {
   center: DeskCenter;
   lookup: ProctorLookupStudentResponse;
@@ -246,6 +247,8 @@ export function StudentVerificationCard({
   isWithinScanGuard: (withinMs?: number) => boolean;
   onClear: (reason: ClearReason) => void;
   onCheckedIn: (confirmation: CheckInConfirmation) => void;
+  /** Whether a typed desk note would be lost if this card were replaced (by the next tap). */
+  onUnsavedNoteChange?: (hasUnsavedNote: boolean) => void;
 }) {
   const student = lookup.student;
   const isManual = lookup.method !== "card_tap";
@@ -257,6 +260,11 @@ export function StudentVerificationCard({
   const [result, setResult] = useState<{ tone: Tone; title: string; message: string | null } | null>(null);
   const attemptRef = useRef<{ reservationId: string; clientRequestId: string } | null>(null);
   const submittingRef = useRef(false);
+
+  const hasUnsavedNote = note.trim().length > 0;
+  useEffect(() => {
+    onUnsavedNoteChange?.(hasUnsavedNote);
+  }, [hasUnsavedNote, onUnsavedNoteChange]);
 
   const candidate = lookup.candidates.find((c) => c.reservation.id === selectedId) ?? null;
   const photoShown = Boolean(student?.photo_data_url);
