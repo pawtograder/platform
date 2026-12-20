@@ -6,7 +6,7 @@
  * - Each checkbox/radio input has at most one `<label>` pointing at it.
  * - Controls retain their accessible names and helper-text `aria-describedby`.
  */
-import { ChakraProvider, Field as ChakraField, RadioGroup, Text } from "@chakra-ui/react";
+import { ChakraProvider, Field as ChakraField, RadioGroup, Text, VisuallyHidden } from "@chakra-ui/react";
 import { render, screen } from "@testing-library/react";
 import * as React from "react";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -40,21 +40,25 @@ function assertUniqueIdsAndSingleLabel(container: HTMLElement) {
 }
 
 describe("unique label ids and single label per checkbox/radio control (#904)", () => {
-  it("office-hours Privacy Field pattern: Text heading + Checkbox keeps single label and helperText", () => {
+  it("office-hours Privacy Field pattern: decorative heading + Checkbox keeps single actionable label and helperText", () => {
     const { container } = render(
       <ChakraProvider value={system}>
         <Field helperText="Private requests are only visible to course staff and associated students.">
-          <Text textStyle="sm" fontWeight="medium">
+          <Text textStyle="sm" fontWeight="medium" aria-hidden="true">
             Privacy (Optional)
           </Text>
-          <Checkbox>Private</Checkbox>
+          <Checkbox>
+            <VisuallyHidden>Privacy (Optional): </VisuallyHidden>
+            Private
+          </Checkbox>
         </Field>
       </ChakraProvider>
     );
 
     assertUniqueIdsAndSingleLabel(container);
-    const checkbox = screen.getByRole("checkbox", { name: "Private" });
+    const checkbox = screen.getByRole("checkbox", { name: /Privacy \(Optional\): Private/i });
     expect(checkbox).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: /Private/i })).toBe(checkbox);
     const describedBy = checkbox.getAttribute("aria-describedby");
     expect(describedBy).toBeTruthy();
     expect(document.getElementById(describedBy!)?.textContent).toContain("Private requests are only visible");

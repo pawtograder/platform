@@ -44,7 +44,8 @@ import {
   Link as ChakraLink,
   Stack,
   Text,
-  Textarea
+  Textarea,
+  VisuallyHidden
 } from "@chakra-ui/react";
 import { useList } from "@refinedev/core";
 import { useForm } from "@refinedev/react-hook-form";
@@ -1175,9 +1176,13 @@ export default function HelpRequestForm({
 
           <Fieldset.Content>
             {/*
-              The heading is a Text, not the Field's label: a Field.Label points
-              at the same control the checkbox already labels, which duplicates
-              the label id and leaves the control with two labels.
+              The heading is a decorative Text (`aria-hidden`), not the Field's
+              label: a Field.Label points at the same control the checkbox
+              already labels, which duplicates the label id and leaves the
+              control with two labels (#904). Putting the Privacy prefix inside
+              the Checkbox label keeps the single accessible name actionable for
+              screen readers (e.g. "Privacy (Optional): Private") without
+              creating a redundant static text stop before the control.
             */}
             <Field
               helperText={
@@ -1186,7 +1191,7 @@ export default function HelpRequestForm({
                   : "Private requests are only visible to course staff and associated students."
               }
             >
-              <Text textStyle="sm" fontWeight="medium">
+              <Text textStyle="sm" fontWeight="medium" aria-hidden="true">
                 Privacy {selectedSubmissionId ? "(Required)" : "(Optional)"}
               </Text>
               <Controller
@@ -1203,6 +1208,7 @@ export default function HelpRequestForm({
                       }
                     }}
                   >
+                    <VisuallyHidden>Privacy {selectedSubmissionId ? "(Required)" : "(Optional)"}: </VisuallyHidden>
                     Private
                   </Checkbox>
                 )}
