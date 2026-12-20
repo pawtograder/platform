@@ -404,20 +404,35 @@ test.describe("#1074: exam_question_regions write lock, submission immutability,
       expect(delExamErr.code).toBe("23514");
       expect(delExamErr.message).toMatch(/exam cannot be deleted/);
 
-      // Reducing num_pages below existing regions is also refused once submissions exist
-      const { error: shrinkSetupErr } = await supabase.rpc("exam_create", {
-        p_assignment_id: fx.assignment.id,
-        p_source_type: "pdf",
-        p_num_pages: 0
-      });
-      expect(shrinkSetupErr?.code).toBe("23514");
-      expect(shrinkSetupErr?.message).toMatch(/page count cannot be reduced below existing regions/);
+      // Reducing num_pages below existing regions is also refused once submissions exist (direct
+      // UPDATE exercises trg_exams_guard_regions directly; exam_create checks submissions earlier)
+      const shrinkErr = await expectPgError(() =>
+        db.query("UPDATE public.exams SET num_pages = 0 WHERE id = $1", [fx.examId])
+      );
+      expect(shrinkErr.code).toBe("23514");
+      expect(shrinkErr.message).toMatch(/page count cannot be reduced below existing regions/);
     });
 
-    // Instructor cannot delete the parent exam row via RLS either
+    // Instructor cannot delete, shrink num_pages, or reassign the parent exam row via RLS either
     const instructorClient = await createAuthenticatedClient(fx.instructor);
     const { error: instDelExamErr } = await instructorClient.from("exams").delete().eq("id", fx.examId);
     expect(instDelExamErr?.code).toBe("23514");
+
+    const { error: instShrinkErr } = await instructorClient.from("exams").update({ num_pages: 0 }).eq("id", fx.examId);
+    expect(instShrinkErr?.code).toBe("23514");
+
+    const otherDraft = await insertAssignment({
+      class_id: fx.course.id,
+      name: "Other draft exam",
+      assignment_type: "exam",
+      due_date: addDays(new Date(), 7).toISOString()
+    });
+    const { error: instReassignErr } = await instructorClient
+      .from("exams")
+      .update({ assignment_id: otherDraft.id })
+      .eq("id", fx.examId);
+    expect(instReassignErr?.code).toBe("23514");
+    expect(instReassignErr?.message).toMatch(/cannot be reassigned to a different assignment/);
   });
 
   test("rejects out-of-bounds coordinates and invalid page numbers, accepts valid bounds, and allows draft cascade delete", async () => {
@@ -613,6 +628,42 @@ test.describe("#1423: exam_scan_batches.status_changed_at tracks stage-entry tim
         [[fx.uploadedBatchId, fx.reviewBatchId]]
       );
       expect(stuck.map((r) => Number(r.id))).toEqual([fx.uploadedBatchId]);
+
+      // Authenticated staff cannot spoof status_changed_at into the future on UPDATE or INSERT
+      const graderClient = await createAuthenticatedClient(fx.grader);
+      const futureIso = addDays(new Date(), 30).toISOString();
+      const { error: spoofUpdErr } = await graderClient
+        .from("exam_scan_batches")
+        .update({ status_changed_at: futureIso })
+        .eq("id", fx.uploadedBatchId);
+      expect(spoofUpdErr).toBeNull();
+      const { rows: afterSpoofUpd } = await db.query<{ stage_sec: number }>(
+        `SELECT extract(epoch from (now() - status_changed_at))::float AS stage_sec
+           FROM public.exam_scan_batches WHERE id = $1`,
+        [fx.uploadedBatchId]
+      );
+      // Still ~3 hours old (old.status_changed_at preserved, not moved into the future)
+      expect(afterSpoofUpd[0].stage_sec).toBeGreaterThan(2 * 3600);
+
+      const { data: spoofIns, error: spoofInsErr } = await graderClient
+        .from("exam_scan_batches")
+        .insert({
+          class_id: fx.course.id,
+          exam_id: fx.examId,
+          total_pages: 0,
+          pages_per_exam: 2,
+          status: "uploaded",
+          status_changed_at: futureIso
+        })
+        .select("id")
+        .single();
+      expect(spoofInsErr).toBeNull();
+      const { rows: afterSpoofIns } = await db.query<{ stage_sec: number }>(
+        `SELECT abs(extract(epoch from (now() - status_changed_at)))::float AS stage_sec
+           FROM public.exam_scan_batches WHERE id = $1`,
+        [spoofIns!.id]
+      );
+      expect(afterSpoofIns[0].stage_sec).toBeLessThan(60);
     });
   });
 });

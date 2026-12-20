@@ -379,7 +379,9 @@ update public.exam_question_regions
     or (y >= 0 and y < 1 and height > 0 and y + height > 1 and y + height <= 1.000000001);
 
 -- Note: in Postgres numeric, NaN <= 1 and Infinity <= 1 are both false, so this also rejects
--- non-finite numerics.
+-- non-finite numerics. Added NOT VALID (matching 20260811130300_rubric_points_non_negative.sql)
+-- so every subsequent INSERT and UPDATE is strictly enforced without letting a pre-existing
+-- legacy/QA out-of-bounds row abort a production deploy.
 alter table public.exam_question_regions drop constraint if exists exam_question_regions_bounds_check;
 alter table public.exam_question_regions
   add constraint exam_question_regions_bounds_check
@@ -389,7 +391,7 @@ alter table public.exam_question_regions
     and width > 0 and height > 0
     and x + width <= 1
     and y + height <= 1
-  );
+  ) not valid;
 
 -- Option B + Option F (cross-table half): enforce submission immutability and 1..exams.num_pages
 -- in the schema so even a future SECURITY DEFINER function cannot move/delete regions after
@@ -505,7 +507,9 @@ create trigger trg_exam_question_regions_guard
 -- Guard parent public.exams mutations that would otherwise bypass exam_question_regions_guard:
 --   1) DELETE FROM public.exams cascades to exam_question_regions AFTER the exams row is already
 --      gone, so a direct exam delete could wipe regions even when submissions exist.
---   2) Reducing exams.num_pages (e.g., replacing a draft template with a shorter PDF via
+--   2) Reassigning exams.assignment_id to another draft assignment would make region guards check
+--      the draft assignment's empty submission set instead of the submitted assignment.
+--   3) Reducing exams.num_pages (e.g., replacing a draft template with a shorter PDF via
 --      exam_create) could otherwise leave existing regions pointing past exams.num_pages. On a
 --      draft (0 submissions) we prune the now-out-of-range regions; once submissions exist,
 --      reducing num_pages below existing regions is refused.
@@ -530,6 +534,13 @@ begin
         using errcode = 'check_violation';
     end if;
     return old;
+  end if;
+
+  if tg_op = 'UPDATE' and new.assignment_id is distinct from old.assignment_id then
+    raise exception
+      'Exam % cannot be reassigned to a different assignment',
+      old.id
+      using errcode = 'check_violation';
   end if;
 
   if tg_op = 'UPDATE' and new.num_pages < old.num_pages then
@@ -561,7 +572,7 @@ revoke all on function public.exams_guard_regions() from public, anon, authentic
 
 drop trigger if exists trg_exams_guard_regions on public.exams;
 create trigger trg_exams_guard_regions
-  before update of num_pages or delete on public.exams
+  before update of assignment_id, num_pages or delete on public.exams
   for each row execute function public.exams_guard_regions();
 
 -- ---------------------------------------------------------------------------
@@ -584,13 +595,30 @@ alter table public.exam_scan_batches
 comment on column public.exam_scan_batches.status_changed_at is
   'Timestamp when this batch entered its current status; updated by trigger whenever status changes.';
 
+-- Maintain status_changed_at automatically and keep it server-owned for authenticated callers:
+--   - On INSERT: authenticated callers always get now() (cannot spoof a future/past timestamp).
+--   - On UPDATE with status change: always set to now().
+--   - On UPDATE without status change: preserve old.status_changed_at for authenticated callers
+--     so staff cannot push status_changed_at forward to hide a stuck batch (while still allowing
+--     privileged/service-role backfills and tests to adjust it).
 create or replace function public.exam_scan_batch_set_status_changed_at()
 returns trigger
 language plpgsql
 set search_path = ''
 as $$
 begin
-  new.status_changed_at := now();
+  if tg_op = 'INSERT' then
+    if auth.uid() is not null or new.status_changed_at is null then
+      new.status_changed_at := now();
+    end if;
+    return new;
+  end if;
+
+  if new.status is distinct from old.status then
+    new.status_changed_at := now();
+  elsif auth.uid() is not null then
+    new.status_changed_at := old.status_changed_at;
+  end if;
   return new;
 end;
 $$;
@@ -598,9 +626,8 @@ revoke all on function public.exam_scan_batch_set_status_changed_at() from publi
 
 drop trigger if exists trg_exam_scan_batch_status_changed_at on public.exam_scan_batches;
 create trigger trg_exam_scan_batch_status_changed_at
-  before update of status on public.exam_scan_batches
+  before insert or update on public.exam_scan_batches
   for each row
-  when (new.status is distinct from old.status)
   execute function public.exam_scan_batch_set_status_changed_at();
 
 create index if not exists exam_scan_batches_active_status_changed_at_idx

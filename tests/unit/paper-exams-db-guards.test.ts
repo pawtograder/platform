@@ -74,8 +74,9 @@ describe("Paper Exams DB/RLS Guards migration (#1422, #1074, #1423)", () => {
     expect(MIGRATION).toMatch(/create trigger trg_exam_question_regions_guard/i);
     expect(MIGRATION).toMatch(/before insert or update or delete on public\.exam_question_regions/i);
     expect(MIGRATION).toMatch(/create trigger trg_exams_guard_regions/i);
-    expect(MIGRATION).toMatch(/before update of num_pages or delete on public\.exams/i);
+    expect(MIGRATION).toMatch(/before update of assignment_id, num_pages or delete on public\.exams/i);
     expect(MIGRATION).toMatch(/new\.width := 1 - new\.x/);
+    expect(MIGRATION).toMatch(/\) not valid;/i);
   });
 
   test("#1423: adds status_changed_at with backfill, trigger, and partial index", () => {
@@ -84,7 +85,8 @@ describe("Paper Exams DB/RLS Guards migration (#1422, #1074, #1423)", () => {
     expect(MIGRATION).toMatch(/alter column status_changed_at set default now\(\)/i);
     expect(MIGRATION).toMatch(/alter column status_changed_at set not null/i);
     expect(MIGRATION).toMatch(/create trigger trg_exam_scan_batch_status_changed_at/i);
-    expect(MIGRATION).toMatch(/when \(new\.status is distinct from old\.status\)/i);
+    expect(MIGRATION).toMatch(/before insert or update on public\.exam_scan_batches/i);
+    expect(MIGRATION).toMatch(/new\.status is distinct from old\.status/i);
   });
 
   test("SupabaseTypes.d.ts copies are byte-identical and include new column and helper", () => {
