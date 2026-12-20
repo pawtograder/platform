@@ -1,0 +1,615 @@
+"use client";
+
+/**
+ * Window 2 of the two-window CBTF desk (docs/cbtf-proctoring/prd.md): the card reader arming banner,
+ * the verification pane, and today's Recent Check-Ins, kept in sync across sibling desks through the
+ * private Realtime channel `cbtf-center:<id>`.
+ *
+ * Layout is split-screen first: one stacked column below 960px (beside PrairieTest), two columns at
+ * 960px and up.
+ *
+ * Card serials go from the scanner hook straight into the lookup request and are not stored. The
+ * lookup response (photo included) is held in `session` state only.
+ */
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { Button } from "@/components/ui/button";
+import { toaster } from "@/components/ui/toaster";
+import { CBTF_SCAN_INPUT_ATTRIBUTE, useHidCardScanner, type HidScannerStatus } from "@/hooks/useHidCardScanner";
+import {
+  CHECK_IN_EVENT_COLUMNS,
+  formatNuid,
+  formatTimeInZone,
+  manualReasonLabel,
+  METHOD_LABELS,
+  OUTCOME_COLORS,
+  parseHidConfig,
+  parseLocations,
+  startOfTodayInZone,
+  undoableReservationIds,
+  type CheckInEventListRow,
+  type TestingCenterRow
+} from "@/lib/cbtf/display";
+import { RealtimeChannelManager } from "@/lib/RealtimeChannelManager";
+import { proctorLookupStudent, proctorUndoCheckIn } from "@/lib/edgeFunctions";
+import type {
+  ProctorCheckInBroadcast,
+  ProctorLookupStudentRequest,
+  ProctorLookupStudentResponse
+} from "@/supabase/functions/_shared/FunctionTypes";
+import { createClient } from "@/utils/supabase/client";
+import { REALTIME_SUBSCRIBE_STATES } from "@supabase/realtime-js";
+import {
+  Badge,
+  Box,
+  Card,
+  Flex,
+  Grid,
+  HStack,
+  Input,
+  Link,
+  NativeSelect,
+  Spinner,
+  Text,
+  VStack
+} from "@chakra-ui/react";
+import { ExternalLink, Keyboard, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  CheckInConfirmationBanner,
+  StudentVerificationCard,
+  type CheckInConfirmation,
+  type ClearReason
+} from "./StudentVerificationCard";
+import { UndoCheckInButton } from "./UndoCheckInButton";
+
+type Session =
+  | { key: string; status: "loading" }
+  | { key: string; status: "error"; message: string }
+  | { key: string; status: "ready"; lookup: ProctorLookupStudentResponse };
+
+const BANNER: Record<HidScannerStatus, { bg: string; color: string; text: string }> = {
+  armed: { bg: "green.solid", color: "green.contrast", text: "CARD READER ARMED — Tap student ID card" },
+  paused_input: {
+    bg: "blue.solid",
+    color: "blue.contrast",
+    text: "Scanner paused while typing — press Esc to re-arm"
+  },
+  window_unfocused: {
+    bg: "orange.solid",
+    color: "orange.contrast",
+    text: "WINDOW UNFOCUSED — Click anywhere in Pawtograder before tapping a card"
+  }
+};
+
+function newKey() {
+  return crypto.randomUUID();
+}
+
+export function ProctorCheckInDesk({
+  center,
+  initialEvents,
+  initialActorNames,
+  currentUserId
+}: {
+  center: TestingCenterRow;
+  initialEvents: CheckInEventListRow[];
+  initialActorNames: Record<string, string>;
+  currentUserId: string;
+}) {
+  const hidConfig = useMemo(() => parseHidConfig(center.hid_config), [center.hid_config]);
+  const locations = useMemo(() => parseLocations(center.locations_config), [center.locations_config]);
+  const deskCenter = useMemo(
+    () => ({
+      id: center.id,
+      name: center.name,
+      time_zone: center.time_zone,
+      photo_idle_clear_seconds: center.photo_idle_clear_seconds
+    }),
+    [center.id, center.name, center.time_zone, center.photo_idle_clear_seconds]
+  );
+
+  const [locationId, setLocationId] = useState<string>("");
+  const [session, setSession] = useState<Session | null>(null);
+  const [confirmation, setConfirmation] = useState<CheckInConfirmation | null>(null);
+  const [manualOpen, setManualOpen] = useState(false);
+  const [manualQuery, setManualQuery] = useState("");
+  const [events, setEvents] = useState<CheckInEventListRow[]>(initialEvents);
+  const [actorNames] = useState(initialActorNames);
+  const [feedLoading, setFeedLoading] = useState(false);
+  const [realtimeStatus, setRealtimeStatus] = useState<"connecting" | "live" | "offline">("connecting");
+  const sessionKeyRef = useRef<string | null>(null);
+  const scanInputRef = useRef<HTMLInputElement>(null);
+
+  // --- lookups ----------------------------------------------------------------------------------
+  const clearSession = useCallback((reason?: ClearReason) => {
+    sessionKeyRef.current = null;
+    setSession(null);
+    if (reason === "idle") toaster.create({ title: "Student photo cleared after inactivity", type: "info" });
+  }, []);
+
+  const runLookup = useCallback(async (request: ProctorLookupStudentRequest) => {
+    const key = newKey();
+    sessionKeyRef.current = key;
+    setConfirmation(null);
+    setSession({ key, status: "loading" });
+    try {
+      const lookup = await proctorLookupStudent(request, createClient());
+      if (sessionKeyRef.current !== key) return; // a newer tap or a cancel won
+      setSession({ key, status: "ready", lookup });
+    } catch (e) {
+      if (sessionKeyRef.current !== key) return;
+      setSession({ key, status: "error", message: getUserFacingErrorMessage(e) });
+    }
+  }, []);
+
+  const onScan = useCallback(
+    (serial: string) => {
+      if (scanInputRef.current) scanInputRef.current.value = "";
+      void runLookup({
+        testing_center_id: center.id,
+        method: "card_tap",
+        card_serial: serial,
+        ...(locationId ? { location_id: locationId } : {})
+      });
+    },
+    [center.id, locationId, runLookup]
+  );
+
+  const scanner = useHidCardScanner({ hidConfig, enabled: true, onScan });
+
+  const submitManual = () => {
+    const q = manualQuery.trim();
+    if (!q) return;
+    const base = { testing_center_id: center.id, ...(locationId ? { location_id: locationId } : {}) };
+    if (q.includes("@")) {
+      void runLookup({ ...base, method: "manual_email", email: q.toLowerCase() });
+    } else if (/^[\d\s-]{1,11}$/.test(q)) {
+      void runLookup({ ...base, method: "manual_nuid", nuid: q.replace(/[\s-]/g, "") });
+    } else {
+      toaster.create({ title: "Enter an NUID or an institutional email", type: "warning" });
+      return;
+    }
+    setManualQuery("");
+    (document.activeElement as HTMLElement | null)?.blur();
+  };
+
+  /** Slow manual entry in the fallback scan input (a fast reader burst is caught by the hook). */
+  const submitScanInput = () => {
+    const el = scanInputRef.current;
+    if (!el) return;
+    const raw = el.value;
+    el.value = "";
+    const trimmed = raw.trim();
+    if (trimmed.length < hidConfig.min_length || trimmed.length > hidConfig.max_length) {
+      toaster.create({ title: "That is not a valid card number for this reader", type: "warning" });
+      return;
+    }
+    onScan(trimmed);
+  };
+
+  // A hidden tab drops the photo (switching to PrairieTest only blurs, and keeps it).
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") clearSession();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [clearSession]);
+
+  // Esc while loading or on an error also clears (the verification card handles its own Esc).
+  useEffect(() => {
+    if (session?.status === "ready") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")) return;
+      clearSession();
+      setConfirmation(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [session?.status, clearSession]);
+
+  // --- recent check-ins + realtime ---------------------------------------------------------------
+  const refetchEvents = useCallback(async () => {
+    setFeedLoading(true);
+    try {
+      const { data, error } = await createClient()
+        .from("proctor_check_in_events")
+        .select(CHECK_IN_EVENT_COLUMNS)
+        .eq("testing_center_id", center.id)
+        .in("action", ["check_in", "undo_check_in"])
+        .gte("created_at", startOfTodayInZone(center.time_zone))
+        .order("created_at", { ascending: false })
+        .limit(50);
+      if (error) throw error;
+      setEvents((data ?? []) as CheckInEventListRow[]);
+    } catch (e) {
+      toaster.create({
+        title: "Could not refresh recent check-ins",
+        description: getUserFacingErrorMessage(e),
+        type: "error"
+      });
+    } finally {
+      setFeedLoading(false);
+    }
+  }, [center.id, center.time_zone]);
+
+  const refetchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scheduleRefetch = useCallback(() => {
+    if (refetchTimer.current) clearTimeout(refetchTimer.current);
+    refetchTimer.current = setTimeout(() => void refetchEvents(), 100);
+  }, [refetchEvents]);
+
+  useEffect(() => {
+    let unsubscribe: (() => void) | null = null;
+    let cancelled = false;
+    const manager = RealtimeChannelManager.getInstance();
+    // subscribe() joins the private channel and registers the subscriber lease that safe_broadcast
+    // checks; without the lease the edge functions' delta is never sent.
+    void manager
+      .subscribe(
+        `cbtf-center:${center.id}`,
+        createClient(),
+        (message) => {
+          const payload = message as unknown as Partial<ProctorCheckInBroadcast>;
+          if (payload?.type === "check_in_event") scheduleRefetch();
+        },
+        (_channel, status) => {
+          if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
+            setRealtimeStatus("live");
+            // Catch up on anything sent while we were not subscribed.
+            scheduleRefetch();
+          } else {
+            setRealtimeStatus("offline");
+          }
+        }
+      )
+      .then((unsub) => {
+        if (cancelled) unsub();
+        else unsubscribe = unsub;
+      });
+    // Lease registration also fires after reconnects; refresh then too.
+    const offLease = manager.subscribeToChannelLease(`cbtf-center:${center.id}`, () => {
+      setRealtimeStatus("live");
+      scheduleRefetch();
+    });
+    return () => {
+      cancelled = true;
+      offLease();
+      unsubscribe?.();
+      if (refetchTimer.current) clearTimeout(refetchTimer.current);
+    };
+  }, [center.id, scheduleRefetch]);
+
+  const undoable = useMemo(() => undoableReservationIds(events), [events]);
+
+  const undo = useCallback(
+    async (reservationId: string, reason: string): Promise<boolean> => {
+      try {
+        const res = await proctorUndoCheckIn(
+          {
+            testing_center_id: center.id,
+            reservation_id: reservationId,
+            client_request_id: crypto.randomUUID(),
+            reason
+          },
+          createClient()
+        );
+        if (res.outcome === "success") {
+          toaster.create({ title: "Check-in undone", type: "success" });
+          setConfirmation((c) => (c?.reservationId === reservationId ? null : c));
+          scheduleRefetch();
+          return true;
+        }
+        toaster.create({
+          title: res.outcome === "rejected" ? "PrairieTest refused the undo" : "PrairieTest unreachable",
+          description: res.message ?? res.error_code ?? "Undo it from the PrairieTest window.",
+          type: "error"
+        });
+        scheduleRefetch();
+        return false;
+      } catch (e) {
+        toaster.create({
+          title: "Undo failed",
+          description: getUserFacingErrorMessage(e),
+          type: "error"
+        });
+        return false;
+      }
+    },
+    [center.id, scheduleRefetch]
+  );
+
+  const onCheckedIn = useCallback(
+    (c: CheckInConfirmation) => {
+      clearSession("checked_in");
+      setConfirmation(c);
+      scheduleRefetch();
+    },
+    [clearSession, scheduleRefetch]
+  );
+
+  // --- render -----------------------------------------------------------------------------------
+  const banner = BANNER[scanner.status];
+  const unfocused = scanner.status === "window_unfocused";
+
+  return (
+    <Box
+      // Frame the whole window while unfocused so it is noticed in peripheral vision.
+      outline={unfocused ? "6px solid" : undefined}
+      outlineColor={unfocused ? "orange.solid" : undefined}
+      outlineOffset="-6px"
+      minH="calc(100vh - 64px)"
+    >
+      <Box
+        data-testid="hid-arming-banner"
+        data-status={scanner.status}
+        role="status"
+        aria-live="polite"
+        bg={banner.bg}
+        color={banner.color}
+        px={4}
+        py={3}
+        rounded="md"
+        fontWeight="black"
+        fontSize={{ base: "md", md: "lg" }}
+        textAlign="center"
+        borderWidth={unfocused ? "4px" : "0"}
+        borderColor="red.solid"
+        mb={2}
+      >
+        {banner.text}
+      </Box>
+
+      <Flex gap={2} wrap="wrap" align="center" mb={3}>
+        <NativeSelect.Root size="sm" width="auto" minW="160px">
+          <NativeSelect.Field
+            aria-label="Room"
+            value={locationId}
+            onChange={(e) => {
+              setLocationId(e.target.value);
+              // A focused select pauses the reader; hand focus back so the next tap is captured.
+              e.currentTarget.blur();
+            }}
+          >
+            <option value="">All Rooms</option>
+            {locations.map((l) => (
+              <option key={l.id} value={l.id}>
+                {l.name}
+              </option>
+            ))}
+          </NativeSelect.Field>
+          <NativeSelect.Indicator />
+        </NativeSelect.Root>
+        <Button size="sm" variant="outline" asChild>
+          <a href={center.prairietest_base_url} target="_blank" rel="noopener noreferrer">
+            Open PrairieTest <ExternalLink size={14} />
+          </a>
+        </Button>
+        <Button
+          size="sm"
+          variant={manualOpen ? "solid" : "outline"}
+          onClick={() => setManualOpen((o) => !o)}
+          aria-expanded={manualOpen}
+          data-testid="cbtf-manual-toggle"
+        >
+          <Keyboard size={14} /> Manual Lookup
+        </Button>
+        <Badge colorPalette={realtimeStatus === "live" ? "green" : "gray"} variant="subtle" ml="auto">
+          {realtimeStatus === "live" ? "Live sync" : realtimeStatus === "connecting" ? "Connecting…" : "Sync offline"}
+        </Badge>
+      </Flex>
+
+      {manualOpen && (
+        <Card.Root mb={3} size="sm">
+          <Card.Body>
+            <VStack align="stretch" gap={2}>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  submitManual();
+                }}
+              >
+                <HStack gap={2}>
+                  <Input
+                    size="sm"
+                    aria-label="NUID or email"
+                    placeholder="NUID or institutional email"
+                    value={manualQuery}
+                    onChange={(e) => setManualQuery(e.target.value)}
+                    autoComplete="off"
+                    data-testid="cbtf-manual-input"
+                  />
+                  <Button size="sm" type="submit" disabled={!manualQuery.trim()}>
+                    Look up
+                  </Button>
+                </HStack>
+              </form>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  submitScanInput();
+                }}
+              >
+                <HStack gap={2}>
+                  <Input
+                    ref={scanInputRef}
+                    size="sm"
+                    aria-label="Card number"
+                    placeholder="Card number (click here and tap, or type it)"
+                    autoComplete="off"
+                    {...{ [CBTF_SCAN_INPUT_ATTRIBUTE]: "true" }}
+                    data-testid="cbtf-scan-input"
+                  />
+                  <Button size="sm" type="submit" variant="outline">
+                    Submit card
+                  </Button>
+                </HStack>
+              </form>
+            </VStack>
+          </Card.Body>
+        </Card.Root>
+      )}
+
+      <Grid
+        templateColumns="1fr"
+        gap={3}
+        css={{ "@media (min-width: 960px)": { gridTemplateColumns: "minmax(0, 3fr) minmax(0, 2fr)" } }}
+      >
+        <Card.Root>
+          <Card.Body p={{ base: 3, md: 4 }}>
+            {confirmation && (
+              <Box mb={session ? 3 : 0}>
+                <CheckInConfirmationBanner
+                  confirmation={confirmation}
+                  timeZone={center.time_zone}
+                  onUndo={(reason) => undo(confirmation.reservationId, reason)}
+                  onDismiss={() => setConfirmation(null)}
+                />
+              </Box>
+            )}
+            {session?.status === "loading" && (
+              <HStack py={8} justify="center" data-testid="cbtf-lookup-loading">
+                <Spinner />
+                <Text>Looking up student…</Text>
+              </HStack>
+            )}
+            {session?.status === "error" && (
+              <VStack align="stretch" gap={2} py={4} data-testid="cbtf-lookup-error">
+                <Box bg="red.subtle" color="red.fg" borderWidth="1px" borderColor="red.emphasized" rounded="md" p={3}>
+                  <Text fontWeight="bold">Lookup failed</Text>
+                  <Text fontSize="sm">{session.message}</Text>
+                </Box>
+                <Button variant="outline" onClick={() => clearSession()}>
+                  Clear (Esc)
+                </Button>
+              </VStack>
+            )}
+            {session?.status === "ready" && (
+              <StudentVerificationCard
+                key={session.key}
+                center={deskCenter}
+                lookup={session.lookup}
+                locationId={locationId || null}
+                isWithinScanGuard={scanner.isWithinScanGuard}
+                onClear={clearSession}
+                onCheckedIn={onCheckedIn}
+              />
+            )}
+            {!session && !confirmation && (
+              <VStack py={10} gap={2} color="fg.muted" data-testid="cbtf-idle">
+                <Text fontSize="xl" fontWeight="semibold">
+                  Ready for next card tap
+                </Text>
+                <Text fontSize="sm">Or use Manual Lookup for a forgotten or damaged card.</Text>
+              </VStack>
+            )}
+          </Card.Body>
+        </Card.Root>
+
+        <Card.Root>
+          <Card.Header pb={0}>
+            <Flex justify="space-between" align="center">
+              <Card.Title fontSize="md">Recent Check-Ins (today)</Card.Title>
+              <Button
+                size="xs"
+                variant="ghost"
+                aria-label="Refresh recent check-ins"
+                onClick={() => void refetchEvents()}
+                loading={feedLoading}
+              >
+                <RefreshCw size={14} />
+              </Button>
+            </Flex>
+          </Card.Header>
+          <Card.Body p={{ base: 2, md: 3 }}>
+            {events.length === 0 ? (
+              <Text fontSize="sm" color="fg.muted" py={4} textAlign="center">
+                No check-ins yet today.
+              </Text>
+            ) : (
+              <VStack align="stretch" gap={2} data-testid="cbtf-recent-check-ins">
+                {events.map((e) => {
+                  const nuid = formatNuid(e.student_sis_user_id);
+                  const canUndo =
+                    e.action === "check_in" &&
+                    e.outcome === "success" &&
+                    e.prairietest_reservation_id !== null &&
+                    undoable.has(e.prairietest_reservation_id);
+                  const reasonLabel = manualReasonLabel(e.manual_verification_reason);
+                  return (
+                    <Box
+                      key={e.id}
+                      borderWidth="1px"
+                      borderColor="border.muted"
+                      rounded="md"
+                      px={2}
+                      py={2}
+                      data-testid="cbtf-recent-check-in"
+                    >
+                      <Flex justify="space-between" gap={2} wrap="wrap" align="flex-start">
+                        <Box minW={0}>
+                          <Text fontWeight="semibold" fontSize="sm">
+                            {e.student_display_name ?? "Unknown student"}
+                            {nuid ? <Text as="span" fontFamily="mono" color="fg.muted">{` · ${nuid}`}</Text> : null}
+                          </Text>
+                          <Text fontSize="xs" color="fg.muted">
+                            {[e.course_short_name, e.exam_name].filter(Boolean).join(" · ") || "PrairieTest exam"}
+                            {e.location_name ? ` · ${e.location_name}` : ""}
+                          </Text>
+                          <Text fontSize="xs" color="fg.subtle">
+                            {formatTimeInZone(e.created_at, center.time_zone)} · {METHOD_LABELS[e.method]} ·{" "}
+                            {e.actor_user_id === currentUserId
+                              ? "you"
+                              : (actorNames[e.actor_user_id] ?? "another proctor")}
+                          </Text>
+                          {reasonLabel && (
+                            <ReportBlock>
+                              <Text fontSize="xs" color="fg.subtle">
+                                Verified by: {reasonLabel}
+                              </Text>
+                            </ReportBlock>
+                          )}
+                        </Box>
+                        <HStack gap={1} wrap="wrap" justify="flex-end">
+                          {e.action === "undo_check_in" && <Badge colorPalette="orange">Undone</Badge>}
+                          {e.outcome !== "success" && (
+                            <Badge colorPalette={OUTCOME_COLORS[e.outcome] ?? "gray"}>
+                              {e.outcome}
+                              {e.outcome_code ? `: ${e.outcome_code}` : ""}
+                            </Badge>
+                          )}
+                          {e.assigned_seat && (
+                            <Badge colorPalette="blue" variant="solid">
+                              Seat {e.assigned_seat}
+                            </Badge>
+                          )}
+                          {e.is_paper_exam && (
+                            <Badge colorPalette="orange" variant="solid">
+                              Paper
+                            </Badge>
+                          )}
+                          {canUndo && (
+                            <UndoCheckInButton
+                              onUndo={(reason) => undo(e.prairietest_reservation_id as string, reason)}
+                              label="Undo"
+                            />
+                          )}
+                        </HStack>
+                      </Flex>
+                    </Box>
+                  );
+                })}
+              </VStack>
+            )}
+            <Link href={`/proctor/${center.id}/audit`} fontSize="xs" color="blue.fg" mt={2} display="block">
+              Full audit log →
+            </Link>
+          </Card.Body>
+        </Card.Root>
+      </Grid>
+    </Box>
+  );
+}

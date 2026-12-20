@@ -1,0 +1,65 @@
+# CBTF check-in desk: operations runbook
+
+The design is in [`docs/cbtf-proctoring/`](../cbtf-proctoring/README.md). This page covers deployment secrets, setting up a desk, checking the card reader, and what to do during an outage.
+
+## Edge-function secrets (OpenBao)
+
+Two bundles carry the desk's credentials. `scripts/setup-openbao-edge-functions.sh` writes each one to its own KV path, and the edge-functions ExternalSecret copies them into the `pawtograder-edge-functions` Secret.
+
+| Bundle        | Path                                 | Keys                                                                                                     |
+| ------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------- |
+| `sis`         | `apps/pawtograder/sis-<env>`         | `SIS_API_URL`, `SIS_AUTH_TOKEN`, `KHOURY_CARD_PROVIDER`, `KHOURY_CARD_API_URL`, `KHOURY_CARD_AUTH_TOKEN` |
+| `prairietest` | `apps/pawtograder/prairietest-<env>` | `PRAIRIETEST_PROVIDER`, `PRAIRIETEST_API_BASE_URL`, `PRAIRIETEST_API_TOKEN`                              |
+
+- `KHOURY_CARD_PROVIDER` and `PRAIRIETEST_PROVIDER` take `http` or `fake`. Both fail closed. If either is unset, every `proctor-lookup-student` / `proctor-check-in` call returns 503 "The check-in desk is not configured on this server".
+- With `KHOURY_CARD_PROVIDER=http`, the card lookup uses `SIS_API_URL` and `SIS_AUTH_TOKEN`. Set `KHOURY_CARD_API_URL` and `KHOURY_CARD_AUTH_TOKEN` only if the card endpoints live elsewhere or need a different token.
+- `PRAIRIETEST_API_BASE_URL` overrides every center's `prairietest_base_url`. Leave it unset in production.
+- A center whose `prairietest_token_key` is `FOO` reads `PRAIRIETEST_API_TOKEN_FOO` and does **not** fall back to the default token. That key is not in the `prairietest` bundle list, so add it to `BUNDLE_KEYS` in the script before provisioning it.
+- `fake` serves deterministic fixtures. Use it for local dev, CI and staging without real credentials, never in production.
+
+```bash
+scripts/setup-openbao-edge-functions.sh --env production --bundle prairietest --from-file .secrets/prairietest-production.env
+scripts/setup-openbao-edge-functions.sh --env production --bundle sis --from-file .secrets/sis-production.env
+```
+
+For local Supabase, put the same keys in `supabase/functions/.env` (see `supabase/functions/.example.env`).
+
+## Creating a center
+
+1. A platform admin opens **Admin → Testing Centers** (`/admin/testing-centers`) and creates the center: name, slug, time zone, PrairieTest center ID, and rooms (each room's ID is PrairieTest's `location_id`).
+2. Under **Staff**, add at least one center admin by exact email or NUID. The person must have signed in to Pawtograder once.
+3. Center admins add proctors and tune desk settings at `/proctor/<id>/settings`. They cannot change the PrairieTest binding or enable/disable the center.
+
+Staff reach the desk from the **CBTF Proctoring** card on `/course`, or at `/proctor`.
+
+## Desk workstation setup (two windows)
+
+- **Window 1:** PrairieTest (session roster and controls).
+- **Window 2:** Pawtograder at `/proctor/<id>`. The layout is built for a half-screen window of 480–720 px. It switches to two columns at 960 px and wider.
+- Plug the USB card reader in as a keyboard (HID keyboard-wedge mode).
+- The banner at the top of Window 2 shows the reader state:
+  - **Green, CARD READER ARMED:** a tap will be captured.
+  - **Blue, Scanner paused while typing:** focus is in a note or search field. Press Esc.
+  - **Amber with a red frame, WINDOW UNFOCUSED:** the last click was in another window, so a tap would type into it. Click anywhere in Window 2 first.
+- Use the room selector if the desk serves one room. Reservations for other rooms then show a wrong-room warning.
+
+The bug-report recorder is off on `/proctor/*`. Do not add these routes to `ROUTE_POLICY`.
+
+## Checking the card reader
+
+1. Open the desk, click in Window 2, and confirm the banner is green.
+2. Tap a test card. The verification card should appear. If nothing happens:
+   - Open **Manual Lookup**, click in the **Card number** field, and tap again. If no characters appear, the reader is not in keyboard mode, or it is attached to another machine.
+   - If characters appear but the tap is not recognized, compare them with **Settings → USB card reader**. Check the length range, the terminator (Enter or Tab), and any prefix/suffix the reader adds (for example `;` … `?`). A reader slower than the default 50 ms between keys needs a larger **Max inter-key gap**.
+3. Tap the same card twice quickly. The second tap is ignored (debounce, default 3 s), and the reader's trailing Enter never confirms a check-in.
+
+## Outages
+
+| Symptom                                                                                                       | What proctors do                                                                                                                                                                   |
+| ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Amber "PrairieTest unreachable" on lookup, or a red "check the student in directly in Window 1" after Confirm | Verify the photo in Window 2, then check the student in from PrairieTest (Window 1). Retrying Confirm reuses the same idempotency key, so PrairieTest cannot assign a second seat. |
+| "Khoury Admin unreachable" or "Card not recognized"                                                           | Use **Manual Lookup** by NUID or email, inspect a physical photo ID, pick the verification reason, and tick the physical-ID box.                                                   |
+| "The check-in desk is not configured on this server"                                                          | A provider variable is missing. Check the `sis` and `prairietest` bundles and restart the edge functions.                                                                          |
+| Recent Check-Ins not updating on sibling desks ("Sync offline" badge)                                         | Check-ins still work. Use the refresh button on the list. Realtime reconnects on its own.                                                                                          |
+
+Photos and raw card serials are never stored. To find out what happened at the desk, use the audit log at `/proctor/<id>/audit`, which lists every check-in, undo and rejected attempt with its outcome code.

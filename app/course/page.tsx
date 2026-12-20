@@ -13,7 +13,7 @@ import { SubmitButton } from "@/components/ui/submit-button";
 import { termToTermText } from "@/components/ui/semesterText";
 import { fetchUserCoursesWithClasses } from "@/lib/ssr-platform-data";
 import { createClient } from "@/utils/supabase/server";
-import { Box, Card, Flex, Heading, Stack, VStack } from "@chakra-ui/react";
+import { Badge, Box, Card, Flex, Heading, Stack, Text, VStack } from "@chakra-ui/react";
 import { redirect } from "next/navigation";
 import { signOutAction } from "../actions";
 
@@ -46,7 +46,21 @@ export default async function ProtectedPage() {
     return b.classes.term - a.classes.term;
   });
 
-  if (sortedRoles?.length === 1) {
+  // Testing centers this user can open at /proctor. RLS on testing_centers returns only centers
+  // the caller staffs (every center for a platform admin); disabled ones are not offered here.
+  const { data: proctorCenters, error: proctorCentersError } = await supabase
+    .from("testing_centers")
+    .select("id, name")
+    .eq("enabled", true)
+    .order("name");
+  if (proctorCentersError) {
+    // eslint-disable-next-line no-console -- operational visibility; the course list still renders
+    console.error("course picker: testing_centers fetch", proctorCentersError.code);
+  }
+  const hasProctorAccess = (proctorCenters?.length ?? 0) > 0;
+
+  // Skip the single-course shortcut for proctors, who would otherwise never see the /proctor entry.
+  if (sortedRoles?.length === 1 && !hasProctorAccess) {
     return redirect(`/course/${sortedRoles[0].classes.id}`);
   }
   return (
@@ -70,6 +84,36 @@ export default async function ProtectedPage() {
       </Box>
       <Box as="main" id="main-content" tabIndex={-1} width="100%" px={{ base: 4, md: 4 }}>
         <VStack>
+          {hasProctorAccess && (
+            <Box width="100%" maxW="5xl" pt={4}>
+              <Link href="/proctor">
+                <Card.Root
+                  p="4"
+                  borderColor="teal.emphasized"
+                  borderWidth="1px"
+                  _hover={{ bg: "bg.subtle", cursor: "pointer" }}
+                  data-testid="cbtf-proctoring-entry"
+                >
+                  <Card.Body>
+                    <Flex justify="space-between" align="center" gap={4} wrap="wrap">
+                      <Box>
+                        <Card.Title>CBTF Proctoring</Card.Title>
+                        <Card.Description>
+                          Open the testing center check-in desk
+                          {proctorCenters && proctorCenters.length === 1 ? ` for ${proctorCenters[0].name}` : ""}.
+                        </Card.Description>
+                      </Box>
+                      <Badge colorPalette="teal" variant="subtle">
+                        <Text>
+                          {proctorCenters?.length} testing center{proctorCenters?.length === 1 ? "" : "s"}
+                        </Text>
+                      </Badge>
+                    </Flex>
+                  </Card.Body>
+                </Card.Root>
+              </Link>
+            </Box>
+          )}
           <Heading size="xl">Your courses</Heading>
           <Flex>
             <Stack gap="4" direction="row" wrap="wrap">
