@@ -834,7 +834,7 @@ export function EditColumnDialog({ columnId, onClose }: { columnId: number; onCl
           render_expression: data.renderExpression?.length ? data.renderExpression : null,
           show_calculated_ranges: data.showCalculatedRanges ?? false,
           instructor_only: submittedInstructorOnly,
-          ...(submittedInstructorOnly && column.released ? { released: false } : {}),
+          ...(submittedInstructorOnly && !column.instructor_only ? { released: false } : {}),
           dependencies
         }
       });

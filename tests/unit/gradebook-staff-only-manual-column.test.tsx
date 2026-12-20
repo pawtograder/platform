@@ -176,7 +176,8 @@ describe("Staff-only manual gradebook columns (H-6)", () => {
           id: 233,
           values: expect.objectContaining({
             score_expression: null,
-            instructor_only: true
+            instructor_only: true,
+            released: false
           })
         })
       );

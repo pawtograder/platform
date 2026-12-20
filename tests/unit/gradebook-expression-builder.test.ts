@@ -1481,6 +1481,29 @@ GOOD = T * 2`;
             expressionPrefix: eagerPrefix
           })
         ).toBeNull();
+
+        // Locally bound parameters and assignments shadow prefix helpers of the same name.
+        const shadowedPrefix = ['x(t) = gradebook_columns("hw-1")', "f(x) = x + 1"].join("\n");
+        expect(
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: "f(4)",
+            columnId: 1,
+            columns: cols,
+            assignments: assigns,
+            expressionPrefix: shadowedPrefix
+          })
+        ).toBeNull();
+        expect(
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: "x = 4\nx + 1",
+            columnId: 1,
+            columns: cols,
+            assignments: assigns,
+            expressionPrefix: shadowedPrefix
+          })
+        ).toBeNull();
       });
     });
   });

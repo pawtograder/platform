@@ -55,7 +55,9 @@ export function extractAndValidateExpressionDependencies(params: {
       if (stmt.type === "FunctionAssignmentNode") {
         const fnDef = stmt as FunctionAssignmentNode;
         const list = helperDefs.get(fnDef.name) ?? [];
-        list.push(fnDef.expr);
+        // Keep the full FunctionAssignmentNode so its parameter names shadow
+        // outer prefix helper names while traversing its body.
+        list.push(fnDef);
         helperDefs.set(fnDef.name, list);
       } else {
         eagerNodes.push(stmt);
@@ -72,50 +74,92 @@ export function extractAndValidateExpressionDependencies(params: {
 
   const visitedHelpers = new Set<string>();
   const queue: MathNode[] = [exprNode, ...eagerNodes];
-  while (queue.length > 0) {
-    const root = queue.shift()!;
-    root.traverse((node: MathNode) => {
-      if (node.type === "FunctionNode") {
-        const fnNode = node as FunctionNode;
-        const functionName = fnNode.fn.name;
-        if (functionName in availableDependencies) {
-          const firstArg = fnNode.args[0];
-          const literal: unknown = firstArg?.type === "ConstantNode" ? (firstArg as ConstantNode).value : undefined;
-          if (typeof literal !== "string") {
-            const shown = firstArg ? firstArg.toString() : "";
-            errors.push(
-              `${functionName}(${shown}) must name its dependency with a string literal slug or glob, e.g. ${functionName}("hw-*")`
-            );
-            return;
+  const walkNode = (node: MathNode, shadowed: ReadonlySet<string>): void => {
+    if (node.type === "FunctionAssignmentNode") {
+      const fnDef = node as FunctionAssignmentNode;
+      const nextShadowed = new Set(shadowed);
+      const rawParams = (fnDef as unknown as { params?: Array<string | { name?: string }> }).params ?? [];
+      for (const p of rawParams) {
+        const paramName = typeof p === "string" ? p : p?.name;
+        if (paramName) nextShadowed.add(paramName);
+      }
+      walkNode(fnDef.expr, nextShadowed);
+      return;
+    }
+    if (node.type === "BlockNode") {
+      const blocks = (node as unknown as { blocks?: Array<{ node: MathNode }> }).blocks ?? [];
+      const blockShadowed = new Set(shadowed);
+      for (const block of blocks) {
+        const stmt = block.node;
+        walkNode(stmt, blockShadowed);
+        if (stmt.type === "AssignmentNode") {
+          const obj = (stmt as unknown as { object?: MathNode }).object;
+          if (obj?.type === "SymbolNode") {
+            blockShadowed.add((obj as SymbolNode).name);
           }
-          const matching = availableDependencies[functionName as keyof typeof availableDependencies].filter(
-            (d) => d.slug !== null && minimatch(d.slug, literal)
+        } else if (stmt.type === "FunctionAssignmentNode") {
+          blockShadowed.add((stmt as FunctionAssignmentNode).name);
+        }
+      }
+      return;
+    }
+    if (node.type === "AssignmentNode") {
+      const assign = node as unknown as { value?: MathNode; index?: MathNode };
+      if (assign.index) walkNode(assign.index, shadowed);
+      if (assign.value) walkNode(assign.value, shadowed);
+      return;
+    }
+    if (node.type === "FunctionNode") {
+      const fnNode = node as FunctionNode;
+      const functionName = fnNode.fn.name;
+      if (functionName in availableDependencies) {
+        const firstArg = fnNode.args[0];
+        const literal: unknown = firstArg?.type === "ConstantNode" ? (firstArg as ConstantNode).value : undefined;
+        if (typeof literal !== "string") {
+          const shown = firstArg ? firstArg.toString() : "";
+          errors.push(
+            `${functionName}(${shown}) must name its dependency with a string literal slug or glob, e.g. ${functionName}("hw-*")`
           );
-          if (matching.length > 0) {
-            if (!(functionName in dependencies)) {
-              dependencies[functionName] = new Set();
-            }
-            matching.forEach((d) => dependencies[functionName].add(d.id));
-          } else {
-            errors.push(`Invalid dependency: ${literal} for function ${functionName}`);
-          }
           return;
         }
-        if (helperDefs.has(functionName) && !visitedHelpers.has(functionName)) {
-          visitedHelpers.add(functionName);
-          queue.push(...helperDefs.get(functionName)!);
+        const matching = availableDependencies[functionName as keyof typeof availableDependencies].filter(
+          (d) => d.slug !== null && minimatch(d.slug, literal)
+        );
+        if (matching.length > 0) {
+          if (!(functionName in dependencies)) {
+            dependencies[functionName] = new Set();
+          }
+          matching.forEach((d) => dependencies[functionName].add(d.id));
+        } else {
+          errors.push(`Invalid dependency: ${literal} for function ${functionName}`);
         }
         return;
       }
-      // Also follow prefix helpers passed by value as callbacks (e.g. `countif(cols, passes)`).
-      if (node.type === "SymbolNode") {
-        const symName = (node as SymbolNode).name;
-        if (helperDefs.has(symName) && !visitedHelpers.has(symName)) {
-          visitedHelpers.add(symName);
-          queue.push(...helperDefs.get(symName)!);
-        }
+      if (!shadowed.has(functionName) && helperDefs.has(functionName) && !visitedHelpers.has(functionName)) {
+        visitedHelpers.add(functionName);
+        queue.push(...helperDefs.get(functionName)!);
       }
+      for (const arg of fnNode.args) {
+        walkNode(arg, shadowed);
+      }
+      return;
+    }
+    // Also follow prefix helpers passed by value as callbacks (e.g. `countif(cols, passes)`),
+    // unless shadowed by a local parameter or assignment binding.
+    if (node.type === "SymbolNode") {
+      const symName = (node as SymbolNode).name;
+      if (!shadowed.has(symName) && helperDefs.has(symName) && !visitedHelpers.has(symName)) {
+        visitedHelpers.add(symName);
+        queue.push(...helperDefs.get(symName)!);
+      }
+      return;
+    }
+    (node as unknown as { forEach?: (cb: (child: MathNode) => void) => void }).forEach?.((child: MathNode) => {
+      walkNode(child, shadowed);
     });
+  };
+  while (queue.length > 0) {
+    walkNode(queue.shift()!, new Set());
   }
 
   const flattenedDependencies: Record<string, number[]> = {};
