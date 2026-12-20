@@ -4,6 +4,7 @@ import type { CompleteEvent, Model, ValueChangedEvent } from "survey-core";
 import type SurveyComponent from "@/components/Survey";
 import SurveyTakingPage from "@/app/course/[course_id]/surveys/[survey_id]/page";
 import {
+  formatResponseValueForCSV,
   getAllResponseQuestionColumns,
   getSurveyTimeRemaining,
   MAX_RENDERED_ADDITIONAL_RESPONSE_COLUMNS
@@ -566,5 +567,25 @@ describe("QA J-4: getSurveyTimeRemaining on the responses view", () => {
     expect(columns.titles[`extra_${String(extraCount - 1).padStart(3, "0")}`]).toBe(
       `extra_${String(extraCount - 1).padStart(3, "0")} (additional field)`
     );
+  });
+
+  it("serializes structured answers losslessly for CSV export without truncation or [object Object]", () => {
+    expect(formatResponseValueForCSV(null)).toBe("");
+    expect(formatResponseValueForCSV(undefined)).toBe("");
+    expect(formatResponseValueForCSV("plain text")).toBe("plain text");
+    expect(formatResponseValueForCSV(["Choice A", "Choice B"])).toBe("Choice A, Choice B");
+
+    const dynamicPanel = [
+      { member: "Alice", rating: 5, notes: "Great collaboration throughout the sprint" },
+      { member: "Bob", rating: 4, notes: "Strong debugging and thorough PR reviews" }
+    ];
+    expect(formatResponseValueForCSV(dynamicPanel)).toBe(JSON.stringify(dynamicPanel));
+    expect(formatResponseValueForCSV(dynamicPanel)).not.toContain("[object Object]");
+
+    const nestedMatrix = {
+      row1: { col1: "Strongly agree", col2: "Detailed explanation exceeding fifty characters easily" },
+      row2: { col1: "Agree", col2: "Another detailed explanation" }
+    };
+    expect(formatResponseValueForCSV(nestedMatrix)).toBe(JSON.stringify(nestedMatrix));
   });
 });

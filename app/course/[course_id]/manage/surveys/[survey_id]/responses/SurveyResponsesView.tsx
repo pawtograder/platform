@@ -195,6 +195,42 @@ function formatResponseValue(value: unknown): string {
   return String(value);
 }
 
+/**
+ * Formats response values losslessly for CSV export so structured answers (e.g. dynamic panels,
+ * matrices, or nested objects in additional fields) are serialized as JSON rather than truncated
+ * or coerced to `[object Object]`.
+ */
+export function formatResponseValueForCSV(value: unknown): string {
+  if (value === null || value === undefined) {
+    return "";
+  }
+
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+
+  if (Array.isArray(value)) {
+    const allPrimitive = value.every(
+      (item) =>
+        item === null ||
+        item === undefined ||
+        typeof item === "string" ||
+        typeof item === "number" ||
+        typeof item === "boolean"
+    );
+    if (allPrimitive) {
+      return value.map((item) => (item === null || item === undefined ? "" : String(item))).join(", ");
+    }
+    return JSON.stringify(value);
+  }
+
+  if (typeof value === "object") {
+    return JSON.stringify(value);
+  }
+
+  return String(value);
+}
+
 function escapeCSVValue(value: unknown): string {
   if (value === null || value === undefined) {
     return "";
@@ -429,7 +465,7 @@ export default function SurveyResponsesView({
           : "—",
         ...allExportQuestionNames.map((questionName) => {
           const value = answers[questionName];
-          return formatResponseValue(value);
+          return formatResponseValueForCSV(value);
         })
       ];
       return row.map(escapeCSVValue).join(",");

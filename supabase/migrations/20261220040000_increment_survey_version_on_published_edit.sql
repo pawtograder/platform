@@ -30,6 +30,12 @@ BEGIN
        OR OLD.analytics_config IS DISTINCT FROM NEW.analytics_config
      )
   THEN
+    -- Serialize version allocation per logical (class_id, survey_id) across sibling rows.
+    PERFORM pg_catalog.pg_advisory_xact_lock(
+      pg_catalog.hashtext('increment_published_survey_version'),
+      pg_catalog.hashtext(OLD.class_id::text || ':' || OLD.survey_id::text)
+    );
+
     SELECT COALESCE(MAX(s.version), OLD.version) + 1
       INTO NEW.version
       FROM public.surveys s
