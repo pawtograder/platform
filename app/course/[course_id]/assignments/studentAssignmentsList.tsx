@@ -192,7 +192,8 @@ export default function StudentAssignmentsList() {
         submission_text: formatLatestSubmissionLabel({
           ...assignment,
           repo_mode: courseAssignment?.repo_mode,
-          submission_mode: courseAssignment?.submission_mode
+          submission_mode: courseAssignment?.submission_mode,
+          assignment_type: courseAssignment?.assignment_type
         }),
         submission_link: assignment.submission_id
           ? `/course/${course_id}/assignments/${assignment.id}/submissions/${assignment.submission_id}`

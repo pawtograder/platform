@@ -36,6 +36,7 @@ export type LatestSubmissionLabelInput = {
   has_autograder?: boolean | null;
   repo_mode?: string | null;
   submission_mode?: string | null;
+  assignment_type?: string | null;
 };
 
 /** Denominator for a hand-grade total; "?" when the assignment has no points maximum set. */
@@ -65,11 +66,12 @@ export function formatLatestSubmissionLabel(assignment: LatestSubmissionLabelInp
     assignment.grader_result_max_score != null &&
     (assignment.grader_result_id === undefined || assignment.grader_result_id != null);
   if (hasGraderResult) {
-    // A no-autograder assignment (e.g. a free-response-only quiz whose quiz_autograde
-    // creates an empty 0/0 grader_results shell) should still read Pending when there are
-    // 0 automated points, while preserving genuine 0/N scores (e.g. 0/10).
+    // A no-autograder assignment or free-response-only quiz (whose quiz_autograde creates
+    // an empty 0/0 grader_results shell regardless of repo_mode/has_autograder defaults)
+    // should still read Pending when there are 0 automated points, while preserving
+    // genuine 0/N scores (e.g. 0/10).
     if (
-      assignmentHasNoAutograder(assignment) &&
+      (assignmentHasNoAutograder(assignment) || assignment.assignment_type === "quiz") &&
       assignment.grader_result_score === 0 &&
       assignment.grader_result_max_score === 0
     ) {

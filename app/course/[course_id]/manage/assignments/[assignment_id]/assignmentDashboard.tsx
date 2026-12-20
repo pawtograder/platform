@@ -237,25 +237,16 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
   //   grader_sha/grader_action_sha are null.
   const shouldLookupGraderResults = noAutograder || assignmentType === "quiz";
   const [graderLookupVersion, setGraderLookupVersion] = useState(0);
-  const { graderLookupSubmissionIds, graderLookupSignature } = useMemo(() => {
-    if (!shouldLookupGraderResults) {
-      return { graderLookupSubmissionIds: [] as number[], graderLookupSignature: "" };
-    }
+  const graderLookupSubmissionIds = useMemo(() => {
+    if (!shouldLookupGraderResults) return [] as number[];
     const idSet = new Set<number>();
-    const entries: string[] = [];
     for (const r of rows) {
       if (r.activesubmissionid == null) continue;
       const isSubmittedQuizAttempt = assignmentType === "quiz" && r.sha === "quiz";
       if (r.is_placeholder && !isSubmittedQuizAttempt) continue;
       idSet.add(r.activesubmissionid);
-      entries.push(
-        `${r.activesubmissionid}:${r.autograder_score ?? ""}:${r.grader_sha ?? ""}:${r.grader_action_sha ?? ""}`
-      );
     }
-    return {
-      graderLookupSubmissionIds: Array.from(idSet).sort((a, b) => a - b),
-      graderLookupSignature: entries.sort().join("|")
-    };
+    return Array.from(idSet).sort((a, b) => a - b);
   }, [shouldLookupGraderResults, assignmentType, rows]);
   const [graderMaxScoreBySubmissionId, setGraderMaxScoreBySubmissionId] = useState<Map<number, number | null>>(
     () => new Map()
@@ -296,10 +287,9 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
     return () => {
       cancelled = true;
     };
-    // graderLookupSignature tracks submission IDs and result fields so late-arriving results
-    // and manual refetches (graderLookupVersion) refresh the lookup.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [shouldLookupGraderResults, graderLookupSignature, graderLookupVersion, supabase]);
+    // Depend on `graderLookupSubmissionIds` (recomputed whenever `rows` updates or refetches)
+    // and `graderLookupVersion` so even a zero-score late result with null SHAs refreshes.
+  }, [shouldLookupGraderResults, graderLookupSubmissionIds, graderLookupVersion, supabase]);
 
   // Distinct section / lab names for the filter control.
   const { classSections, labSections } = useMemo(() => collectSectionOptions(rows), [rows]);

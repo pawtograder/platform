@@ -110,6 +110,22 @@ describe("formatLatestSubmissionLabel", () => {
     ).toBe("#1 (Pending)");
   });
 
+  it("shows Pending for a free-response-only quiz even when has_autograder=true and repo_mode=template_only_staff", () => {
+    expect(
+      formatLatestSubmissionLabel(
+        row({
+          grading_total_score: null,
+          grader_result_id: 8,
+          grader_result_score: 0,
+          grader_result_max_score: 0,
+          has_autograder: true,
+          repo_mode: "template_only_staff",
+          assignment_type: "quiz"
+        })
+      )
+    ).toBe("#1 (Pending)");
+  });
+
   it("preserves a real objective score on a quiz even though repo_mode is none", () => {
     expect(
       formatLatestSubmissionLabel(
