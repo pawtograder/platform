@@ -1,7 +1,7 @@
 /**
  * Gradebook ladders, modifiers and categorical scales.
  *
- * Two versioned JSON documents, stored by 20261214120000_gradebook_ladders_and_scales.sql:
+ * Two versioned JSON documents, stored by 20261220130000_gradebook_ladders_and_scales.sql:
  *
  * - `gradebook_columns.scale` (GradebookColumnScaleV1): what a column's scores mean, such as
  *   2 = "Verified", 1 = "Needs follow-up", 0 = "Unmet".
@@ -20,6 +20,8 @@
 import { z } from "zod";
 import {
   BUILTIN_TRIAGE_FILTER_IDS,
+  buildPolicyGradeRankTable,
+  collectGradingPolicyPatterns,
   columnScaleOrNull,
   compileGradingPolicy,
   createCS2000PolicyTemplate,
@@ -28,7 +30,11 @@ import {
   evaluateGradingPolicy,
   expandSlugPatterns,
   formatMaxBelowTarget,
+  GRADING_POLICY_EXPR_MODES,
   INSTRUCTOR_POLICY_COLUMN_IDS,
+  isColumnClosed,
+  policyGradeToNumericRank,
+  policyNumericRankToGrade,
   resolveScaleEntry,
   SCALE_TONES,
   type BuiltinTriageFilterId,
@@ -45,7 +51,9 @@ import {
   type GradebookTriageFilterV1,
   type GradingPolicyColumn,
   type GradingPolicyEvaluation,
+  type GradingPolicyExprMode,
   type GradingPolicyStudentValue,
+  type GradingPolicyTopic,
   type GradingPolicyTriageFlags,
   type InstructorPolicyColumnId,
   type ItemStatus,
@@ -62,6 +70,8 @@ import {
 
 export {
   BUILTIN_TRIAGE_FILTER_IDS,
+  buildPolicyGradeRankTable,
+  collectGradingPolicyPatterns,
   columnScaleOrNull,
   compileGradingPolicy,
   createCS2000PolicyTemplate,
@@ -70,7 +80,11 @@ export {
   evaluateGradingPolicy,
   expandSlugPatterns,
   formatMaxBelowTarget,
+  GRADING_POLICY_EXPR_MODES,
   INSTRUCTOR_POLICY_COLUMN_IDS,
+  isColumnClosed,
+  policyGradeToNumericRank,
+  policyNumericRankToGrade,
   resolveScaleEntry,
   SCALE_TONES
 };
@@ -89,7 +103,9 @@ export type {
   GradebookTriageFilterV1,
   GradingPolicyColumn,
   GradingPolicyEvaluation,
+  GradingPolicyExprMode,
   GradingPolicyStudentValue,
+  GradingPolicyTopic,
   GradingPolicyTriageFlags,
   InstructorPolicyColumnId,
   ItemStatus,

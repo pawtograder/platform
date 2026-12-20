@@ -312,6 +312,12 @@ export const builder = (yargs: Argv) => {
             describe: "Evaluate column render expressions and categorical scale labels server-side",
             type: "boolean",
             default: false
+          })
+          .option("include-policy", {
+            describe:
+              "Append grading policy summary columns (Policy Earned, Policy Highest Reachable, Policy Without Bonuses, Policy Flags)",
+            type: "boolean",
+            default: false
           }),
       async (args) => {
         let fileStream: fs.WriteStream | null = null;
@@ -331,6 +337,7 @@ export const builder = (yargs: Argv) => {
           const students = parseListArg(args.student);
 
           let exportColumns: Array<{ slug: string; name: string }> = [];
+          let includePolicyInExport = false;
           let jsonStarted = false;
           let jsonRowCount = 0;
           let ended = false;
@@ -348,7 +355,8 @@ export const builder = (yargs: Argv) => {
               view: args.view,
               include_dropped: Boolean(args.includeDropped),
               include_metadata: format !== "csv" && Boolean(args.includeMetadata),
-              render_expressions: Boolean(args.renderExpressions)
+              render_expressions: Boolean(args.renderExpressions),
+              include_policy: Boolean(args.includePolicy)
             }
           });
 
@@ -360,6 +368,7 @@ export const builder = (yargs: Argv) => {
             }
             if (kind === "metadata") {
               exportColumns = (record.columns as Array<{ slug: string; name: string }>) ?? [];
+              includePolicyInExport = Boolean(record.include_policy);
               if (format === "csv") {
                 const header = formatCsvRow([
                   "Name",
@@ -368,7 +377,10 @@ export const builder = (yargs: Argv) => {
                   "Course Section",
                   "Lab Section",
                   "Tags",
-                  ...exportColumns.map((c) => c.name)
+                  ...exportColumns.map((c) => c.name),
+                  ...(includePolicyInExport
+                    ? ["Policy Earned", "Policy Highest Reachable", "Policy Without Bonuses", "Policy Flags"]
+                    : [])
                 ]);
                 await writeChunk(out, header + "\n");
               } else if (format === "ndjson") {
@@ -384,12 +396,26 @@ export const builder = (yargs: Argv) => {
                 await writeChunk(out, JSON.stringify(record) + "\n");
               } else if (format === "json") {
                 const prefix = jsonRowCount > 0 ? ",\n" : "\n";
-                await writeChunk(out, prefix + JSON.stringify({ ...(record.student as object), cells: record.cells }));
+                await writeChunk(
+                  out,
+                  prefix +
+                    JSON.stringify({
+                      ...(record.student as object),
+                      cells: record.cells,
+                      ...(record.policy ? { policy: record.policy } : {})
+                    })
+                );
                 jsonRowCount++;
               } else if (format === "csv") {
                 const st = (record.student ?? {}) as Record<string, unknown>;
                 const cells = (record.cells ?? {}) as Record<string, unknown>;
                 const tags = Array.isArray(st.tags) ? st.tags.join(" ") : "";
+                const policy = (record.policy ?? null) as {
+                  earned?: string;
+                  highest_reachable?: string;
+                  without_bonuses?: string;
+                  flags?: string[];
+                } | null;
                 const rowFields = [
                   st.name ?? "",
                   st.email ?? "",
@@ -405,7 +431,15 @@ export const builder = (yargs: Argv) => {
                       return obj.rendered ?? obj.effective_score ?? "";
                     }
                     return val;
-                  })
+                  }),
+                  ...(includePolicyInExport
+                    ? [
+                        policy?.earned ?? "",
+                        policy?.highest_reachable ?? "",
+                        policy?.without_bonuses ?? "",
+                        Array.isArray(policy?.flags) ? policy.flags.join("; ") : ""
+                      ]
+                    : [])
                 ];
                 await writeChunk(out, formatCsvRow(rowFields) + "\n");
               }

@@ -3,7 +3,12 @@
 import { GRADEBOOK_WARNING_COLOR } from "@/components/gradebook/TonePill";
 import { DialogCloseTrigger } from "@/components/ui/dialog";
 import { toaster } from "@/components/ui/toaster";
-import { useGradebookColumns, useGradebookController, useGradebookGradingPolicy } from "@/hooks/useGradebook";
+import {
+  useGradebookColumns,
+  useGradebookController,
+  useGradebookGradingPolicy,
+  useGradebookTopics
+} from "@/hooks/useGradebook";
 import {
   BUILTIN_TRIAGE_FILTER_IDS,
   createCS2000PolicyTemplate,
@@ -100,6 +105,7 @@ export function GradingPolicyDialog({
   const { raw, error: storedError } = useGradebookGradingPolicy();
   const controller = useGradebookController();
   const columns = useGradebookColumns();
+  const topics = useGradebookTopics();
   const [text, setText] = useState("");
   const [triageText, setTriageText] = useState("");
   const [triageParseError, setTriageParseError] = useState<string | null>(null);
@@ -131,9 +137,9 @@ export function GradingPolicyDialog({
     const parsed = parseGradingPolicy(json);
     if (!parsed.ok) return { state: "invalid", error: parsed.error };
     if (!parsed.value) return { state: "empty" };
-    const unknownSlugs = evaluateGradingPolicy(parsed.value, policyColumnsFrom(columns), {}).unknownSlugs;
+    const unknownSlugs = evaluateGradingPolicy(parsed.value, policyColumnsFrom(columns), {}, { topics }).unknownSlugs;
     return { state: "valid", policy: parsed.value, unknownSlugs };
-  }, [text, columns]);
+  }, [text, columns, topics]);
 
   const save = async (policy: GradebookGradingPolicyV1 | null) => {
     setSaving(true);

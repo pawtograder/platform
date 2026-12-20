@@ -1,5 +1,6 @@
 "use client";
 
+import { useGradebookController, useGradebookTopics } from "@/hooks/useGradebook";
 import { useGradebookWhatIf } from "@/hooks/useGradebookWhatIf";
 import {
   usePolicyBindingNow,
@@ -14,8 +15,9 @@ import {
   type ProjectionMode
 } from "@/lib/gradebookGradingPolicy";
 import { nextModifierState, policyColumnsFrom, policyValuesFrom } from "@/lib/gradebookPolicyDisplay";
+import { createClient } from "@/utils/supabase/client";
 import type { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 
 export type StudentPolicyState = {
   policy: GradebookGradingPolicyV1;
@@ -73,16 +75,115 @@ export function StudentGradebookProvider({
   children: ReactNode;
 }) {
   const { valueOf, version } = useStudentGradebookValues(private_profile_id, whatIfEnabled);
+  const gradebookController = useGradebookController();
+  const topics = useGradebookTopics();
   const whatIf = useGradebookWhatIf();
   const [projectionChoice, setProjectionMode] = useState<ProjectionMode | null>(null);
   const [modifierOverrides, setModifierOverrides] = useState<Record<string, ModifierState>>(() => Object.create(null));
   const projectionMode: ProjectionMode = projectionChoice ?? policy?.bonus_projection_mode ?? "assume_available";
-  const bindingNow = usePolicyBindingNow(policy);
+  const bindingNow = usePolicyBindingNow(policy, true, columns);
 
   const columnsById = useMemo(() => new Map(columns.map((c) => [c.id, c])), [columns]);
+  const allGradebookColumns = gradebookController?.gradebook_columns?.rows;
+  const gradebookId = gradebookController?.gradebook_id;
+  const [hiddenPatternSummary, setHiddenPatternSummary] = useState<Array<{ pattern: string; hidden_count: number }>>(
+    []
+  );
+
+  // Under student RLS, unreleased instructor_only columns are excluded from gradebook_columns
+  // queries. Query the privacy-safe server RPC that returns only policy patterns matching hidden
+  // columns (plus count) so partial wildcards mark affected tiers indeterminate without leaking
+  // hidden column names, slugs, or scores.
+  useEffect(() => {
+    if (!policy || !gradebookId) {
+      setHiddenPatternSummary([]);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const supabase = createClient();
+        if (typeof supabase?.rpc !== "function") return;
+        const { data, error } = await supabase.rpc("gradebook_policy_hidden_patterns", {
+          p_gradebook_id: gradebookId
+        });
+        if (cancelled || error || !Array.isArray(data)) return;
+        const parsed = data
+          .filter(
+            (row): row is { pattern: string; hidden_count: number } =>
+              Boolean(row) &&
+              typeof row === "object" &&
+              typeof (row as { pattern?: unknown }).pattern === "string" &&
+              typeof (row as { hidden_count?: unknown }).hidden_count === "number" &&
+              (row as { hidden_count: number }).hidden_count > 0
+          )
+          .map((row) => ({ pattern: row.pattern, hidden_count: Math.min(row.hidden_count, 100) }));
+        setHiddenPatternSummary(parsed);
+      } catch {
+        // Ignore in offline/mocked environments
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [policy, gradebookId, columns]);
+
+  const solverColumns = useMemo(() => {
+    const visibleIds = new Set(columns.map((c) => c.id));
+    const visibleSlugs = new Set(columns.map((c) => c.slug));
+    const hiddenFromCache = (allGradebookColumns ?? [])
+      .filter((c) => !visibleIds.has(c.id))
+      .map((c) => ({ ...c, unavailable: true }));
+    const existingSlugs = new Set([...visibleSlugs, ...hiddenFromCache.map((c) => c.slug)]);
+    const syntheticHidden: Array<{
+      id: number;
+      slug: string;
+      name: string;
+      max_score: number | null;
+      is_locked: boolean;
+      closes_at: string | null;
+      optional_for_completeness: boolean;
+      scale: null;
+      render_expression: null;
+      unavailable: boolean;
+    }> = [];
+    // Only synthesize placeholders when the local controller cache does not already include hidden
+    // columns (student view under RLS). Staff preview already sees hidden columns in cache.
+    if (hiddenFromCache.length === 0 && hiddenPatternSummary.length > 0) {
+      let synthId = -1;
+      for (const entry of hiddenPatternSummary) {
+        for (let i = 0; i < entry.hidden_count; i++) {
+          const slug = entry.pattern.includes("*") ? entry.pattern.replace(/\*/g, `__hidden_${i}__`) : entry.pattern;
+          if (existingSlugs.has(slug)) continue;
+          existingSlugs.add(slug);
+          syntheticHidden.push({
+            id: synthId--,
+            slug,
+            name: slug,
+            max_score: null,
+            is_locked: false,
+            closes_at: null,
+            optional_for_completeness: false,
+            scale: null,
+            render_expression: null,
+            unavailable: true
+          });
+        }
+      }
+    }
+    const exactHiddenSlugs =
+      hiddenFromCache.length === 0
+        ? new Set(hiddenPatternSummary.filter((e) => !e.pattern.includes("*")).map((e) => e.pattern))
+        : new Set<string>();
+    const visibleWithUncertainty =
+      exactHiddenSlugs.size > 0
+        ? columns.map((c) => (exactHiddenSlugs.has(c.slug) ? { ...c, unavailable: true } : c))
+        : columns;
+    return policyColumnsFrom([...visibleWithUncertainty, ...hiddenFromCache, ...syntheticHidden]);
+  }, [columns, allGradebookColumns, hiddenPatternSummary]);
   const evaluate = useMemo(
-    () => (policy ? compileGradingPolicy(policy, policyColumnsFrom(columns)) : null),
-    [policy, columns]
+    () => (policy ? compileGradingPolicy(policy, solverColumns, undefined, topics) : null),
+    [policy, solverColumns, topics]
   );
   const values = useMemo(
     () => (evaluate ? policyValuesFrom(columns, valueOf) : {}),
@@ -93,8 +194,14 @@ export function StudentGradebookProvider({
   const activeModifierOverrides = whatIfEnabled ? modifierOverrides : EMPTY_OVERRIDES;
 
   const evaluation = useMemo(
-    () => evaluate?.(values, { projectionMode, modifierOverrides: activeModifierOverrides, now: bindingNow }) ?? null,
-    [evaluate, values, projectionMode, activeModifierOverrides, bindingNow]
+    () =>
+      evaluate?.(values, {
+        projectionMode,
+        modifierOverrides: activeModifierOverrides,
+        now: bindingNow,
+        topics
+      }) ?? null,
+    [evaluate, values, projectionMode, activeModifierOverrides, bindingNow, topics]
   );
 
   const cycleModifier = useCallback(

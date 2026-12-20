@@ -7,6 +7,7 @@ import {
   columnScaleOrNull,
   expandSlugPatterns,
   inferScaleFromRenderExpression,
+  isColumnClosed,
   resolveScaleEntry,
   type BuiltinTriageFilterId,
   type GradebookColumnScaleEntry,
@@ -112,7 +113,13 @@ export function shortGroupLabel(name: string): string {
 // Status counts (collapsed group headers, topic standings, instructor column headers)
 // =============================================================================================
 
-export type StatusItem = { scale: GradebookColumnScaleV1 | null; score: number | null | undefined };
+export type StatusItem = {
+  scale: GradebookColumnScaleV1 | null;
+  score: number | null | undefined;
+  is_excused?: boolean | null;
+  is_missing?: boolean | null;
+  is_closed?: boolean | null;
+};
 export type StatusSummary = { text: string; tone: ScaleTone; graded: number; total: number };
 
 const TONE_ORDER: ScaleTone[] = ["success", "info", "warning", "danger", "neutral"];
@@ -125,24 +132,31 @@ function worstTone(tones: ScaleTone[]): ScaleTone | null {
 
 /**
  * Counts of a set of scaled scores, such as "4/5 Met" for a binary scale or
- * "3 Verified · 1 Follow-up · 1 upcoming" for a longer one. Columns without a scale are left out;
- * null when none has one.
+ * "3 Verified · 1 Follow-up · 1 upcoming" for a longer one. Columns without a scale or excused
+ * attempts are left out; null when none remains.
  */
 export function summarizeStatusCounts(items: StatusItem[]): StatusSummary | null {
-  const scaled = items.filter(
-    (i): i is { scale: GradebookColumnScaleV1; score: number | null | undefined } => !!i.scale
-  );
+  const scaled = items.filter((i): i is StatusItem & { scale: GradebookColumnScaleV1 } => !!i.scale && !i.is_excused);
   if (scaled.length === 0) return null;
-  const resolved = scaled.map((i) => ({
-    blank: i.score == null,
-    score: i.score ?? null,
-    entry: resolveScaleEntry(i.scale, i.score ?? null)
-  }));
+  const resolved = scaled.map((i) => {
+    const score = i.score ?? null;
+    const isClosedMissing = score == null && (Boolean(i.is_missing) || Boolean(i.is_closed));
+    return {
+      blank: score == null && !isClosedMissing,
+      closedMissing: isClosedMissing,
+      score,
+      entry: score == null ? null : resolveScaleEntry(i.scale, score)
+    };
+  });
   const gradedEntries = resolved.map((r) => r.entry).filter((e): e is GradebookColumnScaleEntry => e !== null);
-  const gradedCount = resolved.filter((r) => !r.blank).length;
-  const unmatchedCount = resolved.filter((r) => !r.blank && r.entry === null).length;
+  const gradedCount = resolved.filter((r) => !r.blank && !r.closedMissing).length;
+  const unmatchedCount = resolved.filter((r) => !r.blank && !r.closedMissing && r.entry === null).length;
+  const closedMissingCount = resolved.filter((r) => r.closedMissing).length;
   const blankCount = resolved.filter((r) => r.blank).length;
-  const tones = gradedEntries.map((e) => e.tone);
+  const tones: ScaleTone[] = [
+    ...gradedEntries.map((e) => e.tone),
+    ...(closedMissingCount > 0 ? (["danger"] as ScaleTone[]) : [])
+  ];
   const tone: ScaleTone =
     worstTone(tones) ??
     (gradedEntries.length === scaled.length &&
@@ -156,6 +170,7 @@ export function summarizeStatusCounts(items: StatusItem[]): StatusSummary | null
   if (scaled.length === 1) {
     const firstItem = resolved[0];
     if (firstItem.entry) return { text: firstItem.entry.label, tone, graded: 1, total: 1 };
+    if (firstItem.closedMissing) return { text: "Missing", tone: "danger", graded: 0, total: 1 };
     if (!firstItem.blank) return { text: String(firstItem.score), tone, graded: 1, total: 1 };
     return { text: "Upcoming", tone, graded: 0, total: 1 };
   }
@@ -185,6 +200,7 @@ export function summarizeStatusCounts(items: StatusItem[]): StatusSummary | null
     .sort((a, b) => TONE_ORDER.indexOf(a[1].tone) - TONE_ORDER.indexOf(b[1].tone) || a[0].localeCompare(b[0]))
     .map(([label, c]) => `${c.count} ${label}`);
   if (unmatchedCount > 0) parts.push(`${unmatchedCount} other`);
+  if (closedMissingCount > 0) parts.push(`${closedMissingCount} missing`);
   if (blankCount > 0) parts.push(`${blankCount} upcoming`);
   return { text: parts.join(" · "), tone, graded: gradedCount, total: scaled.length };
 }
@@ -438,6 +454,11 @@ export type PolicyColumnLike = ScaledColumnLike & {
   name: string;
   max_score: number | null;
   is_locked?: boolean | null;
+  closes_at?: string | null;
+  optional_for_completeness?: boolean | null;
+  topic_id?: number | null;
+  attempt_number?: number | null;
+  unavailable?: boolean | null;
 };
 
 /** The solver's view of the gradebook's columns, with inferred scales filled in. */
@@ -445,15 +466,26 @@ export function policyColumnsFrom(columns: readonly PolicyColumnLike[]): Grading
   return columns
     .filter((c): c is PolicyColumnLike & { slug: string } => !!c.slug)
     .map((c) => ({
+      id: c.id,
       slug: c.slug,
       name: c.name,
       max_score: c.max_score,
       is_locked: c.is_locked ?? false,
+      closes_at: c.closes_at ?? null,
+      optional_for_completeness: c.optional_for_completeness ?? false,
+      topic_id: c.topic_id ?? null,
+      attempt_number: c.attempt_number ?? null,
+      unavailable: c.unavailable ?? false,
       scale: scaleForColumn(c)
     }));
 }
 
-export type StudentCellValue = { score: number | null; is_missing?: boolean | null; is_excused?: boolean | null };
+export type StudentCellValue = {
+  score: number | null;
+  score_override?: number | null;
+  is_missing?: boolean | null;
+  is_excused?: boolean | null;
+};
 
 /** The solver's per-slug values from a column-id keyed lookup. */
 export function policyValuesFrom(
@@ -464,7 +496,14 @@ export function policyValuesFrom(
   for (const c of columns) {
     if (!c.slug) continue;
     const v = valueOf(c.id);
-    if (v) values[c.slug] = { score: v.score, is_missing: v.is_missing, is_excused: v.is_excused };
+    if (v) {
+      values[c.slug] = {
+        score: v.score,
+        score_override: v.score_override,
+        is_missing: v.is_missing,
+        is_excused: v.is_excused
+      };
+    }
   }
   return values;
 }
@@ -747,10 +786,10 @@ function compileConfiguredTriageFilter(
               if (isExcused) count++;
               break;
             case "missing":
-              if (!isExcused && (v?.is_missing || (entry.col.is_locked && score == null))) count++;
+              if (!isExcused && (v?.is_missing || (isColumnClosed(entry.col) && score == null))) count++;
               break;
             case "closed_blank":
-              if (!isExcused && entry.col.is_locked && score == null) count++;
+              if (!isExcused && isColumnClosed(entry.col) && score == null) count++;
               break;
             case "blank":
               if (!isExcused && score == null) count++;

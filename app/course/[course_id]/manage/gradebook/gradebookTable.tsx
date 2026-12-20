@@ -34,7 +34,9 @@ import {
 } from "@/hooks/useGradebook";
 import {
   columnScaleOrNull,
+  isColumnClosed,
   resolveInstructorDisplay,
+  resolveScaleEntry,
   type InstructorPolicyColumnId
 } from "@/lib/gradebookGradingPolicy";
 import {
@@ -468,7 +470,8 @@ const GradebookPointerOpener = React.forwardRef<HTMLDivElement, React.ComponentP
 function RenderExprDocs() {
   return (
     <Text fontSize="sm" color="fg.muted">
-      Refers to the score as variable <Code>score</Code>. Convert to letter with <Code>letter(score)</Code>
+      Refers to the score as variable <Code>score</Code>. Convert to letter with <Code>letter(score)</Code>, or render a{" "}
+      <Code>grading_policy()</Code> score with <Code>grading_policy_label(score)</Code>
       <Link
         href="https://docs.pawtograder.com/staff/gradebook#gradebook-expression-syntax-documentation"
         target="_blank"
@@ -550,6 +553,13 @@ function AddColumnDialog() {
   const maxScoreValue = watch("maxScore");
   const [isExpressionBuilderExpanded, setIsExpressionBuilderExpanded] = useState(false);
   const [validation, setValidation] = useState<ValidationResult | null>(null);
+
+  // Auto-fill render expression when instructor enters `grading_policy(...)` and render is blank.
+  useEffect(() => {
+    if (/\bgrading_policy\s*\(/.test(scoreExpression) && renderExpressionValue.trim() === "") {
+      setValue("renderExpression", "grading_policy_label(score)", { shouldDirty: true });
+    }
+  }, [scoreExpression, renderExpressionValue, setValue]);
 
   // Reset form when dialog opens/closes
   useEffect(() => {
@@ -854,6 +864,13 @@ function EditColumnDialog({ columnId, onClose }: { columnId: number; onClose: ()
   const maxScoreValue = watch("maxScore");
   const [isExpressionBuilderExpanded, setIsExpressionBuilderExpanded] = useState(false);
   const [validation, setValidation] = useState<ValidationResult | null>(null);
+
+  // Auto-fill render expression when instructor enters `grading_policy(...)` and render is blank.
+  useEffect(() => {
+    if (/\bgrading_policy\s*\(/.test(scoreExpression) && renderExpressionValue.trim() === "") {
+      setValue("renderExpression", "grading_policy_label(score)", { shouldDirty: true });
+    }
+  }, [scoreExpression, renderExpressionValue, setValue]);
 
   useEffect(() => {
     if (column) {
@@ -1960,13 +1977,13 @@ function GradebookColumnHeader({
   );
   const { policy: gradingPolicy } = useGradebookGradingPolicy();
   const showHeaderDistributions = resolveInstructorDisplay(gradingPolicy).show_header_distributions;
-  // Class-wide counts per label ("13✓ · 2✗") for a scaled column.
+  // Class-wide counts per label ("13✓ · 2✗") for a scaled column (excluding excused cells).
   const distribution = useMemo(
     () =>
       scale && !isObfuscated && showHeaderDistributions
         ? distributionText(
             scale,
-            allGrades.map((g) => g.score_override ?? g.score)
+            allGrades.filter((g) => !g.is_excused).map((g) => g.score_override ?? g.score)
           )
         : null,
     [scale, allGrades, isObfuscated, showHeaderDistributions]
@@ -2681,10 +2698,22 @@ function CollapsedGroupRollupCell({
       groupColumns
         .map((c) => {
           const g = controller.getGradebookColumnStudent(c.id, studentId);
-          return { column: c, score: g?.score_override ?? g?.score ?? null };
+          return {
+            column: c,
+            score: g?.score_override ?? g?.score ?? null,
+            is_excused: g?.is_excused ?? false,
+            is_missing: g?.is_missing ?? false,
+            is_closed: isColumnClosed(c)
+          };
         })
         .filter(({ column, score }) => !(column.optional_for_completeness && score === null))
-        .map(({ column, score }) => ({ scale: scaleForColumn(column), score }))
+        .map(({ column, score, is_excused, is_missing, is_closed }) => ({
+          scale: scaleForColumn(column),
+          score,
+          is_excused,
+          is_missing,
+          is_closed
+        }))
     );
     if (!summary) {
       return (
@@ -3029,7 +3058,7 @@ export default function GradebookTable() {
         const visibleNum = canShowStudent ? num : null;
         sSort.set(col.id, visibleNum);
         sFilt.set(col.id, visibleNum);
-        if (!isObfuscated && num !== null && !entry?.is_missing && !entry?.is_excused) scoredColumns.add(col.id);
+        if (canShowStudent && num !== null && !entry?.is_missing && !entry?.is_excused) scoredColumns.add(col.id);
       }
       sortVal.set(sid, sSort);
       filterVal.set(sid, sFilt);
@@ -3062,6 +3091,7 @@ export default function GradebookTable() {
   // State for collapsible groups - use base group name as key for stability
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
   const [exportWithRenderExpressions, setExportWithRenderExpressions] = useState(false);
+  const [exportWithPolicySummary, setExportWithPolicySummary] = useState(false);
   const [isExportingCsv, setIsExportingCsv] = useState(false);
   const [activeDragColumnId, setActiveDragColumnId] = useState<string | null>(null);
   const [activeDropGapIndex, setActiveDropGapIndex] = useState<number | null>(null);
@@ -3175,6 +3205,11 @@ export default function GradebookTable() {
     () => Object.keys(groupedColumns).filter((key) => groupedColumns[key].columns.length > 1),
     [groupedColumns]
   );
+  /** Keys of all groups present in the full layout (including groups shrunk by temporary pins). */
+  const fullGroupKeySet = useMemo(
+    () => new Set(Object.keys(fullDisplayLayout).filter((key) => fullDisplayLayout[key].columns.length > 1)),
+    [fullDisplayLayout]
+  );
   const columnGroupsContextValue = useMemo(
     () => ({ enabled: columnGroupsEnabled, groups: columnGroups, groupedColumns: groupLayout }),
     [columnGroupsEnabled, columnGroups, groupLayout]
@@ -3198,9 +3233,10 @@ export default function GradebookTable() {
     setCollapsedGroups((prev) => {
       const newSet = new Set<string>();
 
-      // Preserve existing collapsed state for groups that still exist
-      collapsibleGroupKeys.forEach((key) => {
-        if (prev.has(key)) {
+      // Preserve existing collapsed state for groups that still exist in the full layout,
+      // even if pinning a member temporarily shrinks the unpinned remainder to 1 column.
+      prev.forEach((key) => {
+        if (fullGroupKeySet.has(key)) {
           newSet.add(key);
         }
       });
@@ -3211,7 +3247,7 @@ export default function GradebookTable() {
 
       return newSet;
     });
-  }, [collapsibleGroupKeys]);
+  }, [collapsibleGroupKeys, fullGroupKeySet]);
 
   // Force recalculation helper
   const forceRecalculation = useCallback(() => {
@@ -3270,7 +3306,8 @@ export default function GradebookTable() {
     let csv: Awaited<ReturnType<typeof gradebookController.exportGradebook>>;
     try {
       csv = await gradebookController.exportGradebook(courseController, {
-        useRenderExpressions: exportWithRenderExpressions
+        useRenderExpressions: exportWithRenderExpressions,
+        includePolicySummary: exportWithPolicySummary
       });
     } catch (error) {
       toaster.error({
@@ -3307,7 +3344,7 @@ export default function GradebookTable() {
       URL.revokeObjectURL(url);
       a.remove();
     }, 0);
-  }, [courseController, exportWithRenderExpressions, gradebookController]);
+  }, [courseController, exportWithRenderExpressions, exportWithPolicySummary, gradebookController]);
 
   // Expand all groups
   const expandAll = useCallback(() => {
@@ -3625,12 +3662,16 @@ export default function GradebookTable() {
                   let good = 0;
                   for (const c of fullMemberColumns) {
                     const g = gradebookController.getGradebookColumnStudent(c.id, row.id);
+                    if (g?.is_excused) continue;
                     const s = g?.score_override ?? g?.score ?? null;
                     if (s == null) continue;
                     const scale = scaleForColumn(c);
                     if (scale && scale.entries.length > 0) {
-                      const top = [...scale.entries].sort((a, b) => b.value - a.value)[0];
-                      if (s >= top.value) good++;
+                      const entry = resolveScaleEntry(scale, s);
+                      const goodEntry =
+                        scale.entries.find((e) => e.tone === "success") ??
+                        [...scale.entries].sort((a, b) => b.value - a.value)[0];
+                      if (entry && entry.value === goodEntry.value) good++;
                     }
                   }
                   return good;
@@ -5095,6 +5136,14 @@ export default function GradebookTable() {
                       >
                         Use render expressions in CSV
                       </Checkbox>
+                      {gradingPolicy && (
+                        <Checkbox
+                          checked={exportWithPolicySummary}
+                          onCheckedChange={(details) => setExportWithPolicySummary(details.checked === true)}
+                        >
+                          Include grading policy summary
+                        </Checkbox>
+                      )}
                       <Button
                         size="sm"
                         variant="subtle"

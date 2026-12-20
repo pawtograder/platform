@@ -1,11 +1,20 @@
 import { isArray, isDenseMatrix, Matrix } from "mathjs";
 
-export const COMMON_CONTEXT_FUNCTIONS = ["mean", "countif", "sum", "drop_lowest"] as const;
+export const COMMON_CONTEXT_FUNCTIONS = ["mean", "countif", "sum", "drop_lowest", "grading_policy"] as const;
+
+export const VALID_GRADING_POLICY_MODES = [
+  "earned",
+  "highest_reachable",
+  "without_bonuses",
+  "base_highest_reachable",
+  "earned_pre_cap"
+] as const;
 
 export type GradebookExpressionValue = {
   score: number | null;
   score_override: number | null;
   is_missing?: boolean | null;
+  is_closed?: boolean | null;
   is_droppable: boolean;
   is_excused: boolean;
   max_score: number;
@@ -17,6 +26,8 @@ export type ExpressionContextForCommonFunctions = {
   student_id: string;
   class_id: number;
   is_private_calculation: boolean;
+  /** Optional evaluator hook wired by runtimes that load `gradebooks.grading_policy`. */
+  evaluateGradingPolicy?: (mode: string) => number | undefined;
   scope?: {
     setTag?: (key: string, value: unknown) => void;
     addBreadcrumb?: (payload: { message: string; level: string }) => void;
@@ -337,10 +348,15 @@ export function addCommonExpressionFunctions(
       throw new Error("Drop_lowest called with non-matrix value");
     }
 
-    const validEntries = value.filter((v) => (v.max_score ?? 0) > 0 && v.score !== null);
+    // Preserve existing behavior for open missing cells (ignored until scored), while treating
+    // closed blank cells (`is_closed && is_missing && !is_excused`) as 0 so `drop_lowest` agrees
+    // with `mean` once `is_locked` or `closes_at` closes a column.
+    const isIncluded = (v: GradebookExpressionValue) =>
+      (v.max_score ?? 0) > 0 && !v.is_excused && (v.score !== null || (Boolean(v.is_closed) && Boolean(v.is_missing)));
+    const validEntries = value.filter(isIncluded);
     const sorted = [...validEntries].sort((a, b) => {
-      const aScore = a.score ?? 0;
-      const bScore = b.score ?? 0;
+      const aScore = a.is_missing && a.score === null ? 0 : (a.score ?? 0);
+      const bScore = b.is_missing && b.score === null ? 0 : (b.score ?? 0);
       const aMaxScore = a.max_score ?? 1;
       const bMaxScore = b.max_score ?? 1;
       const aRatio = aMaxScore > 0 ? aScore / aMaxScore : 0;
@@ -359,11 +375,64 @@ export function addCommonExpressionFunctions(
 
     const ret: GradebookExpressionValue[] = [];
     for (const v of value) {
-      if (!toDrop.has(v) && (v.max_score ?? 0) > 0 && v.score !== null) {
+      if (!toDrop.has(v) && isIncluded(v)) {
         ret.push(v);
       }
     }
     return ret;
+  }) as (...args: never[]) => unknown;
+
+  imports["is_scored"] = ((value: unknown) => {
+    if (isGradebookExpressionValue(value)) {
+      return value.score !== null && value.score !== undefined && !value.is_missing;
+    }
+    return typeof value === "number" && Number.isFinite(value);
+  }) as (...args: never[]) => unknown;
+
+  imports["is_missing"] = ((value: unknown) => {
+    if (isGradebookExpressionValue(value)) {
+      return Boolean(value.is_missing);
+    }
+    return false;
+  }) as (...args: never[]) => unknown;
+
+  imports["is_closed"] = ((value: unknown) => {
+    if (isGradebookExpressionValue(value)) {
+      return Boolean(value.is_closed);
+    }
+    return false;
+  }) as (...args: never[]) => unknown;
+
+  imports["is_open"] = ((value: unknown) => {
+    if (isGradebookExpressionValue(value)) {
+      return (
+        !value.is_closed &&
+        !value.is_missing &&
+        !value.is_excused &&
+        (value.score === null || value.score === undefined)
+      );
+    }
+    return false;
+  }) as (...args: never[]) => unknown;
+
+  imports["is_excused"] = ((value: unknown) => {
+    if (isGradebookExpressionValue(value)) {
+      return Boolean(value.is_excused);
+    }
+    return false;
+  }) as (...args: never[]) => unknown;
+
+  imports["grading_policy"] = ((context: ExpressionContextForCommonFunctions, modeArg?: unknown) => {
+    const mode = modeArg === undefined || modeArg === null ? "earned" : String(modeArg);
+    if (!(VALID_GRADING_POLICY_MODES as readonly string[]).includes(mode)) {
+      throw new Error(
+        `Invalid grading_policy() mode "${mode}". Expected one of: ${VALID_GRADING_POLICY_MODES.join(", ")}.`
+      );
+    }
+    if (!context.evaluateGradingPolicy) {
+      return undefined;
+    }
+    return context.evaluateGradingPolicy(mode);
   }) as (...args: never[]) => unknown;
 
   imports["case_when"] = ((conditions: Matrix<unknown>) => {

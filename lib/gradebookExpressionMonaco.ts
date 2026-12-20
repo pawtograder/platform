@@ -137,6 +137,43 @@ export const GRADEBOOK_BUILTIN_FUNCTIONS: GradebookBuiltinFunction[] = [
     description:
       "First row whose condition is truthy wins; each row is [condition, result]. Example: case_when([largerEq(T, 90), 10; true, 0])",
     insertText: "case_when([\n  ${1:largerEq(T, 90)}, ${2:10};\n  true, ${3:0}\n])"
+  },
+  {
+    name: "grading_policy",
+    signature: "grading_policy(mode?)",
+    description:
+      'Evaluates the gradebook\'s grading policy ladder and returns a numeric grade rank. Modes: "earned" (default), "highest_reachable", "without_bonuses", "earned_pre_cap". Pair with render expression grading_policy_label(score).',
+    insertText: 'grading_policy("${1:earned}")'
+  },
+  {
+    name: "is_scored",
+    signature: "is_scored(value)",
+    description: "True when a gradebook cell has a non-missing numeric score (distinguishes real 0 from open blank).",
+    insertText: "is_scored(${1:x})"
+  },
+  {
+    name: "is_missing",
+    signature: "is_missing(value)",
+    description: "True when a gradebook cell is missing (marked missing, or blank after is_locked / closes_at).",
+    insertText: "is_missing(${1:x})"
+  },
+  {
+    name: "is_closed",
+    signature: "is_closed(value)",
+    description: "True when the column is closed (is_locked is true or closes_at has passed).",
+    insertText: "is_closed(${1:x})"
+  },
+  {
+    name: "is_open",
+    signature: "is_open(value)",
+    description: "True when a gradebook cell is still open and blank (upcoming, not closed, missing, or excused).",
+    insertText: "is_open(${1:x})"
+  },
+  {
+    name: "is_excused",
+    signature: "is_excused(value)",
+    description: "True when a gradebook cell is marked excused.",
+    insertText: "is_excused(${1:x})"
   }
 ];
 

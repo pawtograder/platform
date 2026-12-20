@@ -27,7 +27,15 @@ import { Database } from "@/utils/supabase/SupabaseTypes";
 // Types are imported statically for type checking, but actual library is loaded dynamically
 import type { ConstantNode, FunctionNode, MathNode, Matrix } from "mathjs";
 import { minimatch } from "minimatch";
-import { parseGradingPolicy, type GradebookGradingPolicyV1 } from "@/lib/gradebookGradingPolicy";
+import {
+  collectGradingPolicyPatterns,
+  compileGradingPolicy,
+  expandSlugPatterns,
+  parseGradingPolicy,
+  policyNumericRankToGrade,
+  type GradebookGradingPolicyV1
+} from "@/lib/gradebookGradingPolicy";
+import { VALID_GRADING_POLICY_MODES } from "@/supabase/functions/gradebook-column-recalculate/expression/commonMathFunctions";
 import {
   filterGradebookColumnsForStudentView,
   filterGradebookEntriesForCaller,
@@ -1719,6 +1727,14 @@ export class GradebookController {
     return (rows.find((r) => r.id === this.gradebook_id) ?? rows[0])?.grading_policy ?? null;
   }
 
+  /** Parsed `gradebooks.grading_policy`, or null when unset or invalid. */
+  public get gradingPolicy(): GradebookGradingPolicyV1 | null {
+    const raw = this.gradingPolicyRaw;
+    if (raw === null || raw === undefined) return null;
+    const parsed = parseGradingPolicy(raw);
+    return parsed.ok ? parsed.value : null;
+  }
+
   /**
    * Replace `gradebooks.grading_policy` (null clears it). The policy is validated first, so an
    * invalid ladder never reaches the database. Writing needs manage_gradebook: RLS refuses
@@ -1727,7 +1743,30 @@ export class GradebookController {
   public async updateGradingPolicy(policy: GradebookGradingPolicyV1 | null): Promise<void> {
     const parsed = parseGradingPolicy(policy);
     if (!parsed.ok) throw new Error(`Invalid grading policy: ${parsed.error}`);
-    await this.gradebook_row.update(this.gradebook_id, { grading_policy: (policy ?? null) as Json | null });
+    const nextPolicy = parsed.value;
+    // Validate and refresh stored dependencies for any column calling `grading_policy(...)`
+    // so changing or clearing the policy cannot introduce a cycle or leave stale DB deps.
+    const policyExprCols = this.gradebook_columns.rows.filter(
+      (c) => c.score_expression && /\bgrading_policy\s*\(/.test(c.score_expression)
+    );
+    const depUpdates: Array<{ id: number; dependencies: Json }> = [];
+    for (const col of policyExprCols) {
+      let extracted: Record<string, number[]> | null;
+      try {
+        extracted = this.extractAndValidateDependencies(col.score_expression!, col.id, nextPolicy);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(`Grading policy conflicts with column "${col.slug}": ${msg}`);
+      }
+      const nextDeps = (extracted ?? {}) as Json;
+      if (JSON.stringify(nextDeps) !== JSON.stringify(col.dependencies ?? {})) {
+        depUpdates.push({ id: col.id, dependencies: nextDeps });
+      }
+    }
+    await this.gradebook_row.update(this.gradebook_id, { grading_policy: (nextPolicy ?? null) as Json | null });
+    for (const upd of depUpdates) {
+      await this.gradebook_columns.update(upd.id, { dependencies: upd.dependencies });
+    }
   }
 
   // Removed old subscription methods - use TableController directly
@@ -1948,6 +1987,10 @@ export class GradebookController {
         }
         return "Error";
       };
+      imports["grading_policy_label"] = (score: number | undefined) => {
+        if (score === undefined) return "(N/A)";
+        return policyNumericRankToGrade(this.gradingPolicy, score);
+      };
       const checkBreakpoints = [
         { score: 90, mark: "✔️+" },
         { score: 80, mark: "✔️" },
@@ -1976,7 +2019,11 @@ export class GradebookController {
     return this._sharedMath;
   }
 
-  public extractAndValidateDependencies(expr: string, column_id: number) {
+  public extractAndValidateDependencies(
+    expr: string,
+    column_id: number,
+    policyOverride?: GradebookGradingPolicyV1 | null
+  ) {
     const math = this._getSharedMath();
     const exprNode = math.parse(expr);
     const dependencies: Record<string, Set<number>> = {};
@@ -1987,7 +2034,52 @@ export class GradebookController {
     };
     exprNode.traverse((node: MathNode) => {
       if (node.type === "FunctionNode") {
-        const functionName = (node as FunctionNode).fn.name;
+        const fnNode = node as FunctionNode;
+        const functionName = fnNode.fn.name;
+        if (functionName === "grading_policy") {
+          if (fnNode.args.length > 1) {
+            errors.push("grading_policy() accepts at most one optional mode argument");
+            return;
+          }
+          if (fnNode.args.length === 1) {
+            const arg0 = fnNode.args[0];
+            const modeVal = arg0?.type === "ConstantNode" ? (arg0 as ConstantNode).value : undefined;
+            if (typeof modeVal !== "string" || !(VALID_GRADING_POLICY_MODES as readonly string[]).includes(modeVal)) {
+              errors.push(`grading_policy() mode must be one of: ${VALID_GRADING_POLICY_MODES.join(", ")}`);
+              return;
+            }
+          }
+          const policy = policyOverride !== undefined ? policyOverride : this.gradingPolicy;
+          if (!policy) {
+            errors.push("grading_policy() requires a grading policy to be configured on this gradebook");
+            return;
+          }
+          const allCols = this.gradebook_columns.rows;
+          const patterns = collectGradingPolicyPatterns(policy);
+          const matchedSlugs = new Set(
+            expandSlugPatterns(
+              patterns,
+              allCols.map((c) => c.slug)
+            ).slugs
+          );
+          for (const topic of this.gradebook_topics.rows) {
+            if (topic.standing_column_id != null) {
+              const standing = allCols.find((c) => c.id === topic.standing_column_id);
+              if (standing && matchedSlugs.has(standing.slug)) {
+                for (const col of allCols) {
+                  if (col.topic_id === topic.id) matchedSlugs.add(col.slug);
+                }
+              }
+            }
+          }
+          if (!("gradebook_columns" in dependencies)) {
+            dependencies["gradebook_columns"] = new Set();
+          }
+          for (const col of allCols) {
+            if (matchedSlugs.has(col.slug)) dependencies["gradebook_columns"].add(col.id);
+          }
+          return;
+        }
         if (functionName in availableDependencies) {
           const args = (node as FunctionNode).args;
           const argType = args[0].type;
@@ -2141,8 +2233,12 @@ export class GradebookController {
   ): Promise<void> {
     return this.table.updateGradebookEntry(gcs_id, updates);
   }
-  async exportGradebook(courseController: CourseController, options?: { useRenderExpressions?: boolean }) {
+  async exportGradebook(
+    courseController: CourseController,
+    options?: { useRenderExpressions?: boolean; includePolicySummary?: boolean }
+  ) {
     const useRenderExpressions = options?.useRenderExpressions ?? false;
+    const includePolicySummary = Boolean(options?.includePolicySummary);
     // Staff pages get no SSR prefetch, and the gradebook table loads class sections through its own
     // query, so these controllers can be created by this very call. Reading list() before they are
     // ready returns no rows, which exported an empty section for every student (#1465).
@@ -2166,8 +2262,40 @@ export class GradebookController {
       tagNamesByProfile.set(tag.profile_id, names);
     }
 
+    const activePolicy = includePolicySummary ? this.gradingPolicy : null;
+    const topics = activePolicy ? this.gradebook_topics.rows : [];
+    const compiledPolicy = activePolicy
+      ? compileGradingPolicy(
+          activePolicy,
+          columns.map((c) => ({
+            id: c.id,
+            slug: c.slug,
+            name: c.name,
+            max_score: c.max_score,
+            is_locked: c.is_locked,
+            closes_at: c.closes_at,
+            optional_for_completeness: c.optional_for_completeness,
+            topic_id: c.topic_id,
+            attempt_number: c.attempt_number,
+            scale: c.scale
+          })),
+          undefined,
+          topics
+        )
+      : null;
+    const exportNow = new Date();
+
     const result = [];
-    result.push(["Name", "Email", "SID", "Class Section", "Lab Section", "Tags", ...columns.map((col) => col.name)]);
+    result.push([
+      "Name",
+      "Email",
+      "SID",
+      "Class Section",
+      "Lab Section",
+      "Tags",
+      ...columns.map((col) => col.name),
+      ...(compiledPolicy ? ["Policy Earned", "Policy Highest Reachable", "Policy Without Bonuses", "Policy Flags"] : [])
+    ]);
     roster.forEach((student) => {
       if (student.disabled) return; //Skip dropped students
       const studentGradebookController = this.getStudentGradebookController(student.private_profile_id);
@@ -2195,6 +2323,38 @@ export class GradebookController {
         }
         return String(rendered);
       });
+
+      const policyCols: string[] = [];
+      if (compiledPolicy) {
+        const studentVals: Record<
+          string,
+          { score: number | null; score_override?: number | null; is_missing?: boolean; is_excused?: boolean }
+        > = {};
+        for (const col of columns) {
+          const entry = studentGradebookController.getGradesForStudent(col.id);
+          if (entry) {
+            studentVals[col.slug] = {
+              score: entry.score_override ?? entry.score ?? null,
+              score_override: entry.score_override ?? null,
+              is_missing: Boolean(entry.is_missing),
+              is_excused: Boolean(entry.is_excused)
+            };
+          }
+        }
+        const ev = compiledPolicy(studentVals, { now: exportNow, topics });
+        const flags: string[] = [];
+        if (ev.triageFlags.topUnreachable) flags.push("top_unreachable");
+        if (ev.triageFlags.bonusDependent) flags.push("bonus_dependent");
+        if (ev.triageFlags.capped) flags.push("capped");
+        if (ev.triageFlags.bonusMissed) flags.push("bonus_missed");
+        if (ev.triageFlags.hasMissingClosed) flags.push("missing_work");
+        if (ev.triageFlags.rescueEligible) flags.push("rescue_eligible");
+        if (ev.triageFlags.hasUnmet) flags.push("has_unmet");
+        if (ev.triageFlags.needsFollowup) flags.push("needs_followup");
+        if (ev.triageFlags.hasIndeterminate) flags.push("indeterminate");
+        policyCols.push(ev.earnedGrade, ev.headlineGrade, ev.baseHeadlineGrade, flags.join("; "));
+      }
+
       const row = [
         userProfile.data.name ?? "Unknown",
         student.users.email ?? "Unknown",
@@ -2202,7 +2362,8 @@ export class GradebookController {
         classSectionName,
         labSectionName,
         tagNames,
-        ...gradesForStudent
+        ...gradesForStudent,
+        ...policyCols
       ];
       result.push(row);
     });

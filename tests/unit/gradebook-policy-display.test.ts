@@ -65,6 +65,34 @@ describe("summarizeStatusCounts", () => {
     const summary = summarizeStatusCounts([2, 2, 1, null].map((score) => ({ scale: WALK, score })));
     expect(summary?.text).toBe("2 Verified · 1 Needs follow-up · 1 upcoming");
   });
+
+  test("excludes excused items and distinguishes closed/missing blanks from upcoming", () => {
+    // Single closed blank -> Missing (danger), single excused -> null
+    expect(summarizeStatusCounts([{ scale: MET, score: null, is_closed: true }])).toMatchObject({
+      text: "Missing",
+      tone: "danger"
+    });
+    expect(summarizeStatusCounts([{ scale: MET, score: null, is_excused: true }])).toBeNull();
+
+    // Mixed binary group: 2 Met, 1 missing (closed), 1 excused (excluded from total)
+    const binary = summarizeStatusCounts([
+      { scale: MET, score: 1 },
+      { scale: MET, score: 1 },
+      { scale: MET, score: null, is_closed: true },
+      { scale: MET, score: null, is_excused: true }
+    ]);
+    expect(binary).toMatchObject({ text: "2/3 Met", tone: "danger", graded: 2, total: 3 });
+
+    // Multi-level group distinguishes missing vs upcoming and excludes excused
+    const multi = summarizeStatusCounts([
+      { scale: WALK, score: 2 },
+      { scale: WALK, score: null, is_missing: true },
+      { scale: WALK, score: null, is_closed: false },
+      { scale: WALK, score: null, is_excused: true }
+    ]);
+    expect(multi?.text).toBe("1 Verified · 1 missing · 1 upcoming");
+    expect(multi?.tone).toBe("danger");
+  });
 });
 
 describe("distributionText", () => {

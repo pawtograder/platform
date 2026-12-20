@@ -1,9 +1,10 @@
 "use client";
 
-import type { GradebookController } from "@/hooks/useGradebook";
+import { useGradebookTopics, type GradebookController } from "@/hooks/useGradebook";
 import { usePolicyBindingNow } from "@/hooks/useStudentGradebookValues";
 import {
   compileGradingPolicy,
+  isColumnClosed,
   resolveScaleEntry,
   type GradebookColumnScaleV1,
   type GradebookGradingPolicyV1
@@ -34,6 +35,7 @@ export function staffStudentValues(controller: GradebookController, studentId: s
       grade.gradebook_column_id,
       {
         score: grade.score_override ?? grade.score ?? null,
+        score_override: grade.score_override ?? null,
         is_missing: grade.is_missing,
         is_excused: grade.is_excused
       }
@@ -74,22 +76,38 @@ export function useStudentTriage({
   epoch: number;
   enabled: boolean;
 }): Map<string, StudentTriage> {
-  const bindingNow = usePolicyBindingNow(policy, enabled);
+  const topics = useGradebookTopics();
+  const bindingNow = usePolicyBindingNow(policy, enabled, columns);
   const evaluateRoster = useMemo(() => {
     const cache = new Map<string, { values: Map<number, StudentCellValue>; triage: StudentTriage }>();
     const policyColumns = columns
       .filter((column) => column.slug)
       .map((column) => ({ ...column, scale: scales.get(column.id) }));
     const parsedScales = new Map(policyColumns.map((column) => [column.slug, column.scale ?? null]));
-    const evaluate = policy ? compileGradingPolicy(policy, policyColumns, parsedScales) : null;
-    const bindingDates =
-      policy?.shared_retake_budgets?.flatMap((budget) =>
+    const evaluate = policy ? compileGradingPolicy(policy, policyColumns, parsedScales, topics) : null;
+    // Track which columns are topic attempts (excluded from closed-blank Missing Work) and which
+    // attempts belong to a topic with a standing column (triage reads the standing, not superseded attempts).
+    const attemptColumnIds = new Set<number>();
+    const supersededAttemptColumnIds = new Set<number>();
+    const standingTopicIds = new Set(topics.filter((t) => t.standing_column_id != null).map((t) => t.id));
+    const standingColumnIds = new Set(topics.map((t) => t.standing_column_id).filter((id): id is number => id != null));
+    for (const column of columns) {
+      if (column.topic_id != null && !standingColumnIds.has(column.id)) {
+        attemptColumnIds.add(column.id);
+        if (standingTopicIds.has(column.topic_id)) supersededAttemptColumnIds.add(column.id);
+      }
+    }
+    const deadlineDates = [
+      ...(policy?.shared_retake_budgets?.flatMap((budget) =>
         budget.binding_from ? [Date.parse(budget.binding_from)] : []
-      ) ?? [];
+      ) ?? []),
+      ...columns.flatMap((c) => (c.closes_at ? [Date.parse(c.closes_at)] : []))
+    ].filter(Number.isFinite);
     let bindingCount = 0;
     return (ids: string[], now: Date) => {
       const result = new Map<string, StudentTriage>();
-      const currentBindingCount = bindingDates.filter((date) => date <= now.getTime()).length;
+      const nowMs = now.getTime();
+      const currentBindingCount = deadlineDates.filter((date) => date <= nowMs).length;
       if (currentBindingCount !== bindingCount) cache.clear();
       bindingCount = currentBindingCount;
       for (const sid of ids) {
@@ -102,7 +120,7 @@ export function useStudentTriage({
         const evaluation =
           evaluate?.(
             policyValuesFrom(columns, (id) => values.get(id)),
-            { now }
+            { now, topics }
           ) ?? null;
         let scaledDanger = false;
         let scaledWarning = false;
@@ -112,10 +130,15 @@ export function useStudentTriage({
           const value = values.get(column.id);
           if (column.slug && value) valuesBySlug.set(column.slug, value);
           if (value?.is_excused) continue;
-          if (value?.is_missing || (column.is_locked && value?.score == null)) {
+          const closedBlank = isColumnClosed(column, nowMs) && value?.score == null;
+          if (
+            value?.is_missing ||
+            (closedBlank && !column.optional_for_completeness && !attemptColumnIds.has(column.id))
+          ) {
             missing = true;
             continue;
           }
+          if (supersededAttemptColumnIds.has(column.id)) continue;
           const tone = resolveScaleEntry(scales.get(column.id), value?.score ?? null)?.tone;
           if (tone === "danger") scaledDanger = true;
           if (tone === "warning") scaledWarning = true;
@@ -129,7 +152,7 @@ export function useStudentTriage({
       }
       return result;
     };
-  }, [controller, columns, policy, scales]);
+  }, [controller, columns, policy, scales, topics]);
   return useMemo(
     () => evaluateRoster(enabled ? studentIds : [], bindingNow),
     // The epoch invalidates the result when the mutable controller receives new grades.

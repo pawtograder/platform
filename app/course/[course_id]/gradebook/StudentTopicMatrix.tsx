@@ -3,7 +3,7 @@
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { TonePill } from "@/components/gradebook/TonePill";
 import { useGradebookWhatIf } from "@/hooks/useGradebookWhatIf";
-import { resolveScaleEntry } from "@/lib/gradebookGradingPolicy";
+import { columnScaleOrNull, isColumnClosed, resolveScaleEntry } from "@/lib/gradebookGradingPolicy";
 import {
   entryGlyph,
   isDiscreteScale,
@@ -16,7 +16,7 @@ import {
 } from "@/lib/gradebookPolicyDisplay";
 import type { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
 import { Box, chakra, Heading, HStack, Input, Table, Text } from "@chakra-ui/react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { StudentColumnValue } from "./studentColumnValue";
 import { useStudentGradebook } from "./studentGradebookContext";
 
@@ -38,10 +38,12 @@ function MatrixCell({
   const whatIf = useGradebookWhatIf();
   const [editingNumeric, setEditingNumeric] = useState(false);
   const [draft, setDraft] = useState("");
+  const triggerButtonRef = useRef<HTMLButtonElement | null>(null);
   const scale = scaleForColumn(column);
+  const storedScale = columnScaleOrNull(column.scale);
   const v = valueOf(column.id);
   const entry = resolveScaleEntry(scale, v.score);
-  const isClosedMissing = v.score === null && !v.is_excused && (v.is_missing || column.is_locked);
+  const isClosedMissing = v.score === null && !v.is_excused && (v.is_missing || isColumnClosed(column));
   const tone = entry?.tone ?? (isClosedMissing ? "danger" : "neutral");
   const showMax = column.show_max_score !== false && column.max_score != null;
   const numericLabel = v.score !== null ? (showMax ? `${v.score}/${column.max_score}` : String(v.score)) : null;
@@ -51,7 +53,7 @@ function MatrixCell({
     entry?.label ??
     (v.score === null ? (v.is_excused ? "Excused" : isClosedMissing ? "Missing" : "Upcoming") : numericLabel!);
   const baseEditable = whatIfEnabled && !hasColumnDependencies(column) && !v.isOverridden && !v.is_excused;
-  const discrete = isDiscreteScale(scale, column.max_score);
+  const discrete = isDiscreteScale(storedScale, column.max_score);
   const editableDiscrete = baseEditable && discrete;
   const editableNumeric = baseEditable && !discrete;
   const palette = TONE_PALETTE[tone];
@@ -101,9 +103,11 @@ function MatrixCell({
               if (e.key === "Enter") {
                 e.preventDefault();
                 commit(draft);
+                requestAnimationFrame(() => triggerButtonRef.current?.focus());
               } else if (e.key === "Escape") {
                 e.preventDefault();
                 setEditingNumeric(false);
+                requestAnimationFrame(() => triggerButtonRef.current?.focus());
               }
             }}
           />
@@ -113,6 +117,7 @@ function MatrixCell({
     return (
       <ReportBlock>
         <chakra.button
+          ref={triggerButtonRef}
           type="button"
           cursor="pointer"
           borderWidth="1px"
@@ -179,7 +184,16 @@ function StandingCell({ standing, attempts }: { standing: GradebookColumn | null
   const { valueOf } = useStudentGradebook();
   if (standing) return <StudentColumnValue column={standing} />;
   const summary = summarizeStatusCounts(
-    attempts.map((c) => ({ scale: scaleForColumn(c), score: valueOf(c.id).score }))
+    attempts.map((c) => {
+      const val = valueOf(c.id);
+      return {
+        scale: scaleForColumn(c),
+        score: val.score,
+        is_excused: val.is_excused,
+        is_missing: val.is_missing,
+        is_closed: isColumnClosed(c)
+      };
+    })
   );
   if (!summary) return null;
   return (

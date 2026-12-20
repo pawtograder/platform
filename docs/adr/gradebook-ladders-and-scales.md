@@ -69,10 +69,12 @@ worst case preserves Attempt 1 and whose best case rises to 100%.
 `version = 1` and an array (`entries` or `tiers`). `parseColumnScale` and `parseGradingPolicy` in
 `lib/gradebookGradingPolicy.ts` validate the rest with zod, including references between parts: a
 cap's `max_grade` must be a tier, a budget id must exist, and a dimension bonus must name a
-dimension some requirement uses. A version 2 can add fields without a migration.
+dimension some requirement uses. Additive optional fields within `version: 1` require no migration;
+bumping the schema envelope to `version: 2` requires a migration that updates the CHECK constraint.
 
-**The solver is pure and never writes a grade.** `evaluateGradingPolicy(policy, columns, values)`
-classifies each item from the column's new `is_locked` flag and the student's value:
+**The solver is pure, and courses can optionally wire it into their grade of record and exports.**
+`evaluateGradingPolicy(policy, columns, values, options)` classifies each item from the column's
+closed state (`is_locked || (closes_at !== null && now >= closes_at)`) and the student's value:
 
 | State      | Rule                                        | Best case                    | Worst case    |
 | ---------- | ------------------------------------------- | ---------------------------- | ------------- |
@@ -82,12 +84,25 @@ classifies each item from the column's new `is_locked` flag and the student's va
 | missing    | `is_missing`, or no score and column closed | zero, or fail                | zero, or fail |
 
 Each tier is then locked in (met at the worst case), reachable, reachable only through a modifier,
-or unreachable because of a cap, a requirement, or the retake budget. Each tier carries
+indeterminate (when hidden/unavailable evidence or continuous sampling cannot settle it), or
+unreachable because of a cap, a requirement, or the retake budget. Each tier carries
 prescriptions with a tone, such as "Pairing: need 99% on the 1 remaining item (for 70%)". Averages
 find the smallest whole percent that reaches the target by binary search over 0 to 100, and a
 maximum below its target is floored to one decimal, so a maximum of 69.75% shows as 69.7% and
-never as "max 70% (need 70%)". The course's computed columns remain the grade of record. The
-solver explains them and does not replace them.
+never as "max 70% (need 70%)".
+
+To keep a single source of truth between the ladder students see and exported grades of record:
+
+- A calculated column may call `grading_policy(mode?)` (default `"earned"`; also
+  `"highest_reachable"`, `"without_bonuses"`, `"base_highest_reachable"`, `"earned_pre_cap"`),
+  returning the canonical numeric grade rank (`F=0..A=11, A+=12` for standard letter ladders,
+  `0..N` for custom ladders) and rendered via explicit `render_expression: grading_policy_label(score)`
+  (auto-filled in the column dialog when `grading_policy(` is typed). Policy-referenced columns and
+  topic attempts are automatically wired into the dependency graph and topological sort.
+- Both UI CSV export (**Include grading policy summary**) and CLI export
+  (`pawtograder gradebook export --include-policy`) can append `Policy Earned`,
+  `Policy Highest Reachable`, `Policy Without Bonuses`, and `Policy Flags` directly alongside the
+  exported columns without requiring a separate manually-maintained letter column.
 
 The solver returns three grades. `headlineGrade` uses the earned modifiers, plus the available
 ones under `assume_available`. `baseHeadlineGrade` uses no lifting modifier at all. `earnedGrade` is
@@ -123,6 +138,37 @@ the group's own gradebook, the same form as `group_id` and a topic's standing co
 column clears only `summary_column_id`.
 
 **`pin_order` marks the columns a summary view shows first.** It is display only.
+
+### December 2026 Amendment (Scheduled close dates, attempt-derived standings, attempt budgets)
+
+Mapping CS 2000 Spring 2027 (13 skills × 4 window attempts + 1 finals re-attempt budgeted to 2
+skills, staggered close dates, 33 classes, 7 practice labs, and no manual locking or absence entry)
+added three backwards-compatible refinements:
+
+1. **Columns close on a date (`gradebook_columns.closes_at timestamptz`).** A column is closed when
+   `is_locked` is true or `now >= closes_at`. Closed blank cells read as missing (`0`,
+   `is_missing: true`, `is_closed: true`) in both the solver and the expression worker (and
+   `drop_lowest` treats closed-blank cells as `0` like `mean`, while preserving existing behavior
+   for open missing cells). Null-safe expression predicates (`is_scored`, `is_missing`, `is_closed`,
+   `is_open`, `is_excused`) let computed bump columns distinguish missed closed classes from open
+   upcoming ones without recording absences. An internal `public.gradebook_column_close_queue`
+   table with covering index `idx_gradebook_column_close_queue_due_covering` is drained by
+   `enqueue_due_closed_gradebook_columns()` inside the existing 1-minute `pg_cron` gradebook worker
+   so dependent columns recalculate automatically when `closes_at` passes without writing audit
+   noise to `gradebook_columns`. Closed blanks in topic attempt columns or
+   `optional_for_completeness` columns do not trigger _Missing work_ triage.
+2. **Topic standing (`standing_rule: "best"`) derives solver state from its attempts.** Each attempt
+   is `taken` (has score), `available` (open and blank), or `not_taken` (closed and blank). The
+   standing's worst case is the best taken attempt (or `0` if none); its best case is full marks
+   while any attempt is available (charging a budget only when all remaining available attempts are
+   budgeted); and it is missing only when no attempt was taken and none remains available. Locking
+   or closing the standing column closes all of its attempts; a manual `score_override` on the
+   standing overrides derived attempts. Triage inspects the standing rather than superseded attempts.
+3. **Retake budgets over attempt columns.** When every column matched by `budget.target_slugs` is a
+   topic attempt column (e.g. `final-skill-*`), attempts already taken consume 1 of `max_upgrades`,
+   available targets relied on by the best case consume 1, free open window attempts are always used
+   before budgeted attempts, and `binding_from` is ignored. Budgets over plain columns keep their
+   original semantics.
 
 **Writes follow `manage_gradebook` and broadcast live.** The new `gradebook_columns` fields fall
 under the existing "Gradebook managers can edit columns" policy. The two group fields join `name` in
@@ -176,18 +222,23 @@ cross-check of every tier against the prototype found two differences, both on p
 
 - No existing gradebook changes. Every new column is NULL or false, which is today's behavior,
   until an instructor sets it.
-- A gradebook can have a ladder that disagrees with its own computed letter column. The solver
-  does not check them against each other. The instructor view should show both.
-- `is_locked` is set by hand. Nothing closes a column when its assignment's due date passes.
-- The CS 2000 template is one ladder for both phases. The retake budget's `binding_from` date, not
-  a second policy, makes Week 9 retakes unlimited.
+- Courses can either compute their final letter column via `grading_policy("earned")` +
+  `grading_policy_label(score)` (single source of truth), export policy columns directly, or keep a
+  separate computed letter column alongside the ladder.
+- Columns close automatically at `closes_at` (or manually via `is_locked`); when neither is set,
+  blank cells stay open/upcoming as before.
+- The CS 2000 template is one ladder for both phases. Plain-column retake budgets use `binding_from`,
+  while attempt-column budgets (such as `final-skill-*`) limit taken + planned attempts directly.
 - High Distinction in CS 4130 is not a tier, because it gives the same letter as Distinction.
 
 ## Down path
 
 Run by hand in reverse order:
 
-1. `supabase/migrations/20261214130000_gradebook_config_audit.down.sql.txt` (drops the audit triggers, RPC, and table).
-2. `supabase/migrations/20261214120000_gradebook_ladders_and_scales.down.sql.txt` (drops the new columns and restores the table-level UPDATE grant on `gradebooks`).
+1. `supabase/migrations/20261220130100_gradebook_config_audit.down.sql.txt` (drops the gradebook
+   config audit triggers and history RPC; retains the shared `public.audit` table and records).
+2. `supabase/migrations/20261220130000_gradebook_ladders_and_scales.down.sql.txt` (drops the new
+   columns, close queue table/triggers/cron hook, and restores the table-level UPDATE grant on
+   `gradebooks`).
 
 Grades are never touched. Columns marked `optional_for_completeness` count as incomplete again at their next recalculation.

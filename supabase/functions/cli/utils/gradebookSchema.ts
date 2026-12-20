@@ -29,6 +29,8 @@ import {
   type GroupCollapsedMode
 } from "./gradebookPolicyValidation.ts";
 
+import type { GradebookGradingPolicyV1 } from "./gradebookPolicySolver.ts";
+
 export const GRADEBOOK_SCHEMA_VERSION = 1;
 
 /** Largest value of a Postgres `integer` column (gradebook_columns.attempt_number). */
@@ -61,6 +63,7 @@ export interface GradebookSchemaColumn {
   optional_for_completeness?: boolean;
   pin_order?: number | null;
   is_locked?: boolean;
+  closes_at?: string | null;
   /** Informational on export. On apply, assignment-backed columns never have score_expression overwritten or get deleted. */
   assignment_backed?: boolean;
 }
@@ -131,6 +134,7 @@ export interface CurrentGradebookState {
     optional_for_completeness?: boolean;
     pin_order?: number | null;
     is_locked?: boolean;
+    closes_at?: string | null;
     sort_order: number | null;
     group_id: number | null;
     topic_id: number | null;
@@ -324,6 +328,15 @@ export function validateGradebookSchema(raw: unknown): {
         errors.push(`${label}: pin_order must be a non-negative integer (at most ${PG_INT2_MAX}) or null`);
       } else {
         column.pin_order = c.pin_order;
+      }
+    }
+    if (c.closes_at === null) {
+      column.closes_at = null;
+    } else if (c.closes_at !== undefined) {
+      if (typeof c.closes_at !== "string" || !c.closes_at.trim() || !Number.isFinite(Date.parse(c.closes_at))) {
+        errors.push(`${label}: closes_at must be a valid ISO timestamp string or null`);
+      } else {
+        column.closes_at = c.closes_at.trim();
       }
     }
     if (c.scale === null) {
@@ -911,6 +924,17 @@ export function computeGradebookSchemaDiff(
       patch.is_locked = target.is_locked;
       changedFields.push("is_locked");
     }
+    if (target.closes_at !== undefined) {
+      const existingMs = existing.closes_at ? Date.parse(existing.closes_at) : null;
+      const targetMs = target.closes_at ? Date.parse(target.closes_at) : null;
+      const differs =
+        (existingMs === null) !== (targetMs === null) ||
+        (existingMs !== null && targetMs !== null && existingMs !== targetMs);
+      if (differs) {
+        patch.closes_at = target.closes_at;
+        changedFields.push("closes_at");
+      }
+    }
 
     if (changedFields.length > 0) {
       columnsToUpdate.push({
@@ -1165,7 +1189,15 @@ export type DependencyExtractor = (
   currentColumnId: number,
   columns: Array<{ id: number; slug: string; dependencies?: StoredDependencies | null }>,
   assignments: Array<{ id: number; slug: string | null }>,
-  expressionPrefix?: string | null
+  expressionPrefix?: string | null,
+  options?: {
+    gradingPolicy?: GradebookGradingPolicyV1 | null;
+    topics?: ReadonlyArray<{
+      standing_rule: string | null;
+      standing_column_slug: string;
+      attempt_slugs: string[];
+    }>;
+  }
 ) => {
   valid: boolean;
   dependencies: StoredDependencies | null;
@@ -1276,14 +1308,54 @@ export function preflightGradebookSchemaPlan(
   const desiredSlugById = new Map(desiredUniverse.map((c) => [c.id, c.slug]));
   const currentSlugById = new Map(currentUniverse.map((c) => [c.id, c.slug]));
 
+  const prunedTopicIds = new Set(
+    plan.topics_changes.filter((t) => t.action === "delete" && t.id !== undefined).map((t) => t.id as number)
+  );
+  const finalTopicsForPolicy = desiredTopicList(current, desired, (id) => prunedTopicIds.has(id))
+    .filter((t) => t.standing_column)
+    .map((t) => ({
+      standing_rule: t.standing_rule,
+      standing_column_slug: t.standing_column!,
+      attempt_slugs: t.attempts.map((a) => a.column)
+    }));
+  const rawPolicyForDeps =
+    desired.gradebook?.grading_policy !== undefined
+      ? desired.gradebook.grading_policy
+      : (current.gradebook.grading_policy ?? null);
+  const parsedPolicyForDeps = rawPolicyForDeps ? validateGradingPolicy(rawPolicyForDeps) : null;
+  const resolvedPolicyForDeps =
+    parsedPolicyForDeps?.valid && parsedPolicyForDeps.value
+      ? (parsedPolicyForDeps.value as unknown as GradebookGradingPolicyV1)
+      : null;
+
+  const currentTopicsForPolicy = current.topics
+    .filter((t) => t.standing_column_slug)
+    .map((t) => ({
+      standing_rule: t.standing_rule,
+      standing_column_slug: t.standing_column_slug!,
+      attempt_slugs: t.attempts.map((a) => a.column)
+    }));
+  const parsedCurrentPolicy = current.gradebook.grading_policy
+    ? validateGradingPolicy(current.gradebook.grading_policy)
+    : null;
+  const currentPolicyForDeps =
+    parsedCurrentPolicy?.valid && parsedCurrentPolicy.value
+      ? (parsedCurrentPolicy.value as unknown as GradebookGradingPolicyV1)
+      : null;
+
   const resolve = (
     expr: string,
     universe: Array<{ id: number; slug: string }>,
     slugById: Map<number, string>,
-    prefix: string | null
+    prefix: string | null,
+    policyForDeps: GradebookGradingPolicyV1 | null = resolvedPolicyForDeps,
+    topicsForPolicy: typeof finalTopicsForPolicy = finalTopicsForPolicy
   ): Resolution => {
     // currentColumnId -1: cycle detection happens below on the whole desired graph.
-    const res = tools.extractDependencies(expr, -1, universe, assignments, prefix);
+    const res = tools.extractDependencies(expr, -1, universe, assignments, prefix, {
+      gradingPolicy: policyForDeps,
+      topics: topicsForPolicy
+    });
     if (!res.valid) {
       return { ok: false, error: res.parseError ?? res.dependencyErrors.join("; "), deps: null };
     }
@@ -1301,9 +1373,6 @@ export function preflightGradebookSchemaPlan(
     };
   };
 
-  const prunedTopicIds = new Set(
-    plan.topics_changes.filter((t) => t.action === "delete" && t.id !== undefined).map((t) => t.id as number)
-  );
   const ruleManaged = ruleManagedStandingColumns(current, desired, (id) => prunedTopicIds.has(id));
 
   // Document validation sees only the listed topics. A topic kept because --prune is off still
@@ -1482,7 +1551,14 @@ export function preflightGradebookSchemaPlan(
           dependencyRefresh.push(col.slug);
         }
       } else {
-        const before = resolve(col.score_expression, currentUniverse, currentSlugById, currentPrefix);
+        const before = resolve(
+          col.score_expression,
+          currentUniverse,
+          currentSlugById,
+          currentPrefix,
+          currentPolicyForDeps,
+          currentTopicsForPolicy
+        );
         if (before.ok) {
           const prunedNeeded = storedIds
             .filter((id) => deletedIds.has(id))
@@ -1616,6 +1692,7 @@ export interface GradebookSchemaRpcPlan {
     optional_for_completeness: boolean;
     pin_order: number | null;
     is_locked: boolean;
+    closes_at: string | null;
     dependencies: SlugDependencies | null;
   }>;
   columns_update: Array<{
@@ -1635,6 +1712,7 @@ export interface GradebookSchemaRpcPlan {
         | "optional_for_completeness"
         | "pin_order"
         | "is_locked"
+        | "closes_at"
       >
     >;
     dependencies?: SlugDependencies | null;
@@ -1722,6 +1800,7 @@ export function buildGradebookSchemaRpcPlan(
       optional_for_completeness: c.optional_for_completeness ?? false,
       pin_order: c.pin_order ?? null,
       is_locked: c.is_locked ?? false,
+      closes_at: c.closes_at ?? null,
       dependencies: preflight.dependencies[c.slug] ?? null
     };
   });
@@ -1740,7 +1819,8 @@ export function buildGradebookSchemaRpcPlan(
       "scale",
       "optional_for_completeness",
       "pin_order",
-      "is_locked"
+      "is_locked",
+      "closes_at"
     ] as const) {
       if (upd.patch[field] !== undefined) (set as Record<string, unknown>)[field] = upd.patch[field];
     }

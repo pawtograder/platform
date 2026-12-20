@@ -1098,5 +1098,112 @@ describe("gradebookSchema", () => {
         { id: 1, slug: "assignment-hw1", set: {}, visibility: { released: false, instructor_only: true } }
       ]);
     });
+
+    it("validates, diffs, and plans closes_at on columns", () => {
+      const invalid = validateGradebookSchema({
+        schema_version: 1,
+        columns: [{ slug: "c-1", name: "C1", max_score: 100, closes_at: "not-a-date" }]
+      });
+      expect(invalid.valid).toBe(false);
+      expect(invalid.errors.join(" ")).toMatch(/closes_at/);
+
+      const current = makeCurrentState();
+      const timedState = {
+        ...current,
+        columns: current.columns.map((c, idx) => (idx === 0 ? { ...c, closes_at: "2027-02-18T23:59:59.000Z" } : c))
+      };
+      // Same instant with different timezone offset produces no diff
+      const sameInstantDoc: GradebookSchemaDocument = {
+        schema_version: 1,
+        columns: timedState.columns.map((c, idx) => ({
+          slug: c.slug,
+          name: c.name,
+          closes_at: idx === 0 ? "2027-02-18T18:59:59-05:00" : (c.closes_at ?? null)
+        }))
+      };
+      expect(computeGradebookSchemaDiff(timedState, sameInstantDoc).columns_to_update).toHaveLength(0);
+
+      // Updating closes_at and adding a new timed column flows through preflight and RPC plan
+      const updatedDoc: GradebookSchemaDocument = {
+        schema_version: 1,
+        columns: [
+          ...timedState.columns.map((c, idx) => ({
+            slug: c.slug,
+            name: c.name,
+            closes_at: idx === 0 ? "2027-03-01T00:00:00Z" : (c.closes_at ?? null)
+          })),
+          { slug: "new-timed", name: "New Timed", max_score: 10, closes_at: "2027-04-01T00:00:00Z" }
+        ]
+      };
+      const diff = computeGradebookSchemaDiff(timedState, updatedDoc);
+      expect(diff.columns_to_update).toHaveLength(1);
+      expect(diff.columns_to_update[0].changed_fields).toContain("closes_at");
+      const preflight = preflightGradebookSchemaPlan(timedState, updatedDoc, diff, tools);
+      expect(preflight.errors).toEqual([]);
+      const rpc = buildGradebookSchemaRpcPlan(timedState, updatedDoc, diff, preflight, 77);
+      expect(rpc.columns_update[0].set.closes_at).toBe("2027-03-01T00:00:00Z");
+      expect(rpc.columns_create.find((c) => c.slug === "new-timed")?.closes_at).toBe("2027-04-01T00:00:00Z");
+    });
+
+    it("Codex #10: rejects removing grading_policy when a retained column calls grading_policy()", () => {
+      const base = makeCurrentState();
+      const withPolicy = {
+        ...base,
+        gradebook: {
+          ...base.gradebook,
+          grading_policy: {
+            version: 1,
+            bonus_projection_mode: "assume_available",
+            modifiers: [],
+            tiers: [
+              {
+                grade: "A",
+                requirements: [
+                  {
+                    kind: "count_at_least",
+                    targets: ["assignment-hw1"],
+                    threshold: { op: ">=", value: 90 },
+                    min_count: 1
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        columns: [
+          ...base.columns,
+          {
+            id: 99,
+            slug: "policy-grade",
+            name: "Policy Grade",
+            description: null,
+            max_score: 11,
+            score_expression: 'grading_policy("earned")',
+            render_expression: "grading_policy_label(score)",
+            released: false,
+            instructor_only: false,
+            show_max_score: false,
+            show_calculated_ranges: false,
+            sort_order: 99,
+            group_id: null,
+            topic_id: null,
+            attempt_number: null,
+            assignment_backed: false,
+            dependencies: { gradebook_columns: [1] }
+          }
+        ]
+      };
+      const removingPolicy: GradebookSchemaDocument = {
+        schema_version: 1,
+        gradebook: {
+          name: withPolicy.gradebook.name,
+          grading_policy: null
+        },
+        columns: withPolicy.columns.map((c) => ({ slug: c.slug, name: c.name }))
+      };
+      const diff = computeGradebookSchemaDiff(withPolicy, removingPolicy);
+      const preflight = preflightGradebookSchemaPlan(withPolicy, removingPolicy, diff, tools);
+      expect(preflight.errors.join("\n")).toMatch(/policy-grade.*grading_policy/i);
+    });
   });
 });

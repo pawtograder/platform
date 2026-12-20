@@ -4,7 +4,7 @@ import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { ScalePill, TonePill } from "@/components/gradebook/TonePill";
 import { SpokenValue } from "@/components/ui/spoken-value";
 import { useGradebookController } from "@/hooks/useGradebook";
-import { resolveScaleEntry } from "@/lib/gradebookGradingPolicy";
+import { isColumnClosed, resolveScaleEntry } from "@/lib/gradebookGradingPolicy";
 import { scaleForColumn } from "@/lib/gradebookPolicyDisplay";
 import type { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
 import { chakra } from "@chakra-ui/react";
@@ -27,7 +27,7 @@ export function StudentColumnValue({ column, size = "sm" }: { column: GradebookC
   const v = valueOf(column.id);
 
   if (v.score === null) {
-    const isClosedMissing = !v.is_excused && (v.is_missing || column.is_locked);
+    const isClosedMissing = !v.is_excused && (v.is_missing || isColumnClosed(column));
     const label = v.is_excused ? "Excused" : isClosedMissing ? "Missing" : "Upcoming";
     return (
       <TonePill tone={isClosedMissing ? "danger" : "neutral"} size={size}>

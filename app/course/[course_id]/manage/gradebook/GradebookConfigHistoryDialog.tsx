@@ -7,7 +7,7 @@ import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { createClient } from "@/utils/supabase/client";
 import type { Json } from "@/utils/supabase/SupabaseTypes";
 import { Badge, Box, Button, Code, Dialog, HStack, Icon, Input, Portal, Spinner, Text, VStack } from "@chakra-ui/react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LuChevronDown, LuChevronRight, LuHistory, LuRefreshCw } from "react-icons/lu";
 
 export type GradebookConfigAuditRow = {
@@ -224,11 +224,16 @@ export function GradebookConfigHistoryDialog() {
   const [error, setError] = useState<string | null>(null);
   const [scope, setScope] = useState<ScopeFilter>("all");
   const [search, setSearch] = useState("");
+  const requestIdRef = useRef(0);
 
   const loadHistory = useCallback(
     async (cursor?: { before: string; beforeId: number }) => {
+      const reqId = ++requestIdRef.current;
       if (cursor) setLoadingMore(true);
-      else setLoading(true);
+      else {
+        setLoading(true);
+        setLoadingMore(false);
+      }
       setError(null);
       try {
         const supabase = createClient();
@@ -237,15 +242,19 @@ export function GradebookConfigHistoryDialog() {
           p_limit: PAGE_SIZE,
           ...(cursor ? { p_before: cursor.before, p_before_id: cursor.beforeId } : {})
         });
+        if (reqId !== requestIdRef.current) return;
         if (rpcError) throw rpcError;
         const page = (data ?? []) as GradebookConfigAuditRow[];
         setHasMore(page.length === PAGE_SIZE);
         setRows((prev) => (cursor ? [...prev, ...page] : page));
       } catch (e) {
+        if (reqId !== requestIdRef.current) return;
         setError(getUserFacingErrorMessage(e));
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (reqId === requestIdRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
     [controller.gradebook_id]
@@ -254,6 +263,8 @@ export function GradebookConfigHistoryDialog() {
   useEffect(() => {
     if (open) {
       void loadHistory();
+    } else {
+      requestIdRef.current++;
     }
   }, [open, loadHistory]);
 

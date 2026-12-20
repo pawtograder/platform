@@ -6,7 +6,12 @@ import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { useCourseFeature, useGradebookWhatIfFeatureEnabled } from "@/hooks/useCourseFeatures";
 import { COURSE_FEATURES } from "@/lib/courseFeatures";
 import { databaseLayout, isHeaderGroup, legacySlugLayout, topicLayout } from "@/lib/gradebookColumnGroups";
-import { resolveScaleEntry, type GradebookColumnScaleV1 } from "@/lib/gradebookGradingPolicy";
+import {
+  columnScaleOrNull,
+  isColumnClosed,
+  resolveScaleEntry,
+  type GradebookColumnScaleV1
+} from "@/lib/gradebookGradingPolicy";
 import {
   buildTopicMatrix,
   cleanGroupName,
@@ -44,7 +49,6 @@ import {
   useGradebookWhatIf,
   useWhatIfGrade
 } from "@/hooks/useGradebookWhatIf";
-import { columnScaleOrNull } from "@/lib/gradebookGradingPolicy";
 import { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
 import {
   Accordion,
@@ -212,13 +216,14 @@ function WhatIfScoreCell({
     whatIfVal?.what_if !== undefined &&
     whatIfVal?.what_if !== null &&
     whatIfVal?.what_if !== score;
+  const storedScale = columnScaleOrNull(column.scale);
   if (isEditing && whatIfEnabled && !isExcused) {
-    if (isDiscreteScale(scale, column.max_score)) {
+    if (isDiscreteScale(storedScale, column.max_score)) {
       return (
         <ReportBlock as="div">
           <ScaleWhatIfEditor
             column={column}
-            scale={scale}
+            scale={storedScale}
             current={isShowingWhatIf ? whatIfVal?.what_if : score}
             onPick={(value) => {
               if (value === score) whatIfController.clearGrade(column.id);
@@ -325,9 +330,39 @@ function WhatIfScoreCell({
   } else {
     spokenScore = hasMax ? `${scoreToShow}, worth ${column.max_score} points` : `${scoreToShow}`;
   }
-  // A label (scale or render expression) is the value; the raw score follows in parentheses,
-  // or is left out when the column hides its maximum.
-  const hasLabel = scaleEntry !== null || !!column.render_expression;
+  // A label (scale or non-empty render expression output) is the value; the raw score follows in
+  // parentheses, or is left out when the column hides its maximum.
+  const renderedExprValue =
+    !scaleEntry && column.render_expression
+      ? renderer(
+          isShowingWhatIf
+            ? {
+                score: whatIfVal?.what_if ?? null,
+                score_override: null,
+                is_missing: false,
+                is_excused: false,
+                is_droppable: false,
+                released: false,
+                max_score: max_score
+              }
+            : studentGrade
+              ? { ...studentGrade, max_score }
+              : {
+                  score: null,
+                  score_override: null,
+                  is_missing: false,
+                  is_excused: false,
+                  is_droppable: false,
+                  released: false,
+                  max_score: max_score
+                }
+        )
+      : null;
+  const hasRenderedText =
+    renderedExprValue !== null &&
+    renderedExprValue !== undefined &&
+    (typeof renderedExprValue !== "string" || renderedExprValue.trim() !== "");
+  const hasLabel = scaleEntry !== null || hasRenderedText;
   const showRawScore = !hasLabel || !hasNumericScore || showMaxPreference;
   return (
     <HStack gap={1} pr={2} flexWrap="nowrap" justifyContent="flex-end" flexShrink={0}>
@@ -369,34 +404,12 @@ function WhatIfScoreCell({
           />
         </ReportBlock>
       ) : (
-        column.render_expression && (
+        hasRenderedText && (
           <Box pr={1} flexShrink={0}>
             <ReportBlock>
               <Text fontSize="sm" whiteSpace="nowrap">
                 {" "}
-                {renderer(
-                  isShowingWhatIf
-                    ? {
-                        score: whatIfVal?.what_if ?? null,
-                        score_override: null,
-                        is_missing: false,
-                        is_excused: false,
-                        is_droppable: false,
-                        released: false,
-                        max_score: max_score
-                      }
-                    : studentGrade
-                      ? { ...studentGrade, max_score }
-                      : {
-                          score: null,
-                          score_override: null,
-                          is_missing: false,
-                          is_excused: false,
-                          is_droppable: false,
-                          released: false,
-                          max_score: max_score
-                        }
-                )}
+                {renderedExprValue}
               </Text>
             </ReportBlock>
           </Box>
@@ -481,7 +494,7 @@ function IncompleteValuesNote({
   const recordedMissing = [...new Set(incompleteValues.missing?.gradebook_columns ?? [])];
   const notYetGraded = (slug: string) => {
     const dep = columnsBySlug.get(slug);
-    if (!dep || dep.is_locked === true) return false;
+    if (!dep || isColumnClosed(dep)) return false;
     const cell = controller.getGradebookColumnStudent(dep.id, private_profile_id);
     return cell?.is_missing !== true;
   };
@@ -498,7 +511,10 @@ function IncompleteValuesNote({
     .filter((c): c is GradebookColumn => !!c && c.optional_for_completeness !== true);
   const pendingSet = new Set(pending);
   const pendingDirect = required.filter((c) => pendingSet.has(c.slug)).length;
-  const closedBlank = pending.filter((slug) => columnsBySlug.get(slug)?.is_locked === true);
+  const closedBlank = pending.filter((slug) => {
+    const dep = columnsBySlug.get(slug);
+    return dep ? isColumnClosed(dep) : false;
+  });
   const isWarning = missing.length > 0 || closedBlank.length > 0;
   if (missing.length === 0 && pending.length === 0) return null;
 

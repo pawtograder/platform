@@ -4892,6 +4892,7 @@ export type Database = {
         Row: {
           attempt_number: number | null;
           class_id: number;
+          closes_at: string | null;
           created_at: string;
           dependencies: Json | null;
           description: string | null;
@@ -4919,6 +4920,7 @@ export type Database = {
         Insert: {
           attempt_number?: number | null;
           class_id: number;
+          closes_at?: string | null;
           created_at?: string;
           dependencies?: Json | null;
           description?: string | null;
@@ -4946,6 +4948,7 @@ export type Database = {
         Update: {
           attempt_number?: number | null;
           class_id?: number;
+          closes_at?: string | null;
           created_at?: string;
           dependencies?: Json | null;
           description?: string | null;
@@ -15437,6 +15440,7 @@ export type Database = {
         Returns: {
           attempt_number: number | null;
           class_id: number;
+          closes_at: string | null;
           created_at: string;
           dependencies: Json | null;
           description: string | null;
@@ -15473,6 +15477,7 @@ export type Database = {
         Returns: {
           attempt_number: number | null;
           class_id: number;
+          closes_at: string | null;
           created_at: string;
           dependencies: Json | null;
           description: string | null;
@@ -15551,6 +15556,10 @@ export type Database = {
       gradebook_common_prefix_length: {
         Args: { p_a: string; p_b: string };
         Returns: number;
+      };
+      gradebook_policy_hidden_patterns: {
+        Args: { p_gradebook_id: number };
+        Returns: Json;
       };
       gradebook_config_audit_history: {
         Args: {

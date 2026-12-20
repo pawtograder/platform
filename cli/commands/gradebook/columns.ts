@@ -191,7 +191,7 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             `Max score: ${col.max_score ?? "-"}  |  Released: ${col.released ? "Yes" : "No"}  |  Instructor-only: ${col.instructor_only ? "Yes" : "No"}`
           );
           logger.info(
-            `Locked: ${col.is_locked ? "Yes" : "No"}  |  Pinned: ${col.pin_order != null ? `#${col.pin_order}` : "No"}  |  Optional for completeness: ${col.optional_for_completeness ? "Yes" : "No"}`
+            `Locked: ${col.is_locked ? "Yes" : "No"}  |  Closes at: ${col.closes_at ? String(col.closes_at) : "-"}  |  Pinned: ${col.pin_order != null ? `#${col.pin_order}` : "No"}  |  Optional for completeness: ${col.optional_for_completeness ? "Yes" : "No"}`
           );
           if (data.is_final_grade_column) logger.info("Final grade column: Yes");
           if (
@@ -279,6 +279,10 @@ export function buildColumnsCommands(yargs: Argv): Argv {
                 type: "boolean",
                 default: false
               })
+              .option("closes-at", {
+                describe: "Scheduled close timestamp (ISO-8601); blank scores count as missing once reached",
+                type: "string"
+              })
               .option("group", { describe: "Assign to existing (or create new) column group name", type: "string" })
               .option("topic", { describe: "Assign as an attempt for topic ID or name", type: "string" })
               .option("attempt", { describe: "Topic attempt number (defaults to next available)", type: "number" })
@@ -323,6 +327,7 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             optional_for_completeness: args.optionalForCompleteness,
             ...(pinOrder !== undefined ? { pin_order: pinOrder } : {}),
             is_locked: args.locked,
+            ...(args.closesAt !== undefined ? { closes_at: args.closesAt } : {}),
             group: args.group,
             topic: args.topic,
             attempt_number: attemptNumber,
@@ -400,6 +405,15 @@ export function buildColumnsCommands(yargs: Argv): Argv {
                 default: false
               })
               .option("locked", { describe: "Set closed/locked state (true|false)", type: "boolean" })
+              .option("closes-at", {
+                describe: "Set scheduled close timestamp (ISO-8601)",
+                type: "string"
+              })
+              .option("clear-closes-at", {
+                describe: "Clear scheduled closes_at timestamp",
+                type: "boolean",
+                default: false
+              })
               .option("dry-run", { describe: "Validate and show diff without saving", type: "boolean", default: false })
           )
         ),
@@ -407,6 +421,9 @@ export function buildColumnsCommands(yargs: Argv): Argv {
         try {
           if (args.unpin && args.pinOrder !== undefined) {
             throw new CLIError("Cannot combine --unpin with --pin-order.");
+          }
+          if (args.clearClosesAt && args.closesAt !== undefined) {
+            throw new CLIError("Cannot combine --clear-closes-at with --closes-at.");
           }
           const scoreExpr = args.clearScoreExpression
             ? null
@@ -451,6 +468,8 @@ export function buildColumnsCommands(yargs: Argv): Argv {
           if (args.unpin) payload.pin_order = null;
           else if (pinOrder !== undefined) payload.pin_order = pinOrder;
           if (args.locked !== undefined) payload.is_locked = args.locked;
+          if (args.clearClosesAt) payload.closes_at = null;
+          else if (args.closesAt !== undefined) payload.closes_at = args.closesAt;
 
           const data = await apiCall("gradebook.columns.update", payload);
 
@@ -459,7 +478,9 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             "score_expression" in changedRecord ||
             "max_score" in changedRecord ||
             "optional_for_completeness" in changedRecord ||
-            "instructor_only" in changedRecord;
+            "instructor_only" in changedRecord ||
+            "is_locked" in changedRecord ||
+            "closes_at" in changedRecord;
           if (!args.dryRun && args.wait && data.updated && triggersRecalc) {
             data.wait = await waitForRecalc(args.class as string, {
               timeoutSeconds: args.waitTimeout as number,

@@ -5,7 +5,7 @@
 -- gradebook_column_groups (name, summary_column_id, collapsed_mode), and gradebook_topics
 -- (name, standing_column_id, standing_rule) had no audit triggers.
 --
--- Down path: 20261214130000_gradebook_config_audit.down.sql.txt (not applied by the CLI).
+-- Down path: 20261220130100_gradebook_config_audit.down.sql.txt (not applied by the CLI).
 
 -- ---------------------------------------------------------------------------------------------
 -- 1. Statement-level audit triggers on gradebooks, gradebook_column_groups, gradebook_topics

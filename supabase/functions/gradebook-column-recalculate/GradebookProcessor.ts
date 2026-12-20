@@ -11,6 +11,19 @@ import {
   clearRowOverrideValues
 } from "./expression/DependencySource.ts";
 import { instrumentScoreExpression } from "./expression/rowEvaluation.ts";
+import {
+  collectGradingPolicyPatterns,
+  compileGradingPolicy,
+  expandSlugPatterns,
+  isColumnClosed,
+  policyGradeToNumericRank,
+  type GradebookGradingPolicyV1,
+  type GradingPolicyColumn,
+  type GradingPolicyEvaluation,
+  type GradingPolicyStudentValue,
+  type GradingPolicyTopic
+} from "../cli/utils/gradebookPolicySolver.ts";
+import { validateGradingPolicy } from "../cli/utils/gradebookPolicyValidation.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 
 const DEBUG_LOG = Boolean(Deno.env.get("DEBUG_GRADEBOOK_CALCULATION")) || false;
@@ -98,8 +111,166 @@ function logDebugGradebookColumnPostEval(opts: {
 }
 
 type ColumnWithPrefix = Database["public"]["Tables"]["gradebook_columns"]["Row"] & {
-  gradebooks: { expression_prefix: string | null };
+  gradebooks: { expression_prefix: string | null; grading_policy?: unknown | null };
 };
+
+const GRADING_POLICY_CALL_RE = /\bgrading_policy\s*\(/;
+
+function columnCallsGradingPolicy(column: { score_expression?: string | null }): boolean {
+  return Boolean(column.score_expression && GRADING_POLICY_CALL_RE.test(column.score_expression));
+}
+
+function selectPolicyGradeForMode(evaluation: GradingPolicyEvaluation, mode: string): string {
+  switch (mode) {
+    case "highest_reachable":
+      return evaluation.headlineGrade;
+    case "without_bonuses":
+    case "base_highest_reachable":
+      return evaluation.baseHeadlineGrade;
+    case "earned_pre_cap":
+      return evaluation.earnedPreCapGrade;
+    case "earned":
+    default:
+      return evaluation.earnedGrade;
+  }
+}
+
+type PreparedPolicyRuntime = {
+  extraDepsByColumnId: Map<number, number[]>;
+  makeEvaluator: (
+    isPrivate: boolean,
+    gcsByColumnId: Map<
+      number,
+      {
+        score?: number | null;
+        score_override?: number | null;
+        is_missing?: boolean | null;
+        is_excused?: boolean | null;
+      }
+    >,
+    overrideMap: Map<
+      string,
+      {
+        score: number | null;
+        score_override: number | null;
+        is_missing: boolean;
+        is_excused: boolean;
+      }
+    >
+  ) => (mode: string) => number | undefined;
+};
+
+async function prepareGradebookPolicyRuntime(
+  adminSupabase: SupabaseClient<Database>,
+  gradebook_id: number,
+  columns: ColumnWithPrefix[],
+  nowMs: number
+): Promise<PreparedPolicyRuntime | null> {
+  const policyConsumers = columns.filter(columnCallsGradingPolicy);
+  if (policyConsumers.length === 0) return null;
+  const rawPolicy = columns[0]?.gradebooks?.grading_policy;
+  if (rawPolicy === null || rawPolicy === undefined) return null;
+  const parsed = validateGradingPolicy(rawPolicy);
+  if (!parsed.valid || !parsed.value) return null;
+  const policy = parsed.value as unknown as GradebookGradingPolicyV1;
+
+  const { data: topicRows } = await adminSupabase
+    .from("gradebook_topics")
+    .select("id, standing_rule, standing_column_id")
+    .eq("gradebook_id", gradebook_id);
+  const topics: GradingPolicyTopic[] = (topicRows ?? []).map((t) => ({
+    id: t.id,
+    standing_rule: t.standing_rule,
+    standing_column_id: t.standing_column_id
+  }));
+
+  const patterns = collectGradingPolicyPatterns(policy);
+  const matchedSlugs = new Set(
+    expandSlugPatterns(
+      patterns,
+      columns.map((c) => c.slug)
+    ).slugs
+  );
+  const standingTopicIds = new Set<number>();
+  for (const t of topicRows ?? []) {
+    if (t.standing_column_id != null) {
+      const standingCol = columns.find((c) => c.id === t.standing_column_id);
+      if (standingCol && matchedSlugs.has(standingCol.slug)) {
+        standingTopicIds.add(t.id);
+      }
+    }
+  }
+  const policyDepIds: number[] = [];
+  for (const col of columns) {
+    if (matchedSlugs.has(col.slug) || (col.topic_id != null && standingTopicIds.has(col.topic_id))) {
+      policyDepIds.push(col.id);
+    }
+  }
+  const extraDepsByColumnId = new Map<number, number[]>();
+  for (const consumer of policyConsumers) {
+    extraDepsByColumnId.set(
+      consumer.id,
+      policyDepIds.filter((id) => id !== consumer.id)
+    );
+  }
+
+  const toPolicyCols = (isPrivate: boolean): GradingPolicyColumn[] =>
+    columns.map((c) => ({
+      id: c.id,
+      slug: c.slug,
+      name: c.name,
+      max_score: c.max_score,
+      is_locked: c.is_locked,
+      closes_at: c.closes_at,
+      optional_for_completeness: c.optional_for_completeness,
+      topic_id: c.topic_id,
+      attempt_number: c.attempt_number,
+      unavailable: !isPrivate && Boolean(c.instructor_only && !c.released),
+      scale: c.scale
+    }));
+
+  const compiledPrivate = compileGradingPolicy(policy, toPolicyCols(true), undefined, topics);
+  const compiledPublic = compileGradingPolicy(policy, toPolicyCols(false), undefined, topics);
+  const nowDate = new Date(nowMs);
+
+  return {
+    extraDepsByColumnId,
+    makeEvaluator(isPrivate, gcsByColumnId, overrideMap) {
+      let cachedEval: GradingPolicyEvaluation | null = null;
+      return (mode: string) => {
+        if (!cachedEval) {
+          const studentValues: Record<string, GradingPolicyStudentValue> = {};
+          for (const col of columns) {
+            if (!isPrivate && col.instructor_only && !col.released) continue;
+            const ov = overrideMap.get(col.slug);
+            if (ov) {
+              studentValues[col.slug] = {
+                score: ov.score,
+                score_override: ov.score_override,
+                is_missing: ov.is_missing,
+                is_excused: ov.is_excused
+              };
+              continue;
+            }
+            const gcs = gcsByColumnId.get(col.id);
+            if (gcs) {
+              studentValues[col.slug] = {
+                score: gcs.score_override ?? gcs.score ?? null,
+                score_override: gcs.score_override ?? null,
+                is_missing: Boolean(gcs.is_missing),
+                is_excused: Boolean(gcs.is_excused)
+              };
+            }
+          }
+          cachedEval = (isPrivate ? compiledPrivate : compiledPublic)(studentValues, { now: nowDate, topics });
+        }
+        const grade = selectPolicyGradeForMode(cachedEval, mode);
+        const rank = policyGradeToNumericRank(policy, grade);
+        return rank === null ? undefined : rank;
+      };
+    }
+  };
+}
 
 function deepEqualJson(a: unknown, b: unknown): boolean {
   try {
@@ -326,7 +497,7 @@ export type RowUpdate = {
   incomplete_values?: unknown | null;
 };
 
-function topoSortColumns(columns: ColumnWithPrefix[]): number[] {
+function topoSortColumns(columns: ColumnWithPrefix[], extraDepsByColumnId?: ReadonlyMap<number, number[]>): number[] {
   const idSet = new Set(columns.map((c) => c.id));
   const inDegree = new Map<number, number>();
   const graph = new Map<number, Set<number>>();
@@ -336,9 +507,12 @@ function topoSortColumns(columns: ColumnWithPrefix[]): number[] {
   }
   for (const c of columns) {
     const cid = c.id;
-    const deps = (c.dependencies as { gradebook_columns?: number[] } | null)?.gradebook_columns ?? [];
+    const deps = new Set<number>((c.dependencies as { gradebook_columns?: number[] } | null)?.gradebook_columns ?? []);
+    for (const extra of extraDepsByColumnId?.get(cid) ?? []) {
+      deps.add(extra);
+    }
     for (const dep of deps) {
-      if (!idSet.has(dep)) continue;
+      if (!idSet.has(dep) || dep === cid) continue;
       graph.get(dep)!.add(cid);
       inDegree.set(cid, (inDegree.get(cid) ?? 0) + 1);
     }
@@ -394,13 +568,20 @@ export async function processGradebookRowCalculation(
   // Fetch all columns for this gradebook
   const { data: columns, error: colsError } = await adminSupabase
     .from("gradebook_columns")
-    .select("*, gradebooks!gradebook_columns_gradebook_id_fkey(expression_prefix)")
+    .select("*, gradebooks!gradebook_columns_gradebook_id_fkey(expression_prefix, grading_policy)")
     .eq("gradebook_id", gradebook_id)
     .order("sort_order", { ascending: true });
   if (colsError || !columns) {
     Sentry.captureException(colsError || new Error("Missing columns"), scope);
     return [];
   }
+  const nowMs = Date.now();
+  const policyRuntime = await prepareGradebookPolicyRuntime(
+    adminSupabase,
+    gradebook_id,
+    columns as unknown as ColumnWithPrefix[],
+    nowMs
+  );
 
   const columnById = new Map<number, ColumnWithPrefix>();
   const columnBySlug = new Map<string, ColumnWithPrefix>();
@@ -474,8 +655,9 @@ export async function processGradebookRowCalculation(
     rowOverrideMap as unknown as Map<string, import("./expression/types.d.ts").GradebookColumnStudentWithMaxScore>
   );
 
-  const order = topoSortColumns(columns as unknown as ColumnWithPrefix[]);
+  const order = topoSortColumns(columns as unknown as ColumnWithPrefix[], policyRuntime?.extraDepsByColumnId);
   const updates: RowUpdate[] = [];
+  const evaluatePolicyForRow = policyRuntime?.makeEvaluator(is_private, gcsByColumnId, rowOverrideMap);
 
   for (const columnId of order) {
     const column = columnById.get(columnId)!;
@@ -486,6 +668,7 @@ export async function processGradebookRowCalculation(
       incomplete_values: {},
       is_private_calculation: is_private,
       incomplete_values_policy: "report_only",
+      evaluateGradingPolicy: evaluatePolicyForRow,
       scope,
       class_id
     };
@@ -617,6 +800,10 @@ export async function processGradebookRowCalculation(
 
     // Expose computed value for dependency reads by slug (lightweight payload)
     const maxScore = (column as unknown as { max_score: number | null }).max_score ?? 0;
+    const colClosed = isColumnClosed(column, nowMs);
+    const effectiveVal =
+      current?.score_override !== null && current?.score_override !== undefined ? current?.score_override : nextScore;
+    const isExcused = (current?.is_excused as boolean) ?? false;
     const valueForSlug = {
       class_id,
       created_at: new Date().toISOString(),
@@ -626,12 +813,12 @@ export async function processGradebookRowCalculation(
       incomplete_values:
         nextIncomplete as unknown as Database["public"]["Tables"]["gradebook_column_students"]["Row"]["incomplete_values"],
       is_droppable: (current?.is_droppable as boolean) ?? false,
-      is_excused: (current?.is_excused as boolean) ?? false,
-      is_missing: isMissing,
+      is_excused: isExcused,
+      is_missing: isMissing || (colClosed && effectiveVal === null && !isExcused),
+      is_closed: colClosed,
       is_private,
       released: nextReleased,
-      score:
-        current?.score_override !== null && current?.score_override !== undefined ? current?.score_override : nextScore,
+      score: effectiveVal,
       score_override: (current?.score_override as number | null) ?? null,
       score_override_note: (current?.score_override_note as string | null) ?? null,
       student_id,
@@ -679,13 +866,20 @@ export async function processGradebookRowsCalculation(
 ): Promise<Map<string, RowUpdate[]>> {
   const { data: columns, error: colsError } = await adminSupabase
     .from("gradebook_columns")
-    .select("*, gradebooks!gradebook_columns_gradebook_id_fkey(expression_prefix)")
+    .select("*, gradebooks!gradebook_columns_gradebook_id_fkey(expression_prefix, grading_policy)")
     .eq("gradebook_id", gradebook_id)
     .order("sort_order", { ascending: true });
   if (colsError || !columns) {
     Sentry.captureException(colsError || new Error("Missing columns"), scope);
     return new Map();
   }
+  const nowMs = Date.now();
+  const policyRuntime = await prepareGradebookPolicyRuntime(
+    adminSupabase,
+    gradebook_id,
+    columns as unknown as ColumnWithPrefix[],
+    nowMs
+  );
 
   const math = create(all, {});
   // Build keys for all students in this batch
@@ -719,7 +913,7 @@ export async function processGradebookRowsCalculation(
     compiledById.set(c.id, instrumented.compile());
   }
 
-  const order = topoSortColumns(columns as unknown as ColumnWithPrefix[]);
+  const order = topoSortColumns(columns as unknown as ColumnWithPrefix[], policyRuntime?.extraDepsByColumnId);
   const result = new Map<string, RowUpdate[]>();
 
   for (const { student_id, gcsRows, is_private } of rows) {
@@ -739,6 +933,7 @@ export async function processGradebookRowsCalculation(
         is_droppable: boolean;
         is_excused: boolean;
         is_missing: boolean;
+        is_closed?: boolean;
         is_private: boolean;
         released: boolean;
         score: number | null;
@@ -757,6 +952,7 @@ export async function processGradebookRowsCalculation(
       studentOverrideMap as unknown as Map<string, import("./expression/types.d.ts").GradebookColumnStudentWithMaxScore>
     );
 
+    const evaluatePolicyForStudent = policyRuntime?.makeEvaluator(is_private, gcsByColumnId, studentOverrideMap);
     const updates: RowUpdate[] = [];
     for (const columnId of order) {
       const column = columns.find((c) => c.id === columnId)!;
@@ -767,6 +963,7 @@ export async function processGradebookRowsCalculation(
         incomplete_values: {},
         is_private_calculation: is_private,
         incomplete_values_policy: "report_only",
+        evaluateGradingPolicy: evaluatePolicyForStudent,
         scope,
         class_id
       };
@@ -915,6 +1112,10 @@ export async function processGradebookRowsCalculation(
       }
 
       const maxScore = (column as { max_score: number | null }).max_score ?? 0;
+      const colClosed = isColumnClosed(column, nowMs);
+      const effectiveVal =
+        current?.score_override !== null && current?.score_override !== undefined ? current?.score_override : nextScore;
+      const isExcused = (current?.is_excused as boolean) ?? false;
       const valueForSlug = {
         class_id,
         created_at: new Date().toISOString(),
@@ -924,14 +1125,12 @@ export async function processGradebookRowsCalculation(
         incomplete_values:
           nextIncomplete as unknown as Database["public"]["Tables"]["gradebook_column_students"]["Row"]["incomplete_values"],
         is_droppable: (current?.is_droppable as boolean) ?? false,
-        is_excused: (current?.is_excused as boolean) ?? false,
-        is_missing: isMissing,
+        is_excused: isExcused,
+        is_missing: isMissing || (colClosed && effectiveVal === null && !isExcused),
+        is_closed: colClosed,
         is_private,
         released: nextReleased,
-        score:
-          current?.score_override !== null && current?.score_override !== undefined
-            ? current?.score_override
-            : nextScore,
+        score: effectiveVal,
         score_override: (current?.score_override as number | null) ?? null,
         score_override_note: (current?.score_override_note as string | null) ?? null,
         student_id,

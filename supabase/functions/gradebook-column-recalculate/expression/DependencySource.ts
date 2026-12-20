@@ -30,6 +30,7 @@ export type ExpressionContext = {
   is_private_calculation: boolean;
   incomplete_values: IncompleteValuesAdvice | null;
   incomplete_values_policy: "assume_max" | "assume_zero" | "report_only";
+  evaluateGradingPolicy?: (mode: string) => number | undefined;
   scope: Sentry.Scope;
   class_id: number;
 };

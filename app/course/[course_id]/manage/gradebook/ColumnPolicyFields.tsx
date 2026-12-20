@@ -9,11 +9,22 @@ import { useId, useState } from "react";
 import { LuChevronDown, LuChevronRight } from "react-icons/lu";
 import { draftToScale, ScaleEditor, scaleToDraft, type ScaleDraftEntry } from "./ScaleEditor";
 
+/** Convert an ISO timestamptz string to `YYYY-MM-DDTHH:mm` for `<input type="datetime-local">`. */
+function isoToDatetimeLocal(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 /** The display and ladder settings of a column, as the Add/Edit Column dialogs hold them. */
 export type ColumnPolicyDraft = {
   showMaxScore: boolean;
   optionalForCompleteness: boolean;
   isLocked: boolean;
+  /** Local datetime string (`YYYY-MM-DDTHH:mm`), blank when unset. */
+  closesAt: string;
   /** As typed; blank is "not pinned". */
   pinOrder: string;
   scale: ScaleDraftEntry[];
@@ -24,6 +35,7 @@ export function columnPolicyDraftFrom(column?: Partial<GradebookColumn> | null):
     showMaxScore: column?.show_max_score ?? true,
     optionalForCompleteness: column?.optional_for_completeness ?? false,
     isLocked: column?.is_locked ?? false,
+    closesAt: isoToDatetimeLocal(column?.closes_at),
     pinOrder: column?.pin_order == null ? "" : String(column.pin_order),
     scale: scaleToDraft(columnScaleOrNull(column?.scale))
   };
@@ -33,6 +45,7 @@ export type ColumnPolicyValues = {
   show_max_score: boolean;
   optional_for_completeness: boolean;
   is_locked: boolean;
+  closes_at: string | null;
   pin_order: number | null;
   scale: GradebookColumnScaleV1 | null;
 };
@@ -48,12 +61,22 @@ export function columnPolicyValues(
   if (pinOrder !== null && (!Number.isInteger(pinOrder) || pinOrder < 0 || pinOrder > 32767)) {
     return { ok: false, error: "Pin order must be a whole number between 0 and 32767, or blank" };
   }
+  const closesRaw = draft.closesAt.trim();
+  let closesAtIso: string | null = null;
+  if (closesRaw !== "") {
+    const parsed = new Date(closesRaw);
+    if (!Number.isFinite(parsed.getTime())) {
+      return { ok: false, error: "Closes at must be a valid date/time, or blank" };
+    }
+    closesAtIso = parsed.toISOString();
+  }
   return {
     ok: true,
     values: {
       show_max_score: draft.showMaxScore,
       optional_for_completeness: draft.optionalForCompleteness,
       is_locked: draft.isLocked,
+      closes_at: closesAtIso,
       pin_order: pinOrder,
       scale: scale.value
     }
@@ -65,6 +88,7 @@ function isDefault(draft: ColumnPolicyDraft) {
     draft.showMaxScore &&
     !draft.optionalForCompleteness &&
     !draft.isLocked &&
+    draft.closesAt.trim() === "" &&
     draft.pinOrder.trim() === "" &&
     draft.scale.length === 0
   );
@@ -86,6 +110,7 @@ export function ColumnPolicyFields({
 }) {
   const [open, setOpen] = useState(() => !isDefault(value));
   const regionId = useId();
+  const closesAtId = useId();
   const pinId = useId();
   const result = columnPolicyValues(value);
   return (
@@ -140,6 +165,28 @@ export function ColumnPolicyFields({
         >
           Closed: scores here are final, and a blank counts as missing in the grade ladder
         </Checkbox>
+        <Box>
+          <Label htmlFor={closesAtId}>Closes at (optional)</Label>
+          <HStack gap={2} flexWrap="wrap">
+            <Input
+              id={closesAtId}
+              size="sm"
+              type="datetime-local"
+              maxW="15rem"
+              value={value.closesAt}
+              onChange={(e) => onChange({ ...value, closesAt: e.target.value })}
+            />
+            {value.closesAt && (
+              <Button size="xs" variant="ghost" onClick={() => onChange({ ...value, closesAt: "" })}>
+                Clear
+              </Button>
+            )}
+            <Text fontSize="xs" color="fg.muted">
+              Auto-closes on this date: blank scores count as missing (0) in both the grade ladder and calculated
+              columns without locking by hand.
+            </Text>
+          </HStack>
+        </Box>
         <Box>
           <Label htmlFor={pinId}>Pin order</Label>
           <HStack gap={2}>

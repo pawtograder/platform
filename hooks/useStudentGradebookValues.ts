@@ -10,22 +10,33 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /**
  * Returns a `Date` that advances whenever the next `binding_from` timestamp on a policy's
- * shared retake budgets passes (and rechecks when a hidden tab becomes visible again). When
- * the policy has no future binding deadline, schedules no timer or event listener.
+ * shared retake budgets or the next `closes_at` deadline on any gradebook column passes (and
+ * rechecks when a hidden tab becomes visible again). When there is no future deadline, schedules
+ * no timer or event listener.
  */
-export function usePolicyBindingNow(policy: GradebookGradingPolicyV1 | null, enabled = true): Date {
+export function usePolicyBindingNow(
+  policy: GradebookGradingPolicyV1 | null,
+  enabled = true,
+  columns?: ReadonlyArray<{ closes_at?: string | null }>
+): Date {
   const [tick, setTick] = useState(() => Date.now());
   const nextBindingMs = useMemo(() => {
-    if (!enabled || !policy?.shared_retake_budgets?.length) return null;
+    if (!enabled) return null;
     let earliest: number | null = null;
-    for (const budget of policy.shared_retake_budgets) {
+    for (const budget of policy?.shared_retake_budgets ?? []) {
       if (!budget.binding_from) continue;
       const ts = Date.parse(budget.binding_from);
       if (!Number.isFinite(ts) || ts <= tick) continue;
       if (earliest === null || ts < earliest) earliest = ts;
     }
+    for (const col of columns ?? []) {
+      if (!col.closes_at) continue;
+      const ts = Date.parse(col.closes_at);
+      if (!Number.isFinite(ts) || ts <= tick) continue;
+      if (earliest === null || ts < earliest) earliest = ts;
+    }
     return earliest;
-  }, [enabled, policy, tick]);
+  }, [enabled, policy, columns, tick]);
 
   useEffect(() => {
     if (nextBindingMs === null) return;
@@ -100,6 +111,7 @@ export function useStudentGradebookValues(private_profile_id: string, whatIfEnab
         hypothetical !== actual;
       return {
         score: isWhatIf ? (hypothetical as number) : actual,
+        score_override: isWhatIf ? null : (grade?.score_override ?? null),
         actual,
         isWhatIf,
         isOverridden,

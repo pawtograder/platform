@@ -262,8 +262,15 @@ export function ExpressionBuilder(props: Props) {
       : undefined;
   const renderExpressionResult: RenderExpressionResult | null = useMemo(() => {
     if (!math) return null;
-    return evaluateRenderExpression(math, expressionPrefix, renderExpression, rawScore, maxScore ?? undefined);
-  }, [math, expressionPrefix, renderExpression, rawScore, maxScore]);
+    return evaluateRenderExpression(
+      math,
+      expressionPrefix,
+      renderExpression,
+      rawScore,
+      maxScore ?? undefined,
+      gradebookController.gradingPolicy
+    );
+  }, [math, expressionPrefix, renderExpression, rawScore, maxScore, gradebookController]);
 
   if (!isExpanded) {
     return (

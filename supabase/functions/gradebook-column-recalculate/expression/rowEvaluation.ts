@@ -123,18 +123,43 @@ export function selectDependencyValue(
 }
 
 /** The value a `gradebook_columns(...)` call yields for one stored cell. */
-export function gradebookColumnDependencyValue<T extends { score: number | null; score_override: number | null }>(
+export function gradebookColumnDependencyValue<
+  T extends {
+    score: number | null;
+    score_override: number | null;
+    is_missing?: boolean | null;
+    is_excused?: boolean | null;
+  }
+>(
   studentRecord: T,
-  column: { slug: string; max_score: number | null; optional_for_completeness?: boolean | null } | undefined
-): Omit<T, "score"> & {
+  column:
+    | {
+        slug: string;
+        max_score: number | null;
+        optional_for_completeness?: boolean | null;
+        is_locked?: boolean | null;
+        closes_at?: string | null;
+      }
+    | undefined,
+  nowMs: number = Date.now()
+): Omit<T, "score" | "is_missing"> & {
   score: number | null;
+  is_missing: boolean;
+  is_closed: boolean;
   max_score: number;
   column_slug: string;
   optional_for_completeness: boolean;
 } {
+  const effectiveScore = studentRecord.score_override ?? studentRecord.score ?? null;
+  const closesMs = column?.closes_at ? Date.parse(column.closes_at) : Number.NaN;
+  const isClosed = Boolean(column?.is_locked) || (Number.isFinite(closesMs) && nowMs >= closesMs);
+  const isMissing =
+    Boolean(studentRecord.is_missing) || (isClosed && effectiveScore === null && !studentRecord.is_excused);
   return {
     ...studentRecord,
-    score: studentRecord.score_override ?? studentRecord.score ?? null,
+    score: effectiveScore,
+    is_missing: isMissing,
+    is_closed: isClosed,
     max_score: column?.max_score ?? 0,
     column_slug: column?.slug ?? "unknown",
     optional_for_completeness: column?.optional_for_completeness ?? false
@@ -240,6 +265,7 @@ export type RowEvaluationContext = {
   incomplete_values: IncompleteValuesAdvice | null;
   incomplete_values_policy: "assume_max" | "assume_zero" | "report_only";
   class_id: number;
+  evaluateGradingPolicy?: (mode: string) => number | undefined;
   scope?: unknown;
 };
 
@@ -269,6 +295,8 @@ export type ScoreExpressionRowInput = {
   blockedFunctions?: readonly string[];
   /** When true, evaluate statements one-by-one and return per-line trace annotations. */
   includeTrace?: boolean;
+  /** Optional evaluator hook for `grading_policy(...)` calls in score expressions. */
+  evaluateGradingPolicy?: (mode: string) => number | undefined;
 };
 
 export type ScoreExpressionRowResult = {
@@ -500,6 +528,7 @@ export type CompiledScoreExpressionRowInput = {
   columnValues: ResolvedDependencyValue[];
   assignmentValues: ResolvedDependencyValue[];
   includeTrace?: boolean;
+  evaluateGradingPolicy?: (mode: string) => number | undefined;
 };
 
 export interface CompiledScoreExpressionEvaluator {
@@ -628,7 +657,8 @@ export function createScoreExpressionEvaluator(
         incomplete_values: {},
         is_private_calculation: row.is_private_calculation,
         incomplete_values_policy: "report_only",
-        class_id
+        class_id,
+        evaluateGradingPolicy: row.evaluateGradingPolicy
       };
       const incomplete = () =>
         context.incomplete_values && Object.keys(context.incomplete_values).length === 0
@@ -749,6 +779,7 @@ export function evaluateScoreExpressionForRow(input: ScoreExpressionRowInput): S
     is_private_calculation: input.is_private_calculation,
     columnValues: input.columnValues,
     assignmentValues: input.assignmentValues,
-    includeTrace: input.includeTrace
+    includeTrace: input.includeTrace,
+    evaluateGradingPolicy: input.evaluateGradingPolicy
   });
 }

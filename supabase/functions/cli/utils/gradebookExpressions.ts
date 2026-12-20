@@ -29,7 +29,15 @@ import {
   type LineTraceEntry,
   type ResolvedDependencyValue
 } from "../../gradebook-column-recalculate/expression/rowEvaluation.ts";
+import { VALID_GRADING_POLICY_MODES } from "../../gradebook-column-recalculate/expression/commonMathFunctions.ts";
 import type { IncompleteValuesAdvice } from "../../gradebook-column-recalculate/expression/shared.ts";
+import {
+  collectGradingPolicyPatterns,
+  expandSlugPatterns,
+  policyNumericRankToGrade,
+  type GradebookGradingPolicyV1,
+  type GradingPolicyTopic
+} from "./gradebookPolicySolver.ts";
 
 export type { LineTraceEntry };
 
@@ -60,6 +68,7 @@ const CHECK_BREAKPOINTS = [
 export interface ColumnDependencyCandidate {
   id: number;
   slug: string;
+  topic_id?: number | null;
   dependencies?: { gradebook_columns?: number[]; assignments?: number[] } | null;
 }
 
@@ -100,6 +109,8 @@ export interface StudentCellForEval {
   is_excused: boolean;
   is_droppable: boolean;
   is_private: boolean;
+  is_locked?: boolean;
+  closes_at?: string | null;
   instructor_only?: boolean;
   optional_for_completeness?: boolean;
   incomplete_values?: IncompleteValuesAdvice | null;
@@ -118,10 +129,27 @@ export interface StudentEvalOptions {
   student_id?: string;
   is_private?: boolean;
   include_trace?: boolean;
+  /** Optional timestamp (ms) used to evaluate `closes_at` deadlines. Default: Date.now(). */
+  nowMs?: number;
+  /** Optional hook wired when evaluating expressions that call `grading_policy(...)`. */
+  evaluateGradingPolicy?: (mode: string) => number | undefined;
   /** Rows of `submissions_with_reviews_by_round_for_assignment` for this student. */
   assignmentRows?: AssignmentReviewsByRoundRow[];
   /** Assignments an `assignments("...*")` glob may expand to. */
   assignments?: AssignmentDependencyCandidate[];
+}
+
+export type TopicForDependencyExpansion =
+  | GradingPolicyTopic
+  | {
+      standing_rule: string | null;
+      standing_column_slug: string;
+      attempt_slugs: string[];
+    };
+
+export interface DependencyValidationOptions {
+  gradingPolicy?: GradebookGradingPolicyV1 | null;
+  topics?: readonly TopicForDependencyExpansion[];
 }
 
 /** Functions blocked in previews on top of the production guards (import, createUnit, reviver, resolve). */
@@ -131,7 +159,7 @@ function createBaseMath() {
   return create(all, {});
 }
 
-function createRenderMath() {
+function createRenderMath(gradingPolicy?: GradebookGradingPolicyV1 | null) {
   const math = createBaseMath();
   const safeParse = math.parse.bind(math);
   const imports: Record<string, (...args: never[]) => unknown> = {};
@@ -141,6 +169,11 @@ function createRenderMath() {
     const normalizedScore = 100 * (score / (max_score ?? 100));
     const letter = LETTER_BREAKPOINTS.find((b) => normalizedScore >= b.score);
     return letter ? letter.letter : "F";
+  }) as (...args: never[]) => unknown;
+
+  imports["grading_policy_label"] = ((score: number | undefined) => {
+    if (score === undefined || score === null) return "(N/A)";
+    return policyNumericRankToGrade(gradingPolicy, score);
   }) as (...args: never[]) => unknown;
 
   imports["customLabel"] = ((value: number | undefined, breakpoints: Matrix<unknown> | unknown[]) => {
@@ -199,7 +232,8 @@ export function extractAndValidateDependencies(
   currentColumnId: number,
   columns: ColumnDependencyCandidate[],
   assignments: AssignmentDependencyCandidate[],
-  expressionPrefix?: string | null
+  expressionPrefix?: string | null,
+  options?: DependencyValidationOptions
 ): DependencyValidationResult {
   const normalized = normalizeExpression(expr);
   if (normalized === null) {
@@ -234,11 +268,59 @@ export function extractAndValidateDependencies(
   const matchedColSlugs = new Set<string>();
   const matchedAssignSlugs = new Set<string>();
   const dependencyErrors: string[] = [];
+  const columnBySlug = new Map(columns.map((c) => [c.slug, c]));
 
   exprNode.traverse((node: MathNode) => {
     if (node.type !== "FunctionNode") return;
     const fnNode = node as FunctionNode;
     const functionName = fnNode.fn?.name;
+    if (functionName === "grading_policy") {
+      if (fnNode.args.length > 1) {
+        dependencyErrors.push("grading_policy() accepts at most one optional mode argument");
+        return;
+      }
+      if (fnNode.args.length === 1) {
+        const arg0 = fnNode.args[0];
+        const modeVal: unknown = arg0?.type === "ConstantNode" ? (arg0 as ConstantNode).value : undefined;
+        if (typeof modeVal !== "string" || !(VALID_GRADING_POLICY_MODES as readonly string[]).includes(modeVal)) {
+          dependencyErrors.push(`grading_policy() mode must be one of: ${VALID_GRADING_POLICY_MODES.join(", ")}`);
+          return;
+        }
+      }
+      const policy = options?.gradingPolicy;
+      if (!policy) {
+        dependencyErrors.push("grading_policy() requires a grading policy to be configured on this gradebook");
+        return;
+      }
+      const patterns = collectGradingPolicyPatterns(policy);
+      const { slugs } = expandSlugPatterns(
+        patterns,
+        columns.map((c) => c.slug)
+      );
+      const matchedSet = new Set(slugs);
+      // Include attempt columns of any referenced best-of topic standing so recalculation runs them first.
+      for (const topic of options?.topics ?? []) {
+        if ("standing_column_slug" in topic) {
+          if (matchedSet.has(topic.standing_column_slug)) {
+            for (const aSlug of topic.attempt_slugs) matchedSet.add(aSlug);
+          }
+        } else if (topic.standing_column_id != null) {
+          const standing = columns.find((c) => c.id === topic.standing_column_id);
+          if (standing && matchedSet.has(standing.slug)) {
+            for (const col of columns as Array<ColumnDependencyCandidate & { topic_id?: number | null }>) {
+              if (col.topic_id === topic.id) matchedSet.add(col.slug);
+            }
+          }
+        }
+      }
+      for (const slug of matchedSet) {
+        const col = columnBySlug.get(slug);
+        if (!col) continue;
+        colDeps.add(col.id);
+        matchedColSlugs.add(col.slug);
+      }
+      return;
+    }
     if (functionName !== "gradebook_columns" && functionName !== "assignments") return;
 
     // Dependencies are resolved statically from the first argument, so anything other than a
@@ -355,9 +437,10 @@ const MAX_RENDER_CACHE_ENTRIES = 2000;
  */
 export function compileRenderExpression(
   renderExpr: string | null | undefined,
-  expressionPrefix?: string | null
+  expressionPrefix?: string | null,
+  gradingPolicy?: GradebookGradingPolicyV1 | null
 ): (cell: RenderCellInput) => string {
-  const { parse } = createRenderMath();
+  const { parse } = createRenderMath(gradingPolicy);
   const body = normalizeExpression(renderExpr) ?? "round(score, 2)";
   const fullExpr = expressionPrefix?.trim() ? `${expressionPrefix}\n${body}` : body;
 
@@ -417,7 +500,8 @@ export interface RenderEvalResult {
  */
 export function compileRenderExpressionWithResult(
   renderExpr: string,
-  expressionPrefix?: string | null
+  expressionPrefix?: string | null,
+  gradingPolicy?: GradebookGradingPolicyV1 | null
 ): (cell: RenderCellInput) => RenderEvalResult {
   const normalized = normalizeExpression(renderExpr);
   if (normalized === null) {
@@ -428,7 +512,7 @@ export function compileRenderExpressionWithResult(
     });
   }
 
-  const { parse } = createRenderMath();
+  const { parse } = createRenderMath(gradingPolicy);
   const fullExpr = expressionPrefix?.trim() ? `${expressionPrefix}\n${normalized}` : normalized;
   let compiled: { evaluate: (scope: Record<string, unknown>) => unknown };
   try {
@@ -513,6 +597,7 @@ export function createStudentExpressionEvaluator(
       const student_id = options.student_id ?? "preview-student";
       const isPrivateCalc = options.is_private ?? true;
 
+      const nowMs = options.nowMs ?? Date.now();
       const columnValues: ResolvedDependencyValue[] = cells.map((c) => ({
         class_id: cid,
         student_id,
@@ -532,8 +617,11 @@ export function createStudentExpressionEvaluator(
           {
             slug: c.column_slug,
             max_score: c.max_score,
-            optional_for_completeness: c.optional_for_completeness ?? false
-          }
+            optional_for_completeness: c.optional_for_completeness ?? false,
+            is_locked: c.is_locked ?? false,
+            closes_at: c.closes_at ?? null
+          },
+          nowMs
         )
       }));
       const assignmentValues = (options.assignmentRows ?? [])
@@ -545,7 +633,8 @@ export function createStudentExpressionEvaluator(
         is_private_calculation: isPrivateCalc,
         columnValues,
         assignmentValues,
-        includeTrace: options.include_trace
+        includeTrace: options.include_trace,
+        evaluateGradingPolicy: options.evaluateGradingPolicy
       });
       const missing = res.incomplete_values?.missing?.gradebook_columns ?? [];
       return {
@@ -578,6 +667,7 @@ export function evaluateScoreExpressionForStudent(
   const student_id = options.student_id ?? "preview-student";
   const isPrivateCalc = options.is_private ?? true;
 
+  const nowMs = options.nowMs ?? Date.now();
   const columnValues: ResolvedDependencyValue[] = cells.map((c) => ({
     class_id,
     student_id,
@@ -597,8 +687,11 @@ export function evaluateScoreExpressionForStudent(
       {
         slug: c.column_slug,
         max_score: c.max_score,
-        optional_for_completeness: c.optional_for_completeness ?? false
-      }
+        optional_for_completeness: c.optional_for_completeness ?? false,
+        is_locked: c.is_locked ?? false,
+        closes_at: c.closes_at ?? null
+      },
+      nowMs
     )
   }));
   const assignmentSlugById = new Map((options.assignments ?? []).map((a) => [a.id, a.slug]));
@@ -617,7 +710,8 @@ export function evaluateScoreExpressionForStudent(
     columnsForExpansion: cells.map((c) => ({ slug: c.column_slug, class_id })),
     assignmentsForExpansion: (options.assignments ?? []).map((a) => ({ slug: a.slug, class_id })),
     blockedFunctions: PREVIEW_BLOCKED_FUNCTIONS,
-    includeTrace: options.include_trace
+    includeTrace: options.include_trace,
+    evaluateGradingPolicy: options.evaluateGradingPolicy
   });
   const missing = res.incomplete_values?.missing?.gradebook_columns ?? [];
   return {

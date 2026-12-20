@@ -19,6 +19,12 @@ import {
   COMMON_CONTEXT_FUNCTIONS
 } from "@/supabase/functions/gradebook-column-recalculate/expression/commonMathFunctions";
 import type { IncompleteValuesAdvice } from "@/supabase/functions/gradebook-column-recalculate/expression/shared";
+import {
+  evaluateGradingPolicy,
+  isColumnClosed,
+  policyGradeToNumericRank,
+  type GradingPolicyStudentValue
+} from "@/lib/gradebookGradingPolicy";
 
 const TRACE_WHAT_IF_CALCULATIONS = false;
 
@@ -27,6 +33,7 @@ export type ExpressionContext = {
   is_private_calculation: boolean;
   incomplete_values: IncompleteValuesAdvice | null;
   incomplete_values_policy: "assume_max" | "assume_zero" | "report_only";
+  evaluateGradingPolicy?: (mode: string) => number | undefined;
   scope: Sentry.Scope;
   class_id: number;
 };
@@ -45,7 +52,7 @@ export type WhatIfGradeValue = {
 export type GradebookWhatIfGradeMap = Record<number, WhatIfGradeValue | undefined>;
 export type GradebookWhatIfIncompleteValuesMap = Record<number, IncompleteValuesAdvice | null>;
 export type GradebookColumnStudentWithMaxScore = Omit<GradebookColumnStudent, "score"> & {
-  score: number;
+  score: number | null;
   max_score: number;
   column_slug: string;
   optional_for_completeness?: boolean;
@@ -176,16 +183,18 @@ export class GradebookWhatIfController {
       })
     );
 
-    const optionalById = (columns: GradebookColumn[]) =>
-      new Map(columns.map((column) => [column.id, column.optional_for_completeness]));
-    let previousOptional = optionalById(this.gradebookController.columns);
+    const columnStateKey = (column: GradebookColumn) =>
+      `${Boolean(column.optional_for_completeness)}|${Boolean(column.is_locked)}|${column.closes_at ?? ""}`;
+    const stateById = (columns: GradebookColumn[]) =>
+      new Map(columns.map((column) => [column.id, columnStateKey(column)]));
+    let previousColumnState = stateById(this.gradebookController.columns);
     this._unsubscribes.push(
       this.gradebookController.gradebook_columns.list((columns) => {
-        const next = optionalById(columns);
+        const next = stateById(columns);
         const changed = [...next.keys()].filter(
-          (id) => previousOptional.has(id) && previousOptional.get(id) !== next.get(id)
+          (id) => previousColumnState.has(id) && previousColumnState.get(id) !== next.get(id)
         );
-        previousOptional = next;
+        previousColumnState = next;
         if (!changed.length) return;
         this.recalculateDependentColumns(changed);
         this.notify();
@@ -369,7 +378,7 @@ export class GradebookWhatIfController {
             //Determine which score to use
             let score: number | undefined;
             let released = columnStudent?.released ?? false;
-            let is_missing = columnStudent?.is_missing ?? true;
+            let is_missing = columnStudent?.is_missing ?? false;
             const isExcused = columnStudent?.is_excused ?? false;
             if (TRACE_WHAT_IF_CALCULATIONS) {
               console.log("===========Getting Score For Column =============");
@@ -415,12 +424,15 @@ export class GradebookWhatIfController {
               score = undefined;
             }
 
+            const isClosed = isColumnClosed(thisColumn);
+            const effectiveMissing = is_missing || (isClosed && (score === undefined || score === null) && !isExcused);
             const existingIncompleteValues = columnStudent?.score_override != null ? null : incompleteValues;
-            const ret: GradebookColumnStudentWithMaxScore = {
-              is_missing: is_missing,
+            const ret: GradebookColumnStudentWithMaxScore & { is_closed?: boolean } = {
+              is_missing: effectiveMissing,
+              is_closed: isClosed,
               is_excused: isExcused,
               is_droppable: true,
-              score: score ?? 0,
+              score: score ?? null,
               score_override: null,
               class_id: column.class_id,
               created_at: column.created_at,
@@ -493,7 +505,12 @@ export class GradebookWhatIfController {
               }
               context.incomplete_values.not_released.gradebook_columns.push(ret.column_slug!);
             }
-            pushMissingDependenciesToContext(context, ret);
+            // Avoid classifying an unreleased open blank as `missing` (it is already recorded
+            // under `not_released` above); only push to `missing` when released, private, explicitly
+            // missing, or closed-blank.
+            if (ret.released || ret.is_private || ret.is_missing) {
+              pushMissingDependenciesToContext(context, ret);
+            }
             return ret;
           };
           if (matchingColumns.length === 1 && !slug.includes("*")) {
@@ -573,12 +590,45 @@ export class GradebookWhatIfController {
           assume_zero: undefined,
           gradebook_score: this._grades[columnId]?.gradebook_score
         };
+        const evaluateGradingPolicyForWhatIf = (mode: string): number | undefined => {
+          const gradingPolicy = this.gradebookController.gradingPolicy;
+          if (!gradingPolicy) return undefined;
+          const topics = this.gradebookController.gradebook_topics?.rows ?? [];
+          const studentValues: Record<string, GradingPolicyStudentValue> = {};
+          for (const c of allColumns) {
+            const gcs = this.gradebookController.getGradebookColumnStudent(c.id, this.private_profile_id);
+            const wf = this._grades[c.id];
+            const wfScore = wf?.what_if ?? wf?.report_only;
+            const effective =
+              wfScore !== undefined && wfScore !== null ? wfScore : (gcs?.score_override ?? gcs?.score ?? null);
+            const hasWhatIf = wfScore !== undefined && wfScore !== null;
+            studentValues[c.slug] = {
+              score: effective,
+              score_override: hasWhatIf ? null : (gcs?.score_override ?? null),
+              is_missing: hasWhatIf ? false : Boolean(gcs?.is_missing),
+              is_excused: Boolean(gcs?.is_excused)
+            };
+          }
+          const ev = evaluateGradingPolicy(gradingPolicy, allColumns, studentValues, { topics });
+          const grade =
+            mode === "highest_reachable"
+              ? ev.headlineGrade
+              : mode === "without_bonuses" || mode === "base_highest_reachable"
+                ? ev.baseHeadlineGrade
+                : mode === "earned_pre_cap"
+                  ? ev.earnedPreCapGrade
+                  : ev.earnedGrade;
+          const rank = policyGradeToNumericRank(gradingPolicy, grade);
+          return rank === null ? undefined : rank;
+        };
+
         for (const policy of ["assume_max", "assume_zero", "report_only"]) {
           const context: ExpressionContext = {
             student_id: this.private_profile_id,
             is_private_calculation: false,
             incomplete_values: {},
             incomplete_values_policy: policy as "assume_max" | "assume_zero" | "report_only",
+            evaluateGradingPolicy: evaluateGradingPolicyForWhatIf,
             scope: new Sentry.Scope(),
             class_id: this.gradebookController.class_id
           };

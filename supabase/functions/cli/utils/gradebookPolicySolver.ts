@@ -270,12 +270,49 @@ export type GradingPolicyColumn = {
   name?: string | null;
   max_score?: number | null;
   is_locked?: boolean | null;
+  /** Optional ISO timestamp after which the column is automatically closed. */
+  closes_at?: string | null;
+  /** When true, a closed blank does not raise the "Missing work" triage flag. */
+  optional_for_completeness?: boolean | null;
+  /** Optional DB metadata used to map `gradebook_topics` rows without extra glue. */
+  id?: number | null;
+  topic_id?: number | null;
+  attempt_number?: number | null;
+  /**
+   * True when this column exists in the gradebook (e.g. matches a policy glob) but its score is
+   * hidden from the current viewer (such as a staff-only column in student view). Any requirement
+   * matching an unavailable column becomes indeterminate instead of falsely locking in.
+   */
+  unavailable?: boolean | null;
   scale?: unknown;
 };
 
+/**
+ * Topic membership linking a standing column to its attempt columns. Accepts either explicit slugs
+ * (convenient in tests and CLI inputs) or DB `gradebook_topics` rows paired with `columns` that
+ * carry `id` and `topic_id`.
+ */
+export type GradingPolicyTopic =
+  | {
+      standing_rule: string | null;
+      standing_column_slug: string;
+      attempt_slugs: string[];
+    }
+  | {
+      id: number;
+      name?: string | null;
+      standing_rule: string | null;
+      standing_column_id: number | null;
+    };
+
 /** One student's value for a column: the effective score (override first), or a bare number. */
 export type GradingPolicyStudentValue =
-  | { score: number | null; is_missing?: boolean | null; is_excused?: boolean | null }
+  | {
+      score: number | null;
+      score_override?: number | null;
+      is_missing?: boolean | null;
+      is_excused?: boolean | null;
+    }
   | number
   | null
   | undefined;
@@ -283,9 +320,126 @@ export type GradingPolicyStudentValue =
 export type EvaluateGradingPolicyOptions = {
   projectionMode?: ProjectionMode;
   modifierOverrides?: Record<string, ModifierState>;
-  /** "Now", for retake budgets with `binding_from`. Default: the current time. */
+  /** "Now", for `closes_at` deadlines and retake budgets with `binding_from`. Default: current time. */
   now?: Date;
+  /** Optional topic definitions (when not already passed to `compileGradingPolicy`). */
+  topics?: readonly GradingPolicyTopic[];
 };
+
+/** True when a column is closed either manually (`is_locked`) or because `closes_at` has passed. */
+export function isColumnClosed(
+  column: { is_locked?: boolean | null; closes_at?: string | null } | null | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  if (!column) return false;
+  if (column.is_locked) return true;
+  if (column.closes_at) {
+    const closesMs = Date.parse(column.closes_at);
+    if (Number.isFinite(closesMs) && nowMs >= closesMs) return true;
+  }
+  return false;
+}
+
+export const GRADING_POLICY_EXPR_MODES = ["earned", "highest_reachable", "without_bonuses", "earned_pre_cap"] as const;
+
+export type GradingPolicyExprMode = (typeof GRADING_POLICY_EXPR_MODES)[number];
+
+const STANDARD_LETTER_GRADE_RANKS: Readonly<Record<string, number>> = {
+  F: 0,
+  "D-": 1,
+  D: 2,
+  "D+": 3,
+  "C-": 4,
+  C: 5,
+  "C+": 6,
+  "B-": 7,
+  B: 8,
+  "B+": 9,
+  "A-": 10,
+  A: 11,
+  "A+": 12
+};
+
+/**
+ * Map policy grade labels to deterministic numeric ranks for storage in numeric gradebook columns.
+ * Standard letter policies (F..A+) always use fixed canonical indices (F=0 .. A=11, A+=12) so
+ * adding or removing a tier never shifts stored scores or manual overrides. Custom label policies
+ * assign 0 to `fallback_grade` and 1..N to tiers bottom-to-top.
+ */
+export function buildPolicyGradeRankTable(policy: GradebookGradingPolicyV1): {
+  gradeToRank: Map<string, number>;
+  rankToGrade: Map<number, string>;
+  maxRank: number;
+} {
+  const fallback = policy.fallback_grade ?? "F";
+  const allLabels = [...policy.tiers.map((t) => t.grade), fallback];
+  const allStandard = allLabels.every((g) => Object.prototype.hasOwnProperty.call(STANDARD_LETTER_GRADE_RANKS, g));
+  const gradeToRank = new Map<string, number>();
+  const rankToGrade = new Map<number, string>();
+  if (allStandard) {
+    for (const [label, rank] of Object.entries(STANDARD_LETTER_GRADE_RANKS)) {
+      gradeToRank.set(label, rank);
+      rankToGrade.set(rank, label);
+    }
+    const maxRank = Math.max(...allLabels.map((g) => STANDARD_LETTER_GRADE_RANKS[g]));
+    return { gradeToRank, rankToGrade, maxRank };
+  }
+  gradeToRank.set(fallback, 0);
+  rankToGrade.set(0, fallback);
+  const n = policy.tiers.length;
+  for (let i = 0; i < n; i++) {
+    const rank = n - i;
+    const label = policy.tiers[i].grade;
+    if (!gradeToRank.has(label)) {
+      gradeToRank.set(label, rank);
+      rankToGrade.set(rank, label);
+    }
+  }
+  return { gradeToRank, rankToGrade, maxRank: n };
+}
+
+export function policyGradeToNumericRank(policy: GradebookGradingPolicyV1, grade: string): number | null {
+  return buildPolicyGradeRankTable(policy).gradeToRank.get(grade) ?? null;
+}
+
+export function policyNumericRankToGrade(
+  policy: GradebookGradingPolicyV1 | null | undefined,
+  rank: number | null | undefined
+): string {
+  if (rank === null || rank === undefined || !Number.isFinite(rank)) return "(N/A)";
+  const rounded = Math.round(rank);
+  if (policy) {
+    const exact = buildPolicyGradeRankTable(policy).rankToGrade.get(rounded);
+    if (exact) return exact;
+  }
+  for (const [label, r] of Object.entries(STANDARD_LETTER_GRADE_RANKS)) {
+    if (r === rounded) return label;
+  }
+  return String(rank);
+}
+
+/** Extract every column slug/glob pattern referenced by a grading policy. */
+export function collectGradingPolicyPatterns(policy: GradebookGradingPolicyV1): string[] {
+  const patterns: string[] = [];
+  for (const tier of policy.tiers) {
+    for (const req of tier.requirements) {
+      patterns.push(...requirementPatterns(req));
+    }
+  }
+  for (const mod of policy.modifiers) {
+    patterns.push(mod.source_column_slug);
+    if (mod.kind === "rescue") {
+      patterns.push(mod.target_slug);
+      if (mod.eligible_when?.no_unmet_slugs) {
+        patterns.push(...mod.eligible_when.no_unmet_slugs);
+      }
+    }
+  }
+  for (const budget of policy.shared_retake_budgets ?? []) {
+    patterns.push(...budget.target_slugs);
+  }
+  return [...new Set(patterns)];
+}
 
 /**
  * upcoming: no score and still open. missing: marked missing, or no score and closed.
@@ -424,6 +578,18 @@ type ItemValue = {
   maxScore: number;
   scale: GradebookColumnScaleV1 | null;
   /**
+   * True for topic attempt columns and `optional_for_completeness` columns so a closed blank
+   * scores 0 without raising the "Missing work" triage chip.
+   */
+  suppressMissingTriage?: boolean;
+  /**
+   * When an item can only improve via budgeted attempt column(s), each entry identifies one
+   * alternative available attempt slug and the budget IDs covering that attempt. `attemptBudgetIds`
+   * is the union of all budget IDs across options.
+   */
+  attemptBudgetOptions?: Array<{ attemptSlug: string; budgetIds: string[] }>;
+  attemptBudgetIds?: Set<string>;
+  /**
    * Floor-only metadata when an earned rescue targets an open `improvable` item: preserves the
    * exact raw score and active rescues so floor evaluators can inspect the full effective score
    * domain rather than collapsing it to a single minimum.
@@ -445,14 +611,28 @@ type Scenario = {
   sourceConstraints: Map<string, LiftingModifier[]>;
   /** Eligible unoverridden rescues excluded from this scenario, grouped by open source slug. */
   sourceExclusions: Map<string, RescueModifier[]>;
+  /**
+   * Watched open slugs from active rescues' `eligible_when.no_unmet_slugs`, mapped to forbidden
+   * `fail_value`s that would disable the rescue if assigned.
+   */
+  rescueEligibilityConstraints: Map<string, number[]>;
+};
+
+type CompiledBudget = {
+  budget: GradebookRetakeBudgetV1;
+  capacity: number;
+  targets: Set<string>;
+  isAttemptBudget: boolean;
+  takenCount: number;
 };
 
 type Context = {
   policy: GradebookGradingPolicyV1;
   expand: (patterns: string[]) => { slugs: string[]; unknown: string[] };
   baseItems: Map<string, ItemValue>;
-  budgets: Map<string, { budget: GradebookRetakeBudgetV1; capacity: number; targets: Set<string> }>;
+  budgets: Map<string, CompiledBudget>;
   unknown: Set<string>;
+  nowMs: number;
 };
 
 function isGlob(pattern: string) {
@@ -490,8 +670,11 @@ export function expandSlugPatterns(
 }
 
 function makeSlugExpander(columns: GradingPolicyColumn[]): Context["expand"] {
-  const known = new Set(columns.map((column) => column.slug));
-  const matches = new Map<string, string[]>();
+  const visibleColumns = columns.filter((column) => !column.unavailable);
+  const unavailableColumns = columns.filter((column) => Boolean(column.unavailable));
+  const knownVisible = new Set(visibleColumns.map((column) => column.slug));
+  const knownUnavailable = new Set(unavailableColumns.map((column) => column.slug));
+  const matches = new Map<string, { visible: string[]; unavailable: string[] }>();
   const expansions = new Map<string, { slugs: string[]; unknown: string[] }>();
   return (patterns) => {
     const key = JSON.stringify(patterns);
@@ -504,14 +687,21 @@ function makeSlugExpander(columns: GradingPolicyColumn[]): Context["expand"] {
       if (!matching) {
         if (isGlob(pattern)) {
           const re = globToRegExp(pattern);
-          matching = columns.filter((column) => re.test(column.slug)).map((column) => column.slug);
+          matching = {
+            visible: visibleColumns.filter((column) => re.test(column.slug)).map((column) => column.slug),
+            unavailable: unavailableColumns.filter((column) => re.test(column.slug)).map((column) => column.slug)
+          };
         } else {
-          matching = known.has(pattern) ? [pattern] : [];
+          matching = {
+            visible: knownVisible.has(pattern) ? [pattern] : [],
+            unavailable: knownUnavailable.has(pattern) ? [pattern] : []
+          };
         }
         matches.set(pattern, matching);
       }
-      for (const slug of matching) slugs.add(slug);
-      if (!matching.length) unknown.add(pattern);
+      for (const slug of matching.visible) slugs.add(slug);
+      for (const slug of matching.unavailable) unknown.add(slug);
+      if (!matching.visible.length && !matching.unavailable.length) unknown.add(pattern);
     }
     const result = { slugs: [...slugs], unknown: [...unknown] };
     expansions.set(key, result);
@@ -551,14 +741,67 @@ function compare(score: number, op: string, value: number): boolean {
 
 function normalizeValue(raw: GradingPolicyStudentValue): {
   score: number | null;
+  score_override: number | null;
   is_missing: boolean;
   is_excused: boolean;
 } {
-  if (raw === null || raw === undefined) return { score: null, is_missing: false, is_excused: false };
-  if (typeof raw === "number")
-    return { score: Number.isFinite(raw) ? raw : null, is_missing: false, is_excused: false };
+  if (raw === null || raw === undefined) {
+    return { score: null, score_override: null, is_missing: false, is_excused: false };
+  }
+  if (typeof raw === "number") {
+    return {
+      score: Number.isFinite(raw) ? raw : null,
+      score_override: null,
+      is_missing: false,
+      is_excused: false
+    };
+  }
   const score = raw.score === null || raw.score === undefined || !Number.isFinite(raw.score) ? null : raw.score;
-  return { score, is_missing: Boolean(raw.is_missing), is_excused: Boolean(raw.is_excused) };
+  const score_override =
+    raw.score_override === null || raw.score_override === undefined || !Number.isFinite(raw.score_override)
+      ? null
+      : raw.score_override;
+  return { score, score_override, is_missing: Boolean(raw.is_missing), is_excused: Boolean(raw.is_excused) };
+}
+
+function itemUsesBudget(ctx: Context, item: ItemValue, slug: string, budgetId: string | undefined): boolean {
+  if (!budgetId) return false;
+  const budget = ctx.budgets.get(budgetId);
+  if (!budget) return false;
+  if (budget.isAttemptBudget) {
+    return Boolean(item.attemptBudgetIds?.has(budgetId));
+  }
+  return budget.targets.has(slug);
+}
+
+/** True when an item's only remaining attempts are exhausted by 0-capacity attempt budgets. */
+function isBlockedByExhaustedAttemptBudget(ctx: Context, item: ItemValue): boolean {
+  if (item.attemptBudgetOptions && item.attemptBudgetOptions.length > 0) {
+    return item.attemptBudgetOptions.every((opt) =>
+      opt.budgetIds.some((budgetId) => {
+        const budget = ctx.budgets.get(budgetId);
+        return budget !== undefined && budget.capacity <= 0;
+      })
+    );
+  }
+  if (!item.attemptBudgetIds || item.attemptBudgetIds.size === 0) return false;
+  for (const budgetId of item.attemptBudgetIds) {
+    const budget = ctx.budgets.get(budgetId);
+    if (!budget || budget.capacity > 0) return false;
+  }
+  return true;
+}
+
+/**
+ * Canonical slot identity for retake deduplication. When a topic standing has a single remaining
+ * budgeted attempt `att-0`, deduplicate it with direct requirements on `att-0` so taking that
+ * one attempt is never charged twice against the same budget.
+ */
+function budgetSlotKey(item: ItemValue, slug: string): string {
+  if (item.attemptBudgetOptions && item.attemptBudgetOptions.length === 1) {
+    return item.attemptBudgetOptions[0].attemptSlug;
+  }
+  return slug;
 }
 
 function classify(score: number | null, locked: boolean, isMissing: boolean, isExcused: boolean): ItemStatus {
@@ -886,7 +1129,6 @@ function evalCountAtLeast(
   let upcoming = 0;
   let freeUpgrades = 0;
   const budgetedUpgrades: string[] = [];
-  const budgetTargets = req.retake_budget_id ? ctx.budgets.get(req.retake_budget_id)?.targets : undefined;
   const missingClosed: string[] = [];
   for (const slug of slugs) {
     const item = items.get(slug)!;
@@ -903,7 +1145,7 @@ function evalCountAtLeast(
       case "excused":
         break;
       case "missing":
-        missingClosed.push(slug);
+        if (!item.suppressMissingTriage) missingClosed.push(slug);
         break;
       case "upcoming":
         if (canMeet()) upcoming++;
@@ -916,8 +1158,10 @@ function evalCountAtLeast(
           improvableMeets++;
           if (alwaysMeets()) guaranteedImprovableMeets++;
         } else if (canMeet()) {
-          if (budgetTargets?.has(slug)) budgetedUpgrades.push(slug);
-          else freeUpgrades++;
+          if (itemUsesBudget(ctx, item, slug, req.retake_budget_id)) budgetedUpgrades.push(budgetSlotKey(item, slug));
+          else if (!req.retake_budget_id && isBlockedByExhaustedAttemptBudget(ctx, item)) {
+            // Only budgeted attempt(s) remain and all of them have 0 remaining capacity.
+          } else freeUpgrades++;
         }
         break;
     }
@@ -1006,7 +1250,6 @@ function evalCountAtMost(
   const groups = (req.shared_groups ?? []).map((g) => ({ ...g, members: ctx.expand(g.slugs).slugs }));
   const grouped = new Set(groups.flatMap((g) => g.members));
   const singles = ctx.expand(req.targets).slugs.filter((s) => !grouped.has(s));
-  const budgetTargets = req.retake_budget_id ? ctx.budgets.get(req.retake_budget_id)?.targets : undefined;
 
   const memberSlot = (slugs: string[], name: string, op: string, value: number): Slot => {
     const slot: Slot = { label: name, fixedFail: false, fixable: false, upgrades: [], pending: false, missing: [] };
@@ -1017,7 +1260,7 @@ function evalCountAtMost(
       if (item.status === "excused") continue;
       if (item.status === "missing") {
         slot.fixedFail = true;
-        slot.missing.push(slug);
+        if (!item.suppressMissingTriage) slot.missing.push(slug);
         continue;
       }
       const scores = () => effectiveImprovableScores(item, [value]);
@@ -1034,10 +1277,15 @@ function evalCountAtMost(
         }
         continue;
       }
-      if (item.status === "locked" || scores().every((score) => compare(score, op, value))) slot.fixedFail = true;
-      else {
+      if (
+        item.status === "locked" ||
+        scores().every((score) => compare(score, op, value)) ||
+        (!req.retake_budget_id && isBlockedByExhaustedAttemptBudget(ctx, item))
+      ) {
+        slot.fixedFail = true;
+      } else {
         improvableFails++;
-        if (budgetTargets?.has(slug)) slot.upgrades.push(slug);
+        if (itemUsesBudget(ctx, item, slug, req.retake_budget_id)) slot.upgrades.push(budgetSlotKey(item, slug));
       }
     }
     if (!slot.fixedFail && improvableFails > 0) {
@@ -1193,7 +1441,9 @@ function evalWeightedAvg(
   const withFill = (fill: number, forWorst = false) =>
     average(
       entries.map(({ item, weight }) => {
-        switch (item.status) {
+        const effectiveStatus =
+          item.status === "improvable" && isBlockedByExhaustedAttemptBudget(ctx, item) ? "locked" : item.status;
+        switch (effectiveStatus) {
           case "upcoming":
             return { pct: forWorst ? upcomingWorstPct(item) : fill, weight };
           case "improvable":
@@ -1206,7 +1456,9 @@ function evalWeightedAvg(
       })
     ) ?? 0;
   const open = entries.filter(
-    (e) => e.item.status === "upcoming" || (e.item.status === "improvable" && pct(e.item) < 100 - EPS)
+    (e) =>
+      e.item.status === "upcoming" ||
+      (e.item.status === "improvable" && !isBlockedByExhaustedAttemptBudget(ctx, e.item) && pct(e.item) < 100 - EPS)
   ).length;
   const current = average(
     entries
@@ -1230,7 +1482,9 @@ function evalWeightedAvg(
     }
     minNeededPct = lo;
   }
-  const missingClosed = entries.filter((e) => e.item.status === "missing").map((e) => e.item.slug);
+  const missingClosed = entries
+    .filter((e) => e.item.status === "missing" && !e.item.suppressMissingTriage)
+    .map((e) => e.item.slug);
   let prescription: Prescription;
   if (lockedIn) {
     prescription = {
@@ -1302,7 +1556,8 @@ function evalWeightedSum(
         return total + (term.points * score) / (item.maxScore > 0 ? item.maxScore : 1);
       }, 0);
     const now = item.status === "missing" || item.score === null ? 0 : valueOf(item.score);
-    const open = item.status === "upcoming" || item.status === "improvable";
+    const open =
+      item.status === "upcoming" || (item.status === "improvable" && !isBlockedByExhaustedAttemptBudget(ctx, item));
     const thresholds = terms.flatMap((term) => (term.when ? [term.when.value] : []));
     let best = now;
     let worst = now;
@@ -1353,7 +1608,9 @@ function evalWeightedSum(
   const target = req.min_total;
   const reachable = best >= target - EPS;
   const lockedIn = worst >= target - EPS;
-  const missingClosed = contributions.filter((t) => t.item.status === "missing").map((t) => t.item.slug);
+  const missingClosed = contributions
+    .filter((t) => t.item.status === "missing" && !t.item.suppressMissingTriage)
+    .map((t) => t.item.slug);
   const termName = (t: (typeof contributions)[number]) =>
     t.when ? `${t.item.name} at ${thresholdLabel(t.item, t.when.op, t.when.value)}` : t.item.name;
   let prescription: Prescription;
@@ -1428,6 +1685,7 @@ type TierScenarioResult = {
   indeterminateBudgets?: Set<string>;
   approximateBudgets?: Set<string>;
   requirementsOk: boolean;
+  capBlocked?: boolean;
   jointIndeterminate?: boolean;
   jointIndeterminateReason?: "limit" | "sample";
   direct: boolean;
@@ -1611,7 +1869,13 @@ function evalTierRequirements(
   };
 }
 
-type JointAssignmentResult = "ok" | "impossible" | "budget_exceeded" | "indeterminate_limit" | "indeterminate_sample";
+type JointAssignmentResult =
+  | "ok"
+  | "impossible"
+  | "cap_blocked"
+  | "budget_exceeded"
+  | "indeterminate_limit"
+  | "indeterminate_sample";
 
 type JointAssignmentOutcome = {
   status: JointAssignmentResult;
@@ -1620,11 +1884,10 @@ type JointAssignmentOutcome = {
 };
 
 /**
- * When multiple requirements (or active lifting modifiers + requirements) in one tier constrain
- * the same open item and at least one constraint is non-monotone (e.g. `== 1` and `== 2`),
- * verify that a single score assignment per contested item satisfies every requirement, active
- * modifier source predicate, and retake budget simultaneously, and compute the minimum retakes
- * required across feasible joint assignments.
+ * When multiple requirements (or active lifting modifiers, rescue eligibility guards, caps, or
+ * overlapping binding retake budgets) constrain the same open item, verify that a single score
+ * assignment per contested item satisfies every requirement, active modifier source predicate,
+ * rescue eligibility guard, cap avoidance constraint, and retake budget simultaneously.
  */
 function checkJointScoreAssignment(
   ctx: Context,
@@ -1632,7 +1895,8 @@ function checkJointScoreAssignment(
   items: Map<string, ItemValue>,
   scenario: Scenario,
   baseRetakesNeeded: Record<string, number>,
-  baseApproximateBudgets: ReadonlySet<string>
+  baseApproximateBudgets: ReadonlySet<string>,
+  avoidCaps: readonly GradebookCapModifierV1[] = []
 ): JointAssignmentOutcome {
   const refCounts = new Map<string, number>();
   const tierAllSlugs = new Set<string>();
@@ -1642,6 +1906,7 @@ function checkJointScoreAssignment(
   const slugBudgets = new Map<string, Set<string>>();
   const tierBudgetIds = new Set<string>();
   const continuousAggregateSlugs = new Set<string>();
+  const unbudgetedReqEntries: { slug: string; reqBudgetId?: string }[] = [];
   const addThreshold = (slug: string, value: number) => {
     const arr = slugThresholds.get(slug) ?? [];
     arr.push(value);
@@ -1660,15 +1925,32 @@ function checkJointScoreAssignment(
       tierAllSlugs.add(slug);
       const item = items.get(slug);
       if (!item || (item.status !== "upcoming" && item.status !== "improvable")) continue;
-      refCounts.set(slug, (refCounts.get(slug) ?? 0) + (groupRefs.get(slug) ?? 1));
-      const reqs = slugReqs.get(slug) ?? [];
-      reqs.push(req);
-      slugReqs.set(slug, reqs);
-      if (reqBudgetId && reqBudget?.targets.has(slug)) {
+      if (reqBudgetId && itemUsesBudget(ctx, item, slug, reqBudgetId)) {
         const set = slugBudgets.get(slug) ?? new Set<string>();
         set.add(reqBudgetId);
         slugBudgets.set(slug, set);
       }
+      if (item.attemptBudgetIds) {
+        for (const bid of item.attemptBudgetIds) {
+          if (ctx.budgets.has(bid)) {
+            tierBudgetIds.add(bid);
+            const set = slugBudgets.get(slug) ?? new Set<string>();
+            set.add(bid);
+            slugBudgets.set(slug, set);
+          }
+        }
+        // Multiple distinct alternative attempt-budget choices must be searched jointly so we
+        // pick a single available attempt's budget rather than charging every alternative together.
+        if (item.attemptBudgetOptions && item.attemptBudgetOptions.length > 1) {
+          nonMonotone.add(slug);
+          refCounts.set(slug, Math.max(refCounts.get(slug) ?? 0, 2));
+        }
+      }
+      refCounts.set(slug, (refCounts.get(slug) ?? 0) + (groupRefs.get(slug) ?? 1));
+      const reqs = slugReqs.get(slug) ?? [];
+      reqs.push(req);
+      slugReqs.set(slug, reqs);
+      unbudgetedReqEntries.push({ slug, reqBudgetId });
       const maxVal = itemMaxScore(item);
       if (req.kind === "count_at_least") {
         addThreshold(slug, req.threshold.value);
@@ -1699,6 +1981,44 @@ function checkJointScoreAssignment(
       }
     }
   }
+  // If an unbudgeted requirement (e.g. weighted_sum / weighted_avg or count without that budget)
+  // overlaps an improvable item already bound to a finite-capacity budget in this tier (either via
+  // another requirement targeting that column with `retake_budget_id` or via attempt-column
+  // budgets), check joint assignments even when all predicates are monotone so upgrades forced by
+  // the unbudgeted requirement still charge the budget.
+  if (tierBudgetIds.size > 0) {
+    for (const { slug, reqBudgetId } of unbudgetedReqEntries) {
+      const coveredBudgets = slugBudgets.get(slug);
+      if (!coveredBudgets) continue;
+      for (const budgetId of coveredBudgets) {
+        if (budgetId === reqBudgetId) continue;
+        const budget = ctx.budgets.get(budgetId);
+        if (budget && Number.isFinite(budget.capacity)) {
+          nonMonotone.add(slug);
+          refCounts.set(slug, Math.max(refCounts.get(slug) ?? 0, 2));
+        }
+      }
+    }
+    // When two slugs in the same tier (e.g. a topic standing and its underlying attempt column)
+    // share an attemptSlug option, search them jointly so that one attempt is charged at most once.
+    const slugsByAttempt = new Map<string, string[]>();
+    for (const slug of tierAllSlugs) {
+      const it = items.get(slug);
+      for (const opt of it?.attemptBudgetOptions ?? []) {
+        const list = slugsByAttempt.get(opt.attemptSlug) ?? [];
+        if (!list.includes(slug)) list.push(slug);
+        slugsByAttempt.set(opt.attemptSlug, list);
+      }
+    }
+    for (const sharedSlugs of slugsByAttempt.values()) {
+      if (sharedSlugs.length >= 2) {
+        for (const s of sharedSlugs) {
+          nonMonotone.add(s);
+          refCounts.set(s, Math.max(refCounts.get(s) ?? 0, 2));
+        }
+      }
+    }
+  }
   const scenarioRescuesByTarget = new Map<string, RescueModifier[]>();
   for (const modifier of ctx.policy.modifiers) {
     if (modifier.kind !== "rescue" || !scenario.rescues.has(modifier.id)) continue;
@@ -1711,15 +2031,27 @@ function checkJointScoreAssignment(
     return targetRescues?.length ? applyRescuesToRawScore(rawVal, targetRescues).score : rawVal;
   };
 
+  const avoidCapSlugs = new Set(avoidCaps.map((c) => c.source_column_slug));
   for (const [slug, modifiers] of scenario.sourceConstraints) {
-    if ((refCounts.get(slug) ?? 0) === 0) continue;
+    const constrainedElsewhere =
+      (refCounts.get(slug) ?? 0) > 0 ||
+      scenario.sourceExclusions.has(slug) ||
+      scenario.rescueEligibilityConstraints.has(slug) ||
+      avoidCapSlugs.has(slug);
+    if (!constrainedElsewhere) continue;
     const baseItem = ctx.baseItems.get(slug);
     if (!baseItem || (baseItem.status !== "upcoming" && baseItem.status !== "improvable")) continue;
-    refCounts.set(slug, (refCounts.get(slug) ?? 0) + modifiers.length);
+    refCounts.set(slug, (refCounts.get(slug) ?? 0) + Math.max(1, modifiers.length));
     const maxVal = itemMaxScore(baseItem);
     for (const modifier of modifiers) {
       for (const threshold of modifierThresholdsFor(modifier)) addThreshold(slug, threshold);
-      if (!modifierMatchesScore(modifier, maxVal)) nonMonotone.add(slug);
+      if (
+        !modifierMatchesScore(modifier, maxVal) ||
+        avoidCapSlugs.has(slug) ||
+        scenario.rescueEligibilityConstraints.has(slug)
+      ) {
+        nonMonotone.add(slug);
+      }
       // Earning a modifier on an improvable budgeted column requires an upgrade that must be
       // charged against the tier's retake budget even when maxVal satisfies both predicates.
       if (
@@ -1734,9 +2066,11 @@ function checkJointScoreAssignment(
   }
   const activeSourceExclusions = new Map<string, RescueModifier[]>();
   for (const [slug, excluded] of scenario.sourceExclusions) {
-    if ((refCounts.get(slug) ?? 0) === 0) continue;
     const relevant = excluded.filter((modifier) => tierAllSlugs.has(modifier.target_slug));
     if (relevant.length === 0) continue;
+    const constrainedElsewhere =
+      (refCounts.get(slug) ?? 0) > 0 || scenario.rescueEligibilityConstraints.has(slug) || avoidCapSlugs.has(slug);
+    if (!constrainedElsewhere) continue;
     const baseItem = ctx.baseItems.get(slug);
     if (!baseItem || (baseItem.status !== "upcoming" && baseItem.status !== "improvable")) continue;
     activeSourceExclusions.set(slug, relevant);
@@ -1744,7 +2078,13 @@ function checkJointScoreAssignment(
     const maxVal = itemMaxScore(baseItem);
     for (const modifier of relevant) {
       for (const threshold of modifierThresholdsFor(modifier)) addThreshold(slug, threshold);
-      if (modifierMatchesScore(modifier, maxVal)) nonMonotone.add(slug);
+      if (
+        modifierMatchesScore(modifier, maxVal) ||
+        avoidCapSlugs.has(slug) ||
+        scenario.rescueEligibilityConstraints.has(slug)
+      ) {
+        nonMonotone.add(slug);
+      }
       if (
         baseItem.status === "improvable" &&
         baseItem.score !== null &&
@@ -1754,6 +2094,34 @@ function checkJointScoreAssignment(
         nonMonotone.add(slug);
       }
     }
+  }
+  // Active rescue eligibility guards: register for any open watched column so conflicts with
+  // tier requirements, modifier constraints, or cap avoidance (even on columns not directly
+  // referenced by tier requirements) are detected jointly.
+  const activeRescueGuards = new Map<string, number[]>();
+  for (const [slug, failValues] of scenario.rescueEligibilityConstraints) {
+    const baseItem = ctx.baseItems.get(slug);
+    if (!baseItem || (baseItem.status !== "upcoming" && baseItem.status !== "improvable")) continue;
+    activeRescueGuards.set(slug, failValues);
+    refCounts.set(slug, (refCounts.get(slug) ?? 0) + 1);
+    for (const fv of failValues) addThreshold(slug, fv);
+    nonMonotone.add(slug);
+  }
+  // Cap avoidance: any unoverridden untriggered cap whose max_grade sits below this tier (or below
+  // its bonus-stepped landing) must remain untriggered under the same score assignment.
+  const activeAvoidCaps = new Map<string, GradebookCapModifierV1[]>();
+  for (const cap of avoidCaps) {
+    const slug = cap.source_column_slug;
+    const baseItem = ctx.baseItems.get(slug);
+    if (!baseItem || (baseItem.status !== "upcoming" && baseItem.status !== "improvable")) continue;
+    const list = activeAvoidCaps.get(slug) ?? [];
+    list.push(cap);
+    activeAvoidCaps.set(slug, list);
+    addThreshold(slug, cap.threshold_value);
+    if (list.length === 1) {
+      refCounts.set(slug, (refCounts.get(slug) ?? 0) + 1);
+    }
+    nonMonotone.add(slug);
   }
   const contested = [...nonMonotone].filter((slug) => (refCounts.get(slug) ?? 0) >= 2);
   if (contested.length === 0) return { status: "ok" };
@@ -1766,16 +2134,18 @@ function checkJointScoreAssignment(
     );
 
   const candidateLists = contested.map((slug) => {
-    const item = items.get(slug)!;
+    const item = items.get(slug) ?? ctx.baseItems.get(slug)!;
     const baseItem = ctx.baseItems.get(slug) ?? item;
     const sourceMods = scenario.sourceConstraints.get(slug) ?? [];
     const excludedMods = activeSourceExclusions.get(slug) ?? [];
+    const guardFailValues = activeRescueGuards.get(slug) ?? [];
+    const capsToAvoid = activeAvoidCaps.get(slug) ?? [];
     const targetRescues = scenarioRescuesByTarget.get(slug) ?? [];
     const thresholds = [
       ...(slugThresholds.get(slug) ?? []),
       ...targetRescues.flatMap((r) => [r.lifts_from_value, r.lifts_to_value])
     ];
-    const hasSourceMod = sourceMods.length > 0 || excludedMods.length > 0;
+    const hasSourceMod = sourceMods.length > 0 || excludedMods.length > 0 || capsToAvoid.length > 0;
     const raw =
       !baseItem.scale && baseItem.maxScore <= 0 && hasSourceMod
         ? numericDomainCandidates(
@@ -1787,13 +2157,32 @@ function checkJointScoreAssignment(
         : improvableScores(baseItem, thresholds);
     const filtered = raw.filter(
       (v) =>
-        sourceMods.every((m) => modifierMatchesScore(m, v)) && excludedMods.every((m) => !modifierMatchesScore(m, v))
+        sourceMods.every((m) => modifierMatchesScore(m, v)) &&
+        excludedMods.every((m) => !modifierMatchesScore(m, v)) &&
+        guardFailValues.every((fv) => !compare(v, "==", fv)) &&
+        capsToAvoid.every((cap) => !compare(v, cap.threshold_op, cap.threshold_value))
     );
     const uniqueRaw = [...new Set(filtered)].sort((a, b) => b - a);
     const options = uniqueRaw.map((rawVal) => ({ rawVal, effectiveVal: effectiveForScenario(slug, rawVal) }));
     return { slug, item, baseItem, options };
   });
-  if (candidateLists.some((entry) => entry.options.length === 0)) return { status: "impossible" };
+  const checkWithoutCapsIfBlocked = (fallbackOutcome: JointAssignmentOutcome): JointAssignmentOutcome => {
+    if (activeAvoidCaps.size === 0) return fallbackOutcome;
+    const withoutCaps = checkJointScoreAssignment(
+      ctx,
+      tier,
+      items,
+      scenario,
+      baseRetakesNeeded,
+      baseApproximateBudgets,
+      []
+    );
+    if (withoutCaps.status === "ok") return { status: "cap_blocked" };
+    return fallbackOutcome;
+  };
+  if (candidateLists.some((entry) => entry.options.length === 0)) {
+    return checkWithoutCapsIfBlocked({ status: "impossible" });
+  }
 
   const satisfiesAllPredicates = (slug: string, val: number): boolean => {
     for (const req of slugReqs.get(slug) ?? []) {
@@ -1921,6 +2310,7 @@ function checkJointScoreAssignment(
   const tryPreferred = (preferNoUpgrade: boolean) => {
     const preferred = new Map(items);
     const used = new Map<string, number>();
+    const usedAttempts = new Set<string>();
     let allHaveShared = true;
     for (const { slug, item, baseItem, options } of candidateLists) {
       let shared: { rawVal: number; effectiveVal: number } | undefined;
@@ -1931,8 +2321,26 @@ function checkJointScoreAssignment(
       if (shared !== undefined) {
         preferred.set(slug, { ...item, status: "locked", score: shared.effectiveVal });
         if (baseItem.status === "improvable" && baseItem.score !== null && shared.rawVal > baseItem.score + EPS) {
-          for (const budgetId of slugBudgets.get(slug) ?? []) {
+          const allSlugBudgetIds = [...(slugBudgets.get(slug) ?? [])];
+          const plainBudgetIds = allSlugBudgetIds.filter((bid) => !ctx.budgets.get(bid)?.isAttemptBudget);
+          for (const budgetId of plainBudgetIds) {
             used.set(budgetId, (used.get(budgetId) ?? 0) + 1);
+          }
+          const opts = baseItem.attemptBudgetOptions;
+          if (opts && opts.length > 0) {
+            // Prefer an attempt already paid for in this assignment; otherwise pick the first feasible option.
+            const chosen =
+              opts.find((o) => usedAttempts.has(o.attemptSlug)) ??
+              opts.find((o) =>
+                o.budgetIds.every((bid) => (used.get(bid) ?? 0) + 1 <= (ctx.budgets.get(bid)?.capacity ?? Infinity))
+              ) ??
+              opts[0];
+            if (!usedAttempts.has(chosen.attemptSlug)) {
+              usedAttempts.add(chosen.attemptSlug);
+              for (const budgetId of chosen.budgetIds) {
+                used.set(budgetId, (used.get(budgetId) ?? 0) + 1);
+              }
+            }
           }
         }
       } else {
@@ -1961,7 +2369,7 @@ function checkJointScoreAssignment(
   ) => {
     const assigned = new Map(items);
     let done = false;
-    const search = (idx: number, usedByBudget: Map<string, number>): void => {
+    const search = (idx: number, usedByBudget: Map<string, number>, usedAttempts: Set<string>): void => {
       if (done) return;
       if (idx === candidateLists.length) {
         const res = evaluateAssignment(assigned, usedByBudget, enforceBudget);
@@ -1972,14 +2380,30 @@ function checkJointScoreAssignment(
         return;
       }
       const { slug, item, baseItem, options } = candidateLists[idx];
+      const allSlugBudgetIds = [...(slugBudgets.get(slug) ?? [])];
+      const plainBudgetIds = allSlugBudgetIds.filter((bid) => !ctx.budgets.get(bid)?.isAttemptBudget);
+      const attemptOptions =
+        baseItem.attemptBudgetOptions && baseItem.attemptBudgetOptions.length > 0
+          ? baseItem.attemptBudgetOptions
+          : [{ attemptSlug: null as string | null, budgetIds: [] as string[] }];
       for (const { rawVal, effectiveVal } of options) {
         if (done) break;
         assigned.set(slug, { ...item, status: "locked", score: effectiveVal });
         const upgraded = baseItem.status === "improvable" && baseItem.score !== null && rawVal > baseItem.score + EPS;
-        let budgetOverflow = false;
-        const nextUsed = upgraded ? new Map(usedByBudget) : usedByBudget;
-        if (upgraded) {
-          for (const budgetId of slugBudgets.get(slug) ?? []) {
+        const optionChoices = upgraded
+          ? attemptOptions
+          : [{ attemptSlug: null as string | null, budgetIds: [] as string[] }];
+        for (const opt of optionChoices) {
+          if (done) break;
+          const alreadyChargedAttempt = opt.attemptSlug !== null && usedAttempts.has(opt.attemptSlug);
+          const chargeSet = !upgraded
+            ? []
+            : alreadyChargedAttempt
+              ? plainBudgetIds
+              : [...new Set([...plainBudgetIds, ...opt.budgetIds])];
+          let budgetOverflow = false;
+          const nextUsed = chargeSet.length > 0 ? new Map(usedByBudget) : usedByBudget;
+          for (const budgetId of chargeSet) {
             const budget = ctx.budgets.get(budgetId);
             if (!budget) continue;
             const count = (nextUsed.get(budgetId) ?? 0) + 1;
@@ -1990,24 +2414,28 @@ function checkJointScoreAssignment(
             }
             nextUsed.set(budgetId, count);
           }
-        }
-        if (budgetOverflow) continue;
-        if (state.found && tierBudgetIds.size > 0) {
-          let canImproveAny = false;
-          for (const budgetId of tierBudgetIds) {
-            const best = state.best.get(budgetId) ?? Number.POSITIVE_INFINITY;
-            if ((nextUsed.get(budgetId) ?? 0) < best || state.approxSet.has(budgetId)) {
-              canImproveAny = true;
-              break;
+          if (budgetOverflow) continue;
+          if (state.found && tierBudgetIds.size > 0) {
+            let canImproveAny = false;
+            for (const budgetId of tierBudgetIds) {
+              const best = state.best.get(budgetId) ?? Number.POSITIVE_INFINITY;
+              if ((nextUsed.get(budgetId) ?? 0) < best || state.approxSet.has(budgetId)) {
+                canImproveAny = true;
+                break;
+              }
             }
+            if (!canImproveAny) continue;
           }
-          if (!canImproveAny) continue;
+          const nextAttempts =
+            opt.attemptSlug !== null && !alreadyChargedAttempt
+              ? new Set([...usedAttempts, opt.attemptSlug])
+              : usedAttempts;
+          search(idx + 1, nextUsed, nextAttempts);
         }
-        search(idx + 1, nextUsed);
       }
       assigned.set(slug, item);
     };
-    search(0, new Map());
+    search(0, new Map(), new Set());
   };
 
   const hasContinuousAggregate = contested.some(
@@ -2031,17 +2459,20 @@ function checkJointScoreAssignment(
     const unboundedState = { found: false, best: new Map<string, number>(), approxSet: new Set<string>() };
     runSearch(false, unboundedState);
     if (unboundedState.found) {
-      return toOutcome("budget_exceeded", unboundedState.best, unboundedState.approxSet, sawIndeterminate);
+      return checkWithoutCapsIfBlocked(
+        toOutcome("budget_exceeded", unboundedState.best, unboundedState.approxSet, sawIndeterminate)
+      );
     }
   }
-  return { status: "impossible" };
+  return checkWithoutCapsIfBlocked({ status: "impossible" });
 }
 
 function evaluateTierInScenario(
   ctx: Context,
   tier: GradebookTierV1,
   items: Map<string, ItemValue>,
-  scenario: Scenario
+  scenario: Scenario,
+  avoidCaps: readonly GradebookCapModifierV1[] = []
 ): TierScenarioResult {
   const {
     requirements,
@@ -2053,7 +2484,7 @@ function evaluateTierInScenario(
     requirementsOk: rawRequirementsOk
   } = evalTierRequirements(ctx, tier, items, scenario);
   const joint: JointAssignmentOutcome = rawRequirementsOk
-    ? checkJointScoreAssignment(ctx, tier, items, scenario, retakesNeeded, approximateBudgets)
+    ? checkJointScoreAssignment(ctx, tier, items, scenario, retakesNeeded, approximateBudgets, avoidCaps)
     : { status: "ok" };
   if ((joint.status === "ok" || joint.status === "budget_exceeded") && joint.retakesNeeded) {
     for (const [budgetId, needed] of Object.entries(joint.retakesNeeded)) {
@@ -2065,9 +2496,10 @@ function evaluateTierInScenario(
       approximateBudgets.add(budgetId);
     }
   }
+  const capBlocked = joint.status === "cap_blocked";
   const budgetOk = rawBudgetOk && joint.status !== "budget_exceeded";
   const budgetDefinitivelyExceeded = rawBudgetDefinitivelyExceeded || joint.status === "budget_exceeded";
-  const requirementsOk = rawRequirementsOk && joint.status !== "impossible";
+  const requirementsOk = rawRequirementsOk && joint.status !== "impossible" && !capBlocked;
   const jointIndeterminate = joint.status === "indeterminate_limit" || joint.status === "indeterminate_sample";
   return {
     requirements: requirements.map(({ retakes: _retakes, ...result }) => result),
@@ -2077,6 +2509,7 @@ function evaluateTierInScenario(
     indeterminateBudgets,
     approximateBudgets,
     requirementsOk,
+    capBlocked,
     jointIndeterminate,
     jointIndeterminateReason:
       joint.status === "indeterminate_sample" ? "sample" : joint.status === "indeterminate_limit" ? "limit" : undefined,
@@ -2100,11 +2533,48 @@ function landingIndex(index: number, steps: Scenario["steps"]): number {
   return i;
 }
 
-function runScenario(ctx: Context, scenario: Scenario, useLockedIn: boolean): ScenarioResult {
+function runScenario(
+  ctx: Context,
+  scenario: Scenario,
+  useLockedIn: boolean,
+  openUntriggeredCaps: readonly { modifier: GradebookCapModifierV1; index: number }[] = []
+): ScenarioResult {
   const items = applyRescues(ctx, scenario.rescues, useLockedIn);
-  const tiers = ctx.policy.tiers.map((tier) => evaluateTierInScenario(ctx, tier, items, scenario));
+  const tiers = ctx.policy.tiers.map((tier, j) => {
+    const avoidCaps = useLockedIn ? [] : openUntriggeredCaps.filter((c) => j < c.index).map((c) => c.modifier);
+    return evaluateTierInScenario(ctx, tier, items, scenario, avoidCaps);
+  });
   const directIndex = tiers.findIndex((t) => (useLockedIn ? t.lockedIn : t.direct));
-  const steppedIndex = directIndex === -1 ? -1 : landingIndex(directIndex, scenario.steps);
+  let steppedIndex = directIndex === -1 ? -1 : landingIndex(directIndex, scenario.steps);
+  if (!useLockedIn && directIndex !== -1 && scenario.steps.length > 0 && openUntriggeredCaps.length > 0) {
+    // Bonus steps can lift a direct tier `j` past an open untriggered cap whose max_grade sits
+    // between `landingIndex(j, steps)` and `j`. Check cap avoidance against the final stepped
+    // landing for every directly reachable tier so a bonus cannot bypass a cap triggered by the
+    // same score assignment.
+    let bestStepped = directIndex;
+    for (let j = directIndex; j < tiers.length; j++) {
+      if (!tiers[j].direct) continue;
+      const rawLanding = landingIndex(j, scenario.steps);
+      if (rawLanding >= bestStepped) break;
+      const relevantCaps = openUntriggeredCaps.filter((c) => rawLanding < c.index && c.index <= j);
+      if (relevantCaps.length === 0) {
+        bestStepped = rawLanding;
+        break;
+      }
+      const candidates = [rawLanding, ...[...new Set(relevantCaps.map((c) => c.index))].sort((a, b) => a - b)].filter(
+        (L) => L < bestStepped
+      );
+      for (const L of candidates) {
+        const avoidForL = openUntriggeredCaps.filter((c) => L < c.index).map((c) => c.modifier);
+        const check = evaluateTierInScenario(ctx, ctx.policy.tiers[j], items, scenario, avoidForL);
+        if (check.direct) {
+          bestStepped = L;
+          break;
+        }
+      }
+    }
+    steppedIndex = bestStepped;
+  }
   return { scenario, tiers, directIndex, steppedIndex };
 }
 
@@ -2131,52 +2601,252 @@ export function evaluateGradingPolicy(
   studentValues: Record<string, GradingPolicyStudentValue>,
   options: EvaluateGradingPolicyOptions = {}
 ): GradingPolicyEvaluation {
-  return compileGradingPolicy(policy, columns)(studentValues, options);
+  return compileGradingPolicy(policy, columns, undefined, options.topics)(studentValues, options);
+}
+
+function resolveTopicTopology(
+  columns: readonly GradingPolicyColumn[],
+  topics: readonly GradingPolicyTopic[] | undefined
+): {
+  bestTopicAttempts: Map<string, string[]>;
+  attemptSlugSet: Set<string>;
+  unavailableStandingSlugs: Set<string>;
+} {
+  const bestTopicAttempts = new Map<string, string[]>();
+  const attemptSlugSet = new Set<string>();
+  const unavailableStandingSlugs = new Set<string>();
+  const columnById = new Map<number, GradingPolicyColumn>();
+  const columnBySlug = new Map<string, GradingPolicyColumn>();
+  for (const col of columns) {
+    columnBySlug.set(col.slug, col);
+    if (col.id !== null && col.id !== undefined) columnById.set(col.id, col);
+    if (
+      col.topic_id !== null &&
+      col.topic_id !== undefined &&
+      col.attempt_number !== null &&
+      col.attempt_number !== undefined
+    ) {
+      attemptSlugSet.add(col.slug);
+    }
+  }
+  for (const topic of topics ?? []) {
+    let standingSlug: string | undefined;
+    let attemptSlugs: string[] = [];
+    if ("standing_column_slug" in topic) {
+      standingSlug = topic.standing_column_slug;
+      attemptSlugs = [...topic.attempt_slugs];
+    } else {
+      standingSlug = topic.standing_column_id != null ? columnById.get(topic.standing_column_id)?.slug : undefined;
+      attemptSlugs = columns
+        .filter((c) => c.topic_id === topic.id && c.slug !== standingSlug)
+        .sort((a, b) => (a.attempt_number ?? Number.MAX_SAFE_INTEGER) - (b.attempt_number ?? Number.MAX_SAFE_INTEGER))
+        .map((c) => c.slug);
+    }
+    for (const slug of attemptSlugs) attemptSlugSet.add(slug);
+    if (topic.standing_rule === "best" && standingSlug && attemptSlugs.length > 0) {
+      bestTopicAttempts.set(standingSlug, attemptSlugs);
+      if (attemptSlugs.some((slug) => columnBySlug.get(slug)?.unavailable)) {
+        unavailableStandingSlugs.add(standingSlug);
+      }
+    }
+  }
+  return { bestTopicAttempts, attemptSlugSet, unavailableStandingSlugs };
 }
 
 /** Prepare shared policy and column metadata once for a roster or live student view. */
 export function compileGradingPolicy(
   policy: GradebookGradingPolicyV1,
   columns: GradingPolicyColumn[],
-  parsedScales?: ReadonlyMap<string, GradebookColumnScaleV1 | null>
+  parsedScales?: ReadonlyMap<string, GradebookColumnScaleV1 | null>,
+  compiledTopics?: readonly GradingPolicyTopic[]
 ): (
   studentValues: Record<string, GradingPolicyStudentValue>,
   options?: EvaluateGradingPolicyOptions
 ) => GradingPolicyEvaluation {
   const columnBySlug = new Map(columns.map((c) => [c.slug, c]));
-  const expand = makeSlugExpander(columns);
   const tierIndex = new Map(policy.tiers.map((t, i) => [t.grade, i]));
-  const budgetInputs = (policy.shared_retake_budgets ?? []).map((budget) => ({
-    budget,
-    targets: new Set(expand(budget.target_slugs).slugs),
-    bindingFrom: budget.binding_from ? new Date(budget.binding_from).getTime() : -Infinity
-  }));
   const itemInputs = columns.map((col) => ({
+    col,
     slug: col.slug,
     name: col.name?.trim() || col.slug,
     maxScore: col.max_score ?? 0,
-    locked: Boolean(col.is_locked),
     scale: parsedScales?.has(col.slug) ? parsedScales.get(col.slug)! : columnScaleOrNull(col.scale)
   }));
-  return (studentValues, options = {}) => {
-    const baseItems = new Map<string, ItemValue>();
-    for (const { locked, ...item } of itemInputs) {
-      const v = normalizeValue(studentValues[item.slug]);
-      baseItems.set(item.slug, {
-        ...item,
-        status: classify(v.score, locked, v.is_missing, v.is_excused),
-        score: v.score
-      });
-    }
-    const now = (options.now ?? new Date()).getTime();
-    const budgets = new Map(
-      budgetInputs.map(({ budget, targets, bindingFrom }) => [
-        budget.id,
-        { budget, targets, capacity: now >= bindingFrom ? budget.max_upgrades : Infinity }
-      ])
+  const defaultTopology = resolveTopicTopology(columns, compiledTopics);
+  const makeEffectiveExpand = (unavailableStandings: ReadonlySet<string>) =>
+    makeSlugExpander(
+      unavailableStandings.size === 0
+        ? columns
+        : columns.map((c) => (unavailableStandings.has(c.slug) ? { ...c, unavailable: true } : c))
     );
+  const defaultExpand = makeEffectiveExpand(defaultTopology.unavailableStandingSlugs);
+  const allColumnsExpand = makeSlugExpander(columns.map((c) => (c.unavailable ? { ...c, unavailable: false } : c)));
+  const compileBudgetsForTopology = (attemptSlugSet: ReadonlySet<string>) =>
+    (policy.shared_retake_budgets ?? []).map((budget) => {
+      const targets = new Set(allColumnsExpand(budget.target_slugs).slugs);
+      // Classify attempt budgets over visible targets when any exist so synthetic `unavailable`
+      // placeholders (which have no topic metadata under student RLS) cannot flip an attempt
+      // budget into a plain-column budget.
+      const visibleTargets = [...targets].filter((slug) => !columnBySlug.get(slug)?.unavailable);
+      const classificationTargets = visibleTargets.length > 0 ? visibleTargets : [...targets];
+      const isAttemptBudget =
+        classificationTargets.length > 0 && classificationTargets.every((slug) => attemptSlugSet.has(slug));
+      return {
+        budget,
+        targets,
+        isAttemptBudget,
+        bindingFrom: budget.binding_from ? new Date(budget.binding_from).getTime() : -Infinity
+      };
+    });
+  const defaultBudgetInputs = compileBudgetsForTopology(defaultTopology.attemptSlugSet);
+
+  return (studentValues, options = {}) => {
+    const topology =
+      options.topics && options.topics !== compiledTopics
+        ? resolveTopicTopology(columns, options.topics)
+        : defaultTopology;
+    const expand =
+      options.topics && options.topics !== compiledTopics
+        ? makeEffectiveExpand(topology.unavailableStandingSlugs)
+        : defaultExpand;
+    const budgetInputs =
+      options.topics && options.topics !== compiledTopics
+        ? compileBudgetsForTopology(topology.attemptSlugSet)
+        : defaultBudgetInputs;
+
+    const nowMs = (options.now ?? new Date()).getTime();
+    const budgets = new Map<string, CompiledBudget>();
+    const allAttemptBudgetTargets = new Set<string>();
+    const attemptBudgetsBySlug = new Map<string, string[]>();
+    for (const { budget, targets, isAttemptBudget, bindingFrom } of budgetInputs) {
+      if (isAttemptBudget) {
+        let takenCount = 0;
+        for (const targetSlug of targets) {
+          allAttemptBudgetTargets.add(targetSlug);
+          const list = attemptBudgetsBySlug.get(targetSlug) ?? [];
+          list.push(budget.id);
+          attemptBudgetsBySlug.set(targetSlug, list);
+          const v = normalizeValue(studentValues[targetSlug]);
+          if (!v.is_excused && !v.is_missing && v.score !== null) {
+            takenCount++;
+          }
+        }
+        budgets.set(budget.id, {
+          budget,
+          targets,
+          isAttemptBudget: true,
+          takenCount,
+          capacity: Math.max(0, budget.max_upgrades - takenCount)
+        });
+      } else {
+        budgets.set(budget.id, {
+          budget,
+          targets,
+          isAttemptBudget: false,
+          takenCount: 0,
+          capacity: nowMs >= bindingFrom ? budget.max_upgrades : Infinity
+        });
+      }
+    }
+
+    const baseItems = new Map<string, ItemValue>();
+    for (const { col, ...item } of itemInputs) {
+      if (col.unavailable) continue;
+      const v = normalizeValue(studentValues[item.slug]);
+      const attemptSlugs = topology.bestTopicAttempts.get(item.slug);
+      if (attemptSlugs && attemptSlugs.length > 0) {
+        if (v.is_excused) {
+          baseItems.set(item.slug, {
+            ...item,
+            status: "excused",
+            score: null,
+            suppressMissingTriage: Boolean(col.optional_for_completeness)
+          });
+          continue;
+        }
+        const takenScores: number[] = [];
+        const availableSlugs: string[] = [];
+        for (const aSlug of attemptSlugs) {
+          const aCol = columnBySlug.get(aSlug);
+          if (!aCol || aCol.unavailable) continue;
+          const av = normalizeValue(studentValues[aSlug]);
+          if (av.is_excused) continue;
+          if (av.score !== null && !av.is_missing) {
+            takenScores.push(av.score);
+          } else if (!av.is_missing && !isColumnClosed(aCol, nowMs)) {
+            availableSlugs.push(aSlug);
+          }
+        }
+        const bestTaken = takenScores.length > 0 ? Math.max(...takenScores) : null;
+        const effectiveScore = v.score_override !== null ? v.score_override : bestTaken;
+        const standingClosed = isColumnClosed(col, nowMs);
+        if (standingClosed || availableSlugs.length === 0) {
+          baseItems.set(item.slug, {
+            ...item,
+            status: effectiveScore !== null ? "locked" : "missing",
+            score: effectiveScore,
+            suppressMissingTriage: Boolean(col.optional_for_completeness)
+          });
+        } else {
+          const freeAvailable = availableSlugs.filter((a) => !allAttemptBudgetTargets.has(a));
+          if (freeAvailable.length > 0) {
+            baseItems.set(item.slug, {
+              ...item,
+              status: effectiveScore !== null ? "improvable" : "upcoming",
+              score: effectiveScore,
+              suppressMissingTriage: Boolean(col.optional_for_completeness)
+            });
+          } else {
+            // Each available attempt is an alternative way to improve the topic. Prefer attempts
+            // whose covering budgets still have remaining capacity so an exhausted alternative
+            // budget never blocks an available attempt under another budget.
+            const feasibleAvailable = availableSlugs.filter((a) =>
+              [...(attemptBudgetsBySlug.get(a) ?? [])].every((bid) => (budgets.get(bid)?.capacity ?? 0) > 0)
+            );
+            const activeAttempts = feasibleAvailable.length > 0 ? feasibleAvailable : availableSlugs;
+            const attemptBudgetOptions: Array<{ attemptSlug: string; budgetIds: string[] }> = [];
+            const budgetIds = new Set<string>();
+            for (const a of activeAttempts) {
+              const opt = [...(attemptBudgetsBySlug.get(a) ?? [])].sort();
+              attemptBudgetOptions.push({ attemptSlug: a, budgetIds: opt });
+              for (const bid of opt) budgetIds.add(bid);
+            }
+            baseItems.set(item.slug, {
+              ...item,
+              status: "improvable",
+              score: effectiveScore ?? 0,
+              attemptBudgetOptions,
+              attemptBudgetIds: budgetIds,
+              suppressMissingTriage: Boolean(col.optional_for_completeness)
+            });
+          }
+        }
+        continue;
+      }
+      const closed = isColumnClosed(col, nowMs);
+      const rawStatus = classify(v.score, closed, v.is_missing, v.is_excused);
+      const directAttemptBudgets = attemptBudgetsBySlug.get(item.slug);
+      if (rawStatus === "upcoming" && directAttemptBudgets && directAttemptBudgets.length > 0) {
+        const opt = [...directAttemptBudgets].sort();
+        baseItems.set(item.slug, {
+          ...item,
+          status: "improvable",
+          score: 0,
+          attemptBudgetOptions: [{ attemptSlug: item.slug, budgetIds: opt }],
+          attemptBudgetIds: new Set(opt),
+          suppressMissingTriage: Boolean(col.optional_for_completeness) || topology.attemptSlugSet.has(item.slug)
+        });
+      } else {
+        baseItems.set(item.slug, {
+          ...item,
+          status: rawStatus,
+          score: v.score,
+          suppressMissingTriage: Boolean(col.optional_for_completeness) || topology.attemptSlugSet.has(item.slug)
+        });
+      }
+    }
     return evaluateStudentPolicy(
-      { policy, expand, baseItems, budgets, unknown: new Set() },
+      { policy, expand, baseItems, budgets, unknown: new Set(), nowMs },
       columnBySlug,
       tierIndex,
       options
@@ -2221,7 +2891,7 @@ function evaluateStudentPolicy(
       const canTrigger =
         source &&
         source.status !== "excused" &&
-        !sourceColumn?.is_locked &&
+        !isColumnClosed(sourceColumn, ctx.nowMs) &&
         ((!source.scale && sourceColumn?.max_score == null && modifier.threshold_op.startsWith(">")) ||
           possibleScores(source, [modifier.threshold_value]).some((score) =>
             compare(score, modifier.threshold_op, modifier.threshold_value)
@@ -2261,7 +2931,13 @@ function evaluateStudentPolicy(
           state = "available";
         else if (modifier.forfeited_value !== undefined && compare(effectiveSource, "==", modifier.forfeited_value))
           state = "forfeited";
-        else if (earnedOp !== "==" && source && !sourceClosed && !sourceColumn?.is_locked && sourceCanReachEarned)
+        else if (
+          earnedOp !== "==" &&
+          source &&
+          !sourceClosed &&
+          !isColumnClosed(sourceColumn, ctx.nowMs) &&
+          sourceCanReachEarned
+        )
           state = "available";
         else state = "forfeited";
       } else {
@@ -2350,7 +3026,8 @@ function evaluateStudentPolicy(
       dimensionDeltas: new Map(),
       steps: [],
       sourceConstraints: new Map(),
-      sourceExclusions: new Map()
+      sourceExclusions: new Map(),
+      rescueEligibilityConstraints: new Map()
     };
     for (const modifier of policy.modifiers) {
       if (modifier.kind === "cap") continue;
@@ -2371,8 +3048,21 @@ function evaluateStudentPolicy(
         }
         continue;
       }
-      if (modifier.kind === "rescue") scenario.rescues.add(modifier.id);
-      else if (modifier.kind === "bonus_dimension") {
+      if (modifier.kind === "rescue") {
+        scenario.rescues.add(modifier.id);
+        const watch = modifier.eligible_when?.no_unmet_slugs;
+        if (name !== "earned" && watch && watch.length > 0) {
+          const failValue = modifier.eligible_when?.fail_value ?? 0;
+          for (const slug of ctx.expand(watch).slugs) {
+            const watchedItem = baseItems.get(slug);
+            if (watchedItem && (watchedItem.status === "upcoming" || watchedItem.status === "improvable")) {
+              const list = scenario.rescueEligibilityConstraints.get(slug) ?? [];
+              if (!list.includes(failValue)) list.push(failValue);
+              scenario.rescueEligibilityConstraints.set(slug, list);
+            }
+          }
+        }
+      } else if (modifier.kind === "bonus_dimension") {
         scenario.dimensionDeltas.set(
           modifier.target_dimension_id,
           (scenario.dimensionDeltas.get(modifier.target_dimension_id) ?? 0) + modifier.delta
@@ -2551,8 +3241,19 @@ function evaluateStudentPolicy(
     };
   };
 
+  // ---- caps (collected before running scenarios so open untriggered caps are checked against
+  // the same score assignment that confirms each tier above the cap's max_grade)
+  const caps = policy.modifiers
+    .filter((m): m is GradebookCapModifierV1 => m.kind === "cap")
+    .map((m) => ({ modifier: m, resolved: resolvedById.get(m.id)!, index: tierIndex.get(m.max_grade) ?? 0 }));
+  const openUntriggeredCaps = caps.filter((c) => {
+    if (c.resolved.triggered || c.resolved.overridden) return false;
+    const src = baseItems.get(c.modifier.source_column_slug);
+    return Boolean(src && (src.status === "upcoming" || src.status === "improvable"));
+  });
+
   const { scenarios: projectionScenarioSpecs, truncated: modifierSearchTruncated } = buildProjectionScenarios();
-  const projectionResults = projectionScenarioSpecs.map((spec) => runScenario(ctx, spec, false));
+  const projectionResults = projectionScenarioSpecs.map((spec) => runScenario(ctx, spec, false, openUntriggeredCaps));
   const availableLiftCount = (result: ScenarioResult) =>
     [...result.scenario.activeModifierIds].filter((id) => resolvedById.get(id)?.state === "available").length;
   const projection = projectionResults.reduce((best, candidate) => {
@@ -2564,7 +3265,8 @@ function evaluateStudentPolicy(
   const base = runScenario(
     ctx,
     buildScenario("base", () => false),
-    false
+    false,
+    openUntriggeredCaps
   );
   const earned = runScenario(
     ctx,
@@ -2577,10 +3279,6 @@ function evaluateStudentPolicy(
       r.kind === "cap" ? r.triggered === true : r.applicable && projection.scenario.activeModifierIds.has(r.id);
   }
 
-  // ---- caps
-  const caps = policy.modifiers
-    .filter((m): m is GradebookCapModifierV1 => m.kind === "cap")
-    .map((m) => ({ modifier: m, resolved: resolvedById.get(m.id)!, index: tierIndex.get(m.max_grade) ?? 0 }));
   const capIndex = caps.filter((c) => c.resolved.triggered).reduce((acc, c) => Math.max(acc, c.index), 0);
   const earnedCapIndex = caps.reduce((index, cap) => {
     const possible = cap.resolved.state === "available" || !baseItems.has(cap.modifier.source_column_slug);
@@ -2605,6 +3303,7 @@ function evaluateStudentPolicy(
       t.requirements.some((requirement) => Boolean(requirement.unknownSlugs?.length)));
   const viaStep = (result: ScenarioResult, j: number, useLockedIn = false): number => {
     if (result.scenario.steps.length === 0) return -1;
+    if (!useLockedIn && (result.steppedIndex === -1 || result.steppedIndex > j)) return -1;
     for (let k = j + 1; k < result.tiers.length; k++) {
       const meets = useLockedIn ? result.tiers[k].lockedIn : result.tiers[k].direct;
       if (meets && landingIndex(k, result.scenario.steps) <= j) return k;
@@ -2698,7 +3397,14 @@ function evaluateStudentPolicy(
           const withoutIds = new Set(pScenario.scenario.activeModifierIds);
           withoutIds.delete(id);
           const without = buildScenarioFromIds("projection", withoutIds);
-          return !evaluateTierInScenario(ctx, sourceTier, applyRescues(ctx, without.rescues), without).direct;
+          const avoidCapsForSource = openUntriggeredCaps.filter((c) => sourceIndex < c.index).map((c) => c.modifier);
+          return !evaluateTierInScenario(
+            ctx,
+            sourceTier,
+            applyRescues(ctx, without.rescues),
+            without,
+            avoidCapsForSource
+          ).direct;
         });
         if (via.length === 0) via = scenarioNonStepLiftIds;
       }
@@ -2706,7 +3412,7 @@ function evaluateStudentPolicy(
       status = "indeterminate";
     } else {
       status = "unreachable";
-      blockedBy = p.requirementsOk ? "retake_budget" : "requirements";
+      blockedBy = p.capBlocked ? "cap" : p.requirementsOk ? "retake_budget" : "requirements";
     }
 
     // Prescriptions describe the tier the student would actually work toward: this one, a lower
@@ -2790,16 +3496,20 @@ function evaluateStudentPolicy(
         if (!Number.isFinite(capacity)) continue;
         const uncertainBudget = effective.indeterminateBudgets?.has(budgetId) ?? false;
         const approxBudget = effective.approximateBudgets?.has(budgetId) ?? false;
+        const usedSuffix =
+          budget.isAttemptBudget && budget.takenCount > 0
+            ? ` (${budget.takenCount} of ${budget.budget.max_upgrades} already used)`
+            : "";
         prescriptions.push({
           tone:
             uncertainBudget || approxBudget ? "info" : n > capacity ? "danger" : n === capacity ? "warning" : "info",
           text: uncertainBudget
-            ? `${budget.budget.label}: retake feasibility search limit reached (at most ${n} needed; budget ${capacity})`
+            ? `${budget.budget.label}: retake feasibility search limit reached (at most ${n} needed; budget ${capacity})${usedSuffix}`
             : approxBudget
-              ? `${budget.budget.label}: uses at most ${n} of ${capacity}`
+              ? `${budget.budget.label}: uses at most ${n} of ${capacity}${usedSuffix}`
               : n > capacity
-                ? `✗ ${budget.budget.label}: needs ${n}, only ${capacity}`
-                : `${budget.budget.label}: uses ${n} of ${capacity}`,
+                ? `✗ ${budget.budget.label}: needs ${n}, only ${capacity}${usedSuffix}`
+                : `${budget.budget.label}: uses ${n} of ${capacity}${usedSuffix}`,
           source: "retake_budget"
         });
       }

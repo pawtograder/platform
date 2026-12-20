@@ -295,9 +295,16 @@ export function buildPolicyCommands(yargs: Argv): Argv {
               ])
             : [];
           let columns: unknown[] | undefined = undefined;
+          let topics: unknown[] | undefined = undefined;
           if (args.columnsFile) {
             const rawCols = parseYamlOrJsonFile(args.columnsFile as string, "Columns");
             columns = extractScenarioList(rawCols, args.columnsFile as string, ["columns"]);
+            if (rawCols && typeof rawCols === "object" && !Array.isArray(rawCols)) {
+              const rawTopics = (rawCols as Record<string, unknown>).topics;
+              if (Array.isArray(rawTopics)) {
+                topics = rawTopics;
+              }
+            }
           }
           const students = parseListArg(args.student);
           const overrides = parseCliOverrides(args.override);
@@ -307,6 +314,7 @@ export function buildPolicyCommands(yargs: Argv): Argv {
             ...(policy !== undefined ? { policy } : {}),
             ...(samples.length > 0 ? { samples } : {}),
             ...(columns ? { columns } : {}),
+            ...(topics ? { topics } : {}),
             ...(students.length > 0 ? { students } : {}),
             ...(args.sample !== undefined ? { sample: args.sample } : {}),
             ...(Object.keys(overrides).length > 0 ? { overrides } : {}),

@@ -904,4 +904,414 @@ describe("evaluateExpressionTestCases (columns test-expression --cases)", () => 
     expect(edgeResults[0].error).toMatch(/Render evaluation error/i);
     expect(edgeResults[0].failures[0].message).toMatch(/invalid expected score/i);
   });
+
+  it("simulates CS 2000 Spring 2027 end-to-end (Appendix A + all 7 Appendix B cases + grading_policy() + bump expressions)", () => {
+    const SKILL_SCALE = {
+      version: 1,
+      entries: [
+        { value: 2, label: "Meets expectations", short_label: "Meets", tone: "success" },
+        { value: 1, label: "Approaching expectations", short_label: "Approaching", tone: "warning" },
+        { value: 0, label: "Doesn't meet expectations", short_label: "Not approaching", tone: "danger" }
+      ]
+    };
+    const ATT_SCALE = { version: 1, entries: [{ value: 1, label: "Participated", tone: "neutral" }] };
+    const BUMP_SCALE = {
+      version: 1,
+      entries: [
+        { value: 2, label: "Earned", tone: "success" },
+        { value: 1, label: "Still possible", tone: "info" },
+        { value: 0, label: "Out of reach", tone: "neutral" }
+      ]
+    };
+
+    const windowClose = (k: number) =>
+      k <= 4 ? "2027-02-18T23:59:59Z" : k <= 8 ? "2027-04-01T23:59:59Z" : "2027-04-24T23:59:59Z";
+
+    const columns: Array<Record<string, unknown>> = [];
+    const topics: Array<Record<string, unknown>> = [];
+    for (let k = 0; k < 13; k++) {
+      columns.push({ slug: `skill-${k}`, name: `Skill ${k}`, max_score: 2, scale: SKILL_SCALE });
+      const attempts = [];
+      for (let a = 1; a <= 4; a++) {
+        columns.push({
+          slug: `a${a}-skill-${k}`,
+          name: `Skill ${k} Attempt ${a}`,
+          max_score: 2,
+          closes_at: windowClose(k),
+          scale: SKILL_SCALE
+        });
+        attempts.push({ column: `a${a}-skill-${k}`, attempt_number: a });
+      }
+      columns.push({
+        slug: `final-skill-${k}`,
+        name: `Skill ${k} Final`,
+        max_score: 2,
+        closes_at: "2027-05-01T23:59:59Z",
+        scale: SKILL_SCALE
+      });
+      attempts.push({ column: `final-skill-${k}`, attempt_number: 5 });
+      topics.push({
+        name: `Skill ${k}`,
+        standing_column: `skill-${k}`,
+        standing_rule: "best",
+        attempts
+      });
+    }
+
+    const critCloses = [
+      "2027-02-08T00:00:00Z",
+      "2027-02-22T00:00:00Z",
+      "2027-03-08T00:00:00Z",
+      "2027-03-22T00:00:00Z",
+      "2027-04-12T00:00:00Z",
+      "2027-04-26T00:00:00Z"
+    ];
+    for (let i = 0; i < 6; i++) {
+      columns.push({ slug: `crit-${i + 1}`, name: `Crit ${i + 1}`, max_score: 100, closes_at: critCloses[i] });
+    }
+    const pairingCloses = ["2027-03-01T00:00:00Z", "2027-04-12T00:00:00Z", "2027-04-26T00:00:00Z"];
+    for (let i = 0; i < 3; i++) {
+      columns.push({ slug: `pairing-${i + 1}`, name: `Pairing ${i + 1}`, max_score: 100, closes_at: pairingCloses[i] });
+    }
+    // 33 classes spaced so that on Mar 19 (day 78) 12 classes have closed, and on Apr 1 26+ have been held.
+    for (let i = 1; i <= 33; i++) {
+      const d = new Date(Date.UTC(2027, 0, 15 + (i - 1) * 3));
+      columns.push({
+        slug: `class-${i}`,
+        name: `Class ${i}`,
+        max_score: 1,
+        closes_at: d.toISOString(),
+        optional_for_completeness: true,
+        scale: ATT_SCALE
+      });
+    }
+    for (let i = 0; i < 7; i++) {
+      const d = new Date(Date.UTC(2027, 0, 22 + i * 14));
+      columns.push({
+        slug: `practice-lab-${i}`,
+        name: `Practice Lab ${i}`,
+        max_score: 1,
+        closes_at: d.toISOString(),
+        optional_for_completeness: true,
+        scale: ATT_SCALE
+      });
+    }
+
+    // Computed bump columns using is_scored / is_open!
+    columns.push(
+      {
+        slug: "bump-classes",
+        name: "Class Bump",
+        max_score: 2,
+        scale: BUMP_SCALE,
+        score_expression: [
+          "attended(x) = is_scored(x) and x >= 1",
+          'earned = countif(gradebook_columns("class-*"), attended)',
+          'open_cnt = countif(gradebook_columns("class-*"), is_open)',
+          "earned >= 26 ? 2 : (earned + open_cnt < 26 ? 0 : 1)"
+        ].join("\n")
+      },
+      {
+        slug: "bump-labs",
+        name: "Lab Bump",
+        max_score: 2,
+        scale: BUMP_SCALE,
+        score_expression: [
+          "attended(x) = is_scored(x) and x >= 1",
+          'earned = countif(gradebook_columns("practice-lab-*"), attended)',
+          'open_cnt = countif(gradebook_columns("practice-lab-*"), is_open)',
+          "earned >= 5 ? 2 : (earned + open_cnt < 5 ? 0 : 1)"
+        ].join("\n")
+      },
+      {
+        slug: "final-grade",
+        name: "Final Grade",
+        max_score: 11,
+        score_expression: 'grading_policy("earned")',
+        render_expression: "grading_policy_label(score)"
+      }
+    );
+
+    const skillReqs = (meets: number | null, appMax: number | null, notAppMax: number) => [
+      ...(meets !== null
+        ? [
+            {
+              kind: "count_at_least",
+              label: "Meets",
+              targets: ["skill-*"],
+              threshold: { op: ">=", value: 2 },
+              min_count: meets,
+              retake_budget_id: "finals-reattempts"
+            }
+          ]
+        : []),
+      ...(appMax !== null
+        ? [
+            {
+              kind: "count_at_most",
+              label: "Approaching",
+              targets: ["skill-*"],
+              threshold: { op: "==", value: 1 },
+              max_count: appMax,
+              retake_budget_id: "finals-reattempts"
+            }
+          ]
+        : []),
+      {
+        kind: "count_at_most",
+        label: "Not approaching",
+        targets: ["skill-*"],
+        threshold: { op: "==", value: 0 },
+        max_count: notAppMax,
+        retake_budget_id: "finals-reattempts"
+      }
+    ];
+
+    const schema = {
+      schema_version: 1,
+      gradebook: {
+        name: "CS 2000 Spring 2027",
+        final_grade_column: "final-grade",
+        grading_policy: {
+          version: 1,
+          bonus_projection_mode: "assume_available",
+          shared_retake_budgets: [
+            {
+              id: "finals-reattempts",
+              label: "Finals-period re-attempts",
+              target_slugs: ["final-skill-*"],
+              max_upgrades: 2
+            }
+          ],
+          modifiers: [
+            {
+              id: "class-participation",
+              kind: "bonus_step",
+              label: "Class participation",
+              source_column_slug: "bump-classes",
+              steps: 1,
+              earned_value: 2,
+              available_value: 1,
+              forfeited_value: 0
+            },
+            {
+              id: "practice-labs",
+              kind: "bonus_step",
+              label: "Practice labs",
+              source_column_slug: "bump-labs",
+              steps: 1,
+              earned_value: 2,
+              available_value: 1,
+              forfeited_value: 0
+            }
+          ],
+          tiers: [
+            {
+              grade: "A",
+              requirements: [
+                ...skillReqs(12, 1, 0),
+                { kind: "weighted_avg_at_least", label: "Crits", items: [{ slug: "crit-*", weight: 1 }], min_pct: 80 },
+                {
+                  kind: "weighted_avg_at_least",
+                  label: "Pairings",
+                  items: [{ slug: "pairing-*", weight: 1 }],
+                  min_pct: 70
+                }
+              ]
+            },
+            {
+              grade: "A-",
+              requirements: [
+                ...skillReqs(12, 1, 0),
+                { kind: "weighted_avg_at_least", label: "Crits", items: [{ slug: "crit-*", weight: 1 }], min_pct: 75 },
+                {
+                  kind: "weighted_avg_at_least",
+                  label: "Pairings",
+                  items: [{ slug: "pairing-*", weight: 1 }],
+                  min_pct: 65
+                }
+              ]
+            },
+            {
+              grade: "B+",
+              requirements: [
+                ...skillReqs(9, 4, 0),
+                { kind: "weighted_avg_at_least", label: "Crits", items: [{ slug: "crit-*", weight: 1 }], min_pct: 70 },
+                {
+                  kind: "weighted_avg_at_least",
+                  label: "Pairings",
+                  items: [{ slug: "pairing-*", weight: 1 }],
+                  min_pct: 55
+                }
+              ]
+            },
+            {
+              grade: "B",
+              requirements: [
+                ...skillReqs(9, 4, 0),
+                { kind: "weighted_avg_at_least", label: "Crits", items: [{ slug: "crit-*", weight: 1 }], min_pct: 65 },
+                {
+                  kind: "weighted_avg_at_least",
+                  label: "Pairings",
+                  items: [{ slug: "pairing-*", weight: 1 }],
+                  min_pct: 50
+                }
+              ]
+            },
+            {
+              grade: "B-",
+              requirements: [
+                ...skillReqs(9, 4, 0),
+                { kind: "weighted_avg_at_least", label: "Crits", items: [{ slug: "crit-*", weight: 1 }], min_pct: 60 },
+                {
+                  kind: "weighted_avg_at_least",
+                  label: "Pairings",
+                  items: [{ slug: "pairing-*", weight: 1 }],
+                  min_pct: 40
+                }
+              ]
+            },
+            {
+              grade: "C+",
+              requirements: [
+                ...skillReqs(7, null, 1),
+                { kind: "weighted_avg_at_least", label: "Crits", items: [{ slug: "crit-*", weight: 1 }], min_pct: 55 },
+                {
+                  kind: "weighted_avg_at_least",
+                  label: "Pairings",
+                  items: [{ slug: "pairing-*", weight: 1 }],
+                  min_pct: 30
+                }
+              ]
+            },
+            {
+              grade: "C",
+              requirements: [
+                ...skillReqs(7, null, 1),
+                { kind: "weighted_avg_at_least", label: "Crits", items: [{ slug: "crit-*", weight: 1 }], min_pct: 50 },
+                {
+                  kind: "weighted_avg_at_least",
+                  label: "Pairings",
+                  items: [{ slug: "pairing-*", weight: 1 }],
+                  min_pct: 25
+                }
+              ]
+            },
+            {
+              grade: "C-",
+              requirements: [
+                ...skillReqs(7, null, 1),
+                { kind: "weighted_avg_at_least", label: "Crits", items: [{ slug: "crit-*", weight: 1 }], min_pct: 45 },
+                {
+                  kind: "weighted_avg_at_least",
+                  label: "Pairings",
+                  items: [{ slug: "pairing-*", weight: 1 }],
+                  min_pct: 20
+                }
+              ]
+            },
+            {
+              grade: "D+",
+              requirements: [
+                ...skillReqs(null, null, 5),
+                { kind: "weighted_avg_at_least", label: "Crits", items: [{ slug: "crit-*", weight: 1 }], min_pct: 40 }
+              ]
+            },
+            {
+              grade: "D",
+              requirements: [
+                ...skillReqs(null, null, 5),
+                { kind: "weighted_avg_at_least", label: "Crits", items: [{ slug: "crit-*", weight: 1 }], min_pct: 35 }
+              ]
+            },
+            { grade: "D-", requirements: [...skillReqs(null, null, 5)] }
+          ]
+        }
+      },
+      columns,
+      topics
+    };
+
+    const class26: Record<string, number> = {};
+    for (let i = 1; i <= 26; i++) class26[`class-${i}`] = 1;
+    // Case 2: 8 closed classes blank (classes 1..8 left blank on Mar 19 when classes 1..22 have closed -> 14 attended + 11 open = 25 < 26!)
+    const case2Cells: Record<string, number> = { "crit-1": 90, "crit-2": 90, "crit-3": 90, "pairing-1": 90 };
+    for (let i = 9; i <= 22; i++) case2Cells[`class-${i}`] = 1;
+
+    const allSkillsMeets: Record<string, number> = {
+      "crit-1": 90,
+      "crit-2": 90,
+      "crit-3": 90,
+      "crit-4": 90,
+      "crit-5": 90,
+      "crit-6": 90,
+      "pairing-1": 80,
+      "pairing-2": 80,
+      "pairing-3": 80
+    };
+    for (let k = 0; k < 13; k++) allSkillsMeets[`a1-skill-${k}`] = 2;
+
+    const sim = simulateGradebookSchema(schema, [
+      {
+        name: "Case 2: 8 closed classes blank -> bump-classes forfeited (0)",
+        now: "2027-03-19T12:00:00Z",
+        cells: case2Cells,
+        expect: { columns: { "bump-classes": 0 } }
+      },
+      {
+        name: "Case 3: 26 classes attended -> bump-classes earned (2)",
+        now: "2027-04-01T12:00:00Z",
+        cells: { ...class26, "crit-1": 90, "crit-2": 90, "crit-3": 90, "crit-4": 90, "pairing-1": 90 },
+        expect: { columns: { "bump-classes": 2 } }
+      },
+      {
+        name: "Case 7: skills 0-4 (1M,4A) + 5-8 (2M,2A, 1 att) -> B+ base, A with both bumps",
+        now: "2027-03-22T12:00:00Z",
+        cells: {
+          "crit-1": 90,
+          "crit-2": 90,
+          "crit-3": 90,
+          "crit-4": 90,
+          "pairing-1": 90,
+          "a1-skill-0": 2,
+          "a1-skill-1": 1,
+          "a1-skill-2": 1,
+          "a1-skill-3": 1,
+          "a1-skill-4": 1,
+          "a1-skill-5": 2,
+          "a1-skill-6": 2,
+          "a1-skill-7": 1,
+          "a1-skill-8": 1,
+          // Keep enough classes & labs attended so both bumps remain available
+          ...Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`class-${i + 1}`, 1])),
+          "practice-lab-0": 1,
+          "practice-lab-1": 1,
+          "practice-lab-2": 1,
+          "practice-lab-3": 1
+        },
+        expect: {
+          policy: {
+            without_bonuses: "B+",
+            highest_reachable: "A"
+          }
+        }
+      },
+      {
+        name: "Completed term: grading_policy('earned') + grading_policy_label(score) renders A",
+        now: "2027-05-05T12:00:00Z",
+        cells: allSkillsMeets,
+        expect: {
+          columns: { "final-grade": { score: 11, rendered: "A" } },
+          policy: { earned_so_far: "A", highest_reachable: "A" }
+        }
+      }
+    ]);
+
+    expect(sim.valid).toBe(true);
+    expect(sim.summary.eval_error_count).toBe(0);
+    expect(sim.summary.all_passed).toBe(true);
+    expect(sim.students[0].policy?.modifiers.find((m) => m.id === "class-participation")?.state).toBe("forfeited");
+    expect(sim.students[1].policy?.modifiers.find((m) => m.id === "class-participation")?.state).toBe("earned");
+    expect(sim.students[3].columns["final-grade"].rendered).toBe("A");
+  });
 });

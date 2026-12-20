@@ -8,6 +8,8 @@ import {
   inferScaleFromRenderExpression,
   parseColumnScale,
   parseGradingPolicy,
+  policyGradeToNumericRank,
+  policyNumericRankToGrade,
   resolveInstructorDisplay,
   resolveScaleEntry,
   resolveStudentDisplay,
@@ -3328,9 +3330,12 @@ describe("reachability and guaranteed grades", () => {
       { slug: "x", name: "X", max_score: 100, is_locked: false },
       { slug: "y", name: "Y", max_score: 2, is_locked: false, scale: SKILL_SCALE }
     ];
-    // Assigning x = 75, y = 0 satisfies all requirements with 0 retakes; must NOT report unreachable/budget_exceeded.
+    // Assigning x = 75, y = 0 satisfies all requirements with 0 retakes; continuous sampling
+    // cannot disprove feasibility so A stays indeterminate rather than falsely unreachable.
     const ev = evaluateGradingPolicy(policy, cols, { x: null, y: 0 });
-    expect(tier(ev, "A").status).not.toBe("unreachable");
+    expect(tier(ev, "A").status).toBe("indeterminate");
+    expect(ev.headlineGrade).toBe("B");
+    expect(ev.headlineIndeterminate).toBe(true);
   });
 
   test("preliminary evaluation preserves raw improvement path out of an active rescue on an open target", () => {
@@ -3641,5 +3646,1000 @@ describe("reachability and guaranteed grades", () => {
     const ev = evaluateGradingPolicy(policy, cols, { x: null, y: 0 });
     expect(tier(ev, "A").status).toBe("reachable");
     expect(texts(tier(ev, "A")).some((t) => /uses at most 1 of 1/.test(t))).toBe(true);
+  });
+});
+
+describe("ADR amendment (closes_at, topic standing from attempts, attempt-column budgets) & Appendix B", () => {
+  const ATTENDANCE_SCALE: GradebookColumnScaleV1 = {
+    version: 1,
+    entries: [{ value: 1, label: "Participated", tone: "neutral" }]
+  };
+  const BUMP_SCALE: GradebookColumnScaleV1 = {
+    version: 1,
+    entries: [
+      { value: 2, label: "Earned", tone: "success" },
+      { value: 1, label: "Still possible", tone: "info" },
+      { value: 0, label: "Out of reach", tone: "neutral" }
+    ]
+  };
+
+  function buildCS2000Spring2027() {
+    const columns: GradingPolicyColumn[] = [];
+    const topics: Array<{ id: number; name: string; standing_column_id: number; standing_rule: string }> = [];
+    let nextId = 1;
+
+    const windowClose = (k: number) =>
+      k <= 4 ? "2027-02-18T23:59:59Z" : k <= 8 ? "2027-04-01T23:59:59Z" : "2027-04-24T23:59:59Z";
+
+    for (let k = 0; k < 13; k++) {
+      const topicId = k + 1;
+      const standingId = nextId++;
+      topics.push({
+        id: topicId,
+        name: `Skill ${k}`,
+        standing_column_id: standingId,
+        standing_rule: "best"
+      });
+      columns.push({
+        id: standingId,
+        slug: `skill-${k}`,
+        name: `Skill ${k}`,
+        max_score: 2,
+        is_locked: false,
+        scale: SKILL_SCALE
+      });
+      for (let a = 1; a <= 4; a++) {
+        columns.push({
+          id: nextId++,
+          slug: `a${a}-skill-${k}`,
+          name: `Skill ${k} Attempt ${a}`,
+          max_score: 2,
+          is_locked: false,
+          closes_at: windowClose(k),
+          topic_id: topicId,
+          attempt_number: a,
+          scale: SKILL_SCALE
+        });
+      }
+      columns.push({
+        id: nextId++,
+        slug: `final-skill-${k}`,
+        name: `Skill ${k} Final`,
+        max_score: 2,
+        is_locked: false,
+        closes_at: "2027-05-01T23:59:59Z",
+        topic_id: topicId,
+        attempt_number: 5,
+        scale: SKILL_SCALE
+      });
+    }
+
+    const critCloses = [
+      "2027-02-08T00:00:00Z",
+      "2027-02-22T00:00:00Z",
+      "2027-03-08T00:00:00Z",
+      "2027-03-22T00:00:00Z",
+      "2027-04-12T00:00:00Z",
+      "2027-04-26T00:00:00Z"
+    ];
+    for (let i = 0; i < 6; i++) {
+      columns.push({
+        id: nextId++,
+        slug: `crit-${i + 1}`,
+        name: `Crit ${i + 1}`,
+        max_score: 100,
+        is_locked: false,
+        closes_at: critCloses[i]
+      });
+    }
+
+    const pairingCloses = ["2027-03-01T00:00:00Z", "2027-04-12T00:00:00Z", "2027-04-26T00:00:00Z"];
+    for (let i = 0; i < 3; i++) {
+      columns.push({
+        id: nextId++,
+        slug: `pairing-${i + 1}`,
+        name: `Pairing ${i + 1}`,
+        max_score: 100,
+        is_locked: false,
+        closes_at: pairingCloses[i]
+      });
+    }
+
+    for (let i = 1; i <= 33; i++) {
+      const dayOffset = i * 3;
+      const d = new Date(Date.UTC(2027, 0, 10 + dayOffset));
+      columns.push({
+        id: nextId++,
+        slug: `class-${i}`,
+        name: `Class ${i}`,
+        max_score: 1,
+        is_locked: false,
+        closes_at: d.toISOString(),
+        optional_for_completeness: true,
+        scale: ATTENDANCE_SCALE
+      });
+    }
+    for (let i = 0; i < 7; i++) {
+      const d = new Date(Date.UTC(2027, 0, 20 + i * 14));
+      columns.push({
+        id: nextId++,
+        slug: `practice-lab-${i}`,
+        name: `Practice Lab ${i}`,
+        max_score: 1,
+        is_locked: false,
+        closes_at: d.toISOString(),
+        optional_for_completeness: true,
+        scale: ATTENDANCE_SCALE
+      });
+    }
+    columns.push(
+      { id: nextId++, slug: "bump-classes", name: "Class Bump", max_score: 2, is_locked: false, scale: BUMP_SCALE },
+      { id: nextId++, slug: "bump-labs", name: "Lab Bump", max_score: 2, is_locked: false, scale: BUMP_SCALE }
+    );
+
+    const skillReqs = (meets: number | null, approachingMax: number | null, notAppMax: number) => {
+      const reqs: GradebookGradingPolicyV1["tiers"][number]["requirements"] = [];
+      if (meets !== null) {
+        reqs.push({
+          kind: "count_at_least",
+          label: "Meets",
+          targets: ["skill-*"],
+          threshold: { op: ">=", value: 2 },
+          min_count: meets,
+          retake_budget_id: "finals-reattempts"
+        });
+      }
+      if (approachingMax !== null) {
+        reqs.push({
+          kind: "count_at_most",
+          label: "Approaching",
+          targets: ["skill-*"],
+          threshold: { op: "==", value: 1 },
+          max_count: approachingMax,
+          retake_budget_id: "finals-reattempts"
+        });
+      }
+      reqs.push({
+        kind: "count_at_most",
+        label: "Not approaching",
+        targets: ["skill-*"],
+        threshold: { op: "==", value: 0 },
+        max_count: notAppMax,
+        retake_budget_id: "finals-reattempts"
+      });
+      return reqs;
+    };
+
+    const policy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      shared_retake_budgets: [
+        {
+          id: "finals-reattempts",
+          label: "Finals-period re-attempts",
+          target_slugs: ["final-skill-*"],
+          max_upgrades: 2
+        }
+      ],
+      modifiers: [
+        {
+          id: "class-participation",
+          kind: "bonus_step",
+          label: "Class participation",
+          source_column_slug: "bump-classes",
+          steps: 1,
+          earned_value: 2,
+          available_value: 1,
+          forfeited_value: 0
+        },
+        {
+          id: "practice-labs",
+          kind: "bonus_step",
+          label: "Practice labs",
+          source_column_slug: "bump-labs",
+          steps: 1,
+          earned_value: 2,
+          available_value: 1,
+          forfeited_value: 0
+        }
+      ],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            ...skillReqs(12, 1, 0),
+            {
+              kind: "weighted_avg_at_least",
+              label: "Assignment Crit Average",
+              items: [{ slug: "crit-*", weight: 1 }],
+              min_pct: 80
+            },
+            {
+              kind: "weighted_avg_at_least",
+              label: "Pairing Session Average",
+              items: [{ slug: "pairing-*", weight: 1 }],
+              min_pct: 70
+            }
+          ]
+        },
+        {
+          grade: "A-",
+          requirements: [
+            ...skillReqs(12, 1, 0),
+            {
+              kind: "weighted_avg_at_least",
+              label: "Assignment Crit Average",
+              items: [{ slug: "crit-*", weight: 1 }],
+              min_pct: 75
+            },
+            {
+              kind: "weighted_avg_at_least",
+              label: "Pairing Session Average",
+              items: [{ slug: "pairing-*", weight: 1 }],
+              min_pct: 65
+            }
+          ]
+        },
+        {
+          grade: "B+",
+          requirements: [
+            ...skillReqs(9, 4, 0),
+            {
+              kind: "weighted_avg_at_least",
+              label: "Assignment Crit Average",
+              items: [{ slug: "crit-*", weight: 1 }],
+              min_pct: 70
+            },
+            {
+              kind: "weighted_avg_at_least",
+              label: "Pairing Session Average",
+              items: [{ slug: "pairing-*", weight: 1 }],
+              min_pct: 55
+            }
+          ]
+        },
+        {
+          grade: "B",
+          requirements: [
+            ...skillReqs(9, 4, 0),
+            {
+              kind: "weighted_avg_at_least",
+              label: "Assignment Crit Average",
+              items: [{ slug: "crit-*", weight: 1 }],
+              min_pct: 65
+            },
+            {
+              kind: "weighted_avg_at_least",
+              label: "Pairing Session Average",
+              items: [{ slug: "pairing-*", weight: 1 }],
+              min_pct: 50
+            }
+          ]
+        },
+        {
+          grade: "B-",
+          requirements: [
+            ...skillReqs(9, 4, 0),
+            {
+              kind: "weighted_avg_at_least",
+              label: "Assignment Crit Average",
+              items: [{ slug: "crit-*", weight: 1 }],
+              min_pct: 60
+            },
+            {
+              kind: "weighted_avg_at_least",
+              label: "Pairing Session Average",
+              items: [{ slug: "pairing-*", weight: 1 }],
+              min_pct: 40
+            }
+          ]
+        },
+        {
+          grade: "C+",
+          requirements: [
+            ...skillReqs(7, null, 1),
+            {
+              kind: "weighted_avg_at_least",
+              label: "Assignment Crit Average",
+              items: [{ slug: "crit-*", weight: 1 }],
+              min_pct: 55
+            },
+            {
+              kind: "weighted_avg_at_least",
+              label: "Pairing Session Average",
+              items: [{ slug: "pairing-*", weight: 1 }],
+              min_pct: 30
+            }
+          ]
+        },
+        {
+          grade: "C",
+          requirements: [
+            ...skillReqs(7, null, 1),
+            {
+              kind: "weighted_avg_at_least",
+              label: "Assignment Crit Average",
+              items: [{ slug: "crit-*", weight: 1 }],
+              min_pct: 50
+            },
+            {
+              kind: "weighted_avg_at_least",
+              label: "Pairing Session Average",
+              items: [{ slug: "pairing-*", weight: 1 }],
+              min_pct: 25
+            }
+          ]
+        },
+        {
+          grade: "C-",
+          requirements: [
+            ...skillReqs(7, null, 1),
+            {
+              kind: "weighted_avg_at_least",
+              label: "Assignment Crit Average",
+              items: [{ slug: "crit-*", weight: 1 }],
+              min_pct: 45
+            },
+            {
+              kind: "weighted_avg_at_least",
+              label: "Pairing Session Average",
+              items: [{ slug: "pairing-*", weight: 1 }],
+              min_pct: 20
+            }
+          ]
+        },
+        {
+          grade: "D+",
+          requirements: [
+            ...skillReqs(null, null, 5),
+            {
+              kind: "weighted_avg_at_least",
+              label: "Assignment Crit Average",
+              items: [{ slug: "crit-*", weight: 1 }],
+              min_pct: 40
+            }
+          ]
+        },
+        {
+          grade: "D",
+          requirements: [
+            ...skillReqs(null, null, 5),
+            {
+              kind: "weighted_avg_at_least",
+              label: "Assignment Crit Average",
+              items: [{ slug: "crit-*", weight: 1 }],
+              min_pct: 35
+            }
+          ]
+        },
+        {
+          grade: "D-",
+          requirements: [...skillReqs(null, null, 5)]
+        }
+      ]
+    };
+
+    return { policy, columns, topics };
+  }
+
+  test("Appendix B Case 1 (Feb 8): closed blank crit-1 counts as 0; best crit avg 83.3%", () => {
+    const { policy, columns, topics } = buildCS2000Spring2027();
+    const ev = evaluateGradingPolicy(
+      policy,
+      columns,
+      { "bump-classes": 1, "bump-labs": 1 },
+      { now: new Date("2027-02-08T12:00:00Z"), topics }
+    );
+    const critReq = tier(ev, "A").requirements.find((r) => r.label === "Assignment Crit Average")!;
+    expect(critReq.best).toBeCloseTo((500 / 600) * 100, 1); // 83.33%
+    expect(critReq.reachable).toBe(true);
+    expect(ev.triageFlags.hasMissingClosed).toBe(true);
+    // Before crit-1 closes, crit-1 is still open and best avg is 100%.
+    const evBefore = evaluateGradingPolicy(
+      policy,
+      columns,
+      { "bump-classes": 1, "bump-labs": 1 },
+      { now: new Date("2027-02-07T12:00:00Z"), topics }
+    );
+    const critReqBefore = tier(evBefore, "A").requirements.find((r) => r.label === "Assignment Crit Average")!;
+    expect(critReqBefore.best).toBeCloseTo(100, 5);
+    expect(evBefore.triageFlags.hasMissingClosed).toBe(false);
+  });
+
+  test("Appendix B Cases 2 & 3 (Mar 19 / Apr 1): bump-classes forfeited vs earned; optional closed blanks do not raise Missing work", () => {
+    const { policy, columns, topics } = buildCS2000Spring2027();
+    const valuesForfeited: Record<string, number> = {
+      "crit-1": 90,
+      "crit-2": 90,
+      "crit-3": 90,
+      "pairing-1": 90,
+      "bump-classes": 0,
+      "bump-labs": 1
+    };
+    for (let k = 0; k <= 4; k++) valuesForfeited[`a1-skill-${k}`] = 2;
+    const evForfeited = evaluateGradingPolicy(policy, columns, valuesForfeited, {
+      now: new Date("2027-03-19T12:00:00Z"),
+      topics
+    });
+    expect(evForfeited.modifiers.find((m) => m.id === "class-participation")?.state).toBe("forfeited");
+    expect(evForfeited.triageFlags.bonusMissed).toBe(true);
+    // Optional class-* and attempt columns closed blank must NOT trigger hasMissingClosed.
+    expect(evForfeited.triageFlags.hasMissingClosed).toBe(false);
+
+    const evEarned = evaluateGradingPolicy(
+      policy,
+      columns,
+      { ...valuesForfeited, "bump-classes": 2 },
+      { now: new Date("2027-04-01T12:00:00Z"), topics }
+    );
+    expect(evEarned.modifiers.find((m) => m.id === "class-participation")?.state).toBe("earned");
+  });
+
+  test("Appendix B Case 4 (Mar 1): never attempted skill 3 -> Not approaching; Meets only via finals re-attempt", () => {
+    const { policy, columns, topics } = buildCS2000Spring2027();
+    const values: Record<string, number> = {
+      "crit-1": 90,
+      "crit-2": 90,
+      "pairing-1": 90,
+      "bump-classes": 1,
+      "bump-labs": 1
+    };
+    // Skills 0, 1, 2, 4 all Meets; Skill 3 never attempted (all 4 window attempts closed Feb 18).
+    for (const k of [0, 1, 2, 4]) values[`a1-skill-${k}`] = 2;
+    const ev = evaluateGradingPolicy(policy, columns, values, {
+      now: new Date("2027-03-01T12:00:00Z"),
+      topics
+    });
+    // On Mar 1, final-skill-3 is still open so skill-3 is NOT yet missing-closed (worst=0, best=2 via finals budget).
+    expect(ev.triageFlags.hasMissingClosed).toBe(false);
+    // A is still reachable because final-skill-3 is open (uses 1 of 2 finals re-attempts).
+    expect(tier(ev, "A").status).toBe("reachable");
+    expect(texts(tier(ev, "A")).some((t) => /1 of 2/.test(t))).toBe(true);
+    // Once May 1 passes and final-skill-3 also closes, skill-3 becomes missing (hasMissingClosed) and A becomes unreachable.
+    const evAfterFinals = evaluateGradingPolicy(policy, columns, values, {
+      now: new Date("2027-05-02T12:00:00Z"),
+      topics
+    });
+    expect(evAfterFinals.triageFlags.hasMissingClosed).toBe(true);
+    expect(tier(evAfterFinals, "A").status).toBe("unreachable");
+    // If all 2 finals re-attempts were already spent on other skills, A becomes unreachable even on Mar 1.
+    const evBudgetSpent = evaluateGradingPolicy(
+      policy,
+      columns,
+      { ...values, "final-skill-0": 2, "final-skill-1": 2 },
+      { now: new Date("2027-03-01T12:00:00Z"), topics }
+    );
+    expect(tier(evBudgetSpent, "A").status).toBe("unreachable");
+    expect(tier(evBudgetSpent, "A").blockedBy).toBe("retake_budget");
+  });
+
+  test("Appendix B Case 5 (Mar 25): all 4 window attempts used on skill 6 (best Approaching) -> Meets only via finals re-attempt", () => {
+    const { policy, columns, topics } = buildCS2000Spring2027();
+    const values: Record<string, number> = {
+      "crit-1": 90,
+      "crit-2": 90,
+      "crit-3": 90,
+      "crit-4": 90,
+      "pairing-1": 90,
+      "bump-classes": 1,
+      "bump-labs": 1
+    };
+    // Skills 0..4: 3 Meets, 2 Approaching (window closed Feb 18) -> already need 1 finals re-attempt to get <= 1 Approaching.
+    values["a1-skill-0"] = 2;
+    values["a1-skill-1"] = 2;
+    values["a1-skill-2"] = 2;
+    values["a1-skill-3"] = 1;
+    values["a1-skill-4"] = 1;
+    // Skill 6: all 4 window attempts used, best is Approaching (1) even though Apr 1 window is still open!
+    values["a1-skill-6"] = 0;
+    values["a2-skill-6"] = 1;
+    values["a3-skill-6"] = 1;
+    values["a4-skill-6"] = 1;
+    // Skills 5, 7, 8: Meets.
+    values["a1-skill-5"] = 2;
+    values["a1-skill-7"] = 2;
+    values["a1-skill-8"] = 2;
+
+    const ev = evaluateGradingPolicy(policy, columns, values, {
+      now: new Date("2027-03-25T12:00:00Z"),
+      topics
+    });
+    // Skills 3, 4, 6 are all Approaching with no free attempts left -> need 2 of 2 finals re-attempts for A (12 Meets, <=1 Approaching).
+    expect(tier(ev, "A").status).toBe("reachable");
+    expect(texts(tier(ev, "A")).some((t) => /2 of 2/.test(t))).toBe(true);
+    // If skill 5 also used all 4 attempts at Approaching, 3 upgrades would be needed -> A unreachable directly!
+    const evOver = evaluateGradingPolicy(
+      policy,
+      columns,
+      {
+        ...values,
+        "a1-skill-5": 1,
+        "a2-skill-5": 1,
+        "a3-skill-5": 1,
+        "a4-skill-5": 1
+      },
+      { now: new Date("2027-03-25T12:00:00Z"), topics, projectionMode: "base_only" }
+    );
+    expect(tier(evOver, "A").status).toBe("unreachable");
+    expect(tier(evOver, "A").blockedBy).toBe("retake_budget");
+  });
+
+  test("Appendix B Case 6 (Mar 22): skills 0-4 (3M,2A) + skills 5-8 (2M,2A, 1 att each) -> A reachable without bumps", () => {
+    const { policy, columns, topics } = buildCS2000Spring2027();
+    const values: Record<string, number> = {
+      "crit-1": 90,
+      "crit-2": 90,
+      "crit-3": 90,
+      "crit-4": 90,
+      "pairing-1": 90,
+      "bump-classes": 0,
+      "bump-labs": 0,
+      // Skills 0-4: 3 Meets, 2 Approaching (window closed Feb 18)
+      "a1-skill-0": 2,
+      "a1-skill-1": 2,
+      "a1-skill-2": 2,
+      "a1-skill-3": 1,
+      "a1-skill-4": 1,
+      // Skills 5-8: 2 Meets, 2 Approaching, 1 attempt each (window open until Apr 1 -> free attempts remain!)
+      "a1-skill-5": 2,
+      "a1-skill-6": 2,
+      "a1-skill-7": 1,
+      "a1-skill-8": 1
+    };
+    const ev = evaluateGradingPolicy(policy, columns, values, {
+      now: new Date("2027-03-22T12:00:00Z"),
+      topics
+    });
+    expect(ev.baseHeadlineGrade).toBe("A");
+    expect(ev.headlineGrade).toBe("A");
+    expect(tier(ev, "A").status).toBe("reachable");
+    // Only 1 finals re-attempt needed (12 Meets allows 1 Approaching; skills 7 & 8 upgrade for free on a2-skill-7/8).
+    expect(texts(tier(ev, "A")).some((t) => /1 of 2/.test(t))).toBe(true);
+  });
+
+  test("Appendix B Case 7 (Mar 22): skills 0-4 (1M,4A) + skills 5-8 (2M,2A, 1 att each) -> B+ base, A only with both bumps", () => {
+    const { policy, columns, topics } = buildCS2000Spring2027();
+    const values: Record<string, number> = {
+      "crit-1": 90,
+      "crit-2": 90,
+      "crit-3": 90,
+      "crit-4": 90,
+      "pairing-1": 90,
+      "bump-classes": 1,
+      "bump-labs": 1,
+      // Skills 0-4: 1 Meets, 4 Approaching (window closed Feb 18) -> needs 3 finals re-attempts for 12 Meets, max is 2!
+      "a1-skill-0": 2,
+      "a1-skill-1": 1,
+      "a1-skill-2": 1,
+      "a1-skill-3": 1,
+      "a1-skill-4": 1,
+      // Skills 5-8: 2 Meets, 2 Approaching, 1 attempt each
+      "a1-skill-5": 2,
+      "a1-skill-6": 2,
+      "a1-skill-7": 1,
+      "a1-skill-8": 1
+    };
+    const ev = evaluateGradingPolicy(policy, columns, values, {
+      now: new Date("2027-03-22T12:00:00Z"),
+      topics
+    });
+    expect(tier(ev, "A").status).toBe("reachable_via_modifier");
+    expect(tier(ev, "A-").status).toBe("reachable_via_modifier");
+    expect(tier(ev, "B+").status).toBe("reachable");
+    expect(ev.baseHeadlineGrade).toBe("B+");
+    expect(ev.headlineGrade).toBe("A"); // B+ + 2 bumps (class + labs) -> A- -> A
+    expect(ev.triageFlags.bonusDependent).toBe(true);
+    // With both bumps forfeited (or in base_only mode), A and A- are unreachable due to retake_budget.
+    const evNoBumps = evaluateGradingPolicy(policy, columns, values, {
+      now: new Date("2027-03-22T12:00:00Z"),
+      topics,
+      projectionMode: "base_only"
+    });
+    expect(tier(evNoBumps, "A").status).toBe("unreachable");
+    expect(tier(evNoBumps, "A").blockedBy).toBe("retake_budget");
+    expect(evNoBumps.headlineGrade).toBe("B+");
+  });
+
+  test("score_override on topic standing supersedes attempts; locking standing closes its attempts", () => {
+    const { policy, columns, topics } = buildCS2000Spring2027();
+    // Override skill-0 standing to 2 even though no attempt was recorded; mark skill-0 locked so attempts close.
+    const lockedCols = columns.map((c) => (c.slug === "skill-5" ? { ...c, is_locked: true } : c));
+    const ev = evaluateGradingPolicy(
+      policy,
+      lockedCols,
+      {
+        "skill-0": { score: 2, score_override: 2 },
+        "a1-skill-5": 0 // window open on Mar 22, but skill-5 standing is locked -> cannot improve!
+      },
+      { now: new Date("2027-03-22T12:00:00Z"), topics }
+    );
+    // skill-5 is locked at 0 (Not approaching), so A (<= 0 Not approaching) is unreachable!
+    expect(tier(ev, "A").status).toBe("unreachable");
+    // skill-0 override counts as Meets (2) toward locked-in count.
+    expect(tier(ev, "A").requirements[0].worst).toBeGreaterThanOrEqual(1);
+  });
+
+  test("CodeRabbit Major [9]: unavailable instructor-only column matching partial wildcard makes tier indeterminate", () => {
+    const policy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_most", targets: ["flag-*"], threshold: { op: ">=", value: 1 }, max_count: 0 }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const cols: GradingPolicyColumn[] = [
+      { slug: "flag-public", name: "Public Flag", max_score: 1, is_locked: true },
+      { slug: "flag-hidden", name: "Hidden Flag", max_score: 1, is_locked: true, unavailable: true }
+    ];
+    const ev = evaluateGradingPolicy(policy, cols, { "flag-public": 0 });
+    expect(tier(ev, "A").status).toBe("indeterminate");
+    expect(ev.earnedGrade).toBe("B");
+    expect(ev.headlineIndeterminate).toBe(true);
+  });
+
+  test("CodeRabbit Major [10]: monotone overlapping unbudgeted & finite-budgeted requirements enforce budget jointly", () => {
+    const policy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      shared_retake_budgets: [{ id: "one", label: "Retakes", target_slugs: ["s-*"], max_upgrades: 1 }],
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_least", targets: ["s-*"], threshold: { op: ">=", value: 1 }, min_count: 2 },
+            {
+              kind: "count_at_least",
+              targets: ["s-*"],
+              threshold: { op: ">=", value: 2 },
+              min_count: 2,
+              retake_budget_id: "one"
+            }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const cols: GradingPolicyColumn[] = [
+      { slug: "s-1", name: "S1", max_score: 2, is_locked: false, scale: SKILL_SCALE },
+      { slug: "s-2", name: "S2", max_score: 2, is_locked: false, scale: SKILL_SCALE }
+    ];
+    // Both s-1 and s-2 are already 0 (graded); reaching 2 at >= 2 needs 2 upgrades, exceeding budget of 1.
+    const ev = evaluateGradingPolicy(policy, cols, { "s-1": 0, "s-2": 0 });
+    expect(tier(ev, "A").status).toBe("unreachable");
+    expect(tier(ev, "A").blockedBy).toBe("retake_budget");
+  });
+
+  test("CodeRabbit Major [11]: rescue eligible_when open watched column checked jointly with tier requirements", () => {
+    const policy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [
+        {
+          id: "rescue-x",
+          kind: "rescue",
+          label: "Rescue X",
+          source_column_slug: "r",
+          target_slug: "x",
+          lifts_from_op: "==",
+          lifts_from_value: 0,
+          lifts_to_value: 2,
+          earned_value: 1,
+          eligible_when: { no_unmet_slugs: ["w"] }
+        }
+      ],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_least", targets: ["x"], threshold: { op: ">=", value: 2 }, min_count: 1 },
+            // Forces w to be 0 (unmet!), which simultaneously disqualifies rescue-x!
+            { kind: "count_at_most", targets: ["w"], threshold: { op: ">=", value: 1 }, max_count: 0 }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const cols: GradingPolicyColumn[] = [
+      { slug: "x", name: "X", max_score: 2, is_locked: true, scale: SKILL_SCALE },
+      { slug: "r", name: "R", max_score: 1, is_locked: true },
+      { slug: "w", name: "W", max_score: 2, is_locked: false, scale: SKILL_SCALE }
+    ];
+    // x is locked at 0 and can only reach 2 via rescue-x, which requires w > 0, while A requires w == 0.
+    const ev = evaluateGradingPolicy(policy, cols, { x: 0, r: 1, w: null });
+    expect(tier(ev, "A").status).toBe("unreachable");
+    expect(ev.headlineGrade).toBe("B");
+  });
+
+  test("CodeRabbit Major [12]: open untriggered cap checked jointly against score assignments confirming higher tier", () => {
+    const policy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [
+        {
+          id: "cap-b",
+          kind: "cap",
+          label: "Cap at B",
+          source_column_slug: "x",
+          max_grade: "B",
+          threshold_op: ">=",
+          threshold_value: 2
+        }
+      ],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [{ kind: "count_at_least", targets: ["x"], threshold: { op: ">=", value: 2 }, min_count: 1 }]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const cols: GradingPolicyColumn[] = [{ slug: "x", name: "X", max_score: 2, is_locked: false, scale: SKILL_SCALE }];
+    // Reaching A requires x >= 2, which triggers cap-b (capped at B). Headline must be B, not A!
+    const ev = evaluateGradingPolicy(policy, cols, { x: null });
+    expect(ev.headlineGrade).toBe("B");
+    expect(tier(ev, "A").status).toBe("unreachable");
+    expect(tier(ev, "A").blockedBy).toBe("cap");
+  });
+
+  test("policyGradeToNumericRank / policyNumericRankToGrade round-trip standard and custom ladders", () => {
+    const std = buildCS2000Spring2027().policy;
+    expect(policyGradeToNumericRank(std, "A")).toBe(11);
+    expect(policyGradeToNumericRank(std, "B+")).toBe(9);
+    expect(policyGradeToNumericRank(std, "F")).toBe(0);
+    expect(policyNumericRankToGrade(std, 11)).toBe("A");
+    expect(policyNumericRankToGrade(std, 9)).toBe("B+");
+    expect(policyNumericRankToGrade(std, 0)).toBe("F");
+
+    const custom: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      fallback_grade: "Incomplete",
+      modifiers: [],
+      tiers: [
+        { grade: "Honors", requirements: [] },
+        { grade: "Pass", requirements: [] }
+      ]
+    };
+    expect(policyGradeToNumericRank(custom, "Honors")).toBe(2);
+    expect(policyGradeToNumericRank(custom, "Pass")).toBe(1);
+    expect(policyGradeToNumericRank(custom, "Incomplete")).toBe(0);
+    expect(policyNumericRankToGrade(custom, 2)).toBe("Honors");
+    expect(policyNumericRankToGrade(custom, 0)).toBe("Incomplete");
+  });
+
+  test("Codex #3: bonus step cannot bypass an open cap triggered by the same score assignment", () => {
+    const binaryScale: GradebookColumnScaleV1 = {
+      version: 1,
+      entries: [
+        { value: 1, label: "Yes", tone: "success" },
+        { value: 0, label: "No", tone: "danger" }
+      ]
+    };
+    const policy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [
+        {
+          id: "bonus-x",
+          kind: "bonus_step",
+          label: "Bonus X",
+          source_column_slug: "x",
+          steps: 1,
+          earned_value: 1
+        },
+        {
+          id: "cap-x",
+          kind: "cap",
+          label: "Cap at B",
+          source_column_slug: "x",
+          max_grade: "B",
+          threshold_op: ">=",
+          threshold_value: 1
+        }
+      ],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [{ kind: "count_at_least", targets: ["y"], threshold: { op: ">=", value: 1 }, min_count: 1 }]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const cols: GradingPolicyColumn[] = [
+      { slug: "x", name: "X", max_score: 1, is_locked: false, scale: binaryScale },
+      { slug: "y", name: "Y", max_score: 1, is_locked: true, scale: binaryScale }
+    ];
+    // y is locked at 0 so A is unreachable directly; earning bonus-x requires x=1, which triggers cap-x (max B).
+    const ev = evaluateGradingPolicy(policy, cols, { x: null, y: 0 });
+    expect(ev.headlineGrade).toBe("B");
+    expect(tier(ev, "A").status).toBe("unreachable");
+  });
+
+  test("Codex #4: rescue eligible_when and cap avoidance conflict even when watched column has no direct tier requirement", () => {
+    const binaryScale: GradebookColumnScaleV1 = {
+      version: 1,
+      entries: [
+        { value: 1, label: "Yes", tone: "success" },
+        { value: 0, label: "No", tone: "danger" }
+      ]
+    };
+    const policy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [
+        {
+          id: "rescue-y",
+          kind: "rescue",
+          label: "Rescue Y",
+          source_column_slug: "r",
+          target_slug: "y",
+          lifts_from_op: "==",
+          lifts_from_value: 0,
+          lifts_to_value: 2,
+          earned_value: 1,
+          eligible_when: { no_unmet_slugs: ["x"], fail_value: 0 }
+        },
+        {
+          id: "cap-x",
+          kind: "cap",
+          label: "Cap at B",
+          source_column_slug: "x",
+          max_grade: "B",
+          threshold_op: ">=",
+          threshold_value: 1
+        }
+      ],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [{ kind: "count_at_least", targets: ["y"], threshold: { op: ">=", value: 2 }, min_count: 1 }]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const cols: GradingPolicyColumn[] = [
+      { slug: "x", name: "X", max_score: 1, is_locked: false, scale: binaryScale },
+      { slug: "y", name: "Y", max_score: 2, is_locked: true, scale: SKILL_SCALE },
+      { slug: "r", name: "R", max_score: 1, is_locked: true }
+    ];
+    // Rescue needs x != 0 (so x = 1 on binary [0,1]), which simultaneously triggers cap-x (max B).
+    const ev = evaluateGradingPolicy(policy, cols, { x: null, y: 0, r: 1 });
+    expect(ev.headlineGrade).toBe("B");
+    expect(tier(ev, "A").status).toBe("unreachable");
+  });
+
+  test("Codex #5: alternative attempt budgets pick an available budget rather than charging an exhausted one, and direct requirements on budgeted attempt columns obey capacity", () => {
+    const policy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      shared_retake_budgets: [
+        { id: "b1", label: "Budget 1", target_slugs: ["att-a-*"], max_upgrades: 0 },
+        { id: "b2", label: "Budget 2", target_slugs: ["att-b-*"], max_upgrades: 1 }
+      ],
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            {
+              kind: "count_at_least",
+              targets: ["skill-0"],
+              threshold: { op: ">=", value: 2 },
+              min_count: 1,
+              retake_budget_id: "b2"
+            }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const cols: GradingPolicyColumn[] = [
+      { id: 1, slug: "skill-0", name: "Skill 0", max_score: 2, is_locked: false, scale: SKILL_SCALE },
+      {
+        id: 2,
+        slug: "att-a-0",
+        name: "Att A",
+        max_score: 2,
+        is_locked: false,
+        topic_id: 1,
+        attempt_number: 1,
+        scale: SKILL_SCALE
+      },
+      {
+        id: 3,
+        slug: "att-b-0",
+        name: "Att B",
+        max_score: 2,
+        is_locked: false,
+        topic_id: 1,
+        attempt_number: 2,
+        scale: SKILL_SCALE
+      }
+    ];
+    const topics = [{ id: 1, standing_column_id: 1, standing_rule: "best" }];
+    // b1 is exhausted (max_upgrades: 0), but att-b-0 is available under b2 (max_upgrades: 1) -> A is reachable!
+    const ev = evaluateGradingPolicy(policy, cols, {}, { topics });
+    expect(ev.headlineGrade).toBe("A");
+    expect(tier(ev, "A").status).toBe("reachable");
+
+    // Direct requirement on a budgeted attempt column with 0 remaining capacity must NOT bypass the budget.
+    const directPolicy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      shared_retake_budgets: [{ id: "b1", label: "Budget 1", target_slugs: ["att-a-*"], max_upgrades: 0 }],
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_least", targets: ["att-a-0"], threshold: { op: ">=", value: 2 }, min_count: 1 }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const evDirect = evaluateGradingPolicy(directPolicy, cols, {}, { topics });
+    expect(evDirect.headlineGrade).toBe("B");
+    expect(tier(evDirect, "A").status).toBe("unreachable");
+
+    // Standing + underlying attempt in the same tier share one attempt and must charge only 1 budget slot.
+    const sharedAttemptPolicy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      shared_retake_budgets: [{ id: "rt", label: "Retake", target_slugs: ["att-a-*"], max_upgrades: 1 }],
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            {
+              kind: "count_at_least",
+              targets: ["skill-0"],
+              threshold: { op: ">=", value: 2 },
+              min_count: 1,
+              retake_budget_id: "rt"
+            },
+            {
+              kind: "count_at_least",
+              targets: ["att-a-0"],
+              threshold: { op: ">=", value: 2 },
+              min_count: 1,
+              retake_budget_id: "rt"
+            }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const singleAttemptCols = cols.filter((c) => c.slug !== "att-b-0");
+    const evShared = evaluateGradingPolicy(sharedAttemptPolicy, singleAttemptCols, {}, { topics });
+    expect(evShared.headlineGrade).toBe("A");
+    expect(tier(evShared, "A").status).toBe("reachable");
+    expect(tier(evShared, "A").retakesNeeded.rt).toBe(1);
+
+    // A synthetic unavailable placeholder matching an attempt budget wildcard must NOT downgrade
+    // the attempt budget into a plain budget.
+    const colsWithHiddenPlaceholder: GradingPolicyColumn[] = [
+      ...singleAttemptCols,
+      {
+        id: -1,
+        slug: "att-a-__hidden_0__",
+        name: "att-a-__hidden_0__",
+        max_score: null,
+        is_locked: false,
+        unavailable: true
+      }
+    ];
+    const evHidden = evaluateGradingPolicy(directPolicy, colsWithHiddenPlaceholder, {}, { topics });
+    expect(evHidden.headlineGrade).toBe("B");
+    expect(tier(evHidden, "A").status).toBe("unreachable");
   });
 });

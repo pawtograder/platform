@@ -81,7 +81,16 @@ import {
   type RawCellInput,
   type SimulationScenarioInput
 } from "../utils/gradebookSimulation.ts";
-import type { GradingPolicyColumn, ModifierState, ProjectionMode } from "../utils/gradebookPolicySolver.ts";
+import {
+  compileGradingPolicy,
+  policyGradeToNumericRank,
+  type GradebookGradingPolicyV1,
+  type GradingPolicyColumn,
+  type GradingPolicyStudentValue,
+  type GradingPolicyTopic,
+  type ModifierState,
+  type ProjectionMode
+} from "../utils/gradebookPolicySolver.ts";
 
 type AdminClient = SupabaseClient<Database>;
 type GradebookRow = Database["public"]["Tables"]["gradebooks"]["Row"];
@@ -124,6 +133,60 @@ function chunkArray<T>(items: T[], size: number): T[][] {
     chunks.push(items.slice(i, i + size));
   }
   return chunks;
+}
+
+function parseValidatedPolicy(raw: unknown): GradebookGradingPolicyV1 | null {
+  if (raw == null) return null;
+  const check = validateGradingPolicy(raw);
+  return check.valid && check.value ? (check.value as unknown as GradebookGradingPolicyV1) : null;
+}
+
+function toPolicyTopics(topics: GradebookTopicRow[]): GradingPolicyTopic[] {
+  return topics.map((t) => ({
+    id: t.id,
+    name: t.name,
+    standing_column_id: t.standing_column_id,
+    standing_rule: t.standing_rule
+  }));
+}
+
+function parseOptionalClosesAt(raw: unknown): string | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (typeof raw !== "string") {
+    throw new CLICommandError("closes_at must be an ISO-8601 timestamp string or null", 400);
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) {
+    throw new CLICommandError(`Invalid closes_at timestamp "${raw}" (expected ISO-8601 string or null)`, 400);
+  }
+  return new Date(ms).toISOString();
+}
+
+function formatPolicyExportFlags(triageFlags: {
+  topUnreachable: boolean;
+  bonusDependent: boolean;
+  capped: boolean;
+  bonusMissed: boolean;
+  hasMissingClosed: boolean;
+  rescueEligible: boolean;
+  hasUnmet: boolean;
+  needsFollowup: boolean;
+  hasIndeterminate: boolean;
+}): string[] {
+  const flags: string[] = [];
+  if (triageFlags.topUnreachable) flags.push("top_unreachable");
+  if (triageFlags.bonusDependent) flags.push("bonus_dependent");
+  if (triageFlags.capped) flags.push("capped");
+  if (triageFlags.bonusMissed) flags.push("bonus_missed");
+  if (triageFlags.hasMissingClosed) flags.push("missing_work");
+  if (triageFlags.rescueEligible) flags.push("rescue_eligible");
+  if (triageFlags.hasUnmet) flags.push("has_unmet");
+  if (triageFlags.needsFollowup) flags.push("needs_followup");
+  if (triageFlags.hasIndeterminate) flags.push("indeterminate");
+  return flags;
 }
 
 function readCourseFeature(featuresJson: Json | null | undefined, featureName: string, defaultValue: boolean): boolean {
@@ -529,6 +592,7 @@ function formatColumnSummary(
     optional_for_completeness: col.optional_for_completeness,
     pin_order: col.pin_order,
     is_locked: col.is_locked,
+    closes_at: col.closes_at,
     group_id: col.group_id,
     group_name: group?.name ?? null,
     topic_id: col.topic_id,
@@ -594,6 +658,7 @@ async function buildCurrentGradebookState(
       optional_for_completeness: c.optional_for_completeness,
       pin_order: c.pin_order,
       is_locked: c.is_locked,
+      closes_at: c.closes_at,
       sort_order: c.sort_order,
       group_id: c.group_id,
       topic_id: c.topic_id,
@@ -944,6 +1009,9 @@ async function handleGradebookExportStream(
   const includeDropped = Boolean(params.include_dropped);
   const includeMetadata = Boolean(params.include_metadata);
   const renderExpressions = Boolean(params.render_expressions);
+  const includePolicyRequested = Boolean(params.include_policy);
+  const parsedPolicy = parseValidatedPolicy(gradebook.grading_policy);
+  const includePolicy = includePolicyRequested && parsedPolicy !== null;
   const columnSelectors = Array.isArray(params.columns) ? (params.columns as Array<string | number>) : undefined;
   const groupFilter = typeof params.group === "string" && params.group.trim() ? params.group.trim() : null;
   const topicFilter = typeof params.topic === "string" && params.topic.trim() ? params.topic.trim() : null;
@@ -1020,17 +1088,50 @@ async function handleGradebookExportStream(
   if (renderExpressions) {
     for (const col of selectedColumns) {
       if (col.render_expression) {
-        renderers.set(col.id, compileRenderExpression(col.render_expression, gradebook.expression_prefix));
+        renderers.set(
+          col.id,
+          compileRenderExpression(col.render_expression, gradebook.expression_prefix, parsedPolicy)
+        );
       }
     }
   }
 
+  const policyTopics = includePolicy ? toPolicyTopics(topics) : [];
+  const compiledPolicy =
+    includePolicy && parsedPolicy
+      ? compileGradingPolicy(
+          parsedPolicy,
+          allColumns.map((c) => ({
+            id: c.id,
+            slug: c.slug,
+            name: c.name,
+            max_score: c.max_score,
+            is_locked: c.is_locked,
+            closes_at: c.closes_at,
+            optional_for_completeness: c.optional_for_completeness,
+            topic_id: c.topic_id,
+            attempt_number: c.attempt_number,
+            scale: c.scale,
+            unavailable: !isPrivate && Boolean(c.instructor_only) && !Boolean(c.released)
+          })),
+          undefined,
+          policyTopics
+        )
+      : null;
+  const exportNow = new Date();
+  if (includePolicyRequested && !parsedPolicy) {
+    warnings.push("Grading policy summary requested, but this gradebook has no valid grading policy configured.");
+  }
+
   const selectedColIds = new Set(selectedColumns.map((c) => c.id));
-  const colById = new Map(selectedColumns.map((c) => [c.id, c]));
-  // Filter by column id in SQL only when selecting a narrow subset (< 40% of columns and <= 50 ids),
-  // otherwise let Postgres scan the covering index (class_id, student_id) cleanly.
+  const allColById = new Map(allColumns.map((c) => [c.id, c]));
+  // Filter by column id in SQL only when selecting a narrow subset (< 40% of columns and <= 50 ids)
+  // AND not evaluating the grading policy (which may reference columns outside the selected export subset).
   const pushColumnFilterToSql =
-    selectedColumns.length > 0 && selectedColumns.length <= 50 && selectedColumns.length < allColumns.length * 0.4;
+    !compiledPolicy &&
+    selectedColumns.length > 0 &&
+    selectedColumns.length <= 50 &&
+    selectedColumns.length < allColumns.length * 0.4;
   const sqlColIds = pushColumnFilterToSql ? selectedColumns.map((c) => c.id) : null;
 
   return streamNdjson(async (writer) => {
@@ -1041,6 +1142,7 @@ async function handleGradebookExportStream(
       view,
       render_expressions: renderExpressions,
       include_metadata: includeMetadata,
+      include_policy: Boolean(compiledPolicy),
       columns: selectedColumns.map((c) => ({
         id: c.id,
         slug: c.slug,
@@ -1052,6 +1154,7 @@ async function handleGradebookExportStream(
         has_render_expression: Boolean(c.render_expression),
         has_scale: c.scale != null,
         is_locked: c.is_locked,
+        closes_at: c.closes_at,
         pin_order: c.pin_order,
         optional_for_completeness: c.optional_for_completeness
       })),
@@ -1065,12 +1168,13 @@ async function handleGradebookExportStream(
     let exportedStudents = 0;
     let exportedCells = 0;
 
-    if (selectedColumns.length > 0 && roster.length > 0) {
+    if ((selectedColumns.length > 0 || compiledPolicy) && roster.length > 0) {
       for (const studentBatch of chunkArray(roster, STUDENT_EXPORT_BATCH_SIZE)) {
         const studentIds = studentBatch.map((s) => s.student_id);
 
         // Keyset paginate within this student batch so large column counts never hit max_rows=1000.
         const cellsByStudent = new Map<string, Map<string, unknown>>();
+        const policyValuesByStudent = new Map<string, Record<string, GradingPolicyStudentValue>>();
         let cellCursor = 0;
         while (true) {
           let query = supabase
@@ -1094,15 +1198,29 @@ async function handleGradebookExportStream(
           if (!rows || rows.length === 0) break;
 
           for (const row of rows) {
+            const col = allColById.get(row.gradebook_column_id);
+            if (!col) continue;
+            const effectiveScore = row.score_override ?? row.score;
+            if (compiledPolicy) {
+              let pvals = policyValuesByStudent.get(row.student_id);
+              if (!pvals) {
+                pvals = {};
+                policyValuesByStudent.set(row.student_id, pvals);
+              }
+              pvals[col.slug] = {
+                score: effectiveScore,
+                score_override: row.score_override,
+                is_missing: row.is_missing,
+                is_excused: row.is_excused
+              };
+            }
             if (!selectedColIds.has(row.gradebook_column_id)) continue;
-            const col = colById.get(row.gradebook_column_id)!;
             let studentMap = cellsByStudent.get(row.student_id);
             if (!studentMap) {
               studentMap = new Map();
               cellsByStudent.set(row.student_id, studentMap);
             }
 
-            const effectiveScore = row.score_override ?? row.score;
             const renderer = renderers.get(col.id);
             let rendered: string | undefined;
             if (renderExpressions) {
@@ -1151,6 +1269,21 @@ async function handleGradebookExportStream(
               cellObj[slug] = val;
             }
           }
+          let policyObj:
+            | { earned: string; highest_reachable: string; without_bonuses: string; flags: string[] }
+            | undefined;
+          if (compiledPolicy) {
+            const ev = compiledPolicy(policyValuesByStudent.get(student.student_id) ?? {}, {
+              now: exportNow,
+              topics: policyTopics
+            });
+            policyObj = {
+              earned: ev.earnedGrade,
+              highest_reachable: ev.headlineGrade,
+              without_bonuses: ev.baseHeadlineGrade,
+              flags: formatPolicyExportFlags(ev.triageFlags)
+            };
+          }
           await writer.write({
             kind: "student_row",
             student: {
@@ -1163,7 +1296,8 @@ async function handleGradebookExportStream(
               tags: student.tags,
               disabled: student.disabled
             },
-            cells: cellObj
+            cells: cellObj,
+            ...(policyObj ? { policy: policyObj } : {})
           });
           exportedStudents += 1;
         }
@@ -1289,6 +1423,7 @@ function schemaDocumentFromState(state: CurrentGradebookState): GradebookSchemaD
       optional_for_completeness: c.optional_for_completeness ?? false,
       pin_order: c.pin_order ?? null,
       is_locked: c.is_locked ?? false,
+      closes_at: c.closes_at ?? null,
       ...(c.assignment_backed ? { assignment_backed: true } : {})
     })),
     groups: state.groups.map((g) => ({
@@ -1630,16 +1765,19 @@ async function handleColumnsCreate(ctx: MCPAuthContext, params: Record<string, u
   const scoreExpression = normalizeExpression(params.score_expression as string | null | undefined);
   const renderExpression = normalizeExpression(params.render_expression as string | null | undefined);
 
+  const parsedPolicy = parseValidatedPolicy(gradebook.grading_policy);
   const depCheck = extractAndValidateDependencies(
     scoreExpression,
     -1,
     columns.map((c) => ({
       id: c.id,
       slug: c.slug,
+      topic_id: c.topic_id,
       dependencies: c.dependencies as { gradebook_columns?: number[]; assignments?: number[] } | null
     })),
     assignments.map((a) => ({ id: a.id, slug: a.slug })),
-    gradebook.expression_prefix
+    gradebook.expression_prefix,
+    { gradingPolicy: parsedPolicy, topics: toPolicyTopics(topics) }
   );
   if (!depCheck.valid) {
     throw new CLICommandError(
@@ -1708,6 +1846,8 @@ async function handleColumnsCreate(ctx: MCPAuthContext, params: Record<string, u
     pinOrder = po;
   }
 
+  const closesAt = parseOptionalClosesAt(params.closes_at) ?? null;
+
   const insertPayload = {
     class_id: classData.id,
     gradebook_id: gradebook.id,
@@ -1726,6 +1866,7 @@ async function handleColumnsCreate(ctx: MCPAuthContext, params: Record<string, u
     optional_for_completeness: Boolean(params.optional_for_completeness ?? false),
     pin_order: pinOrder,
     is_locked: Boolean(params.is_locked ?? false),
+    closes_at: closesAt,
     sort_order: sortOrder
   };
 
@@ -1807,8 +1948,9 @@ async function handleColumnsUpdate(ctx: MCPAuthContext, params: Record<string, u
   }
   const dryRun = Boolean(params.dry_run);
 
-  const [columns, assignments] = await Promise.all([
+  const [columns, topics, assignments] = await Promise.all([
     fetchGradebookColumns(supabase, gradebook.id),
+    fetchGradebookTopics(supabase, gradebook.id),
     fetchClassAssignments(supabase, classData.id)
   ]);
 
@@ -1887,16 +2029,19 @@ async function handleColumnsUpdate(ctx: MCPAuthContext, params: Record<string, u
           400
         );
       }
+      const parsedPolicy = parseValidatedPolicy(gradebook.grading_policy);
       const depCheck = extractAndValidateDependencies(
         nextExpr,
         col.id,
         columns.map((c) => ({
           id: c.id,
           slug: c.slug,
+          topic_id: c.topic_id,
           dependencies: c.dependencies as { gradebook_columns?: number[]; assignments?: number[] } | null
         })),
         assignments.map((a) => ({ id: a.id, slug: a.slug })),
-        gradebook.expression_prefix
+        gradebook.expression_prefix,
+        { gradingPolicy: parsedPolicy, topics: toPolicyTopics(topics) }
       );
       if (!depCheck.valid) {
         throw new CLICommandError(
@@ -1979,6 +2124,16 @@ async function handleColumnsUpdate(ctx: MCPAuthContext, params: Record<string, u
   if (typeof params.is_locked === "boolean" && params.is_locked !== col.is_locked) {
     updates.is_locked = params.is_locked;
     changes.is_locked = { from: col.is_locked, to: params.is_locked };
+  }
+
+  if ("closes_at" in params) {
+    const nextClosesAt = parseOptionalClosesAt(params.closes_at) ?? null;
+    const prevMs = col.closes_at ? Date.parse(col.closes_at) : null;
+    const nextMs = nextClosesAt ? Date.parse(nextClosesAt) : null;
+    if ((prevMs === null) !== (nextMs === null) || (prevMs !== null && nextMs !== null && prevMs !== nextMs)) {
+      updates.closes_at = nextClosesAt;
+      changes.closes_at = { from: col.closes_at, to: nextClosesAt };
+    }
   }
 
   if (typeof params.instructor_only === "boolean" && params.instructor_only !== col.instructor_only) {
@@ -2457,10 +2612,21 @@ async function handleColumnsValidateExpression(
   params: Record<string, unknown>
 ): Promise<CLIResponse> {
   const { supabase, classData, gradebook } = await loadGradebookContext(ctx, params);
-  const [columns, assignments] = await Promise.all([
+  const [columns, topics, assignments] = await Promise.all([
     fetchGradebookColumns(supabase, gradebook.id),
+    fetchGradebookTopics(supabase, gradebook.id),
     fetchClassAssignments(supabase, classData.id)
   ]);
+  const parsedPolicy = parseValidatedPolicy(gradebook.grading_policy);
+  const policyTopics = toPolicyTopics(topics);
+  let nowMs: number | undefined;
+  if (typeof params.now === "string" && params.now.trim()) {
+    const parsed = Date.parse(params.now.trim());
+    if (!Number.isFinite(parsed)) {
+      throw new CLICommandError(`Invalid now timestamp "${params.now}"`, 400);
+    }
+    nowMs = parsed;
+  }
 
   let currentColId = -1;
   let currentCol: GradebookColumnRow | null = null;
@@ -2536,10 +2702,12 @@ async function handleColumnsValidateExpression(
     columns.map((c) => ({
       id: c.id,
       slug: c.slug,
+      topic_id: c.topic_id,
       dependencies: c.dependencies as { gradebook_columns?: number[]; assignments?: number[] } | null
     })),
     allAssignments,
-    effectivePrefix
+    effectivePrefix,
+    { gradingPolicy: parsedPolicy, topics: policyTopics }
   );
 
   const renderResult = validateRenderExpression(renderExpr, effectivePrefix);
@@ -2551,7 +2719,58 @@ async function handleColumnsValidateExpression(
   const maxScoreForRender =
     typeof params.max_score === "number" ? params.max_score : currentCol ? (currentCol.max_score ?? 100) : 100;
   const renderer =
-    renderExpr && renderResult.valid ? compileRenderExpressionWithResult(renderExpr, effectivePrefix) : null;
+    renderExpr && renderResult.valid
+      ? compileRenderExpressionWithResult(renderExpr, effectivePrefix, parsedPolicy)
+      : null;
+
+  const compiledPolicyForEval = parsedPolicy
+    ? compileGradingPolicy(
+        parsedPolicy,
+        columns.map((c) => ({
+          id: c.id,
+          slug: c.slug,
+          name: c.name,
+          max_score: c.max_score,
+          is_locked: c.is_locked,
+          closes_at: c.closes_at,
+          optional_for_completeness: c.optional_for_completeness,
+          topic_id: c.topic_id,
+          attempt_number: c.attempt_number,
+          scale: c.scale,
+          unavailable: !isPrivate && Boolean(c.instructor_only) && !Boolean(c.released)
+        })),
+        undefined,
+        policyTopics
+      )
+    : null;
+  const makePolicyEvaluator = (cells: StudentCellForEval[]) =>
+    compiledPolicyForEval && parsedPolicy
+      ? (mode: string) => {
+          const vals: Record<string, GradingPolicyStudentValue> = {};
+          for (const c of cells) {
+            vals[c.column_slug] = {
+              score: c.score_override ?? c.score,
+              score_override: c.score_override,
+              is_missing: c.is_missing,
+              is_excused: c.is_excused
+            };
+          }
+          const ev = compiledPolicyForEval(vals, {
+            now: nowMs !== undefined ? new Date(nowMs) : undefined,
+            topics: policyTopics
+          });
+          const grade =
+            mode === "highest_reachable"
+              ? ev.headlineGrade
+              : mode === "without_bonuses" || mode === "base_highest_reachable"
+                ? ev.baseHeadlineGrade
+                : mode === "earned_pre_cap"
+                  ? ev.earnedPreCapGrade
+                  : ev.earnedGrade;
+          const rank = policyGradeToNumericRank(parsedPolicy, grade);
+          return rank === null ? undefined : rank;
+        }
+      : undefined;
 
   // Optional standalone render / scale preview for a literal score (`--score <n>`)
   let renderPreview: {
@@ -2713,7 +2932,9 @@ async function handleColumnsValidateExpression(
           is_missing: r.is_missing,
           is_excused: r.is_excused,
           is_droppable: r.is_droppable,
-          is_private: r.is_private
+          is_private: r.is_private,
+          is_locked: Boolean(col.is_locked),
+          closes_at: col.closes_at ?? null
         });
         byStudent.set(r.student_id, map);
       }
@@ -2750,7 +2971,9 @@ async function handleColumnsValidateExpression(
                     is_missing: false,
                     is_excused: false,
                     is_droppable: true,
-                    is_private: Boolean(col.instructor_only) ? true : isPrivate
+                    is_private: Boolean(col.instructor_only) ? true : isPrivate,
+                    is_locked: Boolean(col.is_locked),
+                    closes_at: col.closes_at ?? null
                   },
                   ov
                 )
@@ -2759,11 +2982,14 @@ async function handleColumnsValidateExpression(
           }
         }
 
-        const res = compiledEval.evaluate(Array.from(cellMap.values()), {
+        const studentCells = Array.from(cellMap.values());
+        const res = compiledEval.evaluate(studentCells, {
           class_id: classData.id,
           student_id: student.student_id,
           is_private: isPrivate,
           include_trace: includeTrace,
+          nowMs,
+          evaluateGradingPolicy: makePolicyEvaluator(studentCells),
           assignments: depAssignments,
           assignmentRows: assignmentRows.filter((r) => r.student_private_profile_id === student.student_id)
         });
@@ -2811,7 +3037,9 @@ async function handleColumnsValidateExpression(
         is_missing: false,
         is_excused: false,
         is_droppable: true,
-        is_private: Boolean(col.instructor_only) ? true : isPrivate
+        is_private: Boolean(col.instructor_only) ? true : isPrivate,
+        is_locked: Boolean(col.is_locked),
+        closes_at: col.closes_at ?? null
       };
       const ov = parsedOverrides.get(col.slug);
       return ov ? applyOverrideToCell(base, ov) : base;
@@ -2821,6 +3049,8 @@ async function handleColumnsValidateExpression(
       student_id: "synthetic",
       is_private: isPrivate,
       include_trace: includeTrace,
+      nowMs,
+      evaluateGradingPolicy: makePolicyEvaluator(syntheticCells),
       assignments: allAssignments
     });
     const scaleLabel = effectiveScale ? lookupScaleLabel(effectiveScale, res.score) : null;
@@ -2874,13 +3104,20 @@ async function handleColumnsValidateExpression(
           id: c.id,
           slug: c.slug,
           max_score: c.max_score,
+          is_locked: c.is_locked,
+          closes_at: c.closes_at,
           instructor_only: c.instructor_only,
-          optional_for_completeness: c.optional_for_completeness
+          optional_for_completeness: c.optional_for_completeness,
+          topic_id: c.topic_id,
+          attempt_number: c.attempt_number
         })),
         {
           expressionPrefix: effectivePrefix,
           renderExpression: renderExpr && renderResult.valid ? renderExpr : null,
           scale: effectiveScale,
+          gradingPolicy: parsedPolicy,
+          topics: policyTopics,
+          nowMs,
           maxScoreForRender,
           includeTrace,
           defaultView: view,
@@ -4574,14 +4811,23 @@ async function handlePolicyTest(ctx: MCPAuthContext, params: Record<string, unkn
       ? params.projection_mode
       : undefined;
 
-  const liveColumns = await fetchGradebookColumns(supabase, gradebook.id);
+  const [liveColumns, liveTopics] = await Promise.all([
+    fetchGradebookColumns(supabase, gradebook.id),
+    fetchGradebookTopics(supabase, gradebook.id)
+  ]);
   const policyColMap = new Map<string, GradingPolicyColumn>();
+  let nextSyntheticColId = liveColumns.reduce((m, c) => Math.max(m, c.id), 0) + 1;
   for (const c of liveColumns) {
     policyColMap.set(c.slug, {
+      id: c.id,
       slug: c.slug,
       name: c.name,
       max_score: c.max_score,
       is_locked: c.is_locked,
+      closes_at: c.closes_at,
+      optional_for_completeness: c.optional_for_completeness,
+      topic_id: c.topic_id,
+      attempt_number: c.attempt_number,
       scale: c.scale
     });
   }
@@ -4601,12 +4847,63 @@ async function handlePolicyTest(ctx: MCPAuthContext, params: Record<string, unkn
       const slug = c.slug.trim();
       const prev = policyColMap.get(slug);
       policyColMap.set(slug, {
+        id: prev?.id ?? nextSyntheticColId++,
         slug,
         name: typeof c.name === "string" ? c.name : (prev?.name ?? slug),
         max_score: typeof c.max_score === "number" || c.max_score === null ? c.max_score : (prev?.max_score ?? null),
         is_locked: typeof c.is_locked === "boolean" ? c.is_locked : (prev?.is_locked ?? false),
+        closes_at: "closes_at" in c ? (parseOptionalClosesAt(c.closes_at) ?? null) : (prev?.closes_at ?? null),
+        optional_for_completeness:
+          typeof c.optional_for_completeness === "boolean"
+            ? c.optional_for_completeness
+            : (prev?.optional_for_completeness ?? false),
+        topic_id: typeof c.topic_id === "number" || c.topic_id === null ? c.topic_id : (prev?.topic_id ?? null),
+        attempt_number:
+          typeof c.attempt_number === "number" || c.attempt_number === null
+            ? c.attempt_number
+            : (prev?.attempt_number ?? null),
         scale: "scale" in c ? c.scale : (prev?.scale ?? null)
       });
+    }
+  }
+
+  const policyTopics: GradingPolicyTopic[] = toPolicyTopics(liveTopics);
+  if (Array.isArray(params.topics)) {
+    let nextTopicId = liveTopics.reduce((m, t) => Math.max(m, t.id), 0) + 1;
+    for (const rawTopic of params.topics) {
+      if (!rawTopic || typeof rawTopic !== "object" || Array.isArray(rawTopic)) continue;
+      const t = rawTopic as Record<string, unknown>;
+      const standingSlug = typeof t.standing_column === "string" ? t.standing_column.trim() : null;
+      const standingCol = standingSlug ? policyColMap.get(standingSlug) : undefined;
+      const topicId = typeof t.id === "number" ? t.id : nextTopicId++;
+      policyTopics.push({
+        id: topicId,
+        name: typeof t.name === "string" ? t.name : `Topic ${topicId}`,
+        standing_column_id: standingCol?.id ?? (typeof t.standing_column_id === "number" ? t.standing_column_id : null),
+        standing_rule: typeof t.standing_rule === "string" ? t.standing_rule : null
+      });
+      if (Array.isArray(t.attempts)) {
+        for (let idx = 0; idx < t.attempts.length; idx++) {
+          const att = t.attempts[idx];
+          const slug =
+            typeof att === "string"
+              ? att
+              : att && typeof att === "object" && typeof (att as Record<string, unknown>).column === "string"
+                ? ((att as Record<string, unknown>).column as string)
+                : null;
+          const attemptNum =
+            att && typeof att === "object" && typeof (att as Record<string, unknown>).attempt_number === "number"
+              ? ((att as Record<string, unknown>).attempt_number as number)
+              : idx + 1;
+          if (slug) {
+            const existing = policyColMap.get(slug);
+            if (existing) {
+              existing.topic_id = topicId;
+              existing.attempt_number = attemptNum;
+            }
+          }
+        }
+      }
     }
   }
 
@@ -4760,7 +5057,8 @@ async function handlePolicyTest(ctx: MCPAuthContext, params: Record<string, unkn
   try {
     testResult = simulateGradingPolicy(rawPolicy, Array.from(policyColMap.values()), scenarios, {
       now: nowStr,
-      projection_mode: projectionMode
+      projection_mode: projectionMode,
+      topics: policyTopics
     });
   } catch (err) {
     throw new CLICommandError(err instanceof Error ? err.message : String(err), 400);
@@ -4827,6 +5125,12 @@ async function handlePolicySet(ctx: MCPAuthContext, params: Record<string, unkno
   const dryRun = Boolean(params.dry_run);
   const raw = params.policy;
 
+  const [columns, topics, assignments] = await Promise.all([
+    fetchGradebookColumns(supabase, gradebook.id),
+    fetchGradebookTopics(supabase, gradebook.id),
+    fetchClassAssignments(supabase, classData.id)
+  ]);
+
   let nextPolicy: Record<string, unknown> | null = null;
   let unknownSlugs: string[] = [];
   if (raw !== null) {
@@ -4835,11 +5139,47 @@ async function handlePolicySet(ctx: MCPAuthContext, params: Record<string, unkno
       throw new CLICommandError(`Invalid grading_policy:\n  - ${check.errors.join("\n  - ")}`, 400);
     }
     nextPolicy = check.value;
-    const columns = await fetchGradebookColumns(supabase, gradebook.id);
     unknownSlugs = findUnknownPolicySlugs(
       nextPolicy,
       columns.map((c) => c.slug)
     );
+  }
+
+  // Re-validate and refresh dependencies for any column that calls `grading_policy(...)` so
+  // updating the policy can neither introduce a cycle nor leave stale DB dependency lists.
+  const policyExprColumns = columns.filter(
+    (c) => c.score_expression && /\bgrading_policy\s*\(/.test(c.score_expression)
+  );
+  const dependencyUpdates: Array<{ id: number; slug: string; dependencies: Json }> = [];
+  if (policyExprColumns.length > 0) {
+    const policyForDeps = nextPolicy as unknown as GradebookGradingPolicyV1 | null;
+    const policyTopics = toPolicyTopics(topics);
+    const colCandidates = columns.map((c) => ({
+      id: c.id,
+      slug: c.slug,
+      topic_id: c.topic_id,
+      dependencies: c.dependencies as { gradebook_columns?: number[]; assignments?: number[] } | null
+    }));
+    const assignCandidates = assignments.map((a) => ({ id: a.id, slug: a.slug }));
+    for (const c of policyExprColumns) {
+      const depCheck = extractAndValidateDependencies(
+        c.score_expression,
+        c.id,
+        colCandidates,
+        assignCandidates,
+        gradebook.expression_prefix,
+        { gradingPolicy: policyForDeps, topics: policyTopics }
+      );
+      if (!depCheck.valid) {
+        throw new CLICommandError(
+          `Grading policy conflicts with column "${c.slug}" expression: ${depCheck.parseError ?? depCheck.dependencyErrors.join("; ")}`,
+          400
+        );
+      }
+      if (!canonicalJsonEqual(depCheck.dependencies, c.dependencies ?? null)) {
+        dependencyUpdates.push({ id: c.id, slug: c.slug, dependencies: depCheck.dependencies as Json });
+      }
+    }
   }
 
   const changed = !canonicalJsonEqual(nextPolicy, gradebook.grading_policy ?? null);
@@ -4873,6 +5213,20 @@ async function handlePolicySet(ctx: MCPAuthContext, params: Record<string, unkno
     .eq("class_id", classData.id);
   if (error) {
     throw new CLICommandError(`Failed to update grading policy: ${error.message}`, 500);
+  }
+
+  for (const upd of dependencyUpdates) {
+    const { error: depErr } = await supabase
+      .from("gradebook_columns")
+      .update({ dependencies: upd.dependencies })
+      .eq("id", upd.id)
+      .eq("gradebook_id", gradebook.id);
+    if (depErr) {
+      throw new CLICommandError(
+        `Saved grading policy, but failed to refresh dependencies on "${upd.slug}": ${depErr.message}`,
+        500
+      );
+    }
   }
 
   return {

@@ -1,8 +1,8 @@
 -- Extend `cli_gradebook_schema_fingerprint_internal` and `cli_gradebook_schema_apply`
 -- (from 20261217080100_cli_gradebook_schema_apply.sql) to support the ladders, scales,
--- and group rollup fields introduced in 20261214120000_gradebook_ladders_and_scales.sql:
+-- and group rollup fields introduced in 20261220130000_gradebook_ladders_and_scales.sql:
 --   - gradebooks.grading_policy
---   - gradebook_columns: scale, optional_for_completeness, pin_order, is_locked
+--   - gradebook_columns: scale, optional_for_completeness, pin_order, is_locked, closes_at
 --   - gradebook_column_groups: summary_column_id, collapsed_mode
 
 CREATE OR REPLACE FUNCTION public.cli_gradebook_schema_fingerprint_internal(p_gradebook_id bigint)
@@ -23,7 +23,7 @@ AS $$
       SELECT string_agg(row(
         c.xmin, c.id, c.slug, c.name, c.description, c.max_score, c.score_expression, c.render_expression,
         c.released, c.instructor_only, c.show_max_score, c.show_calculated_ranges,
-        c.scale, c.optional_for_completeness, c.pin_order, c.is_locked,
+        c.scale, c.optional_for_completeness, c.pin_order, c.is_locked, c.closes_at,
         c.sort_order, c.group_id, c.topic_id, c.attempt_number, c.dependencies
       )::text, ';' ORDER BY c.id)
       FROM public.gradebook_columns c WHERE c.gradebook_id = p_gradebook_id
@@ -105,6 +105,7 @@ DECLARE
   v_new_opt_complete boolean;
   v_new_pin_order smallint;
   v_new_locked boolean;
+  v_new_closes_at timestamptz;
   v_new_deps jsonb;
   v_group_summary_id bigint;
   v_group_mode text;
@@ -225,7 +226,7 @@ BEGIN
       INSERT INTO public.gradebook_columns (
         class_id, gradebook_id, slug, name, description, max_score, score_expression, render_expression,
         released, instructor_only, show_max_score, show_calculated_ranges,
-        scale, optional_for_completeness, pin_order, is_locked,
+        scale, optional_for_completeness, pin_order, is_locked, closes_at,
         dependencies, sort_order
       ) VALUES (
         p_class_id, v_gradebook_id, v_item->>'slug', v_item->>'name', v_item->>'description',
@@ -238,6 +239,7 @@ BEGIN
         COALESCE((v_item->>'optional_for_completeness')::boolean, false),
         CASE WHEN v_item ? 'pin_order' AND jsonb_typeof(v_item->'pin_order') <> 'null' THEN (v_item->>'pin_order')::smallint ELSE NULL END,
         COALESCE((v_item->>'is_locked')::boolean, false),
+        CASE WHEN v_item ? 'closes_at' AND jsonb_typeof(v_item->'closes_at') <> 'null' THEN (v_item->>'closes_at')::timestamptz ELSE NULL END,
         public.cli_gradebook_schema_resolve_dependencies(v_item->'dependencies', v_ids),
         NULL
       ) RETURNING id INTO v_new_id;
@@ -284,6 +286,10 @@ BEGIN
         WHEN v_set ? 'is_locked' THEN (v_set->>'is_locked')::boolean
         ELSE v_col.is_locked
       END;
+      v_new_closes_at := CASE
+        WHEN v_set ? 'closes_at' THEN (CASE WHEN jsonb_typeof(v_set->'closes_at') = 'null' THEN NULL ELSE (v_set->>'closes_at')::timestamptz END)
+        ELSE v_col.closes_at
+      END;
       v_new_deps := CASE WHEN v_item ? 'dependencies'
                          THEN public.cli_gradebook_schema_resolve_dependencies(v_item->'dependencies', v_ids)
                          ELSE v_col.dependencies END;
@@ -300,13 +306,14 @@ BEGIN
           optional_for_completeness = v_new_opt_complete,
           pin_order = v_new_pin_order,
           is_locked = v_new_locked,
+          closes_at = v_new_closes_at,
           dependencies = v_new_deps
       WHERE id = v_col.id
         AND (name, description, max_score, score_expression, render_expression, show_max_score,
-             show_calculated_ranges, scale, optional_for_completeness, pin_order, is_locked, dependencies)
+             show_calculated_ranges, scale, optional_for_completeness, pin_order, is_locked, closes_at, dependencies)
             IS DISTINCT FROM
             (v_new_name, v_new_description, v_new_max, v_new_score_expr, v_new_render, v_new_show_max,
-             v_new_show_ranges, v_new_scale, v_new_opt_complete, v_new_pin_order, v_new_locked, v_new_deps);
+             v_new_show_ranges, v_new_scale, v_new_opt_complete, v_new_pin_order, v_new_locked, v_new_closes_at, v_new_deps);
       GET DIAGNOSTICS v_count = ROW_COUNT;
       v_updated := v_updated + v_count;
       IF v_count > 0 AND v_new_deps IS DISTINCT FROM v_col.dependencies

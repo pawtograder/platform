@@ -31,12 +31,15 @@ import {
 } from "./gradebookExpressions.ts";
 import {
   compileGradingPolicy,
+  isColumnClosed,
+  policyGradeToNumericRank,
   resolveScaleEntry,
   type GradebookColumnScaleV1,
   type GradebookGradingPolicyV1,
   type GradingPolicyColumn,
   type GradingPolicyEvaluation,
   type GradingPolicyStudentValue,
+  type GradingPolicyTopic,
   type ModifierState,
   type ProjectionMode
 } from "./gradebookPolicySolver.ts";
@@ -131,6 +134,7 @@ export interface SimulatedColumnCell {
   is_excused: boolean;
   is_droppable: boolean;
   is_locked: boolean;
+  closes_at?: string | null;
   rendered: string | null;
   scale_label: string | null;
   scale_short_label: string | null;
@@ -851,6 +855,34 @@ export function simulateGradebookSchema(
     }
   }
 
+  // Phase 0: Validate grading_policy first so `grading_policy(...)` columns can expand dependencies
+  const policyErrors: string[] = [];
+  let validatedPolicy: GradebookGradingPolicyV1 | null = null;
+  const rawPolicy = schema.gradebook?.grading_policy;
+  if (rawPolicy !== undefined && rawPolicy !== null) {
+    const policyCheck = validateGradingPolicy(rawPolicy);
+    if (!policyCheck.valid || !policyCheck.value) {
+      policyErrors.push(...policyCheck.errors);
+    } else {
+      validatedPolicy = policyCheck.value as unknown as GradebookGradingPolicyV1;
+      const unknownSlugs = findUnknownPolicySlugs(
+        policyCheck.value,
+        colMeta.map((m) => m.col.slug)
+      );
+      if (unknownSlugs.length > 0) {
+        warnings.push(`grading_policy references column slug(s) not in schema: ${unknownSlugs.join(", ")}`);
+      }
+    }
+  }
+
+  const policyTopics: GradingPolicyTopic[] = (schema.topics ?? [])
+    .filter((t): t is GradebookSchemaTopic & { standing_column: string } => Boolean(t.standing_column))
+    .map((t) => ({
+      standing_rule: t.standing_rule ?? null,
+      standing_column_slug: t.standing_column,
+      attempt_slugs: [...t.attempts].sort((a, b) => a.attempt_number - b.attempt_number).map((a) => a.column)
+    }));
+
   // Phase 1: Validate expressions, extract dependencies, build dependency graph
   const dependencyErrors: Array<{ column: string; errors: string[] }> = [];
   const renderErrors: Array<{ column: string; error: string }> = [];
@@ -870,7 +902,8 @@ export function simulateGradebookSchema(
         m.id,
         candidates,
         allAssignments,
-        expressionPrefix
+        expressionPrefix,
+        { gradingPolicy: validatedPolicy, topics: policyTopics }
       );
       if (!depRes.valid) {
         const errs: string[] = [];
@@ -934,26 +967,6 @@ export function simulateGradebookSchema(
     }
   }
 
-  // Phase 3: Validate grading_policy (if present)
-  const policyErrors: string[] = [];
-  let validatedPolicy: GradebookGradingPolicyV1 | null = null;
-  const rawPolicy = schema.gradebook?.grading_policy;
-  if (rawPolicy !== undefined && rawPolicy !== null) {
-    const policyCheck = validateGradingPolicy(rawPolicy);
-    if (!policyCheck.valid || !policyCheck.value) {
-      policyErrors.push(...policyCheck.errors);
-    } else {
-      validatedPolicy = policyCheck.value as unknown as GradebookGradingPolicyV1;
-      const unknownSlugs = findUnknownPolicySlugs(
-        policyCheck.value,
-        colMeta.map((m) => m.col.slug)
-      );
-      if (unknownSlugs.length > 0) {
-        warnings.push(`grading_policy references column slug(s) not in schema: ${unknownSlugs.join(", ")}`);
-      }
-    }
-  }
-
   const columnsSummary = colMeta.map((m) => ({
     slug: m.col.slug,
     name: m.col.name,
@@ -1012,18 +1025,30 @@ export function simulateGradebookSchema(
   >();
   for (const m of colMeta) {
     if (m.render_expression) {
-      renderers.set(m.col.slug, compileRenderExpressionWithResult(m.render_expression, expressionPrefix));
+      renderers.set(
+        m.col.slug,
+        compileRenderExpressionWithResult(m.render_expression, expressionPrefix, validatedPolicy)
+      );
     }
   }
 
-  const policyColumns: GradingPolicyColumn[] = colMeta.map((m) => ({
-    slug: m.col.slug,
-    name: m.col.name,
-    max_score: m.col.max_score ?? null,
-    is_locked: Boolean(m.col.is_locked),
-    scale: m.scale
-  }));
-  const compiledPolicy = validatedPolicy ? compileGradingPolicy(validatedPolicy, policyColumns) : null;
+  const makePolicyColumns = (publicView: boolean): GradingPolicyColumn[] =>
+    colMeta.map((m) => ({
+      slug: m.col.slug,
+      name: m.col.name,
+      max_score: m.col.max_score ?? null,
+      is_locked: Boolean(m.col.is_locked),
+      closes_at: m.col.closes_at ?? null,
+      optional_for_completeness: Boolean(m.col.optional_for_completeness),
+      unavailable: publicView && Boolean(m.col.instructor_only && !m.col.released),
+      scale: m.scale
+    }));
+  const compiledPolicyPrivate = validatedPolicy
+    ? compileGradingPolicy(validatedPolicy, makePolicyColumns(false), undefined, policyTopics)
+    : null;
+  const compiledPolicyPublic = validatedPolicy
+    ? compileGradingPolicy(validatedPolicy, makePolicyColumns(true), undefined, policyTopics)
+    : null;
 
   const traceSet = Array.isArray(options.trace) ? new Set(options.trace) : null;
   const traceAll = options.trace === true;
@@ -1075,6 +1100,8 @@ export function simulateGradebookSchema(
         is_excused: false,
         is_droppable: true,
         is_private: true,
+        is_locked: Boolean(m.col.is_locked),
+        closes_at: m.col.closes_at ?? null,
         instructor_only: isInstructorOnly,
         optional_for_completeness: Boolean(m.col.optional_for_completeness),
         incomplete_values: null
@@ -1110,6 +1137,45 @@ export function simulateGradebookSchema(
       { missing_columns: string[]; error: string | null; line_results?: LineTraceEntry[] }
     >();
 
+    const nowDate = parseNowOption(scenario.now ?? options.now) ?? new Date();
+    const nowMs = nowDate.getTime();
+    const makePolicyExprEvaluator =
+      (cellsMap: Map<string, StudentCellForEval>, publicView: boolean) => (mode: string) => {
+        const compiled = publicView ? compiledPolicyPublic : compiledPolicyPrivate;
+        if (!compiled || !validatedPolicy) return undefined;
+        const vals: Record<string, GradingPolicyStudentValue> = {};
+        for (const m of colMeta) {
+          if (publicView && m.col.instructor_only && !m.col.released) continue;
+          const c = cellsMap.get(m.col.slug);
+          if (!c) continue;
+          const isHidden = publicView && (isUnreleasedInPublicBySlug.get(m.col.slug) ?? false);
+          vals[m.col.slug] = isHidden
+            ? { score: null, score_override: null, is_missing: false, is_excused: false }
+            : {
+                score: c.score_override ?? c.score,
+                score_override: c.score_override,
+                is_missing: c.is_missing,
+                is_excused: c.is_excused
+              };
+        }
+        const evalRes = compiled(vals, {
+          projectionMode: scenario.projection_mode ?? options.projection_mode,
+          modifierOverrides: scenario.modifier_overrides,
+          now: nowDate,
+          topics: policyTopics
+        });
+        const grade =
+          mode === "highest_reachable"
+            ? evalRes.headlineGrade
+            : mode === "without_bonuses" || mode === "base_highest_reachable"
+              ? evalRes.baseHeadlineGrade
+              : mode === "earned_pre_cap"
+                ? evalRes.earnedPreCapGrade
+                : evalRes.earnedGrade;
+        const rank = policyGradeToNumericRank(validatedPolicy, grade);
+        return rank === null ? undefined : rank;
+      };
+
     // Cascade calculated columns in topological order
     for (const calcId of orderedCalcIds) {
       const m = colMetaById.get(calcId)!;
@@ -1125,6 +1191,8 @@ export function simulateGradebookSchema(
         student_id: studentId,
         is_private: true,
         include_trace: isPrivate ? shouldTrace : isInstructorOnly ? shouldTrace : false,
+        nowMs,
+        evaluateGradingPolicy: makePolicyExprEvaluator(privateCellsBySlug, false),
         assignmentRows,
         assignments: allAssignments
       });
@@ -1167,6 +1235,8 @@ export function simulateGradebookSchema(
           student_id: studentId,
           is_private: false,
           include_trace: shouldTrace,
+          nowMs,
+          evaluateGradingPolicy: makePolicyExprEvaluator(publicCellsBySlug, true),
           assignmentRows,
           assignments: allAssignments
         });
@@ -1255,7 +1325,8 @@ export function simulateGradebookSchema(
         is_missing: outMissing,
         is_excused: outExcused,
         is_droppable: cell.is_droppable,
-        is_locked: Boolean(m.col.is_locked),
+        is_locked: Boolean(m.col.is_locked) || isColumnClosed(m.col, nowMs),
+        ...(m.col.closes_at ? { closes_at: m.col.closes_at } : {}),
         rendered,
         scale_label: scaleEntry?.label ?? null,
         scale_short_label: scaleEntry?.short_label ?? null,
@@ -1267,6 +1338,7 @@ export function simulateGradebookSchema(
 
       policyValues[m.col.slug] = {
         score: effectiveScore,
+        score_override: outOverride,
         is_missing: outMissing,
         is_excused: outExcused
       };
@@ -1274,12 +1346,13 @@ export function simulateGradebookSchema(
 
     // Evaluate grading_policy if present
     let policySummary: SimulatedPolicySummary | null = null;
-    if (compiledPolicy) {
-      const nowDate = parseNowOption(scenario.now ?? options.now);
-      const evalRes = compiledPolicy(policyValues, {
+    const activeCompiledPolicy = isPrivate ? compiledPolicyPrivate : compiledPolicyPublic;
+    if (activeCompiledPolicy) {
+      const evalRes = activeCompiledPolicy(policyValues, {
         projectionMode: scenario.projection_mode ?? options.projection_mode,
         modifierOverrides: scenario.modifier_overrides,
-        now: nowDate
+        now: nowDate,
+        topics: policyTopics
       });
       policySummary = summarizePolicyEvaluation(evalRes);
     }
@@ -1381,7 +1454,7 @@ export function simulateGradingPolicy(
     modifier_overrides?: Record<string, ModifierState>;
     expect?: PolicyExpectation;
   }>,
-  options: { now?: string; projection_mode?: ProjectionMode } = {}
+  options: { now?: string; projection_mode?: ProjectionMode; topics?: readonly GradingPolicyTopic[] } = {}
 ): PolicyTestResult {
   const check = validateGradingPolicy(rawPolicy);
   if (!check.valid || !check.value) {
@@ -1405,7 +1478,7 @@ export function simulateGradingPolicy(
     columns.map((c) => c.slug)
   );
 
-  const compiledPolicy = compileGradingPolicy(policy, columns);
+  const compiledPolicy = compileGradingPolicy(policy, columns, undefined, options.topics);
   const results: PolicyTestScenarioResult[] = [];
   let totalChecked = 0;
   let totalFailed = 0;
@@ -1418,6 +1491,7 @@ export function simulateGradingPolicy(
       const effectiveScore = norm.score_override ?? norm.score ?? null;
       studentValues[slug] = {
         score: effectiveScore,
+        score_override: norm.score_override ?? null,
         is_missing: Boolean(norm.is_missing),
         is_excused: Boolean(norm.is_excused)
       };
@@ -1426,7 +1500,8 @@ export function simulateGradingPolicy(
     const evalRes = compiledPolicy(studentValues, {
       projectionMode: sc.projection_mode ?? options.projection_mode,
       modifierOverrides: sc.modifier_overrides,
-      now: parseNowOption(sc.now ?? options.now)
+      now: parseNowOption(sc.now ?? options.now),
+      topics: options.topics
     });
     const summary = summarizePolicyEvaluation(evalRes);
 
@@ -1479,13 +1554,20 @@ export function evaluateExpressionTestCases(
     id: number;
     slug: string;
     max_score: number | null;
+    is_locked?: boolean;
+    closes_at?: string | null;
     instructor_only?: boolean;
     optional_for_completeness?: boolean;
+    topic_id?: number | null;
+    attempt_number?: number | null;
   }>,
   options: {
     expressionPrefix?: string | null;
     renderExpression?: string | null;
     scale?: GradebookColumnScaleV1 | null;
+    gradingPolicy?: GradebookGradingPolicyV1 | null;
+    topics?: readonly GradingPolicyTopic[];
+    nowMs?: number;
     maxScoreForRender?: number | null;
     includeTrace?: boolean;
     defaultView?: "private" | "public";
@@ -1493,7 +1575,7 @@ export function evaluateExpressionTestCases(
   } = {}
 ): ExpressionTestCaseResult[] {
   const renderer = options.renderExpression
-    ? compileRenderExpressionWithResult(options.renderExpression, options.expressionPrefix)
+    ? compileRenderExpressionWithResult(options.renderExpression, options.expressionPrefix, options.gradingPolicy)
     : null;
 
   const assignmentIdBySlug = new Map<string, number>();
@@ -1544,6 +1626,8 @@ export function evaluateExpressionTestCases(
         is_excused: false,
         is_droppable: true,
         is_private: isInstructorOnly ? true : isPrivate,
+        is_locked: Boolean(col.is_locked),
+        closes_at: col.closes_at ?? null,
         instructor_only: isInstructorOnly,
         optional_for_completeness: Boolean(col.optional_for_completeness)
       };
@@ -1551,11 +1635,59 @@ export function evaluateExpressionTestCases(
       return ov ? applyOverrideToCell(base, ov) : base;
     });
 
+    const compiledPolicyForCases = options.gradingPolicy
+      ? compileGradingPolicy(
+          options.gradingPolicy,
+          columns.map((c) => ({
+            id: c.id,
+            slug: c.slug,
+            max_score: c.max_score,
+            is_locked: c.is_locked,
+            closes_at: c.closes_at,
+            optional_for_completeness: c.optional_for_completeness,
+            topic_id: c.topic_id ?? null,
+            attempt_number: c.attempt_number ?? null,
+            unavailable: !isPrivate && Boolean(c.instructor_only)
+          })),
+          undefined,
+          options.topics
+        )
+      : null;
+
     const assignmentRows = buildSyntheticAssignmentRows(tc.assignments, assignmentIdBySlug, `case-${i + 1}`);
     const evalRes = evaluator.evaluate(cells, {
       student_id: `case-${i + 1}`,
       is_private: isPrivate,
       include_trace: Boolean(options.includeTrace),
+      nowMs: options.nowMs,
+      evaluateGradingPolicy:
+        compiledPolicyForCases && options.gradingPolicy
+          ? (mode: string) => {
+              const vals: Record<string, GradingPolicyStudentValue> = {};
+              for (const c of cells) {
+                vals[c.column_slug] = {
+                  score: c.score_override ?? c.score,
+                  score_override: c.score_override,
+                  is_missing: c.is_missing,
+                  is_excused: c.is_excused
+                };
+              }
+              const ev = compiledPolicyForCases(vals, {
+                now: options.nowMs !== undefined ? new Date(options.nowMs) : undefined,
+                topics: options.topics
+              });
+              const grade =
+                mode === "highest_reachable"
+                  ? ev.headlineGrade
+                  : mode === "without_bonuses" || mode === "base_highest_reachable"
+                    ? ev.baseHeadlineGrade
+                    : mode === "earned_pre_cap"
+                      ? ev.earnedPreCapGrade
+                      : ev.earnedGrade;
+              const rank = policyGradeToNumericRank(options.gradingPolicy!, grade);
+              return rank === null ? undefined : rank;
+            }
+          : undefined,
       assignmentRows,
       assignments: allAssignments
     });
