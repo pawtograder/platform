@@ -144,6 +144,7 @@ export function shouldDefaultShowRubricDescriptions({
   ignoreAssignedReview,
   selfReviewRubricId,
   activeSubmissionReviewRubricId,
+  activeRubricId,
   visibleRubricIds
 }: {
   isGraderOrInstructor: boolean;
@@ -151,6 +152,7 @@ export function shouldDefaultShowRubricDescriptions({
   ignoreAssignedReview: boolean;
   selfReviewRubricId: number | null | undefined;
   activeSubmissionReviewRubricId: number | null | undefined;
+  activeRubricId?: number | null | undefined;
   visibleRubricIds: readonly number[];
 }): boolean {
   if (isGraderOrInstructor) {
@@ -160,7 +162,7 @@ export function shouldDefaultShowRubricDescriptions({
     return true;
   }
   if (selfReviewRubricId != null) {
-    if (activeSubmissionReviewRubricId === selfReviewRubricId) {
+    if (activeSubmissionReviewRubricId === selfReviewRubricId || activeRubricId === selfReviewRubricId) {
       return true;
     }
     if (visibleRubricIds.length === 1 && visibleRubricIds[0] === selfReviewRubricId) {
@@ -1699,6 +1701,7 @@ export function ListOfRubricsInSidebar({ scrollRootRef }: { scrollRootRef: React
     ignoreAssignedReview,
     selfReviewRubricId: assignmentController.assignment.self_review_rubric_id,
     activeSubmissionReviewRubricId: activeSubmissionReview?.rubric_id,
+    activeRubricId,
     visibleRubricIds: rubrics.map((r) => r.id)
   });
   const showDescriptions = descriptionsOverride ?? defaultShowDescriptions;

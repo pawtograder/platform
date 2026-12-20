@@ -394,6 +394,20 @@ describe("shouldDefaultShowRubricDescriptions (#929)", () => {
     ).toBe(true);
   });
 
+  it("returns true for students switching to a completed self-review via activeRubricId when both rubrics are visible", () => {
+    expect(
+      shouldDefaultShowRubricDescriptions({
+        isGraderOrInstructor: false,
+        hasActiveReviewAssignment: false,
+        ignoreAssignedReview: false,
+        selfReviewRubricId: 20,
+        activeSubmissionReviewRubricId: 10,
+        activeRubricId: 20,
+        visibleRubricIds: [10, 20]
+      })
+    ).toBe(true);
+  });
+
   it("returns false for students viewing a released grading rubric without an active self-review", () => {
     expect(
       shouldDefaultShowRubricDescriptions({

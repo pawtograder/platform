@@ -18,8 +18,18 @@ import {
   effectiveAnnotationTargetStudentProfileId,
   useRubricAnnotationTargetMeta
 } from "@/hooks/useRubricAnnotationTargetMeta";
-import { useSubmission, useSubmissionController, useSubmissionFileComments } from "@/hooks/useSubmission";
-import { useActiveReviewAssignmentId, useActiveSubmissionReview } from "@/hooks/useSubmissionReview";
+import {
+  useSubmission,
+  useSubmissionController,
+  useSubmissionFileComments,
+  useSubmissionReviewOrGradingReview
+} from "@/hooks/useSubmission";
+import {
+  useActiveReviewAssignmentId,
+  useActiveSubmissionReview,
+  useActiveSubmissionReviewIdMaybe,
+  useStaffSelfReviewEditLock
+} from "@/hooks/useSubmissionReview";
 import { RubricCheck, RubricCriteria, SubmissionFile, SubmissionFileComment } from "@/utils/supabase/DatabaseTypes";
 import type { SubmissionWithGraderResultsAndFiles } from "@/utils/supabase/DatabaseTypes";
 import { createClient } from "@/utils/supabase/client";
@@ -315,6 +325,7 @@ function MarkdownLineActionPopup({
   const { private_profile_id, public_profile_id } = useClassProfiles();
   const isGraderOrInstructor = useIsGraderOrInstructor();
   const { isLockedByRelease } = useGradingPermissions();
+  const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(review?.rubric_id);
   const graderPseudonymousMode = useGraderPseudonymousMode();
   const authorProfileId = isGraderOrInstructor && graderPseudonymousMode ? public_profile_id : private_profile_id;
 
@@ -508,6 +519,32 @@ function MarkdownLineActionPopup({
     );
   }
 
+  if (isLockedByStaffSelfReviewGuard) {
+    return (
+      <Box
+        zIndex={1000}
+        top={adjustedTop}
+        left={left}
+        position="fixed"
+        bg="bg.subtle"
+        w="md"
+        p={3}
+        border="1px solid"
+        borderColor="border.emphasized"
+        borderRadius="md"
+        boxShadow="lg"
+        ref={popupRef}
+      >
+        <Alert status="warning" variant="subtle" borderRadius="md" title="Student self-review is read-only">
+          Unlock the student self-review in the rubric sidebar before adding annotations to it.
+        </Alert>
+        <Button size="xs" variant="ghost" mt={2} onClick={() => close()}>
+          Close
+        </Button>
+      </Box>
+    );
+  }
+
   const selectComponents: SelectComponentsConfig<RubricCheckSelectOption, false, RubricCriteriaSelectGroupOption> = {
     GroupHeading: (props) => (
       <chakraComponents.GroupHeading {...props}>
@@ -619,6 +656,9 @@ function MarkdownLineActionPopup({
               allowEmptyMessage={selectedCheckOption.check ? !selectedCheckOption.check.is_comment_required : true}
               defaultSingleLine={true}
               sendMessage={async (message) => {
+                if (isLockedByStaffSelfReviewGuard) {
+                  return;
+                }
                 let points = selectedCheckOption.check?.points;
                 if (selectedSubOption !== null) points = selectedSubOption.points;
                 let comment = message || "";
@@ -699,6 +739,18 @@ function MarkdownLineComments({ lineNumber }: { lineNumber: number }) {
   const isReplyEnabled = isGraderOrInstructor || submission.released !== null;
   const hasARegradeRequest = allCommentsForFile.some((comment) => comment.regrade_request_id !== null);
   const [showReply, setShowReply] = useState(isReplyEnabled);
+  const activeReviewId = useActiveSubmissionReviewIdMaybe();
+  const activeReview = useSubmissionReviewOrGradingReview(activeReviewId);
+  const targetReview = useSubmissionReviewOrGradingReview(submissionReviewId);
+  const { isLocked: isActiveSelfReviewLocked } = useStaffSelfReviewEditLock(activeReview?.rubric_id);
+  const { isLocked: isTargetSelfReviewLocked } = useStaffSelfReviewEditLock(targetReview?.rubric_id);
+  const isReplyLockedByStaffSelfReviewGuard = isActiveSelfReviewLocked || isTargetSelfReviewLocked;
+
+  useEffect(() => {
+    if (isReplyLockedByStaffSelfReviewGuard) {
+      setShowReply(false);
+    }
+  }, [isReplyLockedByStaffSelfReviewGuard]);
 
   const commentsToDisplay = useMemo(() => {
     const ret = allCommentsForFile.filter((comment) => {
@@ -749,7 +801,7 @@ function MarkdownLineComments({ lineNumber }: { lineNumber: number }) {
             <CodeLineComment key={comment.id} comment_id={comment.id} />
           )
         )}
-        {showReply && !hasARegradeRequest && (
+        {showReply && !hasARegradeRequest && !isReplyLockedByStaffSelfReviewGuard && (
           <LineCommentForm
             lineNumber={lineNumber}
             submission={submission}
@@ -757,7 +809,7 @@ function MarkdownLineComments({ lineNumber }: { lineNumber: number }) {
             submissionReviewId={submissionReviewId}
           />
         )}
-        {!showReply && !hasARegradeRequest && (
+        {!showReply && !hasARegradeRequest && !isReplyLockedByStaffSelfReviewGuard && (
           <Box display="flex" justifyContent="flex-end">
             <Button colorPalette="green" onClick={() => setShowReply(true)}>
               Add Comment
