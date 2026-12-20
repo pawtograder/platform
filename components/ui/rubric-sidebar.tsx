@@ -1689,6 +1689,7 @@ export function ListOfRubricsInSidebar({ scrollRootRef }: { scrollRootRef: React
   const [descriptionsOverride, setDescriptionsOverride] = useState<boolean | null>(null);
   const { activeRubricId, setActiveRubricId, scrollToRubricId, setScrollToRubricId } = useActiveRubricId();
   const [explicitlySelectedRubricId, setExplicitlySelectedRubricId] = useState<number | undefined>(undefined);
+  const [pendingScrollRequest, setPendingScrollRequest] = useState<{ rubricId: number; seq: number } | null>(null);
   const { scrollToExamQuestionId, setScrollToExamQuestionId } = useScrollToExamQuestion();
   const rubrics = useMemo(() => {
     return [...unsortedRubrics].sort((a, b) => {
@@ -1780,42 +1781,36 @@ export function ListOfRubricsInSidebar({ scrollRootRef }: { scrollRootRef: React
     };
   }, [rubrics, setActiveRubricId, scrollRootRef, activeRubricId]);
 
-  // Scroll to active rubric when it changes
+  // Stage 1: Commit explicit rubric selection (which may toggle rubric descriptions via #929)
+  // before measuring and scrolling so expanded/collapsed descriptions above the target do not
+  // shift it away from the scrolled offset.
   useEffect(() => {
-    let manualSelectTimeout: NodeJS.Timeout | null = null;
-
     if (scrollToRubricId && rubricRefs.current[scrollToRubricId]) {
-      const container = scrollRootRef.current;
-      const target = rubricRefs.current[scrollToRubricId];
-      if (!container || !target) return;
-
-      // Track explicit rubric selection (via RubricMenu) separately from scroll-spy activeRubricId
-      // so passive scrolling never toggles rubric descriptions mid-scroll (#929).
       setExplicitlySelectedRubricId(scrollToRubricId);
-
-      // Set flag to prevent scroll handler from interfering
-      isManuallySelecting.current = true;
-
-      // Immediately set the active rubric to the selected one
       setActiveRubricId(scrollToRubricId);
-
-      scrollSidebarTo(container, target);
-
-      // Clear the flag after scroll animation completes
-      manualSelectTimeout = setTimeout(() => {
-        isManuallySelecting.current = false;
-      }, 1000); // Give time for smooth scroll to complete
-
+      setPendingScrollRequest((prev) => ({ rubricId: scrollToRubricId, seq: (prev?.seq ?? 0) + 1 }));
       setScrollToRubricId(undefined);
     }
+  }, [scrollToRubricId, setScrollToRubricId, setActiveRubricId]);
+
+  // Stage 2: Measure and scroll after the selection render (and any description layout change) has committed.
+  useEffect(() => {
+    if (!pendingScrollRequest) return;
+    const container = scrollRootRef.current;
+    const target = rubricRefs.current[pendingScrollRequest.rubricId];
+    if (!container || !target) return;
+
+    isManuallySelecting.current = true;
+    scrollSidebarTo(container, target);
+
+    const manualSelectTimeout = setTimeout(() => {
+      isManuallySelecting.current = false;
+    }, 1000); // Give time for smooth scroll to complete
 
     return () => {
-      if (manualSelectTimeout !== null) {
-        clearTimeout(manualSelectTimeout);
-        manualSelectTimeout = null;
-      }
+      clearTimeout(manualSelectTimeout);
     };
-  }, [scrollToRubricId, scrollRootRef, setScrollToRubricId, setActiveRubricId]);
+  }, [pendingScrollRequest, scrollRootRef]);
 
   // Scroll to an exam question's check when its answer crop asks for it (#1268), the same way as to a
   // rubric above, then mark the check briefly so the grader's eye lands on it rather than near it.

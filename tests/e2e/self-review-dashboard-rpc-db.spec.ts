@@ -76,6 +76,24 @@ test.describe("get_assignments_for_student_dashboard self-review columns (#1051,
     return row!;
   }
 
+  /**
+   * `insertAssignment` seeds two required checks on `self_review_rubric_id`, which the
+   * `validate_review_assignment_completion` trigger enforces on completion updates.
+   * Mark them optional so completion fixtures focus cleanly on the dashboard RPC columns.
+   */
+  async function makeSelfReviewChecksOptional(selfReviewRubricId: number) {
+    const { error: checksErr } = await supabase
+      .from("rubric_checks")
+      .update({ is_required: false })
+      .eq("rubric_id", selfReviewRubricId);
+    expect(checksErr).toBeNull();
+    const { error: criteriaErr } = await supabase
+      .from("rubric_criteria")
+      .update({ min_checks_per_submission: null })
+      .eq("rubric_id", selfReviewRubricId);
+    expect(criteriaErr).toBeNull();
+  }
+
   test("individual assignment: exposes release_at-based due date, ignores non-self-review assignments, and tracks completion", async () => {
     const codeDueDate = addDays(new Date(), -5);
     const selfReviewReleaseAt = addDays(new Date(), -1);
@@ -90,6 +108,7 @@ test.describe("get_assignments_for_student_dashboard self-review columns (#1051,
     if (!assignment.self_review_rubric_id || !assignment.self_review_setting_id || !assignment.grading_rubric_id) {
       throw new Error("insertAssignment did not initialize rubrics/self-review settings");
     }
+    await makeSelfReviewChecksOptional(assignment.self_review_rubric_id);
 
     // Keep automatic self-review creation disabled while constructing manual fixtures so the
     // pg_cron `check_assignment_deadlines_passed()` job cannot race and create duplicate rows.
@@ -168,8 +187,7 @@ test.describe("get_assignments_for_student_dashboard self-review columns (#1051,
     expect(new Date(beforeRow.review_assignment_due_date).getTime()).toBe(expectedSelfReviewDue.getTime());
     expect(beforeRow.review_assignment_completed_at).toBeNull();
 
-    // Complete ONLY `review_assignments.completed_at` (leaving `submission_reviews.completed_at` null)
-    // to verify the dashboard RPC surfaces `review_assignment_completed_at` even if `sr.completed_at` is null.
+    // Complete the self-review review_assignment (passes validate_review_assignment_completion).
     const completedAt = new Date().toISOString();
     const { error: completeErr } = await supabase
       .from("review_assignments")
@@ -180,6 +198,19 @@ test.describe("get_assignments_for_student_dashboard self-review columns (#1051,
     const afterRow = await fetchDashboardRow(soloStudent, assignment.id);
     expect(afterRow.review_assignment_id).toBe(selfReviewRa!.id);
     expect(afterRow.review_assignment_completed_at).not.toBeNull();
+
+    // Even if the linked submission_review's completed_at is null (e.g. legacy or out-of-sync row),
+    // the dashboard RPC must still surface review_assignments.completed_at.
+    const { error: clearSrCompletedErr } = await supabase
+      .from("submission_reviews")
+      .update({ completed_at: null })
+      .eq("id", selfReviewSr!.id);
+    expect(clearSrCompletedErr).toBeNull();
+
+    const afterNullSrRow = await fetchDashboardRow(soloStudent, assignment.id);
+    expect(afterNullSrRow.review_assignment_id).toBe(selfReviewRa!.id);
+    expect(afterNullSrRow.review_assignment_completed_at).not.toBeNull();
+    expect(afterNullSrRow.submission_review_completed_at).toBeNull();
   });
 
   test("individual assignment with due-date extension: reflects shifted self-review due_date", async () => {
@@ -276,6 +307,7 @@ test.describe("get_assignments_for_student_dashboard self-review columns (#1051,
     }
 
     // Keep automatic self-review creation disabled until the group review_assignments exist.
+    await makeSelfReviewChecksOptional(assignment.self_review_rubric_id);
     const { error: disableSettingsErr } = await supabase
       .from("assignment_self_review_settings")
       .update({ enabled: false })
