@@ -71,6 +71,7 @@ import { useTableControllerTableValues } from "@/lib/TableController";
 import { StaffCommitHistory } from "@/components/submissions/staff-commit-history";
 import { formatGradingReviewScoreLines } from "@/lib/formatGradingReviewForMarkdown";
 import { isPerStudentLineCapped } from "@/lib/rubric/perStudentGradingView";
+import { getNoAutograderOutputGuidance, submissionExpectsAutograder } from "@/lib/assignmentAutograder";
 import { graderResultsHasAutograderTestsOrOutput, submissionHasGraderOutput } from "@/lib/submissionHasGraderOutput";
 import { createClient } from "@/utils/supabase/client";
 import { GraderResultTestExtraData } from "@/utils/supabase/DatabaseTypes";
@@ -1204,8 +1205,15 @@ function SubmissionHistory({ submission }: { submission: SubmissionWithGraderRes
   );
 }
 
-function TestResults() {
+function TestResults({
+  standalone = false,
+  gradeTabHref = null
+}: {
+  standalone?: boolean;
+  gradeTabHref?: string | null;
+}) {
   const submission = useSubmission();
+  const { assignment } = useAssignmentController();
   const pathname = usePathname();
   const isGraderOrInstructor = useIsGraderOrInstructor();
   const rawTestResults = submission.grader_results?.grader_result_tests;
@@ -1229,14 +1237,27 @@ function TestResults() {
   const hasRealAutograderOutput = graderResultsHasAutograderTestsOrOutput(submission.grader_results);
 
   if (!hasRealAutograderOutput) {
+    const expectsAutograder = submissionExpectsAutograder(submission, assignment);
+    const isOnResultsTab = getSubmissionFilesOrResultsTab(pathname) === "results";
+    const guidance = getNoAutograderOutputGuidance({
+      expectsAutograder,
+      isOnResultsTab,
+      isStandaloneGradeView: standalone
+    });
     return (
       <Box>
         <Heading as="h2" size="md" mt={2}>
           Automated Check Results
         </Heading>
         <Text fontSize="sm" color="text.muted" mt={2}>
-          No automated test results for this submission. Open the Results tab to see submission status or any reported
-          errors.
+          {guidance.testResultsText}
+          {guidance.directToGradeTab && (
+            <>
+              {" "}
+              See the {gradeTabHref ? <Link href={gradeTabHref}>Grade tab</Link> : "Grade tab"} for rubric scores and
+              comments.
+            </>
+          )}
         </Text>
       </Box>
     );
@@ -1626,11 +1647,25 @@ function ReviewActions() {
     </VStack>
   );
 }
-function UnGradedGradingSummary() {
+function UnGradedGradingSummary({
+  standalone = false,
+  gradeTabHref = null
+}: {
+  standalone?: boolean;
+  gradeTabHref?: string | null;
+}) {
   const submission = useSubmission();
+  const pathname = usePathname();
   const { assignment } = useAssignmentController();
   const gradingRubric = useRubric("grading-review");
   const hasRealAutograderOutput = graderResultsHasAutograderTestsOrOutput(submission.grader_results);
+  const expectsAutograder = submissionExpectsAutograder(submission, assignment);
+  const isOnResultsTab = getSubmissionFilesOrResultsTab(pathname) === "results";
+  const guidance = getNoAutograderOutputGuidance({
+    expectsAutograder,
+    isOnResultsTab,
+    isStandaloneGradeView: standalone
+  });
   const graderResultsMaxScore = submission.grader_results?.max_score;
   const totalMaxScore = assignment.total_points;
   const isCapped = gradingRubric?.cap_score_to_assignment_points ?? false;
@@ -1644,14 +1679,15 @@ function UnGradedGradingSummary() {
         This assignment is worth a total of {totalMaxScore} points, broken down as follows:
       </Text>
       <List.Root as="ul" fontSize="sm" color="text.muted">
-        {assignment.autograder_points !== null && assignment.total_points !== null && (
-          <List.Item>
-            <Text as="span" fontWeight="bold">
-              Hand Grading:
-            </Text>{" "}
-            {assignment.total_points - assignment.autograder_points} points. This has not been graded yet.
-          </List.Item>
-        )}
+        {assignment.total_points !== null &&
+          (assignment.autograder_points !== null || (!expectsAutograder && !hasRealAutograderOutput)) && (
+            <List.Item>
+              <Text as="span" fontWeight="bold">
+                Hand Grading:
+              </Text>{" "}
+              {assignment.total_points - (assignment.autograder_points ?? 0)} points. This has not been graded yet.
+            </List.Item>
+          )}
         <List.Item>
           <Text as="span" fontWeight="bold">
             Automated Checks:
@@ -1660,8 +1696,14 @@ function UnGradedGradingSummary() {
             <>{graderResultsMaxScore} points, results shown below.</>
           ) : (
             <>
-              No automated score recorded for this submission yet (the autograder may not have finished or produced
-              tests). See the Results tab for status.
+              {guidance.gradingSummaryText}
+              {guidance.directToGradeTab && (
+                <>
+                  {" "}
+                  See the {gradeTabHref ? <Link href={gradeTabHref}>Grade tab</Link> : "Grade tab"} for rubric scores
+                  and comments.
+                </>
+              )}
             </>
           )}
         </List.Item>
@@ -1683,7 +1725,9 @@ function UnGradedGradingSummary() {
             <Text as="span" fontWeight="bold">
               Score Capping:
             </Text>{" "}
-            The final score (manual + autograder) will be capped to {totalMaxScore} points maximum.
+            {expectsAutograder || hasRealAutograderOutput
+              ? `The final score (manual + autograder) will be capped to ${totalMaxScore} points maximum.`
+              : `The final score will be capped to ${totalMaxScore} points maximum.`}
           </List.Item>
         )}
       </List.Root>
@@ -1892,12 +1936,14 @@ function IndividualScoresDisplay({ individualScores }: { individualScores: Indiv
 
 function RubricView({
   inGradingShell = false,
-  standalone = false
+  standalone = false,
+  gradeTabHref = null
 }: {
   inGradingShell?: boolean;
   /** Rendered as the only pane (no sibling content column) — drop the sidebar chrome (left
    *  border, sticky positioning, internal scroll) that only makes sense next to something. */
   standalone?: boolean;
+  gradeTabHref?: string | null;
 }) {
   const submission = useSubmission();
   const isGraderOrInstructor = useIsGraderOrInstructor();
@@ -2019,9 +2065,11 @@ function RubricView({
           )}
         {rubricFirst && <ListOfRubricsInSidebar scrollRootRef={scrollRootRef} />}
         <SubmissionReviewScoreTweak showSplitStudentTotals={Boolean(showPerStudentGradingTotals)} />
-        {!activeReviewAssignmentId && !gradingReview && <UnGradedGradingSummary />}
+        {!activeReviewAssignmentId && !gradingReview && (
+          <UnGradedGradingSummary standalone={standalone} gradeTabHref={gradeTabHref} />
+        )}
         {isGraderOrInstructor && <ReviewActions />}
-        <TestResults />
+        <TestResults standalone={standalone} gradeTabHref={gradeTabHref} />
         <SubmissionRegradeRequestsPanel submissionId={submission.id} />
         {!rubricFirst && <ListOfRubricsInSidebar scrollRootRef={scrollRootRef} />}
         <Comments />
@@ -2670,7 +2718,10 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
                   also scroll — nesting two overflow:auto boxes made auto-focus/scrollIntoView fight
                   the rubric's own scroll machinery, leaving inline controls perpetually unstable. */}
                 <Box h="100%" minW={0} overflow="hidden" pl={2}>
-                  <RubricView inGradingShell />
+                  <RubricView
+                    inGradingShell
+                    gradeTabHref={isStaffGradeRoute ? null : linkToSubPage(pathname, "grade", searchParams)}
+                  />
                 </Box>
               </Panel>
             </Group>
@@ -2685,7 +2736,7 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
               so we must NOT collapse it to applied-only here. */}
             {activeSubPage !== "grade" && (
               <Box flex={{ base: "1 1 100%", lg: "0 0 28rem" }} minWidth={0}>
-                <RubricView />
+                <RubricView gradeTabHref={isStaffGradeRoute ? null : linkToSubPage(pathname, "grade", searchParams)} />
               </Box>
             )}
           </Flex>
