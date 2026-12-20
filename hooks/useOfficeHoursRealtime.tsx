@@ -46,9 +46,11 @@ export type Unsubscribe = () => void;
 
 export class OfficeHoursController {
   private _isLoaded = false;
+  private _closed = false;
   private _officeHoursRealTimeController: OfficeHoursRealTimeController | null = null;
   private _broadcastUnsubscribe: (() => void) | null = null;
   private _client: SupabaseClient<Database>;
+  private _inFlightFileRefRefreshes: Map<number, Promise<void>> = new Map();
 
   // Track read receipts that have been marked to prevent duplicates across component mounts
   private _markedAsReadSet: Set<number> = new Set();
@@ -257,10 +259,70 @@ export class OfficeHoursController {
         additionalRealTimeControllers: [this.officeHoursRealTimeController],
         realtimeFilter: {
           class_id: this.classId
-        }
+        },
+        // File references are hard-deleted on removal; full refetch on reconnect reconciles
+        // deletions and missed creations while disconnected.
+        fullRefetchOnReconnect: true
       });
     }
     return this._helpRequestFileReferences;
+  }
+
+  /**
+   * Reconcile cached file references for a specific help request against the database (under RLS).
+   * Covers tabs whose class-wide `helpRequestFileReferences` cache loaded before the request was
+   * created or edited while this client was not subscribed to `help_request:<id>` (#1491).
+   * Deduplicates concurrent refreshes for the same request and skips `refetchByIds` when the
+   * cached row IDs already match.
+   */
+  async refreshFileReferencesForHelpRequest(helpRequestId: number): Promise<void> {
+    if (this._closed) {
+      return;
+    }
+    const existing = this._inFlightFileRefRefreshes.get(helpRequestId);
+    if (existing) {
+      return existing;
+    }
+
+    const run = (async () => {
+      try {
+        const fileRefs = this.helpRequestFileReferences;
+        await fileRefs.readyPromise.catch(() => {});
+        if (this._closed) {
+          return;
+        }
+
+        const { data, error } = await this._client
+          .from("help_request_file_references")
+          .select("id")
+          .eq("class_id", this.classId)
+          .eq("help_request_id", helpRequestId);
+
+        if (error || this._closed) {
+          return;
+        }
+
+        const serverIds = (data ?? []).map((row) => row.id);
+        const serverIdSet = new Set(serverIds);
+        const cachedIds = fileRefs.rows.filter((row) => row.help_request_id === helpRequestId).map((row) => row.id);
+        const cachedIdSet = new Set(cachedIds);
+
+        const missingIds = serverIds.filter((id) => !cachedIdSet.has(id));
+        const staleIds = cachedIds.filter((id) => !serverIdSet.has(id));
+        const idsToSync = [...missingIds, ...staleIds];
+
+        if (idsToSync.length > 0 && !this._closed) {
+          await fileRefs.refetchByIds(idsToSync);
+        }
+      } catch {
+        // Best-effort sync; realtime and initial fetch still apply.
+      } finally {
+        this._inFlightFileRefRefreshes.delete(helpRequestId);
+      }
+    })();
+
+    this._inFlightFileRefRefreshes.set(helpRequestId, run);
+    return run;
   }
 
   get videoMeetingSessions(): TableController<"video_meeting_sessions"> {
@@ -451,6 +513,9 @@ export class OfficeHoursController {
    * Close the controller and clean up resources
    */
   close(): void {
+    this._closed = true;
+    this._inFlightFileRefRefreshes.clear();
+
     if (this._broadcastUnsubscribe) {
       this._broadcastUnsubscribe();
       this._broadcastUnsubscribe = null;

@@ -1,0 +1,367 @@
+/**
+ * @jest-environment node
+ *
+ * Tests real OfficeHoursController + TableController realtime broadcast and sync behavior for:
+ * - #1490: group help_request_students co-member INSERTs and private-request ID-only eviction
+ *          DELETEs delivered through ClassRealTimeController (class:<class_id>:user:<profile_id>)
+ * - #1491: help_request_file_references staff broadcasts delivered through
+ *          OfficeHoursRealTimeController (help_queues:<class_id>:staff), and
+ *          OfficeHoursController.refreshFileReferencesForHelpRequest() catching up a tab whose
+ *          cache loaded before a new request was created
+ */
+import { createClient, SupabaseClient } from "@supabase/supabase-js";
+
+import { OfficeHoursController } from "@/hooks/useOfficeHoursRealtime";
+import type { ClassRealTimeController } from "@/lib/ClassRealTimeController";
+import type { OfficeHoursRealTimeController } from "@/lib/OfficeHoursRealTimeController";
+import type { ConnectionStatus } from "@/lib/PawtograderRealTimeController";
+import type { Database } from "@/utils/supabase/SupabaseTypes";
+
+type BroadcastCallback = (message: Record<string, unknown>) => void;
+
+function makeFakeRealtimeHub() {
+  const tableListeners = new Map<string, Set<BroadcastCallback>>();
+  const genericListeners = new Set<BroadcastCallback>();
+
+  return {
+    isClosed: false,
+    isStaff: false,
+    profileId: "student-bob",
+    subscribe(_filter: unknown, callback: BroadcastCallback) {
+      genericListeners.add(callback);
+      return () => {
+        genericListeners.delete(callback);
+      };
+    },
+    subscribeToTable(table: string, callback: BroadcastCallback) {
+      let set = tableListeners.get(table);
+      if (!set) {
+        set = new Set();
+        tableListeners.set(table, set);
+      }
+      set.add(callback);
+      return () => {
+        set!.delete(callback);
+      };
+    },
+    subscribeToTableForSubmission(table: string, _submissionId: number, callback: BroadcastCallback) {
+      return this.subscribeToTable(table, callback);
+    },
+    subscribeToStatus() {
+      return () => {};
+    },
+    getConnectionStatus(): ConnectionStatus {
+      return { overall: "connected", channels: [], lastUpdate: new Date() };
+    },
+    close() {
+      this.isClosed = true;
+    },
+    emit(table: string, message: Record<string, unknown>) {
+      for (const cb of tableListeners.get(table) ?? []) {
+        cb(message);
+      }
+      for (const cb of genericListeners) {
+        cb(message);
+      }
+    }
+  };
+}
+
+function jsonResponse(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    statusText: status === 200 ? "OK" : "Error",
+    headers: { "Content-Type": "application/json" }
+  });
+}
+
+async function waitForCondition(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
+  const start = Date.now();
+  while (!predicate()) {
+    if (Date.now() - start > timeoutMs) {
+      throw new Error("Timed out waiting for condition");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+describe("OfficeHoursController realtime roster & file-reference sync (#1490, #1491)", () => {
+  it("delivers group co-member inserts and ID-only private eviction deletes via classRealTimeController (#1490)", async () => {
+    const classRt = makeFakeRealtimeHub();
+    const ohRt = makeFakeRealtimeHub();
+
+    const fetchStub = jest.fn(async () => jsonResponse([]));
+    const client = createClient<Database>("http://localhost:54321", "test-anon-key", {
+      auth: { persistSession: false, autoRefreshToken: false },
+      global: { fetch: fetchStub as unknown as typeof fetch }
+    }) as SupabaseClient<Database>;
+
+    const controller = new OfficeHoursController(
+      42,
+      client,
+      classRt as unknown as ClassRealTimeController,
+      ohRt as unknown as OfficeHoursRealTimeController
+    );
+
+    try {
+      const roster = controller.helpRequestStudents;
+      await roster.readyPromise;
+      expect(roster.rows).toHaveLength(0);
+
+      // Simulate broadcast_help_request_students_to_member delivering BOTH Bob's own row
+      // and Alice's existing co-member row onto class:42:user:student-bob.
+      const bobRow = {
+        id: 202,
+        class_id: 42,
+        help_request_id: 900,
+        profile_id: "student-bob",
+        created_at: "2026-12-20T00:00:00Z",
+        updated_at: "2026-12-20T00:00:00Z"
+      };
+      const aliceRow = {
+        id: 201,
+        class_id: 42,
+        help_request_id: 900,
+        profile_id: "student-alice",
+        created_at: "2026-12-20T00:00:00Z",
+        updated_at: "2026-12-20T00:00:00Z"
+      };
+
+      classRt.emit("help_request_students", {
+        type: "table_change",
+        operation: "INSERT",
+        table: "help_request_students",
+        row_id: bobRow.id,
+        help_request_id: 900,
+        class_id: 42,
+        data: bobRow,
+        timestamp: "2026-12-20T00:00:01Z"
+      });
+      classRt.emit("help_request_students", {
+        type: "table_change",
+        operation: "INSERT",
+        table: "help_request_students",
+        row_id: aliceRow.id,
+        help_request_id: 900,
+        class_id: 42,
+        data: aliceRow,
+        timestamp: "2026-12-20T00:00:01Z"
+      });
+      // Duplicate delivery (e.g. if also subscribed to help_request:900) must not create duplicates.
+      ohRt.emit("help_request_students", {
+        type: "request_change",
+        operation: "INSERT",
+        table: "help_request_students",
+        row_id: bobRow.id,
+        help_request_id: 900,
+        class_id: 42,
+        data: bobRow,
+        timestamp: "2026-12-20T00:00:01Z"
+      });
+
+      await waitForCondition(() => roster.rows.length === 2);
+      expect(roster.rows.map((r) => r.profile_id).sort()).toEqual(["student-alice", "student-bob"]);
+
+      // Simulate Bob being removed from a private request: Bob receives DELETE for his own row
+      // and an ID-only DELETE (no data) for Alice's co-member row.
+      classRt.emit("help_request_students", {
+        type: "table_change",
+        operation: "DELETE",
+        table: "help_request_students",
+        row_id: bobRow.id,
+        help_request_id: 900,
+        class_id: 42,
+        data: bobRow,
+        timestamp: "2026-12-20T00:00:02Z"
+      });
+      classRt.emit("help_request_students", {
+        type: "table_change",
+        operation: "DELETE",
+        table: "help_request_students",
+        row_id: aliceRow.id,
+        help_request_id: 900,
+        class_id: 42,
+        timestamp: "2026-12-20T00:00:02Z"
+      });
+
+      await waitForCondition(() => roster.rows.length === 0);
+      expect(roster.rows).toHaveLength(0);
+    } finally {
+      controller.close();
+    }
+  });
+
+  it("receives staff file-reference broadcasts on an already-loaded cache (#1491)", async () => {
+    const classRt = makeFakeRealtimeHub();
+    const ohRt = makeFakeRealtimeHub();
+    ohRt.isStaff = true;
+
+    const existingRef = {
+      id: 10,
+      class_id: 42,
+      help_request_id: 100,
+      assignment_id: 7,
+      submission_id: 50,
+      submission_file_id: 500,
+      line_number: 12,
+      created_at: "2026-12-20T00:00:00Z"
+    };
+    const fetchStub = jest.fn(async () => jsonResponse([existingRef]));
+    const client = createClient<Database>("http://localhost:54321", "test-anon-key", {
+      auth: { persistSession: false, autoRefreshToken: false },
+      global: { fetch: fetchStub as unknown as typeof fetch }
+    }) as SupabaseClient<Database>;
+
+    const controller = new OfficeHoursController(
+      42,
+      client,
+      classRt as unknown as ClassRealTimeController,
+      ohRt as unknown as OfficeHoursRealTimeController
+    );
+
+    try {
+      const fileRefs = controller.helpRequestFileReferences;
+      await fileRefs.readyPromise;
+      expect(fileRefs.rows.map((r) => r.id)).toEqual([10]);
+
+      const newRef = {
+        id: 11,
+        class_id: 42,
+        help_request_id: 101,
+        assignment_id: 7,
+        submission_id: 51,
+        submission_file_id: 501,
+        line_number: 34,
+        created_at: "2026-12-20T00:01:00Z"
+      };
+      ohRt.emit("help_request_file_references", {
+        type: "request_change",
+        operation: "INSERT",
+        table: "help_request_file_references",
+        row_id: newRef.id,
+        help_request_id: newRef.help_request_id,
+        class_id: 42,
+        data: newRef,
+        timestamp: "2026-12-20T00:01:01Z"
+      });
+
+      await waitForCondition(() => fileRefs.rows.some((r) => r.id === 11));
+      expect(fileRefs.rows.map((r) => r.id).sort((a, b) => a - b)).toEqual([10, 11]);
+    } finally {
+      controller.close();
+    }
+  });
+
+  it("refreshFileReferencesForHelpRequest loads missing refs, evicts stale ones, skips no-ops, and deduplicates (#1491)", async () => {
+    const classRt = makeFakeRealtimeHub();
+    const ohRt = makeFakeRealtimeHub();
+
+    const dbRows: Array<{
+      id: number;
+      class_id: number;
+      help_request_id: number;
+      assignment_id: number;
+      submission_id: number | null;
+      submission_file_id: number | null;
+      line_number: number | null;
+      created_at: string;
+    }> = [
+      {
+        id: 10,
+        class_id: 42,
+        help_request_id: 100,
+        assignment_id: 7,
+        submission_id: 50,
+        submission_file_id: 500,
+        line_number: 12,
+        created_at: "2026-12-20T00:00:00Z"
+      }
+    ];
+
+    const requestedUrls: string[] = [];
+    const fetchStub = jest.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      requestedUrls.push(url);
+      const parsed = new URL(url);
+      const idIn = parsed.searchParams.get("id");
+      const reqFilter = parsed.searchParams.get("help_request_id");
+
+      let rows = dbRows;
+      if (idIn?.startsWith("in.(") && idIn.endsWith(")")) {
+        const ids = new Set(
+          idIn
+            .slice(4, -1)
+            .split(",")
+            .map((v) => Number(v))
+        );
+        rows = rows.filter((r) => ids.has(r.id));
+      } else if (reqFilter?.startsWith("eq.")) {
+        const reqId = Number(reqFilter.slice(3));
+        rows = rows.filter((r) => r.help_request_id === reqId);
+      }
+
+      if (parsed.searchParams.get("select") === "id") {
+        return jsonResponse(rows.map((r) => ({ id: r.id })));
+      }
+      return jsonResponse(rows);
+    });
+
+    const client = createClient<Database>("http://localhost:54321", "test-anon-key", {
+      auth: { persistSession: false, autoRefreshToken: false },
+      global: { fetch: fetchStub as unknown as typeof fetch }
+    }) as SupabaseClient<Database>;
+
+    const controller = new OfficeHoursController(
+      42,
+      client,
+      classRt as unknown as ClassRealTimeController,
+      ohRt as unknown as OfficeHoursRealTimeController
+    );
+
+    try {
+      const fileRefs = controller.helpRequestFileReferences;
+      await fileRefs.readyPromise;
+      expect(fileRefs.rows.map((r) => r.id)).toEqual([10]);
+
+      // A new request #200 is created with file reference #20 while this tab was already loaded.
+      dbRows.push({
+        id: 20,
+        class_id: 42,
+        help_request_id: 200,
+        assignment_id: 7,
+        submission_id: 52,
+        submission_file_id: 502,
+        line_number: 88,
+        created_at: "2026-12-20T00:02:00Z"
+      });
+
+      requestedUrls.length = 0;
+      // Two concurrent calls for the same request should deduplicate to a single ID query + single refetchByIds.
+      await Promise.all([
+        controller.refreshFileReferencesForHelpRequest(200),
+        controller.refreshFileReferencesForHelpRequest(200)
+      ]);
+      expect(fileRefs.rows.filter((r) => r.help_request_id === 200).map((r) => r.id)).toEqual([20]);
+      expect(requestedUrls.filter((u) => u.includes("select=id"))).toHaveLength(1);
+      expect(requestedUrls.filter((u) => u.includes("id=in."))).toHaveLength(1);
+
+      // Calling again when cached IDs already match must not issue a refetchByIds query.
+      requestedUrls.length = 0;
+      await controller.refreshFileReferencesForHelpRequest(200);
+      expect(requestedUrls.filter((u) => u.includes("select=id"))).toHaveLength(1);
+      expect(requestedUrls.filter((u) => u.includes("id=in."))).toHaveLength(0);
+
+      // Removing ref #20 on the server and refreshing must evict it from cache.
+      dbRows.splice(1, 1);
+      await controller.refreshFileReferencesForHelpRequest(200);
+      expect(fileRefs.rows.filter((r) => r.help_request_id === 200)).toHaveLength(0);
+    } finally {
+      controller.close();
+    }
+
+    // Calling after close() is a safe no-op.
+    const callsBeforeClosedRefresh = fetchStub.mock.calls.length;
+    await expect(controller.refreshFileReferencesForHelpRequest(200)).resolves.toBeUndefined();
+    expect(fetchStub.mock.calls.length).toBe(callsBeforeClosedRefresh);
+  });
+});

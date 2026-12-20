@@ -30,6 +30,17 @@ export function useHelpRequestFileReferences(helpRequestId?: number): UseHelpReq
     return unsubscribe;
   }, [controller]);
 
+  // Reconcile this request's file references when opening a request in a tab that already
+  // initialized `helpRequestFileReferences` earlier (#1491).
+  useEffect(() => {
+    if (!helpRequestId) {
+      return;
+    }
+    if (typeof controller.refreshFileReferencesForHelpRequest === "function") {
+      void controller.refreshFileReferencesForHelpRequest(helpRequestId);
+    }
+  }, [controller, helpRequestId]);
+
   // Filter by help request ID if provided
   const fileReferences = useMemo(() => {
     if (!helpRequestId) {
