@@ -8,17 +8,16 @@ under Course Settings > Feature flags). The flag gates the pages themselves, not
 `ExamFeatureGate` renders a notice for a pasted URL, so a course that never opted in does not reach
 a live upload form.
 
-**Turning the flag off is not a complete rollback, and that is worth knowing before you reach for
-it.** The gate is a render-time check in the UI. `enqueue_exam_process_batch` and
-`enqueue_exam_finalize` check only that the caller is an instructor or grader for the batch's class
-(`20261107120000_exam_grading.sql:972` and `:1051`); neither looks at the course's `exams` feature.
-So after the flag is off, staff with an already-open Scans or Match Review page, and anyone calling
-the RPC directly, can still queue worker jobs and spend the shared Gemini budget. It also does not
-cancel work already queued, which drains on its own.
+**Turning the flag off stops new work from being queued, but does not cancel work already in the
+queue.** The gate is enforced both in the UI (`ExamFeatureGate`), in the CLI (`exams.ts`), and in
+the database enqueue RPCs (`enqueue_exam_process_batch`, `enqueue_exam_finalize`, and
+`enqueue_exam_template_extraction`, #1422). Once the flag is off, staff with an already-open Scans,
+Match Review, or Template page — and anyone calling the RPCs directly — are refused with
+`"Paper exams are not enabled for this course"`, so no new `exam_processing` jobs can be queued.
+Messages that were already sent before the flag went off still drain on their own.
 
-To actually stop work, turn the flag off **and** confirm the queue is empty (see
-[Checking it by hand](#checking-it-by-hand)). Pushing the check down into the two RPCs is #1422.
-Until that lands, the two-step above is the rollback.
+To confirm everything has stopped, turn the flag off **and** confirm the queue is empty (see
+[Checking it by hand](#checking-it-by-hand)).
 
 Scanning is asynchronous. Staff upload a PDF, press Process, and everything after that happens in
 the `exam-async-worker` edge function reading a PGMQ queue. Nothing about that is visible in the
@@ -109,10 +108,11 @@ Every batch not in a terminal state, oldest first:
 
 ```sql
 select b.id, b.class_id, b.exam_id, b.status, b.total_pages, b.pages_per_exam,
-       b.error, b.created_at, now() - b.created_at as age
+       b.error, b.created_at, b.status_changed_at,
+       now() - b.status_changed_at as time_in_stage
 from public.exam_scan_batches b
 where b.status not in ('completed', 'review')
-order by b.created_at;
+order by b.status_changed_at;
 ```
 
 `review` is excluded deliberately: it is waiting for a human, not for us. Add it back when you want
@@ -429,14 +429,11 @@ Stating these plainly so January inherits the list rather than discovering it.
 - **No metrics.** No gauge for queue depth, batch age, retry rate or time-in-stage. Everything above
   is a manual query. Queue depth specifically needs a new RPC and a migration, because `pgmq` is not
   exposed over PostgREST.
-- **No alert, and no column to build one on.** Nothing pages or posts when a batch sits in `error`,
-  so the first person to know is whichever staff member reloads the Scans page. `exam_scan_batches`
-  also records no stage-entry time, only `created_at`, so "this batch has been stuck for two hours"
-  cannot be expressed in SQL today. #1423 covers the missing column, and is the blocker for
-  [Suggested alert](#suggested-alert-not-shipped).
-- **The `exams` flag is not enforced where the work is queued.** `enqueue_exam_process_batch` and
-  `enqueue_exam_finalize` check staff role and not the course feature, so turning the flag off does
-  not reliably stop new worker jobs or new spend. Raised by CodeRabbit on this PR, tracked as #1422.
+- **No alert.** Nothing pages or posts when a batch sits in `error` or gets stuck in an active
+  stage, so the first person to know is whichever staff member reloads the Scans page.
+  `exam_scan_batches.status_changed_at` (#1423) now records when each batch entered its current
+  status, so [Suggested alert](#suggested-alert-not-shipped) can be wired up once a metric scraper
+  exists.
 - **No load test at the size we claim to support.** The largest real run is 4 students
   (staging, 2026-11-11) and the seeder caps at 60 papers and bypasses the worker entirely. #1337
   covers running 200 through the real pipeline, and the per-stage timings it produces should replace
@@ -456,15 +453,13 @@ batch sitting in a non-terminal, non-`review` status past the point where slow b
 select count(*)
 from public.exam_scan_batches
 where status in ('uploaded', 'ocr', 'matching', 'finalizing')
-  and created_at < now() - interval '2 hours';
+  and status_changed_at < now() - interval '2 hours';
 ```
 
-**This query is wrong as written, and it cannot be written correctly today.** `exam_scan_batches`
-has `created_at` and nothing else: no column records when a batch entered its current status. A
-batch that sat in `review` for three days and then started finalize normally has a `created_at`
-three days old, so this fires immediately on a healthy finalize. Measuring time in the active stage
-needs a stage-entry timestamp that does not exist yet. That column is #1423, and it is the first
-thing to add before anyone ships this alert.
+`status_changed_at` (#1423) is maintained by a trigger on `public.exam_scan_batches` whenever
+`status` changes (and backfilled from `created_at` for pre-existing rows). A batch that sat in
+`review` for three days and then started `finalizing` resets `status_changed_at` to `now()` on the
+transition, so this measures time in the active stage rather than total batch age.
 
 Two hours rather than thirty minutes because a 200-paper Process legitimately takes about 35
 minutes, and an alert that fires on a large exam running normally is an alert people learn to
