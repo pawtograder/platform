@@ -144,7 +144,7 @@ export async function startTemplateExtraction(
   expectedTemplatePageIds?: readonly number[] | null
 ): Promise<number> {
   const args: Database["public"]["Functions"]["enqueue_exam_template_extraction"]["Args"] = { p_exam_id: examId };
-  if (expectedTemplatePageIds && expectedTemplatePageIds.length > 0) {
+  if (expectedTemplatePageIds != null) {
     args.p_expected_template_page_ids = [...expectedTemplatePageIds];
   }
   const { data, error } = await supabase.rpc("enqueue_exam_template_extraction", args);

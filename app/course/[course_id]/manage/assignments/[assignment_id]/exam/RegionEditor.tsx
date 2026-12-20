@@ -593,6 +593,12 @@ export default function RegionEditor({
   }, []);
 
   const [extractJob, setExtractJob] = useState<ExtractionJob | null>(null);
+  const extractJobRef = useRef<ExtractionJob | null>(extractJob);
+  extractJobRef.current = extractJob;
+  // Bumped once when a tracked live job crosses STALE_JOB_MS during hanging/failing polls so
+  // `isStale(visibleExtractJob)` re-evaluates and unlocks Auto-extract without a successful read.
+  const [, setStaleRenderTick] = useState(0);
+  const staleRenderedJobIdRef = useRef<number | null>(null);
   // Job returned by startTemplateExtraction while waiting for the first status read (or retrying
   // after a transient read failure). Stored before reading so a failed read keeps polling the
   // running job instead of reporting "Auto-extract failed", while `createdAt` / `stale` bound the
@@ -728,25 +734,36 @@ export default function RegionEditor({
     if (pollingJobId === null) return;
     const jobId = pollingJobId;
     let stopped = false;
-    const markPendingStaleIfExpired = () => {
+    const markStaleIfExpired = () => {
       setPendingJob((cur) => {
         if (!cur || cur.id !== jobId || cur.stale) return cur;
         return isStale({ status: "queued", created_at: cur.createdAt, started_at: null })
           ? { ...cur, stale: true }
           : cur;
       });
+      const currentJob = extractJobRef.current;
+      if (
+        currentJob &&
+        currentJob.id === jobId &&
+        isStale(currentJob) &&
+        staleRenderedJobIdRef.current !== currentJob.id
+      ) {
+        staleRenderedJobIdRef.current = currentJob.id;
+        setStaleRenderTick((n) => n + 1);
+      }
     };
     const timer = setInterval(() => {
-      // Check pending expiration on every tick before awaiting the status read so even if every
-      // fetchExtractionJob request hangs, Auto-extract still recovers after STALE_JOB_MS (#1475).
-      if (!stopped && activeJobIdRef.current === jobId) markPendingStaleIfExpired();
+      // Check expiration on every tick before awaiting the status read so even if every
+      // fetchExtractionJob request hangs or fails, Auto-extract still recovers after STALE_JOB_MS
+      // (#1475).
+      if (!stopped && activeJobIdRef.current === jobId) markStaleIfExpired();
       const seq = ++pollSeqRef.current;
       void (async () => {
         try {
           const fresh = await fetchExtractionJob(createClient(), jobId);
           if (stopped || activeJobIdRef.current !== jobId) return;
           if (!fresh) {
-            markPendingStaleIfExpired();
+            markStaleIfExpired();
             return;
           }
           if (seq < latestAppliedPollSeqRef.current) return;
@@ -766,6 +783,9 @@ export default function RegionEditor({
             return;
           }
           latestAppliedPollSeqRef.current = seq;
+          if (staleRenderedJobIdRef.current === fresh.id && !isStale(fresh)) {
+            staleRenderedJobIdRef.current = null;
+          }
           setPendingJob((cur) => (cur?.id === jobId ? null : cur));
           setExtractJob((prev) => {
             if (prev && prev.id !== fresh.id && activeJobIdRef.current !== fresh.id) return prev;
@@ -774,7 +794,7 @@ export default function RegionEditor({
         } catch {
           // A failed poll is not a failed job. Keep the interval and try again, while still
           // surfacing the stale-job recovery path if no read succeeds within STALE_JOB_MS.
-          if (!stopped && activeJobIdRef.current === jobId) markPendingStaleIfExpired();
+          if (!stopped && activeJobIdRef.current === jobId) markStaleIfExpired();
         }
       })();
     }, 2000);

@@ -398,9 +398,11 @@ test.describe("Extraction jobs are bound to the template pages they were drawn f
         );
       }
 
+      await db.query("savepoint before_stale_enqueue");
       await expect(
         db.query(`select public.enqueue_exam_template_extraction($1, $2::bigint[])`, [EXAM_ID, staleIds])
       ).rejects.toThrow(/template was replaced/i);
+      await db.query("rollback to savepoint before_stale_enqueue");
       expect(await liveJobCount(db)).toBe(0);
     });
   });
