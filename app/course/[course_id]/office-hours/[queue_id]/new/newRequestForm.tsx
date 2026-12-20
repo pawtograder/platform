@@ -643,6 +643,45 @@ export default function HelpRequestForm({
                 });
               });
 
+            // Mirror the roster catch-up for any code references created by the RPC (#1491).
+            // Their broadcast goes to help_request:<id> (unjoined at creation) and
+            // help_queues:<class_id>:staff (staff-only), so load them into the creator's cache
+            // right away and again after the cache's initial load settles.
+            if (fileReferencesPayload.length > 0) {
+              void supabase
+                .from("help_request_file_references")
+                .select("id")
+                .eq("help_request_id", createdHelpRequestId)
+                .then(async ({ data, error }) => {
+                  if (error) {
+                    throw error;
+                  }
+                  const fileRefs = controller.helpRequestFileReferences;
+                  const ids = (data ?? []).map((row) => row.id);
+                  await fileRefs.refetchByIds(ids);
+                  await fileRefs.readyPromise.catch(() => {});
+                  await fileRefs.refetchByIds(ids);
+                  const cachedIds = new Set(fileRefs.rows.map((row) => row.id));
+                  if (ids.some((id) => !cachedIds.has(id))) {
+                    throw new Error(
+                      `The help_request_file_references rows for help request ${createdHelpRequestId} did not load`
+                    );
+                  }
+                })
+                .then(undefined, (error: unknown) => {
+                  Sentry.withScope((scope) => {
+                    scope.setContext("help_request_file_references_refresh", {
+                      help_request_id: createdHelpRequestId
+                    });
+                    Sentry.captureException(error);
+                  });
+                  toaster.error({
+                    title: "Could not load the code references on this request",
+                    description: "Reload the page to try again."
+                  });
+                });
+            }
+
             navigated = true;
             router.push(`/course/${course_id}/office-hours/${queue_id}/${createdHelpRequestId}`);
           } catch (error) {

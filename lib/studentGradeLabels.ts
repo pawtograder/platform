@@ -1,4 +1,5 @@
 import type { Database } from "@/utils/supabase/SupabaseTypes";
+import { assignmentHasNoAutograder } from "@/lib/assignmentAutograder";
 
 export type AssignmentsForStudentDashboard =
   Database["public"]["Functions"]["get_assignments_for_student_dashboard"]["Returns"][number];
@@ -29,8 +30,13 @@ export type LatestSubmissionLabelInput = {
   submission_ordinal: number | null;
   total_points: number | null;
   grading_total_score: number | null;
+  grader_result_id?: number | null;
   grader_result_score: number | null;
   grader_result_max_score: number | null;
+  has_autograder?: boolean | null;
+  repo_mode?: string | null;
+  submission_mode?: string | null;
+  assignment_type?: string | null;
 };
 
 /** Denominator for a hand-grade total; "?" when the assignment has no points maximum set. */
@@ -39,9 +45,13 @@ export function formatPointsMaximum(totalPoints: number | null | undefined): str
 }
 
 /**
- * Label for the student Assignments tab's "latest submission" cell. The RPC returns
- * `grading_total_score` only for a released grading review, so a non-null total is the release
- * signal; otherwise fall back to the autograder score.
+ * Label for the student Assignments tab's "latest submission" cell.
+ *
+ * Precedence:
+ * 1. No submission -> "Have not submitted yet".
+ * 2. Released grading review (`grading_total_score != null`, including 0) -> `#n (score/total_points)`.
+ * 3. Recorded autograder result (including a genuine 0/max) -> `#n (score/max)`.
+ * 4. Otherwise (ungraded manual submission or absent autograder result) -> `#n (Pending)`.
  */
 export function formatLatestSubmissionLabel(assignment: LatestSubmissionLabelInput): string {
   if (assignment.submission_id == null) {
@@ -51,7 +61,23 @@ export function formatLatestSubmissionLabel(assignment: LatestSubmissionLabelInp
   if (assignment.grading_total_score != null) {
     return `#${ordinal} (${assignment.grading_total_score}/${formatPointsMaximum(assignment.total_points)})`;
   }
-  const agScore = assignment.grader_result_score ?? 0;
-  const agMax = assignment.grader_result_max_score ?? 0;
-  return `#${ordinal} (${agScore}/${agMax})`;
+  const hasGraderResult =
+    assignment.grader_result_score != null &&
+    assignment.grader_result_max_score != null &&
+    (assignment.grader_result_id === undefined || assignment.grader_result_id != null);
+  if (hasGraderResult) {
+    // A no-autograder assignment or free-response-only quiz (whose quiz_autograde creates
+    // an empty 0/0 grader_results shell regardless of repo_mode/has_autograder defaults)
+    // should still read Pending when there are 0 automated points, while preserving
+    // genuine 0/N scores (e.g. 0/10).
+    if (
+      (assignmentHasNoAutograder(assignment) || assignment.assignment_type === "quiz") &&
+      assignment.grader_result_score === 0 &&
+      assignment.grader_result_max_score === 0
+    ) {
+      return `#${ordinal} (Pending)`;
+    }
+    return `#${ordinal} (${assignment.grader_result_score}/${assignment.grader_result_max_score})`;
+  }
+  return `#${ordinal} (Pending)`;
 }
