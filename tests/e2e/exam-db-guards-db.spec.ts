@@ -208,11 +208,11 @@ test.describe("#1422: Turning the exams flag off stops all exam enqueue RPCs", (
         [fx.examId]
       );
       expect(jobs[0].n).toBe(0);
-      const { rows: batches } = await db.query<{ id: number; status: string }>(
+      const { rows: batches } = await db.query<{ id: string; status: string }>(
         "SELECT id, status FROM public.exam_scan_batches WHERE id = ANY($1::bigint[]) ORDER BY id",
         [[fx.uploadedBatchId, fx.reviewBatchId]]
       );
-      expect(batches).toEqual([
+      expect(batches.map((b) => ({ id: Number(b.id), status: b.status }))).toEqual([
         { id: fx.uploadedBatchId, status: "uploaded" },
         { id: fx.reviewBatchId, status: "review" }
       ]);
@@ -398,7 +398,26 @@ test.describe("#1074: exam_question_regions write lock, submission immutability,
       );
       expect(delErr.code).toBe("23514");
       expect(delErr.message).toMatch(REGIONS_LOCKED_RE);
+
+      // Deleting the parent exam row cannot bypass region immutability via ON DELETE CASCADE
+      const delExamErr = await expectPgError(() => db.query("DELETE FROM public.exams WHERE id = $1", [fx.examId]));
+      expect(delExamErr.code).toBe("23514");
+      expect(delExamErr.message).toMatch(/exam cannot be deleted/);
+
+      // Reducing num_pages below existing regions is also refused once submissions exist
+      const { error: shrinkSetupErr } = await supabase.rpc("exam_create", {
+        p_assignment_id: fx.assignment.id,
+        p_source_type: "pdf",
+        p_num_pages: 0
+      });
+      expect(shrinkSetupErr?.code).toBe("23514");
+      expect(shrinkSetupErr?.message).toMatch(/page count cannot be reduced below existing regions/);
     });
+
+    // Instructor cannot delete the parent exam row via RLS either
+    const instructorClient = await createAuthenticatedClient(fx.instructor);
+    const { error: instDelExamErr } = await instructorClient.from("exams").delete().eq("id", fx.examId);
+    expect(instDelExamErr?.code).toBe("23514");
   });
 
   test("rejects out-of-bounds coordinates and invalid page numbers, accepts valid bounds, and allows draft cascade delete", async () => {
@@ -464,16 +483,42 @@ test.describe("#1074: exam_question_regions write lock, submission immutability,
       expect(nanErr.code).toBe("23514");
     });
 
-    // Valid full-page and interior regions on pages 1 and 2 succeed
+    // Valid full-page, interior, and edge-aligned JS float-subtraction regions (e.g. 1 - 0.18 =
+    // 0.8200000000000001) on pages 1 and 2 succeed; float dust is snapped to exact <= 1.
     const { error: okErr } = await supabase.rpc("exam_upsert_questions_and_regions", {
       p_exam_id: fx.examId,
       p_questions: [{ client_id: "q1", level: 1, ordinal: 0, label: "Q1", answer_type: "free_text", points: 5 }],
       p_regions: [
         { question_client_id: null, kind: "name", page_number: 1, x: 0, y: 0, width: 1, height: 1 },
+        {
+          question_client_id: null,
+          kind: "student_id",
+          page_number: 1,
+          x: 0.18,
+          y: 0.57,
+          width: 1 - 0.18,
+          height: 1 - 0.57
+        },
         { question_client_id: "q1", kind: "answer", page_number: 2, x: 0.1, y: 0.2, width: 0.8, height: 0.3 }
       ]
     });
     expect(okErr).toBeNull();
+
+    // Replacing a 2-page draft template with a 1-page PDF prunes now-out-of-range page-2 regions
+    // while preserving page-1 regions, so the invariant 1 <= page_number <= num_pages always holds.
+    await withPrivileged(async (db) => {
+      await db.query("BEGIN");
+      try {
+        await db.query("UPDATE public.exams SET num_pages = 1 WHERE id = $1", [fx.examId]);
+        const { rows } = await db.query<{ page_number: number }>(
+          "SELECT page_number FROM public.exam_question_regions WHERE exam_id = $1 ORDER BY page_number",
+          [fx.examId]
+        );
+        expect(rows.map((r) => r.page_number)).toEqual([1, 1]);
+      } finally {
+        await db.query("ROLLBACK");
+      }
+    });
 
     // Deleting a draft assignment (0 submissions) cascades cleanly through exams -> exam_question_regions
     await withPrivileged(async (db) => {
@@ -559,7 +604,7 @@ test.describe("#1423: exam_scan_batches.status_changed_at tracks stage-entry tim
       );
 
       // The playbook's stuck-batch query matches ONLY the 3h-in-ocr batch, NOT the freshly-finalizing 3d-old batch
-      const { rows: stuck } = await db.query<{ id: number }>(
+      const { rows: stuck } = await db.query<{ id: string }>(
         `SELECT id
            FROM public.exam_scan_batches
           WHERE id = ANY($1::bigint[])
@@ -567,7 +612,7 @@ test.describe("#1423: exam_scan_batches.status_changed_at tracks stage-entry tim
             AND status_changed_at < now() - interval '2 hours'`,
         [[fx.uploadedBatchId, fx.reviewBatchId]]
       );
-      expect(stuck.map((r) => r.id)).toEqual([fx.uploadedBatchId]);
+      expect(stuck.map((r) => Number(r.id))).toEqual([fx.uploadedBatchId]);
     });
   });
 });

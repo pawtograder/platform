@@ -73,6 +73,9 @@ describe("Paper Exams DB/RLS Guards migration (#1422, #1074, #1423)", () => {
     expect(MIGRATION).toMatch(/y \+ height <= 1/);
     expect(MIGRATION).toMatch(/create trigger trg_exam_question_regions_guard/i);
     expect(MIGRATION).toMatch(/before insert or update or delete on public\.exam_question_regions/i);
+    expect(MIGRATION).toMatch(/create trigger trg_exams_guard_regions/i);
+    expect(MIGRATION).toMatch(/before update of num_pages or delete on public\.exams/i);
+    expect(MIGRATION).toMatch(/new\.width := 1 - new\.x/);
   });
 
   test("#1423: adds status_changed_at with backfill, trigger, and partial index", () => {

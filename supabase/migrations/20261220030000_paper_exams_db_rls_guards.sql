@@ -361,6 +361,23 @@ revoke all on table public.exam_question_regions from public, anon, authenticate
 grant select on table public.exam_question_regions to authenticated, service_role;
 
 -- Option F (row-local half): normalized 0..1 bounding box and 1-based page_number.
+-- First snap any pre-existing edge-aligned rows that overshot 1 by IEEE-754 float dust (e.g., JS
+-- `1 - 0.18 === 0.8200000000000001`, which sums to 1.0000000000000001 in Postgres exact numeric)
+-- so applying the CHECK constraint does not reject valid existing editor boxes.
+update public.exam_question_regions
+   set width = case
+         when x >= 0 and x < 1 and width > 0 and x + width > 1 and x + width <= 1.000000001
+           then 1 - x
+         else width
+       end,
+       height = case
+         when y >= 0 and y < 1 and height > 0 and y + height > 1 and y + height <= 1.000000001
+           then 1 - y
+         else height
+       end
+ where (x >= 0 and x < 1 and width > 0 and x + width > 1 and x + width <= 1.000000001)
+    or (y >= 0 and y < 1 and height > 0 and y + height > 1 and y + height <= 1.000000001);
+
 -- Note: in Postgres numeric, NaN <= 1 and Infinity <= 1 are both false, so this also rejects
 -- non-finite numerics.
 alter table public.exam_question_regions drop constraint if exists exam_question_regions_bounds_check;
@@ -406,8 +423,9 @@ begin
   end if;
 
   -- Lock parent assignment(s) in ascending id order FOR UPDATE before reading submissions or
-  -- locking exams, matching exam_upsert_questions_and_regions and serializing against concurrent
-  -- exam_create_submission / quiz_submit (which take FOR KEY SHARE on assignments).
+  -- exams.num_pages, matching exam_upsert_questions_and_regions and exams_guard_regions, and
+  -- serializing against concurrent exam_create_submission / quiz_submit (which take FOR KEY SHARE
+  -- on assignments).
   if v_old_assignment_id is not null and v_new_assignment_id is not null
      and v_old_assignment_id <> v_new_assignment_id then
     perform 1 from public.assignments
@@ -448,12 +466,24 @@ begin
     return old;
   end if;
 
-  -- Page bounds check against exams.num_pages (ADR 0003 Option F). Taking FOR SHARE after
-  -- locking assignments preserves strict parent-before-child lock order.
+  -- Normalize edge-aligned IEEE-754 float dust (e.g., JS `x = 0.18, width = 1 - 0.18 =
+  -- 0.8200000000000001` from RegionEditor/padRegions) before table CHECK constraints run.
+  -- Genuine out-of-bounds values (> 1 + 1e-9) remain untouched and are rejected by CHECK.
+  if new.x >= 0 and new.x < 1 and new.width > 0
+     and new.x + new.width > 1 and new.x + new.width <= 1.000000001 then
+    new.width := 1 - new.x;
+  end if;
+  if new.y >= 0 and new.y < 1 and new.height > 0
+     and new.y + new.height > 1 and new.y + new.height <= 1.000000001 then
+    new.height := 1 - new.y;
+  end if;
+
+  -- Page bounds check against exams.num_pages (ADR 0003 Option F). Serialized with
+  -- exams_guard_regions via the assignments FOR UPDATE lock above (no lock on exams needed,
+  -- avoiding lock-order inversion with UPDATE public.exams).
   select e.num_pages into v_num_pages
     from public.exams e
-   where e.id = new.exam_id
-   for share;
+   where e.id = new.exam_id;
 
   if v_num_pages is null or v_num_pages < 1 or new.page_number < 1 or new.page_number > v_num_pages then
     raise exception
@@ -471,6 +501,68 @@ drop trigger if exists trg_exam_question_regions_guard on public.exam_question_r
 create trigger trg_exam_question_regions_guard
   before insert or update or delete on public.exam_question_regions
   for each row execute function public.exam_question_regions_guard();
+
+-- Guard parent public.exams mutations that would otherwise bypass exam_question_regions_guard:
+--   1) DELETE FROM public.exams cascades to exam_question_regions AFTER the exams row is already
+--      gone, so a direct exam delete could wipe regions even when submissions exist.
+--   2) Reducing exams.num_pages (e.g., replacing a draft template with a shorter PDF via
+--      exam_create) could otherwise leave existing regions pointing past exams.num_pages. On a
+--      draft (0 submissions) we prune the now-out-of-range regions; once submissions exist,
+--      reducing num_pages below existing regions is refused.
+create or replace function public.exams_guard_regions()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_submission_count integer;
+begin
+  if tg_op = 'DELETE' then
+    perform 1 from public.assignments where id = old.assignment_id for update;
+    select count(*) into v_submission_count
+      from public.submissions
+     where assignment_id = old.assignment_id;
+    if v_submission_count > 0 then
+      raise exception
+        'Assignment % already has % submission(s); exam cannot be deleted',
+        old.assignment_id, v_submission_count
+        using errcode = 'check_violation';
+    end if;
+    return old;
+  end if;
+
+  if tg_op = 'UPDATE' and new.num_pages < old.num_pages then
+    perform 1 from public.assignments where id = old.assignment_id for update;
+    if exists (
+      select 1 from public.exam_question_regions r
+       where r.exam_id = old.id
+         and r.page_number > new.num_pages
+    ) then
+      select count(*) into v_submission_count
+        from public.submissions
+       where assignment_id = old.assignment_id;
+      if v_submission_count > 0 then
+        raise exception
+          'Assignment % already has % submission(s); exam page count cannot be reduced below existing regions',
+          old.assignment_id, v_submission_count
+          using errcode = 'check_violation';
+      end if;
+      delete from public.exam_question_regions
+       where exam_id = old.id
+         and page_number > new.num_pages;
+    end if;
+  end if;
+
+  return new;
+end;
+$$;
+revoke all on function public.exams_guard_regions() from public, anon, authenticated;
+
+drop trigger if exists trg_exams_guard_regions on public.exams;
+create trigger trg_exams_guard_regions
+  before update of num_pages or delete on public.exams
+  for each row execute function public.exams_guard_regions();
 
 -- ---------------------------------------------------------------------------
 -- 3) #1423: Stage-entry timestamp on public.exam_scan_batches
