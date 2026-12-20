@@ -161,12 +161,43 @@ describe("SelfReviewNotice (#1006)", () => {
     );
   });
 
-  it("mentions release_at in Self Review Notice when scheduled with an explicit release time", () => {
-    renderNotice({ review_settings: { release_at: "2026-12-08T12:00:00Z", deadline_offset: 48 } });
+  it("mentions release_at in Self Review Notice and omits early-access prompt when release_at is in the future", () => {
+    const futureReleaseAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    renderNotice({ review_settings: { release_at: futureReleaseAt, deadline_offset: 48, allow_early: true } });
 
     expect(screen.getByRole("heading", { name: "Self Review Notice" })).toBeInTheDocument();
-    expect(screen.getByTestId("tz-date").textContent).toBe("2026-12-08T12:00:00Z");
+    expect(screen.getByTestId("tz-date").textContent).toBe(futureReleaseAt);
     expect(screen.getByText(/due 48 hours later\./)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Finalize Submission Early" })).not.toBeInTheDocument();
+  });
+
+  it("matches dashboard selection by preferring the newest self-review assignment when none matches activeSubmission", () => {
+    mockState.myReviewAssignments = [
+      {
+        id: 700,
+        rubric_id: 99,
+        submission_id: 40,
+        created_at: "2026-12-01T10:00:00Z",
+        due_date: "2026-12-02T23:59:00Z",
+        completed_at: null
+      },
+      {
+        id: 705,
+        rubric_id: 99,
+        submission_id: 41,
+        created_at: "2026-12-03T10:00:00Z",
+        due_date: "2026-12-04T23:59:00Z",
+        completed_at: "2026-12-04T09:00:00Z"
+      }
+    ];
+
+    renderNotice();
+
+    expect(screen.getByRole("heading", { name: "Self Review Submitted" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "View Self Review" })).toHaveAttribute(
+      "href",
+      "/course/2/assignments/3/submissions/41/files?review_assignment_id=705"
+    );
   });
 
   it("renders nothing when self review is disabled", () => {

@@ -32,10 +32,20 @@ function SelfReviewNoticeInner({
   });
   const myReviewAssignments = useMyReviewAssignments();
   const selfReviewRubric = useRubric("self-review");
-  const selfReviewAssignment =
-    myReviewAssignments.find(
-      (a) => a.rubric_id === selfReviewRubric?.id && activeSubmission && a.submission_id === activeSubmission.id
-    ) ?? myReviewAssignments.find((a) => a.rubric_id === selfReviewRubric?.id);
+  const selfReviewRubricId = assignment.self_review_rubric_id ?? selfReviewRubric?.id;
+  // Match the dashboard RPC's selection order: filter to this assignment's self-review rubric,
+  // prefer the active submission, then pick the newest review assignment by created_at / id.
+  const selfReviewAssignment = [...myReviewAssignments]
+    .filter((a) => selfReviewRubricId != null && a.rubric_id === selfReviewRubricId)
+    .sort((a, b) => {
+      const aMatchesActive = Boolean(activeSubmission && a.submission_id === activeSubmission.id);
+      const bMatchesActive = Boolean(activeSubmission && b.submission_id === activeSubmission.id);
+      if (aMatchesActive !== bMatchesActive) return aMatchesActive ? -1 : 1;
+      const aTime = a.created_at ? new Date(a.created_at).getTime() : 0;
+      const bTime = b.created_at ? new Date(b.created_at).getTime() : 0;
+      if (aTime !== bTime) return bTime - aTime;
+      return (b.id ?? 0) - (a.id ?? 0);
+    })[0];
   const shouldFetchLinkedReview = Boolean(
     selfReviewAssignment && !selfReviewAssignment.completed_at && selfReviewAssignment.submission_review_id
   );
@@ -131,7 +141,10 @@ function SelfReviewNoticeInner({
   }
 
   const deadlinePassed = differenceInMinutes(Date.now(), dueDate) > 0;
-  const canFinalizeEarly = !deadlinePassed && activeSubmission !== undefined;
+  const hasFutureScheduledRelease = Boolean(
+    review_settings.release_at && new Date(review_settings.release_at).getTime() > Date.now()
+  );
+  const canFinalizeEarly = !deadlinePassed && activeSubmission !== undefined && !hasFutureScheduledRelease;
 
   if (!review_settings.enabled) {
     return <></>;
@@ -155,7 +168,7 @@ function SelfReviewNoticeInner({
           and will be <strong>due {review_settings.deadline_offset} hours later.</strong>
         </Text>
       )}
-      {review_settings.allow_early && (
+      {review_settings.allow_early && !hasFutureScheduledRelease && (
         <Flex
           mt="2"
           w="100%"
