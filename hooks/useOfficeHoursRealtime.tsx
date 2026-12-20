@@ -294,7 +294,7 @@ export class OfficeHoursController {
 
         const { data, error } = await this._client
           .from("help_request_file_references")
-          .select("id")
+          .select("id, assignment_id, submission_id, submission_file_id, line_number, updated_at")
           .eq("class_id", this.classId)
           .eq("help_request_id", helpRequestId);
 
@@ -302,14 +302,29 @@ export class OfficeHoursController {
           return;
         }
 
-        const serverIds = (data ?? []).map((row) => row.id);
-        const serverIdSet = new Set(serverIds);
-        const cachedIds = fileRefs.rows.filter((row) => row.help_request_id === helpRequestId).map((row) => row.id);
-        const cachedIdSet = new Set(cachedIds);
+        const serverRows = data ?? [];
+        const serverIdSet = new Set(serverRows.map((row) => row.id));
+        const cachedById = new Map(
+          fileRefs.rows.filter((row) => row.help_request_id === helpRequestId).map((row) => [row.id, row])
+        );
 
-        const missingIds = serverIds.filter((id) => !cachedIdSet.has(id));
-        const staleIds = cachedIds.filter((id) => !serverIdSet.has(id));
-        const idsToSync = [...missingIds, ...staleIds];
+        const changedOrMissingIds = serverRows
+          .filter((serverRow) => {
+            const cached = cachedById.get(serverRow.id);
+            if (!cached) {
+              return true;
+            }
+            return (
+              cached.assignment_id !== serverRow.assignment_id ||
+              cached.submission_id !== serverRow.submission_id ||
+              cached.submission_file_id !== serverRow.submission_file_id ||
+              cached.line_number !== serverRow.line_number ||
+              cached.updated_at !== serverRow.updated_at
+            );
+          })
+          .map((row) => row.id);
+        const staleIds = Array.from(cachedById.keys()).filter((id) => !serverIdSet.has(id));
+        const idsToSync = [...changedOrMissingIds, ...staleIds];
 
         if (idsToSync.length > 0 && !this._closed) {
           await fileRefs.refetchByIds(idsToSync);

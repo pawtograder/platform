@@ -162,8 +162,29 @@ describe("OfficeHoursController realtime roster & file-reference sync (#1490, #1
       await waitForCondition(() => roster.rows.length === 2);
       expect(roster.rows.map((r) => r.profile_id).sort()).toEqual(["student-alice", "student-bob"]);
 
+      // Simulate staff reassigning row 201 from Alice to Carol via UPDATE: sending operation "UPDATE"
+      // upserts row 201 in place even though row 201 is already cached under Alice's profile_id.
+      const reassignedRow = {
+        ...aliceRow,
+        profile_id: "student-carol",
+        updated_at: "2026-12-20T00:00:01.500Z"
+      };
+      classRt.emit("help_request_students", {
+        type: "table_change",
+        operation: "UPDATE",
+        table: "help_request_students",
+        row_id: reassignedRow.id,
+        help_request_id: 900,
+        class_id: 42,
+        data: reassignedRow,
+        timestamp: "2026-12-20T00:00:01.500Z"
+      });
+
+      await waitForCondition(() => roster.rows.some((r) => r.id === 201 && r.profile_id === "student-carol"));
+      expect(roster.rows.map((r) => r.profile_id).sort()).toEqual(["student-bob", "student-carol"]);
+
       // Simulate Bob being removed from a private request: Bob receives DELETE for his own row
-      // and an ID-only DELETE (no data) for Alice's co-member row.
+      // and an ID-only DELETE (no data) for the co-member row.
       classRt.emit("help_request_students", {
         type: "table_change",
         operation: "DELETE",
@@ -178,7 +199,7 @@ describe("OfficeHoursController realtime roster & file-reference sync (#1490, #1
         type: "table_change",
         operation: "DELETE",
         table: "help_request_students",
-        row_id: aliceRow.id,
+        row_id: reassignedRow.id,
         help_request_id: 900,
         class_id: 42,
         timestamp: "2026-12-20T00:00:02Z"
@@ -252,7 +273,7 @@ describe("OfficeHoursController realtime roster & file-reference sync (#1490, #1
     }
   });
 
-  it("refreshFileReferencesForHelpRequest loads missing refs, evicts stale ones, skips no-ops, and deduplicates (#1491)", async () => {
+  it("refreshFileReferencesForHelpRequest loads missing refs, updates edited refs, evicts stale ones, skips no-ops, and deduplicates (#1491)", async () => {
     const classRt = makeFakeRealtimeHub();
     const ohRt = makeFakeRealtimeHub();
 
@@ -265,6 +286,7 @@ describe("OfficeHoursController realtime roster & file-reference sync (#1490, #1
       submission_file_id: number | null;
       line_number: number | null;
       created_at: string;
+      updated_at: string;
     }> = [
       {
         id: 10,
@@ -274,7 +296,8 @@ describe("OfficeHoursController realtime roster & file-reference sync (#1490, #1
         submission_id: 50,
         submission_file_id: 500,
         line_number: 12,
-        created_at: "2026-12-20T00:00:00Z"
+        created_at: "2026-12-20T00:00:00Z",
+        updated_at: "2026-12-20T00:00:00Z"
       }
     ];
 
@@ -300,8 +323,17 @@ describe("OfficeHoursController realtime roster & file-reference sync (#1490, #1
         rows = rows.filter((r) => r.help_request_id === reqId);
       }
 
-      if (parsed.searchParams.get("select") === "id") {
-        return jsonResponse(rows.map((r) => ({ id: r.id })));
+      if (parsed.searchParams.get("select")?.includes("line_number")) {
+        return jsonResponse(
+          rows.map((r) => ({
+            id: r.id,
+            assignment_id: r.assignment_id,
+            submission_id: r.submission_id,
+            submission_file_id: r.submission_file_id,
+            line_number: r.line_number,
+            updated_at: r.updated_at
+          }))
+        );
       }
       return jsonResponse(rows);
     });
@@ -332,24 +364,32 @@ describe("OfficeHoursController realtime roster & file-reference sync (#1490, #1
         submission_id: 52,
         submission_file_id: 502,
         line_number: 88,
-        created_at: "2026-12-20T00:02:00Z"
+        created_at: "2026-12-20T00:02:00Z",
+        updated_at: "2026-12-20T00:02:00Z"
       });
 
       requestedUrls.length = 0;
-      // Two concurrent calls for the same request should deduplicate to a single ID query + single refetchByIds.
+      // Two concurrent calls for the same request should deduplicate to a single metadata query + single refetchByIds.
       await Promise.all([
         controller.refreshFileReferencesForHelpRequest(200),
         controller.refreshFileReferencesForHelpRequest(200)
       ]);
       expect(fileRefs.rows.filter((r) => r.help_request_id === 200).map((r) => r.id)).toEqual([20]);
-      expect(requestedUrls.filter((u) => u.includes("select=id"))).toHaveLength(1);
+      expect(requestedUrls.filter((u) => u.includes("help_request_id=eq.200"))).toHaveLength(1);
       expect(requestedUrls.filter((u) => u.includes("id=in."))).toHaveLength(1);
 
-      // Calling again when cached IDs already match must not issue a refetchByIds query.
+      // Calling again when cached rows already match must not issue a refetchByIds query.
       requestedUrls.length = 0;
       await controller.refreshFileReferencesForHelpRequest(200);
-      expect(requestedUrls.filter((u) => u.includes("select=id"))).toHaveLength(1);
+      expect(requestedUrls.filter((u) => u.includes("help_request_id=eq.200"))).toHaveLength(1);
       expect(requestedUrls.filter((u) => u.includes("id=in."))).toHaveLength(0);
+
+      // Editing line_number in place while away must trigger refetchByIds and update the cached row.
+      dbRows[1] = { ...dbRows[1], line_number: 99, updated_at: "2026-12-20T00:03:00Z" };
+      requestedUrls.length = 0;
+      await controller.refreshFileReferencesForHelpRequest(200);
+      expect(requestedUrls.filter((u) => u.includes("id=in."))).toHaveLength(1);
+      expect(fileRefs.rows.find((r) => r.id === 20)?.line_number).toBe(99);
 
       // Removing ref #20 on the server and refreshing must evict it from cache.
       dbRows.splice(1, 1);
