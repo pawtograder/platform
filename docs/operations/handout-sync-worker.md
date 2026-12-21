@@ -10,7 +10,7 @@ queue_repository_syncs() ──pgmq.send──▶ handout_sync     ──▶ han
                                                               imports processEnvelope()
 ```
 
-- **Queues:** `handout_sync` and `handout_sync_dlq` (created in `20261221040000_handout_sync_queue_and_routing.sql`, exposed to Prometheus gauges in `20261221040100_handout_sync_queue_metrics.sql`).
+- **Queues:** `handout_sync` and `handout_sync_dlq` (created in `20261221050000_handout_sync_queue_and_routing.sql`, exposed to Prometheus gauges in `20261221050100_handout_sync_queue_metrics.sql`).
 - **Engine switch:** One deployment-wide `public.system_settings` row with `key = 'handout_sync_engine'`, value `{"engine": "rest" | "git", "shadow": boolean}` (default `{"engine": "rest", "shadow": false}`). `queue_repository_syncs()` reads it at enqueue time, so flipping it needs no deploy.
 - **Queue decides the engine:** Messages on `async_calls` run the legacy REST path in `github-async-worker`; messages on `handout_sync` run `syncRepositoryToHandoutGit` in `handout-sync-worker` (3–5 GitHub REST calls + local bare-repo git operations on `/work`).
 - **Forgejo repositories:** Skipped before engine selection (`skipped_forgejo_count`); the git worker speaks GitHub only.
