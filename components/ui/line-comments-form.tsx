@@ -2,6 +2,7 @@ import { useGraderPseudonymousMode } from "@/hooks/useAssignment";
 import { useClassProfiles, useIsGraderOrInstructor, useIsReadOnly } from "@/hooks/useClassProfiles";
 import { useGradingPermissions } from "@/hooks/useGradingPermissions";
 import { useSubmissionController, useSubmissionReviewOrGradingReview } from "@/hooks/useSubmission";
+import { useStaffSelfReviewEditLock } from "@/hooks/useSubmissionReview";
 import {
   SubmissionFile,
   SubmissionFileComment,
@@ -49,10 +50,14 @@ export default function LineCommentForm({
   const [eventuallyVisible, setEventuallyVisible] = useState(defaultEventuallyVisible ?? true);
 
   const fetchedSubmissionReview = useSubmissionReviewOrGradingReview(submissionReviewId);
+  const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(fetchedSubmissionReview?.rubric_id);
   const isLoadingReviewDetails = submissionReviewId !== undefined && fetchedSubmissionReview === undefined;
 
   const postComment = useCallback(
     async (message: string) => {
+      if (isLockedByStaffSelfReviewGuard) {
+        return;
+      }
       if (!message && !rubricCheckId) {
         toaster.error({
           title: "Error posting comment",
@@ -113,6 +118,7 @@ export default function LineCommentForm({
       eventuallyVisible,
       rubricCheckId,
       defaultPoints,
+      isLockedByStaffSelfReviewGuard,
       isGraderOrInstructor,
       isLockedByRelease,
       onSubmitted,
@@ -125,7 +131,7 @@ export default function LineCommentForm({
   }
 
   // Read-only: an instructor viewing as a student cannot post comments.
-  if (isReadOnly) {
+  if (isReadOnly || isLockedByStaffSelfReviewGuard) {
     return null;
   }
 

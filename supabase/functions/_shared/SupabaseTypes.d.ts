@@ -15170,6 +15170,8 @@ export type Database = {
           release_date: string;
           repository: string;
           repository_id: number;
+          review_assignment_completed_at: string;
+          review_assignment_due_date: string;
           review_assignment_id: number;
           review_submission_id: number;
           self_review_deadline_offset: number;

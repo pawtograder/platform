@@ -2809,6 +2809,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].release_date": "none",
     "$[*].repository": "handle",
     "$[*].repository_id": "none",
+    "$[*].review_assignment_completed_at": "none",
+    "$[*].review_assignment_due_date": "none",
     "$[*].review_assignment_id": "none",
     "$[*].review_submission_id": "none",
     "$[*].self_review_deadline_offset": "none",
