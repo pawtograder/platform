@@ -761,6 +761,8 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "exam_scan_batches.pages_per_exam": "none",
   // DRAFT: new entry, review and remove this comment
   "exam_scan_batches.status": "none",
+  // Stage-entry timestamp (#1423); metadata only, no PII.
+  "exam_scan_batches.status_changed_at": "none",
   // DRAFT: new entry, review and remove this comment
   "exam_scan_batches.total_pages": "none",
   // DRAFT: new entry, review and remove this comment
@@ -841,6 +843,8 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "exam_template_extraction_jobs.started_at": "none",
   // queued | running | succeeded | failed.
   "exam_template_extraction_jobs.status": "none",
+  // Ordered exam_template_pages.id values the job was drawn from (#1474); opaque numeric IDs.
+  "exam_template_extraction_jobs.template_page_ids": "none",
   // DRAFT: new entry, review and remove this comment
   "exam_template_pages.class_id": "none",
   // DRAFT: new entry, review and remove this comment
@@ -1516,6 +1520,43 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   // UNCERTAIN: upstream base files are the instructor's handout code
   "pr_base_tree_cache.files": "none",
   "pr_base_tree_cache.upstream_repo": "none",
+  "proctor_check_in_events.action": "none",
+  "proctor_check_in_events.actor_email_snapshot": "email",
+  "proctor_check_in_events.actor_name_snapshot": "name",
+  "proctor_check_in_events.actor_user_id": "none",
+  "proctor_check_in_events.assigned_seat": "none",
+  "proctor_check_in_events.card_fingerprint": "handle",
+  "proctor_check_in_events.course_short_name": "none",
+  "proctor_check_in_events.created_at": "none",
+  "proctor_check_in_events.exam_name": "none",
+  "proctor_check_in_events.id": "none",
+  "proctor_check_in_events.is_paper_exam": "none",
+  "proctor_check_in_events.location_name": "none",
+  "proctor_check_in_events.manual_verification_reason": "free_text",
+  "proctor_check_in_events.method": "none",
+  "proctor_check_in_events.outcome": "none",
+  "proctor_check_in_events.outcome_code": "none",
+  "proctor_check_in_events.prairietest_exam_uuid": "none",
+  "proctor_check_in_events.prairietest_reservation_id": "none",
+  "proctor_check_in_events.prairietest_session_id": "none",
+  "proctor_check_in_events.proctor_note": "free_text",
+  "proctor_check_in_events.student_display_name": "name",
+  "proctor_check_in_events.student_sis_user_id": "handle",
+  "proctor_check_in_events.student_uid": "handle",
+  "proctor_check_in_events.testing_center_id": "none",
+  "proctor_rate_limits.actor_user_id": "none",
+  "proctor_rate_limits.endpoint": "none",
+  "proctor_rate_limits.request_count": "none",
+  "proctor_rate_limits.window_start": "none",
+  "proctor_staff_lookup_events.actor_email_snapshot": "email",
+  "proctor_staff_lookup_events.actor_name_snapshot": "name",
+  "proctor_staff_lookup_events.actor_user_id": "none",
+  "proctor_staff_lookup_events.created_at": "none",
+  "proctor_staff_lookup_events.id": "none",
+  "proctor_staff_lookup_events.matched_user_id": "none",
+  "proctor_staff_lookup_events.outcome": "none",
+  "proctor_staff_lookup_events.query_kind": "none",
+  "proctor_staff_lookup_events.testing_center_id": "none",
   "profiles.avatar_url": "handle",
   "profiles.class_id": "none",
   "profiles.created_at": "none",
@@ -2135,6 +2176,29 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "tags.profile_id": "none",
   "tags.updated_at": "none",
   "tags.visible": "none",
+  "testing_center_staff.assigned_by": "none",
+  "testing_center_staff.created_at": "none",
+  "testing_center_staff.disabled": "none",
+  "testing_center_staff.id": "none",
+  "testing_center_staff.role": "none",
+  "testing_center_staff.testing_center_id": "none",
+  "testing_center_staff.updated_at": "none",
+  "testing_center_staff.user_id": "none",
+  "testing_centers.allow_late_check_in": "none",
+  "testing_centers.check_in_lead_minutes": "none",
+  "testing_centers.created_at": "none",
+  "testing_centers.enabled": "none",
+  "testing_centers.hid_config": "none",
+  "testing_centers.id": "none",
+  "testing_centers.locations_config": "none",
+  "testing_centers.name": "none",
+  "testing_centers.photo_idle_clear_seconds": "none",
+  "testing_centers.prairietest_base_url": "none",
+  "testing_centers.prairietest_center_id": "none",
+  "testing_centers.prairietest_token_key": "none",
+  "testing_centers.slug": "none",
+  "testing_centers.time_zone": "none",
+  "testing_centers.updated_at": "none",
   "user_privileges.class_id": "none",
   // DRAFT: new entry, review and remove this comment
   "user_privileges.class_role_id": "none",
@@ -2465,6 +2529,9 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   can_follow_up_help_request: "none",
   can_manage_survey_in_class: "none",
   can_respond_to_survey: "none",
+  cbtf_hid_config_is_valid: "none",
+  cbtf_json_is_int_between: "none",
+  cbtf_locations_config_is_valid: "none",
   channel_has_subscribers: "none",
   check_assignment_deadlines_passed: "none",
   check_assignment_release_dates: "none",
@@ -2521,12 +2588,15 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   cli_gradebook_recalc_status: "none",
   cli_gradebook_schema_apply: "none",
   cli_gradebook_schema_fingerprint: "none",
+  cli_gradebook_schema_fingerprint_internal: "none",
+  cli_gradebook_schema_resolve_dependencies: { $: "none" },
   cli_import_submission_comments_batch: "none",
   // The same result as cli_import_submission_comments_batch, which it calls. Service role only.
   cli_import_submission_comments_batch_unreleased: "none",
   cloud_workspaces_enabled: "none",
   coder_workspace_deletion_date: "none",
   complete_eligible_grading_reviews: "none",
+  consume_proctor_rate_limit: "none",
   convert_gradebook_column_missing_to_zero: "none",
   copy_groups_from_assignment: "none",
   create_all_manual_submissions_for_assignment: "none",
@@ -2631,6 +2701,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   exam_worker_link_scan_groups: "none",
   exam_worker_set_batch_status: "none",
   exam_worker_set_match_suggestion: "none",
+  // Boolean course feature flag lookup (#1422); service_role only.
+  exams_feature_enabled: "none",
   finalize_submission_early: "none",
   // void: removes the queued row, or marks the repo for re-granting when the student rejoined.
   finish_forgejo_group_repo_revocation: "none",
@@ -2662,18 +2734,12 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].class_id": "none",
     "$[*].logins": "handle",
     "$[*].owner": "none",
-    // The repo name ends in the group's name, which students choose.
     "$[*].name": "free_text",
     "$[*].template_repo": "none"
   },
   // void: clears is_github_ready on the groups' Forgejo repos so the reconciler re-grants them.
   forgejo_groups_need_grants: "none",
-  forgejo_repo_archives_due: {
-    "$[*].id": "none",
-    "$[*].class_id": "none",
-    // A student repo name ends in a Forgejo login; a group repo name in a name students choose.
-    "$[*].repository": "free_text"
-  },
+  forgejo_repo_archives_due: { "$[*].id": "none", "$[*].class_id": "none", "$[*].repository": "free_text" },
   forgejo_repo_token_revocable: "none",
   forgejo_repo_tokens_to_revoke: {
     "$[*].id": "none",
@@ -2687,7 +2753,6 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].profile_id": "none",
     "$[*].login": "handle",
     "$[*].owner": "none",
-    // The repo name ends in the student's Forgejo login.
     "$[*].name": "handle",
     "$[*].template_repo": "none"
   },
@@ -2696,7 +2761,6 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].org": "none",
     "$[*].team": "none",
     "$[*].logins": "handle",
-    // Student repo names end in a Forgejo login, and group repo names in a name students choose.
     "$[*].repositories": "free_text"
   },
   generate_anon_name: "name",
@@ -3292,6 +3356,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$.deleted_checks_report.checks[*].bare_regrade_requests[*].assignee_email": "email"
   },
   update_sis_sync_status: "none",
+  update_testing_center_desk_settings: { $table: "testing_centers" },
   upsert_assignment_leaderboard_entry: "none",
   upsert_github_deployment: "none",
   // DRAFT: new entry, review and remove this comment
@@ -3299,6 +3364,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // DRAFT: new entry, review and remove this comment
   user_class_ids_with_capability: "none",
   user_is_in_help_request: "none",
+  user_testing_center_ids: "none",
   // UNCERTAIN: detail: error or sync message; free_text assumes upstream errors can echo usernames or emails
   vacuum_health_check: {
     "$[*].check_name": "none",
@@ -3365,9 +3431,6 @@ export const EDGE_FUNCTIONS: Readonly<Record<string, JsonPathMap>> = {
   },
   enrollmentAdd: { $: "none", "$.error": "free_text" },
   enrollmentSyncCanvas: { $: "none", "$.message": "free_text", "$.error": "free_text" },
-  // UNCERTAIN: new wrapper for exam-extract-template; classify its response shape
-  // DRAFT: new entry, review and remove this comment
-  examExtractTemplate: { $: "free_text" },
   // UNCERTAIN: upstream base files are the instructor's handout code, not the student's; none assumes that
   getPrBaseFiles: { $: "none", "$.files": "none", "$.error": "free_text" },
   githubRepoConfigureWebhook: { $: "none", "$.message": "free_text", "$.error": "free_text" },
@@ -3394,6 +3457,44 @@ export const EDGE_FUNCTIONS: Readonly<Record<string, JsonPathMap>> = {
   },
   mcpTokensList: { $: "none", "$.tokens[*].name": "free_text", "$.error": "free_text" },
   mcpTokensRevoke: { $: "none", "$.message": "free_text", "$.error": "free_text" },
+  proctorCheckIn: {
+    $: "none",
+    "$.reservation.accommodations": "grade",
+    "$.reservation.time_extension_perc": "grade",
+    "$.reservation.proctor_instructions": "free_text",
+    "$.warnings": "free_text",
+    "$.message": "free_text",
+    "$.error": "free_text"
+  },
+  proctorLookupStudent: {
+    $: "none",
+    "$.card_fingerprint": "handle",
+    "$.student.nuid": "handle",
+    "$.student.email": "email",
+    "$.student.first_name": "name",
+    "$.student.last_name": "name",
+    "$.student.preferred_name": "name",
+    "$.student.display_name": "name",
+    "$.student.photo_data_url": "handle",
+    "$.candidates[*].reservation.user_uin": "handle",
+    "$.candidates[*].reservation.user_uid": "handle",
+    "$.candidates[*].reservation.user_name": "name",
+    "$.candidates[*].reservation.allowed_duration_minutes": "grade",
+    "$.candidates[*].reservation.accommodations": "grade",
+    "$.candidates[*].reservation.time_extension_perc": "grade",
+    "$.candidates[*].reservation.proctor_instructions": "free_text",
+    "$.candidates[*].verification_token": "free_text",
+    "$.warnings": "free_text",
+    "$.error": "free_text"
+  },
+  proctorStaffLookup: {
+    $: "none",
+    "$.user.name": "name",
+    "$.user.email": "email",
+    "$.user.sis_user_id": "handle",
+    "$.error": "free_text"
+  },
+  proctorUndoCheckIn: { $: "none", "$.warnings": "free_text", "$.message": "free_text", "$.error": "free_text" },
   // UNCERTAIN: Octokit repo objects; URL fields embed name/full_name and are caught by substring matching
   repositoriesForClass: {
     $: "none",

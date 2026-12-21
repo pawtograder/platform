@@ -10,6 +10,7 @@
   "/admin/notifications",
   "/admin/signup-welcome",
   "/admin/sis-sync",
+  "/admin/testing-centers",
   "/auth/accept-invitation",
   "/auth/confirm",
   "/auth/magic-link",
@@ -141,6 +142,10 @@
   "/login",
   "/oauth/consent",
   "/poll/[course_id]",
+  "/proctor",
+  "/proctor/[center_id]",
+  "/proctor/[center_id]/audit",
+  "/proctor/[center_id]/settings",
   "/sign-in",
   "/sign-out"
 ]
