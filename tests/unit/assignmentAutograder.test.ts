@@ -1,8 +1,11 @@
 import {
   assignmentHasNoAutograder,
+  assignmentSupportsStudentResubmission,
   getNoAutograderOutputGuidance,
   submissionCannotHaveAutograderResults,
-  submissionExpectsAutograder
+  submissionExpectsAutograder,
+  submissionHasGitCommit,
+  submissionHidesAutograderChrome
 } from "@/lib/assignmentAutograder";
 
 describe("assignmentHasNoAutograder", () => {
@@ -28,11 +31,17 @@ describe("assignmentHasNoAutograder", () => {
     ).toBe(true);
   });
 
-  it("returns true for no-repo, no-submission, and PR submission modes", () => {
+  it("returns true for no-repo, no-submission, PR, paper exam, and survey modes", () => {
     expect(assignmentHasNoAutograder({ has_autograder: true, repo_mode: "none" })).toBe(true);
     expect(assignmentHasNoAutograder({ has_autograder: true, repo_mode: "no_submission" })).toBe(true);
     expect(
       assignmentHasNoAutograder({ has_autograder: true, repo_mode: "template_only_staff", submission_mode: "pr" })
+    ).toBe(true);
+    expect(
+      assignmentHasNoAutograder({ has_autograder: true, repo_mode: "template_only_staff", assignment_type: "exam" })
+    ).toBe(true);
+    expect(
+      assignmentHasNoAutograder({ has_autograder: true, repo_mode: "template_only_staff", assignment_type: "survey" })
     ).toBe(true);
   });
 });
@@ -90,6 +99,113 @@ describe("submissionExpectsAutograder", () => {
         { has_autograder: true, repo_mode: "template_only_staff", submission_mode: "push" }
       )
     ).toBe(true);
+  });
+
+  it("returns false for paper exam and survey submissions even with legacy null submitted_via and run_number > 0", () => {
+    expect(
+      submissionExpectsAutograder(
+        { submitted_via: null, run_number: 1 },
+        { has_autograder: true, repo_mode: "none", assignment_type: "exam" }
+      )
+    ).toBe(false);
+    expect(
+      submissionExpectsAutograder(
+        { submitted_via: null, run_number: 1 },
+        { has_autograder: true, repo_mode: "none", assignment_type: "survey" }
+      )
+    ).toBe(false);
+  });
+});
+
+describe("submissionHasGitCommit (#1272)", () => {
+  test.each([
+    {
+      label: "paper exam with synthetic sha/repository and submitted_via=manual",
+      submission: { sha: "exam", repository: "exam-scan/42", submitted_via: "manual" },
+      assignment: { assignment_type: "exam" },
+      expected: false
+    },
+    {
+      label: "quiz with synthetic sha/repository and submitted_via=manual",
+      submission: { sha: "quiz", repository: "quiz/10/profile", submitted_via: "manual" },
+      assignment: { assignment_type: "quiz" },
+      expected: false
+    },
+    {
+      label: "survey with synthetic sha/repository and submitted_via=manual",
+      submission: { sha: "survey", repository: "survey/10/profile", submitted_via: "manual" },
+      assignment: { assignment_type: "survey" },
+      expected: false
+    },
+    {
+      label: "legacy exam submission with null submitted_via",
+      submission: { sha: "exam", repository: "exam-scan/42", submitted_via: null },
+      assignment: { assignment_type: "exam" },
+      expected: false
+    },
+    {
+      label: "upload submission",
+      submission: { sha: "upload", repository: "upload/1", submitted_via: "upload" },
+      assignment: { assignment_type: "code" },
+      expected: false
+    },
+    {
+      label: "manual stub with null sha/repository",
+      submission: { sha: null, repository: null, submitted_via: "manual" },
+      assignment: { assignment_type: "code" },
+      expected: false
+    },
+    {
+      label: "git push submission",
+      submission: { sha: "abcdef1234567", repository: "org/hw1-student", submitted_via: "git" },
+      assignment: { assignment_type: "code" },
+      expected: true
+    },
+    {
+      label: "PR submission",
+      submission: { sha: "abcdef1234567", repository: "org/hw1-student", submitted_via: "pr" },
+      assignment: { assignment_type: "code" },
+      expected: true
+    },
+    {
+      label: "legacy code submission with null submitted_via",
+      submission: { sha: "abcdef1234567", repository: "org/hw1-student", submitted_via: null },
+      assignment: { assignment_type: "code" },
+      expected: true
+    }
+  ])("$label -> $expected", ({ submission, assignment, expected }) => {
+    expect(submissionHasGitCommit(submission, assignment)).toBe(expected);
+  });
+});
+
+describe("assignmentSupportsStudentResubmission (#1272)", () => {
+  test.each([
+    { label: "paper exam", assignment: { assignment_type: "exam", repo_mode: "none" }, expected: false },
+    { label: "survey", assignment: { assignment_type: "survey", repo_mode: "none" }, expected: false },
+    {
+      label: "no_submission manual",
+      assignment: { assignment_type: "code", repo_mode: "no_submission" },
+      expected: false
+    },
+    { label: "code file upload", assignment: { assignment_type: "code", repo_mode: "none" }, expected: true },
+    {
+      label: "code repo-backed",
+      assignment: { assignment_type: "code", repo_mode: "template_only_staff" },
+      expected: true
+    },
+    { label: "quiz", assignment: { assignment_type: "quiz", repo_mode: "none" }, expected: true }
+  ])("$label -> $expected", ({ assignment, expected }) => {
+    expect(assignmentSupportsStudentResubmission(assignment)).toBe(expected);
+  });
+});
+
+describe("submissionHidesAutograderChrome (#1272)", () => {
+  it("hides empty autograder chrome for paper exams and surveys without real output", () => {
+    expect(submissionHidesAutograderChrome({ assignment_type: "exam" }, false)).toBe(true);
+    expect(submissionHidesAutograderChrome({ assignment_type: "survey" }, false)).toBe(true);
+    expect(submissionHidesAutograderChrome({ assignment_type: "quiz" }, false)).toBe(false);
+    expect(submissionHidesAutograderChrome({ assignment_type: "code" }, false)).toBe(false);
+    expect(submissionHidesAutograderChrome({ assignment_type: "exam" }, true)).toBe(false);
   });
 });
 

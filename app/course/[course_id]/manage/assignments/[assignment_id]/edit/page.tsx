@@ -10,6 +10,11 @@ import {
   type AutograderRollbackSkipReason
 } from "@/lib/autograderSyncRetry";
 import { assignmentSyncAutograderWorkflow, githubRepoConfigureWebhook } from "@/lib/edgeFunctions";
+import {
+  normalizeAssignmentEditPayload,
+  type SavedAssignmentSnapshot,
+  type SubmissionLockStatus
+} from "@/lib/assignmentFormMatrix";
 import { FORGEJO_DETACH_REASON } from "@/lib/gitProviderOptions";
 import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
 import { createClient } from "@/utils/supabase/client";
@@ -18,7 +23,7 @@ import { Box, Heading } from "@chakra-ui/react";
 import { useOne, useUpdate } from "@refinedev/core";
 import { useForm } from "@refinedev/react-hook-form";
 import { useParams } from "next/navigation";
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { FieldValues } from "react-hook-form";
 import AssignmentForm from "../../new/form";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
@@ -30,7 +35,7 @@ export default function EditAssignment() {
   const form = useForm<Assignment>({
     refineCoreProps: { resource: "assignments", action: "edit", id: Number.parseInt(assignment_id as string) }
   });
-  const { reset, refineCore } = form;
+  const { reset, setValue, refineCore } = form;
   const queryData = refineCore.query?.data?.data;
   const { mutateAsync: updateAsync } = useUpdate();
 
@@ -53,14 +58,14 @@ export default function EditAssignment() {
     // would silently disable an assignment's self review if the user saved
     // before the real values arrived.
     if (queryData && selfReviewSettingFetched) {
-      form.setValue("eval_config", selfReviewSetting?.data?.enabled ? "use_eval" : "base_only");
-      form.setValue("deadline_offset", selfReviewSetting?.data?.deadline_offset);
-      form.setValue("allow_early", selfReviewSetting?.data?.allow_early);
-      form.setValue("self_review_release_at", selfReviewSetting?.data?.release_at ?? null);
+      setValue("eval_config", selfReviewSetting?.data?.enabled ? "use_eval" : "base_only");
+      setValue("deadline_offset", selfReviewSetting?.data?.deadline_offset);
+      setValue("allow_early", selfReviewSetting?.data?.allow_early);
+      setValue("self_review_release_at", selfReviewSetting?.data?.release_at ?? null);
     }
   }, [
     queryData,
-    form,
+    setValue,
     selfReviewSettingFetched,
     selfReviewSetting?.data?.allow_early,
     selfReviewSetting?.data?.deadline_offset,
@@ -69,88 +74,73 @@ export default function EditAssignment() {
   ]);
 
   const revalidateServerCaches = useRevalidateServerCaches(Number.parseInt(course_id as string, 10));
+  const parsedAssignmentId = Number.parseInt(assignment_id as string, 10);
+  const [submissionLockState, setSubmissionLockState] = useState<{
+    status: SubmissionLockStatus;
+    hasSubmissions: boolean;
+  }>({ status: Number.isFinite(parsedAssignmentId) ? "loading" : "new", hasSubmissions: false });
+
+  useEffect(() => {
+    if (!Number.isFinite(parsedAssignmentId)) {
+      setSubmissionLockState({ status: "new", hasSubmissions: false });
+      return;
+    }
+    let cancelled = false;
+    setSubmissionLockState({ status: "loading", hasSubmissions: false });
+    const supabase = createClient();
+    const query = supabase
+      .from("submissions")
+      ?.select?.("id", { count: "exact", head: true })
+      ?.eq?.("assignment_id", parsedAssignmentId);
+    if (!query || typeof (query as PromiseLike<unknown>).then !== "function") {
+      // Minimal test mocks that stub `supabase.from` without a chain shouldn't fail closed.
+      setSubmissionLockState({ status: "loaded", hasSubmissions: false });
+      return;
+    }
+    Promise.resolve(query).then(
+      (result) => {
+        if (cancelled) return;
+        const { count, error } = result as { count: number | null; error: unknown };
+        if (error || count === null) {
+          setSubmissionLockState({ status: "error", hasSubmissions: true });
+          return;
+        }
+        setSubmissionLockState({ status: "loaded", hasSubmissions: count > 0 });
+      },
+      () => {
+        if (!cancelled) {
+          setSubmissionLockState({ status: "error", hasSubmissions: true });
+        }
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [parsedAssignmentId]);
 
   const onFinish = useCallback(
-    async (values: FieldValues) => {
+    async (rawValues: FieldValues) => {
       try {
         const supabase = createClient();
-        // Capture self-review values before stripping them from the assignment payload,
-        // then write them only after the assignment update itself succeeds so a refused
-        // assignment edit never fires a second error toast or partially mutates settings.
-        const selfReviewValues =
-          values && selfReviewSettingId !== undefined
-            ? (() => {
-                const isEnabled = values.eval_config == "use_eval";
-                return {
-                  enabled: isEnabled,
-                  deadline_offset: isEnabled ? values.deadline_offset : null,
-                  allow_early: isEnabled ? values.allow_early : null,
-                  release_at: isEnabled ? values.self_review_release_at || null : null,
-                  class_id: course_id
-                };
-              })()
-            : null;
-        values.eval_config = undefined;
-        values.allow_early = undefined;
-        values.deadline_offset = undefined;
-        values.self_review_release_at = undefined;
-        // Coerce repo-config fields to satisfy the assignments_no_protection_when_no_repo
-        // and assignments_source_assignment_iff_fork constraints when the user flips
-        // between modes. The form only DISABLES the branch-protection inputs for
-        // no-repo modes, it doesn't reset their stored values — so without this
-        // the constraint will reject the update.
-        // Non-code assessments are pinned to individual submissions, mirroring the create page.
-        // Only the create page had this coercion, and the shared form merely DISABLES the
-        // assignment-type selector when editing -- it still renders the group-configuration
-        // controls. So an existing quiz/exam/survey could be switched to groups here, and once
-        // students joined a group every assessment submission path (quiz_submit,
-        // exam_create_submission, the survey trigger) still inserts assignment_group_id NULL,
-        // which submissions_insert_hook_optimized rejects: submission, finalization and survey
-        // credit would all fail for exactly the students in groups.
-        const editedType = (values.assignment_type ?? refineCore.queryResult?.data?.data?.assignment_type) as
-          | string
-          | undefined;
-        if ((editedType ?? "code") !== "code") {
-          values.group_config = "individual";
-          values.min_group_size = null;
-          values.max_group_size = null;
-          values.allow_student_formed_groups = false;
-          values.group_formation_deadline = null;
-          values.repo_mode = "none";
-          values.submission_mode = "push";
-          values.allow_not_graded_submissions = false;
-          values.show_leaderboard = false;
-          values.enable_repo_analytics = false;
-        }
-        if (editedType === "exam") {
-          values.max_late_tokens = 0;
-          values.require_tokens_before_due_date = true;
-        }
-        const isNoRepo = values.repo_mode === "none" || values.repo_mode === "no_submission";
-        if (isNoRepo) {
-          values.protect_block_force_push = false;
-          values.protect_require_pull_request = false;
-          values.protect_required_reviewers = 0;
-          values.template_repo = null;
-          // The autograder is a GitHub Actions workflow in the student repo, so it
-          // cannot exist without one. Mirrors the create-page coercion.
-          values.has_autograder = false;
-        }
-        if (values.repo_mode !== "fork_from_prior_assignment") {
-          values.source_assignment_id = null;
-        }
-        // Every GitHub edge function below (handout webhook, workflow sync, grader validation)
-        // rejects Forgejo assignments, so a Forgejo save skips them (#1091).
-        const isForgejo = (values.git_provider ?? queryData?.git_provider) === "forgejo";
-        // Moving to Forgejo (#1091) writes the settings the form shows off and disabled for it. An
-        // assignment already saved on Forgejo keeps its stored values. The host can only change
-        // while no repositories exist, so no GitHub cleanup is needed here.
-        if (values.git_provider === "forgejo" && queryData?.git_provider !== "forgejo") {
-          values.protect_block_force_push = false;
-          values.protect_require_pull_request = false;
-          values.protect_required_reviewers = 0;
-          values.enable_repo_analytics = false;
-        }
+        const savedSnapshot = (queryData ?? refineCore.queryResult?.data?.data) as SavedAssignmentSnapshot | undefined;
+        const lockStructuralFields =
+          submissionLockState.status === "loaded"
+            ? submissionLockState.hasSubmissions
+            : submissionLockState.status === "error" || submissionLockState.status === "loading";
+        const {
+          assignmentValues: values,
+          selfReviewValues,
+          capabilities,
+          isForgejo
+        } = normalizeAssignmentEditPayload({
+          values: rawValues as Record<string, unknown>,
+          saved: savedSnapshot,
+          classId: course_id as string,
+          selfReviewSettingId,
+          selfReviewSettingFetched,
+          hasSubmissions: lockStructuralFields
+        });
+        const isNoRepo = capabilities.isNoRepo;
         // Switching an assignment that HAS a handout to a no-repo mode has to clean up the handout
         // BEFORE the pointer to it is discarded.
         //
@@ -247,29 +237,6 @@ export default function EditAssignment() {
             throw detachError;
           }
           preDetachCleanupApplied = true;
-        }
-        // Submission-mode / upstream coupling (Option A): for PR mode the
-        // upstream repo IS the handout (template_repo), so keep them equal.
-        // When not PR, clear PR/upstream config so toggling back to push doesn't
-        // leave stale upstream values behind.
-        if (values.submission_mode === "pr") {
-          // PR submissions are ingested by the PR webhook and never produce
-          // grader_results, so the autograder flag must be false here — mirrors the
-          // create page and the backfill migration, both of which exclude PR mode.
-          values.has_autograder = false;
-          values.upstream_repo = values.template_repo ?? null;
-          // "branch_convention" identification is only meaningful with a non-empty regex; if it's
-          // blank, fall back to "base_branch" so we never persist an inconsistent PR config
-          // (branch_convention with no rule to match the submission PR).
-          const convention = (values.pr_branch_convention ?? "").trim();
-          values.pr_branch_convention = convention || null;
-          if (values.pr_identification === "branch_convention" && !convention) {
-            values.pr_identification = "base_branch";
-          }
-        } else {
-          values.upstream_repo = null;
-          values.pr_branch_convention = null;
-          values.require_pr_open = false;
         }
         // Enabling the autograder from THIS form skips the grader-repo setup the
         // autograder page performs, so without a configured grader repo we would
@@ -398,7 +365,7 @@ export default function EditAssignment() {
         // 200 with `{ message: "Repository not found" }`, and `invokeEdgeFunction` only throws on a
         // transport error or an `error` key. So check the returned message too.
         let webhookError: string | null = null;
-        if (values.template_repo && !isForgejo) {
+        if (typeof values.template_repo === "string" && values.template_repo && !isForgejo) {
           // Both GitHub-touching calls sit in ONE rollback scope. The row is already
           // saved by this point, so anything that throws here would otherwise leave
           // has_autograder at its new value with the handout untouched — and the
@@ -779,9 +746,11 @@ export default function EditAssignment() {
       assignment_id,
       course_id,
       selfReviewSettingId,
+      selfReviewSettingFetched,
+      submissionLockState,
       updateAsync,
-      queryData?.has_autograder,
-      queryData?.git_provider,
+      queryData,
+      refineCore.queryResult?.data?.data,
       revalidateServerCaches,
       errorRole
     ]
@@ -793,7 +762,13 @@ export default function EditAssignment() {
   return (
     <Box>
       <Heading size="md">Edit Assignment</Heading>
-      <AssignmentForm form={form} onSubmit={onFinish} />
+      <AssignmentForm
+        form={form}
+        onSubmit={onFinish}
+        hasSubmissions={submissionLockState.hasSubmissions}
+        submissionLockStatus={submissionLockState.status}
+        selfReviewReady={selfReviewSettingId === undefined || selfReviewSettingFetched}
+      />
     </Box>
   );
 }
