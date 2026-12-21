@@ -19,10 +19,17 @@ export type StudentFacingErrorContext = {
    * was already released on the submission review (RLS issue #446).
    */
   releasedReviewGraderBlocked?: boolean;
+  /**
+   * When true with Postgres 42501, maps to copy for a student trying to save or submit a survey
+   * that has been closed.
+   */
+  surveyClosed?: boolean;
 };
 
 export const GRADING_FEEDBACK_RELEASED_GRADER_MESSAGE =
   "This grading feedback has already been released to students, so you cannot add or change marks. Ask your instructor to click Unrelease on this submission review if a change is needed; after edits, they can release again.";
+
+export const SURVEY_CLOSED_MESSAGE = "This survey is closed and no longer accepts responses.";
 
 const SELF_REVIEW_PAST_DUE_MESSAGE =
   "The self-review due date has passed, so you can no longer add or change checks. If you need more time, ask your instructor.";
@@ -55,6 +62,10 @@ export function getUserFacingErrorMessage(error: unknown, context?: StudentFacin
   // the UPDATE policy's USING clause matches 0 rows. So these contexts check it as well as 42501.
   const refusedWrite = isRefusedWriteError(error);
   const permissionDenied = refusedWrite || code === "42501";
+
+  if (permissionDenied && context?.surveyClosed) {
+    return SURVEY_CLOSED_MESSAGE;
+  }
 
   if (permissionDenied && context?.releasedReviewGraderBlocked) {
     return GRADING_FEEDBACK_RELEASED_GRADER_MESSAGE;
