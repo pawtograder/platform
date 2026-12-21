@@ -64,7 +64,12 @@ import {
   useSubmissionReviewOrGradingReview,
   useWritableSubmissionReviews
 } from "@/hooks/useSubmission";
-import { useActiveReviewAssignmentId, useActiveRubricId, useScrollToExamQuestion } from "@/hooks/useSubmissionReview";
+import {
+  useActiveReviewAssignmentId,
+  useActiveRubricId,
+  useScrollToExamQuestion,
+  useStaffSelfReviewEditLock
+} from "@/hooks/useSubmissionReview";
 import { useStableDesktop } from "@/hooks/useStableDesktop";
 import { useUserProfile } from "@/hooks/useUserProfiles";
 import { getPrBaseFiles } from "@/lib/edgeFunctions";
@@ -278,6 +283,16 @@ function ArtifactAnnotation({
   });
   const reviewAssignment = useReviewAssignment(reviewAssignmentId);
   const rubric = useRubricById(reviewAssignment?.rubric_id);
+  const submissionReviewForComment = useSubmissionReviewOrGradingReview(comment.submission_review_id ?? undefined);
+  const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(
+    submissionReviewForComment?.rubric_id ?? rubric?.id
+  );
+
+  useEffect(() => {
+    if (isLockedByStaffSelfReviewGuard) {
+      setIsEditing(false);
+    }
+  }, [isLockedByStaffSelfReviewGuard]);
 
   if (comment.submission_review_id && !rubric) {
     return <Skeleton height="100px" width="100%" />;
@@ -334,7 +349,7 @@ function ArtifactAnnotation({
             <Markdown style={RUBRIC_CHECK_DESCRIPTION_STYLE}>{rubricCheck.description}</Markdown>
           </Box>
           <Box pl={2}>
-            {isEditing ? (
+            {isEditing && !isLockedByStaffSelfReviewGuard ? (
               <MessageInput
                 textAreaRef={messageInputRef}
                 defaultSingleLine={true}
@@ -344,6 +359,10 @@ function ArtifactAnnotation({
                   setIsEditing(false);
                 }}
                 sendMessage={async (message) => {
+                  if (isLockedByStaffSelfReviewGuard) {
+                    setIsEditing(false);
+                    return;
+                  }
                   await updateComment({ id: comment.id, values: { comment: message } });
                   setIsEditing(false);
                 }}
@@ -381,6 +400,16 @@ function ArtifactComment({
   const { mutateAsync: updateComment } = useUpdate({
     resource: "submission_artifact_comments"
   });
+  const submissionReviewForComment = useSubmissionReviewOrGradingReview(comment.submission_review_id ?? undefined);
+  const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(
+    submissionReviewForComment?.rubric_id
+  );
+
+  useEffect(() => {
+    if (isLockedByStaffSelfReviewGuard) {
+      setIsEditing(false);
+    }
+  }, [isLockedByStaffSelfReviewGuard]);
   return (
     <Box key={comment.id} m={0} pb={1} w="100%">
       <HStack spaceX={0} mb={0} alignItems="flex-start" w="100%">
@@ -421,7 +450,7 @@ function ArtifactComment({
             </HStack>
           </HStack>
           <Box pl={2}>
-            {isEditing ? (
+            {isEditing && !isLockedByStaffSelfReviewGuard ? (
               <MessageInput
                 textAreaRef={messageInputRef}
                 defaultSingleLine={true}
@@ -431,6 +460,10 @@ function ArtifactComment({
                   setIsEditing(false);
                 }}
                 sendMessage={async (message) => {
+                  if (isLockedByStaffSelfReviewGuard) {
+                    setIsEditing(false);
+                    return;
+                  }
                   await updateComment({ id: comment.id, values: { comment: message } });
                   setIsEditing(false);
                 }}
@@ -1439,6 +1472,7 @@ export default function FilesView() {
 
   const { activeRubricId } = useActiveRubricId();
   const writableSubmissionReviews = useWritableSubmissionReviews(activeRubricId);
+  const { isLocked: isActiveRubricSelfReviewLocked } = useStaffSelfReviewEditLock(activeRubricId);
 
   const activeReviewAssignmentId = useActiveReviewAssignmentId();
   const reviewAssignment = useReviewAssignment(activeReviewAssignmentId);
@@ -1449,7 +1483,9 @@ export default function FilesView() {
 
   const activeSubmissionReviewIdToUse = activeReviewAssignmentId
     ? (reviewAssignment?.submission_review_id ?? currentSubmissionReviewRecordId)
-    : writableSubmissionReviews?.[0]?.id;
+    : isActiveRubricSelfReviewLocked
+      ? undefined
+      : writableSubmissionReviews?.[0]?.id;
 
   const [selectedFileId, setSelectedFileId] = useState<number | null>(null);
   const [selectedArtifactId, setSelectedArtifactId] = useState<number | null>(null);
@@ -2018,6 +2054,13 @@ export default function FilesView() {
       alignItems="stretch"
       overflowX="auto"
       flexShrink={0}
+      // `aria-label` needs a role that supports naming — on a bare div it is
+      // prohibited, and axe cannot tell whether AT will expose it (#909, 4.1.2).
+      // `group` rather than `tablist`: these look like editor tabs but the
+      // children are click-only Flexes with no `tab` role, no tabpanel wiring
+      // and no arrow-key handling, so claiming tablist would promise a keyboard
+      // model that is not there.
+      role="group"
       aria-label="Open files"
     >
       {openFiles.map((f) => {
@@ -2065,13 +2108,24 @@ export default function FilesView() {
 
   const fileNavigator = (
     <Box
+      // Same 4.1.2 problem as the tab strip: a named div with no role. `region`
+      // fits here — it is a distinct, focusable pane of the page holding the
+      // file tree and artifact picker, and the name it already carries is what
+      // a region needs. Keeping the name matters beyond AT: file-tree-navigation
+      // and grading-quick-apply-palette both find this pane by `getByLabel`.
+      role="region"
       aria-label="File navigator"
       tabIndex={0}
       h="100%"
       display="flex"
       flexDirection="column"
       minH={0}
+      // `outline="none"` plus `tabIndex={0}` is a tab stop with no visible focus
+      // indicator (WCAG 2.4.7). Naming it as a region makes it a destination, so
+      // restore the ring for keyboard focus only — `:focus-visible` keeps the
+      // mouse-click case unchanged.
       outline="none"
+      _focusVisible={{ outline: "2px solid", outlineColor: "blue.500", outlineOffset: "-2px" }}
       data-file-navigator=""
     >
       <Box flex="1" minH={0} display="flex">

@@ -113,10 +113,10 @@ export function templateExtractGroupCount(pageCount: number): number {
 type PageGroup = { firstPage: number; lastPage: number };
 
 /**
- * Auto-extract failed for some of the template's pages, so nothing is imported. exam-extract-template
- * shows the message to the instructor as is, so it says which pages and what to do. Like
- * ProviderTransientError's, it never carries response or transport text; the failure itself is
- * kept as the cause.
+ * Auto-extract failed for some of the template's pages, so nothing is imported. The worker stores
+ * the message on exam_template_extraction_jobs.error and the editor shows it to the instructor as
+ * is, so it says which pages and what to do. Like ProviderTransientError's, it never carries
+ * response or transport text; the failure itself is kept as the cause.
  */
 export class TemplateExtractError extends Error {
   constructor(
