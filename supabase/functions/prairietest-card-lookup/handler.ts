@@ -5,17 +5,22 @@
  *
  *   POST /functions/v1/prairietest-card-lookup
  *   Authorization: Bearer ptc_<40 hex>
- *   { "card_data": "<string as captured by the reader>" }
- *   -> 200 { "uid": "<institutional email>", "uin": "<NUID>" | null, "name": "<display name>" | null }
+ *   { "card_data": "<string as captured by the reader>", "include_photo"?: boolean }
+ *   -> 200 { "uid": "<institutional email>", "uin": "<NUID>" | null, "name": "<display name>" | null,
+ *            "photo"?: { "mime_type": "image/png" | ..., "base64": "<raw base64>" } | null }
  *
  * Order of checks: method, token format, token (by SHA-256 hash), caller address, center enabled,
- * per-token rate limit, body, card data (the center's hid_config), Khoury Admin. An unknown,
- * revoked, wrong-address or disabled-center token all get the same 401.
+ * per-token rate limit, body, photo permission, card data (the center's hid_config), Khoury Admin.
+ * An unknown, revoked, wrong-address or disabled-center token all get the same 401.
+ *
+ * `photo` is in the response only when the caller sent `"include_photo": true`, which needs a token
+ * created with `allow_photo` (otherwise 403 `photo_not_permitted`, before any lookup).
  *
  * Every call made with a known, unrevoked token writes one `testing_center_api_lookup_events` row.
  * Student details are released only after that row is written; if the write fails the answer is
  * 503. Card data is used for the Khoury call and the fingerprint, then dropped: it is never logged,
- * stored, or sent to Sentry. The photo Khoury returns is never sent back.
+ * stored, or sent to Sentry. Photo bytes are likewise never logged, audited or reported: the audit
+ * row records only whether a photo was returned (`photo_returned`).
  *
  * All dependencies are injected (`CardLookupDeps`) so the handler is unit tested without a database
  * or Khoury Admin; `index.ts` wires the real ones.
@@ -47,6 +52,8 @@ export type TokenCheck = {
   ip_allowed: boolean;
   center_enabled: boolean;
   hid_config: unknown;
+  /** The token may ask for the student's photo. */
+  allow_photo: boolean;
 };
 
 export type LookupEventRow = {
@@ -58,6 +65,8 @@ export type LookupEventRow = {
   student_sis_user_id: number | null;
   student_uid: string | null;
   request_ip: string | null;
+  /** True when the response carried the student's photo. Never the photo itself. */
+  photo_returned: boolean;
 };
 
 export type CardLookupDeps = {
@@ -75,11 +84,21 @@ export type CardLookupDeps = {
   report(event: string, tags?: Record<string, string>, level?: "warning" | "error"): void;
 };
 
-export type CardLookupSuccess = { uid: string; uin: string | null; name: string | null };
+/** The photo as returned to the caller: raw base64, no `data:` prefix. */
+export type CardLookupPhoto = { mime_type: string; base64: string };
+
+export type CardLookupSuccess = {
+  uid: string;
+  uin: string | null;
+  name: string | null;
+  /** Present only when the request asked for it (`include_photo: true`). */
+  photo?: CardLookupPhoto | null;
+};
 
 export type CardLookupErrorCode =
   | "bad_request"
   | "unauthorized"
+  | "photo_not_permitted"
   | "method_not_allowed"
   | "card_not_found"
   | "card_not_active"
@@ -194,7 +213,8 @@ export async function handleCardLookup(req: Request, deps: CardLookupDeps): Prom
   const audit = (
     outcome: LookupEventRow["outcome"],
     outcome_code: string,
-    student: { uid: string | null; uin: string | null } = { uid: null, uin: null }
+    student: { uid: string | null; uin: string | null } = { uid: null, uin: null },
+    photo_returned = false
   ) =>
     deps.insertEvent({
       testing_center_id: tokenCheck.testing_center_id,
@@ -204,7 +224,8 @@ export async function handleCardLookup(req: Request, deps: CardLookupDeps): Prom
       card_fingerprint,
       student_sis_user_id: sisUserId(student.uin),
       student_uid: student.uid && student.uid.length <= 320 ? student.uid : null,
-      request_ip: ip
+      request_ip: ip,
+      photo_returned
     });
 
   // 2. Caller address and center state: audited, but answered exactly like an unknown token.
@@ -235,8 +256,11 @@ export async function handleCardLookup(req: Request, deps: CardLookupDeps): Prom
 
   // 4. The body.
   let raw: unknown;
+  let includePhotoRaw: unknown;
   try {
-    raw = (await readBoundedJsonBody(req, MAX_BODY_BYTES)).card_data;
+    const parsed = await readBoundedJsonBody(req, MAX_BODY_BYTES);
+    raw = parsed.card_data;
+    includePhotoRaw = parsed.include_photo;
   } catch (e) {
     if (!(e instanceof BoundedJsonError)) throw e;
     await audit("rejected", "bad_request");
@@ -245,6 +269,21 @@ export async function handleCardLookup(req: Request, deps: CardLookupDeps): Prom
   if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_CARD_DATA_LENGTH) {
     await audit("rejected", "bad_request");
     return fail(400, "bad_request", `card_data must be a string of 1 to ${MAX_CARD_DATA_LENGTH} characters.`);
+  }
+  if (includePhotoRaw !== undefined && typeof includePhotoRaw !== "boolean") {
+    await audit("rejected", "bad_request");
+    return fail(400, "bad_request", "include_photo must be true or false when present.");
+  }
+  const includePhoto = includePhotoRaw === true;
+
+  // 4b. Photo permission: refused before the card data is used or Khoury is called.
+  if (includePhoto && check.allow_photo !== true) {
+    await audit("rejected", "photo_not_permitted");
+    return fail(
+      403,
+      "photo_not_permitted",
+      "This API token is not allowed to request student photos. Ask the testing center admin for a token with photo access, or omit include_photo."
+    );
   }
 
   // 5. Normalize with the center's card-reader settings, as the proctor desk does.
@@ -305,8 +344,11 @@ export async function handleCardLookup(req: Request, deps: CardLookupDeps): Prom
   }
 
   // 7. Released only once the audit row is written.
-  if (!(await audit("success", "found", { uid, uin }))) return auditUnavailable();
+  const photo: CardLookupPhoto | null =
+    includePhoto && student.photo ? { mime_type: student.photo.content_type, base64: student.photo.base64 } : null;
+  if (!(await audit("success", "found", { uid, uin }, photo !== null))) return auditUnavailable();
   const body: CardLookupSuccess = { uid, uin, name: displayName(student) };
+  if (includePhoto) body.photo = photo;
   return json(200, body);
 
   function auditUnavailable() {

@@ -184,7 +184,7 @@ export const RPC_OVERRIDES: Record<string, Override> = {
   revoke_testing_center_api_token: { kind: "none", note: "boolean" },
   authenticate_testing_center_api_token: {
     kind: { $: "none" },
-    note: "service role only: token id, center id, address and center checks, hid_config"
+    note: "service role only: token id, center id, address and center checks, hid_config, allow_photo"
   }
 };
 

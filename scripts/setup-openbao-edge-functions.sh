@@ -53,13 +53,19 @@
 #                                        edgeFunctionsBundles.)
 #   apps/pawtograder/canvas-<env>        CANVAS_API_KEY, CANVAS_API_URL
 #   apps/pawtograder/sis-<env>           SIS_API_URL, SIS_AUTH_TOKEN, KHOURY_CARD_PROVIDER,
-#                                        KHOURY_CARD_API_URL, KHOURY_CARD_AUTH_TOKEN
-#                                        (KHOURY_CARD_PROVIDER is "http" or "fake" and is
+#                                        KHOURY_CARD_API_URL, KHOURY_CARD_AUTH_TOKEN,
+#                                        KHOURY_CARD_ALLOW_STATIC, KHOURY_CARD_STATIC_CARDS
+#                                        (KHOURY_CARD_PROVIDER is "http", "fake" or "static" and is
 #                                        REQUIRED where the CBTF check-in desk is used: the
 #                                        card lookup fails closed when it is unset. "http"
 #                                        calls Khoury Admin's /card-lookup/ and
 #                                        /student-lookup/ with SIS_API_URL and SIS_AUTH_TOKEN
-#                                        unless the KHOURY_CARD_* overrides are set. See
+#                                        unless the KHOURY_CARD_* overrides are set.
+#                                        "static" answers from the JSON card list in
+#                                        KHOURY_CARD_STATIC_CARDS (optional; staging
+#                                        integration tests only), needs
+#                                        KHOURY_CARD_ALLOW_STATIC=true, and is refused when
+#                                        global.environment is production. See
 #                                        docs/operations/cbtf-proctoring.md.)
 #   apps/pawtograder/prairietest-<env>   PRAIRIETEST_PROVIDER, PRAIRIETEST_API_BASE_URL,
 #                                        PRAIRIETEST_API_TOKEN, PRAIRIETEST_ALLOWED_HOSTS
@@ -142,8 +148,10 @@ declare -A BUNDLE_KEYS=(
   [exam-vision]="EXAM_VISION_PROVIDER GOOGLE_API_KEY EXAM_OCR_API_KEY EXAM_GEMINI_MODEL EXAM_OCR_RPM EXAM_GEMINI_RPM"
   [canvas]="CANVAS_API_KEY CANVAS_API_URL"
   # Khoury Admin. KHOURY_CARD_* serve the CBTF check-in desk's card and student lookups;
-  # KHOURY_CARD_PROVIDER ("http" | "fake") is required there and fails closed when unset.
-  [sis]="SIS_API_URL SIS_AUTH_TOKEN KHOURY_CARD_PROVIDER KHOURY_CARD_API_URL KHOURY_CARD_AUTH_TOKEN"
+  # KHOURY_CARD_PROVIDER ("http" | "fake" | "static") is required there and fails closed when unset.
+  # KHOURY_CARD_ALLOW_STATIC and KHOURY_CARD_STATIC_CARDS are optional: they serve a fixed list of
+  # test cards on staging (never production) until the real card API exists.
+  [sis]="SIS_API_URL SIS_AUTH_TOKEN KHOURY_CARD_PROVIDER KHOURY_CARD_API_URL KHOURY_CARD_AUTH_TOKEN KHOURY_CARD_ALLOW_STATIC KHOURY_CARD_STATIC_CARDS"
   # PrairieTest check-in API for the CBTF desk. PRAIRIETEST_PROVIDER ("http" | "fake") fails
   # closed when unset.
   [prairietest]="PRAIRIETEST_PROVIDER PRAIRIETEST_API_BASE_URL PRAIRIETEST_API_TOKEN PRAIRIETEST_ALLOWED_HOSTS"
