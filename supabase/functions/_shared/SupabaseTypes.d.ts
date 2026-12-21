@@ -12074,6 +12074,124 @@ export type Database = {
           }
         ];
       };
+      testing_center_api_lookup_events: {
+        Row: {
+          card_fingerprint: Pii<"handle", string> | null;
+          created_at: string;
+          id: number;
+          outcome: string;
+          outcome_code: string;
+          request_ip: Pii<"handle", unknown>;
+          student_sis_user_id: Pii<"handle", number> | null;
+          student_uid: Pii<"handle", string> | null;
+          testing_center_id: number;
+          token_id: string;
+        };
+        Insert: {
+          card_fingerprint?: string | null;
+          created_at?: string;
+          id?: number;
+          outcome: string;
+          outcome_code: string;
+          request_ip?: unknown;
+          student_sis_user_id?: number | null;
+          student_uid?: string | null;
+          testing_center_id: number;
+          token_id: string;
+        };
+        Update: {
+          card_fingerprint?: string | null;
+          created_at?: string;
+          id?: number;
+          outcome?: string;
+          outcome_code?: string;
+          request_ip?: unknown;
+          student_sis_user_id?: number | null;
+          student_uid?: string | null;
+          testing_center_id?: number;
+          token_id?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "testing_center_api_lookup_events_testing_center_id_fkey";
+            columns: ["testing_center_id"];
+            isOneToOne: false;
+            referencedRelation: "testing_centers";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "testing_center_api_lookup_events_token_id_fkey";
+            columns: ["token_id"];
+            isOneToOne: false;
+            referencedRelation: "testing_center_api_tokens";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
+      testing_center_api_tokens: {
+        Row: {
+          allowed_cidrs: unknown[] | null;
+          created_at: string;
+          created_by: string | null;
+          id: string;
+          label: Pii<"free_text", string>;
+          last_used_at: string | null;
+          revoked_at: string | null;
+          revoked_by: string | null;
+          testing_center_id: number;
+          token_hash: string;
+          token_prefix: string;
+        };
+        Insert: {
+          allowed_cidrs?: unknown[] | null;
+          created_at?: string;
+          created_by?: string | null;
+          id?: string;
+          label: string;
+          last_used_at?: string | null;
+          revoked_at?: string | null;
+          revoked_by?: string | null;
+          testing_center_id: number;
+          token_hash: string;
+          token_prefix: string;
+        };
+        Update: {
+          allowed_cidrs?: unknown[] | null;
+          created_at?: string;
+          created_by?: string | null;
+          id?: string;
+          label?: string;
+          last_used_at?: string | null;
+          revoked_at?: string | null;
+          revoked_by?: string | null;
+          testing_center_id?: number;
+          token_hash?: string;
+          token_prefix?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "testing_center_api_tokens_created_by_fkey";
+            columns: ["created_by"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          },
+          {
+            foreignKeyName: "testing_center_api_tokens_revoked_by_fkey";
+            columns: ["revoked_by"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          },
+          {
+            foreignKeyName: "testing_center_api_tokens_testing_center_id_fkey";
+            columns: ["testing_center_id"];
+            isOneToOne: false;
+            referencedRelation: "testing_centers";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
       testing_center_staff: {
         Row: {
           assigned_by: string | null;
@@ -14007,6 +14125,16 @@ export type Database = {
         Returns: undefined;
       };
       audit_maintain_partitions: { Args: never; Returns: undefined };
+      authenticate_testing_center_api_token: {
+        Args: { p_request_ip?: string; p_token_hash: string };
+        Returns: {
+          center_enabled: boolean;
+          hid_config: Json;
+          ip_allowed: boolean;
+          testing_center_id: number;
+          token_id: string;
+        }[];
+      };
       authorize_for_admin: { Args: { p_user_id?: string }; Returns: boolean };
       authorize_for_private_discussion_thread: {
         Args: { p_root: number };
@@ -14632,6 +14760,14 @@ export type Database = {
           p_track_engagement?: boolean;
         };
         Returns: number;
+      };
+      create_testing_center_api_token: {
+        Args: {
+          p_allowed_cidrs?: unknown[];
+          p_label: string;
+          p_testing_center_id: number;
+        };
+        Returns: Json;
       };
       create_user_role_for_existing_user: {
         Args: {
@@ -16454,6 +16590,10 @@ export type Database = {
       retry_repository_creation: {
         Args: { p_repository_id: number };
         Returns: number;
+      };
+      revoke_testing_center_api_token: {
+        Args: { p_token_id: string };
+        Returns: boolean;
       };
       rubric_check_options_non_negative: {
         Args: { p_data: Json };
