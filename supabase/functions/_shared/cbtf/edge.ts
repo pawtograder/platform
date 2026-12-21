@@ -59,8 +59,15 @@ export function actorSnapshot(actor: ProctorActor) {
   };
 }
 
-/** Per-proctor limits, per `RATE_LIMIT_WINDOW_SECONDS`. */
-export type ProctorRateLimitEndpoint = "proctor_lookup_card" | "proctor_lookup_manual" | "proctor_staff_lookup";
+/**
+ * Per-proctor limits, per `RATE_LIMIT_WINDOW_SECONDS`. `prairietest_card_lookup` is per API token:
+ * prairietest-card-lookup passes the token id as the actor.
+ */
+export type ProctorRateLimitEndpoint =
+  | "proctor_lookup_card"
+  | "proctor_lookup_manual"
+  | "proctor_staff_lookup"
+  | "prairietest_card_lookup";
 
 /** A positive integer from `envName`, else `fallback` (an unset, blank or invalid value is ignored). */
 export function rateLimitFromEnv(envName: string, fallback: number): number {

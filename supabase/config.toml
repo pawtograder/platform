@@ -887,3 +887,10 @@ entrypoint = "./functions/proctor-undo-check-in/index.ts"
 enabled = true
 verify_jwt = false
 entrypoint = "./functions/proctor-staff-lookup/index.ts"
+
+# PrairieTest card-lookup API (docs/cbtf-proctoring/prairietest-card-lookup-api.md). PrairieTest
+# calls it with a testing-center API token, not a Supabase JWT; the function checks the token.
+[functions.prairietest-card-lookup]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/prairietest-card-lookup/index.ts"
