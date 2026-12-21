@@ -21,6 +21,7 @@ import * as mathjs from "mathjs";
 import { minimatch } from "minimatch";
 
 import { evaluateForStudent, formatValueForOverlay, type IntermediateValue } from "@/lib/gradebookExpressionTester";
+import { extractAndValidateExpressionDependencies } from "@/lib/gradebookExpressionDependencies";
 import type { GradebookColumnStudent } from "@/utils/supabase/DatabaseTypes";
 
 type ColumnSpec = {
@@ -960,6 +961,575 @@ GOOD = T * 2`;
       if (lines[1].kind === "error") {
         expect(lines[1].display).toMatch(/Sum.*non-array/i);
       }
+    });
+  });
+
+  describe("H-5 & #841: single-column gradebook_columns, sum(single), non-scalar rejection, and expressionPrefix", () => {
+    const controller = createFakeController({
+      columns: [
+        { id: 1, slug: "qa-quiz-1", name: "Quiz 1", max_score: 20 },
+        { id: 2, slug: "qa-quiz-3", name: "Quiz 3", max_score: 20 }
+      ],
+      entries: {
+        s1: {
+          "qa-quiz-1": { score: 15 },
+          "qa-quiz-3": { score: 17.75 }
+        },
+        s2: {
+          "qa-quiz-1": { score: 10 },
+          "qa-quiz-3": { score: null, is_missing: true }
+        }
+      }
+    });
+
+    test("bare gradebook_columns('qa-quiz-3') evaluates to numeric score 17.75 while keeping column-slug line overlay", () => {
+      const r = runExpression(controller, 'gradebook_columns("qa-quiz-3")', "s1");
+      expect(r.isValid).toBe(true);
+      expect(r.evaluation?.error).toBeNull();
+      expect(r.evaluation?.rawResult).toBe(17.75);
+      expect(r.evaluation?.result).toBe("17.75");
+      expect(r.evaluation?.lineResults[0]).toMatchObject({
+        kind: "value",
+        display: "qa-quiz-3=17.75/20"
+      });
+    });
+
+    test("bare gradebook_columns('qa-quiz-3') returns null and reports missing dependency when score is missing", () => {
+      const r = runExpression(controller, 'gradebook_columns("qa-quiz-3")', "s2");
+      expect(r.isValid).toBe(true);
+      expect(r.evaluation?.error).toBeNull();
+      expect(r.evaluation?.rawResult).toBeNull();
+      expect(r.evaluation?.result).toBe("null");
+      expect(r.evaluation?.incompleteValues?.missing?.gradebook_columns).toContain("qa-quiz-3");
+    });
+
+    test("sum(gradebook_columns('qa-quiz-3')) evaluates cleanly without throwing non-array error", () => {
+      const r1 = runExpression(controller, 'sum(gradebook_columns("qa-quiz-3"))', "s1");
+      expect(r1.isValid).toBe(true);
+      expect(r1.evaluation?.error).toBeNull();
+      expect(r1.evaluation?.rawResult).toBe(17.75);
+      expect(r1.evaluation?.result).toBe("17.75");
+
+      const r2 = runExpression(controller, 'sum(gradebook_columns("qa-quiz-3"))', "s2");
+      expect(r2.isValid).toBe(true);
+      expect(r2.evaluation?.error).toBeNull();
+      expect(r2.evaluation?.rawResult).toBe(0);
+      expect(r2.evaluation?.incompleteValues?.missing?.gradebook_columns).toContain("qa-quiz-3");
+    });
+
+    test("mean and countif accept a single gradebook_columns('slug')", () => {
+      const m = runExpression(controller, 'mean(gradebook_columns("qa-quiz-3"))', "s1");
+      expect(m.isValid).toBe(true);
+      expect(m.evaluation?.error).toBeNull();
+      expect(Number(m.evaluation?.rawResult)).toBeCloseTo(88.75, 5);
+
+      const c = runExpression(controller, 'countif(gradebook_columns("qa-quiz-3"), f(x) = x.score > 10)', "s1");
+      expect(c.isValid).toBe(true);
+      expect(c.evaluation?.error).toBeNull();
+      expect(c.evaluation?.rawResult).toBe(1);
+    });
+
+    test("bare multi-column glob gradebook_columns('qa-quiz-*') is rejected as a non-scalar list", () => {
+      const r = runExpression(controller, 'gradebook_columns("qa-quiz-*")', "s1");
+      expect(r.isValid).toBe(false);
+      expect(r.evaluation?.error).toMatch(/list of values/i);
+    });
+
+    test("string result expression is rejected as non-numeric", () => {
+      const r = runExpression(controller, '"Pass"', "s1");
+      expect(r.isValid).toBe(false);
+      expect(r.evaluation?.error).toMatch(/numeric score/i);
+    });
+
+    test("expressionPrefix helper functions are visible during score expression evaluation", () => {
+      const r = evaluateForStudent({
+        math: mathjs,
+        gradebookController: controller as unknown as Parameters<typeof evaluateForStudent>[0]["gradebookController"],
+        expression: 'boost(gradebook_columns("qa-quiz-3").score)',
+        studentId: "s1",
+        editingColumnId: null,
+        captureIntermediates: false,
+        expressionPrefix: "boost(x) = x + 2.25"
+      });
+      expect(r.isValid).toBe(true);
+      expect(r.evaluation?.error).toBeNull();
+      expect(r.evaluation?.rawResult).toBe(20);
+    });
+
+    test("broken expressionPrefix surfaces a prefix error instead of silently using partial scope", () => {
+      const r = evaluateForStudent({
+        math: mathjs,
+        gradebookController: controller as unknown as Parameters<typeof evaluateForStudent>[0]["gradebookController"],
+        expression: "boost(10)",
+        studentId: "s1",
+        editingColumnId: null,
+        captureIntermediates: false,
+        expressionPrefix: "boost(x) = x + 2\nunknownPrefixFn()"
+      });
+      expect(r.isValid).toBe(false);
+      expect(r.evaluation?.error).toMatch(/expression prefix error/i);
+    });
+
+    test("assignments('quiz-*') glob uses student's earned column scores when available and validates cleanly", () => {
+      const assignController = createFakeController({
+        columns: [
+          {
+            id: 101,
+            slug: "assignment-quiz-1",
+            name: "Quiz 1",
+            max_score: 10,
+            score_expression: 'assignments("quiz-1")',
+            dependencies: { assignments: [1] }
+          },
+          {
+            id: 102,
+            slug: "assignment-quiz-2",
+            name: "Quiz 2",
+            max_score: 15,
+            score_expression: "assignments('quiz-2')",
+            dependencies: { assignments: [2] }
+          }
+        ],
+        assignments: [
+          { id: 1, slug: "quiz-1", total_points: 10 },
+          { id: 2, slug: "quiz-2", total_points: 15 }
+        ],
+        entries: {
+          s1: {
+            "assignment-quiz-1": { score: 8 },
+            "assignment-quiz-2": { score: 4 }
+          }
+        }
+      });
+      // Student earned 8 + 4 = 12 (not total_points 10 + 15 = 25).
+      const earned = runExpression(assignController, 'sum(assignments("quiz-*"))', "s1");
+      expect(earned.isValid).toBe(true);
+      expect(earned.evaluation?.error).toBeNull();
+      expect(earned.evaluation?.rawResult).toBe(12);
+
+      // Falls back to total_points when no student entry exists yet.
+      const fallback = runExpression(assignController, 'sum(assignments("quiz-*"))', "s_new");
+      expect(fallback.isValid).toBe(true);
+      expect(fallback.evaluation?.error).toBeNull();
+      expect(fallback.evaluation?.rawResult).toBe(25);
+
+      const bareGlob = runExpression(assignController, 'assignments("quiz-*")', "s1");
+      expect(bareGlob.isValid).toBe(false);
+      expect(bareGlob.evaluation?.error).toMatch(/list of values/i);
+    });
+
+    test("retains the last visible expressionPrefix value when every user statement is semicolon-suppressed", () => {
+      const r = evaluateForStudent({
+        math: mathjs,
+        gradebookController: controller as unknown as Parameters<typeof evaluateForStudent>[0]["gradebookController"],
+        expression: "42;",
+        studentId: "s1",
+        editingColumnId: null,
+        captureIntermediates: false,
+        expressionPrefix: "factor = 2"
+      });
+      expect(r.isValid).toBe(true);
+      expect(r.evaluation?.error).toBeNull();
+      expect(r.evaluation?.rawResult).toBe(2);
+    });
+
+    test("final score validation uses the last visible mathjs statement (ignoring trailing semicolon-suppressed lines)", () => {
+      const ok = runExpression(controller, "42\nx = [1, 2];", "s1");
+      expect(ok.isValid).toBe(true);
+      expect(ok.evaluation?.error).toBeNull();
+      expect(ok.evaluation?.rawResult).toBe(42);
+      expect(ok.evaluation?.result).toBe("42");
+
+      const bad = runExpression(controller, 'gradebook_columns("qa-quiz-*")\nx = 1;', "s1");
+      expect(bad.isValid).toBe(false);
+      expect(bad.evaluation?.error).toMatch(/list of values/i);
+      expect(bad.evaluation?.lineResults[0].kind).toBe("error");
+    });
+
+    describe("expressionPrefix context injection (matches server instrumentScoreExpression)", () => {
+      const prefixController = createFakeController({
+        columns: [
+          { id: 1, slug: "hw-1", name: "HW 1", max_score: 100 },
+          { id: 2, slug: "hw-2", name: "HW 2", max_score: 100 },
+          { id: 3, slug: "hw-3", name: "HW 3", max_score: 100 },
+          {
+            id: 4,
+            slug: "assignment-lab-1",
+            name: "Lab 1",
+            max_score: 50,
+            score_expression: 'assignments("lab-1")',
+            dependencies: { assignments: [10] }
+          },
+          {
+            id: 5,
+            slug: "assignment-lab-2",
+            name: "Lab 2",
+            max_score: 50,
+            score_expression: 'assignments("lab-2")',
+            dependencies: { assignments: [11] }
+          }
+        ],
+        assignments: [
+          { id: 10, slug: "lab-1", total_points: 50 },
+          { id: 11, slug: "lab-2", total_points: 50 }
+        ],
+        entries: {
+          alice: {
+            "hw-1": { score: 100 },
+            "hw-2": { score: 40 },
+            "hw-3": { score: 80 },
+            "assignment-lab-1": { score: 45 },
+            "assignment-lab-2": { score: 35 }
+          }
+        }
+      });
+
+      const evalWithPrefix = (expression: string, expressionPrefix: string, captureIntermediates = false) =>
+        evaluateForStudent({
+          math: mathjs,
+          gradebookController: prefixController as unknown as Parameters<
+            typeof evaluateForStudent
+          >[0]["gradebookController"],
+          expression,
+          studentId: "alice",
+          editingColumnId: null,
+          captureIntermediates,
+          expressionPrefix
+        });
+
+      test("prefix helper calling drop_lowest + mean evaluates cleanly (hw_avg)", () => {
+        // Drops hw-2 (40), averages hw-1 (100) and hw-3 (80) -> 90.
+        const r = evalWithPrefix('hw_avg(gradebook_columns("hw-*"))', "hw_avg(c) = mean(drop_lowest(c, 1))", true);
+        expect(r.isValid).toBe(true);
+        expect(r.evaluation?.error).toBeNull();
+        expect(Number(r.evaluation?.rawResult)).toBeCloseTo(90, 5);
+        expect(r.evaluation?.result).toBe("90");
+      });
+
+      test("prefix helper calling countif evaluates cleanly", () => {
+        const r = evalWithPrefix(
+          'passing_count(gradebook_columns("hw-*"))',
+          "passing_count(c) = countif(c, f(x) = x.score >= 80)"
+        );
+        expect(r.isValid).toBe(true);
+        expect(r.evaluation?.error).toBeNull();
+        expect(r.evaluation?.rawResult).toBe(2);
+      });
+
+      test("prefix helpers calling mean and sum directly evaluate to numeric scores instead of null", () => {
+        const meanRes = evalWithPrefix('avg_cols(gradebook_columns("hw-*"))', "avg_cols(c) = mean(c)");
+        expect(meanRes.isValid).toBe(true);
+        expect(meanRes.evaluation?.error).toBeNull();
+        expect(Number(meanRes.evaluation?.rawResult)).toBeCloseTo((100 + 40 + 80) / 3, 5);
+
+        const sumRes = evalWithPrefix('sum_cols(gradebook_columns("hw-*"))', "sum_cols(c) = sum(c)");
+        expect(sumRes.isValid).toBe(true);
+        expect(sumRes.evaluation?.error).toBeNull();
+        expect(sumRes.evaluation?.rawResult).toBe(220);
+      });
+
+      test("prefix calling gradebook_columns and assignments works directly and does not break other columns", () => {
+        const prefix = [
+          'hw_dropped() = mean(drop_lowest(gradebook_columns("hw-*"), 1))',
+          'lab_total() = sum(assignments("lab-*"))'
+        ].join("\n");
+
+        const hw = evalWithPrefix("hw_dropped()", prefix);
+        expect(hw.isValid).toBe(true);
+        expect(hw.evaluation?.error).toBeNull();
+        expect(Number(hw.evaluation?.rawResult)).toBeCloseTo(90, 5);
+
+        const labs = evalWithPrefix("lab_total()", prefix);
+        expect(labs.isValid).toBe(true);
+        expect(labs.evaluation?.error).toBeNull();
+        expect(labs.evaluation?.rawResult).toBe(80);
+
+        // An unrelated column in the same gradebook must still evaluate cleanly.
+        const unrelated = evalWithPrefix('gradebook_columns("hw-1")', prefix);
+        expect(unrelated.isValid).toBe(true);
+        expect(unrelated.evaluation?.error).toBeNull();
+        expect(unrelated.evaluation?.rawResult).toBe(100);
+      });
+
+      test("prefix helper calling case_when evaluates cleanly", () => {
+        const prefix = "tier(s) = case_when([largerEq(s, 85), 4; largerEq(s, 70), 3; true, 0])";
+        const r = evalWithPrefix('tier(mean(drop_lowest(gradebook_columns("hw-*"), 1)))', prefix);
+        expect(r.isValid).toBe(true);
+        expect(r.evaluation?.error).toBeNull();
+        expect(r.evaluation?.rawResult).toBe(4);
+      });
+
+      test("prefix syntax error reports a prefix error without blaming expression lines", () => {
+        const r = evalWithPrefix('gradebook_columns("hw-1")', "broken_helper(c = mean(c");
+        expect(r.isValid).toBe(false);
+        expect(r.evaluation?.error).toMatch(/expression prefix error/i);
+        expect(r.evaluation?.lineResults[0].kind).toBe("continuation");
+      });
+
+      test("empty or comment-only expressionPrefix does not interfere with evaluation", () => {
+        const emptyRes = evalWithPrefix('gradebook_columns("hw-1")', "   \n  ");
+        expect(emptyRes.isValid).toBe(true);
+        expect(emptyRes.evaluation?.error).toBeNull();
+        expect(emptyRes.evaluation?.rawResult).toBe(100);
+
+        const commentRes = evalWithPrefix('gradebook_columns("hw-1")', "# course helpers");
+        expect(commentRes.isValid).toBe(true);
+        expect(commentRes.evaluation?.error).toBeNull();
+        expect(commentRes.evaluation?.rawResult).toBe(100);
+      });
+
+      test("assignments() respects review round argument and does not substitute grading-review scores for self-review", () => {
+        const roundController = createFakeController({
+          columns: [
+            {
+              id: 201,
+              slug: "assignment-lab-1",
+              name: "Lab 1",
+              max_score: 50,
+              score_expression: 'assignments("lab-1")',
+              dependencies: { assignments: [10] }
+            },
+            {
+              id: 202,
+              slug: "assignment-lab-1-self",
+              name: "Lab 1 Self Review",
+              max_score: 5,
+              score_expression: 'assignments("lab-1", "self-review")',
+              dependencies: { assignments: [10] }
+            },
+            {
+              id: 203,
+              slug: "assignment-lab-2",
+              name: "Lab 2",
+              max_score: 50,
+              score_expression: 'assignments("lab-2")',
+              dependencies: { assignments: [11] }
+            }
+          ],
+          assignments: [
+            { id: 10, slug: "lab-1", total_points: 50 },
+            { id: 11, slug: "lab-2", total_points: 50 }
+          ],
+          entries: {
+            alice: {
+              "assignment-lab-1": { score: 40 },
+              "assignment-lab-1-self": { score: 4 },
+              "assignment-lab-2": { score: 35 }
+            }
+          }
+        });
+
+        // Default round reads grading-review columns (40 + 35 = 75).
+        const defaultRound = runExpression(roundController, 'sum(assignments("lab-*"))', "alice");
+        expect(defaultRound.isValid).toBe(true);
+        expect(defaultRound.evaluation?.rawResult).toBe(75);
+
+        // Explicit self-review reads the self-review column (4) and does NOT fall back to
+        // lab-2's grading-review score (35) or total_points (50).
+        const selfReview = runExpression(roundController, 'sum(assignments("lab-*", "self-review"))', "alice");
+        expect(selfReview.isValid).toBe(true);
+        expect(selfReview.evaluation?.error).toBeNull();
+        expect(selfReview.evaluation?.rawResult).toBe(4);
+
+        // A round with no matching column evaluates cleanly to null instead of total_points.
+        const peerReview = runExpression(roundController, 'assignments("lab-1", "peer-review")', "alice");
+        expect(peerReview.isValid).toBe(true);
+        expect(peerReview.evaluation?.error).toBeNull();
+        expect(peerReview.evaluation?.rawResult).toBeNull();
+
+        // When a glob matches both an assignment with a student column entry and one without a
+        // direct column, preview must NOT mix earned scores with total_points.
+        const mixedController = createFakeController({
+          columns: [
+            {
+              id: 301,
+              slug: "assignment-quiz-1",
+              name: "Quiz 1",
+              max_score: 10,
+              score_expression: 'assignments("quiz-1")',
+              dependencies: { assignments: [20] }
+            }
+          ],
+          assignments: [
+            { id: 20, slug: "quiz-1", total_points: 10 },
+            { id: 21, slug: "quiz-2", total_points: 10 }
+          ],
+          entries: {
+            alice: {
+              "assignment-quiz-1": { score: 8 }
+            }
+          }
+        });
+        const mixedGlob = runExpression(mixedController, 'sum(assignments("quiz-*"))', "alice");
+        expect(mixedGlob.isValid).toBe(true);
+        expect(mixedGlob.evaluation?.error).toBeNull();
+        // Should be 8 (earned quiz-1 only), NOT 18 (8 + quiz-2 total_points 10).
+        expect(mixedGlob.evaluation?.rawResult).toBe(8);
+      });
+
+      test("extractAndValidateExpressionDependencies resolves invoked prefix helpers, callback helpers, rejects non-literal deps, and detects cycles", () => {
+        const cols = [
+          { id: 1, slug: "hw-1", dependencies: null },
+          { id: 2, slug: "hw-2", dependencies: null },
+          { id: 3, slug: "bonus", dependencies: null },
+          { id: 4, slug: "hw-summary", dependencies: { gradebook_columns: [1, 2] } }
+        ];
+        const assigns = [
+          { id: 10, slug: "lab-1" },
+          { id: 11, slug: "lab-2" }
+        ];
+        const prefix = [
+          'hw_total() = sum(gradebook_columns("hw-*"))',
+          "nested_hw() = hw_total() * 0.5",
+          'lab_total() = sum(assignments("lab-*"))',
+          'passes(x) = x.score >= gradebook_columns("bonus").score',
+          "dynamic_lookup(s) = gradebook_columns(s)"
+        ].join("\n");
+
+        // Invoking nested_hw() resolves transitive gradebook_columns dependencies.
+        const deps = extractAndValidateExpressionDependencies({
+          parse: (s) => mathjs.parse(s),
+          expr: "nested_hw() + lab_total()",
+          columnId: -1,
+          columns: cols,
+          assignments: assigns,
+          expressionPrefix: prefix
+        });
+        expect(deps).toEqual({
+          gradebook_columns: [1, 2, 4],
+          assignments: [10, 11]
+        });
+
+        // Passing a prefix helper by reference as a callback (SymbolNode) resolves its dependencies.
+        const callbackDeps = extractAndValidateExpressionDependencies({
+          parse: (s) => mathjs.parse(s),
+          expr: 'countif(gradebook_columns("hw-1"), passes)',
+          columnId: -1,
+          columns: cols,
+          assignments: assigns,
+          expressionPrefix: prefix
+        });
+        expect(callbackDeps).toEqual({
+          gradebook_columns: [1, 3]
+        });
+
+        // Non-literal dependency argument in the expression or an invoked prefix helper is rejected.
+        expect(() =>
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: 'dynamic_lookup("hw-1")',
+            columnId: -1,
+            columns: cols,
+            assignments: assigns,
+            expressionPrefix: prefix
+          })
+        ).toThrow(/must name its dependency with a string literal/);
+        expect(() =>
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: "gradebook_columns(target)",
+            columnId: -1,
+            columns: cols,
+            assignments: assigns,
+            expressionPrefix: 'target = "hw-1"'
+          })
+        ).toThrow(/must name its dependency with a string literal/);
+
+        // Editing hw-1 (id=1) with an expression that does NOT invoke hw_total() must NOT
+        // pick up hw-* or falsely report a self-cycle.
+        const unrelated = extractAndValidateExpressionDependencies({
+          parse: (s) => mathjs.parse(s),
+          expr: 'assignments("lab-1")',
+          columnId: 1,
+          columns: cols,
+          assignments: assigns,
+          expressionPrefix: prefix
+        });
+        expect(unrelated).toEqual({ assignments: [10] });
+
+        // Editing hw-1 (id=1) to call hw_total() detects the cycle through the prefix helper.
+        expect(() =>
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: "hw_total()",
+            columnId: 1,
+            columns: cols,
+            assignments: assigns,
+            expressionPrefix: prefix
+          })
+        ).toThrow(/Cycle detected/);
+
+        // Eager top-level prefix statements contribute to calculated columns, not manual columns.
+        const eagerPrefix = 'B = gradebook_columns("bonus").score';
+        expect(
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: "B + 5",
+            columnId: -1,
+            columns: cols,
+            assignments: assigns,
+            expressionPrefix: eagerPrefix
+          })
+        ).toEqual({ gradebook_columns: [3] });
+        expect(
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: "   ",
+            columnId: -1,
+            columns: cols,
+            assignments: assigns,
+            expressionPrefix: eagerPrefix
+          })
+        ).toBeNull();
+
+        // Locally bound parameters and assignments shadow prefix helpers of the same name.
+        const shadowedPrefix = ['x(t) = gradebook_columns("hw-1")', "f(x) = x + 1"].join("\n");
+        expect(
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: "f(4)",
+            columnId: 1,
+            columns: cols,
+            assignments: assigns,
+            expressionPrefix: shadowedPrefix
+          })
+        ).toBeNull();
+        expect(
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: "x = 4\nx + 1",
+            columnId: 1,
+            columns: cols,
+            assignments: assigns,
+            expressionPrefix: shadowedPrefix
+          })
+        ).toBeNull();
+
+        // Keys without `*` match exact slugs only (consistent with instrumentScoreExpression).
+        expect(() =>
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: 'gradebook_columns("hw-?")',
+            columnId: -1,
+            columns: cols,
+            assignments: assigns
+          })
+        ).toThrow(/Invalid dependency: hw-\?/);
+
+        // Additional arguments of dependency functions are traversed for nested dependencies.
+        expect(
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: 'assignments("lab-1", gradebook_columns("bonus").score > 0 ? "self-review" : "grading-review")',
+            columnId: -1,
+            columns: cols,
+            assignments: assigns
+          })
+        ).toEqual({
+          assignments: [10],
+          gradebook_columns: [3]
+        });
+      });
     });
   });
 });
