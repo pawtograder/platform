@@ -123,10 +123,55 @@ export default function EditAssignment() {
       try {
         const supabase = createClient();
         const savedSnapshot = (queryData ?? refineCore.queryResult?.data?.data) as SavedAssignmentSnapshot | undefined;
-        const lockStructuralFields =
+        let lockStructuralFields =
           submissionLockState.status === "loaded"
             ? submissionLockState.hasSubmissions
             : submissionLockState.status === "error" || submissionLockState.status === "loading";
+
+        // Re-check submission existence right before applying structural changes (or starting
+        // pre-detach handout cleanup) so a submission that arrived after the edit page mounted
+        // cannot have group_config, repo_mode, source_assignment_id, or submission_mode changed
+        // underneath it.
+        const savedIsCode = (savedSnapshot?.assignment_type ?? rawValues.assignment_type ?? "code") === "code";
+        const structuralFieldChanged =
+          savedIsCode &&
+          savedSnapshot !== undefined &&
+          ((rawValues.group_config !== undefined &&
+            savedSnapshot.group_config !== undefined &&
+            rawValues.group_config !== savedSnapshot.group_config) ||
+            (rawValues.repo_mode !== undefined &&
+              savedSnapshot.repo_mode !== undefined &&
+              rawValues.repo_mode !== savedSnapshot.repo_mode) ||
+            (rawValues.source_assignment_id !== undefined &&
+              savedSnapshot.source_assignment_id !== undefined &&
+              Number(rawValues.source_assignment_id || 0) !== Number(savedSnapshot.source_assignment_id || 0)) ||
+            (rawValues.submission_mode !== undefined &&
+              savedSnapshot.submission_mode !== undefined &&
+              rawValues.submission_mode !== savedSnapshot.submission_mode));
+
+        if (!lockStructuralFields && structuralFieldChanged && Number.isFinite(parsedAssignmentId)) {
+          const freshQuery = supabase
+            .from("submissions")
+            ?.select?.("id", { count: "exact", head: true })
+            ?.eq?.("assignment_id", parsedAssignmentId);
+          if (freshQuery && typeof (freshQuery as PromiseLike<unknown>).then === "function") {
+            const { count, error: freshError } = (await freshQuery) as { count: number | null; error: unknown };
+            if (freshError || count === null) {
+              setSubmissionLockState({ status: "error", hasSubmissions: true });
+              throw new Error(
+                "Could not verify whether submissions exist for this assignment, so structural settings were not changed. Please try again."
+              );
+            }
+            if (count > 0) {
+              lockStructuralFields = true;
+              setSubmissionLockState({ status: "loaded", hasSubmissions: true });
+              throw new Error(
+                "A submission now exists for this assignment, so group configuration, repository configuration, and submission mode can no longer be changed."
+              );
+            }
+          }
+        }
+
         const {
           assignmentValues: values,
           selfReviewValues,
@@ -744,6 +789,7 @@ export default function EditAssignment() {
     [
       form.refineCore,
       assignment_id,
+      parsedAssignmentId,
       course_id,
       selfReviewSettingId,
       selfReviewSettingFetched,

@@ -1249,4 +1249,44 @@ describe("normalizeAssignmentEditPayload (edit save path)", () => {
       template_repo: null
     });
   });
+
+  test("clears a newly entered suggested_due_date when switching to no_submission (no saved date), while preserving a saved date", () => {
+    const unsavedCleared = normalizeAssignmentEditPayload({
+      values: {
+        title: "Oral",
+        assignment_type: "code",
+        repo_mode: "no_submission",
+        suggested_due_date: "2026-12-01T12:00:00Z",
+        due_date: "2026-11-01T12:00:00Z"
+      },
+      saved: {
+        id: 42,
+        assignment_type: "code",
+        repo_mode: "template_only_staff",
+        suggested_due_date: null
+      },
+      classId: "156",
+      selfReviewSettingFetched: true
+    });
+    expect(unsavedCleared.assignmentValues.suggested_due_date).toBeNull();
+
+    const savedPreserved = normalizeAssignmentEditPayload({
+      values: {
+        title: "Oral Legacy",
+        assignment_type: "code",
+        repo_mode: "no_submission",
+        suggested_due_date: "2026-10-15T12:00:00Z",
+        due_date: "2026-11-01T12:00:00Z"
+      },
+      saved: {
+        id: 43,
+        assignment_type: "code",
+        repo_mode: "no_submission",
+        suggested_due_date: "2026-10-15T12:00:00Z"
+      },
+      classId: "156",
+      selfReviewSettingFetched: true
+    });
+    expect(savedPreserved.assignmentValues.suggested_due_date).toBe("2026-10-15T12:00:00Z");
+  });
 });

@@ -297,4 +297,30 @@ describe("AssignmentForm non-code gating (#1443 / #1272 / F-4)", () => {
       submission_mode: "push"
     });
   });
+
+  test("switching from fork+PR to a no-repo mode resets submission_mode to push even after SubmissionModeSubform unmounts", async () => {
+    const onSubmit = jest.fn();
+    render(wrap(<FormHarness onSubmit={onSubmit} />));
+
+    fireEvent.change(screen.getByLabelText(/Repository configuration/i), {
+      target: { value: "template_with_student_forks" }
+    });
+    fireEvent.change(screen.getByLabelText(/Submission mode/i), { target: { value: "pr" } });
+    expect((screen.getByLabelText(/Submission mode/i) as HTMLSelectElement).value).toBe("pr");
+
+    // Switching to `none` unmounts SubmissionModeSubform; parent effect resets submission_mode to push.
+    fireEvent.change(screen.getByLabelText(/Repository configuration/i), { target: { value: "none" } });
+    expect(screen.queryByLabelText(/Submission mode/i)).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/^Title/i), { target: { value: "Upload HW" } });
+    fireEvent.change(screen.getByLabelText(/^Slug/i), { target: { value: "uploadhw" } });
+    fireEvent.change(screen.getByLabelText(/Points possible/i), { target: { value: "100" } });
+    fireEvent.change(screen.getByLabelText(/^Release date/i), { target: { value: "2099-01-10T09:00" } });
+    fireEvent.change(screen.getByLabelText(/^Due date/i), { target: { value: "2099-01-11T09:00" } });
+
+    const formEl = screen.getByRole("button", { name: "Save" }).closest("form")!;
+    await act(async () => fireEvent.submit(formEl));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][0].submission_mode).toBe("push");
+  });
 });

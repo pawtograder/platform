@@ -883,11 +883,9 @@ function SubmissionModeSubform({
     register,
     control,
     watch,
-    setValue,
     formState: { errors }
   } = form;
 
-  const submissionMode = watch("submission_mode") ?? "push";
   // Option A: for pr-mode the upstream repo IS the handout repo (template_repo) —
   // students fork the handout and PR back to it. It is set automatically (the
   // handout-creation edge function points upstream_repo at the handout), shown
@@ -900,15 +898,6 @@ function SubmissionModeSubform({
   const provider = useSelectedGitProvider(form);
   const saved = useSavedAssignment(form);
   const prUnavailableReason = submissionModeUnavailableReason(provider, "pr", saved);
-
-  // Keep submission_mode consistent with the repo mode: if the repo mode can't
-  // support PR (template-only or no repo), force 'push' so a stale 'pr' value —
-  // and its upstream/PR config — isn't persisted after switching repo modes.
-  useEffect(() => {
-    if (!submissionModeLocked && !canPr && submissionMode !== "push") {
-      setValue("submission_mode", "push", { shouldDirty: true });
-    }
-  }, [submissionModeLocked, canPr, submissionMode, setValue]);
 
   // No repository → no push and no PR; nothing to configure here.
   if (!capabilities.sections.submissionMode) {
@@ -1053,6 +1042,7 @@ export default function AssignmentForm({
     register,
     control,
     watch,
+    setValue,
     clearErrors,
     // refineCore: {
     //     onFinish
@@ -1095,6 +1085,7 @@ export default function AssignmentForm({
   const formRef = useRef<HTMLFormElement>(null);
 
   const watchedMinutesDueAfterLab = watch("minutes_due_after_lab");
+  const watchedSubmissionMode = watch("submission_mode");
   const withLabDueDate =
     watchedMinutesDueAfterLab !== null &&
     watchedMinutesDueAfterLab !== undefined &&
@@ -1104,7 +1095,7 @@ export default function AssignmentForm({
     mode: isEditing ? "edit" : "create",
     assignmentType: watch("assignment_type") as string | undefined,
     repoMode: watch("repo_mode") as string | undefined,
-    submissionMode: watch("submission_mode") as string | undefined,
+    submissionMode: watchedSubmissionMode as string | undefined,
     groupConfig: watch("group_config") as string | undefined,
     gitProvider: provider,
     hasAutograder: watch("has_autograder") as boolean | undefined,
@@ -1161,6 +1152,25 @@ export default function AssignmentForm({
       clearErrors("release_date");
     }
   }, [capabilities.allowPastReleaseDate, clearErrors]);
+
+  // Keep submission_mode consistent even when SubmissionModeSubform is unmounted (e.g. switching
+  // from a fork+PR config to `none` or `no_submission`, then choosing Forgejo in RepositoryHostPicker).
+  useEffect(() => {
+    if (
+      capabilities.isCode &&
+      !capabilities.locks.submission_mode &&
+      !capabilities.canUsePrSubmission &&
+      watchedSubmissionMode === "pr"
+    ) {
+      setValue("submission_mode", "push", { shouldDirty: true });
+    }
+  }, [
+    capabilities.isCode,
+    capabilities.locks.submission_mode,
+    capabilities.canUsePrSubmission,
+    watchedSubmissionMode,
+    setValue
+  ]);
 
   // Keep checkbox state synced with form value
   useEffect(() => {

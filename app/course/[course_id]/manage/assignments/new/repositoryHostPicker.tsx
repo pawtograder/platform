@@ -135,8 +135,10 @@ export default function RepositoryHostPicker({ form }: { form: UseFormReturnType
   const visible = showRepositoryHostPicker({ flagEnabled, assignmentType, savedProvider: saved?.git_provider });
   const lockReason = hostLockReason(lockState);
   const forgejoReason = forgejoChoiceUnavailableReason({ flagEnabled, savedProvider: saved?.git_provider });
+  const effectiveSubmissionMode =
+    repoMode === "template_with_student_forks" || repoMode === "fork_from_prior_assignment" ? submissionMode : "push";
   const conflicts = visible
-    ? forgejoConflicts(provider, { repo_mode: repoMode, submission_mode: submissionMode }, savedHost)
+    ? forgejoConflicts(provider, { repo_mode: repoMode, submission_mode: effectiveSubmissionMode }, savedHost)
     : [];
 
   // The validate rule is registered once, so it reads the current conflicts through a ref.

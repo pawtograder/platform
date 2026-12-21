@@ -371,4 +371,51 @@ describe("EditAssignment save path integration (#1443 / #1272)", () => {
     await waitFor(() => expect(mockRefineOnFinish).toHaveBeenCalledTimes(1));
     expect(mockUpdateAsync).not.toHaveBeenCalled();
   });
+
+  test("re-checks submission count on save and aborts structural change if a student submitted after mount", async () => {
+    mockSubmissionCount = 0;
+    mockQueryData = {
+      id: 77,
+      title: "HW 2",
+      slug: "hw2",
+      total_points: 100,
+      assignment_type: "code",
+      release_date: "2020-02-01T14:00:00Z",
+      due_date: "2020-02-10T23:59:00Z",
+      repo_mode: "template_only_staff",
+      submission_mode: "push",
+      group_config: "individual",
+      template_repo: "org/hw2-handout",
+      has_autograder: true,
+      protect_block_force_push: true,
+      protect_require_pull_request: false,
+      protect_required_reviewers: 0,
+      self_review_setting_id: 50
+    };
+
+    render(wrap(<EditAssignment />));
+    const repoSelect = screen.getByLabelText(/Repository configuration/i);
+    await waitFor(() => expect(repoSelect).not.toBeDisabled());
+
+    fireEvent.change(repoSelect, { target: { value: "no_submission" } });
+
+    // A student submits after the edit page mounted, before Save is clicked.
+    mockSubmissionCount = 1;
+
+    const formEl = screen.getByRole("button", { name: "Save" }).closest("form")!;
+    await act(async () => fireEvent.submit(formEl));
+
+    await waitFor(() =>
+      expect(mockToastCreate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Update Error",
+          type: "error",
+          description: expect.stringMatching(/submission now exists/i)
+        })
+      )
+    );
+    expect(mockRefineOnFinish).not.toHaveBeenCalled();
+    expect(mockAssignmentSyncAutograderWorkflow).not.toHaveBeenCalled();
+    expect(repoSelect).toBeDisabled();
+  });
 });

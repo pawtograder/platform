@@ -861,7 +861,16 @@ export function normalizeAssignmentEditPayload({
     saved
   });
 
-  // 3. Non-code assignment invariant coercions.
+  // 3. Clear hidden fields that have no saved value (never overwrite a saved value: if a saved
+  //    value exists, `sections.suggestedDueDate` / `sections.labDueDate` stays true in edit mode).
+  if (!capabilities.sections.suggestedDueDate) {
+    assignmentValues.suggested_due_date = null;
+  }
+  if (!capabilities.sections.labDueDate) {
+    assignmentValues.minutes_due_after_lab = null;
+  }
+
+  // 4. Non-code assignment invariant coercions.
   if (!capabilities.isCode) {
     assignmentValues.group_config = "individual";
     assignmentValues.min_group_size = null;
