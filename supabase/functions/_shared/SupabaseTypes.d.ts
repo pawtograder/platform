@@ -3767,6 +3767,7 @@ export type Database = {
           original_pdf_path: string | null;
           pages_per_exam: number;
           status: string;
+          status_changed_at: string;
           total_pages: number;
           uploaded_by: string | null;
         };
@@ -3779,6 +3780,7 @@ export type Database = {
           original_pdf_path?: string | null;
           pages_per_exam?: number;
           status?: string;
+          status_changed_at?: string;
           total_pages?: number;
           uploaded_by?: string | null;
         };
@@ -3791,6 +3793,7 @@ export type Database = {
           original_pdf_path?: string | null;
           pages_per_exam?: number;
           status?: string;
+          status_changed_at?: string;
           total_pages?: number;
           uploaded_by?: string | null;
         };
@@ -14986,6 +14989,10 @@ export type Database = {
           p_scanned_id: number;
         };
         Returns: string;
+      };
+      exams_feature_enabled: {
+        Args: { p_class_id: number };
+        Returns: boolean;
       };
       finalize_submission_early: {
         Args: { this_assignment_id: number; this_profile_id: string };

@@ -761,6 +761,8 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "exam_scan_batches.pages_per_exam": "none",
   // DRAFT: new entry, review and remove this comment
   "exam_scan_batches.status": "none",
+  // Stage-entry timestamp (#1423); metadata only, no PII.
+  "exam_scan_batches.status_changed_at": "none",
   // DRAFT: new entry, review and remove this comment
   "exam_scan_batches.total_pages": "none",
   // DRAFT: new entry, review and remove this comment
@@ -2699,6 +2701,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   exam_worker_link_scan_groups: "none",
   exam_worker_set_batch_status: "none",
   exam_worker_set_match_suggestion: "none",
+  // Boolean course feature flag lookup (#1422); service_role only.
+  exams_feature_enabled: "none",
   finalize_submission_early: "none",
   // void: removes the queued row, or marks the repo for re-granting when the student rejoined.
   finish_forgejo_group_repo_revocation: "none",

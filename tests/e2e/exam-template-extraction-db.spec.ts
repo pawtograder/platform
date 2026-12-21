@@ -23,7 +23,11 @@ const EXAM_ID = 990_001;
 
 /** A class, an assignment and an exam with two template pages. */
 async function seedExam(db: Client, opts: { pages: number }) {
-  await db.query(`insert into public.classes (id, name, slug) values ($1, 'T1445', 't1445')`, [CLASS_ID]);
+  await db.query(
+    `insert into public.classes (id, name, slug, features)
+     values ($1, 'T1445', 't1445', '[{"name":"exams","enabled":true}]'::jsonb)`,
+    [CLASS_ID]
+  );
   await db.query(`insert into public.assignment_self_review_settings (id, class_id, enabled) values ($1, $1, false)`, [
     ASSIGNMENT_ID
   ]);

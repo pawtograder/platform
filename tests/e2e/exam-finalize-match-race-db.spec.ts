@@ -23,6 +23,12 @@ const STALE = /matched to a different student than this finalize read/;
 /** A confirmed scanned exam for Alice in a batch that is back in review (as after error and Retry). */
 async function seedConfirmedRow() {
   const course = await createClass({ name: "Finalize match race" });
+  const { error: flagErr } = await supabase.rpc("merge_class_feature_as_service_role", {
+    p_class_id: course.id,
+    p_name: "exams",
+    p_enabled: true
+  });
+  expect(flagErr).toBeNull();
   const instructor = await createUserInClass({ role: "instructor", class_id: course.id });
   const alice = await createUserInClass({ role: "student", class_id: course.id, name: "Alice Race" });
   const bob = await createUserInClass({ role: "student", class_id: course.id, name: "Bob Race" });
