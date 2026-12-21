@@ -2,7 +2,7 @@
  * @jest-environment node
  *
  * Static / contract tests for Paper Exams DB/RLS Guards (#1422, #1074, #1423):
- *   - Verifies migration 20261220030000_paper_exams_db_rls_guards.sql preserves all recent
+ *   - Verifies migration 20261221010000_paper_exams_db_rls_guards.sql preserves all recent
  *     guards (20261216040000 review rejection, 20261207120000 template extraction checks) while
  *     enforcing the `exams` feature flag across all three enqueue RPCs (#1422).
  *   - Verifies ADR 0003 (C + B + F) grants, revokes, bounds CHECK, and trigger on
@@ -15,7 +15,7 @@ import path from "path";
 
 const ROOT = path.resolve(__dirname, "../..");
 const MIGRATION = fs.readFileSync(
-  path.join(ROOT, "supabase/migrations/20261220030000_paper_exams_db_rls_guards.sql"),
+  path.join(ROOT, "supabase/migrations/20261221010000_paper_exams_db_rls_guards.sql"),
   "utf8"
 );
 const PLAYBOOK = fs.readFileSync(path.join(ROOT, "docs/operations/paper-exam-scanning.md"), "utf8");
