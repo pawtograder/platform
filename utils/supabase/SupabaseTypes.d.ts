@@ -7963,6 +7963,181 @@ export type Database = {
         };
         Relationships: [];
       };
+      proctor_check_in_events: {
+        Row: {
+          action: Database["public"]["Enums"]["proctor_check_in_action"];
+          actor_email_snapshot: Pii<"email", string> | null;
+          actor_name_snapshot: Pii<"name", string> | null;
+          actor_user_id: string | null;
+          assigned_seat: string | null;
+          card_fingerprint: Pii<"handle", string> | null;
+          course_short_name: string | null;
+          created_at: string;
+          exam_name: string | null;
+          id: number;
+          is_paper_exam: boolean | null;
+          location_name: string | null;
+          manual_verification_reason: Pii<"free_text", string> | null;
+          method: Database["public"]["Enums"]["proctor_check_in_method"];
+          outcome: string;
+          outcome_code: string | null;
+          prairietest_exam_uuid: string | null;
+          prairietest_reservation_id: string | null;
+          prairietest_session_id: string | null;
+          proctor_note: Pii<"free_text", string> | null;
+          student_display_name: Pii<"name", string> | null;
+          student_sis_user_id: Pii<"handle", number> | null;
+          student_uid: Pii<"handle", string> | null;
+          testing_center_id: number;
+        };
+        Insert: {
+          action: Database["public"]["Enums"]["proctor_check_in_action"];
+          actor_email_snapshot?: string | null;
+          actor_name_snapshot?: string | null;
+          actor_user_id?: string | null;
+          assigned_seat?: string | null;
+          card_fingerprint?: string | null;
+          course_short_name?: string | null;
+          created_at?: string;
+          exam_name?: string | null;
+          id?: number;
+          is_paper_exam?: boolean | null;
+          location_name?: string | null;
+          manual_verification_reason?: string | null;
+          method: Database["public"]["Enums"]["proctor_check_in_method"];
+          outcome: string;
+          outcome_code?: string | null;
+          prairietest_exam_uuid?: string | null;
+          prairietest_reservation_id?: string | null;
+          prairietest_session_id?: string | null;
+          proctor_note?: string | null;
+          student_display_name?: string | null;
+          student_sis_user_id?: number | null;
+          student_uid?: string | null;
+          testing_center_id: number;
+        };
+        Update: {
+          action?: Database["public"]["Enums"]["proctor_check_in_action"];
+          actor_email_snapshot?: string | null;
+          actor_name_snapshot?: string | null;
+          actor_user_id?: string | null;
+          assigned_seat?: string | null;
+          card_fingerprint?: string | null;
+          course_short_name?: string | null;
+          created_at?: string;
+          exam_name?: string | null;
+          id?: number;
+          is_paper_exam?: boolean | null;
+          location_name?: string | null;
+          manual_verification_reason?: string | null;
+          method?: Database["public"]["Enums"]["proctor_check_in_method"];
+          outcome?: string;
+          outcome_code?: string | null;
+          prairietest_exam_uuid?: string | null;
+          prairietest_reservation_id?: string | null;
+          prairietest_session_id?: string | null;
+          proctor_note?: string | null;
+          student_display_name?: string | null;
+          student_sis_user_id?: number | null;
+          student_uid?: string | null;
+          testing_center_id?: number;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "proctor_check_in_events_actor_user_id_fkey";
+            columns: ["actor_user_id"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          },
+          {
+            foreignKeyName: "proctor_check_in_events_testing_center_id_fkey";
+            columns: ["testing_center_id"];
+            isOneToOne: false;
+            referencedRelation: "testing_centers";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
+      proctor_rate_limits: {
+        Row: {
+          actor_user_id: string;
+          endpoint: string;
+          request_count: number;
+          window_start: string;
+        };
+        Insert: {
+          actor_user_id: string;
+          endpoint: string;
+          request_count?: number;
+          window_start: string;
+        };
+        Update: {
+          actor_user_id?: string;
+          endpoint?: string;
+          request_count?: number;
+          window_start?: string;
+        };
+        Relationships: [];
+      };
+      proctor_staff_lookup_events: {
+        Row: {
+          actor_email_snapshot: Pii<"email", string> | null;
+          actor_name_snapshot: Pii<"name", string> | null;
+          actor_user_id: string | null;
+          created_at: string;
+          id: number;
+          matched_user_id: string | null;
+          outcome: string;
+          query_kind: string;
+          testing_center_id: number;
+        };
+        Insert: {
+          actor_email_snapshot?: string | null;
+          actor_name_snapshot?: string | null;
+          actor_user_id?: string | null;
+          created_at?: string;
+          id?: number;
+          matched_user_id?: string | null;
+          outcome: string;
+          query_kind: string;
+          testing_center_id: number;
+        };
+        Update: {
+          actor_email_snapshot?: string | null;
+          actor_name_snapshot?: string | null;
+          actor_user_id?: string | null;
+          created_at?: string;
+          id?: number;
+          matched_user_id?: string | null;
+          outcome?: string;
+          query_kind?: string;
+          testing_center_id?: number;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "proctor_staff_lookup_events_actor_user_id_fkey";
+            columns: ["actor_user_id"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          },
+          {
+            foreignKeyName: "proctor_staff_lookup_events_matched_user_id_fkey";
+            columns: ["matched_user_id"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          },
+          {
+            foreignKeyName: "proctor_staff_lookup_events_testing_center_id_fkey";
+            columns: ["testing_center_id"];
+            isOneToOne: false;
+            referencedRelation: "testing_centers";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
       profiles: {
         Row: {
           avatar_url: Pii<"handle", string> | null;
@@ -11899,6 +12074,115 @@ export type Database = {
           }
         ];
       };
+      testing_center_staff: {
+        Row: {
+          assigned_by: string | null;
+          created_at: string;
+          disabled: boolean;
+          id: number;
+          role: Database["public"]["Enums"]["testing_center_staff_role"];
+          testing_center_id: number;
+          updated_at: string;
+          user_id: string;
+        };
+        Insert: {
+          assigned_by?: string | null;
+          created_at?: string;
+          disabled?: boolean;
+          id?: number;
+          role?: Database["public"]["Enums"]["testing_center_staff_role"];
+          testing_center_id: number;
+          updated_at?: string;
+          user_id: string;
+        };
+        Update: {
+          assigned_by?: string | null;
+          created_at?: string;
+          disabled?: boolean;
+          id?: number;
+          role?: Database["public"]["Enums"]["testing_center_staff_role"];
+          testing_center_id?: number;
+          updated_at?: string;
+          user_id?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "testing_center_staff_assigned_by_fkey";
+            columns: ["assigned_by"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          },
+          {
+            foreignKeyName: "testing_center_staff_testing_center_id_fkey";
+            columns: ["testing_center_id"];
+            isOneToOne: false;
+            referencedRelation: "testing_centers";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "testing_center_staff_user_id_fkey";
+            columns: ["user_id"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          }
+        ];
+      };
+      testing_centers: {
+        Row: {
+          allow_late_check_in: boolean;
+          check_in_lead_minutes: number;
+          created_at: string;
+          enabled: boolean;
+          hid_config: Json;
+          id: number;
+          locations_config: Json;
+          name: string;
+          photo_idle_clear_seconds: number;
+          prairietest_base_url: string;
+          prairietest_center_id: string;
+          prairietest_token_key: string | null;
+          slug: string;
+          time_zone: string;
+          updated_at: string;
+        };
+        Insert: {
+          allow_late_check_in?: boolean;
+          check_in_lead_minutes?: number;
+          created_at?: string;
+          enabled?: boolean;
+          hid_config?: Json;
+          id?: number;
+          locations_config?: Json;
+          name: string;
+          photo_idle_clear_seconds?: number;
+          prairietest_base_url?: string;
+          prairietest_center_id: string;
+          prairietest_token_key?: string | null;
+          slug: string;
+          time_zone?: string;
+          updated_at?: string;
+        };
+        Update: {
+          allow_late_check_in?: boolean;
+          check_in_lead_minutes?: number;
+          created_at?: string;
+          enabled?: boolean;
+          hid_config?: Json;
+          id?: number;
+          locations_config?: Json;
+          name?: string;
+          photo_idle_clear_seconds?: number;
+          prairietest_base_url?: string;
+          prairietest_center_id?: string;
+          prairietest_token_key?: string | null;
+          slug?: string;
+          time_zone?: string;
+          updated_at?: string;
+        };
+        Relationships: [];
+      };
       user_privileges: {
         Row: {
           class_id: number;
@@ -13903,6 +14187,12 @@ export type Database = {
         Args: { p_profile_id: string; p_survey_id: string };
         Returns: boolean;
       };
+      cbtf_hid_config_is_valid: { Args: { cfg: Json }; Returns: boolean };
+      cbtf_json_is_int_between: {
+        Args: { hi: number; lo: number; v: Json };
+        Returns: boolean;
+      };
+      cbtf_locations_config_is_valid: { Args: { cfg: Json }; Returns: boolean };
       channel_has_subscribers: { Args: { p_channel: string }; Returns: boolean };
       check_assignment_deadlines_passed: { Args: never; Returns: undefined };
       check_assignment_release_dates: { Args: never; Returns: undefined };
@@ -14094,6 +14384,14 @@ export type Database = {
         Args: { p_class_id: number; p_gradebook_id: number };
         Returns: string;
       };
+      cli_gradebook_schema_fingerprint_internal: {
+        Args: { p_gradebook_id: number };
+        Returns: string;
+      };
+      cli_gradebook_schema_resolve_dependencies: {
+        Args: { p_deps: Json; p_ids: Json };
+        Returns: Json;
+      };
       cli_import_submission_comments_batch: {
         Args: {
           p_artifact_comments: Json;
@@ -14136,6 +14434,15 @@ export type Database = {
       complete_eligible_grading_reviews: {
         Args: { p_assignment_id: number };
         Returns: number;
+      };
+      consume_proctor_rate_limit: {
+        Args: {
+          p_actor_user_id: string;
+          p_endpoint: string;
+          p_limit: number;
+          p_window_seconds?: number;
+        };
+        Returns: boolean;
       };
       convert_gradebook_column_missing_to_zero: {
         Args: { p_column_id: number };
@@ -16453,6 +16760,39 @@ export type Database = {
         };
         Returns: number;
       };
+      update_testing_center_desk_settings: {
+        Args: {
+          p_allow_late_check_in?: boolean;
+          p_check_in_lead_minutes?: number;
+          p_hid_config?: Json;
+          p_locations_config?: Json;
+          p_photo_idle_clear_seconds?: number;
+          p_testing_center_id: number;
+        };
+        Returns: {
+          allow_late_check_in: boolean;
+          check_in_lead_minutes: number;
+          created_at: string;
+          enabled: boolean;
+          hid_config: Json;
+          id: number;
+          locations_config: Json;
+          name: string;
+          photo_idle_clear_seconds: number;
+          prairietest_base_url: string;
+          prairietest_center_id: string;
+          prairietest_token_key: string | null;
+          slug: string;
+          time_zone: string;
+          updated_at: string;
+        };
+        SetofOptions: {
+          from: "*";
+          to: "testing_centers";
+          isOneToOne: true;
+          isSetofReturn: false;
+        };
+      };
       upsert_assignment_leaderboard_entry: {
         Args: {
           p_assignment_id: number;
@@ -16494,6 +16834,12 @@ export type Database = {
       user_is_in_help_request: {
         Args: { p_help_request_id: number; p_user_id?: string };
         Returns: boolean;
+      };
+      user_testing_center_ids: {
+        Args: {
+          min_role?: Database["public"]["Enums"]["testing_center_staff_role"];
+        };
+        Returns: number[];
       };
       vacuum_health_check: {
         Args: never;
@@ -16569,6 +16915,8 @@ export type Database = {
       location_type: "remote" | "in_person" | "hybrid";
       moderation_action_type: "warning" | "temporary_ban" | "permanent_ban";
       pr_identification_mode: "base_branch" | "branch_convention" | "manual";
+      proctor_check_in_action: "check_in" | "undo_check_in" | "lookup_ok" | "lookup_rejected";
+      proctor_check_in_method: "card_tap" | "manual_nuid" | "manual_email";
       regrade_status: "draft" | "opened" | "resolved" | "escalated" | "closed";
       repo_analytics_fetch_status: "idle" | "fetching" | "completed" | "error";
       repo_analytics_item_type: "issue" | "pr" | "commit" | "issue_comment" | "pr_review_comment";
@@ -16593,6 +16941,7 @@ export type Database = {
       survey_status: "draft" | "published" | "closed";
       survey_type: "assign_all" | "specific" | "peer";
       template_scope: "global" | "course";
+      testing_center_staff_role: "center_admin" | "proctor";
     };
     CompositeTypes: {
       [_ in never]: never;
@@ -16783,6 +17132,8 @@ export const Constants = {
       location_type: ["remote", "in_person", "hybrid"],
       moderation_action_type: ["warning", "temporary_ban", "permanent_ban"],
       pr_identification_mode: ["base_branch", "branch_convention", "manual"],
+      proctor_check_in_action: ["check_in", "undo_check_in", "lookup_ok", "lookup_rejected"],
+      proctor_check_in_method: ["card_tap", "manual_nuid", "manual_email"],
       regrade_status: ["draft", "opened", "resolved", "escalated", "closed"],
       repo_analytics_fetch_status: ["idle", "fetching", "completed", "error"],
       repo_analytics_item_type: ["issue", "pr", "commit", "issue_comment", "pr_review_comment"],
@@ -16808,7 +17159,8 @@ export const Constants = {
       submission_mode: ["push", "pr"],
       survey_status: ["draft", "published", "closed"],
       survey_type: ["assign_all", "specific", "peer"],
-      template_scope: ["global", "course"]
+      template_scope: ["global", "course"],
+      testing_center_staff_role: ["center_admin", "proctor"]
     }
   }
 } as const;

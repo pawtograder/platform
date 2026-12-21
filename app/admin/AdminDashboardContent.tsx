@@ -6,7 +6,7 @@ import { createAdminClient } from "@/utils/supabase/client";
 import type { Database } from "@/utils/supabase/SupabaseTypes";
 import * as Sentry from "@sentry/nextjs";
 import { Card, Flex, Grid, HStack, Icon, Text, VStack } from "@chakra-ui/react";
-import { FileText, GraduationCap, MessageSquare, Plus, Settings, Users } from "lucide-react";
+import { FileText, GraduationCap, IdCard, MessageSquare, Plus, Settings, Users } from "lucide-react";
 import Link from "next/link";
 
 function formatCount(value: number | null): string {
@@ -192,6 +192,14 @@ export async function AdminDashboardContent() {
                   <HStack gap={2}>
                     <Settings size={16} />
                     <Text>Manage Classes</Text>
+                  </HStack>
+                </Link>
+              </Button>
+              <Button variant="outline" w="full" justifyContent="start" asChild>
+                <Link href="/admin/testing-centers">
+                  <HStack gap={2}>
+                    <IdCard size={16} />
+                    <Text>Manage Testing Centers</Text>
                   </HStack>
                 </Link>
               </Button>
