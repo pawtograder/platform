@@ -2785,7 +2785,7 @@ export function renderSyncPullRequestBody(input: SyncPullRequestBodyInput): stri
   const binaryFiles = syncedFiles.filter((f) => f.isBinary && f.status !== "removed");
   const removedFiles = syncedFiles.filter((f) => f.status === "removed");
 
-  const prefix = `## Handout Update
+  const headerBeforeUnresolved = `## Handout Update
 
 This pull request syncs the latest changes from the assignment template repository.
 
@@ -2807,9 +2807,10 @@ This PR uses a **3-way merge strategy** to preserve your work:
 
 GitHub will automatically merge these together. If you modified the same parts of files that the instructor updated, you'll see merge conflicts that need to be resolved.
 
-${renderUnresolvedSection(unresolved)}### Changed Files
-
 `;
+  const unresolvedFull = renderUnresolvedSection(unresolved);
+  const changedHeading = "### Changed Files\n\n";
+  const prefix = `${headerBeforeUnresolved}${unresolvedFull}${changedHeading}`;
 
   const suffix = `
 ---
@@ -2835,8 +2836,22 @@ ${renderUnresolvedSection(unresolved)}### Changed Files
     return unbounded;
   }
 
-  let remainingBudget = Math.max(0, MAX_SYNC_PR_BODY_CHARS - prefix.length - suffix.length);
   const minSectionReserve = 200;
+  const changedReserve = sections.length * minSectionReserve;
+  let unresolvedSection = unresolvedFull;
+  const maxUnresolvedBudget = Math.max(
+    400,
+    MAX_SYNC_PR_BODY_CHARS - headerBeforeUnresolved.length - changedHeading.length - suffix.length - changedReserve
+  );
+  if (unresolvedSection.length > maxUnresolvedBudget && unresolved.length > 0) {
+    const unresolvedHeading =
+      "### Files Left Untouched (Student Work)\n\n" +
+      "Some files changed in the handout already existed in your repository with your own changes, so this PR leaves them untouched. Review and apply any needed updates manually:";
+    unresolvedSection = formatBoundedFileSection(unresolvedHeading, unresolved, maxUnresolvedBudget);
+  }
+  const boundedPrefix = `${headerBeforeUnresolved}${unresolvedSection}${changedHeading}`;
+
+  let remainingBudget = Math.max(0, MAX_SYNC_PR_BODY_CHARS - boundedPrefix.length - suffix.length);
   let boundedMiddle = "";
   for (let i = 0; i < sections.length; i++) {
     const laterCount = sections.length - i - 1;
@@ -2845,13 +2860,14 @@ ${renderUnresolvedSection(unresolved)}### Changed Files
     boundedMiddle += rendered;
     remainingBudget = Math.max(0, remainingBudget - rendered.length);
   }
-  const bounded = `${prefix}${boundedMiddle}${suffix}`;
+  const bounded = `${boundedPrefix}${boundedMiddle}${suffix}`;
   if (bounded.length <= MAX_SYNC_PR_BODY_CHARS) {
     return bounded;
   }
-  // Safety fallback if even header + unresolved section + minimal summaries exceed the cap.
-  const truncationNotice = "\n\n*(Pull request body truncated to stay within GitHub's length limit.)*";
-  return bounded.slice(0, MAX_SYNC_PR_BODY_CHARS - truncationNotice.length) + truncationNotice;
+  // Safety fallback: keep header and footer intact even under extreme inputs.
+  const truncationNotice = "\n\n*(Changed file list omitted to stay within GitHub's length limit.)*";
+  const headBudget = Math.max(0, MAX_SYNC_PR_BODY_CHARS - suffix.length - truncationNotice.length);
+  return boundedPrefix.slice(0, headBudget) + truncationNotice + suffix;
 }
 
 /**

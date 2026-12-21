@@ -1106,7 +1106,7 @@ Deno.test(
   }
 );
 
-gitTest("attemptAutoMerge skips merging when the PR was retargeted away from main", async () => {
+gitTest("attemptAutoMerge returns a retryable per-job error when the PR was retargeted away from main", async () => {
   await GitFixture.with(async (fx) => {
     const w = await cleanWorld(fx);
     const h = harness(w);
@@ -1114,8 +1114,9 @@ gitTest("attemptAutoMerge skips merging when the PR was retargeted away from mai
       pr.base = { ref: "other-branch" };
     };
     const result = await h.run({ autoMerge: true });
-    assertEquals(result.success, true);
-    assertEquals(result.merged, false, "must not auto-merge a PR targeting a non-main branch");
+    assertEquals(result.success, false, "must not report a retargeted PR as delivered");
+    assertEquals(result.redeliver_kind, "branch_moved_before_pr", "per-job redelivery without tripping org circuit");
+    assertMatch(String(result.error), /instead of main/);
     assertEquals(
       h.gh.routes().filter((r) => r === "PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge"),
       [],

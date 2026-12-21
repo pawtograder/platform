@@ -1227,11 +1227,14 @@ async function attemptAutoMerge(
   });
   if (pr.base?.ref !== "main") {
     scope?.addBreadcrumb({
-      message: `Auto-merge skipped for ${repoFullName} PR #${prNumber}: base branch is ${JSON.stringify(pr.base?.ref)}, expected "main"`,
+      message: `Auto-merge refused for ${repoFullName} PR #${prNumber}: base branch is ${JSON.stringify(pr.base?.ref)}, expected "main"`,
       category: "sync",
       level: "warning"
     });
-    return { merged: false };
+    throw new GitSyncRetryableError(
+      `Sync PR #${prNumber} for ${repoFullName} targets ${JSON.stringify(pr.base?.ref)} instead of main`,
+      "branch_moved_before_pr"
+    );
   }
   if (!pr.mergeable) return { merged: false };
   try {

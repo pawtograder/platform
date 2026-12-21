@@ -171,3 +171,35 @@ Deno.test(
     assertEquals(body.includes("It will NOT be merged automatically"), true, "footer preserved");
   }
 );
+
+Deno.test("renderSyncPullRequestBody preserves manual-merge warning and footer even with huge unresolved paths", () => {
+  const longDir = "nested-directory-segment/".repeat(20);
+  const hugeUnresolved = Array.from({ length: 200 }, (_, i) => ({
+    path: `${longDir}student-file-${String(i).padStart(4, "0")}.java`,
+    reason: "content_differs" as const
+  }));
+  const body = renderSyncPullRequestBody({
+    toSha: H,
+    fromSha: F,
+    baselineSha: S,
+    baselineWasRecorded: true,
+    changedFiles: [
+      ...hugeUnresolved.map((u) => ({ path: u.path, status: "modified" })),
+      { path: "README.md", status: "modified" }
+    ],
+    unresolved: hugeUnresolved,
+    effectiveAutoMerge: false
+  });
+  assertEquals(
+    body.length <= MAX_SYNC_PR_BODY_CHARS,
+    true,
+    `body length ${body.length} exceeded ${MAX_SYNC_PR_BODY_CHARS}`
+  );
+  assertEquals(body.includes("Files Left Untouched"), true, "unresolved heading preserved");
+  assertEquals(
+    body.includes("omitted to stay within GitHub's pull request body limit"),
+    true,
+    "omission summary present"
+  );
+  assertEquals(body.includes("It will NOT be merged automatically"), true, "footer preserved");
+});
