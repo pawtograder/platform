@@ -12,11 +12,18 @@ export type AssignmentAutograderShape = {
   has_autograder?: boolean | null;
   repo_mode?: string | null;
   submission_mode?: string | null;
+  assignment_type?: string | null;
 };
 
 export type SubmissionAutograderShape = {
   submitted_via?: string | null;
   run_number?: number | null;
+};
+
+export type SubmissionCommitShape = {
+  sha?: string | null;
+  repository?: string | null;
+  submitted_via?: string | null;
 };
 
 /**
@@ -36,7 +43,9 @@ export function assignmentHasNoAutograder(assignment: AssignmentAutograderShape 
     assignment.has_autograder === false ||
     assignment.repo_mode === "none" ||
     assignment.repo_mode === "no_submission" ||
-    assignment.submission_mode === "pr"
+    assignment.submission_mode === "pr" ||
+    assignment.assignment_type === "exam" ||
+    assignment.assignment_type === "survey"
   );
 }
 
@@ -74,6 +83,9 @@ export function submissionExpectsAutograder(
   submission: SubmissionAutograderShape | null | undefined,
   assignment: AssignmentAutograderShape | null | undefined
 ): boolean {
+  if (assignment?.assignment_type === "exam" || assignment?.assignment_type === "survey") {
+    return false;
+  }
   if (submissionCannotHaveAutograderResults(submission)) {
     return false;
   }
@@ -81,6 +93,67 @@ export function submissionExpectsAutograder(
     return true;
   }
   return !assignmentHasNoAutograder(assignment);
+}
+
+/**
+ * True when this submission corresponds to a real Git commit and repository URL.
+ *
+ * Scanned paper exams, in-app quizzes, and required surveys store synthetic `sha` and
+ * `repository` values (e.g. `sha: "exam"`, `repository: "exam-scan/<id>"`) alongside
+ * `submitted_via: "manual"` to satisfy the submissions unique index. Rendering commit or
+ * archive download links for those rows produces dead links and bogus "Commit exam (Download)"
+ * copy (#1272).
+ */
+export function submissionHasGitCommit(
+  submission: SubmissionCommitShape | null | undefined,
+  assignment?: Pick<AssignmentAutograderShape, "assignment_type"> | null
+): boolean {
+  if (!submission?.sha || !submission?.repository) return false;
+  if (submission.submitted_via === "manual" || submission.submitted_via === "upload") {
+    return false;
+  }
+  if (submission.submitted_via == null && assignment?.assignment_type && assignment.assignment_type !== "code") {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * True when a student can still create a new submission that would replace the active
+ * submission (and therefore lose grading checks before grading completes).
+ *
+ * - Paper exams (`exam`): staff upload and match scans; students cannot submit (#1272).
+ * - Required surveys (`survey`): completion updates a single active submission row in place.
+ * - Manual / no-submission (`repo_mode === "no_submission"`): instructors create stub rows;
+ *   students cannot submit.
+ * - Code (repo-backed push/PR or file-upload `none`) and in-app quizzes (`quiz`): students can
+ *   submit a new active submission before the deadline.
+ */
+export function assignmentSupportsStudentResubmission(
+  assignment: Pick<AssignmentAutograderShape, "assignment_type" | "repo_mode"> | null | undefined
+): boolean {
+  if (!assignment) return true;
+  if (assignment.assignment_type === "exam" || assignment.assignment_type === "survey") {
+    return false;
+  }
+  if (assignment.repo_mode === "no_submission") {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * True when autograder chrome (the empty "Automated Check Results" sidebar block, the
+ * "Automated Checks" summary bullet, and the "Autograder Detail" tab) should be omitted
+ * entirely because the assignment type never uses an Actions autograder and this submission
+ * has no real autograder output (#1272).
+ */
+export function submissionHidesAutograderChrome(
+  assignment: Pick<AssignmentAutograderShape, "assignment_type"> | null | undefined,
+  hasRealAutograderOutput: boolean
+): boolean {
+  if (hasRealAutograderOutput) return false;
+  return assignment?.assignment_type === "exam" || assignment?.assignment_type === "survey";
 }
 
 export type NoAutograderOutputGuidance = {
