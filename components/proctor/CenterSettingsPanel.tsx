@@ -14,6 +14,7 @@ import { Badge, Card, Flex, Heading, Text, VStack } from "@chakra-ui/react";
 import { Save } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { ApiTokensManager } from "./ApiTokensManager";
 import { CenterStaffManager } from "./CenterStaffManager";
 import {
   DeskSettingsForm,
@@ -112,6 +113,19 @@ export function CenterSettingsPanel({
               <Save size={14} /> Save settings
             </Button>
           </Flex>
+        </Card.Body>
+      </Card.Root>
+
+      <Card.Root>
+        <Card.Header>
+          <Card.Title>PrairieTest API tokens</Card.Title>
+          <Text fontSize="sm" color="fg.muted">
+            PrairieTest&apos;s check-in screen uses a token to turn a card swipe into the student&apos;s email and NUID.
+            Every lookup is logged.
+          </Text>
+        </Card.Header>
+        <Card.Body>
+          <ApiTokensManager centerId={center.id} timeZone={center.time_zone} />
         </Card.Body>
       </Card.Root>
     </VStack>
