@@ -107,6 +107,8 @@ Response (`200 OK`): Same schema as Endpoint 1.1 (`card_status` may be omitted o
 
 ## Part 2: PrairieTest Check-In API
 
+> **Alternative design, not the one in use.** This part specifies the design in which Pawtograder calls PrairieTest. PrairieTest has instead opted to call Pawtograder: its own check-in screen reads the card and calls our card-lookup API, specified in [`prairietest-card-lookup-api.md`](./prairietest-card-lookup-api.md). The proctor desk code that calls these endpoints remains in place behind `PRAIRIETEST_PROVIDER`.
+
 **Owner**: PrairieTest / PrairieLearn Engineering Team  
 **Operational context**: Proctors keep **PrairieTest open in Window 1** for full session rosters and session controls (Start/Block session, End/Re-open, extend time, password, paper-exam PDFs, cheating reports). **Pawtograder runs in Window 2** strictly for ID-card photo verification and check-in, so this API stays minimal (**3 endpoints total; zero polling**).
 

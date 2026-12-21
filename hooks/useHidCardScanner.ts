@@ -36,6 +36,7 @@
  * Serials are passed to `onScan` and kept nowhere else. Nothing here logs them.
  */
 import type { HidConfig } from "@/lib/cbtf/schemas";
+import { normalizeScannedSerial } from "@/supabase/functions/_shared/cbtf/cardData";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 export type HidScannerStatus = "armed" | "paused_input" | "window_unfocused";
@@ -71,15 +72,11 @@ export function isTextEntryElement(el: EventTarget | null | undefined): boolean 
   return false;
 }
 
-/** Strip the configured prefix/suffix and surrounding whitespace; null if the length is out of range. */
-export function normalizeScannedSerial(raw: string, config: HidConfig): string | null {
-  let s = raw;
-  if (config.strip_prefix && s.startsWith(config.strip_prefix)) s = s.slice(config.strip_prefix.length);
-  if (config.strip_suffix && s.endsWith(config.strip_suffix)) s = s.slice(0, s.length - config.strip_suffix.length);
-  s = s.trim();
-  if (s.length < config.min_length || s.length > config.max_length) return null;
-  return s;
-}
+/**
+ * Strip the configured prefix/suffix and surrounding whitespace; null if the length is out of range.
+ * Shared with the prairietest-card-lookup edge function, so both normalize a card the same way.
+ */
+export { normalizeScannedSerial };
 
 function isPrintableKey(e: KeyboardEvent): boolean {
   return e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey;

@@ -123,6 +123,19 @@ export const COLUMN_OVERRIDES: Record<string, ColumnOverride> = {
   // proctor_rate_limits: per-proctor request counters keyed by the private user id.
   "proctor_rate_limits.endpoint": n("none"),
   "proctor_rate_limits.request_count": n("none"),
+  // PrairieTest card-lookup API (20261221030000_prairietest_card_lookup_api.sql). The audit log names
+  // the student by NUID and institutional email, and records the caller's address. token_hash is a
+  // SHA-256 digest, never readable by clients; the label is free text an admin types.
+  "testing_center_api_lookup_events.student_sis_user_id": n("handle"),
+  "testing_center_api_lookup_events.student_uid": n("handle"),
+  "testing_center_api_lookup_events.card_fingerprint": n("handle"),
+  "testing_center_api_lookup_events.request_ip": n("handle"),
+  "testing_center_api_lookup_events.outcome": n("none"),
+  "testing_center_api_lookup_events.outcome_code": n("none"),
+  "testing_center_api_tokens.label": n("free_text"),
+  "testing_center_api_tokens.token_hash": n("none"),
+  "testing_center_api_tokens.token_prefix": n("none"),
+  "testing_center_api_tokens.allowed_cidrs": n("none"),
   "testing_centers.name": n("none"),
   "testing_centers.prairietest_token_key": n("none"),
   "testing_centers.locations_config": n("none"),
@@ -162,7 +175,17 @@ export const RPC_OVERRIDES: Record<string, Override> = {
   cbtf_locations_config_is_valid: { kind: "none", note: "boolean" },
   user_testing_center_ids: { kind: "none", note: "SETOF bigint testing center ids" },
   update_testing_center_desk_settings: { kind: { $table: "testing_centers" }, note: "the updated testing_centers row" },
-  consume_proctor_rate_limit: { kind: "none", note: "boolean: whether the request is within the limit" }
+  consume_proctor_rate_limit: { kind: "none", note: "boolean: whether the request is within the limit" },
+  // PrairieTest card-lookup API.
+  create_testing_center_api_token: {
+    kind: { $: "none" },
+    note: "{ id, token, token_prefix }: a new API token (a credential, not personal data)"
+  },
+  revoke_testing_center_api_token: { kind: "none", note: "boolean" },
+  authenticate_testing_center_api_token: {
+    kind: { $: "none" },
+    note: "service role only: token id, center id, address and center checks, hid_config"
+  }
 };
 
 /**

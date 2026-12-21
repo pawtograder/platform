@@ -28,6 +28,16 @@ scripts/setup-openbao-edge-functions.sh --env production --bundle sis --from-fil
 
 For local Supabase, put the same keys in `supabase/functions/.env` (see `supabase/functions/.example.env`).
 
+## PrairieTest card-lookup API
+
+PrairieTest's own check-in screen can call `prairietest-card-lookup` to turn a card swipe into a student's email, NUID and name. The spec, including what to send PrairieTest, is [`docs/cbtf-proctoring/prairietest-card-lookup-api.md`](../cbtf-proctoring/prairietest-card-lookup-api.md).
+
+- The function uses the same Khoury Admin settings as the desk (`KHOURY_CARD_PROVIDER` and the `sis` bundle) and `EDGE_FUNCTION_SECRET` for card fingerprints. It does not use the `prairietest` bundle.
+- Each token is limited to 120 lookups per minute. Override with `PRAIRIETEST_CARD_LOOKUP_RATE_LIMIT_PER_MIN` (`misc` bundle).
+- A center admin issues and revokes tokens at `/proctor/<id>/settings` under **PrairieTest API tokens**. A token is shown once, when it is created. Send it to PrairieTest over a secure channel, and restrict it to PrairieTest's source networks if they give you a list. To rotate a token, create the new one, wait for PrairieTest to switch, then revoke the old one.
+- Every call made with a valid token is logged in `testing_center_api_lookup_events` (outcome, card fingerprint, student, caller address). The desk's audit page does not show these rows yet; query the table, or read it as a center admin through the API.
+- `allowed_cidrs` is checked against the first `X-Forwarded-For` entry. It holds only if the ingress in front of Kong overwrites that header with the TCP peer address, so treat the network restriction as a second check behind the token.
+
 ## Creating a center
 
 1. A platform admin opens **Admin → Testing Centers** (`/admin/testing-centers`) and creates the center: name, slug, time zone, PrairieTest center ID, and rooms (each room's ID is PrairieTest's `location_id`).

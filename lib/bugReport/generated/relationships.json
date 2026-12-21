@@ -2870,6 +2870,33 @@
       }
     ]
   },
+  "testing_center_api_lookup_events": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "testing_center_api_lookup_events_testing_center_id_fkey",
+        "columns": ["testing_center_id"],
+        "ref": "testing_centers"
+      },
+      {
+        "name": "testing_center_api_lookup_events_token_id_fkey",
+        "columns": ["token_id"],
+        "ref": "testing_center_api_tokens"
+      }
+    ]
+  },
+  "testing_center_api_tokens": {
+    "kind": "table",
+    "fks": [
+      { "name": "testing_center_api_tokens_created_by_fkey", "columns": ["created_by"], "ref": "users" },
+      { "name": "testing_center_api_tokens_revoked_by_fkey", "columns": ["revoked_by"], "ref": "users" },
+      {
+        "name": "testing_center_api_tokens_testing_center_id_fkey",
+        "columns": ["testing_center_id"],
+        "ref": "testing_centers"
+      }
+    ]
+  },
   "testing_center_staff": {
     "kind": "table",
     "fks": [
