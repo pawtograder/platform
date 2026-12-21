@@ -59,6 +59,18 @@ let syncCenterId: number;
 let typingCenterId: number;
 const createdCenterIds: number[] = [];
 
+const E2E_HID_CONFIG = {
+  version: 1,
+  min_length: 6,
+  max_length: 64,
+  // Loaded WebKit CI runners can exceed the 50 ms default between Playwright's synthetic keys.
+  max_inter_key_ms: 1000,
+  terminator: "Enter",
+  strip_prefix: "",
+  strip_suffix: "",
+  debounce_ms: 3000
+} as const;
+
 async function createCenter(
   label: string,
   extra: Partial<Database["public"]["Tables"]["testing_centers"]["Insert"]> = {}
@@ -71,6 +83,7 @@ async function createCenter(
       prairietest_center_id: `e2e-pt-${label}-${RUN}`,
       time_zone: "America/New_York",
       locations_config: LOCATIONS,
+      hid_config: E2E_HID_CONFIG,
       // Long enough that the photo never clears mid-test.
       photo_idle_clear_seconds: 600,
       ...extra
@@ -90,9 +103,17 @@ async function addStaff(centerId: number, user: TestingUser, role: "proctor" | "
 }
 
 /** A keyboard-wedge reader: the serial as a burst of keys with no gap, then Enter. */
-async function tapCard(page: Page, serial: string) {
+async function tapCard(page: Page, serial: string, opts: { expectLookup?: boolean } = {}) {
+  const { expectLookup = true } = opts;
+  const lookupPromise = expectLookup
+    ? page.waitForResponse(
+        (res) => res.url().includes("/functions/v1/proctor-lookup-student") && res.request().method() === "POST",
+        { timeout: 15_000 }
+      )
+    : null;
   await page.keyboard.type(serial, { delay: 0 });
   await page.keyboard.press("Enter");
+  if (lookupPromise) await lookupPromise;
 }
 
 async function openDesk(page: Page, centerId: number) {
@@ -206,13 +227,7 @@ test.beforeAll(async () => {
   syncCenterId = await createCenter("sync");
   typingCenterId = await createCenter("typing", {
     hid_config: {
-      version: 1,
-      min_length: 6,
-      max_length: 64,
-      max_inter_key_ms: 50,
-      terminator: "Enter",
-      strip_prefix: "",
-      strip_suffix: "",
+      ...E2E_HID_CONFIG,
       debounce_ms: 60_000
     }
   });
@@ -437,7 +452,7 @@ test("split-screen focus banner and card-tap check-in happy path (640x900)", asy
 
   // The reader's trailing Enter, a stray Enter, and an immediate duplicate tap never check in.
   await page.keyboard.press("Enter");
-  await tapCard(page, "CARD-ACTIVE-001");
+  await tapCard(page, "CARD-ACTIVE-001", { expectLookup: false });
   await page.keyboard.press("Enter");
   await page.waitForTimeout(1_000);
   await expect(page.getByTestId("cbtf-check-in-confirmation")).toHaveCount(0);
@@ -624,6 +639,8 @@ test("multi-proctor realtime sync and audit page", async ({ page, browser }) => 
     await expect(pageB.getByTestId("cbtf-recent-check-in")).toHaveCount(0);
 
     // Proctor A checks Jane in; B's feed updates without a reload and names A.
+    await page.bringToFront();
+    await expect(page.getByTestId("hid-arming-banner")).toHaveAttribute("data-status", "armed");
     await tapCard(page, "CARD-ACTIVE-001");
     await expect(page.getByTestId("cbtf-student-name")).toHaveText("Jane Husky");
     await page.getByTestId("cbtf-confirm-check-in").click();
@@ -932,7 +949,7 @@ test("a card tap into a focused text field is stripped from it and routed as a c
   const note = page.getByLabel("Proctor note");
   await fillControlled(note, "Used passport");
   await note.focus();
-  await tapCard(page, "CARD-PAPER-002");
+  await tapCard(page, "CARD-PAPER-002", { expectLookup: false });
   await expect(note).toHaveValue("Used passport");
   await expect(page.getByTestId("cbtf-student-name")).toHaveText("Sam Paper");
 
