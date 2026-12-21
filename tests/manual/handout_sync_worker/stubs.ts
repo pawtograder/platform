@@ -102,7 +102,7 @@ export function harnessGitDeps(fixtureRoot: string, ctrl: string): Partial<GitSy
         case "PATCH /repos/{owner}/{repo}/pulls/{pull_number}":
           return { data: {} };
         case "GET /repos/{owner}/{repo}/pulls/{pull_number}":
-          return { data: { mergeable: true } };
+          return { data: { mergeable: true, base: { ref: "main" } } };
         case "PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge": {
           // A fast-forward stands in for GitHub's merge: the sync commit's parent is `S`, which is
           // `main` in these fixtures.

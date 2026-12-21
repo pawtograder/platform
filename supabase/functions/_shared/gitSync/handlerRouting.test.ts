@@ -322,6 +322,11 @@ for (const answer of ["dead_lettered", "not_owner"] as const) {
       const trackingRows = queries.filter((q) => q.table === "async_worker_dlq_messages");
       if (answer === "dead_lettered") {
         assertEquals(rowWrites.length, 1, "the holder records the dead letter on the row");
+        const updatePayload = rowWrites[0].ops.find(([op]) => op === "update")?.[1]?.[0] as
+          | { sync_blocked_at?: string; sync_block_reason?: string }
+          | undefined;
+        assert(typeof updatePayload?.sync_blocked_at === "string", "marks repo retryable via sync_blocked_at");
+        assert(typeof updatePayload?.sync_block_reason === "string", "records sync_block_reason");
         assertEquals(trackingRows.length, 1, "and in the DLQ tracking table");
       } else {
         assertEquals(rowWrites, [], "a lost claim does not describe the new holder's delivery on the row");

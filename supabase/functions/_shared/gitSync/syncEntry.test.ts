@@ -9,7 +9,7 @@
  * Run from supabase/functions with a Deno that can spawn git:
  *   deno test --no-check --allow-all _shared/gitSync/syncEntry.test.ts
  */
-import { assert, assertEquals, assertMatch } from "jsr:@std/assert@^1";
+import { assert, assertEquals, assertMatch, assertRejects } from "jsr:@std/assert@^1";
 import type { SyncResult } from "../GitHubSyncHelpers.ts";
 import type { GitSyncDeps, SolutionRepos, SyncRepositoryToHandoutGitParams } from "./syncEntry.ts";
 import { withSyncJob } from "./engine.ts";
@@ -34,7 +34,12 @@ const {
   TEMPLATE_TOKEN_PERMISSIONS
 } = await import("./syncEntry.ts");
 const { renderSyncPullRequestBody, syncPullRequestTitle } = await import("../GitHubSyncHelpers.ts");
-const { requestScopedInstallationToken, getScopedInstallationToken } = await import("../GitHubWrapper.ts");
+const {
+  requestScopedInstallationToken,
+  getScopedInstallationToken,
+  resolveScopedInstallationToken,
+  MissingInstallationError
+} = await import("../GitHubWrapper.ts");
 
 const SKIP = await shouldSkipRealGit("syncEntry.test.ts");
 
@@ -188,7 +193,14 @@ class FakeGitHub {
         const pr = this.pulls.find((p) => p.number === params.pull_number)!;
         await this.followBranches();
         await this.onGetPull?.(pr);
-        return { data: { number: pr.number, mergeable: this.mergeable, head: { sha: pr.head.sha } } };
+        return {
+          data: {
+            number: pr.number,
+            mergeable: this.mergeable,
+            head: { sha: pr.head.sha },
+            base: { ref: pr.base?.ref ?? "main" }
+          }
+        };
       }
       case "PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge": {
         const pr = this.pulls.find((p) => p.number === params.pull_number)!;
@@ -623,6 +635,7 @@ for (const status of ["ahead", "diverged"] as const) {
         assertEquals(result.success, false);
         assertEquals(result.no_changes, undefined);
         assertEquals(result.terminal_reason, undefined, "retryable");
+        assertEquals(result.redeliver_kind, "branch_moved_before_pr", "stays out of the org circuit breaker");
         assertMatch(result.error!, /is not in main/);
         assertEquals(tags.sync_git_error_kind, "branch_moved_before_pr");
         assertEquals(tags.sync_branch_moved_before_pr, status);
@@ -994,6 +1007,121 @@ Deno.test("§8.2: the access-token request carries names, not full names, and th
     refused = String(e).includes("without an owner");
   }
   assert(refused, "a full name is refused before any installation lookup");
+});
+
+Deno.test("REDELIVERY_KINDS covers per-job retryable git failures and excludes org/auth failures", () => {
+  for (const kind of ["output_incomplete", "branch_moved_before_pr", "deadline_exceeded", "disk_full"] as const) {
+    assert(REDELIVERY_KINDS.has(kind), `${kind} must stay per-job`);
+  }
+  for (const kind of ["network", "auth_failed", "remote_repo_not_found"] as const) {
+    assert(!REDELIVERY_KINDS.has(kind), `${kind} must stay org-level`);
+  }
+});
+
+Deno.test(
+  "resolveScopedInstallationToken: resolves per org, caches hits, refreshes on stale 404, and falls back to user",
+  async () => {
+    const calls: Call[] = [];
+    let orgInstallId: number | null = 101;
+    let staleId: number | null = null;
+    const appOctokit = {
+      request: (route: string, params: Record<string, unknown>) => {
+        calls.push({ route, params });
+        if (route === "GET /orgs/{org}/installation") {
+          if (params.org === "user-owner" || orgInstallId === null) return Promise.reject(httpError(404, "Not Found"));
+          return Promise.resolve({ data: { id: orgInstallId } });
+        }
+        if (route === "GET /users/{username}/installation") {
+          if (params.username === "user-owner") return Promise.resolve({ data: { id: 202 } });
+          return Promise.reject(httpError(404, "Not Found"));
+        }
+        if (route === "POST /app/installations/{installation_id}/access_tokens") {
+          if (params.installation_id === staleId) return Promise.reject(httpError(404, "Not Found"));
+          return Promise.resolve({
+            data: { token: `tok-${params.installation_id}`, expires_at: "2026-11-02T01:00:00Z" }
+          });
+        }
+        throw new Error(`unexpected route ${route}`);
+      }
+    };
+    const cache = new Map<string, number>();
+    const client = appOctokit as unknown as Parameters<typeof resolveScopedInstallationToken>[0];
+
+    // 1. Cache miss resolves via GET /orgs/{org}/installation and caches it.
+    const first = await resolveScopedInstallationToken(client, "My-Org", ["repo-a"], SYNC_TOKEN_PERMISSIONS, cache);
+    assertEquals(first.token, "tok-101");
+    assertEquals(cache.get("my-org"), 101);
+
+    // 2. Cache hit skips the installation lookup.
+    calls.length = 0;
+    const second = await resolveScopedInstallationToken(client, "my-org", ["repo-b"], SYNC_TOKEN_PERMISSIONS, cache);
+    assertEquals(second.token, "tok-101");
+    assertEquals(
+      calls.map((c) => c.route),
+      ["POST /app/installations/{installation_id}/access_tokens"]
+    );
+
+    // 3. Reinstall changes the ID: 404 on cached ID refreshes once and retries with the new ID.
+    calls.length = 0;
+    staleId = 101;
+    orgInstallId = 102;
+    const refreshed = await resolveScopedInstallationToken(client, "my-org", ["repo-a"], SYNC_TOKEN_PERMISSIONS, cache);
+    assertEquals(refreshed.token, "tok-102");
+    assertEquals(cache.get("my-org"), 102);
+    assertEquals(
+      calls.map((c) => c.route),
+      [
+        "POST /app/installations/{installation_id}/access_tokens",
+        "GET /orgs/{org}/installation",
+        "POST /app/installations/{installation_id}/access_tokens"
+      ]
+    );
+
+    // 4. User-account fallback when /orgs/{org}/installation returns 404.
+    const userTok = await resolveScopedInstallationToken(
+      client,
+      "user-owner",
+      ["repo-u"],
+      SYNC_TOKEN_PERMISSIONS,
+      cache
+    );
+    assertEquals(userTok.token, "tok-202");
+
+    // 5. Missing installation throws MissingInstallationError and is not cached, so a later install succeeds.
+    orgInstallId = null;
+    await assertRejects(
+      () => resolveScopedInstallationToken(client, "new-org", ["repo-n"], SYNC_TOKEN_PERMISSIONS, cache),
+      MissingInstallationError
+    );
+    assert(!cache.has("new-org"));
+    orgInstallId = 303;
+    const afterInstall = await resolveScopedInstallationToken(
+      client,
+      "new-org",
+      ["repo-n"],
+      SYNC_TOKEN_PERMISSIONS,
+      cache
+    );
+    assertEquals(afterInstall.token, "tok-303");
+  }
+);
+
+gitTest("attemptAutoMerge skips merging when the PR was retargeted away from main", async () => {
+  await GitFixture.with(async (fx) => {
+    const w = await cleanWorld(fx);
+    const h = harness(w);
+    h.gh.onGetPull = async (pr) => {
+      pr.base = { ref: "other-branch" };
+    };
+    const result = await h.run({ autoMerge: true });
+    assertEquals(result.success, true);
+    assertEquals(result.merged, false, "must not auto-merge a PR targeting a non-main branch");
+    assertEquals(
+      h.gh.routes().filter((r) => r === "PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge"),
+      [],
+      "no merge call made"
+    );
+  });
 });
 
 gitTest(
@@ -1411,11 +1539,13 @@ async function failingPushGit(fx: GitFixture, stderr: string): Promise<string> {
 
 gitTest("a local git failure is marked for redelivery; a network failure is not", async () => {
   assertEquals([...REDELIVERY_KINDS].sort(), [
+    "branch_moved_before_pr",
     "deadline_exceeded",
     "disk_full",
     "git_failed",
     "lease_rejected",
     "output_cap_exceeded",
+    "output_incomplete",
     "reset_check_mismatch",
     "spawn_failed",
     "timeout"

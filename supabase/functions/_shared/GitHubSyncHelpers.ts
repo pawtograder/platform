@@ -2732,6 +2732,39 @@ export interface SyncPullRequestBodyInput {
   effectiveAutoMerge: boolean;
 }
 
+/** Soft ceiling below GitHub's 65,536-character PR body limit. */
+export const MAX_SYNC_PR_BODY_CHARS = 60_000;
+
+function formatBoundedFileSection(heading: string, files: ReadonlyArray<{ path: string }>, budget: number): string {
+  if (files.length === 0) return "";
+  const full = `${heading}\n${files.map((f) => `- \`${f.path}\``).join("\n")}\n\n`;
+  if (full.length <= budget) return full;
+
+  const summaryFor = (omitted: number) =>
+    `- *…and ${omitted} more file(s) omitted to stay within GitHub's pull request body limit.*`;
+  const lines: string[] = [];
+  // Account for heading + "\n", trailing "\n\n", and the omission line (at most files.length digits).
+  const fixedOverhead = heading.length + 1 + 2;
+  let used = fixedOverhead;
+  for (let i = 0; i < files.length; i++) {
+    const line = `- \`${files[i].path}\``;
+    const omittedAfterThis = files.length - (i + 1);
+    const sepBeforeLine = lines.length > 0 ? 1 : 0;
+    const tail = omittedAfterThis > 0 ? 1 + summaryFor(omittedAfterThis).length : 0;
+    if (used + sepBeforeLine + line.length + tail <= budget) {
+      lines.push(line);
+      used += sepBeforeLine + line.length;
+    } else {
+      break;
+    }
+  }
+  const omitted = files.length - lines.length;
+  if (omitted > 0) {
+    lines.push(summaryFor(omitted));
+  }
+  return `${heading}\n${lines.join("\n")}\n\n`;
+}
+
 /**
  * The sync pull request's body, as students read it.
  *
@@ -2739,6 +2772,10 @@ export interface SyncPullRequestBodyInput {
  * (`gitSync/syncEntry.ts`), so a student sees the same description whichever engine built the
  * branch. Anything left to the student is reported in its own section, so the file lists
  * describe what this PR actually carries rather than everything the instructor changed.
+ *
+ * When a large handout update would exceed `MAX_SYNC_PR_BODY_CHARS` (below GitHub's 65,536-char
+ * PR body limit), the changed-file lists are bounded and summarized while preserving the header,
+ * unresolved-file warning, and footer.
  */
 export function renderSyncPullRequestBody(input: SyncPullRequestBodyInput): string {
   const { toSha, fromSha, baselineSha, baselineWasRecorded, changedFiles, unresolved, effectiveAutoMerge } = input;
@@ -2748,7 +2785,7 @@ export function renderSyncPullRequestBody(input: SyncPullRequestBodyInput): stri
   const binaryFiles = syncedFiles.filter((f) => f.isBinary && f.status !== "removed");
   const removedFiles = syncedFiles.filter((f) => f.status === "removed");
 
-  return `## Handout Update
+  const prefix = `## Handout Update
 
 This pull request syncs the latest changes from the assignment template repository.
 
@@ -2772,7 +2809,9 @@ GitHub will automatically merge these together. If you modified the same parts o
 
 ${renderUnresolvedSection(unresolved)}### Changed Files
 
-${textFiles.length > 0 ? `**Text files** (will be merged with your changes):\n${textFiles.map((f) => `- \`${f.path}\``).join("\n")}\n\n` : ""}${binaryFiles.length > 0 ? `**Binary files** (replaced with the handout's version):\n${binaryFiles.map((f) => `- \`${f.path}\``).join("\n")}\n\n` : ""}${removedFiles.length > 0 ? `**Removed files**:\n${removedFiles.map((f) => `- \`${f.path}\``).join("\n")}\n\n` : ""}
+`;
+
+  const suffix = `
 ---
 *This PR was automatically generated. ${
     effectiveAutoMerge
@@ -2781,6 +2820,38 @@ ${textFiles.length > 0 ? `**Text files** (will be merged with your changes):\n${
         ? "It will NOT be merged automatically, because some of the files the instructor changed are files you have edited. Review the list above, then merge when you are ready."
         : "It will NOT be merged automatically. Review it, then merge when you are ready."
   } If there are merge conflicts, they will be shown in the GitHub UI - you can resolve them directly on GitHub or locally. If you need help, ask your course staff.*`;
+
+  const sections: Array<{ heading: string; files: ReadonlyArray<{ path: string }> }> = [
+    { heading: "**Text files** (will be merged with your changes):", files: textFiles },
+    { heading: "**Binary files** (replaced with the handout's version):", files: binaryFiles },
+    { heading: "**Removed files**:", files: removedFiles }
+  ].filter((s) => s.files.length > 0);
+
+  const unboundedMiddle = sections
+    .map((s) => `${s.heading}\n${s.files.map((f) => `- \`${f.path}\``).join("\n")}\n\n`)
+    .join("");
+  const unbounded = `${prefix}${unboundedMiddle}${suffix}`;
+  if (unbounded.length <= MAX_SYNC_PR_BODY_CHARS) {
+    return unbounded;
+  }
+
+  let remainingBudget = Math.max(0, MAX_SYNC_PR_BODY_CHARS - prefix.length - suffix.length);
+  const minSectionReserve = 200;
+  let boundedMiddle = "";
+  for (let i = 0; i < sections.length; i++) {
+    const laterCount = sections.length - i - 1;
+    const sectionBudget = Math.max(minSectionReserve, remainingBudget - laterCount * minSectionReserve);
+    const rendered = formatBoundedFileSection(sections[i].heading, sections[i].files, sectionBudget);
+    boundedMiddle += rendered;
+    remainingBudget = Math.max(0, remainingBudget - rendered.length);
+  }
+  const bounded = `${prefix}${boundedMiddle}${suffix}`;
+  if (bounded.length <= MAX_SYNC_PR_BODY_CHARS) {
+    return bounded;
+  }
+  // Safety fallback if even header + unresolved section + minimal summaries exceed the cap.
+  const truncationNotice = "\n\n*(Pull request body truncated to stay within GitHub's length limit.)*";
+  return bounded.slice(0, MAX_SYNC_PR_BODY_CHARS - truncationNotice.length) + truncationNotice;
 }
 
 /**

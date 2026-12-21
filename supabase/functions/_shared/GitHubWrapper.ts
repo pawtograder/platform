@@ -535,12 +535,85 @@ export async function requestScopedInstallationToken(
   return { token: data.token, expiresAt: data.expires_at };
 }
 
+const scopedInstallationIdCache = new Map<string, number>();
+
+function statusOfError(error: unknown): number | undefined {
+  if (
+    error &&
+    typeof error === "object" &&
+    "status" in error &&
+    typeof (error as { status: unknown }).status === "number"
+  ) {
+    return (error as { status: number }).status;
+  }
+  return undefined;
+}
+
+async function fetchInstallationIdForOrg(
+  appOctokit: Pick<Octokit, "request">,
+  org: string
+): Promise<number | undefined> {
+  try {
+    const { data } = await appOctokit.request("GET /orgs/{org}/installation", { org });
+    return data.id;
+  } catch (error) {
+    if (statusOfError(error) !== 404) throw error;
+  }
+  try {
+    const { data } = await appOctokit.request("GET /users/{username}/installation", { username: org });
+    return data.id;
+  } catch (error) {
+    if (statusOfError(error) !== 404) throw error;
+    return undefined;
+  }
+}
+
+/**
+ * Resolves `org`'s GitHub App installation ID directly (avoiding the unpaginated, never-refreshed
+ * `GET /app/installations` startup cache), caches it per org, and mints a scoped installation
+ * token. If a cached installation ID returns 404 on token creation (e.g. after the App is
+ * uninstalled and reinstalled on a long-lived worker), refreshes the ID once and retries.
+ */
+export async function resolveScopedInstallationToken(
+  appOctokit: Pick<Octokit, "request">,
+  org: string,
+  repositories: readonly string[],
+  permissions: InstallationTokenPermissions,
+  cache: Map<string, number> = scopedInstallationIdCache
+): Promise<ScopedInstallationToken> {
+  const key = org.toLowerCase();
+  let installationId = cache.get(key);
+  const fromCache = installationId !== undefined;
+  if (installationId === undefined) {
+    installationId = await fetchInstallationIdForOrg(appOctokit, org);
+    if (installationId === undefined) {
+      throw new MissingInstallationError(`No GitHub installation found for organization ${org}`, org);
+    }
+    cache.set(key, installationId);
+  }
+  try {
+    return await requestScopedInstallationToken(appOctokit, installationId, repositories, permissions);
+  } catch (error) {
+    if (!fromCache || statusOfError(error) !== 404) throw error;
+    cache.delete(key);
+    const freshId = await fetchInstallationIdForOrg(appOctokit, org);
+    if (freshId === undefined) {
+      throw new MissingInstallationError(`No GitHub installation found for organization ${org}`, org);
+    }
+    cache.set(key, freshId);
+    if (freshId === installationId) throw error;
+    return await requestScopedInstallationToken(appOctokit, freshId, repositories, permissions);
+  }
+}
+
 /**
  * Mints an installation token limited to `repositories` (names within `org`) and `permissions`
  * (docs/operations/handout-sync-worker.md). The handout sync gives each job one of these, so a
  * leaked token reaches two repositories for at most an hour instead of the whole org.
  *
- * Never cached: a token is per job by design.
+ * Never cached: a token is per job by design. Installation IDs are resolved per org directly via
+ * `GET /orgs/{org}/installation` and refreshed on 404 so long-lived workers stay current across
+ * new installs, reinstalls, and >100-org deployments.
  */
 export async function getScopedInstallationToken(
   org: string,
@@ -556,11 +629,7 @@ export async function getScopedInstallationToken(
       );
     }
   }
-  const { installationId } = await getOctoKitAndInstallationID(org, scope);
-  if (installationId === undefined) {
-    throw new MissingInstallationError(`No GitHub installation found for organization ${org}`, org);
-  }
-  return await requestScopedInstallationToken(app.octokit, installationId, repositories, permissions);
+  return await resolveScopedInstallationToken(app.octokit, org, repositories, permissions);
 }
 
 /**

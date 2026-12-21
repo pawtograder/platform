@@ -13,7 +13,9 @@ import { assertEquals } from "jsr:@std/assert@^1";
 import { renderUnresolvedSection, type UnresolvedFile } from "./syncConflictGuard.ts";
 
 Deno.env.set("GITHUB_PRIVATE_KEY_STRING", Deno.env.get("GITHUB_PRIVATE_KEY_STRING") || "test-placeholder-key");
-const { renderSyncPullRequestBody, syncPullRequestTitle } = await import("./GitHubSyncHelpers.ts");
+const { MAX_SYNC_PR_BODY_CHARS, renderSyncPullRequestBody, syncPullRequestTitle } = await import(
+  "./GitHubSyncHelpers.ts"
+);
 
 type LegacyFile = { path: string; isBinary?: boolean; status?: string };
 
@@ -136,3 +138,36 @@ for (const [name, args] of cases) {
     );
   });
 }
+
+Deno.test(
+  "renderSyncPullRequestBody bounds huge file lists below GitHub's 65,536-char limit while keeping unresolved warnings",
+  () => {
+    const hugeFiles = Array.from({ length: 3000 }, (_, i) => ({
+      path: `assets/module-${String(Math.floor(i / 100)).padStart(2, "0")}/very-long-handout-fixture-filename-${String(i).padStart(4, "0")}.txt`,
+      status: i % 10 === 0 ? "removed" : "modified",
+      isBinary: i % 5 === 0 && i % 10 !== 0
+    }));
+    const unresolved = [{ path: "src/StudentWork.java", reason: "content_differs" as const }];
+    const body = renderSyncPullRequestBody({
+      toSha: H,
+      fromSha: F,
+      baselineSha: S,
+      baselineWasRecorded: true,
+      changedFiles: [...hugeFiles, { path: "src/StudentWork.java", status: "modified" }],
+      unresolved,
+      effectiveAutoMerge: false
+    });
+    assertEquals(
+      body.length <= MAX_SYNC_PR_BODY_CHARS,
+      true,
+      `body length ${body.length} exceeded ${MAX_SYNC_PR_BODY_CHARS}`
+    );
+    assertEquals(body.includes("src/StudentWork.java"), true, "unresolved file warning preserved");
+    assertEquals(
+      body.includes("omitted to stay within GitHub's pull request body limit"),
+      true,
+      "omission summary present"
+    );
+    assertEquals(body.includes("It will NOT be merged automatically"), true, "footer preserved");
+  }
+);

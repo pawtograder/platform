@@ -1223,14 +1223,19 @@ async function recordHandoutSyncDeadLetter(
   const lastSyncError = errorKind
     ? `The git sync failed on ${meta.read_ct} reads in a row and was sent to ${dlq}. Last failure (${errorKind}): ${lastError ?? errorKind}`
     : `The git sync was read ${meta.read_ct} times without finishing (the worker stopped mid-job each time, for example killed or out of memory) and was sent to ${dlq}.`;
+  const nowIso = new Date().toISOString();
   let guarded = adminSupabase
     .from("repositories")
     .update({
+      // Mark retryable for subsequent non-forced assignment-wide syncs (queue_repository_syncs
+      // skips repos whose desired_handout_sha already matches unless sync_blocked_at is set).
+      sync_blocked_at: nowIso,
+      sync_block_reason: lastSyncError,
       sync_data: {
         ...prior,
         status: "error",
         last_sync_error: lastSyncError,
-        last_sync_attempt: new Date().toISOString(),
+        last_sync_attempt: nowIso,
         msg_id: meta.msg_id,
         dead_letter_queue: dlq
       }

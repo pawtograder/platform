@@ -488,8 +488,10 @@ export const REDELIVERY_KINDS: ReadonlySet<GitFailureKind> = new Set<GitFailureK
   "disk_full",
   "lease_rejected",
   "reset_check_mismatch",
+  "branch_moved_before_pr",
   "spawn_failed",
   "output_cap_exceeded",
+  "output_incomplete",
   "git_failed",
   "timeout"
 ]);
@@ -1223,6 +1225,14 @@ async function attemptAutoMerge(
     repo,
     pull_number: prNumber
   });
+  if (pr.base?.ref !== "main") {
+    scope?.addBreadcrumb({
+      message: `Auto-merge skipped for ${repoFullName} PR #${prNumber}: base branch is ${JSON.stringify(pr.base?.ref)}, expected "main"`,
+      category: "sync",
+      level: "warning"
+    });
+    return { merged: false };
+  }
   if (!pr.mergeable) return { merged: false };
   try {
     // The commit this job built and pushed, not the head the read above returned: a student who
