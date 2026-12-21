@@ -52,7 +52,27 @@
 #                                        appear in webBundles as well as
 #                                        edgeFunctionsBundles.)
 #   apps/pawtograder/canvas-<env>        CANVAS_API_KEY, CANVAS_API_URL
-#   apps/pawtograder/sis-<env>           SIS_API_URL, SIS_AUTH_TOKEN
+#   apps/pawtograder/sis-<env>           SIS_API_URL, SIS_AUTH_TOKEN, KHOURY_CARD_PROVIDER,
+#                                        KHOURY_CARD_API_URL, KHOURY_CARD_AUTH_TOKEN
+#                                        (KHOURY_CARD_PROVIDER is "http" or "fake" and is
+#                                        REQUIRED where the CBTF check-in desk is used: the
+#                                        card lookup fails closed when it is unset. "http"
+#                                        calls Khoury Admin's /card-lookup/ and
+#                                        /student-lookup/ with SIS_API_URL and SIS_AUTH_TOKEN
+#                                        unless the KHOURY_CARD_* overrides are set. See
+#                                        docs/operations/cbtf-proctoring.md.)
+#   apps/pawtograder/prairietest-<env>   PRAIRIETEST_PROVIDER, PRAIRIETEST_API_BASE_URL,
+#                                        PRAIRIETEST_API_TOKEN, PRAIRIETEST_ALLOWED_HOSTS
+#                                        (PRAIRIETEST_PROVIDER is "http" or "fake" and fails
+#                                        closed when unset. PRAIRIETEST_API_BASE_URL overrides
+#                                        every center's prairietest_base_url; leave it unset
+#                                        in production. A center with prairietest_token_key
+#                                        FOO reads PRAIRIETEST_API_TOKEN_FOO instead of the
+#                                        default token; that key is not in the bundle list
+#                                        below, so add it there before provisioning it.
+#                                        Base URLs must name us.prairietest.com,
+#                                        ca.prairietest.com, or a host listed in
+#                                        PRAIRIETEST_ALLOWED_HOSTS, comma-separated.)
 #   apps/pawtograder/smtp-<env>          SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD,
 #                                        SMTP_FROM, SMTP_REPLY_TO
 #   apps/pawtograder/mcp-<env>           MCP_OAUTH_CLIENT_ID, MCP_OAUTH_CLIENT_SECRET,
@@ -62,7 +82,13 @@
 #                                        bug-report-retention-purge function:
 #                                        SENTRY_PURGE_TOKEN, SENTRY_URL, SENTRY_ORG,
 #                                        SENTRY_PROJECT, SENTRY_PURGE_ENVIRONMENT
-#   apps/pawtograder/misc-<env>          EDGE_FUNCTION_SECRET,
+#   apps/pawtograder/misc-<env>          EDGE_FUNCTION_SECRET, CBTF_TOKEN_HMAC_SECRET (optional:
+#                                        signs CBTF check-in tokens instead of
+#                                        EDGE_FUNCTION_SECRET), CBTF_RATE_LIMIT_CARD_PER_MIN,
+#                                        CBTF_RATE_LIMIT_MANUAL_PER_MIN,
+#                                        CBTF_RATE_LIMIT_STAFF_LOOKUP_PER_MIN (optional),
+#                                        PRAIRIETEST_CARD_LOOKUP_RATE_LIMIT_PER_MIN (optional,
+#                                        per API token, default 120),
 #                                        ARTIFACT_SERVE_JWT_SECRET, ASSESSMENT_EXPORT_PEPPER,
 #                                        METRICS_TOKEN, SUPPORT_EMAIL, APP_URL,
 #                                        EDGE_FUNCTIONS_URL, PAWTOGRADER_WEBAPP_URL
@@ -115,12 +141,17 @@ declare -A BUNDLE_KEYS=(
   # optional overrides.
   [exam-vision]="EXAM_VISION_PROVIDER GOOGLE_API_KEY EXAM_OCR_API_KEY EXAM_GEMINI_MODEL EXAM_OCR_RPM EXAM_GEMINI_RPM"
   [canvas]="CANVAS_API_KEY CANVAS_API_URL"
-  [sis]="SIS_API_URL SIS_AUTH_TOKEN"
+  # Khoury Admin. KHOURY_CARD_* serve the CBTF check-in desk's card and student lookups;
+  # KHOURY_CARD_PROVIDER ("http" | "fake") is required there and fails closed when unset.
+  [sis]="SIS_API_URL SIS_AUTH_TOKEN KHOURY_CARD_PROVIDER KHOURY_CARD_API_URL KHOURY_CARD_AUTH_TOKEN"
+  # PrairieTest check-in API for the CBTF desk. PRAIRIETEST_PROVIDER ("http" | "fake") fails
+  # closed when unset.
+  [prairietest]="PRAIRIETEST_PROVIDER PRAIRIETEST_API_BASE_URL PRAIRIETEST_API_TOKEN PRAIRIETEST_ALLOWED_HOSTS"
   [smtp]="SMTP_HOST SMTP_PORT SMTP_USER SMTP_PASSWORD SMTP_FROM SMTP_REPLY_TO"
   [mcp]="MCP_OAUTH_CLIENT_ID MCP_OAUTH_CLIENT_SECRET MCP_OAUTH_ENDPOINT"
   [redis]="UPSTASH_REDIS_REST_URL UPSTASH_REDIS_REST_TOKEN"
   [sentry]="SENTRY_DSN SENTRY_DEBUG SENTRY_PURGE_TOKEN SENTRY_URL SENTRY_ORG SENTRY_PROJECT SENTRY_PURGE_ENVIRONMENT"
-  [misc]="EDGE_FUNCTION_SECRET ARTIFACT_SERVE_JWT_SECRET ASSESSMENT_EXPORT_PEPPER METRICS_TOKEN SUPPORT_EMAIL APP_URL EDGE_FUNCTIONS_URL PAWTOGRADER_WEBAPP_URL"
+  [misc]="EDGE_FUNCTION_SECRET CBTF_TOKEN_HMAC_SECRET CBTF_RATE_LIMIT_CARD_PER_MIN CBTF_RATE_LIMIT_MANUAL_PER_MIN CBTF_RATE_LIMIT_STAFF_LOOKUP_PER_MIN PRAIRIETEST_CARD_LOOKUP_RATE_LIMIT_PER_MIN ARTIFACT_SERVE_JWT_SECRET ASSESSMENT_EXPORT_PEPPER METRICS_TOKEN SUPPORT_EMAIL APP_URL EDGE_FUNCTIONS_URL PAWTOGRADER_WEBAPP_URL"
 )
 
 usage() {

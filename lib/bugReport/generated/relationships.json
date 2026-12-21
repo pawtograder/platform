@@ -1636,6 +1636,30 @@
   "permissions": { "kind": "table", "fks": [] },
   "pg_buffercache": { "kind": "view", "fks": [] },
   "pr_base_tree_cache": { "kind": "table", "fks": [] },
+  "proctor_check_in_events": {
+    "kind": "table",
+    "fks": [
+      { "name": "proctor_check_in_events_actor_user_id_fkey", "columns": ["actor_user_id"], "ref": "users" },
+      {
+        "name": "proctor_check_in_events_testing_center_id_fkey",
+        "columns": ["testing_center_id"],
+        "ref": "testing_centers"
+      }
+    ]
+  },
+  "proctor_rate_limits": { "kind": "table", "fks": [] },
+  "proctor_staff_lookup_events": {
+    "kind": "table",
+    "fks": [
+      { "name": "proctor_staff_lookup_events_actor_user_id_fkey", "columns": ["actor_user_id"], "ref": "users" },
+      { "name": "proctor_staff_lookup_events_matched_user_id_fkey", "columns": ["matched_user_id"], "ref": "users" },
+      {
+        "name": "proctor_staff_lookup_events_testing_center_id_fkey",
+        "columns": ["testing_center_id"],
+        "ref": "testing_centers"
+      }
+    ]
+  },
   "profiles": { "kind": "table", "fks": [] },
   "push_direct_promotion_versions": {
     "kind": "table",
@@ -2847,6 +2871,46 @@
       }
     ]
   },
+  "testing_center_api_lookup_events": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "testing_center_api_lookup_events_testing_center_id_fkey",
+        "columns": ["testing_center_id"],
+        "ref": "testing_centers"
+      },
+      {
+        "name": "testing_center_api_lookup_events_token_id_fkey",
+        "columns": ["token_id"],
+        "ref": "testing_center_api_tokens"
+      }
+    ]
+  },
+  "testing_center_api_tokens": {
+    "kind": "table",
+    "fks": [
+      { "name": "testing_center_api_tokens_created_by_fkey", "columns": ["created_by"], "ref": "users" },
+      { "name": "testing_center_api_tokens_revoked_by_fkey", "columns": ["revoked_by"], "ref": "users" },
+      {
+        "name": "testing_center_api_tokens_testing_center_id_fkey",
+        "columns": ["testing_center_id"],
+        "ref": "testing_centers"
+      }
+    ]
+  },
+  "testing_center_staff": {
+    "kind": "table",
+    "fks": [
+      { "name": "testing_center_staff_assigned_by_fkey", "columns": ["assigned_by"], "ref": "users" },
+      {
+        "name": "testing_center_staff_testing_center_id_fkey",
+        "columns": ["testing_center_id"],
+        "ref": "testing_centers"
+      },
+      { "name": "testing_center_staff_user_id_fkey", "columns": ["user_id"], "ref": "users" }
+    ]
+  },
+  "testing_centers": { "kind": "table", "fks": [] },
   "user_privileges": { "kind": "table", "fks": [] },
   "user_roles": {
     "kind": "table",

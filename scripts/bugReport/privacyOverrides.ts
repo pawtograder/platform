@@ -97,6 +97,50 @@ export const COLUMN_OVERRIDES: Record<string, ColumnOverride> = {
   "rpc:get_grading_progress_for_assignment.name": n("name"),
   "rpc:metrics_workflow_errors_by_name.name": n("free_text", "workflow error names may interpolate usernames"),
 
+  // CBTF check-in desk (20261220120000_cbtf_proctoring.sql). The audit log names the student by
+  // NUID, institutional email and display name; card_fingerprint is a per-card handle even though it
+  // cannot be replayed. Free text a proctor types can describe the student.
+  "proctor_check_in_events.student_sis_user_id": n("handle"),
+  "proctor_check_in_events.student_uid": n("handle"),
+  "proctor_check_in_events.card_fingerprint": n("handle"),
+  "proctor_check_in_events.student_display_name": n("name"),
+  "proctor_check_in_events.proctor_note": n("free_text"),
+  "proctor_check_in_events.manual_verification_reason": n("free_text"),
+  "proctor_check_in_events.course_short_name": n("none"),
+  "proctor_check_in_events.exam_name": n("none"),
+  "proctor_check_in_events.location_name": n("none"),
+  "proctor_check_in_events.assigned_seat": n("none"),
+  "proctor_check_in_events.outcome_code": n("none"),
+  // Who acted, copied at write time so the row stays attributable after the account is deleted.
+  "proctor_check_in_events.actor_name_snapshot": n("name"),
+  "proctor_check_in_events.actor_email_snapshot": n("email"),
+  // proctor_staff_lookup_events: a center admin's user search. The query itself is never stored;
+  // matched_user_id is the private user id of who was found.
+  "proctor_staff_lookup_events.actor_name_snapshot": n("name"),
+  "proctor_staff_lookup_events.actor_email_snapshot": n("email"),
+  "proctor_staff_lookup_events.query_kind": n("none"),
+  "proctor_staff_lookup_events.outcome": n("none"),
+  // proctor_rate_limits: per-proctor request counters keyed by the private user id.
+  "proctor_rate_limits.endpoint": n("none"),
+  "proctor_rate_limits.request_count": n("none"),
+  // PrairieTest card-lookup API (20261221030000_prairietest_card_lookup_api.sql). The audit log names
+  // the student by NUID and institutional email, and records the caller's address. token_hash is a
+  // SHA-256 digest, never readable by clients; the label is free text an admin types.
+  "testing_center_api_lookup_events.student_sis_user_id": n("handle"),
+  "testing_center_api_lookup_events.student_uid": n("handle"),
+  "testing_center_api_lookup_events.card_fingerprint": n("handle"),
+  "testing_center_api_lookup_events.request_ip": n("handle"),
+  "testing_center_api_lookup_events.outcome": n("none"),
+  "testing_center_api_lookup_events.outcome_code": n("none"),
+  "testing_center_api_tokens.label": n("free_text"),
+  "testing_center_api_tokens.token_hash": n("none"),
+  "testing_center_api_tokens.token_prefix": n("none"),
+  "testing_center_api_tokens.allowed_cidrs": n("none"),
+  "testing_centers.name": n("none"),
+  "testing_centers.prairietest_token_key": n("none"),
+  "testing_centers.locations_config": n("none"),
+  "testing_centers.hid_config": n("none"),
+
   // Extensions and late tokens.
   "assignment_due_date_exceptions.hours": n("grade", EXTENSION),
   "assignment_due_date_exceptions.minutes": n("grade", EXTENSION),
@@ -118,7 +162,30 @@ export const RPC_OVERRIDES: Record<string, Override> = {
   calculate_final_due_date: { kind: "none", note: "timestamptz" },
   pg_buffercache_pages: { kind: "none", note: "pg_buffercache extension statistics" },
   pg_buffercache_summary: { kind: "none", note: "pg_buffercache extension statistics" },
-  pg_buffercache_usage_counts: { kind: "none", note: "pg_buffercache extension statistics" }
+  pg_buffercache_usage_counts: { kind: "none", note: "pg_buffercache extension statistics" },
+  // Internal helpers of cli_gradebook_schema_apply (service role only).
+  cli_gradebook_schema_fingerprint_internal: { kind: "none", note: "md5 hex digest of the gradebook structure" },
+  cli_gradebook_schema_resolve_dependencies: {
+    kind: { $: "none" },
+    note: "{ assignments?: bigint[], gradebook_columns?: bigint[] } of ids, or NULL"
+  },
+  // CBTF check-in desk.
+  cbtf_hid_config_is_valid: { kind: "none", note: "boolean" },
+  cbtf_json_is_int_between: { kind: "none", note: "boolean" },
+  cbtf_locations_config_is_valid: { kind: "none", note: "boolean" },
+  user_testing_center_ids: { kind: "none", note: "SETOF bigint testing center ids" },
+  update_testing_center_desk_settings: { kind: { $table: "testing_centers" }, note: "the updated testing_centers row" },
+  consume_proctor_rate_limit: { kind: "none", note: "boolean: whether the request is within the limit" },
+  // PrairieTest card-lookup API.
+  create_testing_center_api_token: {
+    kind: { $: "none" },
+    note: "{ id, token, token_prefix }: a new API token (a credential, not personal data)"
+  },
+  revoke_testing_center_api_token: { kind: "none", note: "boolean" },
+  authenticate_testing_center_api_token: {
+    kind: { $: "none" },
+    note: "service role only: token id, center id, address and center checks, hid_config"
+  }
 };
 
 /**
@@ -140,6 +207,42 @@ const GITHUB_LINK_STATUS = {
 } as const;
 
 const MESSAGE = { "$.message": "free_text" } as const;
+
+// CBTF check-in desk (proctor-* edge functions, FunctionTypes.d.ts). The photo, NUID, PrairieTest
+// uin/uid and card fingerprint each identify the student; accommodations and time extensions are
+// grade-sensitive (PRIVACY_REVIEW.md); instructions and warnings are free text PrairieTest or the
+// desk wrote about the student.
+const PROCTOR_RESERVATION_ACCOMMODATIONS = {
+  accommodations: "grade",
+  time_extension_perc: "grade",
+  proctor_instructions: "free_text"
+} as const;
+
+function prefixed(prefix: string, map: Record<string, string>): JsonPathMap {
+  return Object.fromEntries(Object.entries(map).map(([k, v]) => [`${prefix}.${k}`, v])) as JsonPathMap;
+}
+
+const PROCTOR_LOOKUP_STUDENT: JsonPathMap = {
+  "$.card_fingerprint": "handle",
+  "$.student.nuid": "handle",
+  "$.student.email": "email",
+  "$.student.first_name": "name",
+  "$.student.last_name": "name",
+  "$.student.preferred_name": "name",
+  "$.student.display_name": "name",
+  "$.student.photo_data_url": "handle",
+  ...prefixed("$.candidates[*].reservation", {
+    user_uin: "handle",
+    user_uid: "handle",
+    user_name: "name",
+    allowed_duration_minutes: "grade",
+    ...PROCTOR_RESERVATION_ACCOMMODATIONS
+  }),
+  // A signed, opaque check-in token (like mcpTokensCreate.token): a secret, kept out of the replay.
+  "$.candidates[*].verification_token": "free_text",
+  "$.photo_withheld_no_reservation": "none",
+  "$.warnings": "free_text"
+};
 
 export const EDGE_FUNCTION_OVERRIDES: Record<string, Override> = {
   assignmentCreateHandoutRepo: { kind: withErrors({}) },
@@ -204,6 +307,18 @@ export const EDGE_FUNCTION_OVERRIDES: Record<string, Override> = {
   },
   mcpTokensList: { kind: withErrors({ "$.tokens[*].name": "free_text" }) },
   mcpTokensRevoke: { kind: withErrors(MESSAGE) },
+  proctorCheckIn: {
+    kind: withErrors({
+      ...prefixed("$.reservation", PROCTOR_RESERVATION_ACCOMMODATIONS),
+      "$.warnings": "free_text",
+      ...MESSAGE
+    })
+  },
+  proctorLookupStudent: { kind: withErrors(PROCTOR_LOOKUP_STUDENT) },
+  proctorStaffLookup: {
+    kind: withErrors({ "$.user.name": "name", "$.user.email": "email", "$.user.sis_user_id": "handle" })
+  },
+  proctorUndoCheckIn: { kind: withErrors({ "$.warnings": "free_text", ...MESSAGE }) },
   repositoriesForClass: {
     kind: withErrors({
       "$[*].name": "handle",

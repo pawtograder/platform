@@ -282,6 +282,35 @@ describe("gradebookExpressions", () => {
       expect(res.score).toBeNull();
       expect(res.error).toMatch(/not allowed/);
     });
+
+    it("unwraps bare single-column gradebook_columns('slug') via extractFinalScore and rejects bare globs", () => {
+      const single = evaluateScoreExpressionForStudent('gradebook_columns("hw-1")', studentCells);
+      expect(single.error).toBeNull();
+      expect(single.score).toBe(80);
+
+      const overridden = evaluateScoreExpressionForStudent('gradebook_columns("hw-2")', studentCells);
+      expect(overridden.error).toBeNull();
+      expect(overridden.score).toBe(90);
+
+      const missing = evaluateScoreExpressionForStudent('gradebook_columns("hw-3")', studentCells);
+      expect(missing.error).toBeNull();
+      expect(missing.score).toBeNull();
+      expect(missing.missing_columns).toEqual(["hw-3"]);
+
+      const bareGlob = evaluateScoreExpressionForStudent('gradebook_columns("hw-*")', studentCells);
+      expect(bareGlob.score).toBeNull();
+      expect(bareGlob.error).toMatch(/list of values/i);
+      expect(bareGlob.missing_columns).toEqual([]);
+
+      const bareAssignGlob = evaluateScoreExpressionForStudent('assignments("lab-*")', [], null, {
+        class_id: 7,
+        student_id: "s1",
+        assignments: [{ id: 10, slug: "lab-1" }],
+        assignmentRows: []
+      });
+      expect(bareAssignGlob.score).toBeNull();
+      expect(bareAssignGlob.error).toMatch(/list of values/i);
+    });
   });
 
   describe("dependency call arguments", () => {
