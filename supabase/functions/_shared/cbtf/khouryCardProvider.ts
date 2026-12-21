@@ -6,6 +6,9 @@
  *   "http" -> HttpKhouryCardProvider: `KHOURY_CARD_API_URL` (else `SIS_API_URL`) with
  *             `KHOURY_CARD_AUTH_TOKEN` (else `SIS_AUTH_TOKEN`), as `Authorization: Token <token>`.
  *   "fake" -> FakeKhouryCardProvider: deterministic fixture students for tests and local dev.
+ *   "static" -> StaticKhouryCardProvider: a fixed list of test cards in `KHOURY_CARD_STATIC_CARDS`,
+ *             for integration testing on staging. Also needs `KHOURY_CARD_ALLOW_STATIC=true`, and is
+ *             refused when `ENVIRONMENT` or `DEPLOY_KIND` is "production".
  *
  * A card serial is sent only in a POST body. It never appears in a URL, a log line, a Sentry
  * breadcrumb, or an error message, and neither do photo bytes.
@@ -18,8 +21,9 @@ import {
   validateUpstreamBaseUrl
 } from "./http.ts";
 import { normalizeUid, normalizeUin } from "./matchReservation.ts";
-import { resolveCbtfProviderKind } from "./providerKind.ts";
+import { isProductionDeployment, resolveCbtfProviderKind } from "./providerKind.ts";
 import { parseKhouryStudent } from "./parse.ts";
+import { StaticKhouryCardProvider } from "./staticKhouryCardProvider.ts";
 import type { KhouryCardStudent, KhouryLookupMissCode, KhouryLookupResult } from "./types.ts";
 
 export interface KhouryCardProvider {
@@ -216,12 +220,22 @@ export class FakeKhouryCardProvider implements KhouryCardProvider {
 
 /**
  * The configured provider (see `resolveCbtfProviderKind`). Fails closed: an unknown
- * `KHOURY_CARD_PROVIDER`, an unset one outside E2E, or "http" without a valid URL and a token
- * throws instead of silently serving fixtures.
+ * `KHOURY_CARD_PROVIDER`, an unset one outside E2E, "http" without a valid URL and a token, or
+ * "static" without its opt-in, in production, or with an invalid card list throws instead of
+ * silently serving fixtures.
  */
 export function getKhouryCardProvider(): KhouryCardProvider {
-  const which = resolveCbtfProviderKind("KHOURY_CARD_PROVIDER");
+  const which = resolveCbtfProviderKind("KHOURY_CARD_PROVIDER", ["static"] as const);
   if (which === "fake") return new FakeKhouryCardProvider();
+  if (which === "static") {
+    if (Deno.env.get("KHOURY_CARD_ALLOW_STATIC")?.trim().toLowerCase() !== "true") {
+      throw new Error("KHOURY_CARD_PROVIDER='static' also requires KHOURY_CARD_ALLOW_STATIC=true.");
+    }
+    if (isProductionDeployment()) {
+      throw new Error("KHOURY_CARD_PROVIDER='static' is refused in a production deployment.");
+    }
+    return new StaticKhouryCardProvider(Deno.env.get("KHOURY_CARD_STATIC_CARDS"));
+  }
   const baseUrl = Deno.env.get("KHOURY_CARD_API_URL") || Deno.env.get("SIS_API_URL");
   const token = Deno.env.get("KHOURY_CARD_AUTH_TOKEN") || Deno.env.get("SIS_AUTH_TOKEN");
   if (!baseUrl || !token) {
