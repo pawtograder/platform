@@ -156,8 +156,24 @@ export default function EditAssignment() {
             ?.eq?.("assignment_id", parsedAssignmentId);
           if (freshQuery && typeof (freshQuery as PromiseLike<unknown>).then === "function") {
             const { count, error: freshError } = (await freshQuery) as { count: number | null; error: unknown };
+            const restoreSavedStructuralFields = () => {
+              if (!savedSnapshot) return;
+              if (savedSnapshot.group_config !== undefined && savedSnapshot.group_config !== null) {
+                setValue("group_config", savedSnapshot.group_config as Assignment["group_config"]);
+              }
+              if (savedSnapshot.repo_mode !== undefined && savedSnapshot.repo_mode !== null) {
+                setValue("repo_mode", savedSnapshot.repo_mode as Assignment["repo_mode"]);
+              }
+              if (savedSnapshot.source_assignment_id !== undefined) {
+                setValue("source_assignment_id", savedSnapshot.source_assignment_id);
+              }
+              if (savedSnapshot.submission_mode !== undefined && savedSnapshot.submission_mode !== null) {
+                setValue("submission_mode", savedSnapshot.submission_mode as Assignment["submission_mode"]);
+              }
+            };
             if (freshError || count === null) {
               setSubmissionLockState({ status: "error", hasSubmissions: true });
+              restoreSavedStructuralFields();
               throw new Error(
                 "Could not verify whether submissions exist for this assignment, so structural settings were not changed. Please try again."
               );
@@ -165,6 +181,7 @@ export default function EditAssignment() {
             if (count > 0) {
               lockStructuralFields = true;
               setSubmissionLockState({ status: "loaded", hasSubmissions: true });
+              restoreSavedStructuralFields();
               throw new Error(
                 "A submission now exists for this assignment, so group configuration, repository configuration, and submission mode can no longer be changed."
               );
@@ -788,6 +805,7 @@ export default function EditAssignment() {
     },
     [
       form.refineCore,
+      setValue,
       assignment_id,
       parsedAssignmentId,
       course_id,

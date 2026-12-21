@@ -417,5 +417,6 @@ describe("EditAssignment save path integration (#1443 / #1272)", () => {
     expect(mockRefineOnFinish).not.toHaveBeenCalled();
     expect(mockAssignmentSyncAutograderWorkflow).not.toHaveBeenCalled();
     expect(repoSelect).toBeDisabled();
+    expect((repoSelect as HTMLSelectElement).value).toBe("template_only_staff");
   });
 });
