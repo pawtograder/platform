@@ -1,6 +1,6 @@
 /**
  * Scrubs credentials out of git's stderr and argv before either is logged or embedded in an
- * error (docs/handout-sync-git-worker.md §8.2). This is the class of leak #1144 fixed.
+ * error. This is the class of leak #1144 fixed.
  *
  * Git does not normally print the auth header, because `runGit()` never passes `GIT_TRACE*` or
  * `GIT_CURL_VERBOSE`. Redaction is the second line: a remote can echo a URL back, a helper can

@@ -1905,18 +1905,16 @@ edgeFunctions:
   affinity: {}
 
 # -----------------------------------------------------------------------------
-# Handout sync worker (docs/handout-sync-git-worker.md). A long-running
+# Handout sync worker (docs/operations/handout-sync-worker.md). A long-running
 # `deno run` process with git, NOT an edge function: it reads the pgmq queue
 # `handout_sync` and runs processEnvelope() from github-async-worker, with the
 # handout content moved by git on local disk instead of through a 256 MiB
 # isolate. Which queue sync messages land in is a database setting
-# (public.system_settings `handout_sync_engine`, spec §10), not a chart value,
-# so enabling this Deployment changes nothing until that setting says "git" or
+# (public.system_settings `handout_sync_engine`), not a chart value, so
+# enabling this Deployment changes nothing until that setting says "git" or
 # turns on shadow mode.
 #
-# Off by default. Its image runs supabase/functions/handout-sync-worker/main.ts,
-# which does not exist until WP5 of docs/handout-sync-git-build-plan.md; the
-# image build is skipped until then.
+# Off by default. Its image runs supabase/functions/handout-sync-worker/main.ts.
 #
 # Enabling this requires the image tag to EXIST in the registry. The image
 # build is not a prerequisite of deploy-staging or publish-chart in
@@ -1927,10 +1925,11 @@ edgeFunctions:
 # -----------------------------------------------------------------------------
 handoutSyncWorker:
   enabled: false
-  # Spec §3.1: 2 replicas x 2 jobs per pod. Production runs 0 until the Phase 2
-  # cutover (S4 in the build plan); the Deployment still renders, so flipping the
-  # count is the only change on the day. maintenance.active renders 0 like every
-  # other writer, and scripts/maintenance.sh scales it in `down`.
+  # Default: 2 replicas x 2 jobs per pod. Production runs 0 until cutover
+  # (see docs/operations/handout-sync-worker.md); the Deployment still renders,
+  # so flipping the count is the only change on the day. maintenance.active
+  # renders 0 like every other writer, and scripts/maintenance.sh scales it in
+  # `down`.
   replicas: 2
   image:
     repository: ghcr.io/pawtograder/handout-sync-worker
@@ -2075,9 +2074,8 @@ handoutSyncWorker:
     # Replace the plain NetworkPolicy with a CiliumNetworkPolicy whose HTTPS rule
     # is toFQDNs instead of "anything outside the cluster". The two are not
     # rendered together: allow rules are a union, so the plain policy's wide 443
-    # rule would make the FQDN list meaningless. Decision D2 in the build plan;
-    # whether this works depends on the cluster's Cilium (DNS proxy enabled,
-    # namespace-scoped CNPs permitted).
+    # rule would make the FQDN list meaningless. Whether this works depends on
+    # the cluster's Cilium (DNS proxy enabled, namespace-scoped CNPs permitted).
     cilium:
       enabled: false
       fqdns:

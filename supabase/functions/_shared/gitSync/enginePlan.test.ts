@@ -1,7 +1,6 @@
 /**
- * Hermetic tests for the engine's write half (docs/handout-sync-git-worker.md §5.5–§5.8, §6.1,
- * §8.3; build plan WP2): resolving files to index updates, the tree, the deterministic commit, the
- * leased push, crash convergence, determinism and cross-student isolation.
+ * Hermetic tests for the engine's write half: resolving files to index updates, the tree, the
+ * deterministic commit, the leased push, crash convergence, determinism and cross-student isolation.
  *
  * Every case runs the real engine against `file://` remotes and then reads the result back out
  * of the remote, so "the file was merged" means the pushed commit holds the merged bytes.
@@ -1141,7 +1140,7 @@ gitTest("template fetches carry only the template token; the student token stays
 });
 
 // ---------------------------------------------------------------------------------------------
-// Memory (spec §2, plan WP2)
+// Memory budget
 //
 // Two bounds. GNU time's "Maximum resident set size" is the max of the measured process and the
 // largest child it waited for, so for this script it is max(Deno, largest git child): the 150 MB

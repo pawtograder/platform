@@ -1,5 +1,5 @@
 /**
- * Hermetic fixtures for the engine tests (docs/handout-sync-git-worker.md §9.1).
+ * Hermetic fixtures for the engine tests.
  *
  * Builds bare repos reached over `file://`, standing in for GitHub: a handout template and any
  * number of student repos, each commit made from a snapshot of paths to contents with plumbing,

@@ -1,5 +1,5 @@
 /**
- * The handout-sync worker (docs/handout-sync-git-worker.md §3, §3.1).
+ * The handout-sync worker (docs/operations/handout-sync-worker.md).
  *
  * A long-running `deno run` process, not an edge function: it reads `sync_repo_to_handout`
  * messages from the `handout_sync` queue and runs each through the edge worker's own
@@ -22,7 +22,7 @@
  * - SIGTERM (§3.1): stop reading, wait up to `HANDOUT_SYNC_SHUTDOWN_GRACE_SECONDS` for running
  *   jobs, then fence and abort the rest and exit without archiving them. Their messages come back
  *   after one visibility timeout, and a re-run from scratch converges (§6.1).
- * - Shadow copies (`envelope.shadow`, build plan S2) never reach `processEnvelope`. They run the
+ * - Shadow copies (`envelope.shadow`) never reach `processEnvelope`. They run the
  *   plan only, with read-only tokens, and record the prediction in `handout_sync_shadow_results`.
  * - `/healthz` on `HANDOUT_SYNC_METRICS_PORT`: whether the poll loop is still turning, not whether
  *   any job is making progress, so a 14-minute push is not "unhealthy". `/metrics` on the same
@@ -672,7 +672,7 @@ export class HandoutSyncWorker {
   }
 
   /**
-   * A shadow copy (build plan S2): plan only, record, archive. Recorded once per message
+   * A shadow copy: plan only, record, archive. Recorded once per message
    * (`on conflict (msg_id) do nothing`), so a redelivery after a crash between the insert and the
    * archive adds no second row. A failed plan is recorded as the prediction's error and archived,
    * not retried: shadow runs observe the REST path and must not pile up behind it.

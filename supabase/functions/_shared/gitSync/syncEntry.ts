@@ -1,6 +1,6 @@
 /**
  * `syncRepositoryToHandoutGit`: the git engine behind the `SyncResult` contract of
- * `syncRepositoryToHandout` (docs/handout-sync-git-worker.md §4, §5.9, §7, §8.2-§8.4).
+ * `syncRepositoryToHandout` (docs/operations/handout-sync-worker.md).
  *
  * The handler calls this instead of the REST function when the message came off the
  * `handout_sync` queue, and branches on the result exactly as it does today. Everything that
@@ -69,12 +69,12 @@ import { syncBranchFor, validateRepoFullName, validateSha } from "./validate.ts"
 /** The queue whose messages take the git path. Every other queue takes the REST path. */
 export const HANDOUT_SYNC_QUEUE = "handout_sync";
 
-/** Which engine runs a `sync_repo_to_handout` message from `queueName` (build plan D3). */
+/** Which engine runs a `sync_repo_to_handout` message from `queueName`. */
 export function handoutSyncEngineFor(queueName: string | undefined): "git" | "rest" {
   return queueName === HANDOUT_SYNC_QUEUE ? "git" : "rest";
 }
 
-/** `HANDOUT_SYNC_MAX_REPO_KIB` default: 2 GiB (build plan D4). */
+/** `HANDOUT_SYNC_MAX_REPO_KIB` default: 2 GiB. */
 export const DEFAULT_MAX_REPO_KIB = 2 * 1024 * 1024;
 
 /**
@@ -661,7 +661,7 @@ async function prepareGitJob(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Shadow mode (build plan S2)
+// Shadow mode
 // ---------------------------------------------------------------------------------------------
 
 /**
@@ -688,7 +688,7 @@ export interface ShadowPrediction {
 }
 
 /**
- * Plan-only twin of `syncRepositoryToHandoutGit` for a message marked `shadow` (build plan S2):
+ * Plan-only twin of `syncRepositoryToHandoutGit` for a message marked `shadow`:
  * the same pre-checks and the same plan, with read-only tokens, then nothing. No push, no pull
  * request, no REST write and no database write; the worker records the prediction.
  *

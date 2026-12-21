@@ -1,7 +1,7 @@
 /**
  * The sync pull request body, before and after it moved into `renderSyncPullRequestBody`.
  *
- * `legacyPrTitleAndBody` below is the inline code `syncRepositoryToHandout` held before WP3,
+ * `legacyPrTitleAndBody` below is the original inline code `syncRepositoryToHandout` held,
  * copied verbatim from staging (GitHubSyncHelpers.ts, the "Create PR" block), wrapped in a function
  * with the variables it read as parameters. The refactor is only safe if the two agree for every
  * input shape, and the git path then inherits the same text by calling the shared function.

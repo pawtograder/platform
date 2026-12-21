@@ -1,5 +1,5 @@
 /**
- * The per-pod handout cache (docs/handout-sync-git-worker.md §5, §5.1).
+ * The per-pod handout cache (docs/operations/handout-sync-worker.md).
  *
  * One bare repo per template at `<root>/<owner>/<repo>.git`, holding depth-1 fetches of the
  * handout revisions jobs have asked for. Job repos reach it through `objects/info/alternates`, so

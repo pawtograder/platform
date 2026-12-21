@@ -1,7 +1,6 @@
 -- Give handout syncs their own queue, and choose the queue with one deployment-wide setting.
 --
--- Spec: docs/handout-sync-git-worker.md §3 (architecture), §3.1 (worker heartbeat) and §10
--- (rollout). Build plan: docs/handout-sync-git-build-plan.md, WP4 and decision D3.
+-- Runbook: docs/operations/handout-sync-worker.md.
 --
 -- WHY. sync_repo_to_handout moves file content through an edge isolate capped at 256 MB. On
 -- 2026-10-26 one ~30 MB, 27-file handout (neu-cs5004/fa26-handout-hw-img1) ran that isolate out of
@@ -208,7 +207,7 @@ on conflict (key) do nothing;
 -- reverse holds on rollback.
 --
 -- SHADOW COPIES ARE NOT CLAIMS. A shadow message is plan-only: no push, no PR, no write to the
--- repositories row (build plan WP5). It cannot collide with a real job, so it must not make a real
+-- repositories row. It cannot collide with a real job, so it must not make a real
 -- job look in flight. Without the filter, a shadow copy of revision R sitting unread in handout_sync
 -- would make the next press of R report skipped_in_flight_count after the REST job it shadowed had
 -- already finished. Every shadow copy is sent together with a real message in the same transaction,
@@ -280,7 +279,7 @@ begin
         raise exception 'manage_assignments is required to queue repository syncs for class %', v_class_id;
     end if;
 
-    -- The routing switch (section 3 of 20261218010000). Strict comparisons on purpose: a missing
+    -- The routing switch (section 3 of 20261221040000). Strict comparisons on purpose: a missing
     -- row, a non-object value or a mistyped field all leave both flags false, which is the REST
     -- path this function took before the switch existed. `->` on a jsonb scalar or array yields
     -- NULL rather than raising, so no shape of the value can make this statement fail.
@@ -647,7 +646,7 @@ BEGIN
 
     -- Handout syncs already queued for those repositories, on every queue a sync can be on:
     -- async_calls and async_calls_low_priority (the edge worker) and handout_sync (the git
-    -- worker, 20261218010000, whose running test is different and is described at git_q).
+    -- worker, 20261221040000, whose running test is different and is described at git_q).
     -- An unclaimed one would write a sync branch into a repository that is about to be
     -- archived, so it is cancelled. A RUNNING one (defined below) cannot be
     -- stopped from here: deleting its queue row does not stop the worker holding the envelope,
@@ -735,7 +734,7 @@ BEGIN
                AND q.message->'args'->>'repository_id' = ANY (v_repository_ids::text[])
                FOR UPDATE OF q
         ), git_q AS (
-            -- The git worker's queue (20261218010000). Its heartbeat keeps vt in the future for
+            -- The git worker's queue (20261221040000). Its heartbeat keeps vt in the future for
             -- as long as a job runs, so a claimed message is a running one and there is no org
             -- slot to consult; the marker arm still covers a heartbeat that failed mid-job. A
             -- shadow copy pushes nothing and writes nothing to the repository, so it is never

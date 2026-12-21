@@ -1,5 +1,5 @@
 /**
- * The shadow backstop in `processEnvelope` (build plan WP5, "Carried over"): a message marked
+ * The shadow backstop in `processEnvelope`: a message marked
  * `shadow` is refused, archived and never synced, whichever consumer hands it over. Run in-process
  * against the scratch stack, with the git path configured exactly as the worker configures it and
  * GitHub stubbed (`stubs.ts`), so that without the backstop the call would run a real sync into

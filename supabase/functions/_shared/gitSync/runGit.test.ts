@@ -1,5 +1,5 @@
 /**
- * Tests for runGit.ts and its validators (docs/handout-sync-git-build-plan.md, WP1 acceptance).
+ * Tests for runGit.ts and its validators.
  *
  * The integration cases spawn the real git against local bare repos reached over `file://`.
  * Fixture directories live under `.test-tmp/` at the repo root (gitignored; override with
@@ -123,7 +123,7 @@ const SHA_B = "b".repeat(40);
 const GOOD_REPO = "neu-cs3100/handout-hw1";
 const GOOD_BRANCH = "sync-to-abcdef0";
 
-/** Every hostile shape the WP1 acceptance list names. */
+/** Hostile input shapes that every git-argument validator must reject. */
 const HOSTILE_INPUTS = [
   "-x",
   "--upload-pack=touch /tmp/pwned",
@@ -260,7 +260,7 @@ async function withEnv(vars: Record<string, string>, fn: () => Promise<void>): P
 // Validators
 // ---------------------------------------------------------------------------------------------
 
-Deno.test("validators reject every hostile input in the WP1 list", () => {
+Deno.test("validators reject every hostile input shape", () => {
   const validators: Array<[string, (v: unknown) => unknown]> = [
     ["validateSha", (v) => validateSha(v)],
     ["validateRepoFullName", (v) => validateRepoFullName(v)],
@@ -1296,7 +1296,7 @@ Deno.test(
 );
 
 /**
- * The `.gitattributes` canary (spec §8.1, WP1 acceptance). The handout's tree names `evil` merge,
+ * The `.gitattributes` canary. The handout's tree names `evil` merge,
  * diff and filter drivers for every path. Driver definitions that would create the canary are
  * planted everywhere config could come from: the parent environment, `$HOME/.gitconfig`,
  * `$HOME/.config/git/attributes`, the remote's config, and, as a worst case the worker never

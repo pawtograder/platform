@@ -1080,7 +1080,7 @@ realtime:
 ## Handout sync worker
 
 `handoutSyncWorker` (default off) runs the git-based handout sync from
-[`docs/handout-sync-git-worker.md`](../../docs/handout-sync-git-worker.md) as its own
+[`docs/operations/handout-sync-worker.md`](../../docs/operations/handout-sync-worker.md) as its own
 Deployment: plain Deno plus a pinned git, built from
 `images/handout-sync-worker/Dockerfile`. It differs from the edge functions in
 ways an operator has to know about:

@@ -1,5 +1,5 @@
 /**
- * Hermetic tests for the git sync engine (docs/handout-sync-git-worker.md §9.1; build plan WP2).
+ * Hermetic tests for the git sync engine.
  *
  * Every case builds its own `file://` remotes with `testFixtures.ts` and runs the engine against
  * them, with no GitHub and no mock of git. The policy cases port the scenarios that

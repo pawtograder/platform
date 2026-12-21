@@ -1,5 +1,5 @@
 /**
- * The `sync_repo_to_handout` handler picks its engine by queue (build plan D3): `processEnvelope`
+ * The `sync_repo_to_handout` handler picks its engine by queue: `processEnvelope`
  * with `meta.queue_name === "handout_sync"` runs `syncRepositoryToHandoutGit`, and any other queue
  * runs `syncRepositoryToHandout`, untouched.
  *

@@ -1,5 +1,5 @@
 /**
- * Typed failures for the git-based handout sync (docs/handout-sync-git-worker.md §7).
+ * Typed failures for the git-based handout sync (docs/operations/handout-sync-worker.md).
  *
  * `runGit()` turns a failed git child into one of these, so callers branch on `kind` and
  * `retryable` instead of matching stderr themselves. Matching git's failure text happens in
@@ -8,7 +8,7 @@
  * These deliberately do NOT extend `TerminalSyncError` from GitHubSyncHelpers.ts. That module
  * imports octokit-adjacent code, Redis, Sentry and Supabase at load time, and this directory has
  * to stay importable from a plain Deno worker and from unit tests with none of those. The terminal
- * subclass below carries the same `reason` field, so the sync entry point (WP3) bridges with
+ * subclass below carries the same `reason` field, so the sync entry point (`syncEntry.ts`) bridges with
  * `new TerminalSyncError(err.message, err.reason)` where it catches a `GitSyncTerminalError`.
  */
 
@@ -76,7 +76,7 @@ export type GitFailureKind =
   | "reset_check_mismatch"
   | "branch_moved_before_pr";
 
-/** Terminal reasons this module can produce. They become `TerminalSyncError.reason` in WP3. */
+/** Terminal reasons this module can produce. They become `TerminalSyncError.reason` in `syncEntry.ts`. */
 export type GitTerminalReason = "invalid_sync_input" | "file_too_large" | "student_repo_has_no_main" | "non_utf8_path";
 
 /** Base class for every git sync failure. `retryable` is false only for the terminal subclass. */

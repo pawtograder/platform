@@ -1,5 +1,5 @@
 {{- /*
-Ingress and egress policy for the handout sync worker (docs/handout-sync-git-worker.md §8.5).
+Ingress and egress policy for the handout sync worker (docs/operations/handout-sync-worker.md).
 
 The worker runs git against student-controlled repositories while holding the
 GitHub App private key and the service-role key. If a git parsing bug is ever
@@ -26,7 +26,7 @@ excludes this component instead. The only ingress the worker accepts is its
 metrics port from the monitoring namespace (when monitoring.enabled). Kubelet
 probes come from the node, which neither CNI subjects to these rules.
 
-Two forms, never both (decision D2 in docs/handout-sync-git-build-plan.md):
+Two forms, never both:
 
   plain NetworkPolicy (default)
       Cannot match hostnames, so "GitHub" is "443 to anything in externalCIDRs

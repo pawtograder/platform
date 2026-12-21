@@ -1193,7 +1193,7 @@ spec:
               the guild has re-tripped after its window expired, so nobody has fixed it yet.
     - name: pawtograder.handoutsync
       rules:
-        # The handout_sync queue is not draining (docs/handout-sync-git-worker.md §3).
+        # The handout_sync queue is not draining (docs/operations/handout-sync-worker.md).
         #
         # Same shape as PawtograderQueueOldestMessageAging above, for the same reason, and with
         # the same `unless` (read that comment for the bulk-release arithmetic and why `and`
@@ -1223,15 +1223,14 @@ spec:
         # The drain floor (0.5 msg/min) is half the slowest healthy drain the defaults assume:
         # 4 slots (2 replicas x 2) of 4-minute jobs is 1 msg/min. No release has run through
         # this worker yet, so there is no measured band as there is for async_calls (0.66 vs
-        # 8 msg/min). Re-derive both the floor and the thresholds from the S3.2 staging bulk
-        # release in the build plan before cutover.
+        # 8 msg/min). Re-derive both the floor and the thresholds after the first staging bulk
+        # release before production cutover.
         #
         # Replicas at 0 (production before cutover) is covered: routing still says "rest",
         # so nothing enqueues here.
         #
-        # Needs the metrics edge function to report handout_sync in BOTH labelled gauges,
-        # pawtograder_queue_oldest_message_seconds and pawtograder_queue_depth (WP5). Until it
-        # does, these rules have no series and are silent.
+        # Relies on the metrics edge function reporting handout_sync in both labelled gauges,
+        # pawtograder_queue_oldest_message_seconds and pawtograder_queue_depth.
         - alert: PawtograderHandoutSyncQueueAging
           expr: |
             max by (namespace, queue) (pawtograder_queue_oldest_message_seconds{namespace="{{ $ns }}", queue="handout_sync"}) > {{ .Values.monitoring.prometheusRules.handoutSyncOldestSeconds | default 1800 }}

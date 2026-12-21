@@ -1,8 +1,9 @@
 {{- /*
-Handout sync worker: metrics Service + Deployment (docs/handout-sync-git-worker.md
-§3.1, §8.2, §8.5). The egress policy is in handout-sync-worker-networkpolicy.yaml,
-the PodDisruptionBudget in pdb.yaml, the ServiceMonitor in monitoring.yaml, and the
-queue alerts in prometheus-rules.yaml.
+Handout sync worker: metrics Service + Deployment
+(docs/operations/handout-sync-worker.md). The egress policy is in
+handout-sync-worker-networkpolicy.yaml, the PodDisruptionBudget in pdb.yaml,
+the ServiceMonitor in monitoring.yaml, and the queue alerts in
+prometheus-rules.yaml.
 
 This pod holds the GitHub App private key and the service-role key, and it runs
 git against repositories students control. Everything below that differs from

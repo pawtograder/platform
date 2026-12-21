@@ -1,6 +1,6 @@
 /**
  * Validators for every caller-supplied string that reaches a git argv, stdin stream or
- * environment variable (docs/handout-sync-git-worker.md §8.1).
+ * environment variable.
  *
  * Each one either returns its input unchanged or throws `InvalidSyncInputError`. They are allow
  * lists, not deny lists: a value is accepted only when it has the one shape the engine needs, so

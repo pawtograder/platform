@@ -537,7 +537,7 @@ export async function requestScopedInstallationToken(
 
 /**
  * Mints an installation token limited to `repositories` (names within `org`) and `permissions`
- * (docs/handout-sync-git-worker.md §8.2). The handout sync gives each job one of these, so a
+ * (docs/operations/handout-sync-worker.md). The handout sync gives each job one of these, so a
  * leaked token reaches two repositories for at most an hour instead of the whole org.
  *
  * Never cached: a token is per job by design.

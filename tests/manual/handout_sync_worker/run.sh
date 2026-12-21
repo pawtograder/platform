@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# WP5 acceptance tests for the handout-sync worker (docs/handout-sync-git-build-plan.md, WP5).
+# Manual acceptance tests for the handout-sync worker.
 #
 #   tests/manual/handout_sync_worker/run.sh <isolated supabase dir> [deno test args...]
 #

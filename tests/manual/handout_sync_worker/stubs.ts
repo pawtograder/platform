@@ -1,5 +1,5 @@
 /**
- * The GitHub side of the WP5 scratch tests: `file://` remotes and a REST stub for the calls the
+ * The GitHub side of the handout-sync worker scratch tests: `file://` remotes and a REST stub for the calls the
  * git path makes, answered from those remotes. Test-only; used by `harness.ts` (the worker as a
  * child process) and by `backstop.scratch.test.ts` (in-process).
  */

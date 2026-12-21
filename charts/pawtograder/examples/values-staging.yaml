@@ -393,10 +393,10 @@ migrations:
 supavisor:
   enabled: false
 
-# ----- Handout sync worker (docs/handout-sync-git-worker.md) -----------------
-# OFF until WP5 merges handout-sync-worker/main.ts: release-images.yml does not
-# build the image before then, so enabling this would ImagePullBackOff and fail
-# the deploy's --wait. Turned on for build-plan step S1. The tag follows
+# ----- Handout sync worker (docs/operations/handout-sync-worker.md) ---------
+# Keep off until the first worker image is published and clusterCIDRs below are
+# confirmed (or Cilium FQDN policy is enabled); enabling before the tag exists
+# would ImagePullBackOff and fail the deploy's --wait. The tag follows
 # edgeFunctions.image.tag, which deploy-staging pins per build.
 handoutSyncWorker:
   enabled: false
@@ -409,8 +409,8 @@ handoutSyncWorker:
   networkPolicy:
     enabled: true
     # PLACEHOLDERS: Talos' default pod and service subnets. Confirm the
-    # cluster's real ranges before enabling (decision D2 in
-    # docs/handout-sync-git-build-plan.md); if this cluster's Cilium permits
+    # cluster's real ranges before enabling (see
+    # docs/operations/handout-sync-worker.md); if this cluster's Cilium permits
     # namespace-scoped toFQDNs policies, set cilium.enabled instead and these
     # stop mattering.
     clusterCIDRs: ["10.244.0.0/16", "10.96.0.0/12"]

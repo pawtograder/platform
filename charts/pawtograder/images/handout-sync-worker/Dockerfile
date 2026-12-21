@@ -1,5 +1,5 @@
 # Handout sync worker image: plain Deno plus a pinned git, for the
-# handout-sync-worker Deployment (docs/handout-sync-git-worker.md §3.1, §8.5).
+# handout-sync-worker Deployment (docs/operations/handout-sync-worker.md).
 #
 # Build context: repository root.
 #   docker build -f charts/pawtograder/images/handout-sync-worker/Dockerfile -t <ref> .
@@ -120,7 +120,7 @@ COPY supabase/functions/handout-sync-worke[r] /app/functions/handout-sync-worker
 RUN set -eux; \
     if [ ! -f "/app/functions/${WORKER_ENTRYPOINT}" ]; then \
       echo "supabase/functions/${WORKER_ENTRYPOINT} does not exist."; \
-      echo "This image runs the handout-sync worker (WP5). Build it once that file is merged."; \
+      echo "This image runs the handout-sync worker. Ensure that entrypoint is present."; \
       exit 1; \
     fi; \
     deno cache --lock=/app/deno.lock "/app/functions/${WORKER_ENTRYPOINT}"; \
@@ -169,7 +169,7 @@ LABEL org.opencontainers.image.source="https://github.com/pawtograder/platform" 
 # Metrics and /healthz. The chart's handoutSyncWorker.metricsPort must match.
 EXPOSE 9464
 
-# Permissions, flag by flag (no -A). Measured against main.ts in WP5 (read-only
+# Permissions, flag by flag (no -A). Verified against main.ts (read-only
 # root, --cap-drop ALL, a scratch Supabase stack):
 #   --allow-net            NOT HERE. The chart renders it into the container args
 #                          with the hosts this release's JavaScript reaches: Kong,

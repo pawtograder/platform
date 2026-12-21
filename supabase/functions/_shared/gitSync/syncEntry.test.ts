@@ -1,6 +1,5 @@
 /**
- * Contract tests for `syncRepositoryToHandoutGit` (docs/handout-sync-git-worker.md §4, §5.9, §7,
- * §8.2-§8.4; build plan WP3).
+ * Contract tests for `syncRepositoryToHandoutGit`.
  *
  * Git is real: every case builds `file://` remotes with `testFixtures.ts` and runs the engine
  * against them. Only the REST edges are stubbed: the token, repo sizes, the bot account, the
@@ -1274,7 +1273,7 @@ gitTest("a failure never puts the token or the params object in the result", asy
 });
 
 // ---------------------------------------------------------------------------------------------
-// Worker seams: the per-job deadline signal and the shadow plan (build plan WP5)
+// Worker seams: the per-job deadline signal and the shadow plan
 // ---------------------------------------------------------------------------------------------
 
 gitTest("runtime.signalFor: an aborted job signal stops the job before git runs, as retryable", async () => {
@@ -1434,7 +1433,7 @@ gitTest("a local git failure is marked for redelivery; a network failure is not"
 });
 
 // ---------------------------------------------------------------------------------------------
-// Aborts reach REST (WP5 review, item 2)
+// Aborts reach REST
 // ---------------------------------------------------------------------------------------------
 
 /** A harness whose job signal is a controller the test fires. */

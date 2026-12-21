@@ -1,11 +1,11 @@
 /**
  * The extension list the REST sync uses to call a file binary (`isBinaryPath` in
  * GitHubSyncHelpers.ts), copied byte for byte so the git engine can use it without importing the
- * REST stack (docs/handout-sync-git-worker.md §5.3).
+ * REST stack.
  *
  * The engine ORs it with numstat's `-\t-`. Content sniffing alone would make a NUL-free PDF or
  * class file mergeable, which today's sync never did. The original stays in GitHubSyncHelpers.ts
- * until the REST path is deleted (§10.1); `binaryPath.test.ts` pins the two lists to each other.
+ * until the REST path is retired; `binaryPath.test.ts` pins the two lists to each other.
  */
 export function isBinaryPath(path: string): boolean {
   const binaryExtensions = [

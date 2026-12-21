@@ -1,6 +1,6 @@
 /**
  * `runGit()`: the only code path in the handout-sync worker that spawns git
- * (docs/handout-sync-git-worker.md §8.6).
+ * (docs/operations/handout-sync-worker.md).
  *
  * Repo names, SHAs and file contents in a sync all come from instructors or students, and git
  * can run commands without ever checking out a working tree: a transport such as `ext::`, an

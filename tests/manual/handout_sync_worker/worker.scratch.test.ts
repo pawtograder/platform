@@ -1,5 +1,5 @@
 /**
- * WP5 acceptance tests for the handout-sync worker (docs/handout-sync-git-build-plan.md, WP5),
+ * Manual acceptance tests for the handout-sync worker,
  * against an ISOLATED scratch Supabase stack. Run through `run.sh`, which refuses the shared
  * stacks. Each case builds `file://` remotes, seeds one repository row, puts a message on
  * `handout_sync`, and starts the real worker as a child process (`harness.ts`), so `kill -9`,
@@ -588,7 +588,7 @@ async function circuitTrace(): Promise<{ breakers: number; errors: number }> {
 }
 
 /**
- * A git failure that says nothing about GitHub's health (build plan WP5 review, item 4): the
+ * A git failure that says nothing about GitHub's health: the
  * job records why on the row and leaves its message for redelivery. No requeue, no circuit, and
  * the read cap dead-letters it. `fail` makes the push fail; `read_ct` starts at 4 so the first
  * attempt is the fifth read and the redelivery the sixth, which the cap refuses.
@@ -967,7 +967,7 @@ Deno.test(
 );
 
 // ---------------------------------------------------------------------------------------------
-// Round C (WP5 review): guarded dead-letter write, REST after an abort, timeouts, shadow edges
+// Guarded dead-letter write, REST after an abort, timeouts, shadow edges
 // ---------------------------------------------------------------------------------------------
 
 Deno.test(

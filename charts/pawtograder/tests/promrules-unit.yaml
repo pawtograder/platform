@@ -595,9 +595,8 @@ tests:
                 draining slower than 0.5 msg/min. One repository retrying against its job deadline looks like
                 this; find it in the handout-sync-worker logs, and check the Deployment has ready replicas."
 
-  # H6. DEPTH GAUGE ABSENT: must warn. The metrics function reports
-  # handout_sync in a separate change (WP5) from this rule; until both gauges
-  # exist, `unless` must leave the age half standing.
+  # H6. DEPTH GAUGE ABSENT: must warn. If the depth gauge is absent or
+  # unscraped, `unless` must leave the age half standing rather than fail open.
   - interval: 1m
     name: handout_sync aging still fires when the depth gauge is missing
     input_series:

@@ -1,5 +1,5 @@
 /**
- * The handout-sync worker's `/metrics` (build plan WP5): Prometheus text exposition, written by
+ * The handout-sync worker's `/metrics`: Prometheus text exposition, written by
  * hand like `metrics/index.ts`, so the worker carries no metrics library.
  *
  * Every series is `pawtograder_handout_sync_*`. The chart reads two of them today:

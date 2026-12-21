@@ -1,5 +1,5 @@
 /**
- * The git handout-sync engine (docs/handout-sync-git-worker.md §5).
+ * The git handout-sync engine (docs/operations/handout-sync-worker.md).
  *
  * Moves a student repo from handout revision `F` to `H` by building one commit on top of the
  * student's baseline `S`, with git doing every byte of file I/O. JavaScript sees paths, modes and
@@ -13,7 +13,7 @@
  * GitHub's possibly truncated ones.
  *
  * Standalone by design: no REST, Supabase, Redis or Sentry. Everything that needs GitHub's API
- * (the branch-safety compare, PRs, merges) is injected or left to the caller (WP3), and every git
+ * (the branch-safety compare, PRs, merges) is injected or left to the caller (`syncEntry.ts`), and every git
  * child goes through `runGit()`.
  *
  * Layout per job (§5): a bare repo under `jobsDir` whose `objects/info/alternates` points at the
@@ -295,7 +295,7 @@ export interface PushOptions {
    * parent (§5.8 "other"). `head` is the branch head `ls-remote` read, and `base` is the plan's
    * parent `S`. It must throw to refuse the reset, and otherwise RETURN the head sha it validated.
    *
-   * WP3 backs it with the REST branch-safety check, which must compare `${base}...${head}` for
+   * `syncEntry.ts` backs it with the REST branch-safety check, which must compare `${base}...${head}` for
    * exactly this `head`, not re-read the branch. `assertSyncBranchSafeToReset` reads the ref
    * itself, and a lagging read can return an older sync commit of ours while `ls-remote` already
    * sees a student's commit on top of it: the check would approve ours, and the lease on the

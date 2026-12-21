@@ -1,7 +1,6 @@
 /**
  * Parsers for the NUL-delimited plumbing output the engine reads: `ls-tree -r -t -z`,
- * `diff-tree -r -z --raw` and `diff-tree -r -z --numstat` (docs/handout-sync-git-worker.md §5.3,
- * §5.4).
+ * `diff-tree -r -z --raw` and `diff-tree -r -z --numstat`.
  *
  * Every parser works on raw bytes. A git path is a byte string, not text, and decoding a whole
  * listing as UTF-8 first would turn every invalid byte into U+FFFD, so two different paths could

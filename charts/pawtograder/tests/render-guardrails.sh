@@ -1043,7 +1043,7 @@ assert_renders "cilium form ignores externalCIDRs" \
   --set handoutSyncWorker.enabled=true --set handoutSyncWorker.networkPolicy.cilium.enabled=true \
   --set 'handoutSyncWorker.networkPolicy.externalCIDRs={140.82.112.0/20}'
 
-# --allow-net (WP5 review item 7): the chart, not the image, grants the worker's
+# --allow-net: the chart, not the image, grants the worker's
 # JavaScript its network access, host by host. In a cluster whose CNI does not
 # enforce NetworkPolicy this list is the only limit on that side.
 assert_rendered_contains "worker args grant --allow-net host by host" "$HSW_T" \
