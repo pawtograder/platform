@@ -183,7 +183,8 @@ export async function handleCardLookup(req: Request, deps: CardLookupDeps): Prom
     return fail(503, "service_unavailable", "The lookup service is temporarily unavailable. Try again shortly.");
   }
   if (!check) {
-    deps.report("token_rejected", {}, "warning");
+    // Not reported to Sentry: an unknown token can come from anyone on the internet, and an
+    // unthrottled report per request would let them exhaust the Sentry quota.
     await req.body?.cancel().catch(() => {});
     return unauthorized();
   }
