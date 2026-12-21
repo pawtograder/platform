@@ -1,7 +1,7 @@
 "use client";
 import { toaster } from "@/components/ui/toaster";
 import { useCourse } from "@/hooks/useCourseController";
-import { assignmentCreateHandoutRepo, assignmentCreateSolutionRepo } from "@/lib/edgeFunctions";
+import { assignmentCreateHandoutRepo } from "@/lib/edgeFunctions";
 import {
   buildAssignmentCreatePayload,
   getCreateAssignmentIntroCopy,
@@ -132,13 +132,10 @@ export default function NewAssignmentPage() {
         // Show loading toast before starting the process
         const loadingToast = toaster.create({
           title: "Creating Assignment",
-          description: willCreateRepos
-            ? isForgejo
-              ? createsGraderRepo
-                ? "Creating the handout repository on Forgejo and the grader repository on GitHub... This may take a few moments."
-                : "Creating the handout repository on Forgejo... This may take a few moments."
-              : "Creating GitHub repositories for handout and grader... This may take a few moments."
-            : "Setting up assignment...",
+          description:
+            willCreateRepos && isForgejo
+              ? "Creating the handout repository on Forgejo... This may take a few moments."
+              : "Setting up assignment...",
           type: "loading"
         });
 
@@ -202,19 +199,16 @@ export default function NewAssignmentPage() {
               description: error?.message ?? "The assignment was not created. Please try again."
             });
           } else {
-            if (willCreateRepos) {
+            // GitHub handout and solution repositories (and a Forgejo assignment's GitHub grader
+            // repo when the course has a GitHub org) are NOT created here. The insert above queued
+            // them as server-side jobs (public.enqueue_assignment_repo_setup, run by
+            // github-async-worker), which retry on failure and report to public.assignment_repo_setup.
+            // Forgejo handouts live on Forgejo and are still created directly here.
+            if (willCreateRepos && isForgejo) {
               await assignmentCreateHandoutRepo(
                 { assignment_id: data.id, class_id: Number.parseInt(course_id as string) },
                 supabase
               );
-              // A Forgejo assignment's grader repo is on GitHub (D6), in the course's GitHub org. A course with no
-              // GitHub org has nowhere to create it, so the instructor picks one on the Autograder page instead.
-              if (createsGraderRepo) {
-                await assignmentCreateSolutionRepo(
-                  { assignment_id: data.id, class_id: Number.parseInt(course_id as string) },
-                  supabase
-                );
-              }
             }
 
             // Clear the timer and dismiss the loading toast
@@ -225,9 +219,9 @@ export default function NewAssignmentPage() {
               description: willCreateRepos
                 ? isForgejo
                   ? createsGraderRepo
-                    ? "The handout repository has been created on Forgejo and the grader repository on GitHub. Student repositories are created on release."
+                    ? "The handout repository has been created on Forgejo. The grader repository is being created on GitHub in the background; the assignment page shows its progress."
                     : "The handout repository has been created on Forgejo. Student repositories are created on release."
-                  : "GitHub repositories have been created and the assignment is ready."
+                  : "The handout and solution repositories are being created on GitHub. The assignment page shows their progress."
                 : isCode
                   ? "The assignment is ready."
                   : "The assignment is ready to configure.",
