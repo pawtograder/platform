@@ -843,6 +843,8 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "exam_template_extraction_jobs.started_at": "none",
   // queued | running | succeeded | failed.
   "exam_template_extraction_jobs.status": "none",
+  // Ordered exam_template_pages.id values the job was drawn from (#1474); opaque numeric IDs.
+  "exam_template_extraction_jobs.template_page_ids": "none",
   // DRAFT: new entry, review and remove this comment
   "exam_template_pages.class_id": "none",
   // DRAFT: new entry, review and remove this comment
@@ -3369,9 +3371,6 @@ export const EDGE_FUNCTIONS: Readonly<Record<string, JsonPathMap>> = {
   },
   enrollmentAdd: { $: "none", "$.error": "free_text" },
   enrollmentSyncCanvas: { $: "none", "$.message": "free_text", "$.error": "free_text" },
-  // UNCERTAIN: new wrapper for exam-extract-template; classify its response shape
-  // DRAFT: new entry, review and remove this comment
-  examExtractTemplate: { $: "free_text" },
   // UNCERTAIN: upstream base files are the instructor's handout code, not the student's; none assumes that
   getPrBaseFiles: { $: "none", "$.files": "none", "$.error": "free_text" },
   githubRepoConfigureWebhook: { $: "none", "$.message": "free_text", "$.error": "free_text" },

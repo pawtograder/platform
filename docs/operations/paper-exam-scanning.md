@@ -17,8 +17,7 @@ Match Review, or Template page — and anyone calling the RPCs directly — are 
 Messages that were already sent before the flag went off still drain on their own.
 
 To confirm all queued work has stopped, turn the flag off **and** confirm the queue is empty (see
-[Checking it by hand](#checking-it-by-hand)). Note that the legacy synchronous
-`exam-extract-template` edge function (no longer called by the UI) does not go through the queue.
+[Checking it by hand](#checking-it-by-hand)).
 
 Scanning is asynchronous. Staff upload a PDF, press Process, and everything after that happens in
 the `exam-async-worker` edge function reading a PGMQ queue. Nothing about that is visible in the

@@ -265,6 +265,61 @@ test.describe("#1422: Turning the exams flag off stops all exam enqueue RPCs", (
       expect(res.error?.message).toMatch(EXAMS_DISABLED_RE);
     }
   });
+
+  test("enqueue_exam_template_extraction has a single (bigint, bigint[]) overload that 1-arg RPC calls resolve to", async () => {
+    const fx = await seedExamWithBatchAndTemplate();
+    const graderClient = await createAuthenticatedClient(fx.grader);
+
+    await withPrivileged(async (db) => {
+      // Exactly one overload, so PostgREST `{ p_exam_id }` calls never hit "function is not unique".
+      const { rows: overloads } = await db.query<{ args: string }>(
+        `SELECT pg_get_function_identity_arguments(p.oid) AS args
+           FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = 'public' AND p.proname = 'enqueue_exam_template_extraction'`
+      );
+      expect(overloads.map((o) => o.args)).toEqual(["p_exam_id bigint, p_expected_template_page_ids bigint[]"]);
+
+      // Flag off: the 1-arg call resolves (no PGRST203 ambiguity) and hits the feature gate.
+      await setRawFeatures(db, fx.course.id, `'[{"name":"exams","enabled":false}]'::jsonb`);
+      const oneArg = await graderClient.rpc("enqueue_exam_template_extraction", { p_exam_id: fx.examId });
+      expect(oneArg.error?.code).not.toBe("PGRST203");
+      expect(oneArg.error?.code).toBe("P0001");
+      expect(oneArg.error?.message).toMatch(EXAMS_DISABLED_RE);
+
+      // The feature gate runs before the #1474 stale-editor check.
+      const twoArg = await graderClient.rpc("enqueue_exam_template_extraction", {
+        p_exam_id: fx.examId,
+        p_expected_template_page_ids: [-1]
+      });
+      expect(twoArg.error?.message).toMatch(EXAMS_DISABLED_RE);
+
+      expect(await queueCountForClass(db, fx.course.id)).toBe(0);
+      const { rows: jobs } = await db.query<{ n: number }>(
+        "SELECT count(*)::int AS n FROM public.exam_template_extraction_jobs WHERE exam_id = $1",
+        [fx.examId]
+      );
+      expect(jobs[0].n).toBe(0);
+    });
+
+    // Flag on: the 1-arg call succeeds and records the template page snapshot (rolled back so the
+    // worker never sees the job).
+    const db = await privilegedClient();
+    try {
+      await setRawFeatures(db, fx.course.id, `'[{"name":"exams","enabled":true}]'::jsonb`);
+      await beginAsUser(db, fx.grader.user_id);
+      const ext = await db.query<{ id: string }>("SELECT public.enqueue_exam_template_extraction($1) AS id", [
+        fx.examId
+      ]);
+      const { rows } = await db.query<{ n: number }>(
+        "SELECT cardinality(template_page_ids)::int AS n FROM public.exam_template_extraction_jobs WHERE id = $1",
+        [ext.rows[0].id]
+      );
+      expect(rows[0].n).toBe(2);
+      await db.query("ROLLBACK");
+    } finally {
+      await db.end();
+    }
+  });
 });
 
 test.describe("#1074: exam_question_regions write lock, submission immutability, and bounds (ADR 0003)", () => {

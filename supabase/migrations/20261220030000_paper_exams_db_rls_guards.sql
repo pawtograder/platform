@@ -281,10 +281,19 @@ $$;
 revoke all on function public.enqueue_exam_finalize(bigint) from public, anon;
 grant execute on function public.enqueue_exam_finalize(bigint) to authenticated, service_role;
 
--- Preserves all one-live-job / stale-reclaim / page-count checks from
--- 20261207120000_exam_template_extraction_jobs.sql and adds the course `exams` feature flag check
--- right after the staff role check (before reclaiming jobs, locking, or queuing).
-create or replace function public.enqueue_exam_template_extraction(p_exam_id bigint)
+-- Re-creates the two-argument enqueue_exam_template_extraction(bigint, bigint[]) from
+-- 20261220020000_exam_extraction_template_identity.sql (#1474: template_page_ids snapshot,
+-- incomplete-upload and stale-editor checks, mismatched live-job reclaim) verbatim, and adds the
+-- course `exams` feature flag check right after the staff role check (before reclaiming jobs,
+-- locking, or queuing). The single-argument overload was dropped by 20261220020000; the drop below
+-- is a no-op safety net so PostgREST `{p_exam_id}` calls never see two candidates
+-- ("function is not unique").
+drop function if exists public.enqueue_exam_template_extraction(bigint);
+
+create or replace function public.enqueue_exam_template_extraction(
+  p_exam_id bigint,
+  p_expected_template_page_ids bigint[] default null
+)
 returns bigint
 language plpgsql
 security definer
@@ -292,10 +301,11 @@ set search_path = ''
 as $$
 declare
   v_class_id bigint;
-  v_page_count integer;
+  v_num_pages integer;
+  v_template_page_ids bigint[];
   v_job_id bigint;
 begin
-  select class_id into v_class_id from public.exams where id = p_exam_id;
+  select class_id, num_pages into v_class_id, v_num_pages from public.exams where id = p_exam_id;
   if v_class_id is null then
     raise exception 'Exam % not found', p_exam_id;
   end if;
@@ -320,26 +330,55 @@ begin
 
   -- Lock the exam row so two concurrent calls serialize here. The second then sees the first's
   -- committed job below instead of racing it to the insert.
-  perform 1 from public.exams where id = p_exam_id for update;
+  select num_pages into v_num_pages from public.exams where id = p_exam_id for update;
+
+  -- Snapshot the current template page ids in deterministic order (#1474). exam_template_pages
+  -- rows are deleted and recreated with fresh identity ids on every template replacement, so this
+  -- ordered id array uniquely identifies the template pages this extraction belongs to.
+  select coalesce(array_agg(id order by page_number, id), '{}'::bigint[])
+    into v_template_page_ids
+    from public.exam_template_pages
+   where exam_id = p_exam_id;
+  if coalesce(array_length(v_template_page_ids, 1), 0) = 0 then
+    raise exception 'Exam % has no template pages to extract; upload a template first', p_exam_id;
+  end if;
+  if v_num_pages > 0 and array_length(v_template_page_ids, 1) < v_num_pages then
+    raise exception 'Exam % template upload is incomplete (% of % pages uploaded); wait for the upload to finish or re-upload the template',
+      p_exam_id, array_length(v_template_page_ids, 1), v_num_pages;
+  end if;
+
+  -- Reject stale editors before creating a job or dispatching a paid Gemini run (#1474).
+  if p_expected_template_page_ids is not null
+     and v_template_page_ids is distinct from p_expected_template_page_ids then
+    raise exception 'The exam template was replaced. Reload the page to run Auto-extract on the current template.';
+  end if;
+
+  -- Any live job drawn from a different template (for example, pages added without a delete, or a
+  -- pre-migration row with null template_page_ids) cannot satisfy the current template and must not
+  -- block a fresh run via the one-live-per-exam partial unique index.
+  update public.exam_template_extraction_jobs
+     set status = 'failed',
+         error = case
+           when template_page_ids is null or cardinality(template_page_ids) = 0
+             then 'Extraction was started before template-version tracking was deployed; please re-run Auto-extract.'
+           else 'The exam template changed while Auto-extract was running. Run Auto-extract again.'
+         end,
+         finished_at = now()
+   where exam_id = p_exam_id
+     and status in ('queued', 'running')
+     and template_page_ids is distinct from v_template_page_ids;
 
   select id into v_job_id
     from public.exam_template_extraction_jobs
    where exam_id = p_exam_id and status in ('queued', 'running')
-   order by created_at desc
+   order by created_at desc, id desc
    limit 1;
   if v_job_id is not null then
     return v_job_id;
   end if;
 
-  -- Nothing to extract from is a mistake worth naming here rather than failing in the worker,
-  -- where the instructor would only see it after the round trip through the queue.
-  select count(*) into v_page_count from public.exam_template_pages where exam_id = p_exam_id;
-  if v_page_count = 0 then
-    raise exception 'Exam % has no template pages to extract; upload a template first', p_exam_id;
-  end if;
-
-  insert into public.exam_template_extraction_jobs (exam_id, class_id, created_by)
-  values (p_exam_id, v_class_id, auth.uid())
+  insert into public.exam_template_extraction_jobs (exam_id, class_id, created_by, template_page_ids)
+  values (p_exam_id, v_class_id, auth.uid(), v_template_page_ids)
   returning id into v_job_id;
 
   perform pgmq_public.send('exam_processing', jsonb_build_object(
@@ -358,8 +397,8 @@ begin
   return v_job_id;
 end;
 $$;
-revoke all on function public.enqueue_exam_template_extraction(bigint) from public, anon;
-grant execute on function public.enqueue_exam_template_extraction(bigint) to authenticated, service_role;
+revoke all on function public.enqueue_exam_template_extraction(bigint, bigint[]) from public, anon;
+grant execute on function public.enqueue_exam_template_extraction(bigint, bigint[]) to authenticated, service_role;
 
 -- ---------------------------------------------------------------------------
 -- 2) #1074 (ADR 0003: C + B + F): Lock down public.exam_question_regions
