@@ -6,7 +6,14 @@ import { UpstreamError } from "./http.ts";
 import { FakeKhouryCardProvider, getKhouryCardProvider } from "./khouryCardProvider.ts";
 import { getPrairieTestProvider } from "./prairieTestProvider.ts";
 import { resolveCbtfProviderKind } from "./providerKind.ts";
-import { parseStaticCards, STATIC_CARDS_MAX_ENTRIES, StaticKhouryCardProvider } from "./staticKhouryCardProvider.ts";
+import { parseKhouryPhoto } from "./parse.ts";
+import {
+  parseStaticCards,
+  STATIC_CARD_PLACEHOLDER_PHOTO,
+  STATIC_CARDS_MAX_ENTRIES,
+  StaticKhouryCardProvider
+} from "./staticKhouryCardProvider.ts";
+import { TEST_PLACEHOLDER_PHOTO_PNG_BASE64 } from "./testPhoto.ts";
 
 // Fictional values only.
 const SERIAL = "1234567890";
@@ -116,6 +123,53 @@ Deno.test("static provider: student lookup by NUID or email", async () => {
   assertEquals(await p.lookupByStudent({}), { ok: false, code: "student_not_found" });
   // An entry without a NUID is never found by an empty NUID.
   assertEquals(await p.lookupByStudent({ nuid: "" }), { ok: false, code: "student_not_found" });
+});
+
+Deno.test('static provider: "photo": "placeholder" returns the built-in test image', async () => {
+  assertEquals(STATIC_CARD_PLACEHOLDER_PHOTO, "placeholder");
+  const p = new StaticKhouryCardProvider(
+    JSON.stringify({
+      [SERIAL]: { email: EMAIL, nuid: "1234567", photo: "placeholder" },
+      "0987654321": { email: "minimal.tester@northeastern.edu", photo: null }
+    })
+  );
+  const withPhoto = await p.lookupByCardSerial(SERIAL);
+  assert(withPhoto.ok);
+  assertEquals(withPhoto.student.photo, {
+    content_type: "image/png",
+    base64: TEST_PLACEHOLDER_PHOTO_PNG_BASE64,
+    updated_at: null
+  });
+  assertEquals(withPhoto.student.photo_rejected, false);
+  // The same photo through the student lookup the proctor desk uses.
+  const byNuid = await p.lookupByStudent({ nuid: "001234567" });
+  assert(byNuid.ok);
+  assertEquals(byNuid.student.photo?.base64, TEST_PLACEHOLDER_PHOTO_PNG_BASE64);
+  // "photo": null means no photo, like an entry without the field.
+  const without = await p.lookupByCardSerial("0987654321");
+  assert(without.ok);
+  assertEquals(without.student.photo, null);
+});
+
+Deno.test("static provider: the placeholder passes the same checks as a Khoury photo", () => {
+  assert(!TEST_PLACEHOLDER_PHOTO_PNG_BASE64.startsWith("data:"));
+  const parsed = parseKhouryPhoto({ content_type: "image/png", base64: TEST_PLACEHOLDER_PHOTO_PNG_BASE64 });
+  assert(parsed !== null, "placeholder failed parseKhouryPhoto");
+  assertEquals(parsed.base64, TEST_PLACEHOLDER_PHOTO_PNG_BASE64);
+});
+
+Deno.test('static provider: any photo value but "placeholder" is refused without echoing it', () => {
+  const pasted = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+  for (const photo of [pasted, "Placeholder", "data:image/png;base64,AAAA", true, 1, {}, ["placeholder"]]) {
+    const e = errorOf(() => new StaticKhouryCardProvider(JSON.stringify({ [SERIAL]: { email: EMAIL, photo } })));
+    assertInstanceOf(e, UpstreamError);
+    assertEquals(e.kind, "config");
+    assert(e.message.includes('entry 1: "photo" may only be "placeholder"'), e.message);
+    assert(!e.message.includes(pasted), e.message);
+    assert(!e.message.includes("data:"), e.message);
+    assert(!e.message.includes(SERIAL), e.message);
+    assert(!e.message.includes(EMAIL), e.message);
+  }
 });
 
 Deno.test("static provider: invalid configuration throws a config error that leaks no serial or email", () => {

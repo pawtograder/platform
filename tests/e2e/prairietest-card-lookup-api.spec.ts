@@ -185,6 +185,61 @@ test("a token limited to other networks is refused with 401", async () => {
   expect(last?.outcome_code).toBe("ip_not_allowed");
 });
 
+test("only a token minted with p_allow_photo gets the student's photo with include_photo", async () => {
+  const admin = await clientAs(centerAdmin);
+  const { data: withPhoto, error } = await admin.rpc("create_testing_center_api_token", {
+    p_testing_center_id: centerId,
+    p_label: `E2E photo ${RUN}`,
+    p_allow_photo: true
+  });
+  expect(error).toBeNull();
+  const { id: photoTokenId, token: photoToken } = withPhoto as { id: string; token: string };
+  const { data: listed } = await admin
+    .from("testing_center_api_tokens")
+    .select("allow_photo")
+    .eq("id", photoTokenId)
+    .single();
+  expect(listed?.allow_photo).toBe(true);
+
+  // The fake provider's CARD-ACTIVE-001 has a PNG photo.
+  const ok = await lookup(photoToken, { card_data: ";CARD-ACTIVE-001?", include_photo: true });
+  expect(ok.status).toBe(200);
+  expect(ok.headers.get("cache-control")).toContain("no-store");
+  expect(ok.json?.uid).toBe("husky.j@northeastern.edu");
+  const photo = ok.json?.photo as { mime_type: string; base64: string };
+  expect(photo.mime_type).toBe("image/png");
+  expect(photo.base64.length).toBeGreaterThan(0);
+  expect(photo.base64).toMatch(/^[A-Za-z0-9+/]+=*$/);
+
+  // Without include_photo the response keeps its original shape.
+  const plain = await lookup(photoToken, { card_data: ";CARD-ACTIVE-001?" });
+  expect(plain.json).toEqual({ uid: "husky.j@northeastern.edu", uin: "001234567", name: "Janie Husky" });
+
+  // A token minted without p_allow_photo is refused before any lookup.
+  const { data: noPhoto } = await admin.rpc("create_testing_center_api_token", {
+    p_testing_center_id: centerId,
+    p_label: `E2E no photo ${RUN}`
+  });
+  const { id: plainTokenId, token: plainToken } = noPhoto as { id: string; token: string };
+  const refused = await lookup(plainToken, { card_data: ";CARD-ACTIVE-001?", include_photo: true });
+  expect(refused.status).toBe(403);
+  expect(refused.json?.error).toBe("photo_not_permitted");
+  expect(refused.json).not.toHaveProperty("uid");
+
+  const bad = await lookup(photoToken, { card_data: ";CARD-ACTIVE-001?", include_photo: "yes" });
+  expect(bad.status).toBe(400);
+
+  const rows = (await events()).filter((r) => r.token_id === photoTokenId || r.token_id === plainTokenId);
+  expect(rows.map((r) => [r.outcome_code, r.photo_returned])).toEqual([
+    ["found", true],
+    ["found", false],
+    ["photo_not_permitted", false],
+    ["bad_request", false]
+  ]);
+  // The audit log never holds the photo.
+  expect(JSON.stringify(rows)).not.toContain(photo.base64.slice(0, 24));
+});
+
 test("center admins create, copy and revoke tokens on the settings page", async ({ page }) => {
   await loginAsUser(page, centerAdmin, undefined, true, { navigateTo: `/proctor/${centerId}/settings` });
   await expect(page.getByText("PrairieTest API tokens")).toBeVisible();

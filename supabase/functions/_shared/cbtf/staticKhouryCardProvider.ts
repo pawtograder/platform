@@ -9,7 +9,9 @@
  *                     "first_name": "Test", "last_name": "Student", "card_status": "active" } }
  *
  * Only `email` is required. A missing `nuid` is reported as "" (no NUID), missing names as "Test" /
- * "Student", and a missing `card_status` as "active". No entry has a photo.
+ * "Student", and a missing `card_status` as "active". An entry has no photo unless it sets
+ * `"photo": "placeholder"`, which returns a built-in test image (the Pawtograder logo, `testPhoto.ts`);
+ * no other value is accepted, so the list never carries a real photo.
  *
  * The list is test data, but it may hold real people's cards and emails, so neither ever appears in
  * an error message or a log line: configuration errors name the entry's position and the field.
@@ -17,13 +19,28 @@
 import { UpstreamError } from "./http.ts";
 import { normalizeUid, normalizeUin } from "./matchReservation.ts";
 import { optEmail } from "./parse.ts";
-import { KHOURY_CARD_STATUSES, type KhouryCardStudent, type KhouryLookupResult } from "./types.ts";
+import { TEST_PLACEHOLDER_PHOTO_PNG_BASE64 } from "./testPhoto.ts";
+import {
+  KHOURY_CARD_STATUSES,
+  type KhouryCardPhoto,
+  type KhouryCardStudent,
+  type KhouryLookupResult
+} from "./types.ts";
 import type { KhouryCardProvider } from "./khouryCardProvider.ts";
 
 /** Most entries `KHOURY_CARD_STATIC_CARDS` may hold. */
 export const STATIC_CARDS_MAX_ENTRIES = 100;
 
-const ENTRY_FIELDS = new Set(["email", "nuid", "first_name", "last_name", "preferred_name", "card_status"]);
+const ENTRY_FIELDS = new Set(["email", "nuid", "first_name", "last_name", "preferred_name", "card_status", "photo"]);
+
+/** The only accepted value of an entry's `photo`. */
+export const STATIC_CARD_PLACEHOLDER_PHOTO = "placeholder";
+
+const placeholderPhoto: KhouryCardPhoto = {
+  content_type: "image/png",
+  base64: TEST_PLACEHOLDER_PHOTO_PNG_BASE64,
+  updated_at: null
+};
 const MAX_SERIAL_LENGTH = 256;
 const MAX_NAME_LENGTH = 200;
 // deno-lint-ignore no-control-regex
@@ -97,6 +114,14 @@ export function parseStaticCards(raw: string | undefined): Map<string, KhouryCar
       }
       card_status = entry.card_status as KhouryCardStudent["card_status"];
     }
+    let photo: KhouryCardPhoto | null = null;
+    if (entry.photo !== undefined && entry.photo !== null) {
+      // The message does not repeat the value: it could be a pasted photo or other personal data.
+      if (entry.photo !== STATIC_CARD_PLACEHOLDER_PHOTO) {
+        throw configError(`entry ${position}: "photo" may only be "${STATIC_CARD_PLACEHOLDER_PHOTO}"`);
+      }
+      photo = placeholderPhoto;
+    }
     cards.set(serial, {
       nuid,
       email,
@@ -104,7 +129,7 @@ export function parseStaticCards(raw: string | undefined): Map<string, KhouryCar
       last_name: optName(entry, "last_name", position) ?? "Student",
       preferred_name: optName(entry, "preferred_name", position),
       card_status,
-      photo: null,
+      photo,
       photo_rejected: false
     });
   });

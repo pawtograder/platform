@@ -35,7 +35,8 @@ PrairieTest's own check-in screen can call `prairietest-card-lookup` to turn a c
 - The function uses the same Khoury Admin settings as the desk (`KHOURY_CARD_PROVIDER` and the `sis` bundle) and `EDGE_FUNCTION_SECRET` for card fingerprints. It does not use the `prairietest` bundle.
 - Each token is limited to 120 lookups per minute. Override with `PRAIRIETEST_CARD_LOOKUP_RATE_LIMIT_PER_MIN` (`misc` bundle).
 - A center admin issues and revokes tokens at `/proctor/<id>/settings` under **PrairieTest API tokens**. A token is shown once, when it is created. Send it to PrairieTest over a secure channel, and restrict it to PrairieTest's source networks if they give you a list. To rotate a token, create the new one, wait for PrairieTest to switch, then revoke the old one.
-- Every call made with a valid token is logged in `testing_center_api_lookup_events` (outcome, card fingerprint, student, caller address). The desk's audit page does not show these rows yet; query the table, or read it as a center admin through the API.
+- A token returns student photos (`"include_photo": true`) only if **Allow photos in responses** was ticked when it was created; otherwise that request is a 403 `photo_not_permitted`. Leave it off unless PrairieTest will show photos at check-in. It cannot be changed on an existing token.
+- Every call made with a valid token is logged in `testing_center_api_lookup_events` (outcome, card fingerprint, student, caller address, whether a photo was returned; never the photo). The desk's audit page does not show these rows yet; query the table, or read it as a center admin through the API.
 - `allowed_cidrs` is checked against the first `X-Forwarded-For` entry. It holds only if the ingress in front of Kong overwrites that header with the TCP peer address, so treat the network restriction as a second check behind the token.
 
 ## Testing with PrairieTest on staging
@@ -46,7 +47,7 @@ Until Khoury's card API exists, staging can answer card lookups from a fixed lis
 
    - `KHOURY_CARD_PROVIDER=static`
    - `KHOURY_CARD_ALLOW_STATIC=true`, a second opt-in so a stray `static` alone fails closed.
-   - `KHOURY_CARD_STATIC_CARDS`, a JSON object from card serial to student, at most 100 entries. Only `email` is required; `nuid`, `first_name`, `last_name`, `preferred_name` and `card_status` (`active`, `lost`, `inactive`, `expired`) are optional. A missing name is reported as "Test Student", a missing `card_status` as `active`, and no card has a photo.
+   - `KHOURY_CARD_STATIC_CARDS`, a JSON object from card serial to student, at most 100 entries. Only `email` is required; `nuid`, `first_name`, `last_name`, `preferred_name` and `card_status` (`active`, `lost`, `inactive`, `expired`) are optional. A missing name is reported as "Test Student" and a missing `card_status` as `active`. A card has no photo unless its entry sets `"photo": "placeholder"`, which returns the Pawtograder logo (`_shared/cbtf/testPhoto.ts`) as a stand-in; no other `photo` value is accepted, so the list never carries a real photo.
 
    ```json
    {
@@ -54,7 +55,8 @@ Until Khoury's card API exists, staging can answer card lookups from a fixed lis
        "email": "test.student@northeastern.edu",
        "nuid": "001234567",
        "first_name": "Test",
-       "last_name": "Student"
+       "last_name": "Student",
+       "photo": "placeholder"
      },
      "1234567891": { "email": "lost.card@northeastern.edu", "card_status": "lost" }
    }
@@ -70,7 +72,7 @@ Until Khoury's card API exists, staging can answer card lookups from a fixed lis
 
 2. The key is the serial after the center's card-reader normalization (**Settings → USB card reader**: prefix, suffix, surrounding whitespace and the reader's terminator removed). For a reader that sends `;1234567890?` with `;` and `?` configured, the key is `1234567890`.
 3. Create the center (below) and give it the PrairieTest center ID PrairieTest uses for the test.
-4. A center admin creates a token at `/proctor/<id>/settings` → **PrairieTest API tokens** and sends it to PrairieTest over a secure channel.
+4. A center admin creates a token at `/proctor/<id>/settings` → **PrairieTest API tokens** and sends it to PrairieTest over a secure channel. To test photos, tick **Allow photos in responses** when creating it; a token's photo access cannot be changed later.
 5. Check it:
 
    ```bash
@@ -80,6 +82,19 @@ Until Khoury's card API exists, staging can answer card lookups from a fixed lis
      -d '{"card_data":"1234567890"}'
    # {"uid":"test.student@northeastern.edu","uin":"001234567","name":"Test Student"}
    ```
+
+   With a photo-enabled token, ask for the placeholder photo:
+
+   ```bash
+   curl -sS https://api.staging.pawtograder.net/functions/v1/prairietest-card-lookup \
+     -H "Authorization: Bearer $PAWTOGRADER_CARD_TOKEN" \
+     -H "Content-Type: application/json" \
+     -d '{"card_data":"1234567890","include_photo":true}' | jq '.photo.mime_type, (.photo.base64 | length)'
+   # "image/png"
+   # 25440
+   ```
+
+   A token without photo access gets `403 photo_not_permitted` for the same request, and a card without `"photo": "placeholder"` answers `"photo": null`.
 
 Safeguards: `static` is accepted only for `KHOURY_CARD_PROVIDER` (`PRAIRIETEST_PROVIDER=static` is an error), only with `KHOURY_CARD_ALLOW_STATIC=true`, and never when the edge runtime's `ENVIRONMENT` or `DEPLOY_KIND` is `production` (the chart sets both from `global.environment`). An invalid list fails closed with a 503, and its error names the entry's position, never a serial or an email. The list can hold real people's cards, so treat it as a secret and remove it (switch back to `http` or `fake`) once the real card API is live.
 
