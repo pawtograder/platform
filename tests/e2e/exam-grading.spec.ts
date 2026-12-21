@@ -29,6 +29,12 @@ test.describe("Exam grading OCR pipeline", () => {
 
     // --- 1) class, instructor, two students with SIS ids ---
     const course = await createClass({ name: "Exam OCR E2E" });
+    const { error: flagErr } = await supabase.rpc("merge_class_feature_as_service_role", {
+      p_class_id: course.id,
+      p_name: "exams",
+      p_enabled: true
+    });
+    expect(flagErr).toBeNull();
     await createUserInClass({ role: "instructor", class_id: course.id });
     const alice = await createUserInClass({ role: "student", class_id: course.id, name: "Alice Smith" });
     const bob = await createUserInClass({ role: "student", class_id: course.id, name: "Bob Jones" });

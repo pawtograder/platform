@@ -1,6 +1,7 @@
 "use client";
 
 import { useColorModeValue } from "@/components/ui/color-mode";
+import { useAssignmentController } from "@/hooks/useAssignment";
 import { useHasCapability, useIsInstructor } from "@/hooks/useClassProfiles";
 import {
   Bar,
@@ -11,10 +12,12 @@ import {
   XAxis,
   YAxis
 } from "@/components/ui/recharts-wrapper";
+import { assignmentHasNoAutograder } from "@/lib/assignmentAutograder";
 import {
   ALL_SECTIONS_FILTER,
   buildScoreHistogram,
   collectSectionOptions,
+  effectiveAutograderScore,
   filterRowsBySection,
   type HistogramBin
 } from "@/lib/assignmentDashboardStats";
@@ -39,7 +42,7 @@ import {
 } from "@chakra-ui/react";
 import NextLink from "next/link";
 import { useParams } from "next/navigation";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import AssignmentsTable from "./assignmentsTable";
 import GradingStatusPanel from "./GradingStatusPanel";
 import RubricReport from "./RubricReport";
@@ -60,6 +63,10 @@ type DashboardRow = {
   // Null for enrolled students with no active submission (they now appear in the
   // view so they can be graded anyway). Grading-progress counts exclude them.
   activesubmissionid?: number | null;
+  is_placeholder?: boolean | null;
+  grader_sha?: string | null;
+  grader_action_sha?: string | null;
+  sha?: string | null;
 };
 
 function StatRow({ label, stats }: { label: string; stats: ScoreStats }) {
@@ -198,6 +205,9 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
   // Same rule as the Repository Status page and its side-menu item (#1010). isInstructor keeps the
   // link if the capability lookup fails.
   const canSeeRepositories = isInstructor || ["manage_student_repositories", "manage_assignments"].some(hasCapability);
+  const { assignment } = useAssignmentController();
+  const noAutograder = assignmentHasNoAutograder(assignment);
+  const assignmentType = assignment?.assignment_type;
   const { course_id, assignment_id } = useParams();
   const supabase = useMemo(() => createClient(), []);
 
@@ -219,6 +229,68 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
   const submittedRows = useMemo(() => rows.filter((r) => r.activesubmissionid != null), [rows]);
   const notSubmittedCount = rows.length - submittedRows.length;
 
+  // Look up grader_results.max_score for:
+  // - in-app quizzes (regardless of has_autograder/repo_mode defaults), so objective quizzes
+  //   (max_score > 0, including 0/N) are counted while free-response-only quizzes (0/0 shells)
+  //   are excluded, and
+  // - no-autograder assignments, so historical autograder results are preserved even when
+  //   grader_sha/grader_action_sha are null.
+  const shouldLookupGraderResults = noAutograder || assignmentType === "quiz";
+  const [graderLookupVersion, setGraderLookupVersion] = useState(0);
+  const graderLookupSubmissionIds = useMemo(() => {
+    if (!shouldLookupGraderResults) return [] as number[];
+    const idSet = new Set<number>();
+    for (const r of rows) {
+      if (r.activesubmissionid == null) continue;
+      const isSubmittedQuizAttempt = assignmentType === "quiz" && r.sha === "quiz";
+      if (r.is_placeholder && !isSubmittedQuizAttempt) continue;
+      idSet.add(r.activesubmissionid);
+    }
+    return Array.from(idSet).sort((a, b) => a - b);
+  }, [shouldLookupGraderResults, assignmentType, rows]);
+  const [graderMaxScoreBySubmissionId, setGraderMaxScoreBySubmissionId] = useState<Map<number, number | null>>(
+    () => new Map()
+  );
+
+  useEffect(() => {
+    if (!shouldLookupGraderResults || graderLookupSubmissionIds.length === 0) {
+      setGraderMaxScoreBySubmissionId((prev) => (prev.size === 0 ? prev : new Map()));
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      const next = new Map<number, number | null>();
+      const CHUNK_SIZE = 200;
+      for (let i = 0; i < graderLookupSubmissionIds.length; i += CHUNK_SIZE) {
+        const chunk = graderLookupSubmissionIds.slice(i, i + CHUNK_SIZE);
+        const { data, error } = await supabase
+          .from("grader_results")
+          .select("submission_id, max_score")
+          .in("submission_id", chunk);
+        if (cancelled) return;
+        if (error) {
+          // eslint-disable-next-line no-console
+          console.error("Failed to load grader_results max scores:", error);
+          setGraderMaxScoreBySubmissionId(new Map());
+          return;
+        }
+        for (const row of data ?? []) {
+          if (row.submission_id != null) {
+            next.set(row.submission_id, row.max_score ?? null);
+          }
+        }
+      }
+      if (!cancelled) {
+        setGraderMaxScoreBySubmissionId(next);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // Depend on `graderLookupSubmissionIds` (recomputed whenever `rows` updates or refetches)
+    // and `graderLookupVersion` so even a zero-score late result with null SHAs refreshes.
+  }, [shouldLookupGraderResults, graderLookupSubmissionIds, graderLookupVersion, supabase]);
+
   // Distinct section / lab names for the filter control.
   const { classSections, labSections } = useMemo(() => collectSectionOptions(rows), [rows]);
 
@@ -226,13 +298,21 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
   const filteredRows = useMemo(() => filterRowsBySection(rows, filter), [rows, filter]);
 
   const totalScoreStats = useMemo(() => computeScoreStats(filteredRows.map((r) => r.total_score)), [filteredRows]);
-  const autograderStats = useMemo(() => computeScoreStats(filteredRows.map((r) => r.autograder_score)), [filteredRows]);
+  const autograderScores = useMemo(
+    () =>
+      filteredRows.map((r) =>
+        effectiveAutograderScore(r, {
+          noAutograder,
+          assignmentType,
+          graderMaxScoreBySubmissionId
+        })
+      ),
+    [filteredRows, noAutograder, assignmentType, graderMaxScoreBySubmissionId]
+  );
+  const autograderStats = useMemo(() => computeScoreStats(autograderScores), [autograderScores]);
   const submissionStats = useMemo(() => computeScoreStats(filteredRows.map((r) => r.ordinal)), [filteredRows]);
   const totalHistogram = useMemo(() => buildScoreHistogram(filteredRows.map((r) => r.total_score)), [filteredRows]);
-  const autograderHistogram = useMemo(
-    () => buildScoreHistogram(filteredRows.map((r) => r.autograder_score)),
-    [filteredRows]
-  );
+  const autograderHistogram = useMemo(() => buildScoreHistogram(autograderScores), [autograderScores]);
   const submissionHistogram = useMemo(() => buildScoreHistogram(filteredRows.map((r) => r.ordinal)), [filteredRows]);
 
   if (!isReady) {
@@ -248,7 +328,10 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
         notSubmittedCount={notSubmittedCount}
         assignmentId={Number(assignment_id)}
         supabase={supabase}
-        onChanged={() => tableController?.refetchAll()}
+        onChanged={() => {
+          setGraderLookupVersion((v) => v + 1);
+          tableController?.refetchAll();
+        }}
       />
 
       <Box>
@@ -391,7 +474,11 @@ export default function AssignmentDashboard({ tableController }: AssignmentDashb
             </Button>
           </HStack>
         )}
-        <AssignmentsTable tableController={tableController} restrictRowIds={tableCohort?.ids ?? null} />
+        <AssignmentsTable
+          tableController={tableController}
+          restrictRowIds={tableCohort?.ids ?? null}
+          graderMaxScoreBySubmissionId={graderMaxScoreBySubmissionId}
+        />
       </Box>
     </VStack>
   );

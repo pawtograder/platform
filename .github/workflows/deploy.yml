@@ -451,6 +451,14 @@ jobs:
           # pull_request_target a PR runs the base branch's workflow, so a copy on a feature
           # branch never takes effect. Real providers live in exam-vision-e2e.yml.
           EXAM_VISION_PROVIDER=fake
+          # The CBTF check-in desk's Khoury Admin card lookup and PrairieTest providers also fail
+          # closed when unset (proctor-* functions answer 503). The fakes serve the fixture cards
+          # and reservations that tests/e2e/cbtf-proctoring.spec.ts taps; nothing leaves the runner.
+          # Same default-branch caveat as EXAM_VISION_PROVIDER above; until these lines reach the
+          # default branch, the factories fall back to the fakes on their own when the variables
+          # are unset and E2E_ENABLE=true with END_TO_END_SECRET (never in staging or production).
+          KHOURY_CARD_PROVIDER=fake
+          PRAIRIETEST_PROVIDER=fake
           # E2E_ENABLE only opens the edge functions' auth bypass. The GitHub
           # bypass is a separate flag: without it, isE2ERun still falls through
           # to cloneRepository -> getOctoKit and issues a real GitHub request,
@@ -561,12 +569,24 @@ jobs:
           ' > "$RUN_TMP/supabase-start.log" 2>&1 &
           echo $! > "$RUN_TMP/supabase-start.pid"
 
-      # Background the browser install (~30-45s for a single browser, overlapped
-      # with `supabase start`). Intentionally uncached: never write caches from
-      # a job that checked out PR code (CodeQL actions/cache-poisoning), and the
-      # single-browser install finishes before `supabase start` anyway. Retry up
-      # to 3 times to ride out transient Ubuntu mirror syncs during apt-get update
-      # (`File has unexpected size. Mirror sync in progress?`).
+      # Background the browser install, overlapped with `supabase start`.
+      # Intentionally uncached: never write caches from a job that checked out
+      # PR code (CodeQL actions/cache-poisoning).
+      #
+      # System deps: the pawtograder-e2e-shard runner image
+      # (ghcr.io/pawtograder/actions-runner:e2e, k8s repo
+      # apps/arc/runner-images/e2e) bakes in Playwright's apt deps for chromium
+      # and webkit, plus that Playwright version's browsers under
+      # PLAYWRIGHT_BROWSERS_PATH. `--with-deps` on every run meant `apt-get
+      # update` + ~250 packages from the Ubuntu mirrors per shard; webkit shards
+      # timed out mid-download (PR #1467) and runs died on "Mirror sync in
+      # progress". So: ask THIS repo's Playwright which apt packages it needs
+      # (`install-deps --dry-run`) and check them with dpkg. All present -> plain
+      # `playwright install` (a no-op when the image's browsers match, a CDN
+      # download otherwise). Anything missing, or the check can't run (any other
+      # runner image, a Playwright bump that adds a package) -> the old
+      # `--with-deps` path, with retries for mirror syncs. Nothing here depends
+      # on the image existing.
       - name: Install Playwright Browsers (background)
         env:
           PW_BROWSER: ${{ matrix.project }}
@@ -575,9 +595,34 @@ jobs:
           rm -f "$RUN_TMP/playwright-install.exitcode"
           nohup bash -c '
             set -uo pipefail
+            deps_present() {
+              local cmd pkgs missing
+              cmd="$(npx playwright install-deps --dry-run "$PW_BROWSER" 2>/dev/null)" || return 1
+              pkgs="$(printf "%s\n" "$cmd" | sed -n "s/.*--no-install-recommends \([^\"]*\).*/\1/p")"
+              if [ -z "$pkgs" ]; then
+                echo "could not parse install-deps --dry-run output: $cmd"
+                return 1
+              fi
+              # shellcheck disable=SC2086 # word-split the package list on purpose
+              missing="$(dpkg-query -W -f="\${Package} \${db:Status-Status}\n" $pkgs 2>&1 | grep -v " installed\$" || true)"
+              if [ -n "$missing" ]; then
+                echo "system deps missing:"
+                printf "%s\n" "$missing"
+                return 1
+              fi
+            }
+            echo "runner image marker: $(cat /etc/playwright-deps-installed 2>/dev/null || echo none)" \
+              "PLAYWRIGHT_BROWSERS_PATH=${PLAYWRIGHT_BROWSERS_PATH:-unset}"
+            if deps_present; then
+              echo "=== system deps preinstalled; playwright install $PW_BROWSER (no --with-deps) ==="
+              install_args=("$PW_BROWSER")
+            else
+              echo "=== system deps not all present; falling back to --with-deps ==="
+              install_args=(--with-deps "$PW_BROWSER")
+            fi
             for attempt in 1 2 3; do
-              echo "=== playwright install attempt ${attempt}/3 ($PW_BROWSER) ==="
-              if npx playwright install --with-deps "$PW_BROWSER"; then
+              echo "=== playwright install attempt ${attempt}/3 (${install_args[*]}) ==="
+              if npx playwright install "${install_args[@]}"; then
                 echo 0 > "${RUN_TMP}/playwright-install.exitcode"
                 exit 0
               fi

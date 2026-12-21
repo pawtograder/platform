@@ -760,12 +760,6 @@ verify_jwt = false
 import_map = "./functions/exam-async-worker/deno.json"
 entrypoint = "./functions/exam-async-worker/index.ts"
 
-[functions.exam-extract-template]
-enabled = true
-verify_jwt = false
-import_map = "./functions/exam-extract-template/deno.json"
-entrypoint = "./functions/exam-extract-template/index.ts"
-
 [functions.github-repo-reconciler]
 enabled = true
 verify_jwt = false
@@ -871,3 +865,25 @@ enabled = true
 verify_jwt = false
 import_map = "./functions/workspace-status/deno.json"
 entrypoint = "./functions/workspace-status/index.ts"
+
+# CBTF check-in desk (docs/cbtf-proctoring). Each function checks the caller's JWT and testing center
+# role itself (assertUserIsTestingCenterStaff).
+[functions.proctor-lookup-student]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/proctor-lookup-student/index.ts"
+
+[functions.proctor-check-in]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/proctor-check-in/index.ts"
+
+[functions.proctor-undo-check-in]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/proctor-undo-check-in/index.ts"
+
+[functions.proctor-staff-lookup]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/proctor-staff-lookup/index.ts"

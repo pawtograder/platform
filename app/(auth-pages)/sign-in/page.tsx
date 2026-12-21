@@ -3,10 +3,16 @@ import { FormMessage, Message } from "@/components/form-message";
 import { SubmitButton } from "@/components/ui/submit-button";
 import AuthBrandHeader from "@/components/branding/auth-brand-header";
 import SsoIcon from "@/components/branding/sso-icon";
-import { Box, Container, HStack, Input, Separator, Stack, Text } from "@chakra-ui/react";
+import { Box, Container, HStack, Input, Link as ChakraLink, Separator, Stack, Text } from "@chakra-ui/react";
 import { isSignupsEnabled } from "@/lib/features";
 import { getBranding } from "@/lib/branding";
 import { safeRedirectPath } from "@/lib/redirectPath";
+import {
+  CODER_MANUAL_SIGNOUT_QUERY_PARAM,
+  CODER_REVOCATION_FAILED_QUERY_PARAM,
+  FORGEJO_MANUAL_SIGNOUT_QUERY_PARAM,
+  getSsoSignOutConfig
+} from "@/lib/ssoSignOut";
 
 export async function generateMetadata() {
   return {
@@ -14,17 +20,76 @@ export async function generateMetadata() {
   };
 }
 
-type SearchParams = Message & { email?: string; code?: string; redirect?: string };
+type SearchParams = Message & {
+  email?: string;
+  code?: string;
+  redirect?: string;
+  sso_coder_signout?: string;
+  sso_coder_revoke_failed?: string;
+  sso_forgejo_signout?: string;
+};
 export default async function Login(props: { searchParams: Promise<SearchParams> }) {
-  const { email, redirect: redirectParam, ...message } = await props.searchParams;
+  const {
+    email,
+    redirect: redirectParam,
+    [CODER_MANUAL_SIGNOUT_QUERY_PARAM]: coderSignOutHint,
+    [CODER_REVOCATION_FAILED_QUERY_PARAM]: coderRevokeFailedHint,
+    [FORGEJO_MANUAL_SIGNOUT_QUERY_PARAM]: forgejoSignOutHint,
+    ...message
+  } = await props.searchParams;
   const redirectSafe = safeRedirectPath(redirectParam);
   const enableSignup = isSignupsEnabled();
   const ssoProviders = getBranding().ssoProviders;
+  const ssoSignOutConfig = getSsoSignOutConfig();
+  const manualSignOutApps: Array<{ label: string; url: string }> = [];
+  if (coderSignOutHint === "1" && ssoSignOutConfig.coderUrl) {
+    manualSignOutApps.push({ label: "Coder workspaces", url: ssoSignOutConfig.coderUrl });
+  }
+  if (forgejoSignOutHint === "1" && ssoSignOutConfig.forgejoUrl) {
+    manualSignOutApps.push({ label: "Forgejo", url: ssoSignOutConfig.forgejoUrl });
+  }
+  const showCoderRevokeFailedNotice = coderRevokeFailedHint === "1" && Boolean(ssoSignOutConfig.coderUrl);
+  const showSignOutNotice = manualSignOutApps.length > 0 || showCoderRevokeFailedNotice;
 
   return (
     <Container maxW="md" py={{ base: "12", md: "24" }}>
       <Stack gap="6">
         <AuthBrandHeader />
+
+        {showSignOutNotice && (
+          <Box
+            p="3"
+            borderRadius="md"
+            borderWidth="1px"
+            borderColor="border.emphasized"
+            bg="bg.subtle"
+            textStyle="sm"
+            role="status"
+          >
+            <Stack gap="2">
+              {manualSignOutApps.length > 0 && (
+                <Text>
+                  On a shared computer, also sign out of{" "}
+                  {manualSignOutApps.map((app, index) => (
+                    <span key={app.label}>
+                      {index > 0 && " and "}
+                      <ChakraLink href={app.url} target="_blank" rel="noopener noreferrer" textDecoration="underline">
+                        {app.label}
+                      </ChakraLink>
+                    </span>
+                  ))}{" "}
+                  before leaving.
+                </Text>
+              )}
+              {showCoderRevokeFailedNotice && (
+                <Text>
+                  Coder could not be reached to confirm server-side session revocation during sign-out. Close any open
+                  Coder workspace tabs before leaving a shared computer.
+                </Text>
+              )}
+            </Stack>
+          </Box>
+        )}
 
         {ssoProviders.length > 0 && (
           <>

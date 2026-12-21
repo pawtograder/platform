@@ -2,11 +2,13 @@
 
 import { createClient } from "@/utils/supabase/server";
 import { encodedRedirect } from "@/utils/utils";
+import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { env } from "process";
 import { isSignupsEnabled } from "@/lib/features";
 import { getBranding } from "@/lib/branding";
 import { safeRedirectPath, sameOriginRedirectPath } from "@/lib/redirectPath";
+import { buildSignOutRedirectUrl, getSsoSignOutConfig, requestOriginFromHeaders } from "@/lib/ssoSignOut";
 
 function webBaseUrl() {
   const url = process.env.VERCEL_PROJECT_PRODUCTION_URL
@@ -204,8 +206,17 @@ export const signInWithSSOAction = async (formData: FormData) => {
 
 export const signOutAction = async () => {
   const supabase = await createClient();
-  await supabase.auth.signOut();
-  return redirect("/sign-in");
+  const { error } = await supabase.auth.signOut();
+  if (error) {
+    return encodedRedirect("error", "/sign-out", "Could not complete sign-out. Please try again.");
+  }
+  let currentOrigin: string | null = null;
+  try {
+    currentOrigin = requestOriginFromHeaders(await headers());
+  } catch {
+    // Fallback to configured web URL when invoked outside a Next.js request context.
+  }
+  return redirect(buildSignOutRedirectUrl(getSsoSignOutConfig(), currentOrigin));
 };
 
 export const linkGitHubAction = async () => {
