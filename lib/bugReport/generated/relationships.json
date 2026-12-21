@@ -311,6 +311,28 @@
     "kind": "view",
     "fks": [{ "name": "assignments_class_id_fkey", "columns": ["class_id"], "ref": "classes" }]
   },
+  "assignment_repo_setup": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "assignment_repo_setup_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignment_overview"
+      },
+      { "name": "assignment_repo_setup_assignment_id_fkey", "columns": ["assignment_id"], "ref": "assignments" },
+      {
+        "name": "assignment_repo_setup_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignments_with_effective_due_dates"
+      },
+      {
+        "name": "assignment_repo_setup_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "submissions_with_grades_for_assignment_and_regression_test"
+      },
+      { "name": "assignment_repo_setup_class_id_fkey", "columns": ["class_id"], "ref": "classes" }
+    ]
+  },
   "assignment_self_review_settings": {
     "kind": "table",
     "fks": [{ "name": "self_review_settings_class_fkey", "columns": ["class_id"], "ref": "classes" }]
