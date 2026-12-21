@@ -1,5 +1,5 @@
 -- Disposable-database fixture for increment_published_survey_version
--- (supabase/migrations/20261220040000_increment_survey_version_on_published_edit.sql).
+-- (supabase/migrations/20261221020000_increment_survey_version_on_published_edit.sql).
 --
 -- Run against a fully migrated, disposable Supabase database, never production:
 --   psql "$DISPOSABLE_DB_URL" -v ON_ERROR_STOP=1 -f tests/sql/survey-version-trigger.sql
