@@ -277,6 +277,95 @@ describe("gradebookExpressions", () => {
       expect(globRound.score).toBe(6);
     });
 
+    // #339: assignment_released(slug, round?) answers "can the student see this grade yet?", so an
+    // instructor can hold an unreleased assignment at full credit in a running total.
+    describe("assignment_released", () => {
+      const row = (slug: string, id: number, publicScores: Record<string, number | null>) => ({
+        assignment_id: id,
+        class_id: 7,
+        student_private_profile_id: "s1",
+        assignment_slug: slug,
+        scores_by_round_private: { "grading-review": 40, "self-review": 3 },
+        scores_by_round_public: publicScores,
+        individual_scores: null,
+        per_student_grading_totals: null
+      });
+      const options = {
+        class_id: 7,
+        student_id: "s1",
+        assignments: [
+          { id: 10, slug: "lab-1" },
+          { id: 11, slug: "lab-2" },
+          { id: 12, slug: "lab-3" }
+        ],
+        assignmentRows: [
+          // lab-1: grading review released.
+          row("lab-1", 10, { "grading-review": 40 }),
+          // lab-2: graded but nothing released.
+          row("lab-2", 11, {}),
+          // lab-3: only the self review released.
+          row("lab-3", 12, { "self-review": 3 })
+        ]
+      };
+      const evalExpr = (expr: string) => evaluateScoreExpressionForStudent(expr, [], null, options);
+
+      it("is true once the grading review is released, false before", () => {
+        expect(evalExpr('assignment_released("lab-1") ? 1 : 0').score).toBe(1);
+        expect(evalExpr('assignment_released("lab-2") ? 1 : 0').score).toBe(0);
+      });
+
+      it("takes a review round, defaulting to grading-review", () => {
+        expect(evalExpr('assignment_released("lab-3") ? 1 : 0').score).toBe(0);
+        expect(evalExpr('assignment_released("lab-3", "self-review") ? 1 : 0').score).toBe(1);
+      });
+
+      it("is false for a student with no submission row", () => {
+        const noRows = evaluateScoreExpressionForStudent('assignment_released("lab-1") ? 1 : 0', [], null, {
+          ...options,
+          assignmentRows: []
+        });
+        expect(noRows).toEqual({ score: 0, missing_columns: [], error: null });
+      });
+
+      it("reads the student's view even in the staff (private) calculation", () => {
+        // The preview evaluates the private row, whose lab-2 score is 40; the student sees nothing
+        // yet, so the case_when takes the full-credit branch, as the student calculation would.
+        const res = evalExpr('case_when([assignment_released("lab-2"), assignments("lab-2"); true, 100])');
+        expect(res).toEqual({ score: 100, missing_columns: [], error: null });
+        const released = evalExpr('case_when([assignment_released("lab-1"), assignments("lab-1"); true, 100])');
+        expect(released.score).toBe(40);
+      });
+
+      it("records an assignment dependency and takes an exact slug, not a glob", () => {
+        const deps = extractAndValidateDependencies('assignment_released("lab-1")', -1, columns, assignments);
+        expect(deps.valid).toBe(true);
+        expect(deps.dependencies).toEqual({ assignments: [10] });
+        expect(deps.matchedAssignmentSlugs).toEqual(["lab-1"]);
+
+        const glob = extractAndValidateDependencies('assignment_released("lab-*")', -1, columns, assignments);
+        expect(glob.valid).toBe(false);
+        expect(glob.dependencyErrors[0]).toContain("lab-*");
+      });
+    });
+
+    it("is_released reads each cell's release flag", () => {
+      const cells: StudentCellForEval[] = [
+        { ...studentCells[0], released: true },
+        { ...studentCells[1], released: false }
+      ];
+      const one = (expr: string) => evaluateScoreExpressionForStudent(expr, cells).score;
+      expect(one('is_released(gradebook_columns("hw-1")) ? 1 : 0')).toBe(1);
+      expect(one('is_released(gradebook_columns("hw-2")) ? 1 : 0')).toBe(0);
+      expect(one('is_released(gradebook_columns("hw-*")) ? 1 : 0')).toBe(0);
+      expect(one('case_when([is_released(gradebook_columns("hw-2")), gradebook_columns("hw-2"); true, 100])')).toBe(
+        100
+      );
+      // A cell without the flag (e.g. an older caller) counts as unreleased.
+      expect(
+        evaluateScoreExpressionForStudent('is_released(gradebook_columns("hw-1")) ? 1 : 0', studentCells).score
+      ).toBe(0);
+    });
+
     it("blocks evaluate() in previews", () => {
       const res = evaluateScoreExpressionForStudent('evaluate("1+1")', []);
       expect(res.score).toBeNull();

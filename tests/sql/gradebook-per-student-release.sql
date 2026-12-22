@@ -1,0 +1,229 @@
+-- set_gradebook_column_students_released (20261222110000_gradebook_per_section_release.sql):
+-- who may call it, which columns it accepts, what it writes, and what it enqueues.
+-- Run against a disposable, fully migrated Supabase database (never production), e.g.
+--   psql "$DB_URL" -v ON_ERROR_STOP=1 -f tests/sql/gradebook-per-student-release.sql
+-- Everything runs in one transaction and is rolled back.
+\set QUIET on
+SET client_min_messages = error;
+BEGIN;
+DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true); END $$;
+
+-- Class A has an instructor, a default grader, a "Gradebook TA" (a custom role with
+-- manage_gradebook), and three students. Class B has its own instructor.
+INSERT INTO public.classes (id, name, slug) VALUES
+  (990801, 'Per-student release A', 'per-student-release-a-990801'),
+  (990802, 'Per-student release B', 'per-student-release-b-990802');
+
+-- u(n): auth user n. p(n): private profile n. q(n): public profile n.
+CREATE FUNCTION pg_temp.u(n int) RETURNS uuid LANGUAGE sql IMMUTABLE AS
+  $$ SELECT ('00000000-0000-4000-8000-0000009908' || lpad(n::text, 2, '0'))::uuid $$;
+CREATE FUNCTION pg_temp.p(n int) RETURNS uuid LANGUAGE sql IMMUTABLE AS
+  $$ SELECT ('00000000-0000-4000-8001-0000009908' || lpad(n::text, 2, '0'))::uuid $$;
+CREATE FUNCTION pg_temp.q(n int) RETURNS uuid LANGUAGE sql IMMUTABLE AS
+  $$ SELECT ('00000000-0000-4000-8002-0000009908' || lpad(n::text, 2, '0'))::uuid $$;
+
+-- 1 instructor A, 2 grader A, 3 Gradebook TA A, 4 instructor B, 11-13 students A.
+INSERT INTO auth.users (id, email)
+SELECT pg_temp.u(n), 'per-student-release-' || n || '@example.test' FROM unnest(ARRAY[1, 2, 3, 4, 11, 12, 13]) n;
+INSERT INTO public.profiles (id, class_id, is_private_profile, name)
+SELECT pg_temp.p(n), CASE WHEN n = 4 THEN 990802 ELSE 990801 END, true, 'priv ' || n
+FROM unnest(ARRAY[1, 2, 3, 4, 11, 12, 13]) n
+UNION ALL
+SELECT pg_temp.q(n), CASE WHEN n = 4 THEN 990802 ELSE 990801 END, false, 'pub ' || n
+FROM unnest(ARRAY[1, 2, 3, 4, 11, 12, 13]) n;
+INSERT INTO public.user_roles (user_id, class_id, role, private_profile_id, public_profile_id)
+SELECT pg_temp.u(n), CASE WHEN n = 4 THEN 990802 ELSE 990801 END,
+       (CASE WHEN n IN (1, 4) THEN 'instructor' WHEN n IN (2, 3) THEN 'grader' ELSE 'student' END)::public.app_role,
+       pg_temp.p(n), pg_temp.q(n)
+FROM unnest(ARRAY[1, 2, 3, 4, 11, 12, 13]) n;
+
+-- The Gradebook TA: a custom role holding manage_gradebook.
+INSERT INTO public.class_roles (id, class_id, name) VALUES (990801, 990801, 'Gradebook TA');
+INSERT INTO public.role_capabilities (role_id, capability) VALUES (990801, 'manage_gradebook');
+UPDATE public.user_roles SET class_role_id = 990801 WHERE user_id = pg_temp.u(3) AND class_id = 990801;
+
+-- 990801 normal column, 990802 calculated, 990803 staff-only, 990804 calculated with is_released.
+INSERT INTO public.gradebook_columns (id, class_id, gradebook_id, name, slug, max_score)
+SELECT 990801, 990801, gradebook_id, 'Lab 1', 'psr-lab-1', 10 FROM public.classes WHERE id = 990801;
+INSERT INTO public.gradebook_columns (id, class_id, gradebook_id, name, slug, max_score, score_expression)
+SELECT 990802, 990801, gradebook_id, 'Calc', 'psr-calc', 10, '10' FROM public.classes WHERE id = 990801;
+INSERT INTO public.gradebook_columns (id, class_id, gradebook_id, name, slug, max_score, instructor_only)
+SELECT 990803, 990801, gradebook_id, 'Staff only', 'psr-staff-only', 10, true FROM public.classes WHERE id = 990801;
+INSERT INTO public.gradebook_columns (id, class_id, gradebook_id, name, slug, max_score, score_expression, dependencies)
+SELECT 990804, 990801, gradebook_id, 'Lab 1 if released', 'psr-lab-1-if-released', 10,
+       'case_when([is_released(gradebook_columns("psr-lab-1")), gradebook_columns("psr-lab-1"); true, 10])',
+       '{"gradebook_columns": [990801]}'::jsonb
+FROM public.classes WHERE id = 990801;
+
+UPDATE public.gradebook_column_students SET score = 7
+WHERE gradebook_column_id = 990801 AND is_private;
+
+-- Helpers.
+CREATE FUNCTION pg_temp.ok(p_cond boolean, p_what text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  IF p_cond IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'FAILED: %', p_what;
+  END IF;
+END $$;
+CREATE FUNCTION pg_temp.as_user(p_user uuid) RETURNS void LANGUAGE sql AS $$
+  SELECT set_config('request.jwt.claims', json_build_object('sub', p_user, 'role', 'authenticated')::text, true);
+$$;
+-- Calls the RPC and returns the SQLSTATE it raised, or '00000' when it succeeded.
+CREATE FUNCTION pg_temp.call(p_column bigint, p_students uuid[], p_released boolean) RETURNS text
+LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM public.set_gradebook_column_students_released(p_column, to_jsonb(p_students), p_released);
+  RETURN '00000';
+EXCEPTION WHEN OTHERS THEN
+  RETURN SQLSTATE;
+END $$;
+CREATE FUNCTION pg_temp.released(p_column bigint, p_student int, p_private boolean) RETURNS boolean
+LANGUAGE sql AS $$
+  SELECT released FROM public.gradebook_column_students
+  WHERE gradebook_column_id = p_column AND student_id = pg_temp.p(p_student) AND is_private = p_private
+$$;
+CREATE FUNCTION pg_temp.public_score(p_column bigint, p_student int) RETURNS numeric
+LANGUAGE sql AS $$
+  SELECT score FROM public.gradebook_column_students
+  WHERE gradebook_column_id = p_column AND student_id = pg_temp.p(p_student) AND NOT is_private
+$$;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA pg_temp TO authenticated, anon;
+
+SELECT pg_temp.ok(
+  (SELECT count(*) FROM public.gradebook_column_students WHERE gradebook_column_id = 990801) = 6,
+  'fixture: three students, a private and a public cell each'
+);
+
+-- anon has no EXECUTE at all.
+SET LOCAL ROLE anon;
+DO $$
+BEGIN
+  PERFORM public.set_gradebook_column_students_released(990801, '[]'::jsonb, true);
+  RAISE EXCEPTION 'FAILED: anon could call the RPC';
+EXCEPTION WHEN insufficient_privilege THEN NULL;
+END $$;
+RESET ROLE;
+
+-- A default grader, a student, and an instructor of another class are refused with 42501.
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(2));
+SELECT pg_temp.ok(pg_temp.call(990801, ARRAY[pg_temp.p(11)], true) = '42501', 'default grader is refused');
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(11));
+SELECT pg_temp.ok(pg_temp.call(990801, ARRAY[pg_temp.p(11)], true) = '42501', 'student is refused');
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(4));
+SELECT pg_temp.ok(pg_temp.call(990801, ARRAY[pg_temp.p(11)], true) = '42501', 'other class instructor is refused');
+RESET ROLE;
+SELECT pg_temp.ok(
+  NOT EXISTS (SELECT 1 FROM public.gradebook_column_students WHERE gradebook_column_id = 990801 AND released),
+  'refused calls changed nothing'
+);
+
+-- The instructor releases students 11 and 12. Only their cells change; the public cells get the
+-- score; the column-level flag stays false.
+DELETE FROM public.gradebook_row_recalc_state WHERE class_id = 990801;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(1));
+
+SELECT pg_temp.ok(pg_temp.call(990801, ARRAY[pg_temp.p(11), pg_temp.p(12)], true) = '00000', 'instructor may release');
+RESET ROLE;
+SELECT pg_temp.ok(pg_temp.released(990801, 11, true) AND pg_temp.released(990801, 12, true), 'private cells released');
+SELECT pg_temp.ok(pg_temp.released(990801, 11, false) AND pg_temp.released(990801, 12, false), 'public cells released');
+SELECT pg_temp.ok(pg_temp.public_score(990801, 11) = 7, 'public cell carries the score');
+SELECT pg_temp.ok(NOT pg_temp.released(990801, 13, true) AND NOT pg_temp.released(990801, 13, false), 'student 13 untouched');
+SELECT pg_temp.ok(pg_temp.public_score(990801, 13) IS NULL, 'student 13 public score still hidden');
+SELECT pg_temp.ok(NOT (SELECT released FROM public.gradebook_columns WHERE id = 990801), 'column flag unchanged');
+
+-- The is_released dependent is enqueued for the released students, private and public rows.
+SELECT pg_temp.ok(
+  (SELECT count(*) FROM public.gradebook_row_recalc_state
+   WHERE class_id = 990801 AND student_id IN (pg_temp.p(11), pg_temp.p(12))) = 4
+  AND NOT EXISTS (SELECT 1 FROM public.gradebook_row_recalc_state
+                  WHERE class_id = 990801 AND student_id = pg_temp.p(13)),
+  'dependent rows of released students (private and public) enqueued, no others'
+);
+
+-- The Gradebook TA (manage_gradebook on a custom role) may unrelease.
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(3));
+SELECT pg_temp.ok(pg_temp.call(990801, ARRAY[pg_temp.p(12)], false) = '00000', 'manage_gradebook TA may unrelease');
+RESET ROLE;
+SELECT pg_temp.ok(NOT pg_temp.released(990801, 12, true) AND NOT pg_temp.released(990801, 12, false), 'student 12 unreleased');
+SELECT pg_temp.ok(pg_temp.public_score(990801, 12) IS NULL, 'student 12 public score cleared');
+SELECT pg_temp.ok(pg_temp.released(990801, 11, false), 'student 11 still released');
+
+-- is_released(...) reached through a gradebook expression_prefix helper still enqueues the
+-- dependent's private row.
+UPDATE public.gradebooks SET expression_prefix = 'shown(c) = is_released(c)'
+WHERE id = (SELECT gradebook_id FROM public.classes WHERE id = 990801);
+UPDATE public.gradebook_columns
+SET score_expression = 'case_when([shown(gradebook_columns("psr-lab-1")), gradebook_columns("psr-lab-1"); true, 10])'
+WHERE id = 990804;
+DELETE FROM public.gradebook_row_recalc_state WHERE class_id = 990801;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(1));
+SELECT pg_temp.ok(pg_temp.call(990801, ARRAY[pg_temp.p(12)], true) = '00000', 'instructor re-releases student 12');
+RESET ROLE;
+SELECT pg_temp.ok(
+  EXISTS (SELECT 1 FROM public.gradebook_row_recalc_state
+          WHERE class_id = 990801 AND student_id = pg_temp.p(12) AND is_private),
+  'prefix helper using is_released enqueues the private row'
+);
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(1));
+SELECT pg_temp.ok(pg_temp.call(990801, ARRAY[pg_temp.p(12)], false) = '00000', 'student 12 unreleased again');
+RESET ROLE;
+
+-- Only normal columns qualify.
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(1));
+SELECT pg_temp.ok(pg_temp.call(990802, ARRAY[pg_temp.p(11)], true) = '0A000', 'calculated column refused');
+SELECT pg_temp.ok(pg_temp.call(990803, ARRAY[pg_temp.p(11)], true) = '0A000', 'staff-only column refused');
+SELECT pg_temp.ok(pg_temp.call(990899, ARRAY[pg_temp.p(11)], true) = 'P0001', 'missing column refused');
+
+-- Bad input.
+DO $$
+BEGIN
+  PERFORM public.set_gradebook_column_students_released(990801, '{"a":1}'::jsonb, true);
+  RAISE EXCEPTION 'FAILED: non-array accepted';
+EXCEPTION WHEN invalid_parameter_value THEN NULL;
+END $$;
+DO $$
+BEGIN
+  PERFORM public.set_gradebook_column_students_released(990801, '["not-a-uuid"]'::jsonb, true);
+  RAISE EXCEPTION 'FAILED: invalid uuid accepted';
+EXCEPTION WHEN invalid_parameter_value THEN NULL;
+END $$;
+
+-- Releasing the whole column after a partial release releases the rest, even though only some
+-- cells differ, and enqueues dependents for exactly those cells.
+RESET ROLE;
+DELETE FROM public.gradebook_row_recalc_state WHERE class_id = 990801;
+UPDATE public.gradebook_columns SET released = true WHERE id = 990801;
+SELECT pg_temp.ok(
+  NOT EXISTS (SELECT 1 FROM public.gradebook_column_students WHERE gradebook_column_id = 990801 AND NOT released),
+  'whole-column release reaches every cell'
+);
+SELECT pg_temp.ok(
+  (SELECT count(*) FROM public.gradebook_row_recalc_state WHERE class_id = 990801) = 4
+  AND NOT EXISTS (SELECT 1 FROM public.gradebook_row_recalc_state
+                  WHERE class_id = 990801 AND student_id = pg_temp.p(11)),
+  'whole-column release enqueues only the students whose cells changed'
+);
+
+-- Unreleasing the whole column while its flag is already true and some cells are released
+-- likewise reaches every cell.
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(1));
+SELECT pg_temp.ok(pg_temp.call(990801, ARRAY[pg_temp.p(13)], false) = '00000', 'partial unrelease');
+RESET ROLE;
+UPDATE public.gradebook_columns SET released = false WHERE id = 990801;
+SELECT pg_temp.ok(
+  NOT EXISTS (SELECT 1 FROM public.gradebook_column_students WHERE gradebook_column_id = 990801 AND released),
+  'whole-column unrelease reaches every cell'
+);
+
+RESET ROLE;
+\echo 'gradebook-per-student-release: all checks passed'
+ROLLBACK;

@@ -1529,6 +1529,35 @@ GOOD = T * 2`;
           assignments: [10],
           gradebook_columns: [3]
         });
+
+        // assignment_released("slug") records the assignment it checks, by exact slug only.
+        expect(
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: 'case_when([assignment_released("lab-2"), assignments("lab-2"); true, 100])',
+            columnId: -1,
+            columns: cols,
+            assignments: assigns
+          })
+        ).toEqual({ assignments: [11] });
+        expect(() =>
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: 'assignment_released("lab-*")',
+            columnId: -1,
+            columns: cols,
+            assignments: assigns
+          })
+        ).toThrow(/Invalid dependency: lab-\* for function assignment_released/);
+        expect(() =>
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: "assignment_released(slug)",
+            columnId: -1,
+            columns: cols,
+            assignments: assigns
+          })
+        ).toThrow(/must name its assignment with a string literal slug/);
       });
     });
   });
