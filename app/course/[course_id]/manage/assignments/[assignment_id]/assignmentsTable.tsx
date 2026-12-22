@@ -15,7 +15,7 @@ import {
   DialogTitle
 } from "@/components/ui/dialog";
 import { toaster } from "@/components/ui/toaster";
-import { useAssignmentController, useAssignmentGroups, useRubric } from "@/hooks/useAssignment";
+import { useAssignmentController, useAssignmentGroups, useRubric, useSelfReviewSettings } from "@/hooks/useAssignment";
 import { useCapability } from "@/hooks/useClassProfiles";
 import {
   useCanShowGradeFor,
@@ -24,6 +24,12 @@ import {
   useObfuscatedGradesMode,
   useSetOnlyShowGradesFor
 } from "@/hooks/useCourseController";
+import {
+  SELF_REVIEW_STATUS_OPTIONS,
+  selfReviewStatusColor,
+  selfReviewStatusLabel,
+  useSelfReviewStatuses
+} from "@/hooks/useSelfReviewStatuses";
 import { useTableControllerTable } from "@/hooks/useTableControllerTable";
 import { assignmentHasNoAutograder } from "@/lib/assignmentAutograder";
 import { effectiveAutograderScore } from "@/lib/assignmentDashboardStats";
@@ -454,9 +460,28 @@ export default function AssignmentsTable({
       gradername: true,
       checkername: false,
       grading_complete: false,
+      self_review: true,
       placeholder: false
     };
   });
+
+  // Self-review status per student (#1052). The column exists only when the assignment has a
+  // self-review: enabled in its settings, or rows left from when it was enabled.
+  const selfReviewSettings = useSelfReviewSettings();
+  const assignmentHasSelfReviewRubric = assignment?.self_review_rubric_id != null;
+  const { byStudent: selfReviewByStudent } = useSelfReviewStatuses(
+    Number(assignment_id),
+    assignmentHasSelfReviewRubric && columnVisibility.self_review
+  );
+  const hasSelfReview =
+    assignmentHasSelfReviewRubric && (selfReviewSettings?.enabled === true || selfReviewByStudent.size > 0);
+  const selfReviewLabelFor = useCallback(
+    (row: ActiveSubmissionsWithGradesForAssignment) =>
+      selfReviewStatusLabel(
+        row.student_private_profile_id ? selfReviewByStudent.get(row.student_private_profile_id) : undefined
+      ),
+    [selfReviewByStudent]
+  );
 
   // Update column visibility when data loads
   useEffect(() => {
@@ -830,6 +855,44 @@ export default function AssignmentsTable({
           return values.includes(status);
         }
       },
+      ...(hasSelfReview
+        ? ([
+            {
+              // One row per student, and every student has their own self-review assignment, so a
+              // group member shows their own status (completing the group's shared self-review
+              // completes every member's).
+              // Display, sorting and filtering read the status map directly rather than TanStack's
+              // cached getValue(), which would keep the value from before the statuses loaded.
+              id: "self_review",
+              accessorFn: (row) => selfReviewLabelFor(row),
+              header: "Self Review",
+              enableColumnFilter: true,
+              sortingFn: (rowA, rowB) =>
+                selfReviewLabelFor(rowA.original).localeCompare(selfReviewLabelFor(rowB.original)),
+              cell: (props) => {
+                const studentId = props.row.original.student_private_profile_id;
+                const status = studentId ? selfReviewByStudent.get(studentId) : undefined;
+                if (!status) {
+                  return (
+                    <Text color="fg.muted" title="No self-review assigned to this student">
+                      —
+                    </Text>
+                  );
+                }
+                return (
+                  <Badge colorPalette={selfReviewStatusColor(status.status)} data-testid="self-review-status">
+                    {status.status}
+                  </Badge>
+                );
+              },
+              filterFn: (row, id, filterValue) => {
+                if (!filterValue || (Array.isArray(filterValue) && filterValue.length === 0)) return true;
+                const values = Array.isArray(filterValue) ? filterValue : [filterValue];
+                return values.includes(selfReviewLabelFor(row.original));
+              }
+            }
+          ] satisfies ColumnDef<ActiveSubmissionsWithGradesForAssignment>[])
+        : []),
       {
         id: "released",
         accessorKey: "released",
@@ -915,7 +978,10 @@ export default function AssignmentsTable({
       assignmentType,
       graderMaxScoreBySubmissionId,
       showGroupMentorColumn,
-      hasCodeWalk
+      hasCodeWalk,
+      hasSelfReview,
+      selfReviewByStudent,
+      selfReviewLabelFor
     ]
   );
 
@@ -1278,6 +1344,14 @@ export default function AssignmentsTable({
             >
               Grading Complete
             </Checkbox>
+            {hasSelfReview && (
+              <Checkbox
+                checked={columnVisibility.self_review}
+                onCheckedChange={() => toggleColumnVisibility("self_review")}
+              >
+                Self Review
+              </Checkbox>
+            )}
             <Checkbox
               checked={columnVisibility.placeholder}
               onCheckedChange={() => toggleColumnVisibility("placeholder")}
@@ -1505,6 +1579,18 @@ export default function AssignmentsTable({
                                   { label: "Incomplete", value: "Incomplete" }
                                 ]}
                                 placeholder="Filter by grading complete..."
+                              />
+                            )}
+                            {header.id === "self_review" && (
+                              <Select
+                                isMulti={true}
+                                id={header.id}
+                                onChange={(e) => {
+                                  const values = Array.isArray(e) ? e.map((item) => item.value) : [];
+                                  header.column.setFilterValue(values.length > 0 ? values : undefined);
+                                }}
+                                options={SELF_REVIEW_STATUS_OPTIONS.map((status) => ({ label: status, value: status }))}
+                                placeholder="Filter by self review..."
                               />
                             )}
                             {header.id === "released" && (

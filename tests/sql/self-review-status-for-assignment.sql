@@ -1,0 +1,242 @@
+-- get_self_review_status_for_assignment (20261222132000_self_review_status_for_assignment.sql):
+-- the per-student self-review status behind Assignment Home's "Self Review" column (#1052).
+-- Run against a disposable, fully migrated Supabase database (never production), e.g.
+--   docker exec -i supabase_db_pawtograder-platform psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
+--     < tests/sql/self-review-status-for-assignment.sql
+-- Everything runs in one transaction and is rolled back. Prints "self-review-status-for-assignment:
+-- all checks passed" at the end; any failed check raises and stops the script.
+\set QUIET on
+SET client_min_messages = error;
+BEGIN;
+DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true); END $$;
+
+CREATE FUNCTION pg_temp.ok(c boolean, msg text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  IF c IS NOT TRUE THEN RAISE EXCEPTION 'FAIL: %', msg; END IF;
+END $$;
+
+CREATE FUNCTION pg_temp.expect_state(p_sql text, p_state text, msg text) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE v_state text;
+BEGIN
+  BEGIN
+    EXECUTE p_sql;
+  EXCEPTION WHEN OTHERS THEN
+    v_state := SQLSTATE;
+  END;
+  IF v_state IS DISTINCT FROM p_state THEN
+    RAISE EXCEPTION 'FAIL: % (expected SQLSTATE %, got %)', msg, p_state, coalesce(v_state, 'no error');
+  END IF;
+END $$;
+
+CREATE FUNCTION pg_temp.as_user(p_user uuid) RETURNS void LANGUAGE sql AS $$
+  SELECT set_config('request.jwt.claims', json_build_object('sub', p_user, 'role', 'authenticated')::text, true);
+$$;
+
+-- Auth user ids end in 1xx, private profiles in 2xx, public profiles in 3xx.
+CREATE FUNCTION pg_temp.u(p_n int) RETURNS uuid LANGUAGE sql IMMUTABLE AS $$
+  SELECT ('00000000-0000-4000-8000-000001052' || lpad((100 + p_n)::text, 3, '0'))::uuid
+$$;
+CREATE FUNCTION pg_temp.p(p_n int) RETURNS uuid LANGUAGE sql IMMUTABLE AS $$
+  SELECT ('00000000-0000-4000-8000-000001052' || lpad((200 + p_n)::text, 3, '0'))::uuid
+$$;
+
+-- status for a student on an assignment, or 'absent' when the RPC returns no row for them.
+CREATE FUNCTION pg_temp.status_of(p_assignment bigint, p_student uuid) RETURNS text LANGUAGE sql AS $$
+  SELECT coalesce(
+    (SELECT r.status FROM public.get_self_review_status_for_assignment(p_assignment) r
+      WHERE r.student_profile_id = p_student),
+    'absent')
+$$;
+
+GRANT EXECUTE ON FUNCTION pg_temp.ok(boolean, text) TO authenticated, anon;
+GRANT EXECUTE ON FUNCTION pg_temp.expect_state(text, text, text) TO authenticated, anon;
+GRANT EXECUTE ON FUNCTION pg_temp.as_user(uuid) TO authenticated, anon;
+GRANT EXECUTE ON FUNCTION pg_temp.u(int) TO authenticated, anon;
+GRANT EXECUTE ON FUNCTION pg_temp.p(int) TO authenticated, anon;
+GRANT EXECUTE ON FUNCTION pg_temp.status_of(bigint, uuid) TO authenticated, anon;
+
+-- ---------------------------------------------------------------------------------------------
+-- Fixtures. Class 991052: instructor 1, grader 2, students 3-7. Class 991053: instructor 8.
+-- ---------------------------------------------------------------------------------------------
+INSERT INTO auth.users (id, email)
+SELECT pg_temp.u(n), 'srstatus-' || n || '@example.test' FROM generate_series(1, 8) n;
+
+INSERT INTO public.classes (id, name, slug) VALUES
+  (991052, 'Self review status', 'srstatus-991052'),
+  (991053, 'Other class', 'srstatus-991053');
+
+INSERT INTO public.profiles (id, class_id, is_private_profile, name)
+SELECT pg_temp.p(n), CASE WHEN n = 8 THEN 991053 ELSE 991052 END, true, 'Person ' || n
+FROM generate_series(1, 8) n
+UNION ALL
+SELECT ('00000000-0000-4000-8000-000001052' || lpad((300 + n)::text, 3, '0'))::uuid,
+       CASE WHEN n = 8 THEN 991053 ELSE 991052 END, false, 'Pseudonym ' || n
+FROM generate_series(1, 8) n;
+
+INSERT INTO public.user_roles (user_id, class_id, role, private_profile_id, public_profile_id)
+SELECT pg_temp.u(n),
+       CASE WHEN n = 8 THEN 991053 ELSE 991052 END,
+       (CASE WHEN n IN (1, 8) THEN 'instructor' WHEN n = 2 THEN 'grader' ELSE 'student' END)::public.app_role,
+       pg_temp.p(n),
+       ('00000000-0000-4000-8000-000001052' || lpad((300 + n)::text, 3, '0'))::uuid
+FROM generate_series(1, 8) n;
+
+INSERT INTO public.assignment_self_review_settings (id, class_id, enabled, deadline_offset, allow_early)
+VALUES (991052, 991052, true, 2, true), (991053, 991052, true, 2, true), (991054, 991052, false, 2, true);
+
+-- 991052: individual. 991053: groups. 991054: no self-review rubric.
+INSERT INTO public.assignments (id, class_id, title, slug, due_date, release_date, group_config,
+  self_review_setting_id, total_points, autograder_points)
+VALUES
+  (991052, 991052, 'Individual', 'srstatus-ind', now() - interval '3 days', now() - interval '10 days', 'individual', 991052, 100, 50),
+  (991053, 991052, 'Groups', 'srstatus-grp', now() - interval '3 days', now() - interval '10 days', 'groups', 991053, 100, 50),
+  (991054, 991052, 'No self review', 'srstatus-none', now() - interval '3 days', now() - interval '10 days', 'individual', 991054, 100, 50);
+UPDATE public.assignments SET self_review_rubric_id = NULL WHERE id = 991054;
+
+INSERT INTO public.assignment_groups (id, name, class_id, assignment_id) VALUES (991053, 'G', 991052, 991053);
+INSERT INTO public.assignment_groups_members (assignment_group_id, profile_id, class_id, assignment_id, added_by)
+VALUES (991053, pg_temp.p(3), 991052, 991053, pg_temp.p(1)),
+       (991053, pg_temp.p(4), 991052, 991053, pg_temp.p(1));
+
+-- Individual submissions: 3, 4, 5, 6 active; 5 also has an older, inactive one.
+INSERT INTO public.submissions (id, assignment_id, class_id, profile_id, run_attempt, run_number, is_active, ordinal, sha, repository)
+VALUES
+  (991050, 991052, 991052, pg_temp.p(5), 1, 1, false, 1, 'a0', 'org/r5'),
+  (991053, 991052, 991052, pg_temp.p(3), 1, 1, true, 1, 'a3', 'org/r3'),
+  (991054, 991052, 991052, pg_temp.p(4), 1, 1, true, 1, 'a4', 'org/r4'),
+  (991055, 991052, 991052, pg_temp.p(5), 1, 2, true, 2, 'a5', 'org/r5'),
+  (991056, 991052, 991052, pg_temp.p(6), 1, 1, true, 1, 'a6', 'org/r6');
+UPDATE public.submissions SET is_active = false WHERE id = 991050;
+INSERT INTO public.submissions (id, assignment_id, class_id, assignment_group_id, run_attempt, run_number, is_active, ordinal, sha, repository)
+VALUES (991059, 991053, 991052, 991053, 1, 1, true, 1, 'g1', 'org/g');
+
+-- One self-review submission review per submission, as auto_assign_self_reviews creates it. The
+-- submission insert hook may already have made it.
+INSERT INTO public.submission_reviews (total_score, released, tweak, class_id, submission_id, name, rubric_id)
+SELECT 0, false, 0, 991052, s.id, 'Self Review', a.self_review_rubric_id
+FROM public.submissions s
+JOIN public.assignments a ON a.id = s.assignment_id
+WHERE s.id IN (991050, 991053, 991054, 991055, 991056, 991059)
+  AND NOT EXISTS (
+    SELECT 1 FROM public.submission_reviews sr WHERE sr.submission_id = s.id AND sr.rubric_id = a.self_review_rubric_id
+  );
+
+CREATE FUNCTION pg_temp.self_sr(p_submission bigint) RETURNS bigint LANGUAGE sql AS $$
+  SELECT sr.id FROM public.submission_reviews sr
+  JOIN public.submissions s ON s.id = sr.submission_id
+  JOIN public.assignments a ON a.id = s.assignment_id
+  WHERE sr.submission_id = p_submission AND sr.rubric_id = a.self_review_rubric_id
+  ORDER BY sr.id LIMIT 1
+$$;
+
+-- Student 3: completed. Student 4: not started, due tomorrow. Student 5: the active submission's
+-- review is past due (Late) while an older, inactive one was completed. Student 6: started (the
+-- matching submission review names them as grader), due tomorrow. Student 7: no submission.
+INSERT INTO public.review_assignments (assignee_profile_id, submission_id, submission_review_id, assignment_id,
+  rubric_id, class_id, due_date, completed_at, created_at)
+SELECT v.assignee, v.sub, pg_temp.self_sr(v.sub), 991052, a.self_review_rubric_id, 991052, v.due, v.done, v.created
+FROM public.assignments a,
+  (VALUES
+    (pg_temp.p(3), 991053::bigint, now() + interval '1 day', now() - interval '1 hour', now() - interval '2 days'),
+    (pg_temp.p(4), 991054::bigint, now() + interval '1 day', NULL::timestamptz, now() - interval '2 days'),
+    (pg_temp.p(5), 991050::bigint, now() + interval '1 day', now() - interval '5 days', now() - interval '6 days'),
+    (pg_temp.p(5), 991055::bigint, now() - interval '1 hour', NULL::timestamptz, now() - interval '2 days'),
+    (pg_temp.p(6), 991056::bigint, now() + interval '1 day', NULL::timestamptz, now() - interval '2 days')
+  ) AS v(assignee, sub, due, done, created)
+WHERE a.id = 991052;
+UPDATE public.submission_reviews SET grader = pg_temp.p(6) WHERE id = pg_temp.self_sr(991056);
+
+-- A grading-review assignment must never show up as a self-review, even one naming a student.
+INSERT INTO public.review_assignments (assignee_profile_id, submission_id, submission_review_id, assignment_id,
+  rubric_id, class_id, due_date)
+SELECT pg_temp.p(7), 991054, s.grading_review_id, 991052, a.grading_rubric_id, 991052, now() + interval '1 day'
+FROM public.assignments a, public.submissions s WHERE a.id = 991052 AND s.id = 991054;
+SELECT pg_temp.ok((SELECT grading_review_id IS NOT NULL FROM public.submissions WHERE id = 991054),
+  'precondition: the submission insert hook created a grading review');
+
+-- Group: both members share one self-review submission review, each with their own assignment.
+INSERT INTO public.review_assignments (assignee_profile_id, submission_id, submission_review_id, assignment_id,
+  rubric_id, class_id, due_date)
+SELECT m, 991059, pg_temp.self_sr(991059), 991053, a.self_review_rubric_id, 991052, now() + interval '1 day'
+FROM public.assignments a, unnest(ARRAY[pg_temp.p(3), pg_temp.p(4)]) m
+WHERE a.id = 991053;
+
+-- ---------------------------------------------------------------------------------------------
+-- Staff read every student's status.
+-- ---------------------------------------------------------------------------------------------
+SELECT pg_temp.as_user(pg_temp.u(1));
+SET LOCAL ROLE authenticated;
+DO $$
+BEGIN
+  PERFORM pg_temp.ok(pg_temp.status_of(991052, pg_temp.p(3)) = 'Completed', 'completed self-review reads Completed');
+  PERFORM pg_temp.ok(pg_temp.status_of(991052, pg_temp.p(4)) = 'Pending', 'untouched self-review before its due date reads Pending');
+  PERFORM pg_temp.ok(pg_temp.status_of(991052, pg_temp.p(5)) = 'Late',
+    'past-due self-review on the active submission reads Late, not the older completed one');
+  PERFORM pg_temp.ok(pg_temp.status_of(991052, pg_temp.p(6)) = 'In Progress', 'started self-review reads In Progress');
+  PERFORM pg_temp.ok(pg_temp.status_of(991052, pg_temp.p(7)) = 'absent',
+    'a student with no self-review (only a grading review assignment) gets no row');
+  PERFORM pg_temp.ok((SELECT count(*) FROM public.get_self_review_status_for_assignment(991052)) = 4,
+    'one row per student with a self-review');
+  PERFORM pg_temp.ok(
+    (SELECT r.submission_id FROM public.get_self_review_status_for_assignment(991052) r
+      WHERE r.student_profile_id = pg_temp.p(5)) = 991055,
+    'the row points at the active submission');
+  PERFORM pg_temp.ok(pg_temp.status_of(991053, pg_temp.p(3)) = 'Pending', 'group member 3 Pending before completion');
+  PERFORM pg_temp.ok(pg_temp.status_of(991053, pg_temp.p(4)) = 'Pending', 'group member 4 Pending before completion');
+  PERFORM pg_temp.ok((SELECT count(*) FROM public.get_self_review_status_for_assignment(991054)) = 0,
+    'an assignment without a self-review rubric returns no rows');
+END $$;
+RESET ROLE;
+
+-- Graders without manage_review_assignments cannot read other people's review_assignments rows,
+-- but still see the column's data.
+SELECT pg_temp.as_user(pg_temp.u(2));
+SET LOCAL ROLE authenticated;
+DO $$
+BEGIN
+  PERFORM pg_temp.ok((SELECT count(*) FROM public.review_assignments WHERE assignment_id = 991052) = 0,
+    'precondition: a default grader cannot read the review_assignments rows directly');
+  PERFORM pg_temp.ok((SELECT count(*) FROM public.get_self_review_status_for_assignment(991052)) = 4,
+    'a grader reads every student''s self-review status');
+END $$;
+RESET ROLE;
+
+-- Group: one member completes the shared self-review; both members' rows read Completed.
+UPDATE public.submission_reviews SET completed_at = now(), completed_by = pg_temp.p(3)
+WHERE id = pg_temp.self_sr(991059);
+
+SELECT pg_temp.as_user(pg_temp.u(1));
+SET LOCAL ROLE authenticated;
+DO $$
+BEGIN
+  PERFORM pg_temp.ok(pg_temp.status_of(991053, pg_temp.p(3)) = 'Completed', 'group member who completed reads Completed');
+  PERFORM pg_temp.ok(pg_temp.status_of(991053, pg_temp.p(4)) = 'Completed',
+    'the other group member reads Completed once the shared self-review is done');
+END $$;
+RESET ROLE;
+
+-- ---------------------------------------------------------------------------------------------
+-- Everyone else is refused.
+-- ---------------------------------------------------------------------------------------------
+SELECT pg_temp.as_user(pg_temp.u(3));
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.expect_state('SELECT * FROM public.get_self_review_status_for_assignment(991052)', '42501',
+  'a student is refused');
+RESET ROLE;
+
+SELECT pg_temp.as_user(pg_temp.u(8));
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.expect_state('SELECT * FROM public.get_self_review_status_for_assignment(991052)', '42501',
+  'an instructor of another class is refused');
+SELECT pg_temp.expect_state('SELECT * FROM public.get_self_review_status_for_assignment(-1)', '42501',
+  'an unknown assignment is refused, not reported empty');
+RESET ROLE;
+
+DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"anon"}', true); END $$;
+SET LOCAL ROLE anon;
+SELECT pg_temp.expect_state('SELECT * FROM public.get_self_review_status_for_assignment(991052)', '42501',
+  'anon cannot execute the function');
+RESET ROLE;
+
+\echo 'self-review-status-for-assignment: all checks passed'
+ROLLBACK;
