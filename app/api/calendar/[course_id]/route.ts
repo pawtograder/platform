@@ -5,6 +5,7 @@ import { Database } from "@/utils/supabase/SupabaseTypes";
 import { generateICS, ICSEvent } from "@/lib/ics-generator";
 import { TZDate } from "@date-fns/tz";
 import { withRouteMetrics } from "@/lib/routeMetrics";
+import { sectionTimeZone } from "@/lib/labDueDate";
 
 /**
  * Parse class section meeting times string (e.g., "MWF 10:00-11:00" or "T/R 2:30pm-3:30pm")
@@ -322,6 +323,9 @@ async function getHandler(request: NextRequest, { params }: { params: Promise<{ 
 
     // 4. Add lab section meetings (if labSection param provided)
     if (labSection && labMeetings.length > 0) {
+      // The section's times are wall-clock times where it meets, which can differ from the
+      // course's zone (an Oakland lab in a Boston course, #986).
+      const labTimeZone = sectionTimeZone(labSection, timezone);
       for (const meeting of labMeetings) {
         if (meeting.cancelled) continue;
 
@@ -341,9 +345,9 @@ async function getHandler(request: NextRequest, { params }: { params: Promise<{ 
         const finalEndTimeStr = endTimeStr || startTimeStr;
         const [endHour, endMinute] = finalEndTimeStr.split(":").map(Number);
 
-        // Create TZDate objects in the course timezone
-        const startTime = new TZDate(year, month - 1, day, startHour, startMinute, timezone);
-        const endTime = new TZDate(year, month - 1, day, endHour, endMinute, timezone);
+        // Create TZDate objects in the lab's time zone
+        const startTime = new TZDate(year, month - 1, day, startHour, startMinute, labTimeZone);
+        const endTime = new TZDate(year, month - 1, day, endHour, endMinute, labTimeZone);
 
         icsEvents.push({
           uid: `lab-meeting-${meeting.id}`,
@@ -353,7 +357,7 @@ async function getHandler(request: NextRequest, { params }: { params: Promise<{ 
           endTime: endTime.toISOString(),
           location: labSection.meeting_location || undefined,
           allDay: false,
-          timezone
+          timezone: labTimeZone
         });
       }
     }
@@ -364,6 +368,8 @@ async function getHandler(request: NextRequest, { params }: { params: Promise<{ 
       const parsed = parseClassSectionMeetingTimes(classSection.meeting_times);
 
       if (parsed.days.length > 0 && parsed.startTime && parsed.endTime) {
+        // meeting_times is local to where the section meets; same fallback as lab sections.
+        const classSectionTimeZone = sectionTimeZone(classSection, timezone);
         // Generate events for each day of the week from start_date to end_date
         const startDate = new Date(course.start_date);
         const endDate = new Date(course.end_date);
@@ -398,9 +404,9 @@ async function getHandler(request: NextRequest, { params }: { params: Promise<{ 
             const month = currentDate.getMonth();
             const day = currentDate.getDate();
 
-            // Create TZDate objects in the course timezone
-            const startTime = new TZDate(year, month, day, startHour, startMinute, timezone);
-            const endTime = new TZDate(year, month, day, endHour, endMinute, timezone);
+            // Create TZDate objects in the section's time zone
+            const startTime = new TZDate(year, month, day, startHour, startMinute, classSectionTimeZone);
+            const endTime = new TZDate(year, month, day, endHour, endMinute, classSectionTimeZone);
 
             icsEvents.push({
               uid: `class-meeting-${classSection.id}-${currentDate.toISOString().split("T")[0]}`,
@@ -410,7 +416,7 @@ async function getHandler(request: NextRequest, { params }: { params: Promise<{ 
               endTime: endTime.toISOString(),
               location: classSection.meeting_location || undefined,
               allDay: false,
-              timezone
+              timezone: classSectionTimeZone
             });
 
             eventCount++;

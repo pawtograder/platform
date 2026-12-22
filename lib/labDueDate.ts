@@ -4,10 +4,12 @@ import { addMinutes } from "date-fns";
 /**
  * The single client-side implementation of the lab-based due date rule.
  *
- * This mirrors `public.calculate_effective_due_date` (see
- * `supabase/migrations/20260825140000_audit_findings_2026_08.sql`):
+ * This mirrors `public._calculate_effective_due_date` (latest definition in
+ * `supabase/migrations/20261222150000_section_time_zones.sql`):
  * take the most recent non-cancelled meeting of the student's lab section whose END has already
  * passed by the assignment's original deadline, and add `minutes_due_after_lab` to that end.
+ * The lab's times are wall-clock times in the lab's own time zone, or the course's when the lab
+ * has none; callers get that zone from `sectionTimeZone`.
  *
  * There used to be three hand-rolled copies of this rule -- `useAssignmentDueDate`,
  * `CourseController.calculateEffectiveDueDate`, and the assignment form's Lab Section Due Date
@@ -16,7 +18,7 @@ import { addMinutes } from "date-fns";
  *
  * Two traps this module exists to contain:
  *
- *  1. The meeting filter has to compare the meeting's *end timestamp in the course time zone* to
+ *  1. The meeting filter has to compare the meeting's *end timestamp in the lab's time zone* to
  *     the deadline. Comparing the meeting's calendar date instead (either as a date-only
  *     `new Date("2026-10-19")`, which is midnight UTC, or as a `YYYY-MM-DD` string) picks a
  *     different meeting whenever the deadline falls on a meeting day: the date-only forms cannot
@@ -42,6 +44,20 @@ import { addMinutes } from "date-fns";
  */
 export const DEFAULT_LAB_END_TIME = "23:59:59";
 
+/**
+ * The time zone a section's wall-clock times are in: the section's own `time_zone`, or the
+ * course's when the section has none. This is `COALESCE(lab_sections.time_zone, classes.time_zone)`
+ * in `_calculate_effective_due_date`, and it applies to class sections' `meeting_times` too (#986).
+ * Pass the result as `timeZone` below; passing the course zone directly reads an Oakland lab in
+ * Boston time.
+ */
+export function sectionTimeZone(
+  section: { time_zone?: string | null } | null | undefined,
+  courseTimeZone: string
+): string {
+  return section?.time_zone || courseTimeZone;
+}
+
 export type LabMeetingLike = {
   meeting_date: string;
   cancelled?: boolean | null;
@@ -62,7 +78,7 @@ function wallClockKey(instant: number, timeZone: string): string {
 }
 
 /**
- * The instant a lab meeting ends, as a wall-clock time in the course's time zone.
+ * The instant a lab meeting ends, as a wall-clock time in the lab's time zone (see `sectionTimeZone`).
  * `endTime` is a Postgres `time` ("HH:MM:SS") or an `<input type="time">` value ("HH:MM").
  *
  * Resolves DST edges the way `timestamp AT TIME ZONE` does, which is not the way TZDate does:

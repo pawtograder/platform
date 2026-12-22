@@ -2,6 +2,7 @@
 
 import { useMemo, useEffect, useState } from "react";
 import { TZDate } from "@date-fns/tz";
+import { sectionTimeZone } from "@/lib/labDueDate";
 import { useCourseController } from "./useCourseController";
 import { useCourse } from "./useCourseController";
 import { useTableControllerTableValues } from "@/lib/TableController";
@@ -155,8 +156,9 @@ function useLabSectionMeetingsAsEvents(): CalendarEvent[] {
 
       // Combine meeting_date with start_time and end_time from lab section
       // meeting_date is a date string (YYYY-MM-DD), start_time/end_time are time strings (HH:MM:SS or HH:MM)
-      // Parse the date/time components and create TZDate objects in the course timezone
-      // This ensures the time is interpreted correctly in the course's timezone
+      // Parse the date/time components and create TZDate objects in the section's time zone, which
+      // falls back to the course's (#986)
+      const sectionZone = sectionTimeZone(section, timeZone);
       const startTimeStr = section.start_time.length === 5 ? `${section.start_time}:00` : section.start_time; // Ensure HH:MM:SS format
       const endTimeStr = section.end_time
         ? section.end_time.length === 5
@@ -173,14 +175,13 @@ function useLabSectionMeetingsAsEvents(): CalendarEvent[] {
 
       // Create TZDate objects using individual components (month is 0-indexed in Date constructor)
       // TZDate constructor: new TZDate(year, month, day, hour, minute, timezone)
-      // This ensures the time is interpreted correctly in the course's timezone
       const startTime = new TZDate(
         year,
         month - 1, // TZDate uses 0-indexed months like Date
         day,
         startHour,
         startMinute,
-        timeZone
+        sectionZone
       );
 
       const endTime = new TZDate(
@@ -189,7 +190,7 @@ function useLabSectionMeetingsAsEvents(): CalendarEvent[] {
         day,
         endHour,
         endMinute,
-        timeZone
+        sectionZone
       );
 
       // Get lab leaders for this section

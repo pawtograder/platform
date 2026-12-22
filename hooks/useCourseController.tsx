@@ -3,7 +3,7 @@
 import { toaster } from "@/components/ui/toaster";
 import { ClassRealTimeController } from "@/lib/ClassRealTimeController";
 import { isDiscussionTeaserVisibleToStudent } from "@/lib/viewAsStudentDataMask";
-import { calculateLabBasedDueDate } from "@/lib/labDueDate";
+import { calculateLabBasedDueDate, sectionTimeZone } from "@/lib/labDueDate";
 import { useViewAsStudentDataMask } from "@/hooks/useViewAsStudentDataMask";
 import TableController, {
   useFindTableControllerValue,
@@ -1701,7 +1701,7 @@ export class CourseController {
     const effectiveDueDate = calculateLabBasedDueDate({
       meetings: labMeetingResult.data.filter((meeting) => meeting.lab_section_id === labSectionId),
       endTime: labSection.end_time,
-      timeZone: this.course.time_zone ?? "America/New_York",
+      timeZone: sectionTimeZone(labSection, this.course.time_zone ?? "America/New_York"),
       assignmentDueDate,
       minutesDueAfterLab: assignment.minutes_due_after_lab
     });
@@ -2085,7 +2085,7 @@ export function useAssignmentDueDate(
           const labBasedDueDate = calculateLabBasedDueDate({
             meetings: labSectionMeetings.filter((meeting) => meeting.lab_section_id === labSectionId),
             endTime: labSection.end_time,
-            timeZone: time_zone,
+            timeZone: sectionTimeZone(labSection, time_zone),
             assignmentDueDate,
             minutesDueAfterLab: assignment.minutes_due_after_lab
           });
