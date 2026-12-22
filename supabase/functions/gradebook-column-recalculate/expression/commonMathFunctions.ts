@@ -26,7 +26,7 @@ export type ExpressionContextForCommonFunctions = {
 type ImportMap = Record<string, (...args: never[]) => unknown>;
 
 /** True when `value` has the required shape for expression operands; optional fields (e.g. is_missing) may be absent. */
-function isGradebookExpressionValue(value: unknown): value is GradebookExpressionValue {
+export function isGradebookExpressionValue(value: unknown): value is GradebookExpressionValue {
   if (typeof value !== "object" || value === null) return false;
   const v = value as Record<string, unknown>;
   return (
@@ -45,6 +45,55 @@ function isGradebookExpressionValue(value: unknown): value is GradebookExpressio
     "is_private" in v &&
     typeof v.is_private === "boolean"
   );
+}
+
+/**
+ * Unwrap and coerce the top-level result of evaluating a gradebook score expression
+ * into a numeric score (or `null` when missing/undefined).
+ *
+ * Shared between server recalculation (`GradebookProcessor`), client Expression Builder
+ * preview (`gradebookExpressionTester`), and student What-If calculations so all paths
+ * agree on single-column `gradebook_columns("slug")` lookups and non-scalar results.
+ */
+export function extractFinalScore(result: unknown): { score: number | null; error?: string } {
+  let val = result;
+  if (
+    typeof val === "object" &&
+    val !== null &&
+    !Array.isArray(val) &&
+    "entries" in (val as Record<string, unknown>) &&
+    Array.isArray((val as { entries: unknown }).entries)
+  ) {
+    const entries = (val as { entries: unknown[] }).entries;
+    val = entries.length > 0 ? entries[entries.length - 1] : undefined;
+  }
+
+  if (val === undefined || val === null) {
+    return { score: null };
+  }
+  if (typeof val === "number") {
+    return { score: Number.isFinite(val) ? val : null };
+  }
+  if (typeof val === "boolean") {
+    return { score: val ? 1 : 0 };
+  }
+  if (isGradebookExpressionValue(val)) {
+    if (val.score === null || val.score === undefined) {
+      return { score: null };
+    }
+    return { score: Number.isFinite(val.score) ? val.score : null };
+  }
+  if (Array.isArray(val) || isDenseMatrix(val)) {
+    return {
+      score: null,
+      error:
+        "Expression evaluates to a list of values instead of a single score. Wrap it in an aggregate function such as sum(...), mean(...), min(...), or max(...)."
+    };
+  }
+  return {
+    score: null,
+    error: `Expression must evaluate to a numeric score, got ${typeof val}.`
+  };
 }
 
 function toBinaryOperand(value: number | GradebookExpressionValue): number {
@@ -71,6 +120,82 @@ function extractScalarValues(values: unknown[]): number[] {
     }
   }
   return result;
+}
+
+/** The part of an evaluation context that records which dependencies were missing. */
+type MissingCarrier = { incomplete_values?: { missing?: { gradebook_columns?: string[] } } | null };
+
+type RawArgNode = { isNode: true; compile: () => { evaluate: (scope: unknown) => unknown } };
+
+function isRawArgNode(value: unknown): value is RawArgNode {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { isNode?: unknown }).isNode === true &&
+    typeof (value as { compile?: unknown }).compile === "function"
+  );
+}
+
+/** The evaluation context ("context" in the mathjs scope), when the caller provides one. */
+function contextFromScope(scope: unknown): MissingCarrier | undefined {
+  const get = (scope as { get?: (key: string) => unknown } | null)?.get;
+  if (typeof get !== "function") return undefined;
+  const context = get.call(scope, "context");
+  return typeof context === "object" && context !== null ? (context as MissingCarrier) : undefined;
+}
+
+/** Drop the missing-column entries recorded after `keep`, and the empty containers that leaves. */
+function forgetMissingSince(context: MissingCarrier | undefined, keep: number) {
+  const incomplete = context?.incomplete_values;
+  const list = incomplete?.missing?.gradebook_columns;
+  if (!incomplete || !list || list.length <= keep) return;
+  list.length = keep;
+  if (list.length === 0) {
+    delete incomplete.missing!.gradebook_columns;
+    if (Object.keys(incomplete.missing!).length === 0) delete incomplete.missing;
+  }
+}
+
+const compiledRawArgs = new WeakMap<RawArgNode, { evaluate: (scope: unknown) => unknown }>();
+
+function evaluateRawArg(node: RawArgNode, scope: unknown): unknown {
+  let compiled = compiledRawArgs.get(node);
+  if (!compiled) {
+    compiled = node.compile();
+    compiledRawArgs.set(node, compiled);
+  }
+  return compiled.evaluate(scope);
+}
+
+/**
+ * `max` / `min` are sinks for missing values: they only need one score to have a result, so as
+ * long as at least one non-missing value reaches them, the dependencies that were missing among
+ * their arguments are not reported as incomplete (a best-of standing with an unattempted try is
+ * complete). With no value at all they return undefined and the missing entries stay.
+ *
+ * Under mathjs this is a `rawArgs` function: it receives its argument nodes and the scope,
+ * evaluates them itself, and so can tell which missing entries its own arguments recorded,
+ * whether they reach it as gradebook values, as globs, or through map/filter. Called directly
+ * with values (no scope), it simply reduces them.
+ */
+function missingSinkFunction(reduce: (...values: number[]) => number) {
+  const fn = (...params: unknown[]) => {
+    const [args, , scope] = params;
+    const isRawCall = params.length === 3 && Array.isArray(args) && args.every(isRawArgNode);
+    if (!isRawCall) {
+      const validValues = extractScalarValues(params);
+      return validValues.length === 0 ? undefined : reduce(...validValues);
+    }
+    const context = contextFromScope(scope);
+    const keep = context?.incomplete_values?.missing?.gradebook_columns?.length ?? 0;
+    const values = (args as RawArgNode[]).map((node) => evaluateRawArg(node, scope));
+    const validValues = extractScalarValues(values);
+    if (validValues.length === 0) return undefined;
+    forgetMissingSince(context, keep);
+    return reduce(...validValues);
+  };
+  (fn as unknown as { rawArgs: boolean }).rawArgs = true;
+  return fn;
 }
 
 export function addCommonExpressionFunctions(
@@ -100,7 +225,10 @@ export function addCommonExpressionFunctions(
     return toBinaryOperand(a) + toBinaryOperand(b);
   }) as (...args: never[]) => unknown;
 
-  imports["sum"] = ((context: ExpressionContextForCommonFunctions, value: (GradebookExpressionValue | number)[]) => {
+  imports["sum"] = ((
+    context: ExpressionContextForCommonFunctions,
+    value: GradebookExpressionValue | (GradebookExpressionValue | number)[] | undefined | null
+  ) => {
     context.scope?.setTag?.("student_id", context.student_id);
     context.scope?.setTag?.("class_id", context.class_id);
     context.scope?.setTag?.("is_private", context.is_private_calculation);
@@ -109,7 +237,8 @@ export function addCommonExpressionFunctions(
       level: "debug"
     });
 
-    const values = isDenseMatrix(value) ? value.toArray() : value;
+    if (value === undefined || value === null) return undefined;
+    const values = isDenseMatrix(value) ? value.toArray() : isGradebookExpressionValue(value) ? [value] : value;
     if (Array.isArray(values)) {
       const numbers = values
         .map((v) => {
@@ -157,17 +286,8 @@ export function addCommonExpressionFunctions(
     return value <= threshold ? 1 : 0;
   }) as (...args: never[]) => unknown;
 
-  imports["min"] = ((...values: unknown[]) => {
-    const validValues = extractScalarValues(values);
-    if (validValues.length === 0) return undefined;
-    return Math.min(...validValues);
-  }) as (...args: never[]) => unknown;
-
-  imports["max"] = ((...values: unknown[]) => {
-    const validValues = extractScalarValues(values);
-    if (validValues.length === 0) return undefined;
-    return Math.max(...validValues);
-  }) as (...args: never[]) => unknown;
+  imports["min"] = missingSinkFunction(Math.min) as (...args: never[]) => unknown;
+  imports["max"] = missingSinkFunction(Math.max) as (...args: never[]) => unknown;
 
   imports["larger"] = ((value: number | GradebookExpressionValue, threshold: number) => {
     if (isGradebookExpressionValue(value)) {
@@ -185,11 +305,14 @@ export function addCommonExpressionFunctions(
 
   imports["countif"] = ((
     _context: ExpressionContextForCommonFunctions,
-    value: GradebookExpressionValue[],
+    value: GradebookExpressionValue | GradebookExpressionValue[] | undefined | null,
     condition: (value: GradebookExpressionValue) => boolean
   ) => {
+    if (value === undefined || value === null) return undefined;
     if (isDenseMatrix(value)) {
       value = value.toArray() as unknown as GradebookExpressionValue[];
+    } else if (isGradebookExpressionValue(value)) {
+      value = [value];
     }
     if (Array.isArray(value)) {
       const values = value.map((v) => (condition(v) ? 1 : 0));
@@ -201,11 +324,14 @@ export function addCommonExpressionFunctions(
 
   imports["mean"] = ((
     context: ExpressionContextForCommonFunctions,
-    value: GradebookExpressionValue[],
+    value: GradebookExpressionValue | GradebookExpressionValue[] | undefined | null,
     weighted: boolean = true
   ) => {
+    if (value === undefined || value === null) return undefined;
     if (isDenseMatrix(value)) {
       value = value.toArray() as unknown as GradebookExpressionValue[];
+    } else if (isGradebookExpressionValue(value)) {
+      value = [value];
     }
     if (!Array.isArray(value)) {
       throw new Error("Mean called with non-matrix value");
@@ -260,17 +386,20 @@ export function addCommonExpressionFunctions(
 
   imports["drop_lowest"] = ((
     _context: ExpressionContextForCommonFunctions,
-    value: GradebookExpressionValue[],
+    value: GradebookExpressionValue | GradebookExpressionValue[] | undefined | null,
     count: number
   ) => {
+    if (value === undefined || value === null) return [];
     if (isDenseMatrix(value)) {
       value = value.toArray() as unknown as GradebookExpressionValue[];
+    } else if (isGradebookExpressionValue(value)) {
+      value = [value];
     }
     if (!Array.isArray(value)) {
       throw new Error("Drop_lowest called with non-matrix value");
     }
 
-    const validEntries = value.filter((v) => (v.max_score ?? 0) > 0 && v.score !== null);
+    const validEntries = value.filter((v) => v && (v.max_score ?? 0) > 0 && v.score !== null);
     const sorted = [...validEntries].sort((a, b) => {
       const aScore = a.score ?? 0;
       const bScore = b.score ?? 0;

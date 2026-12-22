@@ -1,127 +1,11 @@
-import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2";
+import { createClient } from "jsr:@supabase/supabase-js@2";
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
-import { AutograderTriggerGradingWorkflowRequest, CheckRunStatus } from "../_shared/FunctionTypes.d.ts";
-import { GetCommitResponse, getCommit, repoHasFileAtRef, triggerWorkflow } from "../_shared/GitHubWrapper.ts";
-import {
-  assertUserIsInstructorOrGrader,
-  SecurityError,
-  UserVisibleError,
-  wrapRequestHandler
-} from "../_shared/HandlerUtils.ts";
+import { AutograderTriggerGradingWorkflowRequest } from "../_shared/FunctionTypes.d.ts";
+import { assertUserIsInstructorOrGrader, SecurityError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
-
-type RepositoryCheckRunRow = Database["public"]["Tables"]["repository_check_runs"]["Row"];
-
-const GRADE_WORKFLOW_PATH = ".github/workflows/grade.yml";
-
-function statusObject(status: unknown): CheckRunStatus {
-  return typeof status === "object" && status !== null && !Array.isArray(status) ? (status as CheckRunStatus) : {};
-}
-
-async function markCheckRunRequested({
-  adminSupabase,
-  checkRun,
-  triggeredBy,
-  requestedAt
-}: {
-  adminSupabase: SupabaseClient<Database>;
-  checkRun: RepositoryCheckRunRow;
-  triggeredBy: string;
-  requestedAt: string;
-}): Promise<RepositoryCheckRunRow> {
-  const { data: updated, error: updateError } = await adminSupabase
-    .from("repository_check_runs")
-    .update({
-      triggered_by: triggeredBy,
-      status: {
-        ...statusObject(checkRun.status),
-        requested_at: requestedAt
-      }
-    })
-    .eq("id", checkRun.id)
-    .select("*")
-    .single();
-  if (updateError) {
-    throw new SecurityError(`Failed to update repository check run: ${updateError.message}`);
-  }
-  return updated;
-}
-
-async function upsertManualCheckRun({
-  adminSupabase,
-  repoData,
-  commit,
-  triggeredBy
-}: {
-  adminSupabase: SupabaseClient<Database>;
-  repoData: Database["public"]["Tables"]["repositories"]["Row"];
-  commit: GetCommitResponse["data"];
-  triggeredBy: string;
-}): Promise<RepositoryCheckRunRow> {
-  // `commit.sha` is the canonical full lowercase sha returned by the GitHub API.
-  // Always key DB lookups off it so short / mixed-case input from callers does
-  // not produce duplicate rows or break race-recovery against the
-  // (repository_id, sha) unique constraint.
-  const canonicalSha = commit.sha;
-  const { data: existing, error: existingError } = await adminSupabase
-    .from("repository_check_runs")
-    .select("*")
-    .eq("repository_id", repoData.id)
-    .eq("sha", canonicalSha)
-    .maybeSingle();
-  if (existingError) {
-    throw new SecurityError(`Failed to load repository check run: ${existingError.message}`);
-  }
-  const now = new Date().toISOString();
-  if (existing) {
-    return await markCheckRunRequested({ adminSupabase, checkRun: existing, triggeredBy, requestedAt: now });
-  }
-
-  const commitDate = commit.commit.author?.date ?? commit.commit.committer?.date ?? null;
-  const commitAuthor = commit.commit.author?.name ?? commit.commit.committer?.name ?? null;
-  const { data: inserted, error: insertError } = await adminSupabase
-    .from("repository_check_runs")
-    .insert({
-      repository_id: repoData.id,
-      check_run_id: null,
-      class_id: repoData.class_id,
-      assignment_group_id: repoData.assignment_group_id,
-      commit_message: commit.commit.message || "No commit message",
-      sha: canonicalSha,
-      profile_id: repoData.profile_id,
-      triggered_by: triggeredBy,
-      status: {
-        created_at: now,
-        commit_author: commitAuthor,
-        commit_date: commitDate,
-        created_by: `manual trigger by ${triggeredBy}`,
-        requested_at: now
-      }
-    })
-    .select("*")
-    .single();
-  if (!insertError) {
-    return inserted;
-  }
-  if (insertError.code !== "23505") {
-    throw new SecurityError(`Failed to create repository check run: ${insertError.message}`);
-  }
-
-  const { data: raced, error: racedError } = await adminSupabase
-    .from("repository_check_runs")
-    .select("*")
-    .eq("repository_id", repoData.id)
-    .eq("sha", canonicalSha)
-    .maybeSingle();
-  if (racedError || !raced) {
-    throw new SecurityError(
-      `Failed to recover raced repository check run insert: ${racedError?.message ?? "not found"}`
-    );
-  }
-  return await markCheckRunRequested({ adminSupabase, checkRun: raced, triggeredBy, requestedAt: now });
-}
+import { triggerGradingWorkflowForRepository } from "./trigger.ts";
 
 export async function handleRequest(
   req: Request,
@@ -149,6 +33,8 @@ export async function handleRequest(
   const { data: repoData, error: repoError } = await supabase
     .from("repositories")
     .select("*")
+    // Either host: a Forgejo repo reruns through Forgejo's API below. A class with the same owner/name on both
+    // hosts gets two rows, and maybeSingle's error refuses the rerun rather than picking one.
     .eq("repository", repository)
     .eq("class_id", class_id)
     .maybeSingle();
@@ -164,59 +50,16 @@ export async function handleRequest(
     { auth: REQUEST_SCOPED_AUTH_OPTIONS }
   );
 
-  // Resolve any abbreviated / mixed-case sha to the canonical full lowercase
-  // sha before touching the DB so SELECT/INSERT/race-recovery all key off the
-  // same value as the (repository_id, sha) unique constraint.
-  const commit = await getCommit(repository, sha, scope);
-  scope?.setTag("resolved_sha", commit.sha);
-
-  // workflow_dispatch will 422 with an unhelpful "Workflow does not have
-  // 'workflow_dispatch' trigger" message if the workflow file does not exist
-  // at the target commit. Preflight so we can surface a user-friendly error
-  // and avoid leaving the row half-updated.
-  const workflowExists = await repoHasFileAtRef(repository, GRADE_WORKFLOW_PATH, commit.sha, scope);
-  if (!workflowExists) {
-    throw new UserVisibleError(
-      `Commit ${commit.sha.slice(0, 7)} does not contain ${GRADE_WORKFLOW_PATH}; cannot trigger grading workflow.`
-    );
-  }
-
-  const checkRun = await upsertManualCheckRun({
+  return await triggerGradingWorkflowForRepository({
     adminSupabase,
     repoData,
-    commit,
-    triggeredBy: enrollment.private_profile_id
+    repository,
+    sha,
+    triggeredBy: enrollment.private_profile_id,
+    scope
   });
-
-  await triggerWorkflow(repository, commit.sha, "grade.yml", scope);
-
-  const triggeredAt = new Date().toISOString();
-  const { data: latestCheckRun, error: latestCheckRunError } = await adminSupabase
-    .from("repository_check_runs")
-    .select("status")
-    .eq("id", checkRun.id)
-    .single();
-  if (latestCheckRunError) {
-    throw new SecurityError(`Failed to load workflow trigger status: ${latestCheckRunError.message}`);
-  }
-  const latestStatus = statusObject(latestCheckRun.status);
-  const { error: triggerStatusUpdateError } = await adminSupabase
-    .from("repository_check_runs")
-    .update({
-      triggered_by: enrollment.private_profile_id,
-      status: {
-        ...latestStatus,
-        requested_at: latestStatus.requested_at ?? triggeredAt,
-        workflow_triggered_at: triggeredAt
-      }
-    })
-    .eq("id", checkRun.id);
-  if (triggerStatusUpdateError) {
-    throw new SecurityError(`Failed to update workflow trigger status: ${triggerStatusUpdateError.message}`);
-  }
-
-  return { message: "Workflow triggered", repository_check_run_id: checkRun.id };
 }
+
 Deno.serve(async (req) => {
   return await wrapRequestHandler(req, handleRequest);
 });

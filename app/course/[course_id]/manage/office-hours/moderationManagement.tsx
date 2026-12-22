@@ -1,10 +1,11 @@
 "use client";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { PopConfirm } from "@/components/ui/popconfirm";
 import { toaster } from "@/components/ui/toaster";
-import { useIsInstructor } from "@/hooks/useClassProfiles";
+import { useCapability } from "@/hooks/useClassProfiles";
 import { useAllProfilesForClass } from "@/hooks/useCourseController";
 import useModalManager from "@/hooks/useModalManager";
 import { useHelpRequestModeration, useHelpRequests, useOfficeHoursController } from "@/hooks/useOfficeHoursRealtime";
@@ -21,6 +22,8 @@ import { useParams } from "next/navigation";
 import { useCallback, useMemo, useState } from "react";
 import { BsBan, BsClock, BsExclamationTriangle, BsEye, BsPlus, BsShield, BsTrash } from "react-icons/bs";
 import CreateModerationActionModal from "./modals/createModerationActionModal";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 type ModerationActionWithDetails = HelpRequestModeration & {
   student_profile?: UserProfile;
@@ -35,9 +38,11 @@ type ModerationActionWithDetails = HelpRequestModeration & {
  * Uses real-time updates to show moderation changes immediately across all staff.
  */
 export default function ModerationManagement() {
+  const errorRole = useStaffErrorRole();
   const { course_id } = useParams();
   const [filterStatus, setFilterStatus] = useState<"all" | "active" | "expired">("all");
-  const isInstructor = useIsInstructor();
+  const canHelpStudents = useCapability("help_students");
+  const canManageOfficeHours = useCapability("manage_office_hours");
   const profiles = useAllProfilesForClass();
 
   // Modal management
@@ -99,7 +104,7 @@ export default function ModerationManagement() {
         onError: (error) => {
           toaster.error({
             title: "Failed to delete moderation action",
-            description: error instanceof Error ? error.message : "An unexpected error occurred"
+            description: getUserFacingErrorMessage(error, { role: errorRole })
           });
         }
       }
@@ -219,7 +224,9 @@ export default function ModerationManagement() {
                 <Text fontSize="sm" fontWeight="medium">
                   Reason:
                 </Text>
-                <Text fontSize="sm">{action.reason}</Text>
+                <ReportBlock>
+                  <Text fontSize="sm">{action.reason}</Text>
+                </ReportBlock>
               </HStack>
             )}
           </VStack>
@@ -236,7 +243,7 @@ export default function ModerationManagement() {
         </Box>
 
         {/* Delete Button */}
-        {isInstructor && (
+        {canManageOfficeHours && (
           <PopConfirm
             triggerLabel="Delete moderation action"
             trigger={
@@ -257,10 +264,12 @@ export default function ModerationManagement() {
     <Box>
       <Flex justify="space-between" align="center" mb={6}>
         <Heading size="lg">Moderation Management</Heading>
-        <Button onClick={() => createModal.openModal()}>
-          <Icon as={BsPlus} />
-          Create Moderation Action
-        </Button>
+        {(canHelpStudents || canManageOfficeHours) && (
+          <Button onClick={() => createModal.openModal()}>
+            <Icon as={BsPlus} />
+            Create Moderation Action
+          </Button>
+        )}
       </Flex>
 
       {/* Connection Status Indicator */}
@@ -303,7 +312,7 @@ export default function ModerationManagement() {
               ? "No moderation actions have been taken yet."
               : `No ${filterStatus} moderation actions found.`}
           </Text>
-          {filterStatus === "all" && (
+          {filterStatus === "all" && (canHelpStudents || canManageOfficeHours) && (
             <Button onClick={() => createModal.openModal()}>
               <Icon as={BsPlus} />
               Create First Moderation Action

@@ -5,10 +5,22 @@ import {
   useRubricCheck,
   useRubricCriteria,
   useRubricChecksByRubric,
-  useRubricCriteriaByRubric
+  useRubricCriteriaByRubric,
+  useRubricById
 } from "@/hooks/useAssignment";
-import { useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
-import { useSubmissionController, useSubmissionFileComment } from "@/hooks/useSubmission";
+import { useIsGraderOrInstructor, useIsInstructor, useIsStudent } from "@/hooks/useClassProfiles";
+import {
+  useSubmissionController,
+  useSubmissionFileComment,
+  useSubmissionReviewOrGradingReview
+} from "@/hooks/useSubmission";
+import {
+  isLineThreadLockedForSelfReview,
+  useLockedStaffSelfReviewIds,
+  useStaffSelfReviewEditLock
+} from "@/hooks/useSubmissionReview";
+import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useUserProfile } from "@/hooks/useUserProfiles";
 import {
   Json,
@@ -45,6 +57,7 @@ import RequestRegradeDialog from "./request-regrade-dialog";
 import { CommentActions, ReviewRoundTag } from "./rubric-sidebar";
 import { Skeleton } from "./skeleton";
 import { toaster } from "./toaster";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 
 export type RubricCheckSubOption = {
   label: string;
@@ -125,6 +138,7 @@ export function CodeLineCommentsPortal({
   // once the grader clicks "Add comment" so the overlay stays small while skimming.
   const [showReply, setShowReply] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const lockedStaffSelfReviewIds = useLockedStaffSelfReviewIds();
 
   const commentsToDisplay = useMemo(() => {
     const ret = comments.filter((comment) => {
@@ -140,6 +154,24 @@ export function CodeLineCommentsPortal({
     });
     return ret;
   }, [comments, isGraderOrInstructor, submission.released]);
+
+  const isReplyLockedByStaffSelfReviewGuard = isLineThreadLockedForSelfReview(
+    commentsToDisplay,
+    submissionReviewId,
+    lockedStaffSelfReviewIds
+  );
+
+  useEffect(() => {
+    if (isReplyLockedByStaffSelfReviewGuard) {
+      setShowReply(false);
+    }
+  }, [isReplyLockedByStaffSelfReviewGuard]);
+
+  // Close an open reply draft if the target review changes (e.g. unlocking a self-review)
+  // so an already-open grading-thread reply cannot be silently saved to a different review.
+  useEffect(() => {
+    setShowReply(false);
+  }, [submissionReviewId]);
 
   // Update ViewZone height when content changes (debounced)
   useEffect(() => {
@@ -250,7 +282,7 @@ export function CodeLineCommentsPortal({
             )
           )}
         </VStack>
-        {showReply && !hasARegradeRequest && (
+        {showReply && !hasARegradeRequest && !isReplyLockedByStaffSelfReviewGuard && (
           <LineCommentForm
             lineNumber={lineNumber}
             submission={submission}
@@ -260,7 +292,7 @@ export function CodeLineCommentsPortal({
             onSubmitted={() => setShowReply(false)}
           />
         )}
-        {!showReply && !hasARegradeRequest && (
+        {!showReply && !hasARegradeRequest && !isReplyLockedByStaffSelfReviewGuard && (
           <Box display="flex" justifyContent="flex-end" mt={1}>
             <Button size="2xs" variant="ghost" colorPalette="green" onClick={() => setShowReply(true)}>
               <Icon as={FaPlus} /> Add comment
@@ -419,9 +451,24 @@ export function LineCheckAnnotation({ comment_id }: { comment_id: number }) {
   const submissionController = useSubmissionController();
 
   const isGraderOrInstructor = useIsGraderOrInstructor();
+  const isInstructor = useIsInstructor();
+  const isStudent = useIsStudent();
+  const errorRole = useViewerErrorRole();
 
   const rubricCheck = useRubricCheck(comment?.rubric_check_id);
   const rubricCriteria = useRubricCriteria(rubricCheck?.rubric_criteria_id);
+  const rubricForCriteria = useRubricById(rubricCriteria?.rubric_id);
+  // The comment's own review, for the released-review message (issue #446).
+  const submissionReviewForComment = useSubmissionReviewOrGradingReview(comment?.submission_review_id ?? undefined);
+  const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(
+    submissionReviewForComment?.rubric_id
+  );
+
+  useEffect(() => {
+    if (isLockedByStaffSelfReviewGuard) {
+      setIsEditing(false);
+    }
+  }, [isLockedByStaffSelfReviewGuard]);
 
   if (!rubricCheck || !rubricCriteria || !comment) {
     return <Skeleton height="100px" width="100%" />;
@@ -511,7 +558,7 @@ export function LineCheckAnnotation({ comment_id }: { comment_id: number }) {
                 <Markdown style={{ fontSize: "0.8rem" }}>{rubricCheck.description}</Markdown>
               </Box>
               <Box pl={2} w="100%">
-                {isEditing ? (
+                {isEditing && !isLockedByStaffSelfReviewGuard ? (
                   <VStack align="stretch" gap={2} w="100%">
                     {/*
                       Check association, score, and comment are independent and each persists
@@ -572,13 +619,35 @@ export function LineCheckAnnotation({ comment_id }: { comment_id: number }) {
                         setIsEditing(false);
                       }}
                       sendMessage={async (message) => {
-                        await submissionController.submission_file_comments.update(comment.id, { comment: message });
+                        if (isLockedByStaffSelfReviewGuard) {
+                          setIsEditing(false);
+                          return;
+                        }
+                        try {
+                          await submissionController.submission_file_comments.update(comment.id, {
+                            comment: message
+                          });
+                        } catch (error) {
+                          // MessageInput toasts what we throw and keeps the editor open. Same context
+                          // as handleEditComment in rubric-sidebar.tsx.
+                          throw new Error(
+                            getUserFacingErrorMessage(error, {
+                              role: errorRole,
+                              isStudent,
+                              rubricReviewRound: rubricForCriteria?.review_round ?? null,
+                              releasedReviewGraderBlocked:
+                                isGraderOrInstructor && !isInstructor && Boolean(submissionReviewForComment?.released)
+                            })
+                          );
+                        }
                         setIsEditing(false);
                       }}
                     />
                   </VStack>
                 ) : (
-                  <Markdown>{comment.comment}</Markdown>
+                  <ReportBlock as="div">
+                    <Markdown>{comment.comment}</Markdown>
+                  </ReportBlock>
                 )}
               </Box>
               {canCreateRegradeRequest && <RequestRegradeDialog comment={comment} />}
@@ -602,6 +671,16 @@ export function CodeLineComment({ comment_id }: { comment_id: number }) {
   const { mutateAsync: updateComment } = useUpdate({
     resource: "submission_file_comments"
   });
+  const submissionReviewForComment = useSubmissionReviewOrGradingReview(comment?.submission_review_id ?? undefined);
+  const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(
+    submissionReviewForComment?.rubric_id
+  );
+
+  useEffect(() => {
+    if (isLockedByStaffSelfReviewGuard) {
+      setIsEditing(false);
+    }
+  }, [isLockedByStaffSelfReviewGuard]);
 
   if (!authorProfile || !comment) {
     return <Skeleton height="100px" width="100%" />;
@@ -640,7 +719,7 @@ export function CodeLineComment({ comment_id }: { comment_id: number }) {
                   </Text>
                 )}
               </Text>
-              <Text data-visual-test="blackout">commented on {format(comment.created_at, "MMM d, yyyy")}</Text>
+              <Text data-visual-test="transparent">commented on {format(comment.created_at, "MMM d, yyyy")}</Text>
             </HStack>
             <HStack>
               {authorProfile?.flair ? (
@@ -654,7 +733,7 @@ export function CodeLineComment({ comment_id }: { comment_id: number }) {
             </HStack>
           </HStack>
           <Box pl={2} w="100%">
-            {isEditing ? (
+            {isEditing && !isLockedByStaffSelfReviewGuard ? (
               <MessageInput
                 textAreaRef={messageInputRef}
                 defaultSingleLine={true}
@@ -664,12 +743,18 @@ export function CodeLineComment({ comment_id }: { comment_id: number }) {
                   setIsEditing(false);
                 }}
                 sendMessage={async (message) => {
+                  if (isLockedByStaffSelfReviewGuard) {
+                    setIsEditing(false);
+                    return;
+                  }
                   await updateComment({ id: comment.id, values: { comment: message } });
                   setIsEditing(false);
                 }}
               />
             ) : (
-              <Markdown>{comment.comment}</Markdown>
+              <ReportBlock as="div">
+                <Markdown>{comment.comment}</Markdown>
+              </ReportBlock>
             )}
           </Box>
         </VStack>

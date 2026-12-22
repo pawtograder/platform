@@ -18,7 +18,19 @@
  *     - assignments.list
  *     - assignments.show
  *     - discussions.list
+ *     - exams.list
+ *     - exams.questions
+ *     - exams.scans.status
  *     - flashcards.list
+ *     - gradebook.info
+ *     - gradebook.roster
+ *     - gradebook.export (streaming)
+ *     - gradebook.schema.export
+ *     - gradebook.columns.list / get / validate_expression
+ *     - gradebook.groups.list / auto_group_preview
+ *     - gradebook.topics.list / suggest
+ *     - gradebook.cells.list
+ *     - gradebook.recalc.status
  *     - help_requests.list
  *     - repos.list
  *     - repos.sync_grade_workflow.context
@@ -37,6 +49,16 @@
  *     - assignments.copy
  *     - assignments.delete
  *     - flashcards.copy
+ *     - gradebook.update / features.set / schema.apply
+ *     - gradebook.columns.create / update / delete / release / reorder / move / auto_layout / convert_missing
+ *     - gradebook.groups.create / rename / delete / set_columns / auto_group
+ *     - gradebook.topics.create / rename / delete / set_attempt / set_standing / apply_suggestion
+ *     - gradebook.cells.bulk_update
+ *     - gradebook.recalc.trigger
+ *     - exams.scans.create_batch
+ *     - exams.scans.upload_page
+ *     - exams.scans.process
+ *     - exams.scans.finalize
  *     - help_requests.close
  *     - reviews.assign
  *     - rubrics.import
@@ -69,6 +91,8 @@ import "./commands/assessment.ts";
 import "./commands/discussions.ts";
 import "./commands/helpRequests.ts";
 import "./commands/reviews.ts";
+import "./commands/exams.ts";
+import "./commands/gradebook.ts";
 import { normalizeEventFingerprint } from "../_shared/SentryFingerprint.ts";
 import { sentryIdentity } from "../_shared/SentryContext.ts";
 import { serveWithSentryFlush, waitUntilWithSentryFlush } from "../_shared/SentryInit.ts";
@@ -148,7 +172,8 @@ serveWithSentryFlush(async (req) => {
         Sentry.captureException(error, { tags: { endpoint: "cli" } });
       }
 
-      return new Response(JSON.stringify({ error: error.message }), {
+      const body = error.details ? { error: error.message, details: error.details } : { error: error.message };
+      return new Response(JSON.stringify(body), {
         status: error.status,
         headers: { ...corsHeaders, "Content-Type": "application/json" }
       });

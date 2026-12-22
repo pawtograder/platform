@@ -1,4 +1,5 @@
 "use client";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 
 //
 import { useColorMode } from "@/components/ui/color-mode";
@@ -90,28 +91,29 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
   }
 
   let scoreAdvice: string | undefined = undefined;
+  const hasScoreOverride = studentGradebookColumn.score_override != null;
   if (canShowGradeFor) {
     if (column.score_expression) {
       scoreAdvice = `This column is automatically calculated.`;
-    } else if (studentGradebookColumn?.score_override) {
-      if (studentGradebookColumn.score) {
-        scoreAdvice = `This column has been overridden from ${studentGradebookColumn.score} to ${studentGradebookColumn.score_override}`;
-      } else {
-        scoreAdvice = `This column has been overridden from undefined to ${studentGradebookColumn.score_override}`;
-      }
+    }
+    if (hasScoreOverride) {
+      let overrideAdvice =
+        studentGradebookColumn.score != null
+          ? `This column has been overridden from ${studentGradebookColumn.score} to ${studentGradebookColumn.score_override}`
+          : `This column has been overridden from undefined to ${studentGradebookColumn.score_override}`;
       if (studentGradebookColumn.score_override_note) {
-        scoreAdvice += ` with note: ${studentGradebookColumn.score_override_note}`;
+        overrideAdvice += ` with note: ${studentGradebookColumn.score_override_note}`;
       }
+      scoreAdvice = scoreAdvice ? `${scoreAdvice}\n${overrideAdvice}` : overrideAdvice;
     }
     if (column.render_expression && !scoreAdvice) {
-      scoreAdvice = `Raw score: ${studentGradebookColumn?.score_override ?? studentGradebookColumn?.score ?? "Missing"}`;
+      scoreAdvice = `Raw score: ${studentGradebookColumn.score_override ?? studentGradebookColumn.score ?? "Missing"}`;
     }
-    if (studentGradebookColumn?.incomplete_values) {
+    if (studentGradebookColumn.incomplete_values) {
       scoreAdvice = `${scoreAdvice ? scoreAdvice + "\n" : ""}This calculated column is missing these values: ${IncompleteValuesList(studentGradebookColumn.incomplete_values as IncompleteValuesAdvice)}`;
     }
   }
-  const isSpecial =
-    studentGradebookColumn?.score_override || studentGradebookColumn?.is_excused || !studentGradebookColumn;
+  const isSpecial = hasScoreOverride || Boolean(studentGradebookColumn.is_excused);
 
   const hasRenderableScore =
     Boolean(
@@ -155,24 +157,26 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
       onMouseLeave={() => setHovered(false)}
       onKeyDown={onKeyDown}
     >
-      {canShowGradeFor && isSpecial && (
+      {canShowGradeFor && (isSpecial || studentGradebookColumn?.incomplete_values) && (
         <Float placement="top-end" offset={3}>
-          <Box color="red.500" fontWeight="bold" fontSize="lg" pointerEvents="none">
-            *
-          </Box>
+          <HStack gap={0.5} pointerEvents="none">
+            {isSpecial && (
+              <Box color="red.500" fontWeight="bold" fontSize="lg" data-testid="override-indicator">
+                *
+              </Box>
+            )}
+            {studentGradebookColumn?.incomplete_values && (
+              <Box color="blue.500" fontWeight="bold" fontSize="lg" data-testid="incomplete-indicator">
+                *
+              </Box>
+            )}
+          </HStack>
         </Float>
       )}
       {canShowGradeFor && studentGradebookColumn?.is_recalculating && (
         <Float placement="bottom-end" offset={2}>
           <Box color="fg.info" pointerEvents="none" className="gradebook-cell-pulse">
             <Icon as={LuCalculator} size="sm" />
-          </Box>
-        </Float>
-      )}
-      {canShowGradeFor && studentGradebookColumn?.incomplete_values && (
-        <Float placement="top-end" offset={3}>
-          <Box color="blue.500" fontWeight="bold" fontSize="lg" pointerEvents="none">
-            *
           </Box>
         </Float>
       )}
@@ -189,29 +193,33 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
     </Box>
   );
 
+  // Blocked whole: the score is in the text and in the trigger's aria-label. The tooltip is
+  // portalled, so its content (which can hold the override note) is blocked separately.
   return (
-    <Box
-      w="100%"
-      textAlign="right"
-      border="1px solid"
-      borderColor="border.muted"
-      position="relative"
-      _hover={{ border: "2px solid border.info", borderColor: "border.info" }}
-    >
-      {hovered && canShowGradeFor && scoreAdvice ? (
-        <Tooltip
-          content={scoreAdvice}
-          positioning={{ placement: "bottom" }}
-          showArrow={true}
-          ids={{ trigger: triggerId, content: contentId }}
-          contentProps={{ style: { zIndex: 10000 } }}
-        >
-          {cellInner}
-        </Tooltip>
-      ) : (
-        cellInner
-      )}
-      {!canShowGradeFor ? <GradeCellOverlay /> : null}
-    </Box>
+    <ReportBlock>
+      <Box
+        w="100%"
+        textAlign="right"
+        border="1px solid"
+        borderColor="border.muted"
+        position="relative"
+        _hover={{ border: "2px solid border.info", borderColor: "border.info" }}
+      >
+        {hovered && canShowGradeFor && scoreAdvice ? (
+          <Tooltip
+            content={<ReportBlock>{scoreAdvice}</ReportBlock>}
+            positioning={{ placement: "bottom" }}
+            showArrow={true}
+            ids={{ trigger: triggerId, content: contentId }}
+            contentProps={{ style: { zIndex: 10000 } }}
+          >
+            {cellInner}
+          </Tooltip>
+        ) : (
+          cellInner
+        )}
+        {!canShowGradeFor ? <GradeCellOverlay /> : null}
+      </Box>
+    </ReportBlock>
   );
 }

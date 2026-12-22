@@ -227,6 +227,8 @@ export type ListFilesRequest = {
   courseId: number;
   orgName: string;
   repoName: string;
+  /** The repository's host. Omitted means GitHub. A Forgejo `orgName` must be the class's Forgejo org. */
+  gitProvider?: "github" | "forgejo";
 };
 export type FileListing = {
   name: string;
@@ -246,6 +248,8 @@ export type GetFileRequest = {
    * spinning for 15-30s. Callers racing fresh repo creation should leave it unset.
    */
   skipRetryOnNotFound?: boolean;
+  /** The repository's host. Omitted means GitHub. A Forgejo `orgName` must be the class's Forgejo org. */
+  gitProvider?: "github" | "forgejo";
 };
 export type WriteFileRequest = {
   courseId: number;
@@ -256,6 +260,8 @@ export type WriteFileRequest = {
   message: string;
   /** Blob sha of the file being replaced. Omit to create a new file. */
   sha?: string;
+  /** The repository's host. Omitted means GitHub. A Forgejo `orgName` must be the class's Forgejo org. */
+  gitProvider?: "github" | "forgejo";
 };
 export type WriteFileResponse = {
   commit_sha?: string;
@@ -366,6 +372,64 @@ export type RepositoryListCommitsRequest = {
   repo_name: string;
   page: number;
 };
+/** workspace-open and workspace-status (#1222). Without repository_id, the caller's own or group repository. */
+export type WorkspaceOpenRequest = {
+  assignment_id: number;
+  repository_id?: number;
+};
+/**
+ * Where the student's Coder workspace is. `step` names the startup step, as in #1170's card:
+ * `build` is the workspace build until the agent connects, `clone` the template's "Git Clone"
+ * script, and `editor` its "Startup Script" (git identity and code-server) plus code-server's
+ * health check.
+ */
+export type WorkspaceStep = "build" | "clone" | "editor";
+export type WorkspaceOpenResponse = {
+  /**
+   * `restarting`: workspace-open is stopping the workspace to start it again, or found it already
+   * being stopped; a status read starts it once the stop finishes, and it reads `starting` from then
+   * on. Keep polling workspace-status while it reads `restarting`. `account_conflict`: the student's
+   * Coder account can't be signed in to and staff have to remove it; `message` says so.
+   * `credentials_unavailable`: the workspace couldn't be given a token for the repository or the commit email, so it wasn't started; `message` says whether to wait or retry.
+   * `needs_github_link`: the student hasn't linked a GitHub account to Pawtograder yet; nothing was started.
+   * `needs_org_invite`: the student hasn't accepted the course's GitHub organization invitation,
+   * so GitHub wouldn't let them read their own repository; nothing was started.
+   */
+  status:
+    | "not_started"
+    | "starting"
+    | "restarting"
+    | "ready"
+    | "failed"
+    | "needs_linking"
+    | "unavailable"
+    | "account_conflict"
+    | "credentials_unavailable"
+    | "needs_github_link"
+    | "needs_org_invite";
+  step?: WorkspaceStep;
+  message?: string;
+  /** ready: VS Code. starting and failed: the workspace's Coder page. needs_linking: authenticate_url. */
+  redirect_url?: string;
+  /**
+   * needs_linking: Coder's OIDC sign-in, which goes on to link the student's Git host account when
+   * external auth is required, so a student with no Coder session ends up linked too.
+   */
+  authenticate_url?: string;
+  /**
+   * needs_linking: whether the step is signing in to Coder itself (`"coder"`) or linking a Git
+   * provider in Coder (`"git_provider"`).
+   */
+  link_target?: "coder" | "git_provider";
+  coder_user_id?: string;
+  workspace_id?: string;
+  workspace_name?: string;
+  build?: { status: string; transition: string; error: string | null };
+  agent?: { lifecycle_state: string; status: string } | null;
+  failure?: { step: WorkspaceStep; script: string | null; exit_code: number | null; log_lines: string[] };
+  /** When the cleanup job (#1223) deletes the workspace. */
+  deletion_date?: string | null;
+};
 export type AutograderTriggerGradingWorkflowRequest = {
   repository: string;
   sha: string;
@@ -395,6 +459,9 @@ export type CheckRunStatus = {
   requested_at?: string;
   workflow_triggered_at?: string;
   check_run_marked_in_progress_at?: string;
+  workflow_run_id?: number;
+  workflow_run_url?: string;
+  workflow_run_stopped_at?: string;
   /**
    * Records which workflow run was allowed through the "dispatched before the autograder
    * was disabled" exception in autograder-create-submission. The exception is a property of
@@ -509,6 +576,16 @@ export type AssignmentSyncAutograderWorkflowResponse = {
    * assignment's forks keep a workflow that reports failing checks.
    */
   reconcile_blocked_by?: { id: number; title: string }[];
+  /** Forgejo only: existing student repos that keep their old grade.yml; callers must warn the instructor. */
+  forgejo_existing_repositories_unchanged?: number;
+  /**
+   * Forgejo only: `has_autograder` must stay as saved, but the handout's workflow hash or revision
+   * was not recorded, or a commit's outcome could not be confirmed. Callers must offer a re-sync,
+   * which repairs both.
+   */
+  forgejo_workflow_record_failed?: string;
+  /** Forgejo only: a concurrent save of the opposite setting won, so `has_autograder` is its value, not the request's. */
+  forgejo_superseded?: boolean;
 };
 
 export type AutograderCreateReposForStudentRequest = {
@@ -673,3 +750,280 @@ export type IndexedCheck = {
 };
 
 export type ResolveOutcome = { ok: true; target: IndexedCheck } | { ok: false; reason: string };
+
+// Exam template extraction (proposed tree stored on exam_template_extraction_jobs.result)
+export type ExamProposedQuestion = {
+  client_id: string;
+  parent_client_id?: string | null;
+  level: 1 | 2 | 3;
+  ordinal: number;
+  label?: string;
+  prompt?: string;
+  answer_type?: string;
+  choices?: unknown;
+  points?: number;
+};
+export type ExamProposedRegion = {
+  question_client_id?: string | null;
+  kind: "answer" | "student_id" | "name";
+  page_number: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+export type ExamExtractTemplateResponse = {
+  questions: ExamProposedQuestion[];
+  regions: ExamProposedRegion[];
+};
+
+// ─── CBTF check-in desk (proctor-* edge functions) ────────────────────────────
+// docs/cbtf-proctoring/adr-architecture.md. The external API shapes are in
+// supabase/functions/_shared/cbtf/types.ts; these are what the browser sees.
+// Responses carry student PII (photo, NUID, email, accommodations) and are
+// sent with `Cache-Control: no-store`; see the EDGE_FUNCTIONS entries in
+// lib/bugReport/privacy.ts.
+
+export type ProctorCheckInMethod = "card_tap" | "manual_nuid" | "manual_email";
+
+/**
+ * How the proctor verified identity without a card tap. Required on a manual lookup and bound into
+ * its verification tokens, so the check-in must send the same value.
+ */
+export type ProctorManualVerificationReason = "gov_photo_id" | "digital_husky_card" | "staff_override";
+
+export type ProctorLookupStudentRequest =
+  | { testing_center_id: number; method: "card_tap"; card_serial: string; location_id?: string }
+  | {
+      testing_center_id: number;
+      method: "manual_nuid";
+      nuid: string;
+      manual_verification_reason: ProctorManualVerificationReason;
+      location_id?: string;
+    }
+  | {
+      testing_center_id: number;
+      method: "manual_email";
+      email: string;
+      manual_verification_reason: ProctorManualVerificationReason;
+      location_id?: string;
+    };
+
+export type ProctorCardStatus = "active" | "inactive" | "lost" | "expired" | "unknown";
+
+/** The student as Khoury Admin reports them. */
+export type ProctorStudent = {
+  /** 9-digit zero-padded NUID. */
+  nuid: string;
+  email: string;
+  first_name: string;
+  last_name: string;
+  preferred_name: string | null;
+  /** Preferred (else first) name and last name. */
+  display_name: string;
+  /** null when Khoury omitted it (a manual lookup). */
+  card_status: ProctorCardStatus | null;
+  /**
+   * `data:image/...;base64,...`, or null. Hold only in component state; never cache or log it.
+   * Withheld (null, with `photo_withheld_no_reservation` on the response) when PrairieTest answered
+   * and the student has no reservation at this center today.
+   */
+  photo_data_url: string | null;
+  /** Khoury sent a photo that failed validation, so none is shown. */
+  photo_rejected: boolean;
+};
+
+export type ProctorReservationStatus = "upcoming" | "checked_in" | "in_progress" | "completed" | "missed" | "unknown";
+
+export type ProctorAccommodation = { abbreviation: string | null; name: string };
+export type ProctorWarning = { code: string | null; message: string };
+
+/** A PrairieTest reservation. Every field past `user_uin` is optional upstream and may be null. */
+export type ProctorReservation = {
+  id: string;
+  session_start: string;
+  session_end: string;
+  status: ProctorReservationStatus;
+  user_uid: string | null;
+  user_uin: string | null;
+  course_short_name: string | null;
+  exam_name: string | null;
+  session_id: string | null;
+  session_status: string | null;
+  location_id: string | null;
+  location_name: string | null;
+  user_name: string | null;
+  exam_uuid: string | null;
+  is_paper_exam: boolean | null;
+  checked_in_at: string | null;
+  allowed_duration_minutes: number | null;
+  time_extension_perc: number | null;
+  seat: string | null;
+  seat_group_name: string | null;
+  accommodations: ProctorAccommodation[] | null;
+  proctor_instructions: string | null;
+  can_check_in: boolean | null;
+  can_undo_check_in: boolean | null;
+  prairietest_session_url: string | null;
+};
+
+export type ProctorReservationClassification =
+  | "eligible_now"
+  | "wrong_location"
+  | "too_early"
+  | "already_checked_in"
+  | "in_progress"
+  | "completed"
+  | "missed"
+  | "identity_mismatch"
+  | "session_ended"
+  | "late_check_in_disabled"
+  | "unknown_status";
+
+export type ProctorReservationCandidate = {
+  reservation: ProctorReservation;
+  classification: ProctorReservationClassification;
+  /** The classification from time, room and status alone, before the identity-mismatch guard. */
+  schedule_classification: Exclude<ProctorReservationClassification, "identity_mismatch">;
+  matched_on: "uin" | "uid";
+  identity_mismatch: boolean;
+  is_late_arrival: boolean;
+  /** Negative once the session has started. */
+  minutes_until_start: number;
+  can_check_in: boolean;
+  /**
+   * Signed by proctor-lookup-student for an `eligible_now` candidate PrairieTest has not marked
+   * `can_check_in: false` (null for any other), and required by proctor-check-in. Binds the
+   * reservation, student, room filter, method, manual verification reason and proctor; expires
+   * after 5 minutes. Opaque to the browser.
+   */
+  verification_token: string | null;
+};
+
+export type ProctorLookupWarningCode =
+  | "card_not_active"
+  | "photo_missing"
+  | "photo_rejected"
+  | "khoury_unavailable"
+  | "prairietest_unavailable"
+  | "no_reservation"
+  | "identity_mismatch";
+
+export type ProctorLookupStudentResponse = {
+  testing_center_id: number;
+  method: ProctorCheckInMethod;
+  looked_up_at: string;
+  location_id: string | null;
+  /** For card_tap: a keyed hash of the serial, bound into each verification_token. Never the serial. */
+  card_fingerprint: string | null;
+  khoury_status: "found" | "card_not_found" | "student_not_found" | "invalid_serial" | "unavailable";
+  khoury_unavailable: boolean;
+  student: ProctorStudent | null;
+  prairietest_status: "ok" | "unavailable" | "skipped";
+  prairietest_unavailable: boolean;
+  candidates: ProctorReservationCandidate[];
+  /**
+   * PrairieTest answered and the student has no reservation at this center today, so the photo was
+   * withheld (`student.photo_data_url` is null).
+   */
+  photo_withheld_no_reservation: boolean;
+  recommended_reservation_id: string | null;
+  identity_mismatch: boolean;
+  warnings: Array<{ code: ProctorLookupWarningCode; message: string }>;
+};
+
+export type ProctorCheckInRequest = {
+  testing_center_id: number;
+  reservation_id: string;
+  method: ProctorCheckInMethod;
+  /** A UUID per confirm click; a retry reuses it, so PrairieTest does not assign a second seat. */
+  client_request_id: string;
+  location_id?: string;
+  /** Required for manual_nuid / manual_email, and must match the lookup's; omitted for card_tap. */
+  manual_verification_reason?: ProctorManualVerificationReason;
+  proctor_note?: string;
+  /**
+   * The candidate's `verification_token` from proctor-lookup-student. The audit row's student and
+   * exam summary come from it, not from the browser.
+   */
+  verification_token: string;
+};
+
+export type ProctorCheckInReservation = {
+  id: string;
+  status: ProctorReservationStatus;
+  session_id: string | null;
+  checked_in_at: string | null;
+  seat: string | null;
+  is_paper_exam: boolean | null;
+  can_undo_check_in: boolean | null;
+  accommodations: ProctorAccommodation[] | null;
+  time_extension_perc: number | null;
+  proctor_instructions: string | null;
+  prairietest_session_url: string | null;
+};
+
+/**
+ * `success`: PrairieTest checked the student in. `rejected`: PrairieTest refused (error_code says
+ * why, e.g. already_checked_in, exam_already_started). `error`: PrairieTest could not be reached;
+ * check the student in from the PrairieTest window.
+ */
+export type ProctorWriteOutcome = "success" | "rejected" | "error";
+
+export type ProctorCheckInResponse = {
+  outcome: ProctorWriteOutcome;
+  /** null if the audit row could not be written (see audit_logged). */
+  event_id: number | null;
+  audit_logged: boolean;
+  error_code: string | null;
+  message: string | null;
+  already_checked_in: boolean;
+  reservation: ProctorCheckInReservation | null;
+  warnings: ProctorWarning[];
+  prairietest_unavailable: boolean;
+};
+
+export type ProctorUndoCheckInRequest = {
+  testing_center_id: number;
+  reservation_id: string;
+  client_request_id: string;
+  reason: string;
+};
+
+export type ProctorUndoCheckInResponse = {
+  outcome: ProctorWriteOutcome;
+  event_id: number | null;
+  audit_logged: boolean;
+  error_code: string | null;
+  message: string | null;
+  reservation: {
+    id: string;
+    status: ProctorReservationStatus;
+    seat: string | null;
+    checked_in_at: string | null;
+  } | null;
+  warnings: ProctorWarning[];
+  prairietest_unavailable: boolean;
+};
+
+/** Non-PII delta broadcast on `cbtf-center:<testing_center_id>` (event "broadcast"). */
+export type ProctorCheckInBroadcast = {
+  type: "check_in_event";
+  event_id: number;
+  action: "check_in" | "undo_check_in";
+  prairietest_reservation_id: string;
+  assigned_seat: string | null;
+  created_at: string;
+};
+
+export type ProctorStaffLookupRequest = {
+  testing_center_id: number;
+  /** An exact email (case-insensitive) or an exact NUID. */
+  query: string;
+};
+
+export type ProctorStaffLookupResponse = {
+  user: { user_id: string; name: string | null; email: string | null; sis_user_id: number | null } | null;
+  /** The user's existing staff row at this center, if any. */
+  assignment: { role: "center_admin" | "proctor"; disabled: boolean } | null;
+};

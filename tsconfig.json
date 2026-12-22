@@ -7,6 +7,7 @@
     "strict": true,
     "forceConsistentCasingInFileNames": true,
     "noEmit": true,
+    "allowImportingTsExtensions": true,
     "esModuleInterop": true,
     "module": "esnext",
     "moduleResolution": "bundler",
@@ -24,6 +25,14 @@
       "@/global-setup": ["./tests/global-setup"]
     }
   },
-  "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts"],
-  "exclude": ["node_modules", "supabase", ".next", "charts"]
+  "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts", ".next-sso-e2e/types/**/*.ts"],
+  "exclude": [
+    "node_modules",
+    "supabase",
+    ".next",
+    ".next-sso-e2e",
+    "charts",
+    "tests/e2e/forgejo-coder/functions-router.ts",
+    "tests/manual/handout_sync_worker"
+  ]
 }

@@ -11,6 +11,7 @@ import {
   DialogTitle
 } from "@/components/ui/dialog";
 import { toaster } from "@/components/ui/toaster";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import {
   buildSubmissionHref,
   computeDeletionTotals,
@@ -18,6 +19,7 @@ import {
   formatDeletedChecksCsv,
   formatFullDeletionReportMarkdown,
   formatGraderFollowUpMessage,
+  formatRegradeDecisionSummary,
   groupDeletionsByGrader,
   type DeletedRubricChecksReport,
   type GraderFollowUpGroup
@@ -156,6 +158,12 @@ export function DeletedChecksReportDialog({
                     {totals.releasedSubmissionCount} released
                   </Badge>
                 )}
+                {totals.totalAffectedRegradeCount > 0 && (
+                  <Badge size="md" colorPalette="orange" variant="surface">
+                    {totals.totalAffectedRegradeCount} regrade{totals.totalAffectedRegradeCount === 1 ? "" : "s"}{" "}
+                    affected
+                  </Badge>
+                )}
               </HStack>
 
               <HStack gap={2}>
@@ -183,6 +191,35 @@ export function DeletedChecksReportDialog({
                   recomputed; coordinate with the grader{totals.distinctGraderCount === 1 ? "" : "s"} below if
                   replacement feedback or adjustments are needed.
                 </Text>
+              </Alert>
+            )}
+
+            {(totals.resolvedRegradeCount > 0 || totals.closedRegradeCount > 0 || totals.escalatedRegradeCount > 0) && (
+              <Alert status="warning" title="Regrade decisions or escalations were affected">
+                <VStack align="start" gap={1} fontSize="sm">
+                  {totals.resolvedRegradeCount > 0 && (
+                    <Text>
+                      {totals.resolvedRegradeCount} resolved regrade decision
+                      {totals.resolvedRegradeCount === 1 ? " was" : "s were"} undone when{" "}
+                      {totals.checkCount === 1 ? "this check was" : "these checks were"} removed and flagged for
+                      follow-up in Manage Regrade Requests.
+                    </Text>
+                  )}
+                  {totals.closedRegradeCount > 0 && (
+                    <Text>
+                      {totals.closedRegradeCount} closed regrade decision
+                      {totals.closedRegradeCount === 1 ? " was" : "s were"} undone when{" "}
+                      {totals.checkCount === 1 ? "this check was" : "these checks were"} removed.
+                    </Text>
+                  )}
+                  {totals.escalatedRegradeCount > 0 && (
+                    <Text>
+                      {totals.escalatedRegradeCount} escalated regrade request
+                      {totals.escalatedRegradeCount === 1 ? " remains" : "s remain"} escalated and flagged as targeting
+                      a removed rubric check.
+                    </Text>
+                  )}
+                </VStack>
               </Alert>
             )}
 
@@ -232,11 +269,11 @@ export function DeletedChecksReportDialog({
                           <VStack align="start" gap={0}>
                             <HStack gap={2} flexWrap="wrap">
                               <Text fontWeight="semibold" fontSize="sm">
-                                <>{group.grader_name}</>
+                                <ReportBlock>{group.grader_name}</ReportBlock>
                               </Text>
                               {group.grader_email && (
                                 <Text fontSize="xs" color="fg.muted">
-                                  <>{group.grader_email}</>
+                                  <ReportBlock>{group.grader_email}</ReportBlock>
                                 </Text>
                               )}
                             </HStack>
@@ -286,7 +323,7 @@ export function DeletedChecksReportDialog({
                                         alignItems="center"
                                         gap={1}
                                       >
-                                        <>{item.student_or_group_name}</>
+                                        <ReportBlock>{item.student_or_group_name}</ReportBlock>
                                         {item.submission_ordinal != null && (
                                           <Text as="span" color="fg.muted" fontSize="xs">
                                             #{item.submission_ordinal}
@@ -297,6 +334,24 @@ export function DeletedChecksReportDialog({
                                       {item.review_released && (
                                         <Badge size="xs" colorPalette="red" variant="subtle">
                                           Released
+                                        </Badge>
+                                      )}
+                                      {item.regrade_request && (
+                                        <Badge
+                                          size="xs"
+                                          colorPalette={
+                                            item.regrade_request.status === "escalated"
+                                              ? "red"
+                                              : item.regrade_request.status === "resolved" ||
+                                                  item.regrade_request.status === "closed"
+                                                ? "purple"
+                                                : "orange"
+                                          }
+                                          variant="subtle"
+                                        >
+                                          <ReportBlock>
+                                            {formatRegradeDecisionSummary(item.regrade_request)}
+                                          </ReportBlock>
                                         </Badge>
                                       )}
                                     </HStack>
@@ -311,13 +366,13 @@ export function DeletedChecksReportDialog({
                                   </Table.Cell>
                                   <Table.Cell>
                                     <Text fontSize="xs" fontFamily="mono" color="fg.muted">
-                                      <>{formatCommentLocation(item)}</>
+                                      <ReportBlock>{formatCommentLocation(item)}</ReportBlock>
                                     </Text>
                                   </Table.Cell>
                                   <Table.Cell textAlign="end" whiteSpace="nowrap">
                                     {item.points != null ? (
                                       <Badge size="sm" variant="subtle">
-                                        <>{item.points} pts</>
+                                        <ReportBlock>{item.points} pts</ReportBlock>
                                       </Badge>
                                     ) : (
                                       <Text fontSize="xs" color="fg.muted">
@@ -397,7 +452,7 @@ export function DeletedChecksReportDialog({
                                       alignItems="center"
                                       gap={1}
                                     >
-                                      <>{app.student_or_group_name}</>
+                                      <ReportBlock>{app.student_or_group_name}</ReportBlock>
                                       {app.submission_ordinal != null && (
                                         <Text as="span" color="fg.muted" fontSize="xs">
                                           #{app.submission_ordinal}
@@ -410,27 +465,43 @@ export function DeletedChecksReportDialog({
                                         Released
                                       </Badge>
                                     )}
+                                    {app.regrade_request && (
+                                      <Badge
+                                        size="xs"
+                                        colorPalette={
+                                          app.regrade_request.status === "escalated"
+                                            ? "red"
+                                            : app.regrade_request.status === "resolved" ||
+                                                app.regrade_request.status === "closed"
+                                              ? "purple"
+                                              : "orange"
+                                        }
+                                        variant="subtle"
+                                      >
+                                        <ReportBlock>{formatRegradeDecisionSummary(app.regrade_request)}</ReportBlock>
+                                      </Badge>
+                                    )}
                                   </HStack>
                                 </Table.Cell>
                                 <Table.Cell>
                                   <Text fontSize="sm">
-                                    <>{app.grader_name}</>
+                                    <ReportBlock>{app.grader_name}</ReportBlock>
                                   </Text>
                                   {app.grader_email && (
                                     <Text fontSize="xs" color="fg.muted">
-                                      <>{app.grader_email}</>
+                                      <ReportBlock>{app.grader_email}</ReportBlock>
                                     </Text>
                                   )}
                                 </Table.Cell>
                                 <Table.Cell>
                                   <Text fontSize="xs" fontFamily="mono" color="fg.muted">
-                                    <>{formatCommentLocation(app)}</>
+                                    <ReportBlock>{formatCommentLocation(app)}</ReportBlock>
                                   </Text>
                                 </Table.Cell>
                                 <Table.Cell textAlign="end" whiteSpace="nowrap">
                                   {app.points != null ? (
                                     <Badge size="sm" variant="subtle">
-                                      <>{app.points} pts</>
+                                      <ReportBlock>{app.points} pts</ReportBlock>
                                     </Badge>
                                   ) : (
                                     <Text fontSize="xs" color="fg.muted">
@@ -467,7 +538,7 @@ export function DeletedChecksReportDialog({
                           alignItems="center"
                           gap={1}
                         >
-                          <>{req.student_or_group_name}</>
+                          <ReportBlock>{req.student_or_group_name}</ReportBlock>
                           {req.submission_ordinal != null && ` #${req.submission_ordinal}`}
                           <Icon as={LuExternalLink} boxSize={3} />
                         </Link>
@@ -480,7 +551,7 @@ export function DeletedChecksReportDialog({
                           was {req.status}
                         </Badge>
                         <Text color="fg.muted">
-                          Assignee: <>{req.assignee_name}</>
+                          Assignee: <ReportBlock>{req.assignee_name}</ReportBlock>
                         </Text>
                       </HStack>
                     </HStack>

@@ -9,6 +9,7 @@ import type {
   GitHubAsyncEnvelope,
   GitHubAsyncMethod,
   RerunAutograderArgs,
+  SetupAssignmentRepoArgs,
   SyncRepoPermissionsArgs,
   SyncRepoToHandoutArgs,
   SyncTeamArgs
@@ -24,6 +25,7 @@ import {
   RepositoryUnreadableError,
   getCreateContentLimiter
 } from "../_shared/GitHubWrapper.ts";
+import { getGitProvider, startGradingOn } from "../_shared/GitProvider.ts";
 import { beginWorkerRun } from "../_shared/workerRun.ts";
 import { resolveAsyncWorkerTuning } from "../_shared/asyncWorkerTuning.ts";
 import {
@@ -35,11 +37,22 @@ import {
 } from "../_shared/orgLeaseRun.ts";
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
 import { syncRepositoryToHandout, TerminalSyncError } from "../_shared/GitHubSyncHelpers.ts";
+import { HANDOUT_SYNC_QUEUE, handoutSyncEngineFor, syncRepositoryToHandoutGit } from "../_shared/gitSync/syncEntry.ts";
 import { shouldSkipRealGithubForE2eFixture } from "../_shared/e2eGithubGuard.ts";
 import { shouldSendOrgInvitation, siblingInviteTeamSlugs } from "../_shared/orgInviteWindow.ts";
 import { serveWithSentryFlush, waitUntilWithSentryFlush } from "../_shared/SentryInit.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
 import { notReadyRequeuePatch, planRepoNotReadyWait } from "../_shared/repoNotReadyPlan.ts";
+import {
+  type AssignmentRepoKind,
+  AssignmentRepoClaimLostError,
+  AssignmentRepoOrgChangedError,
+  claimAssignmentRepoSetup,
+  recordAssignmentRepoSetupEvent,
+  releaseAssignmentRepoSetupClaim,
+  setupHandoutRepo,
+  setupSolutionRepo
+} from "../_shared/assignmentRepoSetup.ts";
 // Declare EdgeRuntime for type safety
 declare const EdgeRuntime: {
   waitUntil(promise: Promise<unknown>): void;
@@ -64,6 +77,23 @@ function toMsLatency(enqueuedAt: string): number {
   } catch {
     return 0;
   }
+}
+
+/**
+ * The staff-repository setup jobs, and which public.assignment_repo_setup row each one reports to.
+ * Null for every other method.
+ */
+function assignmentRepoSetupTarget(
+  envelope: GitHubAsyncEnvelope
+): { assignmentId: number; kind: AssignmentRepoKind; generation?: number } | null {
+  if (envelope.method !== "setup_handout_repo" && envelope.method !== "setup_solution_repo") return null;
+  const args = envelope.args as SetupAssignmentRepoArgs;
+  if (typeof args.assignment_id !== "number") return null;
+  return {
+    assignmentId: args.assignment_id,
+    kind: envelope.method === "setup_handout_repo" ? "handout" : "solution",
+    generation: typeof args.generation === "number" ? args.generation : undefined
+  };
 }
 
 /**
@@ -184,7 +214,7 @@ const PGMQ_ARCHIVE_MAX_ATTEMPTS = 3;
  * Moves a processed message from the active queue to PGMQ archive.
  * Retries on transient failures. Returns false if the message could still be in the queue (will redeliver after VT).
  */
-async function archiveMessage(
+export async function archiveMessage(
   adminSupabase: SupabaseClient<Database>,
   msgId: number,
   scope: Sentry.Scope,
@@ -452,6 +482,15 @@ async function retireReplacedMessage(
   return false;
 }
 
+/** The copy a requeue sends: the envelope, patched, with `retry_count` bumped unless told not to. */
+function replacementEnvelope(envelope: GitHubAsyncEnvelope, opts: RequeueOptions): GitHubAsyncEnvelope {
+  return {
+    ...envelope,
+    ...(opts.patch ?? {}),
+    retry_count: (envelope.retry_count ?? 0) + (opts.incrementRetryCount === false ? 0 : 1)
+  };
+}
+
 /**
  * Send a delayed copy of this envelope, and say whether it actually went.
  *
@@ -471,11 +510,7 @@ async function requeueWithDelay(
   queueName: string = "async_calls",
   opts: RequeueOptions = {}
 ): Promise<boolean> {
-  const newEnvelope: GitHubAsyncEnvelope = {
-    ...envelope,
-    ...(opts.patch ?? {}),
-    retry_count: (envelope.retry_count ?? 0) + (opts.incrementRetryCount === false ? 0 : 1)
-  };
+  const newEnvelope = replacementEnvelope(envelope, opts);
   const result = await adminSupabase.schema("pgmq_public").rpc("send", {
     queue_name: queueName,
     message: newEnvelope as unknown as Json,
@@ -490,24 +525,241 @@ async function requeueWithDelay(
   return true;
 }
 
+/**
+ * The dead-letter queue for a message read from `queueName`. `handout_sync` has its own, so the
+ * git worker's poison messages stay with the worker that can replay them (migration
+ * 20261222130000). Every other queue, `async_calls_low_priority` included, keeps `async_calls_dlq`.
+ */
+export function deadLetterQueueFor(queueName: string | undefined): "async_calls_dlq" | "handout_sync_dlq" {
+  return queueName === HANDOUT_SYNC_QUEUE ? "handout_sync_dlq" : "async_calls_dlq";
+}
+
+/**
+ * A `handout_sync` delivery, named by the `read_ct` its read gave it. Every ack, requeue and
+ * dead-letter of such a message goes through the claim-checked `pgmq_public.handout_worker_*`
+ * functions (migration 20261222130000), which act only while the message still has this
+ * `read_ct`. A worker that stalled past its VT and lost the message to another reader therefore
+ * cannot archive, requeue or dead-letter the new holder's delivery.
+ */
+export interface HandoutClaim {
+  msg_id: number;
+  read_ct: number;
+}
+
+/**
+ * The claim to check, or null for every other queue (and for a `handout_sync` message without a
+ * `read_ct`, which only a caller outside the worker could produce): those keep the unclaimed
+ * `archive` / `send` calls exactly as before.
+ */
+export function handoutClaimFor(queueName: string, meta: { msg_id: number; read_ct?: number }): HandoutClaim | null {
+  return queueName === HANDOUT_SYNC_QUEUE && typeof meta.read_ct === "number"
+    ? { msg_id: meta.msg_id, read_ct: meta.read_ct }
+    : null;
+}
+
+function logClaimLost(action: "ack" | "requeue" | "dead-letter", claim: HandoutClaim, scope: Sentry.Scope): void {
+  console.warn(
+    `[pgmq] ${action} skipped for msg_id=${claim.msg_id} queue=${HANDOUT_SYNC_QUEUE}: read_ct=${claim.read_ct} no ` +
+      `longer holds it (another reader claimed it, or it left the queue); leaving it to its holder`
+  );
+  scope.setTag("handout_claim_lost", action);
+}
+
+/**
+ * Archives a `handout_sync` message with `pgmq_public.handout_worker_ack`, only while `claim`
+ * still holds it. Retried like `archiveMessage` on a failed call; a retry after an ack whose
+ * response was lost answers `not_owner`, which is the truth (the message is archived).
+ *
+ * `"not_owner"` is not an error: another reader holds the message, or it was archived or
+ * cancelled elsewhere, and whoever did that owns what happens next.
+ */
+export async function ackHandoutMessage(
+  adminSupabase: SupabaseClient<Database>,
+  claim: HandoutClaim,
+  scope: Sentry.Scope
+): Promise<"acked" | "not_owner" | "failed"> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= PGMQ_ARCHIVE_MAX_ATTEMPTS; attempt++) {
+    try {
+      const { data, error } = await adminSupabase.schema("pgmq_public").rpc("handout_worker_ack", {
+        p_msg_id: claim.msg_id,
+        p_read_ct: claim.read_ct
+      });
+      if (error) {
+        lastError = error;
+        console.warn(
+          `[pgmq] handout_worker_ack attempt ${attempt}/${PGMQ_ARCHIVE_MAX_ATTEMPTS} failed msg_id=${claim.msg_id}: ${error.message}`
+        );
+      } else if (data === "not_owner") {
+        logClaimLost("ack", claim, scope);
+        return "not_owner";
+      } else {
+        console.log(`[pgmq] archived msg_id=${claim.msg_id} queue=${HANDOUT_SYNC_QUEUE} read_ct=${claim.read_ct}`);
+        return "acked";
+      }
+    } catch (error) {
+      lastError = error;
+      console.warn(
+        `[pgmq] handout_worker_ack attempt ${attempt}/${PGMQ_ARCHIVE_MAX_ATTEMPTS} threw msg_id=${claim.msg_id}:`,
+        error
+      );
+    }
+    if (attempt < PGMQ_ARCHIVE_MAX_ATTEMPTS) {
+      await new Promise((r) => setTimeout(r, 150 * Math.pow(3, attempt - 1)));
+    }
+  }
+  const errMsg =
+    lastError instanceof Error ? lastError.message : String((lastError as { message?: unknown })?.message ?? lastError);
+  console.error(`[pgmq] handout_worker_ack FAILED msg_id=${claim.msg_id}: ${errMsg}`);
+  scope.setContext("archive_error", {
+    msg_id: claim.msg_id,
+    read_ct: claim.read_ct,
+    queue_name: HANDOUT_SYNC_QUEUE,
+    attempts: PGMQ_ARCHIVE_MAX_ATTEMPTS,
+    error_message: errMsg
+  });
+  scope.setTag("pgmq_archive_failed", "true");
+  Sentry.captureException(lastError instanceof Error ? lastError : new Error(errMsg), scope);
+  return "failed";
+}
+
+/**
+ * Archives a message `processEnvelope` is finished with: claim-checked on `handout_sync`
+ * (`ackHandoutMessage`), `archiveMessage` everywhere else.
+ */
+async function ackMessage(
+  adminSupabase: SupabaseClient<Database>,
+  meta: { msg_id: number; read_ct?: number },
+  scope: Sentry.Scope,
+  queueName: string
+): Promise<void> {
+  const claim = handoutClaimFor(queueName, meta);
+  if (claim) await ackHandoutMessage(adminSupabase, claim, scope);
+  else await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
+}
+
+/**
+ * Sends a delayed replacement and archives the original, the pattern every retry path uses.
+ * Without a claim: `requeueWithDelay`, then `archiveMessage` only if the send went (see
+ * `requeueWithDelay`). With one: `pgmq_public.handout_worker_requeue`, which does both in one
+ * transaction while the claim still holds the message, and neither otherwise.
+ *
+ * Either way the original is no longer the caller's to archive, so a `processEnvelope` path that
+ * calls this returns false.
+ */
+async function requeueAndArchive(
+  adminSupabase: SupabaseClient<Database>,
+  envelope: GitHubAsyncEnvelope,
+  delaySeconds: number,
+  scope: Sentry.Scope,
+  queueName: string,
+  meta: { msg_id: number; read_ct?: number },
+  opts: RequeueOptions = {}
+): Promise<void> {
+  const claim = handoutClaimFor(queueName, meta);
+  if (!claim) {
+    if (await requeueWithDelay(adminSupabase, envelope, delaySeconds, scope, queueName, opts)) {
+      await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
+    }
+    return;
+  }
+  const { data, error } = await adminSupabase.schema("pgmq_public").rpc("handout_worker_requeue", {
+    p_msg_id: claim.msg_id,
+    p_read_ct: claim.read_ct,
+    p_message: replacementEnvelope(envelope, opts) as unknown as Json,
+    p_delay: delaySeconds
+  });
+  if (error) {
+    // Nothing changed: the original redelivers after its VT, as an unarchived one always has.
+    scope.setContext("requeue_error", { error_message: error.message, delay_seconds: delaySeconds });
+    scope.setTag("requeue_failed", "true");
+    Sentry.captureException(error, scope);
+    return;
+  }
+  if (data === "not_owner") logClaimLost("requeue", claim, scope);
+}
+
+/**
+ * Dead-letters a message and archives it. Without a claim: `sendToDeadLetterQueue`, then
+ * `archiveMessage` only if that worked. With one: `handout_worker_dead_letter`, atomic and
+ * claim-checked (see `deadLetter`). Returns `"failed"` only when the original is still on the queue
+ * because the dead-letter did not happen; the caller logs that.
+ */
+async function deadLetterAndArchive(
+  adminSupabase: SupabaseClient<Database>,
+  envelope: GitHubAsyncEnvelope,
+  meta: { msg_id: number; enqueued_at: string; read_ct?: number; queue_name?: string },
+  error: unknown,
+  scope: Sentry.Scope,
+  queueName: string,
+  setupFence?: { claimToken?: string | null; expectedGeneration?: number | null; incrementFailures?: boolean }
+): Promise<"dead_lettered" | "failed" | "not_owner"> {
+  const claim = handoutClaimFor(queueName, meta);
+  if (!claim) {
+    const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope, setupFence);
+    if (!dlqSuccess) return "failed";
+    await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
+    return "dead_lettered";
+  }
+  const outcome = await deadLetter(adminSupabase, envelope, meta, error, scope, claim, setupFence);
+  return outcome === "sent" ? "dead_lettered" : outcome;
+}
+
 async function sendToDeadLetterQueue(
   adminSupabase: SupabaseClient<Database>,
   envelope: GitHubAsyncEnvelope,
-  meta: { msg_id: number; enqueued_at: string },
+  meta: { msg_id: number; enqueued_at: string; queue_name?: string },
   error: unknown,
-  scope: Sentry.Scope
+  scope: Sentry.Scope,
+  setupFence?: { claimToken?: string | null; expectedGeneration?: number | null; incrementFailures?: boolean }
 ): Promise<boolean> {
+  return (await deadLetter(adminSupabase, envelope, meta, error, scope, null, setupFence)) === "sent";
+}
+
+/**
+ * `sendToDeadLetterQueue`'s body. With a `claim` (a `handout_sync` message read by the
+ * handout-sync worker), the queue send is `pgmq_public.handout_worker_dead_letter`, which sends to
+ * `handout_sync_dlq` AND archives the original in one transaction, and only while the message
+ * still has the claim's `read_ct`. So:
+ *
+ * - `"not_owner"`: another reader holds the message now, or it left the queue. Nothing was sent
+ *   or archived, and the tracking row is not written.
+ * - `"sent"` with a claim: the message is dead-lettered and already archived. A tracking-row
+ *   failure is still reported, but no longer turns the result into `"failed"`: the original is
+ *   gone, so leaving it "unarchived" for a retry is no longer possible.
+ * - `"failed"`: nothing changed on the queue (or, without a claim, as before: the send or the
+ *   tracking row failed and the caller leaves the original unarchived).
+ */
+async function deadLetter(
+  adminSupabase: SupabaseClient<Database>,
+  envelope: GitHubAsyncEnvelope,
+  meta: { msg_id: number; enqueued_at: string; queue_name?: string },
+  error: unknown,
+  scope: Sentry.Scope,
+  claim: HandoutClaim | null,
+  setupFence?: { claimToken?: string | null; expectedGeneration?: number | null; incrementFailures?: boolean }
+): Promise<"sent" | "failed" | "not_owner"> {
   const errorMessage = error instanceof Error ? error.message : String(error);
   const errorType = error instanceof Error ? error.constructor.name : "Unknown";
   const retryCount = envelope.retry_count ?? 0;
 
   // Send to DLQ queue
   try {
-    const dlqResult = await adminSupabase.schema("pgmq_public").rpc("send", {
-      queue_name: "async_calls_dlq",
-      message: envelope as unknown as Json,
-      sleep_seconds: 0
-    });
+    const dlqResult = claim
+      ? await adminSupabase.schema("pgmq_public").rpc("handout_worker_dead_letter", {
+          p_msg_id: claim.msg_id,
+          p_read_ct: claim.read_ct,
+          p_message: envelope as unknown as Json
+        })
+      : await adminSupabase.schema("pgmq_public").rpc("send", {
+          queue_name: deadLetterQueueFor(meta.queue_name),
+          message: envelope as unknown as Json,
+          sleep_seconds: 0
+        });
+    if (claim && !dlqResult.error && dlqResult.data === "not_owner") {
+      logClaimLost("dead-letter", claim, scope);
+      return "not_owner";
+    }
     if (dlqResult.error) {
       scope.setContext("dlq_send_error", {
         error_message: dlqResult.error.message,
@@ -539,7 +791,7 @@ async function sendToDeadLetterQueue(
           }
         }
       );
-      return false;
+      return "failed";
     }
   } catch (e) {
     scope.setContext("dlq_send_exception", {
@@ -572,7 +824,7 @@ async function sendToDeadLetterQueue(
         }
       }
     );
-    return false;
+    return "failed";
   }
 
   // Record in DLQ tracking table
@@ -627,7 +879,7 @@ async function sendToDeadLetterQueue(
           }
         }
       );
-      return false;
+      return claim ? "sent" : "failed";
     }
   } catch (e) {
     scope.setContext("dlq_table_insert_exception", {
@@ -660,7 +912,7 @@ async function sendToDeadLetterQueue(
         }
       }
     );
-    return false;
+    return claim ? "sent" : "failed";
   }
 
   // Log to Sentry with comprehensive context
@@ -687,7 +939,40 @@ async function sendToDeadLetterQueue(
     }
   });
 
-  return true;
+  // A dead-lettered setup job is the end of its automatic retries: put the row in front of the
+  // instructor as failed, with the reason, so the Retry button appears. Fenced by per-execution
+  // claimToken (when acquired) and setup generation so a pre-claim failure or stale execution
+  // never clears another live runner's claim.
+  const setupTarget = assignmentRepoSetupTarget(envelope);
+  if (setupTarget) {
+    const claimToken = setupFence?.claimToken ?? null;
+    const outcome = await recordAssignmentRepoSetupEvent(
+      adminSupabase,
+      {
+        assignmentId: setupTarget.assignmentId,
+        kind: setupTarget.kind,
+        event: "gave_up",
+        error: errorMessage,
+        claimToken,
+        expectedGeneration: setupFence?.expectedGeneration ?? setupTarget.generation ?? null,
+        incrementFailures: setupFence?.incrementFailures ?? false
+      },
+      scope
+    );
+    if (outcome === "error" && claimToken) {
+      // The job is already in the DLQ, so holding the message back would only rerun a job that
+      // has finished failing. Release only this execution's claim (by claimToken): with no live
+      // claim and the job in the DLQ, reconcile_assignment_repo_setup marks the row failed on its
+      // next tick.
+      await releaseAssignmentRepoSetupClaim(
+        adminSupabase,
+        { assignmentId: setupTarget.assignmentId, kind: setupTarget.kind, claimToken },
+        scope
+      );
+    }
+  }
+
+  return "sent";
 }
 
 async function recordGitHubAsyncError(
@@ -830,8 +1115,8 @@ function rewindInvitationDate(
 }
 
 /**
- * `additionalTeamSlugs` for reinviteToOrgTeam: the teams of this user's other live, unconfirmed
- * enrollments in classes sharing `org`, so a fresh invitation (notably one replacing a lapsed
+ * `additionalTeamSlugs` for reinviteToOrgTeam: the teams of this user's other live, unconfirmed,
+ * not self-departed enrollments in classes sharing `org`, so a fresh invitation (notably one replacing a lapsed
  * invitation that carried them) does not strand those enrollments. See siblingInviteTeamSlugs.
  *
  * A failed read THROWS, so the envelope retries. Answering "no siblings" would send a partial
@@ -851,10 +1136,13 @@ function siblingTeamSlugs(
     const { data, error } = await adminSupabase
       .from("user_roles")
       .select(
-        "role, disabled, github_org_confirmed, classes!inner(id, slug, github_org, is_demo, archived, start_date, end_date)"
+        "role, disabled, github_org_confirmed, github_org_left_at, classes!inner(id, slug, github_org, is_demo, archived, start_date, end_date)"
       )
       .eq("user_id", userId)
       .eq("disabled", false)
+      // A sibling the user left themselves stays out, like the per-class lookups in processEnvelope.
+      // siblingInviteTeamSlugs checks the same marker, so the rule holds for any caller.
+      .is("github_org_left_at", null)
       .ilike("classes.github_org", org)
       .neq("class_id", classId);
     if (error) throw error;
@@ -888,10 +1176,109 @@ async function fetchIntendedTeamUsernames(
   return (data ?? []).filter((u): u is string => Boolean(u));
 }
 
+/**
+ * Records a dead-lettered `handout_sync` message on its repository row, for the worker's read cap.
+ *
+ * On this queue the cap is the normal end of a sync that keeps failing locally: each attempt left
+ * a guarded error note (`redeliver_kind`) and the message came back by VT. So the row may by now
+ * belong to someone else, and the write is a compare-and-swap like `applyRepositoryUpdate`'s:
+ *
+ * - only while the row still waits for this message's revision (`desired_handout_sha = to_sha`)
+ *   and has not reached it, so a newer revision that landed meanwhile keeps its state;
+ * - only while `sync_data` is this message's own (its msg_id marker) or nobody's, and unchanged
+ *   since it was read;
+ * - MERGED into the existing `sync_data`, so the carried pull request, `error_kind` and the last
+ *   attempt's error survive.
+ *
+ * A row that fails any of these is left alone. That is the point: the message being
+ * dead-lettered describes a state the row has already left.
+ */
+async function recordHandoutSyncDeadLetter(
+  adminSupabase: SupabaseClient<Database>,
+  args: SyncRepoToHandoutArgs,
+  meta: { msg_id: number; read_ct?: number; queue_name?: string },
+  scope: Sentry.Scope
+): Promise<boolean> {
+  const { data: row, error } = await adminSupabase
+    .from("repositories")
+    .select("synced_handout_sha, desired_handout_sha, sync_data")
+    .eq("id", args.repository_id)
+    .maybeSingle();
+  if (error) throw error;
+  if (!row) return false;
+  const prior = (row.sync_data ?? {}) as Record<string, unknown>;
+  const priorMsgId = prior.msg_id === undefined || prior.msg_id === null ? null : String(prior.msg_id);
+  const priorAttempt = typeof prior.last_sync_attempt === "string" ? prior.last_sync_attempt : null;
+  if (
+    row.desired_handout_sha !== args.to_sha ||
+    row.synced_handout_sha === args.to_sha ||
+    (priorMsgId !== null && priorMsgId !== String(meta.msg_id))
+  ) {
+    scope.setTag("dead_letter_row_write", "skipped_row_moved_on");
+    return false;
+  }
+  const dlq = deadLetterQueueFor(meta.queue_name);
+  const errorKind = typeof prior.error_kind === "string" ? prior.error_kind : null;
+  const lastError = typeof prior.last_sync_error === "string" ? prior.last_sync_error : null;
+  const lastSyncError = errorKind
+    ? `The git sync failed on ${meta.read_ct} reads in a row and was sent to ${dlq}. Last failure (${errorKind}): ${lastError ?? errorKind}`
+    : `The git sync was read ${meta.read_ct} times without finishing (the worker stopped mid-job each time, for example killed or out of memory) and was sent to ${dlq}.`;
+  const nowIso = new Date().toISOString();
+  let guarded = adminSupabase
+    .from("repositories")
+    .update({
+      // Mark retryable for subsequent non-forced assignment-wide syncs (queue_repository_syncs
+      // skips repos whose desired_handout_sha already matches unless sync_blocked_at is set).
+      sync_blocked_at: nowIso,
+      sync_block_reason: lastSyncError,
+      sync_data: {
+        ...prior,
+        status: "error",
+        last_sync_error: lastSyncError,
+        last_sync_attempt: nowIso,
+        msg_id: meta.msg_id,
+        dead_letter_queue: dlq
+      }
+    })
+    .eq("id", args.repository_id)
+    .eq("desired_handout_sha", args.to_sha);
+  guarded =
+    row.synced_handout_sha === null
+      ? guarded.is("synced_handout_sha", null)
+      : guarded.eq("synced_handout_sha", row.synced_handout_sha);
+  guarded = priorMsgId === null ? guarded.is("sync_data->>msg_id", null) : guarded.eq("sync_data->>msg_id", priorMsgId);
+  guarded =
+    priorAttempt === null
+      ? guarded.is("sync_data->>last_sync_attempt", null)
+      : guarded.eq("sync_data->>last_sync_attempt", priorAttempt);
+  const { data, error: updateError } = await guarded.select("id");
+  if (updateError) throw updateError;
+  const applied = (data?.length ?? 0) > 0;
+  scope.setTag("dead_letter_row_write", applied ? "applied" : "lost_race");
+  return applied;
+}
+
 export async function processEnvelope(
   adminSupabase: SupabaseClient<Database>,
   envelope: GitHubAsyncEnvelope,
-  meta: { msg_id: number; enqueued_at: string; read_ct?: number; queue_name?: string },
+  meta: {
+    msg_id: number;
+    enqueued_at: string;
+    read_ct?: number;
+    queue_name?: string;
+    /**
+     * The read cap for this queue: a message read more than this many times goes to the DLQ.
+     * The handout-sync worker passes HANDOUT_SYNC_MAX_READ_COUNT (spec §3.1: `read_ct > 5`).
+     * Unset keeps the edge worker's `read_ct >= PGMQ_MAX_READ_CT`.
+     */
+    max_read_ct?: number;
+    /**
+     * This delivery attempt's abort signal. The handout-sync worker passes the signal of the
+     * `AbortController` it made for this one read, and the git path stops on it (§3.1). Unset on
+     * the edge worker.
+     */
+    signal?: AbortSignal;
+  },
   _scope: Sentry.Scope
 ): Promise<boolean> {
   const queueName = meta.queue_name ?? "async_calls";
@@ -903,12 +1290,59 @@ export async function processEnvelope(
   if (envelope.class_id) scope.setTag("class_id", String(envelope.class_id));
   if (envelope.debug_id) scope.setTag("debug_id", envelope.debug_id);
 
-  // Poison-pill protection: if this message has been read too many times without
-  // ever being archived or successfully requeued, send it to the DLQ so it stops
-  // monopolizing worker capacity. This catches the "isolate dies mid-handler"
-  // failure mode where neither the success path (which archives) nor the failure
-  // path (which writes sync_data + throws) ever runs to completion.
-  if (typeof meta.read_ct === "number" && meta.read_ct >= PGMQ_MAX_READ_CT) {
+  // A shadow copy (queue_repository_syncs with handout_sync_engine shadow=true) is a complete,
+  // valid sync envelope, sent alongside the real job so the git engine can predict it. Run here, it
+  // would be a second real sync of the same revision: the handout-sync worker routes these to a
+  // plan-only path and never calls this function with one. This backstop is for any other
+  // consumer that reads them: refuse, archive, write nothing.
+  if (envelope.shadow === true) {
+    console.warn(
+      `[shadow] processEnvelope refused shadow message msg_id=${meta.msg_id} queue=${queueName}; archiving without running it`
+    );
+    scope.setTag("shadow_message_refused", "true");
+    const s = scope.clone();
+    s.setLevel("warning");
+    Sentry.captureMessage("processEnvelope received a shadow message; refused and archived", s);
+    await ackMessage(adminSupabase, meta, scope, queueName);
+    return false;
+  }
+
+  // The handout-sync worker's read cap (spec §3.1: `read_ct > HANDOUT_SYNC_MAX_READ_COUNT`). Its
+  // own branch, so the edge path below stays exactly as it was: on this queue the cap is also the
+  // normal end of a sync that keeps failing locally (redeliver_kind), and its row write is guarded
+  // and merged (recordHandoutSyncDeadLetter) rather than replacing sync_data.
+  if (
+    queueName === HANDOUT_SYNC_QUEUE &&
+    meta.max_read_ct !== undefined &&
+    typeof meta.read_ct === "number" &&
+    meta.read_ct > meta.max_read_ct
+  ) {
+    const error = new Error(
+      `pgmq read_ct=${meta.read_ct} is over the cap of ${meta.max_read_ct} reads; dead-lettering to ${deadLetterQueueFor(queueName)}`
+    );
+    scope.setTag("poison_message", "true");
+    Sentry.captureException(error, scope);
+    // Dead-letter first, and write the row only if this worker's claim did it: a worker that lost
+    // the message to another reader must not describe the new holder's delivery on the row.
+    const dlqOutcome = await deadLetterAndArchive(adminSupabase, envelope, meta, error, scope, queueName);
+    if (dlqOutcome === "dead_lettered" && envelope.method === "sync_repo_to_handout") {
+      try {
+        await recordHandoutSyncDeadLetter(adminSupabase, envelope.args as SyncRepoToHandoutArgs, meta, scope);
+      } catch (e) {
+        Sentry.captureException(e, scope);
+      }
+    }
+    return false;
+  }
+  // Poison-pill protection for queues without an explicit max_read_ct: if this message has been
+  // read too many times without ever being archived or successfully requeued, send it to the DLQ
+  // so it stops monopolizing worker capacity. Handout-sync worker messages pass meta.max_read_ct
+  // and are governed solely by the guarded branch above, even when max_read_ct >= PGMQ_MAX_READ_CT.
+  if (
+    !(queueName === HANDOUT_SYNC_QUEUE && meta.max_read_ct !== undefined) &&
+    typeof meta.read_ct === "number" &&
+    meta.read_ct >= PGMQ_MAX_READ_CT
+  ) {
     const error = new Error(
       `pgmq read_ct=${meta.read_ct} exceeded max=${PGMQ_MAX_READ_CT} without archive — DLQing as poison message`
     );
@@ -933,16 +1367,50 @@ export async function processEnvelope(
         Sentry.captureException(e, scope);
       }
     }
-    const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
-    if (dlqSuccess) {
-      await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-    }
+    await deadLetterAndArchive(adminSupabase, envelope, meta, error, scope, queueName);
     return false;
   }
+  // Resolve course organization changes BEFORE checking circuit breakers for staff-repository
+  // setup jobs: if a course moved from org A to org B while this message waited, an open circuit
+  // for A would otherwise requeue against A five times and dead-letter the job even when B is
+  // healthy. Requeueing immediately under B hands the replacement job B's lease and circuit checks.
+  const preSetupTarget = assignmentRepoSetupTarget(envelope);
+  if (preSetupTarget) {
+    try {
+      const queuedOrg = (envelope.args as SetupAssignmentRepoArgs).org;
+      const { data: orgRow, error: orgError } = await adminSupabase
+        .from("assignments")
+        .select("classes(github_org)")
+        .eq("id", preSetupTarget.assignmentId)
+        .maybeSingle();
+      if (orgError) throw orgError;
+      const currentOrg = orgRow?.classes?.github_org;
+      if (currentOrg && currentOrg.toLowerCase() !== queuedOrg?.toLowerCase()) {
+        scope.setTag("assignment_id", String(preSetupTarget.assignmentId));
+        scope.setTag("setup_kind", preSetupTarget.kind);
+        scope.setContext("setup_org_changed", { queued_org: queuedOrg, current_org: currentOrg });
+        if (
+          await requeueWithDelay(adminSupabase, envelope, 0, scope, queueName, {
+            incrementRetryCount: false,
+            patch: { args: { ...(envelope.args as SetupAssignmentRepoArgs), org: currentOrg } }
+          })
+        ) {
+          await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
+        }
+        return false;
+      }
+    } catch (e) {
+      // Report transient lookup errors and continue into the main handler, which still binds
+      // setup to queuedOrg via expectedOrg before making any GitHub calls.
+      Sentry.captureException(e, scope);
+    }
+  }
+
   // Circuit breaker: check both org-level and method-specific circuits
   try {
     // THE ALLOCATOR MIRRORS THIS RESOLVER, so the two lists have to stay in step. `v_org_expr` in
-    // supabase/migrations/20260914120000_async_lease_pin_org.sql resolves the same eight methods to
+    // pgmq_public.claim_org_slot_and_read (latest definition:
+    // supabase/migrations/20261221040100_assignment_repo_setup.sql) resolves the same ten methods to
     // the same org, because the per-org slot budget has to be charged to the org the handler below
     // is going to call. Adding a method here, or changing where one of them reads its org from,
     // means editing that expression in a migration too; drift shows up as an '(unknown-method)'
@@ -962,6 +1430,8 @@ export async function processEnvelope(
         return repo.split("/")[0];
       }
       if (envelope.method === "fetch_repo_analytics") return (envelope.args as FetchRepoAnalyticsArgs).org;
+      if (envelope.method === "setup_handout_repo" || envelope.method === "setup_solution_repo")
+        return (envelope.args as SetupAssignmentRepoArgs).org;
       throw new Error(`Unknown method, ignoring circuit breaker, seems dangerous. ${envelope.method}`);
     })();
     if (org) {
@@ -977,10 +1447,8 @@ export async function processEnvelope(
           const currentRetryCount = envelope.retry_count ?? 0;
           if (currentRetryCount >= 5) {
             const error = new Error(`Circuit breaker open for org ${org} after ${currentRetryCount} retries`);
-            const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
-            if (dlqSuccess) {
-              await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-            } else {
+            const dlqOutcome = await deadLetterAndArchive(adminSupabase, envelope, meta, error, scope, queueName);
+            if (dlqOutcome === "failed") {
               console.error(`Failed to send message ${meta.msg_id} to DLQ, leaving unarchived`);
               scope.setContext("dlq_archive_skipped", {
                 msg_id: meta.msg_id,
@@ -998,9 +1466,7 @@ export async function processEnvelope(
           // Archived only if the replacement really went: see requeueWithDelay. An
           // unarchived original redelivers after the visibility timeout, which is the
           // safe outcome; archiving one that was never replaced loses the job.
-          if (await requeueWithDelay(adminSupabase, envelope, delaySeconds, scope, queueName)) {
-            await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-          }
+          await requeueAndArchive(adminSupabase, envelope, delaySeconds, scope, queueName, meta);
           return false;
         }
       }
@@ -1018,10 +1484,8 @@ export async function processEnvelope(
           const currentRetryCount = envelope.retry_count ?? 0;
           if (currentRetryCount >= 5) {
             const error = new Error(`Circuit breaker open for ${envelope.method} after ${currentRetryCount} retries`);
-            const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
-            if (dlqSuccess) {
-              await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-            } else {
+            const dlqOutcome = await deadLetterAndArchive(adminSupabase, envelope, meta, error, scope, queueName);
+            if (dlqOutcome === "failed") {
               console.error(`Failed to send message ${meta.msg_id} to DLQ, leaving unarchived`);
               scope.setContext("dlq_archive_skipped", {
                 msg_id: meta.msg_id,
@@ -1040,9 +1504,7 @@ export async function processEnvelope(
           // Archived only if the replacement really went: see requeueWithDelay. An
           // unarchived original redelivers after the visibility timeout, which is the
           // safe outcome; archiving one that was never replaced loses the job.
-          if (await requeueWithDelay(adminSupabase, envelope, delaySeconds, scope, queueName)) {
-            await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-          }
+          await requeueAndArchive(adminSupabase, envelope, delaySeconds, scope, queueName, meta);
           return false;
         }
       }
@@ -1071,6 +1533,10 @@ export async function processEnvelope(
     }
   }
 
+  // Track whether THIS execution acquired a setup claim, so pre-claim failures (e.g. lookup error
+  // before claimAssignmentRepoSetup) never release another live runner's claim, and so terminal
+  // failures record failures + error + failed state + claim release in one fenced update.
+  let setupClaimToken: string | null = null;
   try {
     switch (envelope.method) {
       case "sync_student_team": {
@@ -1103,6 +1569,11 @@ export async function processEnvelope(
             // which excluded any student who had ever been invited; the staleness branch matches
             // precisely those students instead. Matches the staff path.
             .eq("disabled", false)
+            // Nor anyone who left the org themselves (user_roles.github_org_left_at). An envelope
+            // queued before they left, or a sync from an unrelated role change, would otherwise mail
+            // them an invitation they just declined. github-user-sync, which runs only when the user
+            // or an instructor asks, is how they come back; confirming again clears the marker.
+            .is("github_org_left_at", null)
             .maybeSingle();
           if (error) throw error;
           if (
@@ -1163,6 +1634,8 @@ export async function processEnvelope(
             .eq("role", "student")
             // Same as the pre-reconcile lookup above: a dropped student must not be reinvited.
             .eq("disabled", false)
+            // Same as the first student lookup: never re-invite a self-departed member.
+            .is("github_org_left_at", null)
             // maybeSingle (not single): with the disabled filter — and on a role DELETE, where the
             // trigger still routes the removed user's id here — no row is the normal case rather
             // than an error. This lookup's errors are swallowed by the `!error &&` guard anyway.
@@ -1247,6 +1720,8 @@ export async function processEnvelope(
             // Never reinvite a disabled staff member: the disable-triggered sync routes their id here,
             // and reconcile removes them from the team — reinviting would immediately undo that.
             .eq("disabled", false)
+            // Same as the first student lookup: never re-invite a self-departed member.
+            .is("github_org_left_at", null)
             .maybeSingle();
           if (error) throw error;
           if (
@@ -1306,6 +1781,8 @@ export async function processEnvelope(
             // Same as the pre-reconcile lookup: skip disabled staff so we don't reinvite someone the
             // reconcile just removed.
             .eq("disabled", false)
+            // Same as the first student lookup: never re-invite a self-departed member.
+            .is("github_org_left_at", null)
             .maybeSingle();
           if (
             !error &&
@@ -1401,7 +1878,7 @@ export async function processEnvelope(
         // createRepo patches repo settings after generate/fork (squash merge on, template flag, branch ruleset, …).
         const effectiveSource = sourceRepo ?? templateRepo;
         const headSha = await limiter.schedule(() =>
-          github.createRepo(
+          getGitProvider().createRepo(
             org,
             repoName,
             effectiveSource,
@@ -1414,7 +1891,7 @@ export async function processEnvelope(
           )
         );
         Sentry.addBreadcrumb({ message: `Repo created ${repoName} for org ${org}, head sha: ${headSha}` });
-        await github.syncRepoPermissions(
+        await getGitProvider().syncRepoPermissions(
           org,
           repoName,
           courseSlug,
@@ -1456,6 +1933,7 @@ export async function processEnvelope(
               .from("repositories")
               .select("assignment_id")
               .eq("class_id", envelope.class_id)
+              .eq("git_provider", "github")
               .eq("repository", fullName)
               .maybeSingle();
             if (repoRowError) throw repoRowError;
@@ -1464,6 +1942,7 @@ export async function processEnvelope(
               .from("repositories")
               .update({ ...repoUpdate, synced_handout_sha: syncedHandoutSha })
               .eq("class_id", envelope.class_id)
+              .eq("git_provider", "github")
               .eq("repository", fullName);
             if (updateError) throw updateError;
           }
@@ -1503,6 +1982,7 @@ export async function processEnvelope(
             .from("repositories")
             .select("id, assignment_group_id")
             .eq("class_id", envelope.class_id)
+            .eq("git_provider", "github")
             .eq("repository", `${org}/${repoName}`)
             .maybeSingle();
           if (repoLookupError) throw repoLookupError;
@@ -1538,6 +2018,162 @@ export async function processEnvelope(
         );
         return true;
       }
+      case "setup_handout_repo":
+      case "setup_solution_repo": {
+        // An assignment's STAFF repositories, queued by public.enqueue_assignment_repo_setup when
+        // the assignment is inserted. The work is shared with the assignment-create-*-repo edge
+        // functions (_shared/assignmentRepoSetup.ts); this case adds the retry semantics and the
+        // state reports. Failures throw to the handler below like every other method: non-terminal
+        // attempts record attempt_failed there, and terminal failures record failures + error +
+        // failed state + claim release atomically in sendToDeadLetterQueue.
+        const target = assignmentRepoSetupTarget(envelope)!;
+        scope.setTag("assignment_id", String(target.assignmentId));
+        scope.setTag("setup_kind", target.kind);
+        // args.org is the organization that owns this worker's per-org lease slot. If the course's
+        // org changed between the pre-circuit check and here (or if that lookup hit a transient
+        // error), re-route before taking the claim or making GitHub calls.
+        const queuedOrg = (envelope.args as SetupAssignmentRepoArgs).org;
+        const { data: orgRow, error: orgError } = await adminSupabase
+          .from("assignments")
+          .select("classes(github_org)")
+          .eq("id", target.assignmentId)
+          .maybeSingle();
+        if (orgError) throw orgError;
+        const currentOrg = orgRow?.classes?.github_org;
+        if (currentOrg && currentOrg.toLowerCase() !== queuedOrg?.toLowerCase()) {
+          scope.setContext("setup_org_changed", { queued_org: queuedOrg, current_org: currentOrg });
+          if (
+            await requeueWithDelay(adminSupabase, envelope, 0, scope, queueName, {
+              incrementRetryCount: false,
+              patch: { args: { ...(envelope.args as SetupAssignmentRepoArgs), org: currentOrg } }
+            })
+          ) {
+            await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
+          }
+          return false;
+        }
+        // Serialize with synchronous edge-function wrappers and overlapping redeliveries. `holder`
+        // stays worker:<log_id> so a crash-redelivered message can reclaim its own row without
+        // waiting out the TTL, while `claimToken` is unique per execution (including read_ct and a
+        // UUID) so an overlapping slow delivery that ran past the visibility timeout cannot
+        // overwrite or release a newer execution's claim.
+        const holder = `worker:${envelope.log_id ?? `${queueName}:${meta.msg_id}`}`;
+        const claimToken = `worker:${envelope.log_id ?? queueName}:${meta.msg_id}:${meta.read_ct}:${crypto.randomUUID()}`;
+        const claimOutcome = await claimAssignmentRepoSetup(adminSupabase, {
+          assignmentId: target.assignmentId,
+          kind: target.kind,
+          holder,
+          claimToken,
+          expectedGeneration: target.generation,
+          skipIfCompleted: true
+        });
+        if (claimOutcome === "stale_generation") {
+          scope.setTag("setup_stale_generation", "true");
+          return true;
+        }
+        if (claimOutcome === "already_completed") {
+          // Duplicate queue delivery after setup already finalized (e.g. archiveMessage failed):
+          // acknowledge/archive without flipping the row back to in_progress or rerunning setup.
+          scope.setTag("setup_already_completed", "true");
+          return true;
+        }
+        if (claimOutcome === "held") {
+          scope.setTag("setup_claim_held", "true");
+          if (await requeueWithDelay(adminSupabase, envelope, 60, scope, queueName, { incrementRetryCount: false })) {
+            await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
+          }
+          return false;
+        }
+        setupClaimToken = claimToken;
+        const setupOptions = {
+          adminSupabase,
+          assignmentId: target.assignmentId,
+          scope,
+          // Keep the setup target bound to the leased organization: if the course moves to another
+          // org before GitHub calls or before the pointer write, setup throws
+          // AssignmentRepoOrgChangedError rather than spending another org's quota under this lease.
+          expectedOrg: queuedOrg,
+          // Fence pointer writes (commit_assignment_handout_repo / commit_assignment_solution_repo)
+          // with this execution's claim token and setup generation so a replaced delivery cannot
+          // overwrite latest_template_sha or grader_repo after a newer execution committed.
+          claimToken: setupClaimToken,
+          expectedGeneration: target.generation,
+          // The same per-org limiter as create_repo, around createRepo only. See the comment in
+          // the create_repo case for why nothing else may go inside it.
+          scheduleCreate: <T>(createOrg: string, fn: () => Promise<T>) =>
+            getCreateContentLimiter(createOrg).schedule(fn)
+        };
+        let result;
+        try {
+          result =
+            target.kind === "handout" ? await setupHandoutRepo(setupOptions) : await setupSolutionRepo(setupOptions);
+        } catch (setupErr) {
+          if (setupErr instanceof AssignmentRepoClaimLostError) {
+            // Another execution or setup generation took over the claim before our pointer write;
+            // archive this superseded delivery without tripping circuits or overwriting the row.
+            setupClaimToken = null;
+            scope.setTag("setup_claim_lost", "true");
+            return true;
+          }
+          if (setupErr instanceof AssignmentRepoOrgChangedError && setupErr.currentOrg) {
+            scope.setContext("setup_org_changed", { queued_org: queuedOrg, current_org: setupErr.currentOrg });
+            await releaseAssignmentRepoSetupClaim(
+              adminSupabase,
+              { assignmentId: target.assignmentId, kind: target.kind, claimToken: setupClaimToken },
+              scope
+            );
+            setupClaimToken = null;
+            if (
+              await requeueWithDelay(adminSupabase, envelope, 0, scope, queueName, {
+                incrementRetryCount: false,
+                patch: { args: { ...(envelope.args as SetupAssignmentRepoArgs), org: setupErr.currentOrg } }
+              })
+            ) {
+              await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
+            }
+            return false;
+          }
+          throw setupErr;
+        }
+        const reportOutcome = await recordAssignmentRepoSetupEvent(
+          adminSupabase,
+          {
+            assignmentId: target.assignmentId,
+            kind: target.kind,
+            event: result.state === "ready" ? "succeeded" : "skipped",
+            repoFullName: result.repo_full_name,
+            claimToken: setupClaimToken,
+            expectedGeneration: target.generation
+          },
+          scope
+        );
+        if (reportOutcome === "error") {
+          // The work is done, but the row still says in_progress and still holds the claim: the
+          // instructor would see a stuck setup and an alert for 30 minutes. Fail the job instead,
+          // so the handler retries it. The retry reclaims under the same holder (log_id), finds
+          // the repository already there, and reports again.
+          throw new Error("Repository setup succeeded but its result could not be recorded; retrying to record it");
+        }
+        setupClaimToken = null;
+        if (reportOutcome === "stale") {
+          // A newer execution or setup generation superseded this delivery; archive without error.
+          scope.setTag("setup_report_stale", "true");
+          return true;
+        }
+        recordMetric(
+          adminSupabase,
+          {
+            method: envelope.method,
+            status_code: 200,
+            class_id: envelope.class_id,
+            debug_id: envelope.debug_id,
+            enqueued_at: meta.enqueued_at,
+            log_id: envelope.log_id
+          },
+          scope
+        );
+        return true;
+      }
       case "sync_repo_permissions": {
         const { org, repo, courseSlug, githubUsernames } = envelope.args as SyncRepoPermissionsArgs;
         let repoName = repo;
@@ -1554,6 +2190,7 @@ export async function processEnvelope(
         const { data: repository } = await adminSupabase
           .from("repositories")
           .select("is_github_ready, creation_error")
+          .eq("git_provider", "github")
           .eq("repository", `${org}/${repoName}`)
           .maybeSingle();
         if (!repository?.is_github_ready) {
@@ -1693,7 +2330,7 @@ export async function processEnvelope(
           await retireReplacedMessage(adminSupabase, meta.msg_id, scope, queueName);
           return false;
         }
-        await github.syncRepoPermissions(org, repoName, courseSlug, githubUsernames, scope);
+        await getGitProvider().syncRepoPermissions(org, repoName, courseSlug, githubUsernames, scope);
         recordMetric(
           adminSupabase,
           {
@@ -1780,8 +2417,16 @@ export async function processEnvelope(
           throw new Error(`Failed to update repository check run: ${updateError.message}`);
         }
 
-        // Trigger the workflow
-        await github.triggerWorkflow(repository, sha, "grade.yml", scope);
+        // Trigger the workflow, on Forgejo for a Forgejo repository: the bulk rerun page enqueues both.
+        const { data: repoRow, error: repoError } = await adminSupabase
+          .from("repositories")
+          .select("git_provider")
+          .eq("id", repository_id)
+          .single();
+        if (repoError) {
+          throw new Error(`Failed to load repository ${repository_id}: ${repoError.message}`);
+        }
+        await startGradingOn(repoRow.git_provider, repository, sha, scope);
 
         // Clear the rerun_queued_at flag on the repository after successful trigger
         const { error: clearError } = await adminSupabase
@@ -1862,7 +2507,7 @@ export async function processEnvelope(
           const { data: currentRepo, error: currentRepoError } = await adminSupabase
             .from("repositories")
             .select(
-              "synced_handout_sha, synced_repo_sha, desired_handout_sha, sync_data, assignments(latest_template_sha)"
+              "synced_handout_sha, synced_repo_sha, desired_handout_sha, sync_data, git_provider, assignments(latest_template_sha)"
             )
             .eq("id", repository_id)
             .maybeSingle();
@@ -1880,6 +2525,19 @@ export async function processEnvelope(
             });
             console.log(
               `Dropping sync_repo_to_handout for deleted repository ${repository_id} (${repository_full_name})`
+            );
+            return true;
+          }
+          // Handout sync only speaks GitHub, so a Forgejo repository would send every call below to
+          // GitHub under a name that exists only on Forgejo. queue_repository_syncs no longer queues
+          // these; this catches a message queued before that change, or by anything that bypasses it.
+          // Dropped without writing sync_data: the Repository Status page already shows Forgejo rows
+          // as unavailable, and a retry could never succeed.
+          if (currentRepo.git_provider === "forgejo") {
+            Sentry.captureMessage(
+              `Refusing sync_repo_to_handout for Forgejo repository ${repository_id} (${repository_full_name}): ` +
+                "handout sync isn't available for Forgejo repositories yet",
+              scope
             );
             return true;
           }
@@ -1956,13 +2614,14 @@ export async function processEnvelope(
               );
               return true;
             }
-            return await requeueWithDelay(
-              adminSupabase,
-              envelope,
-              computeBackoffSeconds(30, currentRetryCount),
-              scope,
-              queueName
-            );
+            const backoffSeconds = computeBackoffSeconds(30, currentRetryCount);
+            // On handout_sync the claim-checked requeue also archives the original, so there is
+            // nothing left for the caller to ack: false, or it would try to archive it again.
+            if (handoutClaimFor(queueName, meta)) {
+              await requeueAndArchive(adminSupabase, envelope, backoffSeconds, scope, queueName, meta);
+              return false;
+            }
+            return await requeueWithDelay(adminSupabase, envelope, backoffSeconds, scope, queueName);
           }
           if (direction === "stale") {
             Sentry.addBreadcrumb({
@@ -2096,7 +2755,9 @@ export async function processEnvelope(
            *
            * Returns true when the message itself is done, because a requeued copy is a new
            * message -- and false when a requeue was needed but its send failed, which leaves
-           * the original unarchived so pgmq redelivers it rather than losing the work.
+           * the original unarchived so pgmq redelivers it rather than losing the work. On
+           * handout_sync a requeue is claim-checked and archives the original itself, so it
+           * returns false there too.
            * `retry_count` bounds the requeues at the same 5 the circuit breaker uses, and
            * pgmq's read_ct bounds it again if this path is ever reached without requeueing.
            */
@@ -2158,6 +2819,14 @@ export async function processEnvelope(
             // archiving the only copy of a job whose replacement never went loses the revision
             // outright -- the row stays on the competing job's state with nothing scheduled to
             // fix it. Unarchived, pgmq redelivers after the visibility timeout.
+            //
+            // On handout_sync the claim-checked requeue archives the original itself, in the same
+            // transaction as the send, so this returns false there: true would have the worker
+            // ack a message that is already gone.
+            if (handoutClaimFor(queueName, meta)) {
+              await requeueAndArchive(adminSupabase, envelope, 30, scope, queueName, meta);
+              return false;
+            }
             return await requeueWithDelay(adminSupabase, envelope, 30, scope, queueName);
           };
 
@@ -2207,7 +2876,8 @@ export async function processEnvelope(
               repository_full_name,
               "main",
               upstream_repo_full_name ?? null,
-              scope
+              scope,
+              meta.signal
             );
             if (merge.kind === "synced" || merge.kind === "already_up_to_date") {
               const applied = await applyRepositoryUpdate(
@@ -2276,7 +2946,7 @@ export async function processEnvelope(
           }
 
           // Use the shared sync helper
-          const result = await syncRepositoryToHandout({
+          const syncParams = {
             repositoryFullName: repository_full_name,
             templateRepo: template_repo,
             fromSha: currentSyncedHandoutSha,
@@ -2290,8 +2960,20 @@ export async function processEnvelope(
             // changed on the new side since the merge base, so a file the rewrite DROPPED, or a
             // change it reverted, is invisible and the sync finds nothing to do. Tree-to-tree
             // is the only diff that describes the state the repository now has to be in.
-            diffStrategy: direction === "rewritten" ? "rewritten" : "descendant"
-          });
+            diffStrategy: direction === "rewritten" ? ("rewritten" as const) : ("descendant" as const)
+          };
+          // The queue decides the engine (docs/operations/handout-sync-worker.md): the git worker reads
+          // `handout_sync`, and every other queue keeps the REST path. Same `SyncResult` either way.
+          const result =
+            handoutSyncEngineFor(meta.queue_name) === "git"
+              ? await syncRepositoryToHandoutGit({
+                  ...syncParams,
+                  repositoryId: repository_id,
+                  retryCount: envelope.retry_count ?? 0,
+                  jobId: String(meta.msg_id),
+                  signal: meta.signal
+                })
+              : await syncRepositoryToHandout(syncParams);
 
           if (!result.success) {
             // A TERMINAL failure is about this one repository and fails the same way on every
@@ -2363,6 +3045,37 @@ export async function processEnvelope(
                 level: "warning"
               });
               return true;
+            }
+            // A git failure about this job alone (a deadline, a full disk, a lost lease): nothing
+            // here says GitHub is unhealthy, so it must not reach the generic path below, whose
+            // requeue opens the `<org>:sync_repo_to_handout` circuit and pauses handout delivery
+            // for the whole org over one slow repository. Record why on the row, guarded like
+            // every other write and keeping this message's marker, and return false WITHOUT
+            // archiving or requeueing: the message comes back after its visibility timeout, and
+            // the handout-sync worker's read cap dead-letters one that keeps failing. Only the git
+            // path sets redeliver_kind.
+            if (result.redeliver_kind) {
+              scope.setTag("sync_redeliver_kind", result.redeliver_kind);
+              const applied = await applyRepositoryUpdate(
+                {
+                  sync_data: {
+                    ...carriedPr,
+                    last_sync_attempt: new Date().toISOString(),
+                    last_sync_error: result.error ?? result.redeliver_kind,
+                    status: "error",
+                    error_kind: result.redeliver_kind,
+                    msg_id: meta.msg_id,
+                    from_sha,
+                    to_sha
+                  }
+                },
+                { requireOwnMarker: true }
+              );
+              if (!applied) return await retireStaleSync();
+              console.warn(
+                `[sync] ${repository_full_name}: ${result.redeliver_kind}; leaving msg_id=${meta.msg_id} for redelivery`
+              );
+              return false;
             }
             throw new Error(result.error || "Sync failed");
           }
@@ -2567,7 +3280,7 @@ export async function processEnvelope(
           // Repos: single (UI), explicit batch (bulk enqueue), or all ready for assignment (legacy)
           const query = adminSupabase
             .from("repositories")
-            .select("id, repository, assignment_id, class_id")
+            .select("id, repository, assignment_id, class_id, git_provider")
             .eq("assignment_id", assignment_id)
             .eq("is_github_ready", true);
           if (singleRepoId != null) {
@@ -2578,15 +3291,25 @@ export async function processEnvelope(
           const { data: reposData, error: reposError } = await query;
 
           if (reposError) throw reposError;
-          repos = reposData ?? [];
+          const fetchedRepos = reposData ?? [];
+          repos = fetchedRepos.filter((r) => r.git_provider === "github");
+          const skippedNonGitHubCount = fetchedRepos.length - repos.length;
+          if (skippedNonGitHubCount > 0) {
+            Sentry.addBreadcrumb({
+              message: `Skipped ${skippedNonGitHubCount} non-GitHub repository(ies) in fetch_repo_analytics`,
+              level: "info"
+            });
+          }
           if (repos.length === 0) {
             Sentry.addBreadcrumb({ message: "No repositories found for assignment", level: "info" });
             // Single-repo UI refresh sets repository_analytics_fetch_status to "fetching" in
             // enqueue_repo_analytics_fetch; reconcile if the repo is missing from the worker query
-            // (e.g. not GitHub-ready), so the row does not stay stuck in "fetching".
+            // (e.g. not GitHub-ready or non-GitHub), so the row does not stay stuck in "fetching".
             if (singleRepoId != null) {
               const errMessage =
-                "No GitHub-ready repository matched this request (repository may not be GitHub-ready yet).";
+                skippedNonGitHubCount > 0
+                  ? "Repository analytics are only collected from GitHub."
+                  : "No GitHub-ready repository matched this request (repository may not be GitHub-ready yet).";
               const { error: reconcileErr } = await adminSupabase.from("repository_analytics_fetch_status").upsert(
                 {
                   assignment_id,
@@ -3312,6 +4035,49 @@ export async function processEnvelope(
     const errorId = Sentry.captureException(error, scope);
     console.log(`Recorded error with ID: ${errorId}`);
 
+    // Record failed setup attempts without a claim-release gap:
+    //  - If this error is terminal (going straight to DLQ below), do NOT call attempt_failed first;
+    //    pass setupDlqFence into sendToDeadLetterQueue so failures, error, terminal `failed` state,
+    //    and claim release happen in ONE fenced update.
+    //  - Otherwise record attempt_failed fenced by this execution's claimToken (when acquired) and
+    //    generation; if this failed before acquiring the claim, claimToken is null so the SQL guard
+    //    leaves any other live runner's claim intact.
+    const setupTarget = assignmentRepoSetupTarget(envelope);
+    const willDeadLetterSetup =
+      !!setupTarget &&
+      (error instanceof TerminalSyncError ||
+        error instanceof NonRetryableGitHubError ||
+        (envelope.retry_count ?? 0) >= 5);
+    const setupDlqFence = setupTarget
+      ? {
+          claimToken: setupClaimToken,
+          expectedGeneration: setupTarget.generation ?? null,
+          incrementFailures: willDeadLetterSetup
+        }
+      : undefined;
+    if (setupTarget && !willDeadLetterSetup) {
+      const failOutcome = await recordAssignmentRepoSetupEvent(
+        adminSupabase,
+        {
+          assignmentId: setupTarget.assignmentId,
+          kind: setupTarget.kind,
+          event: "attempt_failed",
+          error,
+          claimToken: setupClaimToken,
+          expectedGeneration: setupTarget.generation
+        },
+        scope
+      );
+      if (failOutcome === "error" && setupClaimToken) {
+        await releaseAssignmentRepoSetupClaim(
+          adminSupabase,
+          { assignmentId: setupTarget.assignmentId, kind: setupTarget.kind, claimToken: setupClaimToken },
+          scope
+        );
+      }
+      setupClaimToken = null;
+    }
+
     // Extract org for error tracking and circuit breaker logic
     const org = ((): string | undefined => {
       if (envelope.method === "create_repo") return (envelope.args as CreateRepoArgs).org;
@@ -3328,6 +4094,8 @@ export async function processEnvelope(
         return repo.split("/")[0];
       }
       if (envelope.method === "fetch_repo_analytics") return (envelope.args as FetchRepoAnalyticsArgs).org;
+      if (envelope.method === "setup_handout_repo" || envelope.method === "setup_solution_repo")
+        return (envelope.args as SetupAssignmentRepoArgs).org;
       return undefined;
     })();
 
@@ -3375,10 +4143,16 @@ export async function processEnvelope(
           },
           scope
         );
-        const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
-        if (dlqSuccess) {
-          await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-        } else {
+        const dlqOutcome = await deadLetterAndArchive(
+          adminSupabase,
+          envelope,
+          meta,
+          error,
+          scope,
+          queueName,
+          setupDlqFence
+        );
+        if (dlqOutcome === "failed") {
           console.error(`Failed to send terminal sync message ${meta.msg_id} to DLQ, leaving unarchived`);
           Sentry.captureMessage(`Terminal sync message ${meta.msg_id} not archived due to DLQ failure`, {
             level: "error"
@@ -3429,7 +4203,13 @@ export async function processEnvelope(
         // redelivery is the only thing that gets us another attempt.
         let parked = true;
         try {
-          if (error instanceof RepositoryUnreadableError) {
+          if (setupTarget) {
+            // A staff repository has no public.repositories row: its state lives on
+            // public.assignment_repo_setup, which sendToDeadLetterQueue marks failed below. Falling
+            // through would try to park a student repository row by the staff repo's name, match
+            // nothing, and (for RepositoryMissingError) hold the message unarchived forever.
+            scope.setTag("assignment_repo_setup", setupTarget.kind);
+          } else if (error instanceof RepositoryUnreadableError) {
             // Terminal for this job, but it says nothing about the row: the repo may be alive and
             // simply not granted to this installation. Recording a creation_error here would put a
             // failure in front of an instructor for a repo that is fine, and the cause is on our
@@ -3449,6 +4229,7 @@ export async function processEnvelope(
               .from("repositories")
               .update(repoUpdate)
               .eq("class_id", envelope.class_id)
+              .eq("git_provider", "github")
               .eq("repository", `${eo}/${ern}`)
               .select("id");
             if (e) throw e;
@@ -3457,12 +4238,13 @@ export async function processEnvelope(
           } else if (error instanceof RepositoryMissingError) {
             // sync_repo_permissions envelopes carry no repo_id (enqueue_github_sync_repo_permissions
             // takes org + repo, not a row id), so match on the full name the error actually
-            // confirmed missing. Not scoped by class_id: `repository` carries a UNIQUE index
-            // (unique_repo_name), so this touches at most one row, and the envelope's class_id is
-            // absent on some paths.
+            // confirmed missing. Not scoped by class_id: `(git_provider, repository)` is unique
+            // and this filters on GitHub, so it touches at most one row, and the envelope's class_id
+            // is absent on some paths.
             const { data: rows, error: e } = await adminSupabase
               .from("repositories")
               .update(repoUpdate)
+              .eq("git_provider", "github")
               .eq("repository", error.fullName)
               .select("id");
             if (e) throw e;
@@ -3503,10 +4285,16 @@ export async function processEnvelope(
           },
           scope
         );
-        const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
-        if (dlqSuccess) {
-          await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-        } else {
+        const dlqOutcome = await deadLetterAndArchive(
+          adminSupabase,
+          envelope,
+          meta,
+          error,
+          scope,
+          queueName,
+          setupDlqFence
+        );
+        if (dlqOutcome === "failed") {
           console.error(`Failed to send non-retryable message ${meta.msg_id} to DLQ, leaving unarchived`);
           Sentry.captureMessage(`Non-retryable message ${meta.msg_id} not archived due to DLQ failure`, {
             level: "error"
@@ -3564,8 +4352,10 @@ export async function processEnvelope(
             if (tripCount) {
               Sentry.addBreadcrumb({ message: `Circuit trip #${tripCount} for ${org} (${type})`, level: "warning" });
               scope.setTag("circuit_trip_count", String(tripCount));
-              if (tripCount >= 5) {
-                Sentry.captureMessage(`Elevated circuit to 24h for ${org} after ${tripCount} trips`, {
+              // A third trip within the 24h decay window usually means a 24h window, but not always: an
+              // error_threshold trip counts too and keeps its 8h window. The RPC returns only the count.
+              if (tripCount >= 3) {
+                Sentry.captureMessage(`Repeated circuit trips for ${org} (trip count ${tripCount})`, {
                   level: "error"
                 });
               }
@@ -3578,10 +4368,16 @@ export async function processEnvelope(
         // Check retry count - if >= 5, send to DLQ instead of requeuing
         const currentRetryCount = envelope.retry_count ?? 0;
         if (currentRetryCount >= 5) {
-          const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
-          if (dlqSuccess) {
-            await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-          } else {
+          const dlqOutcome = await deadLetterAndArchive(
+            adminSupabase,
+            envelope,
+            meta,
+            error,
+            scope,
+            queueName,
+            setupDlqFence
+          );
+          if (dlqOutcome === "failed") {
             console.error(`Failed to send message ${meta.msg_id} to DLQ, leaving unarchived`);
             scope.setContext("dlq_archive_skipped", {
               msg_id: meta.msg_id,
@@ -3603,10 +4399,8 @@ export async function processEnvelope(
           // Archived only if the replacement really went: see requeueWithDelay. An
           // unarchived original redelivers after the visibility timeout, which is the
           // safe outcome; archiving one that was never replaced loses the job.
-          if (await requeueWithDelay(adminSupabase, envelope, 28800, scope, queueName)) {
-            // 8 hours
-            await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-          }
+          // 8 hours
+          await requeueAndArchive(adminSupabase, envelope, 28800, scope, queueName, meta);
           return false;
         }
 
@@ -3614,9 +4408,7 @@ export async function processEnvelope(
         // Archived only if the replacement really went: see requeueWithDelay. An
         // unarchived original redelivers after the visibility timeout, which is the
         // safe outcome; archiving one that was never replaced loses the job.
-        if (await requeueWithDelay(adminSupabase, envelope, delay, scope, queueName)) {
-          await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-        }
+        await requeueAndArchive(adminSupabase, envelope, delay, scope, queueName, meta);
         return false;
       }
 
@@ -3653,10 +4445,16 @@ export async function processEnvelope(
         // Check retry count - if >= 5, send to DLQ instead of requeuing
         const currentRetryCount = envelope.retry_count ?? 0;
         if (currentRetryCount >= 5) {
-          const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
-          if (dlqSuccess) {
-            await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-          } else {
+          const dlqOutcome = await deadLetterAndArchive(
+            adminSupabase,
+            envelope,
+            meta,
+            error,
+            scope,
+            queueName,
+            setupDlqFence
+          );
+          if (dlqOutcome === "failed") {
             console.error(`Failed to send message ${meta.msg_id} to DLQ, leaving unarchived`);
             scope.setContext("dlq_archive_skipped", {
               msg_id: meta.msg_id,
@@ -3676,10 +4474,8 @@ export async function processEnvelope(
           // Archived only if the replacement really went: see requeueWithDelay. An
           // unarchived original redelivers after the visibility timeout, which is the
           // safe outcome; archiving one that was never replaced loses the job.
-          if (await requeueWithDelay(adminSupabase, envelope, 28800, scope, queueName)) {
-            // 8 hours
-            await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-          }
+          // 8 hours
+          await requeueAndArchive(adminSupabase, envelope, 28800, scope, queueName, meta);
           return false;
         }
 
@@ -3687,10 +4483,8 @@ export async function processEnvelope(
         // Archived only if the replacement really went: see requeueWithDelay. An
         // unarchived original redelivers after the visibility timeout, which is the
         // safe outcome; archiving one that was never replaced loses the job.
-        if (await requeueWithDelay(adminSupabase, envelope, 30, scope, queueName)) {
-          // 30 seconds
-          await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-        }
+        // 30 seconds
+        await requeueAndArchive(adminSupabase, envelope, 30, scope, queueName, meta);
         return false;
       }
 
@@ -3717,10 +4511,16 @@ export async function processEnvelope(
       // Check retry count - if >= 5, send to DLQ instead of requeuing
       const currentRetryCount = envelope.retry_count ?? 0;
       if (currentRetryCount >= 5) {
-        const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope);
-        if (dlqSuccess) {
-          await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-        } else {
+        const dlqOutcome = await deadLetterAndArchive(
+          adminSupabase,
+          envelope,
+          meta,
+          error,
+          scope,
+          queueName,
+          setupDlqFence
+        );
+        if (dlqOutcome === "failed") {
           console.error(`Failed to send message ${meta.msg_id} to DLQ, leaving unarchived`);
           scope.setContext("dlq_archive_skipped", {
             msg_id: meta.msg_id,
@@ -3746,10 +4546,8 @@ export async function processEnvelope(
       // Archived only if the replacement really went: see requeueWithDelay. An
       // unarchived original redelivers after the visibility timeout, which is the
       // safe outcome; archiving one that was never replaced loses the job.
-      if (await requeueWithDelay(adminSupabase, envelope, 120, scope, queueName)) {
-        // 2 minutes
-        await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-      }
+      // 2 minutes
+      await requeueAndArchive(adminSupabase, envelope, 120, scope, queueName, meta);
       return false;
     } catch (e) {
       console.error("error", e);

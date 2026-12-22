@@ -1,12 +1,19 @@
 "use client";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 
 import { Checkbox } from "@/components/ui/checkbox";
 import { Field } from "@/components/ui/field";
+import { toaster } from "@/components/ui/toaster";
 import { useGradebookController, useLinkToAssignment } from "@/hooks/useGradebook";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
+import { getErrorMessage } from "@/lib/errorMessage";
+import { reportUnexpectedError } from "@/lib/studentFacingErrorMessages";
 import { GradebookColumnStudent } from "@/utils/supabase/DatabaseTypes";
 import { Box, Button, HStack, Heading, Input, Link, Separator, Text, VStack } from "@chakra-ui/react";
 import { useEffect } from "react";
 import { useForm } from "react-hook-form";
+
+const CONVERT_MISSING_TO_ZERO_NOTE = "Missing value converted to 0";
 
 export function OverrideScoreForm({
   studentGradebookColumn,
@@ -20,6 +27,7 @@ export function OverrideScoreForm({
   showWarning?: boolean;
 }) {
   const gradebookController = useGradebookController();
+  const errorRole = useStaffErrorRole();
   const linkToAssignment = useLinkToAssignment(
     studentGradebookColumn.gradebook_column_id,
     studentGradebookColumn.student_id
@@ -30,7 +38,7 @@ export function OverrideScoreForm({
     setFocus,
     handleSubmit,
     watch,
-    formState: { errors, isSubmitting }
+    formState: { errors, isSubmitting, dirtyFields }
   } = useForm<Partial<GradebookColumnStudent>>({
     defaultValues: {
       is_droppable: studentGradebookColumn.is_droppable,
@@ -38,7 +46,7 @@ export function OverrideScoreForm({
       is_missing: studentGradebookColumn.is_missing,
       score_override: studentGradebookColumn.score_override ?? undefined,
       score: studentGradebookColumn.score ?? undefined,
-      score_override_note: studentGradebookColumn.score_override_note ?? undefined
+      score_override_note: studentGradebookColumn.score_override_note ?? ""
     }
   });
 
@@ -46,6 +54,10 @@ export function OverrideScoreForm({
   const watchedValues = watch();
   const column = gradebookController.getGradebookColumn(studentGradebookColumn.gradebook_column_id);
   const renderer = gradebookController.getRendererForColumn(studentGradebookColumn.gradebook_column_id);
+  const hadExistingOverride =
+    studentGradebookColumn.score_override !== null && studentGradebookColumn.score_override !== undefined;
+  const canResetOverride =
+    hadExistingOverride || studentGradebookColumn.score_override_note?.trim() === CONVERT_MISSING_TO_ZERO_NOTE;
 
   useEffect(() => {
     if (isAutoCalculated) {
@@ -54,6 +66,23 @@ export function OverrideScoreForm({
       setFocus("score");
     }
   }, [isAutoCalculated, setFocus]);
+
+  // Override, Update and Reset all save here. A refused save (42501, e.g. Manage gradebook was turned
+  // off for this TA's role) is expected, so it isn't sent to Sentry; the form stays open with the
+  // typed values.
+  const save = async (updates: Parameters<typeof gradebookController.updateGradebookColumnStudent>[1]) => {
+    try {
+      await gradebookController.updateGradebookColumnStudent(studentGradebookColumn.id, updates);
+      onSuccess?.();
+    } catch (e) {
+      reportUnexpectedError(
+        e,
+        { operation: "update_gradebook_column_student", gradebook_column_student_id: studentGradebookColumn.id },
+        { expected: ["42501"] }
+      );
+      toaster.error({ title: "Grade not saved", description: getErrorMessage(e, { role: errorRole }) });
+    }
+  };
 
   const onSubmit = async (values: Partial<GradebookColumnStudent>) => {
     // Normalize NaN values to null
@@ -67,8 +96,8 @@ export function OverrideScoreForm({
 
     const forceMissingOff =
       (hasActualScore || hasActualOverride) &&
-      !studentGradebookColumn.score &&
-      !studentGradebookColumn.score_override &&
+      studentGradebookColumn.score == null &&
+      studentGradebookColumn.score_override == null &&
       studentGradebookColumn.is_missing;
 
     // Build clean update payload that omits undefined keys
@@ -76,22 +105,65 @@ export function OverrideScoreForm({
 
     if (values.is_droppable !== undefined) updatePayload.is_droppable = values.is_droppable;
     if (values.is_excused !== undefined) updatePayload.is_excused = values.is_excused;
-    if (values.score_override_note !== undefined) updatePayload.score_override_note = values.score_override_note;
+
+    const effectiveMissing =
+      values.is_missing !== undefined ? (forceMissingOff ? false : values.is_missing) : undefined;
+    const effectiveScore =
+      values.score !== undefined ? (values.is_missing && !forceMissingOff ? null : normalizedScore) : undefined;
+
+    if (isAutoCalculated) {
+      const trimmedNote = typeof values.score_override_note === "string" ? values.score_override_note.trim() : "";
+      if (dirtyFields.score_override_note) {
+        updatePayload.score_override_note = trimmedNote.length > 0 ? trimmedNote : null;
+      } else if (!hasActualOverride) {
+        if (hadExistingOverride || trimmedNote === CONVERT_MISSING_TO_ZERO_NOTE) {
+          // Clearing an existing override (or saving with a stale Convert Missing to 0 note
+          // and no override) clears the note unless staff explicitly edited it.
+          updatePayload.score_override_note = null;
+        } else {
+          // Preserve a standalone staff note (e.g. on an excused cell with no score override).
+          updatePayload.score_override_note = trimmedNote.length > 0 ? trimmedNote : null;
+        }
+      } else if (
+        trimmedNote === CONVERT_MISSING_TO_ZERO_NOTE &&
+        (dirtyFields.score_override || normalizedOverride !== 0)
+      ) {
+        // Drop the auto-generated Convert Missing to 0 note when replacing the 0 override
+        // unless the staff member explicitly edited the note.
+        updatePayload.score_override_note = null;
+      } else {
+        updatePayload.score_override_note = trimmedNote.length > 0 ? trimmedNote : null;
+      }
+    } else {
+      // Manual columns have no override note input. Never wipe an existing custom staff note
+      // (e.g. written via CLI `gradebook cells set`). Only clear the auto-generated
+      // "Missing value converted to 0" note, or explicitly send `null` when no note was
+      // present so a concurrent "Convert Missing to 0" write cannot leave a stale note behind.
+      const existingNote = studentGradebookColumn.score_override_note?.trim() ?? "";
+      const hasCustomNote = existingNote.length > 0 && existingNote !== CONVERT_MISSING_TO_ZERO_NOTE;
+      if (
+        !hasCustomNote &&
+        (dirtyFields.score ||
+          effectiveMissing === true ||
+          !hasActualScore ||
+          (existingNote === CONVERT_MISSING_TO_ZERO_NOTE && effectiveScore !== 0))
+      ) {
+        updatePayload.score_override_note = null;
+      }
+    }
 
     // Only include score/score_override/is_missing when explicitly set
-    if (values.score !== undefined) {
-      updatePayload.score = values.is_missing && !forceMissingOff ? null : normalizedScore;
+    if (effectiveScore !== undefined) {
+      updatePayload.score = effectiveScore;
     }
     if (values.score_override !== undefined) {
       updatePayload.score_override = normalizedOverride;
     }
-    if (values.is_missing !== undefined) {
-      updatePayload.is_missing = forceMissingOff ? false : values.is_missing;
+    if (effectiveMissing !== undefined) {
+      updatePayload.is_missing = effectiveMissing;
     }
 
-    await gradebookController.updateGradebookColumnStudent(studentGradebookColumn.id, updatePayload);
-
-    if (onSuccess) onSuccess();
+    await save(updatePayload);
   };
 
   return (
@@ -101,16 +173,20 @@ export function OverrideScoreForm({
           <HStack gap={2} align="stretch">
             <Field label="Score" errorText={errors.score?.message?.toString()} flexGrow={1}>
               {/* step after register: default step=1 blocks decimals (issue #533) */}
-              <Input type="number" {...register("score", { valueAsNumber: true })} step="any" />
+              <ReportBlock>
+                <Input type="number" {...register("score", { valueAsNumber: true })} step="any" />
+              </ReportBlock>
             </Field>
             {renderer && (
               <Field label="New Score" flexGrow={0} flexShrink={1}>
-                {renderer({
-                  ...studentGradebookColumn,
-                  score:
-                    watchedValues.score === undefined || Number.isNaN(watchedValues.score) ? 0 : watchedValues.score,
-                  max_score: column?.max_score ?? 0
-                })}
+                <ReportBlock>
+                  {renderer({
+                    ...studentGradebookColumn,
+                    score:
+                      watchedValues.score === undefined || Number.isNaN(watchedValues.score) ? 0 : watchedValues.score,
+                    max_score: column?.max_score ?? 0
+                  })}
+                </ReportBlock>
               </Field>
             )}
           </HStack>
@@ -120,7 +196,7 @@ export function OverrideScoreForm({
             <HStack>
               <Separator flex="1" />
               <Heading size="sm" color="fg.warning">
-                Override score from {studentGradebookColumn.score ?? "N/A"}
+                Override score from <ReportBlock>{studentGradebookColumn.score ?? "N/A"}</ReportBlock>
               </Heading>
               <Separator flex="1" />
             </HStack>
@@ -141,27 +217,33 @@ export function OverrideScoreForm({
             </Text>
             <HStack gap={0}>
               <Field label="Score" errorText={errors.score_override?.message?.toString()} flex={1} minW="5em">
-                <Input
-                  type="number"
-                  {...register("score_override", { valueAsNumber: true })}
-                  step="any"
-                  placeholder={studentGradebookColumn.score?.toString()}
-                />
+                <ReportBlock>
+                  <Input
+                    type="number"
+                    {...register("score_override", { valueAsNumber: true })}
+                    step="any"
+                    placeholder={studentGradebookColumn.score?.toString()}
+                  />
+                </ReportBlock>
               </Field>
               {renderer && (
                 <Field label="New Score" flexGrow={0} flexShrink={1}>
-                  {renderer({
-                    ...studentGradebookColumn,
-                    score:
-                      watchedValues.score_override === undefined || Number.isNaN(watchedValues.score_override)
-                        ? (watchedValues.score ?? 0)
-                        : watchedValues.score_override,
-                    max_score: column?.max_score ?? 0
-                  })}
+                  <ReportBlock>
+                    {renderer({
+                      ...studentGradebookColumn,
+                      score:
+                        watchedValues.score_override === undefined || Number.isNaN(watchedValues.score_override)
+                          ? (watchedValues.score ?? 0)
+                          : watchedValues.score_override,
+                      max_score: column?.max_score ?? 0
+                    })}
+                  </ReportBlock>
                 </Field>
               )}
               <Field label="Note" errorText={errors.score_override_note?.message?.toString()} flexGrow={20}>
-                <Input type="text" {...register("score_override_note")} />
+                <ReportBlock>
+                  <Input type="text" {...register("score_override_note")} />
+                </ReportBlock>
               </Field>
             </HStack>
           </Box>
@@ -192,12 +274,10 @@ export function OverrideScoreForm({
               size="xs"
               colorPalette="orange"
               variant="surface"
-              onClick={async () => {
-                await gradebookController.updateGradebookColumnStudent(studentGradebookColumn.id, {
-                  score_override: null
-                });
-                if (onSuccess) onSuccess();
-              }}
+              disabled={isSubmitting || !canResetOverride}
+              onClick={() =>
+                save(canResetOverride ? { score_override: null, score_override_note: null } : { score_override: null })
+              }
             >
               Reset
             </Button>

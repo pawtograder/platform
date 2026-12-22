@@ -103,6 +103,7 @@ did_not_run() {
 }
 
 command -v helm >/dev/null 2>&1 || did_not_run "helm is not on PATH"
+"$CHART/scripts/build-deps.sh" --if-missing "$CHART" || did_not_run "could not fetch $CHART's subcharts"
 
 PROMTOOL_MODE=""
 RUNTIME=""
@@ -197,6 +198,11 @@ render_rules "$WORK/rendered-rules-extreme.yaml" \
   --set "monitoring.prometheusRules.queueDrainMessagesPerMinute=$EXTREME_FLOOR" || exit 1
 cp "$TESTS/promrules-unit-extreme.yaml" "$WORK/promrules-unit-extreme.yaml"
 
+# The assignment repo setup alerts live in the leader-only block of
+# pawtograder.workflowmetrics, which the base render above does not include.
+render_rules "$WORK/rendered-rules-leader.yaml" --set web.workflowMetricsLeader=true || exit 1
+cp "$TESTS/promrules-unit-repo-setup.yaml" "$WORK/promrules-unit-repo-setup.yaml"
+
 echo "promtool: $PROMTOOL_MODE${RUNTIME:+ via $RUNTIME $PROMETHEUS_IMAGE}"
 echo
 
@@ -204,7 +210,8 @@ echo
 # they drift, no series matches any selector, every "must not fire" expectation
 # passes for the wrong reason, and the only tests that would notice are the ones
 # that expect an alert. Checked directly rather than left to the reader.
-for f in rendered-rules.yaml promrules-unit.yaml rendered-rules-extreme.yaml promrules-unit-extreme.yaml; do
+for f in rendered-rules.yaml promrules-unit.yaml rendered-rules-extreme.yaml promrules-unit-extreme.yaml \
+  rendered-rules-leader.yaml promrules-unit-repo-setup.yaml; do
   if ! grep -q "namespace=\"$NS\"" "$WORK/$f"; then
     echo "FAIL [namespace agreement]: $f has no namespace=\"$NS\" selector —"
     echo "       the fixtures and the rendered rules have drifted apart and the"
@@ -259,6 +266,17 @@ fi
 # A vacuous control is worse than a failing one, because it is quiet. So the
 # controls do not run at all unless the unmutated suite is known good.
 # ---------------------------------------------------------------------------
+echo
+echo "== the assignment repo setup alerts must behave as documented =="
+if promtool_run test rules promrules-unit-repo-setup.yaml; then
+  cat "$LOG"
+  echo "ok   [assignment repo setup alert behaviour]"
+else
+  echo "FAIL [assignment repo setup alert behaviour]"
+  sed 's/^/       /' "$LOG"
+  FAILED=1
+fi
+
 if [ "$FAILED" -ne 0 ]; then
   echo
   echo "ABORTING before the negative controls."
@@ -351,8 +369,22 @@ assert_control "a floor no real drain can reach is caught by the healthy-release
 # becomes a permanent critical and gets silenced — taking the live queues with
 # it. This control also proves the exclusion scenario is not vacuous.
 assert_control "removing the dlq/low-priority exclusion is caught by the exclusion scenario" \
-  's/, queue!~"[.][*]_dlq|async_calls_low_priority"//g' \
+  's/, queue!~"[.][*]_dlq|async_calls_low_priority|handout_sync"//g' \
   "dlq and low-priority queues stay excluded from the age alert"
+
+# The handout_sync drain floor moved out of reach. Same mutation as the -600
+# control above, on the handout rule's own floor: the guard never matches, and
+# a healthy handout push to a large class pages again.
+assert_control "an unreachable handout_sync floor is caught by the handout release scenario" \
+  's/\* 60 < -0[.]5$/* 60 < -600/' \
+  "a 300-message handout release that drains does not page"
+
+# handout_sync dropped from the generic aging rule's exclusion. The generic rule
+# then pages for the same stuck message the handout rule pages for, on a 1200s
+# threshold that a single deadline-length job can reach on its own.
+assert_control "dropping the handout_sync exclusion is caught by the double-page scenario" \
+  's/|async_calls_low_priority|handout_sync"/|async_calls_low_priority"/g' \
+  "a stuck handout_sync message warns on the handout rule only"
 
 # The msg_id threshold, moved DOWN into the range ordinary traffic occupies.
 # 1e+5 is below the 137,603 the busiest prod sequence already holds, so the alert

@@ -5,6 +5,7 @@ import { CreateAttendeeCommandOutput, CreateMeetingCommandOutput } from "@aws-sd
 import { Endpoints } from "@octokit/types";
 import { SupabaseClient } from "@supabase/supabase-js";
 import type { FunctionInvokeOptions } from "@supabase/functions-js";
+import type { RerunGraderResult } from "@/lib/rerunAutograderToast";
 import * as Sentry from "@sentry/nextjs";
 
 /**
@@ -683,6 +684,19 @@ export async function repositoryListCommits(
   );
 }
 
+/**
+ * Open in Coder (#1095): creates the student's Coder user and workspace if they're missing, starts a
+ * stopped workspace, and returns its state. Send the browser to `redirect_url`.
+ */
+export async function workspaceOpen(params: FunctionTypes.WorkspaceOpenRequest, supabase: SupabaseClient<Database>) {
+  return await invokeEdgeFunction<FunctionTypes.WorkspaceOpenResponse>(supabase, "workspace-open", { body: params });
+}
+
+/** The student's workspace state for the progress card, including the failing step. Changes nothing. */
+export async function workspaceStatus(params: FunctionTypes.WorkspaceOpenRequest, supabase: SupabaseClient<Database>) {
+  return await invokeEdgeFunction<FunctionTypes.WorkspaceOpenResponse>(supabase, "workspace-status", { body: params });
+}
+
 export async function rerunGrader(
   params: FunctionTypes.AutograderRerunGraderRequest,
   supabase: SupabaseClient<Database>
@@ -704,14 +718,7 @@ export async function rerunGrader(
     });
   }
 
-  return data as {
-    enqueued_count: number;
-    failed_count: number;
-    skipped_count: number;
-    failed_submissions: unknown[];
-    skipped_submissions: unknown[];
-    total_requested: number;
-  };
+  return data as RerunGraderResult;
 }
 export async function triggerWorkflow(
   params: FunctionTypes.AutograderTriggerGradingWorkflowRequest,
@@ -796,6 +803,50 @@ export async function invitationCreate(
 export async function userFetchAzureProfile(params: { accessToken: string }, supabase: SupabaseClient<Database>) {
   await invokeEdgeFunction(supabase, "user-fetch-azure-profile", { body: params });
 }
+// ─── CBTF check-in desk (docs/cbtf-proctoring) ───────────────────────────────
+// Responses carry the student's photo, NUID, email and accommodations. Keep them in component
+// state only: never in React Query's persisted cache, storage, logs, or telemetry.
+
+/**
+ * Look up the student who tapped a card (or was typed in) and their PrairieTest reservations at the
+ * center. Send the card serial only here, and drop it once this resolves.
+ */
+export async function proctorLookupStudent(
+  params: FunctionTypes.ProctorLookupStudentRequest,
+  supabase: SupabaseClient<Database>
+) {
+  return await invokeEdgeFunction<FunctionTypes.ProctorLookupStudentResponse>(supabase, "proctor-lookup-student", {
+    body: params
+  });
+}
+
+/** Check a verified student in to PrairieTest. Reuse `client_request_id` when retrying the same confirm. */
+export async function proctorCheckIn(params: FunctionTypes.ProctorCheckInRequest, supabase: SupabaseClient<Database>) {
+  return await invokeEdgeFunction<FunctionTypes.ProctorCheckInResponse>(supabase, "proctor-check-in", {
+    body: params
+  });
+}
+
+/** Undo a check-in before the student starts the exam. */
+export async function proctorUndoCheckIn(
+  params: FunctionTypes.ProctorUndoCheckInRequest,
+  supabase: SupabaseClient<Database>
+) {
+  return await invokeEdgeFunction<FunctionTypes.ProctorUndoCheckInResponse>(supabase, "proctor-undo-check-in", {
+    body: params
+  });
+}
+
+/** Find a Pawtograder user by exact email or NUID to add as testing center staff (center admin+). */
+export async function proctorStaffLookup(
+  params: FunctionTypes.ProctorStaffLookupRequest,
+  supabase: SupabaseClient<Database>
+) {
+  return await invokeEdgeFunction<FunctionTypes.ProctorStaffLookupResponse>(supabase, "proctor-staff-lookup", {
+    body: params
+  });
+}
+
 /**
  * Reconcile the signed-in user's GitHub org/team membership and repositories.
  *

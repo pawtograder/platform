@@ -2,6 +2,7 @@ import { Database } from "@/supabase/functions/_shared/SupabaseTypes";
 import { RealtimeChannel, SupabaseClient } from "@supabase/supabase-js";
 import { REALTIME_SUBSCRIBE_STATES } from "@supabase/realtime-js";
 import * as Sentry from "@sentry/nextjs";
+import { bugReportIngest } from "@/lib/bugReport/ingestGate";
 
 type DatabaseTableTypes = Database["public"]["Tables"];
 type TablesThatHaveAnIDField = {
@@ -35,23 +36,16 @@ type ManagedChannel = {
   isReconnecting: boolean;
   leaseTimer: ReturnType<typeof setInterval> | null;
   leaseRegistered: boolean;
+  leaseExpiresAt: number;
 };
+
+// Conservatively under the 150s server lease TTL so expired/missed refreshes are treated as unleased.
+const CHANNEL_LEASE_TTL_MS = 140_000;
 
 type ClassesRow = Database["public"]["Tables"]["classes"]["Row"];
 
-/** postgres_changes UPDATE payload — may include only changed columns, not the full row. */
+/** classes_update broadcast payload `data` — the full updated row. */
 export type ClassesRealtimeUpdate = Partial<ClassesRow> & { id: number };
-
-type ClassesUpdateSubscription = {
-  callback: (updatedCourse: ClassesRealtimeUpdate) => void;
-};
-
-type ManagedPostgresChannel = {
-  channel: RealtimeChannel;
-  subscriptions: ClassesUpdateSubscription[];
-  topic: string;
-  client: SupabaseClient<Database>;
-};
 
 /**
  * Singleton that manages Supabase realtime channel subscriptions and routes messages
@@ -61,11 +55,13 @@ type ManagedPostgresChannel = {
 export class RealtimeChannelManager {
   private static _instance: RealtimeChannelManager | null = null;
   private _channels: Map<string, ManagedChannel> = new Map();
-  private _postgresChannels: Map<string, ManagedPostgresChannel> = new Map();
   private _client: SupabaseClient<Database> | null = null;
   // Prevent duplicate channel creation for the same topic when multiple callers subscribe concurrently
   private _pendingChannelCreates: Map<string, Promise<void>> = new Map();
-  private _pendingPostgresChannelCreates: Map<string, Promise<void>> = new Map();
+  // Waiters resolving when a topic's realtime lease becomes active (or fails/tears down)
+  private _leaseReadyListeners: Map<string, Set<(ready: boolean) => void>> = new Map();
+  // Persistent listeners notified whenever a topic's realtime lease is registered or refreshed
+  private _leaseActivatedSubscribers: Map<string, Set<() => void>> = new Map();
   // Unique id for this browser/client instance to distinguish multiple tabs
   private _clientInstanceId: string =
     typeof crypto !== "undefined" && (crypto as Crypto).randomUUID
@@ -113,7 +109,8 @@ export class RealtimeChannelManager {
    * Register a lease for an active channel in the DB so server can avoid sending to empty channels.
    * Uses RPC helper functions added via migrations. Failures are logged and ignored.
    */
-  private async _registerLease(managed: ManagedChannel) {
+  private async _registerLease(managed: ManagedChannel, expectedChannel?: RealtimeChannel) {
+    const channelRef = expectedChannel ?? managed.channel;
     try {
       // Refresh auth user and ensure logged in
       const { data, error } = await managed.client.auth.getUser();
@@ -121,34 +118,180 @@ export class RealtimeChannelManager {
         this._breadcrumb("lease", "register_skipped_no_user", { topic: managed.topic }, "warning");
         return;
       }
-      await managed.client.rpc("register_realtime_subscription", {
+      const rpcResult = await managed.client.rpc("register_realtime_subscription", {
         p_channel: managed.topic,
         p_client_id: this._clientInstanceId
       });
+      if (rpcResult?.error) {
+        this._breadcrumb(
+          "lease",
+          "register_error",
+          { topic: managed.topic, message: rpcResult.error.message },
+          "warning"
+        );
+        return;
+      }
+      // Only mark lease active if this exact channel is still the live, joined channel for the topic.
+      if (
+        this._channels.get(managed.topic) !== managed ||
+        managed.channel !== channelRef ||
+        channelRef.state !== "joined"
+      ) {
+        return;
+      }
       managed.leaseRegistered = true;
+      managed.leaseExpiresAt = Date.now() + CHANNEL_LEASE_TTL_MS;
+      this._notifyLeaseWaiters(managed.topic, true);
       this._breadcrumb("lease", "registered", { topic: managed.topic });
     } catch (err) {
       this._breadcrumb("lease", "register_error", { topic: managed.topic, message: String(err) }, "warning");
     }
   }
 
+  private _notifyLeaseWaiters(topic: string, ready: boolean) {
+    const waiters = this._leaseReadyListeners.get(topic);
+    if (waiters) {
+      this._leaseReadyListeners.delete(topic);
+      for (const resolve of waiters) {
+        resolve(ready);
+      }
+    }
+    if (ready) {
+      const subscribers = this._leaseActivatedSubscribers.get(topic);
+      if (subscribers) {
+        for (const callback of subscribers) {
+          callback();
+        }
+      }
+    }
+  }
+
+  /**
+   * Subscribe to lease activations (registration or successful renewal) for `topic`.
+   * Returns an unsubscribe function.
+   */
+  subscribeToChannelLease(topic: string, callback: () => void): () => void {
+    let set = this._leaseActivatedSubscribers.get(topic);
+    if (!set) {
+      set = new Set();
+      this._leaseActivatedSubscribers.set(topic, set);
+    }
+    set.add(callback);
+    return () => {
+      const current = this._leaseActivatedSubscribers.get(topic);
+      current?.delete(callback);
+      if (current && current.size === 0) {
+        this._leaseActivatedSubscribers.delete(topic);
+      }
+    };
+  }
+
+  isChannelLeased(topic: string): boolean {
+    const managed = this._channels.get(topic);
+    return Boolean(
+      managed?.leaseRegistered && managed.channel.state === "joined" && Date.now() < managed.leaseExpiresAt
+    );
+  }
+
+  /**
+   * Resolves `true` once the channel for `topic` is subscribed and its server lease is registered
+   * (and unexpired), or `false` if the channel closes/errors or the timeout elapses first.
+   */
+  waitForChannelLease(topic: string, timeoutMs = 10_000): Promise<boolean> {
+    if (this.isChannelLeased(topic)) {
+      return Promise.resolve(true);
+    }
+    const managed = this._channels.get(topic);
+    if (!managed) {
+      return Promise.resolve(false);
+    }
+    // If the channel is already joined but its lease has expired (e.g. a refresh RPC failed or a
+    // background tab delayed the interval), proactively renew the lease now.
+    const shouldRenewNow = managed.channel.state === "joined" && Date.now() >= managed.leaseExpiresAt;
+    const promise = new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (ready: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const set = this._leaseReadyListeners.get(topic);
+        set?.delete(done);
+        if (set && set.size === 0) {
+          this._leaseReadyListeners.delete(topic);
+        }
+        resolve(ready);
+      };
+      const timer = setTimeout(() => done(false), timeoutMs);
+      let set = this._leaseReadyListeners.get(topic);
+      if (!set) {
+        set = new Set();
+        this._leaseReadyListeners.set(topic, set);
+      }
+      set.add(done);
+    });
+    if (shouldRenewNow) {
+      void this._registerLease(managed, managed.channel);
+    }
+    return promise;
+  }
+
   /** Refresh the lease periodically while subscribed */
+  /** Stop refreshing the lease for a channel that is no longer live. */
+  private _stopLeaseRefresh(managed: ManagedChannel) {
+    if (managed.leaseTimer) {
+      clearInterval(managed.leaseTimer);
+      managed.leaseTimer = null;
+    }
+    managed.leaseRegistered = false;
+    managed.leaseExpiresAt = 0;
+    this._notifyLeaseWaiters(managed.topic, false);
+  }
+
   private _startLeaseRefresh(managed: ManagedChannel) {
     if (managed.leaseTimer) {
       clearInterval(managed.leaseTimer);
       managed.leaseTimer = null;
     }
+    const channelRef = managed.channel;
     managed.leaseTimer = setInterval(async () => {
       try {
-        await managed.client.rpc("refresh_realtime_subscription", {
+        const rpcResult = await managed.client.rpc("refresh_realtime_subscription", {
           p_channel: managed.topic,
           p_client_id: this._clientInstanceId
         });
+        if (rpcResult?.error) {
+          this._breadcrumb(
+            "lease",
+            "refresh_error",
+            { topic: managed.topic, message: rpcResult.error.message },
+            "warning"
+          );
+          return;
+        }
+        if (
+          this._channels.get(managed.topic) === managed &&
+          managed.channel === channelRef &&
+          channelRef.state === "joined"
+        ) {
+          managed.leaseRegistered = true;
+          managed.leaseExpiresAt = Date.now() + CHANNEL_LEASE_TTL_MS;
+          this._notifyLeaseWaiters(managed.topic, true);
+        }
         this._breadcrumb("lease", "refreshed", { topic: managed.topic }, "debug");
       } catch (err) {
         this._breadcrumb("lease", "refresh_error", { topic: managed.topic, message: String(err) }, "warning");
       }
     }, 120000); // refresh every 120s to reduce churn; server lease >= 150s
+  }
+
+  /** Registers the lease for a channel that just joined, then restarts its refresh if it is still the live channel. */
+  private _restoreLease(managed: ManagedChannel, channel: ManagedChannel["channel"], isJoined: () => boolean) {
+    void this._registerLease(managed, channel).then(() => {
+      // The channel may have been torn down, replaced, or timed out while the lease was being registered.
+      if (this._channels.get(managed.topic) === managed && managed.channel === channel && isJoined()) {
+        this._startLeaseRefresh(managed);
+      }
+    });
   }
 
   /** Stop refreshing lease and unregister */
@@ -164,6 +307,7 @@ export class RealtimeChannelManager {
         p_client_id: this._clientInstanceId
       });
       managed.leaseRegistered = false;
+      managed.leaseExpiresAt = 0;
       this._breadcrumb("lease", "unregistered", { topic: managed.topic });
     } catch (err) {
       this._breadcrumb("lease", "unregister_error", { topic: managed.topic, message: String(err) }, "warning");
@@ -419,7 +563,8 @@ export class RealtimeChannelManager {
             lastReconnectTime: 0,
             isReconnecting: false,
             leaseTimer: null,
-            leaseRegistered: false
+            leaseRegistered: false,
+            leaseExpiresAt: 0
           };
 
           // Set up broadcast message handler
@@ -438,20 +583,22 @@ export class RealtimeChannelManager {
           // Subscribe to the channel (this should only happen once per topic)
           channel.subscribe(async (status, err) => {
             this._handleSubscriptionStateEvent(topic, status, err, channel);
+            if (this._channels.get(topic) !== newManaged || newManaged.channel !== channel) {
+              return;
+            }
             if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
               // Register and start refreshing lease
-              await this._registerLease(newManaged);
-              this._startLeaseRefresh(newManaged);
+              await this._registerLease(newManaged, channel);
+              if (this._channels.get(topic) === newManaged && newManaged.channel === channel) {
+                this._startLeaseRefresh(newManaged);
+              }
             } else if (
               status === REALTIME_SUBSCRIBE_STATES.CLOSED ||
               status === REALTIME_SUBSCRIBE_STATES.CHANNEL_ERROR ||
               status === REALTIME_SUBSCRIBE_STATES.TIMED_OUT
             ) {
-              // Stop refreshing during error/closed states
-              if (newManaged.leaseTimer) {
-                clearInterval(newManaged.leaseTimer);
-                newManaged.leaseTimer = null;
-              }
+              // Stop refreshing and invalidate lease readiness during error/closed states
+              this._stopLeaseRefresh(newManaged);
             }
           });
 
@@ -503,6 +650,7 @@ export class RealtimeChannelManager {
       if (managedChannel.subscriptions.length === 0) {
         this._breadcrumb("channel", "teardown", { topic });
         // Stop and unregister lease before tearing down
+        this._notifyLeaseWaiters(topic, false);
         this._stopAndUnregisterLease(managedChannel);
         managedChannel.channel.unsubscribe();
         managedChannel.client.removeChannel(managedChannel.channel);
@@ -521,6 +669,10 @@ export class RealtimeChannelManager {
   private _routeMessage(topic: string, message: BroadcastMessage) {
     const managedChannel = this._channels.get(topic);
     if (!managedChannel) return;
+
+    // Bug reporter taint ingest (full-row broadcasts); null unless a recorder is running.
+    const ingest = bugReportIngest.sink;
+    if (ingest) ingest.broadcast(message);
 
     for (const subscription of managedChannel.subscriptions) {
       try {
@@ -771,15 +923,24 @@ export class RealtimeChannelManager {
         this._routeMessage(topic, message.payload as BroadcastMessage);
       });
 
-      // Update the managed channel reference before subscribing
+      // Update the managed channel reference before subscribing and invalidate any prior lease state
       managedChannel.channel = newChannel;
+      managedChannel.leaseRegistered = false;
+      managedChannel.leaseExpiresAt = 0;
 
       // Subscribe and wait for a definitive outcome
       await new Promise<void>((resolve, reject) => {
         let settled = false;
+        let joined = false;
         newChannel.subscribe((status, err) => {
           // Notify listeners of status changes
           this._handleReconnectionStateEvent(topic, status, err);
+          joined = status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED;
+          // A replacement channel has no lease and no refresh timer. A rejoin after TIMED_OUT stops the timer,
+          // so restore the lease on every SUBSCRIBED, not only the first one.
+          if (joined) {
+            this._restoreLease(managedChannel, newChannel, () => joined);
+          }
           if (settled) return;
           switch (status) {
             case REALTIME_SUBSCRIBE_STATES.SUBSCRIBED:
@@ -825,6 +986,7 @@ export class RealtimeChannelManager {
         break;
       case REALTIME_SUBSCRIBE_STATES.CHANNEL_ERROR:
         managedChannel.isReconnecting = false;
+        this._stopLeaseRefresh(managedChannel);
         this._breadcrumb("reconnect", "channel_error", { topic }, "warning");
 
         // Only retry if we haven't exceeded max attempts
@@ -837,6 +999,7 @@ export class RealtimeChannelManager {
       case REALTIME_SUBSCRIBE_STATES.TIMED_OUT:
         // Do not change flags or schedule retries here.
         // The backoff controller (_resubscribeToChannelWithBackoff) manages retry lifecycle.
+        this._stopLeaseRefresh(managedChannel);
         this._breadcrumb(
           "reconnect",
           status === REALTIME_SUBSCRIBE_STATES.CLOSED ? "closed" : "timed_out",
@@ -912,103 +1075,28 @@ export class RealtimeChannelManager {
 
   /**
    * Subscribe to UPDATE events on a single course row in `public.classes`.
-   * Multiple callers for the same courseId share one postgres_changes channel.
+   * A DB trigger broadcasts these on the students topic and the staff topic. Staff subscribe to
+   * the staff topic, so they don't join the students topic and receive its events too.
    */
   async subscribeToClassesUpdate(
     courseId: number,
     client: SupabaseClient<Database>,
-    callback: (updatedCourse: ClassesRealtimeUpdate) => void
+    callback: (updatedCourse: ClassesRealtimeUpdate) => void,
+    statusCallback: (channel: RealtimeChannel, status: REALTIME_SUBSCRIBE_STATES, err?: Error) => void,
+    isStaff: boolean
   ): Promise<() => void> {
-    const topic = `postgres:classes:${courseId}`;
-    this._breadcrumb("subscription", "subscribe_classes_update_called", { topic, courseId });
-
-    let managedChannel = this._postgresChannels.get(topic);
-    if (!managedChannel) {
-      const pending = this._pendingPostgresChannelCreates.get(topic);
-      if (pending) {
-        await pending;
-      } else {
-        const createPromise = (async () => {
-          await this._refreshSessionIfNeeded(client);
-          const channel = client.channel(topic);
-          this._breadcrumb("channel", "postgres_created", { topic });
-
-          const newManaged: ManagedPostgresChannel = {
-            channel,
-            subscriptions: [],
-            topic,
-            client
-          };
-
-          channel.on(
-            "postgres_changes",
-            { event: "UPDATE", schema: "public", table: "classes", filter: `id=eq.${courseId}` },
-            (payload) => {
-              const updated = payload.new as Partial<ClassesRow>;
-              if (typeof updated.id !== "number") {
-                return;
-              }
-              this._routeClassesUpdate(topic, updated as ClassesRealtimeUpdate);
-            }
-          );
-          channel.subscribe();
-
-          this._postgresChannels.set(topic, newManaged);
-        })().finally(() => {
-          this._pendingPostgresChannelCreates.delete(topic);
-        });
-
-        this._pendingPostgresChannelCreates.set(topic, createPromise);
-        await createPromise;
-      }
-
-      managedChannel = this._postgresChannels.get(topic)!;
-    }
-
-    const subscription: ClassesUpdateSubscription = { callback };
-    managedChannel.subscriptions.push(subscription);
-    this._breadcrumb("subscription", "classes_update_added", {
-      topic,
-      subscriptionCount: managedChannel.subscriptions.length
-    });
-
-    return () => {
-      this._breadcrumb("subscription", "classes_update_unsubscribe_called", {
-        topic,
-        remainingBefore: managedChannel.subscriptions.length
-      });
-
-      const index = managedChannel.subscriptions.indexOf(subscription);
-      if (index > -1) {
-        managedChannel.subscriptions.splice(index, 1);
-      }
-
-      if (managedChannel.subscriptions.length === 0) {
-        this._breadcrumb("channel", "postgres_teardown", { topic });
-        managedChannel.channel.unsubscribe();
-        managedChannel.client.removeChannel(managedChannel.channel);
-        this._postgresChannels.delete(topic);
-      }
-
-      this._breadcrumb("subscription", "classes_update_removed", {
-        topic,
-        remainingAfter: managedChannel.subscriptions.length
-      });
-    };
-  }
-
-  private _routeClassesUpdate(topic: string, updatedCourse: ClassesRealtimeUpdate) {
-    const managedChannel = this._postgresChannels.get(topic);
-    if (!managedChannel) return;
-
-    for (const subscription of managedChannel.subscriptions) {
-      try {
-        subscription.callback(updatedCourse);
-      } catch (error) {
-        console.error("Error routing classes update to subscription:", error);
-        this._breadcrumb("channel", "classes_update_route_error", { topic }, "error");
-      }
-    }
+    return this.subscribe(
+      `class:${courseId}:${isStaff ? "staff" : "students"}`,
+      client,
+      (message) => {
+        const raw = message as unknown as { type?: string; data?: Partial<ClassesRow> };
+        if (raw.type !== "classes_update" || typeof raw.data?.id !== "number") {
+          return;
+        }
+        callback(raw.data as ClassesRealtimeUpdate);
+      },
+      statusCallback
+    );
   }
 
   /**
@@ -1016,18 +1104,16 @@ export class RealtimeChannelManager {
    */
   cleanup() {
     this._breadcrumb("manager", "cleanup_called", {
-      channelCount: this._channels.size,
-      postgresChannelCount: this._postgresChannels.size
+      channelCount: this._channels.size
     });
     for (const managedChannel of this._channels.values()) {
       managedChannel.channel.unsubscribe();
       managedChannel.client.removeChannel(managedChannel.channel);
     }
     this._channels.clear();
-    for (const managedChannel of this._postgresChannels.values()) {
-      managedChannel.channel.unsubscribe();
-      managedChannel.client.removeChannel(managedChannel.channel);
+    for (const topic of Array.from(this._leaseReadyListeners.keys())) {
+      this._notifyLeaseWaiters(topic, false);
     }
-    this._postgresChannels.clear();
+    this._leaseActivatedSubscribers.clear();
   }
 }

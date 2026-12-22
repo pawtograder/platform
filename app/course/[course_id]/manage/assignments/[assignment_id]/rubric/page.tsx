@@ -69,10 +69,18 @@ const Editor = dynamic(() => import("@monaco-editor/react").then((mod) => mod.de
 
 // Import Monaco type separately for type checking
 import type { Monaco } from "@monaco-editor/react";
+import { accessibleMonacoTheme, registerAccessibleMonacoThemes } from "@/components/ui/monaco-a11y-theme";
 import { FaCheck } from "react-icons/fa6";
 import * as Sentry from "@sentry/nextjs";
 import * as YAML from "yaml";
 import { configureMonacoWorkers } from "@/lib/monacoWorkers";
+import { findIneffectivePartModes, isGroupAssignment, rubricPartModeLabel } from "@/lib/rubric/partModeWarnings";
+import {
+  getUserFacingErrorMessage,
+  isExpectedUserError,
+  reportUnexpectedError
+} from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 const REVIEW_ROUNDS_AVAILABLE: Array<NonNullable<HydratedRubric["review_round"]>> = [
   "self-review",
@@ -221,24 +229,6 @@ function resolveExistingRubricIdForRound(
   return fkId && fkId > 0 ? fkId : undefined;
 }
 
-async function syncAssignmentRubricFkIfNeeded(
-  assignment: Assignment,
-  reviewRound: NonNullable<HydratedRubric["review_round"]>,
-  savedRubricId: number
-) {
-  const fkColumn = assignmentRubricFkForRound(reviewRound);
-  if (!fkColumn || assignment[fkColumn] === savedRubricId) return;
-
-  const supabase = createClient();
-  const { error } = await supabase
-    .from("assignments")
-    .update({ [fkColumn]: savedRubricId })
-    .eq("id", assignment.id);
-  if (error) {
-    throw new Error(`Rubric saved but failed to link it to the assignment: ${error.message}`);
-  }
-}
-
 /**
  * Custom hook to get a fully hydrated rubric by review round
  */
@@ -316,6 +306,7 @@ function useAllHydratedRubrics(): HydratedRubric[] {
  * Displays the rubric editor interface with YAML editing, validation, and preview features.
  */
 export default function RubricPage() {
+  const errorRole = useStaffErrorRole();
   const assignmentController = useAssignmentController();
   const [ready, setReady] = useState(false);
   //Before showing the rubric page, force a refresh of all rubric data
@@ -335,7 +326,7 @@ export default function RubricPage() {
         Sentry.captureException(error);
         toaster.error({
           title: "Error refreshing rubric data",
-          description: "An unexpected error occurred while refreshing the rubric data. Please try again later."
+          description: getUserFacingErrorMessage(error, { role: errorRole })
         });
         return;
       }
@@ -346,7 +337,7 @@ export default function RubricPage() {
     return () => {
       cleanedUp = true;
     };
-  }, [assignmentController]);
+  }, [errorRole, assignmentController]);
   if (!ready)
     return (
       <Center height="100%" width="100%">
@@ -363,6 +354,7 @@ const MemoizedRubricSidebar = memo(RubricSidebar);
  * Provides a YAML editor with schema validation, a live rubric preview, and controls for switching between review rounds, loading demo templates, resetting, and saving. Manages rubric state, detects unsaved changes, and synchronizes rubric data with the backend, supporting creation, update, and deletion of rubric parts, criteria, and checks.
  */
 function InnerRubricPage() {
+  const errorRole = useStaffErrorRole();
   const assignmentController = useAssignmentController();
   const assignment_id = String(assignmentController.assignment?.id || "");
   const { colorMode } = useColorMode();
@@ -377,12 +369,6 @@ function InnerRubricPage() {
   const [activeReviewRound, setActiveReviewRound] = useState<NonNullable<HydratedRubric["review_round"]>>(
     REVIEW_ROUNDS_AVAILABLE[1] // Default to 'grading-review'
   );
-  // The round on screen now. A save reads it when it finishes, since the user may have switched
-  // rounds while it ran.
-  const currentRoundRef = useRef(activeReviewRound);
-  useLayoutEffect(() => {
-    currentRoundRef.current = activeReviewRound;
-  }, [activeReviewRound]);
   const [isLoadingCurrentRubric, setIsLoadingCurrentRubric] = useState<boolean>(true);
 
   const [value, setValue] = useState("");
@@ -453,9 +439,12 @@ function InnerRubricPage() {
   // we're on the grading-review tab, else the DB-derived rubric. Both editors
   // (GUI + YAML) feed `rubricForSidebar` so the comparison updates in real time
   // when points, scoring mode, cap, or part mode changes.
+  // On an individual assignment the sole submitter receives every assign-to-student part (as the
+  // score recompute does), so the breakdown sums them instead of taking the largest.
+  const assignmentIsGroup = isGroupAssignment(assignmentDetails?.group_config);
   const gradingRubricBreakdown = useMemo<RubricPointsBreakdown | undefined>(() => {
     if (activeReviewRound === "grading-review" && rubricForSidebar) {
-      return computeRubricPointsBreakdown(rubricForSidebar);
+      return computeRubricPointsBreakdown(rubricForSidebar, { isGroupAssignment: assignmentIsGroup });
     }
 
     if (!gradingRubricFromDb) {
@@ -482,7 +471,14 @@ function InnerRubricPage() {
       assignToStudentParts: [],
       assignToStudentUnbalanced: false
     };
-  }, [activeReviewRound, rubricForSidebar, gradingRubricFromDb, gradingRubricCriteria, gradingRubricChecks]);
+  }, [
+    activeReviewRound,
+    rubricForSidebar,
+    gradingRubricFromDb,
+    gradingRubricCriteria,
+    gradingRubricChecks,
+    assignmentIsGroup
+  ]);
 
   const gradingRubricPoints = gradingRubricBreakdown?.total;
 
@@ -497,6 +493,13 @@ function InnerRubricPage() {
     (isCapped
       ? Math.max(autograderPoints, gradingRubricPoints) <= assignmentMaxPoints
       : assignmentMaxPoints === autograderPoints + gradingRubricPoints);
+
+  // Group grading modes on an assignment that can't have groups. Computed from the live
+  // rubric so it tracks both the GUI and the source editor.
+  const ineffectivePartModes = useMemo(
+    () => findIneffectivePartModes(rubricForSidebar, assignmentDetails?.group_config),
+    [rubricForSidebar, assignmentDetails?.group_config]
+  );
 
   const allHydratedRubrics = useAllHydratedRubrics();
   const [unsavedStatusPerTab, setUnsavedStatusPerTab] = useState<Record<string, boolean>>(
@@ -585,6 +588,25 @@ function InnerRubricPage() {
       }
     >
   >({});
+  // For each round with unsaved changes: the id of the rubric the draft started from, or 0 if it
+  // started as a new rubric. activeRubric can't tell: when someone else creates this round's rubric,
+  // the effect below swaps it in while the draft text stays, so a save would overwrite theirs.
+  const draftBaseRubricIdRef = useRef<Record<string, number>>({});
+  // The round on screen now. A save reads it when it finishes, since the user may have switched
+  // rounds while it ran.
+  const currentRoundRef = useRef(activeReviewRound);
+  useLayoutEffect(() => {
+    currentRoundRef.current = activeReviewRound;
+  }, [activeReviewRound]);
+  useEffect(() => {
+    if (!activeReviewRound) return;
+    if (!hasUnsavedChanges) {
+      delete draftBaseRubricIdRef.current[activeReviewRound];
+    } else if (!(activeReviewRound in draftBaseRubricIdRef.current)) {
+      draftBaseRubricIdRef.current[activeReviewRound] = activeRubric && activeRubric.id > 0 ? activeRubric.id : 0;
+    }
+  }, [hasUnsavedChanges, activeReviewRound, activeRubric]);
+
   const rubric = useHydratedRubricByReviewRound(activeReviewRound);
   useEffect(() => {
     setActiveRubric(rubric);
@@ -798,6 +820,7 @@ function InnerRubricPage() {
   );
 
   function handleEditorWillMount(monaco: Monaco) {
+    registerAccessibleMonacoThemes(monaco);
     // Expose the Monaco namespace for e2e tests that need to read/write YAML directly.
     // No-op in normal use - just a property on window.
     (window as Window & { monaco?: Monaco }).monaco = monaco;
@@ -1395,6 +1418,7 @@ function InnerRubricPage() {
           delete newState[savedRound];
           return newState;
         });
+        delete draftBaseRubricIdRef.current[savedRound];
         if (currentRoundRef.current === savedRound) setHasUnsavedChanges(false);
       }
 
@@ -1417,24 +1441,22 @@ function InnerRubricPage() {
 
       if (refetchSucceeded) {
         const freshRubric = hydrateRubricForReviewRoundFromController(assignmentController, savedRound);
-        // On main the editor links a new rubric to the assignment itself (update_rubric_full does
-        // not until #1010 lands).
-        if (freshRubric && assignmentDetails) {
-          await syncAssignmentRubricFkIfNeeded(assignmentDetails, savedRound, freshRubric.id);
-        }
+        // update_rubric_full links a new rubric to the assignment itself (#1010), so saving needs
+        // only manage_rubrics, not manage_assignments.
         if (freshRubric && currentRoundRef.current === savedRound) {
           if (!hasNewerEdits()) {
             syncEditorFromSavedRubric(freshRubric);
           } else {
             // Preserve newer unsaved edits while advancing the saved baseline.
             setInitialActiveRubricSnapshot(freshRubric);
+            draftBaseRubricIdRef.current[savedRound] = freshRubric.id;
           }
         }
       }
 
       return { status: "saved", summary, report };
     },
-    [assignmentController, assignmentDetails, invalidate, refetchCurrentRubric, syncEditorFromSavedRubric]
+    [assignmentController, invalidate, refetchCurrentRubric, syncEditorFromSavedRubric]
   );
 
   const executeRubricSaveRpc = useCallback(
@@ -1475,7 +1497,7 @@ function InnerRubricPage() {
             p_removed_check_ids: liveRemovedIds
           });
           if (previewError) {
-            throw new Error(previewError.message);
+            throw previewError;
           }
           const refreshedPreview = parseRubricCheckDeletionPreview(previewRaw);
           if (refreshedPreview.checks.length > 0) {
@@ -1498,11 +1520,11 @@ function InnerRubricPage() {
             p_rubric: args.payload as never
           });
           if (retryError) {
-            throw new Error(retryError.message);
+            throw retryError;
           }
           return finalizeSavedRubric(args.savedRound, retryData, args.capturedRevision);
         }
-        throw new Error(error.message);
+        throw error;
       }
 
       return finalizeSavedRubric(args.savedRound, data, args.capturedRevision);
@@ -1555,11 +1577,27 @@ function InnerRubricPage() {
         activeReviewRound,
         allHydratedRubrics
       );
+      // A draft saves only to the rubric it started from. One that started from a rubric that is now
+      // gone must not save over this round's new rubric, and one that started as a new rubric must
+      // not save over one someone else created for this round in the meantime.
+      const draftBaseRubricId = draftBaseRubricIdRef.current[savedRound];
+      if (draftBaseRubricId > 0 && !allHydratedRubrics.some((r) => r.id === draftBaseRubricId)) {
+        throw new RubricSaveConflictError(
+          "This round's rubric changed while you were editing, so your changes weren't saved. Copy your unsaved YAML before reloading the page to edit it."
+        );
+      }
+      if (draftBaseRubricId === 0 && (existingRubricForRound || resolvedExistingId)) {
+        throw new RubricSaveConflictError(
+          "A rubric for this round was just created by someone else, so your changes weren't saved. Copy your unsaved YAML before reloading the page to edit it."
+        );
+      }
       const rubricId =
-        (activeRubric && activeRubric.id > 0 ? activeRubric.id : 0) ||
-        existingRubricForRound?.id ||
-        resolvedExistingId ||
-        0;
+        draftBaseRubricId > 0
+          ? draftBaseRubricId
+          : (activeRubric && activeRubric.id > 0 ? activeRubric.id : 0) ||
+            existingRubricForRound?.id ||
+            resolvedExistingId ||
+            0;
 
       // Resolve cross-rubric YAML references against the live set of sibling
       // rubrics. We pass the resolved (referencing, referenced) pairs in the
@@ -1724,7 +1762,7 @@ function InnerRubricPage() {
           p_removed_check_ids: removedCheckIds
         });
         if (previewError) {
-          throw new Error(previewError.message);
+          throw previewError;
         }
         const preview = parseRubricCheckDeletionPreview(previewRaw);
         if (preview.checks.length > 0) {
@@ -1761,30 +1799,43 @@ function InnerRubricPage() {
     ]
   );
 
-  const handleSaveError = useCallback((saveError: unknown) => {
-    if (saveError instanceof NegativePointsError || saveError instanceof RubricSaveConflictError) {
-      // A rubric-authoring mistake or a save conflict, not a fault: show the message and
-      // do not report it to Sentry as "an unexpected error occurred".
-      toaster.error({
-        title: "Cannot save rubric",
-        description: saveError.message,
-        duration: 15000,
-        meta: { closable: true }
-      });
-    } else {
-      Sentry.captureException(saveError);
-      console.error(saveError);
-      toaster.error({
-        title: "Failed to save rubric",
-        description:
-          saveError instanceof Error
-            ? `An unexpected error occurred: ${saveError.message}`
-            : "An unknown error occurred during the save process.",
-        duration: 15000,
-        meta: { closable: true }
-      });
-    }
-  }, []);
+  const handleSaveError = useCallback(
+    (saveError: unknown) => {
+      if (saveError instanceof NegativePointsError || saveError instanceof RubricSaveConflictError) {
+        // A rubric-authoring mistake or a save conflict, not a fault: show the message and
+        // do not report it to Sentry as "an unexpected error occurred".
+        toaster.error({
+          title: "Cannot save rubric",
+          description: saveError.message,
+          duration: 15000,
+          meta: { closable: true }
+        });
+      } else {
+        // A permission refusal (42501, e.g. manage_rubrics revoked mid-session) is expected,
+        // so keep it out of Sentry and show the user-facing permission message directly.
+        reportUnexpectedError(
+          saveError,
+          { operation: "save_rubric", assignment_id: Number(assignment_id) || undefined },
+          { expected: ["42501"] }
+        );
+        const expected = isExpectedUserError(saveError, { expected: ["42501"] });
+        if (!expected) {
+          console.error(saveError);
+        }
+        toaster.error({
+          title: "Failed to save rubric",
+          description: expected
+            ? getUserFacingErrorMessage(saveError, { role: errorRole })
+            : saveError instanceof Error
+              ? `An unexpected error occurred: ${saveError.message}`
+              : getUserFacingErrorMessage(saveError, { role: errorRole }),
+          duration: 15000,
+          meta: { closable: true }
+        });
+      }
+    },
+    [assignment_id, errorRole]
+  );
 
   const handleSaveSuccess = useCallback((result: { summary: string; report: DeletedRubricChecksReport | null }) => {
     // Long-lived toast so the instructor has time to read what
@@ -1820,7 +1871,7 @@ function InnerRubricPage() {
         p_removed_check_ids: liveRemovedIds
       });
       if (previewError) {
-        throw new Error(previewError.message);
+        throw previewError;
       }
       if (pendingDeleteConfirmationRef.current !== targetConfirmation) {
         return;
@@ -2127,6 +2178,7 @@ function InnerRubricPage() {
                       assignmentMaxPoints={assignmentMaxPoints}
                       autograderPoints={autograderPoints}
                       referenceContext={guiReferenceContext}
+                      isGroupAssignment={assignmentIsGroup}
                     />
                   </Box>
                   {isSaving && (
@@ -2172,7 +2224,7 @@ function InnerRubricPage() {
                     monacoEditorRef.current = editor;
                   }}
                   value={value}
-                  theme={colorMode === "dark" ? "vs-dark" : "vs"}
+                  theme={accessibleMonacoTheme(colorMode)}
                   onValidate={(markers) => {
                     // If the editor is empty, don't show schema validation errors.
                     // Schema errors for an empty document are not helpful.
@@ -2256,6 +2308,29 @@ function InnerRubricPage() {
                 </Alert>
               )}
 
+              {ineffectivePartModes.length > 0 && (
+                <Alert
+                  status="warning"
+                  variant="surface"
+                  title="Group grading modes on an individual assignment"
+                  mt={2}
+                >
+                  <VStack gap={1} align="stretch">
+                    {ineffectivePartModes.map((p) => (
+                      <Text key={p.index} fontSize="sm">
+                        This assignment isn&apos;t a group assignment, so {rubricPartModeLabel(p.mode)} has no effect on
+                        part &ldquo;{p.name || `Part ${p.index + 1}`}&rdquo;: each submission has one student, who gets
+                        all of the part&apos;s points exactly as with Standard.
+                      </Text>
+                    ))}
+                    <Text fontSize="sm" color="fg.muted">
+                      Switch {ineffectivePartModes.length === 1 ? "the part" : "these parts"} to Standard, or change the
+                      assignment&apos;s group settings if it is meant to be a group assignment.
+                    </Text>
+                  </VStack>
+                </Alert>
+              )}
+
               {/* Points summary for autograder vs grading rubric vs assignment total */}
               {activeReviewRound === "grading-review" && (
                 <Box
@@ -2287,7 +2362,9 @@ function InnerRubricPage() {
                         {gradingRubricBreakdown.individual > 0 &&
                           ` + ${gradingRubricBreakdown.individual} from individual-grading parts (each student earns independently)`}
                         {gradingRubricBreakdown.assignToStudentParts.length > 0 &&
-                          ` + up to ${gradingRubricBreakdown.assignToStudentPerStudent} from assign-to-student parts (assuming each student is assigned at most one of the ${gradingRubricBreakdown.assignToStudentParts.length} such part${gradingRubricBreakdown.assignToStudentParts.length === 1 ? "" : "s"}, ${gradingRubricBreakdown.assignToStudentTotal} points total distributed across the group)`}
+                          (assignmentIsGroup
+                            ? ` + up to ${gradingRubricBreakdown.assignToStudentPerStudent} from assign-to-student parts (assuming each student is assigned at most one of the ${gradingRubricBreakdown.assignToStudentParts.length} such part${gradingRubricBreakdown.assignToStudentParts.length === 1 ? "" : "s"}, ${gradingRubricBreakdown.assignToStudentTotal} points total distributed across the group)`
+                            : ` + ${gradingRubricBreakdown.assignToStudentPerStudent} from assign-to-student parts (this is not a group assignment, so the one student receives all ${gradingRubricBreakdown.assignToStudentParts.length === 1 ? "of it" : `${gradingRubricBreakdown.assignToStudentParts.length} parts`})`)}
                         .
                       </Text>
                     )}

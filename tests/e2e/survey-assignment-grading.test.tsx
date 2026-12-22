@@ -148,7 +148,7 @@ test.describe("Survey Assignment Grading - E2E Screenshots", () => {
       due_date: SURVEY_DUE_DATE.toISOString()
     });
 
-    await loginAsUser(page, studentA, course);
+    await loginAsUser(page, studentA, course, true, { navigateTo: false });
 
     // Navigate to the survey list
     await page.goto(`/course/${course.id}/surveys`);
@@ -186,6 +186,8 @@ test.describe("Survey Assignment Grading - E2E Screenshots", () => {
       .filter({ hasText: "Opened a Pull Request and asked my team for feedback on my code" })
       .click();
 
+    // The save status sits above the form. Without this wait the picture could catch either text.
+    await expect(page.getByRole("status").filter({ hasText: /^Saved$/ })).toBeVisible();
     await visualScreenshot(page, "Student Survey - Page 1 Filled");
 
     // Navigate to page 2
@@ -200,6 +202,7 @@ test.describe("Survey Assignment Grading - E2E Screenshots", () => {
       .filter({ hasText: /^Strongly agree$/ })
       .first()
       .click();
+    await expect(page.getByRole("status").filter({ hasText: /^Saved$/ })).toBeVisible();
     await visualScreenshot(page, "Student Survey - Page 2 Partially Filled");
 
     // Navigate to page 3
@@ -244,7 +247,7 @@ test.describe("Survey Assignment Grading - E2E Screenshots", () => {
       due_date: SURVEY_DUE_DATE.toISOString()
     });
 
-    await loginAsUser(page, studentA, course);
+    await loginAsUser(page, studentA, course, true, { navigateTo: false });
 
     // Navigate to the submission page
     await page.goto(`/course/${course.id}/assignments/${assignment.id}/submissions`);
@@ -432,7 +435,7 @@ test.describe("Survey Assignment Grading - E2E Screenshots", () => {
     if (bulkInsertErr) throw new Error(`Failed to insert responses: ${bulkInsertErr.message}`);
 
     // Login as instructor and view responses
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/surveys/${survey.survey_id}/responses`);
 
     // Wait for the page to load
@@ -490,7 +493,7 @@ test.describe("Survey Assignment Grading - E2E Screenshots", () => {
       json: { pages: [{ name: "p1", elements: [{ type: "comment", name: "feedback", title: "General feedback" }] }] }
     });
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/surveys`);
 
     // The manage page should show the linked assignment column
@@ -541,7 +544,7 @@ test.describe("Survey Assignment Grading - E2E Screenshots", () => {
       submitted_at: SUBMITTED_AT.toISOString()
     });
 
-    await loginAsUser(page, studentA, course);
+    await loginAsUser(page, studentA, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/surveys/${survey.id}`);
 
     // Should show read-only indicator

@@ -1,8 +1,14 @@
 "use client";
+import { repoWebUrl, useForgejoInstanceUrl } from "@/hooks/useForgejoInstanceUrl";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import LinkAccount from "@/components/github/link-account";
 import ResendOrgInvitation from "@/components/github/resend-org-invitation";
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
-import { SelfReviewDueDate } from "@/components/ui/assignment-due-date";
+import {
+  isSelfReviewDashboardSubmitted,
+  resolveSelfReviewDashboardDueDate,
+  SelfReviewDueDate
+} from "@/components/ui/assignment-due-date";
 import { DueDateDisplay } from "@/components/ui/due-date-display";
 import Link from "@/components/ui/link";
 import { PageContainer } from "@/components/ui/page-container";
@@ -21,7 +27,7 @@ import { BsSearch } from "react-icons/bs";
 import { TZDate } from "@date-fns/tz";
 import { useList } from "@refinedev/core";
 import { UserIdentity } from "@supabase/supabase-js";
-import { addHours, differenceInHours } from "date-fns";
+import { differenceInHours } from "date-fns";
 import { useParams } from "next/navigation";
 import { useMemo } from "react";
 import { FaCheckCircle } from "react-icons/fa";
@@ -40,6 +46,7 @@ type AssignmentUnit = {
   primary_date: TZDate | undefined;
   due_date_component: JSX.Element;
   repo: string;
+  repo_url?: string;
   is_repo_ready: boolean;
   name_link: string;
   submission_text: string;
@@ -121,6 +128,7 @@ export default function StudentAssignmentsList() {
   // The dashboard RPC doesn't carry the advisory suggested_due_date; pull it from the
   // course controller (full assignment rows) and look it up by id when rendering.
   const courseAssignments = useAssignments();
+  const forgejoHost = useForgejoInstanceUrl(courseAssignments.some((a) => a.git_provider === "forgejo"));
   const suggestedDueDateById = useMemo(
     () => new Map(courseAssignments.map((a) => [a.id, a.suggested_due_date])),
     [courseAssignments]
@@ -132,6 +140,8 @@ export default function StudentAssignmentsList() {
     // Deliberately not async: `forEach` discards the promise, so an `await` added here later would
     // let the pushes below land after `result.sort(...)` and rows would silently vanish.
     assignments?.forEach((assignment) => {
+      const courseAssignment = courseAssignments.find((a) => a.id === assignment.id);
+      const repoHost = courseAssignment?.git_provider === "forgejo" ? forgejoHost : "https://github.com";
       const group = groups?.find((group) => group.assignment_id === assignment.id);
       let repo = assignment.repository || "-";
       if (group && group.assignment_groups) {
@@ -180,9 +190,15 @@ export default function StudentAssignmentsList() {
           <>-</>
         ),
         repo: repo,
+        repo_url: repoWebUrl(repoHost, repo === "-" ? undefined : repo),
         is_repo_ready: assignment.is_github_ready ?? false,
         name_link: `/course/${course_id}/assignments/${assignment.id}`,
-        submission_text: formatLatestSubmissionLabel(assignment),
+        submission_text: formatLatestSubmissionLabel({
+          ...assignment,
+          repo_mode: courseAssignment?.repo_mode,
+          submission_mode: courseAssignment?.submission_mode,
+          assignment_type: courseAssignment?.assignment_type
+        }),
         submission_link: assignment.submission_id
           ? `/course/${course_id}/assignments/${assignment.id}/submissions/${assignment.submission_id}`
           : undefined,
@@ -190,12 +206,12 @@ export default function StudentAssignmentsList() {
       });
 
       if (assignment.self_review_setting_id && assignment.review_assignment_id) {
-        const evalDueDate = assignment.due_date
-          ? addHours(new Date(assignment.due_date), assignment.self_review_deadline_offset ?? 0)
-          : undefined;
+        const evalDueDate = resolveSelfReviewDashboardDueDate(assignment);
         // One instance for both fields: a self review has no suggested date, so its displayed date
         // and its deadline are the same moment and must not be able to drift apart.
-        const evalDueTZDate = evalDueDate ? new TZDate(evalDueDate) : undefined;
+        const evalDueTZDate = evalDueDate
+          ? new TZDate(evalDueDate, course?.time_zone ?? "America/New_York")
+          : undefined;
         result.push({
           key: assignment.id.toString() + "selfReview",
           name: "Self Review for " + assignment.title,
@@ -204,9 +220,10 @@ export default function StudentAssignmentsList() {
           primary_date: evalDueTZDate,
           due_date_component: <SelfReviewDueDate assignment={assignment} />,
           repo: repo,
+          repo_url: repoWebUrl(repoHost, repo === "-" ? undefined : repo),
           is_repo_ready: assignment.is_github_ready ?? false,
           name_link: `/course/${course_id}/assignments/${assignment.id}/submissions/${assignment.review_submission_id}/files?review_assignment_id=${assignment.review_assignment_id}`,
-          submission_text: assignment.submission_review_completed_at ? "Submitted" : "Not Submitted",
+          submission_text: isSelfReviewDashboardSubmitted(assignment) ? "Submitted" : "Not Submitted",
           group: assignment.group_config === "individual" ? "Individual" : group?.assignment_groups?.name || "No Group"
         });
       }
@@ -240,7 +257,16 @@ export default function StudentAssignmentsList() {
         return work.due_date && work.due_date < curTimeInCourseTimezone;
       })
     };
-  }, [assignments, groups, course, course_id, suggestedDueDateById, showSuggestedDueDate]);
+  }, [
+    assignments,
+    groups,
+    course,
+    course_id,
+    suggestedDueDateById,
+    showSuggestedDueDate,
+    courseAssignments,
+    forgejoHost
+  ]);
 
   const filterWork = (rows: AssignmentUnit[]) => {
     const q = query.trim().toLowerCase();
@@ -301,7 +327,7 @@ export default function StudentAssignmentsList() {
             </Table.ColumnHeader>
             <Table.ColumnHeader>Name</Table.ColumnHeader>
             <Table.ColumnHeader>Latest Submission</Table.ColumnHeader>
-            <Table.ColumnHeader display={{ base: "none", sm: "table-cell" }}>GitHub Repository</Table.ColumnHeader>
+            <Table.ColumnHeader display={{ base: "none", sm: "table-cell" }}>Repository</Table.ColumnHeader>
             <Table.ColumnHeader display={{ base: "none", sm: "table-cell" }}>Group</Table.ColumnHeader>
           </Table.Row>
         </Table.Header>
@@ -359,15 +385,18 @@ export default function StudentAssignmentsList() {
                 <Table.Cell>
                   <Link href={work.name_link}>{work.name}</Link>
                 </Table.Cell>
-                <Table.Cell>
-                  {work.submission_link ? (
-                    <Link href={work.submission_link}>{work.submission_text}</Link>
-                  ) : (
-                    <Text>{work.submission_text}</Text>
-                  )}
-                </Table.Cell>
+                {/* The submission label carries the total score. */}
+                <ReportBlock>
+                  <Table.Cell>
+                    {work.submission_link ? (
+                      <Link href={work.submission_link}>{work.submission_text}</Link>
+                    ) : (
+                      <Text>{work.submission_text}</Text>
+                    )}
+                  </Table.Cell>
+                </ReportBlock>
                 <Table.Cell display={{ base: "none", sm: "table-cell" }}>
-                  <Link target="_blank" href={`https://github.com/${work.repo}`}>
+                  <Link target="_blank" href={work.repo_url}>
                     {work.repo}
                   </Link>
                 </Table.Cell>
@@ -392,7 +421,7 @@ export default function StudentAssignmentsList() {
             </Table.ColumnHeader>
             <Table.ColumnHeader>Name</Table.ColumnHeader>
             <Table.ColumnHeader>Latest Submission</Table.ColumnHeader>
-            <Table.ColumnHeader display={{ base: "none", sm: "table-cell" }}>GitHub Repository</Table.ColumnHeader>
+            <Table.ColumnHeader display={{ base: "none", sm: "table-cell" }}>Repository</Table.ColumnHeader>
             <Table.ColumnHeader display={{ base: "none", sm: "table-cell" }}>Group</Table.ColumnHeader>
           </Table.Row>
         </Table.Header>
@@ -428,15 +457,18 @@ export default function StudentAssignmentsList() {
                 <Table.Cell>
                   <Link href={work.name_link}>{work.name}</Link>
                 </Table.Cell>
-                <Table.Cell>
-                  {work.submission_link ? (
-                    <Link href={work.submission_link}>{work.submission_text}</Link>
-                  ) : (
-                    <Text>{work.submission_text}</Text>
-                  )}
-                </Table.Cell>
+                {/* The submission label carries the total score. */}
+                <ReportBlock>
+                  <Table.Cell>
+                    {work.submission_link ? (
+                      <Link href={work.submission_link}>{work.submission_text}</Link>
+                    ) : (
+                      <Text>{work.submission_text}</Text>
+                    )}
+                  </Table.Cell>
+                </ReportBlock>
                 <Table.Cell display={{ base: "none", sm: "table-cell" }}>
-                  <Link target="_blank" href={`https://github.com/${work.repo}`}>
+                  <Link target="_blank" href={work.repo_url}>
                     {work.repo}
                   </Link>
                 </Table.Cell>

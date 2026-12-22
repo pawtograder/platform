@@ -80,7 +80,32 @@ test.describe("reactivation unreleases the reopened grading review", () => {
     expect(await getReview(c.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
   });
 
-  test("force-push revert (submission_promote_to_active) unreleases the promoted submission only", async () => {
+  test("force-push revert (promote_push_direct_submission) unreleases the promoted submission only", async () => {
+    const { a, b, c } = await threeGradedSubmissions();
+
+    const { data: version, error: versionErr } = await supabase.rpc("push_direct_promotion_version", {
+      p_submission_id: a.submission_id
+    });
+    expect(versionErr).toBeNull();
+
+    const { data: promoted, error } = await supabase.rpc("promote_push_direct_submission", {
+      p_submission_id: a.submission_id,
+      p_newer_than_submission_id: c.submission_id,
+      p_expected_promotion_version: version ?? 0
+    });
+    if (error) {
+      throw new Error(`Failed to promote submission ${a.submission_id}: ${error.message}`);
+    }
+    expect(promoted).toBe("promoted");
+
+    await expectActive(a, b, c, a);
+    expect(await reviewAssignmentSubmission(a, b, c)).toBe(a.submission_id);
+    expect(await getReview(a.grading_review_id)).toEqual({ completed_at: null, released: false });
+    expect(await getReview(b.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
+    expect(await getReview(c.grading_review_id)).toMatchObject({ released: true, completed_at: expect.any(String) });
+  });
+
+  test("submission_promote_to_active unreleases the promoted submission only and is idempotent", async () => {
     const { a, b, c } = await threeGradedSubmissions();
 
     const { data: promoted, error } = await supabase.rpc("submission_promote_to_active", {
@@ -109,10 +134,10 @@ test.describe("reactivation unreleases the reopened grading review", () => {
   test("a demote committed with nothing active keeps the fallback's release", async () => {
     const { a, b, c } = await threeGradedSubmissions();
 
-    // A demote on its own, as github-repo-webhook does when it retires a rejected row with nothing to
-    // restore, or after its restore failed. At commit nothing is active, so the trigger falls back to
-    // B, the newest other submission. It still moves and reopens (pre-existing behaviour) but must not
-    // withdraw B's released grade on a guess.
+    // A demote on its own, as PushDirectSubmission.ts does when it retires a rejected row with nothing
+    // to restore, or after its restore failed. At commit nothing is active, so the trigger falls back
+    // to B, the newest other submission. It still moves and reopens (pre-existing behaviour) but must
+    // not withdraw B's released grade on a guess.
     const { error } = await supabase.from("submissions").update({ is_active: false }).eq("id", c.submission_id);
     if (error) {
       throw new Error(`Failed to deactivate submission ${c.submission_id}: ${error.message}`);
@@ -128,8 +153,8 @@ test.describe("reactivation unreleases the reopened grading review", () => {
   test("restoring the previous submission before retiring a rejected push unreleases the restored one", async () => {
     const { a, b, c, rejected } = await rejectedPushOnTopOfThree();
 
-    // github-repo-webhook restorePreviousThenRetire: restore C while the rejected row is still active,
-    // so submission_promote_to_active demotes the rejected row and promotes C in one transaction.
+    // PushDirectSubmission.ts restorePreviousThenRetire: restore C while the rejected row is still
+    // active, so submission_promote_to_active demotes the rejected row and promotes C in one transaction.
     // Conditional, as reactivatePreviousSubmission calls it: the rejected row is the expected active one.
     const { data: promoted, error } = await supabase.rpc("submission_promote_to_active", {
       p_submission_id: c.submission_id,
@@ -178,9 +203,10 @@ test.describe("reactivation unreleases the reopened grading review", () => {
       error_type: "after_due_date"
     };
 
-    // Calls the same RPC github-repo-webhook recordRejectedPush uses. Sets the transaction-local
+    // Calls the same RPC PushDirectSubmission.ts recordRejectedPush uses. Sets the transaction-local
     // GUC so submissions_insert_hook_optimized leaves is_active = false and demotes nothing,
-    // keeping is_not_graded = false and creating the workflow_run_error in the same transaction.
+    // keeping is_not_graded = false, ingestion_pending = false, and creating the workflow_run_error
+    // in the same transaction.
     const { data: recordedRaw, error } = await supabase.rpc("record_rejected_push_submission", {
       p_assignment_id: assignmentId,
       p_class_id: classId,
@@ -206,13 +232,14 @@ test.describe("reactivation unreleases the reopened grading review", () => {
     await expectActive(a, b, c, c);
     const { data: rejectedRow } = await supabase
       .from("submissions")
-      .select("is_active, is_not_graded, grading_review_id")
+      .select("is_active, is_not_graded, ingestion_pending, grading_review_id")
       .eq("id", rejectedId)
       .single();
     expect(rejectedRow?.is_active).toBe(false);
     // Deadline rejections are NOT #NOT-GRADED commits (they can be reprocessed after an extension).
     expect(rejectedRow?.is_not_graded).toBe(false);
-    // Still provisioned: a NULL grading_review_id is the webhook's incomplete marker.
+    // Complete immediately upon commit (with its workflow_run_error in the same transaction).
+    expect(rejectedRow?.ingestion_pending).toBe(false);
     expect(rejectedRow?.grading_review_id).not.toBeNull();
 
     // workflow_run_error was created atomically with the submission.
@@ -377,7 +404,7 @@ test.describe("reactivation unreleases the reopened grading review", () => {
     expect(emptySlotStatus).toBe("superseded");
     await expectActive(a, b, c, newer, newer);
 
-    // Unconditional (the force-push revert) still replaces it.
+    // Unconditional promotion still replaces it.
     const { data: forced, error: forcedError } = await supabase.rpc("submission_promote_to_active", {
       p_submission_id: c.submission_id
     });
@@ -387,12 +414,13 @@ test.describe("reactivation unreleases the reopened grading review", () => {
     expect(await reviewAssignmentSubmission(a, b, c, newer)).toBe(c.submission_id);
   });
 
-  test("an incomplete submission (NULL grading_review_id) is not promotable", async () => {
+  test("an incomplete submission (ingestion_pending = true) is not promotable", async () => {
     const { a, b, c } = await threeGradedSubmissions();
-    // The push-direct incomplete marker: cleanup nulled the review link and did not finish.
+    // The push-direct incomplete marker (20261124120000_push_direct_submission_integrity.sql):
+    // ingestion still in progress, or cleanup started and did not finish.
     const { error: markError } = await supabase
       .from("submissions")
-      .update({ grading_review_id: null })
+      .update({ ingestion_pending: true })
       .eq("id", b.submission_id);
     if (markError) {
       throw new Error(`Failed to mark submission ${b.submission_id} incomplete: ${markError.message}`);

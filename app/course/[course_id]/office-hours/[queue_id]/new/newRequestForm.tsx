@@ -10,6 +10,7 @@ import { toaster } from "@/components/ui/toaster";
 import { useClassProfiles, useIsReadOnly } from "@/hooks/useClassProfiles";
 import { useCourseController } from "@/hooks/useCourseController";
 import Markdown from "@/components/ui/markdown";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import {
   useHelpQueues,
   useHelpRequests,
@@ -19,7 +20,11 @@ import {
   useOfficeHoursController
 } from "@/hooks/useOfficeHoursRealtime";
 import { getStudentFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useFeatureEnabled } from "@/hooks/useCourseFeatures";
+import { COURSE_FEATURES } from "@/lib/courseFeatures";
+import { newRequestFormHelperText } from "@/lib/officeHoursOnboarding";
 import { useTimeZone } from "@/lib/TimeZoneProvider";
+import * as Sentry from "@sentry/nextjs";
 import {
   Assignment,
   HelpRequest,
@@ -29,7 +34,19 @@ import {
   Submission,
   SubmissionFile
 } from "@/utils/supabase/DatabaseTypes";
-import { Box, Button, Fieldset, Heading, IconButton, Input, Stack, Text, Textarea } from "@chakra-ui/react";
+import {
+  Box,
+  Button,
+  Fieldset,
+  Heading,
+  IconButton,
+  Input,
+  Link as ChakraLink,
+  Stack,
+  Text,
+  Textarea,
+  VisuallyHidden
+} from "@chakra-ui/react";
 import { useList } from "@refinedev/core";
 import { useForm } from "@refinedev/react-hook-form";
 import { Select } from "chakra-react-select";
@@ -151,6 +168,11 @@ export default function HelpRequestForm({
   const templates = allTemplates.filter(
     (template) => template.class_id === Number.parseInt(course_id as string) && template.is_active
   );
+
+  // Helper text under the fields. The longer onboarding text is behind a course feature, see
+  // lib/officeHoursOnboarding.ts.
+  const onboardingOn = useFeatureEnabled(COURSE_FEATURES.OFFICE_HOURS_STUDENT_ONBOARDING);
+  const helperText = newRequestFormHelperText({ featureEnabled: onboardingOn, hasTemplates: templates.length > 0 });
 
   // Get single template ID for stable dependency
   const singleTemplateId = templates.length === 1 ? templates[0].id : null;
@@ -584,6 +606,94 @@ export default function HelpRequestForm({
             // stall router.push if the REST round-trip is slow.
             controller.loadMessagesForHelpRequest(createdHelpRequestId);
 
+            // The RPC also inserted this request's help_request_students rows. Their broadcast
+            // goes to the help_request:<id> channel, which no client has joined yet, so
+            // safe_broadcast drops it. Without these rows, the request page shows 0 students and
+            // no Resolve button (#1003), and it spins forever once the request is resolved
+            // (#1080). So we load the rows ourselves. We don't await this, for the same
+            // router.push reason as above.
+            //
+            // We add the rows twice. The first time is right away, so the page can show them even
+            // if the helpRequestStudents cache's first load never finishes. That first load may
+            // still be running. When it finishes, it replaces every row in the cache, which removes
+            // the rows we added. So we wait for it to finish, whether it succeeds or fails, and add
+            // the rows again. Adding a row that is already in the cache updates it and does not
+            // make a second copy.
+            //
+            // The request is already saved. If loading the rows fails, the only problem is that
+            // the page shows no students until a reload, so report the error and tell the student
+            // to reload. refetchByIds reports a failed query to Sentry but does not throw, so
+            // check that the rows are in the cache at the end.
+            void supabase
+              .from("help_request_students")
+              .select("id")
+              .eq("help_request_id", createdHelpRequestId)
+              .then(async ({ data, error }) => {
+                if (error) {
+                  throw error;
+                }
+                const roster = controller.helpRequestStudents;
+                const ids = (data ?? []).map((row) => row.id);
+                await roster.refetchByIds(ids);
+                await roster.readyPromise.catch(() => {});
+                await roster.refetchByIds(ids);
+                const cachedIds = new Set(roster.rows.map((row) => row.id));
+                if (ids.some((id) => !cachedIds.has(id))) {
+                  throw new Error(
+                    `The help_request_students rows for help request ${createdHelpRequestId} did not load`
+                  );
+                }
+              })
+              .then(undefined, (error: unknown) => {
+                Sentry.withScope((scope) => {
+                  scope.setContext("help_request_roster_refresh", { help_request_id: createdHelpRequestId });
+                  Sentry.captureException(error);
+                });
+                toaster.error({
+                  title: "Could not load the students on this request",
+                  description: "Reload the page to try again."
+                });
+              });
+
+            // Mirror the roster catch-up for any code references created by the RPC (#1491).
+            // Their broadcast goes to help_request:<id> (unjoined at creation) and
+            // help_queues:<class_id>:staff (staff-only), so load them into the creator's cache
+            // right away and again after the cache's initial load settles.
+            if (fileReferencesPayload.length > 0) {
+              void supabase
+                .from("help_request_file_references")
+                .select("id")
+                .eq("help_request_id", createdHelpRequestId)
+                .then(async ({ data, error }) => {
+                  if (error) {
+                    throw error;
+                  }
+                  const fileRefs = controller.helpRequestFileReferences;
+                  const ids = (data ?? []).map((row) => row.id);
+                  await fileRefs.refetchByIds(ids);
+                  await fileRefs.readyPromise.catch(() => {});
+                  await fileRefs.refetchByIds(ids);
+                  const cachedIds = new Set(fileRefs.rows.map((row) => row.id));
+                  if (ids.some((id) => !cachedIds.has(id))) {
+                    throw new Error(
+                      `The help_request_file_references rows for help request ${createdHelpRequestId} did not load`
+                    );
+                  }
+                })
+                .then(undefined, (error: unknown) => {
+                  Sentry.withScope((scope) => {
+                    scope.setContext("help_request_file_references_refresh", {
+                      help_request_id: createdHelpRequestId
+                    });
+                    Sentry.captureException(error);
+                  });
+                  toaster.error({
+                    title: "Could not load the code references on this request",
+                    description: "Reload the page to try again."
+                  });
+                });
+            }
+
             navigated = true;
             router.push(`/course/${course_id}/office-hours/${queue_id}/${createdHelpRequestId}`);
           } catch (error) {
@@ -636,7 +746,7 @@ export default function HelpRequestForm({
   if (query?.error) {
     return (
       <Box textAlign="center" py={8}>
-        <Text color="red.500">{getStudentFacingErrorMessage(query.error)}</Text>
+        <Text color="fg.error">{getStudentFacingErrorMessage(query.error)}</Text>
         <Button mt={4} onClick={() => window.location.reload()}>
           Refresh page
         </Button>
@@ -655,7 +765,7 @@ export default function HelpRequestForm({
   if (connectionError) {
     return (
       <Box textAlign="center" py={8}>
-        <Text color="red.500">Failed to load help queues: {connectionError}</Text>
+        <Text color="fg.error">Failed to load help queues: {connectionError}</Text>
         <Button mt={4} onClick={() => window.location.reload()}>
           Refresh Page
         </Button>
@@ -674,8 +784,12 @@ export default function HelpRequestForm({
             as they&apos;re available. You can continue browsing the site while you wait — we&apos;ll notify you when
             someone joins. Please stay available to respond promptly.
           </Text>
+          {/* fg.info rather than blue.600: blue.600 is 5.17:1 on white but only
+              3.84:1 on the dark canvas, because a raw palette step does not
+              follow the color scheme. The token lightens to blue.300 in dark
+              mode (11.0:1). WCAG 1.4.3. */}
           {selectedHelpQueue && openRequestsAhead > 0 && (
-            <Text color="blue.600" mt={3} fontSize="sm" fontWeight="medium">
+            <Text color="fg.info" mt={3} fontSize="sm" fontWeight="medium">
               📋 There {openRequestsAhead === 1 ? "is" : "are"} currently {openRequestsAhead} request
               {openRequestsAhead !== 1 ? "s" : ""} ahead of you. We help students first-come, first-served.
             </Text>
@@ -686,12 +800,18 @@ export default function HelpRequestForm({
                 💡 Not urgent?
               </Text>{" "}
               Consider posting on the{" "}
-              <Link
-                href={`/course/${course_id}/discussion`}
-                style={{ color: "var(--chakra-colors-blue-700)", textDecoration: "underline" }}
-              >
-                Discussion Forum
-              </Link>{" "}
+              {/* Was an inline --chakra-colors-blue-700, which measured 2.02:1
+                  against the dark canvas (WCAG 1.4.3 wants 4.5:1) — a raw
+                  palette step stays dark when the page does not. Both the color
+                  and the underline have to sit on the <a> itself, not on a span
+                  inside it: this link is inside a block of text, so axe reads
+                  the anchor's own computed style to decide whether it is
+                  distinguishable from the prose around it (1.4.1), and an
+                  underline on a child span leaves that undecidable. `asChild`
+                  merges the Chakra styles onto the Next.js anchor. */}
+              <ChakraLink asChild color="fg.info" textDecoration="underline">
+                <Link href={`/course/${course_id}/discussion`}>Discussion Forum</Link>
+              </ChakraLink>{" "}
               instead. You can post publicly to get help from classmates and staff, or privately to reach only the
               course staff. It&apos;s a great option for questions that don&apos;t need an immediate response.
             </Text>
@@ -709,8 +829,11 @@ export default function HelpRequestForm({
         </Box>
         <OfficeHoursDiscussionBrowser />
 
+        {/* orange.500 on white is 2.8:1 — and this conflict warning is text a
+            student needs to be able to read. fg.warning is orange.700 in light
+            mode and orange.300 in dark. WCAG 1.4.3. */}
         {wouldConflict && (
-          <Text color="orange.500" mb={4}>
+          <Text color="fg.warning" mb={4}>
             ⚠️ You already have a {is_private ? "private" : "public"} solo help request in this queue. You can have up
             to 2 solo requests per queue (1 private + 1 public). Please resolve or close your current request, switch
             privacy settings, or add other students to create a group request.
@@ -724,7 +847,7 @@ export default function HelpRequestForm({
               required={true}
               errorText={errors.help_queue?.message?.toString()}
               invalid={!!errors.help_queue}
-              helperText="Select which help queue to submit your request to"
+              helperText={helperText.helpQueue}
             >
               <Controller
                 name="help_queue"
@@ -826,6 +949,7 @@ export default function HelpRequestForm({
                   required={true}
                   errorText={errors.template_id?.message?.toString()}
                   invalid={!!errors.template_id}
+                  helperText={helperText.template}
                 >
                   <Controller
                     name="template_id"
@@ -875,18 +999,21 @@ export default function HelpRequestForm({
               required={true}
               errorText={errors.request?.message?.toString()}
               invalid={errors.request ? true : false}
+              helperText={helperText.description}
             >
               <Controller
                 name="request"
                 control={control}
                 render={({ field }) => {
                   return (
-                    <Textarea
-                      {...field}
-                      placeholder="Describe your question or issue in detail..."
-                      minHeight="200px"
-                      width="800px"
-                    />
+                    <ReportBlock>
+                      <Textarea
+                        {...field}
+                        placeholder="Describe your question or issue in detail..."
+                        minHeight="200px"
+                        width="800px"
+                      />
+                    </ReportBlock>
                   );
                 }}
               />
@@ -1039,9 +1166,11 @@ export default function HelpRequestForm({
                                 borderRadius="md"
                               >
                                 <Stack direction="row" gap={3} align="center">
-                                  <Text flex={1} fontWeight="medium">
-                                    {fileName}
-                                  </Text>
+                                  <ReportBlock>
+                                    <Text flex={1} fontWeight="medium">
+                                      {fileName}
+                                    </Text>
+                                  </ReportBlock>
                                   <Input
                                     placeholder="Line number (optional)"
                                     type="number"
@@ -1085,15 +1214,25 @@ export default function HelpRequestForm({
           )}
 
           <Fieldset.Content>
+            {/*
+              The heading is a decorative Text (`aria-hidden`), not the Field's
+              label: a Field.Label points at the same control the checkbox
+              already labels, which duplicates the label id and leaves the
+              control with two labels (#904). Putting the Privacy prefix inside
+              the Checkbox label keeps the single accessible name actionable for
+              screen readers (e.g. "Privacy (Optional): Private") without
+              creating a redundant static text stop before the control.
+            */}
             <Field
-              label="Privacy "
               helperText={
                 selectedSubmissionId
                   ? "Private requests are only visible to course staff and associated students. This is automatically enabled when referencing a submission."
                   : "Private requests are only visible to course staff and associated students."
               }
-              optionalText={selectedSubmissionId ? "(Required)" : "(Optional)"}
             >
+              <Text textStyle="sm" fontWeight="medium" aria-hidden="true">
+                Privacy {selectedSubmissionId ? "(Required)" : "(Optional)"}
+              </Text>
               <Controller
                 name="is_private"
                 control={control}
@@ -1108,6 +1247,7 @@ export default function HelpRequestForm({
                       }
                     }}
                   >
+                    <VisuallyHidden>Privacy {selectedSubmissionId ? "(Required)" : "(Optional)"}: </VisuallyHidden>
                     Private
                   </Checkbox>
                 )}
@@ -1158,35 +1298,38 @@ export default function HelpRequestForm({
                   name="followup_to"
                   control={control}
                   render={({ field }) => (
-                    <Select
-                      isMulti={false}
-                      isClearable={true}
-                      placeholder="Reference a previous request"
-                      options={userPreviousRequests.map(
-                        (req) =>
-                          ({
-                            label: `${req.request.substring(0, 60)}${req.request.length > 60 ? "..." : ""} (${formatInTimeZone(new Date(req.resolved_at!), timeZone, "MMM d, yyyy (zzz)")})`,
-                            value: req.id.toString()
-                          }) as SelectOption
-                      )}
-                      value={
-                        field.value
-                          ? (() => {
-                              const request = userPreviousRequests.find((r) => r.id === field.value)?.request;
-                              const computedLabel =
-                                request && request.length > 60 ? request.substring(0, 60) + "..." : request || "";
-                              return {
-                                label: computedLabel,
-                                value: field.value.toString()
-                              } as SelectOption;
-                            })()
-                          : null
-                      }
-                      onChange={(option: SelectOption | null) => {
-                        const val = option?.value ?? "";
-                        field.onChange(val === "" ? undefined : Number.parseInt(val));
-                      }}
-                    />
+                    // react-select doesn't pass data attributes to its DOM, so wrap it.
+                    <ReportBlock as="div">
+                      <Select
+                        isMulti={false}
+                        isClearable={true}
+                        placeholder="Reference a previous request"
+                        options={userPreviousRequests.map(
+                          (req) =>
+                            ({
+                              label: `${req.request.substring(0, 60)}${req.request.length > 60 ? "..." : ""} (${formatInTimeZone(new Date(req.resolved_at!), timeZone, "MMM d, yyyy (zzz)")})`,
+                              value: req.id.toString()
+                            }) as SelectOption
+                        )}
+                        value={
+                          field.value
+                            ? (() => {
+                                const request = userPreviousRequests.find((r) => r.id === field.value)?.request;
+                                const computedLabel =
+                                  request && request.length > 60 ? request.substring(0, 60) + "..." : request || "";
+                                return {
+                                  label: computedLabel,
+                                  value: field.value.toString()
+                                } as SelectOption;
+                              })()
+                            : null
+                        }
+                        onChange={(option: SelectOption | null) => {
+                          const val = option?.value ?? "";
+                          field.onChange(val === "" ? undefined : Number.parseInt(val));
+                        }}
+                      />
+                    </ReportBlock>
                   )}
                 />
               </Field>

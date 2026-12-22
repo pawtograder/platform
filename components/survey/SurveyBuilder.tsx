@@ -16,7 +16,9 @@ import {
   Accordion,
   Textarea,
   Switch,
-  Stack
+  Stack,
+  Field,
+  VisuallyHidden
 } from "@chakra-ui/react";
 import { Tooltip } from "@/components/ui/tooltip";
 import { LuChevronUp, LuChevronDown, LuTrash2 } from "react-icons/lu";
@@ -54,6 +56,42 @@ const normalizeJSON = (raw?: unknown) => {
   } catch {
     return String(raw);
   }
+};
+
+/**
+ * The first `question_N` the survey doesn't mention yet. Numbering per page, as this used to,
+ * gave the first question of every page the name `question_1`, and those questions then shared
+ * one answer (#1005). It searches the whole definition rather than the rows' names, so a question
+ * inside a panel or a valueName is avoided too, and an occasional number skipped costs nothing.
+ */
+const nextQuestionName = (survey: BuilderSurvey) => {
+  const definition = JSON.stringify(toJSON(survey));
+  let n = survey.pages.reduce((sum, p) => sum + p.elements.length, 0) + 1;
+  while (definition.includes(`question_${n}`)) n += 1;
+  return `question_${n}`;
+};
+
+/**
+ * "Question name" fields that repeat one another, for a warning while the instructor types. This
+ * compares only the rows the builder can rename, by what is in the field. What publishing refuses
+ * is decided in one place, the trigger `surveys_reject_duplicate_question_names`, which applies
+ * SurveyJS's rules for answer keys. Don't copy those rules here.
+ */
+const findRepeatedNames = (survey: BuilderSurvey) => {
+  const rows = new Map<string, { id: string; where: string }[]>();
+  survey.pages.forEach((page, pageIdx) =>
+    page.elements.forEach((el, elIdx) => {
+      const name = (el.name ?? "").trim();
+      if (!name || el.type === PASSTHROUGH_TYPE) return;
+      rows.set(name, [...(rows.get(name) ?? []), { id: el.id, where: `page ${pageIdx + 1}, question ${elIdx + 1}` }]);
+    })
+  );
+  return [...rows]
+    .filter(([, used]) => used.length > 1)
+    .map(([name, used]) => ({
+      ids: used.map((row) => row.id),
+      message: `"${name}" is used by ${used.map((row) => row.where).join(" and ")}.`
+    }));
 };
 
 const isPlainEmptyObject = (v: unknown) =>
@@ -95,6 +133,20 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
 
   const lastEmittedJSONRef = useRef<string>(normalizeJSON(toJSON(survey)));
   const lastAcceptedPropJSONRef = useRef<string>(normalizeJSON(value ?? initialJson ?? ""));
+  const actionControlRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const pendingMoveFocusRef = useRef<{
+    kind: "element" | "page";
+    id: string;
+    direction: -1 | 1;
+  } | null>(null);
+
+  const setActionControlRef = (key: string) => (node: HTMLButtonElement | null) => {
+    if (node) {
+      actionControlRefs.current.set(key, node);
+    } else {
+      actionControlRefs.current.delete(key);
+    }
+  };
 
   // Sync page title draft when changing pages/survey
   useEffect(() => {
@@ -121,10 +173,42 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
     onChange(json);
   }, [survey, onChange]);
 
+  const repeatedNames = useMemo(() => findRepeatedNames(survey), [survey]);
+  const repeatByRow = useMemo(
+    () => new Map(repeatedNames.flatMap((repeat) => repeat.ids.map((id) => [id, repeat] as const))),
+    [repeatedNames]
+  );
+
   // Open all accordions by default on page switch
   useEffect(() => {
     setOpenItems(allIdsOnPage);
   }, [allIdsOnPage, pageIdx]);
+
+  // Keep focus on an enabled control of the moved page/question after reordering,
+  // especially when the clicked Move button becomes disabled at the top/bottom boundary.
+  useEffect(() => {
+    const pending = pendingMoveFocusRef.current;
+    if (!pending) return;
+    pendingMoveFocusRef.current = null;
+
+    const primaryDir = pending.direction === -1 ? "up" : "down";
+    const oppositeDir = pending.direction === -1 ? "down" : "up";
+    const fallbackSuffix = pending.kind === "element" ? "trigger" : "select";
+
+    const candidateKeys = [
+      `${pending.kind}:${pending.id}:${primaryDir}`,
+      `${pending.kind}:${pending.id}:${oppositeDir}`,
+      `${pending.kind}:${pending.id}:${fallbackSuffix}`
+    ];
+
+    for (const key of candidateKeys) {
+      const target = actionControlRefs.current.get(key);
+      if (target && !target.disabled && target.isConnected) {
+        target.focus();
+        break;
+      }
+    }
+  }, [survey]);
 
   // Safely typed elements list for rendering
   const elements: BuilderElement[] = Array.isArray(currentPage?.elements)
@@ -154,24 +238,24 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
     }
   }
 
-  function movePageUpById(pageId: string) {
+  function movePageById(pageId: string, dir: -1 | 1) {
+    const from = survey.pages.findIndex((p) => p.id === pageId);
+    if (from < 0 || from + dir < 0 || from + dir >= survey.pages.length) return;
+    pendingMoveFocusRef.current = { kind: "page", id: pageId, direction: dir };
     setSurvey((prev) => {
-      const beforeId = pageId;
-      const next = movePageOp(prev, pageId, -1);
-      const newIdx = next.pages.findIndex((p) => p.id === beforeId);
+      const next = movePageOp(prev, pageId, dir);
+      const newIdx = next.pages.findIndex((p) => p.id === pageId);
       if (newIdx >= 0) setPageIdx(newIdx);
       return next;
     });
   }
 
+  function movePageUpById(pageId: string) {
+    movePageById(pageId, -1);
+  }
+
   function movePageDownById(pageId: string) {
-    setSurvey((prev) => {
-      const beforeId = pageId;
-      const next = movePageOp(prev, pageId, +1);
-      const newIdx = next.pages.findIndex((p) => p.id === beforeId);
-      if (newIdx >= 0) setPageIdx(newIdx);
-      return next;
-    });
+    movePageById(pageId, +1);
   }
 
   function deletePageById(pageId: string) {
@@ -188,15 +272,16 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
 
   const currentPageId = currentPage?.id;
 
-  function addElementToCurrentPage(type: ElementType, nameHint?: string) {
+  function addElementToCurrentPage(type: ElementType) {
     if (!currentPageId) return;
     setSurvey((prev) => {
+      const nameHint = nextQuestionName(prev);
       const next = addElementToPageOp(prev, currentPageId, type, nameHint);
       const page = next.pages.find((p) => p.id === currentPageId)!;
       const added = page.elements.at(-1);
       if (added) {
         setOpenItems((ids) => Array.from(new Set([...ids, added.id])));
-        const safeName = nameHint ?? added.name ?? `${type}_${page.elements.length}`;
+        const safeName = nameHint;
         const withName = updateElementOp(next, currentPageId, added.id, "name", safeName);
         const withTitle = updateElementOp(withName, currentPageId, added.id, "title", safeName);
         return withTitle;
@@ -221,6 +306,9 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
 
   function moveElementById(elId: string, dir: -1 | 1) {
     if (!currentPageId) return;
+    const from = elements.findIndex((el) => el.id === elId);
+    if (from < 0 || from + dir < 0 || from + dir >= elements.length) return;
+    pendingMoveFocusRef.current = { kind: "element", id: elId, direction: dir };
     setSurvey((prev) => moveElementOp(prev, currentPageId, elId, dir));
   }
 
@@ -288,6 +376,8 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                     {idx + 1}.
                   </Text>
                   <Button
+                    ref={setActionControlRef(`page:${p.id}:select`)}
+                    type="button"
                     variant="ghost"
                     size="sm"
                     onClick={() => setPageIdx(idx)}
@@ -299,7 +389,9 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                   <HStack gap="1">
                     <Tooltip content="Move up">
                       <IconButton
-                        aria-label="Move page up"
+                        ref={setActionControlRef(`page:${p.id}:up`)}
+                        type="button"
+                        aria-label={`Move ${p.name || `Page ${idx + 1}`} up`}
                         size="xs"
                         variant="ghost"
                         onClick={() => movePageUpById(p.id)}
@@ -310,7 +402,9 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                     </Tooltip>
                     <Tooltip content="Move down">
                       <IconButton
-                        aria-label="Move page down"
+                        ref={setActionControlRef(`page:${p.id}:down`)}
+                        type="button"
+                        aria-label={`Move ${p.name || `Page ${idx + 1}`} down`}
                         size="xs"
                         variant="ghost"
                         onClick={() => movePageDownById(p.id)}
@@ -321,7 +415,8 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                     </Tooltip>
                     <Tooltip content={survey.pages.length <= 1 ? "Cannot delete last page" : "Delete page"}>
                       <IconButton
-                        aria-label="Delete page"
+                        type="button"
+                        aria-label={`Delete ${p.name || `Page ${idx + 1}`}`}
                         size="xs"
                         variant="ghost"
                         onClick={() => deletePageById(p.id)}
@@ -353,14 +448,41 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
           </Text>
         </Flex>
 
+        {/* Always mounted, so screen readers announce a repeated name when it appears. */}
+        <Box role="status" aria-live="polite" aria-atomic="true">
+          {repeatedNames.length > 0 && (
+            <Box
+              mb="4"
+              p="3"
+              borderWidth="1px"
+              borderColor="border.error"
+              bg="bg.error"
+              color="fg.error"
+              rounded="md"
+              data-testid="survey-builder-duplicate-names"
+            >
+              <Text fontWeight="semibold">Two questions share a name</Text>
+              {repeatedNames.map((repeat) => (
+                <Text key={repeat.ids[0]} fontSize="sm">
+                  {repeat.message}
+                </Text>
+              ))}
+              <Text fontSize="sm" mt="1">
+                Answers are saved under the name, so each question needs its own. A survey with repeats can&apos;t be
+                published.
+              </Text>
+            </Box>
+          )}
+        </Box>
+
         {/* Page editor box */}
         {currentPage && (
           <Flex direction="column" borderWidth="1px" borderRadius="md" p="3" gap="3" overflow="hidden">
             {/* Top: page name input */}
-            <Box>
-              <Text fontSize="sm" color="gray.600" mb="1">
+            <Field.Root>
+              <Field.Label fontSize="sm" color="gray.600" mb="1">
                 Page name
-              </Text>
+              </Field.Label>
               <Input
                 size="sm"
                 value={pageNameDraft}
@@ -369,7 +491,7 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                 onKeyDown={handlePageNameKeyDown}
                 placeholder={`page${pageIdx + 1}`}
               />
-            </Box>
+            </Field.Root>
 
             <Separator />
 
@@ -381,99 +503,74 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                     const atTop = idxEl === 0;
                     const atBottom = idxEl === elements.length - 1;
                     const label = elementLabel(el);
+                    const repeat = repeatByRow.get(el.id);
+                    const questionNumber = idxEl + 1;
+                    const questionHeading = el.title?.trim() || `${label} Question`;
 
                     return (
                       <Accordion.Item key={el.id} value={el.id}>
-                        <Accordion.ItemTrigger>
-                          <Span flex="1">{el.title?.trim() || `${label} Question`}</Span>
-                          <Badge variant="subtle" mr="2">
-                            {label}
-                          </Badge>
+                        <Flex align="center" gap="1">
+                          <Accordion.ItemTrigger
+                            ref={setActionControlRef(`element:${el.id}:trigger`)}
+                            flex="1"
+                            minW="0"
+                          >
+                            <Span flex="1" textAlign="left">
+                              {questionHeading}
+                            </Span>
+                            {repeat && (
+                              <Badge colorPalette="red" variant="solid" mr="2">
+                                Duplicate name
+                              </Badge>
+                            )}
+                            <Badge variant="subtle" mr="2">
+                              {label}
+                            </Badge>
+                            <Accordion.ItemIndicator />
+                          </Accordion.ItemTrigger>
 
-                          <HStack gap="1" mr="1" onClick={(e) => e.stopPropagation()}>
+                          <HStack gap="1" flexShrink={0}>
                             <Tooltip content="Move up">
-                              <Box
-                                role="button"
-                                tabIndex={atTop ? -1 : 0}
-                                aria-label="Move question up"
-                                cursor={atTop ? "not-allowed" : "pointer"}
-                                opacity={atTop ? 0.5 : 1}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (!atTop) moveElementById(el.id, -1);
-                                }}
-                                onKeyDown={(e) => {
-                                  if ((e.key === "Enter" || e.key === " ") && !atTop) {
-                                    e.preventDefault();
-                                    e.stopPropagation();
-                                    moveElementById(el.id, -1);
-                                  }
-                                }}
-                                p="1"
-                                borderRadius="sm"
-                                _hover={{ bg: atTop ? "transparent" : "gray.100" }}
-                                _focus={{ outline: "2px solid", outlineColor: "blue.500", outlineOffset: "2px" }}
+                              <IconButton
+                                ref={setActionControlRef(`element:${el.id}:up`)}
+                                type="button"
+                                aria-label={`Move question ${questionNumber} (${questionHeading}) up`}
+                                size="xs"
+                                variant="ghost"
+                                disabled={atTop}
+                                onClick={() => moveElementById(el.id, -1)}
                               >
                                 <LuChevronUp />
-                              </Box>
+                              </IconButton>
                             </Tooltip>
 
                             <Tooltip content="Move down">
-                              <Box
-                                role="button"
-                                tabIndex={atBottom ? -1 : 0}
-                                aria-label="Move question down"
-                                cursor={atBottom ? "not-allowed" : "pointer"}
-                                opacity={atBottom ? 0.5 : 1}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (!atBottom) moveElementById(el.id, +1);
-                                }}
-                                onKeyDown={(e) => {
-                                  if ((e.key === "Enter" || e.key === " ") && !atBottom) {
-                                    e.preventDefault();
-                                    e.stopPropagation();
-                                    moveElementById(el.id, +1);
-                                  }
-                                }}
-                                p="1"
-                                borderRadius="sm"
-                                _hover={{ bg: atBottom ? "transparent" : "gray.100" }}
-                                _focus={{ outline: "2px solid", outlineColor: "blue.500", outlineOffset: "2px" }}
+                              <IconButton
+                                ref={setActionControlRef(`element:${el.id}:down`)}
+                                type="button"
+                                aria-label={`Move question ${questionNumber} (${questionHeading}) down`}
+                                size="xs"
+                                variant="ghost"
+                                disabled={atBottom}
+                                onClick={() => moveElementById(el.id, +1)}
                               >
                                 <LuChevronDown />
-                              </Box>
+                              </IconButton>
                             </Tooltip>
 
                             <Tooltip content="Delete question">
-                              <Box
-                                role="button"
-                                tabIndex={0}
-                                aria-label="Delete question"
-                                cursor="pointer"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  deleteElementById(el.id);
-                                }}
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter" || e.key === " ") {
-                                    e.preventDefault();
-                                    e.stopPropagation();
-                                    deleteElementById(el.id);
-                                  }
-                                }}
-                                p="1"
-                                borderRadius="sm"
-                                _hover={{ bg: "gray.100" }}
-                                _focus={{ outline: "2px solid", outlineColor: "blue.500", outlineOffset: "2px" }}
+                              <IconButton
+                                type="button"
+                                aria-label={`Delete question ${questionNumber} (${questionHeading})`}
+                                size="xs"
+                                variant="ghost"
+                                onClick={() => deleteElementById(el.id)}
                               >
                                 <LuTrash2 />
-                              </Box>
+                              </IconButton>
                             </Tooltip>
                           </HStack>
-
-                          <Accordion.ItemIndicator />
-                        </Accordion.ItemTrigger>
+                        </Flex>
 
                         <Accordion.ItemContent>
                           <Accordion.ItemBody>
@@ -488,31 +585,33 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                                 </Box>
                               ) : (
                                 <>
-                                  {/* Question name */}
-                                  <Box>
-                                    <Text fontSize="sm" color="gray.600" mb="1">
-                                      Question name
-                                    </Text>
+                                  {/* Question name: also the key its answers are saved under */}
+                                  <Field.Root invalid={!!repeat}>
+                                    <Field.Label fontSize="sm" color="gray.600" mb="1">
+                                      Question {questionNumber} name
+                                    </Field.Label>
                                     <Input
                                       size="sm"
                                       value={el.name ?? ""}
                                       onChange={(e) => updateQuestionName(el.id, e.target.value)}
                                       placeholder={`${label} question`}
                                     />
-                                  </Box>
+                                    {repeat && <Field.ErrorText>{repeat.message}</Field.ErrorText>}
+                                  </Field.Root>
 
                                   {/* Description */}
-                                  <Box>
-                                    <Text fontSize="sm" color="gray.600" mb="1">
+                                  <Field.Root>
+                                    <Field.Label fontSize="sm" color="gray.600" mb="1">
                                       Description
-                                    </Text>
+                                      <VisuallyHidden> (Question {questionNumber})</VisuallyHidden>
+                                    </Field.Label>
                                     <Textarea
                                       size="sm"
                                       value={el.description ?? ""}
                                       onChange={(e) => updateElementField(el.id, "description", e.target.value)}
                                       placeholder="Optional helper text"
                                     />
-                                  </Box>
+                                  </Field.Root>
 
                                   {/* Required toggle */}
                                   <Box>
@@ -527,7 +626,10 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                                     >
                                       <Switch.HiddenInput />
                                       <Switch.Control />
-                                      <Switch.Label>Required</Switch.Label>
+                                      <Switch.Label>
+                                        Required
+                                        <VisuallyHidden> (Question {questionNumber})</VisuallyHidden>
+                                      </Switch.Label>
                                     </Switch.Root>
                                   </Box>
 
@@ -548,7 +650,7 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                                               flex="1"
                                               value={String(c.value)}
                                               placeholder={`Value ${i + 1}`}
-                                              aria-label={`Choice ${i + 1} value`}
+                                              aria-label={`Question ${questionNumber} choice ${i + 1} value`}
                                               onChange={(e) => {
                                                 const list = [...(el.choices ?? [])];
                                                 const curr = list[i] ?? { value: "" };
@@ -572,7 +674,7 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                                                   ? "Localized - edit in the JSON editor"
                                                   : `Label ${i + 1} (optional)`
                                               }
-                                              aria-label={`Choice ${i + 1} label`}
+                                              aria-label={`Question ${questionNumber} choice ${i + 1} label`}
                                               onChange={(e) => {
                                                 const list = [...(el.choices ?? [])];
                                                 const curr = list[i] ?? { value: "" };
@@ -583,7 +685,8 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                                             />
                                             <HStack>
                                               <IconButton
-                                                aria-label="Move up"
+                                                type="button"
+                                                aria-label={`Move question ${questionNumber} choice ${i + 1} up`}
                                                 size="sm"
                                                 variant="ghost"
                                                 onClick={() => {
@@ -598,7 +701,8 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                                                 <Span>↑</Span>
                                               </IconButton>
                                               <IconButton
-                                                aria-label="Move down"
+                                                type="button"
+                                                aria-label={`Move question ${questionNumber} choice ${i + 1} down`}
                                                 size="sm"
                                                 variant="ghost"
                                                 onClick={() => {
@@ -613,7 +717,8 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                                                 <Span>↓</Span>
                                               </IconButton>
                                               <IconButton
-                                                aria-label="Remove"
+                                                type="button"
+                                                aria-label={`Remove question ${questionNumber} choice ${i + 1}`}
                                                 size="sm"
                                                 colorScheme="red"
                                                 variant="ghost"
@@ -630,6 +735,7 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                                         ))}
 
                                         <Button
+                                          type="button"
                                           size="sm"
                                           variant="outline"
                                           onClick={() => {
@@ -652,26 +758,28 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                                         Options
                                       </Heading>
                                       <HStack>
-                                        <Box flex="1">
-                                          <Text fontSize="sm" color="gray.600" mb="1">
+                                        <Field.Root flex="1">
+                                          <Field.Label fontSize="sm" color="gray.600" mb="1">
                                             True label
-                                          </Text>
+                                            <VisuallyHidden> (Question {questionNumber})</VisuallyHidden>
+                                          </Field.Label>
                                           <Input
                                             size="sm"
                                             value={el.labelTrue ?? ""}
                                             onChange={(e) => updateElementFields(el.id, { labelTrue: e.target.value })}
                                           />
-                                        </Box>
-                                        <Box flex="1">
-                                          <Text fontSize="sm" color="gray.600" mb="1">
+                                        </Field.Root>
+                                        <Field.Root flex="1">
+                                          <Field.Label fontSize="sm" color="gray.600" mb="1">
                                             False label
-                                          </Text>
+                                            <VisuallyHidden> (Question {questionNumber})</VisuallyHidden>
+                                          </Field.Label>
                                           <Input
                                             size="sm"
                                             value={el.labelFalse ?? ""}
                                             onChange={(e) => updateElementFields(el.id, { labelFalse: e.target.value })}
                                           />
-                                        </Box>
+                                        </Field.Root>
                                       </HStack>
                                     </Box>
                                   )}
@@ -690,10 +798,11 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                                         </Text>
                                       ) : (
                                         <HStack>
-                                          <Box flex="1">
-                                            <Text fontSize="sm" color="gray.600" mb="1">
+                                          <Field.Root flex="1">
+                                            <Field.Label fontSize="sm" color="gray.600" mb="1">
                                               Minimum
-                                            </Text>
+                                              <VisuallyHidden> (Question {questionNumber})</VisuallyHidden>
+                                            </Field.Label>
                                             <Input
                                               size="sm"
                                               type="number"
@@ -704,11 +813,12 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                                                 })
                                               }
                                             />
-                                          </Box>
-                                          <Box flex="1">
-                                            <Text fontSize="sm" color="gray.600" mb="1">
+                                          </Field.Root>
+                                          <Field.Root flex="1">
+                                            <Field.Label fontSize="sm" color="gray.600" mb="1">
                                               Maximum
-                                            </Text>
+                                              <VisuallyHidden> (Question {questionNumber})</VisuallyHidden>
+                                            </Field.Label>
                                             <Input
                                               size="sm"
                                               type="number"
@@ -719,14 +829,15 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                                                 })
                                               }
                                             />
-                                          </Box>
+                                          </Field.Root>
                                         </HStack>
                                       )}
                                       <HStack mt="3">
-                                        <Box flex="1">
-                                          <Text fontSize="sm" color="gray.600" mb="1">
+                                        <Field.Root flex="1">
+                                          <Field.Label fontSize="sm" color="gray.600" mb="1">
                                             Low end label
-                                          </Text>
+                                            <VisuallyHidden> (Question {questionNumber})</VisuallyHidden>
+                                          </Field.Label>
                                           <Input
                                             size="sm"
                                             value={el.minRateDescription ?? ""}
@@ -737,11 +848,12 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                                               })
                                             }
                                           />
-                                        </Box>
-                                        <Box flex="1">
-                                          <Text fontSize="sm" color="gray.600" mb="1">
+                                        </Field.Root>
+                                        <Field.Root flex="1">
+                                          <Field.Label fontSize="sm" color="gray.600" mb="1">
                                             High end label
-                                          </Text>
+                                            <VisuallyHidden> (Question {questionNumber})</VisuallyHidden>
+                                          </Field.Label>
                                           <Input
                                             size="sm"
                                             value={el.maxRateDescription ?? ""}
@@ -752,7 +864,7 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
                                               })
                                             }
                                           />
-                                        </Box>
+                                        </Field.Root>
                                       </HStack>
                                     </Box>
                                   )}
@@ -785,46 +897,22 @@ const SurveyBuilder = ({ value, onChange, initialJson }: Props) => {
               pb="2"
               borderTopWidth="1px"
             >
-              <Button
-                size="sm"
-                type="button"
-                onClick={() => addElementToCurrentPage("text", `question_${elements.length + 1}`)}
-              >
+              <Button size="sm" type="button" onClick={() => addElementToCurrentPage("text")}>
                 + Short Text
               </Button>
-              <Button
-                size="sm"
-                type="button"
-                onClick={() => addElementToCurrentPage("comment", `question_${elements.length + 1}`)}
-              >
+              <Button size="sm" type="button" onClick={() => addElementToCurrentPage("comment")}>
                 + Long Text
               </Button>
-              <Button
-                size="sm"
-                type="button"
-                onClick={() => addElementToCurrentPage("radiogroup", `question_${elements.length + 1}`)}
-              >
+              <Button size="sm" type="button" onClick={() => addElementToCurrentPage("radiogroup")}>
                 + Single Choice
               </Button>
-              <Button
-                size="sm"
-                type="button"
-                onClick={() => addElementToCurrentPage("checkbox", `question_${elements.length + 1}`)}
-              >
+              <Button size="sm" type="button" onClick={() => addElementToCurrentPage("checkbox")}>
                 + Checkboxes
               </Button>
-              <Button
-                size="sm"
-                type="button"
-                onClick={() => addElementToCurrentPage("boolean", `question_${elements.length + 1}`)}
-              >
+              <Button size="sm" type="button" onClick={() => addElementToCurrentPage("boolean")}>
                 + Yes / No
               </Button>
-              <Button
-                size="sm"
-                type="button"
-                onClick={() => addElementToCurrentPage("rating", `question_${elements.length + 1}`)}
-              >
+              <Button size="sm" type="button" onClick={() => addElementToCurrentPage("rating")}>
                 + Rating
               </Button>
             </HStack>

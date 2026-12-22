@@ -7,6 +7,7 @@ import { Database } from "./SupabaseTypes.d.ts";
 // exactly the behavior they had when the init lived here.
 import "./SentryInit.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "./requestScopedAuthOptions.ts";
+import { BoundedJsonError, DEFAULT_MAX_JSON_BODY_BYTES, readBoundedJsonBody } from "./boundedJson.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -159,6 +160,68 @@ export async function assertUserIsInstructorOrServiceRole(courseId: number, auth
   const result = await assertUserIsInstructor(courseId, authHeader);
   return { ...result, isServiceRole: false };
 }
+
+/**
+ * Assert that the user holds `capability` in the course (#1010, docs/capabilities.md), OR the request is
+ * from the service role. It asks user_class_ids_with_capability(), the same function RLS uses, so an
+ * edge function and the policies it sits next to give the same answer. Every capability is on the
+ * default instructor role, so this replaces assertUserIsInstructorOrServiceRole for an action a
+ * capability covers. As with the instructor check, an admin of any course also passes.
+ */
+export async function assertUserHasCapabilityOrServiceRole(
+  courseId: number,
+  capability: string,
+  authHeader: string | null
+) {
+  if (!authHeader) {
+    throw new SecurityError("Authorization header required");
+  }
+  if (isServiceRoleRequest(authHeader)) {
+    const adminSupabase = createClient<Database>(
+      Deno.env.get("SUPABASE_URL")!,
+      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+      { auth: REQUEST_SCOPED_AUTH_OPTIONS }
+    );
+    return { supabase: adminSupabase, isServiceRole: true };
+  }
+
+  const supabase = createClient<Database>(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_ANON_KEY")!, {
+    auth: REQUEST_SCOPED_AUTH_OPTIONS,
+    global: {
+      headers: { Authorization: authHeader }
+    }
+  });
+  const token = authHeader.replace("Bearer ", "");
+  const {
+    data: { user },
+    error
+  } = await supabase.auth.getUser(token);
+  if (error) {
+    console.error(error);
+  }
+  assertAuthLookupSucceeded(error);
+  if (!user) {
+    throw new SecurityError("User not found");
+  }
+  const { data: classIds, error: capabilityError } = await supabase.rpc("user_class_ids_with_capability", {
+    p_capability: capability
+  });
+  assertRoleLookupSucceeded(capabilityError, "Capability lookup");
+  // Number(): a body that sends class_id as a string still matches, as the old .eq() lookup did.
+  if ((classIds ?? []).includes(Number(courseId))) {
+    return { supabase, isServiceRole: false };
+  }
+  const { data: adminEnrollment, error: adminError } = await supabase
+    .from("user_roles")
+    .select("id")
+    .eq("user_id", user.id)
+    .eq("role", "admin");
+  assertRoleLookupSucceeded(adminError, "Role lookup");
+  if (adminEnrollment && adminEnrollment.length > 0) {
+    return { supabase, isServiceRole: false };
+  }
+  throw new SecurityError(`User does not have ${capability} for this course`);
+}
 /**
  * Distinguish "the authorization question was answered no" from "the authorization question could not
  * be asked".
@@ -237,6 +300,159 @@ export async function assertUserIsAdmin(authHeader: string | null) {
   }
   return { supabase, isServiceRole: false as const };
 }
+export type TestingCenterStaffRole = "proctor" | "center_admin";
+export type TestingCenterRow = Database["public"]["Tables"]["testing_centers"]["Row"];
+export type AuthenticatedUser = { id: string; email?: string | null };
+
+/**
+ * Resolve the caller's Bearer JWT to a user, or throw `SecurityError` (401). Does not read the
+ * request body, so a function can authenticate before it parses anything the caller sent.
+ */
+export async function authenticateBearerUser(
+  authHeader: string | null,
+  scope?: Sentry.Scope
+): Promise<AuthenticatedUser> {
+  if (!authHeader || !/^Bearer\s+\S+/i.test(authHeader)) {
+    throw new SecurityError("Authorization header required");
+  }
+  const token = authHeader.replace(/^Bearer\s+/i, "");
+  const supabase = createClient<Database>(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_ANON_KEY")!, {
+    auth: REQUEST_SCOPED_AUTH_OPTIONS,
+    global: { headers: { Authorization: authHeader } }
+  });
+  const { data: userData, error: userError } = await supabase.auth.getUser(token);
+  assertAuthLookupSucceeded(userError);
+  const user = userData?.user;
+  if (!user) {
+    throw new SecurityError("User not found");
+  }
+  scope?.setTag("user_id", user.id);
+  return { id: user.id, email: user.email ?? null };
+}
+
+export { DEFAULT_MAX_JSON_BODY_BYTES } from "./boundedJson.ts";
+
+/**
+ * `readBoundedJsonBody` (boundedJson.ts) with its failures as `UserVisibleError`: 413 for a body
+ * over `maxBytes`, 400 for anything but a JSON object. Call it only after the caller is
+ * authenticated.
+ */
+export async function readBoundedJson(
+  req: Request,
+  maxBytes: number = DEFAULT_MAX_JSON_BODY_BYTES
+): Promise<Record<string, unknown>> {
+  try {
+    return await readBoundedJsonBody(req, maxBytes);
+  } catch (e) {
+    if (e instanceof BoundedJsonError) throw new UserVisibleError(e.message, e.status);
+    throw e;
+  }
+}
+
+/**
+ * Assert that an authenticated caller (`authenticateBearerUser`) may act on a CBTF testing center
+ * with at least `minRole`: a platform admin (an enabled `user_roles` row with role `admin`, as in
+ * `authorize_for_admin()`), or an enabled `testing_center_staff` row for the center. `center_admin`
+ * satisfies `proctor`. Mirrors `public.user_testing_center_ids()` in the CBTF migration.
+ *
+ * The check runs before the center is read, so a caller with no access learns nothing about which
+ * centers exist. A disabled center is refused unless `allowDisabledCenter` is set (staff management
+ * still works on a disabled center; check-in does not).
+ *
+ * Tags the Sentry scope with `user_id` and `testing_center_id` only. Returns the service-role client
+ * the `proctor-*` functions write the audit log with, and the actor's email and name for PrairieTest
+ * attribution.
+ */
+export async function assertUserIsTestingCenterStaff(
+  user: AuthenticatedUser,
+  testingCenterId: number,
+  minRole: TestingCenterStaffRole,
+  scope?: Sentry.Scope,
+  { allowDisabledCenter = false }: { allowDisabledCenter?: boolean } = {}
+) {
+  if (!Number.isSafeInteger(testingCenterId) || testingCenterId <= 0) {
+    throw new IllegalArgumentError("testing_center_id must be a positive integer");
+  }
+  scope?.setTag("user_id", user.id);
+  scope?.setTag("testing_center_id", String(testingCenterId));
+
+  const adminSupabase = createClient<Database>(
+    Deno.env.get("SUPABASE_URL")!,
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+    { auth: REQUEST_SCOPED_AUTH_OPTIONS }
+  );
+
+  const [adminResult, staffResult] = await Promise.all([
+    adminSupabase
+      .from("user_roles")
+      .select("id")
+      .eq("user_id", user.id)
+      .eq("role", "admin")
+      .eq("disabled", false)
+      .limit(1),
+    adminSupabase
+      .from("testing_center_staff")
+      .select("role")
+      .eq("testing_center_id", testingCenterId)
+      .eq("user_id", user.id)
+      .eq("disabled", false)
+      .maybeSingle()
+  ]);
+  assertRoleLookupSucceeded(adminResult.error, "Role lookup");
+  assertRoleLookupSucceeded(staffResult.error, "Testing center staff lookup");
+
+  const isPlatformAdmin = (adminResult.data?.length ?? 0) > 0;
+  const staffRole = staffResult.data?.role ?? null;
+  const staffSatisfies = staffRole === "center_admin" || (staffRole === "proctor" && minRole === "proctor");
+  if (!isPlatformAdmin && !staffSatisfies) {
+    const denied = new SecurityError(
+      minRole === "center_admin"
+        ? "You are not a center admin for this testing center"
+        : "You are not on the staff of this testing center"
+    );
+    denied.status = 403;
+    throw denied;
+  }
+  const role: "admin" | TestingCenterStaffRole = isPlatformAdmin ? "admin" : staffRole!;
+  scope?.setTag("testing_center_role", role);
+
+  const { data: center, error: centerError } = await adminSupabase
+    .from("testing_centers")
+    .select("*")
+    .eq("id", testingCenterId)
+    .maybeSingle();
+  assertRoleLookupSucceeded(centerError, "Testing center lookup");
+  if (!center) {
+    throw new NotFoundError("Testing center not found");
+  }
+  if (!center.enabled && !allowDisabledCenter) {
+    throw new UserVisibleError("This testing center is disabled", 403);
+  }
+
+  const { data: profile, error: profileError } = await adminSupabase
+    .from("users")
+    .select("email, name")
+    .eq("user_id", user.id)
+    .maybeSingle();
+  assertRoleLookupSucceeded(profileError, "User lookup");
+  const actorEmail = (profile?.email as string | null | undefined) ?? user.email ?? null;
+  if (!actorEmail) {
+    throw new UserVisibleError(
+      "Your account has no email address, which PrairieTest needs to attribute check-ins",
+      400
+    );
+  }
+  const actorName = (profile?.name as string | null | undefined) ?? actorEmail;
+
+  return {
+    user,
+    role,
+    center: center as TestingCenterRow,
+    adminSupabase,
+    actor: { user_id: user.id, email: actorEmail, name: actorName }
+  };
+}
+
 export async function assertUserIsInstructorOrGrader(courseId: number, authHeader: string) {
   const supabase = createClient<Database>(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_ANON_KEY")!, {
     auth: REQUEST_SCOPED_AUTH_OPTIONS,
@@ -366,7 +582,12 @@ export async function wrapRequestHandler(
         Sentry.captureException(e, scope);
       }
     } else if (e instanceof SecurityError) {
-      if (recordSecurityErrors) {
+      // Job tokens are rejected before the repository is known, so nothing reaches workflow_run_error
+      // either. Report them even where ordinary denials are muted.
+      if (e instanceof JobTokenRejectedError) {
+        scope.setTag("job_token_rejected", e.reason);
+      }
+      if (recordSecurityErrors || e instanceof JobTokenRejectedError) {
         Sentry.captureException(e, scope);
       }
     } else if (!(e instanceof NotFoundError) && !(e instanceof IllegalArgumentError)) {
@@ -485,6 +706,15 @@ export class SecurityError extends Error {
   constructor(details: string) {
     super("Security Error");
     this.details = details;
+  }
+}
+
+/** An Actions job token rejected by `validateOIDCToken`. Responds like any SecurityError. */
+export class JobTokenRejectedError extends SecurityError {
+  reason: "issuer" | "provider" | "audience";
+  constructor(reason: "issuer" | "provider" | "audience", details: string) {
+    super(details);
+    this.reason = reason;
   }
 }
 

@@ -8,7 +8,9 @@ import {
   useRubricParts,
   useRubricWithParts
 } from "@/hooks/useAssignment";
-import { useClassProfiles, useIsGrader, useIsGraderOrInstructor, useIsInstructor } from "@/hooks/useClassProfiles";
+import { Alert } from "@/components/ui/alert";
+import { useClassProfiles, useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
+import { useGradingPermissions } from "@/hooks/useGradingPermissions";
 import { useAssignmentGroupWithMembers } from "@/hooks/useCourseController";
 import {
   computeRubricAnnotationTargetMeta,
@@ -17,12 +19,22 @@ import {
   useRubricAnnotationTargetMeta
 } from "@/hooks/useRubricAnnotationTargetMeta";
 import { useSubmission, useSubmissionController, useSubmissionFileComments } from "@/hooks/useSubmission";
-import { useActiveReviewAssignmentId, useActiveSubmissionReview } from "@/hooks/useSubmissionReview";
+import {
+  isLineThreadLockedForSelfReview,
+  useActiveReviewAssignmentId,
+  useActiveSubmissionReview,
+  useLockedStaffSelfReviewIds,
+  useReplySubmissionReview,
+  useStaffSelfReviewEditLock
+} from "@/hooks/useSubmissionReview";
 import { RubricCheck, RubricCriteria, SubmissionFile, SubmissionFileComment } from "@/utils/supabase/DatabaseTypes";
 import type { SubmissionWithGraderResultsAndFiles } from "@/utils/supabase/DatabaseTypes";
 import { createClient } from "@/utils/supabase/client";
 import rehypeSourcePositions from "@/lib/rehype-source-positions";
-import { getStudentFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import {
+  GRADING_FEEDBACK_RELEASED_GRADER_MESSAGE,
+  getStudentFacingErrorMessage
+} from "@/lib/studentFacingErrorMessages";
 import {
   Box,
   Badge,
@@ -65,6 +77,7 @@ import MessageInput from "./message-input";
 import { StudentVisibilityIndicator } from "./rubric-sidebar";
 import { Tooltip } from "./tooltip";
 import { toaster } from "./toaster";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 
 // Use line 0 as convention for file-level comments on markdown files
 const MARKDOWN_FILE_COMMENT_LINE = 0;
@@ -206,12 +219,6 @@ function isImageFile(filename: string): boolean {
   return ["png", "jpg", "jpeg", "gif", "bmp", "svg", "webp", "ico", "tiff", "tif"].includes(ext);
 }
 
-// Check if a file is a markdown file
-export function isMarkdownFile(filename: string): boolean {
-  const ext = filename.split(".").pop()?.toLowerCase() || "";
-  return ["md", "markdown", "mdown", "mkdn", "mkd"].includes(ext);
-}
-
 // Resolve a relative path from the current file's directory
 function resolveRelativePath(currentFilePath: string, relativePath: string): string {
   // Absolute paths (root-relative): e.g. /images/photo.png -> images/photo.png
@@ -314,8 +321,8 @@ function MarkdownLineActionPopup({
   const [selectOpen, setSelectOpen] = useState(true);
   const { private_profile_id, public_profile_id } = useClassProfiles();
   const isGraderOrInstructor = useIsGraderOrInstructor();
-  const isInstructor = useIsInstructor();
-  const isTaOnly = useIsGrader();
+  const { isLockedByRelease } = useGradingPermissions();
+  const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(review?.rubric_id);
   const graderPseudonymousMode = useGraderPseudonymousMode();
   const authorProfileId = isGraderOrInstructor && graderPseudonymousMode ? public_profile_id : private_profile_id;
 
@@ -481,6 +488,60 @@ function MarkdownLineActionPopup({
   if (!visible) return null;
   const adjustedTop = top + 250 > window.innerHeight && window.innerHeight > 250 ? top - 250 : top;
 
+  // Staff without release_grades can't annotate a released review (#1010): say so instead of
+  // offering checks the database would refuse.
+  if (isLockedByRelease(review?.released)) {
+    return (
+      <Box
+        zIndex={1000}
+        top={adjustedTop}
+        left={left}
+        position="fixed"
+        bg="bg.subtle"
+        w="md"
+        p={3}
+        border="1px solid"
+        borderColor="border.emphasized"
+        borderRadius="md"
+        boxShadow="lg"
+        ref={popupRef}
+      >
+        <Alert status="warning" variant="subtle" borderRadius="md" title="Grading is locked">
+          {GRADING_FEEDBACK_RELEASED_GRADER_MESSAGE}
+        </Alert>
+        <Button size="xs" variant="ghost" mt={2} onClick={() => close()}>
+          Close
+        </Button>
+      </Box>
+    );
+  }
+
+  if (isLockedByStaffSelfReviewGuard) {
+    return (
+      <Box
+        zIndex={1000}
+        top={adjustedTop}
+        left={left}
+        position="fixed"
+        bg="bg.subtle"
+        w="md"
+        p={3}
+        border="1px solid"
+        borderColor="border.emphasized"
+        borderRadius="md"
+        boxShadow="lg"
+        ref={popupRef}
+      >
+        <Alert status="warning" variant="subtle" borderRadius="md" title="Student self-review is read-only">
+          Unlock the student self-review in the rubric sidebar before adding annotations to it.
+        </Alert>
+        <Button size="xs" variant="ghost" mt={2} onClick={() => close()}>
+          Close
+        </Button>
+      </Box>
+    );
+  }
+
   const selectComponents: SelectComponentsConfig<RubricCheckSelectOption, false, RubricCriteriaSelectGroupOption> = {
     GroupHeading: (props) => (
       <chakraComponents.GroupHeading {...props}>
@@ -592,6 +653,9 @@ function MarkdownLineActionPopup({
               allowEmptyMessage={selectedCheckOption.check ? !selectedCheckOption.check.is_comment_required : true}
               defaultSingleLine={true}
               sendMessage={async (message) => {
+                if (isLockedByStaffSelfReviewGuard) {
+                  return;
+                }
                 let points = selectedCheckOption.check?.points;
                 if (selectedSubOption !== null) points = selectedSubOption.points;
                 let comment = message || "";
@@ -643,8 +707,7 @@ function MarkdownLineActionPopup({
                   toaster.error({
                     title: "Error saving annotation",
                     description: getStudentFacingErrorMessage(e, {
-                      releasedReviewGraderBlocked:
-                        isGraderOrInstructor && !isInstructor && isTaOnly && Boolean(review?.released)
+                      releasedReviewGraderBlocked: isLockedByRelease(review?.released)
                     })
                   });
                 }
@@ -673,6 +736,7 @@ function MarkdownLineComments({ lineNumber }: { lineNumber: number }) {
   const isReplyEnabled = isGraderOrInstructor || submission.released !== null;
   const hasARegradeRequest = allCommentsForFile.some((comment) => comment.regrade_request_id !== null);
   const [showReply, setShowReply] = useState(isReplyEnabled);
+  const lockedStaffSelfReviewIds = useLockedStaffSelfReviewIds();
 
   const commentsToDisplay = useMemo(() => {
     const ret = allCommentsForFile.filter((comment) => {
@@ -689,6 +753,22 @@ function MarkdownLineComments({ lineNumber }: { lineNumber: number }) {
     });
     return ret;
   }, [allCommentsForFile, lineNumber, isGraderOrInstructor, submission.released]);
+
+  const isReplyLockedByStaffSelfReviewGuard = isLineThreadLockedForSelfReview(
+    commentsToDisplay,
+    submissionReviewId,
+    lockedStaffSelfReviewIds
+  );
+
+  useEffect(() => {
+    if (isReplyLockedByStaffSelfReviewGuard) {
+      setShowReply(false);
+    }
+  }, [isReplyLockedByStaffSelfReviewGuard]);
+
+  useEffect(() => {
+    setShowReply(false);
+  }, [submissionReviewId]);
 
   if (!submission || !file || !showCommentsFeature || commentsToDisplay.length === 0) return null;
   if (!expanded.includes(lineNumber)) return null;
@@ -723,7 +803,7 @@ function MarkdownLineComments({ lineNumber }: { lineNumber: number }) {
             <CodeLineComment key={comment.id} comment_id={comment.id} />
           )
         )}
-        {showReply && !hasARegradeRequest && (
+        {showReply && !hasARegradeRequest && !isReplyLockedByStaffSelfReviewGuard && (
           <LineCommentForm
             lineNumber={lineNumber}
             submission={submission}
@@ -731,7 +811,7 @@ function MarkdownLineComments({ lineNumber }: { lineNumber: number }) {
             submissionReviewId={submissionReviewId}
           />
         )}
-        {!showReply && !hasARegradeRequest && (
+        {!showReply && !hasARegradeRequest && !isReplyLockedByStaffSelfReviewGuard && (
           <Box display="flex" justifyContent="flex-end">
             <Button colorPalette="green" onClick={() => setShowReply(true)}>
               Add Comment
@@ -845,7 +925,7 @@ export default function MarkdownFilePreview({ file, allFiles, onNavigateToFile }
   const [loading, setLoading] = useState(true);
   const content = file.contents || "";
   const submission = useSubmission();
-  const submissionReview = useActiveSubmissionReview();
+  const submissionReview = useReplySubmissionReview();
   const isGraderOrInstructor = useIsGraderOrInstructor();
   const showCommentsFeature = true;
 
@@ -1185,9 +1265,11 @@ export default function MarkdownFilePreview({ file, allFiles, onNavigateToFile }
           justifyContent="space-between"
         >
           <HStack>
-            <Text fontSize="xs" color="text.subtle">
-              {file.name}
-            </Text>
+            <ReportBlock>
+              <Text fontSize="xs" color="text.subtle">
+                {file.name}
+              </Text>
+            </ReportBlock>
             <HStack gap={0} role="group">
               <Button
                 variant={viewMode === "preview" ? "solid" : "outline"}
@@ -1250,25 +1332,27 @@ export default function MarkdownFilePreview({ file, allFiles, onNavigateToFile }
         </Flex>
         <MarkdownLineActionPopup {...lineActionPopupProps} file={file} />
         {viewMode === "preview" ? (
-          <Box
-            p={6}
-            className="markdown-file-preview"
-            css={markdownPreviewStyles}
-            onClick={(ev) => {
-              ev.preventDefault();
-              ev.stopPropagation();
-              lineActionPopupProps.onClose?.();
-              setLineActionPopupProps((prev) => ({ ...prev, visible: false, onClose: undefined }));
-            }}
-          >
-            <ReactMarkdown
-              remarkPlugins={[remarkEscapeHtml, remarkGfm, remarkMath, remarkGemoji]}
-              rehypePlugins={[rehypeSanitize, rehypeKatex, rehypeHighlight, rehypeSourcePositions]}
-              components={components}
+          <ReportBlock>
+            <Box
+              p={6}
+              className="markdown-file-preview"
+              css={markdownPreviewStyles}
+              onClick={(ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                lineActionPopupProps.onClose?.();
+                setLineActionPopupProps((prev) => ({ ...prev, visible: false, onClose: undefined }));
+              }}
             >
-              {content}
-            </ReactMarkdown>
-          </Box>
+              <ReactMarkdown
+                remarkPlugins={[remarkEscapeHtml, remarkGfm, remarkMath, remarkGemoji]}
+                rehypePlugins={[rehypeSanitize, rehypeKatex, rehypeHighlight, rehypeSourcePositions]}
+                components={components}
+              >
+                {content}
+              </ReactMarkdown>
+            </Box>
+          </ReportBlock>
         ) : (
           <CodeFileStarryNight file={file} embedded language="text.md" />
         )}

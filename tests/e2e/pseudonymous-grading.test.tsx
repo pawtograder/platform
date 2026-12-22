@@ -121,6 +121,10 @@ test.describe("Pseudonymous grading - graders appear as pseudonyms to students",
     await expect(page.getByRole("heading", { name: /Upcoming Assignments|Assignment Grading Overview/ })).toBeVisible();
     await page.locator("#primary-nav").getByRole("link").filter({ hasText: "Assignments" }).click();
     await page.waitForURL("**/assignments");
+    // Wait for the /assignments RSC payload to commit before calling page.goto;
+    // otherwise page.goto aborts the in-flight ?_rsc= fetch and Next.js falls back
+    // to an MPA navigation to /assignments, interrupting page.goto on WebKit.
+    await expect(page.getByRole("heading", { level: 1, name: "Assignments" })).toBeVisible();
     await page.goto(`/course/${course.id}/assignments/${assignment!.id}`);
 
     await expect(page.getByText(/Self Review Notice|Self Review Now Due/)).toBeVisible();
@@ -378,6 +382,11 @@ test.describe("Pseudonymous grading - graders appear as pseudonyms to students",
     // Students should NOT see the grader's real name (private profile name)
     // Note: We check that the real name is not visible in parentheses
     await expect(rubricSidebar).not.toContainText(`(${instructor!.private_profile_name})`);
+
+    // The self-review was completed in the first test, but the toolbar can still be showing the
+    // "review is required" banner from before the review assignment's completed_at arrived. That
+    // banner adds a card and shifts the page, so wait for it to go before capturing.
+    await expect(page.getByText(/Self-Review Rubric review .*is required/)).toBeHidden({ timeout: 20_000 });
 
     // Scroll grading rubric to top of its container
     await stabilizeRubricSidebar(page, "Grading Rubric");

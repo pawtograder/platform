@@ -1,0 +1,37 @@
+{{- if include "pawtograder.coder.signOutIngressEnabled" . }}
+{{- $defaultAnnotations := dict "nginx.ingress.kubernetes.io/proxy-buffer-size" "16k" "nginx.ingress.kubernetes.io/proxy-buffers-number" "8" -}}
+{{- $coderAnnotations := omit (.Values.coder.coder.ingress.annotations | default dict) "cert-manager.io/cluster-issuer" "cert-manager.io/issuer" -}}
+{{- $annotations := merge (deepCopy $coderAnnotations) $defaultAnnotations -}}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "pawtograder.componentName" (dict "ctx" . "component" "coder-signout") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pawtograder.componentLabels" (dict "ctx" . "component" "coder-signout") | nindent 4 }}
+  annotations:
+    {{- toYaml $annotations | nindent 4 }}
+spec:
+  {{- if .Values.coder.coder.ingress.className }}
+  ingressClassName: {{ .Values.coder.coder.ingress.className | quote }}
+  {{- end }}
+  {{- if and .Values.coder.coder.ingress.tls .Values.coder.coder.ingress.tls.enable }}
+  tls:
+    - hosts:
+        - {{ .Values.coder.coder.ingress.host | quote }}
+      {{- if .Values.coder.coder.ingress.tls.secretName }}
+      secretName: {{ .Values.coder.coder.ingress.tls.secretName | quote }}
+      {{- end }}
+  {{- end }}
+  rules:
+    - host: {{ .Values.coder.coder.ingress.host | quote }}
+      http:
+        paths:
+          - path: /pawtograder-signout
+            pathType: Exact
+            backend:
+              service:
+                name: {{ include "pawtograder.web.host" . }}
+                port:
+                  number: {{ .Values.web.service.port }}
+{{- end }}

@@ -21,6 +21,8 @@ import { configureMonacoYaml } from "monaco-yaml";
 import dynamic from "next/dynamic";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 // Dynamic import of Monaco Editor to reduce build memory usage
 const Editor = dynamic(() => import("@monaco-editor/react").then((mod) => mod.default), {
@@ -30,6 +32,7 @@ const Editor = dynamic(() => import("@monaco-editor/react").then((mod) => mod.de
 
 // Import Monaco type separately for type checking
 import type { Monaco } from "@monaco-editor/react";
+import { accessibleMonacoTheme, registerAccessibleMonacoThemes } from "@/components/ui/monaco-a11y-theme";
 import { Controller, useForm } from "react-hook-form";
 import { FaPlus } from "react-icons/fa";
 import * as YAML from "yaml";
@@ -206,6 +209,7 @@ cards: []`;
  * @returns The EditDeckModal component
  */
 export default function EditDeckModal({ isOpen, onClose, deckId, onSuccess }: EditDeckModalProps) {
+  const errorRole = useStaffErrorRole();
   const params = useParams();
   const course_id = params.course_id as string;
   const { colorMode } = useColorMode();
@@ -276,6 +280,7 @@ export default function EditDeckModal({ isOpen, onClose, deckId, onSuccess }: Ed
 
   // Handle Monaco Editor setup
   const handleEditorWillMount = useCallback((monaco: Monaco) => {
+    registerAccessibleMonacoThemes(monaco);
     configureMonacoWorkers();
 
     configureMonacoYaml(monaco, {
@@ -452,7 +457,7 @@ export default function EditDeckModal({ isOpen, onClose, deckId, onSuccess }: Ed
     } catch (error) {
       toaster.create({
         title: "Error",
-        description: `Failed to update flashcard deck: ${error instanceof Error ? error.message : "Unknown error"}`,
+        description: `Failed to update flashcard deck: ${getUserFacingErrorMessage(error, { role: errorRole })}`,
         type: "error"
       });
     }
@@ -564,7 +569,7 @@ export default function EditDeckModal({ isOpen, onClose, deckId, onSuccess }: Ed
                           width="100%"
                           defaultLanguage="yaml"
                           value={yamlValue}
-                          theme={colorMode === "dark" ? "vs-dark" : "vs"}
+                          theme={accessibleMonacoTheme(colorMode)}
                           beforeMount={handleEditorWillMount}
                           onChange={handleYamlChange}
                           options={{

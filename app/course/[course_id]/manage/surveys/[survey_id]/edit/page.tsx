@@ -5,16 +5,21 @@ import { useTrackEvent } from "@/hooks/useTrackEvent";
 import { createClient } from "@/utils/supabase/client";
 import { useForm } from "@refinedev/react-hook-form";
 import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
+import { saveEditedSurvey, shouldRejectPastDueDateOnEdit } from "@/components/survey/editSurveySave";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useState, useRef } from "react";
 import SurveyForm from "../../new/form";
-import { Box, Text } from "@chakra-ui/react";
+import { Box, Spinner, Text } from "@chakra-ui/react";
 import { FieldValues } from "react-hook-form";
-import { useClassProfiles } from "@/hooks/useClassProfiles";
+import { useCapabilityOnceLoaded, useClassProfiles } from "@/hooks/useClassProfiles";
 import type { SurveyAnalyticsConfig } from "@/types/survey-analytics";
 import type { Tables } from "@/utils/supabase/SupabaseTypes";
 import { TZDate } from "@date-fns/tz";
 import { formatInTimeZone } from "date-fns-tz";
+import { getErrorMessage } from "@/lib/errorMessage";
+import { refusedWriteError } from "@/lib/refusedWriteError";
+import { reportUnexpectedError } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 type SurveyFormData = {
   title: string;
@@ -45,12 +50,15 @@ const getParam = (value: string | string[] | undefined, name: string): string =>
 };
 
 export default function EditSurveyPage() {
+  const errorRole = useStaffErrorRole();
   const { course_id, survey_id } = useParams();
   const router = useRouter();
   // The surveys list this page returns to is server-rendered; see useRevalidateServerCaches.
   const revalidateServerCaches = useRevalidateServerCaches(Number(course_id));
   const trackEvent = useTrackEvent();
   const { private_profile_id, role } = useClassProfiles();
+  // Editing a survey needs manage_surveys (#1010); wait until the capability answer is known.
+  const canManageSurveys = useCapabilityOnceLoaded("manage_surveys");
   const [isLoading, setIsLoading] = useState(true);
   const [surveyData, setSurveyData] = useState<SurveyRow>();
   const rawSurveyId = getParam(survey_id, "survey_id");
@@ -103,18 +111,21 @@ export default function EditSurveyPage() {
   const loadingPromise = useRef<Promise<void> | null>(null);
 
   useEffect(() => {
-    if (role.role === "grader") {
+    if (canManageSurveys === false) {
       toaster.create({
         title: "Access Denied",
-        description: "Graders cannot edit surveys. Only instructors have this permission.",
+        description: "You need the manage surveys capability to edit surveys.",
         type: "error"
       });
-      router.push(`/course/${course_id}/manage/surveys`);
+      router.replace(`/course/${course_id}/manage/surveys`);
     }
-  }, [role, router, course_id]);
+  }, [canManageSurveys, router, course_id]);
 
   // Load the survey data when component mounts
   useEffect(() => {
+    if (canManageSurveys !== true) {
+      return;
+    }
     if (hasLoadedSurvey.current || loadingPromise.current) {
       return; // Prevent duplicate loading
     }
@@ -207,7 +218,7 @@ export default function EditSurveyPage() {
 
     // Store the promise to prevent duplicate calls
     loadingPromise.current = loadSurveyData();
-  }, [course_id, rawSurveyId, reset, router, timezone, survey_id]);
+  }, [canManageSurveys, course_id, rawSurveyId, reset, router, timezone, survey_id]);
 
   const saveDraftOnly = useCallback(
     async (values: FieldValues, shouldRedirect: boolean = true) => {
@@ -251,8 +262,13 @@ export default function EditSurveyPage() {
             .single();
 
           if (error || !data) {
-            console.error("Draft save error:", error);
-            throw new Error(error?.message || "Failed to save draft");
+            const draftError = error ?? refusedWriteError("update");
+            reportUnexpectedError(
+              draftError,
+              { operation: "save_survey_draft", survey_id: rawSurveyId, course_id: Number(course_id) },
+              { expected: ["42501", "PGRST116"] }
+            );
+            throw draftError;
           }
 
           // Handle survey assignments for drafts
@@ -310,28 +326,30 @@ export default function EditSurveyPage() {
   const onSubmit = useCallback(
     async (values: FieldValues) => {
       async function update() {
-        // Validate due date if trying to publish
-        if (values.status === "published" && values.due_date) {
-          const dueDateISO = convertDueDateToISO(values.due_date as string);
-          if (dueDateISO) {
-            const dueDate = new Date(dueDateISO);
-            const now = new Date();
-
-            if (dueDate < now) {
-              toaster.create({
-                title: "Cannot Publish Survey",
-                description: "The due date must be in the future. Please update the due date or save as a draft.",
-                type: "error"
-              });
-              return;
-            }
-          }
+        // Validate due date only when publishing a draft (not when editing an already-published
+        // survey, whose due date is a soft deadline that may already be in the past).
+        const dueDateISO = convertDueDateToISO(values.due_date as string);
+        if (
+          shouldRejectPastDueDateOnEdit({
+            currentStatus: surveyData?.status,
+            requestedStatus: values.status as SurveyFormData["status"],
+            dueDateISO
+          })
+        ) {
+          toaster.create({
+            title: "Cannot Publish Survey",
+            description:
+              surveyData?.status === "closed"
+                ? "The due date must be in the future to reopen this survey. Please update or clear the due date."
+                : "The due date must be in the future. Please update the due date or save as a draft.",
+            type: "error"
+          });
+          return;
         }
 
         // Validate available_at is before due_date
         if (values.available_at && values.due_date) {
           const availableAtISO = convertDueDateToISO(values.available_at as string);
-          const dueDateISO = convertDueDateToISO(values.due_date as string);
           if (availableAtISO && dueDateISO && new Date(availableAtISO) >= new Date(dueDateISO)) {
             toaster.create({
               title: "Invalid Dates",
@@ -369,71 +387,93 @@ export default function EditSurveyPage() {
           try {
             JSON.parse(parsedJson);
           } catch (err) {
-            validationErrors = `Invalid JSON configuration: ${err instanceof Error ? err.message : "Unknown error"}`;
+            validationErrors = `Invalid JSON configuration: ${getErrorMessage(err, { role: errorRole })}`;
           }
 
-          // Update the survey
-          const { data, error } = await supabase
-            .from("surveys")
-            .update({
+          const saveResult = await saveEditedSurvey({
+            surveyId: rawSurveyId,
+            courseId: Number(course_id),
+            currentStatus: surveyData?.status,
+            fields: {
               title: values.title as string,
               description: (values.description as string) || null,
               json: parsedJson,
-              status: validationErrors ? "draft" : (values.status as SurveyFormData["status"]),
               allow_response_editing: values.allow_response_editing as boolean,
               due_date: convertDueDateToISO(values.due_date as string),
               available_at: convertDueDateToISO(values.available_at as string),
               assignment_id: values.assignment_id ? Number(values.assignment_id) : null,
-              validation_errors: validationErrors,
               assigned_to_all: Boolean(values.assigned_to_all),
               series_id: values.series_id ? values.series_id : null,
               series_ordinal: values.series_ordinal != null ? Number(values.series_ordinal) : null,
               analytics_config: values.analytics_config ?? null
-            })
-            .eq("id", rawSurveyId)
-            .select("id, survey_id")
-            .single();
-
-          if (error || !data) {
-            // If database error, try to save as draft with error flag
-            try {
-              const fallbackData = await supabase
-                .from("surveys")
-                .update({
-                  title: values.title as string,
-                  description: (values.description as string) || null,
-                  json: values.json as string,
-                  status: "draft",
-                  allow_response_editing: values.allow_response_editing as boolean,
-                  due_date: convertDueDateToISO(values.due_date as string),
-                  available_at: convertDueDateToISO(values.available_at as string),
-                  assignment_id: values.assignment_id ? Number(values.assignment_id) : null,
-                  validation_errors: `Database error: ${error?.message || "Unknown error"}`,
-                  assigned_to_all: Boolean(values.assigned_to_all),
-                  series_id: values.series_id ? values.series_id : null,
-                  series_ordinal: values.series_ordinal != null ? Number(values.series_ordinal) : null,
-                  analytics_config: values.analytics_config ?? null
-                })
-                .eq("id", rawSurveyId)
-                .select("id, survey_id")
-                .single();
-              if (fallbackData.error) {
-                throw new Error(fallbackData.error.message);
+            },
+            rawJson: getFormJsonString(values.json),
+            requestedStatus: values.status as SurveyFormData["status"],
+            validationErrors,
+            errorRole,
+            executeUpdate: async (updateFields) => {
+              // When editing an already-published survey, condition the update on the row still
+              // being published so an overdue edit cannot silently reopen a survey another staff
+              // member closed while this editor was open.
+              let query = supabase.from("surveys").update(updateFields).eq("id", rawSurveyId);
+              if (surveyData?.status === "published") {
+                query = query.eq("status", "published");
               }
-
-              // Dismiss loading toast and inform user
-              toaster.dismiss(loadingToast);
-              toaster.create({
-                title: "Survey Saved as Draft",
-                description: "There was an issue with the requested update. Your survey was saved as a draft.",
-                type: "warning"
-              });
-              await revalidateServerCaches({ tables: ["surveys"], navigateTo: `/course/${course_id}/manage/surveys` });
-            } catch (fallbackError) {
-              throw new Error(`Failed to update survey: ${error?.message || fallbackError || "Unknown error"}`);
+              const { data: updatedData, error: updateError } = await query.select("id, survey_id").single();
+              if (surveyData?.status === "published" && updateError?.code === "PGRST116") {
+                const { data: currentRow } = await supabase
+                  .from("surveys")
+                  .select("status")
+                  .eq("id", rawSurveyId)
+                  .maybeSingle();
+                if (currentRow && currentRow.status !== "published") {
+                  const statusConflictError = refusedWriteError("update");
+                  statusConflictError.message = `This survey's status changed to "${currentRow.status}" while you were editing it, so your changes were not saved. Reload the page to view the latest status.`;
+                  return {
+                    data: null,
+                    error: statusConflictError
+                  };
+                }
+              }
+              return { data: updatedData, error: updateError };
             }
+          });
+
+          if (saveResult.kind === "duplicate_names_refusal") {
+            toaster.dismiss(loadingToast);
             return;
           }
+
+          if (saveResult.kind === "invalid_published_json") {
+            toaster.dismiss(loadingToast);
+            toaster.error({
+              title: "Cannot update published survey",
+              description: saveResult.message
+            });
+            return;
+          }
+
+          if (saveResult.kind === "saved_as_draft_fallback") {
+            toaster.dismiss(loadingToast);
+            toaster.create({
+              title: "Survey Saved as Draft",
+              description: "There was an issue with the requested update. Your survey was saved as a draft.",
+              type: "warning"
+            });
+            await revalidateServerCaches({ tables: ["surveys"], navigateTo: `/course/${course_id}/manage/surveys` });
+            return;
+          }
+
+          if (saveResult.kind === "error") {
+            toaster.dismiss(loadingToast);
+            toaster.error({
+              title: "Error updating survey",
+              description: saveResult.message
+            });
+            return;
+          }
+
+          const { data } = saveResult;
           // Handle survey assignments if not assigned to all students
           if (!values.assigned_to_all && values.assigned_students && values.assigned_students.length > 0) {
             const { error: assignmentError } = await supabase.rpc("create_survey_assignments", {
@@ -443,10 +483,9 @@ export default function EditSurveyPage() {
 
             if (assignmentError) {
               console.error("[EditSurvey] Assignment error:", assignmentError);
-              console.error("[EditSurvey] profile_ids passed:", JSON.stringify(values.assigned_students));
               toaster.error({
                 title: "Warning",
-                description: `Error: ${assignmentError.message}`
+                description: getErrorMessage(assignmentError, { role: errorRole })
               });
             }
           } else if (values.assigned_to_all) {
@@ -485,6 +524,12 @@ export default function EditSurveyPage() {
               description: "Your survey has been saved as a draft.",
               type: "success"
             });
+          } else if (surveyData?.status === "published") {
+            toaster.create({
+              title: "Survey Updated",
+              description: "Your published survey has been updated.",
+              type: "success"
+            });
           } else {
             toaster.create({
               title: "Survey Published",
@@ -496,24 +541,29 @@ export default function EditSurveyPage() {
           // Redirect to manage surveys page
           await revalidateServerCaches({ tables: ["surveys"], navigateTo: `/course/${course_id}/manage/surveys` });
         } catch (error) {
+          reportUnexpectedError(
+            error,
+            { operation: "update_survey", survey_id: rawSurveyId, course_id: Number(course_id) },
+            { expected: ["42501", "PGRST116"] }
+          );
           // Dismiss loading toast and show error
           toaster.dismiss(loadingToast);
           toaster.error({
             title: "Error updating survey",
-            description: error instanceof Error ? error.message : "An unexpected error occurred"
+            description: getErrorMessage(error, { role: errorRole })
           });
         }
       }
       await update();
     },
-    [course_id, trackEvent, rawSurveyId, convertDueDateToISO, revalidateServerCaches]
+    [errorRole, course_id, surveyData?.status, trackEvent, rawSurveyId, convertDueDateToISO, revalidateServerCaches]
   );
 
-  if (isLoading) {
+  if (!canManageSurveys || isLoading) {
     return (
       <Box py={8} maxW="1200px" my={2} mx="auto">
         <Box display="flex" alignItems="center" justifyContent="center" p={8}>
-          <Text>Loading survey data...</Text>
+          {canManageSurveys === false ? <Spinner /> : <Text>Loading survey data...</Text>}
         </Box>
       </Box>
     );

@@ -1,6 +1,8 @@
 "use client";
 
 import { AIHelpIconButton } from "@/components/ai-help/AIHelpButton";
+import { useBranding } from "@/components/branding/branding-provider";
+import { useDiscussionThreadDocumentTitle } from "@/lib/discussionTitle";
 import DiscordDiscussionMessageLink from "@/components/discord/discord-discussion-message-link";
 import { ErrorPinManageModal } from "@/components/discussion/ErrorPinManageModal";
 import { KarmaBadge } from "@/components/discussion/KarmaBadge";
@@ -14,7 +16,7 @@ import { Skeleton, SkeletonCircle } from "@/components/ui/skeleton";
 import StudentSummaryTrigger from "@/components/ui/student-summary";
 import { toaster } from "@/components/ui/toaster";
 import { Tooltip } from "@/components/ui/tooltip";
-import { useClassProfiles, useIsGraderOrInstructor, useIsReadOnly } from "@/hooks/useClassProfiles";
+import { useCapability, useIsGraderOrInstructor, useIsOwnProfile, useIsReadOnly } from "@/hooks/useClassProfiles";
 import { useCourseController, useDiscussionThreadReadStatus, useDiscussionTopics } from "@/hooks/useCourseController";
 import useDiscussionThreadChildren, {
   DiscussionThreadsControllerProvider
@@ -33,6 +35,10 @@ import { useParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { FaExclamationCircle, FaPencilAlt, FaRegStar, FaReply, FaStar, FaThumbtack } from "react-icons/fa";
 import { DiscussionThread, DiscussionThreadReply } from "../discussion_thread";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { parseUtcTimestamp } from "@/lib/parseUtcTimestamp";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
 
 function ThreadHeader({ thread, topic }: { thread: DiscussionThreadType; topic: DiscussionTopic | undefined }) {
   const userProfile = useUserProfile(thread.author);
@@ -42,8 +48,12 @@ function ThreadHeader({ thread, topic }: { thread: DiscussionThreadType; topic: 
     thread.duplicate_original_subject && thread.duplicate_marked_by_display_name && thread.duplicate_marked_at ? (
       <Box w="100%" mb="3" py="2" px="3" rounded="l3" bg="orange.subtle" borderWidth="1px" borderColor="orange.muted">
         <Text fontSize="sm" color="fg.default">
-          This post was originally titled <strong>{thread.duplicate_original_subject}</strong>, then{" "}
-          <strong>{thread.duplicate_marked_by_display_name}</strong> marked this as a duplicate and merged it here.
+          This post was originally titled{" "}
+          <ReportBlock>
+            <strong>{thread.duplicate_original_subject}</strong>
+          </ReportBlock>
+          , then <strong>{thread.duplicate_marked_by_display_name}</strong> marked this as a duplicate and merged it
+          here.
         </Text>
       </Box>
     ) : null;
@@ -107,14 +117,16 @@ function ThreadHeader({ thread, topic }: { thread: DiscussionThreadType; topic: 
                 data-visual-test="transparent"
                 data-visual-placeholder="relative-time"
               >
-                Edited {formatRelative(new Date(thread.edited_at), new Date())}
+                Edited {formatRelative(parseUtcTimestamp(thread.edited_at), new Date())}
               </Text>
             )}
           </VStack>
         </HStack>
-        <Heading size="xl" pt="4" pb="4">
-          {thread.subject}
-        </Heading>
+        <ReportBlock>
+          <Heading size="xl" pt="4" pb="4">
+            {thread.subject}
+          </Heading>
+        </ReportBlock>
       </VStack>
     </Box>
   );
@@ -136,17 +148,19 @@ function ThreadActions({
   const [replyVisible, setReplyVisible] = useState(false);
   const [duplicateModalOpen, setDuplicateModalOpen] = useState(false);
   const errorPinModal = useModalManager<number>();
-  const { public_profile_id, private_profile_id } = useClassProfiles();
+  const isOwnPost = useIsOwnProfile(thread.author);
   const isGraderOrInstructor = useIsGraderOrInstructor();
   const isReadOnly = useIsReadOnly();
   const { discussionThreadTeasers } = useCourseController();
   // In view-as the underlying hooks already neuter follow/like/reply, but the affordances
   // were still drawn in the action row. Roll the read-only state into the can-* flags so
   // the row collapses to a non-interactive set in the masquerade.
-  const canEdit =
-    !isReadOnly &&
-    (thread.author === public_profile_id || thread.author === private_profile_id || isGraderOrInstructor);
-  const canPin = !isReadOnly && isGraderOrInstructor;
+  // Moderating (editing others' posts, pinning, marking duplicates) needs moderate_discussion
+  // (#1010). Error pins and AI Help are staff tools and stay on the staff check.
+  const canModerate = useCapability("moderate_discussion");
+  const canEdit = !isReadOnly && (isOwnPost || canModerate);
+  const canPin = !isReadOnly && canModerate;
+  const canUseStaffTools = !isReadOnly && isGraderOrInstructor;
   const isRootThread = thread.root != null && thread.id === thread.root;
   const canMarkDuplicate = canPin && isRootThread && !thread.duplicate_original_subject;
 
@@ -190,7 +204,7 @@ function ThreadActions({
           </Button>
         </Tooltip>
       )}
-      {canPin && (
+      {canUseStaffTools && (
         <Tooltip content="Manage Error Pins">
           <Button
             aria-label="Manage Error Pins"
@@ -219,7 +233,7 @@ function ThreadActions({
       {/* Discord link - shown if thread has a Discord message (staff only see it) */}
       <DiscordDiscussionMessageLink threadId={thread.id} />
       {/* AI Help button for staff - component has internal tooltip */}
-      {canPin && (
+      {canUseStaffTools && (
         <AIHelpIconButton
           contextType="discussion_thread"
           resourceId={thread.id}
@@ -275,6 +289,7 @@ function ThreadFollowButton({ thread }: { thread: DiscussionThreadType }) {
 }
 
 function DiscussionPost({ root_id }: { root_id: number }) {
+  const errorRole = useViewerErrorRole();
   const discussion_topics = useDiscussionTopics();
   const { discussionThreadTeasers } = useCourseController();
   const rawRootThread = useTableControllerValueById(discussionThreadTeasers, root_id);
@@ -301,7 +316,8 @@ function DiscussionPost({ root_id }: { root_id: number }) {
 
   const [editing, setEditing] = useState(false);
   const [visibility, setVisibility] = useState(rootThread?.instructors_only ? "instructors_only" : "all");
-  const isGraderOrInstructor = useIsGraderOrInstructor();
+  // Poster identity and topic follow moderate_discussion (#1010).
+  const canModerate = useCapability("moderate_discussion");
   const authorProfile = useUserProfile(rootThread?.author);
   const supabase = useMemo(() => createClient(), []);
   const [isTogglingAnonymity, setIsTogglingAnonymity] = useState(false);
@@ -352,21 +368,21 @@ function DiscussionPost({ root_id }: { root_id: number }) {
         } catch (error) {
           toaster.error({
             title: "Error",
-            description: `Failed to update visibility: ${error instanceof Error ? error.message : String(error)}`
+            description: `Failed to update visibility: ${getUserFacingErrorMessage(error, { role: errorRole })}`
           });
           return;
         }
       }
 
-      // Update body and edited_at (and visibility if it didn't change, to ensure consistency)
+      // Update body and edited_at. Visibility changes only through set_discussion_thread_visibility
+      // above (#1010): the database refuses instructors_only on a question from any other path.
       await discussionThreadTeasers.update(root_id, {
         body: message,
-        edited_at: new Date().toISOString(),
-        instructors_only: newInstructorsOnly
+        edited_at: new Date().toISOString()
       });
       setEditing(false);
     },
-    [root_id, rootThread, discussionThreadTeasers, visibility, supabase]
+    [root_id, rootThread, discussionThreadTeasers, visibility, supabase, errorRole]
   );
 
   const onClose = useCallback(() => {
@@ -404,7 +420,7 @@ function DiscussionPost({ root_id }: { root_id: number }) {
       } catch (error) {
         toaster.error({
           title: "Error",
-          description: `Failed to toggle anonymity: ${error instanceof Error ? error.message : String(error)}`
+          description: `Failed to toggle anonymity: ${getUserFacingErrorMessage(error, { role: errorRole })}`
         });
         // Revert the state on error
         setAnonymity(anonymity);
@@ -412,7 +428,16 @@ function DiscussionPost({ root_id }: { root_id: number }) {
         setIsTogglingAnonymity(false);
       }
     },
-    [rootThread, anonymity, isCurrentlyAnonymous, isTogglingAnonymity, supabase, discussionThreadTeasers, root_id]
+    [
+      rootThread,
+      anonymity,
+      isCurrentlyAnonymous,
+      isTogglingAnonymity,
+      supabase,
+      discussionThreadTeasers,
+      root_id,
+      errorRole
+    ]
   );
 
   const handleStaffActionUpdate = useCallback(() => {
@@ -463,7 +488,7 @@ function DiscussionPost({ root_id }: { root_id: number }) {
                   <Radio value="all">Entire Class</Radio>
                 </RadioGroup.Root>
               </HStack>
-              {isGraderOrInstructor && (
+              {canModerate && (
                 <>
                   <HStack>
                     <Heading size="sm">Poster identity:</Heading>
@@ -491,12 +516,15 @@ function DiscussionPost({ root_id }: { root_id: number }) {
               enableGiphyPicker={true}
               sendButtonText="Edit"
               closeButtonText="Cancel"
+              ariaLabel="Edit post"
               onClose={onClose}
               value={rootThread.body}
             />
           </>
         ) : (
-          <Markdown>{rootThread.body}</Markdown>
+          <ReportBlock as="div">
+            <Markdown>{rootThread.body}</Markdown>
+          </ReportBlock>
         )}
       </Box>
       {rootThread.answer && <DiscussionThreadAnswer answer_id={rootThread.answer} />}
@@ -536,9 +564,26 @@ function DiscussionPostWithChildren({ root_id }: { root_id: number }) {
   const rawRootThread = useTableControllerValueById(courseController.discussionThreadTeasers, root_id);
   const { filterDiscussionTeaser } = useViewAsStudentDataMask();
   const maskedOut = rawRootThread != null && !filterDiscussionTeaser(rawRootThread);
-  useEffect(() => {
-    document.title = `${courseController.course.name} - Discussion - ${thread?.subject}`;
-  }, [courseController.course.name, thread?.subject]);
+  // The subject is only known client-side, so the title is written here rather
+  // than by generateMetadata — but it has to produce what the course layout's
+  // template would (`%s · course · brand`, app/course/[course_id]/layout.tsx).
+  // It used to end at the subject, which made this the one student route whose
+  // <title> dropped the product name (WCAG 2.4.2), and rendered "- undefined"
+  // until the thread loaded.
+  const branding = useBranding();
+  const courseName = (() => {
+    try {
+      const c = courseController.course; // may throw until loaded
+      return c.course_title || c.name || undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+  useDiscussionThreadDocumentTitle({
+    subject: thread?.subject,
+    courseName,
+    brandName: branding.name
+  });
 
   return (
     <>

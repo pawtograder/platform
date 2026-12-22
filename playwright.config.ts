@@ -9,28 +9,98 @@ import { defineConfig, devices } from "@playwright/test";
 // dotenv.config({ path: path.resolve(__dirname, '.env') });
 
 /**
+ * Pure DB / RPC / Edge-Function / webhook specs that never open a browser page or context.
+ * They run once (browserless) under the `chromium` project and are excluded from `webkit` so CI
+ * doesn't execute ~860 identical Postgres/API tests twice. Guarded by
+ * `tests/unit/playwright-webkit-ignore.test.ts` so no browser test can be listed here by accident.
+ */
+export const NON_BROWSER_TEST_PATTERNS = [
+  "**/*-db.spec.ts",
+  "**/*-rpc.spec.ts",
+  "**/assessment-types.spec.ts",
+  "**/assignments-placeholder-flag.test.tsx",
+  "**/auto-apply-late-tokens.test.tsx",
+  "**/bulk-invite-import.test.tsx",
+  "**/dashboard-active-submission-score.spec.ts",
+  "**/deployment-status-webhook.test.tsx",
+  "**/deployments-ingestion.test.tsx",
+  "**/discord-check-bot-installation.test.tsx",
+  "**/discord-enrollment.test.tsx",
+  "**/discord-guild-claim.test.tsx",
+  "**/enrollment-dedup.test.tsx",
+  "**/exam-finalize-provider-retry.spec.ts",
+  "**/exam-scan-authorization.spec.ts",
+  "**/fork-from-prior-assignment.test.tsx",
+  "**/github-check-app-installation.test.tsx",
+  "**/llm-hint.test.tsx",
+  "**/no-repo-submission-flow.test.tsx",
+  "**/no-submission-manual-grading.test.tsx",
+  "**/pr-base-tree-cache.test.tsx",
+  "**/pr-link-confirm.test.tsx",
+  "**/pr-submission-mode.test.tsx",
+  "**/pr-submission-surfaces.test.tsx",
+  "**/pr-webhook-ingest.test.tsx",
+  "**/push-no-autograder.test.tsx",
+  "**/regrade-deadline.test.tsx",
+  "**/regrade-unapplied-and-dangling.test.tsx",
+  "**/repo-config-enqueue.spec.ts",
+  "**/rubric-dashboard-view.spec.ts",
+  "**/rubric-report-stats.spec.ts",
+  "**/sis-import.test.tsx",
+  "**/student-summary-unreleased-score.spec.ts",
+  "**/submission-review-completion-policy.spec.ts",
+  "**/suggested-due-date-advisory.spec.ts",
+  "**/table-controller-refused-writes.spec.ts"
+];
+
+const DEFAULT_TEST_IGNORE = [
+  "**/lti/**",
+  "**/*.canvas.spec.ts",
+  "**/sso/**",
+  "**/*.forgejo-coder.spec.ts",
+  "**/*.vision.spec.ts"
+];
+
+/**
  * See https://playwright.dev/docs/test-configuration.
  */
 export default defineConfig({
   testDir: "./tests/e2e",
   /* The Canvas LTI 1.3 suite is heavy (boots a full Canvas LMS) and runs in its
      own selectively-triggered CI lane via playwright.canvas.config.ts. Keep it
-     out of the default/per-PR E2E run. */
-  testIgnore: ["**/lti/**", "**/*.canvas.spec.ts"],
+     out of the default/per-PR E2E run. The *.vision.spec.ts suites call the real
+     Google Vision + Gemini APIs and run in exam-vision-e2e.yml via
+     playwright.vision.config.ts. */
+  testIgnore: DEFAULT_TEST_IGNORE,
   /* One-time gate before any worker spawns: probe PostgREST until its
      schema cache is loaded. Deployed previews don't admit traffic until
      this finishes, so test setup never races a partial cache. See
      tests/wait-for-schema-cache.ts for the why. Local `supabase start`
      paths short-circuit when SUPABASE_SERVICE_ROLE_KEY is unset. */
   globalSetup: "./tests/wait-for-schema-cache.ts",
+  /* Under BUG_REPORT_TRACE=1 (the bug reporter's taint trace), merge each worker's findings into
+     lib/bugReport/generated/ and print the check results. See tests/e2e/bugReport/traceFixture.ts. */
+  globalTeardown:
+    process.env.BUG_REPORT_TRACE === "1" || process.env.BUG_REPORT_TRACE === "true"
+      ? "./tests/e2e/bugReport/traceTeardown.ts"
+      : undefined,
   /* Run tests in files in parallel */
   fullyParallel: false,
   /* Fail the build on CI if you accidentally left test.only in the source code. */
   forbidOnly: !!process.env.CI,
   /* Retry on CI only */
   retries: process.env.CI ? 2 : 0,
-  /* Opt out of parallel tests on CI. */
-  workers: process.env.CI ? 6 : 4,
+  /* On CI, stop the run once 25 tests have failed (after their retries). A badly broken branch then
+     fails early, instead of running into the job's time limit while it retries every failing test.
+     0 means no limit. */
+  maxFailures: process.env.CI ? 25 : 0,
+  /* Opt out of parallel tests on CI. PLAYWRIGHT_WORKERS lets shard workflows match
+     worker concurrency to the runner's CPU allocation (e.g. 4 on smaller WebKit pods). */
+  workers: process.env.PLAYWRIGHT_WORKERS
+    ? Number.parseInt(process.env.PLAYWRIGHT_WORKERS, 10)
+    : process.env.CI
+      ? 6
+      : 4,
 
   timeout: 60_000,
 
@@ -76,6 +146,10 @@ export default defineConfig({
     // baseURL: 'https://nix.dev.pawtograder.net',
     baseURL: process.env.BASE_URL || "http://localhost:3000",
 
+    /* Pin the browser to the seeded courses' zone (America/New_York). Without it the browser
+       uses the runner's zone, the header shows "Course Time Zone (EDT|EST)", and every DST
+       switch changes ~60 Argos screenshots at once (Nov 1 2026). */
+    timezoneId: "America/New_York",
     screenshot: "only-on-failure",
 
     /* Collect trace when retrying the failed test. See https://playwright.dev/docs/trace-viewer */
@@ -101,6 +175,8 @@ export default defineConfig({
 
     {
       name: "webkit",
+      // Project-level testIgnore replaces the top-level testIgnore, so include DEFAULT_TEST_IGNORE.
+      testIgnore: [...DEFAULT_TEST_IGNORE, ...NON_BROWSER_TEST_PATTERNS],
       use: { ...devices["Desktop Safari"] }
     }
 

@@ -1,4 +1,5 @@
 "use client";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { Alert } from "@/components/ui/alert";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -9,7 +10,7 @@ import PersonAvatar from "@/components/ui/person-avatar";
 import PersonName from "@/components/ui/person-name";
 import { PopConfirm } from "@/components/ui/popconfirm";
 import { toaster } from "@/components/ui/toaster";
-import { useClassProfiles } from "@/hooks/useClassProfiles";
+import { useCapability, useClassProfiles } from "@/hooks/useClassProfiles";
 import {
   useAssignmentDueDate,
   useClassSections,
@@ -370,7 +371,8 @@ function AdjustDueDateDialogContent({
     <Dialog.Content p={4}>
       <Dialog.Header>
         <Dialog.Title>
-          Adjust Due Date for {group ? group.name : <PersonName uid={student_id} showAvatar={false} />} on{" "}
+          Adjust Due Date for{" "}
+          {group ? <ReportBlock>{group.name}</ReportBlock> : <PersonName uid={student_id} showAvatar={false} />} on{" "}
           {assignment.title}
         </Dialog.Title>
         <DialogCloseTrigger />
@@ -568,7 +570,7 @@ function AdjustDueDateDialogContent({
                       <TimeZoneAwareDate date={extension.created_at} format="MMM d, h:mm a" />
                     </Table.Cell>
                     <Table.Cell>
-                      {extension.hours}
+                      <ReportBlock>{extension.hours}</ReportBlock>
                       {
                         <PopConfirm
                           triggerLabel="Delete"
@@ -586,12 +588,18 @@ function AdjustDueDateDialogContent({
                         />
                       }
                     </Table.Cell>
-                    <Table.Cell>{extension.minutes || 0}</Table.Cell>
-                    <Table.Cell>{extension.tokens_consumed}</Table.Cell>
+                    <ReportBlock>
+                      <Table.Cell>{extension.minutes || 0}</Table.Cell>
+                    </ReportBlock>
+                    <ReportBlock>
+                      <Table.Cell>{extension.tokens_consumed}</Table.Cell>
+                    </ReportBlock>
                     <Table.Cell>
                       <PersonName uid={extension.creator_id} />
                     </Table.Cell>
-                    <Table.Cell>{extension.note}</Table.Cell>
+                    <ReportBlock>
+                      <Table.Cell>{extension.note}</Table.Cell>
+                    </ReportBlock>
                   </Table.Row>
                 ))}
               </Table.Body>
@@ -617,23 +625,33 @@ function AdjustDueDateDialogContent({
 export function AdjustDueDateDialog({
   student_id,
   group,
-  assignment
+  assignment,
+  compact = false
 }: {
   student_id: string;
   group?: AssignmentGroup;
   assignment: Assignment;
+  /** A short "Adjust" trigger for a header row; its accessible name stays "Adjust Due Date". */
+  compact?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  // Granting and deleting an extension follow grant_extensions (#1010). On this page, a submission
+  // page and a student's page, both go through this dialog.
+  const canGrantExtensions = useCapability("grant_extensions");
 
   const handleOpenChange = useCallback((details: { open: boolean }) => {
     setOpen(details.open);
   }, []);
 
+  if (!canGrantExtensions) {
+    return null;
+  }
+
   return (
     <Dialog.Root size="xl" open={open} onOpenChange={handleOpenChange} lazyMount>
       <Dialog.Trigger asChild>
-        <Button size="xs" colorPalette="green" variant="subtle">
-          Adjust Due Date
+        <Button size="xs" colorPalette="green" variant="subtle" aria-label={compact ? "Adjust Due Date" : undefined}>
+          {compact ? "Adjust" : "Adjust Due Date"}
         </Button>
       </Dialog.Trigger>
       <Dialog.Backdrop />
@@ -691,6 +709,8 @@ export default function DueDateExceptions() {
   const course = useCourse();
   const { assignment_id } = useParams();
   const { assignments, assignmentGroupsWithMembers, assignmentDueDateExceptions } = useCourseController();
+  // Anyone on staff can read this page; the bulk actions need grant_extensions (#1010).
+  const canGrantExtensions = useCapability("grant_extensions");
   // TableControllers already hydrate/fetch and stay realtime; avoid forced mount refetches on large classes.
   const controller = useCourseController();
 
@@ -1236,39 +1256,44 @@ export default function DueDateExceptions() {
       </Box>
 
       <VStack w="100%" gap={0}>
-        {selectedRows.length === 0 ? (
-          <Box w="100%" mb={2}>
-            <Text fontSize="sm" color="fg.muted">
-              Select students below to extend or set their deadline in bulk.
-            </Text>
-          </Box>
-        ) : (
-          <HStack alignItems="center" gap={2} w="100%" mb={2}>
-            <Text fontSize="sm" fontWeight="medium" whiteSpace="nowrap">
-              {selectedRows.length} selected
-            </Text>
-            <Button colorPalette="green" variant="subtle" onClick={() => setBulkAction("extend")}>
-              Add extension
-            </Button>
-            <Button colorPalette="green" variant="subtle" onClick={() => setBulkAction("set")}>
-              Set due date to...
-            </Button>
-          </HStack>
+        {canGrantExtensions &&
+          (selectedRows.length === 0 ? (
+            <Box w="100%" mb={2}>
+              <Text fontSize="sm" color="fg.muted">
+                Select students below to extend or set their deadline in bulk.
+              </Text>
+            </Box>
+          ) : (
+            <HStack alignItems="center" gap={2} w="100%" mb={2}>
+              <Text fontSize="sm" fontWeight="medium" whiteSpace="nowrap">
+                {selectedRows.length} selected
+              </Text>
+              <Button colorPalette="green" variant="subtle" onClick={() => setBulkAction("extend")}>
+                Add extension
+              </Button>
+              <Button colorPalette="green" variant="subtle" onClick={() => setBulkAction("set")}>
+                Set due date to...
+              </Button>
+            </HStack>
+          ))}
+        {canGrantExtensions && (
+          <>
+            <BulkAddExtensionDialog
+              open={bulkAction === "extend"}
+              setOpen={(open) => setBulkAction(open ? "extend" : null)}
+              targets={bulkTargets}
+              assignment={assignment}
+              onApplied={() => table.resetRowSelection()}
+            />
+            <BulkSetDeadlineDialog
+              open={bulkAction === "set"}
+              setOpen={(open) => setBulkAction(open ? "set" : null)}
+              targets={bulkTargets}
+              assignment={assignment}
+              onApplied={() => table.resetRowSelection()}
+            />
+          </>
         )}
-        <BulkAddExtensionDialog
-          open={bulkAction === "extend"}
-          setOpen={(open) => setBulkAction(open ? "extend" : null)}
-          targets={bulkTargets}
-          assignment={assignment}
-          onApplied={() => table.resetRowSelection()}
-        />
-        <BulkSetDeadlineDialog
-          open={bulkAction === "set"}
-          setOpen={(open) => setBulkAction(open ? "set" : null)}
-          targets={bulkTargets}
-          assignment={assignment}
-          onApplied={() => table.resetRowSelection()}
-        />
 
         {/* Column Visibility Controls */}
         <Box w="100%" p={4} bg="bg.subtle" borderRadius="md" mb={0}>

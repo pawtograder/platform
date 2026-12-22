@@ -104,6 +104,7 @@ test.describe("Discussion Thread Page", () => {
     await expect(page.getByText("A short, descriptive subject for your post. Be specific.")).toBeVisible();
     await expect(page.getByText("Description", { exact: true })).toBeVisible();
     await expect(page.getByText("A detailed description of your post. Be specific.")).toBeVisible();
+    await expect(page.getByRole("textbox", { name: "Description" })).toBeVisible();
     await expect(page.getByRole("button").filter({ hasText: "Submit" })).toBeVisible();
 
     // Scan the "New Discussion Thread" form before filling/submitting — it has
@@ -137,6 +138,9 @@ test.describe("Discussion Thread Page", () => {
     const navRegion = await page.locator("#course-nav");
     await navRegion.getByRole("link").filter({ hasText: "Discussion" }).click();
     await page.waitForURL("**/discussion");
+    // Wait for the Discussion feed to finish rendering and streaming metadata (<title>)
+    // before checking negative assertions and running the axe document-title check.
+    await expect(page.getByRole("heading", { name: "Pinned Posts" })).toBeVisible();
     await expect(page.getByText("Is my answer for HW1 Q1 correct?")).not.toBeVisible();
     await expect(page.getByText("Viewable by poster and staff only")).not.toBeVisible();
     await expect(page.getByRole("button").filter({ hasText: "Unfollow" })).not.toBeVisible();
@@ -197,6 +201,10 @@ test.describe("Discussion Thread Page", () => {
     await expect(page.getByText("Yes.")).toBeVisible();
     await expect(page.getByText("Reply")).toBeVisible();
     await expect(page.getByText("Edit")).toBeVisible();
+    await page.getByText("Edit", { exact: true }).click();
+    await expect(page.getByRole("textbox", { name: "Edit reply" })).toBeVisible();
+    await page.getByRole("button", { name: "Close" }).click();
+    await expect(page.getByRole("textbox", { name: "Edit reply" })).toBeHidden();
     await expect(page.getByRole("button").filter({ hasText: "Unfollow" })).toBeVisible();
 
     // Need to go to browse topics to see the thread (because it's public)
@@ -239,6 +247,9 @@ test.describe("Discussion Thread Page", () => {
     await expect(page.getByText("Reply")).toBeVisible();
     await expect(page.getByText("Edit")).toBeVisible();
     await expect(page.getByRole("button").filter({ hasText: "Unfollow" })).toBeVisible();
+    // The "More in <topic>" sidebar's reply count arrives by realtime after the reply renders; a
+    // capture taken first shows "0 replies".
+    await expect(page.getByText(/^1 replies/)).toBeVisible();
     await visualScreenshot(page, "After Instructor Replied to Public Thread");
   });
 });

@@ -11,8 +11,11 @@ const DEFAULT_EXCLUDES = [
   // and axe scans it like first-party UI. If a scan surfaces a violation inside
   // Monaco internals we cannot configure away, re-add the *narrowest* selector
   // here with the axe rule id and reason.
-  // SurveyJS emits its own tree with unlabeled buttons and low-contrast palette.
-  // Cover both legacy (sv-) and modern (sd-) class prefixes plus its action surfaces.
+  // SurveyJS emits its own third-party tree (e.g. unlabeled buttons and matrix /
+  // read-only heading markup in multi-page survey and poll specs). Primary button
+  // and validation error contrast is fixed via `components/survey/surveyThemes.ts`
+  // (#905); keep the subtree exclude here until non-contrast SurveyJS rules are
+  // resolved or scoped per-rule across `survey-assignment-grading` / `polls`.
   "[data-surveyjs]",
   ".sv-root",
   ".sv_main",
@@ -23,21 +26,10 @@ const DEFAULT_EXCLUDES = [
   // CodeMirror-backed Pyret REPL — the editor surfaces its own unlabeled textarea
   // and focusable scroll region that axe flags.
   '[id^="pyret-repl-region-"]',
-  // `@uiw/react-md-editor` (used by the discussion compose form, help-request
-  // forms, etc.). The toolbar renders unlabeled `<button>` + `<svg role="img">`
-  // icons and the underlying contenteditable surfaces an unlabeled
-  // `<textarea>`. Treat the editor as a third-party widget like Monaco —
-  // exclude the whole subtree from axe scans.
-  ".w-md-editor",
-  // `chakra-react-select` multi-value chips render `<span aria-label="Remove
-  // …"><span role="button"><svg/></span></span>`, which axe flags as
-  // aria-prohibited-attr (aria-label on a plain span) AND aria-command-name
-  // (role=button with no name). The library renders emotion class hashes only
-  // — no stable class to exclude — so match the structural pattern instead.
-  // Scoped narrowly so it can't mask first-party Remove buttons that already
-  // have proper roles. Requires `:has()`, supported by every browser axe runs
-  // under in our suite.
-  'span[aria-label^="Remove "]:has(> span[role="button"])',
+  // `.w-md-editor` is scanned, not excluded: excluding it hid #908.
+  // `chakra-react-select` multi-value chips are also scanned, not excluded:
+  // student multi-selects use `accessibleSelectComponents()` (#909) so remove
+  // controls render as named `<button>` elements rather than roleless spans.
   // `Finalize Submission Early` is a PopConfirm trigger that renders `loading`/
   // `disabled` states via Chakra's built-in opacity overlay. The faded colors
   // (fg #86b296 on bg #ebfbf1, 2.22:1) trip color-contrast even though WCAG
@@ -496,8 +488,17 @@ export async function assertLandmarkJump(
  * helper resizes for the check and restores the original size afterwards.
  * A viewport-disabled context (`viewport: null`) is rejected up front: there
  * would be no original size to restore.
+ *
+ * `options.root` measures a different content root than `<main>`. Use it for an
+ * open modal dialog, which hides `<main>` from the accessibility tree
+ * (e.g. `{ root: '[role="dialog"]' }`).
  */
-export async function assertReflowAt320(page: Page, contextLabel?: string): Promise<void> {
+export async function assertReflowAt320(
+  page: Page,
+  contextLabel?: string,
+  options: { root?: string } = {}
+): Promise<void> {
+  const rootSelector = options.root ?? 'main, [role="main"]';
   const prefix = contextLabel ? `[${contextLabel}] ` : "";
   const original = page.viewportSize();
   if (!original) {
@@ -521,7 +522,8 @@ export async function assertReflowAt320(page: Page, contextLabel?: string): Prom
       await page.waitForTimeout(250);
     }
 
-    await expect(page.getByRole("main").first(), `${prefix}main landmark visible at 320px`).toBeVisible({
+    const rootLocator = options.root ? page.locator(options.root).first() : page.getByRole("main").first();
+    await expect(rootLocator, `${prefix}${options.root ?? "main landmark"} visible at 320px`).toBeVisible({
       timeout: 15000
     });
 
@@ -541,9 +543,9 @@ export async function assertReflowAt320(page: Page, contextLabel?: string): Prom
 
     // The waitForFunction above is the sole transient-overflow filter; sample
     // the assertion metrics once after it settles (or times out).
-    const metrics = await page.evaluate(() => {
+    const metrics = await page.evaluate((rootSelector) => {
       const scroller = document.scrollingElement ?? document.documentElement;
-      const main = document.querySelector('main, [role="main"]') as HTMLElement | null;
+      const main = document.querySelector(rootSelector) as HTMLElement | null;
 
       // Detect a working vertical scroll pane (app-shell pattern). The shells
       // in this app live INSIDE <main id="main-content">, so scan descendants
@@ -576,7 +578,7 @@ export async function assertReflowAt320(page: Page, contextLabel?: string): Prom
         innerScrollable,
         contentOverflowsViewport
       };
-    });
+    }, rootSelector);
 
     // On persistent overflow, name the widest offending elements so the
     // failure is actionable without re-running locally.

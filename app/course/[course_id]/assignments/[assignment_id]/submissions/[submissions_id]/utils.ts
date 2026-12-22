@@ -42,14 +42,17 @@ export function submissionUrl({
   assignmentId,
   submissionId,
   subPage,
-  reviewAssignmentId
+  reviewAssignmentId,
+  graderInterface = false
 }: {
   courseId: string | number;
   assignmentId: string | number;
   submissionId: number;
   subPage: SubmissionSubPage | null;
   reviewAssignmentId?: number;
+  graderInterface?: boolean;
 }) {
-  const path = `/course/${courseId}/assignments/${assignmentId}/submissions/${submissionId}${subPage ? `/${subPage}` : ""}`;
+  const prefix = graderInterface ? `/course/${courseId}/grade/assignments` : `/course/${courseId}/assignments`;
+  const path = `${prefix}/${assignmentId}/submissions/${submissionId}${subPage ? `/${subPage}` : ""}`;
   return reviewAssignmentId ? `${path}?review_assignment_id=${reviewAssignmentId}` : path;
 }

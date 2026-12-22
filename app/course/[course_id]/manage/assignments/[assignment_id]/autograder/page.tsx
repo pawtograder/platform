@@ -1,28 +1,42 @@
 "use client";
 
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import AutograderConfiguration from "@/components/ui/autograder-configuration";
+import { Alert } from "@/components/ui/alert";
 import RepoFileEditor from "@/components/github/RepoFileEditor";
 import { Field } from "@/components/ui/field";
 import { Radio } from "@/components/ui/radio";
 import { toaster } from "@/components/ui/toaster";
+import {
+  restoreAutograderFlag,
+  toastAutograderNotRecorded,
+  toastAutograderRollbackUnconfirmed,
+  toastAutograderSyncFailed,
+  toastForgejoRepositoriesUnchanged,
+  type AutograderRollbackSkipReason
+} from "@/lib/autograderSyncRetry";
 import { assignmentSyncAutograderWorkflow, githubRepoConfigureWebhook } from "@/lib/edgeFunctions";
+import { FORGEJO_GRADER_SETUP_REASON } from "@/lib/gitProviderOptions";
 import { Assignment, AutograderWithAssignment } from "@/utils/supabase/DatabaseTypes";
 import { createClient } from "@/utils/supabase/client";
 import {
   Button,
   Fieldset,
   Heading,
+  HStack,
   Input,
   Link,
   NativeSelectField,
   NativeSelectRoot,
-  RadioGroup
+  RadioGroup,
+  Text
 } from "@chakra-ui/react";
 import { useUpdate } from "@refinedev/core";
 import { useForm } from "@refinedev/react-hook-form";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Controller, FieldValues } from "react-hook-form";
+import { RepoSetupStateBadge, useAssignmentRepoSetup } from "../RepoSetupStatus";
 
 export default function AutograderPage() {
   const { assignment_id, course_id } = useParams();
@@ -40,7 +54,9 @@ export default function AutograderPage() {
     watch,
     reset,
     setValue,
-    formState: { errors }
+    getValues,
+    getFieldState,
+    formState: { errors, dirtyFields }
   } = useForm<AutograderWithAssignment>({
     refineCoreProps: {
       action: "edit",
@@ -64,6 +80,30 @@ export default function AutograderPage() {
   // this, opening assignment A and then B would leave B's rollback baseline holding A's
   // value.
   const savedForAssignmentId = useRef<string | undefined>(undefined);
+  // Last non-empty recordedGraderRepo already synchronized with this form, so a clean form refreshes
+  // when setup replaces an existing grader pointer (e.g. after a course org change) without reverting
+  // a freshly saved custom pointer before refreshChecks() lands.
+  const lastSyncedRecordedGraderRepo = useRef<string | null | undefined>(undefined);
+  // Preserve user-edited dirty field values across query refetches. @refinedev/react-hook-form
+  // 4.10.1 registers its own useEffect before ours that copies refreshed query data into every
+  // registered field via `setValue`, overwriting dirty fields BEFORE our `reset(..., { keepDirtyValues: true })`
+  // can run. Tracking user-driven `type === "change"` edits in a ref lets us restore them after
+  // synchronizing the refreshed query baseline (which the rollback snapshot still needs).
+  const dirtyEditsRef = useRef<Record<string, unknown>>({});
+
+  useEffect(() => {
+    const subscription = watch((_values, { name, type }) => {
+      if (type !== "change" || !name) return;
+      if (getFieldState(name as keyof AutograderWithAssignment).isDirty) {
+        dirtyEditsRef.current[name] = getValues(name as keyof AutograderWithAssignment);
+      } else {
+        delete dirtyEditsRef.current[name];
+      }
+    });
+    return () => subscription.unsubscribe();
+  }, [watch, getValues, getFieldState]);
+
+  const { checks: repoSetupChecks, rows: repoSetupRows, refreshChecks } = useAssignmentRepoSetup();
 
   useEffect(() => {
     const data = query?.data?.data;
@@ -75,6 +115,8 @@ export default function AutograderPage() {
     if (reseed) {
       savedForAssignmentId.current = currentId;
       savedHasAutograder.current = data.assignments?.has_autograder;
+      lastSyncedRecordedGraderRepo.current = undefined;
+      dirtyEditsRef.current = {};
       reset(data);
       return;
     }
@@ -85,15 +127,19 @@ export default function AutograderPage() {
     // Letting `reset` apply it snapped the radio back to the old setting after a
     // successful save, and the next save then wrote that stale value back to the DB
     // and pushed grade.yml into the handout again.
+    // Re-apply any dirty user edits captured before @refinedev/react-hook-form's effect ran.
+    const preservedEdits = { ...dirtyEditsRef.current };
     reset({ ...data, assignments: { ...data.assignments, has_autograder: savedHasAutograder.current } });
-  }, [query?.data?.data, reset, assignment_id]);
+    for (const [fieldName, fieldValue] of Object.entries(preservedEdits)) {
+      setValue(fieldName as keyof AutograderWithAssignment, fieldValue as never, { shouldDirty: true });
+    }
+  }, [query?.data?.data, reset, setValue, assignment_id]);
 
   const onSubmit = useCallback(
     async (values: FieldValues) => {
       const supabase = createClient();
       const priorHasAutograder = savedHasAutograder.current;
       const nextHasAutograder = values.assignments.has_autograder;
-
       // Only validate the grader repo when the autograder will REMAIN enabled.
       // This reads pawtograder.yml from that repo, so doing it unconditionally
       // meant a broken or missing grader repo blocked the save — making it
@@ -133,7 +179,8 @@ export default function AutograderPage() {
         max_submissions_period_secs: query?.data?.data?.max_submissions_period_secs ?? null
       };
       const nextAutograderRow = {
-        grader_repo: values.grader_repo,
+        // An emptied Forgejo grader field clears the repo rather than storing "".
+        grader_repo: values.grader_repo || null,
         max_submissions_count: values.max_submissions_count || null,
         max_submissions_period_secs: values.max_submissions_period_secs || null
       };
@@ -174,6 +221,8 @@ export default function AutograderPage() {
       // matches on those values, which is only a valid identity for the row when the write landed
       // — see the two cases spelled out there.
       let autograderRowWriteLanded = false;
+      let rowUpdatedAt: string | null = null;
+      let flagWriteLanded = false;
       try {
         // Inside the try, like the flag write below and for the same reason: when the
         // autograder stays enabled, githubRepoConfigureWebhook above has ALREADY parsed the
@@ -183,9 +232,14 @@ export default function AutograderPage() {
         // limits — exactly the mismatch priorAutograderRow.config exists to undo.
         await refineCore.onFinish(nextAutograderRow);
         autograderRowWriteLanded = true;
-        await mutateAssignment({ values: { has_autograder: nextHasAutograder } });
+        // Marker from this write's response: a separate read could capture a concurrent save's marker.
+        const { data: flagRow } = await mutateAssignment({ values: { has_autograder: nextHasAutograder } });
+        flagWriteLanded = true;
+        rowUpdatedAt = flagRow?.updated_at ?? null;
         if (!autograderFlagChanged) {
           savedHasAutograder.current = nextHasAutograder;
+          dirtyEditsRef.current = {};
+          refreshChecks();
           return;
         }
         const syncResult = await assignmentSyncAutograderWorkflow(
@@ -202,13 +256,23 @@ export default function AutograderPage() {
         // showed Enabled or rolled back to the wrong value.
         const persistedHasAutograder = syncResult?.has_autograder ?? nextHasAutograder;
         savedHasAutograder.current = persistedHasAutograder;
+        dirtyEditsRef.current = {};
+        refreshChecks();
         // ALWAYS reapply, not only when the sync coerced the request. `refineCore.onFinish`
         // has already kicked off the autograder refetch while the assignment row still held
         // the PRIOR flag, so the effect above can reset the radio to that old value mid-save.
         // Updating only the ref left the radio showing the opposite of what was just
         // persisted, and the next save wrote that stale value back.
         setValue("assignments.has_autograder", persistedHasAutograder);
-        if (persistedHasAutograder !== nextHasAutograder) {
+        if (syncResult?.forgejo_superseded) {
+          toaster.create({
+            title: `Autograder left ${persistedHasAutograder ? "enabled" : "disabled"}`,
+            description:
+              "Another save turned the autograder " +
+              `${persistedHasAutograder ? "on" : "off"} while this one was being applied, so that setting was kept.`,
+            type: "info"
+          });
+        } else if (persistedHasAutograder !== nextHasAutograder) {
           toaster.create({
             title: "Autograder left disabled",
             description:
@@ -231,6 +295,14 @@ export default function AutograderPage() {
             type: "warning"
           });
         }
+        if (syncResult?.forgejo_workflow_record_failed) {
+          toastAutograderNotRecorded(syncResult.forgejo_workflow_record_failed, {
+            assignmentId: Number.parseInt(assignment_id as string),
+            classId: Number.parseInt(course_id as string),
+            supabase
+          });
+        }
+        toastForgejoRepositoriesUnchanged(syncResult?.forgejo_existing_repositories_unchanged, persistedHasAutograder);
         if ((syncResult?.unsynced_other_class_count ?? 0) > 0) {
           // Count only: naming assignments in another class would disclose them to an
           // instructor who is not authorized for it.
@@ -261,27 +333,37 @@ export default function AutograderPage() {
         // is individually guarded: an unguarded rejection here would replace the original
         // error (so the instructor never learns what actually failed) and skip the
         // remaining rollback.
-        if (priorHasAutograder !== undefined && priorHasAutograder !== nextHasAutograder) {
+        let flagRollbackSkipped: AutograderRollbackSkipReason | null = null;
+        let flagRollbackFailed = false;
+        if (flagWriteLanded && priorHasAutograder === undefined) {
+          flagRollbackSkipped = "prior-unknown";
+          console.warn("Not rolling back has_autograder: the previous value is unknown.");
+        } else if (priorHasAutograder !== undefined && priorHasAutograder !== nextHasAutograder) {
           try {
-            // CONDITIONAL, like the autograder-row rollback below. I guarded that one and left this
-            // one unconditional, which is worse than leaving both: restoring the flag over a second
-            // instructor's successful save puts it back into disagreement with the workflow state
-            // THEY established — the exact mismatch this rollback exists to prevent, caused by the
-            // rollback itself. Only restore while the row still holds what this save wrote.
-            const { data: rolledBack, error: rollbackDbError } = await supabase
-              .from("assignments")
-              .update({ has_autograder: priorHasAutograder })
-              .eq("id", Number.parseInt(assignment_id as string))
-              .eq("has_autograder", nextHasAutograder)
-              .select("id");
-            if (rollbackDbError) throw rollbackDbError;
-            if ((rolledBack ?? []).length === 0) {
+            if (rowUpdatedAt !== null) {
+              const { rolledBack, error: rollbackDbError } = await restoreAutograderFlag(supabase, {
+                assignmentId: Number.parseInt(assignment_id as string),
+                restoreHasAutograder: priorHasAutograder,
+                expectHasAutograder: nextHasAutograder,
+                expectRowUpdatedAt: rowUpdatedAt
+              });
+              if (rollbackDbError) throw rollbackDbError;
+              if (!rolledBack) {
+                flagRollbackSkipped = "superseded";
+                console.warn(
+                  "Not rolling back has_autograder: the assignment changed since this save, so another " +
+                    "save has superseded it."
+                );
+              }
+            } else if (flagWriteLanded) {
+              flagRollbackSkipped = "marker-unavailable";
               console.warn(
-                "Not rolling back has_autograder: the assignment no longer holds the value this save wrote, so " +
-                  "another save has superseded it."
+                "Not rolling back has_autograder: this save's updated_at marker is unknown, so it " +
+                  "can't be proven safe to restore."
               );
             }
           } catch (rollbackError) {
+            flagRollbackFailed = true;
             console.error("Failed to roll back has_autograder after a sync failure", rollbackError);
           }
         }
@@ -298,6 +380,7 @@ export default function AutograderPage() {
         // combination that then drives real grading. So restore `config` alone, matched on the
         // row still holding the values this page loaded.
         const configOnlyRollback = !autograderRowWriteLanded;
+        let autograderRowRestoreConfirmed = true;
         if (autograderRowChanged && (autograderRowWriteLanded || graderConfigMayHaveChanged)) {
           try {
             // CONDITIONAL, like the assignment edit page's rollback. The GitHub work above takes
@@ -338,6 +421,7 @@ export default function AutograderPage() {
             const { data: rolledBack, error: rollbackDbError } = await rollbackQuery.select("id");
             if (rollbackDbError) throw rollbackDbError;
             if ((rolledBack ?? []).length === 0) {
+              autograderRowRestoreConfirmed = false;
               console.warn(
                 configOnlyRollback
                   ? "Not restoring the autograder config: the row no longer holds the values this page loaded, so " +
@@ -347,15 +431,41 @@ export default function AutograderPage() {
               );
             }
           } catch (rollbackError) {
+            autograderRowRestoreConfirmed = false;
             // Surface the original failure, but don't hide a failed rollback: the
             // row now holds values the instructor was told did not save.
             console.error("Failed to roll back the autograder row after a sync failure", rollbackError);
           }
         }
+        if (flagRollbackFailed || flagRollbackSkipped) {
+          savedHasAutograder.current = undefined;
+          const detail = syncError instanceof Error && syncError.message ? syncError.message : String(syncError);
+          const syncTarget = {
+            assignmentId: Number.parseInt(assignment_id as string),
+            classId: Number.parseInt(course_id as string),
+            supabase
+          };
+          if (flagRollbackFailed) {
+            toastAutograderSyncFailed(detail, syncTarget);
+          } else if (flagRollbackSkipped) {
+            toastAutograderRollbackUnconfirmed(
+              {
+                detail,
+                requestedHasAutograder: nextHasAutograder,
+                reason: flagRollbackSkipped,
+                otherChanges: autograderRowRestoreConfirmed
+                  ? "Other changes on this page were not saved."
+                  : "Other changes on this page (grader repository, submission limits) could not be confirmed as undone."
+              },
+              syncTarget
+            );
+          }
+          return;
+        }
         throw syncError;
       }
     },
-    [refineCore, assignment_id, course_id, mutateAssignment, setValue, query?.data?.data]
+    [refineCore, assignment_id, course_id, mutateAssignment, setValue, query?.data?.data, refreshChecks]
   );
   const currentGraderRepo = watch("grader_repo");
   const currentAssignment = watch("assignments");
@@ -367,6 +477,42 @@ export default function AutograderPage() {
     typeof currentGraderRepo === "string" ? currentGraderRepo.split("/") : [];
   const graderRepoIsValid = !!graderOrg && !!graderRepoName && graderRepoExtra.length === 0;
 
+  // The solution repo is created in the background after the assignment is inserted, so this page
+  // can open before it exists and the form loads grader_repo = null. When the setup job records
+  // it (the setup provider re-reads the pointer on every setup-row broadcast), refetch the row
+  // rather than only patching the field: the save handler's rollback snapshot is built from the
+  // query data, and a stale snapshot would write the null grader_repo and config back on a failed
+  // workflow sync, undoing the setup. The field is also filled at once so the page updates without
+  // waiting on the refetch; only an empty value is ever filled, never one the instructor typed.
+  const recordedGraderRepo = repoSetupChecks?.grader_repo;
+  const graderRepoDirty = !!dirtyFields.grader_repo;
+  useEffect(() => {
+    if (!recordedGraderRepo) return;
+    if (currentGraderRepo === recordedGraderRepo) {
+      lastSyncedRecordedGraderRepo.current = recordedGraderRepo;
+      return;
+    }
+    // Preserve instructor edits, and ignore an older recordedGraderRepo we already synced
+    // (e.g. immediately after saving a new grader_repo before refreshChecks() returns it).
+    if (graderRepoDirty || lastSyncedRecordedGraderRepo.current === recordedGraderRepo) return;
+    lastSyncedRecordedGraderRepo.current = recordedGraderRepo;
+    // Snapshot any currently dirty fields before triggering query.refetch() so
+    // @refinedev/react-hook-form's internal setValue effect cannot clobber them.
+    const captureDirty = (fields: Record<string, unknown>, prefix = "") => {
+      for (const [key, val] of Object.entries(fields)) {
+        const path = prefix ? `${prefix}.${key}` : key;
+        if (val === true) {
+          dirtyEditsRef.current[path] = getValues(path as keyof AutograderWithAssignment);
+        } else if (val && typeof val === "object") {
+          captureDirty(val as Record<string, unknown>, path);
+        }
+      }
+    };
+    captureDirty(dirtyFields as Record<string, unknown>);
+    setValue("grader_repo", recordedGraderRepo, { shouldDirty: false });
+    void query?.refetch();
+  }, [currentGraderRepo, graderRepoDirty, recordedGraderRepo, dirtyFields, getValues, setValue, query]);
+
   if (query?.isLoading || formLoading) {
     return <div>Loading...</div>;
   }
@@ -377,6 +523,11 @@ export default function AutograderPage() {
   return (
     <div>
       <Heading size="md">Autograder Configuration</Heading>
+      {currentAssignment?.git_provider === "forgejo" && (
+        <Alert status="info" title="Forgejo assignment" my={2}>
+          {FORGEJO_GRADER_SETUP_REASON}
+        </Alert>
+      )}
       <form
         onSubmit={async (e) => {
           e.preventDefault();
@@ -404,7 +555,11 @@ export default function AutograderPage() {
           <Fieldset.Content>
             <Field
               label="Autograder configuration for this assignment"
-              helperText="Disabling the autograder removes the grading workflow from the handout repository, so no GitHub Actions run and every push creates a submission for you to grade by hand. Student repositories that already exist keep their copy of the workflow until they are next synced with the handout."
+              helperText={
+                currentAssignment?.git_provider === "forgejo"
+                  ? "Toggling the autograder updates the grading workflow (grade.yml) in the handout repository for newly created student repositories. Because Forgejo cannot yet sync handout changes into student repositories that already exist, turning the autograder off leaves any existing repositories that already have grade.yml with it (their pushes create submissions directly, though Forgejo Actions runs will fail), and turning it on leaves any existing repositories created without grade.yml lacking it (their pushes still create submissions for manual grading instead of running the autograder)."
+                  : "Disabling the autograder removes the grading workflow from the handout repository, so no grading runs start and every push creates a submission for you to grade by hand. Student repositories that already exist keep their copy of the workflow until they are next synced with the handout."
+              }
               errorText={errors.enabled?.message?.toString()}
               invalid={errors.enabled ? true : false}
             >
@@ -449,9 +604,28 @@ export default function AutograderPage() {
             </Field>
           </Fieldset.Content>
           <Fieldset.Content>
-            <Field label="Solution Repository">
-              <Link href={`https://github.com/${currentGraderRepo}`}>{currentGraderRepo}</Link>
-            </Field>
+            {currentAssignment?.git_provider === "forgejo" ? (
+              // A Forgejo assignment's grader stays on GitHub (D6); the instructor can point it
+              // at any existing GitHub grader repo (or wait for the background setup if the course
+              // has a GitHub organization).
+              <Field
+                label="Grader repository"
+                helperText="The GitHub repository (owner/name) with the grader and its pawtograder.yml. A Forgejo assignment's grader stays on GitHub."
+              >
+                <Input placeholder="owner/name" {...register("grader_repo")} />
+                {!currentGraderRepo && repoSetupRows.solution && repoSetupRows.solution.state !== "ready" && (
+                  <SolutionRepoSetupState />
+                )}
+              </Field>
+            ) : (
+              <Field label="Solution Repository">
+                {currentGraderRepo ? (
+                  <Link href={`https://github.com/${currentGraderRepo}`}>{currentGraderRepo}</Link>
+                ) : (
+                  <SolutionRepoSetupState />
+                )}
+              </Field>
+            )}
           </Fieldset.Content>
         </Fieldset.Root>
         <Button type="submit" loading={loading} colorPalette="green" variant="solid">
@@ -483,5 +657,38 @@ export default function AutograderPage() {
         </Fieldset.Root>
       )}
     </div>
+  );
+}
+
+/** Shown in place of the link while no solution repository is recorded: why, and what is happening. */
+function SolutionRepoSetupState() {
+  const { rows, checks } = useAssignmentRepoSetup();
+  const row = rows.solution;
+  if (checks && (checks.repo_mode === "none" || checks.repo_mode === "no_submission")) {
+    return (
+      <Text fontSize="sm" color="fg.muted">
+        Not applicable: this assignment does not use GitHub repositories.
+      </Text>
+    );
+  }
+  return (
+    <HStack>
+      <RepoSetupStateBadge row={row} />
+      {row?.state === "skipped" && row.last_error ? (
+        <ReportBlock>
+          <Text fontSize="sm" color="fg.muted">
+            {row.last_error}
+          </Text>
+        </ReportBlock>
+      ) : (
+        <Text fontSize="sm" color="fg.muted">
+          {row?.state === "failed"
+            ? "Creation failed. See Repository setup on the assignment overview to retry."
+            : row?.state === "skipped"
+              ? "Not created automatically."
+              : "Not created yet. It is set up in the background after the assignment is created."}
+        </Text>
+      )}
+    </HStack>
   );
 }

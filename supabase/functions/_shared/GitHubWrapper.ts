@@ -2,11 +2,11 @@ import { decode, verify } from "https://deno.land/x/djwt@v3.0.2/mod.ts";
 import { bottleneckRedisOptions, getBottleneckConnection } from "./Redis.ts";
 import { createAppAuth } from "npm:@octokit/auth-app";
 import { throttling } from "npm:@octokit/plugin-throttling";
-import { createClient } from "jsr:@supabase/supabase-js@2";
+import { createClient, type SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import Bottleneck from "https://esm.sh/bottleneck?target=deno";
 import { App, Endpoints, Octokit, RequestError } from "npm:octokit";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
-import { SecurityError } from "./HandlerUtils.ts";
+import { JobTokenRejectedError, SecurityError } from "./HandlerUtils.ts";
 
 // Structured error used to signal Octokit secondary rate limit back to callers
 export class SecondaryRateLimitError extends Error {
@@ -444,7 +444,7 @@ export function isValidRepoFullName(repo: unknown): repo is string {
 export async function getOctoKitAndInstallationID(repoOrOrgName: string, scope?: Sentry.Scope) {
   const org = repoOrOrgName.includes("/") ? repoOrOrgName.split("/")[0] : repoOrOrgName;
   const octokit = await getOctoKit(repoOrOrgName, scope);
-  const installationId = installations.find((i) => i.orgName === org)?.id;
+  const installationId = installations.find((i) => i.orgName.toLowerCase() === org.toLowerCase())?.id;
   return { octokit, installationId };
 }
 export async function getOctoKit(repoOrOrgName: string, scope?: Sentry.Scope) {
@@ -494,12 +494,168 @@ export async function getOctoKit(repoOrOrgName: string, scope?: Sentry.Scope) {
       });
     });
   }
-  const ret = installations.find((i) => i.orgName === org)?.octokit;
+  const ret = installations.find((i) => i.orgName.toLowerCase() === org.toLowerCase())?.octokit;
   if (ret) {
     return ret;
   }
   return undefined;
 }
+/** Permissions a scoped installation token may ask for, as `POST .../access_tokens` names them. */
+export type InstallationTokenPermissions = {
+  contents?: "read" | "write";
+  pull_requests?: "read" | "write";
+  /** GitHub offers only "write" for this one. */
+  workflows?: "write";
+};
+
+/** A scoped installation token and when GitHub expires it (at most an hour after minting). */
+export interface ScopedInstallationToken {
+  token: string;
+  expiresAt: string;
+}
+
+/**
+ * The request behind `getScopedInstallationToken`, with the App client passed in so a test can
+ * read exactly what is asked for.
+ *
+ * `repositories` takes repository NAMES, not `owner/name`: the installation already fixes the
+ * owner, and GitHub refuses the whole request with a 422 if any name is not granted to it.
+ */
+export async function requestScopedInstallationToken(
+  appOctokit: Pick<Octokit, "request">,
+  installationId: number,
+  repositories: readonly string[],
+  permissions: InstallationTokenPermissions
+): Promise<ScopedInstallationToken> {
+  const { data } = await appOctokit.request("POST /app/installations/{installation_id}/access_tokens", {
+    installation_id: installationId,
+    repositories: [...repositories],
+    permissions
+  });
+  return { token: data.token, expiresAt: data.expires_at };
+}
+
+const scopedInstallationIdCache = new Map<string, number>();
+
+function statusOfError(error: unknown): number | undefined {
+  if (
+    error &&
+    typeof error === "object" &&
+    "status" in error &&
+    typeof (error as { status: unknown }).status === "number"
+  ) {
+    return (error as { status: number }).status;
+  }
+  return undefined;
+}
+
+async function fetchInstallationIdForOrg(
+  appOctokit: Pick<Octokit, "request">,
+  org: string
+): Promise<number | undefined> {
+  try {
+    const { data } = await appOctokit.request("GET /orgs/{org}/installation", { org });
+    return data.id;
+  } catch (error) {
+    if (statusOfError(error) !== 404) throw error;
+  }
+  try {
+    const { data } = await appOctokit.request("GET /users/{username}/installation", { username: org });
+    return data.id;
+  } catch (error) {
+    if (statusOfError(error) !== 404) throw error;
+    return undefined;
+  }
+}
+
+/**
+ * Resolves `org`'s GitHub App installation ID directly (avoiding the unpaginated, never-refreshed
+ * `GET /app/installations` startup cache), caches it per org, and mints a scoped installation
+ * token. If a cached installation ID returns 404 on token creation (e.g. after the App is
+ * uninstalled and reinstalled on a long-lived worker), refreshes the ID once and retries.
+ */
+export async function resolveScopedInstallationToken(
+  appOctokit: Pick<Octokit, "request">,
+  org: string,
+  repositories: readonly string[],
+  permissions: InstallationTokenPermissions,
+  cache: Map<string, number> = scopedInstallationIdCache
+): Promise<ScopedInstallationToken> {
+  const key = org.toLowerCase();
+  let installationId = cache.get(key);
+  const fromCache = installationId !== undefined;
+  if (installationId === undefined) {
+    installationId = await fetchInstallationIdForOrg(appOctokit, org);
+    if (installationId === undefined) {
+      throw new MissingInstallationError(`No GitHub installation found for organization ${org}`, org);
+    }
+    cache.set(key, installationId);
+  }
+  try {
+    return await requestScopedInstallationToken(appOctokit, installationId, repositories, permissions);
+  } catch (error) {
+    if (!fromCache || statusOfError(error) !== 404) throw error;
+    cache.delete(key);
+    const freshId = await fetchInstallationIdForOrg(appOctokit, org);
+    if (freshId === undefined) {
+      throw new MissingInstallationError(`No GitHub installation found for organization ${org}`, org);
+    }
+    cache.set(key, freshId);
+    if (freshId === installationId) throw error;
+    return await requestScopedInstallationToken(appOctokit, freshId, repositories, permissions);
+  }
+}
+
+/**
+ * Mints an installation token limited to `repositories` (names within `org`) and `permissions`
+ * (docs/operations/handout-sync-worker.md). The handout sync gives each job one of these, so a
+ * leaked token reaches two repositories for at most an hour instead of the whole org.
+ *
+ * Never cached: a token is per job by design. Installation IDs are resolved per org directly via
+ * `GET /orgs/{org}/installation` and refreshed on 404 so long-lived workers stay current across
+ * new installs, reinstalls, and >100-org deployments.
+ */
+export async function getScopedInstallationToken(
+  org: string,
+  repositories: readonly string[],
+  permissions: InstallationTokenPermissions,
+  scope?: Sentry.Scope
+): Promise<ScopedInstallationToken> {
+  scope?.setTag("github_operation", "create_scoped_installation_token");
+  for (const name of repositories) {
+    if (!name || name.includes("/")) {
+      throw new Error(
+        `getScopedInstallationToken takes repository names without an owner, got ${JSON.stringify(name)}`
+      );
+    }
+  }
+  return await resolveScopedInstallationToken(app.octokit, org, repositories, permissions);
+}
+
+/**
+ * An Octokit authenticated with a token minted by `getScopedInstallationToken`, throttled the
+ * same way as the per-installation clients `getOctoKit` builds: a rate limit fails the request
+ * instead of sleeping in it, so the worker backs off.
+ */
+export function octokitForInstallationToken(token: string, scope?: Sentry.Scope): Octokit {
+  return new MyOctokit({
+    auth: token,
+    throttle: {
+      connection: getBottleneckConnection() ?? undefined,
+      id: "pawtograder-production",
+      Bottleneck,
+      onRateLimit: () => {
+        Sentry.captureMessage("PrimaryRateLimit detected for request, not retrying (worker will backoff)", scope);
+        return false;
+      },
+      onSecondaryRateLimit: () => {
+        Sentry.captureMessage("SecondaryRateLimit detected for request, not retrying", scope);
+        return false;
+      }
+    }
+  });
+}
+
 /**
  * List the GitHub orgs the App is currently installed on, plus the URL an admin
  * can use to install it on a new org. Authenticated as the App itself (not an
@@ -1272,17 +1428,62 @@ export async function deleteFileFromRepo(
   return { deleted: true, commit_sha: response.data.commit?.sha };
 }
 
-async function getJwks() {
-  const jwks = await fetch("https://token.actions.githubusercontent.com/.well-known/jwks");
-  const jwksData = await jwks.json();
-  return jwksData;
+export type JobTokenProvider = "github" | "forgejo";
+
+const GITHUB_ACTIONS_ISSUER = "https://token.actions.githubusercontent.com";
+
+/**
+ * Picks the provider and key set for a job token's `iss`. Keys are only ever fetched from a URL we
+ * configured, never one taken from the token. GitHub enterprises can use issuers under the GitHub
+ * host, and those share today's key set. A Forgejo instance is trusted only when FORGEJO_URL is set,
+ * and its Actions tokens use `<FORGEJO_URL>/api/actions` as the issuer. Forgejo signs with RS256
+ * unless its ID_TOKEN_SIGNING_ALGORITHM setting is changed, and any other algorithm fails here.
+ */
+function trustedJobTokenIssuer(
+  iss: string
+): { provider: JobTokenProvider; jwksUrl: string; audienceBase: string } | undefined {
+  if (iss === GITHUB_ACTIONS_ISSUER || iss.startsWith(`${GITHUB_ACTIONS_ISSUER}/`)) {
+    return {
+      provider: "github",
+      jwksUrl: `${GITHUB_ACTIONS_ISSUER}/.well-known/jwks`,
+      audienceBase: "https://github.com"
+    };
+  }
+  const forgejoUrl = Deno.env.get("FORGEJO_URL")?.replace(/\/+$/, "");
+  if (forgejoUrl && iss === `${forgejoUrl}/api/actions`) {
+    return { provider: "forgejo", jwksUrl: `${iss}/.well-known/keys`, audienceBase: forgejoUrl };
+  }
+  return undefined;
 }
 
-export async function validateOIDCToken(token: string): Promise<GitHubOIDCToken> {
+/**
+ * Verifies an Actions job token from GitHub or the configured Forgejo instance. Repository names are
+ * only unique within one provider, so a token is rejected unless its provider is in `allowedProviders`.
+ * A caller that allows Forgejo must also check that `provider` matches the provider of the repository
+ * named by `repository`.
+ *
+ * `aud` must be the provider's default, `<host>/<repository_owner>`. assignment-action calls
+ * `core.getIDToken()` without an audience, so existing grade.yml files send exactly that. Requiring it
+ * rejects a token the same job minted for another service (for example `sts.amazonaws.com`) if that
+ * service leaks it. A custom Pawtograder audience would need a new action release and a grade.yml
+ * change in every course, so it isn't required.
+ */
+export async function validateOIDCToken(
+  token: string,
+  allowedProviders: readonly JobTokenProvider[] = ["github"]
+): Promise<GitHubOIDCToken & { provider: JobTokenProvider }> {
   const decoded = decode(token);
   const { kid } = decoded[0] as { kid: string };
-  const jwks = await getJwks();
-  const publicKey = jwks.keys.find((key: any) => key.kid === kid);
+  const iss = (decoded[1] as { iss?: unknown } | null)?.iss;
+  const issuer = typeof iss === "string" ? trustedJobTokenIssuer(iss) : undefined;
+  if (!issuer) {
+    throw new JobTokenRejectedError("issuer", `Untrusted OIDC token issuer: ${String(iss)}`);
+  }
+  if (!allowedProviders.includes(issuer.provider)) {
+    throw new JobTokenRejectedError("provider", `OIDC token provider not accepted here: ${issuer.provider}`);
+  }
+  const jwks = await (await fetch(issuer.jwksUrl)).json();
+  const publicKey = jwks.keys.find((key: { kid?: string }) => key.kid === kid);
   if (!publicKey) {
     throw new Error("No public key found");
   }
@@ -1296,10 +1497,24 @@ export async function validateOIDCToken(token: string): Promise<GitHubOIDCToken>
     true,
     ["verify"]
   );
-  const verified = await verify(token, key, {
+  const verified = (await verify(token, key, {
     expLeeway: 3600 // 1 hour
-  });
-  return verified as GitHubOIDCToken;
+  })) as GitHubOIDCToken;
+  // Owner names are case-insensitive on both hosts, and aud and repository_owner come from the same signed
+  // token, so ignoring case can't admit another owner; it only avoids rejecting a token the provider cased
+  // differently. The base, including any FORGEJO_URL path, is compared exactly.
+  const audienceBase = `${issuer.audienceBase}/`;
+  if (
+    typeof verified.aud !== "string" ||
+    !verified.aud.startsWith(audienceBase) ||
+    verified.aud.slice(audienceBase.length).toLowerCase() !== verified.repository_owner.toLowerCase()
+  ) {
+    throw new JobTokenRejectedError("audience", `Unexpected OIDC token audience: ${String(verified.aud)}`);
+  }
+  // Forgejo names are case-insensitive and Pawtograder stores Forgejo repositories lowercased (#1093), so
+  // an org created with capitals still finds its rows. GitHub names keep the case the rows were stored with.
+  const repository = issuer.provider === "forgejo" ? verified.repository.toLowerCase() : verified.repository;
+  return { ...verified, repository, provider: issuer.provider };
 }
 
 // E2E testing constants and helper
@@ -1334,7 +1549,10 @@ const E2E_ENABLE = Deno.env.get("E2E_ENABLE") === "true";
  * SECURITY: E2E bypass is only enabled if both E2E_ENABLE=true and END_TO_END_SECRET
  * are explicitly set. This prevents accidental use in production.
  */
-export async function validateOIDCTokenOrAllowE2E(token: string): Promise<GitHubOIDCToken> {
+export async function validateOIDCTokenOrAllowE2E(
+  token: string,
+  allowedProviders: readonly JobTokenProvider[] = ["github"]
+): Promise<GitHubOIDCToken & { provider: JobTokenProvider }> {
   const decoded = decode(token);
   const payload = decoded[1] as GitHubOIDCToken;
   if (payload.repository.startsWith(END_TO_END_REPO_PREFIX)) {
@@ -1366,9 +1584,79 @@ export async function validateOIDCTokenOrAllowE2E(token: string): Promise<GitHub
     if (header.kid !== END_TO_END_SECRET) {
       throw new SecurityError("E2E repo provided, but secret is incorrect");
     }
-    return payload;
+    // E2E repos live in the GitHub playground org.
+    return { ...payload, provider: "github" };
   }
-  return await validateOIDCToken(token);
+  return await validateOIDCToken(token, allowedProviders);
+}
+
+/**
+ * The Pawtograder user behind a job's `actor`: a GitHub username, or for Forgejo a login that only the
+ * accounts Pawtograder created on `forgejoUrl` map back to a user (#1110). Pawtograder's own Forgejo
+ * admin has no such account, so its dispatches match nobody, as the GitHub bot does.
+ */
+export async function findActorUserId(
+  supabase: SupabaseClient<Database>,
+  token: { actor: string; provider: JobTokenProvider },
+  forgejoUrl: string | undefined
+): Promise<string | null> {
+  if (token.provider === "forgejo") {
+    if (!forgejoUrl) return null;
+    const { data, error } = await supabase
+      .from("git_accounts")
+      .select("user_id")
+      .eq("provider", "forgejo")
+      .eq("instance_url", forgejoUrl)
+      .eq("login", token.actor)
+      .maybeSingle();
+    if (error) throw error;
+    return data?.user_id ?? null;
+  }
+  const { data, error } = await supabase
+    .from("users")
+    .select("user_id")
+    .ilike("github_username", token.actor)
+    .maybeSingle();
+  if (error) throw error;
+  return data?.user_id ?? null;
+}
+
+/**
+ * Binds a verified job token to the repository it names. `repositories.repository` holds bare
+ * `owner/name`, which can exist on both hosts, so the token's provider must match the row's
+ * `git_provider`. A handout repository has no row, so it takes the `git_provider` of the assignments
+ * that use it as their template (#1440). Anything else without a row (grader, E2E) is on GitHub.
+ */
+export async function assertJobTokenMatchesRepository(
+  supabase: SupabaseClient<Database>,
+  token: { repository: string; provider: JobTokenProvider },
+  scope?: Sentry.Scope
+): Promise<void> {
+  // A name is unique per provider (#1093), so it can have a row on each host.
+  const { data, error } = await supabase.from("repositories").select("git_provider").eq("repository", token.repository);
+  if (error) {
+    // Both callers mute UserVisibleError, so report the outage here.
+    Sentry.captureException(error, scope);
+    throw new UserVisibleError(`Failed to query repositories: ${error.message}`);
+  }
+  let providers = data?.map((row) => row.git_provider) ?? [];
+  if (providers.length === 0) {
+    const { data: handouts, error: handoutError } = await supabase
+      .from("assignments")
+      .select("git_provider")
+      .eq("template_repo", token.repository);
+    if (handoutError) {
+      Sentry.captureException(handoutError, scope);
+      throw new UserVisibleError(`Failed to query assignments: ${handoutError.message}`);
+    }
+    providers = handouts?.length ? [...new Set(handouts.map((row) => row.git_provider))] : ["github"];
+  }
+  if (!providers.includes(token.provider)) {
+    throw new JobTokenRejectedError(
+      "provider",
+      `OIDC token from ${token.provider} names a ${providers.join(" and ")} repository: ${token.repository}`
+    );
+  }
 }
 
 export async function getRepos(org: string, scope?: Sentry.Scope) {
@@ -4740,13 +5028,20 @@ export async function mergeForkUpstream(
   repoFullName: string,
   branch: string,
   expectedUpstreamFullName: string | null,
-  scope?: Sentry.Scope
+  scope?: Sentry.Scope,
+  signal?: AbortSignal
 ): Promise<
   | { kind: "synced"; mergedSha: string; message: string }
   | { kind: "already_up_to_date"; mergedSha: string; message: string }
   | { kind: "dirty"; message: string }
   | { kind: "not_a_fork"; reason: string }
 > {
+  const checkAborted = (stage: string) => {
+    if (signal?.aborted) {
+      throw new Error(`mergeForkUpstream aborted (${stage}): ${String(signal.reason ?? "cancelled")}`);
+    }
+  };
+  checkAborted("before start");
   scope?.setTag("github_operation", "merge_fork_upstream");
   scope?.setTag("repository", repoFullName);
   scope?.setTag("branch", branch);
@@ -4782,9 +5077,11 @@ export async function mergeForkUpstream(
     throw new Error("No octokit found for organization " + org);
   }
 
+  checkAborted("before preflight");
+  const reqOpts = signal ? { request: { signal } } : {};
   // Pre-flight: confirm GitHub still considers this a fork of the expected upstream.
   // If not, abort so the caller can fall back to the PR-based sync.
-  const repoMeta = await octokit.request("GET /repos/{owner}/{repo}", { owner: org, repo });
+  const repoMeta = await octokit.request("GET /repos/{owner}/{repo}", { owner: org, repo, ...reqOpts });
   if (!repoMeta.data.fork) {
     return { kind: "not_a_fork", reason: `${repoFullName} is not a fork` };
   }
@@ -4803,18 +5100,22 @@ export async function mergeForkUpstream(
   const targetBranch = repoMeta.data.default_branch || branch;
   scope?.setTag("merge_target_branch", targetBranch);
 
+  checkAborted("before merge-upstream");
   try {
     const res = await octokit.request("POST /repos/{owner}/{repo}/merge-upstream", {
       owner: org,
       repo,
-      branch: targetBranch
+      branch: targetBranch,
+      ...reqOpts
     });
     // The response doesn't include the resulting SHA directly. Fetch the branch
     // tip so callers can persist synced_repo_sha / synced_handout_sha.
+    checkAborted("before branch tip lookup");
     const branchRes = await octokit.request("GET /repos/{owner}/{repo}/branches/{branch}", {
       owner: org,
       repo,
-      branch: targetBranch
+      branch: targetBranch,
+      ...reqOpts
     });
     const tipSha = branchRes.data.commit.sha;
     const merge_type = (res.data as { merge_type?: string }).merge_type;
@@ -4966,6 +5267,32 @@ export async function isUserInOrg(github_username: string, org: string) {
       return true;
     }
     // For other errors, re-throw
+    throw error;
+  }
+}
+
+/**
+ * The account's membership in `org` as GitHub reports it now, or null when GitHub has none (404).
+ * Unlike {@link isUserInOrg}, this returns the membership `state` (active or pending) and the
+ * account id, so a caller can tell a pending invitation from a membership, and tell when a reused
+ * login belongs to a different account. Other errors throw.
+ */
+export async function getOrgMembershipIfExists(
+  org: string,
+  github_username: string
+): Promise<{ state?: string | null; user?: { id?: number | null } | null } | null> {
+  const octokit = await getOctoKit(org);
+  if (!octokit) {
+    throw new Error("No octokit found for organization " + org);
+  }
+  try {
+    const { data } = await octokit.request("GET /orgs/{org}/memberships/{username}", {
+      org,
+      username: github_username
+    });
+    return { state: data.state, user: data.user ? { id: Number(data.user.id) } : null };
+  } catch (error: unknown) {
+    if ((error as { status?: number })?.status === 404) return null;
     throw error;
   }
 }

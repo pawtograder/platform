@@ -1,8 +1,9 @@
-import { test as base, Page } from "@playwright/test";
+import { test as playwrightTest, Page } from "@playwright/test";
 import { logMagicLink, supabase, TestingUser } from "@/tests/e2e/TestingUtils";
 import { writeFileSync } from "node:fs";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
+import { isTraceMode, traceFixtures } from "@/tests/e2e/bugReport/traceFixture";
 
 // On failure, dump DB state relevant to the failing test so CI artifacts
 // carry enough context to root-cause data-state flakes that don't reproduce
@@ -455,51 +456,77 @@ const RUBRIC_EXPANDER_INIT = () => {
   else document.addEventListener("DOMContentLoaded", start);
 };
 
-// Function to inject visual test setup
-const injectVisualTestSetup = async (page: Page) => {
-  // Best-effort: this fires from a `domcontentloaded` handler, so an in-flight
-  // client-side navigation can destroy the execution context mid-evaluate
-  // ("Execution context was destroyed, most likely because of a navigation").
-  // The next domcontentloaded re-injects, and addInitScript covers fresh loads,
-  // so a single lost injection is harmless — swallow it rather than letting it
-  // surface as a spurious test failure on whatever step happened to be running.
-  await page
-    .evaluate((visualTestCss) => {
-      // Set the data-visual-tests attribute on the html element
-      if (document.documentElement) {
-        document.documentElement.setAttribute("data-visual-tests", "");
-      }
+// Capture-time layout freeze. A full-page (or taller-than-viewport element) Chromium screenshot
+// goes through `Page.captureScreenshot` with `captureBeyondViewport: true`, and on some captures
+// Chromium first shrinks the window to 1x1 before painting at full size. Every ResizeObserver-
+// driven component lays itself out for a 0px-wide container in that instant, and the capture
+// paints that DOM: Monaco word-wraps one character per line, the gradebook column virtualizer
+// renders only its overscan (4 columns), and Recharts' ResponsiveContainer drops its SVG. The
+// next observer callback restores them after the capture, so no pre-capture wait can see it.
+// Reproduced on a bare page: ~1 in 3 full-page captures fire `resize` at 1x1.
+//
+// While `window.__vtCaptureFreeze` is set (VisualTestUtils sets it for exactly the duration of
+// the screenshot), ResizeObserver callbacks and window `resize` events are dropped. The size
+// observed before the freeze and the size restored after the capture are identical, so the
+// app's state is already correct for both. Wrapping must happen at document start, before the
+// app constructs its observers.
+const CAPTURE_LAYOUT_FREEZE_INIT = () => {
+  const w = window as unknown as {
+    __vtCaptureFreeze?: boolean;
+    __vtCaptureFreezeInstalled?: boolean;
+    ResizeObserver?: typeof ResizeObserver;
+  };
+  if (w.__vtCaptureFreezeInstalled || !w.ResizeObserver) return;
+  w.__vtCaptureFreezeInstalled = true;
+  const NativeResizeObserver = w.ResizeObserver;
+  w.ResizeObserver = class extends NativeResizeObserver {
+    constructor(callback: ResizeObserverCallback) {
+      super((entries, observer) => {
+        if (w.__vtCaptureFreeze) return;
+        callback(entries, observer);
+      });
+    }
+  };
+  window.addEventListener(
+    "resize",
+    (event) => {
+      if (w.__vtCaptureFreeze) event.stopImmediatePropagation();
+    },
+    true
+  );
+};
 
-      // Check if our style is already injected to avoid duplicates
-      if (!document.getElementById("visual-test-style")) {
-        // Create and inject CSS that removes all border-radius
-        const style = document.createElement("style");
-        style.id = "visual-test-style";
-        style.textContent = visualTestCss;
-        if (document.head) {
-          document.head.appendChild(style);
-        }
-      }
-    }, VISUAL_TEST_CSS)
-    .catch(() => {
-      /* navigation destroyed the context — the next domcontentloaded re-injects */
-    });
-  // Catch-all date masker (idempotent; installs a MutationObserver on first run).
-  await page.evaluate(DATE_MASKER_INIT).catch(() => {
-    /* navigation destroyed the context — the next domcontentloaded re-injects */
-  });
-  // Persistent rubric-sidebar expander (idempotent; installs a MutationObserver on first run).
-  await page.evaluate(RUBRIC_EXPANDER_INIT).catch(() => {
-    /* navigation destroyed the context — the next domcontentloaded re-injects */
-  });
+// Single in-browser init script installed once per page. Setting the attribute, injecting the
+// visual-test stylesheet, and installing the MutationObservers directly inside the document on
+// DOMContentLoaded avoids 3 Playwright IPC round trips on every navigation (and eliminates
+// "Execution context was destroyed" races on client-side navigations).
+const VISUAL_TEST_BOOTSTRAP = (visualTestCss: string) => {
+  const applyStyle = () => {
+    if (document.documentElement) {
+      document.documentElement.setAttribute("data-visual-tests", "");
+    }
+    if (document.head && !document.getElementById("visual-test-style")) {
+      const style = document.createElement("style");
+      style.id = "visual-test-style";
+      style.textContent = visualTestCss;
+      document.head.appendChild(style);
+    }
+  };
+  applyStyle();
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", applyStyle, { once: true });
+  }
 };
 
 type E2EFixtures = {
   logMagicLinksOnFailure: (users: (TestingUser | undefined)[]) => Promise<void>;
-  _autoFailureDiagnostics: void;
 };
 
 // Extend the base test to include visual test setup
+// Under BUG_REPORT_TRACE=1 every spec that imports this `test` runs under the bug reporter's taint
+// trace (tests/e2e/bugReport/traceFixture.ts). Otherwise the trace fixtures are not registered at all.
+const base = isTraceMode() ? playwrightTest.extend(traceFixtures) : playwrightTest;
+
 export const test = base.extend<E2EFixtures>({
   logMagicLinksOnFailure: async ({}, use, testInfo) => {
     // eslint-disable-next-line react-hooks/rules-of-hooks
@@ -508,13 +535,31 @@ export const test = base.extend<E2EFixtures>({
       await logMagicLink(users);
     });
   },
-  // Auto-fixture (`auto: true`) so every test gets failure diagnostics
-  // without opt-in. Depends on `page` so the post-test block can read the
-  // failing URL.
-  _autoFailureDiagnostics: [
-    async ({ page }, use, testInfo) => {
-      await use();
-      if (testInfo.status === testInfo.expectedStatus) return;
+  page: async ({ page }, use, testInfo) => {
+    await page.route(DICEBEAR_AVATAR_ROUTE, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "image/svg+xml",
+        body: DETERMINISTIC_AVATAR_SVG
+      });
+    });
+
+    // Inject visual-test CSS, catch-all date masker, and rubric-sidebar expander at document start
+    // on every fresh load. Running these via addInitScript (instead of a domcontentloaded handler
+    // calling page.evaluate) keeps everything in-browser with zero per-navigation IPC overhead.
+    await page.addInitScript(CAPTURE_LAYOUT_FREEZE_INIT);
+    await page.addInitScript(VISUAL_TEST_BOOTSTRAP, VISUAL_TEST_CSS);
+    await page.addInitScript(DATE_MASKER_INIT);
+    await page.addInitScript(RUBRIC_EXPANDER_INIT);
+
+    // Not a hook!
+    // eslint-disable-next-line react-hooks/rules-of-hooks
+    await use(page);
+
+    // Collect DB failure diagnostics only for tests that actually use `page` (instead of an
+    // `auto: true` fixture depending on `page`, which forced Chromium/WebKit browser launches on
+    // every DB-only spec that imported `test` from global-setup).
+    if (testInfo.status !== testInfo.expectedStatus) {
       try {
         const diag = await collectFailureDiagnostics(page);
         // Path-based attach: body-based testInfo.attach({ body: Buffer })
@@ -541,54 +586,7 @@ export const test = base.extend<E2EFixtures>({
           })
           .catch(() => {});
       }
-    },
-    { auto: true }
-  ],
-  page: async ({ page }, use) => {
-    await page.route(DICEBEAR_AVATAR_ROUTE, async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: "image/svg+xml",
-        body: DETERMINISTIC_AVATAR_SVG
-      });
-    });
-
-    // Set up initial script for new page loads
-    await page.addInitScript((visualTestCss) => {
-      // Set the data-visual-tests attribute on the html element
-      if (document.documentElement) {
-        document.documentElement.setAttribute("data-visual-tests", "");
-      }
-
-      // Check if our style is already injected to avoid duplicates
-      if (!document.getElementById("visual-test-style")) {
-        // Create and inject CSS that removes all border-radius
-        const style = document.createElement("style");
-        style.id = "visual-test-style";
-        style.textContent = visualTestCss;
-        if (document.head) {
-          document.head.appendChild(style);
-        }
-      }
-    }, VISUAL_TEST_CSS);
-
-    // Install the catch-all date masker at document start on every fresh load.
-    await page.addInitScript(DATE_MASKER_INIT);
-
-    // Install the persistent rubric-sidebar expander at document start on every fresh load.
-    await page.addInitScript(RUBRIC_EXPANDER_INIT);
-
-    // Listen for all navigations and re-inject the setup
-    page.on("domcontentloaded", async () => {
-      await injectVisualTestSetup(page);
-    });
-
-    // Also inject on the current page if it's already loaded
-    await injectVisualTestSetup(page);
-
-    // Not a hook!
-    // eslint-disable-next-line react-hooks/rules-of-hooks
-    await use(page);
+    }
   }
 });
 

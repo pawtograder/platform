@@ -46,9 +46,13 @@ export type Unsubscribe = () => void;
 
 export class OfficeHoursController {
   private _isLoaded = false;
+  private _closed = false;
   private _officeHoursRealTimeController: OfficeHoursRealTimeController | null = null;
   private _broadcastUnsubscribe: (() => void) | null = null;
   private _client: SupabaseClient<Database>;
+  private _inFlightFileRefRefreshes: Map<number, Promise<void>> = new Map();
+  private _pendingFileRefFollowUps: Set<number> = new Set();
+  private _inFlightStudentRefreshes: Map<number, Promise<void>> = new Map();
 
   // Track read receipts that have been marked to prevent duplicates across component mounts
   private _markedAsReadSet: Set<number> = new Set();
@@ -75,6 +79,7 @@ export class OfficeHoursController {
   private _helpRequestFileReferences?: TableController<"help_request_file_references">;
   private _videoMeetingSessions?: TableController<"video_meeting_sessions">;
   private _helpRequestWorkSessions?: TableController<"help_request_work_sessions">;
+  private _helpRequestEscalations?: TableController<"help_request_escalations">;
 
   private _classRealTimeController: ClassRealTimeController;
 
@@ -119,7 +124,17 @@ export class OfficeHoursController {
         realtimeFilter: {
           class_id: this.classId
         },
-        debounceInterval: 0
+        debounceInterval: 0,
+        // Private requests reach every student as { id } on class:<id>:students. Fetch one this
+        // client doesn't hold only for staff, or when the student is on it: anyone else gets an
+        // empty result under RLS, and the course layout mounts this controller for every student,
+        // so each private-ticket edit would cost one GET per online student (#1310).
+        shouldRefetchUncachedIdOnly: (id) =>
+          this._classRealTimeController.isStaff ||
+          (this._helpRequestStudents?.rows.some(
+            (member) => member.help_request_id === id && member.profile_id === this._classRealTimeController.profileId
+          ) ??
+            false)
       });
     }
     return this._helpRequests;
@@ -146,13 +161,80 @@ export class OfficeHoursController {
         client: this._client,
         table: "help_request_students",
         query: this._client.from("help_request_students").select("*").eq("class_id", this.classId),
+        classRealTimeController: this._classRealTimeController,
         additionalRealTimeControllers: [this.officeHoursRealTimeController],
         realtimeFilter: {
           class_id: this.classId
-        }
+        },
+        // Membership rows are hard-deleted on removal; full refetch on reconnect reconciles
+        // deletions that happened while the client was disconnected.
+        fullRefetchOnReconnect: true
       });
     }
     return this._helpRequestStudents;
+  }
+
+  /**
+   * Reconcile cached roster rows for a specific help request against the database (under RLS).
+   * Evicts stale deleted rows (e.g. a member removed from a public request before this student
+   * joined it) and loads any missing or changed rows (#1490).
+   */
+  async refreshStudentsForHelpRequest(helpRequestId: number): Promise<void> {
+    if (this._closed) {
+      return;
+    }
+    const existing = this._inFlightStudentRefreshes.get(helpRequestId);
+    if (existing) {
+      return existing;
+    }
+
+    const run = (async () => {
+      try {
+        const roster = this.helpRequestStudents;
+        await roster.readyPromise.catch(() => {});
+        if (this._closed) {
+          return;
+        }
+
+        const { data, error } = await this._client
+          .from("help_request_students")
+          .select("id, profile_id")
+          .eq("class_id", this.classId)
+          .eq("help_request_id", helpRequestId);
+
+        if (error || this._closed) {
+          return;
+        }
+
+        const serverRows = data ?? [];
+        const serverIdSet = new Set(serverRows.map((row) => row.id));
+        const cachedById = new Map(
+          roster.rows
+            .filter((row) => row.help_request_id === helpRequestId && !(row as { __db_pending?: boolean }).__db_pending)
+            .map((row) => [row.id, row])
+        );
+
+        const changedOrMissingIds = serverRows
+          .filter((serverRow) => {
+            const cached = cachedById.get(serverRow.id);
+            return !cached || cached.profile_id !== serverRow.profile_id;
+          })
+          .map((row) => row.id);
+        const staleIds = Array.from(cachedById.keys()).filter((id) => !serverIdSet.has(id));
+        const idsToSync = [...changedOrMissingIds, ...staleIds];
+
+        if (idsToSync.length > 0 && !this._closed) {
+          await roster.refetchByIds(idsToSync);
+        }
+      } catch {
+        // Best-effort sync; realtime broadcasts still apply.
+      } finally {
+        this._inFlightStudentRefreshes.delete(helpRequestId);
+      }
+    })();
+
+    this._inFlightStudentRefreshes.set(helpRequestId, run);
+    return run;
   }
 
   get helpQueueAssignments(): TableController<"help_queue_assignments"> {
@@ -242,10 +324,126 @@ export class OfficeHoursController {
         additionalRealTimeControllers: [this.officeHoursRealTimeController],
         realtimeFilter: {
           class_id: this.classId
-        }
+        },
+        // File references are hard-deleted on removal; full refetch on reconnect reconciles
+        // deletions and missed creations while disconnected.
+        fullRefetchOnReconnect: true
       });
     }
     return this._helpRequestFileReferences;
+  }
+
+  /**
+   * Reconcile cached file references for a specific help request against the database (under RLS).
+   * Covers tabs whose class-wide `helpRequestFileReferences` cache loaded before the request was
+   * created or edited while this client was not subscribed to `help_request:<id>` (#1491).
+   * Deduplicates concurrent refreshes for the same request and skips `refetchByIds` when the
+   * cached row IDs already match.
+   */
+  async refreshFileReferencesForHelpRequest(
+    helpRequestId: number,
+    options?: { forceFollowUp?: boolean }
+  ): Promise<void> {
+    if (this._closed) {
+      return;
+    }
+    const existing = this._inFlightFileRefRefreshes.get(helpRequestId);
+    if (existing) {
+      // If lease recovery fired while a refresh was already in flight, queue a trailing pass
+      // so edits made between the in-flight query's snapshot and lease activation aren't missed.
+      if (options?.forceFollowUp) {
+        this._pendingFileRefFollowUps.add(helpRequestId);
+      }
+      return existing;
+    }
+
+    const run = (async () => {
+      const reconcileOnce = async (): Promise<void> => {
+        const fileRefs = this.helpRequestFileReferences;
+        const { data, error } = await this._client
+          .from("help_request_file_references")
+          .select("id, assignment_id, submission_id, submission_file_id, line_number, updated_at")
+          .eq("class_id", this.classId)
+          .eq("help_request_id", helpRequestId);
+
+        if (error || this._closed) {
+          return;
+        }
+
+        const serverRows = data ?? [];
+        const serverIdSet = new Set(serverRows.map((row) => row.id));
+        const cachedById = new Map(
+          fileRefs.rows
+            .filter((row) => row.help_request_id === helpRequestId && !(row as { __db_pending?: boolean }).__db_pending)
+            .map((row) => [row.id, row])
+        );
+
+        const changedOrMissingIds = serverRows
+          .filter((serverRow) => {
+            const cached = cachedById.get(serverRow.id);
+            if (!cached) {
+              return true;
+            }
+            return (
+              cached.assignment_id !== serverRow.assignment_id ||
+              cached.submission_id !== serverRow.submission_id ||
+              cached.submission_file_id !== serverRow.submission_file_id ||
+              cached.line_number !== serverRow.line_number ||
+              cached.updated_at !== serverRow.updated_at
+            );
+          })
+          .map((row) => row.id);
+        const staleIds = Array.from(cachedById.keys()).filter((id) => !serverIdSet.has(id));
+        const idsToSync = [...changedOrMissingIds, ...staleIds];
+
+        if (idsToSync.length > 0 && !this._closed) {
+          await fileRefs.refetchByIds(idsToSync);
+        }
+      };
+
+      try {
+        const fileRefs = this.helpRequestFileReferences;
+        // Start joining help_request:<id> (and wait for its server lease) in parallel with the
+        // cache's initial load. Reconcile once the initial load finishes so existing references
+        // appear immediately, then reconcile once more after the lease is registered if it wasn't
+        // already active—closing the window where an edit could slip between the first query and
+        // safe_broadcast's lease check.
+        const rt = this._officeHoursRealTimeController;
+        const leasePromise =
+          typeof rt?.waitForHelpRequestChannelLease === "function"
+            ? rt.waitForHelpRequestChannelLease(helpRequestId).catch(() => false)
+            : Promise.resolve(false);
+
+        await fileRefs.readyPromise.catch(() => {});
+        if (this._closed) {
+          return;
+        }
+
+        const leasedBeforeFirstPass =
+          typeof rt?.isHelpRequestChannelLeased === "function" ? rt.isHelpRequestChannelLeased(helpRequestId) : false;
+        await reconcileOnce();
+
+        if (!leasedBeforeFirstPass && !this._closed) {
+          const leaseReady = await leasePromise;
+          if (leaseReady && !this._closed) {
+            // Drain any follow-up queued for this same lease activation before reconciling.
+            this._pendingFileRefFollowUps.delete(helpRequestId);
+            await reconcileOnce();
+          }
+        }
+
+        while (this._pendingFileRefFollowUps.delete(helpRequestId) && !this._closed) {
+          await reconcileOnce();
+        }
+      } catch {
+        // Best-effort sync; realtime and initial fetch still apply.
+      } finally {
+        this._inFlightFileRefRefreshes.delete(helpRequestId);
+      }
+    })();
+
+    this._inFlightFileRefRefreshes.set(helpRequestId, run);
+    return run;
   }
 
   get videoMeetingSessions(): TableController<"video_meeting_sessions"> {
@@ -276,6 +474,22 @@ export class OfficeHoursController {
       });
     }
     return this._helpRequestWorkSessions;
+  }
+
+  /** Staff-only: RLS returns no rows to students, and changes arrive on the staff channel. */
+  get helpRequestEscalations(): TableController<"help_request_escalations"> {
+    if (!this._helpRequestEscalations) {
+      this._helpRequestEscalations = new TableController({
+        client: this._client,
+        table: "help_request_escalations",
+        query: this._client.from("help_request_escalations").select("*").eq("class_id", this.classId),
+        additionalRealTimeControllers: [this.officeHoursRealTimeController],
+        // No updated_at column, so reconnects would otherwise skip the refetch and lose any
+        // escalation broadcast while the staff channel was down.
+        enableAutoRefetch: true
+      });
+    }
+    return this._helpRequestEscalations;
   }
 
   set officeHoursRealTimeController(officeHoursRealTimeController: OfficeHoursRealTimeController) {
@@ -420,6 +634,11 @@ export class OfficeHoursController {
    * Close the controller and clean up resources
    */
   close(): void {
+    this._closed = true;
+    this._inFlightFileRefRefreshes.clear();
+    this._pendingFileRefFollowUps.clear();
+    this._inFlightStudentRefreshes.clear();
+
     if (this._broadcastUnsubscribe) {
       this._broadcastUnsubscribe();
       this._broadcastUnsubscribe = null;
@@ -443,6 +662,7 @@ export class OfficeHoursController {
     this._helpRequestFileReferences?.close();
     this._videoMeetingSessions?.close();
     this._helpRequestWorkSessions?.close();
+    this._helpRequestEscalations?.close();
 
     // Close per-help-request message controllers
     for (const controller of this._helpRequestMessageControllers.values()) {
@@ -680,6 +900,28 @@ export function useWorkSessionsForRequest(help_request_id: number | undefined) {
   if (!help_request_id || !allSessions) return [];
 
   return allSessions.filter((session) => session.help_request_id === help_request_id);
+}
+
+/**
+ * Staff-only; see `helpRequestEscalations` on the controller. Pass `enabled = false` from views
+ * shared with students so the controller (and its query) is never created for them.
+ */
+export function useHelpRequestEscalations(enabled: boolean = true) {
+  const controller = useOfficeHoursController();
+  return useTableControllerTableValues(enabled ? controller.helpRequestEscalations : undefined);
+}
+
+export function useEscalationsForRequest(help_request_id: number | undefined) {
+  const allEscalations = useHelpRequestEscalations();
+  return useMemo(
+    () =>
+      help_request_id
+        ? allEscalations
+            .filter((e) => e.help_request_id === help_request_id)
+            .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime())
+        : [],
+    [allEscalations, help_request_id]
+  );
 }
 
 export { useConnectionStatus } from "./useConnectionStatus";

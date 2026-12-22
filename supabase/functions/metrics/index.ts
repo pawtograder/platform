@@ -7,6 +7,7 @@ import { Database } from "../_shared/SupabaseTypes.d.ts";
 import { serveWithSentryFlush } from "../_shared/SentryInit.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
+import { coderConfig, getOwnKey } from "../_shared/CoderWrapper.ts";
 
 /**
  * SCOPE: this handler serves only metrics that are cheap AND either per-pod or
@@ -83,6 +84,16 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
  */
 type DiscordCircuitRow = { scope: string; key: string; is_open: boolean; state: string; trip_count: number };
 
+/** One row of metrics_office_hours_queue_health(): office hours queue health for one class. */
+type OfficeHoursQueueHealthRow = {
+  class_id: number;
+  queues_active: number;
+  queues_red: number;
+  queues_unstaffed: number;
+  requests_waiting: number;
+  oldest_wait_minutes: number;
+};
+
 type RpcRowResult<T> = { data: T | null; error: { message: string } | null };
 
 /** Call RPCs not yet present on generated `Database` / unwrap thenable builders for `withTimeout`. */
@@ -139,6 +150,25 @@ async function generatePrometheusMetrics(): Promise<Response> {
       console.error("Error fetching Discord circuit breaker statuses:", e);
     }
 
+    // Office hours queue health, read the same way as the Discord breaker above and for the same
+    // reason: a deployment that has not applied 20261120130100 has no such function, and losing one
+    // gauge must not cost the scrape every other metric in it.
+    let officeHoursQueueHealth: OfficeHoursQueueHealthRow[] = [];
+    try {
+      const oh = await withTimeout(
+        rpcUntyped<OfficeHoursQueueHealthRow[]>(supabase, "metrics_office_hours_queue_health"),
+        RPC_TIMEOUT_MS,
+        "metrics_office_hours_queue_health"
+      );
+      if (oh.error) {
+        console.error("Error fetching office hours queue health:", oh.error);
+      } else {
+        officeHoursQueueHealth = oh.data ?? [];
+      }
+    } catch (e) {
+      console.error("Error fetching office hours queue health:", e);
+    }
+
     let bottleneckSnapshots: BottleneckLimiterSnapshot[] = [];
     try {
       bottleneckSnapshots = await collectBottleneckRedisSnapshots();
@@ -155,6 +185,10 @@ async function generatePrometheusMetrics(): Promise<Response> {
     const discordQueueCount = queueSizes?.[0]?.discord_queue_size || 0;
     const discordDlqQueueCount = queueSizes?.[0]?.discord_dlq_queue_size || 0;
     const notificationEmailsQueueCount = queueSizes?.[0]?.notification_emails_queue_size || 0;
+    // The git handout-sync worker's queue and its DLQ (20261222130100). Labelled series only: the
+    // chart's handout_sync alerts select on these, and nothing reads an unlabelled name for them.
+    const handoutSyncQueueCount = queueSizes?.[0]?.handout_sync_queue_size || 0;
+    const handoutSyncDlqQueueCount = queueSizes?.[0]?.handout_sync_dlq_queue_size || 0;
 
     // Oldest-message age per queue. Depth alone cannot tell a healthy busy queue from a stalled
     // one, and depth thresholds need retuning every term; age is scale-free.
@@ -172,7 +206,9 @@ async function generatePrometheusMetrics(): Promise<Response> {
       { queue: "discord_async_calls", seconds: queueSizes?.[0]?.discord_oldest_seconds || 0 },
       { queue: "discord_async_calls_dlq", seconds: queueSizes?.[0]?.discord_dlq_oldest_seconds || 0 },
       { queue: "async_calls_low_priority", seconds: queueSizes?.[0]?.async_low_priority_oldest_seconds || 0 },
-      { queue: "notification_emails", seconds: queueSizes?.[0]?.notification_emails_oldest_seconds || 0 }
+      { queue: "notification_emails", seconds: queueSizes?.[0]?.notification_emails_oldest_seconds || 0 },
+      { queue: "handout_sync", seconds: queueSizes?.[0]?.handout_sync_oldest_seconds || 0 },
+      { queue: "handout_sync_dlq", seconds: queueSizes?.[0]?.handout_sync_dlq_oldest_seconds || 0 }
     ];
 
     // Depth per queue, as a LABELLED series parallel to queueOldestSeconds above.
@@ -200,7 +236,9 @@ async function generatePrometheusMetrics(): Promise<Response> {
       { queue: "discord_async_calls", depth: discordQueueCount },
       { queue: "discord_async_calls_dlq", depth: discordDlqQueueCount },
       { queue: "async_calls_low_priority", depth: asyncLowPriorityQueueCount },
-      { queue: "notification_emails", depth: notificationEmailsQueueCount }
+      { queue: "notification_emails", depth: notificationEmailsQueueCount },
+      { queue: "handout_sync", depth: handoutSyncQueueCount },
+      { queue: "handout_sync_dlq", depth: handoutSyncDlqQueueCount }
     ];
 
     // Generate Prometheus metrics format
@@ -315,6 +353,55 @@ ${queueDepths.map((q) => `pawtograder_queue_depth{queue="${escapeLabel(q.queue)}
     // postgres_exporter's queries.yaml in charts/pawtograder/templates/monitoring.yaml, scraped once
     // instead of once per functions pod. Connections and table sizes were already exported there as
     // pawtograder_db_connections_{used,max,reserved} and pawtograder_table_sizes_{total,heap}_bytes.
+
+    // Office hours queue health. queues_red is the one to alert on: it is the same condition the
+    // staff dashboard paints red, evaluated against each class's own thresholds, so a page nobody
+    // has open still reports. The rest are here to make a red queue diagnosable without a login.
+    if (officeHoursQueueHealth.length > 0) {
+      output += `
+# HELP pawtograder_office_hours_queues_red Active office hours queues at or over their class's waiting or oldest-wait threshold
+# TYPE pawtograder_office_hours_queues_red gauge
+# HELP pawtograder_office_hours_queues_unstaffed Active office hours queues with nobody on shift
+# TYPE pawtograder_office_hours_queues_unstaffed gauge
+# HELP pawtograder_office_hours_queues_active Active office hours queues
+# TYPE pawtograder_office_hours_queues_active gauge
+# HELP pawtograder_office_hours_requests_waiting Open office hours requests across a class's active queues
+# TYPE pawtograder_office_hours_requests_waiting gauge
+# HELP pawtograder_office_hours_oldest_wait_minutes Age in minutes of the oldest open office hours request in a class
+# TYPE pawtograder_office_hours_oldest_wait_minutes gauge
+`;
+      for (const q of officeHoursQueueHealth) {
+        const labels = `class_id="${escapeLabel(String(q.class_id))}"`;
+        output += `pawtograder_office_hours_queues_red{${labels}} ${q.queues_red} ${timestamp}\n`;
+        output += `pawtograder_office_hours_queues_unstaffed{${labels}} ${q.queues_unstaffed} ${timestamp}\n`;
+        output += `pawtograder_office_hours_queues_active{${labels}} ${q.queues_active} ${timestamp}\n`;
+        output += `pawtograder_office_hours_requests_waiting{${labels}} ${q.requests_waiting} ${timestamp}\n`;
+        output += `pawtograder_office_hours_oldest_wait_minutes{${labels}} ${q.oldest_wait_minutes} ${timestamp}\n`;
+      }
+    }
+
+    // CODER_API_TOKEN (#1448), read per pod: each pod holds the token it started with, and a pod
+    // left on a deleted one fails its students' workspace opens. No CODER_URL means no Coder here.
+    if (Deno.env.get("CODER_URL")) {
+      const config = coderConfig();
+      try {
+        const key = config ? await withTimeout(getOwnKey(config), RPC_TIMEOUT_MS, "Coder API key lookup") : null;
+        output += `
+# HELP pawtograder_coder_api_token_authenticated Whether Coder accepts this pod's CODER_API_TOKEN (0 = missing, expired or deleted)
+# TYPE pawtograder_coder_api_token_authenticated gauge
+pawtograder_coder_api_token_authenticated ${key ? 1 : 0} ${timestamp}
+`;
+        if (key) {
+          output += `# HELP pawtograder_coder_api_token_expires_at_seconds When this pod's CODER_API_TOKEN expires, as a Unix timestamp
+# TYPE pawtograder_coder_api_token_expires_at_seconds gauge
+pawtograder_coder_api_token_expires_at_seconds{token_name="${escapeLabel(key.token_name)}"} ${Date.parse(key.expires_at) / 1000} ${timestamp}
+`;
+        }
+      } catch (e) {
+        // Coder unreachable says nothing about the token, so both gauges go absent rather than 0.
+        console.error("Error checking CODER_API_TOKEN:", e);
+      }
+    }
 
     output += "\n";
 
