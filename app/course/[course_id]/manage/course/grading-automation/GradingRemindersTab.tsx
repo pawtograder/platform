@@ -178,14 +178,21 @@ export default function GradingRemindersTab({
 
     setSaving(true);
     try {
-      const { error } = await supabase.from("course_grading_reminder_settings").upsert(
-        {
-          class_id: courseId,
-          ...draft
-        },
-        { onConflict: "class_id" }
-      );
+      const { data, error } = await supabase
+        .from("course_grading_reminder_settings")
+        .upsert(
+          {
+            class_id: courseId,
+            ...draft
+          },
+          { onConflict: "class_id" }
+        )
+        .select("class_id")
+        .maybeSingle();
       if (error) throw error;
+      if (!data) {
+        throw new Error("Reminder settings could not be saved. Check that you have permission to manage reviews.");
+      }
       toaster.success({ title: "Grading reminder settings saved" });
       await loadData();
     } catch (err) {

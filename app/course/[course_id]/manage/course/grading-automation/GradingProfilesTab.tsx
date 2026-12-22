@@ -181,16 +181,30 @@ export default function GradingProfilesTab({ courseId, staffOptions, onProfilesC
         review_due_hours: nextDraft.review_due_hours
       };
       if (editingProfile) {
-        const { error } = await supabase
+        const { data, error } = await supabase
           .from("course_grading_profiles")
           .update(payload)
           .eq("id", editingProfile.id)
-          .eq("class_id", courseId);
+          .eq("class_id", courseId)
+          .select("id")
+          .maybeSingle();
         if (error) throw error;
+        if (!data) {
+          throw new Error(
+            "Grading profile could not be updated. It may have been deleted or you no longer have permission."
+          );
+        }
         toaster.success({ title: "Grading profile updated" });
       } else {
-        const { error } = await supabase.from("course_grading_profiles").insert(payload);
+        const { data, error } = await supabase
+          .from("course_grading_profiles")
+          .insert(payload)
+          .select("id")
+          .maybeSingle();
         if (error) throw error;
+        if (!data) {
+          throw new Error("Grading profile could not be created. Check that you have permission to manage reviews.");
+        }
         toaster.success({ title: "Grading profile created" });
       }
       setEditorOpen(false);
@@ -208,12 +222,19 @@ export default function GradingProfilesTab({ courseId, staffOptions, onProfilesC
     if (!deleteTarget) return;
     setDeleting(true);
     try {
-      const { error } = await supabase
+      const { data, error } = await supabase
         .from("course_grading_profiles")
         .delete()
         .eq("id", deleteTarget.id)
-        .eq("class_id", courseId);
+        .eq("class_id", courseId)
+        .select("id")
+        .maybeSingle();
       if (error) throw error;
+      if (!data) {
+        throw new Error(
+          "Grading profile could not be deleted. It may have already been removed or you lack permission."
+        );
+      }
       toaster.success({ title: "Grading profile deleted" });
       setDeleteTarget(null);
       await loadProfiles();

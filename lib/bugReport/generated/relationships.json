@@ -1942,6 +1942,11 @@
     "fks": [
       { "name": "review_assignment_upcoming_reminders_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
       {
+        "name": "review_assignment_upcoming_reminders_reminded_assignee_profile_id_fkey",
+        "columns": ["reminded_assignee_profile_id"],
+        "ref": "profiles"
+      },
+      {
         "name": "review_assignment_upcoming_reminders_review_assignment_id_fkey",
         "columns": ["review_assignment_id"],
         "ref": "review_assignments"

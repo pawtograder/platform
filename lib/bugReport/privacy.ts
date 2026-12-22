@@ -1751,6 +1751,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "review_assignment_rubric_parts.updated_at": "none",
   // service_role only reminder dispatch tracking
   "review_assignment_upcoming_reminders.class_id": "none",
+  "review_assignment_upcoming_reminders.reminded_assignee_profile_id": "none",
   "review_assignment_upcoming_reminders.reminded_due_date": "none",
   "review_assignment_upcoming_reminders.review_assignment_id": "none",
   "review_assignment_upcoming_reminders.sent_at": "none",

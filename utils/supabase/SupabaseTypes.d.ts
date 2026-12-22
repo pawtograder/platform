@@ -9294,18 +9294,21 @@ export type Database = {
       review_assignment_upcoming_reminders: {
         Row: {
           class_id: number;
+          reminded_assignee_profile_id: string;
           reminded_due_date: string;
           review_assignment_id: number;
           sent_at: string;
         };
         Insert: {
           class_id: number;
+          reminded_assignee_profile_id: string;
           reminded_due_date: string;
           review_assignment_id: number;
           sent_at?: string;
         };
         Update: {
           class_id?: number;
+          reminded_assignee_profile_id?: string;
           reminded_due_date?: string;
           review_assignment_id?: number;
           sent_at?: string;
@@ -9316,6 +9319,13 @@ export type Database = {
             columns: ["class_id"];
             isOneToOne: false;
             referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "review_assignment_upcoming_reminders_reminded_assignee_profile_id_fkey";
+            columns: ["reminded_assignee_profile_id"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
             referencedColumns: ["id"];
           },
           {

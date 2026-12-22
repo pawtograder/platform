@@ -157,7 +157,7 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
           setSourceMode("profile");
           setSelectedProfileId(String(loadedPolicy.profile_id));
         } else {
-          setSourceMode(loadedPolicy.enabled ? "custom" : loadedProfiles.length > 0 ? "profile" : "custom");
+          setSourceMode("custom");
           setSelectedProfileId(loadedProfiles[0] ? String(loadedProfiles[0].id) : "");
         }
         setCustomPool(loadedPolicy.assignee_pool as AssigneePool);

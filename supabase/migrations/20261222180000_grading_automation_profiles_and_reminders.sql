@@ -383,7 +383,8 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 BEGIN
-  IF NEW.reply_to_profile_id IS NOT NULL THEN
+  IF NEW.reply_to_profile_id IS NOT NULL
+     AND (TG_OP = 'INSERT' OR NEW.reply_to_profile_id IS DISTINCT FROM OLD.reply_to_profile_id) THEN
     IF NOT EXISTS (
       SELECT 1
       FROM public.user_roles ur
@@ -397,7 +398,8 @@ BEGIN
     END IF;
   END IF;
 
-  IF COALESCE(array_length(NEW.cc_staff_profile_ids, 1), 0) > 0 THEN
+  IF COALESCE(array_length(NEW.cc_staff_profile_ids, 1), 0) > 0
+     AND (TG_OP = 'INSERT' OR NEW.cc_staff_profile_ids IS DISTINCT FROM OLD.cc_staff_profile_ids) THEN
     IF EXISTS (
       SELECT 1
       FROM unnest(NEW.cc_staff_profile_ids) AS pid(id)
@@ -452,6 +454,7 @@ WITH CHECK (true);
 CREATE TABLE IF NOT EXISTS public.review_assignment_upcoming_reminders (
   review_assignment_id bigint PRIMARY KEY REFERENCES public.review_assignments(id) ON DELETE CASCADE,
   class_id bigint NOT NULL REFERENCES public.classes(id) ON DELETE CASCADE,
+  reminded_assignee_profile_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
   reminded_due_date timestamptz NOT NULL,
   sent_at timestamptz NOT NULL DEFAULT now()
 );
@@ -1011,7 +1014,11 @@ BEGIN
           ra.assignee_profile_id,
           ur.user_id,
           ra.due_date,
-          (ur_mark.review_assignment_id IS NULL OR ur_mark.reminded_due_date IS DISTINCT FROM ra.due_date) AS needs_reminder
+          (
+            ur_mark.review_assignment_id IS NULL
+            OR ur_mark.reminded_due_date IS DISTINCT FROM ra.due_date
+            OR ur_mark.reminded_assignee_profile_id IS DISTINCT FROM ra.assignee_profile_id
+          ) AS needs_reminder
         FROM public.review_assignments ra
         JOIN public.assignments a
           ON a.id = ra.assignment_id
@@ -1108,16 +1115,18 @@ BEGIN
       INSERT INTO public.emails (user_id, batch_id, class_id, subject, body, cc_emails, reply_to)
       VALUES (v_rec.user_id, v_batch_id, p_class_id, v_subject, v_body, v_cc_json, v_reply_to);
 
-      -- Mark all currently upcoming reviews for this grader so we don't repeat for the same due date.
+      -- Mark all currently upcoming reviews for this grader so we don't repeat for the same assignee & due date.
       INSERT INTO public.review_assignment_upcoming_reminders (
         review_assignment_id,
         class_id,
+        reminded_assignee_profile_id,
         reminded_due_date,
         sent_at
       )
       SELECT
         ra.id,
         p_class_id,
+        ra.assignee_profile_id,
         ra.due_date,
         v_now
       FROM public.review_assignments ra
@@ -1140,7 +1149,8 @@ BEGIN
         AND ra.due_date > v_now
         AND ra.due_date <= v_now + make_interval(hours => v_settings.upcoming_hours_before)
       ON CONFLICT (review_assignment_id) DO UPDATE
-        SET reminded_due_date = EXCLUDED.reminded_due_date,
+        SET reminded_assignee_profile_id = EXCLUDED.reminded_assignee_profile_id,
+            reminded_due_date = EXCLUDED.reminded_due_date,
             sent_at = EXCLUDED.sent_at;
 
       v_upcoming_sent := v_upcoming_sent + 1;
@@ -1310,11 +1320,15 @@ BEGIN
   END IF;
 
   SELECT
-    COALESCE(s.upcoming_hours_before, 24),
-    COALESCE(s.overdue_grace_hours, 0)
+    s.upcoming_hours_before,
+    s.overdue_grace_hours
   INTO v_upcoming_hours, v_overdue_grace
   FROM public.course_grading_reminder_settings s
   WHERE s.class_id = p_class_id;
+
+  -- SELECT INTO sets variables to NULL when no row exists; apply defaults explicitly.
+  v_upcoming_hours := COALESCE(v_upcoming_hours, 24);
+  v_overdue_grace := COALESCE(v_overdue_grace, 0);
 
   SELECT
     COUNT(DISTINCT ra.assignee_profile_id)::integer,
@@ -1422,6 +1436,11 @@ BEGIN
     WHERE gp.enabled = true
       AND a.due_date >= now() - make_interval(days => 45)
       AND (
+        gp.last_error IS NULL
+        OR gp.last_run_at IS NULL
+        OR gp.last_run_at <= now() - interval '15 minutes'
+      )
+      AND (
         (
           a.due_date <= now()
           AND (
@@ -1488,7 +1507,7 @@ BEGIN
           )
         )
       )
-    ORDER BY a.due_date ASC, gp.assignment_id ASC
+    ORDER BY gp.last_run_at ASC NULLS FIRST, a.due_date ASC, gp.assignment_id ASC
     LIMIT 100
   LOOP
     BEGIN
@@ -1508,7 +1527,7 @@ BEGIN
       ON c.id = s.class_id
      AND COALESCE(c.archived, false) = false
     WHERE s.upcoming_enabled = true OR s.overdue_enabled = true
-    ORDER BY s.class_id ASC
+    ORDER BY s.last_checked_at ASC NULLS FIRST, s.class_id ASC
     LIMIT 200
   LOOP
     BEGIN
