@@ -44,6 +44,7 @@ import {
 import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
 import { isGradingTotalProvisional } from "@/lib/studentGradeLabels";
 import { useAssignmentHasHandGrading } from "@/hooks/useAssignmentIdsWithHandGrading";
+import { useClearHiddenColumnState } from "@/hooks/useClearHiddenColumnState";
 import TableController from "@/lib/TableController";
 import { PopConfirm } from "@/components/ui/popconfirm";
 import { useTimeZone } from "@/lib/TimeZoneProvider";
@@ -1077,6 +1078,7 @@ export default function AssignmentsTable({
     previousPage,
     setPageSize,
     setColumnFilters,
+    setSorting,
     isLoading,
     resetRowSelection
   } = useTableControllerTable({
@@ -1193,7 +1195,21 @@ export default function AssignmentsTable({
     router.replace(`${pathname}${queryString ? `?${queryString}` : ""}`, { scroll: false });
   }, [searchParams, setColumnFilters, setColumnVisibility, router, pathname]);
 
+  // A hidden Self Review column stops refreshing its statuses, so a filter or sort left on it
+  // would keep choosing rows, including the rows a bulk release covers, from stale statuses with
+  // no control on screen. Drop both while the column is hidden or absent.
+  useClearHiddenColumnState(hasSelfReview && columnVisibility.self_review ? [] : ["self_review"], {
+    setColumnFilters,
+    setSorting
+  });
+
   const toggleColumnVisibility = (columnId: keyof typeof columnVisibility) => {
+    // Hiding any optional column drops its filter and sort too: a hidden column must not decide
+    // which rows the table, and its bulk actions, cover.
+    if (columnVisibility[columnId]) {
+      setColumnFilters((prev) => prev.filter((filter) => filter.id !== columnId));
+      setSorting((prev) => prev.filter((sort) => sort.id !== columnId));
+    }
     setColumnVisibility((prev) => ({
       ...prev,
       [columnId]: !prev[columnId]

@@ -192,6 +192,49 @@ test.describe("Assignment Home: Self Review column", () => {
     await expect(headers(page).filter({ hasText: /^Self Review/ })).toHaveCount(1);
   });
 
+  // Runs after the test above: it completes the pending student's self-review.
+  test("hiding the column drops its filter, so it cannot narrow a bulk action", async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "Chromium only");
+    const [completed, pending, nonSubmitter] = students.map((s) => s.private_profile_name);
+    await loginAsUser(page, instructor, course);
+    await page.goto(`/course/${course.id}/manage/assignments/${selfReviewAssignmentId}`);
+    await expect(rowFor(page, pending)).toBeVisible({ timeout: 60_000 });
+    await expect(headers(page).filter({ hasText: /^Self Review/ })).toHaveCount(1);
+    await expect(await cellFor(page, pending, "Self Review")).toHaveText("Pending", { timeout: 15_000 });
+
+    const filter = headers(page)
+      .filter({ hasText: /^Self Review/ })
+      .getByRole("combobox");
+    await expect(filter).toBeEnabled();
+    await filter.fill("Pending");
+    await filter.press("Enter");
+    await expect(rowFor(page, completed)).toHaveCount(0);
+    await expect(rowFor(page, nonSubmitter)).toHaveCount(0);
+    await expect(rowFor(page, pending)).toBeVisible();
+
+    await selfReviewToggle(page).first().click();
+    await expect(headers(page).filter({ hasText: /^Self Review/ })).toHaveCount(0);
+    for (const name of [completed, pending, nonSubmitter]) {
+      await expect(rowFor(page, name)).toBeVisible();
+    }
+
+    // Completed while the column is hidden, so no status refresh runs.
+    const { data: ra, error } = await supabase
+      .from("review_assignments")
+      .update({ completed_at: new Date().toISOString(), completed_by: students[1].private_profile_id })
+      .eq("assignment_id", selfReviewAssignmentId)
+      .eq("assignee_profile_id", students[1].private_profile_id)
+      .select("id");
+    expect(error).toBeNull();
+    expect(ra).toHaveLength(1);
+
+    await selfReviewToggle(page).first().click();
+    await expect(await cellFor(page, pending, "Self Review")).toHaveText("Completed", { timeout: 15_000 });
+    for (const name of [completed, pending, nonSubmitter]) {
+      await expect(rowFor(page, name)).toBeVisible();
+    }
+  });
+
   test("an assignment without a self-review has no column and no checkbox", async ({ page, browserName }) => {
     test.skip(browserName !== "chromium", "Chromium only");
     await loginAsUser(page, instructor, course);
