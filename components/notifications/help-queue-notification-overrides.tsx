@@ -29,7 +29,7 @@ export default function HelpQueueNotificationOverrides({ classId, userId }: { cl
   const errorRole = useViewerErrorRole();
   const [savingQueueId, setSavingQueueId] = useState<number | null>(null);
 
-  const { data: queuesData, isLoading: queuesLoading } = useList<QueueRow>({
+  const queuesQuery = useList<QueueRow>({
     resource: "help_queues",
     meta: { select: "id, name, is_active, ordinal" },
     filters: [
@@ -44,7 +44,7 @@ export default function HelpQueueNotificationOverrides({ classId, userId }: { cl
     queryOptions: { enabled: Number.isFinite(classId) }
   });
 
-  const { data: overridesData, refetch: refetchOverrides } = useList<OverrideRow>({
+  const overridesQuery = useList<OverrideRow>({
     resource: "help_queue_notification_overrides",
     meta: { select: "help_queue_id, setting" },
     filters: [
@@ -55,13 +55,19 @@ export default function HelpQueueNotificationOverrides({ classId, userId }: { cl
     queryOptions: { enabled: Boolean(userId) && Number.isFinite(classId) }
   });
 
+  const overrideRows = overridesQuery.data?.data;
   const overrideByQueue = useMemo(() => {
     const map = new Map<number, HelpRequestCreationNotification>();
-    for (const row of overridesData?.data ?? []) map.set(row.help_queue_id, row.setting);
+    for (const row of overrideRows ?? []) map.set(row.help_queue_id, row.setting);
     return map;
-  }, [overridesData?.data]);
+  }, [overrideRows]);
 
-  const queues = queuesData?.data ?? [];
+  const queues = queuesQuery.data?.data;
+  // Both lists must be in before anything is shown: a queue with an override would otherwise read
+  // "Class-wide setting" until (or, if the override query failed, instead of) its stored value, and
+  // a failed queue query would look like a class with no queues.
+  const loadFailed = queuesQuery.isError || overridesQuery.isError;
+  const loaded = queues !== undefined && overrideRows !== undefined;
 
   const handleChange = async (queue: QueueRow, value: string) => {
     setSavingQueueId(queue.id);
@@ -72,7 +78,7 @@ export default function HelpQueueNotificationOverrides({ classId, userId }: { cl
         ...(value === CLASS_WIDE ? {} : { p_setting: value as HelpRequestCreationNotification })
       });
       if (error) throw error;
-      await refetchOverrides();
+      await overridesQuery.refetch();
       toaster.success({
         title: "Saved",
         description:
@@ -101,7 +107,11 @@ export default function HelpQueueNotificationOverrides({ classId, userId }: { cl
           follows the setting above. Changes here are saved as soon as you choose them.
         </Fieldset.HelperText>
         <Fieldset.Content>
-          {queuesLoading ? (
+          {loadFailed ? (
+            <Text fontSize="sm" color="fg.error" role="alert">
+              Your per-queue settings could not be loaded. Close and reopen Notification Settings to try again.
+            </Text>
+          ) : !loaded ? (
             <Text fontSize="sm" color="fg.muted">
               Loading queues...
             </Text>

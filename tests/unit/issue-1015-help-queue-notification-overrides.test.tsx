@@ -4,7 +4,8 @@
  * #1015: staff can override their help request creation notification setting per queue. The list
  * under the class-wide setting shows one select per queue with the stored override (or "Class-wide
  * setting"), and a change calls set_help_queue_notification_override straight away: with the chosen
- * setting, or with no setting to remove the override.
+ * setting, or with no setting to remove the override. Nothing is editable until both the queues and
+ * the overrides have loaded, and a failed load says so instead of looking like defaults.
  *
  * Named tests/unit/issue* so deploy.yml's `--testPathPatterns "tests/unit/issue"` lane runs it.
  */
@@ -18,21 +19,29 @@ const mockToastSuccess = jest.fn();
 const mockToastError = jest.fn();
 const listCalls: { resource: string; filters: unknown }[] = [];
 
+type QueryState = "loaded" | "loading" | "error";
+const queryState: { help_queues: QueryState; help_queue_notification_overrides: QueryState } = {
+  help_queues: "loaded",
+  help_queue_notification_overrides: "loaded"
+};
+const LOADED_DATA: Record<string, unknown[]> = {
+  help_queues: [
+    { id: 11, name: "Lab queue", is_active: true, ordinal: 0 },
+    { id: 12, name: "Instructor OH", is_active: false, ordinal: 1 }
+  ],
+  help_queue_notification_overrides: [{ help_queue_id: 11, setting: "none" }]
+};
+
 jest.mock("@refinedev/core", () => ({
-  useList: (args: { resource: string; filters: unknown }) => {
+  useList: (args: { resource: "help_queues" | "help_queue_notification_overrides"; filters: unknown }) => {
     listCalls.push({ resource: args.resource, filters: args.filters });
-    if (args.resource === "help_queues") {
-      return {
-        isLoading: false,
-        data: {
-          data: [
-            { id: 11, name: "Lab queue", is_active: true, ordinal: 0 },
-            { id: 12, name: "Instructor OH", is_active: false, ordinal: 1 }
-          ]
-        }
-      };
-    }
-    return { data: { data: [{ help_queue_id: 11, setting: "none" }] }, refetch: mockRefetch };
+    const state = queryState[args.resource];
+    return {
+      isLoading: state === "loading",
+      isError: state === "error",
+      data: state === "loaded" ? { data: LOADED_DATA[args.resource] } : undefined,
+      refetch: mockRefetch
+    };
   }
 }));
 
@@ -62,6 +71,8 @@ beforeEach(() => {
   mockToastSuccess.mockReset();
   mockToastError.mockReset();
   listCalls.length = 0;
+  queryState.help_queues = "loaded";
+  queryState.help_queue_notification_overrides = "loaded";
 });
 
 describe("HelpQueueNotificationOverrides (#1015)", () => {
@@ -111,5 +122,26 @@ describe("HelpQueueNotificationOverrides (#1015)", () => {
     fireEvent.change(screen.getByLabelText("Lab queue"), { target: { value: "all" } });
     await waitFor(() => expect(mockToastError).toHaveBeenCalled());
     expect(mockRefetch).not.toHaveBeenCalled();
+  });
+
+  it("shows nothing editable while the overrides are still loading", () => {
+    queryState.help_queue_notification_overrides = "loading";
+    renderList();
+    expect(screen.getByText("Loading queues...")).toBeInTheDocument();
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+  });
+
+  it("reports a failed override load instead of showing every queue as Class-wide setting", () => {
+    queryState.help_queue_notification_overrides = "error";
+    renderList();
+    expect(screen.getByRole("alert")).toHaveTextContent("could not be loaded");
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+  });
+
+  it("reports a failed queue load instead of an empty class", () => {
+    queryState.help_queues = "error";
+    renderList();
+    expect(screen.getByRole("alert")).toHaveTextContent("could not be loaded");
+    expect(screen.queryByText("This class has no office hours queues.")).not.toBeInTheDocument();
   });
 });
