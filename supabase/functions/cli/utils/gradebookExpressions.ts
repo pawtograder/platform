@@ -96,7 +96,9 @@ export interface StudentCellForEval {
   is_droppable: boolean;
   is_private: boolean;
   instructor_only?: boolean;
-  /** Whether the student can see this cell; is_released(...) reads it. */
+  /** The column's score_expression; is_released(...) is false for calculated columns. */
+  score_expression?: string | null;
+  /** The cell's raw `released` flag; is_released(...) reads it only for normal columns. */
   released?: boolean;
 }
 
@@ -433,7 +435,12 @@ export function evaluateScoreExpressionForStudent(
         is_private: c.is_private,
         released: c.released ?? false
       },
-      { slug: c.column_slug, max_score: c.max_score }
+      {
+        slug: c.column_slug,
+        max_score: c.max_score,
+        score_expression: c.score_expression ?? null,
+        instructor_only: c.instructor_only ?? false
+      }
     )
   }));
   const assignmentSlugById = new Map((options.assignments ?? []).map((a) => [a.id, a.slug]));

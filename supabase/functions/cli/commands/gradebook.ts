@@ -2397,6 +2397,7 @@ async function handleColumnsValidateExpression(
           // Production reads a null max_score as 0 (mean/drop_lowest then skip the cell).
           max_score: col.max_score ?? 0,
           instructor_only: Boolean(col.instructor_only),
+          score_expression: col.score_expression ?? null,
           score: r.score,
           score_override: r.score_override,
           is_missing: r.is_missing,

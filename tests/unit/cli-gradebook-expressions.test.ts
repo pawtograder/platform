@@ -366,6 +366,17 @@ describe("gradebookExpressions", () => {
       ).toBe(0);
     });
 
+    it("is_released is false for staff-only and calculated cells even when their flag is set", () => {
+      // Review on #809, item 1: the preview must take the branch the student calculation takes.
+      const cells: StudentCellForEval[] = [
+        { ...studentCells[0], released: true, instructor_only: true, score_expression: 'assignments("hw")' },
+        { ...studentCells[1], released: true, score_expression: 'assignments("hw")' }
+      ];
+      const one = (expr: string) => evaluateScoreExpressionForStudent(expr, cells).score;
+      expect(one('is_released(gradebook_columns("hw-1")) ? gradebook_columns("hw-1") : 100')).toBe(100);
+      expect(one('is_released(gradebook_columns("hw-2")) ? gradebook_columns("hw-2") : 100')).toBe(100);
+    });
+
     it("blocks evaluate() in previews", () => {
       const res = evaluateScoreExpressionForStudent('evaluate("1+1")', []);
       expect(res.score).toBeNull();

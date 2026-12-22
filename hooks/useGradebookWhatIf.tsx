@@ -11,6 +11,7 @@ import * as Sentry from "@sentry/nextjs";
 import { toaster } from "@/components/ui/toaster";
 import {
   assignmentRoundReleased,
+  cellReleasedToStudent,
   dedupeIncompleteValues,
   pushMissingDependenciesToContext
 } from "@/supabase/functions/gradebook-column-recalculate/expression/shared";
@@ -429,7 +430,8 @@ class GradebookWhatIfController {
               gradebook_id: column.gradebook_id,
               id: thisColumn!.id,
               released: released,
-              is_released: actualReleased,
+              // Same rule as the server: only a released normal column reads as released.
+              is_released: cellReleasedToStudent(actualReleased, thisColumn),
               score_override_note: null,
               student_id: this.private_profile_id,
               max_score: thisColumn?.max_score ?? 0,

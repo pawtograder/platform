@@ -430,17 +430,17 @@ export function addCommonExpressionFunctions(
     return ret;
   }) as (...args: never[]) => unknown;
 
-  // is_released(value): true when a gradebook column value is released (visible) to the student.
-  // Accepts a single gradebook value object, or an array/matrix of them (e.g. from
-  // gradebook_columns("hw-*")), in which case it is released iff every element is released.
-  // Non-gradebook operands (e.g. bare numbers from assignments()) are treated as not
-  // release-aware and return false — use assignment_released() for assignment dependencies.
-  // Reads the explicit `is_released` field, falling back to the raw `released` field carried
-  // on the underlying gradebook_column_students row.
+  // is_released(value): true when the student can see this gradebook column value. Accepts a
+  // single gradebook value object, or an array/matrix of them (e.g. from gradebook_columns("hw-*")),
+  // in which case it is released iff every element is released.
+  // It reads only the `is_released` field that the value builders set with cellReleasedToStudent
+  // (shared.ts): released normal columns are true; staff-only and calculated columns, bare numbers
+  // (e.g. from assignments()) and values without the field are false. It never falls back to the
+  // row's raw `released` flag, which on a staff-only or calculated column does not mean the student
+  // sees it. Use assignment_released() for assignments.
   const releasedForValue = (value: unknown): boolean => {
     if (isGradebookExpressionValue(value)) {
-      const v = value as GradebookExpressionValue & { released?: boolean | null };
-      return Boolean(v.is_released ?? v.released ?? false);
+      return (value as GradebookExpressionValue).is_released === true;
     }
     return false;
   };

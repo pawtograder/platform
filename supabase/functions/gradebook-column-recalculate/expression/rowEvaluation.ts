@@ -22,7 +22,12 @@ import {
 } from "mathjs";
 import { minimatch } from "minimatch";
 import { addCommonExpressionFunctions, COMMON_CONTEXT_FUNCTIONS, extractFinalScore } from "./commonMathFunctions.ts";
-import { assignmentRoundReleased, pushMissingDependenciesToContext, type IncompleteValuesAdvice } from "./shared.ts";
+import {
+  assignmentRoundReleased,
+  cellReleasedToStudent,
+  pushMissingDependenciesToContext,
+  type IncompleteValuesAdvice
+} from "./shared.ts";
 
 /**
  * Functions that resolve a key to dependency values, and so get the evaluation `context` injected
@@ -127,15 +132,20 @@ export function selectDependencyValue(
 }
 
 /** The value a `gradebook_columns(...)` call yields for one stored cell. */
-export function gradebookColumnDependencyValue<T extends { score: number | null; score_override: number | null }>(
+export function gradebookColumnDependencyValue<
+  T extends { score: number | null; score_override: number | null; released?: boolean | null }
+>(
   studentRecord: T,
-  column: { slug: string; max_score: number | null } | undefined
-): Omit<T, "score"> & { score: number | null; max_score: number; column_slug: string } {
+  column:
+    | { slug: string; max_score: number | null; score_expression?: string | null; instructor_only?: boolean | null }
+    | undefined
+): Omit<T, "score"> & { score: number | null; max_score: number; column_slug: string; is_released: boolean } {
   return {
     ...studentRecord,
     score: studentRecord.score_override ?? studentRecord.score ?? null,
     max_score: column?.max_score ?? 0,
-    column_slug: column?.slug ?? "unknown"
+    column_slug: column?.slug ?? "unknown",
+    is_released: cellReleasedToStudent(studentRecord.released, column)
   };
 }
 

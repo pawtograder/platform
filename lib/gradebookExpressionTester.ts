@@ -19,6 +19,7 @@ import {
   extractFinalScore
 } from "@/supabase/functions/gradebook-column-recalculate/expression/commonMathFunctions";
 import {
+  cellReleasedToStudent,
   dedupeIncompleteValues,
   pushMissingDependenciesToContext,
   type IncompleteValuesAdvice
@@ -419,10 +420,10 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
           incomplete_values: columnStudent?.incomplete_values ?? null,
           released,
           // is_released reflects the *actual* per-student release flag, not the override-inflated
-          // `released` above (which is forced true for any score_override). This keeps the static
-          // preview's is_released(...) in agreement with the live what-if and server recalc, which
-          // both key on the real public-row release rather than the presence of an override.
-          is_released: columnStudent?.released ?? false
+          // `released` above (which is forced true for any score_override), and is false for
+          // staff-only and calculated columns. This keeps the static preview's is_released(...) in
+          // agreement with the live what-if and the server recalc (cellReleasedToStudent).
+          is_released: cellReleasedToStudent(columnStudent?.released ?? false, thisColumn)
         };
         // Propagate not_released / missing for report_only policy so the
         // caller can see which slugs caused undefined intermediates.

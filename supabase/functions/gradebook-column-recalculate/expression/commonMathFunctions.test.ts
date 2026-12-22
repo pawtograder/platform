@@ -111,11 +111,13 @@ Deno.test("is_released: reflects the explicit is_released field", () => {
   assertEquals(f["is_released"](gv(80, 100, { is_released: false })), false);
 });
 
-Deno.test("is_released: falls back to the raw `released` field", () => {
+Deno.test("is_released: ignores the raw `released` field", () => {
   const f = fns();
-  // recalc gradebook_columns values spread the row, which carries `released` (not is_released).
-  assertEquals(f["is_released"](gv(80, 100, { released: true })), true);
-  assertEquals(f["is_released"](gv(80, 100, { released: false })), false);
+  // A staff-only or calculated cell can carry released=true while students cannot see it, so the
+  // raw row flag never counts; only the is_released the value builders set does.
+  assertEquals(f["is_released"](gv(80, 100, { released: true })), false);
+  assertEquals(f["is_released"](gv(80, 100, { released: true, is_released: false })), false);
+  assertEquals(f["is_released"](gv(80, 100, { released: false, is_released: true })), true);
 });
 
 Deno.test("is_released: non-gradebook operands (bare numbers) are not released", () => {
@@ -127,9 +129,9 @@ Deno.test("is_released: non-gradebook operands (bare numbers) are not released",
 Deno.test("is_released: array operand (e.g. gradebook_columns glob) is released iff all elements are", () => {
   const f = fns();
   // All released → true.
-  assertEquals(f["is_released"]([gv(80, 100, { released: true }), gv(90, 100, { released: true })]), true);
+  assertEquals(f["is_released"]([gv(80, 100, { is_released: true }), gv(90, 100, { is_released: true })]), true);
   // Any unreleased element → false (no longer silently false for the whole array).
-  assertEquals(f["is_released"]([gv(80, 100, { released: true }), gv(90, 100, { released: false })]), false);
+  assertEquals(f["is_released"]([gv(80, 100, { is_released: true }), gv(90, 100, { is_released: false })]), false);
   // Empty array is vacuously released.
   assertEquals(f["is_released"]([]), true);
 });
@@ -137,12 +139,14 @@ Deno.test("is_released: array operand (e.g. gradebook_columns glob) is released 
 Deno.test("is_released: dense-matrix operand maps element-wise", () => {
   const f = fns();
   assertEquals(
-    f["is_released"](matrix([gv(80, 100, { released: true }), gv(90, 100, { released: true })] as unknown as number[])),
+    f["is_released"](
+      matrix([gv(80, 100, { is_released: true }), gv(90, 100, { is_released: true })] as unknown as number[])
+    ),
     true
   );
   assertEquals(
     f["is_released"](
-      matrix([gv(80, 100, { released: true }), gv(90, 100, { released: false })] as unknown as number[])
+      matrix([gv(80, 100, { is_released: true }), gv(90, 100, { is_released: false })] as unknown as number[])
     ),
     false
   );
