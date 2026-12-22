@@ -528,7 +528,7 @@ async function requeueWithDelay(
 /**
  * The dead-letter queue for a message read from `queueName`. `handout_sync` has its own, so the
  * git worker's poison messages stay with the worker that can replay them (migration
- * 20261221050000). Every other queue, `async_calls_low_priority` included, keeps `async_calls_dlq`.
+ * 20261222130000). Every other queue, `async_calls_low_priority` included, keeps `async_calls_dlq`.
  */
 export function deadLetterQueueFor(queueName: string | undefined): "async_calls_dlq" | "handout_sync_dlq" {
   return queueName === HANDOUT_SYNC_QUEUE ? "handout_sync_dlq" : "async_calls_dlq";
@@ -537,7 +537,7 @@ export function deadLetterQueueFor(queueName: string | undefined): "async_calls_
 /**
  * A `handout_sync` delivery, named by the `read_ct` its read gave it. Every ack, requeue and
  * dead-letter of such a message goes through the claim-checked `pgmq_public.handout_worker_*`
- * functions (migration 20261221050000), which act only while the message still has this
+ * functions (migration 20261222130000), which act only while the message still has this
  * `read_ct`. A worker that stalled past its VT and lost the message to another reader therefore
  * cannot archive, requeue or dead-letter the new holder's delivery.
  */
