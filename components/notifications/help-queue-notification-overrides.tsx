@@ -41,7 +41,7 @@ export default function HelpQueueNotificationOverrides({ classId, userId }: { cl
       { field: "name", order: "asc" }
     ],
     pagination: { mode: "off" },
-    queryOptions: { enabled: Number.isFinite(classId) }
+    queryOptions: { enabled: Number.isFinite(classId), refetchOnMount: "always" }
   });
 
   const overridesQuery = useList<OverrideRow>({
@@ -52,7 +52,7 @@ export default function HelpQueueNotificationOverrides({ classId, userId }: { cl
       { field: "class_id", operator: "eq", value: classId }
     ],
     pagination: { mode: "off" },
-    queryOptions: { enabled: Boolean(userId) && Number.isFinite(classId) }
+    queryOptions: { enabled: Boolean(userId) && Number.isFinite(classId), refetchOnMount: "always" }
   });
 
   const overrideRows = overridesQuery.data?.data;
@@ -65,9 +65,12 @@ export default function HelpQueueNotificationOverrides({ classId, userId }: { cl
   const queues = queuesQuery.data?.data;
   // Both lists must be in before anything is shown: a queue with an override would otherwise read
   // "Class-wide setting" until (or, if the override query failed, instead of) its stored value, and
-  // a failed queue query would look like a class with no queues.
-  const loadFailed = queuesQuery.isError || overridesQuery.isError;
-  const loaded = queues !== undefined && overrideRows !== undefined;
+  // a failed queue query would look like a class with no queues. "In" means fetched since this list
+  // mounted: on reopening the dialog the query cache still holds the lists from last time, which
+  // may predate a change made in another tab.
+  const fetched = queuesQuery.isFetchedAfterMount && overridesQuery.isFetchedAfterMount;
+  const loadFailed = fetched && (queuesQuery.isError || overridesQuery.isError);
+  const loaded = fetched && queues !== undefined && overrideRows !== undefined;
 
   const handleChange = async (queue: QueueRow, value: string) => {
     setSavingQueueId(queue.id);

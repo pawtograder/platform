@@ -18,6 +18,38 @@ import HelpQueueNotificationOverrides from "./help-queue-notification-overrides"
 import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
 import { createClient } from "@/utils/supabase/client";
 
+/** The email settings this form edits. Save writes only the ones the user changed. */
+const EMAIL_FIELDS = [
+  "help_request_creation_notification",
+  "regrade_request_notification",
+  "discussion_notification",
+  "discussion_discord_notification"
+] as const;
+type EmailSettings = Pick<
+  NotificationPreferences & {
+    discussion_notification?: "immediate" | "digest" | "disabled";
+    discussion_discord_notification?: "all" | "followed_only" | "none";
+  },
+  (typeof EMAIL_FIELDS)[number]
+>;
+
+function emailSettingsOf(prefs: EmailSettings): EmailSettings {
+  return {
+    help_request_creation_notification: prefs.help_request_creation_notification,
+    regrade_request_notification: prefs.regrade_request_notification || "all",
+    discussion_notification: prefs.discussion_notification || "immediate",
+    discussion_discord_notification: prefs.discussion_discord_notification || "all"
+  };
+}
+
+/** What the form shows when there is no saved row (staff also get the database's help request default). */
+const DEFAULT_EMAIL_SETTINGS: EmailSettings = {
+  help_request_creation_notification: "all",
+  regrade_request_notification: "all",
+  discussion_notification: "immediate",
+  discussion_discord_notification: "all"
+};
+
 /**
  * Component for managing user notification preferences.
  * Allows users to choose between immediate, digest, or disabled notifications for various features.
@@ -49,10 +81,7 @@ export default function NotificationPreferencesPanel({
     created_at: new Date().toISOString(),
     user_id: user?.id || "",
     class_id: classId,
-    help_request_creation_notification: "all",
-    regrade_request_notification: "all",
-    discussion_notification: "immediate",
-    discussion_discord_notification: "all",
+    ...DEFAULT_EMAIL_SETTINGS,
     updated_at: new Date().toISOString()
   });
 
@@ -62,12 +91,22 @@ export default function NotificationPreferencesPanel({
   // help request default the database uses (none with Discord linked, otherwise all). It is not
   // shown, so nothing can be edited or saved, until those have loaded ("ready"); if either lookup
   // fails it stays hidden ("error"). Editing during loading, or guessing the default, let Save
-  // write "all" over a muted setting (#1015). Once ready, the form is not re-seeded by refetches.
+  // write "all" over a muted setting (#1015). The row must come from a fetch made since the form
+  // mounted: on reopening the dialog the query cache holds the row from last time, which may
+  // predate a change made in another tab. Once ready, the form is not re-seeded by refetches.
   const [formState, setFormState] = useState<"loading" | "ready" | "error">("loading");
+  // The settings the form was seeded with, or last saved. Save sends only the fields that differ
+  // from these, so a setting the user did not touch here never overwrites one changed in another
+  // tab while this form was open.
+  const savedSettings = useRef<EmailSettings | null>(null);
 
   // Fetch existing preferences. The table allows more than one row per user and class; take the
   // latest-saved one, as help_request_creation_notification_setting() does in SQL.
-  const { data: existingPreferences, isError: preferencesLoadFailed } = useList<NotificationPreferences>({
+  const {
+    data: existingPreferences,
+    isError: preferencesLoadFailed,
+    isFetchedAfterMount: preferencesFetched
+  } = useList<NotificationPreferences>({
     resource: "notification_preferences",
     filters: [
       { field: "user_id", operator: "eq", value: user?.id },
@@ -79,7 +118,8 @@ export default function NotificationPreferencesPanel({
     ],
     pagination: { pageSize: 1 },
     queryOptions: {
-      enabled: Boolean(user?.id) && Number.isFinite(classId)
+      enabled: Boolean(user?.id) && Number.isFinite(classId),
+      refetchOnMount: "always"
     }
   });
 
@@ -98,37 +138,50 @@ export default function NotificationPreferencesPanel({
     setIsLoading(true);
 
     try {
-      if (preferences.id) {
-        // Update existing preferences
-        await updatePreferences({
-          resource: "notification_preferences",
-          id: preferences.id,
-          values: {
-            help_request_creation_notification: preferences.help_request_creation_notification,
-            regrade_request_notification: preferences.regrade_request_notification,
-            discussion_notification: preferences.discussion_notification || "immediate",
-            discussion_discord_notification: preferences.discussion_discord_notification || "all",
-            updated_at: new Date().toISOString()
-          }
-        });
+      const current = emailSettingsOf(preferences);
+      const changed: Partial<EmailSettings> = {};
+      for (const field of EMAIL_FIELDS) {
+        if (current[field] !== savedSettings.current?.[field]) {
+          Object.assign(changed, { [field]: current[field] });
+        }
+      }
+
+      let rowId = preferences.id;
+      if (!rowId) {
+        // No row when the form loaded; another tab may have saved one since. Update that one
+        // rather than inserting a second row.
+        const { data: latest, error: lookupError } = await createClient()
+          .from("notification_preferences")
+          .select("id")
+          .eq("user_id", user.id)
+          .eq("class_id", classId)
+          .order("updated_at", { ascending: false })
+          .order("id", { ascending: false })
+          .limit(1);
+        if (lookupError) throw lookupError;
+        rowId = latest?.[0]?.id ?? 0;
+      }
+
+      if (rowId) {
+        if (Object.keys(changed).length > 0) {
+          await updatePreferences({
+            resource: "notification_preferences",
+            id: rowId,
+            values: { ...changed, updated_at: new Date().toISOString() }
+          });
+        }
       } else {
-        // Create new preferences
+        // A new row stores every setting, as shown in the form.
         const created = await createPreferences({
           resource: "notification_preferences",
-          values: {
-            user_id: user.id,
-            class_id: classId,
-            help_request_creation_notification: preferences.help_request_creation_notification,
-            regrade_request_notification: preferences.regrade_request_notification,
-            discussion_notification: preferences.discussion_notification || "immediate",
-            discussion_discord_notification: preferences.discussion_discord_notification || "all"
-          }
+          values: { user_id: user.id, class_id: classId, ...current }
         });
-        // The form is not re-seeded from later fetches, so keep the new row's id: the next save
-        // then updates it instead of inserting another row.
-        const createdId = (created?.data as { id?: number } | undefined)?.id;
-        if (createdId) setPreferences((prev) => ({ ...prev, id: createdId }));
+        rowId = (created?.data as { id?: number } | undefined)?.id ?? 0;
       }
+      savedSettings.current = current;
+      // The form is not re-seeded from later fetches, so keep the row's id: the next save then
+      // updates it instead of looking it up again.
+      if (rowId && rowId !== preferences.id) setPreferences((prev) => ({ ...prev, id: rowId }));
 
       toaster.success({
         title: "Success",
@@ -148,7 +201,7 @@ export default function NotificationPreferencesPanel({
 
   // Seed the form once, from the latest saved row or, without one, from the database default.
   useEffect(() => {
-    if (formState !== "loading") return;
+    if (formState !== "loading" || !preferencesFetched) return;
     if (preferencesLoadFailed) {
       setFormState("error");
       return;
@@ -163,6 +216,7 @@ export default function NotificationPreferencesPanel({
         })
       | undefined;
     if (row) {
+      savedSettings.current = emailSettingsOf(row);
       setPreferences({
         ...row,
         regrade_request_notification: row.regrade_request_notification || "all",
@@ -179,6 +233,7 @@ export default function NotificationPreferencesPanel({
 
     if (!isInstructorOrGrader || !Number.isFinite(classId)) {
       // Students have no help request setting.
+      savedSettings.current = DEFAULT_EMAIL_SETTINGS;
       setPreferences(withDeepLink);
       setFormState("ready");
       return;
@@ -194,6 +249,7 @@ export default function NotificationPreferencesPanel({
         setFormState("error");
         return;
       }
+      savedSettings.current = { ...DEFAULT_EMAIL_SETTINGS, help_request_creation_notification: data };
       setPreferences((prev) => ({ ...withDeepLink(prev), help_request_creation_notification: data }));
       setFormState("ready");
     })();
@@ -202,6 +258,7 @@ export default function NotificationPreferencesPanel({
     };
   }, [
     formState,
+    preferencesFetched,
     preferencesLoadFailed,
     existingPreferences,
     initialDiscussionNotification,
@@ -218,11 +275,8 @@ export default function NotificationPreferencesPanel({
       !hasAutoSaved.current &&
       preferences.discussion_notification === initialDiscussionNotification
     ) {
-      const existingPref = existingPreferences?.data?.[0] as NotificationPreferences & {
-        discussion_notification?: string;
-      };
-      // Only auto-save if the value is different from existing or if no preferences exist
-      if (!existingPref || existingPref.discussion_notification !== initialDiscussionNotification) {
+      // Only auto-save if the value differs from the stored one or if no preferences exist
+      if (!preferences.id || savedSettings.current?.discussion_notification !== initialDiscussionNotification) {
         hasAutoSaved.current = true;
         handleSave();
       }
@@ -231,7 +285,7 @@ export default function NotificationPreferencesPanel({
     initialDiscussionNotification,
     user?.id,
     formState,
-    existingPreferences?.data,
+    preferences.id,
     preferences.discussion_notification,
     handleSave
   ]);

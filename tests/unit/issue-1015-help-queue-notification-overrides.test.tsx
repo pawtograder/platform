@@ -38,6 +38,7 @@ jest.mock("@refinedev/core", () => ({
     const state = queryState[args.resource];
     return {
       isLoading: state === "loading",
+      isFetchedAfterMount: state !== "loading",
       isError: state === "error",
       data: state === "loaded" ? { data: LOADED_DATA[args.resource] } : undefined,
       refetch: mockRefetch

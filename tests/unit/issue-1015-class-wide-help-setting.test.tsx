@@ -19,6 +19,16 @@ import NotificationPreferencesPanel from "@/components/notifications/notificatio
 const mockRpc = jest.fn();
 const mockCreate = jest.fn();
 const mockUpdate = jest.fn();
+// Save looks up a row saved in another tab before inserting one; here there is none.
+const mockFrom = jest.fn(() => {
+  const query = {
+    select: () => query,
+    eq: () => query,
+    order: () => query,
+    limit: async () => ({ data: [], error: null })
+  };
+  return query;
+});
 const listArgs: { resource: string; sorters?: unknown }[] = [];
 
 type ListState = "loading" | "loaded" | "error";
@@ -39,6 +49,7 @@ jest.mock("@refinedev/core", () => ({
         key,
         value: {
           isLoading: mockListState === "loading",
+          isFetchedAfterMount: mockListState !== "loading",
           isError: mockListState === "error",
           data: mockListState === "loaded" ? { data: mockPreferenceRows } : undefined
         }
@@ -51,7 +62,7 @@ jest.mock("@refinedev/core", () => ({
 }));
 
 jest.mock("@/utils/supabase/client", () => ({
-  createClient: () => ({ rpc: mockRpc })
+  createClient: () => ({ rpc: mockRpc, from: mockFrom })
 }));
 
 jest.mock("next/navigation", () => ({
@@ -176,13 +187,13 @@ describe("class-wide help request setting (#1015)", () => {
     rerender(panel());
     await waitFor(() => expect(helpSelect()).toHaveValue("none"));
 
+    fireEvent.change(discussionSelect()!, { target: { value: "digest" } });
     fireEvent.click(saveButton()!);
     await waitFor(() => expect(mockUpdate).toHaveBeenCalled());
     expect(mockCreate).not.toHaveBeenCalled();
-    expect(mockUpdate.mock.calls[0][0]).toMatchObject({
-      id: 3,
-      values: { help_request_creation_notification: "none" }
-    });
+    // Only the changed field is written; the muted help request setting is left alone.
+    expect(mockUpdate.mock.calls[0][0]).toMatchObject({ id: 3, values: { discussion_notification: "digest" } });
+    expect(mockUpdate.mock.calls[0][0].values).not.toHaveProperty("help_request_creation_notification");
   });
 
   it("reports a failed default lookup and offers no Save, even when Discord identities arrive later", async () => {
