@@ -1,16 +1,25 @@
 /**
  * Which help request creation digest items a recipient still wants at send time (#1015).
  *
- * The rule itself (per-queue override, else class-wide preference, else the Discord-based default,
- * then the only_active_queue check) lives in SQL, in public.should_notify_help_request_creation(),
- * which create_help_request_notification() also uses when it picks recipients. The digest asks
- * should_notify_help_request_creation_batch() for every (user, queue) pair in the batch and keeps
- * the items it allows, so the email path and the notification path apply one rule. Pure functions
- * here so tests/unit can cover them without a database.
+ * The rule itself (an enabled instructor or grader of the class; per-queue override, else
+ * class-wide preference, else the Discord-based default; then the only_active_queue check) lives in
+ * SQL, in public.should_notify_help_request_creation(), which create_help_request_notification()
+ * also uses when it picks recipients. The digest asks should_notify_help_request_creation_batch()
+ * for every (user, queue) pair in the batch and keeps the items it allows, so the email path and the
+ * notification path apply one rule. Pure functions here so tests/unit can cover them without a
+ * database.
  */
 
 export type DigestQueueItem = { help_queue_id: number };
 export type NotifyDecisionRow = { user_id: string; help_queue_id: number; notify: boolean };
+
+/**
+ * When the decisions cannot be fetched, the digest sends nothing and leaves its messages in the
+ * queue; each comes back after the read's one-hour visibility timeout with read_ct one higher. A
+ * message read this many times (about a day of hourly retries) is archived unsent instead, so a
+ * persistent failure cannot keep it in the queue forever.
+ */
+export const DIGEST_DECISION_MAX_READS = 24;
 
 function pairKey(userId: string, helpQueueId: number): string {
   return `${userId}|${helpQueueId}`;
@@ -49,16 +58,27 @@ export function allowedDigestPairs(rows: readonly NotifyDecisionRow[]): Set<stri
   return allowed;
 }
 
-/**
- * The items of one recipient's digest to send. `allowed` is null when the decisions could not be
- * fetched; the digest then sends every item, as it did before when its preference lookups failed,
- * because each item already passed the same rule when its notification row was created.
- */
+/** The items of one recipient's digest whose (recipient, queue) pair the decisions allowed. */
 export function filterDigestItems<T extends DigestQueueItem>(
   userId: string,
   items: readonly T[],
-  allowed: ReadonlySet<string> | null
+  allowed: ReadonlySet<string>
 ): T[] {
-  if (allowed === null) return [...items];
   return items.filter((item) => !!item.help_queue_id && allowed.has(pairKey(userId, item.help_queue_id)));
+}
+
+/**
+ * After the decisions failed: which messages to archive unsent (read DIGEST_DECISION_MAX_READS
+ * times or more) and which to leave in the queue for the next attempt.
+ */
+export function partitionAfterDecisionFailure(messages: readonly { msg_id: number; read_ct: number }[]): {
+  archive: number[];
+  retry: number[];
+} {
+  const archive: number[] = [];
+  const retry: number[] = [];
+  for (const { msg_id, read_ct } of messages) {
+    (read_ct >= DIGEST_DECISION_MAX_READS ? archive : retry).push(msg_id);
+  }
+  return { archive, retry };
 }

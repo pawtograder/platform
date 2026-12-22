@@ -2,7 +2,12 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
 import { emailTemplates } from "./emailTemplates.ts";
-import { allowedDigestPairs, digestDecisionPairs, filterDigestItems } from "./helpRequestDigestFilter.ts";
+import {
+  allowedDigestPairs,
+  digestDecisionPairs,
+  filterDigestItems,
+  partitionAfterDecisionFailure
+} from "./helpRequestDigestFilter.ts";
 import type { DiscussionThreadNotification, Notification, NotificationEnvelope } from "../_shared/FunctionTypes.d.ts";
 import nodemailer from "npm:nodemailer";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
@@ -1195,27 +1200,42 @@ export async function processBatch(adminSupabase: ReturnType<typeof createClient
     // for only_active_queue whether the user is working that queue now (#1015). This is the rule
     // create_help_request_notification applied when it created the rows; asking again drops items
     // for anyone who turned notifications off, or stopped working a queue, since then.
-    let allowedPairs: Set<string> | null = null;
+    let allowedPairs = new Set<string>();
+    let decisionsFailed = false;
     const decisionPairs = digestDecisionPairs(digests.values());
     if (decisionPairs.p_user_ids.length > 0) {
       const { data: decisions, error: decisionsError } = await adminSupabase
         .schema("public")
         .rpc("should_notify_help_request_creation_batch", decisionPairs);
       if (decisionsError) {
+        decisionsFailed = true;
+        // Fail closed: without the decisions a muted queue, or a recipient who is no longer staff,
+        // cannot be told apart, so nothing is sent. The messages stay in the queue and come back
+        // when the read's visibility timeout (one hour) runs out. A message that has already been
+        // read DIGEST_DECISION_MAX_READS times is archived unsent instead, so a decision function
+        // that keeps failing cannot hold messages in the queue forever.
+        const { archive, retry } = partitionAfterDecisionFailure(
+          helpCreated.map((n) => ({ msg_id: n.msg_id, read_ct: n.read_ct }))
+        );
         scope.setContext("help_request_digest_decisions_error", {
           error: decisionsError.message,
-          pairs_count: decisionPairs.p_user_ids.length
+          pairs_count: decisionPairs.p_user_ids.length,
+          left_for_retry: retry.length,
+          archived_unsent: archive.length
         });
         Sentry.captureException(decisionsError, scope);
-        console.error(`Error fetching help request notification decisions: ${decisionsError.message}`);
-        // Continue without filtering: every item already passed the same rule when it was created.
+        console.error(
+          `Error fetching help request notification decisions: ${decisionsError.message}; ` +
+            `${retry.length} message(s) left for retry, ${archive.length} archived unsent after too many reads`
+        );
+        await Promise.all(archive.map((id) => archiveMessage(adminSupabase, id, scope)));
       } else {
         allowedPairs = allowedDigestPairs(decisions ?? []);
       }
     }
 
-    // Send digests
-    for (const { user_id, class_id, items, msg_ids } of digests.values()) {
+    // Send digests (none when the decisions could not be fetched; see above)
+    for (const { user_id, class_id, items, msg_ids } of decisionsFailed ? [] : digests.values()) {
       const recipient = recipientByUserId(user_id, class_id);
       const course = courses?.find((c) => c.id === class_id);
       type MaybeClonableScope = { clone?: () => Sentry.Scope };

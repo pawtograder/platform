@@ -2,14 +2,17 @@
  * #1015: the help request creation email digest filters its items per queue, with the decisions of
  * should_notify_help_request_creation_batch (the SQL rule create_help_request_notification also
  * uses; tests/sql/help-queue-notification-overrides.sql covers that rule). These tests pin the
- * digest's side: which pairs it asks about, and which items it keeps for each answer.
+ * digest's side: which pairs it asks about, which items it keeps for each answer, and which messages
+ * it retries or gives up on when it gets no answer.
  *
  * Named tests/unit/issue* so deploy.yml's `--testPathPatterns "tests/unit/issue"` lane runs it.
  */
 import {
   allowedDigestPairs,
   digestDecisionPairs,
-  filterDigestItems
+  DIGEST_DECISION_MAX_READS,
+  filterDigestItems,
+  partitionAfterDecisionFailure
 } from "@/supabase/functions/notification-queue-processor/helpRequestDigestFilter";
 
 type Item = { help_request_id: number; help_queue_id: number };
@@ -68,7 +71,20 @@ describe("filterDigestItems", () => {
     expect(filterDigestItems(instructor, instructorItems, allowed).map((i) => i.help_request_id)).toEqual([2]);
   });
 
-  it("sends every item when the decisions could not be fetched", () => {
-    expect(filterDigestItems(instructor, instructorItems, null)).toEqual(instructorItems);
+  it("sends nothing when no decision allowed anything (e.g. an empty answer)", () => {
+    expect(filterDigestItems(instructor, instructorItems, allowedDigestPairs([]))).toEqual([]);
+  });
+});
+
+describe("partitionAfterDecisionFailure", () => {
+  it("leaves messages for retry until they have been read DIGEST_DECISION_MAX_READS times, then archives them", () => {
+    const { archive, retry } = partitionAfterDecisionFailure([
+      { msg_id: 1, read_ct: 1 },
+      { msg_id: 2, read_ct: DIGEST_DECISION_MAX_READS - 1 },
+      { msg_id: 3, read_ct: DIGEST_DECISION_MAX_READS },
+      { msg_id: 4, read_ct: DIGEST_DECISION_MAX_READS + 5 }
+    ]);
+    expect(retry).toEqual([1, 2]);
+    expect(archive).toEqual([3, 4]);
   });
 });
