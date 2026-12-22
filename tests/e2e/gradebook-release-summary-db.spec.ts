@@ -59,8 +59,8 @@ test.describe("gradebook_assignment_release_summary", () => {
     if (aError || !a?.self_review_rubric_id) throw new Error(`No self-review rubric: ${aError?.message}`);
     selfReviewRubricId = a.self_review_rubric_id;
 
-    // Student 1: grading review released, self review unreleased.
-    // Student 2: grading review unreleased.
+    // Student 1: grading review released, self-review unreleased.
+    // Student 2: grading review and self-review unreleased.
     // Student 3: grading review unreleased, then disabled (dropped).
     // Instructor: a test submission with an unreleased grading review.
     const submit = async (profileId: string, n: string) =>
@@ -78,19 +78,14 @@ test.describe("gradebook_assignment_release_summary", () => {
     expect(
       (await supabase.from("submission_reviews").update({ released: true }).eq("id", s1.grading_review_id)).error
     ).toBeNull();
-    expect(
-      (
-        await supabase.from("submission_reviews").insert({
-          class_id: classId,
-          name: "Self review",
-          rubric_id: selfReviewRubricId,
-          submission_id: s1.submission_id,
-          total_score: 0,
-          tweak: 0,
-          released: false
-        })
-      ).error
-    ).toBeNull();
+    // The submission insert hook creates an unreleased self-review for every submission.
+    const { data: selfReviews, error: selfReviewError } = await supabase
+      .from("submission_reviews")
+      .select("released")
+      .eq("submission_id", s1.submission_id)
+      .eq("rubric_id", selfReviewRubricId);
+    expect(selfReviewError).toBeNull();
+    expect(selfReviews).toEqual([{ released: false }]);
     expect(
       (
         await supabase
@@ -110,7 +105,7 @@ test.describe("gradebook_assignment_release_summary", () => {
     const byRound = Object.fromEntries(rows.map((r) => [r.review_round, r]));
     // Students 1 and 2 only: the disabled student and the instructor's test submission are left out.
     expect(byRound["grading-review"]).toMatchObject({ graded_count: 2, released_count: 1 });
-    // The self-review round is reported on its own, unreleased.
-    expect(byRound["self-review"]).toMatchObject({ graded_count: 1, released_count: 0 });
+    // The self-review round is reported on its own: students 1 and 2, neither released.
+    expect(byRound["self-review"]).toMatchObject({ graded_count: 2, released_count: 0 });
   });
 });
