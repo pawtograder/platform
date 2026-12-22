@@ -86,7 +86,8 @@ function wallClockKey(instant: number, timeZone: string): string {
  *   - Ambiguous wall clock (fall-back, the hour that repeats): Postgres takes the LATER,
  *     standard-time instant. Measured: `2026-11-01 01:30` in America/New_York is 06:30Z in
  *     Postgres but 05:30Z from TZDate; `2026-04-04 23:59:59` in America/Santiago is 03:59:59Z in
- *     Postgres but 02:59:59Z from TZDate.
+ *     Postgres but 02:59:59Z from TZDate. (East of UTC, TZDate happens to take the later instant,
+ *     so it cannot be relied on either way.)
  *   - Nonexistent wall clock (spring-forward, the hour that is skipped): Postgres uses the
  *     pre-transition offset, which shifts the result forward past the gap. TZDate already agrees
  *     here -- `2026-03-08 02:30` in America/New_York is 07:30Z on both sides -- so this branch
@@ -119,24 +120,56 @@ export function labMeetingEndTimestamp(
 export function wallClockInstant(date: string, time: string, timeZone: string): Date {
   const [year, month, day] = date.split("-").map(Number);
   const [hours = 0, minutes = 0, seconds = 0] = time.split(":").map(Number);
+  const { exact, candidates } = wallClockCandidates(
+    [year, month - 1, day, hours, minutes, Math.trunc(seconds)],
+    timeZone
+  );
+  // Two exact candidates during a fall-back (take the later, as Postgres does), one normally, and
+  // none inside a spring-forward gap -- where the later candidate is the pre-transition reading,
+  // again matching Postgres.
+  return new TZDate(Math.max(...(exact.length > 0 ? exact : candidates)), timeZone);
+}
 
-  // Treat the wall clock as if it were UTC, then subtract the offset actually in force. Both
-  // candidate offsets are sampled (a day either side, which brackets any single transition
-  // without ever spanning two), because on a transition day the offset before and after differ
-  // and only one of them -- or, in the fall-back case, both -- reproduces the requested wall
-  // clock. Deliberately not `new TZDate(y, m, d, ...)`: that constructor resolves the fall-back
-  // ambiguity to the first occurrence, and Postgres resolves it to the second. See trap 3.
-  const naive = Date.UTC(year, month - 1, day, hours, minutes, Math.trunc(seconds));
-  const requested = [year, month - 1, day, hours, minutes, Math.trunc(seconds)].join(":");
+/**
+ * The instant a calendar client reads back from `instant`'s local time in `timeZone`. RFC 5545
+ * reads a local time that occurs twice (the hour repeated when DST ends) as its first
+ * occurrence, so this is earlier than `instant` exactly when `instant` falls in the second
+ * occurrence. Used by the ICS feed to decide when a TZID form would misplace an event.
+ */
+export function firstWallClockOccurrence(instant: Date, timeZone: string): Date {
+  const local = new TZDate(instant.getTime(), timeZone);
+  const { exact } = wallClockCandidates(
+    [local.getFullYear(), local.getMonth(), local.getDate(), local.getHours(), local.getMinutes(), local.getSeconds()],
+    timeZone
+  );
+  // `instant` itself reads as this wall clock, so `exact` is never empty; the floor to whole
+  // seconds is because a wall clock has no milliseconds.
+  return new Date(Math.min(...exact, Math.floor(instant.getTime() / 1000) * 1000));
+}
+
+/**
+ * The instants that could carry a wall clock ([year, month0, day, hours, minutes, seconds]) in
+ * `timeZone`. Treat the wall clock as if it were UTC, then subtract each candidate offset: the
+ * ones in force a day either side, which bracket any single transition without ever spanning
+ * two. `exact` holds the candidates that round-trip to the requested wall clock: two in the
+ * repeated fall-back hour, one normally, none in a spring-forward gap.
+ *
+ * Deliberately not `new TZDate(y, m, d, ...)`: which occurrence that constructor picks for a
+ * repeated wall clock depends on the zone (the first in America/Los_Angeles, the second in
+ * Europe/London and Europe/Berlin), and Postgres always takes the second. See
+ * `labMeetingEndTimestamp`.
+ */
+function wallClockCandidates(
+  wallClock: [number, number, number, number, number, number],
+  timeZone: string
+): { exact: number[]; candidates: number[] } {
+  const naive = Date.UTC(...wallClock);
+  const requested = wallClock.join(":");
   const candidates = Array.from(
     new Set([naive - zoneOffsetMs(naive - DAY_MS, timeZone), naive - zoneOffsetMs(naive + DAY_MS, timeZone)])
   );
-
-  // Candidates that round-trip to the wall clock we asked for. There are two during a fall-back
-  // (take the later, as Postgres does), one normally, and none inside a spring-forward gap --
-  // where the later candidate is the pre-transition reading, again matching Postgres.
   const exact = candidates.filter((instant) => wallClockKey(instant, timeZone) === requested);
-  return new TZDate(Math.max(...(exact.length > 0 ? exact : candidates)), timeZone);
+  return { exact, candidates };
 }
 
 /**

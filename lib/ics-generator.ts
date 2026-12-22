@@ -1,4 +1,5 @@
 import { TZDate } from "@date-fns/tz";
+import { firstWallClockOccurrence } from "@/lib/labDueDate";
 
 /**
  * ICS Calendar Event Input
@@ -58,23 +59,15 @@ function formatICSDateTime(date: Date | string, timezone: string, allDay: boolea
 /**
  * A timed DTSTART or DTEND line. Normally the local time with a TZID, so clients show it in the
  * event's own zone. RFC 5545 reads a local time that occurs twice (the hour repeated when DST
- * ends) as its first occurrence, so an instant in the second occurrence would be shown an hour
- * early; such an instant is written in UTC instead. A lab ending at 01:30 Pacific on the night
- * DST ends ends at 09:30Z (as the database computes the deadline), not 08:30Z.
+ * ends) as its first occurrence, so when a client would read the local time back as a different
+ * instant, the line is written in UTC instead. A lab ending at 01:30 Pacific on the night DST
+ * ends ends at 09:30Z (as the database computes the deadline), not 08:30Z; one ending at 01:30
+ * in London ends at 01:30Z, not 00:30Z.
  */
 function timedICSProperty(name: "DTSTART" | "DTEND", instant: Date | string, timezone: string): string {
   const date = typeof instant === "string" ? new Date(instant) : instant;
-  const local = new TZDate(date, timezone);
-  const firstOccurrence = new TZDate(
-    local.getFullYear(),
-    local.getMonth(),
-    local.getDate(),
-    local.getHours(),
-    local.getMinutes(),
-    local.getSeconds(),
-    timezone
-  );
-  if (firstOccurrence.getTime() !== Math.floor(date.getTime() / 1000) * 1000) {
+  const readBack = firstWallClockOccurrence(date, timezone);
+  if (readBack.getTime() !== Math.floor(date.getTime() / 1000) * 1000) {
     return `${name}:${formatICSDateTime(date, "UTC", false)}Z`;
   }
   return `${name};TZID=${timezone}:${formatICSDateTime(date, timezone, false)}`;

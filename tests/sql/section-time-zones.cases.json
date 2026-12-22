@@ -72,6 +72,26 @@
       "expected": "2026-11-01T09:30:00Z"
     },
     {
+      "name": "Fall-back night in London: 01:30 repeats (BST, then GMT) and the later (GMT) instant is used",
+      "courseTimeZone": "America/New_York",
+      "labTimeZone": "Europe/London",
+      "endTime": "01:30:00",
+      "meetings": ["2026-10-18", "2026-10-25", "2026-11-01"],
+      "dueDate": "2026-10-26T00:00:00Z",
+      "minutesDueAfterLab": 0,
+      "expected": "2026-10-25T01:30:00Z"
+    },
+    {
+      "name": "Fall-back night in Berlin, east of UTC: 02:30 repeats (CEST, then CET) and the later (CET) instant is used",
+      "courseTimeZone": "America/New_York",
+      "labTimeZone": "Europe/Berlin",
+      "endTime": "02:30:00",
+      "meetings": ["2026-10-18", "2026-10-25", "2026-11-01"],
+      "dueDate": "2026-10-26T00:00:00Z",
+      "minutesDueAfterLab": 0,
+      "expected": "2026-10-25T01:30:00Z"
+    },
+    {
       "name": "No Oakland meeting has ended by the deadline: fall back to the assignment due date",
       "courseTimeZone": "America/New_York",
       "labTimeZone": "America/Los_Angeles",
