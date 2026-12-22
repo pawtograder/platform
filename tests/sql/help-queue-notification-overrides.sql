@@ -203,6 +203,16 @@ DO $$ BEGIN
   PERFORM pg_temp.ok(NOT (pg_temp.u(2) = ANY (pg_temp.recipients(995111))), 'Discord default none elsewhere: not notified');
 END $$;
 
+-- A disabled grader is not notified even with an 'all' override, by either path.
+UPDATE public.user_roles SET disabled = true WHERE user_id = pg_temp.u(2) AND class_id = 995101;
+DO $$ BEGIN
+  PERFORM pg_temp.ok(NOT (pg_temp.u(2) = ANY (pg_temp.recipients(995112))), 'disabled grader with override all: not notified');
+  PERFORM pg_temp.ok(NOT (SELECT b.notify FROM public.should_notify_help_request_creation_batch(
+                            ARRAY[pg_temp.u(2)], ARRAY[995112::bigint]) b),
+                     'disabled grader with override all: the digest drops the item');
+END $$;
+UPDATE public.user_roles SET disabled = false WHERE user_id = pg_temp.u(2) AND class_id = 995101;
+
 -- ---------------------------------------------------------------------------------------------
 -- only_active_queue as an override
 -- ---------------------------------------------------------------------------------------------
@@ -237,6 +247,40 @@ BEGIN
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
+-- get_my_help_request_creation_notification_setting: the class-wide value the dialog shows
+-- ---------------------------------------------------------------------------------------------
+SET LOCAL ROLE authenticated;
+DO $$ BEGIN
+  PERFORM set_config('request.jwt.claims', '{"role":"authenticated"}', true);
+  PERFORM pg_temp.expect_state($q$SELECT public.get_my_help_request_creation_notification_setting(995101)$q$, '42501',
+                               'no auth.uid() is refused');
+  PERFORM pg_temp.as_user(pg_temp.u(2));
+  PERFORM pg_temp.ok(public.get_my_help_request_creation_notification_setting(995101) = 'none',
+                     'Discord-linked grader with no preferences row: none, not all');
+  PERFORM pg_temp.as_user(pg_temp.u(5));
+  PERFORM pg_temp.ok(public.get_my_help_request_creation_notification_setting(995101) = 'all',
+                     'no Discord and no preferences row: all, and the Lab queue override does not leak into it');
+  PERFORM pg_temp.as_user(pg_temp.u(1));
+  PERFORM pg_temp.ok(public.get_my_help_request_creation_notification_setting(995101) = 'none',
+                     'a saved row wins over the default');
+END $$;
+RESET ROLE;
+
+-- Duplicate preference rows: the latest-saved one wins, as in the dialog's read.
+INSERT INTO public.notification_preferences (user_id, class_id, help_request_creation_notification, updated_at)
+VALUES (pg_temp.u(1), 995101, 'only_active_queue', now() - interval '1 day');
+DO $$ BEGIN
+  PERFORM pg_temp.ok(public.help_request_creation_notification_setting(pg_temp.u(1), 995101, NULL) = 'none',
+                     'an older duplicate row does not win');
+END $$;
+UPDATE public.notification_preferences SET updated_at = now() + interval '1 minute'
+WHERE user_id = pg_temp.u(1) AND class_id = 995101 AND help_request_creation_notification = 'only_active_queue';
+DO $$ BEGIN
+  PERFORM pg_temp.ok(public.help_request_creation_notification_setting(pg_temp.u(1), 995101, NULL) = 'only_active_queue',
+                     'the newer duplicate row wins');
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
 -- RLS: each staff member reads only their own overrides
 -- ---------------------------------------------------------------------------------------------
 SET LOCAL ROLE authenticated;
@@ -263,6 +307,12 @@ DO $$ BEGIN
                                'a demoted grader cannot write');
 END $$;
 RESET ROLE;
+DO $$ BEGIN
+  PERFORM pg_temp.ok(NOT (pg_temp.u(2) = ANY (pg_temp.recipients(995112))), 'a demoted grader with override all: not notified');
+  PERFORM pg_temp.ok(NOT (SELECT b.notify FROM public.should_notify_help_request_creation_batch(
+                            ARRAY[pg_temp.u(2)], ARRAY[995112::bigint]) b),
+                     'a demoted grader with override all: the digest drops the item');
+END $$;
 
 -- ---------------------------------------------------------------------------------------------
 -- Deleting a queue deletes its overrides

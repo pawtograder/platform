@@ -3062,6 +3062,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   },
   // UNCERTAIN: tags (jsonb) and account come from llm_inference_usage; assumed to be system tags and API account labels, not personal data
   get_llm_tags_breakdown: "none",
+  // The caller's own class-wide setting: an enum value.
+  get_my_help_request_creation_notification_setting: "none",
   get_rubric_check_application_stats: "none",
   get_rubric_report_cohort_members: "none",
   // UNCERTAIN: detail: error or sync message; free_text assumes upstream errors can echo usernames or emails

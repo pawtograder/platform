@@ -11,7 +11,8 @@
 --   2. the user's class-wide notification_preferences.help_request_creation_notification,
 --   3. the existing default: 'none' when the user has linked Discord, otherwise 'all'.
 -- help_request_creation_notification_setting() is the only place that rule is written down.
--- should_notify_help_request_creation() adds the 'only_active_queue' check on top of it, and is
+-- should_notify_help_request_creation() requires an enabled instructor or grader role in the class
+-- and adds the 'only_active_queue' check on top of the setting, and is
 -- what both create_help_request_notification() (which decides who gets the notification row) and
 -- the notification-queue-processor email digest (through should_notify_help_request_creation_batch)
 -- call, so the two cannot drift apart.
@@ -112,27 +113,38 @@ LANGUAGE sql
 STABLE
 SET search_path TO ''
 AS $$
-  SELECT CASE public.help_request_creation_notification_setting(p_user_id, p_class_id, p_help_queue_id)
-    WHEN 'all' THEN true
-    WHEN 'none' THEN false
-    -- 'only_active_queue': only while the user is working this queue.
-    ELSE EXISTS (
+  -- Only current, enabled instructors and graders of the class. A disabled or demoted staff member
+  -- keeps their preference rows, so the setting alone must not let them through: help request
+  -- notifications carry student names and request text.
+  SELECT EXISTS (
       SELECT 1
-      FROM public.help_queue_assignments hqa
-      JOIN public.user_roles ur
-        ON ur.private_profile_id = hqa.ta_profile_id
-       AND ur.class_id = p_class_id
-       AND ur.user_id = p_user_id
-      WHERE hqa.class_id = p_class_id
-        AND hqa.help_queue_id = p_help_queue_id
-        AND hqa.is_active = true
-        AND hqa.ended_at IS NULL
+      FROM public.user_roles ur
+      WHERE ur.user_id = p_user_id
+        AND ur.class_id = p_class_id
+        AND ur.role IN ('instructor', 'grader')
+        AND ur.disabled = false
     )
-  END;
+    AND CASE public.help_request_creation_notification_setting(p_user_id, p_class_id, p_help_queue_id)
+      WHEN 'all' THEN true
+      WHEN 'none' THEN false
+      -- 'only_active_queue': only while the user is working this queue.
+      ELSE EXISTS (
+        SELECT 1
+        FROM public.help_queue_assignments hqa
+        JOIN public.user_roles ur
+          ON ur.private_profile_id = hqa.ta_profile_id
+         AND ur.class_id = p_class_id
+         AND ur.user_id = p_user_id
+        WHERE hqa.class_id = p_class_id
+          AND hqa.help_queue_id = p_help_queue_id
+          AND hqa.is_active = true
+          AND hqa.ended_at IS NULL
+      )
+    END;
 $$;
 
 COMMENT ON FUNCTION public.should_notify_help_request_creation(uuid, bigint, bigint) IS
-  'Whether a help request created in p_help_queue_id should notify p_user_id, from help_request_creation_notification_setting() and, for only_active_queue, an active help_queue_assignments row (#1015).';
+  'Whether a help request created in p_help_queue_id should notify p_user_id: an enabled instructor or grader of the class, by help_request_creation_notification_setting() and, for only_active_queue, an active help_queue_assignments row (#1015).';
 
 REVOKE ALL ON FUNCTION public.should_notify_help_request_creation(uuid, bigint, bigint) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.should_notify_help_request_creation(uuid, bigint, bigint) TO service_role;
@@ -157,6 +169,31 @@ $$;
 
 REVOKE ALL ON FUNCTION public.should_notify_help_request_creation_batch(uuid[], bigint[]) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.should_notify_help_request_creation_batch(uuid[], bigint[]) TO service_role;
+
+-- The caller's class-wide setting, as the rule above resolves it with no override: the latest
+-- notification_preferences row, else the Discord-based default. The notification settings dialog
+-- shows this value, so a staff member with no saved row sees the default they actually get (and
+-- that their "Class-wide setting" queues follow) rather than a hard-coded "all".
+CREATE OR REPLACE FUNCTION public.get_my_help_request_creation_notification_setting(p_class_id bigint)
+RETURNS public.help_request_creation_notification
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path TO ''
+AS $$
+DECLARE
+  v_user_id uuid := auth.uid();
+BEGIN
+  IF v_user_id IS NULL THEN
+    RAISE EXCEPTION 'Not authenticated' USING ERRCODE = '42501';
+  END IF;
+  -- NULL queue: no override can match, so this is the class-wide value. Only the caller's own data.
+  RETURN public.help_request_creation_notification_setting(v_user_id, p_class_id, NULL);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.get_my_help_request_creation_notification_setting(bigint) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.get_my_help_request_creation_notification_setting(bigint) TO authenticated, service_role;
 
 -- ---------------------------------------------------------------------------------------------
 -- 3. Writes
@@ -285,7 +322,8 @@ begin
   end if;
 
   -- On creation: notify instructors and graders only (do NOT blast the entire class), filtered by
-  -- each one's effective setting for this queue (#1015).
+  -- each one's effective setting for this queue (#1015). should_notify_help_request_creation() also
+  -- leaves out disabled staff, which this query used to include.
   if p_action = 'created' then
     insert into public.notifications (user_id, class_id, subject, body)
     select distinct

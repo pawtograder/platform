@@ -15884,6 +15884,10 @@ export type Database = {
         }[];
       };
       get_llm_tags_breakdown: { Args: never; Returns: Json };
+      get_my_help_request_creation_notification_setting: {
+        Args: { p_class_id: number };
+        Returns: Database["public"]["Enums"]["help_request_creation_notification"];
+      };
       get_rubric_check_application_stats: {
         Args: {
           p_assignment_id: number;

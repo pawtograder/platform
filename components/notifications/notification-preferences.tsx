@@ -16,6 +16,7 @@ import { BsBell, BsVolumeUp } from "react-icons/bs";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import HelpQueueNotificationOverrides from "./help-queue-notification-overrides";
 import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
+import { createClient } from "@/utils/supabase/client";
 
 /**
  * Component for managing user notification preferences.
@@ -59,13 +60,25 @@ export default function NotificationPreferencesPanel({
   const hasAutoSaved = useRef(false);
   const initialAppliedRef = useRef(false);
   const isDirtyRef = useRef(false);
+  // Set once the help request select has been changed by hand, so the class-wide default fetched
+  // below cannot overwrite the user's choice.
+  const helpSettingTouchedRef = useRef(false);
+  // With no saved row, the class-wide help request setting shown here is the one the database falls
+  // back to (none with Discord linked, otherwise all), not the "all" placeholder above. Until it is
+  // known, saving would write the placeholder, so Save waits for it (#1015).
+  const [classWideDefaultLoaded, setClassWideDefaultLoaded] = useState(false);
 
-  // Fetch existing preferences
+  // Fetch existing preferences. The table allows more than one row per user and class; take the
+  // latest-saved one, as help_request_creation_notification_setting() does in SQL.
   const { data: existingPreferences } = useList<NotificationPreferences>({
     resource: "notification_preferences",
     filters: [
       { field: "user_id", operator: "eq", value: user?.id },
       { field: "class_id", operator: "eq", value: classId }
+    ],
+    sorters: [
+      { field: "updated_at", order: "desc" },
+      { field: "id", order: "desc" }
     ],
     pagination: { pageSize: 1 },
     queryOptions: {
@@ -168,11 +181,41 @@ export default function NotificationPreferencesPanel({
     }
   }, [existingPreferences, initialDiscussionNotification]);
 
+  const isInstructorOrGrader = useIsGraderOrInstructor();
+
+  const preferencesLoaded = existingPreferences?.data !== undefined;
+  const hasSavedRow = Boolean(existingPreferences?.data?.[0]);
+  // Students have no help request setting to get wrong.
+  const helpSettingReady = !isInstructorOrGrader || (preferencesLoaded && (hasSavedRow || classWideDefaultLoaded));
+
+  useEffect(() => {
+    if (!isInstructorOrGrader || !preferencesLoaded || hasSavedRow || classWideDefaultLoaded) return;
+    if (!Number.isFinite(classId)) return;
+    let cancelled = false;
+    void (async () => {
+      const { data, error } = await createClient().rpc("get_my_help_request_creation_notification_setting", {
+        p_class_id: classId
+      });
+      if (cancelled) return;
+      // If the lookup fails, fall back to the same Discord rule from the linked identities.
+      const fallback = hasDiscordLinked ? "none" : "all";
+      const value = error || !data ? fallback : data;
+      if (!helpSettingTouchedRef.current) {
+        setPreferences((prev) => ({ ...prev, help_request_creation_notification: value }));
+      }
+      setClassWideDefaultLoaded(true);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isInstructorOrGrader, preferencesLoaded, hasSavedRow, classWideDefaultLoaded, classId, hasDiscordLinked]);
+
   // Auto-save if initialDiscussionNotification is provided via deep link
   useEffect(() => {
     if (
       initialDiscussionNotification &&
       user?.id &&
+      helpSettingReady &&
       !hasAutoSaved.current &&
       existingPreferences?.data !== undefined &&
       preferences.discussion_notification === initialDiscussionNotification
@@ -189,12 +232,11 @@ export default function NotificationPreferencesPanel({
   }, [
     initialDiscussionNotification,
     user?.id,
+    helpSettingReady,
     existingPreferences?.data,
     preferences.discussion_notification,
     handleSave
   ]);
-
-  const isInstructorOrGrader = useIsGraderOrInstructor();
 
   const discordHelperText = hasDiscordLinked
     ? "You have Discord linked. Default is NO email notifications (you'll receive Discord notifications instead)."
@@ -447,6 +489,7 @@ export default function NotificationPreferencesPanel({
                       value={preferences.help_request_creation_notification}
                       onChange={(e) => {
                         isDirtyRef.current = true;
+                        helpSettingTouchedRef.current = true;
                         setPreferences((prev) => ({
                           ...prev,
                           help_request_creation_notification: e.target.value as "all" | "only_active_queue" | "none"
@@ -510,7 +553,7 @@ export default function NotificationPreferencesPanel({
               </>
             )}
           </Stack>
-          <Button onClick={handleSave} loading={isLoading} colorPalette="green">
+          <Button onClick={handleSave} loading={isLoading} disabled={!helpSettingReady} colorPalette="green">
             Save Preferences
           </Button>
         </Fieldset.Content>
