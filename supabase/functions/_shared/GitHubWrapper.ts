@@ -6,6 +6,7 @@ import { createClient, type SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import Bottleneck from "https://esm.sh/bottleneck?target=deno";
 import { App, Endpoints, Octokit, RequestError } from "npm:octokit";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
+import { gradingTagForSha, type GradingTagRef, markPreDispatchError } from "./GradingTag.ts";
 import { JobTokenRejectedError, SecurityError } from "./HandlerUtils.ts";
 
 // Structured error used to signal Octokit secondary rate limit back to callers
@@ -5138,7 +5139,10 @@ export async function triggerWorkflow(
   repo_full_name: string,
   sha: string,
   workflow_name: string,
-  _scope?: Sentry.Scope
+  _scope?: Sentry.Scope,
+  // The run's OIDC token carries this ref, so a preview tag binds the run
+  // (and its reservation generation) to the deadline-regrade preview flow.
+  tagRef: GradingTagRef = { kind: "submit" }
 ) {
   const scope = _scope?.clone();
   scope?.setTag("github_operation", "trigger_workflow");
@@ -5147,18 +5151,20 @@ export async function triggerWorkflow(
   scope?.setTag("workflow_name", workflow_name);
 
   const [org, repo] = repo_full_name.split("/");
-  const octokit = await getOctoKit(org, scope);
+  const octokit = await getOctoKit(org, scope).catch((err) => {
+    throw markPreDispatchError(err);
+  });
   if (!octokit) {
-    throw new Error("No octokit found for organization " + org);
+    throw markPreDispatchError(new Error("No octokit found for organization " + org));
   }
-  const ref = `pawtograder-submit/${sha}`;
+  const ref = gradingTagForSha(sha, tagRef);
   //Create a tag for this sha to use to trigger the workflow
   try {
     // console.log("created ref", res.data);
     await octokit.request("POST /repos/{owner}/{repo}/git/tags", {
       owner: org,
       repo,
-      tag: `pawtograder-submit/${sha}`,
+      tag: ref,
       message: "pawtograder submission",
       object: sha,
       type: "commit",
@@ -5179,7 +5185,7 @@ export async function triggerWorkflow(
     if (err instanceof RequestError && err.message.includes("Reference already exists")) {
       console.log("Reference already exists, skipping");
     } else {
-      throw err;
+      throw markPreDispatchError(err);
     }
   }
   console.log(`triggering workflow ${workflow_name} on ${repo_full_name} at ${ref}`);

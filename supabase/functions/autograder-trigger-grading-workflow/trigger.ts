@@ -11,6 +11,7 @@ import {
 } from "../_shared/ForgejoWrapper.ts";
 import { type GetCommitResponse, getCommit, repoHasFileAtRef } from "../_shared/GitHubWrapper.ts";
 import { getGitProvider } from "../_shared/GitProvider.ts";
+import { type GradingTagRef, isDefiniteDispatchRejection, isPreDispatchError } from "../_shared/GradingTag.ts";
 import { SecurityError, UserVisibleError } from "../_shared/HandlerUtils.ts";
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
 
@@ -145,7 +146,7 @@ export type TriggerGradingWorkflowDeps = {
   startForgejoGrading?: typeof startForgejoGrading;
   getGitHubCommit?: typeof getCommit;
   repoHasGitHubFileAtRef?: typeof repoHasFileAtRef;
-  startGitHubGrading?: (repository: string, sha: string, scope?: Sentry.Scope) => Promise<void>;
+  startGitHubGrading?: (repository: string, sha: string, scope?: Sentry.Scope, tagRef?: GradingTagRef) => Promise<void>;
 };
 
 export async function triggerGradingWorkflowForRepository({
@@ -154,6 +155,7 @@ export async function triggerGradingWorkflowForRepository({
   repository,
   sha,
   triggeredBy,
+  stageOnly = false,
   scope,
   deps = {}
 }: {
@@ -162,6 +164,7 @@ export async function triggerGradingWorkflowForRepository({
   repository: string;
   sha: string;
   triggeredBy: string;
+  stageOnly?: boolean;
   scope?: Sentry.Scope;
   deps?: TriggerGradingWorkflowDeps;
 }): Promise<{ message: string; repository_check_run_id: number }> {
@@ -172,7 +175,11 @@ export async function triggerGradingWorkflowForRepository({
   const loadGitHubCommit = deps.getGitHubCommit ?? getCommit;
   const checkGitHubFile = deps.repoHasGitHubFileAtRef ?? repoHasFileAtRef;
   const dispatchGitHubGrading =
-    deps.startGitHubGrading ?? ((repo, commitSha, s) => getGitProvider().startGrading(repo, commitSha, s));
+    deps.startGitHubGrading ??
+    ((repo, commitSha, s, tag) =>
+      getGitProvider()
+        .startGrading(repo, commitSha, s, tag)
+        .then(() => undefined));
 
   // Resolve any abbreviated / mixed-case sha to the canonical full lowercase
   // sha before touching the DB so SELECT/INSERT/race-recovery all key off the
@@ -209,29 +216,79 @@ export async function triggerGradingWorkflowForRepository({
     );
   }
 
-  const checkRun = await upsertManualCheckRun({
-    adminSupabase,
-    repoData,
-    commit,
-    triggeredBy
-  });
+  // Reserve the pending candidate FIRST, before anything is written for this
+  // request: the reservation authorizes the preview (it rejects a stage_only
+  // request with no pending candidate in an open review) and marks the
+  // candidate grading. Reserving before upsertManualCheckRun means a rejected
+  // preview never leaves the sha-wide triggered_by set with no dispatched run
+  // to consume it. The run itself is dispatched on
+  // refs/tags/pawtograder-preview/<generation>/<sha>, which is how
+  // autograder-create-submission stages it and binds it to this reservation.
+  let reservation: { candidate_id: number; generation: number } | null = null;
+  if (stageOnly) {
+    const { data: reserved, error: reserveError } = await adminSupabase.rpc("regrade_reserve_preview_run", {
+      p_repository_id: repoData.id,
+      p_sha: commit.sha
+    });
+    if (reserveError) {
+      throw new UserVisibleError(`Could not start a regrade preview: ${reserveError.message}`);
+    }
+    reservation = reserved as unknown as { candidate_id: number; generation: number };
+  }
 
+  const tagRef: GradingTagRef = reservation
+    ? { kind: "preview", generation: reservation.generation }
+    : { kind: "submit" };
+
+  let checkRun: RepositoryCheckRunRow;
+  let dispatchAttempted = false;
   try {
+    checkRun = await upsertManualCheckRun({
+      adminSupabase,
+      repoData,
+      commit,
+      triggeredBy
+    });
+    dispatchAttempted = true;
     if (forgejo) {
-      await dispatchForgejoGrading(forgejo, repository, commit.sha);
+      await dispatchForgejoGrading(forgejo, repository, commit.sha, tagRef);
     } else {
-      await dispatchGitHubGrading(repository, commit.sha, scope);
+      await dispatchGitHubGrading(repository, commit.sha, scope, tagRef);
     }
-  } catch (err) {
-    if (err instanceof UserVisibleError) throw err;
-    const status = extractHttpStatus(err);
-    if (status === 404 || status === 422) {
-      throw new UserVisibleError(
-        `Could not dispatch ${GRADE_WORKFLOW_PATH} for commit ${commit.sha.slice(0, 7)}: ensure the repository has a grading workflow with a workflow_dispatch trigger.`,
-        422
-      );
+  } catch (dispatchError) {
+    const dispatchHttpStatus = dispatchAttempted ? extractHttpStatus(dispatchError) : null;
+    // Release the reservation only when we know no workflow was dispatched
+    // (failed before the dispatch call, or a definite non-timeout 4xx rejection).
+    // Ambiguous transport/5xx errors may have been accepted by GitHub/Forgejo
+    // with the response lost; keeping the reservation ensures the UI keeps
+    // polling and Finish stays disabled until the run completes or goes stale.
+    if (reservation !== null) {
+      if (
+        !dispatchAttempted ||
+        isDefiniteDispatchRejection(dispatchError) ||
+        dispatchHttpStatus === 404 ||
+        dispatchHttpStatus === 422
+      ) {
+        const { error: releaseError } = await adminSupabase.rpc("regrade_release_preview_run", {
+          p_candidate_id: reservation.candidate_id,
+          p_generation: reservation.generation
+        });
+        if (releaseError) {
+          scope?.setTag("preview_release_error", releaseError.message);
+        }
+      } else {
+        scope?.setTag("preview_release_skipped", "ambiguous_dispatch_failure");
+      }
     }
-    throw err;
+    if (dispatchAttempted && !(dispatchError instanceof UserVisibleError) && !isPreDispatchError(dispatchError)) {
+      if (dispatchHttpStatus === 404 || dispatchHttpStatus === 422) {
+        throw new UserVisibleError(
+          `Could not dispatch ${GRADE_WORKFLOW_PATH} for commit ${commit.sha.slice(0, 7)}: ensure the repository has a grading workflow with a workflow_dispatch trigger.`,
+          422
+        );
+      }
+    }
+    throw dispatchError;
   }
 
   const triggeredAt = new Date().toISOString();

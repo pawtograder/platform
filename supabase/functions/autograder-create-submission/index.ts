@@ -24,6 +24,7 @@ import {
   SecondaryRateLimitError
 } from "../_shared/GitHubWrapper.ts";
 import { getGitProvider } from "../_shared/GitProvider.ts";
+import { parsePreviewTagRef } from "../_shared/GradingTag.ts";
 import { hasActiveRepositoryEnrollment } from "../_shared/RepoPush.ts";
 import { ArchiveTooLargeError, downloadArchive, forgejoConfig } from "../_shared/ForgejoWrapper.ts";
 import { SecurityError, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
@@ -1054,6 +1055,24 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
         (hasRealCheckRun && checkRun.commit_message && checkRun.commit_message.toUpperCase().includes("#NOT-GRADED")) ||
         false;
 
+      // A deadline-regrade preview is graded but never auto-activated. It is
+      // dispatched on its own tag (refs/tags/pawtograder-preview/<generation>/<sha>)
+      // by autograder-trigger-grading-workflow after an instructor reserved the
+      // pending candidate, and the run's OIDC token carries that ref. So both
+      // the preview status and its reservation generation belong to the run: an
+      // ordinary regrade of the same sha (pawtograder-submit/) or a student push
+      // is never staged, and a stale earlier generation cannot overwrite a retry.
+      const previewRef =
+        decoded.event_name === "workflow_dispatch"
+          ? parsePreviewTagRef(decoded.ref)
+          : { isPreview: false, generation: null };
+      const isStagedSubmission = previewRef.isPreview;
+      const stagedGeneration = previewRef.generation;
+      scope?.setTag("is_staged", isStagedSubmission.toString());
+      if (stagedGeneration !== null) {
+        scope?.setTag("staged_generation", stagedGeneration.toString());
+      }
+
       scope?.setTag("time_zone", timeZone);
       scope?.setTag("is_not_graded", isNotGradedSubmission.toString());
       scope?.setTag("user_role", checkRun.user_roles?.role || "unknown");
@@ -1276,6 +1295,8 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
             .select("created_at, grader_results!grader_results_submission_id_fkey(score)")
             .or(ownershipFilter)
             .eq("assignment_id", repoData.assignment_id)
+            // An instructor's staged regrade preview is not a student attempt.
+            .eq("is_staged", false)
             .gte(
               "created_at",
               addSeconds(new Date(), 0 - repoData.assignments.autograder.max_submissions_period_secs).toISOString()
@@ -1474,7 +1495,9 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
               run_attempt: Number.parseInt(decoded.run_attempt),
               class_id: repoData.assignments.class_id!,
               repository_check_run_id: checkRun?.id,
-              is_not_graded: isNotGradedSubmission
+              is_not_graded: isNotGradedSubmission,
+              is_staged: isStagedSubmission,
+              staged_generation: stagedGeneration
             })
             .select("id")
             .single();

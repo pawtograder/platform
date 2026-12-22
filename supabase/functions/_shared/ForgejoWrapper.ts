@@ -3,6 +3,7 @@
 // Admin Basic auth, not an admin token: a token can't act on other users' behalf (Forgejo answers
 // 401 "auth method not allowed"), which repo provisioning (#1093) needs.
 
+import { gradingTagForSha, type GradingTagRef, markPreDispatchError } from "./GradingTag.ts";
 import { redactSecret } from "./SentryScrub.ts";
 
 export type ForgejoConfig = {
@@ -817,16 +818,25 @@ export async function writeRepoFile(
 }
 
 /**
- * Runs grade.yml at `sha`, as GitHub's triggerWorkflow does: tag the commit pawtograder-submit/<sha>
- * and dispatch the workflow at that tag.
+ * Runs grade.yml at `sha`, as GitHub's triggerWorkflow does: tag the commit (pawtograder-submit/<sha>
+ * or pawtograder-preview/<generation>/<sha>) and dispatch the workflow at that tag.
  */
-export async function startGrading(config: ForgejoConfig, repository: string, sha: string): Promise<void> {
-  const tag = `pawtograder-submit/${sha}`;
-  await tagCommit(config, repository, tag, sha);
+export async function startGrading(
+  config: ForgejoConfig,
+  repository: string,
+  sha: string,
+  tagRef: GradingTagRef = { kind: "submit" }
+): Promise<void> {
+  const tag = gradingTagForSha(sha, tagRef);
+  try {
+    await tagCommit(config, repository, tag, sha);
+  } catch (err) {
+    throw markPreDispatchError(err);
+  }
   const res = await forgejo(config, "POST", `/repos/${repoPath(repository)}/actions/workflows/grade.yml/dispatches`, {
     ref: tag
   });
-  if (!res.ok) throw await failure(res, "workflow dispatch");
+  if (!res.ok) throw await statusFailure(res, "workflow dispatch");
 }
 
 /**
