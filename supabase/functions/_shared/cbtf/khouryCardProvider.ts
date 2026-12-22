@@ -8,7 +8,9 @@
  *   "fake" -> FakeKhouryCardProvider: deterministic fixture students for tests and local dev.
  *   "static" -> StaticKhouryCardProvider: a fixed list of test cards in `KHOURY_CARD_STATIC_CARDS`,
  *             for integration testing on staging. Also needs `KHOURY_CARD_ALLOW_STATIC=true`, and is
- *             refused when `ENVIRONMENT` or `DEPLOY_KIND` is "production".
+ *             refused when `ENVIRONMENT` or `DEPLOY_KIND` is "production" unless
+ *             `KHOURY_CARD_ALLOW_STATIC_IN_PRODUCTION=true` is set as well (integration testing on
+ *             production before Khoury's card API exists).
  *
  * A card serial is sent only in a POST body. It never appears in a URL, a log line, a Sentry
  * breadcrumb, or an error message, and neither do photo bytes.
@@ -218,10 +220,21 @@ export class FakeKhouryCardProvider implements KhouryCardProvider {
 
 // --- factory -------------------------------------------------------------------------------------
 
+let warnedStaticInProduction = false;
+
+/** Logs once per isolate that production is answering card lookups from the static list. */
+function warnStaticInProductionOnce(): void {
+  if (warnedStaticInProduction) return;
+  warnedStaticInProduction = true;
+  console.warn(
+    "KHOURY_CARD_PROVIDER='static' is active in production (KHOURY_CARD_ALLOW_STATIC_IN_PRODUCTION=true): card lookups answer only from KHOURY_CARD_STATIC_CARDS."
+  );
+}
+
 /**
  * The configured provider (see `resolveCbtfProviderKind`). Fails closed: an unknown
  * `KHOURY_CARD_PROVIDER`, an unset one outside E2E, "http" without a valid URL and a token, or
- * "static" without its opt-in, in production, or with an invalid card list throws instead of
+ * "static" without its opt-in, in production without its second opt-in, or with an invalid card list throws instead of
  * silently serving fixtures.
  */
 export function getKhouryCardProvider(): KhouryCardProvider {
@@ -232,7 +245,12 @@ export function getKhouryCardProvider(): KhouryCardProvider {
       throw new Error("KHOURY_CARD_PROVIDER='static' also requires KHOURY_CARD_ALLOW_STATIC=true.");
     }
     if (isProductionDeployment()) {
-      throw new Error("KHOURY_CARD_PROVIDER='static' is refused in a production deployment.");
+      if (Deno.env.get("KHOURY_CARD_ALLOW_STATIC_IN_PRODUCTION")?.trim().toLowerCase() !== "true") {
+        throw new Error(
+          "KHOURY_CARD_PROVIDER='static' is refused in a production deployment unless KHOURY_CARD_ALLOW_STATIC_IN_PRODUCTION=true."
+        );
+      }
+      warnStaticInProductionOnce();
     }
     return new StaticKhouryCardProvider(Deno.env.get("KHOURY_CARD_STATIC_CARDS"));
   }

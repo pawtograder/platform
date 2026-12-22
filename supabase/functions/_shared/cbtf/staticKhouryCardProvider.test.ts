@@ -33,6 +33,7 @@ const CARDS = JSON.stringify({
 const ENV_VARS = [
   "KHOURY_CARD_PROVIDER",
   "KHOURY_CARD_ALLOW_STATIC",
+  "KHOURY_CARD_ALLOW_STATIC_IN_PRODUCTION",
   "KHOURY_CARD_STATIC_CARDS",
   "PRAIRIETEST_PROVIDER",
   "ENVIRONMENT",
@@ -279,6 +280,27 @@ Deno.test("getKhouryCardProvider: static is refused in production", () => {
       }
     );
   }
+});
+
+Deno.test("getKhouryCardProvider: KHOURY_CARD_ALLOW_STATIC_IN_PRODUCTION admits static in production", () => {
+  const base = { KHOURY_CARD_PROVIDER: "static", KHOURY_CARD_STATIC_CARDS: CARDS, ENVIRONMENT: "production" };
+  // Only the exact value "true" (case- and whitespace-insensitive) opens it.
+  for (const allowProd of [undefined, "", "false", "1", "yes"]) {
+    withEnv({ ...base, KHOURY_CARD_ALLOW_STATIC: "true", KHOURY_CARD_ALLOW_STATIC_IN_PRODUCTION: allowProd }, () => {
+      const e = errorOf(() => getKhouryCardProvider());
+      assert(e.message.includes("KHOURY_CARD_ALLOW_STATIC_IN_PRODUCTION"), e.message);
+    });
+  }
+  for (const allowProd of ["true", " TRUE "]) {
+    withEnv({ ...base, KHOURY_CARD_ALLOW_STATIC: "true", KHOURY_CARD_ALLOW_STATIC_IN_PRODUCTION: allowProd }, () => {
+      assertInstanceOf(getKhouryCardProvider(), StaticKhouryCardProvider);
+    });
+  }
+  // The production opt-in does not replace the first one.
+  withEnv({ ...base, KHOURY_CARD_ALLOW_STATIC_IN_PRODUCTION: "true" }, () => {
+    const e = errorOf(() => getKhouryCardProvider());
+    assert(e.message.includes("KHOURY_CARD_ALLOW_STATIC=true"), e.message);
+  });
 });
 
 Deno.test("getKhouryCardProvider: static with a missing or invalid list fails closed", () => {
