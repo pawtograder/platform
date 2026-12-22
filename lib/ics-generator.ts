@@ -1,5 +1,5 @@
 import { TZDate } from "@date-fns/tz";
-import { firstWallClockOccurrence } from "@/lib/labDueDate";
+import { firstWallClockOccurrence, zoneOffsetMs } from "@/lib/labDueDate";
 
 /**
  * ICS Calendar Event Input
@@ -64,19 +64,26 @@ function formatICSDateTime(date: Date | string, timezone: string, allDay: boolea
  * ends ends at 09:30Z (as the database computes the deadline), not 08:30Z; one ending at 01:30
  * in London ends at 01:30Z, not 00:30Z.
  */
-function timedICSProperty(name: "DTSTART" | "DTEND", instant: Date | string, timezone: string): string {
+function timedICSProperty(
+  name: "DTSTART" | "DTEND",
+  instant: Date | string,
+  timezone: string,
+  usedTimeZones: Set<string>
+): string {
   const date = typeof instant === "string" ? new Date(instant) : instant;
+  // NaN for a zone TZDate does not know, which also differs from the instant: written in UTC.
   const readBack = firstWallClockOccurrence(date, timezone);
   if (readBack.getTime() !== Math.floor(date.getTime() / 1000) * 1000) {
     return `${name}:${formatICSDateTime(date, "UTC", false)}Z`;
   }
+  usedTimeZones.add(timezone);
   return `${name};TZID=${timezone}:${formatICSDateTime(date, timezone, false)}`;
 }
 
 /**
  * Generate a VEVENT entry for ICS format
  */
-function generateVEVENT(event: ICSEvent): string {
+function generateVEVENT(event: ICSEvent, usedTimeZones: Set<string>): string {
   const lines: string[] = [];
 
   lines.push("BEGIN:VEVENT");
@@ -94,7 +101,7 @@ function generateVEVENT(event: ICSEvent): string {
     const dtstart = formatICSDateTime(event.startTime, event.timezone, true);
     lines.push(`DTSTART;VALUE=DATE:${dtstart}`);
   } else {
-    lines.push(timedICSProperty("DTSTART", event.startTime, event.timezone));
+    lines.push(timedICSProperty("DTSTART", event.startTime, event.timezone, usedTimeZones));
   }
 
   // DTEND
@@ -106,7 +113,7 @@ function generateVEVENT(event: ICSEvent): string {
     const dtend = formatICSDateTime(nextDay, event.timezone, true);
     lines.push(`DTEND;VALUE=DATE:${dtend}`);
   } else {
-    lines.push(timedICSProperty("DTEND", event.endTime, event.timezone));
+    lines.push(timedICSProperty("DTEND", event.endTime, event.timezone, usedTimeZones));
   }
 
   // SUMMARY (title)
@@ -129,13 +136,110 @@ function generateVEVENT(event: ICSEvent): string {
   return lines.join("\r\n");
 }
 
+/** An offset in ms as an ICS UTC offset, "-0700". */
+function formatICSOffset(offsetMs: number): string {
+  const minutes = Math.round(offsetMs / 60_000);
+  const sign = minutes < 0 ? "-" : "+";
+  const abs = Math.abs(minutes);
+  return `${sign}${String(Math.floor(abs / 60)).padStart(2, "0")}${String(abs % 60).padStart(2, "0")}`;
+}
+
+/** `instant` shifted by `offsetMs`, as an ICS local date-time. */
+function formatICSLocal(instant: number, offsetMs: number): string {
+  return formatICSDateTime(new Date(instant + offsetMs), "UTC", false);
+}
+
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+
+/**
+ * A VTIMEZONE for `timezone` covering [from, to]: the observance in force at `from`, then one
+ * observance per offset change up to `to`, each with its exact onset, found by scanning daily and
+ * bisecting to the millisecond. Built from the same zone data the events were converted with, so a
+ * client that honours the block reads each TZID time as the feed meant it. An observance is
+ * DAYLIGHT when its offset is ahead of the year's lower offset (the January and July offsets).
+ */
+function generateVTIMEZONE(timezone: string, from: number, to: number): string {
+  const kind = (instant: number, offset: number) => {
+    const year = new Date(instant).getUTCFullYear();
+    const standard = Math.min(
+      zoneOffsetMs(Date.UTC(year, 0, 1), timezone),
+      zoneOffsetMs(Date.UTC(year, 6, 1), timezone)
+    );
+    return offset > standard ? "DAYLIGHT" : "STANDARD";
+  };
+  const observance = (onset: number, offsetFrom: number, offsetTo: number) => [
+    `BEGIN:${kind(onset, offsetTo)}`,
+    // The onset as a local time in the offset that was in force until then (RFC 5545 3.6.5).
+    `DTSTART:${formatICSLocal(onset, offsetFrom)}`,
+    `TZOFFSETFROM:${formatICSOffset(offsetFrom)}`,
+    `TZOFFSETTO:${formatICSOffset(offsetTo)}`,
+    `END:${kind(onset, offsetTo)}`
+  ];
+
+  const lines = ["BEGIN:VTIMEZONE", `TZID:${timezone}`];
+  let offset = zoneOffsetMs(from, timezone);
+  lines.push(...observance(from, offset, offset));
+  for (let day = from; day < to; day += DAY_MS) {
+    const next = Math.min(day + DAY_MS, to);
+    const nextOffset = zoneOffsetMs(next, timezone);
+    if (nextOffset === offset) {
+      continue;
+    }
+    let before = day;
+    let after = next;
+    while (after - before > 1) {
+      const mid = Math.floor((before + after) / 2);
+      if (zoneOffsetMs(mid, timezone) === offset) {
+        before = mid;
+      } else {
+        after = mid;
+      }
+    }
+    lines.push(...observance(after, offset, nextOffset));
+    offset = nextOffset;
+  }
+  lines.push("END:VTIMEZONE");
+  return lines.join("\r\n");
+}
+
 /**
  * Generate a complete ICS calendar file
  * @param events Array of calendar events
- * @param calendarName Name of the calendar (for PRODID)
+ * @param calendarName Name of the calendar (X-WR-CALNAME)
+ * @param calendarTimeZone The course's time zone, written once as X-WR-TIMEZONE. It is a single,
+ *   calendar-level property; sections that meet elsewhere carry their own zone in each event's
+ *   TZID, defined by a VTIMEZONE block.
  * @returns ICS formatted string
  */
-export function generateICS(events: ICSEvent[], calendarName: string = "Pawtograder Calendar"): string {
+export function generateICS(
+  events: ICSEvent[],
+  calendarName: string = "Pawtograder Calendar",
+  calendarTimeZone?: string
+): string {
+  // Events first, so the header knows which zones their TZIDs name and what span to cover.
+  const usedTimeZones = new Set<string>();
+  const vevents: string[] = [];
+  let earliest = Infinity;
+  let latest = -Infinity;
+  for (const event of events) {
+    const start = new Date(event.startTime).getTime();
+    const end = new Date(event.endTime).getTime();
+    // One event that cannot be written is left out; it must not take the whole feed down with it.
+    if (Number.isNaN(start) || Number.isNaN(end)) {
+      continue;
+    }
+    const eventZones = new Set<string>();
+    try {
+      vevents.push(generateVEVENT(event, eventZones));
+    } catch {
+      continue;
+    }
+    eventZones.forEach((zone) => usedTimeZones.add(zone));
+    earliest = Math.min(earliest, start);
+    latest = Math.max(latest, end);
+  }
+
   const lines: string[] = [];
 
   // ICS Header
@@ -144,29 +248,16 @@ export function generateICS(events: ICSEvent[], calendarName: string = "Pawtogra
   lines.push("PRODID:-//Pawtograder//Course Calendar//EN");
   lines.push("CALSCALE:GREGORIAN");
   lines.push(`X-WR-CALNAME:${escapeICSValue(calendarName)}`);
+  if (calendarTimeZone) {
+    lines.push(`X-WR-TIMEZONE:${calendarTimeZone}`);
+  }
 
-  // Add timezone definitions for all unique timezones used
-  const uniqueTimezones = new Set<string>();
-  events.forEach((event) => {
-    if (!event.allDay) {
-      uniqueTimezones.add(event.timezone);
-    }
-  });
+  // One VTIMEZONE per zone a TZID names, covering a day either side of the events.
+  for (const zone of usedTimeZones) {
+    lines.push(generateVTIMEZONE(zone, earliest - DAY_MS, latest + DAY_MS));
+  }
 
-  // Generate VTIMEZONE entries for each timezone
-  // Note: For simplicity, we'll use a basic VTIMEZONE structure
-  // Full timezone definitions would require TZ database info
-  // Most calendar clients can handle TZID references without full definitions
-  uniqueTimezones.forEach((tz) => {
-    // Basic VTIMEZONE - calendar clients will resolve the timezone
-    // For production, you might want to include full VTIMEZONE definitions
-    lines.push(`X-WR-TIMEZONE:${tz}`);
-  });
-
-  // Add all events
-  events.forEach((event) => {
-    lines.push(generateVEVENT(event));
-  });
+  lines.push(...vevents);
 
   // ICS Footer
   lines.push("END:VCALENDAR");

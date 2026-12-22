@@ -96,3 +96,30 @@ describe("lab meetings on the fall-back night, in a lab section time zone", () =
     expect(new Date(event.start_time).toISOString()).toBe("2026-11-01T07:30:00.000Z");
   });
 });
+
+describe("lab sections the in-app calendar cannot place (#1529 review)", () => {
+  afterEach(() => {
+    tables.labSections = [LAB_SECTION];
+    tables.labSectionMeetings = [MEETING];
+  });
+
+  test("a section with an unusable stored zone is skipped; the other sections still show", async () => {
+    tables.labSections = [LAB_SECTION, { ...LAB_SECTION, id: 8, name: "Broken Lab", time_zone: "Factory" }];
+    tables.labSectionMeetings = [MEETING, { ...MEETING, id: 80, lab_section_id: 8 }];
+    const { result } = renderHook(() => useCalendarEvents());
+    await waitFor(() => expect(result.current).toHaveLength(1));
+    expect(result.current[0].title).toBe("Oakland Lab");
+  });
+
+  test("a meeting that starts in the spring-forward gap does not end before it starts", async () => {
+    const gap = fixture.cases.find((c) => c.startTime === "02:45:00")!;
+    tables.labSections = [{ ...LAB_SECTION, start_time: gap.startTime!, end_time: gap.endTime! }];
+    tables.labSectionMeetings = [{ ...MEETING, meeting_date: "2026-03-08" }];
+    const { result } = renderHook(() => useCalendarEvents());
+    await waitFor(() => expect(result.current).toHaveLength(1));
+    const [event] = result.current;
+    expect(new Date(event.end_time).toISOString()).toBe(new Date(gap.expected!).toISOString());
+    // 03:00 PDT, the first moment after the gap.
+    expect(new Date(event.start_time).toISOString()).toBe("2026-03-08T10:00:00.000Z");
+  });
+});

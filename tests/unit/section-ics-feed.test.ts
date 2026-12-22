@@ -14,7 +14,7 @@
  * the second in London and Berlin), so a serializer that trusts it gets one side wrong.
  */
 import { NextRequest } from "next/server";
-import { calculateSectionLabDueDate } from "@/lib/labDueDate";
+import { calculateSectionLabDueDate, firstWallClockOccurrence, wallClockInstant } from "@/lib/labDueDate";
 import fixture from "../sql/section-time-zones.cases.json";
 
 const COURSE_TZ = "America/New_York";
@@ -75,7 +75,8 @@ const rows: Record<string, unknown> = {
   calendar_events: [],
   assignments: [],
   lab_sections: null,
-  lab_section_meetings: []
+  lab_section_meetings: [],
+  class_sections: null
 };
 jest.mock("@supabase/supabase-js", () => ({
   createClient: () => ({
@@ -129,4 +130,264 @@ describe("the ICS feed on the fall-back night, in a lab section time zone", () =
       expect(ics).toContain(`DTSTART;TZID=${zone}:${localDate}T${section.start_time.replace(/:/g, "")}`);
     }
   );
+});
+
+// --- #1529 review -------------------------------------------------------------------------------
+const NORMAL_LAB = {
+  ...labSection(fallBackCases[0]),
+  start_time: "16:00:00",
+  end_time: "17:00:00",
+  time_zone: "America/Los_Angeles"
+};
+const NORMAL_MEETING = { ...meetingFor(fallBackCases[0]), meeting_date: "2026-10-19" };
+const ASSIGNMENT = {
+  id: 3,
+  title: "Homework 3",
+  description: null,
+  release_date: null,
+  due_date: "2026-10-20T03:59:00Z",
+  minutes_due_after_lab: null,
+  updated_at: "2026-09-01T00:00:00Z",
+  created_at: "2026-09-01T00:00:00Z"
+};
+const CLASS_SECTION = {
+  id: 5,
+  class_id: 1,
+  name: "Lecture (Oakland)",
+  meeting_times: "MWF 10:00-11:00",
+  meeting_location: "Oakland 201",
+  time_zone: "America/Los_Angeles",
+  created_at: "2026-08-01T00:00:00Z",
+  updated_at: "2026-08-01T00:00:00Z"
+};
+
+async function feed(query: string): Promise<{ status: number; ics: string; lastModified: string | null }> {
+  const response = await GET(new NextRequest(`http://localhost/api/calendar/1?${query}`), {
+    params: Promise.resolve({ course_id: "1" })
+  });
+  return { status: response.status, ics: await response.text(), lastModified: response.headers.get("Last-Modified") };
+}
+
+const lines = (ics: string) => ics.split("\r\n");
+const count = (ics: string, line: string) => lines(ics).filter((l) => l === line).length;
+/** The zones the feed's DTSTART/DTEND lines name with TZID. */
+const tzidsUsed = (ics: string) =>
+  new Set(
+    lines(ics)
+      .map((l) => l.match(/^DT(?:START|END);TZID=([^:]+):/)?.[1])
+      .filter((zone): zone is string => !!zone)
+  );
+/** The VTIMEZONE block for `zone`, as its lines. */
+const vtimezone = (ics: string, zone: string) => {
+  const all = lines(ics);
+  const start = all.findIndex((l, i) => l === "BEGIN:VTIMEZONE" && all[i + 1] === `TZID:${zone}`);
+  return start < 0 ? [] : all.slice(start, all.indexOf("END:VTIMEZONE", start) + 1);
+};
+/** The instant of a DTSTART/DTEND line: UTC as written, or TZID local time read as its first occurrence. */
+const instantOf = (ics: string, name: "DTSTART" | "DTEND", uid: string) => {
+  const all = lines(ics);
+  const from = all.indexOf(`UID:${uid}`);
+  const line = all.slice(from).find((l) => l.startsWith(`${name}:`) || l.startsWith(`${name};`))!;
+  const [, zone, y, mo, d, h, mi, s, z] = line.match(
+    /^DT(?:START|END)(?:;TZID=([^:]+))?:(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$/
+  )!;
+  if (z) {
+    return Date.UTC(+y, +mo - 1, +d, +h, +mi, +s);
+  }
+  return firstWallClockOccurrence(wallClockInstant(`${y}-${mo}-${d}`, `${h}:${mi}:${s}`, zone), zone).getTime();
+};
+
+beforeEach(() => {
+  rows.calendar_events = [];
+  rows.assignments = [];
+  rows.lab_sections = null;
+  rows.lab_section_meetings = [];
+  rows.class_sections = null;
+});
+
+describe("calendar-level time zone and VTIMEZONE blocks (review item 3)", () => {
+  test("X-WR-TIMEZONE is written once, for the course zone", async () => {
+    rows.assignments = [ASSIGNMENT];
+    rows.lab_sections = NORMAL_LAB;
+    rows.lab_section_meetings = [NORMAL_MEETING];
+    rows.class_sections = CLASS_SECTION;
+    const { ics } = await feed("labSection=7&classSection=5");
+    const values = lines(ics).filter((l) => l.startsWith("X-WR-TIMEZONE"));
+    expect(values).toEqual([`X-WR-TIMEZONE:${COURSE_TZ}`]);
+  });
+
+  test("each zone a TZID names has exactly one VTIMEZONE, and no other zone has one", async () => {
+    rows.assignments = [ASSIGNMENT];
+    rows.lab_sections = NORMAL_LAB;
+    rows.lab_section_meetings = [NORMAL_MEETING];
+    rows.class_sections = CLASS_SECTION;
+    const { ics } = await feed("labSection=7&classSection=5");
+    const used = tzidsUsed(ics);
+    expect([...used].sort()).toEqual(["America/Los_Angeles", "America/New_York"]);
+    expect(count(ics, "BEGIN:VTIMEZONE")).toBe(used.size);
+    for (const zone of used) {
+      expect(count(ics, `TZID:${zone}`)).toBe(1);
+    }
+    // Every VTIMEZONE comes before the first event.
+    const all = lines(ics);
+    expect(all.lastIndexOf("END:VTIMEZONE")).toBeLessThan(all.indexOf("BEGIN:VEVENT"));
+  });
+
+  test("the VTIMEZONE carries the zone's real transitions", async () => {
+    rows.lab_sections = NORMAL_LAB;
+    rows.lab_section_meetings = [NORMAL_MEETING, { ...NORMAL_MEETING, id: 71, meeting_date: "2026-11-09" }];
+    const { ics } = await feed("labSection=7");
+    const block = vtimezone(ics, "America/Los_Angeles");
+    // 2026-11-01 02:00 PDT, clocks go back to 01:00 PST.
+    const onset = block.indexOf("DTSTART:20261101T020000");
+    expect(block[onset - 1]).toBe("BEGIN:STANDARD");
+    expect(block.slice(onset, onset + 3)).toEqual([
+      "DTSTART:20261101T020000",
+      "TZOFFSETFROM:-0700",
+      "TZOFFSETTO:-0800"
+    ]);
+    // The observance in force at the first event: daylight time, -0700.
+    expect(block.slice(2, 6)).toEqual([
+      "BEGIN:DAYLIGHT",
+      expect.stringMatching(/^DTSTART:/),
+      "TZOFFSETFROM:-0700",
+      "TZOFFSETTO:-0700"
+    ]);
+  });
+});
+
+describe("a stored zone the client cannot use (review item 2)", () => {
+  test.each(["Factory", "posix/America/New_York", "right/UTC", "localtime"])(
+    "a lab section in %s is skipped, and the rest of the feed is served",
+    async (zone) => {
+      rows.assignments = [ASSIGNMENT];
+      rows.lab_sections = { ...NORMAL_LAB, time_zone: zone };
+      rows.lab_section_meetings = [NORMAL_MEETING];
+      const { status, ics } = await feed("labSection=7");
+      expect(status).toBe(200);
+      expect(ics).not.toContain("UID:lab-meeting-");
+      expect(ics).toContain("UID:assignment-due-3");
+      expect(ics).not.toContain(`TZID:${zone}`);
+    }
+  );
+
+  test("a class section in an unusable zone is skipped, and the rest of the feed is served", async () => {
+    rows.assignments = [ASSIGNMENT];
+    rows.class_sections = { ...CLASS_SECTION, time_zone: "Factory" };
+    const { status, ics } = await feed("classSection=5");
+    expect(status).toBe(200);
+    expect(ics).not.toContain("UID:class-meeting-");
+    expect(ics).toContain("UID:assignment-due-3");
+  });
+});
+
+const springGapCases = fixture.cases.filter((c) => c.name.startsWith("Spring gap"));
+
+describe("lab meetings in the spring-forward gap (review item 4)", () => {
+  test("the fixture covers zones west and east of UTC", () => {
+    expect(springGapCases.map((c) => c.labTimeZone)).toEqual([
+      "America/Los_Angeles",
+      "America/Los_Angeles",
+      "Europe/Berlin"
+    ]);
+  });
+
+  test.each(springGapCases.map((c) => [c.name, c] as const))("%s", async (_name, c) => {
+    const section = { ...labSection(c), start_time: c.startTime!, end_time: c.endTime! };
+    const meeting = { ...meetingFor(c), meeting_date: c.expected!.slice(0, 10) };
+    rows.lab_sections = section;
+    rows.lab_section_meetings = [meeting];
+    const deadline = calculateSectionLabDueDate({
+      labSection: section,
+      courseTimeZone: COURSE_TZ,
+      meetings: [meeting],
+      assignmentDueDate: new Date(c.dueDate),
+      minutesDueAfterLab: 0
+    })!;
+    expect(deadline.getTime()).toBe(new Date(c.expected!).getTime());
+
+    const { ics } = await feed("labSection=7");
+    const start = instantOf(ics, "DTSTART", "lab-meeting-70");
+    const end = instantOf(ics, "DTEND", "lab-meeting-70");
+    // The end is where the deadline is measured from, and the event never ends before it starts.
+    expect(end).toBe(deadline.getTime());
+    expect(start).toBeLessThanOrEqual(end);
+  });
+
+  test("a start in the gap that would fall after the end moves to the end of the gap", async () => {
+    const c = springGapCases.find((sc) => sc.startTime === "02:45:00")!;
+    rows.lab_sections = { ...labSection(c), start_time: c.startTime!, end_time: c.endTime! };
+    rows.lab_section_meetings = [{ ...meetingFor(c), meeting_date: "2026-03-08" }];
+    const { ics } = await feed("labSection=7");
+    // 02:45 does not exist; read as Postgres reads it, it is 03:45 PDT, after the 03:15 end. The
+    // start becomes 03:00 PDT, the first moment after the gap.
+    expect(ics).toContain("DTSTART;TZID=America/Los_Angeles:20260308T030000");
+    expect(ics).toContain("DTEND;TZID=America/Los_Angeles:20260308T031500");
+  });
+});
+
+describe("class meetings on a server outside UTC (review item 8)", () => {
+  // Make Date's local-time methods behave as on a server at UTC-7, as on a Pacific host. TZDate
+  // overrides these methods, so it is unaffected.
+  const SHIFT = 7 * 60 * 60 * 1000;
+  const shifted = (d: Date) => new Date(d.getTime() - SHIFT);
+  beforeEach(() => {
+    jest.spyOn(Date.prototype, "getDay").mockImplementation(function (this: Date) {
+      return shifted(this).getUTCDay();
+    });
+    jest.spyOn(Date.prototype, "getDate").mockImplementation(function (this: Date) {
+      return shifted(this).getUTCDate();
+    });
+    jest.spyOn(Date.prototype, "getMonth").mockImplementation(function (this: Date) {
+      return shifted(this).getUTCMonth();
+    });
+    jest.spyOn(Date.prototype, "getFullYear").mockImplementation(function (this: Date) {
+      return shifted(this).getUTCFullYear();
+    });
+    jest.spyOn(Date.prototype, "setDate").mockImplementation(function (this: Date, day: number) {
+      const local = shifted(this);
+      local.setUTCDate(day);
+      return this.setTime(local.getTime() + SHIFT);
+    });
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  test("the simulated server really is west of UTC", () => {
+    // 2026-09-01T00:00Z is still Monday, August 31 at UTC-7.
+    expect(new Date("2026-09-01").getDay()).toBe(1);
+  });
+
+  test("meetings fall on the section's days within the term, whatever the server's zone", async () => {
+    rows.class_sections = CLASS_SECTION;
+    // Term: Tuesday 2026-09-01 to Monday 2026-09-07. MWF: the 2nd, 4th and 7th.
+    rows.classes = { ...(rows.classes as object), start_date: "2026-09-01", end_date: "2026-09-07" };
+    try {
+      const { ics } = await feed("classSection=5");
+      const uids = lines(ics).filter((l) => l.startsWith("UID:class-meeting-"));
+      expect(uids).toEqual([
+        "UID:class-meeting-5-2026-09-02",
+        "UID:class-meeting-5-2026-09-04",
+        "UID:class-meeting-5-2026-09-07"
+      ]);
+      expect(ics).toContain("DTSTART;TZID=America/Los_Angeles:20260902T100000");
+      expect(ics).toContain("DTEND;TZID=America/Los_Angeles:20260907T110000");
+    } finally {
+      rows.classes = { ...(rows.classes as object), start_date: "2026-09-01", end_date: "2026-12-15" };
+    }
+  });
+});
+
+describe("Last-Modified (review item 9)", () => {
+  test("follows a lab section edit, such as a time zone change", async () => {
+    rows.lab_sections = { ...NORMAL_LAB, updated_at: "2026-12-01T12:00:00Z" };
+    rows.lab_section_meetings = [NORMAL_MEETING];
+    const { lastModified } = await feed("labSection=7");
+    expect(lastModified).toBe(new Date("2026-12-01T12:00:00Z").toUTCString());
+  });
+
+  test("follows a class section edit, not only its creation", async () => {
+    rows.class_sections = { ...CLASS_SECTION, updated_at: "2026-12-02T12:00:00Z" };
+    const { lastModified } = await feed("classSection=5");
+    expect(lastModified).toBe(new Date("2026-12-02T12:00:00Z").toUTCString());
+  });
 });

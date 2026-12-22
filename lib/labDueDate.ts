@@ -30,10 +30,11 @@ import { addMinutes } from "date-fns";
  *     `new TZDate(year, monthIndex, day, hours, minutes, seconds, timeZone)`, means what it
  *     looks like. Do not "simplify" this back to the string form.
  *
- *  3. A wall clock inside a DST fall-back is ambiguous, and TZDate and Postgres pick different
- *     instants: measured for `2026-11-01 01:30` in America/New_York, TZDate returns 05:30Z (the
- *     first, daylight occurrence) and `timestamp AT TIME ZONE` returns 06:30Z (the second,
- *     standard one). `labMeetingEndTimestamp` corrects for this; see the note there.
+ *  3. A wall clock inside a DST fall-back is ambiguous, and TZDate does not reliably pick the
+ *     instant Postgres picks: measured for `2026-11-01 01:30` in America/New_York, TZDate returns
+ *     05:30Z (the first, daylight occurrence) and `timestamp AT TIME ZONE` returns 06:30Z (the
+ *     second, standard one); east of UTC, TZDate happens to return the second. `wallClockInstant`
+ *     resolves it without TZDate's choice; see the note on `labMeetingEndTimestamp`.
  */
 
 /**
@@ -65,8 +66,8 @@ export type LabMeetingLike = {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/** Milliseconds east of UTC in `timeZone` at `instant`. */
-function zoneOffsetMs(instant: number, timeZone: string): number {
+/** Milliseconds east of UTC in `timeZone` at `instant`. NaN for a zone TZDate does not know. */
+export function zoneOffsetMs(instant: number, timeZone: string): number {
   // getTimezoneOffset() follows the JS convention (minutes WEST of UTC), so negate it.
   return -new TZDate(instant, timeZone).getTimezoneOffset() * 60_000;
 }
@@ -118,6 +119,15 @@ export function labMeetingEndTimestamp(
  * deadline the database computes, such as a calendar event's end.
  */
 export function wallClockInstant(date: string, time: string, timeZone: string): Date {
+  return new TZDate(resolveWallClock(date, time, timeZone).instant, timeZone);
+}
+
+/**
+ * `wallClockInstant`, plus, for a wall clock inside a spring-forward gap, the instant the gap ends
+ * (the transition itself, 03:00 PDT for a 02:00-03:00 gap in Los Angeles). `instant` is NaN for a
+ * zone TZDate does not know.
+ */
+function resolveWallClock(date: string, time: string, timeZone: string): { instant: number; gapEnd: number | null } {
   const [year, month, day] = date.split("-").map(Number);
   const [hours = 0, minutes = 0, seconds = 0] = time.split(":").map(Number);
   const { exact, candidates } = wallClockCandidates(
@@ -127,7 +137,24 @@ export function wallClockInstant(date: string, time: string, timeZone: string): 
   // Two exact candidates during a fall-back (take the later, as Postgres does), one normally, and
   // none inside a spring-forward gap -- where the later candidate is the pre-transition reading,
   // again matching Postgres.
-  return new TZDate(Math.max(...(exact.length > 0 ? exact : candidates)), timeZone);
+  const instant = Math.max(...(exact.length > 0 ? exact : candidates));
+  if (exact.length > 0 || candidates.length < 2 || Number.isNaN(instant)) {
+    return { instant, gapEnd: null };
+  }
+  // In a gap the two candidates straddle the transition: the earlier one still has the old
+  // offset. Bisect to the first millisecond with the new one.
+  let before = Math.min(...candidates);
+  let after = instant;
+  const oldOffset = zoneOffsetMs(before, timeZone);
+  while (after - before > 1) {
+    const mid = Math.floor((before + after) / 2);
+    if (zoneOffsetMs(mid, timeZone) === oldOffset) {
+      before = mid;
+    } else {
+      after = mid;
+    }
+  }
+  return { instant, gapEnd: after };
 }
 
 /**
@@ -138,6 +165,9 @@ export function wallClockInstant(date: string, time: string, timeZone: string): 
  */
 export function firstWallClockOccurrence(instant: Date, timeZone: string): Date {
   const local = new TZDate(instant.getTime(), timeZone);
+  if (Number.isNaN(local.getTime())) {
+    return new Date(NaN); // a zone TZDate does not know
+  }
   const { exact } = wallClockCandidates(
     [local.getFullYear(), local.getMonth(), local.getDate(), local.getHours(), local.getMinutes(), local.getSeconds()],
     timeZone
@@ -188,8 +218,10 @@ export function selectMostRecentLabMeeting<T extends LabMeetingLike>(
     if (meeting.cancelled) {
       continue;
     }
-    // `<=`, not `<`: a lab that ends exactly at the deadline counts, as it does in SQL.
-    if (labMeetingEndTimestamp(meeting.meeting_date, endTime, timeZone) > assignmentDueDate) {
+    // `<=`, not `<`: a lab that ends exactly at the deadline counts, as it does in SQL. A NaN end
+    // (a zone TZDate does not know; the database no longer accepts one) never qualifies.
+    const end = labMeetingEndTimestamp(meeting.meeting_date, endTime, timeZone).getTime();
+    if (Number.isNaN(end) || end > assignmentDueDate.getTime()) {
       continue;
     }
     if (best === null || meeting.meeting_date > best.meeting_date) {
@@ -259,10 +291,21 @@ export function calculateSectionLabDueDate({
 }
 
 /**
- * When one lab meeting starts and ends, for calendars and the ICS feed. Null when the section has
- * no start time. A section with no end time gets a zero-length event at its start, as the
- * calendars have always shown it. The end goes through the same conversion as the deadline, so a
- * lab due 0 minutes after it ends is due exactly when its calendar event ends, DST edges included.
+ * When one lab meeting starts and ends, for calendars and the ICS feed, or null when it cannot be
+ * placed: the section has no start time, its zone is one TZDate does not know (callers skip the
+ * meeting rather than fail the whole calendar), or it ends before it starts.
+ *
+ * The end goes through the same conversion as the deadline, so when the section has an end time,
+ * a lab due 0 minutes after it ends is due exactly when its calendar event ends, DST edges
+ * included. A section with no end time is shown as a zero-length event at its start, as the
+ * calendars have always shown it, while its deadline is measured from 23:59:59
+ * (`DEFAULT_LAB_END_TIME`); there the event's end and the deadline differ.
+ *
+ * Spring-forward gap: a time that does not exist is read as Postgres reads it, with the offset in
+ * force before the change (02:45 in Los Angeles on 2026-03-08 is 03:45 PDT), for the start and the
+ * end alike, so the end still agrees with the deadline. If that puts the start after the end,
+ * which happens only when the start is in the gap and the end is not (02:45-03:15), the start
+ * moves to the end of the gap (03:00 PDT), the first moment that exists.
  */
 export function labMeetingWindow(
   meetingDate: string,
@@ -273,9 +316,17 @@ export function labMeetingWindow(
     return null;
   }
   const timeZone = sectionTimeZone(labSection, courseTimeZone);
-  return {
-    start: wallClockInstant(meetingDate, labSection.start_time, timeZone),
-    end: wallClockInstant(meetingDate, labSection.end_time || labSection.start_time, timeZone),
-    timeZone
-  };
+  const start = resolveWallClock(meetingDate, labSection.start_time, timeZone);
+  const end = resolveWallClock(meetingDate, labSection.end_time || labSection.start_time, timeZone);
+  if (Number.isNaN(start.instant) || Number.isNaN(end.instant)) {
+    return null;
+  }
+  let startInstant = start.instant;
+  if (startInstant > end.instant) {
+    if (start.gapEnd === null || start.gapEnd > end.instant) {
+      return null;
+    }
+    startInstant = start.gapEnd;
+  }
+  return { start: new TZDate(startInstant, timeZone), end: new TZDate(end.instant, timeZone), timeZone };
 }

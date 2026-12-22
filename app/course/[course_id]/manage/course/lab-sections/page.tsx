@@ -35,6 +35,8 @@ import { FaCalendar, FaEdit, FaPlus, FaTrash } from "react-icons/fa";
 import { useCourse, useCourseController } from "@/hooks/useCourseController";
 import { CreateLabSectionModal, DAYS_OF_WEEK, EditLabSectionData } from "./CreateLabSectionModal";
 import { sectionTimeZoneLabel } from "@/lib/timezoneUtils";
+import { sectionTimeZone } from "@/lib/labDueDate";
+import { upcomingLabMeetings } from "@/lib/sectionMeetings";
 import {
   useIsTableControllerReady,
   useTableControllerTableValues,
@@ -424,14 +426,11 @@ function LabSectionsTable() {
   const getUpcomingMeetings = useCallback(
     (labSectionId: number) => {
       const meetings = labSectionMeetings.filter((meeting) => meeting.lab_section_id === labSectionId);
-      // Get today's date as YYYY-MM-DD string for date-only comparison
-      const today = new Date();
-      const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-      return meetings
-        .filter((meeting) => meeting.meeting_date >= todayStr && !meeting.cancelled)
-        .sort((a, b) => a.meeting_date.localeCompare(b.meeting_date));
+      // "Today" where the section meets, not in the browser's zone (#986).
+      const section = labSections.find((s) => s.id === labSectionId);
+      return upcomingLabMeetings(meetings, sectionTimeZone(section, courseTimeZone));
     },
-    [labSectionMeetings]
+    [labSectionMeetings, labSections, courseTimeZone]
   );
 
   // Transform lab sections to include computed data

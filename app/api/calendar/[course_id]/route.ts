@@ -4,7 +4,8 @@ import { SERVICE_CLIENT_AUTH_OPTIONS } from "@/utils/supabase/serviceClientOptio
 import { Database } from "@/utils/supabase/SupabaseTypes";
 import { generateICS, ICSEvent } from "@/lib/ics-generator";
 import { withRouteMetrics } from "@/lib/routeMetrics";
-import { labMeetingWindow, sectionTimeZone, wallClockInstant } from "@/lib/labDueDate";
+import { labMeetingWindow } from "@/lib/labDueDate";
+import { meetingDatesInTerm } from "@/lib/sectionMeetings";
 
 /**
  * Parse class section meeting times string (e.g., "MWF 10:00-11:00" or "T/R 2:30pm-3:30pm")
@@ -328,8 +329,10 @@ async function getHandler(request: NextRequest, { params }: { params: Promise<{ 
         // The section's times are wall-clock times where it meets, which can differ from the
         // course's zone (an Oakland lab in a Boston course, #986). labMeetingWindow converts them
         // the way the lab-based deadline does, DST edges included.
+        // Null when the meeting cannot be placed (no start time, or a stored zone TZDate does not
+        // know): skip that meeting, not the whole feed.
         const meetingWindow = labMeetingWindow(meeting.meeting_date, labSection, timezone);
-        if (!meetingWindow) continue; // Skip if no start time
+        if (!meetingWindow) continue;
 
         icsEvents.push({
           uid: `lab-meeting-${meeting.id}`,
@@ -350,66 +353,34 @@ async function getHandler(request: NextRequest, { params }: { params: Promise<{ 
       const parsed = parseClassSectionMeetingTimes(classSection.meeting_times);
 
       if (parsed.days.length > 0 && parsed.startTime && parsed.endTime) {
-        // meeting_times is local to where the section meets; same fallback as lab sections.
-        const classSectionTimeZone = sectionTimeZone(classSection, timezone);
-        // Generate events for each day of the week from start_date to end_date
-        const startDate = new Date(course.start_date);
-        const endDate = new Date(course.end_date);
-
-        // Day of week mapping (0 = Sunday, 1 = Monday, etc.)
-        const dayOfWeekMap: Record<string, number> = {
-          sunday: 0,
-          monday: 1,
-          tuesday: 2,
-          wednesday: 3,
-          thursday: 4,
-          friday: 5,
-          saturday: 6
+        // meeting_times is wall-clock time where the section meets, read with the same fallback,
+        // DST rules and skip-what-cannot-be-placed rule as lab meetings.
+        const meetingTimes = {
+          start_time: parsed.startTime,
+          end_time: parsed.endTime,
+          time_zone: classSection.time_zone
         };
+        // At most 200 meetings, to keep the feed bounded.
+        for (const meetingDate of meetingDatesInTerm(course.start_date, course.end_date, parsed.days, 200)) {
+          const meetingWindow = labMeetingWindow(meetingDate, meetingTimes, timezone);
+          if (!meetingWindow) continue;
 
-        // Generate events for each occurrence
-        const currentDate = new Date(startDate);
-        let eventCount = 0;
-        const maxEvents = 200; // Limit to prevent excessive events
-
-        while (currentDate <= endDate && eventCount < maxEvents) {
-          const dayOfWeek = currentDate.getDay();
-          const dayName = Object.keys(dayOfWeekMap).find((key) => dayOfWeekMap[key] === dayOfWeek);
-
-          // Check if this day matches any of the parsed days
-          if (dayName && parsed.days.includes(dayName)) {
-            const meetingDate = [
-              currentDate.getFullYear(),
-              String(currentDate.getMonth() + 1).padStart(2, "0"),
-              String(currentDate.getDate()).padStart(2, "0")
-            ].join("-");
-
-            // A wall clock in the section's time zone
-            const startTime = wallClockInstant(meetingDate, parsed.startTime, classSectionTimeZone);
-            const endTime = wallClockInstant(meetingDate, parsed.endTime, classSectionTimeZone);
-
-            icsEvents.push({
-              uid: `class-meeting-${classSection.id}-${currentDate.toISOString().split("T")[0]}`,
-              title: classSection.name,
-              description: undefined,
-              startTime: startTime.toISOString(),
-              endTime: endTime.toISOString(),
-              location: classSection.meeting_location || undefined,
-              allDay: false,
-              timezone: classSectionTimeZone
-            });
-
-            eventCount++;
-          }
-
-          // Move to next day
-          currentDate.setDate(currentDate.getDate() + 1);
+          icsEvents.push({
+            uid: `class-meeting-${classSection.id}-${meetingDate}`,
+            title: classSection.name,
+            description: undefined,
+            startTime: meetingWindow.start.toISOString(),
+            endTime: meetingWindow.end.toISOString(),
+            location: classSection.meeting_location || undefined,
+            allDay: false,
+            timezone: meetingWindow.timeZone
+          });
         }
       }
     }
 
     // Generate ICS content
-    const icsContent = generateICS(icsEvents, calendarName);
+    const icsContent = generateICS(icsEvents, calendarName, timezone);
 
     // Find most recent update time for Last-Modified header
     const updateTimes: Date[] = [];
@@ -422,8 +393,12 @@ async function getHandler(request: NextRequest, { params }: { params: Promise<{ 
     if (labMeetings.length > 0) {
       updateTimes.push(...labMeetings.map((m) => new Date(m.updated_at || m.created_at)));
     }
+    // A section edit, such as a time zone change, moves its events without touching any meeting.
+    if (labSection) {
+      updateTimes.push(new Date(labSection.updated_at || labSection.created_at));
+    }
     if (classSection) {
-      updateTimes.push(new Date(classSection.created_at));
+      updateTimes.push(new Date(classSection.updated_at || classSection.created_at));
     }
     const lastModified =
       updateTimes.length > 0 ? new Date(Math.max(...updateTimes.map((d) => d.getTime()))) : new Date();
