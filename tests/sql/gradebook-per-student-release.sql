@@ -249,6 +249,7 @@ SELECT pg_temp.ok(NOT pg_temp.private_dirty(12), 'other students are not queued'
 
 -- b. A CLI bulk edit that only changes released (cli_bulk_update_gradebook_cells).
 DELETE FROM public.gradebook_row_recalc_state WHERE class_id = 990801;
+SELECT set_config('request.jwt.claims', '{"role":"service_role"}', true);
 SELECT public.cli_bulk_update_gradebook_cells(
   990801,
   jsonb_build_array(jsonb_build_object('gradebook_column_id', 990801, 'student_id', pg_temp.p(12), 'released', true)));
