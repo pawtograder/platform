@@ -8,6 +8,7 @@ import { Tooltip } from "@/components/ui/tooltip";
 import { useCanShowGradeFor } from "@/hooks/useCourseController";
 import { useGradebookColumn, useGradebookColumnStudent, useGradebookController } from "@/hooks/useGradebook";
 import { IncompleteValuesAdvice } from "@/hooks/useGradebookWhatIf";
+import { normalCellHiddenFromStudent } from "@/lib/gradebookReleaseStatus";
 import { Box, Float, HStack, Heading, Icon, Text, VStack } from "@chakra-ui/react";
 import { memo, useCallback, useId, useRef, useState } from "react";
 import { FaRobot } from "react-icons/fa6";
@@ -91,23 +92,15 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
     );
   }
 
-  // Whether this student can currently see their grade for this cell. The instructor view renders
-  // the private row; its `released` flag mirrors what the student sees (false → "In Progress").
+  // The instructor view renders the private row. On a normal column its `released` flag is what
+  // the student sees (false → "In Progress"); see normalCellHiddenFromStudent for other columns.
   const releasedToStudent = Boolean(studentGradebookColumn.released);
-  const instructorHasScore = studentGradebookColumn.score != null || studentGradebookColumn.score_override != null;
   const hasScoreOverride = studentGradebookColumn.score_override != null;
-  // Student view differs from what staff see: a (non-staff-only) grade the instructor can see but
-  // the student cannot yet, because it is not released to them. On a normal calculated column,
-  // score_override syncs directly to the public row (sync_private_gradebook_column_student_fields_for_calculated_columns)
-  // and the student gradebook displays it immediately regardless of `released`, so it is NOT hidden.
-  // Instructor-only columns are hidden from students entirely (flagged by their own header badge).
-  const visibleViaCalculatedOverride = Boolean(column.score_expression && !column.instructor_only && hasScoreOverride);
-  const studentViewDiffers =
-    canShowGradeFor &&
-    !column.instructor_only &&
-    !releasedToStudent &&
-    !visibleViaCalculatedOverride &&
-    instructorHasScore;
+  // Student view differs from what staff see: a normal column's grade that is not released to this
+  // student. Calculated columns are left out because their private `released` flag does not say what
+  // the student sees (the header reports their visibility); staff-only columns have their own badge.
+  const hiddenFromStudent = normalCellHiddenFromStudent(column, studentGradebookColumn);
+  const studentViewDiffers = canShowGradeFor && hiddenFromStudent;
 
   let scoreAdvice: string | undefined = undefined;
   if (canShowGradeFor) {
@@ -140,7 +133,7 @@ export default function GradebookCell({ columnId, studentId }: { columnId: numbe
           : "This override is hidden from students until this staff-only column is released."
         : "This override is visible to students now (overrides on calculated columns sync directly to the student view).";
       scoreAdvice = `${scoreAdvice ? scoreAdvice + "\n" : ""}${visibilityNote}`;
-    } else if (!releasedToStudent && instructorHasScore) {
+    } else if (hiddenFromStudent) {
       scoreAdvice = `${scoreAdvice ? scoreAdvice + "\n" : ""}Students currently see: In Progress (not yet released).`;
     }
   }

@@ -1,4 +1,34 @@
-import type { AssignmentDependencyRelease } from "@/hooks/useGradebook";
+import type { AssignmentDependencyRelease, AssignmentReleaseCounts } from "@/hooks/useGradebook";
+
+/** Per assignment id, per review round: the release counts from gradebook_assignment_release_summary. */
+export type AssignmentRoundReleaseSummary = ReadonlyMap<number, ReadonlyMap<string, AssignmentReleaseCounts>>;
+
+/**
+ * Whether students see the assignment grades a calculated column reads (#524), from the
+ * (assignment, review round) pairs its expressions reference and the per-round summary. Only the
+ * referenced rounds count, so `assignments("hw-1", "self-review")` follows the self-review round.
+ * A round that is computed rather than a string literal can't be known, so the result is unknown,
+ * as it is while the summary hasn't loaded. Students with no review in a round don't count.
+ */
+export function assignmentDependencyReleaseFor(
+  rounds: readonly { assignment_id: number; round: string | null }[],
+  summary: AssignmentRoundReleaseSummary | null
+): AssignmentDependencyRelease {
+  if (rounds.length === 0) return { state: "none" };
+  if (!summary || rounds.some((r) => r.round === null)) return { state: "unknown" };
+  let graded = 0;
+  let released = 0;
+  for (const { assignment_id, round } of rounds) {
+    const counts = summary.get(assignment_id)?.get(round as string);
+    if (!counts) continue;
+    graded += counts.graded;
+    released += counts.released;
+  }
+  // Nothing reviewed yet: students and staff both see no score, so nothing is hidden.
+  if (graded === 0 || released === graded) return { state: "released", released, graded };
+  if (released === 0) return { state: "not_released", released, graded };
+  return { state: "mixed", released, graded };
+}
 
 /** What students see of a calculated column, compared with the staff view. */
 export type CalculatedColumnVisibility = "released" | "not_released" | "mixed" | "unknown";
@@ -37,7 +67,7 @@ export function calculatedColumnVisibilityNote(
 ): string {
   const counts =
     assignments.state === "released" || assignments.state === "not_released" || assignments.state === "mixed"
-      ? ` Assignment grades released: ${assignments.released} of ${assignments.graded} graded submissions.`
+      ? ` Assignment reviews released: ${assignments.released} of ${assignments.graded} students' reviews.`
       : "";
   switch (visibility) {
     case "released":
@@ -49,4 +79,82 @@ export function calculatedColumnVisibilityNote(
     case "unknown":
       return "Students see this value calculated from released grades only.";
   }
+}
+
+/**
+ * Whether the staff cell can say "students see a different value than you" (the eye-off marker and
+ * the "Students currently see: In Progress" tooltip line). Only a normal (manual or imported)
+ * column qualifies: its private row's `released` flag is exactly what decides whether the student
+ * sees the score. A calculated column's student value is computed separately on the public row and
+ * its private `released` flag is bookkeeping (an assignment column sets it from whether a score
+ * exists), so it says nothing about the student view. Staff-only columns have their own header badge.
+ */
+export function normalCellHiddenFromStudent(
+  column: { score_expression: string | null; instructor_only: boolean | null },
+  cell: { released: boolean | null; score: number | null; score_override: number | null }
+): boolean {
+  if (column.score_expression || column.instructor_only) return false;
+  return !cell.released && (cell.score != null || cell.score_override != null);
+}
+
+/**
+ * Whether every leaf gradebook column a calculated column reads (from the transitive dependency
+ * graph) is released to every student. Only normal and staff-only columns are leaves here: a
+ * calculated dependency's own rows carry bookkeeping `released` flags (an assignment column's row is
+ * false wherever the score is missing), and what it is calculated from is already covered by its
+ * own dependencies in the graph and by the assignment release summary. A normal or staff-only
+ * column counts as released when every per-student row is, or by its column flag when no rows are
+ * loaded.
+ */
+export function leafDependencyColumnsReleased(
+  dependencyColumns: readonly (
+    | {
+        id: number;
+        score_expression: string | null;
+        instructor_only: boolean | null;
+        released: boolean | null;
+      }
+    | undefined
+  )[],
+  rowsFor: (columnId: number) => readonly { released: boolean | null }[]
+): boolean {
+  return dependencyColumns.every((col) => {
+    if (!col) return false;
+    if (col.score_expression && !col.instructor_only) return true;
+    const rows = rowsFor(col.id);
+    if (rows.length > 0) return rows.every((r) => Boolean(r.released));
+    return Boolean(col.released);
+  });
+}
+
+/** Per assignment slug, the student-visible (public) score of each review round. A round is
+ * released to the student exactly when its public score is present (assignmentRoundReleased). */
+export type AssignmentPublicScoresBySlug = ReadonlyMap<string, Record<string, number | undefined>>;
+
+/** Build the per-slug map from submissions_with_reviews_by_round_for_assignment rows. */
+export function assignmentPublicScoresBySlug(
+  rows: readonly { assignment_slug: string | null; scores_by_round_public: unknown }[]
+): Map<string, Record<string, number | undefined>> {
+  const bySlug = new Map<string, Record<string, number | undefined>>();
+  for (const row of rows) {
+    if (!row.assignment_slug) continue;
+    const raw = row.scores_by_round_public as Record<string, number | null> | null;
+    const publicByRound: Record<string, number | undefined> = {};
+    if (raw && typeof raw === "object") {
+      for (const [round, score] of Object.entries(raw)) {
+        publicByRound[round] = score === null ? undefined : Number(score);
+      }
+    }
+    bySlug.set(row.assignment_slug, publicByRound);
+  }
+  return bySlug;
+}
+
+/** Whether any of `sources` (score expressions, the gradebook expression_prefix) calls `functionName`. */
+export function expressionsCallFunction(
+  functionName: string,
+  sources: readonly (string | null | undefined)[]
+): boolean {
+  const call = new RegExp(`\\b${functionName}\\s*\\(`);
+  return sources.some((src) => Boolean(src && call.test(src)));
 }

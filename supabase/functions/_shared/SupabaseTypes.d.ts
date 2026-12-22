@@ -16126,6 +16126,7 @@ export type Database = {
           assignment_id: number;
           graded_count: number;
           released_count: number;
+          review_round: string;
         }[];
       };
       gradebook_auto_layout: {

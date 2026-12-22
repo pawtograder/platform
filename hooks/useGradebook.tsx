@@ -27,6 +27,13 @@ import { Database } from "@/utils/supabase/SupabaseTypes";
 // Types are imported statically for type checking, but actual library is loaded dynamically
 import type { Matrix } from "mathjs";
 import { extractAndValidateExpressionDependencies } from "@/lib/gradebookExpressionDependencies";
+import { debounceWithMaxWait } from "@/lib/debounceWithMaxWait";
+import {
+  assignmentDependencyReleaseFor,
+  leafDependencyColumnsReleased,
+  type AssignmentRoundReleaseSummary
+} from "@/lib/gradebookReleaseStatus";
+import { collectExpressionDependencies } from "@/supabase/functions/gradebook-column-recalculate/expression/dependencies";
 import {
   filterGradebookColumnsForStudentView,
   filterGradebookEntriesForCaller,
@@ -403,7 +410,8 @@ function collectColumnDependencyGraph(
   return { columnIds: [...new Set(dependencies)], assignmentIds: [...assignmentIds] };
 }
 
-/** Active submissions with a grading review, and how many of those reviews are released. */
+/** For one assignment and review round: students with a review on their active submission, and how
+ * many of those reviews are released. */
 export type AssignmentReleaseCounts = { graded: number; released: number };
 
 /**
@@ -416,8 +424,8 @@ export type AssignmentDependencyRelease =
   | { state: "unknown" }
   | { state: "released" | "not_released" | "mixed"; released: number; graded: number };
 
-/** Per-assignment release counts for the class, refreshed as reviews are released (staff only). */
-export function useAssignmentReleaseSummary(): ReadonlyMap<number, AssignmentReleaseCounts> | null {
+/** Per-assignment, per-round release counts for the class, refreshed as reviews are released (staff only). */
+export function useAssignmentReleaseSummary(): AssignmentRoundReleaseSummary | null {
   const gradebookController = useGradebookController();
   const [summary, setSummary] = useState(gradebookController.assignmentReleaseSummary);
   useEffect(() => {
@@ -434,27 +442,18 @@ export function useAssignmentDependencyRelease(columnId: number): AssignmentDepe
   const gradebookController = useGradebookController();
   const columns = gradebookController.gradebook_columns.rows;
   const summary = useAssignmentReleaseSummary();
-  const assignmentIds = useMemo(
-    () => collectColumnDependencyGraph(columnId, gradebookController).assignmentIds,
+  const expressionPrefix = useGradebookExpressionPrefix();
+  // The (assignment, review round) pairs read by this column and every column it depends on.
+  const rounds = useMemo(
+    () =>
+      gradebookController.assignmentRoundsReadBy([
+        columnId,
+        ...collectColumnDependencyGraph(columnId, gradebookController).columnIds
+      ]),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [columnId, gradebookController, columns]
+    [columnId, gradebookController, columns, expressionPrefix]
   );
-  return useMemo((): AssignmentDependencyRelease => {
-    if (assignmentIds.length === 0) return { state: "none" };
-    if (!summary) return { state: "unknown" };
-    let graded = 0;
-    let released = 0;
-    for (const id of assignmentIds) {
-      const counts = summary.get(id);
-      if (!counts) continue;
-      graded += counts.graded;
-      released += counts.released;
-    }
-    // Nothing graded yet: students and staff both see no score, so nothing is hidden.
-    if (graded === 0 || released === graded) return { state: "released", released, graded };
-    if (released === 0) return { state: "not_released", released, graded };
-    return { state: "mixed", released, graded };
-  }, [assignmentIds, summary]);
+  return useMemo(() => assignmentDependencyReleaseFor(rounds, summary), [rounds, summary]);
 }
 
 /**
@@ -480,18 +479,13 @@ export function useAreAllDependenciesReleased(columnId: number): boolean {
       return;
     }
 
-    const allReleased = allDependencyColumnIds.every((depId) => {
-      const depColumn = gradebookController.getGradebookColumn(depId);
-      if (!depColumn) return false;
-      // Derive "released for all" from the per-student rows whenever rows are present so both
-      // per-section release (column.released=false, all rows true) and per-section unrelease
-      // (column.released=true, some rows false) are reflected accurately.
-      const rows = gradebookController.getStudentsForColumn(depId);
-      if (rows.length > 0) {
-        return rows.every((r) => r.released);
-      }
-      return Boolean(depColumn.released);
-    });
+    // Only normal and staff-only leaves count (see leafDependencyColumnsReleased). Their per-student
+    // rows decide, so per-section release (column.released=false, all rows true) and per-section
+    // unrelease (column.released=true, some rows false) are both reflected.
+    const allReleased = leafDependencyColumnsReleased(
+      allDependencyColumnIds.map((depId) => gradebookController.getGradebookColumn(depId)),
+      (depId) => gradebookController.getStudentsForColumn(depId)
+    );
 
     setDependenciesReleased(allReleased);
   }, [column, allDependencyColumnIds, gradebookController]);
@@ -1521,10 +1515,16 @@ export class GradebookController {
   // Refetch tracking
   private _isAnyTableRefetching: boolean = false;
   /** Per-assignment release counts (#524); null until the first fetch succeeds. */
-  private _assignmentReleaseSummary: Map<number, AssignmentReleaseCounts> | null = null;
+  private _assignmentReleaseSummary: AssignmentRoundReleaseSummary | null = null;
   private _assignmentReleaseListeners = new Set<() => void>();
   private _assignmentReleaseUnsubscribes: (() => void)[] = [];
-  private _assignmentReleaseTimer: ReturnType<typeof setTimeout> | null = null;
+  // Refetches the summary 3 s after the last review or recalc-state change, and at least every
+  // 15 s while they keep coming (a bulk recalculation would otherwise hold a plain debounce off).
+  private _assignmentReleaseRefresh = debounceWithMaxWait(
+    () => void this._fetchAssignmentReleaseSummary(),
+    3000,
+    15000
+  );
   private _assignmentReleaseFetchSeq = 0;
   private _refetchStatusListeners: ((isRefetching: boolean) => void)[] = [];
   private _tableRefetchUnsubscribes: (() => void)[] = [];
@@ -1722,7 +1722,7 @@ export class GradebookController {
     }
   }
 
-  public get assignmentReleaseSummary(): ReadonlyMap<number, AssignmentReleaseCounts> | null {
+  public get assignmentReleaseSummary(): AssignmentRoundReleaseSummary | null {
     return this._assignmentReleaseSummary;
   }
 
@@ -1747,13 +1747,7 @@ export class GradebookController {
   private _startAssignmentReleaseSummary() {
     if (!this._isInstructorOrGrader) return;
     void this._fetchAssignmentReleaseSummary();
-    const schedule = () => {
-      if (this._assignmentReleaseTimer) clearTimeout(this._assignmentReleaseTimer);
-      this._assignmentReleaseTimer = setTimeout(() => {
-        this._assignmentReleaseTimer = null;
-        void this._fetchAssignmentReleaseSummary();
-      }, 3000);
-    };
+    const schedule = () => this._assignmentReleaseRefresh.schedule();
     this._assignmentReleaseUnsubscribes = [
       this._classRealTimeController.subscribeToTable("submission_reviews", schedule),
       this._classRealTimeController.subscribeToTable("gradebook_row_recalc_state", schedule)
@@ -1763,10 +1757,7 @@ export class GradebookController {
   private _stopAssignmentReleaseSummary() {
     this._assignmentReleaseUnsubscribes.forEach((unsubscribe) => unsubscribe());
     this._assignmentReleaseUnsubscribes = [];
-    if (this._assignmentReleaseTimer) {
-      clearTimeout(this._assignmentReleaseTimer);
-      this._assignmentReleaseTimer = null;
-    }
+    this._assignmentReleaseRefresh.cancel();
     // A response still in flight is dropped.
     this._assignmentReleaseFetchSeq++;
   }
@@ -1782,9 +1773,11 @@ export class GradebookController {
       Sentry.captureException(error);
       return;
     }
-    const summary = new Map<number, AssignmentReleaseCounts>();
+    const summary = new Map<number, Map<string, AssignmentReleaseCounts>>();
     for (const row of data ?? []) {
-      summary.set(row.assignment_id, { graded: row.graded_count, released: row.released_count });
+      const byRound = summary.get(row.assignment_id) ?? new Map<string, AssignmentReleaseCounts>();
+      byRound.set(row.review_round, { graded: row.graded_count, released: row.released_count });
+      summary.set(row.assignment_id, byRound);
     }
     this._assignmentReleaseSummary = summary;
     this._assignmentReleaseListeners.forEach((listener) => listener());
@@ -2072,6 +2065,41 @@ export class GradebookController {
       this._sharedMath = math;
     }
     return this._sharedMath;
+  }
+
+  /**
+   * The (assignment, review round) pairs the score expressions of `columnIds` read, with the
+   * gradebook prefix. A column whose expression doesn't parse reads its stored assignment
+   * dependencies in an unknown round.
+   */
+  public assignmentRoundsReadBy(columnIds: readonly number[]): { assignment_id: number; round: string | null }[] {
+    const math = this._getSharedMath();
+    const seen = new Set<string>();
+    const rounds: { assignment_id: number; round: string | null }[] = [];
+    const add = (assignment_id: number, round: string | null) => {
+      const key = `${assignment_id}:${round ?? "\u0000"}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      rounds.push({ assignment_id, round });
+    };
+    for (const id of new Set(columnIds)) {
+      const column = this.getGradebookColumn(id);
+      if (!column?.score_expression) continue;
+      try {
+        const collected = collectExpressionDependencies({
+          parse: (source) => math.parse(source),
+          expr: column.score_expression,
+          columns: this.gradebook_columns.rows,
+          assignments: this._assignments || [],
+          expressionPrefix: this._expression_prefix
+        });
+        for (const r of collected.assignmentRounds) add(r.assignment_id, r.round);
+      } catch {
+        const stored = (column.dependencies as GradebookColumnDependencies | null)?.assignments ?? [];
+        for (const assignmentId of stored) add(assignmentId, null);
+      }
+    }
+    return rounds;
   }
 
   public extractAndValidateDependencies(expr: string, column_id: number, expressionPrefix?: string) {

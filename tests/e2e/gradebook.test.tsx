@@ -1454,7 +1454,8 @@ test.describe("Gradebook Page - Comprehensive", () => {
       p_class_id: course.id
     });
     expect(summaryError).toBeNull();
-    const countsFor = (assignmentId: number) => summary?.find((r) => r.assignment_id === assignmentId);
+    const countsFor = (assignmentId: number) =>
+      summary?.find((r) => r.assignment_id === assignmentId && r.review_round === "grading-review");
     expect(countsFor(released.id)).toMatchObject({ graded_count: 1, released_count: 1 });
     expect(countsFor(unreleased.id)).toMatchObject({ graded_count: 1, released_count: 0 });
 
