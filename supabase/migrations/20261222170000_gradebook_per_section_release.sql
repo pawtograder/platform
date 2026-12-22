@@ -60,10 +60,14 @@ BEGIN
       USING ERRCODE = 'invalid_parameter_value';
   END IF;
 
+  -- Lock the column row before the checks below (as release_instructor_only_gradebook_column
+  -- does), so a concurrent switch to staff-only or calculated either commits first and is
+  -- refused here, or waits until this release has committed.
   SELECT class_id, score_expression, COALESCE(instructor_only, false)
     INTO v_class_id, v_score_expression, v_instructor_only
   FROM public.gradebook_columns
-  WHERE id = p_column_id;
+  WHERE id = p_column_id
+  FOR UPDATE;
 
   IF v_class_id IS NULL THEN
     RAISE EXCEPTION 'Column % does not exist', p_column_id;
@@ -226,3 +230,112 @@ BEGIN
   RETURN NEW;
 END;
 $$;
+
+-- A release change on a normal column's cell can change what is_released(...) returns, so the
+-- private (staff) rows of dependents that use is_released must be recalculated too, whatever path
+-- wrote the change: this RPC, a whole-column release, a cell edit
+-- (update_gradebook_column_student_with_recalc) or cli_bulk_update_gradebook_cells. Before this,
+-- the trigger below only enqueued the public row, so release-only edits left staff calculations
+-- stale. Based on the definition in 20251102112812_reduce-rt-spam.sql (the latest; unchanged
+-- since); the public-row part is kept as it was.
+--
+-- Loop guard: the private enqueue considers only cells of normal columns (no score_expression,
+-- not instructor_only). The recalculation worker writes only calculated columns' cells, so the
+-- `released` values it writes never enqueue another private recalculation. Those are also the
+-- only cells for which is_released(...) can return true (cellReleasedToStudent in
+-- supabase/functions/gradebook-column-recalculate/expression/shared.ts), so nothing else needs it.
+CREATE OR REPLACE FUNCTION public.enqueue_recalc_on_released_change() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path = public, pg_temp
+    AS $$
+DECLARE
+  rows_to_enqueue jsonb[];
+  r RECORD;
+BEGIN
+  -- Only process UPDATE operations
+  IF TG_OP != 'UPDATE' THEN
+    RETURN NULL;
+  END IF;
+
+  -- Collect unique students where released changed for is_private = false rows
+  -- and enqueue recalculation for is_private = false
+  rows_to_enqueue := ARRAY[]::jsonb[];
+
+  FOR r IN (
+    SELECT DISTINCT
+      new_rec.class_id,
+      new_rec.gradebook_id,
+      new_rec.student_id
+    FROM new_table new_rec
+    INNER JOIN old_table old_rec ON new_rec.id = old_rec.id
+    WHERE new_rec.released IS DISTINCT FROM old_rec.released
+      -- Skip rows that are currently being recalculated
+      AND NOT EXISTS (
+        SELECT 1 FROM public.gradebook_row_recalc_state rs
+        WHERE rs.class_id = new_rec.class_id
+          AND rs.gradebook_id = new_rec.gradebook_id
+          AND rs.student_id = new_rec.student_id
+          AND rs.is_private = false
+          AND rs.is_recalculating = true
+      )
+  ) LOOP
+    -- Avoid duplicates
+    IF NOT EXISTS (
+      SELECT 1 FROM unnest(rows_to_enqueue) AS existing
+      WHERE (existing->>'class_id')::bigint = r.class_id
+        AND (existing->>'gradebook_id')::bigint = r.gradebook_id
+        AND (existing->>'student_id')::uuid = r.student_id
+        AND (existing->>'is_private')::boolean = false
+    ) THEN
+      rows_to_enqueue := array_append(rows_to_enqueue,
+        jsonb_build_object(
+          'class_id', r.class_id,
+          'gradebook_id', r.gradebook_id,
+          'student_id', r.student_id,
+          'is_private', false
+        )
+      );
+    END IF;
+  END LOOP;
+
+  -- Private rows of students whose normal-column cell changed `released` and who have a
+  -- dependent column that uses is_released(...) in its expression or the gradebook prefix.
+  SELECT rows_to_enqueue || COALESCE(array_agg(
+    jsonb_build_object(
+      'class_id', d.class_id,
+      'gradebook_id', d.gradebook_id,
+      'student_id', d.student_id,
+      'is_private', true,
+      'source', 'deps_update'
+    )
+  ), ARRAY[]::jsonb[])
+  INTO rows_to_enqueue
+  FROM (
+    SELECT DISTINCT new_rec.class_id, new_rec.gradebook_id, new_rec.student_id
+    FROM new_table new_rec
+    INNER JOIN old_table old_rec ON new_rec.id = old_rec.id
+    INNER JOIN public.gradebook_columns src ON src.id = new_rec.gradebook_column_id
+    WHERE new_rec.released IS DISTINCT FROM old_rec.released
+      AND src.score_expression IS NULL
+      AND COALESCE(src.instructor_only, false) = false
+      AND EXISTS (
+        SELECT 1
+        FROM public.gradebook_columns dep
+        LEFT JOIN public.gradebooks g ON g.id = dep.gradebook_id
+        WHERE dep.gradebook_id = src.gradebook_id
+          AND dep.dependencies->'gradebook_columns' @> to_jsonb(ARRAY[src.id]::bigint[])
+          AND (dep.score_expression ~ '\mis_released\s*\(' OR g.expression_prefix ~ '\mis_released\s*\(')
+      )
+  ) d;
+
+  -- Batch enqueue all rows in a single call
+  IF array_length(rows_to_enqueue, 1) > 0 THEN
+    PERFORM public.enqueue_gradebook_row_recalculation_batch(rows_to_enqueue);
+  END IF;
+
+  RETURN NULL;
+END;
+$$;
+
+COMMENT ON TRIGGER trigger_enqueue_recalc_on_released_change ON public.gradebook_column_students
+  IS 'Statement-level trigger: when released changes on any cell, enqueues the student''s public row; when it changes on a normal column''s cell with an is_released(...) dependent, also enqueues the private row.';

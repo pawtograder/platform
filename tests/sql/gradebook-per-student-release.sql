@@ -224,6 +224,72 @@ SELECT pg_temp.ok(
   'whole-column unrelease reaches every cell'
 );
 
+-- Review item 3: release-only edits through the other write paths also queue the private row of a
+-- dependent that uses is_released(...) (trigger_enqueue_recalc_on_released_change), and a release
+-- flag the recalculation worker writes on a calculated cell does not, so recalculation can't loop.
+RESET ROLE;
+CREATE FUNCTION pg_temp.private_dirty(p_student int) RETURNS boolean LANGUAGE sql AS $$
+  SELECT COALESCE((SELECT dirty FROM public.gradebook_row_recalc_state
+                   WHERE class_id = 990801 AND student_id = pg_temp.p(p_student) AND is_private), false)
+$$;
+GRANT EXECUTE ON FUNCTION pg_temp.private_dirty(int) TO authenticated;
+
+-- a. A single-cell edit that only changes released (update_gradebook_column_student_with_recalc).
+DELETE FROM public.gradebook_row_recalc_state WHERE class_id = 990801;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(1));
+SELECT public.update_gradebook_column_student_with_recalc(
+  (SELECT id FROM public.gradebook_column_students
+   WHERE gradebook_column_id = 990801 AND student_id = pg_temp.p(11) AND is_private),
+  '{"released": true}'::jsonb);
+RESET ROLE;
+SELECT pg_temp.ok(pg_temp.released(990801, 11, true), 'single-cell release applied');
+SELECT pg_temp.ok(pg_temp.private_dirty(11), 'single-cell release-only edit queues the private row');
+SELECT pg_temp.ok(NOT pg_temp.private_dirty(12), 'other students are not queued');
+
+-- b. A CLI bulk edit that only changes released (cli_bulk_update_gradebook_cells).
+DELETE FROM public.gradebook_row_recalc_state WHERE class_id = 990801;
+SELECT public.cli_bulk_update_gradebook_cells(
+  990801,
+  jsonb_build_array(jsonb_build_object('gradebook_column_id', 990801, 'student_id', pg_temp.p(12), 'released', true)));
+SELECT pg_temp.ok(pg_temp.released(990801, 12, true), 'bulk release applied');
+SELECT pg_temp.ok(pg_temp.private_dirty(12), 'bulk release-only edit queues the private row');
+
+-- c. A staff-only column's release flag never changes what is_released returns: no private row.
+UPDATE public.gradebook_columns SET dependencies = '{"gradebook_columns": [990801, 990803]}'::jsonb WHERE id = 990804;
+DELETE FROM public.gradebook_row_recalc_state WHERE class_id = 990801;
+UPDATE public.gradebook_column_students SET released = true
+WHERE gradebook_column_id = 990803 AND student_id = pg_temp.p(13) AND is_private;
+SELECT pg_temp.ok(NOT pg_temp.private_dirty(13), 'staff-only cell release does not queue the private row');
+
+-- d. The worker's own write. Claim student 11's private row as the worker does (enqueue), then
+--    apply a result through update_gradebook_rows_batch that flips the calculated cell's released
+--    flag. The row must end clean: the write queues no further private recalculation.
+DELETE FROM public.gradebook_row_recalc_state WHERE class_id = 990801;
+SELECT public.enqueue_gradebook_row_recalculation_batch(ARRAY[jsonb_build_object(
+  'class_id', 990801, 'gradebook_id', (SELECT gradebook_id FROM public.classes WHERE id = 990801),
+  'student_id', pg_temp.p(11), 'is_private', true)]);
+SELECT pg_temp.ok(pg_temp.private_dirty(11), 'worker claim set up');
+SELECT public.update_gradebook_rows_batch(ARRAY[jsonb_build_object(
+  'class_id', 990801,
+  'gradebook_id', (SELECT gradebook_id FROM public.classes WHERE id = 990801),
+  'student_id', pg_temp.p(11),
+  'is_private', true,
+  'expected_version', (SELECT version FROM public.gradebook_row_recalc_state
+                       WHERE class_id = 990801 AND student_id = pg_temp.p(11) AND is_private),
+  'message_ids', '[]'::jsonb,
+  'updates', jsonb_build_array(jsonb_build_object(
+    'gradebook_column_id', 990804,
+    'score', 7,
+    'is_missing', false,
+    'released', NOT pg_temp.released(990804, 11, true),
+    'incomplete_values', NULL)))]);
+SELECT pg_temp.ok(
+  (SELECT score FROM public.gradebook_column_students
+   WHERE gradebook_column_id = 990804 AND student_id = pg_temp.p(11) AND is_private) = 7,
+  'worker result written');
+SELECT pg_temp.ok(NOT pg_temp.private_dirty(11), 'worker-written release flag does not re-queue the private row (no loop)');
+
 RESET ROLE;
 \echo 'gradebook-per-student-release: all checks passed'
 ROLLBACK;
