@@ -474,7 +474,9 @@ export class AssignmentController {
       client: client,
       table: "assignment_groups",
       classRealTimeController,
-      initialData: initialData?.assignmentGroups
+      initialData: initialData?.assignmentGroups,
+      // Staff receive broadcasts for every group in the class; keep this assignment's only.
+      realtimeFilter: { assignment_id }
     });
     this.reviewAssignments = new TableController({
       query: client

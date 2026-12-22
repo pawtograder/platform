@@ -7,7 +7,7 @@
  * Requires: local Supabase (`npx supabase start`), `.env.local` with service role keys,
  * and `npm run dev` on port 3000 (or set BASE_URL for deployed E2E).
  */
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { addDays } from "date-fns";
 import {
   createClass,
@@ -29,6 +29,7 @@ test.describe("Instructor group management", () => {
   let instructorEmail: string;
   let instructorPassword: string;
   let instructorProfileId: string;
+  let instructorUserId: string;
   let studentAName: string;
   let studentBName: string;
   let studentAProfileId: string;
@@ -49,6 +50,7 @@ test.describe("Instructor group management", () => {
     instructorEmail = instructor.email;
     instructorPassword = instructor.password;
     instructorProfileId = instructor.private_profile_id;
+    instructorUserId = instructor.user_id;
 
     const studentA = await createUserInClass({
       role: "student",
@@ -394,5 +396,216 @@ test.describe("Instructor group management", () => {
       expect(error).toBeNull();
       expect(data?.is_active).toBe(false);
     }).toPass({ timeout: 60_000 });
+  });
+
+  // #1279: Manage Groups showed groups as they were when the course first loaded them, and a
+  // publish shortly after another could leave the page on pre-publish membership.
+
+  async function signInAsInstructor(page: Page) {
+    await ensureTimeZonePreferenceInitialized(page, "course");
+    await page.goto("/sign-in");
+    await page.getByLabel("Sign in email").fill(instructorEmail);
+    await page.getByLabel("Sign in password").fill(instructorPassword);
+    await page.getByRole("button", { name: "Sign in with email" }).click();
+    await page.waitForURL((url) => !url.pathname.includes("/sign-in"), { timeout: 30_000 });
+    await dismissTimeZonePreferenceModal(page, 15_000);
+  }
+
+  async function createGroupsAssignment(label: string, minSize: number, maxSize: number) {
+    const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    return insertAssignment({
+      class_id: classId,
+      due_date: addDays(new Date(), 30).toISOString(),
+      name: `E2E ${label} ${suffix}`,
+      assignment_slug: `e2e-${label.toLowerCase().replace(/[^a-z]+/g, "-")}-${suffix}`,
+      group_config: "groups",
+      min_group_size: minSize,
+      max_group_size: maxSize,
+      group_formation_deadline: addDays(new Date(), 30).toISOString()
+    });
+  }
+
+  /** Inserts a group with members directly, as another tab, a student or an edge function would. */
+  async function insertGroup(assignment_id: number, name: string, profileIds: string[]) {
+    const { data: group, error } = await supabase
+      .from("assignment_groups")
+      .insert({ assignment_id, class_id: classId, name })
+      .select("id")
+      .single();
+    expect(error).toBeNull();
+    if (profileIds.length > 0) {
+      const { error: membersError } = await supabase.from("assignment_groups_members").insert(
+        profileIds.map((profile_id) => ({
+          assignment_id,
+          class_id: classId,
+          assignment_group_id: group!.id,
+          profile_id,
+          added_by: instructorProfileId
+        }))
+      );
+      expect(membersError).toBeNull();
+    }
+    return group!.id;
+  }
+
+  /**
+   * Waits until `tabs` browser tabs opened since `since` hold a lease on the class staff channel.
+   * safe_broadcast skips channels without one, so a change made earlier would never be sent.
+   */
+  async function waitForStaffChannelLeases(since: Date, tabs: number) {
+    await expect
+      .poll(
+        async () => {
+          const { data } = await supabase
+            .from("realtime_channel_subscriptions")
+            .select("client_id")
+            .eq("channel", `class:${classId}:staff`)
+            .eq("user_id", instructorUserId)
+            .gte("updated_at", since.toISOString())
+            .gt("lease_expires_at", new Date().toISOString());
+          return new Set((data ?? []).map((row) => row.client_id)).size;
+        },
+        { timeout: 30_000 }
+      )
+      .toBeGreaterThanOrEqual(tabs);
+  }
+
+  function studentRow(page: Page, studentName: string) {
+    return page.getByRole("row").filter({ hasText: studentName });
+  }
+
+  async function stageMove(page: Page, studentName: string, groupId: number) {
+    await studentRow(page, studentName)
+      .getByRole("button", { name: /Move Student/i })
+      .click();
+    const moveDialog = page.getByRole("dialog");
+    const groupSelect = moveDialog.locator("select").first();
+    await expect(groupSelect.locator(`option[value="${groupId}"]`)).toBeAttached();
+    await groupSelect.selectOption(String(groupId));
+    await moveDialog.getByRole("button", { name: "Stage Changes" }).click();
+    await expect(page.getByText("Pending Changes")).toBeVisible();
+  }
+
+  async function publish(page: Page) {
+    await page.getByRole("button", { name: "Publish Changes" }).click();
+    // The staged changes clear only when the publish succeeds (an earlier publish's toast may
+    // still be showing), and the overlay stays up until the page has refetched the groups.
+    await expect(page.getByText("Pending Changes")).toBeHidden({ timeout: 30_000 });
+    await expect(page.getByText(/Changes published/i).first()).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText("Moving students and updating GitHub permissions...")).toBeHidden({
+      timeout: 120_000
+    });
+  }
+
+  test("groups formed elsewhere show after navigating away and back, without a reload", async ({
+    page,
+    browserName
+  }) => {
+    test.skip(browserName !== "chromium", "Chromium only, like the rest of this serial file");
+
+    const assignment = await createGroupsAssignment("Nav Back", 1, 4);
+    await signInAsInstructor(page);
+    const opened = new Date();
+    await gotoCourseUrlWhenHeadingVisible(
+      page,
+      `/course/${classId}/manage/assignments/${assignment.id}/groups`,
+      "Configure Groups"
+    );
+    // The course now caches this class's groups, none of them for this assignment yet.
+    await expect(studentRow(page, studentAName)).toContainText("no group");
+    await waitForStaffChannelLeases(opened, 1);
+
+    const groupName = `navback${Date.now().toString(36)}`;
+    await insertGroup(assignment.id, groupName, [studentAProfileId, studentBProfileId]);
+
+    // Client-side navigation keeps the course and its cache; only a full reload used to show the group.
+    const nav = page.getByRole("navigation", { name: "Assignment management" });
+    await nav.getByRole("link", { name: "Manage Due Date Exceptions" }).click();
+    await page.waitForURL(/\/due-date-exceptions$/);
+    await nav.getByRole("link", { name: "Manage Groups" }).click();
+    await expect(page.getByRole("heading", { name: "Configure Groups" })).toBeVisible();
+
+    await expect(studentRow(page, studentAName)).toContainText(groupName, { timeout: 30_000 });
+    await expect(studentRow(page, studentBName)).toContainText(groupName);
+  });
+
+  test("move, publish, then move back and publish at once: membership and sizes are current", async ({
+    page,
+    browserName
+  }) => {
+    test.skip(browserName !== "chromium", "Chromium only, like the rest of this serial file");
+
+    // Groups of exactly two, so a stale view of either move shows a size error.
+    const assignment = await createGroupsAssignment("Quick Moves", 2, 2);
+    const suffix = Math.random().toString(36).slice(2, 8);
+    const studentD = await createUserInClass({
+      role: "student",
+      class_id: classId,
+      name: `E2E Student D ${suffix}`,
+      email: `e2e-stu-d-${suffix}@pawtograder.net`
+    });
+    const groupOne = `quickone${suffix}`;
+    const groupTwo = `quicktwo${suffix}`;
+    const groupOneId = await insertGroup(assignment.id, groupOne, [studentAProfileId, studentBProfileId]);
+    const groupTwoId = await insertGroup(assignment.id, groupTwo, [studentCProfileId, studentD.private_profile_id]);
+
+    await signInAsInstructor(page);
+    await gotoCourseUrlWhenHeadingVisible(
+      page,
+      `/course/${classId}/manage/assignments/${assignment.id}/groups`,
+      "Configure Groups"
+    );
+    await expect(studentRow(page, studentAName)).toContainText(groupOne);
+
+    await stageMove(page, studentAName, groupTwoId);
+    await publish(page);
+    await expect(studentRow(page, studentAName)).toContainText(groupTwo);
+    await expect(studentRow(page, studentAName)).toContainText("Group is too large (max: 2, current: 3)");
+
+    // Straight back. Before #1279 this publish's refresh was refused as "too frequent" and the page
+    // kept the state above: student A in the wrong group, both groups flagged.
+    await stageMove(page, studentAName, groupOneId);
+    await publish(page);
+
+    await expect(studentRow(page, studentAName)).toContainText(groupOne);
+    await expect(studentRow(page, studentAName)).toContainText("OK");
+    await expect(studentRow(page, studentBName)).toContainText("OK");
+    await expect(studentRow(page, studentD.private_profile_name)).toContainText("OK");
+    await expect(page.getByText(/Group is too (small|large)/)).toHaveCount(0);
+  });
+
+  test("a publish in one tab shows in another without a reload", async ({ browser, browserName }) => {
+    test.skip(browserName !== "chromium", "Chromium only, like the rest of this serial file");
+
+    const assignment = await createGroupsAssignment("Two Tabs", 1, 4);
+    const suffix = Math.random().toString(36).slice(2, 8);
+    const groupOne = `tabone${suffix}`;
+    const groupTwo = `tabtwo${suffix}`;
+    await insertGroup(assignment.id, groupOne, [studentAProfileId]);
+    const groupTwoId = await insertGroup(assignment.id, groupTwo, [studentBProfileId]);
+    const url = `/course/${classId}/manage/assignments/${assignment.id}/groups`;
+
+    const contextOne = await browser.newContext();
+    const contextTwo = await browser.newContext();
+    try {
+      const pageOne = await contextOne.newPage();
+      const pageTwo = await contextTwo.newPage();
+      await signInAsInstructor(pageOne);
+      await signInAsInstructor(pageTwo);
+      const opened = new Date();
+      await gotoCourseUrlWhenHeadingVisible(pageOne, url, "Configure Groups");
+      await gotoCourseUrlWhenHeadingVisible(pageTwo, url, "Configure Groups");
+      await expect(studentRow(pageTwo, studentAName)).toContainText(groupOne);
+      await waitForStaffChannelLeases(opened, 2);
+
+      await stageMove(pageOne, studentAName, groupTwoId);
+      await publish(pageOne);
+
+      await expect(studentRow(pageTwo, studentAName)).toContainText(groupTwo, { timeout: 30_000 });
+      await expect(studentRow(pageTwo, studentBName)).toContainText(groupTwo);
+    } finally {
+      await contextOne.close();
+      await contextTwo.close();
+    }
   });
 });

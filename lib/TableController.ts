@@ -129,7 +129,9 @@ const TABLE_TO_CHANNEL_MAP: Partial<Record<TablesThatHaveAnIDField, ChannelType[
   // Static tables with no realtime broadcasts - future work might add that!
   submissions: [],
   assignments: [],
-  assignment_groups: [],
+  // Membership changes are broadcast as assignment_groups updates (staff only), so controllers
+  // that embed members refetch the affected groups. See 20261222180000_assignment_groups_realtime.
+  assignment_groups: ["staff"],
   assignment_groups_members: [],
   classes: [],
   notifications: [], // Only triggers email queue, no realtime broadcasts
@@ -536,7 +538,9 @@ export function useIsTableControllerReady<
     controller.readyPromise
       .then(() => {
         if (!cleanedUp) {
-          setReady(true);
+          // readyPromise also resolves, with no rows loaded, when the controller is closed during
+          // its initial load. Only report ready if it actually loaded.
+          setReady(controller.ready);
         }
       })
       .catch((err) => {
@@ -1545,6 +1549,34 @@ export default class TableController<
     this._lastRefetchAllTime = Date.now();
 
     await this._refetchAllData();
+  }
+
+  /**
+   * Full refetch for a caller that has just committed a write and needs the cache to show it,
+   * such as Manage Groups after Publish Changes or Copy Groups.
+   *
+   * Differs from {@link refetchAll} in three ways. It is not rate-limited, so a second publish a
+   * few seconds after the first still refreshes. It never settles for a refetch that was already
+   * in flight, because that one may have read before the write committed: it waits for it and
+   * then fetches again. And it always fetches every row, never only rows newer than the
+   * `updated_at` watermark, because a write to a joined table does not touch this table's
+   * `updated_at`.
+   */
+  async refetchAllAfterWrite(): Promise<void> {
+    if (this._closed) {
+      throw new Error(
+        `TableController for table '${this._table}' is closed. Cannot call refetchAllAfterWrite(). This indicates a stale reference is being used.`
+      );
+    }
+    // An initial load still in flight may also have read before the write.
+    await this.readyPromise;
+    while (this._isRefetching) {
+      await this.waitForRefetchToComplete();
+    }
+    if (this._closed) return;
+    this._lastRefetchAllTime = Date.now();
+    this._lastFetchTimestamp = Date.now();
+    await this._refetchAllDataFull();
   }
 
   /**

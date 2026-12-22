@@ -144,10 +144,7 @@ function CopyGroupsFromAssignmentDialog({
         supabase
       )) as CopyGroupsResult;
 
-      await Promise.all([
-        courseController.assignmentGroupsWithMembers.refetchAll(),
-        courseController.userRolesWithProfiles.refetchAll()
-      ]);
+      await courseController.assignmentGroupsWithMembers.refetchAllAfterWrite();
 
       const parts = [
         `${result.groups_processed ?? 0} group(s) copied`,
@@ -410,10 +407,11 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
       });
     } finally {
       try {
-        await Promise.all([
-          courseController.assignmentGroupsWithMembers.refetchAll(),
-          courseController.userRolesWithProfiles.refetchAll()
-        ]);
+        // Not refetchAll(): it refuses a second call within 3 s and can return a fetch that read
+        // before this publish committed, which left moved students in their old group (#1279).
+        // Only the groups are refetched: this page reads membership from them, not from the
+        // members embedded in userRolesWithProfiles.
+        await courseController.assignmentGroupsWithMembers.refetchAllAfterWrite();
       } catch (refetchErr) {
         Sentry.captureException(refetchErr);
       }
