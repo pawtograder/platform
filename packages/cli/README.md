@@ -47,23 +47,24 @@ The web host serves the application; the CLI talks to the `cli` Edge Function be
 
 ### Reading data
 
-| Command                                                      | Purpose                                                           |
-| ------------------------------------------------------------ | ----------------------------------------------------------------- |
-| `classes list` / `classes show <id>`                         | Classes your token can see                                        |
-| `assignments list` / `assignments show <id>`                 | Assignments in a class                                            |
-| `submissions list -c <class> -a <assignment>`                | Roster with active submission and scores                          |
-| `reviews list -c <class> -a <assignment>`                    | Review assignments and completion state                           |
-| `discussions list -c <class>`                                | Discussion topics with thread and question counts                 |
-| `help-requests list -c <class>`                              | Office-hours help queue                                           |
-| `rubrics list` / `rubrics export`                            | Rubrics, and YAML export                                          |
-| `flashcards list`                                            | Flashcard decks                                                   |
-| `repos list -c <class> -a <assignment>`                      | Student repositories for an assignment                            |
-| `exams list -c <class>`                                      | Paper exams in a class                                            |
-| `exams questions -c <class> -a <assignment>`                 | Exam questions with their rubric check IDs                        |
-| `exams scans status -c <class> --batch <id>`                 | A scan batch's state and match counts                             |
-| `gradebook info` / `columns` / `groups` / `topics` / `cells` | Inspect gradebook structure, expressions, stats, and cells        |
-| `gradebook export` / `schema export`                         | Stream-export grades (CSV/JSON/NDJSON) or declarative YAML schema |
-| `gradebook recalc status`                                    | Check pending background recalculation counts                     |
+| Command                                                                                                 | Purpose                                                                                                     |
+| ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `classes list` / `classes show <id>`                                                                    | Classes your token can see                                                                                  |
+| `assignments list` / `assignments show <id>`                                                            | Assignments in a class                                                                                      |
+| `submissions list -c <class> -a <assignment>`                                                           | Roster with active submission and scores                                                                    |
+| `reviews list -c <class> -a <assignment>`                                                               | Review assignments and completion state                                                                     |
+| `discussions list -c <class>`                                                                           | Discussion topics with thread and question counts                                                           |
+| `help-requests list -c <class>`                                                                         | Office-hours help queue                                                                                     |
+| `rubrics list` / `rubrics export`                                                                       | Rubrics, and YAML export                                                                                    |
+| `flashcards list`                                                                                       | Flashcard decks                                                                                             |
+| `repos list -c <class> -a <assignment>`                                                                 | Student repositories for an assignment                                                                      |
+| `exams list -c <class>`                                                                                 | Paper exams in a class                                                                                      |
+| `exams questions -c <class> -a <assignment>`                                                            | Exam questions with their rubric check IDs                                                                  |
+| `exams scans status -c <class> --batch <id>`                                                            | A scan batch's state and match counts                                                                       |
+| `gradebook info` / `columns` / `groups` / `topics` / `cells` / `policy get\|validate\|test` / `history` | Inspect gradebook structure, scales, grading policy, config history, stats, cells, and test policies        |
+| `gradebook export` / `schema export\|simulate`                                                          | Stream-export grades (CSV/JSON/NDJSON), export schema YAML, or simulate draft schemas with sample data      |
+| `gradebook columns test-expression` / `validate-expression`                                             | Validate dependencies/cycles and test expressions with `--override`, `--cases`, `--trace`, or live students |
+| `gradebook recalc status`                                                                               | Check pending background recalculation counts                                                               |
 
 Every `list` command accepts `--json`, so output can be piped into `jq`:
 
@@ -73,21 +74,22 @@ pawtograder submissions list -c cs3500-fall-2026 -a hw-1 --json | jq '.submissio
 
 ### Changing data
 
-| Command                                   | Purpose                                                          |
-| ----------------------------------------- | ---------------------------------------------------------------- |
-| `assignments copy` / `assignments delete` | Copy an assignment between classes; delete one                   |
-| `reviews assign`                          | Create review assignments across graders                         |
-| `help-requests close --id <id>`           | Close or resolve a help request (instructors only)               |
-| `rubrics import`                          | Import a rubric from YAML                                        |
-| `flashcards copy` / `surveys copy`        | Copy decks or surveys between classes                            |
-| `submissions comments import` / `sync`    | Batch comment ingestion                                          |
-| `submissions artifacts import`            | Import artifact blobs from a manifest                            |
-| `exams scans upload` / `process`          | Upload a scanned PDF as a batch; start OCR                       |
-| `exams scans finalize`                    | Create submissions for confirmed matches                         |
-| `gradebook columns` / `groups` / `topics` | Create, edit, reorder, release, group, and topic-manage columns  |
-| `gradebook cells set` / `import`          | Single-cell edits and chunked bulk CSV/JSON/NDJSON score imports |
-| `gradebook schema apply`                  | Declarative YAML/JSON diff and sync of gradebook structure       |
-| `gradebook recalc trigger` / `wait`       | Enqueue recalculations and wait for them to settle               |
+| Command                                   | Purpose                                                                                     |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `assignments copy` / `assignments delete` | Copy an assignment between classes; delete one                                              |
+| `reviews assign`                          | Create review assignments across graders                                                    |
+| `help-requests close --id <id>`           | Close or resolve a help request (instructors only)                                          |
+| `rubrics import`                          | Import a rubric from YAML                                                                   |
+| `flashcards copy` / `surveys copy`        | Copy decks or surveys between classes                                                       |
+| `submissions comments import` / `sync`    | Batch comment ingestion                                                                     |
+| `submissions artifacts import`            | Import artifact blobs from a manifest                                                       |
+| `exams scans upload` / `process`          | Upload a scanned PDF as a batch; start OCR                                                  |
+| `exams scans finalize`                    | Create submissions for confirmed matches                                                    |
+| `gradebook columns` / `groups` / `topics` | Create, edit, lock/unlock, reorder, release, group (with rollups), and topic-manage columns |
+| `gradebook policy set` / `clear`          | Validate, save, or clear the gradebook's grading policy (ladders, modifiers, triage)        |
+| `gradebook cells set` / `import`          | Single-cell edits and chunked bulk CSV/JSON/NDJSON score imports                            |
+| `gradebook schema apply`                  | Declarative YAML/JSON diff and sync of gradebook structure, scales, and grading policy      |
+| `gradebook recalc trigger` / `wait`       | Enqueue recalculations and wait for them to settle                                          |
 
 Commands that write accept `--dry-run` where a preview is meaningful.
 
@@ -141,21 +143,39 @@ for use with `submissions comments import`.
 
 ### Gradebook operations
 
-`pawtograder gradebook` requires the `manage_gradebook` capability in the target class (`gradebook features --enable/--disable` requires an instructor role). Destructive or irreversible actions (`columns delete`, `columns unrelease`, `columns convert-missing`, `columns release --release-instructor-only`, `groups delete`, `topics delete`, `cells set --all-students`, and destructive `schema apply` plans) require `--yes` / `--confirm` unless `--dry-run` is passed.
+`pawtograder gradebook` requires the `manage_gradebook` capability in the target class (`gradebook features --enable/--disable` requires an instructor role). Destructive or irreversible actions (`columns delete`, `columns unrelease`, `columns convert-missing`, `columns release --release-instructor-only`, `groups delete`, `topics delete`, `policy clear`, `cells set --all-students`, and destructive `schema apply` plans) require `--yes` / `--confirm` unless `--dry-run` is passed.
 
 ```bash
-# Inspect gradebook, columns (with stats), groups, and topics
+# Inspect gradebook, columns (with stats), groups, topics, grading policy, and audit history
 pawtograder gradebook info -c cs2100-fall-2026
 pawtograder gradebook columns list -c cs2100-fall-2026 --stats
 pawtograder gradebook groups list -c cs2100-fall-2026
 pawtograder gradebook topics list -c cs2100-fall-2026
+pawtograder gradebook policy get -c cs2100-fall-2026 -o policy.json
+pawtograder gradebook history -c cs2100-fall-2026 --scope policy
 
-# Declarative schema sync (YAML/JSON)
+# Manage grading policy, column scales/locking/pinning, and group rollups
+pawtograder gradebook policy validate -c cs2100-fall-2026 -f policy.json
+pawtograder gradebook policy set -c cs2100-fall-2026 -f policy.json --dry-run
+pawtograder gradebook columns lock -c cs2100-fall-2026 hw-1 hw-2
+pawtograder gradebook columns update -c cs2100-fall-2026 skill-1 --scale-file skill-scale.json --no-show-max-score
+pawtograder gradebook groups update -c cs2100-fall-2026 "Skills" --summary-column skills-meets --collapsed-mode summary_column
+
+# Simulate a draft schema (cascading calculated columns, topic standings, renderers, scales, and grading_policy) before applying
+pawtograder gradebook schema simulate -c cs2100-fall-2026 -f draft-gradebook.yml --samples sample-students.yml
+pawtograder gradebook schema simulate -c cs2100-fall-2026 -f draft-gradebook.yml --samples sample-students.yml --trace-columns final-grade
+
+# Test a draft grading policy or debug a single expression with synthetic inputs & line traces (read-only)
+pawtograder gradebook policy test -c cs2100-fall-2026 -f draft-policy.json --samples sample-students.yml --tiers
+pawtograder gradebook columns test-expression -c cs2100-fall-2026 --score-expression-file expr.txt --override hw-1=90 --override hw-2=missing --trace
+pawtograder gradebook columns test-expression -c cs2100-fall-2026 --score-expression-file expr.txt --cases expr-cases.yml
+
+# Declarative schema sync (YAML/JSON, including scales, locked/pinned flags, group rollups, and grading_policy)
 pawtograder gradebook schema export -c cs2100-fall-2026 -o gradebook.yml
 pawtograder gradebook schema apply -c cs2100-spring-2027 -f gradebook.yml --dry-run
 pawtograder gradebook schema apply -c cs2100-spring-2027 -f gradebook.yml --wait
 
-# Streaming export (bounded memory for large classes; render expressions evaluated server-side)
+# Streaming export (bounded memory for large classes; render expressions and categorical scales evaluated server-side)
 pawtograder gradebook export -c cs2100-fall-2026 --format csv --render-expressions -o grades.csv
 
 # Chunked bulk import with dry-run diffing and recalculation settling

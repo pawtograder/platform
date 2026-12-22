@@ -19,7 +19,16 @@ import {
   extractFinalScore
 } from "@/supabase/functions/gradebook-column-recalculate/expression/commonMathFunctions";
 import {
+  evaluateGradingPolicy,
+  isColumnClosed,
+  policyGradeToNumericRank,
+  policyNumericRankToGrade,
+  type GradebookGradingPolicyV1,
+  type GradingPolicyStudentValue
+} from "@/lib/gradebookGradingPolicy";
+import {
   dedupeIncompleteValues,
+  isOptionalForCompleteness,
   pushMissingDependenciesToContext,
   type IncompleteValuesAdvice
 } from "@/supabase/functions/gradebook-column-recalculate/expression/shared";
@@ -398,30 +407,43 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
 
         let score: number | null = null;
         let released = columnStudent?.released ?? false;
-        let is_missing = columnStudent?.is_missing ?? true;
+        const isExcused = columnStudent?.is_excused ?? false;
+        const isClosed = isColumnClosed(thisColumn);
+        let is_missing = columnStudent?.is_missing ?? false;
         if (columnStudent?.score_override !== null && columnStudent?.score_override !== undefined) {
           score = columnStudent.score_override;
           is_missing = false;
           released = true;
         } else if (columnStudent?.score !== null && columnStudent?.score !== undefined) {
           score = columnStudent.score;
+        } else if (isClosed && !isExcused) {
+          is_missing = true;
         }
 
         const ret = {
           score: score,
           score_override: columnStudent?.score_override ?? null,
           is_missing,
+          is_closed: isClosed,
           is_droppable: columnStudent?.is_droppable ?? true,
-          is_excused: columnStudent?.is_excused ?? false,
+          is_excused: isExcused,
           max_score: thisColumn.max_score ?? 0,
           column_slug: thisColumn.slug ?? "",
           is_private: columnStudent?.is_private ?? false,
           incomplete_values: columnStudent?.incomplete_values ?? null,
-          released
+          released,
+          optional_for_completeness: thisColumn.optional_for_completeness ?? false
         };
         // Propagate not_released / missing for report_only policy so the
-        // caller can see which slugs caused undefined intermediates.
-        if (!ret.released && ret.score === null && !ret.is_private) {
+        // caller can see which slugs caused undefined intermediates. A column marked
+        // optional_for_completeness never does (pushMissingDependenciesToContext skips it too).
+        if (
+          !isOptionalForCompleteness(ret) &&
+          !ret.is_excused &&
+          !ret.released &&
+          ret.score === null &&
+          !ret.is_private
+        ) {
           if (!context.incomplete_values) context.incomplete_values = {};
           if (!context.incomplete_values.not_released) context.incomplete_values.not_released = {};
           if (!context.incomplete_values.not_released.gradebook_columns) {
@@ -561,7 +583,8 @@ export function evaluateRenderExpression(
   prefix: string,
   renderExpression: string | null | undefined,
   score: number | undefined,
-  maxScore: number | undefined
+  maxScore: number | undefined,
+  gradingPolicy?: GradebookGradingPolicyV1 | null
 ): RenderExpressionResult {
   const raw = (renderExpression ?? "").trim();
   if (!raw) return { kind: "empty" };
@@ -574,6 +597,10 @@ export function evaluateRenderExpression(
       const normalized = 100 * (s / (m ?? 100));
       const hit = LETTER_BREAKPOINTS.find((b) => normalized >= b.score);
       return hit ? hit.letter : "F";
+    }) as ImportFunction;
+    imports["grading_policy_label"] = ((s: number | undefined) => {
+      if (s === undefined) return "(N/A)";
+      return policyNumericRankToGrade(gradingPolicy, s);
     }) as ImportFunction;
     imports["check"] = ((s: number | undefined, m: number | undefined) => {
       if (s === undefined) return "(N/A)";
@@ -718,12 +745,43 @@ export function evaluateForStudent(params: {
   };
   const transformed = injectContextArg(parsed);
 
+  const evaluateGradingPolicyForPreview = (mode: string): number | undefined => {
+    const policy = gradebookController.gradingPolicy;
+    if (!policy) return undefined;
+    const cols = gradebookController.columns as ColumnWithEntries[];
+    const topics = gradebookController.gradebook_topics?.rows ?? [];
+    const studentValues: Record<string, GradingPolicyStudentValue> = {};
+    for (const c of cols) {
+      const entry = gradebookController.getGradebookColumnStudent(c.id, studentId);
+      if (entry) {
+        studentValues[c.slug] = {
+          score: entry.score_override ?? entry.score ?? null,
+          score_override: entry.score_override ?? null,
+          is_missing: Boolean(entry.is_missing),
+          is_excused: Boolean(entry.is_excused)
+        };
+      }
+    }
+    const ev = evaluateGradingPolicy(policy, cols, studentValues, { topics });
+    const grade =
+      mode === "highest_reachable"
+        ? ev.headlineGrade
+        : mode === "without_bonuses" || mode === "base_highest_reachable"
+          ? ev.baseHeadlineGrade
+          : mode === "earned_pre_cap"
+            ? ev.earnedPreCapGrade
+            : ev.earnedGrade;
+    const rank = policyGradeToNumericRank(policy, grade);
+    return rank === null ? undefined : rank;
+  };
+
   const context = {
     student_id: studentId,
     is_private_calculation: false,
     incomplete_values: {} as IncompleteValuesAdvice,
     incomplete_values_policy: "report_only" as const,
     class_id: gradebookController.class_id,
+    evaluateGradingPolicy: evaluateGradingPolicyForPreview,
     scope: {
       setTag: () => {},
       addBreadcrumb: () => {}

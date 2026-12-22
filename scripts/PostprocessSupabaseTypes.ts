@@ -93,7 +93,8 @@ const NULLABLE_FUNCTION_RETURN_COLUMNS: Record<string, string[]> = {
     "grading_released_at",
     "grading_total_score"
   ],
-  office_hours_queue_health: ["unstaffed_seconds"] // NULL while a shift is running (CASE ... ELSE NULL)
+  office_hours_queue_health: ["unstaffed_seconds"], // NULL while a shift is running (CASE ... ELSE NULL)
+  gradebook_config_audit_history: ["user_id", "actor_name", "old", "new"] // NULL on system actions, LEFT JOINs, or INSERT/DELETE audit rows
 };
 
 const RETURNS_KEY_PATTERN = /^\s{8}Returns:\s\{$/;

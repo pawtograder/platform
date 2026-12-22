@@ -77,14 +77,31 @@ const mockGrade = {
   incomplete_values: null
 };
 const mockStatus = { status: "found" };
-const mockController = { class_id: 3, columns: mockColumns, getRendererForColumn: () => () => "" };
-const mockWhatIf = { setWhatIfGrade: () => {}, clearGrade: () => {}, getIncompleteValues: () => undefined };
+const mockController = {
+  class_id: 3,
+  columns: mockColumns,
+  getGradebookColumnStudent: () => mockGrade,
+  getColumnsForStudent: () => [{ ...mockGrade, gradebook_column_id: mockColumn.id }],
+  subscribeColumnsForStudent: () => () => {},
+  getRendererForColumn: () => () => ""
+};
+const mockWhatIf = {
+  setWhatIfGrade: () => {},
+  clearGrade: () => {},
+  getIncompleteValues: () => undefined,
+  subscribe: () => () => {},
+  getGrade: () => undefined,
+  getUserSetColumnIds: () => [],
+  clearAll: () => {}
+};
+const mockPolicy = { policy: null, raw: null, error: null };
 const mockSummary = summary;
 
 jest.mock("@/hooks/useGradebook", () => ({
   useGradebookColumns: () => mockColumns,
   useGradebookColumnGroups: () => mockNone,
   useGradebookTopics: () => mockNone,
+  useGradebookGradingPolicy: () => mockPolicy,
   useGradebookColumn: () => mockColumn,
   useGradebookColumnStudent: () => mockGrade,
   useGradebookController: () => mockController,

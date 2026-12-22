@@ -702,22 +702,54 @@ async function processRowsAll(
       }
 
       // This pass's inputs, read only after the versions above (see there).
-      const { data: scopedGcs, error: scopedErr } = await adminSupabase
-        .from("gradebook_column_students")
-        .select(
-          "id, gradebook_column_id, is_missing, is_excused, is_droppable, score_override, score, released, score_override_note, incomplete_values, student_id"
-        )
-        .eq("class_id", classId)
-        .eq("gradebook_id", gradebook_id)
-        .eq("is_private", is_private)
-        .in("student_id", studentIds);
+      // Keyset-paginate so batches whose (students × columns) exceed PostgREST's 1,000-row cap
+      // never silently drop manual cells (which would corrupt grading_policy() or formulas).
+      type ScopedGcsRow = {
+        id: number;
+        gradebook_column_id: number;
+        is_missing: boolean;
+        is_excused: boolean;
+        is_droppable: boolean;
+        score_override: number | null;
+        score: number | null;
+        released: boolean;
+        score_override_note: string | null;
+        incomplete_values: Database["public"]["Tables"]["gradebook_column_students"]["Row"]["incomplete_values"];
+        student_id: string;
+      };
+      const scopedGcs: ScopedGcsRow[] = [];
+      let scopedErr: unknown = null;
+      let gcsCursor = 0;
+      const GCS_PAGE_SIZE = 1000;
+      while (true) {
+        const { data: pageRows, error: pageErr } = await adminSupabase
+          .from("gradebook_column_students")
+          .select(
+            "id, gradebook_column_id, is_missing, is_excused, is_droppable, score_override, score, released, score_override_note, incomplete_values, student_id"
+          )
+          .eq("class_id", classId)
+          .eq("gradebook_id", gradebook_id)
+          .eq("is_private", is_private)
+          .in("student_id", studentIds)
+          .gt("id", gcsCursor)
+          .order("id", { ascending: true })
+          .limit(GCS_PAGE_SIZE);
+        if (pageErr) {
+          scopedErr = pageErr;
+          break;
+        }
+        if (!pageRows || pageRows.length === 0) break;
+        scopedGcs.push(...(pageRows as ScopedGcsRow[]));
+        if (pageRows.length < GCS_PAGE_SIZE) break;
+        gcsCursor = pageRows[pageRows.length - 1]!.id;
+      }
       if (scopedErr) {
         Sentry.captureException(scopedErr, gbScope);
         continue;
       }
 
-      const groupedScoped: Map<string, NonNullable<typeof scopedGcs>> = new Map();
-      for (const r of scopedGcs ?? []) {
+      const groupedScoped: Map<string, ScopedGcsRow[]> = new Map();
+      for (const r of scopedGcs) {
         const arr = groupedScoped.get(r.student_id as string) ?? [];
         arr.push(r);
         groupedScoped.set(r.student_id as string, arr);

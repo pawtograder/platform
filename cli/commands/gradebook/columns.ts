@@ -4,6 +4,7 @@
  */
 
 import * as fs from "fs";
+import * as YAML from "yaml";
 import type { Argv } from "yargs";
 import { apiCall } from "@/cli/utils/api";
 import { CLIError, handleError, logger } from "@/cli/utils/logger";
@@ -12,11 +13,52 @@ import {
   addClassOption,
   addConfirmOption,
   addWaitOptions,
+  extractScenarioList,
+  parseCliOverrides,
   parseListArg,
+  parseYamlOrJsonFile,
+  printLineTrace,
+  type CliLineTraceEntry,
   readInlineOrFile,
   requireConfirmation,
   waitForRecalc
 } from "./helpers";
+
+function assertOptionalFiniteNumber(value: unknown, flagName: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new CLIError(`${flagName} must be a valid number`);
+  }
+  return value;
+}
+
+function assertOptionalNonNegativeInt(value: unknown, flagName: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new CLIError(`${flagName} must be a non-negative integer`);
+  }
+  return value;
+}
+
+function parseScaleInput(
+  inline: string | undefined,
+  filePath: string | undefined,
+  clear: boolean | undefined
+): unknown {
+  if (clear) {
+    if (inline !== undefined || filePath !== undefined) {
+      throw new CLIError("Cannot combine --clear-scale with --scale or --scale-file.");
+    }
+    return null;
+  }
+  const raw = readInlineOrFile(inline, filePath, "scale");
+  if (raw === undefined) return undefined;
+  try {
+    return filePath && !filePath.toLowerCase().endsWith(".json") ? YAML.parse(raw) : JSON.parse(raw);
+  } catch (e) {
+    throw new CLIError(`Invalid scale JSON/YAML: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
 
 export function buildColumnsCommands(yargs: Argv): Argv {
   return yargs
@@ -35,6 +77,10 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             .option("released", { describe: "Filter by released state (true|false)", type: "boolean" })
             .option("calculated", { describe: "Filter by calculated vs manual (true|false)", type: "boolean" })
             .option("instructor-only", { describe: "Filter by instructor-only state (true|false)", type: "boolean" })
+            .option("locked", { describe: "Filter by locked/closed state (true|false)", type: "boolean" })
+            .option("pinned", { describe: "Filter by pinned state (true|false)", type: "boolean" })
+            .option("scaled", { describe: "Filter by categorical scale presence (true|false)", type: "boolean" })
+            .option("optional", { describe: "Filter by optional_for_completeness (true|false)", type: "boolean" })
             .option("stats", {
               describe: "Include aggregate cell statistics per column",
               type: "boolean",
@@ -52,6 +98,10 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             released: args.released,
             calculated: args.calculated,
             instructor_only: args.instructorOnly,
+            locked: args.locked,
+            pinned: args.pinned,
+            scaled: args.scaled,
+            optional: args.optional,
             include_stats: Boolean(args.stats)
           });
           if (emitJson(args, data)) return;
@@ -140,7 +190,22 @@ export function buildColumnsCommands(yargs: Argv): Argv {
           logger.info(
             `Max score: ${col.max_score ?? "-"}  |  Released: ${col.released ? "Yes" : "No"}  |  Instructor-only: ${col.instructor_only ? "Yes" : "No"}`
           );
+          logger.info(
+            `Locked: ${col.is_locked ? "Yes" : "No"}  |  Closes at: ${col.closes_at ? String(col.closes_at) : "-"}  |  Pinned: ${col.pin_order != null ? `#${col.pin_order}` : "No"}  |  Optional for completeness: ${col.optional_for_completeness ? "Yes" : "No"}`
+          );
           if (data.is_final_grade_column) logger.info("Final grade column: Yes");
+          if (
+            col.scale &&
+            typeof col.scale === "object" &&
+            Array.isArray((col.scale as { entries?: unknown[] }).entries)
+          ) {
+            const entries = (
+              col.scale as { entries: Array<{ value: number; label: string; short_label?: string; tone: string }> }
+            ).entries;
+            logger.info(
+              `Scale: ${entries.map((e) => `${e.value}=${e.label}${e.short_label ? ` (${e.short_label})` : ""} [${e.tone}]`).join(", ")}`
+            );
+          }
           if (col.group_name) logger.info(`Group: ${col.group_name} (id=${col.group_id})`);
           if (col.topic_name) logger.info(`Topic attempt: ${col.topic_name} #${col.attempt_number}`);
           if (col.standing_for_topic_name) {
@@ -198,6 +263,26 @@ export function buildColumnsCommands(yargs: Argv): Argv {
                 type: "boolean",
                 default: false
               })
+              .option("scale", { describe: "Categorical scale JSON (GradebookColumnScaleV1)", type: "string" })
+              .option("scale-file", { describe: "Read categorical scale JSON or YAML from file", type: "string" })
+              .option("optional-for-completeness", {
+                describe: "Blank/missing cells never mark dependent columns incomplete",
+                type: "boolean",
+                default: false
+              })
+              .option("pin-order", {
+                describe: "Pin column in summary views (non-negative integer; lower appears first)",
+                type: "number"
+              })
+              .option("locked", {
+                describe: "Mark column closed/locked for grading policy math",
+                type: "boolean",
+                default: false
+              })
+              .option("closes-at", {
+                describe: "Scheduled close timestamp (ISO-8601); blank scores count as missing once reached",
+                type: "string"
+              })
               .option("group", { describe: "Assign to existing (or create new) column group name", type: "string" })
               .option("topic", { describe: "Assign as an attempt for topic ID or name", type: "string" })
               .option("attempt", { describe: "Topic attempt number (defaults to next available)", type: "number" })
@@ -210,6 +295,10 @@ export function buildColumnsCommands(yargs: Argv): Argv {
           if (args.released && args.instructorOnly) {
             throw new CLIError("Cannot combine --released with --instructor-only.");
           }
+          const maxScore = assertOptionalFiniteNumber(args.maxScore, "--max-score");
+          const pinOrder = assertOptionalNonNegativeInt(args.pinOrder, "--pin-order");
+          const sortOrder = assertOptionalNonNegativeInt(args.sortOrder, "--sort-order");
+          const attemptNumber = assertOptionalNonNegativeInt(args.attempt, "--attempt");
           const scoreExpr = readInlineOrFile(
             args.scoreExpression as string | undefined,
             args.scoreExpressionFile as string | undefined,
@@ -220,12 +309,13 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             args.renderExpressionFile as string | undefined,
             "render-expression"
           );
+          const scale = parseScaleInput(args.scale as string | undefined, args.scaleFile as string | undefined, false);
 
           const data = await apiCall("gradebook.columns.create", {
             class: args.class as string,
             name: args.name,
             slug: args.slug,
-            max_score: args.maxScore,
+            max_score: maxScore,
             description: args.description,
             score_expression: scoreExpr,
             render_expression: renderExpr,
@@ -233,10 +323,15 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             instructor_only: args.instructorOnly,
             show_max_score: args.showMaxScore,
             show_calculated_ranges: args.showCalculatedRanges,
+            ...(scale !== undefined ? { scale } : {}),
+            optional_for_completeness: args.optionalForCompleteness,
+            ...(pinOrder !== undefined ? { pin_order: pinOrder } : {}),
+            is_locked: args.locked,
+            ...(args.closesAt !== undefined ? { closes_at: args.closesAt } : {}),
             group: args.group,
             topic: args.topic,
-            attempt_number: args.attempt,
-            sort_order: args.sortOrder,
+            attempt_number: attemptNumber,
+            sort_order: sortOrder,
             dry_run: args.dryRun
           });
 
@@ -289,11 +384,47 @@ export function buildColumnsCommands(yargs: Argv): Argv {
               .option("instructor-only", { describe: "Set instructor-only flag", type: "boolean" })
               .option("show-max-score", { describe: "Show max score", type: "boolean" })
               .option("show-calculated-ranges", { describe: "Show calculated ranges", type: "boolean" })
+              .option("scale", { describe: "Categorical scale JSON (GradebookColumnScaleV1)", type: "string" })
+              .option("scale-file", { describe: "Read categorical scale JSON or YAML from file", type: "string" })
+              .option("clear-scale", {
+                describe: "Clear categorical scale (revert to numeric)",
+                type: "boolean",
+                default: false
+              })
+              .option("optional-for-completeness", {
+                describe: "Set optional_for_completeness flag (true|false)",
+                type: "boolean"
+              })
+              .option("pin-order", {
+                describe: "Pin column in summary views (non-negative integer)",
+                type: "number"
+              })
+              .option("unpin", {
+                describe: "Clear pin_order (unpin column)",
+                type: "boolean",
+                default: false
+              })
+              .option("locked", { describe: "Set closed/locked state (true|false)", type: "boolean" })
+              .option("closes-at", {
+                describe: "Set scheduled close timestamp (ISO-8601)",
+                type: "string"
+              })
+              .option("clear-closes-at", {
+                describe: "Clear scheduled closes_at timestamp",
+                type: "boolean",
+                default: false
+              })
               .option("dry-run", { describe: "Validate and show diff without saving", type: "boolean", default: false })
           )
         ),
       async (args) => {
         try {
+          if (args.unpin && args.pinOrder !== undefined) {
+            throw new CLIError("Cannot combine --unpin with --pin-order.");
+          }
+          if (args.clearClosesAt && args.closesAt !== undefined) {
+            throw new CLIError("Cannot combine --clear-closes-at with --closes-at.");
+          }
           const scoreExpr = args.clearScoreExpression
             ? null
             : readInlineOrFile(
@@ -308,6 +439,14 @@ export function buildColumnsCommands(yargs: Argv): Argv {
                 args.renderExpressionFile as string | undefined,
                 "render-expression"
               );
+          const scale = parseScaleInput(
+            args.scale as string | undefined,
+            args.scaleFile as string | undefined,
+            Boolean(args.clearScale)
+          );
+
+          const maxScore = assertOptionalFiniteNumber(args.maxScore, "--max-score");
+          const pinOrder = assertOptionalNonNegativeInt(args.pinOrder, "--pin-order");
 
           const payload: Record<string, unknown> = {
             class: args.class as string,
@@ -316,16 +455,33 @@ export function buildColumnsCommands(yargs: Argv): Argv {
           };
           if (args.name !== undefined) payload.name = args.name;
           if (args.description !== undefined) payload.description = args.description;
-          if (args.maxScore !== undefined) payload.max_score = args.maxScore;
+          if (maxScore !== undefined) payload.max_score = maxScore;
           if (scoreExpr !== undefined) payload.score_expression = scoreExpr;
           if (renderExpr !== undefined) payload.render_expression = renderExpr;
           if (args.instructorOnly !== undefined) payload.instructor_only = args.instructorOnly;
           if (args.showMaxScore !== undefined) payload.show_max_score = args.showMaxScore;
           if (args.showCalculatedRanges !== undefined) payload.show_calculated_ranges = args.showCalculatedRanges;
+          if (scale !== undefined) payload.scale = scale;
+          if (args.optionalForCompleteness !== undefined) {
+            payload.optional_for_completeness = args.optionalForCompleteness;
+          }
+          if (args.unpin) payload.pin_order = null;
+          else if (pinOrder !== undefined) payload.pin_order = pinOrder;
+          if (args.locked !== undefined) payload.is_locked = args.locked;
+          if (args.clearClosesAt) payload.closes_at = null;
+          else if (args.closesAt !== undefined) payload.closes_at = args.closesAt;
 
           const data = await apiCall("gradebook.columns.update", payload);
 
-          if (!args.dryRun && args.wait && data.updated && scoreExpr !== undefined) {
+          const changedRecord = (data.changes ?? {}) as Record<string, unknown>;
+          const triggersRecalc =
+            "score_expression" in changedRecord ||
+            "max_score" in changedRecord ||
+            "optional_for_completeness" in changedRecord ||
+            "instructor_only" in changedRecord ||
+            "is_locked" in changedRecord ||
+            "closes_at" in changedRecord;
+          if (!args.dryRun && args.wait && data.updated && triggersRecalc) {
             data.wait = await waitForRecalc(args.class as string, {
               timeoutSeconds: args.waitTimeout as number,
               quiet: Boolean(args.json)
@@ -501,6 +657,119 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             const changed = (data.changed ?? []) as Array<{ slug: string }>;
             logger.success(
               `Unreleased ${changed.length} column(s) (${(data.unchanged as unknown[]).length} already unreleased)`
+            );
+          }
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .command(
+      "lock <columns..>",
+      "Mark gradebook column(s) closed/locked (blank scores count as missing, not upcoming)",
+      (y) =>
+        addJsonOption(
+          addClassOption(y)
+            .positional("columns", {
+              describe: "Column ID(s), slug(s), or glob(s)",
+              type: "string",
+              array: true,
+              demandOption: true
+            })
+            .option("dry-run", { describe: "Preview lock changes without saving", type: "boolean", default: false })
+        ),
+      async (args) => {
+        try {
+          const cols = parseListArg(args.columns);
+          const data = await apiCall("gradebook.columns.set_locked", {
+            class: args.class as string,
+            columns: cols,
+            locked: true,
+            dry_run: Boolean(args.dryRun)
+          });
+          if (emitJson(args, data)) return;
+          const already = (data.already_in_state as unknown[])?.length ?? 0;
+          if (args.dryRun) {
+            const list = (data.would_update ?? []) as Array<{ slug: string }>;
+            logger.step(`Dry run: would lock ${list.length} column(s) (${already} already locked)`);
+            for (const c of list) logger.info(`- ${c.slug}`);
+          } else {
+            const list = (data.updated ?? []) as Array<{ slug: string }>;
+            logger.success(`Locked ${list.length} column(s) (${already} already locked)`);
+          }
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .command(
+      "unlock <columns..>",
+      "Clear manual lock on gradebook column(s) (blank scores count as upcoming unless closed by a past closes_at deadline)",
+      (y) =>
+        addJsonOption(
+          addClassOption(y)
+            .positional("columns", {
+              describe: "Column ID(s), slug(s), or glob(s)",
+              type: "string",
+              array: true,
+              demandOption: true
+            })
+            .option("dry-run", { describe: "Preview unlock changes without saving", type: "boolean", default: false })
+        ),
+      async (args) => {
+        try {
+          const cols = parseListArg(args.columns);
+          const data = await apiCall("gradebook.columns.set_locked", {
+            class: args.class as string,
+            columns: cols,
+            locked: false,
+            dry_run: Boolean(args.dryRun)
+          });
+          if (emitJson(args, data)) return;
+
+          type UnlockCol = { slug: string; closes_at?: string | null };
+          const nowMs = Date.now();
+          const isScheduledClosed = (c: UnlockCol): boolean => {
+            if (!c.closes_at) return false;
+            const ms = Date.parse(c.closes_at);
+            return Number.isFinite(ms) && ms <= nowMs;
+          };
+
+          const alreadyList = (data.already_in_state ?? []) as UnlockCol[];
+          const alreadyScheduledClosed = alreadyList.filter(isScheduledClosed);
+          const alreadyOpenCount = alreadyList.length - alreadyScheduledClosed.length;
+
+          const alreadyParts: string[] = [];
+          if (alreadyOpenCount > 0 || alreadyScheduledClosed.length === 0) {
+            alreadyParts.push(`${alreadyOpenCount} already open`);
+          }
+          if (alreadyScheduledClosed.length > 0) {
+            alreadyParts.push(
+              `${alreadyScheduledClosed.length} not manually locked (still closed by scheduled closes_at deadline)`
+            );
+          }
+          const alreadySummary = alreadyParts.join(", ");
+
+          const targetList = (args.dryRun ? (data.would_update ?? []) : (data.updated ?? [])) as UnlockCol[];
+          const unlockedScheduledClosed = targetList.filter(isScheduledClosed);
+
+          if (args.dryRun) {
+            logger.step(`Dry run: would clear manual lock on ${targetList.length} column(s) (${alreadySummary})`);
+            for (const c of targetList) logger.info(`- ${c.slug}`);
+          } else {
+            logger.success(`Cleared manual lock on ${targetList.length} column(s) (${alreadySummary})`);
+          }
+
+          if (alreadyScheduledClosed.length > 0) {
+            const detail = alreadyScheduledClosed.map((c) => `${c.slug} (closes_at=${c.closes_at})`).join(", ");
+            logger.warning(
+              `Not manually locked, but currently closed by scheduled closes_at deadline: ${detail}. Use \`pawtograder gradebook columns update <column> --clear-closes-at\` to remove an expired deadline.`
+            );
+          }
+          if (unlockedScheduledClosed.length > 0) {
+            const detail = unlockedScheduledClosed.map((c) => `${c.slug} (closes_at=${c.closes_at})`).join(", ");
+            logger.warning(
+              `${args.dryRun ? "Would remain" : "Still"} closed by scheduled closes_at deadline even without a manual lock: ${detail}. Use \`pawtograder gradebook columns update <column> --clear-closes-at\` to remove an expired deadline.`
             );
           }
         } catch (error) {
@@ -689,8 +958,8 @@ export function buildColumnsCommands(yargs: Argv): Argv {
       }
     )
     .command(
-      "validate-expression",
-      "Parse, validate dependencies/cycles, and optionally test an expression against students",
+      ["validate-expression", "test-expression"],
+      "Parse, validate dependencies/cycles, and test expressions with real students, synthetic overrides, cases, or traces (read-only)",
       (y) =>
         addJsonOption(
           addClassOption(y)
@@ -702,6 +971,45 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             .option("score-expression-file", { describe: "Read score expression from file", type: "string" })
             .option("render-expression", { describe: "Render expression to validate", type: "string" })
             .option("render-expression-file", { describe: "Read render expression from file", type: "string" })
+            .option("expression-prefix", {
+              describe: "Draft gradebook expression_prefix to test helper functions",
+              type: "string"
+            })
+            .option("expression-prefix-file", {
+              describe: "Read draft gradebook expression_prefix from file",
+              type: "string"
+            })
+            .option("scale", { describe: "Inline JSON GradebookColumnScaleV1 to validate and preview", type: "string" })
+            .option("scale-file", { describe: "Path to JSON/YAML scale file to validate and preview", type: "string" })
+            .option("score", {
+              describe: "Literal numeric score to test --render-expression or --scale directly",
+              type: "number"
+            })
+            .option("max-score", { describe: "Override max_score used by render expression preview", type: "number" })
+            .option("view", {
+              describe: "Evaluate using instructor (private) or student (public) cell view",
+              choices: ["private", "public"] as const,
+              default: "private"
+            })
+            .option("trace", {
+              describe: "Show line-by-line intermediate statement values during evaluation",
+              type: "boolean",
+              default: false
+            })
+            .option("override", {
+              describe:
+                "Synthetic/override cell value as <slug>=<val> (repeatable; supports numbers, missing, excused, null, override:<n>, not_droppable:<n>)",
+              type: "array"
+            })
+            .option("inputs-file", {
+              describe: "YAML/JSON file mapping column slugs to synthetic input values",
+              type: "string"
+            })
+            .option("cases", {
+              describe:
+                "YAML/JSON file of synthetic test cases ([{ name, inputs, assignments?, expect_score?, expect_rendered?, tolerance? }])",
+              type: "string"
+            })
             .option("student", {
               describe: "Evaluate against specific student(s) (email, SID, or UUID)",
               type: "array"
@@ -720,19 +1028,58 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             args.renderExpressionFile as string | undefined,
             "render-expression"
           );
+          const expressionPrefix = readInlineOrFile(
+            args.expressionPrefix as string | undefined,
+            args.expressionPrefixFile as string | undefined,
+            "expression-prefix"
+          );
+          const scale = parseScaleInput(args.scale as string | undefined, args.scaleFile as string | undefined, false);
+          const overrides = parseCliOverrides(args.override, args.inputsFile as string | undefined);
+          const cases = args.cases
+            ? extractScenarioList(parseYamlOrJsonFile(args.cases as string, "Cases"), args.cases as string, [
+                "cases",
+                "samples",
+                "tests"
+              ])
+            : undefined;
           const students = parseListArg(args.student);
 
-          const data = await apiCall("gradebook.columns.validate_expression", {
+          const literalScore = assertOptionalFiniteNumber(args.score, "--score");
+          const maxScore = assertOptionalFiniteNumber(args.maxScore, "--max-score");
+          const sampleNum = assertOptionalNonNegativeInt(args.sample, "--sample");
+
+          const payload: Record<string, unknown> = {
             class: args.class as string,
             column: args.column,
             score_expression: scoreExpr,
             render_expression: renderExpr,
+            ...(expressionPrefix !== undefined ? { expression_prefix: expressionPrefix } : {}),
+            ...(scale !== undefined ? { scale } : {}),
+            ...(literalScore !== undefined ? { score: literalScore } : {}),
+            ...(maxScore !== undefined ? { max_score: maxScore } : {}),
+            view: args.view,
+            trace: Boolean(args.trace),
+            ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
+            ...(cases ? { cases } : {}),
             students: students.length > 0 ? students : undefined,
-            sample: args.sample
-          });
+            sample: sampleNum
+          };
+
+          const data = await apiCall("gradebook.columns.validate_expression", payload);
+          const casesSummary = data.cases_summary as
+            | { total: number; passed: number; failed: number; all_passed: boolean }
+            | undefined;
+          const failedCases = Boolean(casesSummary && !casesSummary.all_passed);
+          const evals = (data.evaluations ?? []) as Array<Record<string, unknown>>;
+          const hasEvalError = evals.some((e) => e.error !== null && e.error !== undefined);
+          const renderPreview = data.render_preview as
+            | { score: number; rendered: string | null; scale_label: string | null; error?: string | null }
+            | undefined;
+          const hasRenderPreviewError = Boolean(renderPreview?.error);
+          const failed = !data.valid || failedCases || hasEvalError || hasRenderPreviewError;
+
           if (emitJson(args, data)) {
-            // Scripts check the exit status, so an invalid expression must fail in --json mode too.
-            if (!data.valid) process.exitCode = 1;
+            if (failed) process.exitCode = 1;
             return;
           }
 
@@ -747,6 +1094,7 @@ export function buildColumnsCommands(yargs: Argv): Argv {
           if (scoreRes.parseError) logger.error(`Score parse error: ${scoreRes.parseError}`);
           for (const err of (scoreRes.dependencyErrors ?? []) as string[]) logger.error(`Dependency error: ${err}`);
           if (renderRes.error) logger.error(`Render parse error: ${renderRes.error}`);
+          for (const err of (data.scale_errors ?? []) as string[]) logger.error(`Scale error: ${err}`);
 
           const matchedCols = (scoreRes.matchedColumnSlugs ?? []) as string[];
           if (matchedCols.length > 0)
@@ -756,22 +1104,75 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             logger.info(`Matched assignment dependencies (${matchedAssigns.length}): ${matchedAssigns.join(", ")}`);
           }
 
-          const evals = (data.evaluations ?? []) as Array<Record<string, unknown>>;
+          if (renderPreview) {
+            if (renderPreview.error) {
+              logger.error(`Render preview error for score=${renderPreview.score}: ${renderPreview.error}`);
+            } else {
+              logger.info(
+                `Render preview for score=${renderPreview.score}: rendered=${JSON.stringify(renderPreview.rendered)}${
+                  renderPreview.scale_label ? ` (scale: ${renderPreview.scale_label})` : ""
+                }`
+              );
+            }
+          }
+
           if (evals.length > 0) {
             printTable(
-              ["Student", "Email", "Score", "Rendered", "Missing Deps", "Error"],
+              ["Student", "Source", "Score", "Rendered", "Missing Deps", "Error"],
               evals.map((e) => [
-                truncate(e.name as string | null, 24),
-                e.email as string | null,
+                truncate((e.name as string | null) ?? (e.email as string | null) ?? String(e.student_id), 24),
+                (e.source as string | undefined) ?? "roster",
                 e.score as number | null,
                 (e.rendered as string | undefined) ?? null,
                 ((e.missing_columns as string[]) ?? []).join(", ") || null,
                 e.error as string | null
               ])
             );
+            for (const e of evals) {
+              const lines = e.line_results as CliLineTraceEntry[] | undefined;
+              if (lines && lines.length > 0) {
+                printLineTrace(`Trace for ${String(e.name ?? e.student_id)}:`, lines);
+              }
+            }
           }
 
-          if (!data.valid) process.exitCode = 1;
+          const caseResults = (data.cases ?? []) as Array<Record<string, unknown>>;
+          if (caseResults.length > 0) {
+            printTable(
+              ["Case", "Status", "Score", "Rendered", "Missing Deps", "Details"],
+              caseResults.map((c) => {
+                const failures = (c.failures ?? []) as Array<{ message: string }>;
+                const detail = c.error
+                  ? String(c.error)
+                  : failures.length > 0
+                    ? failures.map((f) => f.message).join("; ")
+                    : null;
+                return [
+                  truncate(String(c.name ?? ""), 28),
+                  c.passed ? "PASS" : "FAIL",
+                  c.score as number | null,
+                  (c.rendered as string | null) ?? null,
+                  ((c.missing_columns as string[]) ?? []).join(", ") || null,
+                  detail
+                ];
+              })
+            );
+            for (const c of caseResults) {
+              const lines = c.line_results as CliLineTraceEntry[] | undefined;
+              if (lines && lines.length > 0) {
+                printLineTrace(`Trace for case "${String(c.name)}":`, lines);
+              }
+            }
+            if (casesSummary) {
+              if (casesSummary.all_passed) {
+                logger.success(`All ${casesSummary.total} test case(s) passed.`);
+              } else {
+                logger.error(`${casesSummary.failed} of ${casesSummary.total} test case(s) failed.`);
+              }
+            }
+          }
+
+          if (failed) process.exitCode = 1;
         } catch (error) {
           handleError(error);
         }

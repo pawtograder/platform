@@ -5,6 +5,7 @@
 import {
   compileRenderExpression,
   evaluateScoreExpressionForStudent,
+  expressionUsesGradingPolicy,
   extractAndValidateDependencies,
   normalizeExpression,
   validateRenderExpression,
@@ -99,6 +100,87 @@ describe("gradebookExpressions", () => {
       expect(res.valid).toBe(true);
       expect(res.dependencies).toEqual({ gradebook_columns: [1] });
     });
+
+    it("#13: excludes unused prefix helpers (including grading_policy helpers) from dependencies and cycle checks", () => {
+      const policy = {
+        version: 1 as const,
+        bonus_projection_mode: "assume_available" as const,
+        modifiers: [],
+        tiers: [
+          {
+            grade: "A",
+            requirements: [
+              {
+                kind: "count_at_least" as const,
+                targets: ["hw-1"],
+                threshold: { op: ">=" as const, value: 90 },
+                min_count: 1
+              }
+            ]
+          }
+        ]
+      };
+      const prefix = ["course_grade() = grading_policy()", "indirect_grade() = course_grade()"].join("\n");
+
+      // Independent column `hw-1` (id=1) is referenced by the policy, but its expression `"10"`
+      // never calls `course_grade()`, so it must NOT get a policy dependency or a self-cycle.
+      const independent = extractAndValidateDependencies("10", 1, columns, assignments, prefix, {
+        gradingPolicy: policy
+      });
+      expect(independent.valid).toBe(true);
+      expect(independent.dependencies).toBeNull();
+      expect(independent.dependencyErrors).toEqual([]);
+      expect(expressionUsesGradingPolicy("10", prefix)).toBe(false);
+
+      // Even without a grading policy configured, an unrelated column must not fail due to an unused helper.
+      const independentNoPolicy = extractAndValidateDependencies("10", 1, columns, assignments, prefix, {
+        gradingPolicy: null
+      });
+      expect(independentNoPolicy.valid).toBe(true);
+      expect(independentNoPolicy.dependencies).toBeNull();
+
+      // A column that actually calls `course_grade()` (or calls it transitively via `indirect_grade()`)
+      // MUST retain the policy dependencies and report `expressionUsesGradingPolicy === true`.
+      const directCall = extractAndValidateDependencies("course_grade()", 5, columns, assignments, prefix, {
+        gradingPolicy: policy
+      });
+      expect(directCall.valid).toBe(true);
+      expect(directCall.dependencies).toEqual({ gradebook_columns: [1] });
+      expect(expressionUsesGradingPolicy("course_grade()", prefix)).toBe(true);
+
+      const transitiveCall = extractAndValidateDependencies("indirect_grade()", 5, columns, assignments, prefix, {
+        gradingPolicy: policy
+      });
+      expect(transitiveCall.valid).toBe(true);
+      expect(transitiveCall.dependencies).toEqual({ gradebook_columns: [1] });
+      expect(expressionUsesGradingPolicy("indirect_grade()", prefix)).toBe(true);
+
+      // Local parameter and assignment shadowing must prevent following shadowed prefix helpers.
+      const shadowedPrefix = `${prefix}\nsafe_fn(course_grade) = course_grade + 1`;
+      const paramShadowed = extractAndValidateDependencies("safe_fn(10)", 1, columns, assignments, shadowedPrefix, {
+        gradingPolicy: policy
+      });
+      expect(paramShadowed.valid).toBe(true);
+      expect(paramShadowed.dependencies).toBeNull();
+      expect(expressionUsesGradingPolicy("safe_fn(10)", shadowedPrefix)).toBe(false);
+
+      const localShadowedExpr = "course_grade = 5\ncourse_grade + 1";
+      const localShadowed = extractAndValidateDependencies(localShadowedExpr, 1, columns, assignments, prefix, {
+        gradingPolicy: policy
+      });
+      expect(localShadowed.valid).toBe(true);
+      expect(localShadowed.dependencies).toBeNull();
+      expect(expressionUsesGradingPolicy(localShadowedExpr, prefix)).toBe(false);
+
+      // Eager top-level prefix statements ARE evaluated for every expression and must be followed.
+      const eagerPrefix = "base_grade = grading_policy()";
+      expect(expressionUsesGradingPolicy("base_grade + 1", eagerPrefix)).toBe(true);
+      const eagerRes = extractAndValidateDependencies("base_grade + 1", 5, columns, assignments, eagerPrefix, {
+        gradingPolicy: policy
+      });
+      expect(eagerRes.valid).toBe(true);
+      expect(eagerRes.dependencies).toEqual({ gradebook_columns: [1] });
+    });
   });
 
   describe("validateRenderExpression and compileRenderExpression", () => {
@@ -190,8 +272,8 @@ describe("gradebookExpressions", () => {
       const res = evaluateScoreExpressionForStudent('mean(gradebook_columns("hw-*"))', studentCells);
       expect(res.error).toBeNull();
       expect(res.score).toBeCloseTo((100 * (80 + 90 + 0)) / 300, 5);
-      // Production reports every missing dependency, excused or not, in incomplete_values.
-      expect(res.missing_columns).toEqual(["hw-3", "hw-4"]);
+      // Excused cells (hw-4) are excluded from incomplete_values; only unexcused missing hw-3 is reported.
+      expect(res.missing_columns).toEqual(["hw-3"]);
     });
 
     it("supports drop_lowest and max across attempts with production eligibility", () => {
@@ -368,6 +450,221 @@ describe("gradebookExpressions", () => {
       const res = extractAndValidateDependencies('sum(gradebook_columns("hw-[12]*"))', -1, columns, assignments);
       expect(res.valid).toBe(true);
       expect(res.dependencies).toEqual({ gradebook_columns: [1, 2] });
+    });
+
+    it("extracts grading_policy() dependencies, validates modes, and rejects cycles", () => {
+      const policy = {
+        version: 1 as const,
+        bonus_projection_mode: "assume_available" as const,
+        modifiers: [],
+        tiers: [
+          {
+            grade: "A",
+            requirements: [
+              {
+                kind: "count_at_least" as const,
+                targets: ["hw-*"],
+                threshold: { op: ">=" as const, value: 90 },
+                min_count: 2
+              }
+            ]
+          }
+        ]
+      };
+      const ok = extractAndValidateDependencies('grading_policy("earned")', 999, columns, assignments, null, {
+        gradingPolicy: policy
+      });
+      expect(ok.valid).toBe(true);
+      expect(ok.dependencies?.gradebook_columns).toEqual([1, 2, 4]);
+
+      const badMode = extractAndValidateDependencies('grading_policy("bogus")', 999, columns, assignments, null, {
+        gradingPolicy: policy
+      });
+      expect(badMode.valid).toBe(false);
+      expect(badMode.dependencyErrors.join(" ")).toMatch(/grading_policy\(\) mode must be one of/);
+
+      // Self-cycle: hw-1 calling grading_policy() when policy references hw-*
+      const cyclic = extractAndValidateDependencies('grading_policy("earned")', 1, columns, assignments, null, {
+        gradingPolicy: policy
+      });
+      expect(cyclic.valid).toBe(false);
+      expect(cyclic.dependencyErrors.join(" ")).toMatch(/Cycle detected/i);
+    });
+  });
+
+  describe("closed-blank cells, predicate helpers, drop_lowest, and grading_policy_label", () => {
+    const nowMs = Date.parse("2027-03-19T12:00:00Z");
+    const classCells: StudentCellForEval[] = [
+      // Attended (closed)
+      {
+        column_id: 1,
+        column_slug: "class-1",
+        max_score: 1,
+        score: 1,
+        score_override: null,
+        is_missing: false,
+        is_excused: false,
+        is_droppable: true,
+        is_private: true,
+        closes_at: "2027-02-01T00:00:00Z"
+      },
+      // Scored 0 (closed)
+      {
+        column_id: 2,
+        column_slug: "class-2",
+        max_score: 1,
+        score: 0,
+        score_override: null,
+        is_missing: false,
+        is_excused: false,
+        is_droppable: true,
+        is_private: true,
+        closes_at: "2027-02-08T00:00:00Z"
+      },
+      // Closed blank -> missing (0)
+      {
+        column_id: 3,
+        column_slug: "class-3",
+        max_score: 1,
+        score: null,
+        score_override: null,
+        is_missing: false,
+        is_excused: false,
+        is_droppable: true,
+        is_private: true,
+        closes_at: "2027-03-01T00:00:00Z"
+      },
+      // Open blank -> upcoming
+      {
+        column_id: 4,
+        column_slug: "class-4",
+        max_score: 1,
+        score: null,
+        score_override: null,
+        is_missing: false,
+        is_excused: false,
+        is_droppable: true,
+        is_private: true,
+        closes_at: "2027-04-01T00:00:00Z"
+      },
+      // Excused (closed)
+      {
+        column_id: 5,
+        column_slug: "class-5",
+        max_score: 1,
+        score: null,
+        score_override: null,
+        is_missing: false,
+        is_excused: true,
+        is_droppable: true,
+        is_private: true,
+        closes_at: "2027-02-15T00:00:00Z"
+      }
+    ];
+
+    it("evaluates is_scored, is_missing, is_closed, is_open, is_excused accurately", () => {
+      const scored = evaluateScoreExpressionForStudent(
+        'countif(gradebook_columns("class-*"), is_scored)',
+        classCells,
+        null,
+        { nowMs }
+      );
+      expect(scored.error).toBeNull();
+      expect(scored.score).toBe(2); // class-1 (1) and class-2 (0)
+
+      const missing = evaluateScoreExpressionForStudent(
+        'countif(gradebook_columns("class-*"), is_missing)',
+        classCells,
+        null,
+        { nowMs }
+      );
+      expect(missing.score).toBe(1); // class-3 closed blank
+
+      const closed = evaluateScoreExpressionForStudent(
+        'countif(gradebook_columns("class-*"), is_closed)',
+        classCells,
+        null,
+        { nowMs }
+      );
+      expect(closed.score).toBe(4); // class-1, 2, 3, 5
+
+      const open = evaluateScoreExpressionForStudent(
+        'countif(gradebook_columns("class-*"), is_open)',
+        classCells,
+        null,
+        { nowMs }
+      );
+      expect(open.score).toBe(1); // class-4
+
+      const excused = evaluateScoreExpressionForStudent(
+        'countif(gradebook_columns("class-*"), is_excused)',
+        classCells,
+        null,
+        { nowMs }
+      );
+      expect(excused.score).toBe(1); // class-5
+    });
+
+    it("drop_lowest counts closed-blank cells as 0 (aligned with mean)", () => {
+      const quizCells: StudentCellForEval[] = [
+        {
+          column_id: 10,
+          column_slug: "q-1",
+          max_score: 100,
+          score: 80,
+          score_override: null,
+          is_missing: false,
+          is_excused: false,
+          is_droppable: true,
+          is_private: true,
+          is_locked: true
+        },
+        {
+          column_id: 11,
+          column_slug: "q-2",
+          max_score: 100,
+          score: 90,
+          score_override: null,
+          is_missing: false,
+          is_excused: false,
+          is_droppable: true,
+          is_private: true,
+          is_locked: true
+        },
+        {
+          column_id: 12,
+          column_slug: "q-3",
+          max_score: 100,
+          score: null,
+          score_override: null,
+          is_missing: false,
+          is_excused: false,
+          is_droppable: true,
+          is_private: true,
+          is_locked: true
+        }
+      ];
+      // q-3 is closed and blank -> counts as 0, so drop_lowest(..., 1) drops q-3 (0) and keeps [80, 90] -> mean 85.
+      const dropped = evaluateScoreExpressionForStudent('mean(drop_lowest(gradebook_columns("q-*"), 1))', quizCells);
+      expect(dropped.error).toBeNull();
+      expect(dropped.score).toBeCloseTo(85, 5);
+    });
+
+    it("renders grading_policy_label(score) for standard and custom ladders", () => {
+      const stdPolicy = {
+        version: 1 as const,
+        bonus_projection_mode: "assume_available" as const,
+        modifiers: [],
+        tiers: [
+          { grade: "A", requirements: [] },
+          { grade: "B+", requirements: [] }
+        ]
+      };
+      const render = compileRenderExpression("grading_policy_label(score)", null, stdPolicy);
+      expect(render({ score: 11, score_override: null, is_missing: false, max_score: 11 })).toBe("A");
+      expect(render({ score: 9, score_override: null, is_missing: false, max_score: 11 })).toBe("B+");
+      expect(render({ score: 0, score_override: null, is_missing: false, max_score: 11 })).toBe("F");
+      expect(render({ score: null, score_override: null, is_missing: false, max_score: 11 })).toBe("-");
     });
   });
 });

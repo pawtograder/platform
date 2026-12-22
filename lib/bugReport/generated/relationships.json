@@ -899,6 +899,17 @@
     ]
   },
   "github_orgs": { "kind": "table", "fks": [] },
+  "gradebook_column_close_queue": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "gradebook_column_close_queue_gradebook_column_id_fkey",
+        "columns": ["gradebook_column_id"],
+        "ref": "gradebook_columns"
+      },
+      { "name": "gradebook_column_close_queue_gradebook_id_fkey", "columns": ["gradebook_id"], "ref": "gradebooks" }
+    ]
+  },
   "gradebook_column_groups": {
     "kind": "table",
     "fks": [
@@ -906,6 +917,11 @@
         "name": "gradebook_column_groups_gradebook_class_fkey",
         "columns": ["gradebook_id", "class_id"],
         "ref": "gradebooks"
+      },
+      {
+        "name": "gradebook_column_groups_summary_column_fkey",
+        "columns": ["summary_column_id", "gradebook_id"],
+        "ref": "gradebook_columns"
       }
     ]
   },
@@ -944,6 +960,12 @@
         "ref": "gradebook_column_groups"
       },
       { "name": "gradebook_columns_topic_fkey", "columns": ["topic_id", "gradebook_id"], "ref": "gradebook_topics" }
+    ]
+  },
+  "gradebook_policy_binding_queue": {
+    "kind": "table",
+    "fks": [
+      { "name": "gradebook_policy_binding_queue_gradebook_id_fkey", "columns": ["gradebook_id"], "ref": "gradebooks" }
     ]
   },
   "gradebook_row_recalc_state": { "kind": "table", "fks": [] },

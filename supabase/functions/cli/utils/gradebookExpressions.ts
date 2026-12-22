@@ -18,15 +18,38 @@
  * and Deno both load it.
  */
 
-import { all, create, isDenseMatrix, type ConstantNode, type FunctionNode, type MathNode, type Matrix } from "mathjs";
+import {
+  all,
+  create,
+  isDenseMatrix,
+  type ConstantNode,
+  type FunctionAssignmentNode,
+  type FunctionNode,
+  type MathNode,
+  type Matrix,
+  type SymbolNode
+} from "mathjs";
 import { minimatch } from "minimatch";
 import {
   assignmentDependencyValues,
+  createScoreExpressionEvaluator,
   evaluateScoreExpressionForRow,
   gradebookColumnDependencyValue,
   type AssignmentReviewsByRoundRow,
+  type LineTraceEntry,
   type ResolvedDependencyValue
 } from "../../gradebook-column-recalculate/expression/rowEvaluation.ts";
+import { VALID_GRADING_POLICY_MODES } from "../../gradebook-column-recalculate/expression/commonMathFunctions.ts";
+import type { IncompleteValuesAdvice } from "../../gradebook-column-recalculate/expression/shared.ts";
+import {
+  collectGradingPolicyPatterns,
+  expandSlugPatterns,
+  policyNumericRankToGrade,
+  type GradebookGradingPolicyV1,
+  type GradingPolicyTopic
+} from "./gradebookPolicySolver.ts";
+
+export type { LineTraceEntry };
 
 const SECURITY_FUNCTIONS = ["import", "createUnit", "evaluate", "parse", "simplify", "derivative", "resolve"] as const;
 
@@ -55,6 +78,7 @@ const CHECK_BREAKPOINTS = [
 export interface ColumnDependencyCandidate {
   id: number;
   slug: string;
+  topic_id?: number | null;
   dependencies?: { gradebook_columns?: number[]; assignments?: number[] } | null;
 }
 
@@ -95,22 +119,47 @@ export interface StudentCellForEval {
   is_excused: boolean;
   is_droppable: boolean;
   is_private: boolean;
+  is_locked?: boolean;
+  closes_at?: string | null;
   instructor_only?: boolean;
+  optional_for_completeness?: boolean;
+  incomplete_values?: IncompleteValuesAdvice | null;
 }
 
 export interface ExpressionEvalResult {
   score: number | null;
   missing_columns: string[];
+  incomplete_values?: IncompleteValuesAdvice | null;
   error: string | null;
+  line_results?: LineTraceEntry[];
 }
 
 export interface StudentEvalOptions {
   class_id?: number;
   student_id?: string;
+  is_private?: boolean;
+  include_trace?: boolean;
+  /** Optional timestamp (ms) used to evaluate `closes_at` deadlines. Default: Date.now(). */
+  nowMs?: number;
+  /** Optional hook wired when evaluating expressions that call `grading_policy(...)`. */
+  evaluateGradingPolicy?: (mode: string) => number | undefined;
   /** Rows of `submissions_with_reviews_by_round_for_assignment` for this student. */
   assignmentRows?: AssignmentReviewsByRoundRow[];
   /** Assignments an `assignments("...*")` glob may expand to. */
   assignments?: AssignmentDependencyCandidate[];
+}
+
+export type TopicForDependencyExpansion =
+  | GradingPolicyTopic
+  | {
+      standing_rule: string | null;
+      standing_column_slug: string;
+      attempt_slugs: string[];
+    };
+
+export interface DependencyValidationOptions {
+  gradingPolicy?: GradebookGradingPolicyV1 | null;
+  topics?: readonly TopicForDependencyExpansion[];
 }
 
 /** Functions blocked in previews on top of the production guards (import, createUnit, reviver, resolve). */
@@ -120,7 +169,7 @@ function createBaseMath() {
   return create(all, {});
 }
 
-function createRenderMath() {
+function createRenderMath(gradingPolicy?: GradebookGradingPolicyV1 | null) {
   const math = createBaseMath();
   const safeParse = math.parse.bind(math);
   const imports: Record<string, (...args: never[]) => unknown> = {};
@@ -130,6 +179,11 @@ function createRenderMath() {
     const normalizedScore = 100 * (score / (max_score ?? 100));
     const letter = LETTER_BREAKPOINTS.find((b) => normalizedScore >= b.score);
     return letter ? letter.letter : "F";
+  }) as (...args: never[]) => unknown;
+
+  imports["grading_policy_label"] = ((score: number | undefined) => {
+    if (score === undefined || score === null) return "(N/A)";
+    return policyNumericRankToGrade(gradingPolicy, score);
   }) as (...args: never[]) => unknown;
 
   imports["customLabel"] = ((value: number | undefined, breakpoints: Matrix<unknown> | unknown[]) => {
@@ -176,10 +230,196 @@ export function normalizeExpression(expr: string | null | undefined): string | n
   return trimmed.length === 0 ? null : expr;
 }
 
+interface ParsedExpressionWithPrefix {
+  exprNode: MathNode;
+  helperDefs: Map<string, MathNode[]>;
+  eagerNodes: MathNode[];
+}
+
+function parseExpressionWithPrefix(
+  normalizedExpr: string,
+  expressionPrefix?: string | null
+): { parsed: ParsedExpressionWithPrefix; parseError: null } | { parsed: null; parseError: string } {
+  const math = createBaseMath();
+  const helperDefs = new Map<string, MathNode[]>();
+  const eagerNodes: MathNode[] = [];
+
+  const trimmedPrefix = (expressionPrefix ?? "").trim();
+  if (trimmedPrefix) {
+    let prefixNode: MathNode;
+    try {
+      prefixNode = math.parse(trimmedPrefix);
+    } catch (err) {
+      return {
+        parsed: null,
+        parseError: `Gradebook expression prefix error: ${err instanceof Error ? err.message : String(err)}`
+      };
+    }
+    const prefixAny = prefixNode as unknown as {
+      type?: string;
+      blocks?: Array<{ node: MathNode }>;
+    };
+    const topLevelNodes =
+      prefixAny.type === "BlockNode" && Array.isArray(prefixAny.blocks)
+        ? prefixAny.blocks.map((b) => b.node)
+        : [prefixNode];
+    for (const stmt of topLevelNodes) {
+      if (stmt.type === "FunctionAssignmentNode") {
+        const fnDef = stmt as FunctionAssignmentNode;
+        const list = helperDefs.get(fnDef.name) ?? [];
+        // Keep the full FunctionAssignmentNode so its parameter names shadow
+        // outer prefix helper names while traversing its body.
+        list.push(fnDef);
+        helperDefs.set(fnDef.name, list);
+      } else {
+        eagerNodes.push(stmt);
+      }
+    }
+  }
+
+  let exprNode: MathNode;
+  try {
+    exprNode = math.parse(normalizedExpr);
+  } catch (err) {
+    return {
+      parsed: null,
+      parseError: err instanceof Error ? err.message : String(err)
+    };
+  }
+
+  return { parsed: { exprNode, helperDefs, eagerNodes }, parseError: null };
+}
+
+/**
+ * Walk the AST of `parsed.exprNode`, all eager prefix statements, and ONLY the prefix
+ * helper definitions reachable (directly or transitively) from them, respecting local
+ * parameter and assignment shadowing (mirroring `lib/gradebookExpressionDependencies.ts`).
+ *
+ * `onFunctionCall` returns `true` when it handles a built-in function call itself (skipping
+ * helper-definition lookup and default argument traversal; it may invoke `walkChild` for any
+ * remaining arguments it wants walked).
+ */
+function walkReachableExpressionAst(
+  parsed: ParsedExpressionWithPrefix,
+  onFunctionCall: (
+    fnNode: FunctionNode,
+    functionName: string,
+    shadowed: ReadonlySet<string>,
+    walkChild: (child: MathNode, childShadowed: ReadonlySet<string>) => void
+  ) => boolean
+): void {
+  const { exprNode, helperDefs, eagerNodes } = parsed;
+  const visitedHelpers = new Set<string>();
+  const queue: MathNode[] = [exprNode, ...eagerNodes];
+
+  const walkNode = (node: MathNode, shadowed: ReadonlySet<string>): void => {
+    if (node.type === "FunctionAssignmentNode") {
+      const fnDef = node as FunctionAssignmentNode;
+      const nextShadowed = new Set(shadowed);
+      const rawParams = (fnDef as unknown as { params?: Array<string | { name?: string }> }).params ?? [];
+      for (const p of rawParams) {
+        const paramName = typeof p === "string" ? p : p?.name;
+        if (paramName) nextShadowed.add(paramName);
+      }
+      walkNode(fnDef.expr, nextShadowed);
+      return;
+    }
+    if (node.type === "BlockNode") {
+      const blocks = (node as unknown as { blocks?: Array<{ node: MathNode }> }).blocks ?? [];
+      const blockShadowed = new Set(shadowed);
+      for (const block of blocks) {
+        const stmt = block.node;
+        walkNode(stmt, blockShadowed);
+        if (stmt.type === "AssignmentNode") {
+          const obj = (stmt as unknown as { object?: MathNode }).object;
+          if (obj?.type === "SymbolNode") {
+            blockShadowed.add((obj as SymbolNode).name);
+          }
+        } else if (stmt.type === "FunctionAssignmentNode") {
+          blockShadowed.add((stmt as FunctionAssignmentNode).name);
+        }
+      }
+      return;
+    }
+    if (node.type === "AssignmentNode") {
+      const assign = node as unknown as { value?: MathNode; index?: MathNode };
+      if (assign.index) walkNode(assign.index, shadowed);
+      if (assign.value) walkNode(assign.value, shadowed);
+      return;
+    }
+    if (node.type === "FunctionNode") {
+      const fnNode = node as FunctionNode;
+      const functionName = fnNode.fn?.name;
+      if (typeof functionName === "string") {
+        if (onFunctionCall(fnNode, functionName, shadowed, walkNode)) {
+          return;
+        }
+        if (!shadowed.has(functionName) && helperDefs.has(functionName) && !visitedHelpers.has(functionName)) {
+          visitedHelpers.add(functionName);
+          queue.push(...helperDefs.get(functionName)!);
+        }
+      } else if (fnNode.fn) {
+        walkNode(fnNode.fn, shadowed);
+      }
+      for (const arg of fnNode.args) {
+        walkNode(arg, shadowed);
+      }
+      return;
+    }
+    // Also follow prefix helpers passed by value as callbacks (e.g. `countif(cols, passes)`),
+    // unless shadowed by a local parameter or assignment binding.
+    if (node.type === "SymbolNode") {
+      const symName = (node as SymbolNode).name;
+      if (!shadowed.has(symName) && helperDefs.has(symName) && !visitedHelpers.has(symName)) {
+        visitedHelpers.add(symName);
+        queue.push(...helperDefs.get(symName)!);
+      }
+      return;
+    }
+    (node as unknown as { forEach?: (cb: (child: MathNode) => void) => void }).forEach?.((child: MathNode) => {
+      walkNode(child, shadowed);
+    });
+  };
+
+  while (queue.length > 0) {
+    walkNode(queue.shift()!, new Set());
+  }
+}
+
+/**
+ * Return true iff `expr` invokes `grading_policy(...)` directly, through an eager statement
+ * in `expressionPrefix`, or transitively through a reachable prefix helper function.
+ */
+export function expressionUsesGradingPolicy(
+  expr: string | null | undefined,
+  expressionPrefix?: string | null
+): boolean {
+  const normalized = normalizeExpression(expr);
+  if (normalized === null) return false;
+  const parsedRes = parseExpressionWithPrefix(normalized, expressionPrefix);
+  if (parsedRes.parseError !== null) {
+    return /\bgrading_policy\s*\(/.test(normalized);
+  }
+  let usesPolicy = false;
+  walkReachableExpressionAst(parsedRes.parsed, (_fnNode, functionName, shadowed) => {
+    if (functionName === "grading_policy" && !shadowed.has("grading_policy")) {
+      usesPolicy = true;
+      return true;
+    }
+    return false;
+  });
+  return usesPolicy;
+}
+
 /**
  * Parse a score expression, resolve all `gradebook_columns("...")` and
  * `assignments("...")` glob dependencies against the class's current columns
  * and assignments, and detect dependency cycles.
+ *
+ * Only prefix helper functions actually invoked (directly or transitively) by the
+ * column's expression or eager prefix statements contribute dependencies, so an
+ * unused prefix helper referencing `grading_policy()` or `gradebook_columns(...)`
+ * does not create false dependencies or self-cycles on unrelated columns.
  *
  * Pass `currentColumnId = -1` when validating a brand-new column.
  */
@@ -188,7 +428,8 @@ export function extractAndValidateDependencies(
   currentColumnId: number,
   columns: ColumnDependencyCandidate[],
   assignments: AssignmentDependencyCandidate[],
-  expressionPrefix?: string | null
+  expressionPrefix?: string | null,
+  options?: DependencyValidationOptions
 ): DependencyValidationResult {
   const normalized = normalizeExpression(expr);
   if (normalized === null) {
@@ -202,16 +443,12 @@ export function extractAndValidateDependencies(
     };
   }
 
-  const math = createBaseMath();
-  const fullExpr = expressionPrefix?.trim() ? `${expressionPrefix}\n${normalized}` : normalized;
-  let exprNode: MathNode;
-  try {
-    exprNode = math.parse(fullExpr);
-  } catch (err) {
+  const parsedRes = parseExpressionWithPrefix(normalized, expressionPrefix);
+  if (parsedRes.parseError !== null) {
     return {
       valid: false,
       dependencies: null,
-      parseError: err instanceof Error ? err.message : String(err),
+      parseError: parsedRes.parseError,
       dependencyErrors: [],
       matchedColumnSlugs: [],
       matchedAssignmentSlugs: []
@@ -223,12 +460,59 @@ export function extractAndValidateDependencies(
   const matchedColSlugs = new Set<string>();
   const matchedAssignSlugs = new Set<string>();
   const dependencyErrors: string[] = [];
+  const columnBySlug = new Map(columns.map((c) => [c.slug, c]));
 
-  exprNode.traverse((node: MathNode) => {
-    if (node.type !== "FunctionNode") return;
-    const fnNode = node as FunctionNode;
-    const functionName = fnNode.fn?.name;
-    if (functionName !== "gradebook_columns" && functionName !== "assignments") return;
+  walkReachableExpressionAst(parsedRes.parsed, (fnNode, functionName, shadowed, walkChild) => {
+    if (functionName === "grading_policy" && !shadowed.has("grading_policy")) {
+      if (fnNode.args.length > 1) {
+        dependencyErrors.push("grading_policy() accepts at most one optional mode argument");
+        return true;
+      }
+      if (fnNode.args.length === 1) {
+        const arg0 = fnNode.args[0];
+        const modeVal: unknown = arg0?.type === "ConstantNode" ? (arg0 as ConstantNode).value : undefined;
+        if (typeof modeVal !== "string" || !(VALID_GRADING_POLICY_MODES as readonly string[]).includes(modeVal)) {
+          dependencyErrors.push(`grading_policy() mode must be one of: ${VALID_GRADING_POLICY_MODES.join(", ")}`);
+          return true;
+        }
+      }
+      const policy = options?.gradingPolicy;
+      if (!policy) {
+        dependencyErrors.push("grading_policy() requires a grading policy to be configured on this gradebook");
+        return true;
+      }
+      const patterns = collectGradingPolicyPatterns(policy);
+      const { slugs } = expandSlugPatterns(
+        patterns,
+        columns.map((c) => c.slug)
+      );
+      const matchedSet = new Set(slugs);
+      // Include attempt columns of any referenced best-of topic standing so recalculation runs them first.
+      for (const topic of options?.topics ?? []) {
+        if ("standing_column_slug" in topic) {
+          if (matchedSet.has(topic.standing_column_slug)) {
+            for (const aSlug of topic.attempt_slugs) matchedSet.add(aSlug);
+          }
+        } else if (topic.standing_column_id != null) {
+          const standing = columns.find((c) => c.id === topic.standing_column_id);
+          if (standing && matchedSet.has(standing.slug)) {
+            for (const col of columns as Array<ColumnDependencyCandidate & { topic_id?: number | null }>) {
+              if (col.topic_id === topic.id) matchedSet.add(col.slug);
+            }
+          }
+        }
+      }
+      for (const slug of matchedSet) {
+        const col = columnBySlug.get(slug);
+        if (!col) continue;
+        colDeps.add(col.id);
+        matchedColSlugs.add(col.slug);
+      }
+      return true;
+    }
+    if ((functionName !== "gradebook_columns" && functionName !== "assignments") || shadowed.has(functionName)) {
+      return false;
+    }
 
     // Dependencies are resolved statically from the first argument, so anything other than a
     // string literal (a variable, a computed string, a number) would record no dependency and
@@ -240,7 +524,7 @@ export function extractAndValidateDependencies(
       dependencyErrors.push(
         `${functionName}(${shown}) must name its dependency with a string literal slug or glob, e.g. ${functionName}("hw-*")`
       );
-      return;
+      return true;
     }
     const pattern = literal;
 
@@ -272,6 +556,12 @@ export function extractAndValidateDependencies(
         }
       }
     }
+    // Walk any remaining arguments (e.g. an optional review-round expression) so nested
+    // dependencies or helper references inside them are not missed.
+    for (const extraArg of fnNode.args.slice(1)) {
+      walkChild(extraArg, shadowed);
+    }
+    return true;
   });
 
   const columnById = new Map<number, ColumnDependencyCandidate>();
@@ -344,9 +634,10 @@ const MAX_RENDER_CACHE_ENTRIES = 2000;
  */
 export function compileRenderExpression(
   renderExpr: string | null | undefined,
-  expressionPrefix?: string | null
+  expressionPrefix?: string | null,
+  gradingPolicy?: GradebookGradingPolicyV1 | null
 ): (cell: RenderCellInput) => string {
-  const { parse } = createRenderMath();
+  const { parse } = createRenderMath(gradingPolicy);
   const body = normalizeExpression(renderExpr) ?? "round(score, 2)";
   const fullExpr = expressionPrefix?.trim() ? `${expressionPrefix}\n${body}` : body;
 
@@ -394,6 +685,166 @@ export function compileRenderExpression(
   };
 }
 
+export interface RenderEvalResult {
+  rendered: string;
+  error: string | null;
+}
+
+/**
+ * Compile a render expression once, returning both the rendered string and any
+ * runtime evaluation error (for simulation & testing workflows that must fail on
+ * render errors instead of silently printing an error placeholder).
+ */
+export function compileRenderExpressionWithResult(
+  renderExpr: string,
+  expressionPrefix?: string | null,
+  gradingPolicy?: GradebookGradingPolicyV1 | null
+): (cell: RenderCellInput) => RenderEvalResult {
+  const normalized = normalizeExpression(renderExpr);
+  if (normalized === null) {
+    return (cell) => ({
+      rendered:
+        cell.score_override !== null ? String(cell.score_override) : cell.score !== null ? String(cell.score) : "",
+      error: null
+    });
+  }
+
+  const { parse } = createRenderMath(gradingPolicy);
+  const fullExpr = expressionPrefix?.trim() ? `${expressionPrefix}\n${normalized}` : normalized;
+  let compiled: { evaluate: (scope: Record<string, unknown>) => unknown };
+  try {
+    compiled = parse(fullExpr).compile();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return () => ({ rendered: "Expression parse error", error: `Render parse error: ${msg}` });
+  }
+
+  const cache = new Map<string, RenderEvalResult>();
+  return (cell: RenderCellInput): RenderEvalResult => {
+    if (cell.is_missing) return { rendered: "Missing", error: null };
+    const effective = cell.score_override ?? cell.score;
+    if (effective === null || effective === undefined) return { rendered: "-", error: null };
+
+    const key = `${effective}|${cell.max_score ?? ""}`;
+    const cached = cache.get(key);
+    if (cached !== undefined) return cached;
+
+    try {
+      const ret = compiled.evaluate({
+        score: effective,
+        max_score: cell.max_score
+      });
+      let rendered: unknown = ret;
+      if (
+        ret &&
+        typeof ret === "object" &&
+        "entries" in ret &&
+        Array.isArray((ret as { entries: unknown[] }).entries)
+      ) {
+        const entries = (ret as { entries: unknown[] }).entries;
+        rendered = entries[entries.length - 1];
+      }
+      const str = rendered === null || rendered === undefined ? "" : String(rendered);
+      const out: RenderEvalResult = { rendered: str, error: null };
+      if (cache.size >= MAX_RENDER_CACHE_ENTRIES) {
+        cache.clear();
+      }
+      cache.set(key, out);
+      return out;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { rendered: "Expression evaluation error", error: `Render evaluation error: ${msg}` };
+    }
+  };
+}
+
+export interface CompiledStudentExpressionEvaluator {
+  evaluate: (cells: StudentCellForEval[], options?: StudentEvalOptions) => ExpressionEvalResult;
+}
+
+/**
+ * Compile a score expression once for reuse across many students or synthetic test cases.
+ */
+export function createStudentExpressionEvaluator(
+  expr: string,
+  columnSlugs: string[],
+  assignments: AssignmentDependencyCandidate[],
+  expressionPrefix?: string | null,
+  classId = 0
+): CompiledStudentExpressionEvaluator {
+  const normalized = normalizeExpression(expr);
+  if (normalized === null) {
+    return {
+      evaluate: () => ({ score: null, missing_columns: [], error: null })
+    };
+  }
+  const assignmentSlugById = new Map(assignments.map((a) => [a.id, a.slug]));
+  const compiled = createScoreExpressionEvaluator({
+    expression: normalized,
+    expressionPrefix,
+    class_id: classId,
+    columnsForExpansion: columnSlugs.map((slug) => ({ slug, class_id: classId })),
+    assignmentsForExpansion: assignments.map((a) => ({ slug: a.slug, class_id: classId })),
+    blockedFunctions: PREVIEW_BLOCKED_FUNCTIONS
+  });
+
+  return {
+    evaluate(cells: StudentCellForEval[], options: StudentEvalOptions = {}): ExpressionEvalResult {
+      const cid = options.class_id ?? classId;
+      const student_id = options.student_id ?? "preview-student";
+      const isPrivateCalc = options.is_private ?? true;
+
+      const nowMs = options.nowMs ?? Date.now();
+      const columnValues: ResolvedDependencyValue[] = cells.map((c) => ({
+        class_id: cid,
+        student_id,
+        key: c.column_slug,
+        is_private: c.is_private,
+        instructor_only: c.instructor_only ?? false,
+        value: gradebookColumnDependencyValue(
+          {
+            score: c.score,
+            score_override: c.score_override,
+            is_missing: c.is_missing,
+            is_excused: c.is_excused,
+            is_droppable: c.is_droppable,
+            is_private: c.is_private,
+            incomplete_values: c.incomplete_values ?? null
+          },
+          {
+            slug: c.column_slug,
+            max_score: c.max_score,
+            optional_for_completeness: c.optional_for_completeness ?? false,
+            is_locked: c.is_locked ?? false,
+            closes_at: c.closes_at ?? null
+          },
+          nowMs
+        )
+      }));
+      const assignmentValues = (options.assignmentRows ?? [])
+        .filter((r) => r.student_private_profile_id === student_id)
+        .flatMap((r) => assignmentDependencyValues({ ...r, class_id: cid }, assignmentSlugById.get(r.assignment_id)));
+
+      const res = compiled.evaluate({
+        student_id,
+        is_private_calculation: isPrivateCalc,
+        columnValues,
+        assignmentValues,
+        includeTrace: options.include_trace,
+        evaluateGradingPolicy: options.evaluateGradingPolicy
+      });
+      const missing = res.incomplete_values?.missing?.gradebook_columns ?? [];
+      return {
+        score: res.score,
+        missing_columns: Array.from(new Set(missing)).sort(),
+        ...(res.incomplete_values ? { incomplete_values: res.incomplete_values } : {}),
+        error: res.error,
+        ...(res.line_results ? { line_results: res.line_results } : {})
+      };
+    }
+  };
+}
+
 /**
  * Evaluate a score expression against one student's current cells for
  * `gradebook columns validate-expression` dry-run testing, using the
@@ -411,7 +862,9 @@ export function evaluateScoreExpressionForStudent(
   }
   const class_id = options.class_id ?? 0;
   const student_id = options.student_id ?? "preview-student";
+  const isPrivateCalc = options.is_private ?? true;
 
+  const nowMs = options.nowMs ?? Date.now();
   const columnValues: ResolvedDependencyValue[] = cells.map((c) => ({
     class_id,
     student_id,
@@ -425,9 +878,17 @@ export function evaluateScoreExpressionForStudent(
         is_missing: c.is_missing,
         is_excused: c.is_excused,
         is_droppable: c.is_droppable,
-        is_private: c.is_private
+        is_private: c.is_private,
+        incomplete_values: c.incomplete_values ?? null
       },
-      { slug: c.column_slug, max_score: c.max_score }
+      {
+        slug: c.column_slug,
+        max_score: c.max_score,
+        optional_for_completeness: c.optional_for_completeness ?? false,
+        is_locked: c.is_locked ?? false,
+        closes_at: c.closes_at ?? null
+      },
+      nowMs
     )
   }));
   const assignmentSlugById = new Map((options.assignments ?? []).map((a) => [a.id, a.slug]));
@@ -440,17 +901,21 @@ export function evaluateScoreExpressionForStudent(
     expressionPrefix,
     class_id,
     student_id,
-    is_private_calculation: true,
+    is_private_calculation: isPrivateCalc,
     columnValues,
     assignmentValues,
     columnsForExpansion: cells.map((c) => ({ slug: c.column_slug, class_id })),
     assignmentsForExpansion: (options.assignments ?? []).map((a) => ({ slug: a.slug, class_id })),
-    blockedFunctions: PREVIEW_BLOCKED_FUNCTIONS
+    blockedFunctions: PREVIEW_BLOCKED_FUNCTIONS,
+    includeTrace: options.include_trace,
+    evaluateGradingPolicy: options.evaluateGradingPolicy
   });
   const missing = res.incomplete_values?.missing?.gradebook_columns ?? [];
   return {
     score: res.score,
     missing_columns: Array.from(new Set(missing)).sort(),
-    error: res.error
+    ...(res.incomplete_values ? { incomplete_values: res.incomplete_values } : {}),
+    error: res.error,
+    ...(res.line_results ? { line_results: res.line_results } : {})
   };
 }

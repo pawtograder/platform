@@ -7,6 +7,8 @@ import {
   moveColumnInLayout,
   moveGroupInLayout,
   collapsedColumnFor,
+  summaryColumnOf,
+  withoutColumns,
   topicLayout,
   type LayoutColumn
 } from "@/lib/gradebookColumnGroups";
@@ -230,5 +232,46 @@ describe("topicLayout", () => {
     const last = (c: LayoutColumn[]) => c[c.length - 1];
     expect(collapsedColumnFor(grouped["topic:7"], last).id).toBe(5);
     expect(collapsedColumnFor(grouped["topic:8"], last).id).toBe(3);
+  });
+});
+
+describe("summary columns and pinned columns", () => {
+  const cols: LayoutColumn[] = [
+    { id: 1, sort_order: 0, slug: "walk-d1", name: "D1 walk", group_id: 7 },
+    { id: 2, sort_order: 1, slug: "walk-d2", name: "D2 walk", group_id: 7 },
+    { id: 3, sort_order: 2, slug: "walks-met", name: "Walks met", group_id: 7 },
+    { id: 4, sort_order: 3, slug: "standing", name: "Standing" }
+  ];
+  const last = (cs: LayoutColumn[]) => cs[cs.length - 1];
+  const entryFor = (summary_column_id: number | null, collapsed_mode: string | null) =>
+    databaseLayout(cols, [{ id: 7, name: "Walks", summary_column_id, collapsed_mode }])["group:7"];
+
+  test("databaseLayout carries the summary column and a normalized collapsed mode", () => {
+    expect(entryFor(3, "summary_column")).toMatchObject({ summaryColumnId: 3, collapsedMode: "summary_column" });
+    expect(entryFor(null, "bogus")).toMatchObject({ summaryColumnId: null, collapsedMode: "auto" });
+  });
+
+  test("collapsed, a group shows its summary column under auto or summary_column", () => {
+    const first = (cs: LayoutColumn[]) => cs[0];
+    expect(collapsedColumnFor(entryFor(3, "auto"), first).id).toBe(3);
+    expect(collapsedColumnFor(entryFor(3, "summary_column"), first).id).toBe(3);
+    expect(summaryColumnOf(entryFor(3, "counts"))).toBeUndefined();
+    expect(collapsedColumnFor(entryFor(3, "latest"), last).id).toBe(3);
+    expect(collapsedColumnFor(entryFor(3, "latest"), first).id).toBe(1);
+  });
+
+  test("a summary column outside the group, or none, falls back", () => {
+    const first = (cs: LayoutColumn[]) => cs[0];
+    expect(collapsedColumnFor(entryFor(4, "summary_column"), first).id).toBe(1);
+    expect(collapsedColumnFor(entryFor(null, "summary_column"), first).id).toBe(1);
+  });
+
+  test("withoutColumns drops pinned columns, empty units, and a removed summary", () => {
+    const grouped = databaseLayout(cols, [{ id: 7, name: "Walks", summary_column_id: 3, collapsed_mode: "auto" }]);
+    const rest = withoutColumns(grouped, new Set([3, 4]));
+    expect(Object.keys(rest)).toEqual(["group:7"]);
+    expect(rest["group:7"].columns.map((c) => c.id)).toEqual([1, 2]);
+    expect(rest["group:7"].summaryColumnId).toBeNull();
+    expect(withoutColumns(grouped, new Set())).toBe(grouped);
   });
 });
