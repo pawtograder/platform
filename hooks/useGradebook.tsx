@@ -1818,11 +1818,17 @@ export class GradebookController {
     if (error) {
       throw new Error(getUserFacingErrorMessage(error));
     }
-    await Promise.all([
-      this.gradebook_row.refetchByIds([this.gradebook_id]),
-      depUpdates.length > 0 ? this.gradebook_columns.refetchByIds(depUpdates.map((u) => u.id)) : Promise.resolve()
-    ]);
-    this.syncCellRenderersFromColumns(this.gradebook_columns.rows);
+    // The database transaction has already committed; keep post-commit refresh failures separate
+    // from save failures (e.g. if the controller closes while the RPC is in flight).
+    try {
+      await Promise.all([
+        this.gradebook_row.refetchByIds([this.gradebook_id]),
+        depUpdates.length > 0 ? this.gradebook_columns.refetchByIds(depUpdates.map((u) => u.id)) : Promise.resolve()
+      ]);
+      this.syncCellRenderersFromColumns(this.gradebook_columns.rows);
+    } catch {
+      // Server save succeeded; realtime or next load will resync local cache.
+    }
   }
 
   // Removed old subscription methods - use TableController directly

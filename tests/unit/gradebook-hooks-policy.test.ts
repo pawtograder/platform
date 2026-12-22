@@ -354,6 +354,11 @@ describe("GradebookController policy updates and renderer cache invalidation", (
     expect(mockTables.get("gradebooks")!.refetchByIds).not.toHaveBeenCalled();
     expect(mockTables.get("gradebook_columns")!.refetchByIds).not.toHaveBeenCalled();
 
+    // Post-commit refetch failure (e.g. controller closed in flight) must NOT report a save failure.
+    mockRpc.mockResolvedValueOnce({ data: null, error: null });
+    mockTables.get("gradebooks")!.refetchByIds.mockRejectedValueOnce(new Error("Controller closed"));
+    await expect(controller.updateGradingPolicy(policyV2)).resolves.toBeUndefined();
+
     controller.close();
   });
 });
