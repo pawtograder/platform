@@ -15850,14 +15850,7 @@ export type Database = {
       };
       get_self_review_status_for_assignment: {
         Args: { p_assignment_id: number };
-        Returns: {
-          completed_at: string;
-          due_date: string;
-          review_assignment_id: number;
-          status: string;
-          student_profile_id: string;
-          submission_id: number;
-        }[];
+        Returns: Json;
       };
       get_stuck_discord_membership_alerts: {
         Args: { p_hours?: number };

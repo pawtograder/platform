@@ -2,7 +2,7 @@
 
 import { useCourseController } from "@/hooks/useCourseController";
 import { createClient } from "@/utils/supabase/client";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 /**
  * Self-review status per student, from `get_self_review_status_for_assignment`. The labels match
@@ -21,14 +21,29 @@ export const SELF_REVIEW_STATUS_OPTIONS: readonly (SelfReviewStatus | typeof SEL
   SELF_REVIEW_NOT_ASSIGNED
 ];
 
-export type SelfReviewStatusRow = {
-  student_profile_id: string;
-  review_assignment_id: number;
-  submission_id: number;
-  due_date: string | null;
-  completed_at: string | null;
-  status: SelfReviewStatus;
-};
+const SELF_REVIEW_STATUSES: ReadonlySet<string> = new Set<SelfReviewStatus>([
+  "Completed",
+  "In Progress",
+  "Late",
+  "Pending"
+]);
+
+/**
+ * The RPC returns one jsonb object, `{ "<student private profile id>": "<status>" }`, so a roster
+ * over PostgREST's max_rows (1000) is never cut short. Unknown values are dropped.
+ */
+export function parseSelfReviewStatuses(data: unknown): Map<string, SelfReviewStatus> {
+  const byStudent = new Map<string, SelfReviewStatus>();
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return byStudent;
+  }
+  for (const [studentId, status] of Object.entries(data as Record<string, unknown>)) {
+    if (typeof status === "string" && SELF_REVIEW_STATUSES.has(status)) {
+      byStudent.set(studentId, status as SelfReviewStatus);
+    }
+  }
+  return byStudent;
+}
 
 export function selfReviewStatusColor(status: SelfReviewStatus): string {
   switch (status) {
@@ -44,20 +59,31 @@ export function selfReviewStatusColor(status: SelfReviewStatus): string {
 }
 
 /** The label a row shows and filters on: its status, or "Not assigned" when it has no self-review. */
-export function selfReviewStatusLabel(row: SelfReviewStatusRow | undefined): string {
-  return row?.status ?? SELF_REVIEW_NOT_ASSIGNED;
+export function selfReviewStatusLabel(status: SelfReviewStatus | undefined): string {
+  return status ?? SELF_REVIEW_NOT_ASSIGNED;
 }
+
+/** "Late" and "Pending" turn on the due date, which passes without any row changing. */
+const PERIODIC_REFRESH_MS = 60_000;
 
 /**
  * Loads self-review status for every student on an assignment, keyed by private profile id.
- * Refetches (debounced) when a review assignment or submission review in the class changes.
- * Does nothing while `enabled` is false, so a hidden column costs no query.
+ * Refetches (debounced) when a review assignment or submission review in the class changes, and
+ * every minute while the tab is visible so a passed due date turns Pending into Late. Does
+ * nothing while `enabled` is false, so a hidden column costs no query.
+ *
+ * `loaded` is true once a load succeeded. Until then `byStudent` is empty, and callers must not
+ * read a missing student as "Not assigned"; `error` is set when the last load failed and `retry`
+ * starts a new one.
  */
 export function useSelfReviewStatuses(assignmentId: number, enabled: boolean) {
   const { classRealTimeController } = useCourseController();
-  const [byStudent, setByStudent] = useState<Map<string, SelfReviewStatusRow>>(() => new Map());
+  const [byStudent, setByStudent] = useState<Map<string, SelfReviewStatus>>(() => new Map());
+  const [loadedFor, setLoadedFor] = useState<number | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const retry = useCallback(() => setAttempt((n) => n + 1), []);
 
   useEffect(() => {
     if (!enabled || !Number.isFinite(assignmentId)) {
@@ -77,7 +103,8 @@ export function useSelfReviewStatuses(assignmentId: number, enabled: boolean) {
         setError(rpcError.message);
       } else {
         setError(null);
-        setByStudent(new Map((data ?? []).map((row) => [row.student_profile_id, row as SelfReviewStatusRow])));
+        setByStudent(parseSelfReviewStatuses(data));
+        setLoadedFor(assignmentId);
       }
       setIsLoading(false);
     };
@@ -96,12 +123,21 @@ export function useSelfReviewStatuses(assignmentId: number, enabled: boolean) {
           classRealTimeController.subscribeToTable("submission_reviews", scheduleLoad)
         ]
       : [];
+    const interval = setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        scheduleLoad();
+      }
+    }, PERIODIC_REFRESH_MS);
     return () => {
       cancelled = true;
       if (timer) clearTimeout(timer);
+      clearInterval(interval);
       unsubscribers.forEach((unsubscribe) => unsubscribe());
     };
-  }, [assignmentId, enabled, classRealTimeController]);
+  }, [assignmentId, enabled, classRealTimeController, attempt]);
 
-  return { byStudent, isLoading, error };
+  const loaded = loadedFor === assignmentId;
+  return { byStudent: loaded ? byStudent : EMPTY, loaded, isLoading, error, retry };
 }
+
+const EMPTY: ReadonlyMap<string, SelfReviewStatus> = new Map();

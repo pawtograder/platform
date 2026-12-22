@@ -3058,14 +3058,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   get_rubric_check_application_stats: "none",
   get_rubric_report_cohort_members: "none",
   // Self-review status per student on one assignment; ids, dates and a status label (#1052).
-  get_self_review_status_for_assignment: {
-    "$[*].completed_at": "none",
-    "$[*].due_date": "none",
-    "$[*].review_assignment_id": "none",
-    "$[*].status": "none",
-    "$[*].student_profile_id": "none",
-    "$[*].submission_id": "none"
-  },
+  // { "<student private profile id>": "<self-review progress status>" }; ids and statuses only.
+  get_self_review_status_for_assignment: "none",
   // UNCERTAIN: detail: error or sync message; free_text assumes upstream errors can echo usernames or emails
   get_stuck_discord_membership_alerts: {
     "$[*].affected_users": "none",

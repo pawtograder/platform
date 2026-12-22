@@ -1,9 +1,10 @@
--- get_self_review_status_for_assignment (20261222132000_self_review_status_for_assignment.sql):
--- the per-student self-review status behind Assignment Home's "Self Review" column (#1052).
+-- 20261222132000_self_review_status_and_hand_grading.sql:
+--   get_self_review_status_for_assignment, the per-student self-review status behind Assignment
+--   Home's "Self Review" column (#1052).
 -- Run against a disposable, fully migrated Supabase database (never production), e.g.
 --   docker exec -i supabase_db_pawtograder-platform psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
---     < tests/sql/self-review-status-for-assignment.sql
--- Everything runs in one transaction and is rolled back. Prints "self-review-status-for-assignment:
+--     < tests/sql/self-review-status-and-hand-grading.sql
+-- Everything runs in one transaction and is rolled back. Prints "self-review-status-and-hand-grading:
 -- all checks passed" at the end; any failed check raises and stops the script.
 \set QUIET on
 SET client_min_messages = error;
@@ -40,12 +41,12 @@ CREATE FUNCTION pg_temp.p(p_n int) RETURNS uuid LANGUAGE sql IMMUTABLE AS $$
   SELECT ('00000000-0000-4000-8000-000001052' || lpad((200 + p_n)::text, 3, '0'))::uuid
 $$;
 
--- status for a student on an assignment, or 'absent' when the RPC returns no row for them.
+-- status for a student on an assignment, or 'absent' when the RPC has no entry for them.
 CREATE FUNCTION pg_temp.status_of(p_assignment bigint, p_student uuid) RETURNS text LANGUAGE sql AS $$
-  SELECT coalesce(
-    (SELECT r.status FROM public.get_self_review_status_for_assignment(p_assignment) r
-      WHERE r.student_profile_id = p_student),
-    'absent')
+  SELECT coalesce(public.get_self_review_status_for_assignment(p_assignment) ->> p_student::text, 'absent')
+$$;
+CREATE FUNCTION pg_temp.status_count(p_assignment bigint) RETURNS bigint LANGUAGE sql AS $$
+  SELECT count(*) FROM jsonb_object_keys(public.get_self_review_status_for_assignment(p_assignment))
 $$;
 
 GRANT EXECUTE ON FUNCTION pg_temp.ok(boolean, text) TO authenticated, anon;
@@ -54,6 +55,7 @@ GRANT EXECUTE ON FUNCTION pg_temp.as_user(uuid) TO authenticated, anon;
 GRANT EXECUTE ON FUNCTION pg_temp.u(int) TO authenticated, anon;
 GRANT EXECUTE ON FUNCTION pg_temp.p(int) TO authenticated, anon;
 GRANT EXECUTE ON FUNCTION pg_temp.status_of(bigint, uuid) TO authenticated, anon;
+GRANT EXECUTE ON FUNCTION pg_temp.status_count(bigint) TO authenticated, anon;
 
 -- ---------------------------------------------------------------------------------------------
 -- Fixtures. Class 991052: instructor 1, grader 2, students 3-7. Class 991053: instructor 8.
@@ -175,16 +177,15 @@ BEGIN
   PERFORM pg_temp.ok(pg_temp.status_of(991052, pg_temp.p(6)) = 'In Progress', 'started self-review reads In Progress');
   PERFORM pg_temp.ok(pg_temp.status_of(991052, pg_temp.p(7)) = 'absent',
     'a student with no self-review (only a grading review assignment) gets no row');
-  PERFORM pg_temp.ok((SELECT count(*) FROM public.get_self_review_status_for_assignment(991052)) = 4,
-    'one row per student with a self-review');
+  PERFORM pg_temp.ok(pg_temp.status_count(991052) = 4, 'one entry per student with a self-review');
   PERFORM pg_temp.ok(
-    (SELECT r.submission_id FROM public.get_self_review_status_for_assignment(991052) r
-      WHERE r.student_profile_id = pg_temp.p(5)) = 991055,
-    'the row points at the active submission');
+    (SELECT bool_and(jsonb_typeof(v) = 'string')
+       FROM jsonb_each(public.get_self_review_status_for_assignment(991052)) e(k, v)),
+    'each entry is only a status string: no ids, due dates or completion times');
   PERFORM pg_temp.ok(pg_temp.status_of(991053, pg_temp.p(3)) = 'Pending', 'group member 3 Pending before completion');
   PERFORM pg_temp.ok(pg_temp.status_of(991053, pg_temp.p(4)) = 'Pending', 'group member 4 Pending before completion');
-  PERFORM pg_temp.ok((SELECT count(*) FROM public.get_self_review_status_for_assignment(991054)) = 0,
-    'an assignment without a self-review rubric returns no rows');
+  PERFORM pg_temp.ok(public.get_self_review_status_for_assignment(991054) = '{}'::jsonb,
+    'an assignment without a self-review rubric returns an empty object');
 END $$;
 RESET ROLE;
 
@@ -196,8 +197,8 @@ DO $$
 BEGIN
   PERFORM pg_temp.ok((SELECT count(*) FROM public.review_assignments WHERE assignment_id = 991052) = 0,
     'precondition: a default grader cannot read the review_assignments rows directly');
-  PERFORM pg_temp.ok((SELECT count(*) FROM public.get_self_review_status_for_assignment(991052)) = 4,
-    'a grader reads every student''s self-review status');
+  PERFORM pg_temp.ok(pg_temp.status_count(991052) = 4,
+    'a grader reads every student''s self-review status (an intended maintainer decision)');
 END $$;
 RESET ROLE;
 
@@ -238,5 +239,23 @@ SELECT pg_temp.expect_state('SELECT * FROM public.get_self_review_status_for_ass
   'anon cannot execute the function');
 RESET ROLE;
 
-\echo 'self-review-status-for-assignment: all checks passed'
+-- ---------------------------------------------------------------------------------------------
+-- A roster larger than PostgREST's max_rows (1000) comes back whole: the RPC returns one value.
+-- ---------------------------------------------------------------------------------------------
+INSERT INTO public.profiles (id, class_id, is_private_profile, name)
+SELECT ('00000000-0000-4000-9000-' || lpad(n::text, 12, '0'))::uuid, 991052, true, 'Roster ' || n
+FROM generate_series(1, 1100) n;
+INSERT INTO public.review_assignments (assignee_profile_id, submission_id, submission_review_id, assignment_id,
+  rubric_id, class_id, due_date)
+SELECT ('00000000-0000-4000-9000-' || lpad(n::text, 12, '0'))::uuid, 991054, pg_temp.self_sr(991054), 991052,
+       a.self_review_rubric_id, 991052, now() + interval '1 day'
+FROM public.assignments a, generate_series(1, 1100) n
+WHERE a.id = 991052;
+
+SELECT pg_temp.as_user(pg_temp.u(1));
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.ok(pg_temp.status_count(991052) = 1104, 'all 1,104 statuses come back in one value');
+RESET ROLE;
+
+\echo 'self-review-status-and-hand-grading: all checks passed'
 ROLLBACK;

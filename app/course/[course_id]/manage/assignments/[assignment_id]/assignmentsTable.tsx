@@ -479,18 +479,24 @@ export default function AssignmentsTable({
   // self-review: enabled in its settings, or rows left from when it was enabled.
   const selfReviewSettings = useSelfReviewSettings();
   const assignmentHasSelfReviewRubric = assignment?.self_review_rubric_id != null;
-  const { byStudent: selfReviewByStudent } = useSelfReviewStatuses(
-    Number(assignment_id),
-    assignmentHasSelfReviewRubric && columnVisibility.self_review
-  );
+  const {
+    byStudent: selfReviewByStudent,
+    loaded: selfReviewLoaded,
+    error: selfReviewError,
+    retry: retrySelfReview
+  } = useSelfReviewStatuses(Number(assignment_id), assignmentHasSelfReviewRubric && columnVisibility.self_review);
   const hasSelfReview =
     assignmentHasSelfReviewRubric && (selfReviewSettings?.enabled === true || selfReviewByStudent.size > 0);
+  // Until the statuses load, a student missing from the map is unknown, not "Not assigned": the
+  // label is empty and the filter is off.
   const selfReviewLabelFor = useCallback(
     (row: ActiveSubmissionsWithGradesForAssignment) =>
-      selfReviewStatusLabel(
-        row.student_private_profile_id ? selfReviewByStudent.get(row.student_private_profile_id) : undefined
-      ),
-    [selfReviewByStudent]
+      selfReviewLoaded
+        ? selfReviewStatusLabel(
+            row.student_private_profile_id ? selfReviewByStudent.get(row.student_private_profile_id) : undefined
+          )
+        : "",
+    [selfReviewByStudent, selfReviewLoaded]
   );
 
   // Update column visibility when data loads
@@ -880,6 +886,15 @@ export default function AssignmentsTable({
               sortingFn: (rowA, rowB) =>
                 selfReviewLabelFor(rowA.original).localeCompare(selfReviewLabelFor(rowB.original)),
               cell: (props) => {
+                if (!selfReviewLoaded) {
+                  return selfReviewError ? (
+                    <Text color="fg.muted" title={`Could not load self-review status: ${selfReviewError}`}>
+                      Unavailable
+                    </Text>
+                  ) : (
+                    <Skeleton w="60px" h="1em" data-testid="self-review-status-loading" />
+                  );
+                }
                 const studentId = props.row.original.student_private_profile_id;
                 const status = studentId ? selfReviewByStudent.get(studentId) : undefined;
                 if (!status) {
@@ -890,12 +905,13 @@ export default function AssignmentsTable({
                   );
                 }
                 return (
-                  <Badge colorPalette={selfReviewStatusColor(status.status)} data-testid="self-review-status">
-                    {status.status}
+                  <Badge colorPalette={selfReviewStatusColor(status)} data-testid="self-review-status">
+                    {status}
                   </Badge>
                 );
               },
               filterFn: (row, id, filterValue) => {
+                if (!selfReviewLoaded) return true;
                 if (!filterValue || (Array.isArray(filterValue) && filterValue.length === 0)) return true;
                 const values = Array.isArray(filterValue) ? filterValue : [filterValue];
                 return values.includes(selfReviewLabelFor(row.original));
@@ -991,7 +1007,9 @@ export default function AssignmentsTable({
       hasCodeWalk,
       hasSelfReview,
       selfReviewByStudent,
-      selfReviewLabelFor
+      selfReviewLabelFor,
+      selfReviewLoaded,
+      selfReviewError
     ]
   );
 
@@ -1032,6 +1050,13 @@ export default function AssignmentsTable({
     };
   }, [supabase, assignment_id, classRealTimeController, providedTableController]);
 
+  // The table rows come from the table controller, but the autograder max scores and the
+  // self-review statuses load on their own; a change in either must re-run filters and sorting.
+  const tableDataRevision = useMemo(
+    () => ({ graderMaxScoreBySubmissionId, selfReviewByStudent, selfReviewLoaded }),
+    [graderMaxScoreBySubmissionId, selfReviewByStudent, selfReviewLoaded]
+  );
+
   const {
     getHeaderGroups,
     getRowModel,
@@ -1058,7 +1083,9 @@ export default function AssignmentsTable({
     enableRowSelection: (row) => row.original.activesubmissionid != null,
     rowSelection,
     onRowSelectionChange: setRowSelection,
-    dataRevision: graderMaxScoreBySubmissionId,
+    // A new revision makes TanStack recompute filtered and sorted rows when either async source
+    // changes without the table rows changing.
+    dataRevision: tableDataRevision,
     initialState: {
       columnFilters: [{ id: "assignment_id", value: assignment_id as string }],
       pagination: {
@@ -1600,8 +1627,19 @@ export default function AssignmentsTable({
                                   header.column.setFilterValue(values.length > 0 ? values : undefined);
                                 }}
                                 options={SELF_REVIEW_STATUS_OPTIONS.map((status) => ({ label: status, value: status }))}
-                                placeholder="Filter by self review..."
+                                isDisabled={!selfReviewLoaded}
+                                placeholder={selfReviewLoaded ? "Filter by self review..." : "Loading self reviews..."}
                               />
+                            )}
+                            {header.id === "self_review" && selfReviewError && (
+                              <HStack gap={1} mt={1} data-testid="self-review-status-error">
+                                <Text fontSize="xs" color="fg.error">
+                                  Could not load
+                                </Text>
+                                <Button size="2xs" variant="outline" onClick={retrySelfReview}>
+                                  Retry
+                                </Button>
+                              </HStack>
                             )}
                             {header.id === "released" && (
                               <Select
