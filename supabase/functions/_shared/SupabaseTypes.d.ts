@@ -15532,6 +15532,10 @@ export type Database = {
       generate_anon_name: { Args: never; Returns: string };
       get_all_class_metrics: { Args: never; Returns: Json };
       get_assessment_export_pepper: { Args: never; Returns: string };
+      get_assignment_ids_with_hand_grading: {
+        Args: { p_class_id: number };
+        Returns: number[];
+      };
       get_assignment_llm_metrics: { Args: never; Returns: Json };
       get_assignment_repo_setup_checks: {
         Args: { p_assignment_id: number };

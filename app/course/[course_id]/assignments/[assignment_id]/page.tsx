@@ -18,6 +18,7 @@ import { useCourse, useCourseController } from "@/hooks/useCourseController";
 import { assignmentHasNoAutograder, submissionExpectsAutograder } from "@/lib/assignmentAutograder";
 import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
 import { formatSubmissionTotalCell } from "@/lib/studentGradeLabels";
+import { useAssignmentHasHandGrading } from "@/hooks/useAssignmentIdsWithHandGrading";
 import { useFindTableControllerValue, useListTableControllerValues } from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
 import {
@@ -92,6 +93,7 @@ export default function AssignmentPage() {
   const { private_profile_id, isReadOnly } = useClassProfiles();
   const { role: enrollment } = useClassProfiles();
   const { assignment } = useAssignmentController();
+  const hasHandGrading = useAssignmentHasHandGrading(Number(course_id), Number(assignment_id));
   const repoHost = useRepoWebHost(assignment.git_provider);
   const { repositories: repositoriesController, assignmentGroupsWithMembers, course } = useCourseController();
   const autograderData = useRef<Database["public"]["Functions"]["get_submissions_limits"]["Returns"] | null>(null);
@@ -446,7 +448,7 @@ export default function AssignmentPage() {
                             !isReadOnly && (enrollment?.role === "instructor" || enrollment?.role === "grader"),
                           isActive: Boolean(submission.is_active),
                           isNotGraded: Boolean(submission.is_not_graded),
-                          assignment
+                          hasHandGrading
                         });
                         return (
                           <Link

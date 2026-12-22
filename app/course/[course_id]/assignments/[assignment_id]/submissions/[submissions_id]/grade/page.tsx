@@ -11,7 +11,8 @@ import { useClassProfiles, useIsGraderOrInstructor } from "@/hooks/useClassProfi
 import { useErrorPinMatches } from "@/hooks/useErrorPinMatches";
 import { gradeLedgerBreakdownFromReview, resolveHandGradingTarget } from "@/lib/rubric/perStudentGradingView";
 import { submissionHasGraderOutput } from "@/lib/submissionHasGraderOutput";
-import { assignmentHasManualGrading } from "@/lib/studentGradeLabels";
+import { hasRecordedAutograderScore } from "@/lib/studentGradeLabels";
+import { useAssignmentHasHandGrading } from "@/hooks/useAssignmentIdsWithHandGrading";
 
 import GradeLedgerHeader from "@/components/grade/GradeLedgerHeader";
 import AutograderSection from "@/components/grade/AutograderSection";
@@ -55,6 +56,10 @@ export default function GradePage() {
   const released = gradingReview?.released ?? false;
   const hasAutograder = submissionHasGraderOutput(graderResults);
   const hasHandGrading = (criteria?.length ?? 0) > 0;
+  // The rubric signal that drives "manual grading pending" on every student page, in every rubric
+  // mode including penalty-only (#1201). `criteria` above can be hidden from students by RLS.
+  const assignmentHasHandGrading = useAssignmentHasHandGrading(submission.class_id, submission.assignment_id);
+  const autoScoreRecorded = hasRecordedAutograderScore(graderResults, assignment);
 
   // Ledger numbers. The authoritative displayed grade comes from the review, and every breakdown
   // term is taken from the same stored score as the total (gradeLedgerBreakdownFromReview), so
@@ -76,10 +81,10 @@ export default function GradePage() {
     ? ledger
       ? ledger.auto
       : rawAutoEarned
-    : hasAutograder
+    : autoScoreRecorded
       ? (graderResults?.score ?? null)
       : null;
-  const autoMax = graderResults?.max_score ?? null;
+  const autoMax = autoScoreRecorded ? (graderResults?.max_score ?? null) : null;
   const tweak = ledger?.tweak ?? gradingReview?.tweak ?? 0;
   const individualTweak = ledger?.individualTweak ?? 0;
   const handContribution = released && ledger && hasHandGrading ? ledger.hand : null;
@@ -102,7 +107,7 @@ export default function GradePage() {
           individualTweak={individualTweak}
           hasAutograder={hasAutograder}
           hasHandGrading={hasHandGrading}
-          manualGradingPending={!released && assignmentHasManualGrading(assignment)}
+          manualGradingPending={!released && assignmentHasHandGrading === true}
         />
 
         {hasAutograder && (

@@ -2847,6 +2847,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   get_all_class_metrics: "none",
   // UNCERTAIN: Returns a vault secret (hashing pepper), not personal data; no 'secret' kind exists, so marked free_text so it is always redacted
   get_assessment_export_pepper: "free_text",
+  // Ids of assignments whose grading rubric has checks; no personal data.
+  get_assignment_ids_with_hand_grading: "none",
   get_assignment_llm_metrics: "none",
   // UNCERTAIN: grader_result_score: score-like name; grade or configuration?; grading_total_score: score-like name; grade or configuration?
   get_assignments_for_student_dashboard: {

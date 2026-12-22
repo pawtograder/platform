@@ -1,6 +1,7 @@
 -- 20261222132000_self_review_status_and_hand_grading.sql:
 --   get_self_review_status_for_assignment, the per-student self-review status behind Assignment
---   Home's "Self Review" column (#1052).
+--   Home's "Self Review" column (#1052), and get_assignment_ids_with_hand_grading, which decides
+--   where students see "manual grading pending" (#1201).
 -- Run against a disposable, fully migrated Supabase database (never production), e.g.
 --   docker exec -i supabase_db_pawtograder-platform psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
 --     < tests/sql/self-review-status-and-hand-grading.sql
@@ -255,6 +256,55 @@ WHERE a.id = 991052;
 SELECT pg_temp.as_user(pg_temp.u(1));
 SET LOCAL ROLE authenticated;
 SELECT pg_temp.ok(pg_temp.status_count(991052) = 1104, 'all 1,104 statuses come back in one value');
+RESET ROLE;
+
+-- ---------------------------------------------------------------------------------------------
+-- get_assignment_ids_with_hand_grading: a grading rubric with a criterion that has a check.
+-- ---------------------------------------------------------------------------------------------
+-- 991053 gets a penalty-only criterion with a check, on an assignment whose points are all
+-- autograder points: it still has hand grading. 991052 gets a criterion with no check: it does
+-- not. 991055 is unreleased with a deduct-from-total criterion: staff see it, students do not.
+INSERT INTO public.assignments (id, class_id, title, slug, due_date, release_date, group_config,
+  self_review_setting_id, total_points, autograder_points)
+VALUES (991055, 991052, 'Unreleased', 'srstatus-unreleased', now() + interval '9 days', now() + interval '3 days',
+  'individual', 991054, 100, 50);
+UPDATE public.assignments SET autograder_points = 100 WHERE id = 991053;
+
+INSERT INTO public.rubric_parts (id, class_id, rubric_id, name, ordinal, assignment_id)
+SELECT 991050 + (a.id - 991052), 991052, a.grading_rubric_id, 'Part', 0, a.id
+FROM public.assignments a WHERE a.id IN (991052, 991053, 991055);
+INSERT INTO public.rubric_criteria (id, class_id, rubric_id, rubric_part_id, assignment_id, name, ordinal,
+  total_points, is_additive, is_deduction_only)
+SELECT 991050 + (a.id - 991052), 991052, a.grading_rubric_id, 991050 + (a.id - 991052), a.id, 'Criterion', 0, 10,
+       false, a.id = 991053
+FROM public.assignments a WHERE a.id IN (991052, 991053, 991055);
+INSERT INTO public.rubric_checks (class_id, rubric_id, rubric_criteria_id, assignment_id, name, ordinal, points,
+  is_annotation, is_required)
+SELECT 991052, a.grading_rubric_id, 991050 + (a.id - 991052), a.id, 'Check', 0, 5, false, false
+FROM public.assignments a WHERE a.id IN (991053, 991055);
+
+SELECT pg_temp.as_user(pg_temp.u(3));
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.ok(public.get_assignment_ids_with_hand_grading(991052) = ARRAY[991053]::bigint[],
+  'a student sees hand grading on the released penalty-only assignment only');
+RESET ROLE;
+
+SELECT pg_temp.as_user(pg_temp.u(2));
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.ok(public.get_assignment_ids_with_hand_grading(991052) = ARRAY[991053, 991055]::bigint[],
+  'staff also see the unreleased assignment');
+RESET ROLE;
+
+SELECT pg_temp.as_user(pg_temp.u(8));
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.expect_state('SELECT public.get_assignment_ids_with_hand_grading(991052)', '42501',
+  'a member of another class is refused');
+RESET ROLE;
+
+DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"anon"}', true); END $$;
+SET LOCAL ROLE anon;
+SELECT pg_temp.expect_state('SELECT public.get_assignment_ids_with_hand_grading(991052)', '42501',
+  'anon cannot execute it');
 RESET ROLE;
 
 \echo 'self-review-status-and-hand-grading: all checks passed'

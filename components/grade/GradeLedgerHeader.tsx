@@ -25,8 +25,9 @@ export type GradeLedgerHeaderProps = {
   hasAutograder: boolean;
   hasHandGrading: boolean;
   /**
-   * The assignment has hand-grading points and the grade is not released: say manual grading is
-   * pending, and leave every rubric contribution out (#1201).
+   * The assignment has hand grading (a grading rubric with checks, in any rubric mode) and the
+   * grade is not released: say manual grading is pending, and leave every rubric contribution out
+   * (#1201).
    */
   manualGradingPending?: boolean;
 };

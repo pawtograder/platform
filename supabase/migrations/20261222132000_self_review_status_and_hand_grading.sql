@@ -1,4 +1,4 @@
--- A read-only RPC for #1052.
+-- Two read-only RPCs for #1052 and #1201.
 --
 -- ---------------------------------------------------------------------------------------------
 -- 1. get_self_review_status_for_assignment (#1052): self-review status per student for the
@@ -93,3 +93,55 @@ $$;
 
 revoke all on function public.get_self_review_status_for_assignment(bigint) from public, anon;
 grant execute on function public.get_self_review_status_for_assignment(bigint) to authenticated, service_role;
+
+-- ---------------------------------------------------------------------------------------------
+-- 2. get_assignment_ids_with_hand_grading (#1201): which assignments in a class have hand
+--    grading, so student pages can say "manual grading pending" until the grade is released.
+-- ---------------------------------------------------------------------------------------------
+-- An assignment has hand grading when its grading rubric (assignments.grading_rubric_id) has a
+-- criterion with at least one check: _submission_review_recompute_scores scores only criteria
+-- that have checks. This holds for every rubric mode, including penalty-only, whose criteria add
+-- no points but can lower the total at release. It does not depend on total_points versus
+-- autograder_points.
+--
+-- SECURITY DEFINER because students cannot always read the rubric: rubric_checks RLS hides checks
+-- until they are applied or released, and a private grading rubric hides its criteria. The
+-- function reveals only which assignment ids have hand grading. Students get released assignments
+-- only, the same set their dashboard lists. One bigint[] value, so max_rows cannot truncate it.
+
+create function public.get_assignment_ids_with_hand_grading(p_class_id bigint)
+returns bigint[]
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_is_staff boolean;
+  v_ids bigint[];
+begin
+  if p_class_id is null or not public.authorizeforclass(p_class_id) then
+    raise exception 'not authorized to read hand grading for this class'
+      using errcode = '42501';
+  end if;
+  v_is_staff := public.authorizeforclassgrader(p_class_id);
+
+  select coalesce(array_agg(a.id order by a.id), array[]::bigint[])
+    into v_ids
+    from public.assignments a
+   where a.class_id = p_class_id
+     and a.grading_rubric_id is not null
+     and (v_is_staff or a.release_date is null or a.release_date <= now())
+     and exists (
+       select 1
+         from public.rubric_criteria c
+         join public.rubric_checks ch on ch.rubric_criteria_id = c.id
+        where c.rubric_id = a.grading_rubric_id
+     );
+
+  return v_ids;
+end;
+$$;
+
+revoke all on function public.get_assignment_ids_with_hand_grading(bigint) from public, anon;
+grant execute on function public.get_assignment_ids_with_hand_grading(bigint) to authenticated, service_role;

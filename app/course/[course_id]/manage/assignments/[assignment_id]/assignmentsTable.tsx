@@ -43,6 +43,7 @@ import {
 } from "@/lib/codeWalkExportStatus";
 import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
 import { isGradingTotalProvisional } from "@/lib/studentGradeLabels";
+import { useAssignmentHasHandGrading } from "@/hooks/useAssignmentIdsWithHandGrading";
 import TableController from "@/lib/TableController";
 import { PopConfirm } from "@/components/ui/popconfirm";
 import { useTimeZone } from "@/lib/TimeZoneProvider";
@@ -306,10 +307,11 @@ function TotalScoreCellUnknownStudent({
 }) {
   const isObfuscated = useObfuscatedGradesMode();
   const { assignment } = useAssignmentController();
+  const hasHandGrading = useAssignmentHasHandGrading(assignment.class_id, assignment.id);
   const individualScores = row.original.individual_scores as IndividualScores | null | undefined;
   const hasIndividual = individualScores && Object.keys(individualScores).length > 0;
   const displayScore = getDisplayedTotalScore(row.original);
-  const provisional = displayScore != null && isGradingTotalProvisional(row.original, assignment);
+  const provisional = displayScore != null && isGradingTotalProvisional(row.original, hasHandGrading);
   if (isObfuscated) {
     return <Skeleton w="50px" h="1em" />;
   }
@@ -360,9 +362,12 @@ function TotalScoreCellWithStudent({
 
   const displayScore = getDisplayedTotalScore(row.original);
   const { assignment } = useAssignmentController();
+  const hasHandGrading = useAssignmentHasHandGrading(assignment.class_id, assignment.id);
   // Hidden with the score itself in obfuscated mode, so it doesn't reveal who has a grade.
   const provisional =
-    displayScore != null && isGradingTotalProvisional(row.original, assignment) && (!isObfuscated || canShowGradeFor);
+    displayScore != null &&
+    isGradingTotalProvisional(row.original, hasHandGrading) &&
+    (!isObfuscated || canShowGradeFor);
 
   const tooltipContent =
     individualScores && individualScores[studentId] !== undefined

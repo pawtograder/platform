@@ -1,10 +1,10 @@
 import {
   type LatestSubmissionLabelInput,
   MANUAL_GRADING_PENDING,
-  assignmentHasManualGrading,
   formatLatestSubmissionLabel,
   formatPointsMaximum,
   formatSubmissionTotalCell,
+  hasRecordedAutograderScore,
   isGradingTotalProvisional,
   shouldShowGradingTotal
 } from "@/lib/studentGradeLabels";
@@ -191,17 +191,32 @@ describe("formatPointsMaximum", () => {
 
 /**
  * #1201: until the grading review is released, no rubric contribution reaches a student's total,
- * whatever the rubric mode. The stored totals below are what _submission_review_recompute_scores
- * keeps on the review for a 100-point assignment: a 50-point rubric criterion, plus an autograder
- * worth 50 (scoring 25) when there is one. Before grading, a deduct-from-total criterion counts at
- * full credit, an additive one at 0 and a penalty-only one at 0; the grader then deducts 25, awards
- * 25, or applies a 10-point penalty.
+ * whatever the rubric mode, and every assignment with hand grading (a grading rubric with checks,
+ * from get_assignment_ids_with_hand_grading) says "manual grading pending". The stored totals are
+ * what _submission_review_recompute_scores keeps on the review. Before grading, a
+ * deduct-from-total criterion counts at full credit, an additive one at 0 and a penalty-only one
+ * at 0; the grader then deducts 25, awards 25, or applies a 10-point penalty.
+ *
+ * The point splits differ per mode on purpose. Penalty-only criteria add no points, so a
+ * penalty-only assignment's autograder is worth all of total_points: no points are left for hand
+ * grading, and a points-based rule showed no note there.
  */
 type RubricMode = "deduct-from-total" | "additive" | "penalty-only";
 const MODES: RubricMode[] = ["deduct-from-total", "additive", "penalty-only"];
 
-function storedTotals(mode: RubricMode, withAutograder: boolean): { beforeGrading: number; graded: number } {
-  const auto = withAutograder ? 25 : 0;
+type Setup = { totalPoints: number; autoScore: number | null; autoMax: number | null };
+
+function setupFor(mode: RubricMode, withAutograder: boolean): Setup {
+  if (!withAutograder) {
+    return { totalPoints: mode === "penalty-only" ? 0 : 50, autoScore: null, autoMax: null };
+  }
+  return mode === "penalty-only"
+    ? { totalPoints: 100, autoScore: 60, autoMax: 100 }
+    : { totalPoints: 100, autoScore: 25, autoMax: 50 };
+}
+
+function storedTotals(mode: RubricMode, setup: Setup): { beforeGrading: number; graded: number } {
+  const auto = setup.autoScore ?? 0;
   switch (mode) {
     case "deduct-from-total":
       return { beforeGrading: auto + 50, graded: auto + 25 };
@@ -212,26 +227,24 @@ function storedTotals(mode: RubricMode, withAutograder: boolean): { beforeGradin
   }
 }
 
-function assignmentFor(withAutograder: boolean) {
-  return withAutograder
-    ? { total_points: 100, autograder_points: 50, has_autograder: true }
-    : { total_points: 100, autograder_points: null, has_autograder: false };
-}
-
 describe.each(MODES)("rubric mode %s", (mode) => {
   describe.each([true, false])("with autograder: %s", (withAutograder) => {
-    const totals = storedTotals(mode, withAutograder);
-    const assignment = assignmentFor(withAutograder);
+    const setup = setupFor(mode, withAutograder);
+    const totals = storedTotals(mode, setup);
+    const autograder = withAutograder ? { has_autograder: true } : { has_autograder: false, repo_mode: "none" };
+    const autoLabel = `${setup.autoScore}/${setup.autoMax}`;
 
     // The dashboard RPC returns grading_total_score only for a released review, so this input
     // mirrors what a student's assignment list receives.
     function dashboardRow(released: boolean, stored: number): LatestSubmissionLabelInput {
       return row({
-        ...assignment,
+        ...autograder,
+        total_points: setup.totalPoints,
+        has_hand_grading: true,
         grading_total_score: released ? stored : null,
         grader_result_id: withAutograder ? 7 : null,
-        grader_result_score: withAutograder ? 25 : null,
-        grader_result_max_score: withAutograder ? 50 : null
+        grader_result_score: setup.autoScore,
+        grader_result_max_score: setup.autoMax
       });
     }
 
@@ -240,12 +253,14 @@ describe.each(MODES)("rubric mode %s", (mode) => {
       ["after grading", totals.graded]
     ])("assignment list, unreleased %s: autograder only, manual grading pending", (_stage, stored) => {
       expect(formatLatestSubmissionLabel(dashboardRow(false, stored))).toBe(
-        withAutograder ? "#1 (25/50 autograder, manual grading pending)" : "#1 (Manual grading pending)"
+        withAutograder ? `#1 (${autoLabel} autograder, manual grading pending)` : "#1 (Manual grading pending)"
       );
     });
 
     it("assignment list, released: the real total", () => {
-      expect(formatLatestSubmissionLabel(dashboardRow(true, totals.graded))).toBe(`#1 (${totals.graded}/100)`);
+      expect(formatLatestSubmissionLabel(dashboardRow(true, totals.graded))).toBe(
+        `#1 (${totals.graded}/${setup.totalPoints})`
+      );
     });
 
     it("assignment page, student, unreleased: never the live total, even for a completed review", () => {
@@ -258,11 +273,11 @@ describe.each(MODES)("rubric mode %s", (mode) => {
             formatSubmissionTotalCell({
               review,
               displayedTotal: stored,
-              totalPoints: 100,
+              totalPoints: setup.totalPoints,
               viewerIsStaff: false,
               isActive: true,
               isNotGraded: false,
-              assignment
+              hasHandGrading: true
             })
           ).toBe(MANUAL_GRADING_PENDING);
         }
@@ -274,78 +289,62 @@ describe.each(MODES)("rubric mode %s", (mode) => {
         formatSubmissionTotalCell({
           review: { released: true, completed_at: "2026-12-20T10:00:00Z" },
           displayedTotal: totals.graded,
-          totalPoints: 100,
+          totalPoints: setup.totalPoints,
           viewerIsStaff: false,
           isActive: true,
           isNotGraded: false,
-          assignment
+          hasHandGrading: true
         })
-      ).toBe(`${totals.graded}/100`);
+      ).toBe(`${totals.graded}/${setup.totalPoints}`);
     });
 
     it("staff: a completed, unreleased total is marked provisional; a released one is not", () => {
       const base = {
         displayedTotal: totals.graded,
-        totalPoints: 100,
+        totalPoints: setup.totalPoints,
         viewerIsStaff: true,
         isActive: true,
         isNotGraded: false,
-        assignment
+        hasHandGrading: true
       };
       expect(
         formatSubmissionTotalCell({ ...base, review: { released: false, completed_at: "2026-12-20T10:00:00Z" } })
-      ).toBe(`${totals.graded}/100 (provisional)`);
+      ).toBe(`${totals.graded}/${setup.totalPoints} (provisional)`);
       expect(formatSubmissionTotalCell({ ...base, review: { released: true, completed_at: null } })).toBe(
-        `${totals.graded}/100`
+        `${totals.graded}/${setup.totalPoints}`
       );
-      expect(isGradingTotalProvisional({ released: false }, assignment)).toBe(true);
-      expect(isGradingTotalProvisional({ released: true }, assignment)).toBe(false);
+      expect(isGradingTotalProvisional({ released: false }, true)).toBe(true);
+      expect(isGradingTotalProvisional({ released: true }, true)).toBe(false);
     });
   });
 });
 
 describe("penalty-only after release", () => {
   it("may show less than the autograder score, as the maintainer chose", () => {
-    // Autograder 25/50; a released 10-point penalty.
+    // Autograder 60/100; a released 10-point penalty.
     expect(
       formatLatestSubmissionLabel(
         row({
           total_points: 100,
-          autograder_points: 50,
-          grading_total_score: 15,
-          grader_result_score: 25,
-          grader_result_max_score: 50
+          has_hand_grading: true,
+          grading_total_score: 50,
+          grader_result_score: 60,
+          grader_result_max_score: 100
         })
       )
-    ).toBe("#1 (15/100)");
+    ).toBe("#1 (50/100)");
   });
 });
 
-describe("assignmentHasManualGrading", () => {
-  it("is true when total_points exceeds autograder_points", () => {
-    expect(assignmentHasManualGrading({ total_points: 100, autograder_points: 50 })).toBe(true);
-  });
-
-  it("counts every point as hand grading when there is no autograder", () => {
-    expect(assignmentHasManualGrading({ total_points: 20, autograder_points: null, has_autograder: false })).toBe(true);
-  });
-
-  it("is false when the split is unknown", () => {
-    expect(assignmentHasManualGrading({ total_points: 100 })).toBe(false);
-    expect(assignmentHasManualGrading({ total_points: 100, autograder_points: null, has_autograder: true })).toBe(
-      false
-    );
-    expect(assignmentHasManualGrading({ total_points: null, autograder_points: 0 })).toBe(false);
-    expect(assignmentHasManualGrading(null)).toBe(false);
-  });
-
-  it("leaves an autograder-only assignment with the plain labels and no provisional mark", () => {
-    const assignment = { total_points: 50, autograder_points: 50, has_autograder: true };
-    expect(assignmentHasManualGrading(assignment)).toBe(false);
+describe("an assignment without hand grading", () => {
+  it("keeps the plain labels and gets no provisional mark", () => {
     expect(
-      formatLatestSubmissionLabel(row({ ...assignment, grader_result_score: 25, grader_result_max_score: 50 }))
+      formatLatestSubmissionLabel(
+        row({ total_points: 50, has_hand_grading: false, grader_result_score: 25, grader_result_max_score: 50 })
+      )
     ).toBe("#1 (25/50)");
-    expect(isGradingTotalProvisional({ released: false }, assignment)).toBe(false);
+    expect(formatLatestSubmissionLabel(row({ has_hand_grading: false }))).toBe("#1 (Pending)");
+    expect(isGradingTotalProvisional({ released: false }, false)).toBe(false);
     expect(
       formatSubmissionTotalCell({
         review: null,
@@ -354,9 +353,82 @@ describe("assignmentHasManualGrading", () => {
         viewerIsStaff: false,
         isActive: true,
         isNotGraded: false,
-        assignment
+        hasHandGrading: false
       })
     ).toBe("Pending");
+    expect(
+      formatSubmissionTotalCell({
+        review: { released: false, completed_at: "2026-12-20T10:00:00Z" },
+        displayedTotal: 40,
+        totalPoints: 50,
+        viewerIsStaff: true,
+        isActive: true,
+        isNotGraded: false,
+        hasHandGrading: false
+      })
+    ).toBe("40/50");
+  });
+
+  it("adds no note while hand grading is still loading", () => {
+    expect(formatLatestSubmissionLabel(row({ grader_result_score: 25, grader_result_max_score: 50 }))).toBe(
+      "#1 (25/50)"
+    );
+    expect(isGradingTotalProvisional({ released: false }, undefined)).toBe(false);
+  });
+});
+
+describe("hasRecordedAutograderScore", () => {
+  const autograded = { has_autograder: true };
+
+  it("counts a score-only row with no tests or output", () => {
+    expect(hasRecordedAutograderScore({ id: 1, score: 25, max_score: 50 }, autograded)).toBe(true);
+    expect(
+      hasRecordedAutograderScore(
+        { id: 1, score: 25, max_score: 50, errors: null, grader_result_tests: [], grader_result_output: [] },
+        autograded
+      )
+    ).toBe(true);
+  });
+
+  it("counts a genuine zero", () => {
+    expect(hasRecordedAutograderScore({ id: 1, score: 0, max_score: 10 }, autograded)).toBe(true);
+    expect(hasRecordedAutograderScore({ id: 1, score: 0, max_score: 10 }, { repo_mode: "none" })).toBe(true);
+  });
+
+  it("does not count an errors-only placeholder", () => {
+    expect(
+      hasRecordedAutograderScore(
+        { id: 1, score: 0, max_score: 100, errors: { error: "workflow ended" }, grader_result_tests: [] },
+        autograded
+      )
+    ).toBe(false);
+  });
+
+  it("counts a failed run that still has tests or output", () => {
+    expect(
+      hasRecordedAutograderScore(
+        { id: 1, score: 0, max_score: 100, errors: { error: "x" }, grader_result_tests: [{}] },
+        autograded
+      )
+    ).toBe(true);
+    expect(
+      hasRecordedAutograderScore(
+        { id: 1, score: 0, max_score: 100, errors: { error: "x" }, lint_output: "boom" },
+        autograded
+      )
+    ).toBe(true);
+  });
+
+  it("does not count the empty 0/0 shell on a no-autograder assignment or a quiz", () => {
+    expect(hasRecordedAutograderScore({ id: 1, score: 0, max_score: 0 }, { has_autograder: false })).toBe(false);
+    expect(hasRecordedAutograderScore({ id: 1, score: 0, max_score: 0 }, { assignment_type: "quiz" })).toBe(false);
+  });
+
+  it("does not count a missing row or missing numbers", () => {
+    expect(hasRecordedAutograderScore(null, autograded)).toBe(false);
+    expect(hasRecordedAutograderScore({ id: null, score: 5, max_score: 10 }, autograded)).toBe(false);
+    expect(hasRecordedAutograderScore({ score: null, max_score: 10 }, autograded)).toBe(false);
+    expect(hasRecordedAutograderScore({ score: 5, max_score: null }, autograded)).toBe(false);
   });
 });
 
@@ -366,7 +438,7 @@ describe("formatSubmissionTotalCell without a grade", () => {
     displayedTotal: null,
     totalPoints: 100,
     viewerIsStaff: false,
-    assignment: { total_points: 100, autograder_points: 50 }
+    hasHandGrading: true
   };
   it("marks a not-for-grading submission", () => {
     expect(formatSubmissionTotalCell({ ...base, isActive: false, isNotGraded: true })).toBe("Not for grading");
