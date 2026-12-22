@@ -95,7 +95,8 @@ async function grader(browser: Browser, user: TestingUser, course: Course, viewA
 async function expectPending(
   page: Page,
   ids: { course: number; assignment: number; submission: number },
-  liveTotal: number
+  liveTotal: number,
+  criterionWorth: string
 ) {
   const live = `${liveTotal}/100`;
   await page.goto(`/course/${ids.course}/assignments`, GOTO);
@@ -118,6 +119,7 @@ async function expectPending(
   await page.goto(`/course/${ids.course}/assignments/${ids.assignment}/submissions/${ids.submission}/files`, GOTO);
   await expect(page.getByRole("region", { name: /^Rubric: / }).first()).toBeVisible({ timeout: 60_000 });
   await expect(page.getByText(/^\s*25\/25\s*$/)).toHaveCount(0);
+  await expect(page.getByText(criterionWorth, { exact: true }).first()).toBeVisible();
 }
 
 async function expectReleased(
@@ -151,6 +153,10 @@ for (const config of MODES) {
       browserName
     }) => {
       test.skip(browserName !== "chromium", "Chromium only");
+      // What the first criterion's header says while there is no released review to tally.
+      const worth = config.criterion.is_deduction_only
+        ? `up to -${config.criterion.total_points} pts`
+        : `${config.criterion.total_points} pts`;
 
       const course = await createClass({ name: `Rubric mode labels ${config.mode}` });
       const [student, instructor] = await createUsersInClass([
@@ -217,8 +223,8 @@ for (const config of MODES) {
       if (config.mode === "deduct-from-total") {
         expect(Number(fresh.total_score)).toBe(Number(fresh.total_autograde_score) + 50);
       }
-      await expectPending(studentPage, ids, Number(fresh.total_score));
-      await expectPending(viewAsPage, ids, Number(fresh.total_score));
+      await expectPending(studentPage, ids, Number(fresh.total_score), worth);
+      await expectPending(viewAsPage, ids, Number(fresh.total_score), worth);
 
       // 2. The grader applies a check and completes the review, without releasing it.
       const check = assignment.rubricChecks.find((c) => c.name === "Grading Review Check 2")!;
@@ -249,8 +255,8 @@ for (const config of MODES) {
       expect(completed.completed_at).not.toBeNull();
       expect(Number(completed.total_score)).not.toBe(Number(fresh.total_score));
 
-      await expectPending(studentPage, ids, Number(completed.total_score));
-      await expectPending(viewAsPage, ids, Number(completed.total_score));
+      await expectPending(studentPage, ids, Number(completed.total_score), worth);
+      await expectPending(viewAsPage, ids, Number(completed.total_score), worth);
 
       await staffPage.goto(
         `/course/${ids.course}/assignments/${ids.assignment}/submissions/${ids.submission}/files`,

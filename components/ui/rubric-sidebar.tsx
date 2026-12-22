@@ -1463,11 +1463,13 @@ export function RubricCriteria({
   const totalPoints = comments.reduce((acc, comment) => acc + (comment.points || 0), 0);
   const isAdditive = criteria.is_additive;
   const [selectedCheck, setSelectedCheck] = useState<HydratedRubricCheck>();
+  const isGrader = useIsGraderOrInstructor();
   let pointsText = "";
-  if (criteria.total_points && !reviewForThisRubric) {
-    // No review to tally: a student before their grade is released, or a rubric preview. Show what
-    // the criterion is worth. A tally here read as full credit on every deduct-from-total criterion
-    // before anyone had graded (#1201).
+  if (criteria.total_points && !reviewForThisRubric && !isGrader) {
+    // A student (or staff viewing as one) with no review to tally: the grade is not released yet.
+    // Show what the criterion is worth, because a tally read as full credit on every
+    // deduct-from-total criterion before anyone had graded (#1201). Staff keep the tally, including
+    // in the rubric editor's preview.
     pointsText = criteria.is_deduction_only ? `up to -${criteria.total_points} pts` : `${criteria.total_points} pts`;
   } else if (criteria.total_points) {
     // Grader-facing running tally. Additive shows the raw applied sum *uncapped* on purpose, so
@@ -1483,7 +1485,6 @@ export function RubricCriteria({
       pointsText = `${Math.max(criteria.total_points - totalPoints, 0)}/${criteria.total_points}`;
     }
   }
-  const isGrader = useIsGraderOrInstructor();
   const { isLockedByRelease } = useGradingPermissions();
   const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(criteria.rubric_id);
   const gradingIsRequired =
