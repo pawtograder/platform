@@ -35,6 +35,9 @@ bootstrap in [`../../DEPLOYMENT.md`](../../DEPLOYMENT.md) and the chart docs in
 - [Paper Exam Scanning](./paper-exam-scanning.md): the batch status machine, the
   worker's log lines and dead-letter table, what "slow" looks like at exam
   scale, and how to tell a stuck batch from a working one.
+- [Handout Sync Worker](./handout-sync-worker.md): architecture, Helm/network
+  prerequisites, shadow-mode validation, cutover/rollback drain procedures, and
+  alert/error triage for the git-based handout sync worker.
 - [Incident Response](./incident-response.md): severity definitions, first
   response, and per-component triage.
 - [Data Retention & Storage Sizing](./data-retention.md): where data lives
