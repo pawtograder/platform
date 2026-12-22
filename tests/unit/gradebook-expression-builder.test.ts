@@ -21,7 +21,11 @@ import * as mathjs from "mathjs";
 import { minimatch } from "minimatch";
 
 import { evaluateForStudent, formatValueForOverlay, type IntermediateValue } from "@/lib/gradebookExpressionTester";
-import { extractAndValidateExpressionDependencies } from "@/lib/gradebookExpressionDependencies";
+import {
+  collectExpressionDependencies,
+  extractAndValidateExpressionDependencies
+} from "@/lib/gradebookExpressionDependencies";
+import { extractDependenciesFromExpression } from "@/supabase/functions/gradebook-column-inserted/dependencies";
 import type { GradebookColumnStudent } from "@/utils/supabase/DatabaseTypes";
 
 type ColumnSpec = {
@@ -1560,5 +1564,43 @@ GOOD = T * 2`;
         ).toThrow(/must name its assignment with a string literal slug/);
       });
     });
+  });
+});
+
+// Review on #809, items 7 and 9: the shared extraction keeps prefix dependencies (also in the
+// gradebook-column-inserted hook) and reports the review rounds each assignment call reads.
+describe("shared dependency extraction", () => {
+  const cols = [
+    { id: 1, slug: "hw-1" },
+    { id: 2, slug: "total" }
+  ];
+  const assigns = [
+    { id: 10, slug: "lab-1" },
+    { id: 11, slug: "lab-2" }
+  ];
+  const prefix = 'shown(s) = assignment_released("lab-1")';
+
+  it("gradebook-column-inserted keeps a dependency that lives in an expression_prefix helper", () => {
+    expect(extractDependenciesFromExpression("shown(1) ? 1 : 0", prefix, assigns, cols)).toEqual({ assignments: [10] });
+    // Without the prefix (the old behavior) the dependency was erased.
+    expect(extractDependenciesFromExpression("shown(1) ? 1 : 0", null, assigns, cols)).toBeNull();
+  });
+
+  it("gradebook-column-inserted keeps the stored dependencies when the prefix does not parse", () => {
+    expect(extractDependenciesFromExpression('assignments("lab-1")', "f(x = ", assigns, cols)).toBeUndefined();
+  });
+
+  it("reports the review round each assignment call reads", () => {
+    const collected = collectExpressionDependencies({
+      parse: (src) => mathjs.parse(src),
+      expr: 'assignments("lab-1") + assignments("lab-2", "self-review") + assignments("lab-2", round)',
+      columns: cols,
+      assignments: assigns
+    });
+    expect(collected.assignmentRounds).toEqual([
+      { assignment_id: 10, round: "grading-review" },
+      { assignment_id: 11, round: "self-review" },
+      { assignment_id: 11, round: null }
+    ]);
   });
 });

@@ -2,8 +2,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
-import { all, create } from "npm:mathjs";
-import { minimatch } from "npm:minimatch";
+import { extractDependenciesFromExpression } from "./dependencies.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
 
 type ColumnRow = {
@@ -15,58 +14,6 @@ type ColumnRow = {
 };
 
 type AssignmentRow = { id: number; slug: string | null };
-
-function extractDependenciesFromExpression(
-  expr: string,
-  availableAssignments: Array<{ id: number; slug: string }>,
-  availableColumns: Array<{ id: number; slug: string }>
-): { assignments?: number[]; gradebook_columns?: number[] } | null {
-  if (!expr) return null;
-
-  const math = create(all);
-  const exprNode = math.parse(expr);
-  const dependencies: Record<string, Set<number>> = {};
-
-  exprNode.traverse(
-    (node: { type: string; fn?: { name: string }; args?: Array<{ type: string; value?: unknown }> }) => {
-      if (node.type === "FunctionNode" && node.fn) {
-        const functionName = node.fn.name;
-        // assignment_released("slug") references an assignment, so it registers the same
-        // dependency as assignments("slug") (keyed under "assignments").
-        const depKey =
-          functionName === "assignment_released"
-            ? "assignments"
-            : functionName === "assignments" || functionName === "gradebook_columns"
-              ? functionName
-              : null;
-        if (depKey) {
-          const args = node.args ?? [];
-          if (args[0]?.type === "ConstantNode") {
-            const argVal = args[0].value;
-            if (typeof argVal === "string") {
-              const pool = depKey === "assignments" ? availableAssignments : availableColumns;
-              const matching = pool.filter((d) =>
-                functionName === "assignment_released" ? d.slug === argVal : minimatch(d.slug, argVal)
-              );
-              if (matching.length > 0) {
-                if (!dependencies[depKey]) dependencies[depKey] = new Set<number>();
-                matching.forEach((d) => dependencies[depKey].add(d.id));
-              }
-            }
-          }
-        }
-      }
-    }
-  );
-
-  const flattened: Record<string, number[]> = {};
-  for (const [fn, ids] of Object.entries(dependencies)) {
-    flattened[fn] = Array.from(ids);
-  }
-  return Object.keys(flattened).length === 0
-    ? null
-    : (flattened as { assignments?: number[]; gradebook_columns?: number[] });
-}
 
 function normalized(dep: { assignments?: number[]; gradebook_columns?: number[] } | null) {
   if (!dep) return null;
@@ -132,6 +79,19 @@ Deno.serve(async (req) => {
     .filter((a: AssignmentRow) => a.slug !== null)
     .map((a: AssignmentRow) => ({ id: a.id, slug: a.slug as string }));
 
+  const { data: gradebook, error: gradebookError } = await admin
+    .from("gradebooks")
+    .select("expression_prefix")
+    .eq("id", gradebookId)
+    .maybeSingle();
+  if (gradebookError) {
+    return new Response(JSON.stringify({ error: "Failed to load gradebook" }), {
+      headers: { "Content-Type": "application/json" },
+      status: 500
+    });
+  }
+  const expressionPrefix = gradebook?.expression_prefix ?? null;
+
   const { data: allColumns, error: columnsError } = await admin
     .from("gradebook_columns")
     .select("id, slug, score_expression, dependencies, max_score")
@@ -167,7 +127,8 @@ Deno.serve(async (req) => {
   let updated = 0;
   for (const col of targetColumns) {
     const expr = col.score_expression as string;
-    const deps = extractDependenciesFromExpression(expr, validAssignments, validColumns);
+    const deps = extractDependenciesFromExpression(expr, expressionPrefix, validAssignments, validColumns);
+    if (deps === undefined) continue;
     const current = normalized(col.dependencies);
     const next = normalized(deps);
     const changed = JSON.stringify(current) !== JSON.stringify(next);

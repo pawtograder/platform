@@ -470,4 +470,25 @@ describe("gradebookExpressions", () => {
       expect(res.dependencies).toEqual({ gradebook_columns: [1, 2] });
     });
   });
+
+  // Review on #809, item 7: the CLI resolves dependencies with the same prefix-aware walk as the
+  // web editor and gradebook-column-inserted.
+  describe("prefix-aware dependency extraction", () => {
+    const prefix = 'shown(s) = assignment_released("lab-1")\nunused() = gradebook_columns("quiz-1")';
+    it("keeps a dependency that lives in an invoked prefix helper", () => {
+      const res = extractAndValidateDependencies("shown(1) ? 1 : 0", -1, columns, assignments, prefix);
+      expect(res.valid).toBe(true);
+      expect(res.dependencies).toEqual({ assignments: [10] });
+    });
+    it("does not record dependencies of prefix helpers the expression never calls", () => {
+      const res = extractAndValidateDependencies('gradebook_columns("hw-1")', -1, columns, assignments, prefix);
+      expect(res.dependencies).toEqual({ gradebook_columns: [1] });
+      expect(res.matchedColumnSlugs).toEqual(["hw-1"]);
+    });
+    it("still reports an unmatched slug with the CLI wording", () => {
+      const res = extractAndValidateDependencies('gradebook_columns("nope")', -1, columns, assignments);
+      expect(res.valid).toBe(false);
+      expect(res.dependencyErrors).toEqual(['Invalid dependency: "nope" matched no gradebook_columns']);
+    });
+  });
 });
