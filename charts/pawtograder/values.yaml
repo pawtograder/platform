@@ -240,8 +240,14 @@ secrets:
                                   #   worker. Omitting it makes the install button
                                   #   answer 500.
     edgeFunctionsBundles: []      # subset of: github-app, forgejo-webhook, coder-api,
-                                  #   aws-chime, discord, canvas, sis, smtp, mcp, redis,
-                                  #   sentry, misc
+                                  #   aws-chime, discord, canvas, sis, prairietest, smtp,
+                                  #   mcp, redis, sentry, misc
+                                  #   `prairietest` (CBTF check-in desk) stays out until
+                                  #   the Bao path apps/pawtograder/prairietest-<env> is
+                                  #   populated: ESO cannot sync a missing path. Without
+                                  #   it the proctor-* functions fail closed (no
+                                  #   PRAIRIETEST_PROVIDER), which is the intended state
+                                  #   for an environment that runs no testing center.
     storeName: openbao            # ClusterSecretStore name
     storeKind: ClusterSecretStore # or SecretStore for namespace-scoped
     pathPrefix: apps/pawtograder  # full Bao path = <pathPrefix>/<bundle>-<env>
@@ -2836,6 +2842,10 @@ forgejo:
       rm -f /data/gitea/templates/custom/header.tmpl
     fi
   gitea:
+    podAnnotations:
+      # Bump whenever files/forgejo/header.tmpl changes so helm upgrade rolls Forgejo
+      # and initPreScript copies the updated header.tmpl to /data/gitea/templates/custom/.
+      pawtograder.net/forgejo-header-template-revision: "2"
     admin:
       existingSecret: pawtograder-forgejo-admin
       passwordMode: keepUpdated

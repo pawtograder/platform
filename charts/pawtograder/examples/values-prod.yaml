@@ -115,7 +115,10 @@ secrets:
     # Edge runtime bundles. These all land in pawtograder-edge-functions.
     # `misc` carries EDGE_FUNCTION_SECRET for DB->edge callbacks plus other
     # catch-all runtime env. Add aws-chime/sis/smtp/redis only when those paths
-    # are populated and used in this environment.
+    # are populated and used in this environment. The CBTF check-in desk also needs
+    # `sis` (Khoury card lookup) and `prairietest`; add `prairietest` only once
+    # apps/pawtograder/prairietest-prod exists in Bao (see
+    # docs/operations/cbtf-proctoring.md), or ESO reports the ExternalSecret as failed.
     edgeFunctionsBundles:
       - github-app
       - discord

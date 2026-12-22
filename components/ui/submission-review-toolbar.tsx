@@ -47,7 +47,8 @@ import {
   useMissingRubricChecksForActiveReview,
   useSetActiveReviewAssignmentId,
   useSetActiveSubmissionReviewId,
-  useSetIgnoreAssignedReview
+  useSetIgnoreAssignedReview,
+  useStaffSelfReviewEditLock
 } from "@/hooks/useSubmissionReview";
 import { useSubmissionNavigation } from "@/hooks/useNextIncompleteReview";
 import {
@@ -612,6 +613,7 @@ export function CompleteReviewButton() {
     unassigned_assign_to_student_parts
   } = useMissingRubricChecksForActiveReview();
   const activeSubmissionReview = useActiveSubmissionReview();
+  const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(activeSubmissionReview?.rubric_id);
   const [isLoading, setIsLoading] = useState(false);
   const { canGoToNext, afterCompletion } = useAfterCompletion(activeSubmissionReview?.id);
 
@@ -673,6 +675,16 @@ export function CompleteReviewButton() {
       <Button variant="surface" loading disabled>
         Complete Review
       </Button>
+    );
+  }
+
+  if (isLockedByStaffSelfReviewGuard) {
+    return (
+      <Tooltip content="Unlock the student self-review in the rubric sidebar before completing it.">
+        <Button variant="surface" disabled>
+          Complete Review
+        </Button>
+      </Tooltip>
     );
   }
 

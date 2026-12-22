@@ -28,7 +28,7 @@ export type ExpressionContextForCommonFunctions = {
 type ImportMap = Record<string, (...args: never[]) => unknown>;
 
 /** True when `value` has the required shape for expression operands; optional fields (e.g. is_missing) may be absent. */
-function isGradebookExpressionValue(value: unknown): value is GradebookExpressionValue {
+export function isGradebookExpressionValue(value: unknown): value is GradebookExpressionValue {
   if (typeof value !== "object" || value === null) return false;
   const v = value as Record<string, unknown>;
   return (
@@ -47,6 +47,55 @@ function isGradebookExpressionValue(value: unknown): value is GradebookExpressio
     "is_private" in v &&
     typeof v.is_private === "boolean"
   );
+}
+
+/**
+ * Unwrap and coerce the top-level result of evaluating a gradebook score expression
+ * into a numeric score (or `null` when missing/undefined).
+ *
+ * Shared between server recalculation (`GradebookProcessor`), client Expression Builder
+ * preview (`gradebookExpressionTester`), and student What-If calculations so all paths
+ * agree on single-column `gradebook_columns("slug")` lookups and non-scalar results.
+ */
+export function extractFinalScore(result: unknown): { score: number | null; error?: string } {
+  let val = result;
+  if (
+    typeof val === "object" &&
+    val !== null &&
+    !Array.isArray(val) &&
+    "entries" in (val as Record<string, unknown>) &&
+    Array.isArray((val as { entries: unknown }).entries)
+  ) {
+    const entries = (val as { entries: unknown[] }).entries;
+    val = entries.length > 0 ? entries[entries.length - 1] : undefined;
+  }
+
+  if (val === undefined || val === null) {
+    return { score: null };
+  }
+  if (typeof val === "number") {
+    return { score: Number.isFinite(val) ? val : null };
+  }
+  if (typeof val === "boolean") {
+    return { score: val ? 1 : 0 };
+  }
+  if (isGradebookExpressionValue(val)) {
+    if (val.score === null || val.score === undefined) {
+      return { score: null };
+    }
+    return { score: Number.isFinite(val.score) ? val.score : null };
+  }
+  if (Array.isArray(val) || isDenseMatrix(val)) {
+    return {
+      score: null,
+      error:
+        "Expression evaluates to a list of values instead of a single score. Wrap it in an aggregate function such as sum(...), mean(...), min(...), or max(...)."
+    };
+  }
+  return {
+    score: null,
+    error: `Expression must evaluate to a numeric score, got ${typeof val}.`
+  };
 }
 
 function toBinaryOperand(value: number | GradebookExpressionValue): number {
@@ -178,7 +227,10 @@ export function addCommonExpressionFunctions(
     return toBinaryOperand(a) + toBinaryOperand(b);
   }) as (...args: never[]) => unknown;
 
-  imports["sum"] = ((context: ExpressionContextForCommonFunctions, value: (GradebookExpressionValue | number)[]) => {
+  imports["sum"] = ((
+    context: ExpressionContextForCommonFunctions,
+    value: GradebookExpressionValue | (GradebookExpressionValue | number)[] | undefined | null
+  ) => {
     context.scope?.setTag?.("student_id", context.student_id);
     context.scope?.setTag?.("class_id", context.class_id);
     context.scope?.setTag?.("is_private", context.is_private_calculation);
@@ -187,7 +239,8 @@ export function addCommonExpressionFunctions(
       level: "debug"
     });
 
-    const values = isDenseMatrix(value) ? value.toArray() : value;
+    if (value === undefined || value === null) return undefined;
+    const values = isDenseMatrix(value) ? value.toArray() : isGradebookExpressionValue(value) ? [value] : value;
     if (Array.isArray(values)) {
       const numbers = values
         .map((v) => {
@@ -254,11 +307,14 @@ export function addCommonExpressionFunctions(
 
   imports["countif"] = ((
     _context: ExpressionContextForCommonFunctions,
-    value: GradebookExpressionValue[],
+    value: GradebookExpressionValue | GradebookExpressionValue[] | undefined | null,
     condition: (value: GradebookExpressionValue) => boolean
   ) => {
+    if (value === undefined || value === null) return undefined;
     if (isDenseMatrix(value)) {
       value = value.toArray() as unknown as GradebookExpressionValue[];
+    } else if (isGradebookExpressionValue(value)) {
+      value = [value];
     }
     if (Array.isArray(value)) {
       const values = value.map((v) => (condition(v) ? 1 : 0));
@@ -270,11 +326,14 @@ export function addCommonExpressionFunctions(
 
   imports["mean"] = ((
     context: ExpressionContextForCommonFunctions,
-    value: GradebookExpressionValue[],
+    value: GradebookExpressionValue | GradebookExpressionValue[] | undefined | null,
     weighted: boolean = true
   ) => {
+    if (value === undefined || value === null) return undefined;
     if (isDenseMatrix(value)) {
       value = value.toArray() as unknown as GradebookExpressionValue[];
+    } else if (isGradebookExpressionValue(value)) {
+      value = [value];
     }
     if (!Array.isArray(value)) {
       throw new Error("Mean called with non-matrix value");
@@ -329,17 +388,20 @@ export function addCommonExpressionFunctions(
 
   imports["drop_lowest"] = ((
     _context: ExpressionContextForCommonFunctions,
-    value: GradebookExpressionValue[],
+    value: GradebookExpressionValue | GradebookExpressionValue[] | undefined | null,
     count: number
   ) => {
+    if (value === undefined || value === null) return [];
     if (isDenseMatrix(value)) {
       value = value.toArray() as unknown as GradebookExpressionValue[];
+    } else if (isGradebookExpressionValue(value)) {
+      value = [value];
     }
     if (!Array.isArray(value)) {
       throw new Error("Drop_lowest called with non-matrix value");
     }
 
-    const validEntries = value.filter((v) => (v.max_score ?? 0) > 0 && v.score !== null);
+    const validEntries = value.filter((v) => v && (v.max_score ?? 0) > 0 && v.score !== null);
     const sorted = [...validEntries].sort((a, b) => {
       const aScore = a.score ?? 0;
       const bScore = b.score ?? 0;

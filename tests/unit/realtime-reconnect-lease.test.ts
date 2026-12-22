@@ -119,6 +119,52 @@ describe("RealtimeChannelManager lease refresh after reconnect", () => {
 
     expect(startLeaseRefresh).not.toHaveBeenCalled();
   });
+
+  it("tracks lease readiness only after a successful lease RPC and clears it on disconnect", async () => {
+    const manager = RealtimeChannelManager.getInstance();
+    const topic = "help_request:77";
+
+    // Case 1: RPC error must not mark the lease ready.
+    const failingClient = makeClient();
+    (failingClient.rpc as jest.Mock).mockResolvedValueOnce({ data: null, error: { message: "rpc failed" } });
+    await manager.subscribe(
+      topic,
+      failingClient,
+      () => {},
+      () => {}
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(manager.isChannelLeased(topic)).toBe(false);
+    manager.cleanup();
+
+    // Case 2: Successful RPC marks joined channel leased; disconnect clears lease readiness.
+    const okClient = makeClient();
+    await manager.subscribe(
+      topic,
+      okClient,
+      () => {},
+      () => {}
+    );
+    await expect(manager.waitForChannelLease(topic, 1_000)).resolves.toBe(true);
+    expect(manager.isChannelLeased(topic)).toBe(true);
+
+    // Case 3: An expired lease reports false and waitForChannelLease proactively renews it.
+    const managed = (manager as unknown as { _channels: Map<string, { leaseExpiresAt: number }> })._channels.get(
+      topic
+    )!;
+    managed.leaseExpiresAt = Date.now() - 1_000;
+    expect(manager.isChannelLeased(topic)).toBe(false);
+    const rpcCallsBefore = (okClient.rpc as jest.Mock).mock.calls.length;
+    await expect(manager.waitForChannelLease(topic, 1_000)).resolves.toBe(true);
+    expect((okClient.rpc as jest.Mock).mock.calls.length).toBeGreaterThan(rpcCallsBefore);
+    expect(manager.isChannelLeased(topic)).toBe(true);
+
+    (manager as unknown as { _handleReconnectionStateEvent(t: string, s: string): void })._handleReconnectionStateEvent(
+      topic,
+      "CLOSED"
+    );
+    expect(manager.isChannelLeased(topic)).toBe(false);
+  });
 });
 
 describe("RealtimeChannelManager lease refresh after a rejoin", () => {

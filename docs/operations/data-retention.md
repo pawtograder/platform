@@ -171,6 +171,32 @@ partitions **7 days ahead** and **drops any partition older than 90 days**
 - If maintenance stops running for **> 7 days**, new inserts fail with `no partition of relation "audit" found for row` — monitor the CronJob.
 - The audit table's 90-day window is a **separate, much shorter regime** than the ≥ 7-year class-data policy; they don't interact.
 
+### CBTF check-in desk logs
+
+`public.proctor_check_in_events` (every lookup, check-in and undo at a testing
+center) and `public.proctor_staff_lookup_events` (every center-admin user
+search) are scoped to a testing center, not a class, so a class purge does not
+reach them. Both are written only by the `proctor-*` edge functions
+(`20261220120000_cbtf_proctoring.sql`).
+
+- **Append-only.** Triggers refuse `UPDATE`, `DELETE` and `TRUNCATE` for every role, including the table owner. `anon` and `authenticated` have `SELECT` at most; `service_role` has `SELECT`, `INSERT` and `DELETE`.
+- **No photos or raw card serials.** A card appears only as a short keyed fingerprint, and a staff lookup stores the query kind (`email` / `nuid`), never the query. Rows do name students (NUID, email, display name) and the acting proctor.
+- **Who can read them.** A plain proctor reads `proctor_check_in_events` for the last 24 hours only, which is what the desk needs. Center admins and platform admins read the center's full history. `proctor_staff_lookup_events` is for center admins and platform admins only.
+- **Deleting a proctor's account** sets `actor_user_id` (and `matched_user_id`) to `NULL`. `actor_name_snapshot` and `actor_email_snapshot`, copied when the row was written, keep it attributable.
+- **No automated expiry yet.** To purge rows older than a cutoff, opt in for one transaction as a superuser (or a `SECURITY DEFINER` function owned by one):
+
+  ```sql
+  BEGIN;
+  SET LOCAL pawtograder.cbtf_retention_purge = 'on';
+  DELETE FROM public.proctor_check_in_events WHERE created_at < now() - interval '7 years';
+  DELETE FROM public.proctor_staff_lookup_events WHERE created_at < now() - interval '7 years';
+  COMMIT;
+  ```
+
+  The setting ends with the transaction. `UPDATE` stays refused even with it on.
+
+- **`public.proctor_rate_limits`** holds per-proctor request counters (service role only). `consume_proctor_rate_limit()` deletes windows older than an hour as it runs, so the table stays small.
+
 ## 6. Gaps & recommendations
 
 - **No class-level purge exists.** Generalize `delete_assignment_with_all_data` into a `delete_class_with_all_data(p_class_id)` RPC (same leaf→root walk) so §3 step 2 is one call.

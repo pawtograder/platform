@@ -9,7 +9,7 @@ import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { useAssignments, useCourseController, useDiscussionTopics } from "@/hooks/useCourseController";
 import { Box, Fieldset, Flex, Heading, Icon, Input, Text, Separator } from "@chakra-ui/react";
 import { useParams, useRouter } from "next/navigation";
-import { useMemo, useRef, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import { Controller, useForm } from "react-hook-form";
 import { FaChalkboardTeacher, FaQuestion, FaRegStickyNote, FaUser, FaUserSecret } from "react-icons/fa";
 import { TbWorld } from "react-icons/tb";
@@ -30,6 +30,8 @@ export default function NewDiscussionThread() {
   const { discussionThreadTeasers } = useCourseController();
   /** Blocks duplicate submits before React re-renders (double-clicks, rapid Enter). */
   const createInFlightRef = useRef(false);
+  /** Connects the Topic RadioCardRoot to the surrounding Field's visible label without duplicating "Topic" text. */
+  const topicLabelId = useId();
 
   const {
     handleSubmit,
@@ -137,6 +139,7 @@ export default function NewDiscussionThread() {
             <Fieldset.Content w="100%">
               <Field
                 label="Topic"
+                ids={{ label: topicLabelId }}
                 helperText={topicId && topics?.find((topic) => topic.id === Number(topicId))?.description}
                 errorText={errors.topic_id?.message?.toString()}
                 invalid={!!errors.topic_id}
@@ -152,6 +155,7 @@ export default function NewDiscussionThread() {
                         align="center"
                         justify="start"
                         w="100%"
+                        aria-labelledby={topicLabelId}
                         name={field.name}
                         value={field.value}
                         onChange={field.onChange}

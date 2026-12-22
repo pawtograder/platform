@@ -11,12 +11,18 @@ import type {
 } from "./types.d.ts";
 import { addCommonExpressionFunctions, COMMON_CONTEXT_FUNCTIONS } from "./commonMathFunctions.ts";
 import {
-  assignmentRoundReleased,
   type IncompleteValuesAdvice,
   pickPreferredGradebookValue,
   pushMissingDependenciesToContext
 } from "./shared.ts";
-export { assignmentRoundReleased };
+import {
+  assignmentDependencyValues,
+  assignmentReleasedResult,
+  assignmentRoundValue,
+  type AssignmentReviewsByRoundRow,
+  gradebookColumnDependencyValue,
+  selectDependencyValue
+} from "./rowEvaluation.ts";
 
 export type PrivateProfileId = string;
 
@@ -164,6 +170,10 @@ abstract class DependencySourceBase implements DependencySource {
 
   abstract expandKey({ key, class_id }: { key: string; class_id: number }): string[];
 
+  protected valuesFor(student_id: PrivateProfileId): ResolvedExprDependencyInstance[] | undefined {
+    return this.valuesMap.get(student_id);
+  }
+
   execute({
     context,
     key,
@@ -175,34 +185,7 @@ abstract class DependencySourceBase implements DependencySource {
     class_id: number;
     args?: unknown[];
   }): unknown {
-    if (typeof key === "object") {
-      const matchPrivate = (k: string) =>
-        this.valuesMap.get(context.student_id)?.find((value) => {
-          if (value.key !== k || value.class_id !== class_id) return false;
-          if (value.instructor_only) {
-            return value.is_private === true;
-          }
-          return value.is_private === context.is_private_calculation;
-        })?.value;
-      if (Array.isArray(key)) {
-        const ret = key.map((k) => matchPrivate(k as string));
-        return ret;
-      }
-      if (isDenseMatrix(key)) {
-        const ret = (key as Matrix<string>).toArray().map((k) => matchPrivate(k as string));
-        return ret;
-      }
-      throw new Error(`Unsupported key type: ${typeof key}`);
-    }
-    const studentValues = this.valuesMap.get(context.student_id);
-    const matchingValue = studentValues?.find((value) => {
-      if (value.key !== key || value.class_id !== class_id) return false;
-      if (value.instructor_only) {
-        return value.is_private === true;
-      }
-      return value.is_private === context.is_private_calculation;
-    });
-    return matchingValue?.value;
+    return selectDependencyValue(this.valuesMap.get(context.student_id), key, class_id, context.is_private_calculation);
   }
 }
 
@@ -217,21 +200,6 @@ class AssignmentsDependencySource extends DependencySourceBase {
     return matchingAssignments.map((assignment) => assignment.slug ?? "ERROR");
   }
   private assignmentMap: Map<number, Assignment> = new Map();
-  // `${class_id}:${student_id}` → slug → round → released. Populated alongside value retrieval so
-  // assignment_released() can report student-visibility independent of the private/public calc.
-  // Scoped by class so a multi-class batch can't return one class's release state for another
-  // (private_profile_ids are class-scoped today, but keying a per-class lookup by class is correct
-  // regardless and robust to future changes).
-  private releaseMap: Map<string, Map<string, Record<string, boolean>>> = new Map();
-
-  private releaseScopeKey(class_id: number, student_id: string): string {
-    return `${class_id}:${student_id}`;
-  }
-
-  private lookupReleased(class_id: number, student_id: string, slug: string, round: string): boolean {
-    const byRound = this.releaseMap.get(this.releaseScopeKey(class_id, student_id))?.get(slug);
-    return byRound ? !!byRound[round] : false;
-  }
 
   // Execute with optional review round argument. Defaults to 'grading-review'.
   override execute({
@@ -247,28 +215,10 @@ class AssignmentsDependencySource extends DependencySourceBase {
     class_id: number;
     args?: unknown[];
   }): unknown {
-    const requestedRound = (args && typeof args[0] === "string" ? (args[0] as string) : "grading-review") as string;
-
-    // assignment_released("slug" | ["slug", ...], round?) → boolean(s) indicating whether the
-    // student can see the assignment's grade. Literal slugs only (no glob expansion).
     if (function_name === "assignment_released") {
-      const checkOne = (k: unknown) =>
-        typeof k === "string" ? this.lookupReleased(class_id, context.student_id, k, requestedRound) : false;
-      if (Array.isArray(key)) return key.map(checkOne);
-      if (isDenseMatrix(key)) return (key as unknown as Matrix<unknown>).toArray().map(checkOne);
-      return checkOne(key);
+      return assignmentReleasedResult(this.valuesFor(context.student_id), key, class_id, args);
     }
-
-    const coerceRoundValue = (val: unknown): number | undefined => {
-      if (val === null || val === undefined) return undefined;
-      if (typeof val === "number") return val;
-      if (typeof val === "object" && val !== null && requestedRound in (val as Record<string, unknown>)) {
-        const v = (val as Record<string, unknown>)[requestedRound];
-        return v === undefined || v === null ? undefined : (v as number);
-      }
-      // Back-compat: if stored as a single number
-      return undefined;
-    };
+    const coerceRoundValue = (val: unknown): number | undefined => assignmentRoundValue(val, args);
     const raw = super.execute({ function_name: "assignments", context, key, class_id });
     if (Array.isArray(raw)) {
       return raw.map((v) => coerceRoundValue(v));
@@ -304,16 +254,7 @@ class AssignmentsDependencySource extends DependencySourceBase {
     // Gather target students in this batch
     const students = new Set<string>(keys.map((key) => key.student_id));
 
-    type ReviewsByRoundRow = {
-      assignment_id: number;
-      class_id: number;
-      student_private_profile_id: string;
-      assignment_slug: string | null;
-      scores_by_round_private: Record<string, number | null> | null;
-      scores_by_round_public: Record<string, number | null> | null;
-      individual_scores: Partial<Record<string, number>> | null;
-      per_student_grading_totals: Partial<Record<string, number>> | null;
-    };
+    type ReviewsByRoundRow = AssignmentReviewsByRoundRow;
 
     const allRows: ReviewsByRoundRow[] = [];
     const classIds = Array.from(new Set(keys.map((k) => k.class_id)));
@@ -349,67 +290,7 @@ class AssignmentsDependencySource extends DependencySourceBase {
     const results: ResolvedExprDependencyInstance[] = [];
     for (const row of allRows) {
       if (!students.has(row.student_private_profile_id)) continue;
-      const slug = row.assignment_slug ?? this.assignmentMap.get(row.assignment_id)?.slug ?? "";
-      const privateByRound: Record<string, number | undefined> = {};
-      const publicByRound: Record<string, number | undefined> = {};
-      if (row.scores_by_round_private) {
-        for (const [round, score] of Object.entries(row.scores_by_round_private)) {
-          privateByRound[round] = score === null ? undefined : (score as number);
-        }
-      }
-      if (row.scores_by_round_public) {
-        for (const [round, score] of Object.entries(row.scores_by_round_public)) {
-          publicByRound[round] = score === null ? undefined : (score as number);
-        }
-      }
-      // Prefer per_student_grading_totals (shared hand + autograde + tweak + individual slice).
-      // Else fall back to individual_scores (legacy slice only) when present.
-      // Other rounds get their per-student scores directly from the view. These two maps
-      // come from submissions.grading_review_id and supply the legacy grading-review fallback.
-      const profileId = row.student_private_profile_id;
-      const combined = row.per_student_grading_totals?.[profileId];
-      if (combined !== undefined && combined !== null) {
-        const studentScore = Number(combined);
-        if (!Number.isNaN(studentScore)) {
-          privateByRound["grading-review"] = studentScore;
-          if (publicByRound["grading-review"] !== undefined) {
-            publicByRound["grading-review"] = studentScore;
-          }
-        }
-      } else if (row.individual_scores && profileId in row.individual_scores) {
-        const raw = row.individual_scores[profileId];
-        const studentScore = raw !== undefined && raw !== null ? Number(raw) : NaN;
-        if (!Number.isNaN(studentScore)) {
-          privateByRound["grading-review"] = studentScore;
-          if (publicByRound["grading-review"] !== undefined) {
-            publicByRound["grading-review"] = studentScore;
-          }
-        }
-      }
-      // Record per-round release (public score present ⇒ released) for assignment_released().
-      const scopeKey = this.releaseScopeKey(row.class_id, row.student_private_profile_id);
-      const studentRelease = this.releaseMap.get(scopeKey) ?? new Map();
-      const roundsReleased: Record<string, boolean> = {};
-      for (const round of Object.keys(publicByRound)) {
-        roundsReleased[round] = assignmentRoundReleased(publicByRound, round);
-      }
-      studentRelease.set(slug, roundsReleased);
-      this.releaseMap.set(scopeKey, studentRelease);
-
-      results.push({
-        key: slug,
-        student_id: row.student_private_profile_id,
-        value: privateByRound,
-        class_id: row.class_id,
-        is_private: true
-      });
-      results.push({
-        key: slug,
-        student_id: row.student_private_profile_id,
-        value: publicByRound,
-        class_id: row.class_id,
-        is_private: false
-      });
+      results.push(...assignmentDependencyValues(row, this.assignmentMap.get(row.assignment_id)?.slug));
     }
 
     return results;
@@ -584,13 +465,7 @@ class GradebookColumnsDependencySource extends DependencySourceBase {
         return {
           key: col?.slug ?? "unknown",
           student_id: studentRecord.student_id!,
-          value: {
-            ...studentRecord,
-            score: studentRecord.score_override ?? studentRecord.score ?? null,
-            max_score: col?.max_score ?? 0,
-            column_slug: col?.slug ?? "unknown",
-            is_released: studentRecord.released ?? false
-          },
+          value: gradebookColumnDependencyValue(studentRecord, col),
           display: studentRecord.score?.toString() ?? "",
           class_id: studentRecord.class_id,
           is_private: studentRecord.is_private,

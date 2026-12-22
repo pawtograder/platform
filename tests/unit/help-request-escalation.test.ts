@@ -11,14 +11,20 @@
  */
 
 import {
+  CHECK_IN_ALREADY_ANSWERED_HINT,
+  CHECK_IN_EXPIRED_HINT,
   checkInErrorMessage,
   SOLO_REOPEN_CONFLICT_MESSAGE,
   compareHelpRequestQueueOrder,
   escalationBadgeLabel,
   formatWaitDuration,
+  getWaitingQueuePosition,
+  getWaitingQueuePositionsById,
+  isCheckInNoLongerPendingError,
   isCheckInPending,
   isValidEscalationNote,
   latestEscalationNoteByRequest,
+  parseOfficeHoursRequestPageId,
   totalQueueWaitMs,
   ESCALATION_NOTE_MAX_LENGTH
 } from "../../lib/helpRequestEscalation";
@@ -44,6 +50,71 @@ describe("compareHelpRequestQueueOrder", () => {
 
   it("keeps normal tickets oldest first", () => {
     expect([normalNew, normalOld].sort(compareHelpRequestQueueOrder).map((r) => r.id)).toEqual([1, 2]);
+  });
+});
+
+describe("getWaitingQueuePosition", () => {
+  const queueRequests = [
+    { id: 44, help_queue: 157, status: "in_progress", escalation_count: 4, created_at: at(0) },
+    { id: 47, help_queue: 157, status: "in_progress", escalation_count: 0, created_at: at(5) },
+    { id: 50, help_queue: 157, status: "in_progress", escalation_count: 0, created_at: at(10) },
+    { id: 51, help_queue: 157, status: "open", escalation_count: 0, created_at: at(15) },
+    { id: 52, help_queue: 157, status: "open", escalation_count: 1, created_at: at(20) },
+    { id: 99, help_queue: 158, status: "open", escalation_count: 0, created_at: at(1) }
+  ];
+
+  it("ignores in_progress requests and orders waiting requests by escalation then created_at", () => {
+    // Escalated #52 is first waiting (position 1); normal #51 is position 2; in_progress #44/#47/#50 aren't counted.
+    expect(getWaitingQueuePosition(queueRequests[4], queueRequests)).toBe(1);
+    expect(getWaitingQueuePosition(queueRequests[3], queueRequests)).toBe(2);
+  });
+
+  it("matches the turn alert when only one visible open request remains (G-1)", () => {
+    const visibleOnly = queueRequests.filter((r) => r.id !== 52);
+    expect(getWaitingQueuePosition(queueRequests[3], visibleOnly)).toBe(1);
+  });
+
+  it("returns 0 for in_progress, resolved, missing, or null requests", () => {
+    expect(getWaitingQueuePosition(queueRequests[0], queueRequests)).toBe(0);
+    expect(getWaitingQueuePosition({ id: 51, help_queue: 157, status: "resolved" }, queueRequests)).toBe(0);
+    expect(getWaitingQueuePosition({ id: 999, help_queue: 157, status: "open" }, queueRequests)).toBe(0);
+    expect(getWaitingQueuePosition(null, queueRequests)).toBe(0);
+  });
+
+  it("ignores requests in other queues", () => {
+    expect(getWaitingQueuePosition(queueRequests[5], queueRequests)).toBe(1);
+  });
+
+  it("computes positions for all queues in a single pass via getWaitingQueuePositionsById", () => {
+    const positions = getWaitingQueuePositionsById(queueRequests);
+    expect(positions.get(52)).toBe(1);
+    expect(positions.get(51)).toBe(2);
+    expect(positions.get(99)).toBe(1);
+    expect(positions.get(44)).toBeUndefined();
+    expect(positions.get(47)).toBeUndefined();
+    expect(positions.get(50)).toBeUndefined();
+  });
+});
+
+describe("parseOfficeHoursRequestPageId", () => {
+  it("extracts request id on the dedicated student request detail route", () => {
+    expect(parseOfficeHoursRequestPageId("/course/157/office-hours/157/44")).toBe(44);
+    expect(parseOfficeHoursRequestPageId("/course/157/office-hours/157/44/")).toBe(44);
+  });
+
+  it.each([
+    "/course/157",
+    "/course/157/discussion",
+    "/course/157/office-hours",
+    "/course/157/office-hours/157",
+    "/course/157/office-hours/157/new",
+    "/course/157/office-hours/157/closed",
+    "/course/157/office-hours/request/44",
+    "/course/157/manage/office-hours/request/44",
+    null,
+    undefined
+  ])("returns null for non-detail route %s", (pathname) => {
+    expect(parseOfficeHoursRequestPageId(pathname)).toBeNull();
   });
 });
 
@@ -181,9 +252,52 @@ describe("checkInErrorMessage", () => {
     ).toBe("This was already saved or conflicts with existing data. Refresh the page and try again.");
   });
 
+  it("returns friendly copy for already-answered and expired check-in races (G-5)", () => {
+    const groupRace = {
+      code: "22023",
+      message: "this check-in has already been answered",
+      hint: CHECK_IN_ALREADY_ANSWERED_HINT,
+      details: "group"
+    };
+    expect(isCheckInNoLongerPendingError(groupRace)).toBe(true);
+    expect(checkInErrorMessage(groupRace)).toBe("A group member already answered this check-in.");
+
+    const soloAlready = {
+      code: "22023",
+      message: "this check-in has already been answered",
+      hint: CHECK_IN_ALREADY_ANSWERED_HINT,
+      details: "solo"
+    };
+    expect(isCheckInNoLongerPendingError(soloAlready)).toBe(true);
+    expect(checkInErrorMessage(soloAlready)).toBe("This check-in was already answered.");
+
+    const staffClosed = {
+      code: "22023",
+      message: "this check-in has already been answered",
+      hint: CHECK_IN_ALREADY_ANSWERED_HINT,
+      details: "closed"
+    };
+    expect(isCheckInNoLongerPendingError(staffClosed)).toBe(true);
+    expect(checkInErrorMessage(staffClosed)).toBe("Course staff already closed this request.");
+
+    const expired = {
+      code: "22023",
+      message: "this check-in window has expired",
+      hint: CHECK_IN_EXPIRED_HINT
+    };
+    expect(isCheckInNoLongerPendingError(expired)).toBe(true);
+    expect(checkInErrorMessage(expired)).toBe("This check-in window has expired, so your request stays resolved.");
+  });
+
+  it("uses neutral copy for legacy 22023 already-answered messages without a hint", () => {
+    const legacy = { code: "22023", message: "this help request is no longer waiting for a check-in" };
+    expect(isCheckInNoLongerPendingError(legacy)).toBe(true);
+    expect(checkInErrorMessage(legacy)).toBe("This check-in was already answered or has expired.");
+  });
+
   it("passes other errors through the shared mapper", () => {
-    expect(
-      checkInErrorMessage({ code: "22023", message: "this help request is no longer waiting for a check-in" })
-    ).toBe("this help request is no longer waiting for a check-in");
+    const noteError = { code: "22023", message: "an escalation note of 1 to 500 characters is required" };
+    expect(isCheckInNoLongerPendingError(noteError)).toBe(false);
+    expect(checkInErrorMessage(noteError)).toBe("an escalation note of 1 to 500 characters is required");
   });
 });

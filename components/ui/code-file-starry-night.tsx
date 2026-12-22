@@ -23,9 +23,17 @@ import {
   useSubmission,
   useSubmissionController,
   useSubmissionFileComment,
-  useSubmissionFileComments
+  useSubmissionFileComments,
+  useSubmissionReviewOrGradingReview
 } from "@/hooks/useSubmission";
-import { useActiveReviewAssignmentId, useActiveSubmissionReview } from "@/hooks/useSubmissionReview";
+import {
+  isLineThreadLockedForSelfReview,
+  useActiveReviewAssignmentId,
+  useActiveSubmissionReview,
+  useLockedStaffSelfReviewIds,
+  useReplySubmissionReview,
+  useStaffSelfReviewEditLock
+} from "@/hooks/useSubmissionReview";
 import { useUserProfile } from "@/hooks/useUserProfiles";
 import {
   GRADING_FEEDBACK_RELEASED_GRADER_MESSAGE,
@@ -113,6 +121,7 @@ type CodeLineCommentContextType = {
   open: (line: number) => void;
   showCommentsFeature: boolean;
   submissionReviewId?: number;
+  lockedStaffSelfReviewIds: ReadonlySet<number>;
 };
 
 const CodeLineCommentContext = createContext<CodeLineCommentContextType | undefined>(undefined);
@@ -152,7 +161,8 @@ export default function CodeFileStarryNight({
   language = "source.java"
 }: CodeFileStarryNightProps) {
   const submission = useSubmission();
-  const submissionReview = useActiveSubmissionReview();
+  const submissionReview = useReplySubmissionReview();
+  const lockedStaffSelfReviewIds = useLockedStaffSelfReviewIds();
   const showCommentsFeature = true; //submission.released !== null || submissionReview !== undefined;
 
   const [starryNight, setStarryNight] = useState<StarryNightHighlighter | undefined>(undefined);
@@ -336,7 +346,8 @@ export default function CodeFileStarryNight({
             setExpanded((prev) => prev.filter((l) => l !== line));
           },
           showCommentsFeature,
-          submissionReviewId: submissionReview?.id
+          submissionReviewId: submissionReview?.id,
+          lockedStaffSelfReviewIds
         }}
       >
         <VStack
@@ -502,6 +513,16 @@ export function CodeLineComment({ comment_id }: { comment_id: number }) {
   const { mutateAsync: updateComment } = useUpdate({
     resource: "submission_file_comments"
   });
+  const submissionReviewForComment = useSubmissionReviewOrGradingReview(comment?.submission_review_id ?? undefined);
+  const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(
+    submissionReviewForComment?.rubric_id
+  );
+
+  useEffect(() => {
+    if (isLockedByStaffSelfReviewGuard) {
+      setIsEditing(false);
+    }
+  }, [isLockedByStaffSelfReviewGuard]);
 
   if (!authorProfile || !comment) {
     return <Skeleton height="100px" width="100%" />;
@@ -557,7 +578,7 @@ export function CodeLineComment({ comment_id }: { comment_id: number }) {
             </HStack>
           </HStack>
           <Box pl={2} w="100%">
-            {isEditing ? (
+            {isEditing && !isLockedByStaffSelfReviewGuard ? (
               <MessageInput
                 textAreaRef={messageInputRef}
                 defaultSingleLine={true}
@@ -567,6 +588,10 @@ export function CodeLineComment({ comment_id }: { comment_id: number }) {
                   setIsEditing(false);
                 }}
                 sendMessage={async (message) => {
+                  if (isLockedByStaffSelfReviewGuard) {
+                    setIsEditing(false);
+                    return;
+                  }
                   await updateComment({ id: comment.id, values: { comment: message } });
                   setIsEditing(false);
                 }}
@@ -603,6 +628,7 @@ function LineActionPopup({ lineNumber, top, left, visible, close, file }: LineAc
   const { private_profile_id, public_profile_id } = useClassProfiles();
   const isGraderOrInstructor = useIsGraderOrInstructor();
   const { isLockedByRelease } = useGradingPermissions();
+  const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(review?.rubric_id);
   const graderPseudonymousMode = useGraderPseudonymousMode();
   // Use public profile (pseudonym) when grader pseudonymous mode is enabled and user is staff
   const authorProfileId = isGraderOrInstructor && graderPseudonymousMode ? public_profile_id : private_profile_id;
@@ -813,6 +839,9 @@ function LineActionPopup({ lineNumber, top, left, visible, close, file }: LineAc
   // and the one-click "Apply" path (#307) so both build identical rows.
   const applyCheck = useCallback(
     async (message: string) => {
+      if (isLockedByStaffSelfReviewGuard) {
+        return;
+      }
       let points = selectedCheckOption?.check?.points;
       if (selectedSubOption !== null) {
         points = selectedSubOption.points;
@@ -885,6 +914,7 @@ function LineActionPopup({ lineNumber, top, left, visible, close, file }: LineAc
       authorProfileId,
       submissionController,
       isLockedByRelease,
+      isLockedByStaffSelfReviewGuard,
       close
     ]
   );
@@ -914,6 +944,33 @@ function LineActionPopup({ lineNumber, top, left, visible, close, file }: LineAc
         >
           <Alert status="warning" variant="subtle" borderRadius="md" title="Grading is locked">
             {GRADING_FEEDBACK_RELEASED_GRADER_MESSAGE}
+          </Alert>
+          <Button size="xs" variant="ghost" mt={2} onClick={() => close()}>
+            Close
+          </Button>
+        </Box>
+      </Portal>
+    );
+  }
+  if (isLockedByStaffSelfReviewGuard) {
+    return (
+      <Portal>
+        <Box
+          zIndex={1000}
+          top={top}
+          left={left}
+          position="fixed"
+          bg="bg.subtle"
+          w="md"
+          p={3}
+          border="1px solid"
+          borderColor="border.emphasized"
+          borderRadius="md"
+          boxShadow="lg"
+          data-annotation-popup=""
+        >
+          <Alert status="warning" variant="subtle" borderRadius="md" title="Student self-review is read-only">
+            Unlock the student self-review in the rubric sidebar before adding annotations to it.
           </Alert>
           <Button size="xs" variant="ghost" mt={2} onClick={() => close()}>
             Close
@@ -1151,7 +1208,8 @@ function CodeLineComments({ lineNumber }: { lineNumber: number }) {
     comments: allCommentsForFile,
     file,
     expanded,
-    submissionReviewId
+    submissionReviewId,
+    lockedStaffSelfReviewIds
   } = useCodeLineCommentContext();
   const isGraderOrInstructor = useIsGraderOrInstructor();
   const isReplyEnabled = isGraderOrInstructor || submission.released !== null;
@@ -1173,6 +1231,22 @@ function CodeLineComments({ lineNumber }: { lineNumber: number }) {
     });
     return ret;
   }, [allCommentsForFile, lineNumber, isGraderOrInstructor, submission.released]);
+
+  const isReplyLockedByStaffSelfReviewGuard = isLineThreadLockedForSelfReview(
+    commentsToDisplay,
+    submissionReviewId,
+    lockedStaffSelfReviewIds
+  );
+
+  useEffect(() => {
+    if (isReplyLockedByStaffSelfReviewGuard) {
+      setShowReply(false);
+    }
+  }, [isReplyLockedByStaffSelfReviewGuard]);
+
+  useEffect(() => {
+    setShowReply(false);
+  }, [submissionReviewId]);
 
   if (!submission || !file || !showCommentsFeature || commentsToDisplay.length === 0) {
     return null;
@@ -1211,7 +1285,7 @@ function CodeLineComments({ lineNumber }: { lineNumber: number }) {
             <CodeLineComment key={comment.id} comment_id={comment.id} />
           )
         )}
-        {showReply && !hasARegradeRequest && (
+        {showReply && !hasARegradeRequest && !isReplyLockedByStaffSelfReviewGuard && (
           <LineCommentForm
             lineNumber={lineNumber}
             submission={submission}
@@ -1219,7 +1293,7 @@ function CodeLineComments({ lineNumber }: { lineNumber: number }) {
             submissionReviewId={submissionReviewId}
           />
         )}
-        {!showReply && !hasARegradeRequest && (
+        {!showReply && !hasARegradeRequest && !isReplyLockedByStaffSelfReviewGuard && (
           <Box display="flex" justifyContent="flex-end">
             <Button colorPalette="green" onClick={() => setShowReply(true)}>
               Add Comment

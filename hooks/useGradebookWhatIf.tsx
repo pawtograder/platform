@@ -16,7 +16,8 @@ import {
 } from "@/supabase/functions/gradebook-column-recalculate/expression/shared";
 import {
   addCommonExpressionFunctions,
-  COMMON_CONTEXT_FUNCTIONS
+  COMMON_CONTEXT_FUNCTIONS,
+  extractFinalScore
 } from "@/supabase/functions/gradebook-column-recalculate/expression/commonMathFunctions";
 import type { IncompleteValuesAdvice } from "@/supabase/functions/gradebook-column-recalculate/expression/shared";
 
@@ -50,7 +51,7 @@ export type WhatIfGradeValue = {
 export type GradebookWhatIfGradeMap = Record<number, WhatIfGradeValue | undefined>;
 export type GradebookWhatIfIncompleteValuesMap = Record<number, IncompleteValuesAdvice | null>;
 export type GradebookColumnStudentWithMaxScore = Omit<GradebookColumnStudent, "score"> & {
-  score: number;
+  score: number | null;
   max_score: number;
   column_slug: string;
   /** Actual per-student release flag prior to what-if/override substitutions. See `is_released(...)`. */
@@ -420,7 +421,7 @@ class GradebookWhatIfController {
               is_missing: is_missing,
               is_excused: false,
               is_droppable: true,
-              score: score ?? 0,
+              score: score ?? null,
               score_override: null,
               class_id: column.class_id,
               created_at: column.created_at,
@@ -471,8 +472,7 @@ class GradebookWhatIfController {
               }
             }
 
-            // Track not-released values: use pre-coercion `score` (can be undefined)
-            // since ret.score is coerced via `?? 0` and would never be null/undefined.
+            // Track not-released values when the dependency has no score yet.
             if (!ret.released && !ret.is_private && (score === null || score === undefined)) {
               if (!context.incomplete_values) {
                 context.incomplete_values = {};
@@ -557,7 +557,9 @@ class GradebookWhatIfController {
 
       math.import(imports, { override: true });
       if (column.score_expression) {
-        const expr = math.parse(column.score_expression);
+        const prefix = this.gradebookController.expressionPrefix?.trim();
+        const fullExpression = prefix ? `${prefix}\n${column.score_expression}` : column.score_expression;
+        const expr = math.parse(fullExpression);
         //instrument the functions that are called with a context object as the first argument
         const instrumented = expr.transform((node: MathNode) => {
           if (node.type === "FunctionNode") {
@@ -589,12 +591,17 @@ class GradebookWhatIfController {
             scope: new Sentry.Scope(),
             class_id: this.gradebookController.class_id
           };
-          let result;
+          let extractedScore: number | null = null;
           let evalError: Error | null = null;
           try {
-            result = instrumented.evaluate({
+            const result = instrumented.evaluate({
               context: context
             });
+            const extracted = extractFinalScore(result);
+            if (extracted.error) {
+              throw new Error(extracted.error);
+            }
+            extractedScore = extracted.score;
           } catch (err) {
             evalError = err instanceof Error ? err : new Error(String(err));
             // Log to Sentry but don't crash the app
@@ -623,14 +630,7 @@ class GradebookWhatIfController {
             scores[policy as "report_only" | "assume_max" | "assume_zero"] = undefined;
             continue;
           }
-          let score: number;
-          if (typeof result === "object" && result !== null && "entries" in result) {
-            const lastEntry = result.entries[result.entries.length - 1];
-            score = Number(lastEntry);
-          } else {
-            score = Number(result);
-          }
-          scores[policy as "report_only" | "assume_max" | "assume_zero"] = score;
+          scores[policy as "report_only" | "assume_max" | "assume_zero"] = extractedScore ?? undefined;
           if (policy === "report_only") {
             const deduped = dedupeIncompleteValues(context.incomplete_values);
             const hasMeaningful =

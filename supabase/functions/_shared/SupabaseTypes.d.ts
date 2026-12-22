@@ -1072,6 +1072,114 @@ export type Database = {
           }
         ];
       };
+      assignment_repo_setup: {
+        Row: {
+          assignment_id: number;
+          attempts: number;
+          claim_token: string | null;
+          claimed_by: string | null;
+          claimed_until: string | null;
+          class_id: number;
+          completed_at: string | null;
+          created_at: string;
+          failures: number;
+          generation: number;
+          id: number;
+          kind: Database["public"]["Enums"]["assignment_repo_kind"];
+          last_attempt_at: string | null;
+          last_error: Pii<"free_text", string> | null;
+          last_error_at: string | null;
+          log_id: number | null;
+          managed_repo_full_name: string | null;
+          repo_full_name: string | null;
+          started_at: string | null;
+          state: Database["public"]["Enums"]["assignment_repo_setup_state"];
+          updated_at: string;
+        };
+        Insert: {
+          assignment_id: number;
+          attempts?: number;
+          claim_token?: string | null;
+          claimed_by?: string | null;
+          claimed_until?: string | null;
+          class_id: number;
+          completed_at?: string | null;
+          created_at?: string;
+          failures?: number;
+          generation?: number;
+          id?: never;
+          kind: Database["public"]["Enums"]["assignment_repo_kind"];
+          last_attempt_at?: string | null;
+          last_error?: string | null;
+          last_error_at?: string | null;
+          log_id?: number | null;
+          managed_repo_full_name?: string | null;
+          repo_full_name?: string | null;
+          started_at?: string | null;
+          state?: Database["public"]["Enums"]["assignment_repo_setup_state"];
+          updated_at?: string;
+        };
+        Update: {
+          assignment_id?: number;
+          attempts?: number;
+          claim_token?: string | null;
+          claimed_by?: string | null;
+          claimed_until?: string | null;
+          class_id?: number;
+          completed_at?: string | null;
+          created_at?: string;
+          failures?: number;
+          generation?: number;
+          id?: never;
+          kind?: Database["public"]["Enums"]["assignment_repo_kind"];
+          last_attempt_at?: string | null;
+          last_error?: string | null;
+          last_error_at?: string | null;
+          log_id?: number | null;
+          managed_repo_full_name?: string | null;
+          repo_full_name?: string | null;
+          started_at?: string | null;
+          state?: Database["public"]["Enums"]["assignment_repo_setup_state"];
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "assignment_repo_setup_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignment_overview";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_repo_setup_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignments";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_repo_setup_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignments_with_effective_due_dates";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_repo_setup_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_and_regression_test";
+            referencedColumns: ["assignment_id"];
+          },
+          {
+            foreignKeyName: "assignment_repo_setup_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
       assignment_self_review_settings: {
         Row: {
           allow_early: boolean | null;
@@ -1149,6 +1257,7 @@ export type Database = {
           self_review_rubric_id: number | null;
           self_review_setting_id: number;
           show_leaderboard: boolean;
+          skip_repo_setup: boolean;
           slug: string | null;
           source_assignment_id: number | null;
           student_repo_prefix: string | null;
@@ -1202,6 +1311,7 @@ export type Database = {
           self_review_rubric_id?: number | null;
           self_review_setting_id: number;
           show_leaderboard?: boolean;
+          skip_repo_setup?: boolean;
           slug?: string | null;
           source_assignment_id?: number | null;
           student_repo_prefix?: string | null;
@@ -1255,6 +1365,7 @@ export type Database = {
           self_review_rubric_id?: number | null;
           self_review_setting_id?: number;
           show_leaderboard?: boolean;
+          skip_repo_setup?: boolean;
           slug?: string | null;
           source_assignment_id?: number | null;
           student_repo_prefix?: string | null;
@@ -1499,6 +1610,7 @@ export type Database = {
         Row: {
           class_id: number | null;
           config: Json | null;
+          config_revision: number;
           created_at: string;
           grader_commit_sha: string | null;
           grader_repo: string | null;
@@ -1511,6 +1623,7 @@ export type Database = {
         Insert: {
           class_id?: number | null;
           config?: Json | null;
+          config_revision?: number;
           created_at?: string;
           grader_commit_sha?: string | null;
           grader_repo?: string | null;
@@ -1523,6 +1636,7 @@ export type Database = {
         Update: {
           class_id?: number | null;
           config?: Json | null;
+          config_revision?: number;
           created_at?: string;
           grader_commit_sha?: string | null;
           grader_repo?: string | null;
@@ -2194,6 +2308,35 @@ export type Database = {
             columns: ["gradebook_id"];
             isOneToOne: false;
             referencedRelation: "gradebooks";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
+      cli_gradebook_bulk_requests: {
+        Row: {
+          class_id: number;
+          created_at: string;
+          request_id: string;
+          result: Pii<"free_text", Json>;
+        };
+        Insert: {
+          class_id: number;
+          created_at?: string;
+          request_id: string;
+          result: Json;
+        };
+        Update: {
+          class_id?: number;
+          created_at?: string;
+          request_id?: string;
+          result?: Json;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "cli_gradebook_bulk_requests_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
             referencedColumns: ["id"];
           }
         ];
@@ -3738,6 +3881,7 @@ export type Database = {
           original_pdf_path: string | null;
           pages_per_exam: number;
           status: string;
+          status_changed_at: string;
           total_pages: number;
           uploaded_by: string | null;
         };
@@ -3750,6 +3894,7 @@ export type Database = {
           original_pdf_path?: string | null;
           pages_per_exam?: number;
           status?: string;
+          status_changed_at?: string;
           total_pages?: number;
           uploaded_by?: string | null;
         };
@@ -3762,6 +3907,7 @@ export type Database = {
           original_pdf_path?: string | null;
           pages_per_exam?: number;
           status?: string;
+          status_changed_at?: string;
           total_pages?: number;
           uploaded_by?: string | null;
         };
@@ -3985,6 +4131,7 @@ export type Database = {
           result: Pii<"free_text", Json> | null;
           started_at: string | null;
           status: string;
+          template_page_ids: number[] | null;
         };
         Insert: {
           class_id: number;
@@ -3999,6 +4146,7 @@ export type Database = {
           result?: Json | null;
           started_at?: string | null;
           status?: string;
+          template_page_ids?: number[] | null;
         };
         Update: {
           class_id?: number;
@@ -4013,6 +4161,7 @@ export type Database = {
           result?: Json | null;
           started_at?: string | null;
           status?: string;
+          template_page_ids?: number[] | null;
         };
         Relationships: [
           {
@@ -7927,6 +8076,181 @@ export type Database = {
           upstream_repo?: string;
         };
         Relationships: [];
+      };
+      proctor_check_in_events: {
+        Row: {
+          action: Database["public"]["Enums"]["proctor_check_in_action"];
+          actor_email_snapshot: Pii<"email", string> | null;
+          actor_name_snapshot: Pii<"name", string> | null;
+          actor_user_id: string | null;
+          assigned_seat: string | null;
+          card_fingerprint: Pii<"handle", string> | null;
+          course_short_name: string | null;
+          created_at: string;
+          exam_name: string | null;
+          id: number;
+          is_paper_exam: boolean | null;
+          location_name: string | null;
+          manual_verification_reason: Pii<"free_text", string> | null;
+          method: Database["public"]["Enums"]["proctor_check_in_method"];
+          outcome: string;
+          outcome_code: string | null;
+          prairietest_exam_uuid: string | null;
+          prairietest_reservation_id: string | null;
+          prairietest_session_id: string | null;
+          proctor_note: Pii<"free_text", string> | null;
+          student_display_name: Pii<"name", string> | null;
+          student_sis_user_id: Pii<"handle", number> | null;
+          student_uid: Pii<"handle", string> | null;
+          testing_center_id: number;
+        };
+        Insert: {
+          action: Database["public"]["Enums"]["proctor_check_in_action"];
+          actor_email_snapshot?: string | null;
+          actor_name_snapshot?: string | null;
+          actor_user_id?: string | null;
+          assigned_seat?: string | null;
+          card_fingerprint?: string | null;
+          course_short_name?: string | null;
+          created_at?: string;
+          exam_name?: string | null;
+          id?: number;
+          is_paper_exam?: boolean | null;
+          location_name?: string | null;
+          manual_verification_reason?: string | null;
+          method: Database["public"]["Enums"]["proctor_check_in_method"];
+          outcome: string;
+          outcome_code?: string | null;
+          prairietest_exam_uuid?: string | null;
+          prairietest_reservation_id?: string | null;
+          prairietest_session_id?: string | null;
+          proctor_note?: string | null;
+          student_display_name?: string | null;
+          student_sis_user_id?: number | null;
+          student_uid?: string | null;
+          testing_center_id: number;
+        };
+        Update: {
+          action?: Database["public"]["Enums"]["proctor_check_in_action"];
+          actor_email_snapshot?: string | null;
+          actor_name_snapshot?: string | null;
+          actor_user_id?: string | null;
+          assigned_seat?: string | null;
+          card_fingerprint?: string | null;
+          course_short_name?: string | null;
+          created_at?: string;
+          exam_name?: string | null;
+          id?: number;
+          is_paper_exam?: boolean | null;
+          location_name?: string | null;
+          manual_verification_reason?: string | null;
+          method?: Database["public"]["Enums"]["proctor_check_in_method"];
+          outcome?: string;
+          outcome_code?: string | null;
+          prairietest_exam_uuid?: string | null;
+          prairietest_reservation_id?: string | null;
+          prairietest_session_id?: string | null;
+          proctor_note?: string | null;
+          student_display_name?: string | null;
+          student_sis_user_id?: number | null;
+          student_uid?: string | null;
+          testing_center_id?: number;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "proctor_check_in_events_actor_user_id_fkey";
+            columns: ["actor_user_id"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          },
+          {
+            foreignKeyName: "proctor_check_in_events_testing_center_id_fkey";
+            columns: ["testing_center_id"];
+            isOneToOne: false;
+            referencedRelation: "testing_centers";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
+      proctor_rate_limits: {
+        Row: {
+          actor_user_id: string;
+          endpoint: string;
+          request_count: number;
+          window_start: string;
+        };
+        Insert: {
+          actor_user_id: string;
+          endpoint: string;
+          request_count?: number;
+          window_start: string;
+        };
+        Update: {
+          actor_user_id?: string;
+          endpoint?: string;
+          request_count?: number;
+          window_start?: string;
+        };
+        Relationships: [];
+      };
+      proctor_staff_lookup_events: {
+        Row: {
+          actor_email_snapshot: Pii<"email", string> | null;
+          actor_name_snapshot: Pii<"name", string> | null;
+          actor_user_id: string | null;
+          created_at: string;
+          id: number;
+          matched_user_id: string | null;
+          outcome: string;
+          query_kind: string;
+          testing_center_id: number;
+        };
+        Insert: {
+          actor_email_snapshot?: string | null;
+          actor_name_snapshot?: string | null;
+          actor_user_id?: string | null;
+          created_at?: string;
+          id?: number;
+          matched_user_id?: string | null;
+          outcome: string;
+          query_kind: string;
+          testing_center_id: number;
+        };
+        Update: {
+          actor_email_snapshot?: string | null;
+          actor_name_snapshot?: string | null;
+          actor_user_id?: string | null;
+          created_at?: string;
+          id?: number;
+          matched_user_id?: string | null;
+          outcome?: string;
+          query_kind?: string;
+          testing_center_id?: number;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "proctor_staff_lookup_events_actor_user_id_fkey";
+            columns: ["actor_user_id"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          },
+          {
+            foreignKeyName: "proctor_staff_lookup_events_matched_user_id_fkey";
+            columns: ["matched_user_id"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          },
+          {
+            foreignKeyName: "proctor_staff_lookup_events_testing_center_id_fkey";
+            columns: ["testing_center_id"];
+            isOneToOne: false;
+            referencedRelation: "testing_centers";
+            referencedColumns: ["id"];
+          }
+        ];
       };
       profiles: {
         Row: {
@@ -11864,6 +12188,239 @@ export type Database = {
           }
         ];
       };
+      testing_center_api_lookup_events: {
+        Row: {
+          card_fingerprint: Pii<"handle", string> | null;
+          created_at: string;
+          id: number;
+          outcome: string;
+          outcome_code: string;
+          photo_returned: boolean;
+          request_ip: Pii<"handle", unknown>;
+          student_sis_user_id: Pii<"handle", number> | null;
+          student_uid: Pii<"handle", string> | null;
+          testing_center_id: number;
+          token_id: string;
+        };
+        Insert: {
+          card_fingerprint?: string | null;
+          created_at?: string;
+          id?: number;
+          outcome: string;
+          outcome_code: string;
+          photo_returned?: boolean;
+          request_ip?: unknown;
+          student_sis_user_id?: number | null;
+          student_uid?: string | null;
+          testing_center_id: number;
+          token_id: string;
+        };
+        Update: {
+          card_fingerprint?: string | null;
+          created_at?: string;
+          id?: number;
+          outcome?: string;
+          outcome_code?: string;
+          photo_returned?: boolean;
+          request_ip?: unknown;
+          student_sis_user_id?: number | null;
+          student_uid?: string | null;
+          testing_center_id?: number;
+          token_id?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "testing_center_api_lookup_events_testing_center_id_fkey";
+            columns: ["testing_center_id"];
+            isOneToOne: false;
+            referencedRelation: "testing_centers";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "testing_center_api_lookup_events_token_id_fkey";
+            columns: ["token_id"];
+            isOneToOne: false;
+            referencedRelation: "testing_center_api_tokens";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
+      testing_center_api_tokens: {
+        Row: {
+          allow_photo: boolean;
+          allowed_cidrs: unknown[] | null;
+          created_at: string;
+          created_by: string | null;
+          id: string;
+          label: Pii<"free_text", string>;
+          last_used_at: string | null;
+          revoked_at: string | null;
+          revoked_by: string | null;
+          testing_center_id: number;
+          token_hash: string;
+          token_prefix: string;
+        };
+        Insert: {
+          allow_photo?: boolean;
+          allowed_cidrs?: unknown[] | null;
+          created_at?: string;
+          created_by?: string | null;
+          id?: string;
+          label: string;
+          last_used_at?: string | null;
+          revoked_at?: string | null;
+          revoked_by?: string | null;
+          testing_center_id: number;
+          token_hash: string;
+          token_prefix: string;
+        };
+        Update: {
+          allow_photo?: boolean;
+          allowed_cidrs?: unknown[] | null;
+          created_at?: string;
+          created_by?: string | null;
+          id?: string;
+          label?: string;
+          last_used_at?: string | null;
+          revoked_at?: string | null;
+          revoked_by?: string | null;
+          testing_center_id?: number;
+          token_hash?: string;
+          token_prefix?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "testing_center_api_tokens_created_by_fkey";
+            columns: ["created_by"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          },
+          {
+            foreignKeyName: "testing_center_api_tokens_revoked_by_fkey";
+            columns: ["revoked_by"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          },
+          {
+            foreignKeyName: "testing_center_api_tokens_testing_center_id_fkey";
+            columns: ["testing_center_id"];
+            isOneToOne: false;
+            referencedRelation: "testing_centers";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
+      testing_center_staff: {
+        Row: {
+          assigned_by: string | null;
+          created_at: string;
+          disabled: boolean;
+          id: number;
+          role: Database["public"]["Enums"]["testing_center_staff_role"];
+          testing_center_id: number;
+          updated_at: string;
+          user_id: string;
+        };
+        Insert: {
+          assigned_by?: string | null;
+          created_at?: string;
+          disabled?: boolean;
+          id?: number;
+          role?: Database["public"]["Enums"]["testing_center_staff_role"];
+          testing_center_id: number;
+          updated_at?: string;
+          user_id: string;
+        };
+        Update: {
+          assigned_by?: string | null;
+          created_at?: string;
+          disabled?: boolean;
+          id?: number;
+          role?: Database["public"]["Enums"]["testing_center_staff_role"];
+          testing_center_id?: number;
+          updated_at?: string;
+          user_id?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "testing_center_staff_assigned_by_fkey";
+            columns: ["assigned_by"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          },
+          {
+            foreignKeyName: "testing_center_staff_testing_center_id_fkey";
+            columns: ["testing_center_id"];
+            isOneToOne: false;
+            referencedRelation: "testing_centers";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "testing_center_staff_user_id_fkey";
+            columns: ["user_id"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          }
+        ];
+      };
+      testing_centers: {
+        Row: {
+          allow_late_check_in: boolean;
+          check_in_lead_minutes: number;
+          created_at: string;
+          enabled: boolean;
+          hid_config: Json;
+          id: number;
+          locations_config: Json;
+          name: string;
+          photo_idle_clear_seconds: number;
+          prairietest_base_url: string;
+          prairietest_center_id: string;
+          prairietest_token_key: string | null;
+          slug: string;
+          time_zone: string;
+          updated_at: string;
+        };
+        Insert: {
+          allow_late_check_in?: boolean;
+          check_in_lead_minutes?: number;
+          created_at?: string;
+          enabled?: boolean;
+          hid_config?: Json;
+          id?: number;
+          locations_config?: Json;
+          name: string;
+          photo_idle_clear_seconds?: number;
+          prairietest_base_url?: string;
+          prairietest_center_id: string;
+          prairietest_token_key?: string | null;
+          slug: string;
+          time_zone?: string;
+          updated_at?: string;
+        };
+        Update: {
+          allow_late_check_in?: boolean;
+          check_in_lead_minutes?: number;
+          created_at?: string;
+          enabled?: boolean;
+          hid_config?: Json;
+          id?: number;
+          locations_config?: Json;
+          name?: string;
+          photo_idle_clear_seconds?: number;
+          prairietest_base_url?: string;
+          prairietest_center_id?: string;
+          prairietest_token_key?: string | null;
+          slug?: string;
+          time_zone?: string;
+          updated_at?: string;
+        };
+        Relationships: [];
+      };
       user_privileges: {
         Row: {
           class_id: number;
@@ -13663,6 +14220,21 @@ export type Database = {
         Args: { p_fixed: boolean; p_help_request_id: number; p_note?: string };
         Returns: undefined;
       };
+      apply_autograder_solution_config: {
+        Args: {
+          p_advance_sha?: boolean;
+          p_assignment_id: number;
+          p_autograder_points?: number | null;
+          p_config: Json;
+          p_expected_config_revision?: number;
+          p_expected_latest_autograder_sha?: string;
+          p_grader_repo: string;
+          p_latest_autograder_sha?: string;
+          p_require_expected_sha?: boolean;
+          p_require_grader_repo_match?: boolean;
+        };
+        Returns: Json;
+      };
       apply_late_token_extension: {
         Args: {
           p_assignment_group_id: number;
@@ -13683,11 +14255,38 @@ export type Database = {
         };
         Returns: number;
       };
+      assignment_repo_setup_jobs_dead_lettered: {
+        Args: never;
+        Returns: {
+          assignment_id: number;
+          dead_lettered_at: string;
+          kind: Database["public"]["Enums"]["assignment_repo_kind"];
+        }[];
+      };
+      assignment_repo_setup_jobs_in_flight: {
+        Args: never;
+        Returns: {
+          assignment_id: number;
+          generation: number;
+          kind: Database["public"]["Enums"]["assignment_repo_kind"];
+        }[];
+      };
       attach_no_repo_submission_files: {
         Args: { p_files: Json; p_submission_id: number };
         Returns: undefined;
       };
       audit_maintain_partitions: { Args: never; Returns: undefined };
+      authenticate_testing_center_api_token: {
+        Args: { p_request_ip?: string; p_token_hash: string };
+        Returns: {
+          allow_photo: boolean;
+          center_enabled: boolean;
+          hid_config: Json;
+          ip_allowed: boolean;
+          testing_center_id: number;
+          token_id: string;
+        }[];
+      };
       authorize_for_admin: { Args: { p_user_id?: string }; Returns: boolean };
       authorize_for_private_discussion_thread: {
         Args: { p_root: number };
@@ -13868,6 +14467,12 @@ export type Database = {
         Args: { p_profile_id: string; p_survey_id: string };
         Returns: boolean;
       };
+      cbtf_hid_config_is_valid: { Args: { cfg: Json }; Returns: boolean };
+      cbtf_json_is_int_between: {
+        Args: { hi: number; lo: number; v: Json };
+        Returns: boolean;
+      };
+      cbtf_locations_config_is_valid: { Args: { cfg: Json }; Returns: boolean };
       channel_has_subscribers: { Args: { p_channel: string }; Returns: boolean };
       check_assignment_deadlines_passed: { Args: never; Returns: undefined };
       check_assignment_release_dates: { Args: never; Returns: undefined };
@@ -13918,6 +14523,18 @@ export type Database = {
       check_unified_realtime_authorization: {
         Args: { topic_text: string };
         Returns: boolean;
+      };
+      claim_assignment_repo_setup: {
+        Args: {
+          p_assignment_id: number;
+          p_claim_token?: string;
+          p_expected_generation?: number;
+          p_holder: string;
+          p_kind: Database["public"]["Enums"]["assignment_repo_kind"];
+          p_skip_if_completed?: boolean;
+          p_ttl_seconds?: number;
+        };
+        Returns: string;
       };
       claim_discord_guild: {
         Args: { p_claimed_by?: string; p_class_id: number; p_guild_id: string };
@@ -14019,6 +14636,54 @@ export type Database = {
         };
         Returns: Json;
       };
+      cli_bulk_update_gradebook_cells: {
+        Args: {
+          p_class_id: number;
+          p_dry_run?: boolean;
+          p_include_current?: boolean;
+          p_only_if_missing?: boolean;
+          p_request_id?: string;
+          p_updates: Json;
+        };
+        Returns: Json;
+      };
+      cli_gradebook_column_stats: {
+        Args: {
+          p_class_id: number;
+          p_column_ids?: number[];
+          p_gradebook_id: number;
+        };
+        Returns: Json;
+      };
+      cli_gradebook_recalc_status: {
+        Args: {
+          p_class_id: number;
+          p_gradebook_id: number;
+          p_student_ids?: string[];
+        };
+        Returns: Json;
+      };
+      cli_gradebook_schema_apply: {
+        Args: {
+          p_class_id: number;
+          p_dry_run?: boolean;
+          p_expected_fingerprint: string;
+          p_plan: Json;
+        };
+        Returns: Json;
+      };
+      cli_gradebook_schema_fingerprint: {
+        Args: { p_class_id: number; p_gradebook_id: number };
+        Returns: string;
+      };
+      cli_gradebook_schema_fingerprint_internal: {
+        Args: { p_gradebook_id: number };
+        Returns: string;
+      };
+      cli_gradebook_schema_resolve_dependencies: {
+        Args: { p_deps: Json; p_ids: Json };
+        Returns: Json;
+      };
       cli_import_submission_comments_batch: {
         Args: {
           p_artifact_comments: Json;
@@ -14058,9 +14723,53 @@ export type Database = {
         Args: { p_workspace_id: number };
         Returns: string;
       };
+      commit_assignment_handout_repo: {
+        Args: {
+          p_assignment_id: number;
+          p_claim_token?: string;
+          p_class_id: number;
+          p_expected_assignment_slug: string;
+          p_expected_class_slug: string;
+          p_expected_generation?: number;
+          p_expected_org: string;
+          p_expected_repo_mode: string;
+          p_expected_submission_mode?: string;
+          p_latest_template_sha?: string;
+          p_repository: string;
+          p_upstream_repo?: string;
+        };
+        Returns: Json;
+      };
+      commit_assignment_solution_repo: {
+        Args: {
+          p_allow_replace_repo?: string;
+          p_assignment_id: number;
+          p_autograder_points: number | null;
+          p_claim_token?: string;
+          p_class_id: number;
+          p_config: Json | null;
+          p_expected_assignment_slug?: string;
+          p_expected_class_slug?: string;
+          p_expected_generation?: number;
+          p_expected_org?: string;
+          p_expected_repo_mode?: string;
+          p_grader_repo: string;
+          p_latest_autograder_sha?: string;
+        };
+        Returns: Json;
+      };
       complete_eligible_grading_reviews: {
         Args: { p_assignment_id: number };
         Returns: number;
+      };
+      consume_proctor_rate_limit: {
+        Args: {
+          p_actor_user_id: string;
+          p_endpoint: string;
+          p_limit: number;
+          p_window_seconds?: number;
+        };
+        Returns: boolean;
       };
       convert_gradebook_column_missing_to_zero: {
         Args: { p_column_id: number };
@@ -14251,6 +14960,15 @@ export type Database = {
         };
         Returns: number;
       };
+      create_testing_center_api_token: {
+        Args: {
+          p_allow_photo?: boolean;
+          p_allowed_cidrs?: unknown[];
+          p_label: string;
+          p_testing_center_id: number;
+        };
+        Returns: Json;
+      };
       create_user_role_for_existing_user: {
         Args: {
           p_class_id: number;
@@ -14337,6 +15055,16 @@ export type Database = {
         Returns: number[];
       };
       dual_active_invariants_version: { Args: never; Returns: number };
+      enqueue_assignment_repo_setup: {
+        Args: {
+          p_assignment_id: number;
+          p_bump_generation?: boolean;
+          p_debug_id?: string;
+          p_kind: Database["public"]["Enums"]["assignment_repo_kind"];
+          p_reconcile_mode?: string;
+        };
+        Returns: number;
+      };
       enqueue_autograder_reruns: {
         Args: {
           p_auto_promote?: boolean;
@@ -14406,7 +15134,7 @@ export type Database = {
         Returns: number;
       };
       enqueue_exam_template_extraction: {
-        Args: { p_exam_id: number };
+        Args: { p_exam_id: number; p_expected_template_page_ids?: number[] };
         Returns: number;
       };
       enqueue_github_archive_repo: {
@@ -14608,6 +15336,10 @@ export type Database = {
         };
         Returns: string;
       };
+      exams_feature_enabled: {
+        Args: { p_class_id: number };
+        Returns: boolean;
+      };
       finalize_submission_early: {
         Args: { this_assignment_id: number; this_profile_id: string };
         Returns: Json;
@@ -14742,6 +15474,10 @@ export type Database = {
       get_all_class_metrics: { Args: never; Returns: Json };
       get_assessment_export_pepper: { Args: never; Returns: string };
       get_assignment_llm_metrics: { Args: never; Returns: Json };
+      get_assignment_repo_setup_checks: {
+        Args: { p_assignment_id: number };
+        Returns: Json;
+      };
       get_assignments_for_student_dashboard: {
         Args: { p_class_id: number; p_student_profile_id: string };
         Returns: {
@@ -14784,6 +15520,8 @@ export type Database = {
           release_date: string;
           repository: string;
           repository_id: number;
+          review_assignment_completed_at: string;
+          review_assignment_due_date: string;
           review_assignment_id: number;
           review_submission_id: number;
           self_review_deadline_offset: number;
@@ -15679,6 +16417,17 @@ export type Database = {
         Args: { p_class_id?: number };
         Returns: number;
       };
+      metrics_assignment_repo_setup: {
+        Args: never;
+        Returns: {
+          at_risk: number;
+          class_id: string;
+          count: number;
+          kind: string;
+          oldest_seconds: number;
+          state: string;
+        }[];
+      };
       metrics_office_hours_queue_health: {
         Args: never;
         Returns: {
@@ -15887,6 +16636,10 @@ export type Database = {
         Args: { end_id: number; start_id: number };
         Returns: undefined;
       };
+      reconcile_assignment_repo_setup: {
+        Args: { p_stale_minutes?: number };
+        Returns: number;
+      };
       reconcile_stale_org_invitations: {
         Args: {
           p_max?: number;
@@ -15903,6 +16656,19 @@ export type Database = {
       reconcile_stuck_repo_creations: {
         Args: { p_stale_minutes?: number };
         Returns: number;
+      };
+      record_assignment_repo_setup_event: {
+        Args: {
+          p_assignment_id: number;
+          p_claim_token?: string;
+          p_error?: string;
+          p_event: string;
+          p_expected_generation?: number;
+          p_increment_failures?: boolean;
+          p_kind: Database["public"]["Enums"]["assignment_repo_kind"];
+          p_repo_full_name?: string;
+        };
+        Returns: string;
       };
       record_bug_report_retention_purge: {
         Args: {
@@ -16063,9 +16829,20 @@ export type Database = {
         };
         Returns: string;
       };
+      retry_assignment_repo_setup: {
+        Args: {
+          p_assignment_id: number;
+          p_kind: Database["public"]["Enums"]["assignment_repo_kind"];
+        };
+        Returns: number;
+      };
       retry_repository_creation: {
         Args: { p_repository_id: number };
         Returns: number;
+      };
+      revoke_testing_center_api_token: {
+        Args: { p_token_id: string };
+        Returns: boolean;
       };
       rubric_check_options_non_negative: {
         Args: { p_data: Json };
@@ -16378,6 +17155,39 @@ export type Database = {
         };
         Returns: number;
       };
+      update_testing_center_desk_settings: {
+        Args: {
+          p_allow_late_check_in?: boolean;
+          p_check_in_lead_minutes?: number;
+          p_hid_config?: Json;
+          p_locations_config?: Json;
+          p_photo_idle_clear_seconds?: number;
+          p_testing_center_id: number;
+        };
+        Returns: {
+          allow_late_check_in: boolean;
+          check_in_lead_minutes: number;
+          created_at: string;
+          enabled: boolean;
+          hid_config: Json;
+          id: number;
+          locations_config: Json;
+          name: string;
+          photo_idle_clear_seconds: number;
+          prairietest_base_url: string;
+          prairietest_center_id: string;
+          prairietest_token_key: string | null;
+          slug: string;
+          time_zone: string;
+          updated_at: string;
+        };
+        SetofOptions: {
+          from: "*";
+          to: "testing_centers";
+          isOneToOne: true;
+          isSetofReturn: false;
+        };
+      };
       upsert_assignment_leaderboard_entry: {
         Args: {
           p_assignment_id: number;
@@ -16420,6 +17230,12 @@ export type Database = {
         Args: { p_help_request_id: number; p_user_id?: string };
         Returns: boolean;
       };
+      user_testing_center_ids: {
+        Args: {
+          min_role?: Database["public"]["Enums"]["testing_center_staff_role"];
+        };
+        Returns: number[];
+      };
       vacuum_health_check: {
         Args: never;
         Returns: {
@@ -16435,12 +17251,14 @@ export type Database = {
       app_role: "admin" | "instructor" | "grader" | "student";
       assignment_group_join_status: "pending" | "approved" | "rejected" | "withdrawn";
       assignment_group_mode: "individual" | "groups" | "both";
+      assignment_repo_kind: "handout" | "solution";
       assignment_repo_mode:
         | "none"
         | "template_only_staff"
         | "template_with_student_forks"
         | "fork_from_prior_assignment"
         | "no_submission";
+      assignment_repo_setup_state: "queued" | "in_progress" | "ready" | "failed" | "skipped";
       assignment_type: "code" | "quiz" | "exam" | "survey";
       day_of_week: "sunday" | "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday";
       discord_channel_type:
@@ -16485,7 +17303,9 @@ export type Database = {
         | "archive_repo_and_lock"
         | "rerun_autograder"
         | "sync_repo_to_handout"
-        | "fetch_repo_analytics";
+        | "fetch_repo_analytics"
+        | "setup_handout_repo"
+        | "setup_solution_repo";
       help_queue_type: "text" | "video" | "in_person";
       help_request_creation_notification: "all" | "only_active_queue" | "none";
       help_request_escalation_source: "staff" | "student";
@@ -16494,6 +17314,8 @@ export type Database = {
       location_type: "remote" | "in_person" | "hybrid";
       moderation_action_type: "warning" | "temporary_ban" | "permanent_ban";
       pr_identification_mode: "base_branch" | "branch_convention" | "manual";
+      proctor_check_in_action: "check_in" | "undo_check_in" | "lookup_ok" | "lookup_rejected";
+      proctor_check_in_method: "card_tap" | "manual_nuid" | "manual_email";
       regrade_status: "draft" | "opened" | "resolved" | "escalated" | "closed";
       repo_analytics_fetch_status: "idle" | "fetching" | "completed" | "error";
       repo_analytics_item_type: "issue" | "pr" | "commit" | "issue_comment" | "pr_review_comment";
@@ -16518,6 +17340,7 @@ export type Database = {
       survey_status: "draft" | "published" | "closed";
       survey_type: "assign_all" | "specific" | "peer";
       template_scope: "global" | "course";
+      testing_center_staff_role: "center_admin" | "proctor";
     };
     CompositeTypes: {
       [_ in never]: never;
@@ -16644,6 +17467,7 @@ export const Constants = {
       app_role: ["admin", "instructor", "grader", "student"],
       assignment_group_join_status: ["pending", "approved", "rejected", "withdrawn"],
       assignment_group_mode: ["individual", "groups", "both"],
+      assignment_repo_kind: ["handout", "solution"],
       assignment_repo_mode: [
         "none",
         "template_only_staff",
@@ -16651,6 +17475,7 @@ export const Constants = {
         "fork_from_prior_assignment",
         "no_submission"
       ],
+      assignment_repo_setup_state: ["queued", "in_progress", "ready", "failed", "skipped"],
       assignment_type: ["code", "quiz", "exam", "survey"],
       day_of_week: ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"],
       discord_channel_type: [
@@ -16698,7 +17523,9 @@ export const Constants = {
         "archive_repo_and_lock",
         "rerun_autograder",
         "sync_repo_to_handout",
-        "fetch_repo_analytics"
+        "fetch_repo_analytics",
+        "setup_handout_repo",
+        "setup_solution_repo"
       ],
       help_queue_type: ["text", "video", "in_person"],
       help_request_creation_notification: ["all", "only_active_queue", "none"],
@@ -16708,6 +17535,8 @@ export const Constants = {
       location_type: ["remote", "in_person", "hybrid"],
       moderation_action_type: ["warning", "temporary_ban", "permanent_ban"],
       pr_identification_mode: ["base_branch", "branch_convention", "manual"],
+      proctor_check_in_action: ["check_in", "undo_check_in", "lookup_ok", "lookup_rejected"],
+      proctor_check_in_method: ["card_tap", "manual_nuid", "manual_email"],
       regrade_status: ["draft", "opened", "resolved", "escalated", "closed"],
       repo_analytics_fetch_status: ["idle", "fetching", "completed", "error"],
       repo_analytics_item_type: ["issue", "pr", "commit", "issue_comment", "pr_review_comment"],
@@ -16733,7 +17562,8 @@ export const Constants = {
       submission_mode: ["push", "pr"],
       survey_status: ["draft", "published", "closed"],
       survey_type: ["assign_all", "specific", "peer"],
-      template_scope: ["global", "course"]
+      template_scope: ["global", "course"],
+      testing_center_staff_role: ["center_admin", "proctor"]
     }
   }
 } as const;

@@ -226,7 +226,9 @@ resource "coder_agent" "main" {
   }
   startup_script = <<-EOT
     set -e
-    git config --global user.name "$OWNER_GIT_NAME"
+    # Coder's OIDC sign-in sets full_name to the email from GoTrue's ID token; workspace-open stores the real name as a Coder secret.
+    NAME="$(head -n 1 /home/coder/.git-name 2>/dev/null || true)"
+    git config --global user.name "$${NAME:-$OWNER_GIT_NAME}"
     # The owner's Coder email is a placeholder (#1222); workspace-open stores the real one as a Coder secret.
     EMAIL="$(head -n 1 /home/coder/.git-email 2>/dev/null || true)"
     git config --global user.email "$${EMAIL:-$OWNER_GIT_EMAIL}"

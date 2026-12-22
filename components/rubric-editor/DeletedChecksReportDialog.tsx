@@ -19,6 +19,7 @@ import {
   formatDeletedChecksCsv,
   formatFullDeletionReportMarkdown,
   formatGraderFollowUpMessage,
+  formatRegradeDecisionSummary,
   groupDeletionsByGrader,
   type DeletedRubricChecksReport,
   type GraderFollowUpGroup
@@ -157,6 +158,12 @@ export function DeletedChecksReportDialog({
                     {totals.releasedSubmissionCount} released
                   </Badge>
                 )}
+                {totals.totalAffectedRegradeCount > 0 && (
+                  <Badge size="md" colorPalette="orange" variant="surface">
+                    {totals.totalAffectedRegradeCount} regrade{totals.totalAffectedRegradeCount === 1 ? "" : "s"}{" "}
+                    affected
+                  </Badge>
+                )}
               </HStack>
 
               <HStack gap={2}>
@@ -184,6 +191,35 @@ export function DeletedChecksReportDialog({
                   recomputed; coordinate with the grader{totals.distinctGraderCount === 1 ? "" : "s"} below if
                   replacement feedback or adjustments are needed.
                 </Text>
+              </Alert>
+            )}
+
+            {(totals.resolvedRegradeCount > 0 || totals.closedRegradeCount > 0 || totals.escalatedRegradeCount > 0) && (
+              <Alert status="warning" title="Regrade decisions or escalations were affected">
+                <VStack align="start" gap={1} fontSize="sm">
+                  {totals.resolvedRegradeCount > 0 && (
+                    <Text>
+                      {totals.resolvedRegradeCount} resolved regrade decision
+                      {totals.resolvedRegradeCount === 1 ? " was" : "s were"} undone when{" "}
+                      {totals.checkCount === 1 ? "this check was" : "these checks were"} removed and flagged for
+                      follow-up in Manage Regrade Requests.
+                    </Text>
+                  )}
+                  {totals.closedRegradeCount > 0 && (
+                    <Text>
+                      {totals.closedRegradeCount} closed regrade decision
+                      {totals.closedRegradeCount === 1 ? " was" : "s were"} undone when{" "}
+                      {totals.checkCount === 1 ? "this check was" : "these checks were"} removed.
+                    </Text>
+                  )}
+                  {totals.escalatedRegradeCount > 0 && (
+                    <Text>
+                      {totals.escalatedRegradeCount} escalated regrade request
+                      {totals.escalatedRegradeCount === 1 ? " remains" : "s remain"} escalated and flagged as targeting
+                      a removed rubric check.
+                    </Text>
+                  )}
+                </VStack>
               </Alert>
             )}
 
@@ -300,6 +336,24 @@ export function DeletedChecksReportDialog({
                                           Released
                                         </Badge>
                                       )}
+                                      {item.regrade_request && (
+                                        <Badge
+                                          size="xs"
+                                          colorPalette={
+                                            item.regrade_request.status === "escalated"
+                                              ? "red"
+                                              : item.regrade_request.status === "resolved" ||
+                                                  item.regrade_request.status === "closed"
+                                                ? "purple"
+                                                : "orange"
+                                          }
+                                          variant="subtle"
+                                        >
+                                          <ReportBlock>
+                                            {formatRegradeDecisionSummary(item.regrade_request)}
+                                          </ReportBlock>
+                                        </Badge>
+                                      )}
                                     </HStack>
                                   </Table.Cell>
                                   <Table.Cell>
@@ -409,6 +463,22 @@ export function DeletedChecksReportDialog({
                                     {app.review_released && (
                                       <Badge size="xs" colorPalette="red" variant="subtle">
                                         Released
+                                      </Badge>
+                                    )}
+                                    {app.regrade_request && (
+                                      <Badge
+                                        size="xs"
+                                        colorPalette={
+                                          app.regrade_request.status === "escalated"
+                                            ? "red"
+                                            : app.regrade_request.status === "resolved" ||
+                                                app.regrade_request.status === "closed"
+                                              ? "purple"
+                                              : "orange"
+                                        }
+                                        variant="subtle"
+                                      >
+                                        <ReportBlock>{formatRegradeDecisionSummary(app.regrade_request)}</ReportBlock>
                                       </Badge>
                                     )}
                                   </HStack>

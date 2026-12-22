@@ -408,11 +408,11 @@ function normalizeScoreExpression(scoreExpression: string | undefined): string |
   return normalized ? normalized : null;
 }
 
-function effectiveInstructorOnlyForSubmit(scoreExpression: string | undefined, instructorOnly: boolean | undefined) {
-  return Boolean(normalizeScoreExpression(scoreExpression)) && Boolean(instructorOnly);
+export function effectiveInstructorOnlyForSubmit(instructorOnly: boolean | undefined) {
+  return Boolean(instructorOnly);
 }
 
-function AddColumnDialog() {
+export function AddColumnDialog() {
   const [isOpen, setIsOpen] = useState(false);
   const gradebookController = useGradebookController();
   const { enabled: columnGroupsEnabled } = useColumnGroupsContext();
@@ -472,7 +472,11 @@ function AddColumnDialog() {
     if (shouldBlockSave(validation, data.scoreExpression)) {
       toaster.error({
         title: "Invalid score expression",
-        description: validation?.parseError || validation?.dependencyError || "Fix the expression before saving."
+        description:
+          validation?.parseError ||
+          validation?.dependencyError ||
+          validation?.evaluation?.error ||
+          "Fix the expression before saving."
       });
       return;
     }
@@ -486,7 +490,7 @@ function AddColumnDialog() {
         slug: data.slug,
         score_expression: normalizeScoreExpression(data.scoreExpression),
         render_expression: data.renderExpression?.length ? data.renderExpression : null,
-        instructor_only: effectiveInstructorOnlyForSubmit(data.scoreExpression, data.instructorOnly),
+        instructor_only: effectiveInstructorOnlyForSubmit(data.instructorOnly),
         dependencies,
         class_id: gradebookController.class_id,
         gradebook_id: gradebookController.gradebook_id,
@@ -669,7 +673,7 @@ function AddColumnDialog() {
                   <RenderExprDocs />
                 </Box>
                 <Box>
-                  <Checkbox {...register("instructorOnly")}>
+                  <Checkbox {...register("instructorOnly")} checked={watch("instructorOnly") ?? false}>
                     Staff-only column (hidden from students until you release it)
                   </Checkbox>
                 </Box>
@@ -698,7 +702,7 @@ function AddColumnDialog() {
   );
 }
 
-function EditColumnDialog({ columnId, onClose }: { columnId: number; onClose: () => void }) {
+export function EditColumnDialog({ columnId, onClose }: { columnId: number; onClose: () => void }) {
   const gradebookController = useGradebookController();
   const { mutateAsync: updateColumn } = useUpdate<GradebookColumn>({
     resource: "gradebook_columns"
@@ -788,7 +792,11 @@ function EditColumnDialog({ columnId, onClose }: { columnId: number; onClose: ()
     if (canEditScoreExpression && shouldBlockSave(validation, data.scoreExpression)) {
       toaster.error({
         title: "Invalid score expression",
-        description: validation?.parseError || validation?.dependencyError || "Fix the score expression before saving."
+        description:
+          validation?.parseError ||
+          validation?.dependencyError ||
+          validation?.evaluation?.error ||
+          "Fix the score expression before saving."
       });
       return;
     }
@@ -812,7 +820,7 @@ function EditColumnDialog({ columnId, onClose }: { columnId: number; onClose: ()
       if ((column.render_expression ?? "") !== (data.renderExpression ?? "")) settingsChanged.push("render_expression");
       if ((column.show_calculated_ranges ?? false) !== (data.showCalculatedRanges ?? false))
         settingsChanged.push("show_calculated_ranges");
-      const submittedInstructorOnly = effectiveInstructorOnlyForSubmit(data.scoreExpression, data.instructorOnly);
+      const submittedInstructorOnly = effectiveInstructorOnlyForSubmit(data.instructorOnly);
       if ((column.instructor_only ?? false) !== submittedInstructorOnly) settingsChanged.push("instructor_only");
 
       await updateColumn({
@@ -827,6 +835,7 @@ function EditColumnDialog({ columnId, onClose }: { columnId: number; onClose: ()
           render_expression: data.renderExpression?.length ? data.renderExpression : null,
           show_calculated_ranges: data.showCalculatedRanges ?? false,
           instructor_only: submittedInstructorOnly,
+          ...(submittedInstructorOnly && !column.instructor_only ? { released: false } : {}),
           dependencies
         }
       });
