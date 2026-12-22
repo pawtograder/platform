@@ -58,19 +58,16 @@ export default function NotificationPreferencesPanel({
 
   const [isLoading, setIsLoading] = useState(false);
   const hasAutoSaved = useRef(false);
-  const initialAppliedRef = useRef(false);
-  const isDirtyRef = useRef(false);
-  // Set once the help request select has been changed by hand, so the class-wide default fetched
-  // below cannot overwrite the user's choice.
-  const helpSettingTouchedRef = useRef(false);
-  // With no saved row, the class-wide help request setting shown here is the one the database falls
-  // back to (none with Discord linked, otherwise all), not the "all" placeholder above. Until it is
-  // known, saving would write the placeholder, so Save waits for it (#1015).
-  const [classWideDefaultLoaded, setClassWideDefaultLoaded] = useState(false);
+  // The email form starts from the saved preferences row and, for staff with no row, the class-wide
+  // help request default the database uses (none with Discord linked, otherwise all). It is not
+  // shown, so nothing can be edited or saved, until those have loaded ("ready"); if either lookup
+  // fails it stays hidden ("error"). Editing during loading, or guessing the default, let Save
+  // write "all" over a muted setting (#1015). Once ready, the form is not re-seeded by refetches.
+  const [formState, setFormState] = useState<"loading" | "ready" | "error">("loading");
 
   // Fetch existing preferences. The table allows more than one row per user and class; take the
   // latest-saved one, as help_request_creation_notification_setting() does in SQL.
-  const { data: existingPreferences } = useList<NotificationPreferences>({
+  const { data: existingPreferences, isError: preferencesLoadFailed } = useList<NotificationPreferences>({
     resource: "notification_preferences",
     filters: [
       { field: "user_id", operator: "eq", value: user?.id },
@@ -116,7 +113,7 @@ export default function NotificationPreferencesPanel({
         });
       } else {
         // Create new preferences
-        await createPreferences({
+        const created = await createPreferences({
           resource: "notification_preferences",
           values: {
             user_id: user.id,
@@ -127,6 +124,10 @@ export default function NotificationPreferencesPanel({
             discussion_discord_notification: preferences.discussion_discord_notification || "all"
           }
         });
+        // The form is not re-seeded from later fetches, so keep the new row's id: the next save
+        // then updates it instead of inserting another row.
+        const createdId = (created?.data as { id?: number } | undefined)?.id;
+        if (createdId) setPreferences((prev) => ({ ...prev, id: createdId }));
       }
 
       toaster.success({
@@ -143,81 +144,78 @@ export default function NotificationPreferencesPanel({
     }
   }, [user?.id, preferences, classId, updatePreferences, createPreferences, errorRole]);
 
-  // Load existing preferences when data is available
+  const isInstructorOrGrader = useIsGraderOrInstructor();
+
+  // Seed the form once, from the latest saved row or, without one, from the database default.
   useEffect(() => {
-    // Skip applying initial values if user has made edits
-    if (isDirtyRef.current) {
+    if (formState !== "loading") return;
+    if (preferencesLoadFailed) {
+      setFormState("error");
+      return;
+    }
+    const rows = existingPreferences?.data;
+    if (rows === undefined) return;
+
+    const row = rows[0] as
+      | (NotificationPreferences & {
+          discussion_notification?: "immediate" | "digest" | "disabled";
+          discussion_discord_notification?: "all" | "followed_only" | "none";
+        })
+      | undefined;
+    if (row) {
+      setPreferences({
+        ...row,
+        regrade_request_notification: row.regrade_request_notification || "all",
+        // A deep link's discussion setting replaces the stored one (and is auto-saved below).
+        discussion_notification: initialDiscussionNotification || row.discussion_notification || "immediate",
+        discussion_discord_notification: row.discussion_discord_notification || "all"
+      });
+      setFormState("ready");
       return;
     }
 
-    if (existingPreferences?.data?.[0]) {
-      const data = existingPreferences.data[0] as NotificationPreferences & {
-        discussion_notification?: "immediate" | "digest" | "disabled";
-        discussion_discord_notification?: "all" | "followed_only" | "none";
-      };
-      setPreferences({
-        ...data,
-        // Ensure regrade_request_notification has a default if not present
-        regrade_request_notification: data.regrade_request_notification || "all",
-        // Use initialDiscussionNotification if provided and not yet applied, otherwise use existing or default
-        discussion_notification:
-          !initialAppliedRef.current && initialDiscussionNotification
-            ? initialDiscussionNotification
-            : data.discussion_notification || "immediate",
-        // Ensure discussion_discord_notification has a default
-        discussion_discord_notification: data.discussion_discord_notification || "all"
-      });
-      // Mark initial values as applied after first load
-      if (!initialAppliedRef.current && initialDiscussionNotification) {
-        initialAppliedRef.current = true;
-      }
-    } else if (initialDiscussionNotification && !initialAppliedRef.current) {
-      // If no existing preferences but we have an initial value, set it
-      setPreferences((prev) => ({
-        ...prev,
-        discussion_notification: initialDiscussionNotification
-      }));
-      initialAppliedRef.current = true;
+    const withDeepLink = <T extends object>(prev: T) =>
+      initialDiscussionNotification ? { ...prev, discussion_notification: initialDiscussionNotification } : prev;
+
+    if (!isInstructorOrGrader || !Number.isFinite(classId)) {
+      // Students have no help request setting.
+      setPreferences(withDeepLink);
+      setFormState("ready");
+      return;
     }
-  }, [existingPreferences, initialDiscussionNotification]);
 
-  const isInstructorOrGrader = useIsGraderOrInstructor();
-
-  const preferencesLoaded = existingPreferences?.data !== undefined;
-  const hasSavedRow = Boolean(existingPreferences?.data?.[0]);
-  // Students have no help request setting to get wrong.
-  const helpSettingReady = !isInstructorOrGrader || (preferencesLoaded && (hasSavedRow || classWideDefaultLoaded));
-
-  useEffect(() => {
-    if (!isInstructorOrGrader || !preferencesLoaded || hasSavedRow || classWideDefaultLoaded) return;
-    if (!Number.isFinite(classId)) return;
     let cancelled = false;
     void (async () => {
       const { data, error } = await createClient().rpc("get_my_help_request_creation_notification_setting", {
         p_class_id: classId
       });
       if (cancelled) return;
-      // If the lookup fails, fall back to the same Discord rule from the linked identities.
-      const fallback = hasDiscordLinked ? "none" : "all";
-      const value = error || !data ? fallback : data;
-      if (!helpSettingTouchedRef.current) {
-        setPreferences((prev) => ({ ...prev, help_request_creation_notification: value }));
+      if (error || !data) {
+        setFormState("error");
+        return;
       }
-      setClassWideDefaultLoaded(true);
+      setPreferences((prev) => ({ ...withDeepLink(prev), help_request_creation_notification: data }));
+      setFormState("ready");
     })();
     return () => {
       cancelled = true;
     };
-  }, [isInstructorOrGrader, preferencesLoaded, hasSavedRow, classWideDefaultLoaded, classId, hasDiscordLinked]);
+  }, [
+    formState,
+    preferencesLoadFailed,
+    existingPreferences,
+    initialDiscussionNotification,
+    isInstructorOrGrader,
+    classId
+  ]);
 
   // Auto-save if initialDiscussionNotification is provided via deep link
   useEffect(() => {
     if (
       initialDiscussionNotification &&
       user?.id &&
-      helpSettingReady &&
+      formState === "ready" &&
       !hasAutoSaved.current &&
-      existingPreferences?.data !== undefined &&
       preferences.discussion_notification === initialDiscussionNotification
     ) {
       const existingPref = existingPreferences?.data?.[0] as NotificationPreferences & {
@@ -232,7 +230,7 @@ export default function NotificationPreferencesPanel({
   }, [
     initialDiscussionNotification,
     user?.id,
-    helpSettingReady,
+    formState,
     existingPreferences?.data,
     preferences.discussion_notification,
     handleSave
@@ -454,110 +452,119 @@ export default function NotificationPreferencesPanel({
       <Heading size="md" mb={4}>
         Email Notification Preferences
       </Heading>
-      <Fieldset.Root>
-        <Fieldset.Content>
-          <Stack spaceY={6}>
-            <Field
-              label="Discussion Board Notifications"
-              helperText="Choose how you want to receive email notifications for discussion board activity. Following a topic notifies you of new posts only. Following a post notifies you of all replies to that post."
-            >
-              <NativeSelect.Root>
-                <NativeSelect.Field
-                  value={preferences.discussion_notification || "immediate"}
-                  onChange={(e) => {
-                    isDirtyRef.current = true;
-                    setPreferences((prev) => ({
-                      ...prev,
-                      discussion_notification: e.target.value as "immediate" | "digest" | "disabled"
-                    }));
-                  }}
-                >
-                  <option value="immediate">Immediate: Receive emails as soon as new posts or replies are made.</option>
-                  <option value="digest">Digest: Receive a summary of discussion activity.</option>
-                  <option value="disabled">Disabled: No email notifications for discussion board activity.</option>
-                </NativeSelect.Field>
-              </NativeSelect.Root>
-            </Field>
-            {isInstructorOrGrader && (
-              <>
-                <Field
-                  label="Help Request Creation Notifications"
-                  helperText={`Choose how you want to be notified when new help requests are created in your class. ${discordHelperText}`}
-                >
-                  <NativeSelect.Root>
-                    <NativeSelect.Field
-                      value={preferences.help_request_creation_notification}
-                      onChange={(e) => {
-                        isDirtyRef.current = true;
-                        helpSettingTouchedRef.current = true;
-                        setPreferences((prev) => ({
-                          ...prev,
-                          help_request_creation_notification: e.target.value as "all" | "only_active_queue" | "none"
-                        }));
-                      }}
-                    >
-                      <option value="all">All: Get notified for all help request creations.</option>
-                      <option value="only_active_queue">
-                        Only active queue: Get notified for help requests in your active queue.
-                      </option>
-                      <option value="none">None: No notifications for help request creations.</option>
-                    </NativeSelect.Field>
-                  </NativeSelect.Root>
-                </Field>
-                {user?.id && <HelpQueueNotificationOverrides classId={classId} userId={user.id} />}
-                <Field
-                  label="Regrade Request Notifications"
-                  helperText={`Choose how you want to be notified about regrade requests. ${discordHelperText}`}
-                >
-                  <NativeSelect.Root>
-                    <NativeSelect.Field
-                      value={preferences.regrade_request_notification || "all"}
-                      onChange={(e) => {
-                        isDirtyRef.current = true;
-                        setPreferences((prev) => ({
-                          ...prev,
-                          regrade_request_notification: e.target.value as "all" | "none"
-                        }));
-                      }}
-                    >
-                      <option value="all">All: Get notified for all regrade request activity.</option>
-                      <option value="none">None: No email notifications for regrade requests.</option>
-                    </NativeSelect.Field>
-                  </NativeSelect.Root>
-                </Field>
-                {hasDiscordLinked && (
+      {formState === "error" && (
+        <Text fontSize="sm" color="fg.error" role="alert">
+          Your email notification settings could not be loaded. Close and reopen Notification Settings to try again.
+        </Text>
+      )}
+      {formState === "loading" && (
+        <Text fontSize="sm" color="fg.muted">
+          Loading your email notification settings...
+        </Text>
+      )}
+      {formState === "ready" && (
+        <Fieldset.Root>
+          <Fieldset.Content>
+            <Stack spaceY={6}>
+              <Field
+                label="Discussion Board Notifications"
+                helperText="Choose how you want to receive email notifications for discussion board activity. Following a topic notifies you of new posts only. Following a post notifies you of all replies to that post."
+              >
+                <NativeSelect.Root>
+                  <NativeSelect.Field
+                    value={preferences.discussion_notification || "immediate"}
+                    onChange={(e) => {
+                      setPreferences((prev) => ({
+                        ...prev,
+                        discussion_notification: e.target.value as "immediate" | "digest" | "disabled"
+                      }));
+                    }}
+                  >
+                    <option value="immediate">
+                      Immediate: Receive emails as soon as new posts or replies are made.
+                    </option>
+                    <option value="digest">Digest: Receive a summary of discussion activity.</option>
+                    <option value="disabled">Disabled: No email notifications for discussion board activity.</option>
+                  </NativeSelect.Field>
+                </NativeSelect.Root>
+              </Field>
+              {isInstructorOrGrader && (
+                <>
                   <Field
-                    label="Discussion Discord Notifications"
-                    helperText="Control Discord notifications for new discussion threads posted to Discord-linked topics."
+                    label="Help Request Creation Notifications"
+                    helperText={`Choose how you want to be notified when new help requests are created in your class. ${discordHelperText}`}
                   >
                     <NativeSelect.Root>
                       <NativeSelect.Field
-                        value={preferences.discussion_discord_notification || "all"}
+                        value={preferences.help_request_creation_notification}
                         onChange={(e) => {
-                          isDirtyRef.current = true;
                           setPreferences((prev) => ({
                             ...prev,
-                            discussion_discord_notification: e.target.value as "all" | "followed_only" | "none"
+                            help_request_creation_notification: e.target.value as "all" | "only_active_queue" | "none"
                           }));
                         }}
                       >
-                        <option value="all">All: See Discord messages for all new discussion threads.</option>
-                        <option value="followed_only">
-                          Followed only: Only see Discord messages for topics you follow.
+                        <option value="all">All: Get notified for all help request creations.</option>
+                        <option value="only_active_queue">
+                          Only active queue: Get notified for help requests in your active queue.
                         </option>
-                        <option value="none">None: Don&apos;t show me Discord notifications for discussions.</option>
+                        <option value="none">None: No notifications for help request creations.</option>
                       </NativeSelect.Field>
                     </NativeSelect.Root>
                   </Field>
-                )}
-              </>
-            )}
-          </Stack>
-          <Button onClick={handleSave} loading={isLoading} disabled={!helpSettingReady} colorPalette="green">
-            Save Preferences
-          </Button>
-        </Fieldset.Content>
-      </Fieldset.Root>
+                  {user?.id && <HelpQueueNotificationOverrides classId={classId} userId={user.id} />}
+                  <Field
+                    label="Regrade Request Notifications"
+                    helperText={`Choose how you want to be notified about regrade requests. ${discordHelperText}`}
+                  >
+                    <NativeSelect.Root>
+                      <NativeSelect.Field
+                        value={preferences.regrade_request_notification || "all"}
+                        onChange={(e) => {
+                          setPreferences((prev) => ({
+                            ...prev,
+                            regrade_request_notification: e.target.value as "all" | "none"
+                          }));
+                        }}
+                      >
+                        <option value="all">All: Get notified for all regrade request activity.</option>
+                        <option value="none">None: No email notifications for regrade requests.</option>
+                      </NativeSelect.Field>
+                    </NativeSelect.Root>
+                  </Field>
+                  {hasDiscordLinked && (
+                    <Field
+                      label="Discussion Discord Notifications"
+                      helperText="Control Discord notifications for new discussion threads posted to Discord-linked topics."
+                    >
+                      <NativeSelect.Root>
+                        <NativeSelect.Field
+                          value={preferences.discussion_discord_notification || "all"}
+                          onChange={(e) => {
+                            setPreferences((prev) => ({
+                              ...prev,
+                              discussion_discord_notification: e.target.value as "all" | "followed_only" | "none"
+                            }));
+                          }}
+                        >
+                          <option value="all">All: See Discord messages for all new discussion threads.</option>
+                          <option value="followed_only">
+                            Followed only: Only see Discord messages for topics you follow.
+                          </option>
+                          <option value="none">None: Don&apos;t show me Discord notifications for discussions.</option>
+                        </NativeSelect.Field>
+                      </NativeSelect.Root>
+                    </Field>
+                  )}
+                </>
+              )}
+            </Stack>
+            <Button onClick={handleSave} loading={isLoading} colorPalette="green">
+              Save Preferences
+            </Button>
+          </Fieldset.Content>
+        </Fieldset.Root>
+      )}
     </Box>
   );
 }
