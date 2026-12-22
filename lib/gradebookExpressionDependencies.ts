@@ -4,6 +4,7 @@ export {
   collectExpressionDependencies,
   dependencyCycleToSelf,
   extractAndValidateExpressionDependencies,
+  isReleasedArgumentWarnings,
   type CollectedExpressionDependencies,
   type ExpressionDependencyCandidate,
   type ExpressionDependencyProblem

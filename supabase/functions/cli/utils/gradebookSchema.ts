@@ -1654,3 +1654,26 @@ export function planColumnRelease<T extends ReleaseTargetColumn>(
   }
   return { toChange, unchanged };
 }
+
+/**
+ * Why `columns update --instructor-only` can't make this column staff-only, or null if it can. A
+ * column released to anyone must be unreleased first: the whole column (the column flag) or the
+ * students it was released to one at a time (`releasedCellCount`, the private cells with
+ * released = true). The database unreleases them anyway (trigger
+ * gradebook_column_staff_only_unrelease_cells); this makes the CLI say so before it happens.
+ */
+export function staffOnlySwitchProblem(
+  column: { slug: string; released: boolean | null },
+  releasedCellCount: number
+): string | null {
+  if (column.released) {
+    return `Column "${column.slug}" is currently released and cannot be marked instructor-only. Unrelease it first.`;
+  }
+  if (releasedCellCount > 0) {
+    return (
+      `Column "${column.slug}" is released to ${releasedCellCount} student${releasedCellCount === 1 ? "" : "s"} ` +
+      `and cannot be marked instructor-only. Unrelease it first ("gradebook columns unrelease").`
+    );
+  }
+  return null;
+}

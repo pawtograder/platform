@@ -56,6 +56,14 @@ export type CollectedExpressionDependencies = {
  * `gradebook_columns("hw-*")` does not create false dependencies or self-cycles on unrelated
  * columns like `hw-1`.
  *
+ * A top-level prefix statement runs for every column, so a glob in it (`labs =
+ * gradebook_columns("lab-*")`) also matches the column being evaluated. Pass `columnId` and that
+ * match is dropped: it reads the column's own stored value and is not a dependency. A self
+ * reference from the expression, or from a helper it calls, is kept, so the cycle check sees it.
+ *
+ * A name the prefix last binds to a value (`x(t) = ...; x = 4`) is a value in the expression, not
+ * the helper of the same name.
+ *
  * Throws only when the expression or the prefix fails to parse (the prefix error is prefixed with
  * "Gradebook expression prefix error: ").
  */
@@ -65,8 +73,10 @@ export function collectExpressionDependencies(params: {
   columns: readonly ExpressionDependencyCandidate[];
   assignments: readonly ExpressionDependencyCandidate[];
   expressionPrefix?: string | null;
+  /** The column whose expression this is, if it exists yet. */
+  columnId?: number;
 }): CollectedExpressionDependencies {
-  const { parse, expr, columns, assignments, expressionPrefix } = params;
+  const { parse, expr, columns, assignments, expressionPrefix, columnId } = params;
   const result: CollectedExpressionDependencies = {
     dependencies: {},
     matchedSlugs: { assignments: [], gradebook_columns: [] },
@@ -82,6 +92,8 @@ export function collectExpressionDependencies(params: {
   const exprNode = parse(trimmedExpr);
   const helperDefs = new Map<string, MathNode[]>();
   const eagerNodes: MathNode[] = [];
+  // How the prefix last binds each top-level name: a helper function or a value.
+  const prefixBindings = new Map<string, "function" | "value">();
 
   const trimmedPrefix = (expressionPrefix ?? "").trim();
   if (trimmedPrefix) {
@@ -107,8 +119,13 @@ export function collectExpressionDependencies(params: {
         // outer prefix helper names while traversing its body.
         list.push(fnDef);
         helperDefs.set(fnDef.name, list);
+        prefixBindings.set(fnDef.name, "function");
       } else {
         eagerNodes.push(stmt);
+        if (stmt.type === "AssignmentNode") {
+          const obj = (stmt as unknown as { object?: MathNode }).object;
+          if (obj?.type === "SymbolNode") prefixBindings.set((obj as SymbolNode).name, "value");
+        }
       }
     }
   }
@@ -126,8 +143,24 @@ export function collectExpressionDependencies(params: {
     gradebook_columns: columns
   };
 
+  // "expr": the expression and the helpers it reaches. "prefix": top-level prefix statements and
+  // the helpers they reach, which run for every column.
+  type Origin = "expr" | "prefix";
+  const valueBoundByPrefix = new Set(
+    [...prefixBindings].filter(([, binding]) => binding === "value").map(([name]) => name)
+  );
   const visitedHelpers = new Set<string>();
-  const queue: MathNode[] = [exprNode, ...eagerNodes];
+  const queue: { node: MathNode; origin: Origin; shadowed: ReadonlySet<string> }[] = [
+    { node: exprNode, origin: "expr", shadowed: valueBoundByPrefix },
+    ...eagerNodes.map((node) => ({ node, origin: "prefix" as const, shadowed: new Set<string>() }))
+  ];
+  const queueHelper = (name: string, origin: Origin) => {
+    const key = `${origin}:${name}`;
+    if (visitedHelpers.has(key)) return;
+    visitedHelpers.add(key);
+    for (const node of helperDefs.get(name)!) queue.push({ node, origin, shadowed: new Set() });
+  };
+  let origin: Origin = "expr";
   const walkNode = (node: MathNode, shadowed: ReadonlySet<string>): void => {
     if (node.type === "FunctionAssignmentNode") {
       const fnDef = node as FunctionAssignmentNode;
@@ -201,6 +234,7 @@ export function collectExpressionDependencies(params: {
                   ? roundLiteral
                   : null;
           for (const d of matching) {
+            if (origin === "prefix" && dependencyKey === "gradebook_columns" && d.id === columnId) continue;
             dependencies[dependencyKey].add(d.id);
             if (d.slug !== null) matchedSlugs[dependencyKey].add(d.slug);
             if (round !== undefined) {
@@ -221,9 +255,8 @@ export function collectExpressionDependencies(params: {
         }
         return;
       }
-      if (!shadowed.has(functionName) && helperDefs.has(functionName) && !visitedHelpers.has(functionName)) {
-        visitedHelpers.add(functionName);
-        queue.push(...helperDefs.get(functionName)!);
+      if (!shadowed.has(functionName) && helperDefs.has(functionName)) {
+        queueHelper(functionName, origin);
       }
       for (const arg of fnNode.args) {
         walkNode(arg, shadowed);
@@ -234,9 +267,8 @@ export function collectExpressionDependencies(params: {
     // unless shadowed by a local parameter or assignment binding.
     if (node.type === "SymbolNode") {
       const symName = (node as SymbolNode).name;
-      if (!shadowed.has(symName) && helperDefs.has(symName) && !visitedHelpers.has(symName)) {
-        visitedHelpers.add(symName);
-        queue.push(...helperDefs.get(symName)!);
+      if (!shadowed.has(symName) && helperDefs.has(symName)) {
+        queueHelper(symName, origin);
       }
       return;
     }
@@ -245,7 +277,9 @@ export function collectExpressionDependencies(params: {
     });
   };
   while (queue.length > 0) {
-    walkNode(queue.shift()!, new Set());
+    const next = queue.shift()!;
+    origin = next.origin;
+    walkNode(next.node, next.shadowed);
   }
 
   if (dependencies.assignments.size > 0) result.dependencies.assignments = Array.from(dependencies.assignments);
@@ -255,6 +289,67 @@ export function collectExpressionDependencies(params: {
   result.matchedSlugs.assignments = Array.from(matchedSlugs.assignments).sort();
   result.matchedSlugs.gradebook_columns = Array.from(matchedSlugs.gradebook_columns).sort();
   return result;
+}
+
+/** A column as isReleasedArgumentWarnings needs it. */
+export type ReleaseCheckColumn = {
+  slug: string | null;
+  score_expression?: string | null;
+  instructor_only?: boolean | null;
+};
+
+/**
+ * Warnings (not errors) for `is_released(gradebook_columns("..."))` calls, in the expression or the
+ * prefix, whose argument matches a column for which is_released is always false: a calculated
+ * column (assignment-backed ones included) or a staff-only column (cellReleasedToStudent in
+ * shared.ts). The expression still saves; the branch on is_released just never runs.
+ */
+export function isReleasedArgumentWarnings(params: {
+  parse: (expr: string) => MathNode;
+  expr: string | null | undefined;
+  expressionPrefix?: string | null;
+  columns: readonly ReleaseCheckColumn[];
+}): string[] {
+  const warnings: string[] = [];
+  const seen = new Set<string>();
+  const sources = [params.expressionPrefix, params.expr].filter((s): s is string => Boolean(s && s.trim()));
+  for (const source of sources) {
+    let root: MathNode;
+    try {
+      root = params.parse(source);
+    } catch {
+      continue;
+    }
+    root.traverse((node) => {
+      if (node.type !== "FunctionNode" || (node as FunctionNode).fn.name !== "is_released") return;
+      const arg = (node as FunctionNode).args[0];
+      if (arg?.type !== "FunctionNode" || (arg as FunctionNode).fn.name !== "gradebook_columns") return;
+      const keyNode = (arg as FunctionNode).args[0];
+      const key: unknown = keyNode?.type === "ConstantNode" ? (keyNode as ConstantNode).value : undefined;
+      if (typeof key !== "string" || seen.has(key)) return;
+      seen.add(key);
+      const isGlob = key.includes("*");
+      const matched = params.columns.filter(
+        (c) => c.slug !== null && (isGlob ? minimatch(c.slug, key) : c.slug === key)
+      );
+      const calculated = matched.filter((c) => c.score_expression).map((c) => c.slug as string);
+      const staffOnly = matched.filter((c) => !c.score_expression && c.instructor_only).map((c) => c.slug as string);
+      const reasons: string[] = [];
+      if (calculated.length > 0) {
+        reasons.push(`${calculated.join(", ")} ${calculated.length === 1 ? "is" : "are"} calculated`);
+      }
+      if (staffOnly.length > 0) {
+        reasons.push(`${staffOnly.join(", ")} ${staffOnly.length === 1 ? "is" : "are"} staff-only`);
+      }
+      if (reasons.length === 0) return;
+      warnings.push(
+        `is_released(gradebook_columns("${key}")) is always false for ${reasons.join(" and ")}: ` +
+          `it reports only normal (manual or imported) columns that are not staff-only. ` +
+          `For an assignment's grade, use assignment_released("assignment-slug").`
+      );
+    });
+  }
+  return warnings;
 }
 
 /**
@@ -292,7 +387,10 @@ export function extractAndValidateExpressionDependencies(params: {
   assignments: readonly ExpressionDependencyCandidate[];
   expressionPrefix?: string | null;
 }): Record<string, number[]> | null {
-  const collected = collectExpressionDependencies(params);
+  const collected = collectExpressionDependencies({
+    ...params,
+    columnId: params.columnId >= 0 ? params.columnId : undefined
+  });
   const errors = collected.problems.map((p) =>
     p.kind === "non_literal"
       ? p.releaseCheck

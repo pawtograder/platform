@@ -26,6 +26,7 @@ import {
   extractAndValidateExpressionDependencies
 } from "@/lib/gradebookExpressionDependencies";
 import { extractDependenciesFromExpression } from "@/supabase/functions/gradebook-column-inserted/dependencies";
+import { extractAndValidateDependencies } from "@/supabase/functions/cli/utils/gradebookExpressions";
 import type { GradebookColumnStudent } from "@/utils/supabase/DatabaseTypes";
 
 type ColumnSpec = {
@@ -1629,5 +1630,75 @@ describe("Expression Builder — assignment_released preview", () => {
 
   it("is true once the student's grading review is released", () => {
     expect(run(new Map([["lab-1", { "grading-review": 7 }]]))?.rawResult).toBe(1);
+  });
+});
+
+// Review on #809: a top-level prefix statement runs for every column, so a glob in it must not make
+// the column it matches depend on itself; and a prefix name rebound to a value is not its helper.
+describe("prefix statements and the column's own id", () => {
+  const cols = [
+    { id: 1, slug: "lab-1", dependencies: null },
+    { id: 2, slug: "lab-2", dependencies: null },
+    { id: 3, slug: "hw-1", dependencies: null },
+    { id: 4, slug: "total", dependencies: null }
+  ];
+  const parse = (src: string) => mathjs.parse(src);
+  const labsPrefix = 'labs = gradebook_columns("lab-*")';
+
+  it("drops a self-dependency that comes from a top-level prefix statement", () => {
+    expect(extractDependenciesFromExpression("10", labsPrefix, [], cols, 1)).toEqual({ gradebook_columns: [2] });
+    expect(
+      extractAndValidateExpressionDependencies({
+        parse,
+        expr: "10",
+        columnId: 1,
+        columns: cols,
+        assignments: [],
+        expressionPrefix: labsPrefix
+      })
+    ).toEqual({ gradebook_columns: [2] });
+    // Another column still depends on every lab.
+    expect(extractDependenciesFromExpression("10", labsPrefix, [], cols, 4)).toEqual({ gradebook_columns: [1, 2] });
+  });
+
+  it("drops it in the CLI too", () => {
+    const result = extractAndValidateDependencies("10", 1, cols, [], labsPrefix);
+    expect(result.valid).toBe(true);
+    expect(result.dependencies).toEqual({ gradebook_columns: [2] });
+  });
+
+  it("still reports a self reference from the expression or a helper it calls as a cycle", () => {
+    const self = (expr: string, expressionPrefix?: string) => () =>
+      extractAndValidateExpressionDependencies({
+        parse,
+        expr,
+        columnId: 1,
+        columns: cols,
+        assignments: [],
+        expressionPrefix
+      });
+    expect(self('gradebook_columns("lab-1")')).toThrow("Cycle detected in score expression");
+    expect(self("all_labs()", 'all_labs() = sum(gradebook_columns("lab-*"))')).toThrow(
+      "Cycle detected in score expression"
+    );
+  });
+
+  it("does not follow a helper whose name the prefix later binds to a value", () => {
+    const prefix = 'x(t) = gradebook_columns("hw-1")\nx = 4';
+    expect(extractDependenciesFromExpression("x + 1", prefix, [], cols, 3)).toBeNull();
+    expect(
+      extractAndValidateExpressionDependencies({
+        parse,
+        expr: "x + 1",
+        columnId: 3,
+        columns: cols,
+        assignments: [],
+        expressionPrefix: prefix
+      })
+    ).toBeNull();
+    // The helper still counts when the prefix binds the name to a function last.
+    expect(extractDependenciesFromExpression("x(1)", 'x = 4\nx(t) = gradebook_columns("hw-1")', [], cols, 4)).toEqual({
+      gradebook_columns: [3]
+    });
   });
 });

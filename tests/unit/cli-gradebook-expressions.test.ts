@@ -336,6 +336,55 @@ describe("gradebookExpressions", () => {
         expect(released.score).toBe(40);
       });
 
+      // assignment_released is false for a student with no submission (there is no review to
+      // release), so `case_when([assignment_released("lab-1"), assignments("lab-1"); true, 100])`
+      // keeps a non-submitter at 100 for good. The documented pattern adds a normal column the
+      // instructor releases once the reviews are out (per section if needed); after that a student
+      // with no released review gets 0.
+      it("the documented pattern gives non-submitters 0 once the instructor releases the switch column", () => {
+        const pattern =
+          'case_when([assignment_released("lab-1"), assignments("lab-1"); is_released(gradebook_columns("lab-1-graded")), 0; true, 100])';
+        const switchCell = (released: boolean): StudentCellForEval => ({
+          column_id: 50,
+          column_slug: "lab-1-graded",
+          max_score: 1,
+          score: null,
+          score_override: null,
+          is_missing: false,
+          is_excused: false,
+          is_droppable: false,
+          is_private: true,
+          released,
+          instructor_only: false,
+          score_expression: null
+        });
+        const forStudent = (released: boolean, rows: typeof options.assignmentRows) =>
+          evaluateScoreExpressionForStudent(pattern, [switchCell(released)], null, { ...options, assignmentRows: rows })
+            .score;
+        const submitted = [row("lab-1", 10, { "grading-review": 40 })];
+        const unreleased = [row("lab-1", 10, {})];
+        // Released review: the score, whatever the switch says.
+        expect(forStudent(false, submitted)).toBe(40);
+        expect(forStudent(true, submitted)).toBe(40);
+        // Before the switch: full credit, submitted or not.
+        expect(forStudent(false, unreleased)).toBe(100);
+        expect(forStudent(false, [])).toBe(100);
+        // After the switch: a student with no submission gets 0, not 100.
+        expect(forStudent(true, [])).toBe(0);
+        // The naive form keeps the non-submitter at 100.
+        expect(
+          evaluateScoreExpressionForStudent(
+            'case_when([assignment_released("lab-1"), assignments("lab-1"); true, 100])',
+            [],
+            null,
+            {
+              ...options,
+              assignmentRows: []
+            }
+          ).score
+        ).toBe(100);
+      });
+
       it("records an assignment dependency and takes an exact slug, not a glob", () => {
         const deps = extractAndValidateDependencies('assignment_released("lab-1")', -1, columns, assignments);
         expect(deps.valid).toBe(true);
@@ -364,6 +413,26 @@ describe("gradebookExpressions", () => {
       expect(
         evaluateScoreExpressionForStudent('is_released(gradebook_columns("hw-1")) ? 1 : 0', studentCells).score
       ).toBe(0);
+    });
+
+    it("warns, without failing validation, when is_released reads a calculated or staff-only column", () => {
+      // Review of #809: is_released on these columns is always false, so the branch never runs.
+      const cols = [
+        { id: 1, slug: "hw-1", score_expression: null, instructor_only: false },
+        { id: 2, slug: "hw-total", score_expression: 'assignments("hw")', instructor_only: false },
+        { id: 3, slug: "secret", score_expression: null, instructor_only: true }
+      ];
+      const check = (expr: string, prefix?: string) => extractAndValidateDependencies(expr, -1, cols, [], prefix);
+      const total = check('is_released(gradebook_columns("hw-total")) ? 1 : 0');
+      expect(total.valid).toBe(true);
+      expect(total.warnings).toEqual([
+        'is_released(gradebook_columns("hw-total")) is always false for hw-total is calculated: it reports only normal (manual or imported) columns that are not staff-only. For an assignment\'s grade, use assignment_released("assignment-slug").'
+      ]);
+      expect(check('is_released(gradebook_columns("secret")) ? 1 : 0').warnings[0]).toContain("secret is staff-only");
+      expect(check('is_released(gradebook_columns("hw-*")) ? 1 : 0').warnings[0]).toContain("hw-total is calculated");
+      // Through a prefix helper too.
+      expect(check("ok() ? 1 : 0", 'ok() = is_released(gradebook_columns("secret"))').warnings).toHaveLength(1);
+      expect(check('is_released(gradebook_columns("hw-1")) ? 1 : 0').warnings).toEqual([]);
     });
 
     it("is_released is false for staff-only and calculated cells even when their flag is set", () => {

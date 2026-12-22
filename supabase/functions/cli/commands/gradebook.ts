@@ -44,6 +44,7 @@ import {
   GRADEBOOK_SCHEMA_VERSION,
   isNormalGradebookColumn,
   planColumnRelease,
+  staffOnlySwitchProblem,
   preflightGradebookSchemaPlan,
   rpcPlanHasWork,
   validateGradebookSchema,
@@ -559,7 +560,9 @@ async function buildCurrentGradebookState(
       topic_id: c.topic_id,
       attempt_number: c.attempt_number,
       assignment_backed: assignmentBackedIds.has(c.id),
-      dependencies: c.dependencies as { gradebook_columns?: number[]; assignments?: number[] } | null
+      dependencies: c.dependencies as { gradebook_columns?: number[]; assignments?: number[] } | null,
+      score_expression: c.score_expression,
+      instructor_only: c.instructor_only
     })),
     groups: groups.map((g) => ({
       id: g.id,
@@ -1557,7 +1560,9 @@ async function handleColumnsCreate(ctx: MCPAuthContext, params: Record<string, u
     columns.map((c) => ({
       id: c.id,
       slug: c.slug,
-      dependencies: c.dependencies as { gradebook_columns?: number[]; assignments?: number[] } | null
+      dependencies: c.dependencies as { gradebook_columns?: number[]; assignments?: number[] } | null,
+      score_expression: c.score_expression,
+      instructor_only: c.instructor_only
     })),
     assignments.map((a) => ({ id: a.id, slug: a.slug })),
     gradebook.expression_prefix
@@ -1636,6 +1641,7 @@ async function handleColumnsCreate(ctx: MCPAuthContext, params: Record<string, u
         column: insertPayload,
         matched_column_dependencies: depCheck.matchedColumnSlugs,
         matched_assignment_dependencies: depCheck.matchedAssignmentSlugs,
+        warnings: depCheck.warnings,
         group: targetGroup?.name ?? newGroupName,
         topic: targetTopic?.name ?? null,
         attempt_number: attemptNumber
@@ -1694,7 +1700,8 @@ async function handleColumnsCreate(ctx: MCPAuthContext, params: Record<string, u
       dry_run: false,
       column: refreshed ?? created,
       matched_column_dependencies: depCheck.matchedColumnSlugs,
-      matched_assignment_dependencies: depCheck.matchedAssignmentSlugs
+      matched_assignment_dependencies: depCheck.matchedAssignmentSlugs,
+      warnings: depCheck.warnings
     }
   };
 }
@@ -1721,6 +1728,7 @@ async function handleColumnsUpdate(ctx: MCPAuthContext, params: Record<string, u
 
   const updates: Partial<Database["public"]["Tables"]["gradebook_columns"]["Update"]> = {};
   const changes: Record<string, { from: unknown; to: unknown }> = {};
+  let expressionWarnings: string[] = [];
 
   if (typeof params.name === "string") {
     const name = params.name.trim();
@@ -1792,7 +1800,9 @@ async function handleColumnsUpdate(ctx: MCPAuthContext, params: Record<string, u
         columns.map((c) => ({
           id: c.id,
           slug: c.slug,
-          dependencies: c.dependencies as { gradebook_columns?: number[]; assignments?: number[] } | null
+          dependencies: c.dependencies as { gradebook_columns?: number[]; assignments?: number[] } | null,
+          score_expression: c.score_expression,
+          instructor_only: c.instructor_only
         })),
         assignments.map((a) => ({ id: a.id, slug: a.slug })),
         gradebook.expression_prefix
@@ -1805,6 +1815,7 @@ async function handleColumnsUpdate(ctx: MCPAuthContext, params: Record<string, u
       }
       updates.score_expression = nextExpr;
       updates.dependencies = depCheck.dependencies as Json;
+      expressionWarnings = depCheck.warnings;
       changes.score_expression = { from: col.score_expression, to: nextExpr };
     }
   }
@@ -1841,11 +1852,22 @@ async function handleColumnsUpdate(ctx: MCPAuthContext, params: Record<string, u
         400
       );
     }
-    if (params.instructor_only === true && col.released) {
-      throw new CLICommandError(
-        `Column "${col.slug}" is currently released and cannot be marked instructor-only. Unrelease it first.`,
-        400
-      );
+    if (params.instructor_only === true) {
+      // A per-student release leaves the column flag false, so count the released cells too.
+      const { count, error: releasedError } = await supabase
+        .from("gradebook_column_students")
+        .select("id", { count: "exact", head: true })
+        .eq("gradebook_column_id", col.id)
+        .eq("is_private", true)
+        .eq("released", true);
+      if (releasedError) {
+        throw new CLICommandError(
+          `Failed to read the release state of column "${col.slug}": ${releasedError.message}`,
+          500
+        );
+      }
+      const problem = staffOnlySwitchProblem(col, count ?? 0);
+      if (problem) throw new CLICommandError(problem, 400);
     }
     updates.instructor_only = params.instructor_only;
     changes.instructor_only = { from: col.instructor_only, to: params.instructor_only };
@@ -1861,7 +1883,13 @@ async function handleColumnsUpdate(ctx: MCPAuthContext, params: Record<string, u
   if (dryRun) {
     return {
       success: true,
-      data: { dry_run: true, updated: false, column: { id: col.id, slug: col.slug, name: col.name }, changes }
+      data: {
+        dry_run: true,
+        updated: false,
+        column: { id: col.id, slug: col.slug, name: col.name },
+        changes,
+        warnings: expressionWarnings
+      }
     };
   }
 
@@ -1876,7 +1904,7 @@ async function handleColumnsUpdate(ctx: MCPAuthContext, params: Record<string, u
 
   return {
     success: true,
-    data: { dry_run: false, updated: true, changes, column: updated }
+    data: { dry_run: false, updated: true, changes, column: updated, warnings: expressionWarnings }
   };
 }
 
@@ -2298,7 +2326,9 @@ async function handleColumnsValidateExpression(
     columns.map((c) => ({
       id: c.id,
       slug: c.slug,
-      dependencies: c.dependencies as { gradebook_columns?: number[]; assignments?: number[] } | null
+      dependencies: c.dependencies as { gradebook_columns?: number[]; assignments?: number[] } | null,
+      score_expression: c.score_expression,
+      instructor_only: c.instructor_only
     })),
     assignments.map((a) => ({ id: a.id, slug: a.slug })),
     gradebook.expression_prefix

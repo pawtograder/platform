@@ -127,7 +127,7 @@ Deno.serve(async (req) => {
   let updated = 0;
   for (const col of targetColumns) {
     const expr = col.score_expression as string;
-    const deps = extractDependenciesFromExpression(expr, expressionPrefix, validAssignments, validColumns);
+    const deps = extractDependenciesFromExpression(expr, expressionPrefix, validAssignments, validColumns, col.id);
     if (deps === undefined) continue;
     const current = normalized(col.dependencies);
     const next = normalized(deps);

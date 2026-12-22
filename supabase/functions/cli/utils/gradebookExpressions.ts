@@ -29,6 +29,7 @@ import {
 import {
   collectExpressionDependencies,
   dependencyCycleToSelf,
+  isReleasedArgumentWarnings,
   type CollectedExpressionDependencies
 } from "../../gradebook-column-recalculate/expression/dependencies.ts";
 
@@ -60,6 +61,9 @@ export interface ColumnDependencyCandidate {
   id: number;
   slug: string;
   dependencies?: { gradebook_columns?: number[]; assignments?: number[] } | null;
+  /** For the is_released warning: is_released is always false on calculated and staff-only columns. */
+  score_expression?: string | null;
+  instructor_only?: boolean | null;
 }
 
 export interface AssignmentDependencyCandidate {
@@ -79,6 +83,8 @@ export interface DependencyValidationResult {
   dependencyErrors: string[];
   matchedColumnSlugs: string[];
   matchedAssignmentSlugs: string[];
+  /** Not errors: the expression saves. See isReleasedArgumentWarnings. */
+  warnings: string[];
 }
 
 export interface RenderCellInput {
@@ -206,7 +212,8 @@ export function extractAndValidateDependencies(
       parseError: null,
       dependencyErrors: [],
       matchedColumnSlugs: [],
-      matchedAssignmentSlugs: []
+      matchedAssignmentSlugs: [],
+      warnings: []
     };
   }
 
@@ -222,7 +229,8 @@ export function extractAndValidateDependencies(
       parseError: err instanceof Error ? err.message : String(err),
       dependencyErrors: [],
       matchedColumnSlugs: [],
-      matchedAssignmentSlugs: []
+      matchedAssignmentSlugs: [],
+      warnings: []
     };
   }
 
@@ -235,7 +243,8 @@ export function extractAndValidateDependencies(
       expr: normalized,
       columns,
       assignments,
-      expressionPrefix
+      expressionPrefix,
+      columnId: currentColumnId >= 0 ? currentColumnId : undefined
     });
   } catch (err) {
     return {
@@ -244,7 +253,8 @@ export function extractAndValidateDependencies(
       parseError: err instanceof Error ? err.message : String(err),
       dependencyErrors: [],
       matchedColumnSlugs: [],
-      matchedAssignmentSlugs: []
+      matchedAssignmentSlugs: [],
+      warnings: []
     };
   }
 
@@ -276,7 +286,13 @@ export function extractAndValidateDependencies(
     parseError: null,
     dependencyErrors,
     matchedColumnSlugs: collected.matchedSlugs.gradebook_columns,
-    matchedAssignmentSlugs: collected.matchedSlugs.assignments
+    matchedAssignmentSlugs: collected.matchedSlugs.assignments,
+    warnings: isReleasedArgumentWarnings({
+      parse: (e) => math.parse(e),
+      expr: normalized,
+      expressionPrefix,
+      columns
+    })
   };
 }
 

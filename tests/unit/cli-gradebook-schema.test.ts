@@ -4,6 +4,7 @@
 
 import {
   planColumnRelease,
+  staffOnlySwitchProblem,
   buildGradebookSchemaRpcPlan,
   computeGradebookSchemaDiff,
   GRADEBOOK_SCHEMA_VERSION,
@@ -1143,5 +1144,24 @@ describe("planColumnRelease", () => {
     );
     expect(ids(plan.toChange)).toEqual([2, 4]);
     expect(ids(plan.unchanged)).toEqual([3]);
+  });
+});
+
+// Review of #809: `columns update --instructor-only` on a column released per student (column flag
+// still false) left those students' public cells holding the score.
+describe("staffOnlySwitchProblem", () => {
+  it("refuses a column released to some students while the column flag is false", () => {
+    expect(staffOnlySwitchProblem({ slug: "quiz", released: false }, 3)).toBe(
+      'Column "quiz" is released to 3 students and cannot be marked instructor-only. Unrelease it first ("gradebook columns unrelease").'
+    );
+    expect(staffOnlySwitchProblem({ slug: "quiz", released: false }, 1)).toContain("released to 1 student and");
+  });
+
+  it("refuses a column released as a whole, as before", () => {
+    expect(staffOnlySwitchProblem({ slug: "quiz", released: true }, 0)).toContain("is currently released");
+  });
+
+  it("allows a column released to nobody", () => {
+    expect(staffOnlySwitchProblem({ slug: "quiz", released: false }, 0)).toBeNull();
   });
 });
