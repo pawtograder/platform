@@ -64,8 +64,8 @@
 #                                        /student-lookup/ with SIS_API_URL and SIS_AUTH_TOKEN
 #                                        unless the KHOURY_CARD_* overrides are set.
 #                                        "static" answers from the JSON card list in
-#                                        KHOURY_CARD_STATIC_CARDS (optional; staging
-#                                        integration tests only), needs
+#                                        KHOURY_CARD_STATIC_CARDS (optional; integration
+#                                        tests before the card API exists), needs
 #                                        KHOURY_CARD_ALLOW_STATIC=true, and is refused when
 #                                        global.environment is production unless
 #                                        KHOURY_CARD_ALLOW_STATIC_IN_PRODUCTION=true. See

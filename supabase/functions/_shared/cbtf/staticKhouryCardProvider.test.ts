@@ -3,7 +3,11 @@
  */
 import { assert, assertEquals, assertInstanceOf, assertThrows } from "jsr:@std/assert@^1";
 import { UpstreamError } from "./http.ts";
-import { FakeKhouryCardProvider, getKhouryCardProvider } from "./khouryCardProvider.ts";
+import {
+  FakeKhouryCardProvider,
+  getKhouryCardProvider,
+  resetStaticInProductionWarningForTests
+} from "./khouryCardProvider.ts";
 import { getPrairieTestProvider } from "./prairieTestProvider.ts";
 import { resolveCbtfProviderKind } from "./providerKind.ts";
 import { parseKhouryPhoto } from "./parse.ts";
@@ -301,6 +305,38 @@ Deno.test("getKhouryCardProvider: KHOURY_CARD_ALLOW_STATIC_IN_PRODUCTION admits 
     const e = errorOf(() => getKhouryCardProvider());
     assert(e.message.includes("KHOURY_CARD_ALLOW_STATIC=true"), e.message);
   });
+});
+
+Deno.test("getKhouryCardProvider: production static warns once, and not for an invalid list", () => {
+  const warnings: unknown[][] = [];
+  const realWarn = console.warn;
+  console.warn = (...args: unknown[]) => void warnings.push(args);
+  try {
+    const base = {
+      KHOURY_CARD_PROVIDER: "static",
+      KHOURY_CARD_ALLOW_STATIC: "true",
+      KHOURY_CARD_ALLOW_STATIC_IN_PRODUCTION: "true",
+      ENVIRONMENT: "production"
+    };
+    resetStaticInProductionWarningForTests();
+    withEnv({ ...base, KHOURY_CARD_STATIC_CARDS: "{}" }, () => {
+      errorOf(() => getKhouryCardProvider());
+    });
+    assertEquals(warnings.length, 0);
+    withEnv({ ...base, KHOURY_CARD_STATIC_CARDS: CARDS }, () => {
+      getKhouryCardProvider();
+      getKhouryCardProvider();
+    });
+    assertEquals(warnings.length, 1);
+    // Outside production, nothing is logged.
+    resetStaticInProductionWarningForTests();
+    withEnv({ ...base, ENVIRONMENT: "staging", KHOURY_CARD_STATIC_CARDS: CARDS }, () => {
+      getKhouryCardProvider();
+    });
+    assertEquals(warnings.length, 1);
+  } finally {
+    console.warn = realWarn;
+  }
 });
 
 Deno.test("getKhouryCardProvider: static with a missing or invalid list fails closed", () => {

@@ -222,6 +222,11 @@ export class FakeKhouryCardProvider implements KhouryCardProvider {
 
 let warnedStaticInProduction = false;
 
+/** Test hook: lets a test observe the once-per-isolate warning from a clean state. */
+export function resetStaticInProductionWarningForTests(): void {
+  warnedStaticInProduction = false;
+}
+
 /** Logs once per isolate that production is answering card lookups from the static list. */
 function warnStaticInProductionOnce(): void {
   if (warnedStaticInProduction) return;
@@ -250,9 +255,11 @@ export function getKhouryCardProvider(): KhouryCardProvider {
           "KHOURY_CARD_PROVIDER='static' is refused in a production deployment unless KHOURY_CARD_ALLOW_STATIC_IN_PRODUCTION=true."
         );
       }
-      warnStaticInProductionOnce();
     }
-    return new StaticKhouryCardProvider(Deno.env.get("KHOURY_CARD_STATIC_CARDS"));
+    // Build first, so an invalid card list throws without announcing that static is active.
+    const provider = new StaticKhouryCardProvider(Deno.env.get("KHOURY_CARD_STATIC_CARDS"));
+    if (isProductionDeployment()) warnStaticInProductionOnce();
+    return provider;
   }
   const baseUrl = Deno.env.get("KHOURY_CARD_API_URL") || Deno.env.get("SIS_API_URL");
   const token = Deno.env.get("KHOURY_CARD_AUTH_TOKEN") || Deno.env.get("SIS_AUTH_TOKEN");
