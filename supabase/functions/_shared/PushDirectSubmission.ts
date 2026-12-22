@@ -1911,14 +1911,6 @@ async function cleanupPushDirectSubmission(
       .eq("id", submissionId);
     if (unlinkErr) throw unlinkErr;
 
-    // Delete any review assignments before deleting submission_reviews, since
-    // review_assignments_submission_review_id_fkey is NO ACTION.
-    const { error: reviewAssignmentsErr } = await adminSupabase
-      .from("review_assignments")
-      .delete()
-      .eq("submission_id", submissionId);
-    if (reviewAssignmentsErr) throw reviewAssignmentsErr;
-
     const { error: reviewsErr } = await adminSupabase
       .from("submission_reviews")
       .delete()

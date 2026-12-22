@@ -505,6 +505,7 @@ DECLARE
   v_unassigned_count integer := 0;
   v_skipped_not_due integer := 0;
   v_submission_review_id bigint;
+  v_sub_still_eligible boolean;
   v_last_error text := NULL;
   v_has_any_graders boolean := false;
 BEGIN
@@ -814,6 +815,38 @@ BEGIN
       CONTINUE;
     END IF;
 
+    -- Lock and revalidate the submission row right before creating the review assignment so
+    -- a concurrent resubmission/deactivation cannot race ahead of this insert.
+    PERFORM 1
+    FROM public.submissions s
+    WHERE s.id = v_sub.id
+      AND s.is_active = true
+      AND COALESCE(s.ingestion_pending, false) = false
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+      CONTINUE;
+    END IF;
+
+    SELECT NOT EXISTS (
+      SELECT 1
+      FROM public.review_assignments ra
+      WHERE ra.submission_id = v_sub.id
+        AND ra.rubric_id = v_assignment.grading_rubric_id
+    )
+    AND NOT EXISTS (
+      SELECT 1
+      FROM public.submission_reviews sr
+      WHERE sr.submission_id = v_sub.id
+        AND sr.rubric_id = v_assignment.grading_rubric_id
+        AND sr.completed_at IS NOT NULL
+    )
+    INTO v_sub_still_eligible;
+
+    IF NOT COALESCE(v_sub_still_eligible, false) THEN
+      CONTINUE;
+    END IF;
+
     -- Give graders at least `v_due_hours` from when the submission became eligible/arrived.
     v_review_due := GREATEST(v_effective_due, v_sub.created_at) + make_interval(hours => v_due_hours);
 
@@ -1098,6 +1131,20 @@ BEGIN
         FROM graders_to_notify g
         JOIN upcoming_ras u ON u.assignee_profile_id = g.assignee_profile_id
         GROUP BY g.assignee_profile_id, g.user_id, u.assignment_id, u.assignment_title
+      ),
+      included_per_grader AS (
+        SELECT
+          g.assignee_profile_id,
+          jsonb_agg(
+            jsonb_build_object(
+              'review_assignment_id', u.review_assignment_id,
+              'due_date', u.due_date
+            )
+            ORDER BY u.review_assignment_id
+          ) AS included_reviews
+        FROM graders_to_notify g
+        JOIN upcoming_ras u ON u.assignee_profile_id = g.assignee_profile_id
+        GROUP BY g.assignee_profile_id
       )
       SELECT
         pa.assignee_profile_id,
@@ -1113,9 +1160,11 @@ BEGIN
           ),
           E'\n'
           ORDER BY pa.earliest_due ASC, pa.assignment_title ASC
-        ) AS summary_lines
+        ) AS summary_lines,
+        ipg.included_reviews
       FROM per_assignment pa
-      GROUP BY pa.assignee_profile_id, pa.user_id
+      JOIN included_per_grader ipg ON ipg.assignee_profile_id = pa.assignee_profile_id
+      GROUP BY pa.assignee_profile_id, pa.user_id, ipg.included_reviews
     LOOP
       IF v_batch_id IS NULL THEN
         INSERT INTO public.email_batches (subject, body, class_id, cc_emails, reply_to)
@@ -1149,7 +1198,7 @@ BEGIN
       INSERT INTO public.emails (user_id, batch_id, class_id, subject, body, cc_emails, reply_to)
       VALUES (v_rec.user_id, v_batch_id, p_class_id, v_subject, v_body, v_cc_json, v_reply_to);
 
-      -- Mark all currently upcoming reviews for this grader so we don't repeat for the same assignee & due date.
+      -- Mark strictly the exact review assignments that were included in this digest.
       INSERT INTO public.review_assignment_upcoming_reminders (
         review_assignment_id,
         class_id,
@@ -1158,30 +1207,12 @@ BEGIN
         sent_at
       )
       SELECT
-        ra.id,
+        (elem->>'review_assignment_id')::bigint,
         p_class_id,
-        ra.assignee_profile_id,
-        ra.due_date,
+        v_rec.assignee_profile_id,
+        (elem->>'due_date')::timestamptz,
         v_now
-      FROM public.review_assignments ra
-      JOIN public.assignments a
-        ON a.id = ra.assignment_id
-       AND a.class_id = ra.class_id
-       AND a.archived_at IS NULL
-      JOIN public.rubrics rb
-        ON rb.id = ra.rubric_id
-       AND rb.review_round IS DISTINCT FROM 'self-review'
-      LEFT JOIN public.submission_reviews sr
-        ON sr.id = ra.submission_review_id
-      LEFT JOIN public.assignment_grading_policies gp
-        ON gp.assignment_id = a.id
-      WHERE ra.class_id = p_class_id
-        AND ra.assignee_profile_id = v_rec.assignee_profile_id
-        AND COALESCE(gp.exclude_from_reminders, false) = false
-        AND ra.completed_at IS NULL
-        AND (sr.completed_at IS NULL OR sr.grader IS DISTINCT FROM ra.assignee_profile_id)
-        AND ra.due_date > v_now
-        AND ra.due_date <= v_now + make_interval(hours => v_settings.upcoming_hours_before)
+      FROM jsonb_array_elements(v_rec.included_reviews) AS elem
       ON CONFLICT (review_assignment_id) DO UPDATE
         SET reminded_assignee_profile_id = EXCLUDED.reminded_assignee_profile_id,
             reminded_due_date = EXCLUDED.reminded_due_date,
@@ -1536,10 +1567,18 @@ BEGIN
           )
         )
         OR (
-          -- Lab-section deadlines can fall earlier than the assignment's base due_date.
-          a.minutes_due_after_lab IS NOT NULL
-          AND a.due_date > now()
-          AND a.due_date <= now() + make_interval(days => 14)
+          -- Lab-section deadlines and early-finalized submissions (negative due-date exceptions)
+          -- can become due before the assignment's base due_date.
+          a.due_date > now()
+          AND (
+            (a.minutes_due_after_lab IS NOT NULL AND a.due_date <= now() + make_interval(days => 14))
+            OR EXISTS (
+              SELECT 1
+              FROM public.assignment_due_date_exceptions e
+              WHERE e.assignment_id = a.id
+                AND (e.hours < 0 OR e.minutes < 0)
+            )
+          )
           AND EXISTS (
             SELECT 1
             FROM public.submissions s

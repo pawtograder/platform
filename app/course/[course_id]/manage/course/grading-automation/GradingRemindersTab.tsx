@@ -481,7 +481,9 @@ export default function GradingRemindersTab({
               <VStack align="stretch" gap={2}>
                 <Heading size="sm">Current Course Status</Heading>
                 <Text fontSize="sm">
-                  <strong>Due soon (within {Number(upcomingHoursInput) || 24}h):</strong>{" "}
+                  <strong>
+                    Due soon (within {savedRow?.upcoming_hours_before ?? DEFAULT_SETTINGS.upcoming_hours_before}h):
+                  </strong>{" "}
                   {summary
                     ? `${summary.upcoming_grader_count} grader(s), ${summary.upcoming_review_count} review(s) across ${summary.upcoming_assignment_count} assignment(s)`
                     : "—"}
